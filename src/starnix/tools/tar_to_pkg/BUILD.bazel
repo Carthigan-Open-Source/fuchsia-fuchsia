@@ -55,9 +55,3 @@ rustc_binary_host_tool(
         "//third_party/rust_crates/vendor:argh",
     ],
 )
-
-test_suite(
-    name = "host_tests",
-    tests = [":tar_img_extract_test"],
-    visibility = ["//src/starnix:__pkg__"],
-)

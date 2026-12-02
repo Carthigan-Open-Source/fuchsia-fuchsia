@@ -9,12 +9,6 @@ load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":jq5_bin_test"],
-    visibility = ["//tools:__pkg__"],
-)
-
 rustc_binary(
     name = "jq5",
     srcs = [

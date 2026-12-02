@@ -20,12 +20,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":auto-slot-committer-tests"],
-    visibility = ["//src/bringup:__pkg__"],
-)
-
 exports_files(
     [
         "meta/auto-slot-committer.bootstrap_shard.cml",

@@ -11,15 +11,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":block_server_cc_tests_package",
-        ":block_server_tests",
-    ],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 rustc_library(
     name = "block_server",
     srcs = [

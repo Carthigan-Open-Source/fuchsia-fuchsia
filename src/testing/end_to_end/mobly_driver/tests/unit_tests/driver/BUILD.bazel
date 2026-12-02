@@ -7,17 +7,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":base_test",
-        ":common_test",
-        ":infra_test",
-        ":local_test",
-    ],
-    visibility = ["//src/testing:__pkg__"],
-)
-
 # Disable synthetic __init__.py generation in ancestor directories so
 # //src/testing/end_to_end/mobly_driver does not shadow the mobly_driver
 # package when //src/testing/end_to_end is on sys.path via //src/testing/end_to_end/libs.

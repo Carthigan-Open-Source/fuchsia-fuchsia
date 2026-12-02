@@ -124,14 +124,6 @@ bazel_test_suite("bazel_tests") {
     "//tools/create/goldens/...",
     "//tools/lib/config_value_file:config_value_file_tests",
   ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
-  # They're deprecated in favor of `tests`, which already finds every test they
-  # run. Until they're deleted, don't add new tests to them or to the Bazel
-  # test_suite()s they list, but do update or remove their entries if you rename
-  # or delete one of those tests.
-  host_tests = [ "//tools:host_tests" ]
-  target_tests = [ "//tools:target_tests" ]
 }
 
 group("tests") {

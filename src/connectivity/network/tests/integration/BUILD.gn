@@ -279,8 +279,5 @@ foreach(test, tests) {
 group("tests") {
   testonly = true
 
-  deps = [
-           "inspect:tests",
-           "macros:tests",
-         ] + all_test_packages
+  deps = [ "inspect:tests" ] + all_test_packages
 }

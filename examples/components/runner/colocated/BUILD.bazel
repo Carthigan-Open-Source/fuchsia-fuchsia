@@ -22,12 +22,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":colocated-runner-unittests"],
-    visibility = ["//examples:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     srcs = [

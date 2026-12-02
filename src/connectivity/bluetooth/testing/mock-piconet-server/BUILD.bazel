@@ -24,15 +24,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":mock-piconet-client-tests",
-        ":mock-piconet-server-tests",
-    ],
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     testonly = True,

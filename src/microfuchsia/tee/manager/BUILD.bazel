@@ -23,12 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":ta-manager-tests"],
-    visibility = ["//src/microfuchsia:__pkg__"],
-)
-
 rustc_binary(
     name = "manager",
     srcs = ["src/main.rs"],

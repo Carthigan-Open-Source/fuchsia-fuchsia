@@ -24,12 +24,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":ptysvc-test"],
-    visibility = ["//src/bringup:__pkg__"],
-)
-
 exports_files(
     ["meta/ptysvc.bootstrap_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

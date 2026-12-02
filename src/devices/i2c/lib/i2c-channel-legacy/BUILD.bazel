@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":i2c-channel-legacy-test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/570694755): Verify whether i2c-channel-legacy should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 fx_cc_library(
     name = "i2c-channel-legacy",

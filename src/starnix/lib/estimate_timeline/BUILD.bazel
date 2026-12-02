@@ -10,12 +10,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":starnix-estimate-timeline-tests"],
-    visibility = ["//src/starnix/lib:__pkg__"],
-)
-
 rustc_library(
     name = "estimate_timeline",
     srcs = ["src/lib.rs"],

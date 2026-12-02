@@ -24,15 +24,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":bootpkg-lib-tests",
-        ":bootpkg-test",
-    ],
-    visibility = ["//src/bringup:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     srcs = [

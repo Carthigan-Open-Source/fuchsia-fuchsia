@@ -18,12 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":trace_converter_tests_test"],
-    visibility = ["//src/performance:__pkg__"],
-)
-
 fx_cc_library(
     name = "chromium",
     srcs = ["chromium_exporter.cc"],

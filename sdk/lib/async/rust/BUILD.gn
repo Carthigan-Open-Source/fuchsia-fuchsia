@@ -6,10 +6,8 @@ group("tests") {
   testonly = true
   deps = [
     ":libasync_tests",
-    "dispatcher:tests",
     "fidl:tests",
     "scope_dispatcher:tests",
-    "sys:tests",
   ]
 }
 

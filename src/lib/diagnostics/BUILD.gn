@@ -46,14 +46,6 @@ bazel_test_suite("bazel_tests") {
     "//src/lib/diagnostics/log/types:types-serde_test",
     "//src/lib/diagnostics/log/types:types_test",
   ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
-  # They're deprecated in favor of `tests`, which already finds every test they
-  # run. Until they're deleted, don't add new tests to them or to the Bazel
-  # test_suite()s they list, but do update or remove their entries if you rename
-  # or delete one of those tests.
-  host_tests = [ "//src/lib/diagnostics:host_tests" ]
-  target_tests = [ "//src/lib/diagnostics:target_tests" ]
 }
 
 group("benchmarks") {

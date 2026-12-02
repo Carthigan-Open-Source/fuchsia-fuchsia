@@ -20,12 +20,6 @@ exports_files(
     ],
 )
 
-test_suite(
-    name = "tests",
-    tests = [":linux_uapi-tests"],
-    visibility = ["//src/starnix/lib:__pkg__"],
-)
-
 rustc_library(
     name = "linux_uapi",
     srcs = [

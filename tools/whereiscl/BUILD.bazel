@@ -63,9 +63,3 @@ host_go_test(
         "//third_party/golibs:github.com/google/go-cmp/cmp",
     ],
 )
-
-test_suite(
-    name = "host_tests",
-    tests = [":whereiscl_test"],
-    visibility = ["//visibility:public"],
-)

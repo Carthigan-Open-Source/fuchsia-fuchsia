@@ -7,13 +7,6 @@ load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Aggregated into //src/ui:host_tests.
-test_suite(
-    name = "host_tests",
-    tests = [":yuv_unittests"],
-    visibility = ["//src/ui:__pkg__"],
-)
-
 fx_cc_library(
     name = "yuv",
     srcs = ["yuv.cc"],

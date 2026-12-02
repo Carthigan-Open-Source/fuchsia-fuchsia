@@ -16,12 +16,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":logging_rust_cpp_bridge_tests"],
-    visibility = ["//src/lib/diagnostics:__pkg__"],
-)
-
 fx_cc_library(
     name = "cpp_syslog_wrapper",
     srcs = ["wrapper.cc"],

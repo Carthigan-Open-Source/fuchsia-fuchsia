@@ -35,16 +35,6 @@ _LINUX_HOST_CONSTRAINTS = [
 # --- Test suites ---
 
 test_suite(
-    name = "host_tests",
-    tests = [
-        ":py_data_package_test",
-        ":py_zipapp_binary_test",
-        ":python_c_extension_test",
-    ],
-    visibility = ["//build/bazel/rules/tests:__pkg__"],
-)
-
-test_suite(
     name = "analysis_tests",
     tests = [
         ":c_ext_compat_list_analysis_test",

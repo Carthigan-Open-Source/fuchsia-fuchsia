@@ -10,15 +10,6 @@ load("//build/tools/json_merge:json_merge.bzl", "json_merge")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":ffx_trace_args_test",
-        ":ffx_trace_test",
-    ],
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 json_merge(
     name = "ffx_trace_config",
     srcs = ["data/config.json"],

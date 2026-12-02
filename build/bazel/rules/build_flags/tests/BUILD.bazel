@@ -2,14 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-package(default_applicable_licenses = ["//:license"])
+# Other packages load verify_labels.bzl from here.
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        "//build/bazel/rules/build_flags/tests/build_flags:tests",
-        "//build/bazel/rules/build_flags/tests/cc:tests",
-        "//build/bazel/rules/build_flags/tests/rust:tests",
-    ],
-    visibility = ["//build/bazel/rules/tests:__subpackages__"],
-)
+package(default_applicable_licenses = ["//:license"])

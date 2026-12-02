@@ -7,12 +7,6 @@ load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//sdk/vx:__pkg__"],
-)
-
 vx_rust_library(
     name = "vx_fidl_wire",
     srcs = ["src/lib.rs"],

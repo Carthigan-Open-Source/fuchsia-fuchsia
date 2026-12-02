@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
 group("adjust") {
   testonly = true
   public_deps = [
@@ -12,22 +10,9 @@ group("adjust") {
   ]
 }
 
-bazel_test_suite("bazel_tests") {
-  # TODO(https://fxbug.dev/585649932): Delete this bazel_test_suite() and the GN
-  # deps on it. `target_tests` is deprecated in favor of `tests`, and the
-  # `tests` pattern of a bazel_test_suite() in a parent directory already finds
-  # every test it runs. Until then, don't add new tests to it or to the Bazel
-  # test_suite()s it lists, but do update or remove its entries if you rename or
-  # delete one of those tests.
-  target_tests = [ "//src/sys/time/timekeeper/adjust:time_adjust_test_package" ]
-}
-
 group("tests") {
   testonly = true
-  public_deps = [
-    ":bazel_tests",
-    ":time_adjust_test_package",
-  ]
+  public_deps = [ ":time_adjust_test_package" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

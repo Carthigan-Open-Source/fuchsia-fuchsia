@@ -19,12 +19,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":kernel-collector-unittests_test"],
-    visibility = ["//src/memory:__pkg__"],
-)
-
 # Fuchsia-only binary linking Zircon, fdio, and Fuchsia component runtime crates.
 rustc_binary(
     name = "bin",

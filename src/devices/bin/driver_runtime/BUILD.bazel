@@ -20,18 +20,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":driver_runtime_death_tests",
-        ":driver_runtime_scheduler_role_tests",
-        ":driver_runtime_sdk_tests",
-        ":driver_runtime_shutdown_process_tests",
-        ":driver_runtime_tests",
-    ],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 exports_files(
     ["libdriver_runtime.ifs"],
     visibility = ["//src/devices/lib/driver:__pkg__"],

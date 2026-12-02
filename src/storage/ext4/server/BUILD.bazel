@@ -26,12 +26,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":ext4_server_integration_tests"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],

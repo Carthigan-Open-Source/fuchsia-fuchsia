@@ -2,20 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
 import("//build/fuzz.gni")
 import("//build/rust/rustc_fuzzer.gni")
-
-bazel_test_suite("fuchsia-merkle-tests") {
-  # TODO(https://fxbug.dev/585649932): Delete this bazel_test_suite() and the GN
-  # deps on it. `host_tests` and `target_tests` are deprecated in favor of
-  # `tests`, and the `tests` pattern of a bazel_test_suite() in a parent
-  # directory already finds every test they run. Until then, don't add new tests
-  # to them or to the Bazel test_suite()s they list, but do update or remove
-  # their entries if you rename or delete one of those tests.
-  target_tests = [ "//src/sys/pkg/lib/fuchsia-merkle:fuchsia-merkle-tests" ]
-  host_tests = [ "//src/sys/pkg/lib/fuchsia-merkle:host_tests" ]
-}
 
 rustc_fuzzer("fuchsia-merkle-fuzzer") {
   edition = "2024"
@@ -41,10 +29,7 @@ fuchsia_fuzzer_package("fuchsia-merkle-fuzzers") {
 
 group("tests") {
   testonly = true
-  public_deps = [
-    ":fuchsia-merkle-fuzzers",
-    ":fuchsia-merkle-tests",
-  ]
+  public_deps = [ ":fuchsia-merkle-fuzzers" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

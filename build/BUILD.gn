@@ -29,7 +29,6 @@ group("tests") {
     ":type_checked_toolchain_copy($host_toolchain)",
     "api:tests",
     "assembly:host_tests($host_toolchain)",
-    "auth:tests",
     "bazel:tests",
     "bazel/scripts:type_checked_scripts($host_toolchain)",
     "bazel_sdk:type_checked_scripts($host_toolchain)",
@@ -53,6 +52,7 @@ group("tests") {
     "toolchain:tests",
     "tools:tests",
     "tracer:tests",
+    "//src/lib/fostr:bazel_host_tests",
   ]
 }
 
@@ -101,13 +101,6 @@ bazel_test_suite("bazel_host_tests") {
     "//build/bazel/rules/host_tests/tests/rust:lib_with_test_test",
     "//build/tools/formatjson5:formatjson5_test",
   ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests`. It's deprecated in
-  # favor of `tests`, which already finds every test it runs. Until it's
-  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-  # but do update or remove its entries if you rename or delete one of those
-  # tests.
-  host_tests = [ "//build:host_tests" ]
 }
 
 if (is_host) {

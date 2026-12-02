@@ -20,12 +20,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fuchsia-criterion-tests"],
-    visibility = ["//src/developer:__pkg__"],
-)
-
 rustc_library(
     name = "fuchsia-criterion",
     srcs = ["src/lib.rs"],

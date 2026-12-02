@@ -7,15 +7,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":driver_factory_test",
-        ":init_test",
-    ],
-    visibility = ["//src/testing:__pkg__"],
-)
-
 # Disable Bazel's legacy stub __init__.py generation so //src/testing/end_to_end/libs's
 # imports = [".."] does not shadow //src/testing/end_to_end/mobly_driver's package root.
 host_py_test(

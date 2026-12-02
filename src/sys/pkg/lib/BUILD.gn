@@ -44,32 +44,18 @@ group("tests") {
 
   # Please do not add to this list.
   deps = [
-    "async-generator:tests",
     "blobfs:tests",
-    "bounded-node:tests",
-    "channel-config:tests",
-    "eager-package-config:tests",
-    "epoch:tests",
-    "event-queue:tests",
     "far:tests",
-    "fidl-fuchsia-update-ext:tests",
     "fidl-fuchsia-update-installer-ext:tests",
-    "forced-fdr:tests",
-    "fuchsia-hash:tests",
     "fuchsia-merkle:tests",
-    "fuchsia-pkg:tests",
     "fuchsia-pkg-testing:tests",
     "fuchsia-repo:tests",
     "isolated-swd:tests",
-    "merkle:tests",
     "omaha-client-fuchsia:tests",
     "package-directory:tests",
     "package-tool:tests",
     "repo:tests",
     "system-image:tests",
-    "tuf:tests",
-    "update-package:tests",
-    "work-queue:tests",
   ]
 }
 

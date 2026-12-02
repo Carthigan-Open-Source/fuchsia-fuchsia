@@ -19,12 +19,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":audio_ffx_daemon_unittests_test"],
-    visibility = ["//src/media:__pkg__"],
-)
-
 exports_files(
     ["meta/audio_ffx_daemon.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

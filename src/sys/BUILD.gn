@@ -62,12 +62,4 @@ bazel_test_suite("bazel_tests") {
     "//src/sys/lib/notify-batch-watcher:notify-batch-watcher_test",
     "//src/sys/pkg/testing/fake-omaha-client/...",
   ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
-  # They're deprecated in favor of `tests`, which already finds every test they
-  # run. Until they're deleted, don't add new tests to them or to the Bazel
-  # test_suite()s they list, but do update or remove their entries if you rename
-  # or delete one of those tests.
-  host_tests = [ "//src/sys:host_tests" ]
-  target_tests = [ "//src/sys:target_tests" ]
 }

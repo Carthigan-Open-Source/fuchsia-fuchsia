@@ -11,12 +11,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":guest_unit_tests"],
-    visibility = ["//src/virtualization:__pkg__"],
-)
-
 fx_cc_library(
     name = "logger",
     srcs = ["logger.cc"],

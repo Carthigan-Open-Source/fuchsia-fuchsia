@@ -23,12 +23,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":debug-dash-launcher-unittests"],
-    visibility = ["//src/sys:__pkg__"],
-)
-
 exports_files(
     [
         "meta/debug_dash_launcher.bootstrap_shard.cml",

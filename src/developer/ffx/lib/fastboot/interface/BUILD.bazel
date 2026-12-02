@@ -20,8 +20,7 @@ rustc_library(
     crate_name = "ffx_fastboot_interface",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    # The unit test is built and run by Bazel only, see
-    # //src/developer/ffx:tests, so it is not synced back to GN.
+    # The unit test is only run in Bazel, so it is not synced back to GN.
     # @bazel2gn:skip
     test_deps = [
         "//src/lib/fuchsia",

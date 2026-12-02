@@ -10,12 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":cpp-log-decoder-tests"],
-    visibility = ["//src/lib/diagnostics:__pkg__"],
-)
-
 # NOTE: It isn't currently possible to link to more than one rustc_staticlib; it
 # results in duplicate definition linker errors on LTO builds. To workaround
 # this, log_decoder_c_bindings is included in the fake-log-sink rustc static

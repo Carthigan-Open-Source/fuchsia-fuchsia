@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":mos_tool_test"],
-    visibility = ["//build:__pkg__"],
-)
-
 rustc_binary_host_tool(
     name = "mos_tool",
     srcs = ["src/main.rs"],

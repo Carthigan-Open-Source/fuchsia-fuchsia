@@ -22,12 +22,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":netdev-rust-client-tests"],
-    visibility = ["//src/connectivity:__pkg__"],
-)
-
 rustc_library(
     name = "rust",
     srcs = [

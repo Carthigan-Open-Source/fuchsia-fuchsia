@@ -2,27 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
 group("weave") {
   public_deps = [ "weavestack" ]
-}
-
-bazel_test_suite("bazel_tests") {
-  tests = [ "//src/connectivity/weave/..." ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated in
-  # favor of `tests`, which already finds every test it runs. Until it's
-  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-  # but do update or remove its entries if you rename or delete one of those
-  # tests.
-  target_tests = [ "//src/connectivity/weave:target_tests" ]
 }
 
 group("tests") {
   testonly = true
   public_deps = [
-    ":bazel_tests",
     "adaptation/tests",
     "lib/core/tests",
     "weavestack/tests",

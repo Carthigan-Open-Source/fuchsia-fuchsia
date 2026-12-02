@@ -21,15 +21,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":check_elf_section_test",
-        ":sanitizer_extra_options_test",
-    ],
-    visibility = ["//visibility:public"],
-)
-
 # Built in the host configuration by
 # //build/bazel/rules/tests:quick_targets_to_build_in_host_configuration.
 test_suite(

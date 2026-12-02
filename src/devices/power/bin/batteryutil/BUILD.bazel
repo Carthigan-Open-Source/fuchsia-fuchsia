@@ -11,12 +11,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":batteryutil-tests"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 rustc_binary(
     name = "batteryutil",
     srcs = [

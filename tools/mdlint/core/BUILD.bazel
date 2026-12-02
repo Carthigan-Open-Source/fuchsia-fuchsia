@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":mdlint_core_tests"],
-    visibility = ["//tools:__pkg__"],
-)
-
 # Note: Host-only target matching platform-only deps via target_compatible_with.
 go_library(
     name = "core",

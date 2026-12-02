@@ -52,9 +52,3 @@ host_go_test(
         "//tools/lib/subprocess",
     ],
 )
-
-test_suite(
-    name = "tests",
-    tests = [":fx_set_tests"],
-    visibility = ["//tools:__pkg__"],
-)

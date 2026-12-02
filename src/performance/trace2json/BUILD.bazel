@@ -10,12 +10,6 @@ load("//build/bazel/rules/idk:idk_host_tool.bzl", "idk_cc_binary_host_tool")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":trace2json_tests"],
-    visibility = ["//src/performance:__pkg__"],
-)
-
 fx_cc_library(
     name = "lib",
     srcs = [

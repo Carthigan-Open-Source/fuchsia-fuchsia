@@ -10,18 +10,6 @@ load("//build/bazel/rules/host_tests/tests/environments:verify_host_test_info.bz
 
 package(default_applicable_licenses = ["//:license"])
 
-# The python_mobly_test() targets below are tagged "manual", since running
-# Mobly tests needs device support that Bazel host tests do not have yet
-# (https://fxbug.dev/576736818). Only tests that need no device are run.
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":fake_mobly_test_e2e_test",
-        ":python_mobly_test_args_test",
-    ],
-    visibility = ["//build/bazel/rules/host_tests/tests:__pkg__"],
-)
-
 # Analysis-time checks of the E2E infra metadata that python_mobly_test() sets.
 # Listed in the `test_data` of python_mobly_test_args_test, which already
 # depends on these Mobly tests, so that they're checked without building
@@ -44,14 +32,6 @@ verify_host_test_info(
     expected_product_bundle = "fake.product_bundle",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test = ":fake_mobly_test_environments",
-)
-
-python_mobly_test(
-    name = "fake_mobly_test_environments",
-    environments = ["//build/testing/environments:astro_env"],
-    main = "fake_mobly_test.py",
-    product_bundle = "fake.product_bundle",
-    tags = ["manual"],
 )
 
 host_py_test(
@@ -79,9 +59,20 @@ host_py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
+# The python_mobly_test() targets below are tagged "manual", since running
+# Mobly tests needs device support that Bazel host tests do not have yet
+# (https://fxbug.dev/576736818).
 python_mobly_test(
     name = "fake_mobly_test_default",
     main = "fake_mobly_test.py",
+    tags = ["manual"],
+)
+
+python_mobly_test(
+    name = "fake_mobly_test_environments",
+    environments = ["//build/testing/environments:astro_env"],
+    main = "fake_mobly_test.py",
+    product_bundle = "fake.product_bundle",
     tags = ["manual"],
 )
 

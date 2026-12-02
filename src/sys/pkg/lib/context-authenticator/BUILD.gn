@@ -6,14 +6,6 @@ import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("context-authenticator-tests") {
   tests = [ "//src/sys/pkg/lib/context-authenticator/..." ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated in
-  # favor of `tests`, which already finds every test it runs. Until it's
-  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-  # but do update or remove its entries if you rename or delete one of those
-  # tests.
-  target_tests =
-      [ "//src/sys/pkg/lib/context-authenticator:context-authenticator-tests" ]
 }
 
 group("tests") {

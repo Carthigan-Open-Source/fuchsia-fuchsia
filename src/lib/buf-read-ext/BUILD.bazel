@@ -8,18 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":buf-read-ext-tests"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":buf-read-ext_host_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 rustc_library(
     name = "buf-read-ext",
     srcs = ["src/lib.rs"],

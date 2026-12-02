@@ -12,12 +12,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":serialutil-test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 # Common serialutil functionality.
 fx_cc_library(
     name = "common",

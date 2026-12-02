@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
 import("//src/storage/ext4/ext4_to_pkg.gni")
 
 assert(is_fuchsia, "the tests are target-only")
@@ -11,15 +10,5 @@ assert(is_fuchsia, "the tests are target-only")
 ext4_to_pkg("test_img") {
   input = "test.img"
   prefix = "data/test-image"
-}
-
-bazel_test_suite("tests") {
-  # TODO(https://fxbug.dev/585649932): Delete this bazel_test_suite() and the GN
-  # deps on it. `target_tests` is deprecated in favor of `tests`, and the
-  # `tests` pattern of a bazel_test_suite() in a parent directory already finds
-  # every test it runs. Until then, don't add new tests to it or to the Bazel
-  # test_suite()s it lists, but do update or remove its entries if you rename or
-  # delete one of those tests.
-  target_tests = [ "//src/storage/ext4/tests:tests" ]
 }
 # LINT.ThenChange(BUILD.bazel)

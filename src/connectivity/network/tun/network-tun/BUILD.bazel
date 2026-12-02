@@ -23,12 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":network-tun-test"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 exports_files(
     ["meta/network-tun.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

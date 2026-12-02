@@ -26,12 +26,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":hello-world-rust-tests"],
-    visibility = ["//examples/hello_world:__pkg__"],
-)
-
 # [START rustc_tests]
 # Generates the "bin_test" build target
 rustc_binary(

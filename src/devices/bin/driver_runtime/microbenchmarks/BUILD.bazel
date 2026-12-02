@@ -15,12 +15,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":driver_runtime_microbenchmarks_unittest"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 fidl_library(
     name = "fuchsia.runtime.microbenchmarks",
     srcs = ["test.fidl"],

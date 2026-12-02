@@ -15,12 +15,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":bt-tool-cli-tests"],
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     srcs = ["src/lib.rs"],

@@ -20,15 +20,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":kernel-stress-tests"],
-    visibility = [
-        "//bundles:__pkg__",
-        "//src/zircon:__pkg__",
-    ],
-)
-
 fx_packaged_binary(
     name = "kstress_packaged",
     testonly = True,

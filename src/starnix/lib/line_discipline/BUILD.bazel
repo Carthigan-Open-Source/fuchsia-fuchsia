@@ -10,15 +10,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":line_discipline_scenarios_tests",
-        ":line_discipline_tests",
-    ],
-    visibility = ["//src/starnix/lib:__pkg__"],
-)
-
 rustc_library(
     name = "line_discipline",
     srcs = [

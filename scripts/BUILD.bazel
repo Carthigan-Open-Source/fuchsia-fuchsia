@@ -46,27 +46,6 @@ exports_files(
     visibility = ["//scripts/debug/zxdb_cli/shared:__pkg__"],
 )
 
-test_suite(
-    name = "host_tests",
-    testonly = True,
-    tests = [
-        ":build_id_conv_test",
-        "//scripts/clang/tests/stack_size_estimator:host_tests",
-        "//scripts/debug/zxdb_cli/cli:host_tests",
-        "//scripts/debug/zxdb_cli/daemon:host_tests",
-        "//scripts/debug/zxdb_cli/daemon_manager:host_tests",
-        "//scripts/debug/zxdb_cli/shared:host_tests",
-        "//scripts/disable_ctf_tests:host_tests",
-        "//scripts/fortunes:host_tests",
-        "//scripts/fxtest/python/dataparse:host_tests",
-        "//scripts/fxtest/scripts:host_tests",
-        "//scripts/lib/package_server:host_tests",
-        "//scripts/shac/tests:host_tests",
-        "//scripts/skill_linter:host_tests",
-        "//scripts/versioning:host_tests",
-    ],
-)
-
 # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
 # build_id_conv.py and remove no-pyrefly.
 host_py_test(

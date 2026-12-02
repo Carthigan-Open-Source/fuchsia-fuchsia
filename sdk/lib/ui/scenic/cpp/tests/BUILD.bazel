@@ -12,12 +12,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":scenic_cpp_tests"],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
 _TEST_SRCS = [
     "fake_flatland_unittests.cc",
     "view_identity_test.cc",

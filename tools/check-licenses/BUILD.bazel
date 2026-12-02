@@ -318,23 +318,3 @@ host_go_test(
         "//tools/readme_fuchsia:readme_fuchsia_lib",
     ],
 )
-
-test_suite(
-    name = "tests",
-    tests = [
-        ":config_test",
-        ":pipeline_test",
-        ":readme_test",
-        ":stages_boundary_test",
-        ":stages_classify_test",
-        ":stages_discover_test",
-        ":stages_prune_test",
-        ":stages_report_test",
-        ":stages_validate_test",
-        "//tools/check-licenses/cmd:cmd_test",
-        "//tools/check-licenses/metrics:metrics_test",
-        "//tools/check-licenses/util:util_test",
-        "//tools/readme_fuchsia:readme_fuchsia_test",
-    ],
-    visibility = ["//visibility:public"],
-)

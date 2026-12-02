@@ -18,12 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":network-tests"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 fx_cc_binary(
     name = "bin",
     srcs = ["main.cc"],

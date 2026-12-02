@@ -19,12 +19,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":memory_metrics_tests_test"],
-    visibility = ["//src/memory:__pkg__"],
-)
-
 fx_cc_library(
     name = "utils",
     testonly = True,

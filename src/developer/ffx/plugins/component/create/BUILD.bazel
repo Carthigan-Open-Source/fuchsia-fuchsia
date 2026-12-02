@@ -8,13 +8,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:skip
-test_suite(
-    name = "host_tests",
-    tests = [":ffx_component_create_test"],
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     srcs = [

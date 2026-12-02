@@ -23,12 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":netemul-runner-unit-tests"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 cml_shard(
     name = "default.shard",
     shard = "default.shard.cml",

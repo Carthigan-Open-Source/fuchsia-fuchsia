@@ -11,26 +11,6 @@ load("//build/bazel/rules/testing:golden_test.bzl", "golden_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":cleanup_test",
-        ":protocol_test",
-        ":schema_golden_check",
-        ":session_test",
-        ":test_attach_detach_schemas",
-        ":test_breakpoint_schemas",
-        ":test_evaluate_and_console_schemas",
-        ":test_event_and_state_schemas",
-        ":test_execution_schemas",
-        ":test_lifecycle_schemas",
-        ":test_process_inspection_schemas",
-        ":test_stack_schemas",
-        ":test_tracepoint_schemas",
-    ],
-    visibility = ["//scripts:__pkg__"],
-)
-
 # Enable mypy for the dual-built GN target so GN consumers (cli_lib,
 # daemon_lib, daemon_manager, and GN host tests) that run mypy still receive
 # type information.

@@ -7,12 +7,6 @@ load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [],
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 ffx_plugin(
     name = "ffx_update",
     srcs = [
@@ -78,7 +72,7 @@ host_rustc_test(
 # src/lib.rs calls fuchsia_repo::test_utils::make_repo_dir, which reads
 # ./test_data/ffx_lib_pkg/empty-repo/{keys,repository} at runtime.
 # bazel2gn cannot translate `test_data`, so this test is marked @bazel2gn:skip
-# and wired into //src/developer/ffx:tests in Bazel.
+# and is only run in Bazel.
 # @bazel2gn:skip
 host_rustc_test(
     name = "ffx_update_test",

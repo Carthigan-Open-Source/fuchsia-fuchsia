@@ -56,17 +56,6 @@ test_suite(
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
 
-# Run in the host configuration by //build/bazel/rules/tests:host_tests.
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":cc_fuzzer_host_smoke_test",
-        ":rust_arbitrary_fuzzer_host_smoke_test",
-        ":rust_fuzzer_host_smoke_test",
-    ],
-    visibility = ["//build/bazel/rules/tests:__pkg__"],
-)
-
 fx_cc_binary(
     name = "libtest_fuzzer_shlib.so",
     testonly = True,

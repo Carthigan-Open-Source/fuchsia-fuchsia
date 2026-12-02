@@ -10,12 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/session:__pkg__"],
-)
-
 # [START session_binary]
 # Preserve GN output_name "hello-world-session" (hyphens are invalid in crate_name).
 # @bazel2gn:raw_attribute:output_name = "hello-world-session"

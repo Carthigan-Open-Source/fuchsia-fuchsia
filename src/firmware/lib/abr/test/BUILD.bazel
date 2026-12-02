@@ -6,12 +6,6 @@ load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":firmware_abr_test"],
-    visibility = ["//src/firmware:__pkg__"],
-)
-
 host_cc_test(
     name = "firmware_abr_test",
     srcs = ["libabr_test.cc"],

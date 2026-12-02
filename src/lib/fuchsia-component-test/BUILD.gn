@@ -37,16 +37,6 @@ group("prod-fuchsia-component-test") {
 
 bazel_test_suite("fuchsia_component_test_unittests") {
   tests = [ "//src/lib/fuchsia-component-test/..." ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated in
-  # favor of `tests`, which already finds every test it runs. Until it's
-  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-  # but do update or remove its entries if you rename or delete one of those
-  # tests.
-  target_tests = [
-    "//src/lib/fuchsia-component-test:fuchsia_component_test_unittests",
-    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_unit_tests",
-  ]
 }
 
 group("tests") {

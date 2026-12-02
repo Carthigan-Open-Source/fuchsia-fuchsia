@@ -11,22 +11,6 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fit-test-pkg"],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":fit-cxx17_host_test",
-        ":fit-cxx20_host_test",
-        ":fit-cxx23_host_test",
-    ],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
 _FIT_TEST_SRCS = [
     "defer_tests.cc",
     "examples/function_example1.cc",

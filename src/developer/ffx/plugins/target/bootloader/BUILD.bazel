@@ -7,15 +7,6 @@ load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":ffx_bootloader_args_test",
-        ":ffx_bootloader_test",
-    ],
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 ffx_plugin(
     name = "ffx_bootloader",
     srcs = ["src/lib.rs"],

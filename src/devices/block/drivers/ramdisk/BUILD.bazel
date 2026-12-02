@@ -11,12 +11,6 @@ load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":ramdisk_bind_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 dml_outputs(
     name = "ramdisk-dml",
     dml = "meta/ramdisk.dml",

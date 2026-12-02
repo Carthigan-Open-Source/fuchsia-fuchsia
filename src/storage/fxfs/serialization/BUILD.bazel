@@ -9,12 +9,6 @@ load("//build/bazel/rules/rust:rustc_proc_macro.bzl", "rustc_proc_macro")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/storage:__pkg__"],
-)
-
 rustc_library(
     name = "serialization",
     srcs = [

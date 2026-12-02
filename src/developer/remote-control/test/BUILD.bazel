@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fdomain-connection-test_test"],
-    visibility = ["//src/developer:__pkg__"],
-)
-
 # test-parity-allow-manual: Inner test binary wrapped by :fdomain-connection-test_test.
 rustc_test(
     name = "fdomain-connection-test-bin",

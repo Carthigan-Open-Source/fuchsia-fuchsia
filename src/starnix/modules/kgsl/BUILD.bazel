@@ -18,12 +18,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":kgsl-tests"],
-    visibility = ["//src/starnix:__pkg__"],
-)
-
 rustc_library(
     name = "kgsl",
     srcs = [

@@ -7,15 +7,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":create_api_level_tests",
-        ":replace_next_tests",
-    ],
-    visibility = ["//scripts:__pkg__"],
-)
-
 # Run using the following command:
 # fx test //scripts/versioning:create_api_level_tests
 host_py_test(

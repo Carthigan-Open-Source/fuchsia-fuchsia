@@ -7,30 +7,6 @@ load("//build/bazel/rules/host_tests:host_shac_test.bzl", "host_shac_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":shac_test",
-        "//build/assembly/tools/assembly_config:host_tests",
-        "//build/assembly/tools/generate_assembly_scrutiny_configs:host_tests",
-        "//build/assembly/tools/mos_tool:host_tests",
-        "//build/bazel/scripts:compile_fx_python_stdlib_zip_test",
-        "//build/bazel/scripts:fetch_cipd_prebuilt_test",
-        "//build/bazel/scripts:generate_fx_host_tool_test",
-        "//build/bazel/scripts:strip_host_tool_test",
-        "//build/fidl/tests:host_tests",
-        "//build/go:verify_golden_go_proto_file_test",
-        "//build/resultstore:host_tests",
-        "//build/scripts:host_tests",
-        "//build/sdk/generate_version_history:generate_version_history_unittest",
-        "//build/testing/formal_verification:host_tests",
-        "//build/tracer:action_tracer_test",
-        "//build/tracer:output_cacher_test",
-        "//build/tracer:restat_cacher_test",
-        "//build/tui:host_tests",
-    ],
-)
-
 host_shac_test(
     name = "shac_test",
     src = "shac_test.star",

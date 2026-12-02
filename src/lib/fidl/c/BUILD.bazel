@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/lib:__pkg__"],
-)
-
 fx_unittest_component(
     name = "coding_tables_tests",
     # Dropped deprecated_legacy_test_execution = true from GN.

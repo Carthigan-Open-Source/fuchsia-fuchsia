@@ -9,12 +9,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":config_schema_test"],
-    visibility = ["//src/lib/assembly:__pkg__"],
-)
-
 # LINT.IfChange(config_schema)
 rustc_library(
     name = "config_schema",
@@ -134,8 +128,7 @@ host_test_data_map(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
-# bazel2gn cannot translate `test_data`, so this test is wired into
-# //src/lib/assembly:host_tests in Bazel.
+# bazel2gn cannot translate `test_data`, so this test is only run in Bazel.
 # @bazel2gn:skip
 host_rustc_test(
     name = "config_schema_test",

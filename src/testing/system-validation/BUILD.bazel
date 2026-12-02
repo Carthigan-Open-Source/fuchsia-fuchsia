@@ -9,12 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/testing:__pkg__"],
-)
-
 cml_shard(
     name = "meta/system_validation_test_realm.shard",
     shard = "meta/system_validation_test_realm.shard.cml",

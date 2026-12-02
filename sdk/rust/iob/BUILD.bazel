@@ -9,18 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":iob-rust-tests"],
-    visibility = ["//sdk:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":iob_host_test"],
-    visibility = ["//sdk:__pkg__"],
-)
-
 rustc_library(
     name = "iob",
     srcs = [

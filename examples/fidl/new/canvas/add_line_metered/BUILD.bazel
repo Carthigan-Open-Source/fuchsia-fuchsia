@@ -35,14 +35,3 @@ filegroup(
     ],
     visibility = ["//examples/fidl/new/canvas:__pkg__"],
 )
-
-test_suite(
-    name = "hermetic_tests",
-    tests = [
-        "//examples/fidl/new/canvas/add_line_metered/cpp_natural:tests",
-        "//examples/fidl/new/canvas/add_line_metered/cpp_wire:tests",
-        "//examples/fidl/new/canvas/add_line_metered/rust:tests",
-        "//examples/fidl/new/canvas/add_line_metered/rust_next:tests",
-    ],
-    visibility = ["//examples/fidl/new/canvas:__pkg__"],
-)

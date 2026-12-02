@@ -11,14 +11,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# Aggregated into //src/ui:target_tests.
-# @bazel2gn:skip
-test_suite(
-    name = "tests",
-    tests = [":print-input-report-tests"],
-    visibility = ["//src/ui:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     srcs = [

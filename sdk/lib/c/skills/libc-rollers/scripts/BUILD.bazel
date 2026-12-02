@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":check_libc_rollers_test"],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
 py_library(
     name = "libc_rollers",
     srcs = [

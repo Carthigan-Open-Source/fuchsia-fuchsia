@@ -8,12 +8,6 @@ load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":kcounter_lib_host_test"],
-    visibility = ["//src/zircon:__pkg__"],
-)
-
 # Code shared between the kcounter tool and its test: command line parsing
 # and, on Fuchsia, read-only views of the kernel counter VMOs.
 rustc_library(

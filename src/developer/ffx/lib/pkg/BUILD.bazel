@@ -102,8 +102,7 @@ alias(
     visibility = ["//src/developer/ffx:__subpackages__"],
 )
 
-# bazel2gn cannot translate `test_data`, so this test is wired into
-# //src/developer/ffx:tests in Bazel.
+# bazel2gn cannot translate `test_data`, so this test is only run in Bazel.
 # @bazel2gn:skip
 host_rustc_test(
     name = "pkg_test",

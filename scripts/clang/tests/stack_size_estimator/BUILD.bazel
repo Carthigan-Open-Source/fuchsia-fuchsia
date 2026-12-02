@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files"
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":stack_estimator_test"],
-    visibility = ["//scripts:__pkg__"],
-)
-
 host_test_data_files(
     name = "test_data",
     srcs = [

@@ -15,11 +15,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":tz-version-parrot-cpp_test"],
-)
-
 # [START icudata_library]
 third_party_icu_headers(
     name = "icu_headers",

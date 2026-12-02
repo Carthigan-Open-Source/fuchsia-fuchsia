@@ -14,18 +14,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":ahci-unittest"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":ahci_bind_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 dml_outputs(
     name = "ahci-dml",
     dml = "meta/ahci.dml",

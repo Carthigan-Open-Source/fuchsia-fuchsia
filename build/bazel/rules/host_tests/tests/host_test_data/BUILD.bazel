@@ -10,11 +10,6 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files"
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    visibility = ["//visibility:public"],
-)
-
 # A common C++ binary used to run all the tests. Its first argument determines which
 # set of runtime dep files to check. Used by multiple host_test() targets below that
 # specify a different set of dependencies.

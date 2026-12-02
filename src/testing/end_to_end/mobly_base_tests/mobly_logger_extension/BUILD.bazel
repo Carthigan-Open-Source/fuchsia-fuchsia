@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":mobly_logger_extension_test"],
-    visibility = ["//src/testing:__pkg__"],
-)
-
 py_library(
     name = "mobly_logger_extension",
     srcs = ["__init__.py"],

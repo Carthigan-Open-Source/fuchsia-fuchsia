@@ -22,12 +22,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":echo-rust-unittests"],
-    visibility = ["//examples:__pkg__"],
-)
-
 # [START executable]
 # Generates a GN target for unit-tests with the label `bin_test`,
 # and a binary named `echo_bin_test`.

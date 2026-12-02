@@ -20,16 +20,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":fuchsia-component-test-tests",
-        ":offered-cap-passthrough-tests",
-        ":scoped-instance-tests",
-    ],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 rustc_test(
     name = "fuchsia_component_test_tests_bin",
     srcs = ["src/lib.rs"],

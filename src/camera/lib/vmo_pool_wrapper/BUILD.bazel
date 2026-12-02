@@ -17,12 +17,6 @@ package(
     default_applicable_licenses = ["//:license"],
 )
 
-test_suite(
-    name = "tests",
-    tests = [":vmo_pool_wrapper_unittest_test"],
-    visibility = ["//src/camera:__pkg__"],
-)
-
 fx_cc_library(
     name = "vmo_pool_wrapper",
     srcs = ["vmo_pool_wrapper.cc"],

@@ -52,7 +52,7 @@ if (is_fuchsia) {
     ]
   }
 
-  # The Bazel device tests, from the //examples:target_tests Bazel test_suite().
+  # The Bazel device tests.
   bazel_test_suite("bazel_target_tests") {
     tests = [ "//examples/..." ]
     exclude_tests = [
@@ -64,26 +64,12 @@ if (is_fuchsia) {
       # if they can't run.
       "//examples/intl/tz_version_parrot/cpp:tz-version-parrot-cpp_test",
     ]
-
-    # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated
-    # in favor of `tests`, which already finds every test it runs. Until it's
-    # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-    # but do update or remove its entries if you rename or delete one of those
-    # tests.
-    target_tests = [ "//examples:target_tests" ]
   }
 }
 
 if (is_host) {
-  # The Bazel host tests, from the //examples:host_tests Bazel test_suite().
+  # The Bazel host tests.
   bazel_test_suite("host_tests") {
     tests = [ "//examples/fidl/rust/..." ]
-
-    # TODO(https://fxbug.dev/585649932): Delete `host_tests`. It's deprecated in
-    # favor of `tests`, which already finds every test it runs. Until it's
-    # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-    # but do update or remove its entries if you rename or delete one of those
-    # tests.
-    host_tests = [ "//examples:host_tests" ]
   }
 }

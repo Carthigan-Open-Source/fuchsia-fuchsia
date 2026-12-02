@@ -18,12 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":shutdown-shim-integration-tests"],
-    visibility = ["//src/power:__pkg__"],
-)
-
 rustc_test(
     name = "shutdown_shim_integration_test_bin",
     srcs = [

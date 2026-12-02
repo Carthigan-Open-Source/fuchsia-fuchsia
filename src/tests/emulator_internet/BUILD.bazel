@@ -20,14 +20,6 @@ package(default_applicable_licenses = ["//:license"])
 # Probes the guest network of emulators, with and without opt-in emulator
 # internet access, to check the isolation provided by botanist's emulator
 # network proxy. See src/lib.rs.
-test_suite(
-    name = "tests",
-    tests = [
-        ":emulator-internet-probe-test",
-        ":emulator-no-internet-probe-test",
-    ],
-    visibility = ["//src/tests:__pkg__"],
-)
 
 _ALLOWLIST = "//tools/botanist:targets/emu_net_allowlist/allowlist.txt"
 

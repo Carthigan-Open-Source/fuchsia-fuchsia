@@ -9,12 +9,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":platform_configuration_test"],
-    visibility = ["//src/lib/assembly:__pkg__"],
-)
-
 exports_files(
     [
         "src/subsystems/meta/tee-clients.core_shard.cml",

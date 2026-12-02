@@ -19,20 +19,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":bt-a2dp-smoke-test",
-        ":bt-avrcp-smoke-test",
-        ":bt-avrcp-target-smoke-test",
-        ":bt-gap-smoke-test",
-        ":bt-hfp-audio-gateway-smoke-test",
-        ":bt-init-smoke-test",
-        ":bt-rfcomm-smoke-test",
-    ],
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
-)
-
 rustc_test(
     name = "bt_rfcomm_smoke_test_bin",
     srcs = ["src/bt_rfcomm_smoke_test.rs"],

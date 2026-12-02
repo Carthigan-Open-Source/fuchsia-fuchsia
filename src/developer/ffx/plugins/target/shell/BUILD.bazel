@@ -7,12 +7,6 @@ load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 ffx_plugin(
     name = "ffx_target_shell",
     srcs = ["src/lib.rs"],

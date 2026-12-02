@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":amlogic_decoder_integration_tests"],
-    visibility = ["//src/media:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "amlogic_decoder_integration_tests_bin",
     testonly = True,
@@ -75,7 +69,7 @@ fx_package(
 
 # The amlogic decoder only runs on arm64 boards, so only run this test in
 # arm64 builds. Marking the test incompatible on other CPUs instead breaks
-# tests.json generation for //src/media:target_tests.
+# tests.json generation for //src/media:bazel_tests.
 fx_test(
     name = "amlogic_decoder_integration_tests",
     build_only = select({

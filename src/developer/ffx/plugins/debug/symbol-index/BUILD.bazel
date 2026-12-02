@@ -31,7 +31,7 @@ ffx_plugin(
     ],
 )
 
-# bazel2gn cannot translate test_data; exported via //src/developer/ffx:tests.
+# bazel2gn cannot translate test_data, so this test is only run in Bazel.
 # @bazel2gn:skip
 host_rustc_test(
     name = "ffx_debug_symbol_index_test",

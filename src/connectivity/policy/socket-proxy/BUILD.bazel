@@ -21,12 +21,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":socket-proxy-test"],
-    visibility = ["//src/connectivity/policy:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     srcs = [

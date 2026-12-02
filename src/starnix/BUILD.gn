@@ -35,54 +35,52 @@ group("tests") {
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/starnix/..." ]
   exclude_tests = [
-    # Run by their own suites, which ASan builds skip. Add new starnix
-    # modules that skip ASan here too.
-    "//src/starnix/kernel/...",
-    "//src/starnix/modules/android_usb/...",
-    "//src/starnix/modules/battery_manager/...",
-    "//src/starnix/modules/binderfs/...",
-    "//src/starnix/modules/boot/...",
-    "//src/starnix/modules/cgroupfs/...",
-    "//src/starnix/modules/device_mapper/...",
-    "//src/starnix/modules/devpts/...",
-    "//src/starnix/modules/erofs/...",
-    "//src/starnix/modules/ext4/...",
-    "//src/starnix/modules/fastrpc/...",
-    "//src/starnix/modules/framebuffer/...",
-    "//src/starnix/modules/functionfs/...",
-    "//src/starnix/modules/goog_chip_info/...",
-    "//src/starnix/modules/hvdcp_opti/...",
-    "//src/starnix/modules/inotify/...",
-    "//src/starnix/modules/input/...",
-    "//src/starnix/modules/layeredfs/...",
-    "//src/starnix/modules/loop/...",
-    "//src/starnix/modules/mmcblk_stub/...",
-    "//src/starnix/modules/nanohub/...",
-    "//src/starnix/modules/nmfs/...",
-    "//src/starnix/modules/odpm/...",
-    "//src/starnix/modules/overlayfs/...",
-    "//src/starnix/modules/power_residency/...",
-    "//src/starnix/modules/procfs/...",
-    "//src/starnix/modules/selinuxfs/...",
-    "//src/starnix/modules/syscalls/...",
-    "//src/starnix/modules/system_mode/...",
-    "//src/starnix/modules/thermal/...",
-    "//src/starnix/modules/tracefs/...",
-    "//src/starnix/modules/wakeup_test/...",
-
     # TODO(https://fxbug.dev/585649932): No test suite ran these before
     # tests were found from patterns. Run them, or tag them "manual"
     # if they can't run.
     "//src/starnix/modules/consent_sync/...",
   ]
 
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
-  # They're deprecated in favor of `tests`, which already finds every test they
-  # run. Until they're deleted, don't add new tests to them or to the Bazel
-  # test_suite()s they list, but do update or remove their entries if you rename
-  # or delete one of those tests.
-  host_tests = [ "//src/starnix:host_tests" ]
-  target_tests = [ "//src/starnix:target_tests" ]
+  # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+  # The GN copies of these tests are excluded from asan/hwasan variants with
+  # exclude_toolchain_tags, which Bazel ignores. Add new starnix modules that
+  # skip ASan here too.
+  if (is_asan) {
+    exclude_tests += [
+      "//src/starnix/kernel/...",
+      "//src/starnix/modules/android_usb/...",
+      "//src/starnix/modules/battery_manager/...",
+      "//src/starnix/modules/binderfs/...",
+      "//src/starnix/modules/boot/...",
+      "//src/starnix/modules/cgroupfs/...",
+      "//src/starnix/modules/device_mapper/...",
+      "//src/starnix/modules/devpts/...",
+      "//src/starnix/modules/erofs/...",
+      "//src/starnix/modules/ext4/...",
+      "//src/starnix/modules/fastrpc/...",
+      "//src/starnix/modules/framebuffer/...",
+      "//src/starnix/modules/functionfs/...",
+      "//src/starnix/modules/goog_chip_info/...",
+      "//src/starnix/modules/hvdcp_opti/...",
+      "//src/starnix/modules/inotify/...",
+      "//src/starnix/modules/input/...",
+      "//src/starnix/modules/layeredfs/...",
+      "//src/starnix/modules/loop/...",
+      "//src/starnix/modules/mmcblk_stub/...",
+      "//src/starnix/modules/nanohub/...",
+      "//src/starnix/modules/nmfs/...",
+      "//src/starnix/modules/odpm/...",
+      "//src/starnix/modules/overlayfs/...",
+      "//src/starnix/modules/power_residency/...",
+      "//src/starnix/modules/procfs/...",
+      "//src/starnix/modules/selinuxfs/...",
+      "//src/starnix/modules/syscalls/...",
+      "//src/starnix/modules/system_mode/...",
+      "//src/starnix/modules/thermal/...",
+      "//src/starnix/modules/tracefs/...",
+      "//src/starnix/modules/wakeup_test/...",
+    ]
+  }
 }
 
 group("benchmarks") {

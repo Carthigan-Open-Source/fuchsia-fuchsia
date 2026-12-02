@@ -11,12 +11,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 # the Bazel `linux_starnix` toolchains support linking std Rust binaries.
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":usbfs_trace_schema_test"],
-    visibility = ["//src/starnix:__pkg__"],
-)
-
 exports_files(
     ["starnix_replayer.rs"],
     visibility = ["//src/starnix/modules/usbfs:__pkg__"],

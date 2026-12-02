@@ -15,13 +15,6 @@ group("mapped-clock") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/lib/mapped-clock/..." ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated in
-  # favor of `tests`, which already finds every test it runs. Until it's
-  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-  # but do update or remove its entries if you rename or delete one of those
-  # tests.
-  target_tests = [ "//src/lib/mapped-clock:mapped-clock-tests" ]
 }
 
 # Canonical tests target.

@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":client_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 py_library(
     name = "lib",
     srcs = [

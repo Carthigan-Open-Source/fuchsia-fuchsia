@@ -10,12 +10,6 @@ load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":post-init-bind_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 dml_outputs(
     name = "post-init-dml",
     component_name = "nelson-post-init",

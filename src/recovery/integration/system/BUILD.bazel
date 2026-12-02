@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":recovery_integration_test"],
-    visibility = ["//src/recovery:__pkg__"],
-)
-
 rustc_test(
     name = "recovery_integration_test_bin",
     srcs = ["src/lib.rs"],

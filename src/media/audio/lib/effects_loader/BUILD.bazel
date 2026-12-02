@@ -12,12 +12,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":audio_effects_loader_unittests"],
-    visibility = ["//src/media:__pkg__"],
-)
-
 fx_cc_library(
     name = "effects_loader",
     srcs = [

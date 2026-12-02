@@ -7,15 +7,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":list_packages_test",
-        ":min_owners_test",
-    ],
-    visibility = ["//tools:__pkg__"],
-)
-
 filegroup(
     name = "devshell_test_files",
     srcs = [

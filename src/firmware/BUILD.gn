@@ -20,18 +20,9 @@ group("tests") {
     "lib/zbi/test",
     "lib/zircon_boot/test",
     "paver:tests",
-    "tools:tests",
   ]
 }
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/firmware/..." ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
-  # They're deprecated in favor of `tests`, which already finds every test they
-  # run. Until they're deleted, don't add new tests to them or to the Bazel
-  # test_suite()s they list, but do update or remove their entries if you rename
-  # or delete one of those tests.
-  host_tests = [ "//src/firmware:host_tests" ]
-  target_tests = [ "//src/firmware:target_tests" ]
 }

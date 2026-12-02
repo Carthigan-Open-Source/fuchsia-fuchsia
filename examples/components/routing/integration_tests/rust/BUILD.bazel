@@ -19,15 +19,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":echo_integration_test_rust_test",
-        ":subpackaged_echo_integration_test_rust_test",
-    ],
-    visibility = ["//examples:__pkg__"],
-)
-
 # [START example_snippet]
 # [START executable]
 rustc_test(

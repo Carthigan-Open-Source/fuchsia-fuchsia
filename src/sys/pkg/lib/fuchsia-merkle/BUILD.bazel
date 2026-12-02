@@ -77,16 +77,6 @@ wrap_host_rust_test(
 )
 
 # @bazel2gn:skip
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":fuchsia-merkle_host_test",
-        "//src/sys/pkg/lib/fuchsia-merkle/verification:fuchsia_merkle_verification_test",
-    ],
-    visibility = ["//src/sys/pkg:__pkg__"],
-)
-
-# @bazel2gn:skip
 fx_unittest_package(
     name = "fuchsia-merkle-tests",
     unit_tests = [":fuchsia-merkle_test"],

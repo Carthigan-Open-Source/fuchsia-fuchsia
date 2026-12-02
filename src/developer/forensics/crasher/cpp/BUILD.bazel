@@ -22,12 +22,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":cpp_crasher_tests"],
-    visibility = ["//src/developer:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/570694755): Preserve GN cflags = [ "-fstack-protector-all" ]
 # until bazel2gn can map copts to cflags.
 # @bazel2gn:raw_attribute:cflags = [ "-fstack-protector-all" ]

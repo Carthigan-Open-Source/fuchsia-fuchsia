@@ -16,12 +16,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fuchsia-fs-tests_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 _COMMON_SRCS = [
     "src/directory.rs",
     "src/directory/watcher.rs",

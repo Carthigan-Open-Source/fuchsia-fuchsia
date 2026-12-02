@@ -34,57 +34,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "target_tests",
-    tests = [
-        ":netstack3-bin-instrumented_test",
-        ":netstack3-bin_test",
-        "//src/connectivity/network/netstack3/bench:tests",
-        "//src/connectivity/network/netstack3/core:tests",
-        "//src/connectivity/network/netstack3/core/base:tests",
-        "//src/connectivity/network/netstack3/core/datagram:tests",
-        "//src/connectivity/network/netstack3/core/device:tests",
-        "//src/connectivity/network/netstack3/core/device/tests",
-        "//src/connectivity/network/netstack3/core/filter:tests",
-        "//src/connectivity/network/netstack3/core/filter/tests",
-        "//src/connectivity/network/netstack3/core/icmp_echo:tests",
-        "//src/connectivity/network/netstack3/core/icmp_echo/tests",
-        "//src/connectivity/network/netstack3/core/ip:tests",
-        "//src/connectivity/network/netstack3/core/ip/tests",
-        "//src/connectivity/network/netstack3/core/lock-order:tests",
-        "//src/connectivity/network/netstack3/core/sync:tests",
-        "//src/connectivity/network/netstack3/core/tcp:tests",
-        "//src/connectivity/network/netstack3/core/udp:tests",
-        "//src/connectivity/network/netstack3/core/udp/tests",
-    ],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        "//src/connectivity/network/netstack3/core:host_tests",
-        "//src/connectivity/network/netstack3/core/base:host_tests",
-        "//src/connectivity/network/netstack3/core/datagram:host_tests",
-        "//src/connectivity/network/netstack3/core/device:host_tests",
-        "//src/connectivity/network/netstack3/core/device/tests:host_tests",
-        "//src/connectivity/network/netstack3/core/filter:host_tests",
-        "//src/connectivity/network/netstack3/core/filter/tests:host_tests",
-        "//src/connectivity/network/netstack3/core/icmp_echo:host_tests",
-        "//src/connectivity/network/netstack3/core/icmp_echo/tests:host_tests",
-        "//src/connectivity/network/netstack3/core/ip:host_tests",
-        "//src/connectivity/network/netstack3/core/ip/tests:host_tests",
-        "//src/connectivity/network/netstack3/core/lock-order:host_tests",
-        "//src/connectivity/network/netstack3/core/macros:host_tests",
-        "//src/connectivity/network/netstack3/core/sync:host_tests",
-        "//src/connectivity/network/netstack3/core/tcp:host_tests",
-        "//src/connectivity/network/netstack3/core/tests:host_tests",
-        "//src/connectivity/network/netstack3/core/udp:host_tests",
-        "//src/connectivity/network/netstack3/core/udp/tests:host_tests",
-    ],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 # LINT.IfChange(netstack3_configs)
 build_flags(
     name = "netstack3_configs",

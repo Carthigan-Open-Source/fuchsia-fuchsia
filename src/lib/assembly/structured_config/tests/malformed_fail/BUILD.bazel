@@ -14,12 +14,6 @@ load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":structured_config_malformed_test"],
-    visibility = ["//src/lib/assembly:__pkg__"],
-)
-
 fx_component_manifest(
     name = "fail_missing_program_manifest",
     component_name = "fail_missing_program",

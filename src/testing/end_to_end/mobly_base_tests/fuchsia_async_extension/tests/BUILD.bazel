@@ -6,12 +6,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":fuchsia_async_extension_test"],
-    visibility = ["//src/testing:__pkg__"],
-)
-
 host_py_test(
     name = "fuchsia_async_extension_test",
     testonly = True,

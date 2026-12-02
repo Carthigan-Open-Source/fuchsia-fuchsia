@@ -22,12 +22,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":driver-playground-tests"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 exports_files(
     ["meta/driver_playground.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

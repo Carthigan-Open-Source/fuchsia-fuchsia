@@ -24,12 +24,6 @@ load("//tools/fidl/measure-tape:measure_tape.bzl", "measure_tape")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":archivist-tests"],
-    visibility = ["//src/diagnostics:__pkg__"],
-)
-
 exports_files(
     ["meta/archivist.bootstrap_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

@@ -10,13 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# Aggregated into //src/ui:target_tests.
-test_suite(
-    name = "tests",
-    tests = [":lib_tests"],
-    visibility = ["//src/ui:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     srcs = [

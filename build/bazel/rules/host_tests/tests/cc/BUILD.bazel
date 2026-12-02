@@ -10,17 +10,6 @@ load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# This does not include all tests defined in this file. See https://fxbug.dev/538734115.
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":dynamic_test_host",
-        ":static_test_host",
-        ":transitive_features_host_cc_test",
-    ],
-    visibility = ["//visibility:public"],
-)
-
 host_test(
     name = "static_test_host",
     binary = ":static_test",

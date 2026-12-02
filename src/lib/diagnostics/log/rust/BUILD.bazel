@@ -15,18 +15,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":diagnostics-log-tests"],
-    visibility = ["//src/lib/diagnostics:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":diagnostics_log_lib_host_test"],
-    visibility = ["//src/lib/diagnostics:__pkg__"],
-)
-
 LIB_SRCS = [
     "src/fuchsia/filter.rs",
     "src/fuchsia/mod.rs",

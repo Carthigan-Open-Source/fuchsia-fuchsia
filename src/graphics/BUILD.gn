@@ -36,25 +36,10 @@ bazel_test_suite("bazel_tests") {
     # Run by :non_kasan_bazel_tests, which KASan builds skip.
     "//src/graphics/tests/...",
   ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
-  # They're deprecated in favor of `tests`, which already finds every test they
-  # run. Until they're deleted, don't add new tests to them or to the Bazel
-  # test_suite()s they list, but do update or remove their entries if you rename
-  # or delete one of those tests.
-  host_tests = [ "//src/graphics:host_tests" ]
-  target_tests = [ "//src/graphics:target_tests" ]
 }
 
 if (select_variant + [ "kasan" ] - [ "kasan" ] == select_variant) {
   bazel_test_suite("non_kasan_bazel_tests") {
     tests = [ "//src/graphics/tests/goldfish_benchmark/..." ]
-
-    # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated
-    # in favor of `tests`, which already finds every test it runs. Until it's
-    # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-    # but do update or remove its entries if you rename or delete one of those
-    # tests.
-    target_tests = [ "//src/graphics:non_kasan_target_tests" ]
   }
 }

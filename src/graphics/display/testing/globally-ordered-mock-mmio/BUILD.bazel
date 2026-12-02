@@ -8,15 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":globally-ordered-mock-mmio-tests",
-        ":globally-ordered-mock-mmio-unittests",
-    ],
-    visibility = ["//src/graphics/display:__pkg__"],
-)
-
 # The library is a test double. It must not be linked into production code.
 rustc_library(
     name = "globally-ordered-mock-mmio",

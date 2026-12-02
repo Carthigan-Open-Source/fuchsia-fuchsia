@@ -20,13 +20,6 @@ fuchsia_package("update") {
 
 bazel_test_suite("update-lib-tests") {
   tests = [ "//src/sys/pkg/bin/update/..." ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated in
-  # favor of `tests`, which already finds every test it runs. Until it's
-  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-  # but do update or remove its entries if you rename or delete one of those
-  # tests.
-  target_tests = [ "//src/sys/pkg/bin/update:update-lib-tests" ]
 }
 
 group("hermetic_tests") {

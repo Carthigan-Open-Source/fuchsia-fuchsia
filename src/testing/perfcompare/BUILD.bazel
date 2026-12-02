@@ -7,15 +7,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":local_workflow_test",
-        ":perfcompare_test",
-    ],
-    visibility = ["//src/testing:__pkg__"],
-)
-
 host_py_test(
     name = "local_workflow_test",
     srcs = [

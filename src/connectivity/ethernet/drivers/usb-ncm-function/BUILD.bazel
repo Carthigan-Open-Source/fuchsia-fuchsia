@@ -12,18 +12,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":usb-ncm-function-ntb-test"],
-    visibility = ["//src/connectivity:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":ntb_host_test"],
-    visibility = ["//src/connectivity:__pkg__"],
-)
-
 rustc_library(
     name = "ntb",
     srcs = [

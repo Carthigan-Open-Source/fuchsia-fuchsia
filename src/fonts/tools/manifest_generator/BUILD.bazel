@@ -10,14 +10,6 @@ load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":font_manifest_generator_bin_test",
-    ],
-    visibility = ["//src/fonts:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/571374004): Verify whether font_manifest_generator should use target_compatible_with (was not gated by if (is_host) in GN).
 rustc_binary(
     name = "font_manifest_generator",

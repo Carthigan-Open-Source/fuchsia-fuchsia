@@ -9,18 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":ptr-slice-test"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":ptr_slice_host_test"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 rustc_library(
     name = "ptr_slice",
     srcs = ["src/lib.rs"],

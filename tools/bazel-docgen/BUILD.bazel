@@ -10,15 +10,6 @@ load("//build/bazel/rules/testing:golden_test.bzl", "golden_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":bazel_docgen_lib_tests",
-        ":bazeldoc_golden_tests",
-    ],
-    visibility = ["//tools:__pkg__"],
-)
-
 go_library(
     name = "proto_lib",
     srcs = ["third_party/stardoc/stardoc_output.pb.go"],

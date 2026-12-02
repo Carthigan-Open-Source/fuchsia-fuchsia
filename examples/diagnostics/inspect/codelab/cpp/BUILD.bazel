@@ -20,15 +20,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":inspect_cpp_codelab_integration_tests",
-        ":inspect_cpp_codelab_unittests",
-    ],
-    visibility = ["//examples:__pkg__"],
-)
-
 # LINT.IfChange
 fx_package(
     name = "inspect_cpp_codelab",

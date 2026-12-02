@@ -14,18 +14,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "target_tests",
-    tests = [":aml-saradc-rust-test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":aml_saradc_bind_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 dml_outputs(
     name = "aml-saradc-dml",
     dml = "meta/aml-saradc.dml",

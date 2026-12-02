@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fxfs-crypt-tests"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     srcs = [

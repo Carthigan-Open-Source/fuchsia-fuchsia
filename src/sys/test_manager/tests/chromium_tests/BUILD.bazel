@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/sys:__pkg__"],
-)
-
 # Inner test binary wrapped by :chromium-routing-test-cmp.
 rustc_test(
     name = "chromium-routing-test-bin",

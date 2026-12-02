@@ -7,15 +7,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":rtc-lib-test",
-        ":rtc-lib-wire-test",
-    ],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "rtc-lib-test-bin",
     srcs = ["rtc_unittest.cc"],

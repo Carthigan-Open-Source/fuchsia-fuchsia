@@ -10,12 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":trf_codegen_runtime_tests"],
-    visibility = ["//src/testing:__pkg__"],
-)
-
 rustc_library(
     name = "trf_codegen_runtime",
     testonly = True,

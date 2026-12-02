@@ -14,12 +14,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":starnix_syncio-tests"],
-    visibility = ["//src/starnix/lib:__pkg__"],
-)
-
 rustc_library(
     name = "syncio",
     srcs = [

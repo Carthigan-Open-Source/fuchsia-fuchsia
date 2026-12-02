@@ -22,15 +22,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":process_explorer_integration_tests",
-        ":process_explorer_unit_tests",
-    ],
-    visibility = ["//src/developer:__pkg__"],
-)
-
 fx_cc_binary(
     name = "mock_process",
     srcs = ["mock_process.cc"],

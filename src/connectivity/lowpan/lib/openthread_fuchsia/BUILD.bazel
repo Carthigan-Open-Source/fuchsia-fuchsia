@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":openthread-fuchsia-tests"],
-    visibility = ["//src/connectivity/lowpan:__pkg__"],
-)
-
 # GN's `if (openthread_upstream_version == "49c59ec519cc8b49dd58978d1bc80b7ae7ba88d0")`
 # / `:openthread_240214` block is an unused soft-transition leftover (`cfg(openthread_240214)`
 # is unreferenced and `openthread_upstream_version` has moved on) and is omitted in Bazel.

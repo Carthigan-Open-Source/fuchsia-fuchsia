@@ -4,15 +4,6 @@
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        "//examples/hello_world/cpp:tests",
-        "//examples/hello_world/rust:tests",
-    ],
-    visibility = ["//examples:__pkg__"],
-)
-
 filegroup(
     name = "hello_world",
     testonly = True,

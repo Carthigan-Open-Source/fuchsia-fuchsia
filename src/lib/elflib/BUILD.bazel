@@ -15,18 +15,6 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 # A collection of utilities useful to debuggers and similar programs.
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":elflib_tests_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":elflib_unittest_host_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 fx_cc_library(
     name = "elflib",
     srcs = ["elflib.cc"],

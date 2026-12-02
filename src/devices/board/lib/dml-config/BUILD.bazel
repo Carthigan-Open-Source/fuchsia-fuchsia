@@ -23,18 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":dml-config-unittests"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":dml-config_host_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 fidl_library(
     name = "fuchsia.board.dml.config",
     srcs = ["fidl/config.fidl"],

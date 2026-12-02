@@ -19,12 +19,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":sysmem-memory-pressure-test_test"],
-    visibility = ["//src/sysmem:__pkg__"],
-)
-
 fx_cc_library(
     name = "common_srcs",
     srcs = ["memory-pressure.cc"],

@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":network-device-mac-lib-test"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 _MAC_SRCS = [
     "log.h",
     "mac_interface.cc",

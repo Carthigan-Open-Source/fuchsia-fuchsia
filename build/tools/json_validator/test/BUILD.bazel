@@ -16,16 +16,6 @@ package(default_applicable_licenses = ["//:license"])
 # - The test must use a runfiles library to locate the data files it needs
 #   at runtime, and this also doesn't support directories.
 #
-test_suite(
-    name = "tests",
-    tests = [
-        ":json_validator_valico_base_test",
-        ":json_validator_valico_document_with_comments_test",
-        ":json_validator_valico_schema_with_ref_test",
-    ],
-    visibility = ["//visibility:public"],
-)
-
 json_validator_valico_test(
     name = "json_validator_valico_base_test",
     test_document = "test_document.json",

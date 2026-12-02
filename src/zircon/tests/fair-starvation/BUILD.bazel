@@ -18,12 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":kernel_fair_starvation_tests"],
-    visibility = ["//src/zircon:__pkg__"],
-)
-
 # Manual tests of the kernel lockup detector's fair starvation check. They need
 # the kernel to be booted with
 #   kernel.lockup-detector.fair-starvation-threshold-ms=<nonzero>

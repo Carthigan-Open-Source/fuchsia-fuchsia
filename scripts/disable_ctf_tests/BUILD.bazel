@@ -8,12 +8,6 @@ load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":disable_ctf_tests_test"],
-    visibility = ["//scripts:__pkg__"],
-)
-
 # Main executable target.
 py_zipapp_binary(
     name = "disable_ctf_tests",

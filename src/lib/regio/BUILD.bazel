@@ -9,18 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":regio-tests"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":regio_host_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 regio_sources = [
     "src/arm64/mod.rs",
     "src/arm64/spec.rs",

@@ -23,13 +23,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN keeps its hand-written group("tests") above the sentinel.
-test_suite(
-    name = "tests",
-    tests = [":dhcpv4-server-tests"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],

@@ -13,18 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":storage-watchdog-unittests"],
-    visibility = ["//src/bringup:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":storage-watchdog-unittests-bin_host_test"],
-    visibility = ["//src/bringup:__pkg__"],
-)
-
 fx_cc_library(
     name = "diagnostics-text",
     srcs = ["diagnostics_text.cc"],

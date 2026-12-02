@@ -12,12 +12,6 @@ load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":ftl_bind_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 dml_outputs(
     name = "ftl-dml",
     dml = "meta/ftl.dml",

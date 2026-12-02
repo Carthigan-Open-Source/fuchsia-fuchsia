@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":lowpanctl-integration-test"],
-    visibility = ["//src/connectivity/lowpan:__pkg__"],
-)
-
 rustc_test(
     name = "lowpanctl-integration-test-bin",
     srcs = [

@@ -7,20 +7,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":inspect_rust_codelab_integration_tests",
-        ":inspect_rust_codelab_unittests",
-        "//examples/diagnostics/inspect/codelab/rust/part_1:tests",
-        "//examples/diagnostics/inspect/codelab/rust/part_2:tests",
-        "//examples/diagnostics/inspect/codelab/rust/part_3:tests",
-        "//examples/diagnostics/inspect/codelab/rust/part_4:tests",
-        "//examples/diagnostics/inspect/codelab/rust/part_5:tests",
-    ],
-    visibility = ["//examples:__pkg__"],
-)
-
 # LINT.IfChange
 fx_package(
     name = "inspect_rust_codelab",

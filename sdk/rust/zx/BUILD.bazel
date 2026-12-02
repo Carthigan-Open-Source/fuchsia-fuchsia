@@ -19,18 +19,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":zx-tests"],
-    visibility = ["//sdk:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":zx_host_test"],
-    visibility = ["//sdk:__pkg__"],
-)
-
 _COMMON_SRCS = [
     # keep-sorted start
     "src/bti.rs",

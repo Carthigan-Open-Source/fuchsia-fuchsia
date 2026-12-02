@@ -7,11 +7,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    visibility = ["//build/python:__pkg__"],
-)
-
 host_py_test(
     name = "python_module_serialization_test",
     srcs = ["serialization_test.py"],

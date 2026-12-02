@@ -51,7 +51,7 @@ rustc_library(
 )
 
 # Needs reviewer attention (bazel2gn skip): pbms is listed in
-# tests_migrated_ffx_libraries and tested via //src/developer/ffx:tests.
+# tests_migrated_ffx_libraries, so this test is only run in Bazel.
 # @bazel2gn:skip
 host_rustc_test(
     name = "pbms_lib_test",

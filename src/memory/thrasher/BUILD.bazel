@@ -21,12 +21,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":thrasher_tests"],
-    visibility = ["//src/memory:__pkg__"],
-)
-
 fx_cc_library(
     name = "lib",
     srcs = ["lib.cc"],

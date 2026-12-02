@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":zx-types-tests"],
-    visibility = ["//sdk:__pkg__"],
-)
-
 # LINT.IfChange(zx_types)
 # TODO(https://fxbug.dev/570694755): Sync via bazel2gn once kernel toolchain
 # `if (is_kernel)` feature conditionals are supported.

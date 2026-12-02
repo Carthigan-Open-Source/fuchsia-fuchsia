@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":zxdb_dap_mixin_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 # Enable mypy for the dual-built GN target so GN consumers that run mypy (e.g.
 # //scripts/debug/zxdb_cli/daemon:daemon_lib) still receive type information.
 # @bazel2gn:raw_attribute:enable_mypy = true

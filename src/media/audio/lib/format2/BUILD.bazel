@@ -8,13 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# Export tests to the ancestor test_suite.
-test_suite(
-    name = "tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/media:__pkg__"],
-)
-
 fx_cc_library(
     name = "fixed",
     hdrs = ["fixed.h"],

@@ -18,12 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fuchsia_rcu_benchmarks_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 rustc_check_cfg_build_flags(
     name = "check_cfg_flags",
     cfgs = ['rcu_backend, values("rseq", "atomic")'],

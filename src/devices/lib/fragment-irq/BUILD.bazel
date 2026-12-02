@@ -13,12 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fragment-irq-tests"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 fx_cc_library(
     name = "dfv1",
     srcs = ["dfv1/fragment-irq.cc"],

@@ -22,16 +22,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":log-sink-validator-cpp",
-        ":log-sink-validator-rust",
-        ":sink-validator-tests",
-    ],
-    visibility = ["//src/diagnostics:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     testonly = True,

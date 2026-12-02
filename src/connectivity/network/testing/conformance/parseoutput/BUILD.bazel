@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":parseoutput_test"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 go_library(
     name = "parseoutput",
     srcs = [

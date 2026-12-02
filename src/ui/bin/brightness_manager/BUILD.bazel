@@ -28,18 +28,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# Aggregated into //src/ui:target_tests.
-test_suite(
-    name = "tests",
-    tests = [
-        ":auto-brightness_tests",
-        ":brightness_manager_tests_test",
-        ":library_tests",
-        ":test-helpers-tests",
-    ],
-    visibility = ["//src/ui:__pkg__"],
-)
-
 exports_files(
     ["meta/brightness_manager.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

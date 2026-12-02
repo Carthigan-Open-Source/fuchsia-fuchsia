@@ -22,12 +22,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":starnix_extended_pstate-unittests"],
-    visibility = ["//src/starnix/lib:__pkg__"],
-)
-
 fx_cc_library(
     name = "aarch64_assembly",
     srcs = ["src/aarch64_asm.S"],

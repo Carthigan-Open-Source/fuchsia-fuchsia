@@ -21,12 +21,6 @@ load("//build/component:config.bzl", "component_config")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":utc-time-tests"],
-    visibility = ["//src/sys/component_manager:__pkg__"],
-)
-
 fidl_library(
     name = "componentmanager.test",
     testonly = True,

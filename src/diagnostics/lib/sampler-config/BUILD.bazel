@@ -19,18 +19,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":sampler-config-tests"],
-    visibility = ["//src/diagnostics:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":sampler-config_host_test"],
-    visibility = ["//src/diagnostics:__pkg__"],
-)
-
 rustc_library(
     name = "sampler-config",
     srcs = [

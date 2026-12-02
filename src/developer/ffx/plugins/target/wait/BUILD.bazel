@@ -7,15 +7,6 @@ load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":ffx_wait_args_test",
-        ":ffx_wait_test",
-    ],
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 ffx_plugin(
     name = "ffx_wait",
     srcs = ["src/lib.rs"],

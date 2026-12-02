@@ -70,8 +70,7 @@ ffx_plugin(
     ],
 )
 
-# bazel2gn cannot translate `test_data`, so this test is wired into
-# //src/developer/ffx:tests in Bazel.
+# bazel2gn cannot translate `test_data`, so this test is only run in Bazel.
 # @bazel2gn:skip
 host_rustc_test(
     name = "ffx_product_bundle_bisect_test",

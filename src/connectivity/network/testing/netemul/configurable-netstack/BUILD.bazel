@@ -21,12 +21,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":configurable-netstack-unit-tests"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     testonly = True,

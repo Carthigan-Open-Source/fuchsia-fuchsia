@@ -20,12 +20,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/performance:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     srcs = [

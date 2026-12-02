@@ -11,11 +11,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":starnix_types-tests"],
-)
-
 rustc_library(
     name = "starnix_types",
     srcs = [

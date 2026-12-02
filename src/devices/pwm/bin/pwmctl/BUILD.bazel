@@ -11,12 +11,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":pwmctl-test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 # configs += [ "//build/config:all_source" ]
 fx_cc_binary(
     name = "pwmctl",

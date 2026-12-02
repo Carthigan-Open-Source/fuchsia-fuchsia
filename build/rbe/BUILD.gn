@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
 import("//build/bazel/remote_services.gni")
 import("//build/toolchain/rbe.gni")
 import("//build/toolchain/rbe_modes.gni")
@@ -15,7 +14,6 @@ group("tests") {
 
   deps = [
     ":bazel_rbe_e2e_test($host_toolchain)",
-    ":bazel_tests",
     ":bbtool_test($host_toolchain)",
     ":build_summary_test($host_toolchain)",
     ":cas_test($host_toolchain)",
@@ -45,16 +43,6 @@ group("tests") {
     ":tablefmt_test($host_toolchain)",
     ":type_checked_scripts($host_toolchain)",
   ]
-}
-
-bazel_test_suite("bazel_tests") {
-  # TODO(https://fxbug.dev/585649932): Delete this bazel_test_suite() and the GN
-  # deps on it. `host_tests` is deprecated in favor of `tests`, and the `tests`
-  # pattern of a bazel_test_suite() in a parent directory already finds every
-  # test it runs. Until then, don't add new tests to it or to the Bazel
-  # test_suite()s it lists, but do update or remove its entries if you rename or
-  # delete one of those tests.
-  host_tests = [ "//build/rbe:textpb_test" ]
 }
 
 if (is_host) {

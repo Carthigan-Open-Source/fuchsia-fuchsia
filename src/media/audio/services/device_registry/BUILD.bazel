@@ -24,15 +24,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":audio_services_device_registry_unittests",
-        ":audio_services_device_registry_warning_unittests",
-    ],
-    visibility = ["//src/media:__pkg__"],
-)
-
 exports_files(
     [
         "meta/audio_device_registry.core_shard.cml",

@@ -21,12 +21,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":sys_shell_tests"],
-    visibility = ["//src/developer:__pkg__"],
-)
-
 rustc_binary(
     name = "sys_shell_bin",
     srcs = ["shell.rs"],

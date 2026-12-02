@@ -12,12 +12,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":storage-ext4-parser-tests"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 rustc_library(
     name = "parser",
     srcs = [

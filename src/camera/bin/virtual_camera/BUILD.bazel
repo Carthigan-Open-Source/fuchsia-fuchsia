@@ -23,15 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":stream_storage_unittest",
-        ":virtual_camera_agent_unittest",
-    ],
-    visibility = ["//src/camera:__pkg__"],
-)
-
 fidl_library(
     name = "fuchsia.camera.test.virtualcamera",
     srcs = ["virtual_camera.fidl"],

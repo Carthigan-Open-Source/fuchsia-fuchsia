@@ -145,17 +145,6 @@ test_suite(
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
 
-# Run in the host configuration by //build/bazel/rules/tests:host_tests.
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":bind_cpp_host_test",
-        ":bind_rust_host_test",
-        ":test_driver_bind_host_test",
-    ],
-    visibility = ["//build/bazel/rules/tests:__pkg__"],
-)
-
 # Builds the test binaries and bytecode targets for Fuchsia.
 filegroup(
     name = "build_only_tests",

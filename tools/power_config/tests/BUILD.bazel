@@ -8,12 +8,6 @@ load("//tools/power_config/build:power_config.bzl", "power_config")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":power_config_test"],
-    visibility = ["//tools:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "power_config_test_bin",
     srcs = ["test.cc"],

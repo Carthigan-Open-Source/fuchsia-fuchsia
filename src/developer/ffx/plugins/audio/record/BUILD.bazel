@@ -7,15 +7,6 @@ load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":ffx_audio_record_args_test",
-        ":ffx_audio_record_test",
-    ],
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 ffx_plugin(
     name = "ffx_audio_record",
     srcs = ["src/lib.rs"],

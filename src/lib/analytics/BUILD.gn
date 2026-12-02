@@ -21,11 +21,4 @@ bazel_test_suite("bazel_tests") {
     # if they can't run.
     "//src/lib/analytics/rust/...",
   ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests`. It's deprecated in
-  # favor of `tests`, which already finds every test it runs. Until it's
-  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-  # but do update or remove its entries if you rename or delete one of those
-  # tests.
-  host_tests = [ "//src/lib/analytics:host_tests" ]
 }

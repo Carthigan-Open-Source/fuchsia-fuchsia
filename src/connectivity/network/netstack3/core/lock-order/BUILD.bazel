@@ -8,18 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":lock-order-test-package"],
-    visibility = ["//src/connectivity/network/netstack3:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":lock-order_host_test"],
-    visibility = ["//src/connectivity/network/netstack3:__pkg__"],
-)
-
 rustc_library(
     name = "lock-order",
     srcs = [

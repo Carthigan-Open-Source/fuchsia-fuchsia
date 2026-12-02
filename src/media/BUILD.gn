@@ -34,7 +34,7 @@ group("tests") {
   ]
 }
 
-# Media tests defined in Bazel. See //src/media/BUILD.bazel.
+# Media tests defined in Bazel.
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/media/..." ]
   exclude_tests = [
@@ -43,12 +43,4 @@ bazel_test_suite("bazel_tests") {
     # if they can't run.
     "//src/media/audio/audio_core/test/hardware:audio_core_hardware_tests",
   ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
-  # They're deprecated in favor of `tests`, which already finds every test they
-  # run. Until they're deleted, don't add new tests to them or to the Bazel
-  # test_suite()s they list, but do update or remove their entries if you rename
-  # or delete one of those tests.
-  host_tests = [ "//src/media:host_tests" ]
-  target_tests = [ "//src/media:target_tests" ]
 }

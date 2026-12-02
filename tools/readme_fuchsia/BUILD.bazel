@@ -10,16 +10,6 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":docs_contract_test",
-        ":main_test",
-        ":readme_fuchsia_test",
-    ],
-    visibility = ["//tools:__pkg__"],
-)
-
 go_library(
     name = "readme_fuchsia_lib",
     srcs = [

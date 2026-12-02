@@ -12,12 +12,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":odpm_util_unit_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],

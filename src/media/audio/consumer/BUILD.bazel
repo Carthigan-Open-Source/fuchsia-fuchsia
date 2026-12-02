@@ -20,12 +20,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":audio_consumer_tests"],
-    visibility = ["//src/media:__pkg__"],
-)
-
 exports_files(
     ["meta/audio_consumer.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

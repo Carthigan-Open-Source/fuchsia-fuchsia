@@ -23,19 +23,3 @@ filegroup(
     ],
     visibility = ["//examples/fidl:__pkg__"],
 )
-
-test_suite(
-    name = "hermetic_tests",
-    tests = [
-        "//examples/fidl/cpp/domain_objects:fidl-examples-domain-objects-cpp-test",
-
-        # Client and server tests are exercised in //examples/fidl/echo-realm.
-        "//examples/fidl/echo-realm:echo-cpp-async-test",
-        "//examples/fidl/echo-realm:echo-cpp-client-sync-test",
-        "//examples/fidl/echo-realm:echo-cpp-client-test",
-        "//examples/fidl/echo-realm:echo-cpp-wire-client-shared-test",
-        "//examples/fidl/echo-realm:echo-cpp-wire-client-sync-test",
-        "//examples/fidl/echo-realm:echo-cpp-wire-client-test",
-    ],
-    visibility = ["//examples/fidl:__pkg__"],
-)

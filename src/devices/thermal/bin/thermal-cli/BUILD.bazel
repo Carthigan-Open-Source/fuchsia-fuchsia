@@ -12,12 +12,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":thermal-cli-test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 fx_cc_binary(
     name = "thermal-cli",
     srcs = ["main.cc"],

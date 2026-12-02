@@ -18,18 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":tempfile-ext-tests"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":tempfile-ext_host_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 rustc_library(
     name = "tempfile-ext",
     srcs = [

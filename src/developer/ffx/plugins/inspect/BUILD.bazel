@@ -9,17 +9,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":ffx_inspect_test",
-    ],
-    visibility = [
-        "//src/developer/ffx:__pkg__",
-        "//src/diagnostics:__pkg__",
-    ],
-)
-
 rustc_library(
     name = "ffx_inspect_args",
     srcs = ["src/args.rs"],

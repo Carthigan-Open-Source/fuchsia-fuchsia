@@ -8,14 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":unittests-package",
-    ],
-    visibility = ["//src/graphics/display:__pkg__"],
-)
-
 # Unused by this library, but preserved in GN public_deps for parity until
 # downstream GN callers stop relying on the transitive dep.
 # @bazel2gn:raw_attribute:public_deps += [ "//sdk/lib/driver/compat/cpp" ]

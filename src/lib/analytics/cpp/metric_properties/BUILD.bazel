@@ -9,14 +9,6 @@ load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":unittests_host_test",
-    ],
-    visibility = ["//src/lib/analytics:__pkg__"],
-)
-
 fx_cc_library(
     name = "metric_properties",
     srcs = [

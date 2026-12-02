@@ -11,12 +11,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":bt-device-id-tests"],
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
-)
-
 exports_files(
     ["meta/bt-device-id.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

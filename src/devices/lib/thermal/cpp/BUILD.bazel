@@ -8,15 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":lib-lookup-table-test",
-        ":lib-thermal-test",
-    ],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 # Backward-compatible alias for the pre-existing `:thermal` Bazel target; GN only uses `:cpp`.
 # @bazel2gn:skip
 alias(

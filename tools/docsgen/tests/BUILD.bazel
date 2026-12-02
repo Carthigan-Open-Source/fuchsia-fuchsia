@@ -7,15 +7,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":docsgen_transforms_test",
-        ":gen_helpdocs_test",
-    ],
-    visibility = ["//tools:__pkg__"],
-)
-
 # LINT.IfChange(docsgen_tests)
 host_py_test(
     name = "gen_helpdocs_test",

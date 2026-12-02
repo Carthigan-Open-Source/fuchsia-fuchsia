@@ -8,12 +8,6 @@ load("//build/bazel/rules/idk:idk_host_tool.bzl", "idk_rustc_binary_host_tool")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":gen_android_starnix_container_bin_test"],
-    visibility = ["//src/starnix:__pkg__"],
-)
-
 # Host binary and IDK atom are bridged to GN via bazel_host_tool and
 # sdk_host_tool in BUILD.gn.
 idk_rustc_binary_host_tool(

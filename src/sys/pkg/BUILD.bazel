@@ -11,25 +11,3 @@ exports_files(
     ],
     visibility = ["//bundles/assembly:__subpackages__"],
 )
-
-test_suite(
-    name = "tests",
-    tests = [
-        "//src/sys/pkg/testing/mock-omaha-server-fuchsia:tests",
-        "//src/sys/pkg/tests/null-update-checker:tests",
-        "//src/sys/pkg/tests/system-update-checker:tests",
-        "//src/sys/pkg/tests/system-update-committer:tests",
-        "//src/sys/pkg/tests/update:tests",
-    ],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        "//src/sys/pkg/bin/package-tool:package-tool_test",
-        "//src/sys/pkg/lib/fuchsia-merkle:host_tests",
-        "//src/sys/pkg/lib/fuchsia-repo:host_tests",
-        "//src/sys/pkg/lib/sse:host_tests",
-        "//src/sys/pkg/scripts/gen_eager_package_config:host_tests",
-    ],
-)

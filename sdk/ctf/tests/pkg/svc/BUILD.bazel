@@ -15,12 +15,6 @@ load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":svc-tests-latest"],
-    visibility = ["//sdk:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "svc-unittests",
     srcs = ["dir_unittest.cc"],

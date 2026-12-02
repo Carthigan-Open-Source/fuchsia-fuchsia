@@ -13,12 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fuchsia-audio-dai-tests"],
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
-)
-
 rustc_library(
     name = "fuchsia-audio-dai",
     srcs = [

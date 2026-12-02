@@ -9,16 +9,6 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files"
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":lint_policy_test",
-        ":merge_policies_test",
-        ":selinux_policy_shac_test",
-        ":verify_or_compile_policy_test",
-    ],
-)
-
 host_test_data_files(
     name = "merge_policies_testdata",
     srcs = [

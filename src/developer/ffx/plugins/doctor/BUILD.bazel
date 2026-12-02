@@ -7,14 +7,6 @@ load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN keeps its hand-written group("tests") above the sentinel.
-# @bazel2gn:skip
-test_suite(
-    name = "host_tests",
-    tests = [":ffx_doctor_test"],
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 ffx_plugin(
     name = "ffx_doctor",
     srcs = [

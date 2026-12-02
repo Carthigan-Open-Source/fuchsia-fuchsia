@@ -18,15 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":cpp_config_from_parent_integration_test",
-        ":rust_config_from_parent_integration_test",
-    ],
-    visibility = ["//examples:__pkg__"],
-)
-
 rustc_test(
     name = "config_from_parent_integration_test_rust",
     srcs = ["rust/lib.rs"],

@@ -7,19 +7,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":errors_test",
-        ":exception_utils_test",
-        ":ip_utils_test",
-        ":job_test",
-        ":no_mobly_imports_test",
-        ":ssh_connection_test",
-    ],
-    visibility = ["//src/testing:__pkg__"],
-)
-
 # LINT.IfChange(e2e_libs_tests)
 host_py_test(
     name = "errors_test",

@@ -19,12 +19,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":developer-console-integration-test_test"],
-    visibility = ["//src/developer:__pkg__"],
-)
-
 rustc_test(
     name = "developer_console_integration_test",
     srcs = ["src/lib.rs"],

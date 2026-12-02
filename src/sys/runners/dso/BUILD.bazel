@@ -24,12 +24,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":dso_runner_tests"],
-    visibility = ["//src/sys:__pkg__"],
-)
-
 exports_files(
     ["meta/dso_runner.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

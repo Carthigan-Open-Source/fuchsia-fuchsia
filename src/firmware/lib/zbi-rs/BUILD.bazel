@@ -21,22 +21,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":zbi-rs-lib-unit-tests",
-    ],
-    visibility = ["//src/firmware:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":zbi-rs_host_test",
-    ],
-    visibility = ["//src/firmware:__pkg__"],
-)
-
 rustc_library(
     name = "zbi-rs",
     srcs = [

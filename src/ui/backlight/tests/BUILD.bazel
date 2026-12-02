@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":backlight-test"],
-    visibility = ["//src/ui:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "backlight-test-bin",
     srcs = ["backlight-test.cc"],

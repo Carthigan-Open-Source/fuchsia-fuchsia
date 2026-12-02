@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":raw_unittests"],
-    visibility = ["//src/camera:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/570694755): Preserve GN cflags_cc = [ "--std=c++20" ]
 # alongside disable_build_flags = ["//build/config:language"] until
 # bazel2gn can map copts to cflags_cc.

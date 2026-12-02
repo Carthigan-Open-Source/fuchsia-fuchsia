@@ -22,12 +22,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":sc_capabilities_dictionaries_test"],
-    visibility = ["//src/sys/component_manager:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "bin",
     srcs = ["test.cc"],

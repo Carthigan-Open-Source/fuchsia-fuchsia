@@ -92,7 +92,7 @@ rustc_library(
     }),
 )
 
-# Host unit tests, exported via //src/storage:host_tests. They are defined
+# Host unit tests. They are defined
 # separately from `lib` so that the simg2img prebuilt can be passed as
 # `test_data` to the host test. bazel2gn can't translate `test_data`, so these
 # only run in Bazel.

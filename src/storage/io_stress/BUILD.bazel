@@ -18,15 +18,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":io-stress-test_test",
-        ":io-stress-unittests",
-    ],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     testonly = True,

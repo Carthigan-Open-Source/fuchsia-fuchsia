@@ -17,13 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Area test suites export this package-level suite instead of individual tests.
-test_suite(
-    name = "tests",
-    tests = [],
-    visibility = ["//examples:__pkg__"],
-)
-
 rustc_test(
     name = "temp_user_bin",
     srcs = ["temp_user.rs"],

@@ -33,24 +33,10 @@ if (is_host) {
   }
 }
 
+# //:host builds this in every configuration, including ones without
+# //build:tests, so these tests need a suite of their own.
 bazel_test_suite("bazel_tests") {
-  # TODO(https://fxbug.dev/585649932): Delete this bazel_test_suite() and the GN
-  # deps on it. `host_tests` is deprecated in favor of `tests`, and the `tests`
-  # pattern of a bazel_test_suite() in a parent directory already finds every
-  # test it runs. Until then, don't add new tests to it or to the Bazel
-  # test_suite()s it lists, but do update or remove its entries if you rename or
-  # delete one of those tests.
-  host_tests = [
-    "//build/api:affected_tests_test",
-    "//build/api:build_api_filter_test",
-    "//build/api:debug_symbols_test",
-    "//build/api:elf_sizes_test",
-    "//build/api:file_to_test_package_test",
-    "//build/api:gn_labels_test",
-    "//build/api:gn_ninja_outputs_test",
-    "//build/api:ninja_artifacts_test",
-    "//build/api:script_commands_test",
-  ]
+  tests = [ "//build/api/..." ]
 }
 
 group("tests") {

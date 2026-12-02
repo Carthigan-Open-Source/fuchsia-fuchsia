@@ -18,12 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":resource-usage-benchmarks-netstack3_test"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 rustc_binary(
     name = "resource_usage_benchmark",
     testonly = True,

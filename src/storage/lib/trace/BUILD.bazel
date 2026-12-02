@@ -15,21 +15,6 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":storage_trace_tests"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":storage_trace_cpp_host_test",
-        ":storage_trace_host_test",
-    ],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 rustc_library(
     name = "trace",
     srcs = ["src/lib.rs"] + select({

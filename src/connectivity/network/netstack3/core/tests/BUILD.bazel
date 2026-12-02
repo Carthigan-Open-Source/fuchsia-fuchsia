@@ -7,12 +7,6 @@ load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":netstack3_core_threading_test"],
-    visibility = ["//src/connectivity/network/netstack3:__pkg__"],
-)
-
 host_rustc_test(
     name = "netstack3_core_threading_test",
     srcs = [

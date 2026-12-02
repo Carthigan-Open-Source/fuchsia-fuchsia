@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fxfs-mapper-integration-test"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 rustc_test(
     name = "fxfs_mapper_integration_test_bin",
     srcs = ["src/mapper_integration_test.rs"],

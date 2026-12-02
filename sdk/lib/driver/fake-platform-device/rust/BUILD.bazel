@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fake_pdev_rust_tests"],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
 # fake_bti links C++, so Rust binaries that link fake_pdev in GN need the C++
 # standard library linked dynamically; Bazel's C++ toolchain handles this
 # automatically.

@@ -23,12 +23,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":sc_rust_client_integration_test"],
-    visibility = ["//src/sys/component_manager:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     testonly = True,

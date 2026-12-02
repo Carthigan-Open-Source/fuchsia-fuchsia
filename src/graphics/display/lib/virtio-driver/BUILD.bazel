@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":virtio-driver-test-package"],
-    visibility = ["//src/graphics/display:__pkg__"],
-)
-
 # Driver-side implementation of the virtio 1.x PCI transport, shared by Rust
 # virtio drivers.
 rustc_library(

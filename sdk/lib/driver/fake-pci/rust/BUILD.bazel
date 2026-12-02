@@ -11,12 +11,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fake-pci-rust-unittests"],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
 rustc_library(
     name = "rust",
     srcs = ["src/lib.rs"],

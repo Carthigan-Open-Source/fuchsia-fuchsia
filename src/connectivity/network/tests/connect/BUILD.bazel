@@ -14,12 +14,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":netstack-connect-tests"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 rustc_test(
     name = "connect",
     srcs = ["src/lib.rs"],

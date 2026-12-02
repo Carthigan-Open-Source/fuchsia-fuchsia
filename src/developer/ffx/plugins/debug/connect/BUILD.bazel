@@ -7,12 +7,6 @@ load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":ffx_debug_connect_test"],
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 # GN ffx_debug_connect carries data_deps on the unmigrated GN-only zxdb target.
 # @bazel2gn:raw_attribute:data_deps = [ "//src/developer/debug/zxdb" ]
 ffx_plugin(

@@ -7,12 +7,6 @@ load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":system_status_test"],
-    visibility = ["//tools:__pkg__"],
-)
-
 _COMMON_DEPS = [
     "//scripts/lib/ffx_cmd",
     "//scripts/lib/statusinfo",

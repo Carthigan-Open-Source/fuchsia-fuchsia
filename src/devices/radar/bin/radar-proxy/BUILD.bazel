@@ -23,12 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":radar-proxy-test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 exports_files(
     [
         "meta/radar-proxy-with-injector.core_shard.cml",

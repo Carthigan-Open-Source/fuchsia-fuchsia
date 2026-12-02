@@ -24,15 +24,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":lsusb-lib-tests",
-        ":lsusb-test",
-    ],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     srcs = [

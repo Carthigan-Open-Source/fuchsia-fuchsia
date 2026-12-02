@@ -10,12 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":predicates-lib-test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 # In GN, //third_party/googletest:gtest is testonly, whereas in Bazel @com_google_googletest//:gtest
 # is not testonly and non-testonly targets depend on :predicates.
 # @bazel2gn:raw_attribute:testonly = true

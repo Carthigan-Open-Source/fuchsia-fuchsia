@@ -5,12 +5,9 @@
 group("tests") {
   testonly = true
   deps = [
-    "chunked_ringbuf:tests",
     "diagnostics-traits:tests",
-    "dns_server_watcher:tests",
     "net_interfaces:tests",
     "netfilter:tests",
     "pcap:tests",
-    "sockaddr:tests",
   ]
 }

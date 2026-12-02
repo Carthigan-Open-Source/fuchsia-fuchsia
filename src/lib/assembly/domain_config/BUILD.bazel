@@ -8,12 +8,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":domain_config_test"],
-    visibility = ["//src/lib/assembly:__pkg__"],
-)
-
 rustc_library(
     name = "domain_config",
     srcs = [

@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":catapult_converter_unittest"],
-    visibility = ["//src/testing:__pkg__"],
-)
-
 fx_cc_library(
     name = "converter",
     srcs = ["converter.cc"],

@@ -23,28 +23,12 @@ if (is_fuchsia) {
     deps = [ ":bazel_target_tests" ]
   }
 
-  # The Bazel device tests, from the //examples/fidl:target_tests Bazel
-  # test_suite().
+  # The Bazel device tests.
   bazel_test_suite("bazel_target_tests") {
     tests = [ "//examples/fidl/..." ]
     exclude_tests = [
       # Host tests, run by //examples:host_tests instead.
       "//examples/fidl/rust/...",
     ]
-
-    # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated
-    # in favor of `tests`, which already finds every test it runs. Until it's
-    # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-    # but do update or remove its entries if you rename or delete one of those
-    # tests.
-    target_tests = [ "//examples/fidl:target_tests" ]
-  }
-}
-
-if (is_host) {
-  # The Bazel host tests, from the //examples/fidl:host_tests Bazel
-  # test_suite().
-  bazel_test_suite("host_tests") {
-    host_tests = [ "//examples/fidl:host_tests" ]
   }
 }

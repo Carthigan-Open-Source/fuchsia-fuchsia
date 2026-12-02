@@ -13,12 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":cpp-tests-test"],
-    visibility = ["//src/memory:__pkg__"],
-)
-
 # Note: Fuchsia-only target matching Zircon/FIDL headers and instrumentation dep via target_compatible_with.
 # @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "heapdump" ]
 fx_cc_test_binary(

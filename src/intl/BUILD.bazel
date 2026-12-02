@@ -4,14 +4,6 @@
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        "//src/intl/strings_to_fidl:strings_to_fidl_bin_test",
-        "//src/intl/strings_to_json:strings_to_json_bin_test",
-    ],
-)
-
 alias(
     name = "icudtl",
     actual = "//src/lib/icu:icudtl",

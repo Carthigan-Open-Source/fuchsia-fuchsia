@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":storage-operation-tests"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "storage_operation",
     srcs = ["unbuffered_operations_builder_test.cc"],

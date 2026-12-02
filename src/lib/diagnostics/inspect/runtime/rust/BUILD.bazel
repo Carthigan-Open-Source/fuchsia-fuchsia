@@ -23,12 +23,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":inspect-runtime-tests"],
-    visibility = ["//src/lib/diagnostics:__pkg__"],
-)
-
 # Restrict visibility to local targets. Clients looking to use the
 # inspect_runtime library should depend on `:rust` or, in rare circumstances,
 # `:unchecked_includes`.

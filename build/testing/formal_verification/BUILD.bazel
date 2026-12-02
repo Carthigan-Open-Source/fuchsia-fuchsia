@@ -60,13 +60,3 @@ host_py_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//build:__pkg__"],
 )
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":extraction_test",
-        ":lake_audit_test",
-        ":verify_test",
-    ],
-    visibility = ["//build:__pkg__"],
-)

@@ -8,14 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# BUILD.gn keeps a hand-written group("tests") that also includes bt-hfp-tests.
-# @bazel2gn:skip
-test_suite(
-    name = "tests",
-    tests = [":bt-hfp-a2dp-controller-tests"],
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/571945302): Migrate the library unit tests
 # (`bt-hfp-tests`), which remain in BUILD.gn.
 rustc_library(

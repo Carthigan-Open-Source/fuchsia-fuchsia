@@ -15,7 +15,6 @@ group("hermetic_tests") {
   deps = [
     "diagnostics:tests",
     "hooks:tests",
-    "processargs:tests",
     "serve_processargs:tests",
     "util:tests",
   ]

@@ -27,15 +27,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":rf-medium-dispatcher-component-test",
-        ":rf-medium-dispatcher-unittests",
-    ],
-    visibility = ["//src/connectivity/openthread:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     testonly = True,

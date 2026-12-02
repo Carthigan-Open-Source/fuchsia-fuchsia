@@ -13,12 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
 alias(
     name = "cpp",
     testonly = True,

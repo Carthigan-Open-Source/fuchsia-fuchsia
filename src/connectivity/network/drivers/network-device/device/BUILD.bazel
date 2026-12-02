@@ -15,15 +15,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":network-device-lib-test",
-        ":network-device-microbenchmarks",
-    ],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/42155349): Get rid of this target once std::shared_mutex
 # and std::shared_lock have thread analysis annotations.
 fx_cc_library(

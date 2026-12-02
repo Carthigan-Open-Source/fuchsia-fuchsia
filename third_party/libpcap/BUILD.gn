@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/cpp/library_headers.gni")
 
 # BUILD.bazel mirrors these targets and is kept manually synchronized, as they
@@ -123,4 +124,9 @@ config("suppress_warnings") {
     cflags += [ "-Wno-macro-redefined" ]
   }
 }
+
 # LINT.ThenChange(BUILD.bazel)
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//third_party/libpcap/..." ]
+}

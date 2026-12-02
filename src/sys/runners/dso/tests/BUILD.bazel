@@ -24,15 +24,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":dso_runner_integration_tests"],
-    visibility = [
-        "//src/sys:__pkg__",
-        "//src/sys/runners/dso:__pkg__",
-    ],
-)
-
 fidl_library(
     name = "fidl",
     srcs = ["fidl/test.fidl"],

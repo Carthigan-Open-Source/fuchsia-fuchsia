@@ -26,21 +26,6 @@ exports_files(
     visibility = ["//src/fonts/tests/integration:__pkg__"],
 )
 
-test_suite(
-    name = "tests",
-    tests = [":font_provider_unit_tests_test"],
-)
-
-test_suite(
-    name = "fonts_tests",
-    tests = ["//src/fonts/tests/integration:tests"],
-)
-
-test_suite(
-    name = "fonts_host_tests",
-    tests = ["//src/fonts/tools/manifest_generator:host_tests"],
-)
-
 rustc_binary(
     name = "font_provider",
     srcs = [

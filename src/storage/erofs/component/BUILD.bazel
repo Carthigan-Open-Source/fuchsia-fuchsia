@@ -23,12 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":erofs_integration_tests"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 exports_files(
     [
         "meta/erofs.core_shard.cml",

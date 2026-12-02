@@ -13,12 +13,6 @@ load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":gn_json_integration_test"],
-    visibility = ["//tools/gn_desc:__pkg__"],
-)
-
 rustc_binary(
     name = "gn_json_integration_test_executable",
     testonly = True,

@@ -7,15 +7,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":api_ffx_test",
-        ":api_mobly_test",
-    ],
-    visibility = ["//src/testing:__pkg__"],
-)
-
 # Avoid generating an empty src/testing/end_to_end/mobly_driver/__init__.py in
 # runfiles, which would shadow the mobly_driver package under
 # //src/testing/end_to_end/libs's imports = [".."].

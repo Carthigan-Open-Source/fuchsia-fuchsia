@@ -21,12 +21,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":lowpan-dummy-driver-test"],
-    visibility = ["//src/connectivity/lowpan:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],

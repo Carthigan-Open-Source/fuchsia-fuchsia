@@ -9,16 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":manifest_tests"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":manifest_host_test"],
-)
-
 # Library for working with Font Provider font manifests.
 rustc_library(
     name = "manifest",

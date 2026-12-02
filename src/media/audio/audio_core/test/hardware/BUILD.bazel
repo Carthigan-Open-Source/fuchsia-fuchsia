@@ -18,11 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":audio_core_hardware_tests"],
-)
-
 fx_cc_test_binary(
     name = "audio_core_hardware_tests_bin",
     srcs = [

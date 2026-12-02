@@ -10,18 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":utf_conversion_test_pkg"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":utf_conversion_test_host_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/570694755): The kernel build is not yet supported in
 # Bazel, so the kernel-only dependencies are emitted in GN via raw_attribute.
 # @bazel2gn:raw_attribute:if (is_kernel) { deps += [ "//zircon/kernel/lib/ktl", "//zircon/kernel/lib/libc" ] }

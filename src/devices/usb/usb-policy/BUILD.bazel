@@ -23,15 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":usb-policy-integration-tests_test",
-        ":usb-policy-tests",
-    ],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 exports_files(
     [
         "meta/usb-policy-starnix.core_shard.cml",

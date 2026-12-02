@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":generate_assembly_scrutiny_configs_test"],
-    visibility = ["//build:__pkg__"],
-)
-
 rustc_binary_host_tool(
     name = "generate_assembly_scrutiny_configs",
     srcs = [

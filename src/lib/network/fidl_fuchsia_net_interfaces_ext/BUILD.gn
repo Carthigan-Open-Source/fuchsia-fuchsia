@@ -2,28 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
-bazel_test_suite("fidl-fuchsia-net-interfaces-ext-tests") {
-  tests = [ "//src/lib/network/fidl_fuchsia_net_interfaces_ext/..." ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
-  # They're deprecated in favor of `tests`, which already finds every test they
-  # run. Until they're deleted, don't add new tests to them or to the Bazel
-  # test_suite()s they list, but do update or remove their entries if you rename
-  # or delete one of those tests.
-  target_tests = [
-    "//src/lib/network/fidl_fuchsia_net_interfaces_ext:fidl-fuchsia-net-interfaces-ext-fdomain-tests",
-    "//src/lib/network/fidl_fuchsia_net_interfaces_ext:fidl-fuchsia-net-interfaces-ext-tests",
-  ]
-  host_tests = [ "//src/lib/network/fidl_fuchsia_net_interfaces_ext:fidl_fuchsia_net_interfaces_ext_fdomain_host_test" ]
-}
-
-group("tests") {
-  testonly = true
-  public_deps = [ ":fidl-fuchsia-net-interfaces-ext-tests" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________

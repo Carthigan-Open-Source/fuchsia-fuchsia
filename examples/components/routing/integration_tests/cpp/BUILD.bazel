@@ -17,15 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":echo_integration_test_cpp_test",
-        ":subpackaged_echo_integration_test_cpp_test",
-    ],
-    visibility = ["//examples:__pkg__"],
-)
-
 # LINT.IfChange(echo_integration_test_cpp)
 # [START example_snippet]
 # [START executable]

@@ -20,12 +20,6 @@ load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":realm_integration_tests_test"],
-    visibility = ["//src/sys/component_manager:__pkg__"],
-)
-
 rustc_test(
     name = "realm_integration_test_bin",
     srcs = ["src/integration_test.rs"],

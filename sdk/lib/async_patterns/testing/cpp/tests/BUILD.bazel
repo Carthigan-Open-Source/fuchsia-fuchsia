@@ -9,12 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":async_patterns_testing_tests"],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
 # Unrolled from GN sdk_cpp_test("bin") across all SDK-supported C++ standards
 # (C++17, C++20, C++23).
 fx_cc_test_binary(

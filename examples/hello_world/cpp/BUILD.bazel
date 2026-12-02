@@ -21,12 +21,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":hello-world-cpp-unittests"],
-    visibility = ["//examples/hello_world:__pkg__"],
-)
-
 # [START cpp_bin]
 fx_cc_binary(
     name = "bin",

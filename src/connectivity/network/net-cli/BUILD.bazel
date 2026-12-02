@@ -10,21 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":net-cli-fdomain-tests",
-        ":net-cli-tests",
-    ],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":lib_fdomain_host_test"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 _COMMON_SRCS = [
     "src/capture.rs",
     "src/filter.rs",

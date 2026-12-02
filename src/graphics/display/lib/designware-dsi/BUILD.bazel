@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":dsi-host-controller-tests"],
-    visibility = ["//src/graphics/display:__pkg__"],
-)
-
 fx_cc_library(
     name = "dsi-host-controller",
     srcs = ["dsi-host-controller.cc"],

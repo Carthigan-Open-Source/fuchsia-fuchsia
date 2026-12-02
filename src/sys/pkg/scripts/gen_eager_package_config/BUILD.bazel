@@ -66,12 +66,3 @@ host_rustc_test(
         "//third_party/rust_crates/vendor:tempfile",
     ],
 )
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":gen_eager_package_config_test",
-        ":lib_test",
-    ],
-    visibility = ["//src/sys/pkg:__pkg__"],
-)

@@ -10,18 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":lazy-init-test-pkg"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":lazy_init_rs_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 fx_cc_library_headers(
     name = "headers",
     hdrs = [

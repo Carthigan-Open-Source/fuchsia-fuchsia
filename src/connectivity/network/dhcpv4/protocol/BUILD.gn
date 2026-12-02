@@ -2,26 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
-bazel_test_suite("dhcpv4_protocol_test") {
-  # TODO(https://fxbug.dev/585649932): Delete this bazel_test_suite() and the GN
-  # deps on it. `host_tests` and `target_tests` are deprecated in favor of
-  # `tests`, and the `tests` pattern of a bazel_test_suite() in a parent
-  # directory already finds every test they run. Until then, don't add new tests
-  # to them or to the Bazel test_suite()s they list, but do update or remove
-  # their entries if you rename or delete one of those tests.
-  target_tests =
-      [ "//src/connectivity/network/dhcpv4/protocol:dhcpv4_protocol_test" ]
-  host_tests =
-      [ "//src/connectivity/network/dhcpv4/protocol:protocol_host_test" ]
-}
-
-group("tests") {
-  testonly = true
-  deps = [ ":dhcpv4_protocol_test" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________

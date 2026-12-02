@@ -17,15 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":radar-integration-reader-proxying-test",
-        ":radar-integration-test",
-    ],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 _COMMON_DEPS = [
     "//sdk/fidl/fuchsia.hardware.radar:fuchsia.hardware.radar_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",

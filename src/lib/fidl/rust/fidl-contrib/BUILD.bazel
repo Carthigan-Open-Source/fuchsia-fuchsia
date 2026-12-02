@@ -13,12 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fidl_contrib_rust_lib_tests"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 rustc_library(
     name = "fidl-contrib",
     srcs = [

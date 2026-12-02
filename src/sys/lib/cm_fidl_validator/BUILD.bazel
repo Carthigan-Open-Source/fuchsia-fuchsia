@@ -13,12 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":cm_fidl_validator_tests"],
-    visibility = ["//src/sys:__pkg__"],
-)
-
 rustc_library(
     name = "cm_fidl_validator",
     srcs = [

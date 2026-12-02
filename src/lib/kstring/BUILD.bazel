@@ -12,21 +12,6 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":kstring-cpp-integration-test",
-        ":kstring-test",
-    ],
-    visibility = ["//src/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":kstring_host_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 rustc_library(
     name = "kstring",
     srcs = [

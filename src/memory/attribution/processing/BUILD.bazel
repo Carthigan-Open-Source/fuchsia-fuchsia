@@ -11,11 +11,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    visibility = ["//src/memory:__pkg__"],
-)
-
 rustc_library(
     name = "processing",
     srcs = [

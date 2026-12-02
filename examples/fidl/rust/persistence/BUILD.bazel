@@ -6,12 +6,6 @@ load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//examples:__subpackages__"],
-)
-
 host_rustc_test(
     name = "fidl_persistence_example_tests",
     srcs = ["src/lib.rs"],

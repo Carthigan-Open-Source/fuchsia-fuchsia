@@ -30,13 +30,6 @@ host_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
-# Run by //build/bazel/rules/tests:host_tests.
-test_suite(
-    name = "host_tests",
-    tests = [":fostr_fidl_host_test"],
-    visibility = ["//build/bazel/rules/tests:__pkg__"],
-)
-
 # Built for Fuchsia by //build/bazel/rules/tests:quick_tests.
 filegroup(
     name = "build_only_tests",

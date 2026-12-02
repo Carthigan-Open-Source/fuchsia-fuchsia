@@ -10,11 +10,6 @@ load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 
 package(default_applicable_licenses = [":license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":json_test_host_test"],
-)
-
 # Bazel license metadata has no GN equivalent target.
 # @bazel2gn:skip
 license(

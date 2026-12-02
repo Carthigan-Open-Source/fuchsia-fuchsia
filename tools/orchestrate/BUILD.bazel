@@ -102,17 +102,6 @@ host_go_test(
     embed = [":main"],
 )
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":cmd_tests",
-        ":ffx_tests",
-        ":orchestrate_tests",
-        ":utils_tests",
-    ],
-    visibility = ["//tools:__pkg__"],
-)
-
 idk_go_binary_host_tool(
     name = "orchestrate",
     api_area = "Testing",

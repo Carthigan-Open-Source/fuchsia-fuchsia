@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":package_server_test"],
-    visibility = ["//scripts:__pkg__"],
-)
-
 # Host-only Python library: depends on host-only //scripts/lib/{async_utils,
 # build_dir,ffx_cmd,fx_cmd} (was not gated by if (is_host) in GN). GN's
 # explicit library_name = "package_server" and

@@ -8,14 +8,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":build_tui_wrap_test",
-    ],
-    visibility = ["//build:__pkg__"],
-)
-
 py_library(
     name = "build_tui_wrap",
     srcs = ["build_tui_wrap.py"],

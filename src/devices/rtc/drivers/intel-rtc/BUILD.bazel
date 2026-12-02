@@ -23,21 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":intel_rtc_bind_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
-test_suite(
-    name = "tests",
-    tests = [
-        ":intel-rtc-test",
-        ":rtc-periodic-interrupt-test",
-    ],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 dml_outputs(
     name = "intel-rtc-dml",
     dml = "meta/intel-rtc.dml",

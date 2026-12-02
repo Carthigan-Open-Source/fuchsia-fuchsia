@@ -23,15 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":dhcp-client-tests",
-        ":dhcp-client-tests-with-error-logs",
-    ],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 rustc_binary(
     name = "dhcp_client",
     srcs = [

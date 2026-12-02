@@ -15,12 +15,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":netlink-integration-tests_test"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 rustc_test(
     name = "netlink_integration_test",
     srcs = ["src/lib.rs"],

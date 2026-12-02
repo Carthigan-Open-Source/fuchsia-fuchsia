@@ -15,7 +15,7 @@ group("echo") {
 }
 
 # Intentionally empty: //examples/components:hermetic_tests still references
-# this target in GN while unit tests run via //examples:target_tests.
+# this target in GN while the unit tests only run in Bazel.
 group("hermetic_tests") {
   testonly = true
 }

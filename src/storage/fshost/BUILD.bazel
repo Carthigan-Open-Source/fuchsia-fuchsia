@@ -47,12 +47,6 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
-test_suite(
-    name = "tests",
-    tests = [":fshost_tests"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 # This is only used for generating the structured configuration library, as the
 # main cml is produced by assembly.
 cmc_merge(

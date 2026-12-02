@@ -8,7 +8,6 @@ filegroup(
     name = "fidl",
     testonly = True,
     srcs = [
-        ":target_tests",
         "//examples/fidl/calculator:all",
         "//examples/fidl/cpp:all",
         "//examples/fidl/fuchsia.examples.docs:all",
@@ -20,25 +19,4 @@ filegroup(
         "//bundles/packages/examples:__pkg__",
         "//examples:__subpackages__",
     ],
-)
-
-test_suite(
-    name = "target_tests",
-    tests = [
-        "//examples/fidl/calculator:hermetic_tests",
-        "//examples/fidl/cpp:hermetic_tests",
-        "//examples/fidl/echo-realm:hermetic_tests",
-        "//examples/fidl/new:hermetic_tests",
-        "//examples/fidl/rust_next:hermetic_tests",
-    ],
-    visibility = ["//examples:__subpackages__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        "//examples/fidl/rust/fidl_crates:host_tests",
-        "//examples/fidl/rust/persistence:host_tests",
-    ],
-    visibility = ["//examples:__subpackages__"],
 )

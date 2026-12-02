@@ -10,12 +10,6 @@ load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":pl031_rtc_bind_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 dml_outputs(
     name = "pl031-rtc-dml",
     dml = "meta/pl031-rtc.dml",

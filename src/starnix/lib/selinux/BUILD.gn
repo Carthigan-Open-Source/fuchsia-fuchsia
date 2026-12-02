@@ -7,7 +7,6 @@ group("tests") {
 
   deps = [
     ":starnix-selinux-unit-tests",
-    "scripts:tests",
     "testdata:test_policies",
   ]
 }

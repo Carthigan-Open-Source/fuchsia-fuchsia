@@ -20,15 +20,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [],  # Include all tests in the package.
-    visibility = [
-        "//sdk/lib:__pkg__",
-        "//sdk/lib/fidl_driver/tests:__pkg__",
-    ],
-)
-
 fidl_library(
     name = "test.transport",
     testonly = True,

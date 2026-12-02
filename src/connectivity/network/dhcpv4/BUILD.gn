@@ -7,7 +7,6 @@ group("tests") {
   deps = [
     "client:tests",
     "lib:tests",
-    "protocol:tests",
     "server:tests",
   ]
 }

@@ -36,14 +36,3 @@ filegroup(
     ],
     visibility = ["//examples/fidl/new/key_value_store:__pkg__"],
 )
-
-test_suite(
-    name = "hermetic_tests",
-    tests = [
-        "//examples/fidl/new/key_value_store/support_exports/cpp_natural:tests",
-        "//examples/fidl/new/key_value_store/support_exports/cpp_wire:tests",
-        "//examples/fidl/new/key_value_store/support_exports/rust:tests",
-        "//examples/fidl/new/key_value_store/support_exports/rust_next:tests",
-    ],
-    visibility = ["//examples/fidl/new/key_value_store:__pkg__"],
-)

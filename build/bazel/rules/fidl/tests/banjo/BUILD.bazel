@@ -13,18 +13,6 @@ load(":banjo_library_test.bzl", "banjo_cc_headers_test")
 package(default_applicable_licenses = ["//:license"])
 
 test_suite(
-    name = "tests",
-    tests = [":banjo_cc_test"],
-    visibility = ["//build/bazel/rules/tests:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":banjo_rust_host_test"],
-    visibility = ["//build/bazel/rules/tests:__pkg__"],
-)
-
-test_suite(
     name = "analysis_tests",
     tests = [
         ":banjo_c_headers_test",

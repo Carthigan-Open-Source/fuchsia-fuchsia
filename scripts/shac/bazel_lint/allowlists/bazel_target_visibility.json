@@ -100,41 +100,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "build/bazel/rules/host_tests/tests/cc/BUILD.bazel",
-            "targets": [
-                "host_tests"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel/rules/host_tests/tests/go/BUILD.bazel",
-            "targets": [
-                "host_tests"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel/rules/host_tests/tests/host_test_data/BUILD.bazel",
-            "targets": [
-                "host_tests"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel/rules/host_tests/tests/py/BUILD.bazel",
-            "targets": [
-                "host_tests"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel/rules/host_tests/tests/rust/BUILD.bazel",
-            "targets": [
-                "host_tests"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/bazel/rules/python/BUILD.bazel",
             "targets": [
                 "python_interpreter_as_test_data"
@@ -232,13 +197,6 @@
             "path": "build/tools/json_validator/BUILD.bazel",
             "targets": [
                 "json_validator_valico"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/tools/json_validator/test/BUILD.bazel",
-            "targets": [
-                "tests"
             ],
             "bug": "https://fxbug.dev/570203009"
         },
@@ -1170,8 +1128,7 @@
         {
             "path": "tools/check-licenses/BUILD.bazel",
             "targets": [
-                "check-licenses",
-                "tests"
+                "check-licenses"
             ],
             "bug": "https://fxbug.dev/570203009"
         },
@@ -1303,7 +1260,6 @@
         {
             "path": "tools/whereiscl/BUILD.bazel",
             "targets": [
-                "host_tests",
                 "whereiscl"
             ],
             "bug": "https://fxbug.dev/570203009"

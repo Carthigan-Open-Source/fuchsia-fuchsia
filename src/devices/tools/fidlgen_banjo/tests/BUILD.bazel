@@ -9,12 +9,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":fidlgen_banjo_unittests"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 # Write a .rs file containing all the IRs needed by tests.
 # For remote-build-ability, paths must be at least relative to test source.
 # For consistency across different output dirs, paths should be relative

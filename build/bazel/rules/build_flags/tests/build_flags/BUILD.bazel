@@ -23,11 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    visibility = ["//build/bazel/rules/build_flags/tests:__pkg__"],
-)
-
 build_flags(
     name = "sub_flags_1",
     cflags = ["-sub-cflag"],

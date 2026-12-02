@@ -127,9 +127,8 @@ rustc_library(
 
 # we need to take a dependency on our bin because our integration tests invoke
 # it
-# Uses runtime test_data, which bazel2gn cannot translate; exported via
-# //src/diagnostics:host_tests while BUILD.gn retains the GN copy for dual-build
-# coverage.
+# Uses runtime test_data, which bazel2gn cannot translate, so this test isn't
+# synced to GN. BUILD.gn retains its own GN copy for dual-build coverage.
 # @bazel2gn:skip
 host_rustc_test(
     name = "triage_lib_test",

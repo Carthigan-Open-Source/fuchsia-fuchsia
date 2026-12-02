@@ -30,7 +30,6 @@ group("tests") {
     "fidl_fuchsia_ui_views_ext:tests",
     "flatland-frame-scheduling:tests",
     "fuchsia-framebuffer:fuchsia-framebuffer-tests",
-    "fuchsia-scenic:fuchsia-scenic-tests",
     "fuchsia-vulkan:fuchsia_vulkan_tests",
     "input-synthesis:tests",
     "keymaps:tests",
@@ -46,11 +45,4 @@ bazel_test_suite("bazel_tests") {
     # if they can't run.
     "//src/lib/ui/fuchsia-vulkan:fuchsia_vulkan_tests",
   ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated in
-  # favor of `tests`, which already finds every test it runs. Until it's
-  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-  # but do update or remove its entries if you rename or delete one of those
-  # tests.
-  target_tests = [ "//src/lib/ui:tests" ]
 }

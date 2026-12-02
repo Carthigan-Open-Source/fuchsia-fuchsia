@@ -21,12 +21,6 @@ load("//tools/protobuf:rust_proto_library.bzl", "rust_proto_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":memory_sampler_tests"],
-    visibility = ["//src/memory:__pkg__"],
-)
-
 exports_files(
     ["meta/memory_sampler.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

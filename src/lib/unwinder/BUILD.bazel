@@ -14,18 +14,6 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":unwinder_tests_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":unwinder_tests_host_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 cc_library(
     name = "headers",
     hdrs = [

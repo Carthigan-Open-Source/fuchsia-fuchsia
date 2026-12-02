@@ -13,12 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":auto_owners_test"],
-    visibility = ["//tools:__pkg__"],
-)
-
 _CRATE_DEPS = [
     "//third_party/rust_crates/vendor:anyhow",
     "//third_party/rust_crates/vendor:argh",

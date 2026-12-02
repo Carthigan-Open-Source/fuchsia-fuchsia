@@ -8,12 +8,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//build:__pkg__"],
-)
-
 # @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "lock_utils",

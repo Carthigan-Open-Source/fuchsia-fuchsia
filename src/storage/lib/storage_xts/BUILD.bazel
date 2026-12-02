@@ -10,18 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":storage-xts-test"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":storage_xts_host_test"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 # Default optimizations are for size, but that has a noticeable impact on speed.
 # TODO(https://fxbug.dev/566966051): Switch to disable_build_flags once Rust
 # targets support it.

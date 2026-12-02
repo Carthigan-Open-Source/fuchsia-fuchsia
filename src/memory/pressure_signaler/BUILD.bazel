@@ -20,12 +20,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":memory_pressure_signaler_tests"],
-    visibility = ["//src/memory:__pkg__"],
-)
-
 exports_files(
     ["meta/memory_pressure_signaler.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

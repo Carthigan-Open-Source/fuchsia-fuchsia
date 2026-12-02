@@ -6,18 +6,6 @@ load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test"
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
-test_suite(
-    name = "tests",
-    tests = [":fidl_rust_lib_tests_pkg"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":fidl_rust_lib_tests_host"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 SRCS = [
     "src/client.rs",
     "src/encoding.rs",

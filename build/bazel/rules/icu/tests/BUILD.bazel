@@ -318,19 +318,6 @@ test_suite(
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
 
-# Run in the host configuration by //build/bazel/rules/tests:host_tests, which
-# `//build/tools:host_tests` exports to `tests.json`, so only list tests that
-# provide `FuchsiaHostTestInfo` here. Analysis tests belong in `:analysis_tests`.
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":icu_cpp_and_ffi_host_test",
-        ":icu_ffi_staticlib_host_test",
-        ":icu_rust_lib_host_test",
-    ],
-    visibility = ["//build/bazel/rules/tests:__pkg__"],
-)
-
 filegroup(
     name = "build_only_tests",
     testonly = True,

@@ -16,12 +16,3 @@ filegroup(
     ],
     visibility = ["//examples/fidl:__pkg__"],
 )
-
-test_suite(
-    name = "hermetic_tests",
-    tests = [
-        "//examples/fidl/new/canvas:hermetic_tests",
-        "//examples/fidl/new/key_value_store:hermetic_tests",
-    ],
-    visibility = ["//examples/fidl:__pkg__"],
-)

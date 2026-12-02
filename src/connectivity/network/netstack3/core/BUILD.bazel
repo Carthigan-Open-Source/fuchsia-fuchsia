@@ -14,18 +14,6 @@ load(":assert_no_deps.bzl", "assert_no_deps_tags")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":netstack3-core-test-package"],
-    visibility = ["//src/connectivity/network/netstack3:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":netstack3-core-host-test"],
-    visibility = ["//src/connectivity/network/netstack3:__pkg__"],
-)
-
 # The loom crate documentation recommends compiling with optimizations since
 # the number of iterations can be large enough to make tests unreasonably slow
 # otherwise.

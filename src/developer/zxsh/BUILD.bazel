@@ -19,12 +19,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":zxsh_tests"],
-    visibility = ["//src/developer:__pkg__"],
-)
-
 # LINT.IfChange(optimize-for-size)
 # build_flags() definitions are hand-ported rather than synced by bazel2gn.
 # @bazel2gn:skip

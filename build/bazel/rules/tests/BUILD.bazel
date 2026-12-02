@@ -288,45 +288,6 @@ filegroup(
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
-# A `test_suite()` containing all Bazel tests for rules and macros to be run in
-# the host configuration only.
-#
-# Unlike the other targets in this file, this `test_suite()` and the Bazel tests
-# it includes must be run with `bazel test` rather than `bazel build`, which is
-# currently used by GN to build the other targets. The tests are currently
-# included in the GN tree, via `//build/tools:host_tests`.
-# TODO(https://fxbug.dev/500485175): Enable building and running all rules tests
-# with one command, and remove the deps from `//build/tools:host_tests`.
-test_suite(
-    name = "host_tests",
-    tests = [
-        "//build/bazel/aspects/tests:host_tests",
-        "//build/bazel/rules/bind/tests:host_tests",
-        "//build/bazel/rules/build_flags/tests:host_tests",
-        "//build/bazel/rules/devicetree/tests:host_tests",
-        "//build/bazel/rules/fidl/tests/banjo:host_tests",
-        "//build/bazel/rules/fidl/tests/python:host_tests",
-        "//build/bazel/rules/fuzzing/tests:host_tests",
-        "//build/bazel/rules/host_tests/tests:host_tests",
-        "//build/bazel/rules/icu/tests:host_tests",
-        "//build/bazel/rules/python/tests:host_tests",
-        "//build/bazel/rules/rust/tests/rules_rust_flags:host_tests",
-        "//src/lib/fostr/build/tests:host_tests",
-    ],
-    visibility = ["//build/tools:__pkg__"],
-)
-
-# An aggregation `test_suite()` containing Bazel tests for rules and macros to
-# be run on a Fuchsia device or emulator.
-#
-# Included in `tests.json` via `bazel_test_suite("bazel_tests")` in `BUILD.gn`.
-test_suite(
-    name = "device_tests",
-    tests = [
-        "//build/bazel/rules/fidl/tests/banjo:tests",
-    ],
-)
-
 # A `test_suite()` containing all analysis tests for rules and macros to be run
 # in the Fuchsia configuration.
 #

@@ -12,12 +12,6 @@ load("//tools/protobuf:rust_proto_library.bzl", "rust_proto_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":pprof_tests"],
-    visibility = ["//src/memory:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/42075035): Create our own copy of the protobuf file and avoid depending on perfetto.
 rust_proto_library(
     name = "pprof_proto",

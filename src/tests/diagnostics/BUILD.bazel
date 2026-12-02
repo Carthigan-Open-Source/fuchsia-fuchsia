@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":log_settings_min_severity_test"],
-    visibility = ["//src/tests:__pkg__"],
-)
-
 rustc_test(
     name = "log_settings_min_severity_bin",
     srcs = ["src/log_settings_min_severity.rs"],

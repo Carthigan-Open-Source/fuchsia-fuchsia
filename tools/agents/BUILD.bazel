@@ -9,29 +9,6 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files"
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":agents_agent_hooks_engine_test",
-        ":agents_agent_hooks_policy_test",
-        ":agents_config_test",
-        ":agents_e2e_githooks_test",
-        ":agents_e2e_permissions_test",
-        ":agents_git_staging_test",
-        ":agents_githooks_adapters_test",
-        ":agents_githooks_installer_test",
-        ":agents_githooks_reporters_test",
-        ":agents_githooks_runner_test",
-        ":agents_main_test",
-        ":agents_paths_test",
-        ":agents_permissions_test",
-        ":agents_services_test",
-        ":agents_setup_test",
-        ":agents_state_test",
-    ],
-    visibility = ["//tools:__pkg__"],
-)
-
 py_library(
     name = "agents_lib",
     srcs = [

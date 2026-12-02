@@ -8,13 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# Aggregated into //src/storage:target_tests.
-test_suite(
-    name = "tests",
-    tests = [":io_conformance_util_tests"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 rustc_library(
     name = "io_conformance_util",
     testonly = True,

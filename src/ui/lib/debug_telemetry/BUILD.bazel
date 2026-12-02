@@ -13,13 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# Aggregated into //src/ui:target_tests.
-test_suite(
-    name = "tests",
-    tests = [":debug_telemetry_tests"],
-    visibility = ["//src/ui:__pkg__"],
-)
-
 cml_shard(
     name = "meta/gpu.shard",
     shard = "meta/gpu.shard.cml",

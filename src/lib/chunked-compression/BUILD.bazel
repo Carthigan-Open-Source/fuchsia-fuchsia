@@ -11,12 +11,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":chunked-compression-unittests-package"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 cc_library(
     name = "chunked-compression",
     srcs = [

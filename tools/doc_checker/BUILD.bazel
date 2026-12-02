@@ -9,12 +9,6 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":doc_checker_bin_test"],
-    visibility = ["//tools:__pkg__"],
-)
-
 # Builds doc_checker, a Rust based binary.
 rustc_binary_host_tool(
     name = "doc_checker_bin",

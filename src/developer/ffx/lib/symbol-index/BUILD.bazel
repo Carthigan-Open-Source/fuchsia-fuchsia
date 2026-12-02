@@ -9,14 +9,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN has no copy of symbol_index_lib_test (@bazel2gn:skip below).
-# @bazel2gn:skip
-test_suite(
-    name = "host_tests",
-    tests = [":symbol_index_lib_test"],
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 host_test_data_files(
     name = "test_data",
     testonly = True,
@@ -53,8 +45,7 @@ rustc_library(
     ],
 )
 
-# bazel2gn cannot translate `test_data`, so this test is wired into
-# //src/developer/ffx:tests in Bazel.
+# bazel2gn cannot translate `test_data`, so this test is only run in Bazel.
 # @bazel2gn:skip
 host_rustc_test(
     name = "symbol_index_lib_test",

@@ -18,18 +18,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":sdhci-test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":sdhci-bind_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 fx_cc_library(
     name = "dma-descriptor-builder",
     hdrs = ["dma-descriptor-builder.h"],

@@ -10,12 +10,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":netlink_packet_sock_diag_test_package"],
-    visibility = ["//src/starnix/lib:__pkg__"],
-)
-
 rustc_library(
     name = "netlink_packet_sock_diag",
     srcs = [

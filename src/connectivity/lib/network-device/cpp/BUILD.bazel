@@ -18,12 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":netdev-cpp-client-tests"],
-    visibility = ["//src/connectivity:__pkg__"],
-)
-
 fx_cc_library(
     name = "cpp",
     srcs = ["network_device_client.cc"],

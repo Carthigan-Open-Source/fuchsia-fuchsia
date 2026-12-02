@@ -12,18 +12,6 @@ load("//tools/fidl/measure-tape:measure_tape.bzl", "measure_tape")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fidl-fuchsia-pkg-ext-tests"],
-    visibility = ["//src/sys:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":fidl-fuchsia-pkg-ext_host_test"],
-    visibility = ["//src/sys:__pkg__"],
-)
-
 measure_tape(
     name = "measure_fuchsia_pkg",
     fidls = ["//sdk/fidl/fuchsia.pkg"],

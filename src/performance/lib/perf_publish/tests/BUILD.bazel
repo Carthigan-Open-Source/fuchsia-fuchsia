@@ -8,17 +8,6 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":metrics_allowlist_test",
-        ":perf_publish_test",
-        ":runtime_deps_test",
-        ":summarize_test",
-    ],
-    visibility = ["//src/performance:__pkg__"],
-)
-
 # `perf_publish/publish.py` unconditionally calls `f.chmod(... | stat.S_IEXEC)`
 # on the staged `catapult_converter` runfile, which raises `EROFS` inside
 # `linux-sandbox` (see //build/bazel/rules/python:py_data_package.bzl).

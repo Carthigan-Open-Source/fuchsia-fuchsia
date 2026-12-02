@@ -11,12 +11,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":settings_factory_reset_tests"],
-    visibility = ["//src/settings:__pkg__"],
-)
-
 rustc_library(
     name = "settings_factory_reset",
     srcs = [

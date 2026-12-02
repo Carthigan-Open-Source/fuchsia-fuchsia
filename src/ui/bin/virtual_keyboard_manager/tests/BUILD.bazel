@@ -12,13 +12,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# Aggregated into //src/ui:target_tests.
-test_suite(
-    name = "tests",
-    tests = [":virtual_keyboard_tests"],
-    visibility = ["//src/ui:__pkg__"],
-)
-
 fx_unittest_component(
     name = "focus_dispatcher_unittests",
     binary = ":focus_dispatcher_unittests_bin",

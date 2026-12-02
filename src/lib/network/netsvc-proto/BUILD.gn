@@ -2,24 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
-bazel_test_suite("bazel_tests") {
-  tests = [ "//src/lib/network/netsvc-proto/..." ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
-  # They're deprecated in favor of `tests`, which already finds every test they
-  # run. Until they're deleted, don't add new tests to them or to the Bazel
-  # test_suite()s they list, but do update or remove their entries if you rename
-  # or delete one of those tests.
-  target_tests = [ "//src/lib/network/netsvc-proto:netsvc-proto-test" ]
-  host_tests = [ "//src/lib/network/netsvc-proto:netsvc-proto_host_test" ]
-}
-
 group("tests") {
   testonly = true
   deps = [
-    ":bazel_tests",
     ":netsvc-proto-test",
     ":netsvc-proto_test($host_toolchain)",
   ]

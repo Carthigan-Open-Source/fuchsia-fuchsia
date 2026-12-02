@@ -25,12 +25,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":bt-le-battery-service-tests"],
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],

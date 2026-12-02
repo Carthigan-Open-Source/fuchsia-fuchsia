@@ -196,16 +196,6 @@ pyrefly_build_only_tests_group(
 )
 
 test_suite(
-    name = "host_tests",
-    tests = [
-        ":pyrefly_host_test_default",
-        ":pyrefly_host_test_disabled",
-        "//build/bazel/aspects:pyrefly_runner_test",
-    ],
-    visibility = ["//build/bazel/rules/tests:__pkg__"],
-)
-
-test_suite(
     name = "tests",
     tests = [
         ":assert_no_deps_test",

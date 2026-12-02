@@ -13,18 +13,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "target_tests",
-    tests = [":aml-pwm-init-test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":aml-pwm-init-bind_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 dml_outputs(
     name = "aml-pwm-init-dml",
     dml = "meta/aml-pwm-init.dml",

@@ -45,12 +45,3 @@ host_go_test(
     srcs = ["main_test.go"],
     embed = [":main_lib"],
 )
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":lib_test",
-        ":main_test",
-    ],
-    visibility = ["//visibility:public"],
-)

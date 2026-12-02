@@ -24,11 +24,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    visibility = ["//build/bazel/rules/build_flags/tests:__pkg__"],
-)
-
 # A single build_flags() target defining several attributes for C and C++
 build_flags(
     name = "flags1",

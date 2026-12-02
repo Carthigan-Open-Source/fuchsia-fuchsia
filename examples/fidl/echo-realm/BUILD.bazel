@@ -72,28 +72,6 @@ fx_test_component(
     deps = [":bin_packaged"],
 )
 
-test_suite(
-    name = "hermetic_tests",
-    tests = [
-        ":echo-cpp-async-test",
-        ":echo-cpp-client-sync-test",
-        ":echo-cpp-client-test",
-        ":echo-cpp-wire-client-shared-test",
-        ":echo-cpp-wire-client-sync-test",
-        ":echo-cpp-wire-client-test",
-        ":echo-launcher-cpp-wire-test",
-        ":echo-launcher-rust-next-test",
-        ":echo-launcher-rust-test",
-        ":echo-rust-client-sync-test",
-        ":echo-rust-client-test",
-        ":echo-rust-next-client-test",
-        ":echo-service-cpp-wire-test",
-        ":echo-service-rust-next-test",
-        ":echo-service-rust-test",
-    ],
-    visibility = ["//examples/fidl:__subpackages__"],
-)
-
 # C++ natural example integration test packages
 fx_package(
     name = "echo-cpp-client-test_package",

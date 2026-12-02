@@ -24,13 +24,6 @@ if (is_fuchsia) {
       # Host tests, run from :host_tests instead.
       "//src/sys/pkg/bin/system-updater/epoch/...",
     ]
-
-    # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated
-    # in favor of `tests`, which already finds every test it runs. Until it's
-    # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
-    # but do update or remove its entries if you rename or delete one of those
-    # tests.
-    target_tests = [ "//src/sys/pkg/bin/system-updater:system-updater-tests" ]
   }
 
   group("hermetic_tests") {

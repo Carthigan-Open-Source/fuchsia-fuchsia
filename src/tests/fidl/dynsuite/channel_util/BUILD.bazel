@@ -9,12 +9,6 @@ load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":channel_util_host_test"],
-    visibility = ["//src/tests:__pkg__"],
-)
-
 fx_cc_library(
     name = "channel_util",
     testonly = True,

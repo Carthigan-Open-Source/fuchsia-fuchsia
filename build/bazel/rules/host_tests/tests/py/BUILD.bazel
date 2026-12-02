@@ -8,11 +8,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    visibility = ["//visibility:public"],
-)
-
 host_py_test(
     name = "simple_test",
     srcs = ["simple_test.py"],

@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":gunit-runner-tests"],
-    visibility = ["//src/sys:__pkg__"],
-)
-
 fx_packaged_binary(
     name = "gunit_packaged_bin",
     binary = "//src/sys/test_runners/gtest:gunit_bin",

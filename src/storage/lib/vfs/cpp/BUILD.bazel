@@ -10,15 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":fs-connection-test-pkg",
-        ":fs-vnode-test-pkg",
-    ],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 cc_library(
     name = "vfs_headers",
     hdrs = [

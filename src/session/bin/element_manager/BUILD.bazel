@@ -24,12 +24,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":element_manager_tests"],
-    visibility = ["//src/session:__pkg__"],
-)
-
 fidl_library(
     name = "fuchsia.element.manager.persistence",
     srcs = ["fidl/persistence.fidl"],

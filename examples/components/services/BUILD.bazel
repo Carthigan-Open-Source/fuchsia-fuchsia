@@ -12,15 +12,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":service-examples-cpp_test",
-        ":service-examples-rust_test",
-    ],
-    visibility = ["//examples:__pkg__"],
-)
-
 fx_component_manifest(
     name = "service-examples-component_manifest",
     testonly = True,

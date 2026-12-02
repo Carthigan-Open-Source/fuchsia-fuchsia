@@ -20,17 +20,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Aggregated into //src/ui:target_tests.
-test_suite(
-    name = "tests",
-    tests = [
-        ":keyboard_test",
-        ":keyboard_test_parallel",
-        ":text_manager_test",
-    ],
-    visibility = ["//src/ui:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/570694755): Verify whether bin should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 rustc_binary(
     name = "bin",

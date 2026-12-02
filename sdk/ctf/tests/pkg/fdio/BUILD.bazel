@@ -615,7 +615,7 @@ fx_package(
     ],
 )
 
-# Not in //sdk:target_tests: the `#!resolve` cases need fdio-spawn-tests
+# Excluded from //sdk:bazel_tests: the `#!resolve` cases need fdio-spawn-tests
 # to be resolvable by its absolute URL, which only the CTF builders
 # provide. Those builders run the GN copy of this test.
 fx_test(

@@ -116,14 +116,3 @@ host_rustc_test(
     data = [":panic_trigger_as_test_data"],
     edition = "2024",
 )
-
-# This does not include all tests defined in this file. See https://fxbug.dev/538734115.
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":backtrace_test",
-        ":bin_test",
-        ":lib_test",
-    ],
-    visibility = ["//visibility:public"],
-)

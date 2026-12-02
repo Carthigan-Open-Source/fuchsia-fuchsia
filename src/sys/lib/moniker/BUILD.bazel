@@ -10,12 +10,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":moniker-tests"],
-    visibility = ["//src/sys:__pkg__"],
-)
-
 rustc_library(
     name = "moniker",
     srcs = [

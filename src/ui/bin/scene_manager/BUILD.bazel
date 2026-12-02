@@ -27,13 +27,6 @@ load("//src/lib/dso:fuchsia_dso.bzl", "fuchsia_rust_dso")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Aggregated into //src/ui:target_tests.
-test_suite(
-    name = "tests",
-    tests = [":scene_manager_tests_test"],
-    visibility = ["//src/ui:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     srcs = [

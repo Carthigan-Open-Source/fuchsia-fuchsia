@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
 import("//build/python/python_host_test.gni")
 import("//build/python/python_library.gni")
 import("//build/testing/python_build_time_tests.gni")
@@ -242,35 +241,6 @@ if (is_host) {
   }
 }
 
-bazel_test_suite("bazel_tests") {
-  # TODO(https://fxbug.dev/585649932): Delete this bazel_test_suite() and the GN
-  # deps on it. `host_tests` is deprecated in favor of `tests`, and the `tests`
-  # pattern of a bazel_test_suite() in a parent directory already finds every
-  # test it runs. Until then, don't add new tests to it or to the Bazel
-  # test_suite()s it lists, but do update or remove its entries if you rename or
-  # delete one of those tests.
-  host_tests = [
-    "//build/bazel/scripts:bazel_action_file_copy_utils_test",
-    "//build/bazel/scripts:bazel_build_args_test",
-    "//build/bazel/scripts:bazel_build_events_test",
-    "//build/bazel/scripts:bazel_build_flags_test",
-    "//build/bazel/scripts:bazel_compdb_utils_test",
-    "//build/bazel/scripts:bazel_invocation_test",
-    "//build/bazel/scripts:bazel_label_mapper_test",
-    "//build/bazel/scripts:bazel_repository_utils_test",
-    "//build/bazel/scripts:bazel_rust_analyzer_utils_test",
-    "//build/bazel/scripts:bazel_source_path_mapper_test",
-    "//build/bazel/scripts:compile_fx_python_stdlib_zip_test",
-    "//build/bazel/scripts:fetch_cipd_prebuilt_test",
-    "//build/bazel/scripts:generate_fx_host_tool_test",
-    "//build/bazel/scripts:generate_host_test_wrapper_test",
-    "//build/bazel/scripts:runfiles_utils_test",
-    "//build/bazel/scripts:stdio_redirection_test",
-    "//build/bazel/scripts:update_no_workspace_bazel_vendor_dir_test",
-    "//build/bazel/scripts:workspace_utils_test",
-  ]
-}
-
 group("tests") {
   testonly = true
   deps = [
@@ -278,7 +248,6 @@ group("tests") {
     ":bazel_besproxy_wrap_test($host_toolchain)",
     ":bazel_ninja_delayed_actions_test($host_toolchain)",
     ":bazel_test_packages_test($host_toolchain)",
-    ":bazel_tests",
     ":bazel_tests_utils_test($host_toolchain)",
     ":build_utils_test($host_toolchain)",
     ":compute_content_hash_test($host_toolchain)",

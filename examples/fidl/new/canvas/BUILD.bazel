@@ -14,13 +14,3 @@ filegroup(
     ],
     visibility = ["//examples/fidl/new:__pkg__"],
 )
-
-test_suite(
-    name = "hermetic_tests",
-    tests = [
-        "//examples/fidl/new/canvas/add_line_metered:hermetic_tests",
-        "//examples/fidl/new/canvas/baseline:hermetic_tests",
-        "//examples/fidl/new/canvas/client_requested_draw:hermetic_tests",
-    ],
-    visibility = ["//examples/fidl/new:__pkg__"],
-)

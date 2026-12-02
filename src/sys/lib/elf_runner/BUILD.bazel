@@ -18,12 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":elf_runner_tests"],
-    visibility = ["//src/sys:__pkg__"],
-)
-
 rustc_library(
     name = "elf_runner",
     srcs = [

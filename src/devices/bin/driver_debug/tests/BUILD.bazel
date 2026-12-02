@@ -10,12 +10,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":driver_debug_integration_tests"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 rustc_test(
     name = "driver_debug_integration_test",
     srcs = [

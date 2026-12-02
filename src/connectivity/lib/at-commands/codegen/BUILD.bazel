@@ -9,12 +9,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/connectivity:__pkg__"],
-)
-
 # Common code for codegen binary and tests
 rustc_library(
     name = "codegen_lib",

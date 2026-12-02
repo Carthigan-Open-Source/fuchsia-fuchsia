@@ -9,18 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":vfs-tests"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":vfs_host_host_test"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 _SRCS = [
     "src/common.rs",
     "src/directory.rs",

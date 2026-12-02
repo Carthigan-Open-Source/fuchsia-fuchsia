@@ -11,21 +11,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":fuchsia-rcu-atomic-tests-pkg",
-        ":fuchsia-rcu-tests",
-    ],
-    visibility = ["//src/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":fuchsia-rcu-traits_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 _COMMON_SRCS = [
     "src/atomic_stack.rs",
     "src/lib.rs",

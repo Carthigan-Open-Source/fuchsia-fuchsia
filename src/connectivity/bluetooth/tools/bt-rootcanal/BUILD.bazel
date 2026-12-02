@@ -21,12 +21,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":bt-rootcanal-unittests"],
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
-)
-
 exports_files(
     ["meta/bt-rootcanal.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],

@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":system-update-checker-integration-tests"],
-    visibility = ["//src/sys/pkg:__pkg__"],
-)
-
 rustc_test(
     name = "driver",
     srcs = ["src/lib.rs"],

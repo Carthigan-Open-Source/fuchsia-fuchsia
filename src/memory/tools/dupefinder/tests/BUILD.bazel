@@ -9,12 +9,6 @@ load("//build/bazel/rules/testing:golden_test.bzl", "golden_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":dupefinder_html_goldens_test"],
-    visibility = ["//src/memory/tools:__pkg__"],
-)
-
 # LINT.IfChange(golden_tests)
 # bazel2gn does not translate golden_test(). GN keeps golden_files("dupefinder_html_goldens") above the sentinel.
 # @bazel2gn:skip

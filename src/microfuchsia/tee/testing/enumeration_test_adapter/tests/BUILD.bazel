@@ -23,12 +23,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":enumeration-integration-test"],
-    visibility = ["//src/microfuchsia:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "example_test",
     srcs = ["example_test_main.cc"],

@@ -10,12 +10,6 @@ package(
     default_applicable_licenses = ["//:license"],
 )
 
-test_suite(
-    name = "tests",
-    tests = [":starnix_features-tests"],
-    visibility = ["//src/starnix/lib:__pkg__"],
-)
-
 rustc_library(
     name = "starnix_features",
     srcs = ["src/lib.rs"],

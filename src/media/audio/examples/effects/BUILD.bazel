@@ -13,12 +13,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":audio_effects_example_tests"],
-    visibility = ["//src/media:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/570694755): Verify whether headers should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 fx_cc_library(
     name = "headers",

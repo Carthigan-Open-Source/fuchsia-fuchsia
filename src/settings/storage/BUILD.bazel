@@ -12,12 +12,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/settings:__pkg__"],
-)
-
 fidl_library(
     name = "test.storage",
     testonly = True,

@@ -21,12 +21,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":inspect-example-rust-tests"],
-    visibility = ["//examples:__pkg__"],
-)
-
 rustc_binary(
     name = "server_bin",
     srcs = ["src/echo_server.rs"],

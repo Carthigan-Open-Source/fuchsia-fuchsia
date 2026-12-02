@@ -17,16 +17,3 @@ filegroup(
     ],
     visibility = ["//examples/fidl/new:__pkg__"],
 )
-
-test_suite(
-    name = "hermetic_tests",
-    tests = [
-        "//examples/fidl/new/key_value_store/add_iterator:hermetic_tests",
-        "//examples/fidl/new/key_value_store/add_read_item:hermetic_tests",
-        "//examples/fidl/new/key_value_store/baseline:hermetic_tests",
-        "//examples/fidl/new/key_value_store/support_exports:hermetic_tests",
-        "//examples/fidl/new/key_value_store/support_trees:hermetic_tests",
-        "//examples/fidl/new/key_value_store/use_generic_values:hermetic_tests",
-    ],
-    visibility = ["//examples/fidl/new:__pkg__"],
-)

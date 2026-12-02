@@ -7,34 +7,6 @@ load("//build/bazel/rules/host_tests:host_shac_test.bzl", "host_shac_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Tests run by `shac test`, as opposed to the Python tests in BUILD.gn.
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":bazel2gn_test",
-        ":bazel_migration_test",
-        ":bazel_migration_test_parity_test",
-        ":bazel_test",
-        ":bug_urls_test",
-        ":cml_test",
-        ":commit_msg_test",
-        ":confusing_characters_test",
-        ":dml_test",
-        ":docs_test",
-        ":fidl_test",
-        ":fx_host_tools_test",
-        ":gn_test",
-        ":keep_sorted_test",
-        ":mirror_blocklists_test",
-        ":prebuilts_test",
-        ":python_test",
-        ":skills_test",
-        ":starlark_test",
-        ":underscore_vs_dash_test",
-    ],
-    visibility = ["//scripts:__pkg__"],
-)
-
 host_shac_test(
     name = "bazel2gn_test",
     src = "bazel2gn_test.star",

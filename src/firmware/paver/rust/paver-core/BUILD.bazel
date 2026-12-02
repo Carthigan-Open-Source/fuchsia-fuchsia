@@ -11,14 +11,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":paver-core-tests",
-    ],
-    visibility = ["//src/firmware:__pkg__"],
-)
-
 rustc_library(
     name = "paver-core",
     srcs = [

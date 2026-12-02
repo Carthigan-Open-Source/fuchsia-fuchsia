@@ -7,15 +7,6 @@ load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":ffx_setui_privacy_args_test",
-        ":ffx_setui_privacy_test",
-    ],
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 ffx_plugin(
     name = "ffx_setui_privacy",
     srcs = ["src/lib.rs"],

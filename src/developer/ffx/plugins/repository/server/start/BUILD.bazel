@@ -76,8 +76,8 @@ ffx_plugin(
 # ./test_data/ffx_lib_pkg/empty-repo/{keys,repository} from disk at runtime
 # (EMPTY_REPO_PATH in //src/sys/pkg/lib/fuchsia-repo/src/test_utils.rs), and
 # //src/sys/pkg/lib/fuchsia-repo does not bundle those files. bazel2gn cannot
-# translate `test_data`, so this test is marked @bazel2gn:skip and wired into
-# //src/developer/ffx:tests in Bazel.
+# translate `test_data`, so this test is marked @bazel2gn:skip and is only run
+# in Bazel.
 # @bazel2gn:skip
 host_rustc_test(
     name = "ffx_repository_server_start_test",

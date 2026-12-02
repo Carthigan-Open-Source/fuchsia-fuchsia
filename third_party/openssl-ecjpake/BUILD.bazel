@@ -12,11 +12,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":openssl-ecjpake_tests"],
-)
-
 # LINT.IfChange(openssl-ecjpake_warnings)
 # Suppress warnings in upstream code that are triggered by Fuchsia compilation
 # flags.

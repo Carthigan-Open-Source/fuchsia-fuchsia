@@ -9,18 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fit-promise-test-pkg"],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":fit-promise-tests_host_test"],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
 # TODO: Convert these to zxtest and move them into the test above.
 fx_cc_test_binary(
     name = "fit-promise-tests",

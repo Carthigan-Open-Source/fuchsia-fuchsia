@@ -18,12 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":component-manager-stress-tests-short_test"],
-    visibility = ["//src/sys/component_manager:__pkg__"],
-)
-
 rustc_binary(
     name = "unreliable_echo_server_bin",
     testonly = True,

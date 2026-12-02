@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":watchdog-unittest"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 fx_cc_library(
     name = "watchdog",
     srcs = ["watchdog.cc"],

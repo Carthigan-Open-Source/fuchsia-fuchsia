@@ -9,12 +9,6 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files"
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":shush_test"],
-    visibility = ["//tools:__pkg__"],
-)
-
 _DEPS = [
     "//third_party/rust_crates/vendor:anyhow",
     "//third_party/rust_crates/vendor:argh",

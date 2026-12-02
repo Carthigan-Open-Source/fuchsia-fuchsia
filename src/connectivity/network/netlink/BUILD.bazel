@@ -18,15 +18,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":netlink-lib-test-no-err-logs",
-        ":netlink-lib-test-with-err-logs",
-    ],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 rustc_library(
     name = "netlink",
     srcs = [

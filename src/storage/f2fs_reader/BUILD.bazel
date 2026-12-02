@@ -11,12 +11,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":f2fs-reader-tests"],
-    visibility = ["//src/storage:__pkg__"],
-)
-
 rustc_library(
     name = "f2fs_reader",
     srcs = [

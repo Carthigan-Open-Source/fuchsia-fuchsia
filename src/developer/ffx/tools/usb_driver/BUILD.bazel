@@ -9,12 +9,6 @@ load("//src/developer/ffx/build:ffx_tool.bzl", "ffx_tool")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":ffx_usb_host_driver_lib_test"],
-    visibility = ["//src/developer/ffx:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     srcs = ["src/lib.rs"],

@@ -14,12 +14,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":selectors-test"],
-    visibility = ["//src/lib/diagnostics:__pkg__"],
-)
-
 rustc_library(
     name = "selectors",
     srcs = [

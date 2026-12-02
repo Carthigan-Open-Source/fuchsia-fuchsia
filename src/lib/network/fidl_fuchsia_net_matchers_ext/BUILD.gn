@@ -2,27 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
-bazel_test_suite("bazel_tests") {
-  tests = [ "//src/lib/network/fidl_fuchsia_net_matchers_ext/..." ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
-  # They're deprecated in favor of `tests`, which already finds every test they
-  # run. Until they're deleted, don't add new tests to them or to the Bazel
-  # test_suite()s they list, but do update or remove their entries if you rename
-  # or delete one of those tests.
-  target_tests = [
-    "//src/lib/network/fidl_fuchsia_net_matchers_ext:fidl-fuchsia-net-matchers-ext-fdomain-tests",
-    "//src/lib/network/fidl_fuchsia_net_matchers_ext:fidl-fuchsia-net-matchers-ext-tests",
-  ]
-  host_tests = [ "//src/lib/network/fidl_fuchsia_net_matchers_ext:fidl_fuchsia_net_matchers_ext_fdomain_host_test" ]
-}
-
 group("tests") {
   testonly = true
   public_deps = [
-    ":bazel_tests",
     ":fidl-fuchsia-net-matchers-ext-fdomain-tests",
     ":fidl-fuchsia-net-matchers-ext-tests",
     ":fidl_fuchsia_net_matchers_ext_fdomain_test($host_toolchain)",

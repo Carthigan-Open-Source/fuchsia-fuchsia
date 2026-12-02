@@ -27,11 +27,3 @@ fx_package(
         "//examples/fidl/rust_next/services/server:echo-server",
     ],
 )
-
-test_suite(
-    name = "hermetic_tests",
-    tests = [
-        "//examples/fidl/rust_next/services/server:echo-server-rust-next-unittests",
-    ],
-    visibility = ["//examples/fidl:__pkg__"],
-)

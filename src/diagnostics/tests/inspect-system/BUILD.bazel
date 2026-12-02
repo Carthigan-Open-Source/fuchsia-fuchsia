@@ -22,15 +22,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":inspect-system-tests",
-        ":unittests",
-    ],
-    visibility = ["//src/diagnostics:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     srcs = [

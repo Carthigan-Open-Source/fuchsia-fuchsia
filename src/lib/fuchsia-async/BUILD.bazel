@@ -8,12 +8,6 @@ load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":fuchsia-async_host_test"],
-    visibility = ["//src/lib:__pkg__"],
-)
-
 rustc_library(
     name = "fuchsia-async",
     srcs = [

@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:golden_test.bzl", "golden_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":check_golden"],
-    visibility = ["//src/starnix:__pkg__"],
-)
-
 rustc_binary(
     name = "kgsl_codegen",
     testonly = True,

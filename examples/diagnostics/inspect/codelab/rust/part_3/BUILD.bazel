@@ -27,15 +27,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":part_3_integration_test",
-        ":part_3_unittest",
-    ],
-    visibility = ["//examples/diagnostics/inspect/codelab/rust:__pkg__"],
-)
-
 rustc_binary(
     name = "bin",
     srcs = [

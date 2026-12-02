@@ -44,22 +44,16 @@ group("tests") {
     "//sdk/lib/diagnostics:tests",
     "//sdk/lib/inspect:tests",
     "//sdk/lib/syslog:tests",
+    "//src/developer/ffx:bazel_inspect_tests",
     "//src/developer/ffx/plugins/log:tests($host_toolchain)",
+    "//src/developer/ffx/tools:bazel_triage_tests",
     "//src/lib/diagnostics:tests",
   ]
 }
 
-# Diagnostics tests defined in Bazel. See //src/diagnostics/BUILD.bazel.
+# Diagnostics tests defined in Bazel.
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/diagnostics/..." ]
-
-  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
-  # They're deprecated in favor of `tests`, which already finds every test they
-  # run. Until they're deleted, don't add new tests to them or to the Bazel
-  # test_suite()s they list, but do update or remove their entries if you rename
-  # or delete one of those tests.
-  host_tests = [ "//src/diagnostics:host_tests" ]
-  target_tests = [ "//src/diagnostics:target_tests" ]
 }
 
 group("benchmarks") {

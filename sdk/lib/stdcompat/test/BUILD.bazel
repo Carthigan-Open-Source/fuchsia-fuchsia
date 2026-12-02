@@ -12,24 +12,6 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":stdcompat-tests"],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":stdcompat-17-unit-test_host_test",
-        ":stdcompat-20-unit-test_host_test",
-        ":stdcompat-23-unit-test_host_test",
-        ":stdcompat-polyfills-no-inline-variables-unit-test_host_test",
-        ":stdcompat-polyfills-unit-test_host_test",
-    ],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
 STDCOMPAT_TEST_SOURCES = [
     "algorithm_test.cc",
     "array_test.cc",

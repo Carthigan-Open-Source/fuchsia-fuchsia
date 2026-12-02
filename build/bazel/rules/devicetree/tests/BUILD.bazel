@@ -27,15 +27,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# Tests that run on host via `fx bazel test --config=host`.
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":devicetree_host_test",
-    ],
-    visibility = ["//build/bazel/rules/tests:__pkg__"],
-)
-
 # Analysis tests built in host configuration by //build/bazel/rules/tests:quick_tests.
 test_suite(
     name = "analysis_tests",

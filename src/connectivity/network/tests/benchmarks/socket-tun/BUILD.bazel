@@ -15,12 +15,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":tun-socket-benchmarks-tests-netstack3_test"],
-    visibility = ["//src/connectivity/network:__pkg__"],
-)
-
 rustc_binary(
     name = "tun_socket_benchmarks",
     testonly = True,

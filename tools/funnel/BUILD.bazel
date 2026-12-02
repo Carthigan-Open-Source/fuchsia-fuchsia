@@ -8,12 +8,6 @@ load("//build/bazel/rules/idk:idk_host_tool.bzl", "idk_rustc_binary_host_tool")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":funnel_bin_test"],
-    visibility = ["//tools:__pkg__"],
-)
-
 idk_rustc_binary_host_tool(
     name = "funnel",
     srcs = [

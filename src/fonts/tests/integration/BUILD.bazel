@@ -20,12 +20,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":font_provider_integration_tests_test"],
-    visibility = ["//src/fonts:__pkg__"],
-)
-
 # Integration tests without a `main()` function.
 rustc_test(
     name = "font_provider_integration_tests_bin",

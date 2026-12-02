@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
 import("//build/components.gni")
 import("//build/dist/resource.gni")
 import("//build/rust/rustc_test.gni")
@@ -200,20 +199,9 @@ resource("factory_store_providers_tests_config") {
   outputs = [ "data/{{source_file_part}}" ]
 }
 
-bazel_test_suite("bazel_tests") {
-  # TODO(https://fxbug.dev/585649932): Delete this bazel_test_suite() and the GN
-  # deps on it. `target_tests` is deprecated in favor of `tests`, and the
-  # `tests` pattern of a bazel_test_suite() in a parent directory already finds
-  # every test it runs. Until then, don't add new tests to it or to the Bazel
-  # test_suite()s it lists, but do update or remove its entries if you rename or
-  # delete one of those tests.
-  target_tests = [ "//src/factory/factory_store_providers:factory_store_providers_tests_no_errors" ]
-}
-
 group("tests") {
   testonly = true
   deps = [
-    ":bazel_tests",
     ":factory_store_providers_corruption_tests",
     ":factory_store_providers_tests",
     ":factory_store_providers_tests_no_errors_package",

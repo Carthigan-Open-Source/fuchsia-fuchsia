@@ -86,12 +86,3 @@ host_py_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__pkg__"],
 )
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":cmc_lib_test",
-        ":fx_cmc_test",
-    ],
-    visibility = ["//tools:__pkg__"],
-)

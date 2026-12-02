@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":openthread-rust-tests"],
-    visibility = ["//src/connectivity/lowpan:__pkg__"],
-)
-
 # lib-ot-core is C++, so GN targets linking it with rustc need
 # //build/config/fuchsia:dynamic_cpp_standard_library; Bazel's C++ toolchain
 # links libc++ automatically via link_deps.

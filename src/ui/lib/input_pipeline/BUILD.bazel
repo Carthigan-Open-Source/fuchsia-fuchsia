@@ -11,13 +11,6 @@ load("//third_party/cobalt:metrics_registry.bzl", "metrics_registry")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Aggregated into //src/ui:target_tests.
-test_suite(
-    name = "tests",
-    tests = [":input_pipeline_lib_tests"],
-    visibility = ["//src/ui:__pkg__"],
-)
-
 metrics_registry(
     name = "metrics_registry",
     generate_rust = True,

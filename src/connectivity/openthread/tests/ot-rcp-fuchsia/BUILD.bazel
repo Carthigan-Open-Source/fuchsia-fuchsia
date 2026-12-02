@@ -20,15 +20,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":ot-rcp-fuchsia-platform-unittests",
-        ":ot-rcp-fuchsia-spinel-device-server-unittests",
-    ],
-    visibility = ["//src/connectivity/openthread:__pkg__"],
-)
-
 # Header-only view of the RCP's host-facing contract (EUI-64 base, max frame
 # size, flow-control defaults), for code that needs the constants without
 # linking :platform or :rcp-lib (which pull in otPlat* symbols and the

@@ -22,18 +22,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":logging-cpp-tests-test"],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":logging_cpp_unittests_host_test"],
-    visibility = ["//sdk/lib:__pkg__"],
-)
-
 # `deps` need to be defined before `fuchsia_deps` for bazel2gn to work properly, so tell buildifier
 # to leave this target alone.
 #

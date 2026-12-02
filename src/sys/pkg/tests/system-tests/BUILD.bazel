@@ -66,16 +66,6 @@ filegroup(
     ],
 )
 
-test_suite(
-    name = "system_tests",
-    tags = ["manual"],
-    tests = [
-        "//src/sys/pkg/tests/system-tests/reboot_test:system_tests_reboot",
-        "//src/sys/pkg/tests/system-tests/recovery_test:system_tests_recovery",
-        "//src/sys/pkg/tests/system-tests/upgrade_test:system_tests_upgrade",
-    ],
-)
-
 system_test_reboot_suite(
     name = "workstation-release-reboot",
     timeout = "10m",

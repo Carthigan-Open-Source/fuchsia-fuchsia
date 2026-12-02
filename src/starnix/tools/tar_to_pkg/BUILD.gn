@@ -14,7 +14,7 @@ if (is_host) {
 group("tests") {
   testonly = true
 
-  # NOTE: tar_img_extract_test is wired via //src/starnix:host_tests.
+  # NOTE: tar_img_extract_test is only run in Bazel.
   # tar_to_pkg_bin does not have any test yet. By listing it here, we
   # can at least verify that it compiles in CQ.
   deps = [ ":tar_to_pkg_bin($host_toolchain)" ]

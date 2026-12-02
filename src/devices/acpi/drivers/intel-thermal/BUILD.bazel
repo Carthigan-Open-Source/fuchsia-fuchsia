@@ -14,12 +14,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":intel-thermal-tests"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 dml_outputs(
     name = "intel-thermal-dml",
     dml = "meta/intel-thermal.dml",

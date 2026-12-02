@@ -25,12 +25,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fdomain-uart-driver-tests"],
-    visibility = ["//src/developer:__pkg__"],
-)
-
 rustc_library(
     name = "lib",
     srcs = [
