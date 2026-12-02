@@ -8,6 +8,7 @@
 #include <lib/sync/cpp/completion.h>
 
 #include <algorithm>
+#include <limits>
 
 #include <gtest/gtest.h>
 
@@ -7267,6 +7268,121 @@ TEST_F(Dwc3EndpointsTestBase, PendingStallAndCancelCallbacksAbortOnDisableOrBusR
   completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
   EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_F(Dwc3EndpointsTestBase, QueueRequestsValidationRejectsInlineDataAndOverflow) {
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  // Batch an inline Buffer::Data request (ZX_ERR_NOT_SUPPORTED) and an OUT request whose region
+  // sizes overflow size_t into an MPS-aligned sum (ZX_ERR_INVALID_ARGS) in a single QueueRequests
+  // call.
+  std::vector<frequest::Request> reqs;
+  {
+    frequest::BufferRegion region;
+    region.buffer(frequest::Buffer::WithData(std::vector<uint8_t>(512, 0xAB)));
+    region.offset(0);
+    region.size(512);
+
+    std::vector<frequest::BufferRegion> regions;
+    regions.push_back(std::move(region));
+
+    frequest::Request req;
+    req.data(std::move(regions));
+    req.defer_completion(false);
+    req.information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo{}));
+    reqs.push_back(std::move(req));
+  }
+  {
+    frequest::BufferRegion r1;
+    r1.buffer(frequest::Buffer::WithVmoId(1));
+    r1.offset(0);
+    r1.size(std::numeric_limits<size_t>::max() - 511);
+
+    frequest::BufferRegion r2;
+    r2.buffer(frequest::Buffer::WithVmoId(1));
+    r2.offset(0);
+    r2.size(1024);
+
+    std::vector<frequest::BufferRegion> regions;
+    regions.push_back(std::move(r1));
+    regions.push_back(std::move(r2));
+
+    frequest::Request req;
+    req.data(std::move(regions));
+    req.defer_completion(false);
+    req.information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo{}));
+    reqs.push_back(std::move(req));
+  }
+
+  ASSERT_TRUE(ep_client_->QueueRequests({std::move(reqs)}).is_ok());
+
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(2);
+  ASSERT_EQ(completions.size(), 2u);
+  EXPECT_EQ(completions[0].status, ZX_ERR_NOT_SUPPORTED);
+  EXPECT_EQ(completions[1].status, ZX_ERR_INVALID_ARGS);
+}
+
+// Verifies that a Bulk OUT request at a non-MPS-aligned offset crossing a page boundary
+// (splitting into 3996B + 100B physical segments whose total is MPS-aligned) succeeds.
+TEST_P(Dwc3EndpointsTest, BulkOutUnalignedOffsetCrossPageSucceeds) {
+  const bool enqueue_many = GetParam();
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 8192);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 100, 4096, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num,
+               enqueue_many ? TransferState::kStartingOngoing : TransferState::kStartingSingle);
+  WaitForActiveCount(ep_num, 1u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.fifo.GetActiveCount(), 2u);
+
+    const std::vector<dwc3_trb_t> trbs = uep.fifo.Read(2);
+    ASSERT_EQ(trbs.size(), 2u);
+    EXPECT_TRUE(trbs[0].control & TRB_HWO);
+    EXPECT_TRUE(trbs[0].control & TRB_CHN);
+    EXPECT_FALSE(trbs[0].control & TRB_IOC);
+    EXPECT_EQ(TRB_BUFSIZ(trbs[0].status), 3996u);
+
+    EXPECT_TRUE(trbs[1].control & TRB_HWO);
+    EXPECT_FALSE(trbs[1].control & TRB_CHN);
+    EXPECT_TRUE(trbs[1].control & TRB_IOC);
+    EXPECT_EQ(TRB_BUFSIZ(trbs[1].status), 100u);
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    if (enqueue_many) {
+      TriggerEpTransferInProgress(drv, ep_num);
+    } else {
+      TriggerEpTransferComplete(drv, ep_num);
+    }
+  });
+
+  if (enqueue_many) {
+    WaitForActiveCount(ep_num, 0u);
+  } else {
+    WaitForState(ep_num, TransferState::kIdle);
+  }
+
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_OK(completions[0].status);
+  EXPECT_EQ(completions[0].transfer_size, 4096UL);
 }
 
 namespace {
