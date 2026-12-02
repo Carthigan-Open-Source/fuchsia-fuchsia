@@ -67,10 +67,13 @@ static_library("ipc") {
     "records.h",
     "unwinder_support.h",
   ]
-  deps = [
-    "//src/developer/debug/shared",
-    "//zircon/system/public",
-  ]
+  deps = []
+  deps += [ "//src/developer/debug/shared" ]
+  if (is_fuchsia) {
+    deps += []
+  } else {
+    deps += [ "//zircon/system/public" ]
+  }
   visibility = [ "*" ]
   public_deps = [
     "//src/lib/fxl",

@@ -34,10 +34,12 @@ fx_cc_library(
     public_configs = ["//src/lib/llvm:LLVMHeader_config"],
     visibility = ["//visibility:public"],
     deps = [
-        "//zircon/system/public",
         "//zircon/system/ulib/fbl",
-        "@prebuilt_llvm//:llvm_includes",
-    ],  # @bazel2gn:raw_overwrite:[ "//zircon/system/public", "//zircon/system/ulib/fbl" ]
+        "@prebuilt_llvm//:llvm_includes",  # @bazel2gn:skip
+    ] + select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["//zircon/system/public"],
+    }),
 )
 
 host_test_data_files(

@@ -51,8 +51,10 @@ cc_library(
     ],
     implementation_deps = [
         "//src/developer/debug/shared",
-        "//zircon/system/public",
-    ],
+    ] + select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["//zircon/system/public"],
+    }),
     visibility = ["//visibility:public"],
     deps = [
         "//src/lib/fxl",

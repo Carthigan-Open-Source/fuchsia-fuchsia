@@ -96,10 +96,13 @@ static_library("elflib") {
   public = [ "elflib.h" ]
   public_configs = [ "//src/lib/llvm:LLVMHeader_config" ]
   visibility = [ "*" ]
-  public_deps = [
-    "//zircon/system/public",
-    "//zircon/system/ulib/fbl",
-  ]
+  public_deps = []
+  public_deps += [ "//zircon/system/ulib/fbl" ]
+  if (is_fuchsia) {
+    public_deps += []
+  } else {
+    public_deps += [ "//zircon/system/public" ]
+  }
 }
 if (is_fuchsia) {
   resource("test_data") {
