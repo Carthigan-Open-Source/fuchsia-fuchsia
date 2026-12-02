@@ -27,8 +27,6 @@
 #include <thread>
 
 #include <ddktl/device.h>
-#include <ddktl/fidl.h>
-#include <ddktl/protocol/empty-protocol.h>
 #include <fbl/intrusive_double_list.h>
 #include <fbl/mutex.h>
 
@@ -118,11 +116,10 @@ class OpteeControllerBase {
 };
 
 class OpteeController;
-using DeviceType =
-    ddk::Device<OpteeController, ddk::Messageable<fuchsia_hardware_tee::DeviceConnector>::Mixin,
-                ddk::Suspendable, ddk::Unbindable>;
+using DeviceType = ddk::Device<OpteeController, ddk::Suspendable, ddk::Unbindable>;
 class OpteeController : public OpteeControllerBase,
                         public DeviceType,
+                        public fidl::WireServer<fuchsia_hardware_tee::DeviceConnector>,
                         public fidl::WireServer<fuchsia_tee::DeviceInfo> {
  public:
   explicit OpteeController(zx_device_t* parent)

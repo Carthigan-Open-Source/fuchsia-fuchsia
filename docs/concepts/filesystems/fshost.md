@@ -170,8 +170,7 @@ on a non-Fxfs data filesystem.
 
 `fshost` opts into Component Manager stop notifications
 (`lifecycle: { stop_event: "notify" }`) and uses capability dependency edges
-(`fs-collection.shutdown-order` and `dev-topological`, also used for
-`/dev/class/tee` key queries) to enforce shutdown order:
+(`fs-collection.shutdown-order` and `bootstrap.devfs`) to enforce shutdown order:
 
 1. Component Manager stops components running out of filesystems first.
 2. `fshost` stops accepting new export connections, then cleanly unmounts and

@@ -55,7 +55,6 @@ constexpr std::string_view kServiceDirectoryPath("/svc/");
 
 // Presently only used by clients that need to connect before the service is available / don't need
 // the TEE to be able to use file services.
-constexpr std::string_view kTeeDevClass("/dev/class/tee/");
 constexpr std::string_view kTeeServicePath("/svc/fuchsia.hardware.tee.Service/");
 
 std::string GetApplicationServicePath(const fuchsia_tee::wire::Uuid& app_uuid) {
@@ -679,10 +678,10 @@ constexpr bool ShouldUseDeviceConnector(const TEEC_Context* context) {
 // Connects the client directly to the TEE Driver's DeviceConnector interface.
 //
 // This is a temporary measure to allow clients that come up before component services to still
-// access the TEE. This requires that the client has access to the TEE device class. Additionally,
-// the client's entire context will not have any filesystem support, so if the client opens a
-// session and sends a command to a trusted application that then needs persistent storage to
-// complete, the persistent storage request will be rejected by the driver.
+// access the TEE. This requires that the client has access to fuchsia.hardware.tee.Service.
+// Additionally, the client's entire context will not have any filesystem support, so if the client
+// opens a session and sends a command to a trusted application that then needs persistent storage
+// to complete, the persistent storage request will be rejected by the driver.
 zx_status_t ConnectToDeviceConnector(
     const char* tee_device,
     fidl::ClientEnd<fuchsia_hardware_tee::DeviceConnector>* device_connector) {
@@ -786,7 +785,7 @@ TEEC_Result TEEC_InitializeContext(const char* name, TEEC_Context* context) {
   auto name_view = std::string_view(name != nullptr ? name : "");
   fidl::ClientEnd<fuchsia_hardware_tee::DeviceConnector> maybe_device_connector;
 
-  if (name_view.starts_with(kTeeDevClass) || name_view.starts_with(kTeeServicePath)) {
+  if (name_view.starts_with(kTeeServicePath)) {
     if (zx_status_t status = ConnectToDeviceConnector(name, &maybe_device_connector);
         status != ZX_OK) {
       return TEEC_ERROR_COMMUNICATION;

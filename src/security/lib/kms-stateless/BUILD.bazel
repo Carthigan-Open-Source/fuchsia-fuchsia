@@ -11,22 +11,18 @@ fx_cc_library(
     srcs = ["kms-stateless.cc"],
     hdrs = ["kms-stateless.h"],
     implementation_deps = [
-        "//sdk/lib/device-watcher/cpp",
-        "//sdk/lib/fdio",
         "//src/security/lib/keysafe",
         "//src/security/lib/tee/tee-client-api:tee-client-api-import",  # @bazel2gn:path_overwrite://src/security/lib/tee/tee-client-api
-        "//src/storage/lib/ramdevice_client/cpp",
-        "//zircon/system/ulib/zx",
     ],
     visibility = [
         "//src/recovery/factory_reset:__pkg__",
         "//vendor/google:__subpackages__",
     ],
     deps = [
+        "//sdk/lib/fit",
         # On Fuchsia, //zircon/system/public would shadow the sysroot's
         # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
         "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
-        "//zircon/system/ulib/fbl",
     ],
     alwayslink = True,
 )

@@ -128,7 +128,7 @@ DDK_PROTOCOL_DEF(NNA,                     113,  "nna", PF_NOPUB)
 // Protocol definition at garnet/magma/src/magma_util/platform/zircon/zircon_platform_ioctl.h
 DDK_PROTOCOL_DEF(GPU,                     114, "gpu", 0)
 DDK_PROTOCOL_DEF(RTC,                     115, "rtc", 0)
-DDK_PROTOCOL_DEF(TEE,                     116, "tee", 0)
+// 116 was TEE
 // 117 was vsock
 DDK_PROTOCOL_DEF(SYSMEM,                  118, "sysmem", 0)
 DDK_PROTOCOL_DEF(MLG,                     119, "mlg", 0)

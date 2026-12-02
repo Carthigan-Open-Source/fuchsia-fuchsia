@@ -662,8 +662,7 @@ zx_status_t OpteeController::Bind() {
   status = DdkAdd(ddk::DeviceAddArgs(kDeviceName.data())
                       .set_flags(DEVICE_ADD_ALLOW_MULTI_COMPOSITE)
                       .set_fidl_service_offers(offers)
-                      .set_outgoing_dir(endpoints->client.TakeChannel())
-                      .set_proto_id(ZX_PROTOCOL_TEE));
+                      .set_outgoing_dir(endpoints->client.TakeChannel()));
   if (status != ZX_OK) {
     LOG(ERROR, "failed to add device");
     return status;

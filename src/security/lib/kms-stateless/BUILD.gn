@@ -31,12 +31,8 @@ source_set("kms-stateless") {
   sources = [ "kms-stateless.cc" ]
   public = [ "kms-stateless.h" ]
   deps = [
-    "//sdk/lib/device-watcher/cpp",
-    "//sdk/lib/fdio",
     "//src/security/lib/keysafe",
     "//src/security/lib/tee/tee-client-api",
-    "//src/storage/lib/ramdevice_client/cpp",
-    "//zircon/system/ulib/zx",
   ]
   visibility = [
     ":*",
@@ -44,7 +40,7 @@ source_set("kms-stateless") {
     "//vendor/google/*",
   ]
   public_deps = [
+    "//sdk/lib/fit",
     "//zircon/system/public",
-    "//zircon/system/ulib/fbl",
   ]
 }

@@ -105,9 +105,6 @@ const std::unordered_map<std::string_view, ServiceEntry> kClassNameToService = {
     {"skip-block",
      {ServiceEntry::kDevfsAndService, "fuchsia.hardware.skipblock.Service", "skipblock"}},
     {"spi", {ServiceEntry::kDevfsAndService, "fuchsia.hardware.spi.ControllerService", "device"}},
-    // Note: tee is being migrated directly to fuchsia.hardware.tee.Service,
-    // which the optee driver already advertises.
-    {"tee", {.state = ServiceEntry::kDevfs, .service_name = "", .member_name = ""}},
     {"temperature",
      {ServiceEntry::kDevfsAndService, "fuchsia.hardware.temperature.Service", "device"}},
     {"test", {ServiceEntry::kDevfs, "", ""}},

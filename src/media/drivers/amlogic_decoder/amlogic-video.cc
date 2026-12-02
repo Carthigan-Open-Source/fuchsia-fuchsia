@@ -973,7 +973,8 @@ zx_status_t AmlogicVideo::InitRegisters(zx_device_t* parent) {
   }
   clocks_[static_cast<int>(ClockType::kClkDos)].Bind(std::move(*clock_client));
 
-  // If tee is available as a fragment, we require that we can get ZX_PROTOCOL_TEE.  It'd be nice
+  // If tee is available as a fragment, we require that we can connect to
+  // fuchsia.hardware.tee.Service.  It'd be nice
   // if there were a less fragile way to detect this.  Passing in driver metadata for this doesn't
   // seem worthwhile so far.  There's no tee on vim2.
 
@@ -992,11 +993,11 @@ zx_status_t AmlogicVideo::InitRegisters(zx_device_t* parent) {
     tee_proto_client_.Bind(std::move(endpoints->client));
     // TODO(https://fxbug.dev/42115709): remove log spam once we're loading firmware via
     // video_firmware TA
-    LOG(INFO, "Got ZX_PROTOCOL_TEE");
+    LOG(INFO, "Got fuchsia.hardware.tee.Service");
   } else {
     // TODO(https://fxbug.dev/42115709): remove log spam once we're loading firmware via
     // video_firmware TA
-    LOG(INFO, "Skipped ZX_PROTOCOL_TEE");
+    LOG(INFO, "Skipped fuchsia.hardware.tee.Service");
   }
 
   static constexpr uint32_t kTrustedOsSmcIndex = 0;
