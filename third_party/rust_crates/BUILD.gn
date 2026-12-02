@@ -316,11 +316,11 @@ group("byteorder-1.5.0") {
 }
 
 group("bytes") {
-  public_deps = [ ":bytes-v1_12_1" ]
+  public_deps = [ ":bytes-v1_12_2" ]
 }
 
-group("bytes-1.12.1") {
-  public_deps = [ ":bytes-v1_12_1" ]
+group("bytes-1.12.2") {
+  public_deps = [ ":bytes-v1_12_2" ]
 }
 
 group("camino") {
@@ -5513,15 +5513,15 @@ rustc_library("byteorder-v1_5_0") {
   applicable_licenses = [ ":byteorder-v1_5_0.license" ]
 }
 
-license("bytes-v1_12_1.license") {
+license("bytes-v1_12_2.license") {
   public_package_name = "bytes"
-  license_files = [ "//third_party/rust_crates/vendor/bytes-1.12.1/LICENSE" ]
+  license_files = [ "//third_party/rust_crates/vendor/bytes-1.12.2/LICENSE" ]
 }
 
-rustc_library("bytes-v1_12_1") {
+rustc_library("bytes-v1_12_2") {
   crate_name = "bytes"
-  source_root = "//third_party/rust_crates/vendor/bytes-1.12.1/src/lib.rs"
-  output_name = "bytes-18bac68a006f496f"
+  source_root = "//third_party/rust_crates/vendor/bytes-1.12.2/src/lib.rs"
+  output_name = "bytes-f6a4b206f4b49d8f"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -5533,15 +5533,15 @@ rustc_library("bytes-v1_12_1") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=18bac68a006f496f",
-    "-Cextra-filename=-18bac68a006f496f",
+    "-Cmetadata=f6a4b206f4b49d8f",
+    "-Cextra-filename=-f6a4b206f4b49d8f",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":bytes-v1_12_1.license" ]
+  applicable_licenses = [ ":bytes-v1_12_2.license" ]
 }
 
 license("camino-v1_2_6.license") {
@@ -9688,7 +9688,7 @@ rustc_library("fuse3-v0_10_0") {
   deps += [ ":libc-v0_2_191" ]
   deps += [ ":trait-make-v0_1_0($host_toolchain)" ]
   deps += [ ":async-notify-v0_3_4" ]
-  deps += [ ":bytes-v1_12_1" ]
+  deps += [ ":bytes-v1_12_2" ]
   deps += [ ":futures-util-v0_3_34" ]
   deps += [ ":nix-v0_31_3" ]
   deps += [ ":slab-v0_4_12" ]
@@ -11340,7 +11340,7 @@ rustc_library("http-v1_5_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":bytes-v1_12_1" ]
+  deps += [ ":bytes-v1_12_2" ]
   deps += [ ":itoa-v1_0_19" ]
 
   rustenv = []
@@ -11373,7 +11373,7 @@ rustc_library("http-body-v1_1_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":bytes-v1_12_1" ]
+  deps += [ ":bytes-v1_12_2" ]
   deps += [ ":http-v1_5_0" ]
 
   rustenv = []
@@ -11406,7 +11406,7 @@ rustc_library("http-body-util-v0_1_5") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":bytes-v1_12_1" ]
+  deps += [ ":bytes-v1_12_2" ]
   deps += [ ":futures-core-v0_3_34" ]
   deps += [ ":http-body-v1_1_0" ]
   deps += [ ":http-v1_5_0" ]
@@ -11582,7 +11582,7 @@ rustc_library("hyper-v1_12_0") {
 
   deps = []
   deps += [ ":atomic-waker-v1_1_2" ]
-  deps += [ ":bytes-v1_12_1" ]
+  deps += [ ":bytes-v1_12_2" ]
   deps += [ ":futures-core-v0_3_34" ]
   deps += [ ":http-body-v1_1_0" ]
   deps += [ ":http-v1_5_0" ]
@@ -11675,7 +11675,7 @@ rustc_library("hyper-util-v0_1_21") {
 
   deps = []
   deps += [ ":libc-v0_2_191" ]
-  deps += [ ":bytes-v1_12_1" ]
+  deps += [ ":bytes-v1_12_2" ]
   deps += [ ":futures-channel-v0_3_34" ]
   deps += [ ":futures-util-v0_3_34" ]
   deps += [ ":http-body-v1_1_0" ]
@@ -14750,7 +14750,7 @@ rustc_library("omaha_client-v0_4_1") {
 
   deps = []
   deps += [ ":anyhow-v1_0_104" ]
-  deps += [ ":bytes-v1_12_1" ]
+  deps += [ ":bytes-v1_12_2" ]
   deps += [ ":chrono-v0_4_45" ]
   deps += [ ":ecdsa-v0_17_0" ]
   deps += [ ":elliptic-curve-v0_14_3" ]
@@ -16997,7 +16997,7 @@ rustc_library("prost-v0_14_6") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":bytes-v1_12_1" ]
+  deps += [ ":bytes-v1_12_2" ]
   deps += [ ":prost-derive-v0_14_6($host_toolchain)" ]
 
   rustenv = []
@@ -18466,7 +18466,7 @@ rustc_library("rkyv-v0_8_18") {
 
   deps = []
   deps += [ ":bytecheck-v0_8_3" ]
-  deps += [ ":bytes-v1_12_1" ]
+  deps += [ ":bytes-v1_12_2" ]
   deps += [ ":hashbrown-v0_17_1" ]
   deps += [ ":indexmap-v2_14_2" ]
   deps += [ ":munge-v0_4_7" ]
@@ -18493,7 +18493,7 @@ rustc_library("rkyv-v0_8_18") {
   ]
 
   aliased_deps = {
-    bytes_1 = ":bytes-v1_12_1.actual"
+    bytes_1 = ":bytes-v1_12_2.actual"
     indexmap_2 = ":indexmap-v2_14_2.actual"
     tinyvec_1 = ":tinyvec-v1_13_3.actual"
     uuid_1 = ":uuid-v1_29_3.actual"
@@ -23071,7 +23071,7 @@ rustc_library("tokio-v1_54_1") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":bytes-v1_12_1" ]
+  deps += [ ":bytes-v1_12_2" ]
   deps += [ ":mio-v1_2_5" ]
   deps += [ ":pin-project-lite-v0_2_17" ]
   deps += [ ":tokio-macros-v2_7_2($host_toolchain)" ]
@@ -23092,7 +23092,7 @@ rustc_library("tokio-v1_54_1") {
     deps += [ ":windows-sys-v0_61_2" ]
   }
   if (!(current_os == "fuchsia")) {
-    deps += [ ":bytes-v1_12_1" ]
+    deps += [ ":bytes-v1_12_2" ]
     deps += [ ":libc-v0_2_191" ]
     deps += [ ":memchr-v2_8_3" ]
     deps += [ ":mio-v1_2_5" ]

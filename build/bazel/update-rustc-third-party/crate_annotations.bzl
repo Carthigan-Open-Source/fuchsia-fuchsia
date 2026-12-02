@@ -534,7 +534,7 @@ CRATE_ANNOTATIONS = {
                     "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [
                         "//third_party/rust_crates/ask2patch/memchr",
                         "//third_party/rust_crates/forks/libc-0.2.191:libc",
-                        "//third_party/rust_crates/vendor/bytes-1.12.1:bytes",
+                        "//third_party/rust_crates/vendor/bytes-1.12.2:bytes",
                         "//third_party/rust_crates/vendor/mio-1.2.5:mio",
                         "//third_party/rust_crates/vendor/num_cpus-1.17.0:num_cpus",
                         "//third_party/rust_crates/vendor/signal-hook-registry-1.4.8:signal_hook_registry",
@@ -543,7 +543,7 @@ CRATE_ANNOTATIONS = {
                     "@rules_rust//rust/platform:aarch64-unknown-linux-gnu": [
                         "//third_party/rust_crates/ask2patch/memchr",
                         "//third_party/rust_crates/forks/libc-0.2.191:libc",
-                        "//third_party/rust_crates/vendor/bytes-1.12.1:bytes",
+                        "//third_party/rust_crates/vendor/bytes-1.12.2:bytes",
                         "//third_party/rust_crates/vendor/mio-1.2.5:mio",
                         "//third_party/rust_crates/vendor/num_cpus-1.17.0:num_cpus",
                         "//third_party/rust_crates/vendor/signal-hook-registry-1.4.8:signal_hook_registry",
