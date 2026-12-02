@@ -3040,7 +3040,7 @@ where
         self,
         core_ctx: &mut CC,
         bindings_ctx: &mut BC,
-        buffer: B,
+        mut buffer: B,
         max_fragment_len: Option<usize>,
     ) where
         B: BufferMut,
@@ -3057,6 +3057,11 @@ where
             parse_meta,
             frame_dst,
         } = self;
+
+        // Undo the parsing of the IP packet so `buffer` points at the start of
+        // the IP header both for forwarding and for any ICMP Packet Too Big
+        // error we may send.
+        buffer.undo_parse(parse_meta);
 
         let outbound_mtu = core_ctx.get_mtu(outbound_device);
         let marks = packet_meta.marks;
@@ -3124,7 +3129,7 @@ where
             src_ip.get(),
             dst_ip.get(),
             proto,
-            parse_meta,
+            parse_meta.header_len(),
             buffer,
             was_reassembled,
         );

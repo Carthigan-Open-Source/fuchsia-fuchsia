@@ -853,7 +853,8 @@ mod tests {
             let proto = packet.proto();
             let meta = packet.parse_metadata();
             drop(packet);
-            ForwardedPacket::new(src_addr, dst_addr, proto, meta, buffer, *reassembled)
+            buffer.undo_parse(meta);
+            ForwardedPacket::new(src_addr, dst_addr, proto, meta.header_len(), buffer, *reassembled)
         }
         fn check_fragment(
             &self,

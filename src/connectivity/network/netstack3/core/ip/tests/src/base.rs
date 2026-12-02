@@ -867,9 +867,10 @@ fn test_ipv6_fragmented_packet_with_dest_opts_unrecognized_option() {
 // Test that a forwarded atomic fragment has its Fragment header removed,
 // and that a Packet Too Big error is sent if the original atomic fragment
 // (including its Fragment header) does not fit in the outbound MTU.
-#[test_case(0; "fits")]
-#[test_case(4; "fits only without fragment header")]
-fn test_ipv6_forward_atomic_fragment(bytes_over_mtu: usize) {
+#[test_case(0, 0; "fits")]
+#[test_case(4, 0; "fits only without fragment header")]
+#[test_case(8, 1232; "header longer than body")]
+fn test_ipv6_forward_atomic_fragment(bytes_over_mtu: usize, dest_opts_len: usize) {
     const MTU: usize = 1280;
 
     let fake_config = Ipv6::TEST_ADDRS;
@@ -891,16 +892,26 @@ fn test_ipv6_forward_atomic_fragment(bytes_over_mtu: usize) {
     // An atomic fragment from some node destined to a remote on this
     // network, arriving locally.
     let atomic_fragment_len = MTU + bytes_over_mtu;
-    let body_len = atomic_fragment_len - IPV6_FIXED_HDR_LEN - IPV6_FRAGMENT_EXT_HDR_LEN;
+    let body_len =
+        atomic_fragment_len - IPV6_FIXED_HDR_LEN - IPV6_FRAGMENT_EXT_HDR_LEN - dest_opts_len;
     let mut rng = new_rng(70812476915813);
     let body: Vec<u8> = core::iter::repeat_with(|| rng.random()).take(body_len).collect();
+    let (proto, fragmentable_part) = if dest_opts_len > 0 {
+        let mut part = vec![0u8; dest_opts_len + body.len()];
+        part[0] = Ipv6Proto::NoNextHeader.into();
+        part[1] = u8::try_from(dest_opts_len / 8 - 1).unwrap();
+        part[dest_opts_len..].copy_from_slice(&body);
+        (Ipv6Proto::Other(Ipv6ExtHdrType::DestinationOptions.into()), part)
+    } else {
+        (Ipv6Proto::NoNextHeader, body.clone())
+    };
     let builder = Ipv6PacketBuilderWithFragmentHeader::new(
-        Ipv6PacketBuilder::new(extra_ip, fake_config.remote_ip, 64, Ipv6Proto::NoNextHeader),
+        Ipv6PacketBuilder::new(extra_ip, fake_config.remote_ip, 64, proto),
         FragmentOffset::ZERO,
         /* more_fragments */ false,
         /* identification */ 5,
     );
-    let buf = wrap_body(builder, body.clone());
+    let buf = wrap_body(builder, fragmentable_part.clone());
     assert_eq!(buf.as_ref().len(), atomic_fragment_len);
     ctx.test_api().receive_ip_packet::<Ipv6, _>(&device, Some(frame_dst), buf);
 
@@ -920,11 +931,22 @@ fn test_ipv6_forward_atomic_fragment(bytes_over_mtu: usize) {
         assert_eq!(packet.body(), &body[..]);
     } else {
         assert_eq!(core_ctx.common_icmp::<Ipv6>().tx_counters.packet_too_big.get(), 1);
+        let expected_packet = wrap_body(
+            Ipv6PacketBuilder::new(extra_ip, fake_config.remote_ip, 63, proto),
+            fragmentable_part,
+        );
         let (_, _, _, _, _, message, code) =
             parse_icmp_packet_in_ip_packet_in_ethernet_frame::<Ipv6, _, Icmpv6PacketTooBig, _>(
                 &frame[..],
                 EthernetFrameLengthCheck::NoCheck,
-                |_| {},
+                |packet| {
+                    const ICMP_HDR_LEN: usize = 8;
+                    let expected_len = MTU - IPV6_FIXED_HDR_LEN - ICMP_HDR_LEN;
+                    assert_eq!(packet.body().len(), expected_len);
+                    let (inner_header, inner_body) = packet.body().bytes();
+                    assert!(inner_body.is_none());
+                    assert_eq!(inner_header, &expected_packet.as_ref()[..expected_len]);
+                },
             )
             .unwrap();
         assert_eq!(code, IcmpZeroCode);

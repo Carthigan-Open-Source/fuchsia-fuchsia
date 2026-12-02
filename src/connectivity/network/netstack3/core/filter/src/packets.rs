@@ -20,8 +20,8 @@ use packet::{
     Buf, Buffer, BufferMut, BufferProvider, BufferViewMut, ContiguousBuffer, DynPartialSerializer,
     DynSerializer, EitherSerializer, EmptyBuf, GrowBufferMut, InnerSerializer, LayoutBufferAlloc,
     NestablePacketBuilder as _, NestableSerializer, Nested, PacketConstraints, ParsablePacket,
-    ParseBuffer, ParseMetadata, PartialSerializeResult, PartialSerializer, SerializationContext,
-    SerializeError, Serializer, SliceBufViewMut, TruncatingSerializer,
+    ParseBuffer, PartialSerializeResult, PartialSerializer, SerializationContext, SerializeError,
+    Serializer, SliceBufViewMut, TruncatingSerializer,
 };
 use packet_formats::TRANSPORT_HEADER_MAX_SIZE;
 use packet_formats::icmp::mld::{
@@ -1262,22 +1262,19 @@ pub struct ForwardedPacket<I: IpExt, B> {
 }
 
 impl<I: IpExt, B: BufferMut> ForwardedPacket<I, B> {
-    /// Create a new [`ForwardedPacket`] from its IP header fields and payload.
+    /// Create a new [`ForwardedPacket`] from its IP header fields and buffer.
     ///
-    /// `meta` is used to revert `buffer` back to the IP header for further
-    /// serialization, and to mark where the transport header starts in
-    /// `buffer`. It _must_ have originated from a previously parsed IP packet
-    /// on `buffer`.
+    /// `buffer` must contain the full IP packet starting at the IP header, and
+    /// `transport_header_offset` must be the byte offset of the transport
+    /// header within `buffer`.
     pub fn new(
         src_addr: I::Addr,
         dst_addr: I::Addr,
         protocol: I::Proto,
-        meta: ParseMetadata,
-        mut buffer: B,
+        transport_header_offset: usize,
+        buffer: B,
         reassembled: bool,
     ) -> Self {
-        let transport_header_offset = meta.header_len();
-        buffer.undo_parse(meta);
         Self { src_addr, dst_addr, protocol, transport_header_offset, buffer, reassembled }
     }
 
@@ -3891,7 +3888,8 @@ mod tests {
     use assert_matches::assert_matches;
     use ip_test_macro::ip_test;
     use packet::{
-        EmptyBuf, FragmentedBuffer as _, InnerPacketBuilder as _, ParseBufferMut, PartialSerializer,
+        EmptyBuf, FragmentedBuffer as _, GrowBuffer as _, InnerPacketBuilder as _, ParseBufferMut,
+        PartialSerializer,
     };
     use packet_formats::icmp::IcmpZeroCode;
     use packet_formats::tcp::TcpSegmentBuilder;
@@ -4589,11 +4587,12 @@ mod tests {
     ) {
         let mut buffer = ip_packet::<I, P>(I::SRC_IP, I::DST_IP);
         let meta = buffer.parse::<I::Packet<_>>().expect("parse IP packet").parse_metadata();
+        buffer.undo_parse(meta);
         let mut packet = ForwardedPacket::<I, _>::new(
             I::SRC_IP,
             I::DST_IP,
             P::proto::<I>(),
-            meta,
+            meta.header_len(),
             buffer,
             false,
         );
@@ -4602,11 +4601,12 @@ mod tests {
 
         let mut buffer = ip_packet::<I, P>(I::SRC_IP_2, I::DST_IP_2);
         let meta = buffer.parse::<I::Packet<_>>().expect("parse IP packet").parse_metadata();
+        buffer.undo_parse(meta);
         let equivalent = ForwardedPacket::<I, _>::new(
             I::SRC_IP_2,
             I::DST_IP_2,
             P::proto::<I>(),
-            meta,
+            meta.header_len(),
             buffer,
             false,
         );
@@ -5370,11 +5370,12 @@ mod tests {
         let mut packet_buf = ip_packet::<I, P>(I::SRC_IP, I::DST_IP);
         let packet_bytes = packet_buf.to_flattened_vec();
         let meta = packet_buf.parse::<I::Packet<_>>().expect("parse IP packet").parse_metadata();
+        packet_buf.undo_parse(meta);
         let packet = ForwardedPacket::<I, _>::new(
             I::SRC_IP,
             I::DST_IP,
             P::proto::<I>(),
-            meta,
+            meta.header_len(),
             packet_buf,
             false,
         );
