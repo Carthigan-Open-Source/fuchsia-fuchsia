@@ -558,7 +558,7 @@
     <!-- rsclient tools -->
     <package name="fuchsia/tools/rsclient/${platform}"
              path="prebuilt/rsclient/{{.OS}}-{{.Arch}}"
-             version="git_revision:e82963fb53afdabd73b4aceb7bff865c62db8422"
+             version="git_revision:0b9b6fedc559162865c58a362eed89c5fc96778f"
              platforms="linux-amd64"/>
 
     <!-- Zedmon -->
