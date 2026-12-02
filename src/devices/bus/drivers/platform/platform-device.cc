@@ -337,9 +337,6 @@ zx::result<> PlatformDevice::CreateNode() {
 
   std::vector props{
       fdf::MakeProperty2(bind_fuchsia::NAME, name_),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID, vid_),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID, pid_),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID, did_),
       fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, instance_id_),
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),

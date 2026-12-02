@@ -40,9 +40,7 @@ zx::result<> PlatformInterruptFragment::Add(std::string_view name, PlatformDevic
     std::copy(irq_props->cbegin(), irq_props->cend(), std::back_inserter(props));
   } else {
     props = {
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID, pdev->vid()),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID, pdev->did()),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID, pdev->pid()),
+        fdf::MakeProperty2(bind_fuchsia::NAME, name),
         fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, pdev->instance_id()),
         // Because "x == 0" is true if "x" is unset, start at 1.
         fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INTERRUPT_ID, index_ + 1),
