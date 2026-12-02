@@ -46,7 +46,7 @@ async fn test_sample_driver() -> Result<()> {
     let Some(node) = nodes.into_iter().next() else {
         panic!("could not find the 'transport-child' node");
     };
-    let expected_key = "fuchsia.test.TEST_CHILD";
+    let expected_key = "fuchsia.NAME";
     let expected_value = NodePropertyValue::StringValue(device_name);
     let prop_found = node
         .node_property_list

@@ -36,7 +36,7 @@ impl Driver for ZirconTransportChild {
 
         info!("Adding child node with i2c device name as a property value");
         let child_node = NodeBuilder::new("transport-child")
-            .add_property(bind_fuchsia_test::TEST_CHILD, device_name)
+            .add_property(bind_fuchsia::NAME, device_name)
             .build();
         node.add_child(child_node).await?;
 
@@ -124,7 +124,7 @@ mod tests {
         let child_node = children.get("transport-child").unwrap();
         let properties = child_node.properties();
         assert_eq!(properties.len(), 1);
-        assert_eq!(properties[0].key, bind_fuchsia_test::TEST_CHILD);
+        assert_eq!(properties[0].key, bind_fuchsia::NAME);
         assert_eq!(
             properties[0].value,
             fidl_fuchsia_driver_framework::NodePropertyValue::StringValue(TEST_NAME.to_string())

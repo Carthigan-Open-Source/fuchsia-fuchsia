@@ -15,5 +15,4 @@ bind_library(
         "//examples/drivers/metadata/retriever:__pkg__",
         "//examples/drivers/metadata/sender:__pkg__",
     ],
-    deps = ["//src/devices/bind/fuchsia.test"],
 )

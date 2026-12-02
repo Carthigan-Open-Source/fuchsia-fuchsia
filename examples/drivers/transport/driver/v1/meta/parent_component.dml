@@ -7,7 +7,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         compat: "driver/driver_transport_parent_v1.so",
         colocate: "true",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
     capabilities: [
         { service: "fuchsia.examples.gizmo.Service" },

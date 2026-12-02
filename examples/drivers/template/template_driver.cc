@@ -8,7 +8,7 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 
-#include <bind/fuchsia/test/cpp/bind.h>
+#include <bind/fuchsia/cpp/bind.h>
 
 namespace template_driver {
 
@@ -24,7 +24,7 @@ zx::result<> TemplateDriver::Start(fdf::DriverContext context) {
   auto child_name = "example_child";
 
   // Add a child node.
-  auto properties = std::vector{fdf::MakeProperty2(bind_fuchsia_test::TEST_CHILD, "simple")};
+  auto properties = std::vector{fdf::MakeProperty2(bind_fuchsia::NAME, "simple")};
   zx::result child_result = AddChild(child_name, properties, {});
   if (child_result.is_error()) {
     return child_result.take_error();

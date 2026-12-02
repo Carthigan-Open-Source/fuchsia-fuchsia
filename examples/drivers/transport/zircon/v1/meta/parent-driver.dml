@@ -5,7 +5,7 @@
     name: "parent-driver",
     program: {
         compat: "driver/zircon_transport_parent_v1.so",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
     capabilities: [
         { service: "fuchsia.examples.gizmo.Service" },

@@ -36,7 +36,7 @@ impl Driver for DriverTransportChild {
 
         info!("Adding child node with i2cimpl max transfer size as a property value");
         let child_node = NodeBuilder::new("transport-child")
-            .add_property(bind_fuchsia_test::TEST_CHILD, u64::from(transfer_size) as u32)
+            .add_property(bind_fuchsia::ID, u64::from(transfer_size) as u32)
             .build();
         node.add_child(child_node).await?;
 
@@ -155,7 +155,7 @@ mod tests {
         let child_node = children.get("transport-child").unwrap();
         let properties = child_node.properties();
         assert_eq!(properties.len(), 1);
-        assert_eq!(properties[0].key, bind_fuchsia_test::TEST_CHILD);
+        assert_eq!(properties[0].key, bind_fuchsia::ID);
         assert_eq!(
             properties[0].value,
             fidl_fuchsia_driver_framework::NodePropertyValue::IntValue(MAX_TRANSFER_SIZE)

@@ -7,6 +7,6 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         compat: "driver/sample_driver.so",
         colocate: "true",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
 }

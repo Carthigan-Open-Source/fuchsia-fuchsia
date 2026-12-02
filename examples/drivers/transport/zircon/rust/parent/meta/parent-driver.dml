@@ -8,7 +8,7 @@
         binary: "driver/zircon_transport_rust_parent.so",
         bind: {
             one_of: [
-                { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+                { compat: "fuchsia,test-parent" },
                 {
                     rules: { "gizmo.example.TEST_NODE_ID": "zircon_transport_rust_parent" },
                 },

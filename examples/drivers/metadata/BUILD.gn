@@ -55,5 +55,4 @@ bind_library("fuchsia_examples_metadata_bind_library") {
     "//examples/drivers/metadata/retriever:*",
     "//examples/drivers/metadata/sender:*",
   ]
-  public_deps = [ "//src/devices/bind/fuchsia.test" ]
 }

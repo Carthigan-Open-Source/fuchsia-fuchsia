@@ -67,7 +67,7 @@ Name     : transport-child
 Moniker  : dev.zircon_transport_rust_next_parent.zircon_transport_rust_next_child.transport-child
 Driver   : unbound
 1 Properties
-[ 1/  1] : Key "fuchsia.test.TEST_CHILD"      Value "rust i2c server"
+[ 1/  1] : Key "fuchsia.NAME"                 Value "rust i2c server"
 0 Offers
 ```
 

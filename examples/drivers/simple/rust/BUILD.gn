@@ -27,7 +27,7 @@ fuchsia_rust_driver("driver") {
   deps = [
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/lib/driver/component/rust",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_rust",
+    "//src/devices/bind/fuchsia:fuchsia_rust",
     "//src/lib/fidl/rust/fidl",
     "//third_party/rust_crates:log",
   ]
@@ -62,7 +62,7 @@ rustc_test("realm-test") {
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
     "//sdk/lib/driver_test_realm/realm_builder/rust",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_rust",
+    "//src/devices/bind/fuchsia:fuchsia_rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-component-test",

@@ -17,7 +17,7 @@ fuchsia_driver_dml("parent-driver-dml") {
 driver_bind_rules("parent_bind") {
   dml_label = ":parent-driver-dml"
   bind_output = "parent-driver.bindbc"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("parent_driver") {

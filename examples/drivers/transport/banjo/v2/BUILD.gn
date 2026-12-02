@@ -19,7 +19,7 @@ driver_bind_rules("parent_bind") {
   bind_output = "parent-driver.bindbc"
   deps = [
     "//examples/drivers/bind/bindlib:gizmo.example",
-    "//src/devices/bind/fuchsia.test",
+    "//src/devices/bind/fuchsia",
   ]
 }
 

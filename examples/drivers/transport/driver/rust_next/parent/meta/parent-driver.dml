@@ -9,7 +9,7 @@
         colocate: "true",
         bind: {
             one_of: [
-                { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+                { compat: "fuchsia,test-parent" },
                 {
                     rules: { "gizmo.example.TEST_NODE_ID": "driver_transport_rust_next_parent" },
                 },

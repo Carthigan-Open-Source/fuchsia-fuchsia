@@ -39,9 +39,8 @@ impl Driver for SimpleRustDriver {
         let node = context.take_node()?;
 
         info!("Creating an owned child node with a property");
-        let node_args = NodeBuilder::new("simple_child")
-            .add_property(bind_fuchsia_test::TEST_CHILD, "simple")
-            .build();
+        let node_args =
+            NodeBuilder::new("simple_child").add_property(bind_fuchsia::NAME, "simple").build();
         let (child_node, _) = node.add_owned_child(node_args).await?;
 
         Ok(Self { node, child_node })
@@ -67,7 +66,7 @@ mod tests {
         let child_node = children.get("simple_child").unwrap();
         let properties = child_node.properties();
         assert_eq!(properties.len(), 1);
-        assert_eq!(properties[0].key, bind_fuchsia_test::TEST_CHILD);
+        assert_eq!(properties[0].key, bind_fuchsia::NAME);
         assert_eq!(
             properties[0].value,
             fidl_fuchsia_driver_framework::NodePropertyValue::StringValue("simple".to_string())

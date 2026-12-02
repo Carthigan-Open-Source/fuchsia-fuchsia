@@ -54,7 +54,7 @@ Name     : simple_child
 Moniker  : dev.simple_node_v1.simple_child
 Driver   : unbound
 2 Properties
-[ 1/  2] : Key "fuchsia.test.TEST_CHILD"      Value "simple"
+[ 1/  2] : Key "fuchsia.NAME"                 Value "simple"
 [ 2/  2] : Key "fuchsia.Service"              Value "fuchsia.driver.compat.Service"
 1 Offers
 Service: fuchsia.driver.compat.Service

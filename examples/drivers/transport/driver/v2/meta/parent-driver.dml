@@ -10,7 +10,7 @@
                 {
                     rules: { "gizmo.example.TEST_NODE_ID": "driver_transport_parent" },
                 },
-                { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+                { compat: "fuchsia,test-parent" },
             ],
         },
     },

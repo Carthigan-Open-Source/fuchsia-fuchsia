@@ -67,7 +67,7 @@ Name     : transport-child
 Moniker  : dev.driver_transport_rust_next_parent.driver_transport_rust_next_child.transport-child
 Driver   : unbound
 1 Properties
-[ 1/  1] : Key "fuchsia.test.TEST_CHILD"      Value "rust i2cimpl server"
+[ 1/  1] : Key "fuchsia.ID"                   Value 0x1234abcd
 0 Offers
 ```
 

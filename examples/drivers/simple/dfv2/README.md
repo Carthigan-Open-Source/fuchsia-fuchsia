@@ -60,7 +60,7 @@ Name     : simple_child
 Moniker  : dev.simple_node.simple_child
 Driver   : unbound
 1 Properties
-[ 1/  1] : Key "fuchsia.test.TEST_CHILD"      Value "simple"
+[ 1/  1] : Key "fuchsia.NAME"                 Value "simple"
 0 Offers
 ```
 
