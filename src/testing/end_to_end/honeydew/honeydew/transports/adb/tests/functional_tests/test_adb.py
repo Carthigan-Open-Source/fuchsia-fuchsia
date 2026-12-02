@@ -32,10 +32,6 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
         # Ensure ADB is supported and enabled on this device before starting the test
         # (raises NotSupportedError or NotEnabledError otherwise).
         self.adb = self.dut.adb
-        # TODO(b/564946370): Remove this unbind once AndroidDevice.adb's
-        # temporary su_root monkey-patch is removed.
-        for attr in ("root", "unroot", "use_adb_root"):
-            self.adb.__dict__.pop(attr, None)
 
     def test_verify_supported_and_check_connection(self) -> None:
         """Test case for ADB.verify_supported() and check_connection()."""
@@ -102,7 +98,6 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
         try:
             # Ensure we start as non-root
             self.adb.unroot()
-            self.adb.su_unroot()
             asserts.assert_false(
                 self.adb.verify_root(), "Expected adbd to not be root"
             )
@@ -168,7 +163,6 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
             asserts.assert_in("hello", output)
         finally:
             # Always restore non-root state
-            self.adb.su_unroot()
             self.adb.unroot()
             output = self.adb.run(["shell", "id"])
             asserts.assert_in("uid=2000(shell)", output)
@@ -218,70 +212,6 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
         asserts.assert_not_in(
             f"tcp:{device_port}", self.adb.reverse(["--list"])
         )
-
-    async def test_adb_su_root_unroot(self) -> None:
-        """Test case for ADB su_root(), su_unroot(), is_su_root, and use_su_root()."""
-        try:
-            # Ensure we start as non-root
-            self.adb.unroot()
-            self.adb.su_unroot()
-            asserts.assert_false(
-                self.adb.is_su_root, "Expected is_su_root to be False"
-            )
-            output = self.adb.run(["shell", "id"])
-            asserts.assert_in("uid=2000(shell)", output)
-            output = self.adb.run(["shell", 'echo "hello"'])
-            asserts.assert_in("hello", output)
-
-            # Switch to root via su_root
-            self.adb.su_root()
-            asserts.assert_true(
-                self.adb.is_su_root, "Expected is_su_root to be True"
-            )
-            output = self.adb.run(["shell", "id"])
-            asserts.assert_in("uid=0(root)", output)
-            # su_root only wraps shell commands; adbd itself is still not root.
-            asserts.assert_false(
-                self.adb.verify_root(),
-                "Expected adbd to not be root while only su_root is enabled",
-            )
-            output = self.adb.run(["shell", 'echo "hello"'])
-            asserts.assert_in("hello", output)
-
-            # Switch back to non-root via su_unroot
-            self.adb.su_unroot()
-            asserts.assert_false(
-                self.adb.is_su_root, "Expected is_su_root to be False"
-            )
-            output = self.adb.run(["shell", "id"])
-            asserts.assert_in("uid=2000(shell)", output)
-            output = self.adb.run(["shell", 'echo "hello"'])
-            asserts.assert_in("hello", output)
-
-            # Test use_su_root context manager
-            with self.adb.use_su_root():
-                asserts.assert_true(
-                    self.adb.is_su_root, "Expected is_su_root to be True"
-                )
-                output = self.adb.run(["shell", "id"])
-                asserts.assert_in("uid=0(root)", output)
-                output = self.adb.run(["shell", 'echo "hello"'])
-                asserts.assert_in("hello", output)
-
-            asserts.assert_false(
-                self.adb.is_su_root, "Expected is_su_root to be False"
-            )
-            output = self.adb.run(["shell", "id"])
-            asserts.assert_in("uid=2000(shell)", output)
-            output = self.adb.run(["shell", 'echo "hello"'])
-            asserts.assert_in("hello", output)
-        finally:
-            # Always restore non-root state
-            self.adb.su_unroot()
-            output = self.adb.run(["shell", "id"])
-            asserts.assert_in("uid=2000(shell)", output)
-            output = self.adb.run(["shell", 'echo "hello"'])
-            asserts.assert_in("hello", output)
 
     async def test_android_reboot(self) -> None:
         """Test case for ensuring ADB transport works after rebooting via Android."""

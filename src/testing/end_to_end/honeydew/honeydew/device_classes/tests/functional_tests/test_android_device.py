@@ -28,7 +28,7 @@ class AndroidDeviceTests(fuchsia_base_test.FuchsiaBaseTest):
         asserts.assert_is_instance(self.dut.is_starnix_device(), bool)
 
     async def test_adb_transport(self) -> None:
-        """Test case for AndroidDevice.adb transport and su_root redirection."""
+        """Test case for AndroidDevice.adb transport and root/unroot."""
         asserts.assert_is_instance(self.dut.adb, adb_transport.Adb)
         output: str = self.dut.adb.run(["shell", 'echo "hello"'])
         asserts.assert_in("hello", output)

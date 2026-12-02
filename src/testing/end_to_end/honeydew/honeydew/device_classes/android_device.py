@@ -8,7 +8,6 @@ product variations isolated from test logic while reusing FuchsiaDevice
 capabilities (including self.adb) directly via inheritance.
 """
 
-import contextlib
 import functools
 import ipaddress
 import json
@@ -16,7 +15,6 @@ import logging
 import re
 import shutil
 import time
-import types
 import typing
 from datetime import timedelta
 from pathlib import Path
@@ -68,40 +66,6 @@ _DEFAULT_BOOT_POLL_INTERVAL_SECS: float = 1.0
 # Bitmask for Settings.Global.STAY_ON_WHILE_PLUGGED_IN:
 # BATTERY_PLUGGED_AC (1) | BATTERY_PLUGGED_USB (2) | BATTERY_PLUGGED_WIRELESS (4).
 _STAY_ON_WHILE_PLUGGED_IN_ALL: str = "7"
-
-
-# TODO(b/564946370): Remove temporary wrapper once 'adb root' operations are
-# stable on USB.
-class _SuRootContextManager(
-    contextlib.AbstractContextManager[None],
-    contextlib.AbstractAsyncContextManager[None],
-):
-    """Wrapper around use_su_root supporting both sync and async contexts."""
-
-    def __init__(self, cm: contextlib.AbstractContextManager[None]) -> None:
-        self._cm = cm
-
-    def __enter__(self) -> None:
-        return self._cm.__enter__()
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: types.TracebackType | None,
-    ) -> bool | None:
-        return self._cm.__exit__(exc_type, exc_val, exc_tb)
-
-    async def __aenter__(self) -> None:
-        return self.__enter__()
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: types.TracebackType | None,
-    ) -> bool | None:
-        return self.__exit__(exc_type, exc_val, exc_tb)
 
 
 def _parse_screen_size(screen_size: Any) -> ui_types.Size | None:
@@ -432,12 +396,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
 
     @properties.Transport
     def adb(self) -> adb_transport.Adb:
-        """Returns the ADB transport object configured to use su_root methods.
-
-        Note: Returns a modified Adb instance where root/unroot methods (root,
-        unroot, and use_adb_root) are redirected to their 'su' counterparts
-        (su_root, su_unroot, and use_su_root) as a temporary workaround for
-        Starnix (b/564946370).
+        """Returns the ADB transport object.
 
         Returns:
             ADB transport interface implementation.
@@ -510,15 +469,6 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             )
         finally:
             self._initializing_adb = False
-        # TODO(b/564946370): Remove temporary workaround once 'adb root' is
-        # stable on USB connections.
-        adb_obj.root = adb_obj.su_root  # type: ignore[method-assign]
-        adb_obj.unroot = adb_obj.su_unroot  # type: ignore[method-assign]
-
-        def _use_su_root(*args: Any, **kwargs: Any) -> _SuRootContextManager:
-            return _SuRootContextManager(adb_obj.use_su_root(*args, **kwargs))
-
-        adb_obj.use_adb_root = _use_su_root  # type: ignore[method-assign,assignment]
         self.register_for_on_device_close(adb_obj.close)
         return adb_obj
 
@@ -774,24 +724,27 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
     def _disable_background_dexopt(self) -> None:
         """Disables background dexopt jobs (`pm bg-dexopt-job --disable`).
 
-        Uses `use_su_root` rather than `use_adb_root` to set
-        `pm.dexopt.disable_bg_dexopt` without restarting `adbd` or resetting
-        composite USB, then disables `bg-dexopt-job` in a separate `try` block.
+        Runs `setprop pm.dexopt.disable_bg_dexopt true` directly via
+        `adb shell su root` rather than `use_adb_root()` to avoid restarting
+        `adbd` and triggering composite USB resets after `on_device_boot()` on
+        every boot, then disables `bg-dexopt-job` in a separate `try` block.
         Best-effort optimization helper: `AdbError` is intentionally suppressed
-        when `su` or `pm bg-dexopt-job` is unavailable on unrooted builds.
+        when `su` or `pm bg-dexopt-job` fails or is unavailable on unrooted
+        builds.
         """
         try:
-            # TODO(b/564946370): ADB.root()/unroot() needs more changes to
-            # handle USB stack reset. Until then use ADB.use_su_root(), and
-            # replace with use_adb_root() once 'adb root' is stable on USB
-            # connections.
-            with self.adb.use_su_root(timeout=_BOOT_SETUP_CMD_TIMEOUT_SECS):
-                self.adb.setprop(
+            self.adb.run(
+                [
+                    "shell",
+                    "su",
+                    "root",
+                    "setprop",
                     "pm.dexopt.disable_bg_dexopt",
                     "true",
-                    timeout=_BOOT_SETUP_CMD_TIMEOUT_SECS,
-                    attempts=1,
-                )
+                ],
+                timeout=_BOOT_SETUP_CMD_TIMEOUT_SECS,
+                attempts=1,
+            )
         except adb_errors.AdbError as err:
             _LOGGER.debug(
                 "Failed to set pm.dexopt.disable_bg_dexopt on %s: %s",

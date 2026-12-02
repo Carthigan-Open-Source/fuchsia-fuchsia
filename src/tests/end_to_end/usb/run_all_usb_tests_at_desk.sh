@@ -117,7 +117,6 @@ REMOTE_USB_TESTS=(
 
 REMOTE_ADB_TESTS=(
   functional_tests/adb_test.sh
-  functional_tests/adb_test_no_root_unroot.sh
   "${ADB_STRESS_TESTS[@]}"
   "${ADB_RESTART_STRESS_TESTS[@]}"
   functional_tests/android_device_test.sh

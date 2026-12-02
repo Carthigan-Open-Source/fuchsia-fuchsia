@@ -49,7 +49,7 @@ def _fake_adbd_run(initial_uid: str = "2000") -> Any:
         nonlocal uid
         if cmd[0] in ("root", "unroot"):
             uid = "0" if cmd[0] == "root" else "2000"
-        return uid if cmd[0] == "exec-out" else ""
+        return uid if cmd == ["shell", "id", "-u"] else ""
 
     return fake_run
 
@@ -2112,7 +2112,7 @@ class AdbTests(unittest.TestCase):
                 ),
                 mock.call(
                     self.adb_obj,
-                    ["exec-out", "id", "-u"],
+                    ["shell", "id", "-u"],
                     timeout=5.0,
                     attempts=1,
                 ),
@@ -2131,7 +2131,7 @@ class AdbTests(unittest.TestCase):
                 ),
                 mock.call(
                     self.adb_obj,
-                    ["exec-out", "id", "-u"],
+                    ["shell", "id", "-u"],
                     timeout=5.0,
                     attempts=1,
                 ),
@@ -2183,7 +2183,7 @@ class AdbTests(unittest.TestCase):
     def test_verify_root_updates_cached_state(
         self, mock_run: mock.Mock
     ) -> None:
-        """Test verify_root queries adbd's UID via exec-out and updates _is_root."""
+        """Test verify_root queries adbd's UID via shell and updates _is_root."""
         for output, expected in (("0\n", True), ("2000\n", False)):
             with self.subTest(output=output):
                 mock_run.reset_mock()
@@ -2197,7 +2197,7 @@ class AdbTests(unittest.TestCase):
                 self.assertEqual(self.adb_obj._is_root, expected)
                 mock_run.assert_called_once_with(
                     self.adb_obj,
-                    ["exec-out", "id", "-u"],
+                    ["shell", "id", "-u"],
                     timeout=5.0,
                     attempts=1,
                 )
@@ -2207,7 +2207,7 @@ class AdbTests(unittest.TestCase):
         self.assertTrue(self.adb_obj.verify_root(timeout=None))
         mock_run.assert_called_once_with(
             self.adb_obj,
-            ["exec-out", "id", "-u"],
+            ["shell", "id", "-u"],
             timeout=None,
             attempts=1,
         )
@@ -2309,7 +2309,7 @@ class AdbTests(unittest.TestCase):
 
     @mock.patch.object(adb.Adb, "run", autospec=True)
     def test_is_rootable(self, mock_run: mock.Mock) -> None:
-        """Test is_rootable checks ro.debuggable via exec-out, parsing the last line."""
+        """Test is_rootable checks ro.debuggable via shell, parsing the last line."""
         for value, expected in (
             ("1\n", True),
             ("0\n", False),
@@ -2323,7 +2323,7 @@ class AdbTests(unittest.TestCase):
 
         mock_run.assert_called_with(
             self.adb_obj,
-            ["exec-out", "getprop", "ro.debuggable"],
+            ["shell", "getprop", "ro.debuggable"],
             timeout=adb._ROOT_CHECK_TIMEOUT_SECS,
             attempts=1,
         )
@@ -2331,7 +2331,7 @@ class AdbTests(unittest.TestCase):
         self.adb_obj.is_rootable(timeout=2.0)
         mock_run.assert_called_with(
             self.adb_obj,
-            ["exec-out", "getprop", "ro.debuggable"],
+            ["shell", "getprop", "ro.debuggable"],
             timeout=2.0,
             attempts=1,
         )
@@ -2339,7 +2339,7 @@ class AdbTests(unittest.TestCase):
         self.adb_obj.is_rootable(timeout=None)
         mock_run.assert_called_with(
             self.adb_obj,
-            ["exec-out", "getprop", "ro.debuggable"],
+            ["shell", "getprop", "ro.debuggable"],
             timeout=None,
             attempts=1,
         )
@@ -2357,7 +2357,7 @@ class AdbTests(unittest.TestCase):
 
         mock_run.assert_called_once_with(
             self.adb_obj,
-            ["exec-out", "id", "-u"],
+            ["shell", "id", "-u"],
             timeout=adb._ROOT_CHECK_TIMEOUT_SECS,
             attempts=1,
         )
@@ -2410,7 +2410,7 @@ class AdbTests(unittest.TestCase):
                 ),
                 mock.call(
                     self.adb_obj,
-                    ["exec-out", "id", "-u"],
+                    ["shell", "id", "-u"],
                     timeout=6.0,
                     attempts=1,
                 ),
@@ -2930,7 +2930,7 @@ class AdbTests(unittest.TestCase):
                     mock_run.call_args_list[-1],
                     mock.call(
                         self.adb_obj,
-                        ["exec-out", "id", "-u"],
+                        ["shell", "id", "-u"],
                         timeout=None,
                         attempts=1,
                     ),
@@ -3041,7 +3041,7 @@ class AdbTests(unittest.TestCase):
                 ),
                 mock.call(
                     self.adb_obj,
-                    ["exec-out", "id", "-u"],
+                    ["shell", "id", "-u"],
                     timeout=5.0,
                     attempts=1,
                 ),
@@ -3251,78 +3251,6 @@ class AdbTests(unittest.TestCase):
         ctx_b.__exit__(None, None, None)
         mock_unroot.assert_called_once_with(
             self.adb_obj, timeout=5.0, attempts=adb._DEFAULT_RUN_ATTEMPTS
-        )
-
-    @mock.patch.object(adb.Adb, "su_unroot", autospec=True)
-    @mock.patch.object(adb.Adb, "su_root", autospec=True)
-    def test_use_su_root_when_not_root(
-        self, mock_su_root: mock.Mock, mock_su_unroot: mock.Mock
-    ) -> None:
-        """Test use_su_root roots on enter and unroots on exit when not root initially."""
-        self.assertFalse(self.adb_obj.is_su_root)
-
-        with self.adb_obj.use_su_root(timeout=5.0):
-            mock_su_root.assert_called_once_with(
-                self.adb_obj, timeout=5.0, attempts=adb._DEFAULT_RUN_ATTEMPTS
-            )
-            mock_su_unroot.assert_not_called()
-
-        mock_su_unroot.assert_called_once_with(
-            self.adb_obj, timeout=5.0, attempts=adb._DEFAULT_RUN_ATTEMPTS
-        )
-
-    @mock.patch.object(adb.Adb, "su_unroot", autospec=True)
-    @mock.patch.object(adb.Adb, "su_root", autospec=True)
-    def test_use_su_root_when_already_root(
-        self, mock_su_root: mock.Mock, mock_su_unroot: mock.Mock
-    ) -> None:
-        """Test use_su_root does not root or unroot when already root."""
-        self.adb_obj._is_su_root = True
-
-        with self.adb_obj.use_su_root(timeout=5.0):
-            mock_su_root.assert_not_called()
-            mock_su_unroot.assert_not_called()
-
-        mock_su_root.assert_not_called()
-        mock_su_unroot.assert_not_called()
-
-    def test_su_root_and_su_unroot(self) -> None:
-        """Test su_root and su_unroot toggle su root injection in _build_adb_cmd."""
-        cmd = ["shell", "setprop", "foo", "bar"]
-        self.assertFalse(self.adb_obj.is_su_root)
-
-        self.adb_obj.su_root(timeout=10.0)
-        self.assertTrue(self.adb_obj.is_su_root)
-        self.assertEqual(
-            self.adb_obj._build_adb_cmd(cmd),
-            [
-                "/custom/adb",
-                "-s",
-                _SERIAL_NUMBER,
-                "shell",
-                "su",
-                "root",
-                "setprop",
-                "foo",
-                "bar",
-            ],
-        )
-        # Ensure original cmd list was not mutated
-        self.assertEqual(cmd, ["shell", "setprop", "foo", "bar"])
-
-        self.adb_obj.su_unroot(timeout=10.0)
-        self.assertFalse(self.adb_obj.is_su_root)
-        self.assertEqual(
-            self.adb_obj._build_adb_cmd(cmd),
-            [
-                "/custom/adb",
-                "-s",
-                _SERIAL_NUMBER,
-                "shell",
-                "setprop",
-                "foo",
-                "bar",
-            ],
         )
 
     @mock.patch.object(adb.Adb, "run", autospec=True)

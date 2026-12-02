@@ -98,8 +98,8 @@ Test: fx -t <device> test --e2e //src/testing/end_to_end/honeydew/honeydew/trans
 ## Common pitfalls
 
 - In `--test-remote` mode, bare `--test adb_test` matches both unit tests and
-  `adb_test_no_root_unroot`; use `functional_tests/adb_test.sh` (or the full GN
-  target label with `fx test`) to target the E2E suite.
+  functional tests; use `functional_tests/adb_test.sh` (or the full GN target
+  label with `fx test`) to target the E2E suite.
 - For shared `--test-remote` and `fx test-remote` caveats (builder tier
   filtering, `out/test_remote` restore, and `--skip-set`), see
   [usb-change-verification](/src/devices/usb/.agents/skills/usb-change-verification/SKILL.md#common-pitfalls).

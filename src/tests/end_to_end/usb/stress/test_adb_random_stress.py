@@ -66,11 +66,6 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
         # Ensure ADB is supported and enabled on this device.
         _ = self.dut.adb
 
-        # TODO(b/564946370): Remove this unbind once AndroidDevice.adb's
-        # root/unroot/use_adb_root match Honeydew ADB transport.
-        for attr in ("root", "unroot", "use_adb_root"):
-            self.dut.adb.__dict__.pop(attr, None)
-
         # Seed the random generator for reproducibility.
         seed = self.user_params.get("random_seed")
         if seed is None:
@@ -174,7 +169,6 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
         self._operations.extend(
             [
                 (self._cmd_root_unroot_toggle, 3),
-                (self._cmd_su_root_unroot_toggle, 3),
                 (self._cmd_reboot, 1),
             ]
         )
@@ -231,8 +225,6 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def _cmd_root_unroot_toggle(self) -> None:
         """Toggles between root and shell user via adb root/unroot."""
         _LOGGER.info("Running: adb root/unroot toggle")
-        if self.dut.adb.is_su_root:
-            self.dut.adb.su_unroot()
         output = self.dut.adb.run(["shell", "id"])
         if "uid=0(root)" in output:
             await self._unroot()
@@ -257,39 +249,6 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
             "uid=2000(shell)",
             output,
             msg=f"Expected shell user (uid=2000) but got: {output}",
-        )
-
-    async def _cmd_su_root_unroot_toggle(self) -> None:
-        """Toggles between su_root and su_unroot."""
-        _LOGGER.info("Running: adb su_root/su_unroot toggle")
-        if self.dut.adb.verify_root():
-            await self._unroot()
-        if self.dut.adb.is_su_root:
-            await self._su_unroot()
-        else:
-            await self._su_root()
-
-    async def _su_root(self) -> None:
-        _LOGGER.info("Switching to su_root")
-        self.dut.adb.su_root()
-        output = self.dut.adb.run(["shell", "id"])
-        asserts.assert_in(
-            "uid=0(root)",
-            output,
-            msg=f"Expected root user (uid=0) via su_root but got: {output}",
-        )
-
-    async def _su_unroot(self) -> None:
-        _LOGGER.info("Switching to su_unroot")
-        self.dut.adb.su_unroot()
-        output = self.dut.adb.run(["shell", "id"])
-        asserts.assert_in(
-            "uid=2000(shell)",
-            output,
-            msg=(
-                f"Expected shell user (uid=2000) after su_unroot but got: "
-                f"{output}"
-            ),
         )
 
     async def _cmd_push_pull(self) -> None:

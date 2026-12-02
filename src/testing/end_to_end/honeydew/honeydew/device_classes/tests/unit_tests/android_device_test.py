@@ -772,7 +772,6 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.ad_obj.__dict__.pop("adb", None)
             self.ad_obj._config = orig_config
 
-    # TODO(b/564946370): Remove this test once 'adb root' is stable on USB.
     @mock.patch.object(
         adb_transport.Adb,
         "check_connection",
@@ -783,67 +782,18 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         "verify_supported",
         autospec=True,
     )
-    async def test_adb_routes_root_methods_to_su_root(
+    def test_disable_background_dexopt_uses_shell_su_root(
         self,
         mock_verify_supported: mock.Mock,
         mock_check_connection: mock.Mock,
     ) -> None:
-        """Verifies AndroidDevice.adb routes root methods to su_root."""
-        with (
-            mock.patch.object(
-                adb_transport.Adb, "su_root", autospec=True
-            ) as mock_su_root,
-            mock.patch.object(
-                adb_transport.Adb, "su_unroot", autospec=True
-            ) as mock_su_unroot,
-            mock.patch.object(
-                adb_transport.Adb, "use_su_root", autospec=True
-            ) as mock_use_su_root,
-        ):
-            adb_inst = self.ad_obj.adb
-            adb_inst.root(timeout=5.0)
-            mock_su_root.assert_called_once_with(adb_inst, timeout=5.0)
-
-            adb_inst.unroot(timeout=5.0)
-            mock_su_unroot.assert_called_once_with(adb_inst, timeout=5.0)
-
-            with adb_inst.use_adb_root(timeout=5.0):
-                mock_use_su_root.assert_called_once_with(adb_inst, timeout=5.0)
-            mock_use_su_root.return_value.__enter__.assert_called_once()
-            mock_use_su_root.return_value.__exit__.assert_called_once()
-
-            mock_use_su_root.reset_mock()
-            async with adb_inst.use_adb_root(timeout=5.0):
-                mock_use_su_root.assert_called_once_with(adb_inst, timeout=5.0)
-            mock_use_su_root.return_value.__enter__.assert_called_once()
-            mock_use_su_root.return_value.__exit__.assert_called_once()
-
-        self.ad_obj.__dict__.pop("adb", None)
-
-    @mock.patch.object(
-        adb_transport.Adb,
-        "check_connection",
-        autospec=True,
-    )
-    @mock.patch.object(
-        adb_transport.Adb,
-        "verify_supported",
-        autospec=True,
-    )
-    def test_disable_background_dexopt_uses_su_root_without_adb_root(
-        self,
-        mock_verify_supported: mock.Mock,
-        mock_check_connection: mock.Mock,
-    ) -> None:
-        """Verifies _disable_background_dexopt uses su_root even when use_adb_root is unbound."""
+        """Verifies _disable_background_dexopt runs su root setprop directly without adb root."""
         adb_inst = self.ad_obj.adb
-        for attr in ("root", "unroot", "use_adb_root"):
-            adb_inst.__dict__.pop(attr, None)
         try:
+            for attr in ("root", "unroot", "use_adb_root"):
+                self.assertNotIn(attr, adb_inst.__dict__)
+
             with (
-                mock.patch.object(
-                    adb_transport.Adb, "use_adb_root", autospec=True
-                ) as mock_use_adb_root,
                 mock.patch.object(
                     adb_transport.Adb, "root", autospec=True
                 ) as mock_root,
@@ -856,10 +806,8 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             ):
                 self.ad_obj._disable_background_dexopt()
 
-                mock_use_adb_root.assert_not_called()
                 mock_root.assert_not_called()
                 mock_unroot.assert_not_called()
-                self.assertFalse(adb_inst.is_su_root)
                 self.assertEqual(mock_host_shell_run.call_count, 2)
                 self.assertEqual(
                     mock_host_shell_run.call_args_list[0].kwargs["cmd"][-6:],
@@ -877,12 +825,11 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                     ["shell", "pm", "bg-dexopt-job", "--disable"],
                 )
 
-                # Verify AdbError suppression on unrooted builds restores
-                # is_su_root=False and still attempts pm bg-dexopt-job --disable
-                # in its separate try/except block.
+                # Verify AdbError suppression on unrooted builds still attempts
+                # pm bg-dexopt-job --disable in its separate try/except block.
                 mock_host_shell_run.reset_mock()
                 mock_host_shell_run.side_effect = [
-                    errors.HostCmdError("su: inaccessible or not found"),
+                    errors.HostCmdError("Failed to set property"),
                     "",
                 ]
                 with self.assertLogs(
@@ -896,10 +843,8 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                         for msg in log_cm.output
                     )
                 )
-                mock_use_adb_root.assert_not_called()
                 mock_root.assert_not_called()
                 mock_unroot.assert_not_called()
-                self.assertFalse(adb_inst.is_su_root)
                 self.assertEqual(mock_host_shell_run.call_count, 2)
                 self.assertEqual(
                     mock_host_shell_run.call_args_list[1].kwargs["cmd"][-4:],
@@ -2740,25 +2685,31 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
         self.mock_adb.getprop.assert_not_called()
 
     def test_disable_background_dexopt_success(self) -> None:
-        """Verifies _disable_background_dexopt sets sysprop under su_root and disables bg-dexopt-job."""
+        """Verifies _disable_background_dexopt runs su root setprop and disables bg-dexopt-job."""
         self.mock_adb.reset_mock()
         self.device._disable_background_dexopt()
-        self.mock_adb.use_su_root.assert_called_once_with(
-            timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS
-        )
-        self.mock_adb.use_su_root.return_value.__enter__.assert_called_once()
-        self.mock_adb.use_su_root.return_value.__exit__.assert_called_once()
         self.mock_adb.use_adb_root.assert_not_called()
-        self.mock_adb.setprop.assert_called_once_with(
-            "pm.dexopt.disable_bg_dexopt",
-            "true",
-            timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS,
-            attempts=1,
-        )
-        self.mock_adb.run.assert_called_once_with(
-            ["shell", "pm", "bg-dexopt-job", "--disable"],
-            timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS,
-            attempts=1,
+        self.assertEqual(
+            self.mock_adb.run.call_args_list,
+            [
+                mock.call(
+                    [
+                        "shell",
+                        "su",
+                        "root",
+                        "setprop",
+                        "pm.dexopt.disable_bg_dexopt",
+                        "true",
+                    ],
+                    timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS,
+                    attempts=1,
+                ),
+                mock.call(
+                    ["shell", "pm", "bg-dexopt-job", "--disable"],
+                    timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS,
+                    attempts=1,
+                ),
+            ],
         )
 
     def test_disable_background_dexopt_continues_on_setprop_error(
@@ -2766,9 +2717,10 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Verifies _disable_background_dexopt still attempts pm bg-dexopt-job if setprop raises AdbError."""
         self.mock_adb.reset_mock()
-        self.mock_adb.setprop.side_effect = adb_errors.AdbCommandError(
-            "setprop failed"
-        )
+        self.mock_adb.run.side_effect = [
+            adb_errors.AdbCommandError("setprop failed"),
+            "",
+        ]
         with self.assertLogs(android_device._LOGGER, level="DEBUG") as log_cm:
             self.device._disable_background_dexopt()
         self.assertTrue(
@@ -2777,15 +2729,28 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
                 for msg in log_cm.output
             )
         )
-        self.mock_adb.use_su_root.assert_called_once_with(
-            timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS
-        )
         self.mock_adb.use_adb_root.assert_not_called()
-        self.mock_adb.setprop.assert_called_once()
-        self.mock_adb.run.assert_called_once_with(
-            ["shell", "pm", "bg-dexopt-job", "--disable"],
-            timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS,
-            attempts=1,
+        self.assertEqual(
+            self.mock_adb.run.call_args_list,
+            [
+                mock.call(
+                    [
+                        "shell",
+                        "su",
+                        "root",
+                        "setprop",
+                        "pm.dexopt.disable_bg_dexopt",
+                        "true",
+                    ],
+                    timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS,
+                    attempts=1,
+                ),
+                mock.call(
+                    ["shell", "pm", "bg-dexopt-job", "--disable"],
+                    timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS,
+                    attempts=1,
+                ),
+            ],
         )
 
     def test_disable_background_dexopt_ignores_bg_dexopt_job_error(
@@ -2793,9 +2758,10 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Verifies _disable_background_dexopt ignores AdbError from pm bg-dexopt-job."""
         self.mock_adb.reset_mock()
-        self.mock_adb.run.side_effect = adb_errors.AdbCommandError(
-            "bg-dexopt failed"
-        )
+        self.mock_adb.run.side_effect = [
+            "",
+            adb_errors.AdbCommandError("bg-dexopt failed"),
+        ]
         with self.assertLogs(android_device._LOGGER, level="DEBUG") as log_cm:
             self.device._disable_background_dexopt()
         self.assertTrue(
@@ -2804,12 +2770,8 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
                 for msg in log_cm.output
             )
         )
-        self.mock_adb.use_su_root.assert_called_once_with(
-            timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS
-        )
         self.mock_adb.use_adb_root.assert_not_called()
-        self.mock_adb.setprop.assert_called_once()
-        self.mock_adb.run.assert_called_once()
+        self.assertEqual(self.mock_adb.run.call_count, 2)
 
     def test_enable_stay_on_while_plugged_in(self) -> None:
         """Verifies _enable_stay_on_while_plugged_in sets global stay_on_while_plugged_in to 7."""

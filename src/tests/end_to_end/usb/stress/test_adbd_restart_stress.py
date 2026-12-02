@@ -81,11 +81,6 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
         # Ensure ADB is supported and enabled on this device.
         _ = self.dut.adb
 
-        # TODO(b/564946370): Remove this unbind once AndroidDevice.adb's
-        # root/unroot/use_adb_root match Honeydew ADB transport.
-        for attr in ("root", "unroot", "use_adb_root"):
-            self.dut.adb.__dict__.pop(attr, None)
-
         self._respawn_timeout = float(
             self.user_params.get(
                 "respawn_timeout_sec", _DEFAULT_RESPAWN_TIMEOUT_SEC

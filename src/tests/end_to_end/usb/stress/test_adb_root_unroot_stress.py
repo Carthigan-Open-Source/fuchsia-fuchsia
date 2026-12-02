@@ -3,11 +3,10 @@
 # found in the LICENSE file.
 """ADB Root/Unroot Stress and Starnix FunctionFS Inspect E2E Test.
 
-Verifies repeated `adb root` / `adb unroot` and `su_root` / `su_unroot`
-transitions, USB ADB endpoint teardown and re-enablement, and Starnix
-FunctionFS Inspect diagnostics (`is_online`, `has_input_output_endpoints`,
-and non-empty `event_history`). Covers Test Case TC-43
-(https://fxbug.dev/578656909).
+Verifies repeated `adb root` / `adb unroot` transitions, USB ADB endpoint
+teardown and re-enablement, and Starnix FunctionFS Inspect diagnostics
+(`is_online`, `has_input_output_endpoints`, and non-empty `event_history`).
+Covers Test Case TC-43 (https://fxbug.dev/578656909).
 
 Pre-conditions:
   1. Target AndroidDevice DUT is connected over USB with `adb` and `ffx` active.
@@ -17,9 +16,8 @@ Test Steps:
      a. Ensure starting state is unprivileged `uid=2000(shell)`.
      b. Cycle `adb.root()` -> `adb.unroot()`, polling for `uid=0(root)` and
         `uid=2000(shell)` transitions across USB FunctionFS endpoint resets.
-     c. Exercise `use_adb_root()`, `su_root()` / `su_unroot()`, and
-        `use_su_root()`, restoring `uid=2000(shell)` on both failure and
-        normal exit.
+     c. Exercise `use_adb_root()`, restoring `uid=2000(shell)` on both failure
+        and normal exit.
      d. Wait for Fuchsia target online readiness (`wait_for_online()`).
   2. After iteration 1's USB endpoint resets, verify active running drivers
      (`ffx driver list --running`) and Starnix FunctionFS Inspect diagnostics
@@ -139,7 +137,6 @@ class AdbRootUnrootStressTest(fuchsia_base_test.FuchsiaBaseTest):
             self.dut.adb.run(
                 ["wait-for-device"], timeout=_WAIT_FOR_DEVICE_TIMEOUT_SECS
             )
-            self.dut.adb.su_unroot()
             self.dut.adb.unroot(timeout=_ADB_ROOT_TIMEOUT_SECS)
             output = self.dut.adb.run(["shell", "id"])
             asserts.assert_in(
@@ -165,10 +162,6 @@ class AdbRootUnrootStressTest(fuchsia_base_test.FuchsiaBaseTest):
         # Ensure ADB is supported and enabled on this device before starting
         # the test (raises NotSupportedError or NotEnabledError otherwise).
         _ = self.dut.adb
-        # TODO(b/564946370): Remove this unbind once AndroidDevice.adb's
-        # temporary su_root monkey-patch is removed.
-        for attr in ("root", "unroot", "use_adb_root"):
-            self.dut.adb.__dict__.pop(attr, None)
         # Point 1 cleanup: clear any stale root state from a prior run.
         self._restore_adb_unroot(best_effort=True)
 
@@ -293,7 +286,7 @@ class AdbRootUnrootStressTest(fuchsia_base_test.FuchsiaBaseTest):
         )
 
     async def _test_logic(self, iteration: int) -> None:
-        """Test case logic that performs root/unroot and su_root/su_unroot."""
+        """Test case logic that performs root/unroot and use_adb_root."""
         _LOGGER.info(
             "Starting the ADB Root/Unroot test iteration# %s", iteration
         )
@@ -301,7 +294,6 @@ class AdbRootUnrootStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
         try:
             # Step 1a: Ensure we start as non-root `uid=2000(shell)`.
-            self.dut.adb.su_unroot()
             self.dut.adb.unroot(timeout=_ADB_ROOT_TIMEOUT_SECS)
             await self._wait_for_expected_uid("uid=2000(shell)")
 
@@ -320,22 +312,6 @@ class AdbRootUnrootStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 await self._wait_for_expected_uid("uid=0(root)")
 
             # Ensure previous non-root state was restored upon exiting context.
-            await self._wait_for_expected_uid("uid=2000(shell)")
-
-            # Switch to root via `su_root`.
-            self.dut.adb.su_root()
-            await self._wait_for_expected_uid("uid=0(root)")
-
-            # Switch back to non-root via `su_unroot`.
-            self.dut.adb.su_unroot()
-            await self._wait_for_expected_uid("uid=2000(shell)")
-
-            # Test `use_su_root` context manager.
-            with self.dut.adb.use_su_root():
-                await self._wait_for_expected_uid("uid=0(root)")
-
-            # Ensure previous non-root state was restored upon exiting
-            # `use_su_root` context.
             await self._wait_for_expected_uid("uid=2000(shell)")
         except BaseException:
             # Restore non-root state on a best-effort basis and re-raise the

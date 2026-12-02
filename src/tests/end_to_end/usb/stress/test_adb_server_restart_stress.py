@@ -6,7 +6,6 @@
 import logging
 import math
 import time
-from unittest import mock
 
 import fuchsia_base_test
 from honeydew.device_classes import android_device
@@ -83,14 +82,6 @@ class AdbServerRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
         # Ensure ADB is supported and enabled on this device.
         assert hasattr(self.dut, "adb")
 
-        # TODO(b/564946370): Remove this patch once AndroidDevice.adb's
-        # temporary su_root monkey-patch is removed.
-        for attr in ("root", "unroot", "use_adb_root"):
-            orig_method = getattr(self.dut.adb.__class__, attr).__get__(
-                self.dut.adb, self.dut.adb.__class__
-            )
-            mock.patch.object(self.dut.adb, attr, orig_method).start()
-
         # Verify that an isolated ADB server is active.
         assert (
             self.dut.adb._adb_server is not None
@@ -134,7 +125,6 @@ class AdbServerRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
             _LOGGER.info("p95 recovery time: %.3fs", p95)
             _LOGGER.info("Max recovery time: %.3fs", max_t)
 
-        mock.patch.stopall()
         await super().teardown_class()
 
     async def _test_logic(self, iteration: int) -> None:

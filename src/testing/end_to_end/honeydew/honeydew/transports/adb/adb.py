@@ -17,7 +17,6 @@ import tempfile
 import threading
 import time
 import types
-from collections.abc import Iterator
 from importlib import resources
 from pathlib import Path
 from typing import Literal
@@ -441,7 +440,6 @@ class Adb(transport.Transport):
         ) = _resolve_vendor_keys_path(vendor_keys_path)
         self._adb_server: AdbServer | None = None
         self._is_root: bool = False
-        self._is_su_root: bool = False
         self._cached_adbd_pid: str | None = None
         self._last_tcp_connect_error: str | None = None
         self._root_lock: threading.Lock = threading.Lock()
@@ -596,7 +594,6 @@ class Adb(transport.Transport):
         """
         with self._root_lock:
             self._is_root = False
-            self._is_su_root = False
             self._rooted_by_context = False
             self._root_ref_count = 0
             self._cached_adbd_pid = None
@@ -621,17 +618,6 @@ class Adb(transport.Transport):
             )
         if include_serial:
             adb_cmd.extend(["-s", self._serial_number])
-
-        # TODO(b/564946370): Remove once 'root' operations are stable. When
-        # using a USB-based connection, use 'su root' instead of 'root', which
-        # prevents flapping the ADBD instance on-device.
-        if self._is_su_root and "shell" in cmd:
-            shell_index = cmd.index("shell")
-            # Make a copy of the command line passed in. The list type is mutable, so if the
-            # same list is used to run a command in a loop, 'su','root' will appear multiple times.
-            cmd = cmd.copy()
-            cmd.insert(shell_index + 1, "root")
-            cmd.insert(shell_index + 1, "su")
         adb_cmd.extend(cmd)
         return adb_cmd
 
@@ -1328,11 +1314,6 @@ class Adb(transport.Transport):
                 self._log_adb_devices()
             raise
 
-    @property
-    def is_su_root(self) -> bool:
-        """Whether su_root mode is currently enabled on the ADB transport."""
-        return self._is_su_root
-
     def is_rootable(
         self, timeout: float | None = _ROOT_CHECK_TIMEOUT_SECS
     ) -> bool:
@@ -1350,10 +1331,7 @@ class Adb(transport.Transport):
             AdbCommandError: If the property cannot be read.
             AdbTimeoutError: If reading the property times out.
         """
-        # Use `exec-out` rather than `getprop` (`adb shell`): `su_root` mode
-        # rewrites `shell` commands to `shell su root ...`, which fails on
-        # non-debuggable builds where `su` is absent.
-        cmd = ["exec-out", "getprop", "ro.debuggable"]
+        cmd = ["shell", "getprop", "ro.debuggable"]
         output = self.run(cmd, timeout=timeout, attempts=1)
         lines = output.strip().splitlines()
         return (lines[-1].strip() if lines else "") == "1"
@@ -1380,10 +1358,7 @@ class Adb(transport.Transport):
             AdbCommandError: If the query fails twice or returns a non-integer.
             AdbTimeoutError: If the check times out.
         """
-        # Use `exec-out` rather than `shell`: su_root mode rewrites `shell`
-        # commands to `shell su root ...`, which would report UID 0 even when
-        # adbd itself is not running as root.
-        cmd = ["exec-out", "id", "-u"]
+        cmd = ["shell", "id", "-u"]
         start_time: float = time.time()
         try:
             self._is_root = _parse_is_root_uid(
@@ -1393,7 +1368,7 @@ class Adb(transport.Transport):
         except adb_errors.AdbUnauthorizedError:
             raise
         except adb_errors.AdbCommandError as err:
-            # Retry command or empty/truncated `exec-out` errors once directly
+            # Retry command or empty/truncated output errors once directly
             # (`attempts=1`); `run(attempts=2)` invokes `_recover_adb_server()`,
             # which kills adbd and restores root from the potentially stale
             # `_is_root` flag.
@@ -1712,75 +1687,6 @@ class Adb(transport.Transport):
         """
         attempts = self._attempts if attempts is None else attempts
         return _AdbRootContextManager(self, timeout=timeout, attempts=attempts)
-
-    @contextlib.contextmanager
-    def use_su_root(
-        self,
-        timeout: float | None = None,
-        attempts: int | None = None,
-    ) -> Iterator[None]:
-        """Temporarily enables running adb as root within a context using su_root.
-
-        Does not attempt to root/unroot if ADB daemon is already running as the root user.
-
-        Args:
-            timeout: Maximum amount of time in seconds to wait for root/unroot commands.
-            attempts: Maximum number of attempts to run the root/unroot commands. Defaults to the
-                instance's configured default attempts.
-
-        Usage:
-        ```
-        with self.use_su_root():
-            ... do something ...
-        ```
-        """
-        attempts = self._attempts if attempts is None else attempts
-        adbd_was_root = self._is_su_root
-        if not adbd_was_root:
-            self.su_root(timeout=timeout, attempts=attempts)
-
-        try:
-            yield
-        finally:
-            if not adbd_was_root:
-                self.su_unroot(timeout=timeout, attempts=attempts)
-
-    def su_root(
-        self,
-        timeout: float | None = None,
-        attempts: int | None = None,
-    ) -> None:
-        """Restarts ADB daemon on device as the root user.
-
-        Args:
-            timeout: Maximum amount of time in seconds to wait for the command to finish.
-            attempts: Maximum number of attempts to run the command. Defaults to the
-                instance's configured default attempts.
-        """
-        attempts = self._attempts if attempts is None else attempts
-        _LOGGER.info("Enabling root-privileges on %s.", self._device_name)
-        # When using a USB-based connection, use 'su root' instead of 'root',
-        # which prevents flapping the ADBD instance on-device. This is
-        # handled internally by _build_adb_cmd.
-        _LOGGER.debug("Using 'su root' instead of 'root'.")
-        self._is_su_root = True
-
-    def su_unroot(
-        self,
-        timeout: float | None = None,
-        attempts: int | None = None,
-    ) -> None:
-        """Restarts ADB daemon on device as the shell user.
-
-        Args:
-            timeout: Maximum amount of time in seconds to wait for the command to finish.
-            attempts: Maximum number of attempts to run the command. Defaults to the
-                instance's configured default attempts.
-        """
-        attempts = self._attempts if attempts is None else attempts
-        _LOGGER.info("Disabling root-privileges on %s.", self._device_name)
-        _LOGGER.debug("No longer using 'su root'.")
-        self._is_su_root = False
 
     def setprop(
         self,
