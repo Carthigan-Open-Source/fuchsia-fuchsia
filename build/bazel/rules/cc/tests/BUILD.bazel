@@ -6,6 +6,7 @@
 
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
 load(
@@ -21,6 +22,11 @@ load(
     "built_cc_shared_library_import_info_test",
 )
 load(":shared_library_test.bzl", "cc_link_stub_from_ifs_file_name_test")
+load(
+    ":zx_library_utils_test.bzl",
+    "zx_library_utils_unit_test",
+    "zx_public_headers_propagation_test",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -195,15 +201,42 @@ built_cc_shared_library_import_info_test(
     target_under_test = ":test_raw_cc_import_dep_shlib",
 )
 
+zx_library_utils_unit_test(
+    name = "zx_library_utils_test",
+)
+
+zx_public_headers_propagation_test(
+    name = "headers_overlap_propagation_test",
+    expected_header_suffix = "lib/fit/function.h",
+    target_under_test = "//build/bazel/rules/cc/tests/src/zx_lib:test_source_library_headers_overlap_zx",
+)
+
+zx_public_headers_propagation_test(
+    name = "platform_overlap_propagation_test",
+    expected_header_suffix = "lib/fit/function.h",
+    target_under_test = "//build/bazel/rules/cc/tests/src/zx_lib:test_source_library_platform_overlap_zx",
+)
+
+zx_public_headers_propagation_test(
+    name = "fuchsia_only_overlap_propagation_test",
+    expected_header_suffix = "lib/fit/function.h",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/zx_lib:test_source_library_fuchsia_only_overlap_zx",
+)
+
 # Analysis tests to be run in the Fuchsia configuration.
 test_suite(
     name = "analysis_tests",
     tests = [
+        ":fuchsia_only_overlap_propagation_test",
+        ":headers_overlap_propagation_test",
+        ":platform_overlap_propagation_test",
         ":raw_cc_import_dep_shlib_info_test",
         ":test_stub_with_lib_prefix_name_test",
         ":test_stub_with_stub_name_name_test",
         ":test_stub_without_lib_prefix_name_test",
         ":top_shlib_info_test",
+        ":zx_library_utils_test",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
@@ -221,5 +254,18 @@ filegroup(
         "//build/bazel/rules/cc/tests/src/top_shlib",
         "//build/bazel/rules/cc/tests/src/zx_lib:build_only_tests",
     ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+filegroup(
+    name = "targets_to_build_in_host_configurations",
+    testonly = True,
+    srcs = [
+        ":headers_overlap_propagation_test",
+        ":platform_overlap_propagation_test",
+        ":zx_library_utils_test",
+        "//build/bazel/rules/cc/tests/src/zx_lib:targets_to_build_in_host_configurations",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

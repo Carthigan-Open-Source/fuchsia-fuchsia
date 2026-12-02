@@ -16,8 +16,8 @@ def _get_main_target_for_headers(target_label):
         return Label("//" + target_label.package + ":" + target_label.name[:-len(".headers")])
     return target_label
 
-def _get_main_targets_for_headers(target_labels, exclude_labels = []):
-    """Converts any header targets to their library targets.
+def _get_main_targets_and_converted_for_headers(target_labels):
+    """Converts any header targets to their library targets in a single pass.
 
 For example, a target "//zircon/system/ulib/foo:headers" will be converted to
 "//zircon/system/ulib/foo", and a target "//zircon/system/ulib/bar:bar.headers"
@@ -26,40 +26,37 @@ unmodified.
 
     Args:
         target_labels: A list of target labels, some of which may be header targets.
-        exclude_labels: A list of targets to exclude from the result if they
-            were converted from a header target. This can be used to avoid
-            adding a conflicting duplicate target while still allowing other
-            conflicts to be caught.
 
     Returns:
-        A new list of target labels with header targets replaced by their
-        library targets.
+        A `(main_target_labels, converted_labels)` tuple where
+        `main_target_labels` is a new list of target labels with header targets
+        replaced by their library targets (or `None` when `target_labels` is
+        `None`), and `converted_labels` is the list of library labels that were
+        rewritten from header targets.
     """
 
     # The deps lists can sometimes be None rather than empty.
     if target_labels == None:
-        return None
-    if exclude_labels == None:
-        exclude_labels = []
+        return None, []
 
     # The labels for the main targets of labels in `target_labels`.
     main_target_labels = []
+    converted_labels = []
 
     for target_label in target_labels:
         main_target_label = _get_main_target_for_headers(target_label)
-        if main_target_label != target_label and main_target_label in exclude_labels:
-            # It was a header target and the new label is in the exclude list. Skip it.
-            continue
         main_target_labels.append(main_target_label)
+        if main_target_label != target_label:
+            converted_labels.append(main_target_label)
 
-    return main_target_labels
+    return main_target_labels, converted_labels
 
 def _get_main_target_for_as_needed(target_label):
     if target_label.name.endswith(".as-needed"):
         return Label("//" + target_label.package + ":" + target_label.name[:-len(".as-needed")])
     return target_label
 
-def _get_main_targets_for_as_needed(target_labels):
+def _get_main_targets_for_as_needed(target_labels, exclude_labels = [], converted_public_labels = []):
     """Converts any as-needed targets to their library targets.
 
 For example, a target "//zircon/system/ulib/bar:bar.as-needed"
@@ -68,6 +65,11 @@ unmodified.
 
     Args:
         target_labels: A list of target labels, some of which may be as-needed targets.
+        exclude_labels: A list of public dependency targets to exclude from the
+            result when the converted label is already covered publicly.
+        converted_public_labels: A list of labels in `exclude_labels` that were
+            converted from header targets, so matching private dependencies are
+            also dropped in favor of the public dependency.
 
     Returns:
         A new list of target labels with as-needed targets replaced by their
@@ -83,6 +85,11 @@ unmodified.
 
     for target_label in target_labels:
         main_target_label = _get_main_target_for_as_needed(target_label)
+        if main_target_label in exclude_labels and (
+            main_target_label != target_label or main_target_label in converted_public_labels
+        ):
+            # Already covered by a public dependency; keep public visibility.
+            continue
         main_target_labels.append(main_target_label)
 
     return main_target_labels
@@ -121,24 +128,61 @@ def apply_common_zx_library_modifications(kwargs):
     # TODO(https://fxbug.dev/456186319): When adding support for building
     # Zircon, do apply these modifications when using a Zircon-specific toolchain.
 
-    # Convert any ":<library>.as-needed" targets in the private deps to the
-    # library target.
-    kwargs["implementation_deps"] = _get_main_targets_for_as_needed(kwargs["implementation_deps"])
-    fuchsia_impl_deps = []
-    if "fuchsia_implementation_deps" in kwargs:
-        kwargs["fuchsia_implementation_deps"] = _get_main_targets_for_as_needed(kwargs["fuchsia_implementation_deps"])
-        fuchsia_impl_deps = kwargs["fuchsia_implementation_deps"] or []
+    # Convert any ":headers" or ":<library>.headers" targets in public deps
+    # without filtering against private deps so public header propagation and
+    # prebuilt IDK atom deps are preserved.
+    kwargs["deps"], converted_public_deps = _get_main_targets_and_converted_for_headers(
+        kwargs["deps"],
+    )
+    public_deps = kwargs["deps"] or []
 
-    all_impl_deps = (kwargs["implementation_deps"] or []) + fuchsia_impl_deps
-
-    # Convert any ":headers" or ":<library>.headers" targets in the public deps
-    # to the library target.
-    # Unlike other deps, "fuchsia_deps" is not supported by all of the macros.
-    kwargs["deps"] = _get_main_targets_for_headers(kwargs["deps"], kwargs["implementation_deps"])
+    # Unlike unconditional `deps`, platform-specific public deps are not
+    # supported by all of the macros.
+    fuchsia_public_deps = []
+    converted_fuchsia_public_deps = []
     if "fuchsia_deps" in kwargs:
-        kwargs["fuchsia_deps"] = _get_main_targets_for_headers(kwargs["fuchsia_deps"], all_impl_deps)
+        kwargs["fuchsia_deps"], converted_fuchsia_public_deps = _get_main_targets_and_converted_for_headers(
+            kwargs["fuchsia_deps"],
+        )
+        fuchsia_public_deps = kwargs["fuchsia_deps"] or []
+
+    non_fuchsia_public_deps = []
+    converted_non_fuchsia_public_deps = []
     if "non_fuchsia_deps" in kwargs:
-        kwargs["non_fuchsia_deps"] = _get_main_targets_for_headers(kwargs["non_fuchsia_deps"], kwargs["implementation_deps"])
+        kwargs["non_fuchsia_deps"], converted_non_fuchsia_public_deps = _get_main_targets_and_converted_for_headers(
+            kwargs["non_fuchsia_deps"],
+        )
+        non_fuchsia_public_deps = kwargs["non_fuchsia_deps"] or []
+
+    # Targets present in both `fuchsia_deps` and `non_fuchsia_deps` cover all
+    # platforms publicly, so rewritten overlaps can be dropped from
+    # unconditional `implementation_deps`.
+    both_platform_public_deps = [
+        lbl
+        for lbl in fuchsia_public_deps
+        if lbl in non_fuchsia_public_deps
+    ]
+    converted_both_platform_public_deps = [
+        lbl
+        for lbl in both_platform_public_deps
+        if lbl in converted_fuchsia_public_deps or lbl in converted_non_fuchsia_public_deps
+    ]
+
+    # Convert any ":<library>.as-needed" targets in private deps to the library
+    # target, skipping rewritten overlaps already covered publicly while
+    # preserving raw duplicate targets.
+    kwargs["implementation_deps"] = _get_main_targets_for_as_needed(
+        kwargs["implementation_deps"],
+        public_deps + both_platform_public_deps,
+        converted_public_deps + converted_both_platform_public_deps,
+    )
+
+    if "fuchsia_implementation_deps" in kwargs:
+        kwargs["fuchsia_implementation_deps"] = _get_main_targets_for_as_needed(
+            kwargs["fuchsia_implementation_deps"],
+            public_deps + fuchsia_public_deps,
+            converted_public_deps + converted_fuchsia_public_deps,
+        )
 
     # TODO(https://fxbug.dev/429377203): Add "//zircon/system/public" to
     # kwargs["deps"] when not Fuchsia.

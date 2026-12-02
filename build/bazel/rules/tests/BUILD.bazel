@@ -163,6 +163,7 @@ filegroup(
         "//build/bazel/debug_symbols/tests:a_rustc_library_doc",
         "//build/bazel/rules/build_flags/tests/build_flags/analysis_tests",
         "//build/bazel/rules/build_flags/tests/cc/analysis_tests",
+        "//build/bazel/rules/cc/tests:targets_to_build_in_host_configurations",
         "//build/bazel/rules/components/tests",
         "//build/bazel/rules/devicetree/tests:analysis_tests",
         "//build/bazel/rules/host_tests/tests/timeout_allowlist:analysis_tests",
