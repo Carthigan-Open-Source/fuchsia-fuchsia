@@ -72,14 +72,21 @@ template("_boot_test") {
     visibility = [ ":*" ]
     testonly = true
 
-    deps = [ "//tools/testing/seriallistener($toolchain)" ]
-    inputs = [ get_label_info(deps[0], "root_out_dir") + "/seriallistener" ]
+    deps = [
+      "//tools/gtest_test_parser($toolchain)",
+      "//tools/testing/seriallistener($toolchain)",
+    ]
+    inputs = [
+      get_label_info(deps[0], "root_out_dir") + "/gtest_test_parser",
+      get_label_info(deps[1], "root_out_dir") + "/seriallistener",
+    ]
     outputs = [ test_script ]
 
     script = "//build/testing/create_test.sh"
     args = [
       rebase_path(outputs[0], root_build_dir),
       rebase_path(inputs[0], root_build_dir),
+      rebase_path(inputs[1], root_build_dir),
       "-success-str",
       boot_test_success_string,
 
@@ -173,11 +180,12 @@ template("_boot_test") {
 # of exfiltrating test results for later analysis.
 #
 # While this template does define host-side test target(s) for listening on
-# serial for the success string, the contained logic expects to already be run
-# after the associated system has been booted as a 'host-target interaction'
-# test, specifically with the environment variables of `$FUCHSIA_SERIAL_SOCKET`
-# and `$FUCHSIA_DEVICE_TYPE` set, specifying a Unix socket path from which
-# serial can be read and a device type (as spelled in
+# serial for the success string (wrapped by `gtest_test_parser` to emit
+# structured GTest case summaries to `$TEST_OUTPUT_SUMMARY_PATH`), the contained
+# logic expects to already be run after the associated system has been booted as
+# a 'host-target interaction' test, specifically with the environment variables
+# of `$FUCHSIA_SERIAL_LOG` and `$FUCHSIA_DEVICE_TYPE` set, specifying a file
+# path from which serial logs can be read and a device type (as spelled in
 # //build/testing/environments.gni). This eventually define a test that is
 # less geared towards automation, but for now boot tests can be discovered and
 # run locally with `fx run-boot-test`.
