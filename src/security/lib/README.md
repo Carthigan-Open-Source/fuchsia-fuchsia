@@ -10,10 +10,6 @@ security team before including them in a new project.
 * [fcrypto](//src/security/lib/fcrypto): Harder-to-misuse C++ library providing
   cryptographic primitives wrapping boringssl routines intended to support
   zxcrypt.
-* [fuchsia-tcti](//src/security/lib/fuchsia-tcti): The Fuchsia implementation of
-  the TPM Command Transmission interface. This is consumed by our port of
-  `//third_party/tpm2-tss` to enable the TCG TPM2 Software Stack (TSS2) to work
-  on Fuchsia.
 * [keysafe](//src/security/lib/keysafe): Keysafe trusted application interface,
   which defines the list of supported commands and their parameters.
 * [kms-stateless](//src/security/lib/kms-stateless): A stateless (does not
