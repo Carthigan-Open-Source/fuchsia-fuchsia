@@ -336,6 +336,40 @@ python_library("vendored") {
 }`,
 		},
 		{
+			name: "py_library with data",
+			bazel: `py_library(
+	name = "lib_with_data",
+	srcs = ["lib.py"],
+	data = [
+		":local_tool_data",
+		"//other/pkg:tool_test_data",
+	],
+)
+
+py_library(
+	name = "lib_with_skipped_data",
+	srcs = ["typed.py"],
+	# @bazel2gn:skip
+	data = ["py.typed"],
+)`,
+			wantGN: `python_library("lib_with_data") {
+	sources = [
+		"lib.py",
+	]
+	data_deps = [
+		":local_tool_data",
+		"//other/pkg:tool_test_data",
+	]
+	enable_mypy = false
+}
+python_library("lib_with_skipped_data") {
+	sources = [
+		"typed.py",
+	]
+	enable_mypy = false
+}`,
+		},
+		{
 			name: "Empty list attributes",
 			bazel: `fx_cc_library(
 	name = "has_empty_lists",

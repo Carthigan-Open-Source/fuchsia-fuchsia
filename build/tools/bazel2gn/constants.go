@@ -753,6 +753,11 @@ var pythonBinAttrMap = map[string]string{
 	"main": "main_source",
 }
 
+// pythonLibAttrMap maps from attribute names in Bazel Python library rules to GN parameter names.
+var pythonLibAttrMap = map[string]string{
+	"data": "data_deps",
+}
+
 // fuchsiaCcDsoAttrMap maps from attribute names in Bazel `fuchsia_cc_dso()` to
 // GN `fuchsia_cc_dso()` parameter names. `async` is a reserved keyword in
 // Starlark, so Bazel uses `is_async`.
@@ -790,7 +795,8 @@ var attrMapsByRules = map[string]map[string]string{
 	"alias": aliasAttrMap,
 
 	// Python
-	"py_binary": pythonBinAttrMap,
+	"py_binary":  pythonBinAttrMap,
+	"py_library": pythonLibAttrMap,
 
 	// Link stubs of shared libraries that are not built from source.
 	ccLinkStubFromIfsFileRule: ccLinkStubFromIfsFileAttrMap,

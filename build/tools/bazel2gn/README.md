@@ -905,6 +905,11 @@ ignored by `bazel2gn`; while a `py_library()` still has GN consumers, skip its
 `py_data_package()` `deps` entry and set `data_package_name` and `data_sources`
 with `# @bazel2gn:raw_attribute:`.
 
+On `py_library()`, `data` maps to GN `data_deps` with dependency label
+translation (for example, runtime host-tool targets). When `data` lists
+non-target resource files (such as `py.typed`) that GN does not accept in
+`data_deps`, annotate `data` with `# @bazel2gn:skip`.
+
 #### Python C extensions
 
 `python_c_extension()` (from `//build/bazel/rules/python:python_c_extension.bzl`)
