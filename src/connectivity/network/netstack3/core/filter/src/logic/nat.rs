@@ -1000,25 +1000,20 @@ where
     }
 
     // Attempt to find a new port in the provided range that results in a unique
-    // tuple. Start by selecting a random offset into the target range, and from
+    // tuple. Start by selecting a random port in the target range, and from
     // there increment the candidate port, wrapping around until all ports in
     // the range have been checked (or MAX_ATTEMPTS has been exceeded).
     //
     // As soon as we find a port that would result in a unique tuple, stop and
     // accept the packet. If we search the entire range and fail to find a port
     // that creates a unique tuple, drop the packet.
-    const MAX_ATTEMPTS: u16 = 128;
-    let len = port_range.end().get() - port_range.start().get() + 1;
-    let mut rng = bindings_ctx.rng();
-    let start = rng.random_range(port_range.start().get()..=port_range.end().get());
-    for i in 0..core::cmp::min(MAX_ATTEMPTS, len) {
-        // `offset` is <= the size of `port_range`, which is a range of `NonZerou16`, so
-        // `port_range.start()` + `offset` is guaranteed to fit in a `NonZeroU16`.
-        let offset = (start + i) % len;
-        let new_port = port_range.start().checked_add(offset).unwrap();
+    const MAX_ATTEMPTS: usize = 128;
+    let (range_start, range_end) = (port_range.start().get(), port_range.end().get());
+    let start = bindings_ctx.rng().random_range(range_start..=range_end);
+    for new_port in (start..=range_end).chain(range_start..start).take(MAX_ATTEMPTS) {
         match which_port {
-            ReplyTuplePort::Source => conn.rewrite_reply_src_port_or_id(new_port.get()),
-            ReplyTuplePort::Destination => conn.rewrite_reply_dst_port_or_id(new_port.get()),
+            ReplyTuplePort::Source => conn.rewrite_reply_src_port_or_id(new_port),
+            ReplyTuplePort::Destination => conn.rewrite_reply_dst_port_or_id(new_port),
         };
         if !table.contains_tuple(conn.reply_tuple()) {
             return Verdict::Proceed(NatConfigurationResult::Result(ShouldNat::Yes(None)));
@@ -1252,7 +1247,7 @@ mod tests {
     use assert_matches::assert_matches;
     use ip_test_macro::ip_test;
     use net_types::ip::{AddrSubnet, Ipv4};
-    use netstack3_base::testutil::FakeMatcherDeviceId;
+    use netstack3_base::testutil::{FakeCryptoRng, FakeMatcherDeviceId, run_with_many_seeds};
     use netstack3_base::{
         IntoCoreTimerCtx, Mark, MarkDomain, MarkMatcher, MarkMatchers, Marks, MonotonicTimer,
         NetworkSerializationContext, PacketType, TimerContext,
@@ -2466,6 +2461,53 @@ mod tests {
             >::Yes(None)))
         );
         assert_eq!(conn.reply_tuple(), &tuple_with_port(which, MIN_PORT.get()));
+    }
+
+    // Regression test for https://fxbug.dev/587976972.
+    #[test_case(ReplyTuplePort::Source)]
+    #[test_case(ReplyTuplePort::Destination)]
+    fn rewrite_port_wraps_around_u16_max(which: ReplyTuplePort) {
+        const MIN_PORT: NonZeroU16 = NonZeroU16::new(u16::MAX - 10).unwrap();
+        const MAX_PORT: NonZeroU16 = NonZeroU16::MAX;
+
+        let mut bindings_ctx = FakeBindingsCtx::<Ipv4>::new();
+        let table: Table<_, NatConfig<_, FakeWeakAddressId<Ipv4>, _>, _> =
+            Table::new::<IntoCoreTimerCtx>(&mut bindings_ctx);
+
+        // Fill every port in `MIN_PORT..=MAX_PORT` so that searching must wrap
+        // around `u16::MAX` without overflowing.
+        for port in MIN_PORT.get()..=MAX_PORT.get() {
+            let packet = packet_with_port(which, port);
+            let (conn, _dir) = table
+                .get_connection_for_packet_and_update(
+                    &bindings_ctx,
+                    packet.conntrack_packet().unwrap(),
+                )
+                .expect("packet should be valid")
+                .expect("packet should be trackable");
+            assert_matches!(
+                table
+                    .finalize_connection(&mut bindings_ctx, conn)
+                    .expect("connection should not conflict"),
+                (true, Some(_))
+            );
+        }
+
+        run_with_many_seeds(|seed| {
+            bindings_ctx.rng = FakeCryptoRng::new_xorshift(seed);
+            let mut conn =
+                ConnectionExclusive::with_reply_tuple(&bindings_ctx, which, MAX_PORT.get());
+            let result = rewrite_reply_tuple_port(
+                &mut bindings_ctx,
+                &table,
+                &mut conn,
+                which,
+                MIN_PORT..=MAX_PORT,
+                true, /* ensure_port_in_range */
+                ConflictStrategy::RewritePort,
+            );
+            assert_eq!(result, Verdict::Stop(DropPacket));
+        });
     }
 
     #[test_case(ReplyTuplePort::Source)]
