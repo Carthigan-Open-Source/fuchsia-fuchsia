@@ -277,7 +277,7 @@ zx_status_t SdioControllerDevice::AddDevice() {
   auto remove_device_on_error =
       fit::defer([&]() { [[maybe_unused]] auto result = controller_->Remove(); });
 
-  std::optional<sdmmc_metadata::SdioMetadata> sdio_metadata;
+  std::optional<sdmmc_metadata::Metadata> sdio_metadata;
   zx::result generic_res =
       fdf_metadata::GetMetadataFromFidlServiceIfExists<fuchsia_driver_metadata::Dictionary>(
           parent_->driver_incoming()->svc_dir(),
@@ -285,7 +285,7 @@ zx_status_t SdioControllerDevice::AddDevice() {
   if (generic_res.is_error()) {
     fdf::warn("Failed to retrieve generic SDIO metadata: {}", generic_res.status_string());
   } else if (generic_res.value().has_value()) {
-    sdio_metadata = sdmmc_metadata::SdioMetadata::Parse(*generic_res.value());
+    sdio_metadata = sdmmc_metadata::Metadata::Parse(*generic_res.value());
     if (!sdio_metadata) {
       fdf::error("Failed to parse generic SDIO metadata");
     }
