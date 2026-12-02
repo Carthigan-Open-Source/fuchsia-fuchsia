@@ -1,0 +1,214 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@fuchsia_build_config//:defs.bzl", "build_config")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [":fx_script_tests"],
+    visibility = ["//tools:__pkg__"],
+)
+
+# Bash devshell tests rely on GNU/Linux bash 4+ features and run only on Linux hosts.
+_LINUX_HOST_CONSTRAINTS = [
+    "@platforms//os:linux",
+    "//build/bazel/platforms:linux_flavor_host",
+]
+
+# Test scripts executed by run_fx_bash_tests_driver.
+_TEST_SCRIPTS = [
+    "tests/fx-internal/bash_test_framework_test",
+    "tests/fx-internal/disktools_test",
+    "tests/fx-internal/ffx_target_list_usage_test",
+    "tests/fx-internal/fvm_test",
+    "tests/fx-internal/fx_helpers_test",
+    "tests/fx-internal/fx_registered_host_tool_test",
+    "tests/fx-internal/fx_test",
+    "tests/fx-internal/fx_update_path_test",
+    "tests/fx-internal/hermetic_env_test",
+    "tests/fx-internal/metrics_test",
+    "tests/fx-internal/mock_test",
+    "tests/fx-internal/optional-features_test",
+    "tests/fx-internal/reentry_test",
+    "tests/fx-internal/regenerator_test",
+    "tests/fx-internal/vars_test",
+    "tests/fx-internal/verify_default_keys_test",
+    "tests/subcommands/fx_add_test_test",
+    "tests/subcommands/fx_build_forkserver_test",
+    "tests/subcommands/fx_build_test",
+    "tests/subcommands/fx_clean_test",
+    "tests/subcommands/fx_config_load_test",
+    "tests/subcommands/fx_cp_test",
+    "tests/subcommands/fx_flash_fuchsia_test",
+    "tests/subcommands/fx_format_code_test",
+    "tests/subcommands/fx_get_device_test",
+    "tests/subcommands/fx_get_flash_source_test",
+    "tests/subcommands/fx_helpdoc_test",
+    "tests/subcommands/fx_host_tool_test",
+    "tests/subcommands/fx_klog_test",
+    "tests/subcommands/fx_lint_test",
+    "tests/subcommands/fx_list_build_artifacts_test",
+    "tests/subcommands/fx_log_test",
+    "tests/subcommands/fx_mkzedboot_test",
+    "tests/subcommands/fx_ota_test",
+    "tests/subcommands/fx_remote_test",
+    "tests/subcommands/fx_serve_test",
+    "tests/subcommands/fx_set_device_test",
+    "tests/subcommands/fx_set_test",
+    "tests/subcommands/fx_setup_go_test",
+    "tests/subcommands/fx_ssh_test",
+    "tests/subcommands/fx_sync_test",
+    "tests/subcommands/fx_test_test",
+    "tests/subcommands/fx_unset_device_test",
+    "tests/subcommands/fx_use_test",
+]
+
+_DEVSHELL_FILES = [
+    "build",
+    "build-forkserver",
+    "clean",
+    "cp",
+    "flash",
+    "flash-remote",
+    "format-code",
+    "format_code.py",
+    "fx_host_tools.json",
+    "get-device",
+    "get-device-addr",
+    "get-flash-source",
+    "go",
+    "helpdoc",
+    "host-tool",
+    "jq.fx",
+    "klog",
+    "lint",
+    "lint.py",
+    "list-build-artifacts",
+    "log",
+    "metrics",
+    "mkzedboot",
+    "ota",
+    "rbe",
+    "serve",
+    "serve-remote",
+    "set",
+    "set-device",
+    "shell",
+    "sync",
+    "test",
+    "tests/lib/bash_test_framework.sh",
+    "tests/lib/fuchsia-mock.sh",
+    "tests/lib/mock.sh",
+    "tests/subcommands/data/fx_format_code_test/cml.cml",
+    "tests/subcommands/data/fx_format_code_test/cplusplus.cc",
+    "tests/subcommands/data/fx_format_code_test/fidl.test.fidl",
+    "tests/subcommands/data/fx_format_code_test/gidl.gidl",
+    "tests/subcommands/data/fx_format_code_test/gn.gn",
+    "tests/subcommands/data/fx_format_code_test/gn.gni",
+    "tests/subcommands/data/fx_format_code_test/json5.json5",
+    "tests/subcommands/data/fx_format_code_test/python3.py",
+    "tests/subcommands/data/fx_format_code_test/rust.rs",
+    "unset-device",
+    "use",
+    "vendor",
+]
+
+# Only files staged at a path different from their workspace short_path need
+# host_test_data_map; all other files and py_library transitive runfiles are
+# staged automatically by host_test under ${RUNFILES_DIR}/_main/<short_path>.
+host_test_data_map(
+    name = "fx_bash_tests_relocated_data",
+    testonly = True,
+    files_map = {
+        "run_fx_bash_tests_driver.sh.runfiles/_main/prebuilt/third_party/jq/%s/bin/jq" % build_config.host_tag: "//build/prebuilt/cipd:jq",
+        "run_fx_bash_tests_driver.sh.runfiles/_main/tools/devshell/script_runner.sh": "tests/lib/script_runner.sh",
+    },
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+)
+
+write_file(
+    name = "run_fx_bash_tests_driver",
+    testonly = True,
+    out = "run_fx_bash_tests_driver.sh",
+    content = [
+        "#!/bin/bash",
+        "set -eu",
+        # Bazel's test sandbox unsets USER; provide a hermetic default and give
+        # each script an isolated HOME so concurrent runs never share state.
+        'if [[ -n "${TEST_TMPDIR:-}" ]]; then',
+        '  _work_dir="$(mktemp -d "${TEST_TMPDIR}/fx_bash_tests.XXXXXX")"',
+        "else",
+        '  _work_dir="$(mktemp -d)"',
+        '  trap \'rm -rf "${_work_dir}"\' EXIT',
+        "fi",
+        'export USER="${USER:-$(id -un 2>/dev/null || echo testuser)}"',
+        'cd "${RUNFILES_DIR}/_main"',
+        "_SCRIPTS=(",
+    ] + [
+        '  "' + s + '"'
+        for s in _TEST_SCRIPTS
+    ] + [
+        ")",
+        '_jobs="$(nproc 2>/dev/null || echo 4)"',
+        "if (( _jobs > 8 )); then _jobs=8; fi",
+        "if (( _jobs < 1 )); then _jobs=1; fi",
+        # Use xargs -P rather than shell `&` because POSIX non-interactive shells
+        # set SIGINT/SIGQUIT to SIG_IGN for `&` children, which prevents subshells
+        # (such as vars_test) from installing `trap ... INT` handlers.
+        "_failed=0",
+        'for _i in "${!_SCRIPTS[@]}"; do',
+        '  mkdir -p "${_work_dir}/home_${_i}"',
+        '  printf \'%s\\0%s\\0\' "${_i}" "${_SCRIPTS[$_i]}"',
+        'done | xargs -0 -n 2 -P "${_jobs}" bash -c \'',
+        '  _work_dir="$1"',
+        '  _i="$2"',
+        '  _s="$3"',
+        "  set +e",
+        '  HOME="${_work_dir}/home_${_i}" tools/devshell/script_runner.sh "${_s}" \\',
+        '    >"${_work_dir}/log_${_i}" 2>&1',
+        '  echo "$?" >"${_work_dir}/rc_${_i}"',
+        '\' _ "${_work_dir}" || _failed=1',
+        'for _i in "${!_SCRIPTS[@]}"; do',
+        '  if [[ -f "${_work_dir}/log_${_i}" ]]; then',
+        '    cat "${_work_dir}/log_${_i}"',
+        "  fi",
+        '  _rc="$(cat "${_work_dir}/rc_${_i}" 2>/dev/null || echo 1)"',
+        '  if [[ "${_rc}" != "0" ]]; then',
+        '    echo "FAILED: ${_SCRIPTS[$_i]} (exit ${_rc})" >&2',
+        "    _failed=1",
+        "  fi",
+        "done",
+        'exit "${_failed}"',
+        "",
+    ],
+    is_executable = True,
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+)
+
+host_test(
+    name = "fx_script_tests",
+    # Runs all 44 devshell bash test scripts.
+    timeout = "long",
+    binary = ":run_fx_bash_tests_driver",
+    data = _TEST_SCRIPTS + _DEVSHELL_FILES + [
+        ":fx_bash_tests_relocated_data",
+        "//build/auth:auth_env",
+        "//build/bazel/config:bazel_top_dir_file",
+        "//build/force_clean:force_clean_if_needed",
+        "//build/rbe/profiles:default_profile",
+        "//build/resultstore/profiles:default_profile",
+        "//build/scripts:lock_utils",
+        "//build/scripts:main_build",
+        "//scripts:devshell_test_files",
+        "//tools/devshell/contrib:devshell_test_files",
+        "//tools/devshell/fx_cli:runtime_files",
+        "//tools/devshell/lib:devshell_test_files",
+    ],
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+)

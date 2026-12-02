@@ -222,7 +222,6 @@
     "tools/check-licenses/pipeline/golden_tree_test.go": 7,
     "tools/check-licenses/stages/boundary/boundary_test.go": 1,
     "tools/check-licenses/stages/validate/validate_test.go": 5,
-    "tools/devshell/BUILD.gn": 1,
     "tools/devshell/bazel-tool": 2,
     "tools/devshell/build": 5,
     "tools/devshell/cleandead": 1,

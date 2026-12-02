@@ -56,7 +56,7 @@ from build.scripts import (
 )
 from build.scripts.python_forkserver import setting as forkserver_setting
 
-# LINT.ThenChange(//tools/devshell/BUILD.gn:main_build_python_imports, //tools/devshell/tests/subcommands/fx_build_test:main_build_python_imports)
+# LINT.ThenChange(//tools/devshell/tests/subcommands/fx_build_test:main_build_python_imports)
 
 _JSONPrimitive = str | int | float | bool | None
 JSONValue = _JSONPrimitive | dict[str, Any] | list[Any]
