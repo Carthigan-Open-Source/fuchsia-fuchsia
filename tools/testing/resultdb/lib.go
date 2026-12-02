@@ -150,91 +150,6 @@ func forEachSummaryTest(filePath string, fn func(*runtests.TestDetails) error) e
 	return nil
 }
 
-// UploadSummaryRequest decodes the "tests" array in a summary.json file one
-// TestDetails element at a time. Executed tests are converted into serialized
-// UploadRequest payloads and passed to onSubInvocation with their determined
-// module scheme. Skipped tests without cases (e.g. unaffected tests in skipped
-// shards) are batched into legacy flat-ID ReportTestResults payloads and passed
-// to onBulkReport so callers can upload them directly to the parent ResultSink
-// without spawning per-test sub-invocations.
-func UploadSummaryRequest(
-	filePath string,
-	tags []*resultpb.StringPair,
-	outputRoot string,
-	invocationArtifacts []string,
-	onSubInvocation func(testName, scheme string, payload []byte) error,
-	onBulkReport func(data []byte, endpoint string) error,
-) ([]string, error) {
-	rootPath, err := filepath.Abs(outputRoot)
-	if err != nil {
-		return nil, err
-	}
-	parentArtifacts := parentInvocationLevelArtifacts(rootPath, invocationArtifacts)
-
-	var allTestsSkipped []string
-	var bulkResults []*sinkpb.TestResult
-	flushBulkResults := func() error {
-		if len(bulkResults) == 0 {
-			return nil
-		}
-		data, err := protojson.Marshal(&sinkpb.ReportTestResultsRequest{
-			TestResults: bulkResults,
-		})
-		if err != nil {
-			return fmt.Errorf("failed to marshal bulk ReportTestResultsRequest: %w", err)
-		}
-		bulkResults = bulkResults[:0]
-		return onBulkReport(data, "ReportTestResults")
-	}
-
-	if err := forEachSummaryTest(filePath, func(test *runtests.TestDetails) error {
-		// Caseless skipped tests (e.g., unaffected tests in skipped shards on
-		// tryjobs) never executed and have no cases or artifacts needing an
-		// isolated sub-invocation. Uploading them in bulk avoids spawning
-		// thousands of rdb stream subprocesses that add minutes of
-		// critical-path overhead.
-		if test.Status == runtests.TestSkipped && len(test.Cases) == 0 {
-			testResult, _, testSkipped, err := testDetailsToResultSink(tags, test, "single", rootPath)
-			if err != nil {
-				if testSkipped != "" {
-					allTestsSkipped = append(allTestsSkipped, testSkipped)
-				}
-				return nil
-			}
-			// Bulk-uploaded skipped tests go to the parent shard's legacy
-			// ResultSink invocation, which uses flat test IDs.
-			testResult.TestIdStructured = nil
-			bulkResults = append(bulkResults, testResult)
-			if len(bulkResults) >= MaxBatchSize {
-				return flushBulkResults()
-			}
-			return nil
-		}
-
-		uploadReqs, scheme, testsSkipped, err := testToUploadRequests(test, tags, rootPath, parentArtifacts)
-		if err != nil {
-			return err
-		}
-		allTestsSkipped = append(allTestsSkipped, testsSkipped...)
-		if len(uploadReqs) == 0 {
-			return nil
-		}
-
-		payloadBytes, err := json.Marshal(uploadReqs)
-		if err != nil {
-			return fmt.Errorf("failed to marshal upload requests for test %s: %w", test.Name, err)
-		}
-
-		return onSubInvocation(test.Name, scheme, payloadBytes)
-	}); err != nil {
-		return nil, err
-	}
-	if err := flushBulkResults(); err != nil {
-		return nil, err
-	}
-	return allTestsSkipped, nil
-}
-
 // TODO(b/527958872): Remove legacy flat test-id and summary batch conversion logic
 // once Fuchsia test results fully transition to structured test identifiers.
 // Major functions and helpers to be removed:
@@ -254,7 +169,7 @@ func SummaryToResultSink(s *runtests.TestSummary, tags []*resultpb.StringPair, o
 	var exonerations []*sinkpb.TestExoneration
 	var ts []string
 	for _, test := range s.Tests {
-		testResults, testExonerations, _, testsSkipped := testToResultSink(&test, tags, rootPath)
+		testResults, testExonerations, testsSkipped := testToResultSink(&test, tags, rootPath)
 		r = append(r, testResults...)
 		exonerations = append(exonerations, testExonerations...)
 		ts = append(ts, testsSkipped...)
@@ -263,39 +178,40 @@ func SummaryToResultSink(s *runtests.TestSummary, tags []*resultpb.StringPair, o
 }
 
 // testToResultSink converts a single runtests.TestDetails and its test cases into an array of
-// result_sink TestResult and TestExoneration, along with the determined module scheme.
-func testToResultSink(test *runtests.TestDetails, tags []*resultpb.StringPair, rootPath string) ([]*sinkpb.TestResult, []*sinkpb.TestExoneration, string, []string) {
+// result_sink TestResult and TestExoneration.
+func testToResultSink(test *runtests.TestDetails, tags []*resultpb.StringPair, rootPath string) ([]*sinkpb.TestResult, []*sinkpb.TestExoneration, []string) {
 	var r []*sinkpb.TestResult
 	var exonerations []*sinkpb.TestExoneration
 	var ts []string
-	scheme := DetermineScheme(test)
 
 	if len(test.Cases) > 0 {
-		r, exonerations, ts = testCaseToResultSink(test.Cases, tags, test, scheme, rootPath)
+		r, exonerations, ts = testCaseToResultSink(test.Cases, tags, test, rootPath)
+	}
+	// TODO(b/502613208): If a top-level test passes but has a nested test case that
+	// is exonerated, it currently reports both a "PASS" status and an exoneration.
+	// This is redundant since ResultDB generally ignores exonerations for passing tests.
+	if testResult, testExoneration, testSkipped, err := testDetailsToResultSink(tags, test, rootPath); err == nil {
+		if testResult == nil {
+			panic("testResult shouldn't be nil when err is nil")
+		}
+		r = append(r, testResult)
+		if testExoneration != nil {
+			exonerations = append(exonerations, testExoneration)
+		}
+		if testSkipped != "" {
+			panic(fmt.Sprintf("testSkipped should be empty when err is nil, got: %q", testSkipped))
+		}
 	} else {
-		if testResult, testExoneration, testSkipped, err := testDetailsToResultSink(tags, test, scheme, rootPath); err == nil {
-			if testResult == nil {
-				panic("testResult shouldn't be nil when err is nil")
-			}
-			r = append(r, testResult)
-			if testExoneration != nil {
-				exonerations = append(exonerations, testExoneration)
-			}
-			if testSkipped != "" {
-				panic(fmt.Sprintf("testSkipped should be empty when err is nil, got: %q", testSkipped))
-			}
-		} else {
-			if testSkipped != "" {
-				ts = append(ts, testSkipped)
-			}
+		if testSkipped != "" {
+			ts = append(ts, testSkipped)
 		}
 	}
 	// TODO(b/527958852): Report test cases blocked by a fixture setup failure as
 	// PRECLUDED.
 	// This must run after the test case and top-level results are collected so
 	// that the *fixture is not reported twice under the same fine_name.
-	r, ts = appendFixtureResult(r, ts, test, scheme)
-	return r, exonerations, scheme, ts
+	r, ts = appendFixtureResult(r, ts, test)
+	return r, exonerations, ts
 }
 
 // DetermineScheme inspects a test's test cases to determine the appropriate
@@ -353,18 +269,16 @@ func parentInvocationLevelArtifacts(outputRoot string, invocationArtifacts []str
 	return parentArtifacts
 }
 
-func testToUploadRequests(test *runtests.TestDetails, tags []*resultpb.StringPair, rootPath string, parentArtifacts map[string]*sinkpb.Artifact) ([]UploadRequest, string, []string, error) {
-	testResults, exonerations, scheme, testsSkipped := testToResultSink(test, tags, rootPath)
-	if len(testResults) == 0 && len(exonerations) == 0 {
-		return nil, "", testsSkipped, nil
+// TestToUploadRequests converts a single runtests.TestDetails into serialized UploadRequests
+// suitable for sending to ResultSink endpoints.
+func TestToUploadRequests(test *runtests.TestDetails, tags []*resultpb.StringPair, outputRoot string, parentArtifacts []string) ([]UploadRequest, []string, error) {
+	if len(outputRoot) == 0 {
+		outputRoot, _ = os.Getwd()
 	}
+	rootPath, _ := filepath.Abs(outputRoot)
+	testResults, exonerations, testsSkipped := testToResultSink(test, tags, rootPath)
 
-	artifacts := make(map[string]*sinkpb.Artifact, len(parentArtifacts)+len(test.OutputFiles))
-	for k, v := range parentArtifacts {
-		artifacts[k] = v
-	}
-	// When len(test.Cases) == 0, testDetailsToResultSink already attaches
-	// test.OutputFiles to the *fixture TestResult.
+	artifacts := parentInvocationLevelArtifacts(rootPath, parentArtifacts)
 	if len(test.Cases) > 0 {
 		for _, of := range test.OutputFiles {
 			outputFile := filepath.Join(rootPath, test.OutputDir, of)
@@ -385,7 +299,7 @@ func testToUploadRequests(test *runtests.TestDetails, tags []*resultpb.StringPai
 			TestResults: testResults[i:end],
 		})
 		if err != nil {
-			return nil, "", nil, fmt.Errorf("failed to marshal ReportTestResultsRequest: %w", err)
+			return nil, nil, fmt.Errorf("failed to marshal ReportTestResultsRequest: %w", err)
 		}
 		uploadRequests = append(uploadRequests, UploadRequest{
 			Endpoint: "ReportTestResults",
@@ -398,7 +312,7 @@ func testToUploadRequests(test *runtests.TestDetails, tags []*resultpb.StringPai
 			TestExonerations: exonerations[i:end],
 		})
 		if err != nil {
-			return nil, "", nil, fmt.Errorf("failed to marshal ReportTestExonerationsRequest: %w", err)
+			return nil, nil, fmt.Errorf("failed to marshal ReportTestExonerationsRequest: %w", err)
 		}
 		uploadRequests = append(uploadRequests, UploadRequest{
 			Endpoint: "ReportTestExonerations",
@@ -411,7 +325,7 @@ func testToUploadRequests(test *runtests.TestDetails, tags []*resultpb.StringPai
 			Artifacts: artifacts,
 		})
 		if err != nil {
-			return nil, "", nil, fmt.Errorf("failed to marshal ReportInvocationLevelArtifactsRequest: %w", err)
+			return nil, nil, fmt.Errorf("failed to marshal ReportInvocationLevelArtifactsRequest: %w", err)
 		}
 		uploadRequests = append(uploadRequests, UploadRequest{
 			Endpoint: "ReportInvocationLevelArtifacts",
@@ -419,7 +333,7 @@ func testToUploadRequests(test *runtests.TestDetails, tags []*resultpb.StringPai
 		})
 	}
 
-	return uploadRequests, scheme, testsSkipped, nil
+	return uploadRequests, testsSkipped, nil
 }
 
 // InvocationLevelArtifacts creates resultdb artifacts for invocation-level files to be sent to ResultDB.
@@ -625,7 +539,7 @@ func parseTestLocation(label string) (*resultpb.TestLocation, error) {
 // testCaseToResultSink converts TestCaseResult defined in //tools/testing/runtests/runtests.go
 // to ResultSink's TestResult. A testcase will not be converted if test result cannot be
 // mapped to result_sink.Status.
-func testCaseToResultSink(testCases []runtests.TestCaseResult, tags []*resultpb.StringPair, testDetail *runtests.TestDetails, scheme, outputRoot string) ([]*sinkpb.TestResult, []*sinkpb.TestExoneration, []string) {
+func testCaseToResultSink(testCases []runtests.TestCaseResult, tags []*resultpb.StringPair, testDetail *runtests.TestDetails, outputRoot string) ([]*sinkpb.TestResult, []*sinkpb.TestExoneration, []string) {
 	testResults := make([]*sinkpb.TestResult, 0, len(testCases)+2)
 	var testExonerations []*sinkpb.TestExoneration
 	var testsSkipped []string
@@ -634,6 +548,7 @@ func testCaseToResultSink(testCases []runtests.TestCaseResult, tags []*resultpb.
 	// to see if it passed, which would mean that a failed result for a test case is
 	// expected and thus should be reported as a passed result.
 	testStatus, _, _ := resultDBStatus(testDetail.Status)
+	scheme := DetermineScheme(testDetail)
 	testIdentifier := caseIdentifierResolver(scheme, testDetail)
 
 	metadataFields := resolveTestMetadataFields(testDetail)
@@ -870,7 +785,7 @@ func LegacyTestCaseIDForCase(testDetail *runtests.TestDetails, testCase *runtest
 // testDetailsToResultSink converts TestDetail defined in /tools/testing/runtests/runtests.go
 // to ResultSink's TestResult. Returns an error if a test result cannot be mapped to
 // result_sink.Status
-func testDetailsToResultSink(tags []*resultpb.StringPair, testDetail *runtests.TestDetails, scheme, outputRoot string) (*sinkpb.TestResult, *sinkpb.TestExoneration, string, error) {
+func testDetailsToResultSink(tags []*resultpb.StringPair, testDetail *runtests.TestDetails, outputRoot string) (*sinkpb.TestResult, *sinkpb.TestExoneration, string, error) {
 	if len(testDetail.Name) > MaxTestIDLength {
 		log.Printf("[ERROR] Skip uploading to ResultDB due to test_id exceeding %d bytes max limit: %q", MaxTestIDLength, testDetail.Name)
 		return nil, nil, testDetail.Name, fmt.Errorf("The test name exceeds %d bytes max limit: %q ", MaxTestIDLength, testDetail.Name)
@@ -879,7 +794,7 @@ func testDetailsToResultSink(tags []*resultpb.StringPair, testDetail *runtests.T
 	properties, testTags := testDetailProperties(testDetail, tags)
 	var testIDStructured *sinkpb.TestIdentifier
 	if len(testDetail.Cases) == 0 {
-		fineName, caseName := StructuredDetailIdentifier(scheme)
+		fineName, caseName := StructuredDetailIdentifier(DetermineScheme(testDetail))
 		testIDStructured = &sinkpb.TestIdentifier{
 			FineName:           fineName,
 			CaseNameComponents: []string{caseName},
