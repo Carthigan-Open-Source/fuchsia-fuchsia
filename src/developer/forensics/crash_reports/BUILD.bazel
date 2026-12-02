@@ -1,0 +1,131 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "annotation_map",
+    hdrs = ["annotation_map.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":errors",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:errors",
+        "//src/lib/fxl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "constants",
+    hdrs = ["constants.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//src/developer/forensics/utils:storage_size",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "crash_reporter_internal",
+    hdrs = ["crash_reporter_internal.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/fit",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "errors",
+    hdrs = ["errors.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:errors",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "filing_result",
+    srcs = ["filing_result.cc"],
+    hdrs = ["filing_result.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/fit-promise",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "item_location",
+    srcs = ["item_location.cc"],
+    hdrs = ["item_location.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "log_tags",
+    srcs = ["log_tags.cc"],
+    hdrs = ["log_tags.h"],
+    implementation_deps = ["//src/lib/fxl"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":report_id",
+        "//sdk/lib/syslog/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "product",
+    srcs = ["product.cc"],
+    hdrs = ["product.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = ["//src/developer/forensics/utils:errors"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "program_shortname",
+    srcs = ["program_shortname.cc"],
+    hdrs = ["program_shortname.h"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "report_id",
+    hdrs = ["report_id.h"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "reporting_policy_watcher",
+    srcs = ["reporting_policy_watcher.cc"],
+    hdrs = ["reporting_policy_watcher.h"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/backoff",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
