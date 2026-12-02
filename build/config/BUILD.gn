@@ -856,6 +856,7 @@ variant("frame_pointers") {
   rustflags = [ "-Cforce-frame-pointers" ]
   if (zircon_toolchain != false) {
     defines = [ "WITH_FRAME_POINTERS=1" ]
+    rustflags += [ "--cfg=with_frame_pointers" ]
   }
 }
 
