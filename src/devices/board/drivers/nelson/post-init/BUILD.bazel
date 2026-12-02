@@ -28,9 +28,7 @@ driver_bind_bytecode(
     dml = ":post-init-dml",
     deps = [
         "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.google.platform",
         "//src/devices/bind/fuchsia.gpio",
-        "//src/devices/bind/fuchsia.platform",
     ],
 )
 
