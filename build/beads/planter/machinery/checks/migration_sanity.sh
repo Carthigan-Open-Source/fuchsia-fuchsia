@@ -7585,8 +7585,20 @@ for pkg_dir in sorted(candidate_dirs):
             ]
             _emit(findings, "duplicate_gn_fuchsia_package", "error", grel, gline, msg, rem)
 
+    # Extract `(template, name, line_no)` declarations in source order from a GN slice.
+    def _gn_target_decls_in_order(gn_text):
+        target_re = re.compile(r'^[ \t]*([a-zA-Z0-9_]+)\(\s*"([^"]+)"\s*\)\s*\{', re.M)
+        decls = []
+        for tm in target_re.finditer(gn_text):
+            line_no = gn_text.count("\n", 0, tm.start(1)) + 1
+            decls.append((tm.group(1), tm.group(2), line_no))
+        return decls
+
     # Flag retained targets above ## BAZEL2GN SENTINEL whose relative order in BUILD.gn
     # changed compared to change_base, which produces unnecessary movement diffs.
+    # Compare only pre-sentinel declarations keyed by `(template, name)` so auto-generated
+    # post-sentinel targets (or multiple distinct templates sharing a target name stem)
+    # never shadow pre-sentinel line numbers.
     def check_reordered_gn_targets_above_sentinel(grel, g_info):
         if not g_info or not g_info.get("pre_targets"):
             return
@@ -7599,30 +7611,63 @@ for pkg_dir in sorted(candidate_dirs):
         except Exception:
             return
         base_parsed = parse_gn_text(base_gn_raw)
-        base_all = {}
-        base_all.update(base_parsed.get("pre_targets", {}))
-        base_all.update(base_parsed.get("post_targets", {}))
-        cur_pre = g_info["pre_targets"]
-        common = [
-            name
-            for name, (_t, ln, _b) in sorted(cur_pre.items(), key=lambda kv: kv[1][1])
-            if name in base_all
+        cur_decls = _gn_target_decls_in_order(g_info.get("pre_text", ""))
+        base_decls = _gn_target_decls_in_order(base_parsed.get("pre_text", ""))
+        cur_counts = {}
+        for tmpl, name, _ln in cur_decls:
+            cur_counts[(tmpl, name)] = cur_counts.get((tmpl, name), 0) + 1
+        base_counts = {}
+        for tmpl, name, _ln in base_decls:
+            base_counts[(tmpl, name)] = base_counts.get((tmpl, name), 0) + 1
+        cur_pos = {
+            (tmpl, name): ln
+            for tmpl, name, ln in cur_decls
+            if cur_counts[(tmpl, name)] == 1
+        }
+        base_pos = {
+            (tmpl, name): ln
+            for tmpl, name, ln in base_decls
+            if base_counts[(tmpl, name)] == 1
+        }
+        common_keys = [
+            key
+            for key in sorted(cur_pos, key=cur_pos.__getitem__)
+            if key in base_pos
         ]
-        base_order = [
-            name
-            for name, (_t, ln, _b) in sorted(base_all.items(), key=lambda kv: kv[1][1])
-            if name in cur_pre
+        base_keys = [
+            key
+            for key in sorted(base_pos, key=base_pos.__getitem__)
+            if key in cur_pos
         ]
-        if len(common) >= 2 and common != base_order:
-            first_diff = next(c for c, b in zip(common, base_order) if c != b)
-            diff_ln = cur_pre[first_diff][1]
-            _emit(findings, "reordered_gn_targets_above_sentinel", "error", grel, diff_ln, (
-                    f"Targets retained above `## BAZEL2GN SENTINEL` in '{grel}' were reordered "
-                    f"({common} vs original order {base_order}), causing spurious diffs in `BUILD.gn`."
-                ), (
-                    f"Preserve the original relative order of targets kept above `## BAZEL2GN SENTINEL` "
-                    f"in '{grel}': {base_order}."
-                ))
+        if len(common_keys) >= 2 and common_keys != base_keys:
+            name_counts = {}
+            for _t, name in common_keys:
+                name_counts[name] = name_counts.get(name, 0) + 1
+
+            def _fmt_target(key):
+                tmpl, name = key
+                return f'{tmpl}("{name}")' if name_counts.get(name, 0) > 1 else name
+
+            common = [_fmt_target(k) for k in common_keys]
+            base_order = [_fmt_target(k) for k in base_keys]
+            first_diff = next(c for c, b in zip(common_keys, base_keys) if c != b)
+            diff_ln = cur_pos[first_diff]
+            _emit(
+                findings,
+                "reordered_gn_targets_above_sentinel",
+                "error",
+                grel,
+                diff_ln,
+                (
+                    f"Targets retained above `## BAZEL2GN SENTINEL` in '{grel}' were "
+                    f"reordered ({common} vs original order {base_order}), causing "
+                    "spurious diffs in `BUILD.gn`."
+                ),
+                (
+                    "Preserve the original relative order of targets kept above "
+                    f"`## BAZEL2GN SENTINEL` in '{grel}': {base_order}."
+                ),
+            )
 
     check_unmigrated_gn_fuchsia_packages(
         bazel_targets, bazel_rel, gn_rel, pkg_dir, gn_info

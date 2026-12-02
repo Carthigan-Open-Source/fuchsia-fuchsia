@@ -1613,6 +1613,69 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
             for name in ("foo_helper", "consumer_of_helper", "friend_of_foo"):
                 self.assertIn(f"`//src/pkg:{name}`", missing_msgs, findings)
 
+    def test_pre_sentinel_order_ignores_same_stem_post_sentinel_target(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/demo/BUILD.gn": HEADER
+                    + 'fs_test_suite("demo") {}\n'
+                    + 'group("tests") { deps = [ ":demo-fs-tests", "//src/demo/child:tests" ] }\n'
+                    + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    + 'rustc_library("demo") { edition = "2024" }\n',
+                    "src/demo/BUILD.bazel": HEADER
+                    + 'load("//build/bazel/rules/rust:defs.bzl", "rustc_library")\n'
+                    + 'rustc_library(name = "demo")\n',
+                },
+            )
+
+            # Removing a child dep from group("tests") without reordering pre-sentinel
+            # targets must pass even though rustc_library("demo") sits below the sentinel.
+            _write_file(
+                tmpdir,
+                "src/demo/BUILD.gn",
+                HEADER
+                + 'fs_test_suite("demo") {}\n'
+                + 'group("tests") { deps = [ ":demo-fs-tests" ] }\n'
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'rustc_library("demo") { edition = "2024" }\n',
+            )
+            ok_res = _run_migration_sanity(
+                tmpdir, base, "src/demo", ["src/demo/BUILD.gn"]
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in ok_res
+                    if f.get("category")
+                    == "reordered_gn_targets_above_sentinel"
+                ],
+                [],
+                ok_res,
+            )
+
+            # Reordering pre-sentinel declarations must still trigger the error.
+            _write_file(
+                tmpdir,
+                "src/demo/BUILD.gn",
+                HEADER
+                + 'group("tests") { deps = [ ":demo-fs-tests" ] }\n'
+                + 'fs_test_suite("demo") {}\n'
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'rustc_library("demo") { edition = "2024" }\n',
+            )
+            bad_res = _run_migration_sanity(
+                tmpdir, base, "src/demo", ["src/demo/BUILD.gn"]
+            )
+            reordered_errs = [
+                f
+                for f in bad_res
+                if f.get("category") == "reordered_gn_targets_above_sentinel"
+            ]
+            self.assertEqual(len(reordered_errs), 1, bad_res)
+
 
 class GnAttrParityAreaSuiteGuardTest(unittest.TestCase):
     def _unrequested_conditions(self, guard_body: str) -> list[dict]:
