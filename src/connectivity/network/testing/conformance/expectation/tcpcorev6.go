@@ -13,7 +13,7 @@ var tcpcorev6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNumbe
 	{1, 4}:  Pass,
 	{1, 5}:  Pass,
 	{1, 17}: Pass,
-	{1, 18}: Fail,
+	{1, 18}: Pass,
 	{1, 19}: Pass,
 	{1, 20}: Pass,
 	{1, 21}: Pass,
@@ -36,7 +36,7 @@ var tcpcorev6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNumbe
 	{3, 6}:  Pass,
 	{3, 7}:  Fail,
 	{3, 8}:  Pass,
-	{3, 17}: Fail,
+	{3, 17}: Pass,
 	{3, 18}: Fail,
 	{3, 19}: Fail,
 	{3, 20}: Fail,
@@ -47,7 +47,7 @@ var tcpcorev6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNumbe
 	{4, 17}: AnvlSkip, // IPv4 test, but this is the IPv6 suite.
 	{4, 20}: Pass,
 	{4, 21}: Pass,
-	{4, 22}: Fail,
+	{4, 22}: Pass,
 	{4, 24}: Pass,
 	{4, 25}: Pass,
 	{4, 26}: Pass,
@@ -84,9 +84,9 @@ var tcpcorev6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNumbe
 	{8, 1}:   Pass,
 	{8, 2}:   Pass,
 	{8, 17}:  Pass,
-	{8, 18}:  Flaky, // TODO(https://fxbug.dev/42181343): fix flake
-	{8, 19}:  Fail,
-	{8, 20}:  Fail,
+	{8, 18}:  Pass,
+	{8, 19}:  Pass,
+	{8, 20}:  Pass,
 	{8, 21}:  Pass,
 	{8, 22}:  Fail,
 	{8, 23}:  Fail,
@@ -101,7 +101,7 @@ var tcpcorev6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNumbe
 	{9, 19}:  Pass,
 	{9, 20}:  Pass,
 	{9, 21}:  Pass,
-	{9, 22}:  Fail,
+	{9, 22}:  Pass,
 	{9, 27}:  Pass,
 	{10, 21}: Fail,
 	{10, 22}: Fail,
@@ -158,11 +158,15 @@ var tcpcorev6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNumbe
 	{15, 21}: AnvlSkip, // IPv4 test, but this is the IPv6 suite.
 	{15, 22}: Pass,
 	{15, 24}: Pass,
-	{15, 25}: Pass,
+	// Netstack3 uses an initial RTO of 1s (RFC 6298), whereas ANVL expects 3s
+	// (RFC 1122).
+	{15, 25}: Fail,
+	// Netstack3 uses an initial RTO of 1s (RFC 6298), whereas ANVL expects 3s
+	// (RFC 1122).
 	{15, 26}: Fail,
 	{15, 27}: Fail,
 	{15, 28}: Flaky,
-	{15, 29}: Flaky,
+	{15, 29}: Pass,
 	{15, 30}: AnvlSkip, // IPv4 test, but this is the IPv6 suite.
 	{16, 17}: Pass,
 	{16, 18}: Pass,

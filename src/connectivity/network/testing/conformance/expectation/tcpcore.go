@@ -154,7 +154,11 @@ var tcpCoreExpectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNumber]
 	{15, 21}: Pass,
 	{15, 22}: Pass,
 	{15, 24}: Pass,
-	{15, 25}: Pass,
+	// Netstack3 uses an initial RTO of 1s (RFC 6298), whereas ANVL expects 3s
+	// (RFC 1122).
+	{15, 25}: Fail,
+	// Netstack3 uses an initial RTO of 1s (RFC 6298), whereas ANVL expects 3s
+	// (RFC 1122).
 	{15, 26}: Fail,
 	{15, 27}: Fail,
 	{15, 28}: Flaky,
