@@ -149,19 +149,98 @@ class BazelCompdbUtilsTests(unittest.TestCase):
             "../../src/some/path",
         )
 
-        # Case 4: file_path contains "bazel-out/"
+        # Case 4: In-tree bind library _virtual_includes paths
+        self.assertEqual(
+            formatter.maybe_rewrite_path(
+                "-Ibazel-out/aarch64-fastbuild/bin/src/devices/bind/fuchsia.pci/_virtual_includes/fuchsia.pci_cpp",
+                action,
+            ),
+            "-Iarm64-shared/gen/src/devices/bind/fuchsia.pci/fuchsia.pci/bind_cpp",
+        )
+        self.assertEqual(
+            formatter.maybe_rewrite_path(
+                "-Ibazel-out/aarch64-fastbuild/bin/src/devices/bind/fuchsia.pci/_virtual_includes/fuchsia.pci.serial_cpp",
+                action,
+            ),
+            "-Iarm64-shared/gen/src/devices/bind/fuchsia.pci/fuchsia.pci.serial/bind_cpp",
+        )
+        self.assertEqual(
+            formatter.maybe_rewrite_path(
+                "-Ibazel-out/aarch64-fastbuild/bin/src/sysmem/bind/fuchsia.sysmem.heap/_virtual_includes/fuchsia.sysmem.heap_cpp",
+                action,
+            ),
+            "-Iarm64-shared/gen/src/sysmem/bind/fuchsia.sysmem.heap/fuchsia.sysmem.heap/bind_cpp",
+        )
+        self.assertEqual(
+            formatter.maybe_rewrite_path(
+                "-Ibazel-out/x86_64-fastbuild/bin/src/sysmem/bind/fuchsia.sysmem.heap/_virtual_includes/fuchsia.sysmem.heap_cc",
+                action,
+            ),
+            "-Ix64-shared/gen/src/sysmem/bind/fuchsia.sysmem.heap/fuchsia.sysmem.heap/bind_cpp",
+        )
+        self.assertEqual(
+            formatter.maybe_rewrite_path(
+                "-Ibazel-out/fuchsia_platform_arm64-opt/bin/src/sysmem/bind/fuchsia.sysmem.heap/_virtual_includes/fuchsia.sysmem.heap_cpp",
+                action,
+            ),
+            "-Iarm64-shared/gen/src/sysmem/bind/fuchsia.sysmem.heap/fuchsia.sysmem.heap/bind_cpp",
+        )
+        self.assertEqual(
+            formatter.maybe_rewrite_path(
+                "-Ibazel-out/fuchsia_arm64-opt-ST-76a94b47dcd5/bin/src/devices/bind/fuchsia.reset/_virtual_includes/fuchsia.reset_cc",
+                action,
+            ),
+            "-Iarm64-shared/gen/src/devices/bind/fuchsia.reset/fuchsia.reset/bind_cpp",
+        )
+        self.assertEqual(
+            formatter.maybe_rewrite_path(
+                "-Ibazel-out/aarch64-fastbuild/bin/src/devices/driver-lab/bind/_virtual_includes/fuchsia.driver.lab_cpp",
+                action,
+            ),
+            "-Iarm64-shared/gen/src/devices/driver-lab/bind/fuchsia.driver.lab/bind_cpp",
+        )
+        self.assertEqual(
+            formatter.maybe_rewrite_path(
+                "-Ibazel-out/riscv64-fastbuild/bin/vendor/example/bind/example.foo/_virtual_includes/example.foo_cpp",
+                action,
+            ),
+            "-Iriscv64-shared/gen/vendor/example/bind/example.foo/example.foo/bind_cpp",
+        )
+
+        # Case 5: Non-bind _virtual_includes and generic "bazel-out/" paths
+        self.assertEqual(
+            formatter.maybe_rewrite_path(
+                "-Ibazel-out/aarch64-fastbuild/bin/src/media/lib/codec_impl/_virtual_includes/codec_impl_cpp",
+                action,
+            ),
+            "-Iout/path/aarch64-fastbuild/bin/src/media/lib/codec_impl/_virtual_includes/codec_impl_cpp",
+        )
+        self.assertEqual(
+            formatter.maybe_rewrite_path(
+                "-Ibazel-out/aarch64-fastbuild/bin/src/devices/bind_extra/foo/_virtual_includes/foo_cpp",
+                action,
+            ),
+            "-Iout/path/aarch64-fastbuild/bin/src/devices/bind_extra/foo/_virtual_includes/foo_cpp",
+        )
+        self.assertEqual(
+            formatter.maybe_rewrite_path(
+                "-Ibazel-out/host_linux_x64-opt/bin/src/sysmem/bind/fuchsia.sysmem.heap/_virtual_includes/fuchsia.sysmem.heap_cpp",
+                action,
+            ),
+            "-Iout/path/host_linux_x64-opt/bin/src/sysmem/bind/fuchsia.sysmem.heap/_virtual_includes/fuchsia.sysmem.heap_cpp",
+        )
         self.assertEqual(
             formatter.maybe_rewrite_path("foo/bazel-out/bar", action),
             "foo/out/path/bar",
         )
 
-        # Case 5: file_path contains "external/"
+        # Case 6: file_path contains "external/"
         self.assertEqual(
             formatter.maybe_rewrite_path("foo/external/bar", action),
             "foo/out/base/external/bar",
         )
 
-        # Case 6: Default case
+        # Case 7: Default case
         self.assertEqual(
             formatter.maybe_rewrite_path("some/other/path", action),
             "some/other/path",

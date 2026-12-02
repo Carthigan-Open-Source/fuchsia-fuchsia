@@ -71,13 +71,19 @@ _REGEX_PATH_PATTERNS = [
             vendor_path=m["path"], fidl_lib=m["name"]
         ),
     ),
-    # bind libraries defined in tree under //src/devices/bind
+    # Bind libraries defined in tree under any .../bind or .../bind/<pkg>
+    # directory (e.g. //src/devices/bind/..., //src/sysmem/bind/...,
+    # //vendor/.../bind/...).
     (
         re.compile(
-            r".*bazel-out.*\/(?P<arch>[a-zA-Z0-9]+)-.*\/bin\/src\/devices\/bind\/(?P<name>.*)\/_virtual_includes.*"
+            r".*bazel-out/(?:fuchsia_(?:platform_|sdk_)?)?"
+            r"(?P<arch>aarch64|arm64|x86_64|x64|riscv64)-[^/]*/bin/"
+            r"(?P<dir>(?:src|vendor|examples)/(?:.*/)?bind(?:/[^/]+)?)/"
+            r"_virtual_includes/(?P<name>[^/]+)_(?:cpp|cc)$"
         ),
-        lambda m: "-I{cpu}-shared/gen/src/devices/bind/{name}/{name}/bind_cpp".format(
+        lambda m: "-I{cpu}-shared/gen/{dir}/{name}/bind_cpp".format(
             cpu=_map_fuchsia_cpu(m["arch"]),
+            dir=m["dir"],
             name=m["name"],
         ),
     ),
