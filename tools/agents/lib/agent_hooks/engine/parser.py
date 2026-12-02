@@ -70,24 +70,28 @@ class SchemaArgumentParser(argparse.ArgumentParser):
       next positional operand, and normalizes inline `=true`/`=false` booleans.
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.register("action", "parsers", _LazySubParsersAction)
-
-    # pyrefly: ignore[bad-override]
-    def parse_known_args(
+    def parse_known_schema_args(
         self,
-        args: Sequence[str] | None = None,
-        namespace: _SchemaNamespace | None = None,
-    ) -> tuple[_SchemaNamespace, list[str]]:
-        return super().parse_known_args(
-            args, _SchemaNamespace() if namespace is None else namespace
-        )
+        args: Sequence[str],
+    ) -> tuple[_SchemaNamespace, Sequence[str]]:
+        return super().parse_known_args(args, _SchemaNamespace())
 
-    def _check_value(self, action: argparse.Action, value: Any) -> None:
-        if isinstance(action, argparse._SubParsersAction):
-            return
-        super()._check_value(action, value)
+    def add_lazy_subparsers(
+        self,
+        *,
+        schema_cls: type[CommandSchema],
+        path: Sequence[str],
+        subs: Sequence[Subcommand],
+    ) -> None:
+        self._subparsers = self._positionals
+        self._subparsers._add_action(
+            _LazySubParsersAction(
+                option_strings=[],
+                schema_cls=schema_cls,
+                path=path,
+                subs=subs,
+            )
+        )
 
     def _match_argument(
         self, action: argparse.Action, arg_strings_pattern: str
@@ -142,22 +146,21 @@ class SchemaArgumentParser(argparse.ArgumentParser):
         raise ValueError(message)
 
 
-# pyrefly: ignore[implicit-any-type-argument]
-class _LazySubParsersAction(argparse._SubParsersAction):
+class _LazySubParsersAction(argparse.Action):
     """On-demand subparser dispatcher that tolerates unknown subcommands."""
 
     def __init__(
         self,
         option_strings: Sequence[str],
-        prog: str,
         schema_cls: type[CommandSchema],
-        path: tuple[str, ...],
+        path: Sequence[str],
         subs: Sequence[Subcommand],
-        **kwargs: Any,
     ) -> None:
-        kwargs.setdefault("parser_class", SchemaArgumentParser)
-        kwargs.setdefault("dest", argparse.SUPPRESS)
-        super().__init__(option_strings=option_strings, prog=prog, **kwargs)
+        super().__init__(
+            option_strings=option_strings,
+            dest=argparse.SUPPRESS,
+            nargs=argparse.PARSER,
+        )
         self._schema_cls = schema_cls
         self._path = path
         self._subs = {s.name: s for s in subs}
@@ -165,10 +168,11 @@ class _LazySubParsersAction(argparse._SubParsersAction):
     def __call__(
         self,
         parser: argparse.ArgumentParser,
-        namespace: _SchemaNamespace,
+        namespace: argparse.Namespace,
         values: Any,
         option_string: str | None = None,
     ) -> None:
+        assert isinstance(namespace, _SchemaNamespace)
         if not values:
             return
         parser_name = values[0]
@@ -178,7 +182,7 @@ class _LazySubParsersAction(argparse._SubParsersAction):
             # parse remaining tokens with the subcommand's parser.
             sub_path = (*self._path, parser_name)
             subparser = self._schema_cls.get_parser(sub_path)
-            sub_ns, arg_strings = subparser.parse_known_args(values[1:], None)
+            sub_ns, arg_strings = subparser.parse_known_schema_args(values[1:])
             namespace.subcommand_path = sub_ns.subcommand_path or sub_path
             extra_out = list(arg_strings)
         elif not self._path and self._schema_cls.strict_global_prefix:
@@ -200,7 +204,7 @@ class _LazySubParsersAction(argparse._SubParsersAction):
             leaf = self._schema_cls.get_parser(
                 self._path, _with_subparsers=False
             )
-            sub_ns, arg_strings = leaf.parse_known_args(values[1:], None)
+            sub_ns, arg_strings = leaf.parse_known_schema_args(values[1:])
             extra_out = [parser_name, *arg_strings]
 
         # Merge parsed flags from the delegated parse back into `namespace`,
@@ -287,8 +291,7 @@ class CommandSchema:
             if _with_subparsers and (
                 subs or (not path_tuple and cls.strict_global_prefix)
             ):
-                # pyrefly: ignore[no-matching-overload]
-                parser.add_subparsers(
+                parser.add_lazy_subparsers(
                     schema_cls=cls,
                     path=path_tuple,
                     subs=subs,
@@ -316,11 +319,13 @@ class CommandSchema:
         """
         args = list(cmd_tokens[1:])
         try:
-            ns, extra = cls.get_parser().parse_known_args(args)
+            ns, extra = cls.get_parser().parse_known_schema_args(args)
         except ValueError:
             if allow_dangling_flag_value and args and args[-1].startswith("-"):
                 try:
-                    ns, extra = cls.get_parser().parse_known_args([*args, ""])
+                    ns, extra = cls.get_parser().parse_known_schema_args(
+                        [*args, ""]
+                    )
                 except ValueError:
                     return None
             else:

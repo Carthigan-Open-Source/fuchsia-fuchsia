@@ -1356,8 +1356,7 @@ def _run_bazel_build_and_stage(
         bep_file.unlink(missing_ok=True)
 
 
-# pyrefly: ignore[missing-attribute]
-_run_bazel_build_and_stage._is_default_impl = True  # type: ignore[attr-defined]
+_DEFAULT_RUN_BAZEL_BUILD_AND_STAGE = _run_bazel_build_and_stage
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1639,7 +1638,7 @@ def ensure_registered_host_tool(
         )
 
     is_default_impl = (
-        getattr(_run_bazel_build_and_stage, "_is_default_impl", None) is True
+        _run_bazel_build_and_stage is _DEFAULT_RUN_BAZEL_BUILD_AND_STAGE
     )
     if context.build_dir is None and is_default_impl:
         if resolved_build_dir is None:
