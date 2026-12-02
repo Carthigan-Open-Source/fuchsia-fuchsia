@@ -4,6 +4,7 @@
 
 import("//src/graphics/lib/magma/gnbuild/magma.gni")
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:buffer_header, //src/graphics/magma/lib/magma/platform:trace migrate
 source_set("buffer") {
   configs += [ "..:platform_include_config" ]
 
@@ -25,6 +26,7 @@ source_set("buffer") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:buffer_header, //src/graphics/magma/lib/magma/platform:bus_mapper_header, //src/graphics/magma/lib/magma/platform:logger, //src/graphics/magma/lib/magma/platform:trace migrate
 source_set("bus_mapper") {
   configs += [ "..:platform_include_config" ]
 
@@ -48,6 +50,7 @@ source_set("bus_mapper") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:mmio_header migrate
 source_set("mmio") {
   configs += [ "..:platform_include_config" ]
   sources = [
@@ -62,6 +65,7 @@ source_set("mmio") {
   public_deps = [ "//sdk/lib/driver/mmio/cpp" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:buffer_header, //src/graphics/magma/lib/magma/platform:bus_mapper_header, //src/graphics/magma/lib/magma/platform:device_header, //src/graphics/magma/lib/magma/platform:logger migrate
 source_set("device_dfv2") {
   configs += [ "..:platform_include_config" ]
 
@@ -88,6 +92,7 @@ source_set("device_dfv2") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:connection_client_header, //src/graphics/magma/lib/magma/platform:trace migrate
 source_set("connection_client") {
   configs += [ "..:platform_include_config" ]
 
@@ -113,6 +118,7 @@ source_set("connection_client") {
   assert_no_deps = [ "//sdk/lib/async-default" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:device_client_header migrate
 source_set("device_client") {
   configs += [ "..:platform_include_config" ]
 
@@ -128,6 +134,7 @@ source_set("device_client") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:buffer_header, //src/graphics/magma/lib/magma/platform:sysmem_connection_header, //src/graphics/magma/lib/magma/platform:trace migrate
 source_set("sysmem_connection") {
   configs += [ "..:platform_include_config" ]
 
@@ -154,6 +161,7 @@ source_set("sysmem_connection") {
   configs += [ "//build/cpp:fidl-wire-deprecated-mutable-tables" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:iommu_header migrate
 source_set("iommu") {
   configs += [ "..:platform_include_config" ]
 
@@ -162,19 +170,7 @@ source_set("iommu") {
   deps = [ "//src/graphics/magma/lib/magma/platform:iommu_header" ]
 }
 
-source_set("logger_for_dfv2") {
-  public_deps = [ "..:logger_header" ]
-
-  sources = [
-    "zircon_platform_logger_dfv2.cc",
-    "zircon_platform_logger_dfv2.h",
-  ]
-  deps = [
-    "//sdk/lib/driver/logging/cpp",
-    "//src/graphics/magma/lib/magma/util:macros",
-  ]
-}
-
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace migrate
 source_set("semaphore") {
   configs += [ "..:platform_include_config" ]
 
@@ -199,6 +195,7 @@ source_set("semaphore") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace_header migrate
 source_set("trace") {
   configs += [
     "..:platform_include_config",
@@ -210,6 +207,7 @@ source_set("trace") {
   deps = [ "//src/graphics/magma/lib/magma/platform:trace_header" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace_provider_header, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
 source_set("trace_provider") {
   configs += [
     "..:platform_include_config",
@@ -243,6 +241,7 @@ source_set("trace_provider") {
 # Like ":trace_provider", but uses the shared libtrace-engine.so instead of the
 # static trace engine, for processes that already use libtrace-engine.so,
 # which must not link a second, static trace engine.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace_provider_header migrate
 source_set("trace_provider_shared_engine") {
   visibility = [ "..:trace_provider_shared_engine" ]
 
@@ -270,6 +269,7 @@ source_set("trace_provider_shared_engine") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace_provider_header, //src/graphics/magma/lib/magma/platform:trace_provider_with_fdio_header, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
 source_set("trace_provider_with_fdio") {
   configs += [
     "..:platform_include_config",
@@ -417,6 +417,27 @@ if (is_fuchsia) {
     public_deps = [
       "//src/graphics/magma/lib/magma/platform:logger_header",
       "//src/graphics/magma/lib/magma/platform:logger_provider_header",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("logger_for_dfv2") {
+    sources = [ "zircon_platform_logger_dfv2.cc" ]
+    public = [ "zircon_platform_logger_dfv2.h" ]
+    deps = [ "//src/graphics/magma/lib/magma/util:macros" ]
+    visibility = [
+      ":*",
+      "//src/graphics/drivers/msd-arm-mali:*",
+      "//src/graphics/drivers/msd-arm-mali/tests/unit_tests:*",
+      "//src/graphics/drivers/msd-virtio-gpu:*",
+      "//src/graphics/drivers/msd-vsi-vip:*",
+      "//src/graphics/magma/lib/magma/platform:*",
+      "//src/graphics/magma/lib/magma_service/sys_driver:*",
+      "//vendor/google/*",
+    ]
+    public_deps = [
+      "//sdk/lib/driver/logging/cpp",
+      "//src/graphics/magma/lib/magma/platform:logger_header",
     ]
   }
 }

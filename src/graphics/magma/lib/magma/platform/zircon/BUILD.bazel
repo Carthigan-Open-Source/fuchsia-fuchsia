@@ -111,6 +111,30 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# TODO(https://fxbug.dev/592360908): Verify whether logger_for_dfv2 should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "logger_for_dfv2",
+    srcs = ["zircon_platform_logger_dfv2.cc"],
+    hdrs = ["zircon_platform_logger_dfv2.h"],
+    implementation_deps = ["//src/graphics/magma/lib/magma/util:macros"],
+    # Uses Zircon headers (<zircon/assert.h>) and is only used on Fuchsia.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali:__pkg__",
+        "//src/graphics/drivers/msd-arm-mali/tests/unit_tests:__pkg__",
+        "//src/graphics/drivers/msd-virtio-gpu:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip:__pkg__",
+        "//src/graphics/magma/lib/magma/platform:__pkg__",
+        "//src/graphics/magma/lib/magma_service/sys_driver:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/lib/driver/logging/cpp",
+        "//src/graphics/magma/lib/magma/platform:logger_header",
+    ],
+    alwayslink = True,
+)
+
 fx_cc_library(
     name = "logger_for_stderr",
     srcs = ["zircon_platform_logger_stderr.cc"],
