@@ -16,6 +16,10 @@
 #include "src/developer/debug/debug_agent/job_exception_observer.h"
 #include "src/developer/debug/shared/status.h"
 
+#ifdef __Fuchsia__
+#include <lib/zx/job.h>
+#endif
+
 namespace debug_agent {
 
 class ProcessHandle;
@@ -26,6 +30,10 @@ class JobHandle {
 
   // Creates a copy of this job handle.
   virtual std::unique_ptr<JobHandle> Duplicate() const = 0;
+
+#ifdef __Fuchsia__
+  virtual const zx::job& GetNativeHandle() const = 0;
+#endif
 
   virtual zx_koid_t GetKoid() const = 0;
   virtual std::string GetName() const = 0;

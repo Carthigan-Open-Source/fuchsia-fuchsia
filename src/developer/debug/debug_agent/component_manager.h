@@ -5,6 +5,8 @@
 #ifndef SRC_DEVELOPER_DEBUG_DEBUG_AGENT_COMPONENT_MANAGER_H_
 #define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_COMPONENT_MANAGER_H_
 
+#include <lib/fit/function.h>
+
 #include <optional>
 #include <string>
 #include <vector>
@@ -69,6 +71,10 @@ class ComponentManager {
   // by the client and is optional.
   virtual bool OnProcessStart(const ProcessHandle& process, StdioHandles* out_stdio,
                               std::string* process_name_override) = 0;
+
+  // Invokes |callback| once initial component enumeration finishes.
+  // If already ready, |callback| is invoked or posted immediately.
+  virtual void AddReadyCallback(fit::callback<void()> callback) = 0;
 
  private:
   // This function contains the implementation details of |FindComponentInfoBy{Url,Moniker}|, while

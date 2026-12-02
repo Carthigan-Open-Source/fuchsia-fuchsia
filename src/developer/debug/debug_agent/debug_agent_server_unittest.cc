@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -65,6 +67,10 @@ class DebugAgentServerTest : public debug::TestWithLoop {
 
   auto GetMatchingProcesses(std::optional<fuchsia_debugger::Filter> filter) {
     return server_.GetMatchingProcesses(std::move(filter));
+  }
+
+  zx::result<zx_koid_t> ResolveDumpTargetKoid(const fuchsia_debugger::DumpTarget& target) {
+    return server_.ResolveDumpTargetKoid(target);
   }
 
   debug_ipc::StatusReply GetAgentStatus() {
@@ -429,6 +435,16 @@ class FakeFidlClient : public fidl::AsyncEventHandler<fuchsia_debugger::DebugAge
     return ProcessInfoCollector(std::move(client_end), dispatcher_);
   }
 
+  void Dump(fuchsia_debugger::DumpTarget target, zx::socket socket,
+            fit::callback<void(fidl::Result<fuchsia_debugger::DebugAgent::Dump>&)> cb) {
+    client_->Dump({std::move(target), fuchsia_debugger::DumpOptions{}, std::move(socket)})
+        .Then(
+            [cb = std::move(cb)](fidl::Result<fuchsia_debugger::DebugAgent::Dump>& reply) mutable {
+              ASSERT_TRUE(cb);
+              cb(reply);
+            });
+  }
+
   void OnFatalException(
       fidl::Event<fuchsia_debugger::DebugAgent::OnFatalException>& event) override {
     exceptions_.emplace_back(event);
@@ -462,6 +478,32 @@ class DebugAgentServerTestWithClient : public debug::TestWithLoop {
   }
 
   void TearDown() override { client_.reset(); }
+
+  // Returns the domain error that a Dump reply carries, or nullopt on success/transport error.
+  static std::optional<fuchsia_debugger::DumpError> ToDumpError(
+      const fidl::Result<fuchsia_debugger::DebugAgent::Dump>& reply) {
+    if (reply.is_error() && reply.error_value().is_domain_error()) {
+      return reply.error_value().domain_error();
+    }
+    return std::nullopt;
+  }
+
+  // Sends Dump and runs the loop until the reply or |guard_ms| passes.
+  std::optional<fuchsia_debugger::DumpError> DumpAndWait(fuchsia_debugger::DumpTarget target,
+                                                         uint64_t guard_ms) {
+    zx::socket local, remote;
+    EXPECT_EQ(zx::socket::create(0, &local, &remote), ZX_OK);
+    std::optional<fuchsia_debugger::DumpError> error;
+    client().Dump(std::move(target), std::move(remote),
+                  [&error](fidl::Result<fuchsia_debugger::DebugAgent::Dump>& reply) {
+                    error = ToDumpError(reply);
+                    debug::MessageLoop::Current()->QuitNow();
+                  });
+    debug::MessageLoop::Current()->PostTimer(FROM_HERE, guard_ms,
+                                             [] { debug::MessageLoop::Current()->QuitNow(); });
+    loop().Run();
+    return error;
+  }
 
   FakeFidlClient& client() { return *client_; }
   MockDebugAgentHarness* harness() { return &harness_; }
@@ -707,6 +749,232 @@ TEST_F(DebugAgentServerTestWithClient, RecursiveJobOnlyProcessInfoIteratorWithFi
     // We didn't ask for any interest, so we don't get back any backtraces.
     EXPECT_EQ(info.details().backtrace(), std::nullopt);
   }
+}
+
+TEST_F(DebugAgentServerTest, ResolveDumpTargetKoid) {
+  // Direct koid resolution.
+  auto koid_result = ResolveDumpTargetKoid(fuchsia_debugger::DumpTarget::WithKoid(1234));
+  ASSERT_TRUE(koid_result.is_ok());
+  EXPECT_EQ(*koid_result, 1234u);
+
+  // Invalid koid 0.
+  auto zero_result = ResolveDumpTargetKoid(fuchsia_debugger::DumpTarget::WithKoid(0));
+  ASSERT_TRUE(zero_result.is_error());
+  EXPECT_EQ(zero_result.status_value(), ZX_ERR_INVALID_ARGS);
+
+  // Filter with job_only = true resolves to the component job koid (job2 = 25).
+  fuchsia_debugger::Filter job_filter;
+  job_filter.pattern("fixed/moniker");
+  job_filter.type(fuchsia_debugger::FilterType::kMonikerSuffix);
+  job_filter.options().job_only(true);
+  auto job_result =
+      ResolveDumpTargetKoid(fuchsia_debugger::DumpTarget::WithFilter(std::move(job_filter)));
+  ASSERT_TRUE(job_result.is_ok());
+  EXPECT_EQ(*job_result, 25u);
+
+  // Filter with job_only = false resolves to the component process koid (job2-p1 = 26).
+  fuchsia_debugger::Filter proc_filter;
+  proc_filter.pattern("fixed/moniker");
+  proc_filter.type(fuchsia_debugger::FilterType::kMonikerSuffix);
+  proc_filter.options().job_only(false);
+  auto proc_result =
+      ResolveDumpTargetKoid(fuchsia_debugger::DumpTarget::WithFilter(std::move(proc_filter)));
+  ASSERT_TRUE(proc_result.is_ok());
+  EXPECT_EQ(*proc_result, 26u);
+
+  // Filter with no matches returns ZX_ERR_NOT_FOUND.
+  fuchsia_debugger::Filter missing_filter;
+  missing_filter.pattern("nonexistent/component");
+  missing_filter.type(fuchsia_debugger::FilterType::kMoniker);
+  missing_filter.options().job_only(true);
+  auto missing_result =
+      ResolveDumpTargetKoid(fuchsia_debugger::DumpTarget::WithFilter(std::move(missing_filter)));
+  ASSERT_TRUE(missing_result.is_error());
+  EXPECT_EQ(missing_result.status_value(), ZX_ERR_NOT_FOUND);
+
+  // Ambiguous filter matching multiple jobs returns ZX_ERR_OUT_OF_RANGE.
+  fuchsia_debugger::Filter ambiguous_filter;
+  ambiguous_filter.pattern("moniker");
+  ambiguous_filter.type(fuchsia_debugger::FilterType::kMonikerSuffix);
+  ambiguous_filter.options().job_only(true);
+  auto ambiguous_result =
+      ResolveDumpTargetKoid(fuchsia_debugger::DumpTarget::WithFilter(std::move(ambiguous_filter)));
+  ASSERT_TRUE(ambiguous_result.is_error());
+  EXPECT_EQ(ambiguous_result.status_value(), ZX_ERR_OUT_OF_RANGE);
+
+  // Invalid filter (empty pattern) returns ZX_ERR_INVALID_ARGS.
+  fuchsia_debugger::Filter empty_filter;
+  auto empty_result =
+      ResolveDumpTargetKoid(fuchsia_debugger::DumpTarget::WithFilter(std::move(empty_filter)));
+  ASSERT_TRUE(empty_result.is_error());
+  EXPECT_EQ(empty_result.status_value(), ZX_ERR_INVALID_ARGS);
+
+  // Recursive URL filter expands to child components in the matched realm.
+  // root_test_component.cm has no process of its own, so non-recursive returns ZX_ERR_NOT_FOUND
+  // while recursive matches its two child processes (42, 45) and returns ZX_ERR_OUT_OF_RANGE.
+  fuchsia_debugger::Filter non_recursive_url;
+  non_recursive_url.pattern("fuchsia-pkg://devhost/test_root_package#meta/root_test_component.cm");
+  non_recursive_url.type(fuchsia_debugger::FilterType::kUrl);
+  auto non_recursive_result =
+      ResolveDumpTargetKoid(fuchsia_debugger::DumpTarget::WithFilter(std::move(non_recursive_url)));
+  ASSERT_TRUE(non_recursive_result.is_error());
+  EXPECT_EQ(non_recursive_result.status_value(), ZX_ERR_NOT_FOUND);
+
+  fuchsia_debugger::Filter recursive_url;
+  recursive_url.pattern("fuchsia-pkg://devhost/test_root_package#meta/root_test_component.cm");
+  recursive_url.type(fuchsia_debugger::FilterType::kUrl);
+  recursive_url.options().recursive(true);
+  auto recursive_result =
+      ResolveDumpTargetKoid(fuchsia_debugger::DumpTarget::WithFilter(std::move(recursive_url)));
+  ASSERT_TRUE(recursive_result.is_error());
+  EXPECT_EQ(recursive_result.status_value(), ZX_ERR_OUT_OF_RANGE);
+}
+
+namespace {
+
+fuchsia_debugger::DumpTarget MonikerDumpTarget(const std::string& moniker) {
+  fuchsia_debugger::Filter filter;
+  filter.pattern(moniker);
+  filter.type(fuchsia_debugger::FilterType::kMoniker);
+  filter.options().job_only(true);
+  return fuchsia_debugger::DumpTarget::WithFilter(std::move(filter));
+}
+
+}  // namespace
+
+TEST_F(DebugAgentServerTestWithClient, DumpMissingFilterTargetReturnsImmediatelyWhenReady) {
+  std::optional<fuchsia_debugger::DumpError> error =
+      DumpAndWait(MonikerDumpTarget("does/not/exist"), /*guard_ms=*/10000);
+
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(*error, fuchsia_debugger::DumpError::kNotFound);
+}
+
+TEST_F(DebugAgentServerTestWithClient, DumpKoidTargetDoesNotWaitForComponentTable) {
+  harness()->system_interface()->mock_component_manager().SetReady(false);
+
+  std::optional<fuchsia_debugger::DumpError> error =
+      DumpAndWait(fuchsia_debugger::DumpTarget::WithKoid(999999), /*guard_ms=*/10000);
+
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(*error, fuchsia_debugger::DumpError::kNotFound);
+}
+
+TEST_F(DebugAgentServerTestWithClient, DumpFilterTargetWaitsForComponentTableReady) {
+  const std::string late_moniker = "late/component";
+  auto& component_manager = harness()->system_interface()->mock_component_manager();
+  component_manager.SetReady(false);
+
+  zx::socket local, remote;
+  ASSERT_EQ(zx::socket::create(0, &local, &remote), ZX_OK);
+  std::optional<fuchsia_debugger::DumpError> dump_error;
+  client().Dump(MonikerDumpTarget(late_moniker), std::move(remote),
+                [&dump_error](fidl::Result<fuchsia_debugger::DebugAgent::Dump>& reply) {
+                  dump_error = ToDumpError(reply);
+                  debug::MessageLoop::Current()->QuitNow();
+                });
+
+  // The server handles requests on one channel in order. When this reply
+  // arrives, the first Dump resolution has registered its ready callback.
+  fuchsia_debugger::Filter no_match;
+  no_match.pattern("no/match/for/attach");
+  no_match.type(fuchsia_debugger::FilterType::kMoniker);
+  client().AttachTo(no_match, [&component_manager, &dump_error, &late_moniker](auto&) {
+    EXPECT_FALSE(dump_error.has_value());
+    // Job koid 25 is job2 in mock_system_interface.
+    component_manager.AddComponentInfo(
+        25, debug_ipc::ComponentInfo{.moniker = late_moniker, .url = "#meta/late.cm"});
+    component_manager.SetReady(true);
+  });
+
+  debug::MessageLoop::Current()->PostTimer(FROM_HERE, 10000,
+                                           [] { debug::MessageLoop::Current()->QuitNow(); });
+  loop().Run();
+
+  // Resolution after ready finds job2. Mock jobs have no native handle, so the
+  // dump fails with kBadHandle instead of kNotFound.
+  ASSERT_TRUE(dump_error.has_value());
+  EXPECT_EQ(*dump_error, fuchsia_debugger::DumpError::kBadHandle);
+}
+
+TEST_F(DebugAgentServerTestWithClient, DumpMissingFilterTargetFailsAfterComponentTableReady) {
+  auto& component_manager = harness()->system_interface()->mock_component_manager();
+  component_manager.SetReady(false);
+
+  zx::socket local, remote;
+  ASSERT_EQ(zx::socket::create(0, &local, &remote), ZX_OK);
+  std::optional<fuchsia_debugger::DumpError> dump_error;
+  bool socket_closed_on_reply = false;
+  client().Dump(MonikerDumpTarget("does/not/exist"), std::move(remote),
+                [&dump_error, &local,
+                 &socket_closed_on_reply](fidl::Result<fuchsia_debugger::DebugAgent::Dump>& reply) {
+                  socket_closed_on_reply =
+                      local.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), nullptr) ==
+                      ZX_OK;
+                  dump_error = ToDumpError(reply);
+                  debug::MessageLoop::Current()->QuitNow();
+                });
+
+  fuchsia_debugger::Filter no_match;
+  no_match.pattern("no/match/for/attach");
+  no_match.type(fuchsia_debugger::FilterType::kMoniker);
+  client().AttachTo(no_match, [&component_manager, &dump_error](auto&) {
+    EXPECT_FALSE(dump_error.has_value());
+    component_manager.SetReady(true);
+  });
+
+  debug::MessageLoop::Current()->PostTimer(FROM_HERE, 10000,
+                                           [] { debug::MessageLoop::Current()->QuitNow(); });
+  loop().Run();
+
+  EXPECT_TRUE(socket_closed_on_reply);
+  ASSERT_TRUE(dump_error.has_value());
+  EXPECT_EQ(*dump_error, fuchsia_debugger::DumpError::kNotFound);
+}
+
+TEST_F(DebugAgentServerTestWithClient, DumpAmbiguousFilterWaitsForComponentTableReady) {
+  auto& component_manager = harness()->system_interface()->mock_component_manager();
+  component_manager.SetReady(false);
+
+  // "fixed/moniker" already matches job 25 in mock_system_interface. Because the
+  // component table is not ready yet, Dump must wait rather than start dumping job 25.
+  fuchsia_debugger::Filter suffix_filter;
+  suffix_filter.pattern("fixed/moniker");
+  suffix_filter.type(fuchsia_debugger::FilterType::kMonikerSuffix);
+  suffix_filter.options().job_only(true);
+
+  zx::socket local, remote;
+  ASSERT_EQ(zx::socket::create(0, &local, &remote), ZX_OK);
+  std::optional<fuchsia_debugger::DumpError> dump_error;
+  bool socket_closed_on_reply = false;
+  client().Dump(
+      fuchsia_debugger::DumpTarget::WithFilter(std::move(suffix_filter)), std::move(remote),
+      [&dump_error, &local,
+       &socket_closed_on_reply](fidl::Result<fuchsia_debugger::DebugAgent::Dump>& reply) {
+        socket_closed_on_reply =
+            local.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), nullptr) == ZX_OK;
+        dump_error = ToDumpError(reply);
+        debug::MessageLoop::Current()->QuitNow();
+      });
+
+  fuchsia_debugger::Filter no_match;
+  no_match.pattern("no/match/for/attach");
+  no_match.type(fuchsia_debugger::FilterType::kMoniker);
+  client().AttachTo(no_match, [&component_manager, &dump_error](auto&) {
+    EXPECT_FALSE(dump_error.has_value());
+    // Add a second matching job (koid 8) before marking the table ready.
+    component_manager.AddComponentInfo(
+        8, debug_ipc::ComponentInfo{.moniker = "/second/fixed/moniker", .url = "#meta/second.cm"});
+    component_manager.SetReady(true);
+  });
+
+  debug::MessageLoop::Current()->PostTimer(FROM_HERE, 10000,
+                                           [] { debug::MessageLoop::Current()->QuitNow(); });
+  loop().Run();
+
+  EXPECT_TRUE(socket_closed_on_reply);
+  ASSERT_TRUE(dump_error.has_value());
+  EXPECT_EQ(*dump_error, fuchsia_debugger::DumpError::kAmbiguousTarget);
 }
 
 }  // namespace debug_agent

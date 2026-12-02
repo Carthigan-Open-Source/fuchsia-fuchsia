@@ -25,6 +25,7 @@ class LinuxComponentManager : public ComponentManager {
                            std::vector<std::string> case_filters) override;
   bool OnProcessStart(const ProcessHandle& process, StdioHandles* out_stdio,
                       std::string* process_name_override) override;
+  void AddReadyCallback(fit::callback<void()> callback) override;
 };
 
 }  // namespace debug_agent

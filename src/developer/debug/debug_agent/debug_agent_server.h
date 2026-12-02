@@ -6,6 +6,13 @@
 #define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_DEBUG_AGENT_SERVER_H_
 
 #include <fidl/fuchsia.debugger/cpp/fidl.h>
+#include <lib/zx/socket.h>
+
+#include <atomic>
+#include <memory>
+#include <optional>
+#include <thread>
+#include <vector>
 
 #include "src/developer/debug/debug_agent/debug_agent_observer.h"
 #include "src/developer/debug/ipc/protocol.h"
@@ -26,6 +33,7 @@ class DebugAgentServer : public fidl::Server<fuchsia_debugger::DebugAgent>,
                                       fxl::WeakPtr<DebugAgent> debug_agent);
 
   DebugAgentServer(fxl::WeakPtr<DebugAgent> agent, async_dispatcher_t* dispatcher);
+  ~DebugAgentServer() override;
 
   // fidl::Server<fuchsia_debugger::DebugAgent> implementation.
   void GetAttachedProcesses(GetAttachedProcessesRequest& request,
@@ -79,12 +87,39 @@ class DebugAgentServer : public fidl::Server<fuchsia_debugger::DebugAgent>,
   GetMatchingProcessesResult GetMatchingProcesses(
       std::optional<fuchsia_debugger::Filter> filter) const;
 
+  // Dump support ----------------------------------------------------------------------------
+  //
+  // Dump resolves the target and duplicates its kernel handle on the message loop thread, then
+  // runs StreamZxdump on a worker thread so the message loop stays responsive to root-job
+  // exceptions, component events, and other FIDL requests while a large dump streams.
+
+  struct DumpWorker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+
+  // Resolves |target| (a koid or a component filter) to a single process or job koid.
+  zx::result<zx_koid_t> ResolveDumpTargetKoid(const fuchsia_debugger::DumpTarget& target) const;
+
+  // Finds the task for |koid| and starts StreamZxdump on a worker thread. The worker thread
+  // replies to |completer| once streaming finishes.
+  void StartDumpForKoid(zx_koid_t koid, zx::socket socket, DumpCompleter::Async completer);
+
+  // Joins and clears |dump_worker_| if the previous dump thread has finished.
+  void ReapFinishedDumpWorker();
+
+  // -------------------------------------------------------------------------------------------
+
   std::map<debug_ipc::Filter::Identifier, debug_ipc::Filter> filters_;
 
   std::optional<fidl::ServerBindingRef<fuchsia_debugger::DebugAgent>> binding_ref_;
 
   fxl::WeakPtr<DebugAgent> debug_agent_;
   async_dispatcher_t* dispatcher_;
+  std::optional<DumpWorker> dump_worker_;
+
+  // Must be the last member.
+  fxl::WeakPtrFactory<DebugAgentServer> weak_factory_{this};
 };
 
 }  // namespace debug_agent

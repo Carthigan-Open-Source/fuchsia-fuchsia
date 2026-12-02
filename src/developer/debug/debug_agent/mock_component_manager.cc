@@ -81,4 +81,26 @@ void MockComponentManager::InjectComponentEvent(FakeEventType type, const std::s
   }
 }
 
+void MockComponentManager::AddReadyCallback(fit::callback<void()> callback) {
+  if (!ready_) {
+    ready_callbacks_.push_back(std::move(callback));
+  } else {
+    callback();
+  }
+}
+
+void MockComponentManager::SetReady(bool ready) {
+  ready_ = ready;
+  if (!ready_) {
+    return;
+  }
+  auto callbacks = std::move(ready_callbacks_);
+  ready_callbacks_.clear();
+  for (auto& cb : callbacks) {
+    if (cb) {
+      cb();
+    }
+  }
+}
+
 }  // namespace debug_agent

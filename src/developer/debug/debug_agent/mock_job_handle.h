@@ -43,6 +43,13 @@ class MockJobHandle final : public JobHandle {
 
   // JobHandle implementation.
   std::unique_ptr<JobHandle> Duplicate() const override;
+#ifdef __Fuchsia__
+  // Mock jobs have no kernel object, so this is always invalid.
+  const zx::job& GetNativeHandle() const override {
+    static const zx::job null_handle;
+    return null_handle;
+  }
+#endif
   zx_koid_t GetKoid() const override { return job_koid_; }
   std::string GetName() const override { return name_; }
   std::vector<std::unique_ptr<JobHandle>> GetChildJobs() const override;

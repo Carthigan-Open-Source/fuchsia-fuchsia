@@ -22,6 +22,7 @@ class ZirconJobHandle final : public JobHandle, public debug::ZirconExceptionWat
 
   // JobHandle implementation.
   std::unique_ptr<JobHandle> Duplicate() const override;
+  const zx::job& GetNativeHandle() const override { return job_; }
   zx_koid_t GetKoid() const override { return job_koid_; }
   std::string GetName() const override;
   std::vector<std::unique_ptr<JobHandle>> GetChildJobs() const override;

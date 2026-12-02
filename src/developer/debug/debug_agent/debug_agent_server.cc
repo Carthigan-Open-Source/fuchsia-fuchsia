@@ -8,6 +8,7 @@
 #include <lib/stdcompat/functional.h>
 
 #include <algorithm>
+#include <set>
 
 #include "fidl/fuchsia.debugger/cpp/natural_types.h"
 #include "src/developer/debug/debug_agent/backtrace_utils.h"
@@ -15,9 +16,11 @@
 #include "src/developer/debug/debug_agent/debug_agent.h"
 #include "src/developer/debug/debug_agent/debugged_process.h"
 #include "src/developer/debug/debug_agent/debugged_thread.h"
+#include "src/developer/debug/debug_agent/filter.h"
 #include "src/developer/debug/debug_agent/minidump_iterator.h"
 #include "src/developer/debug/debug_agent/process_info_iterator.h"
 #include "src/developer/debug/debug_agent/system_interface.h"
+#include "src/developer/debug/debug_agent/zxdump_collector.h"
 #include "src/developer/debug/ipc/filter_utils.h"
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/ipc/records.h"
@@ -130,6 +133,7 @@ std::vector<fuchsia_debugger::Filter> ExpandRecursiveFilter(
         auto& moniker_filter = filters.emplace_back();
         moniker_filter.pattern(match.moniker);
         moniker_filter.type(fuchsia_debugger::FilterType::kMonikerPrefix);
+        moniker_filter.options(filter.options());
       }
       break;
     }
@@ -161,6 +165,12 @@ DebugAgentServer* DebugAgentServer::BindServer(
 DebugAgentServer::DebugAgentServer(fxl::WeakPtr<DebugAgent> agent, async_dispatcher_t* dispatcher)
     : debug_agent_(std::move(agent)), dispatcher_(dispatcher) {
   debug_agent_->AddObserver(this);
+}
+
+DebugAgentServer::~DebugAgentServer() {
+  if (dump_worker_ && dump_worker_->thread.joinable()) {
+    dump_worker_->thread.join();
+  }
 }
 
 void DebugAgentServer::GetAttachedProcesses(GetAttachedProcessesRequest& request,
@@ -483,8 +493,195 @@ void DebugAgentServer::GetMinidumps(GetMinidumpsRequest& request,
   completer.Reply(fit::success());
 }
 
+zx::result<zx_koid_t> DebugAgentServer::ResolveDumpTargetKoid(
+    const fuchsia_debugger::DumpTarget& target) const {
+  FX_DCHECK(debug_agent_);
+
+  switch (target.Which()) {
+    case fuchsia_debugger::DumpTarget::Tag::kKoid: {
+      zx_koid_t koid = target.koid().value();
+      if (koid == ZX_KOID_INVALID) {
+        return zx::error(ZX_ERR_INVALID_ARGS);
+      }
+      return zx::ok(koid);
+    }
+    case fuchsia_debugger::DumpTarget::Tag::kFilter: {
+      const fuchsia_debugger::Filter& fidl_filter = target.filter().value();
+      // Validate the input filter upfront before optional recursive expansion.
+      if (ToDebugIpcFilter(fidl_filter, std::nullopt).has_error()) {
+        return zx::error(ZX_ERR_INVALID_ARGS);
+      }
+      SystemInterface& system = debug_agent_->system_interface();
+      std::unique_ptr<JobHandle> root_job = system.GetRootJob();
+      if (!root_job) {
+        return zx::error(ZX_ERR_INTERNAL);
+      }
+      std::vector<fuchsia_debugger::Filter> fidl_filters;
+      if (fidl_filter.options().recursive().value_or(false)) {
+        fidl_filters = ExpandRecursiveFilter(fidl_filter, system.GetComponentManager());
+      } else {
+        fidl_filters = {fidl_filter};
+      }
+      std::set<zx_koid_t> matched_koids;
+      for (const auto& expanded : fidl_filters) {
+        auto ipc_filter = ToDebugIpcFilter(expanded, std::nullopt);
+        if (ipc_filter.has_error()) {
+          return zx::error(ZX_ERR_INVALID_ARGS);
+        }
+        Filter filter(ipc_filter.take_value());
+        for (const debug_ipc::MatchedTask& match : filter.ApplyToJob(*root_job, system)) {
+          matched_koids.insert(match.koid);
+        }
+      }
+      if (matched_koids.empty()) {
+        return zx::error(ZX_ERR_NOT_FOUND);
+      }
+      if (matched_koids.size() > 1) {
+        return zx::error(ZX_ERR_OUT_OF_RANGE);
+      }
+      return zx::ok(*matched_koids.begin());
+    }
+    default:
+      return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+}
+
+void DebugAgentServer::ReapFinishedDumpWorker() {
+  if (!dump_worker_ || !dump_worker_->done->load(std::memory_order_acquire)) {
+    return;
+  }
+  if (dump_worker_->thread.joinable()) {
+    dump_worker_->thread.join();
+  }
+  dump_worker_.reset();
+}
+
+namespace {
+
+fuchsia_debugger::DumpError StatusToDumpError(zx_status_t status, bool from_resolve = false) {
+  switch (status) {
+    case ZX_ERR_NOT_FOUND:
+      return fuchsia_debugger::DumpError::kNotFound;
+    case ZX_ERR_OUT_OF_RANGE:
+      return from_resolve ? fuchsia_debugger::DumpError::kAmbiguousTarget
+                          : fuchsia_debugger::DumpError::kInternalError;
+    case ZX_ERR_INVALID_ARGS:
+      return fuchsia_debugger::DumpError::kInvalidArgs;
+    case ZX_ERR_BAD_HANDLE:
+      return fuchsia_debugger::DumpError::kBadHandle;
+    case ZX_ERR_BAD_STATE:
+      return fuchsia_debugger::DumpError::kBadState;
+    case ZX_ERR_NOT_SUPPORTED:
+      return fuchsia_debugger::DumpError::kNotSupported;
+    default:
+      return fuchsia_debugger::DumpError::kInternalError;
+  }
+}
+
+fit::result<fuchsia_debugger::DumpError> StatusToDumpResult(zx_status_t status) {
+  if (status == ZX_OK) {
+    return fit::ok();
+  }
+  return fit::error(StatusToDumpError(status));
+}
+
+}  // namespace
+
+void DebugAgentServer::StartDumpForKoid(zx_koid_t koid, zx::socket socket,
+                                        DumpCompleter::Async completer) {
+  auto reply_error = [&](fuchsia_debugger::DumpError err) {
+    socket.reset();
+    completer.Reply(fit::error(err));
+  };
+
+  ReapFinishedDumpWorker();
+  if (dump_worker_.has_value()) {
+    reply_error(fuchsia_debugger::DumpError::kBadState);
+    return;
+  }
+
+  SystemInterface& system = debug_agent_->system_interface();
+  zx::handle task;
+  if (std::unique_ptr<ProcessHandle> process = system.GetProcess(koid)) {
+    if (!process->GetNativeHandle().is_valid()) {
+      reply_error(fuchsia_debugger::DumpError::kBadHandle);
+      return;
+    }
+    zx::process dup;
+    if (zx_status_t status = process->GetNativeHandle().duplicate(ZX_RIGHT_SAME_RIGHTS, &dup);
+        status != ZX_OK) {
+      reply_error(StatusToDumpError(status));
+      return;
+    }
+    task = zx::handle(dup.release());
+  } else if (std::unique_ptr<JobHandle> job = system.GetJob(koid)) {
+    if (!job->GetNativeHandle().is_valid()) {
+      reply_error(fuchsia_debugger::DumpError::kBadHandle);
+      return;
+    }
+    zx::job dup;
+    if (zx_status_t status = job->GetNativeHandle().duplicate(ZX_RIGHT_SAME_RIGHTS, &dup);
+        status != ZX_OK) {
+      reply_error(StatusToDumpError(status));
+      return;
+    }
+    task = zx::handle(dup.release());
+  } else {
+    reply_error(fuchsia_debugger::DumpError::kNotFound);
+    return;
+  }
+
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  dump_worker_.emplace(DumpWorker{
+      .thread = std::thread([done, task = std::move(task), socket = std::move(socket),
+                             completer = std::move(completer)] mutable {
+        zx_status_t status = StreamZxdump(std::move(task), std::move(socket));
+        done->store(true, std::memory_order_release);
+        // DumpCompleter::Async::Reply is thread-safe and safely returns ZX_ERR_CANCELED if the
+        // binding was already torn down.
+        completer.Reply(StatusToDumpResult(status));
+      }),
+      .done = done,
+  });
+}
+
 void DebugAgentServer::Dump(DumpRequest& request, DumpCompleter::Sync& completer) {
-  completer.Reply(fit::error(fuchsia_debugger::DumpError::kNotSupported));
+  FX_DCHECK(debug_agent_);
+
+  if (request.target().Which() == fuchsia_debugger::DumpTarget::Tag::kFilter) {
+    // Each `ffx debug dump` starts a fresh debug_agent, and its component table
+    // fills asynchronously after startup. Resolve filter targets once
+    // ComponentManager finishes initial enumeration so partial results cannot
+    // miss targets or ambiguous matches.
+    debug_agent_->system_interface().GetComponentManager().AddReadyCallback(
+        [weak_this = weak_factory_.GetWeakPtr(), target = std::move(request.target()),
+         socket = std::move(request.socket()), completer = completer.ToAsync()] mutable {
+          if (!weak_this || !weak_this->debug_agent_) {
+            LOGS(Warn) << "DebugAgentServer or DebugAgent is gone before component table ready";
+            socket.reset();
+            completer.Reply(fit::error(fuchsia_debugger::DumpError::kBadState));
+            return;
+          }
+          zx::result<zx_koid_t> resolved = weak_this->ResolveDumpTargetKoid(target);
+          if (resolved.is_error()) {
+            socket.reset();
+            completer.Reply(
+                fit::error(StatusToDumpError(resolved.status_value(), /*from_resolve=*/true)));
+            return;
+          }
+          weak_this->StartDumpForKoid(*resolved, std::move(socket), std::move(completer));
+        });
+    return;
+  }
+
+  zx::result<zx_koid_t> koid = ResolveDumpTargetKoid(request.target());
+  if (koid.is_error()) {
+    request.socket().reset();
+    completer.Reply(fit::error(StatusToDumpError(koid.status_value(), /*from_resolve=*/true)));
+    return;
+  }
+
+  StartDumpForKoid(*koid, std::move(request.socket()), completer.ToAsync());
 }
 
 void DebugAgentServer::OnUnboundFn(DebugAgentServer* impl, fidl::UnbindInfo info,

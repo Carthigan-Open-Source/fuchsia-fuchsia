@@ -62,6 +62,9 @@ class MockComponentManager : public ComponentManager {
     return false;
   }
 
+  void AddReadyCallback(fit::callback<void()> callback) override;
+  void SetReady(bool ready);
+
  private:
   std::vector<debug_ipc::ComponentInfo> FindComponentInfoWithComparator(
       fit::function<bool(const debug_ipc::ComponentInfo&)> is_match) const override;
@@ -71,6 +74,8 @@ class MockComponentManager : public ComponentManager {
   std::multimap<zx_koid_t, debug_ipc::ComponentInfo> component_info_;
   std::multimap<std::string, zx_koid_t> moniker_to_job_;
   std::map<std::string, debug_ipc::ComponentInfo> non_elf_component_info_;
+  bool ready_ = true;
+  std::vector<fit::callback<void()>> ready_callbacks_;
 };
 
 }  // namespace debug_agent

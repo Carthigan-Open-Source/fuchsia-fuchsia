@@ -42,4 +42,6 @@ bool LinuxComponentManager::OnProcessStart(const ProcessHandle& process, StdioHa
   return false;
 }
 
+void LinuxComponentManager::AddReadyCallback(fit::callback<void()> callback) { callback(); }
+
 }  // namespace debug_agent

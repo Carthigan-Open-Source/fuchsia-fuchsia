@@ -11,6 +11,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest_prod.h>
 
@@ -36,13 +37,14 @@ class ZirconComponentManager : public ComponentManager {
                            std::vector<std::string> case_filters) override;
   bool OnProcessStart(const ProcessHandle& process, StdioHandles* out_stdio,
                       std::string* process_name_override) override;
+  void AddReadyCallback(fit::callback<void()> callback) override;
 
   // Handles an incoming component lifecycle event.
   void OnComponentEvent(fuchsia_component::Event event);
 
   // (For test only) Set the callback that will be invoked when the initialization is ready.
   // If the initialization is already done, callback will still be invoked in the message loop.
-  void SetReadyCallback(fit::callback<void()> callback);
+  void SetReadyCallback(fit::callback<void()> callback) { AddReadyCallback(std::move(callback)); }
 
   auto GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
 
@@ -57,7 +59,8 @@ class ZirconComponentManager : public ComponentManager {
 
   void GetNextComponentEvent();
 
-  fit::callback<void()> ready_callback_ = []() {};
+  bool ready_ = false;
+  std::vector<fit::callback<void()>> ready_callbacks_;
 
   DebugAgent* debug_agent_ = nullptr;  // nullable.
 

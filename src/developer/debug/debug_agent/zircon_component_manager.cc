@@ -177,6 +177,21 @@ ZirconComponentManager::ZirconComponentManager(SystemInterface* system_interface
   }
 
   // 2. List existing components via fuchsia.sys2.RealmQuery.
+  auto deferred_ready =
+      std::make_shared<fit::deferred_callback>([weak_this = weak_factory_.GetWeakPtr()] {
+        if (!weak_this) {
+          return;
+        }
+        weak_this->ready_ = true;
+        auto callbacks = std::move(weak_this->ready_callbacks_);
+        weak_this->ready_callbacks_.clear();
+        for (auto& cb : callbacks) {
+          if (cb) {
+            cb();
+          }
+        }
+      });
+
   auto realm_query_res =
       component::Connect<fuchsia_sys2::RealmQuery>("/svc/fuchsia.sys2.RealmQuery.root");
   if (!realm_query_res.is_ok()) {
@@ -193,11 +208,6 @@ ZirconComponentManager::ZirconComponentManager(SystemInterface* system_interface
   }
 
   fidl::SyncClient instance_it(std::move(all_instances_res->iterator()));
-  auto deferred_ready =
-      std::make_shared<fit::deferred_callback>([weak_this = weak_factory_.GetWeakPtr()] {
-        if (weak_this && weak_this->ready_callback_)
-          weak_this->ready_callback_();
-      });
   while (true) {
     auto instances_res = instance_it->Next();
     if (!instances_res.is_ok() || instances_res->infos().empty()) {
@@ -234,12 +244,12 @@ ZirconComponentManager::ZirconComponentManager(SystemInterface* system_interface
   }
 }
 
-void ZirconComponentManager::SetReadyCallback(fit::callback<void()> callback) {
-  if (ready_callback_) {
-    ready_callback_ = std::move(callback);
+void ZirconComponentManager::AddReadyCallback(fit::callback<void()> callback) {
+  if (!ready_) {
+    ready_callbacks_.push_back(std::move(callback));
   } else {
     debug::MessageLoop::Current()->PostTask(FROM_HERE,
-                                            [cb = std::move(callback)]() mutable { cb(); });
+                                            [cb = std::move(callback)] mutable { cb(); });
   }
 }
 
