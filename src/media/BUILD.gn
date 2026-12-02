@@ -37,10 +37,4 @@ group("tests") {
 # Media tests defined in Bazel.
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/media/..." ]
-  exclude_tests = [
-    # TODO(https://fxbug.dev/585649932): No test suite ran these before
-    # tests were found from patterns. Run them, or tag them "manual"
-    # if they can't run.
-    "//src/media/audio/audio_core/test/hardware:audio_core_hardware_tests",
-  ]
 }

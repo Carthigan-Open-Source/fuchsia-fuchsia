@@ -34,25 +34,20 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/starnix/..." ]
-  exclude_tests = [
-    # TODO(https://fxbug.dev/585649932): No test suite ran these before
-    # tests were found from patterns. Run them, or tag them "manual"
-    # if they can't run.
-    "//src/starnix/modules/consent_sync/...",
-  ]
 
   # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
   # The GN copies of these tests are excluded from asan/hwasan variants with
   # exclude_toolchain_tags, which Bazel ignores. Add new starnix modules that
   # skip ASan here too.
   if (is_asan) {
-    exclude_tests += [
+    exclude_tests = [
       "//src/starnix/kernel/...",
       "//src/starnix/modules/android_usb/...",
       "//src/starnix/modules/battery_manager/...",
       "//src/starnix/modules/binderfs/...",
       "//src/starnix/modules/boot/...",
       "//src/starnix/modules/cgroupfs/...",
+      "//src/starnix/modules/consent_sync/...",
       "//src/starnix/modules/device_mapper/...",
       "//src/starnix/modules/devpts/...",
       "//src/starnix/modules/erofs/...",

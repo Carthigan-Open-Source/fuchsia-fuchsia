@@ -288,13 +288,11 @@ fx_unittest_package(
     unit_tests = [":driver_runtime_death_test"],
 )
 
-# Not in the "tests" test_suite or GN group("tests"), matching the GN
-# build before migration: it never ran in CQ, and it logs an
-# AddressSanitizer error on ASan builders.
-# TODO(https://fxbug.dev/570694755): Wire into CQ in a follow-up once it
-# passes on every builder.
+# TODO(https://fxbug.dev/570694755): Run this once it passes on every
+# builder. It logs an AddressSanitizer error on ASan builders.
 fx_unittest_package(
     name = "driver_runtime_dispatcher_death_tests",
+    tags = ["manual"],
     unit_tests = [":driver_runtime_dispatcher_death_test"],
 )
 

@@ -56,10 +56,8 @@ if (is_fuchsia) {
       # Host tests, run by the :host_tests suite instead.
       "//examples/fidl/rust/...",
 
-      # TODO(https://fxbug.dev/585649932): No test suite ran these before
-      # tests were found from patterns. Run them, or tag them "manual"
-      # if they can't run.
-      "//examples/intl/tz_version_parrot/cpp:tz-version-parrot-cpp_test",
+      # Not hermetic, so it runs from :tests through intl:tests instead.
+      "//examples/intl/tz_version_parrot/...",
     ]
   }
 }

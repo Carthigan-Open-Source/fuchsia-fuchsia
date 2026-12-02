@@ -58,10 +58,5 @@ bazel_test_suite("bazel_tests") {
   exclude_tests = [
     # Run by its own suite, which no core or fuchsia build includes.
     "//src/virtualization/tests/virtio_input_test_util/...",
-
-    # TODO(https://fxbug.dev/585649932): No test suite ran these before
-    # tests were found from patterns. Run them, or tag them "manual"
-    # if they can't run.
-    "//src/virtualization/tests/virtio_gpu_test_util/...",
   ]
 }

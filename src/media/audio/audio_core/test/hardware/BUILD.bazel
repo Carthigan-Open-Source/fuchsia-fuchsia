@@ -89,4 +89,7 @@ fx_test(
         ],
     }),
     package = ":audio_core_hardware_tests_package",
+    # No builder has ever run this, even before the Bazel migration, so it
+    # needs to be verified on hardware with audio input before it can run.
+    tags = ["manual"],
 )
