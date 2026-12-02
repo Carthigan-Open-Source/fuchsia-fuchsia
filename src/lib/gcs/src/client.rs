@@ -8,7 +8,7 @@ use crate::exponential_backoff::default_backoff_strategy;
 #[cfg(test)]
 use crate::mock_https_client::{HttpsClient, new_https_client};
 use crate::token_store::TokenStore;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use fuchsia_backoff::retry_or_last_error;
 #[cfg(not(test))]
 use fuchsia_hyper::{HttpsClient, new_https_client};
@@ -17,7 +17,7 @@ use hyper::header::CONTENT_LENGTH;
 use hyper::{Request, Response, StatusCode};
 use std::fs::{File, create_dir_all};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, is_separator};
 use std::sync::Arc;
 use url::Url;
 
@@ -153,56 +153,50 @@ impl Client {
             .await
             .context("listing with token store")?;
         let output_dir = output_dir.as_ref();
+        let downloads: Vec<(String, PathBuf)> = objects
+            .into_iter()
+            .filter_map(|object| {
+                let relative_path = object.strip_prefix(prefix)?;
+                let resolved_path = resolve_output_path(output_dir, prefix, relative_path)
+                    .with_context(|| {
+                        format!("resolving output path for gs://{}/{}", bucket, object)
+                    });
+                Some(resolved_path.map(|output_path| (object, output_path)))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut count = 0;
-        let total = objects.len() as u64;
-        for object in objects {
-            if let Some(relative_path) = object.strip_prefix(prefix) {
-                let start = std::time::Instant::now();
-                // Strip leading slash, if present.
-                let relative_path = if relative_path.starts_with("/") {
-                    &relative_path[1..]
-                } else {
-                    relative_path
-                };
-                let output_path = if relative_path.is_empty() {
-                    // The `relative_path` is empty with then specified prefix
-                    // is a file.
-                    output_dir.join(Path::new(prefix).file_name().expect("Prefix file name."))
-                } else {
-                    output_dir.join(relative_path)
-                };
-
-                if let Some(parent) = output_path.parent() {
-                    create_dir_all(&parent)
-                        .with_context(|| format!("creating dir all for {:?}", parent))?;
-                }
-                let url = format!("gs://{}/", bucket);
-                count += 1;
-                let dir_progress =
-                    ProgressState { name: &url, at: count, of: total, units: "files" };
-                self.fetch_with_progress(bucket, &object, &output_path, &|fetch_progress| {
-                    assert!(
-                        fetch_progress.at <= fetch_progress.of,
-                        "At {} of {}",
-                        fetch_progress.at,
-                        fetch_progress.of
-                    );
-                    progress(dir_progress.clone(), fetch_progress)
-                })
-                .await
-                .context("write object")?;
-                use std::io::{Seek, SeekFrom};
-                let mut file = File::open(&output_path).context("open file")?;
-                let file_size = file.seek(SeekFrom::End(0)).context("getting file size")?;
-                log::debug!(
-                    "Wrote gs://{}/{} to {:?}, {} bytes in {} seconds.",
-                    bucket,
-                    object,
-                    output_path,
-                    file_size,
-                    start.elapsed().as_secs_f32()
-                );
+        let total = downloads.len() as u64;
+        for (object, output_path) in downloads {
+            let start = std::time::Instant::now();
+            if let Some(parent) = output_path.parent() {
+                create_dir_all(&parent)
+                    .with_context(|| format!("creating dir all for {:?}", parent))?;
             }
+            let url = format!("gs://{}/", bucket);
+            count += 1;
+            let dir_progress = ProgressState { name: &url, at: count, of: total, units: "files" };
+            self.fetch_with_progress(bucket, &object, &output_path, &|fetch_progress| {
+                assert!(
+                    fetch_progress.at <= fetch_progress.of,
+                    "At {} of {}",
+                    fetch_progress.at,
+                    fetch_progress.of
+                );
+                progress(dir_progress.clone(), fetch_progress)
+            })
+            .await
+            .context("write object")?;
+            use std::io::{Seek, SeekFrom};
+            let mut file = File::open(&output_path).context("open file")?;
+            let file_size = file.seek(SeekFrom::End(0)).context("getting file size")?;
+            log::debug!(
+                "Wrote gs://{}/{} to {:?}, {} bytes in {} seconds.",
+                bucket,
+                object,
+                output_path,
+                file_size,
+                start.elapsed().as_secs_f32()
+            );
         }
         Ok(())
     }
@@ -337,6 +331,48 @@ impl Client {
     }
 }
 
+/// Resolve an object's `relative_path` (after stripping `prefix`) inside
+/// `output_dir`, rejecting absolute paths, drive prefixes, trailing
+/// separators, and `.` / `..` segments so writes stay contained within
+/// `output_dir`.
+fn resolve_output_path(output_dir: &Path, prefix: &str, relative_path: &str) -> Result<PathBuf> {
+    if relative_path.is_empty() {
+        // When `relative_path` is empty, `prefix` names a single file object
+        // rather than a directory ending in a separator.
+        let file_name = prefix
+            .rsplit(is_separator)
+            .next()
+            .filter(|name| {
+                !name.is_empty()
+                    && Path::new(name).components().all(|c| matches!(c, Component::Normal(_)))
+            })
+            .ok_or_else(|| anyhow!("GCS prefix {:?} has no file name", prefix))?;
+        return Ok(output_dir.join(file_name));
+    }
+
+    let raw_relative = relative_path;
+    // Strip the single '/' separator left when `prefix` is a directory name
+    // without a trailing separator (e.g. prefix = "dir", object = "dir/file.txt").
+    // Leave extra leading slashes intact so the component check rejects them.
+    let relative_path = if !prefix.is_empty() && !prefix.ends_with(is_separator) {
+        relative_path.strip_prefix('/').unwrap_or(relative_path)
+    } else {
+        relative_path
+    };
+
+    // Path::components() drops non-leading "." (e.g. "a/." or "a/./b") and trailing
+    // separators (e.g. directory placeholders like "sub/"), so check both explicitly.
+    if relative_path.is_empty()
+        || relative_path.ends_with(is_separator)
+        || relative_path.split(is_separator).any(|seg| seg == ".")
+        || !Path::new(relative_path).components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        bail!("Unsafe GCS object relative path: {:?}", raw_relative);
+    }
+
+    Ok(output_dir.join(relative_path))
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -423,5 +459,174 @@ mod test {
 
         // Compare the fetched and streamed data.
         assert_eq!(fetched, streamed);
+    }
+
+    #[test]
+    fn test_resolve_output_path_valid() {
+        let out = Path::new("/tmp/out");
+        assert_eq!(resolve_output_path(out, "dir", "/file.txt").unwrap(), out.join("file.txt"));
+        assert_eq!(resolve_output_path(out, "dir/", "file.txt").unwrap(), out.join("file.txt"));
+        assert_eq!(resolve_output_path(out, "", "sub/file.txt").unwrap(), out.join("sub/file.txt"));
+        assert_eq!(resolve_output_path(out, "dir/file.txt", "").unwrap(), out.join("file.txt"));
+    }
+
+    #[test]
+    fn test_resolve_output_path_rejects_unsafe() {
+        let out = Path::new("/tmp/out");
+        let invalid_cases = [
+            ("dir", "//etc/passwd"),
+            ("dir/", "/etc/passwd"),
+            ("dir/", "//etc/passwd"),
+            ("", "/etc/passwd"),
+            ("", "//etc/passwd"),
+            ("dir", "/"),
+            ("dir", "//"),
+            ("dir", "/sub/"),
+            ("dir/", "sub/"),
+            ("dir/", ""),
+            ("dir", "/."),
+            ("dir", "/a/."),
+            ("dir", "/a/./b"),
+            ("dir", "/../escape"),
+            ("dir", "/a/../../escape"),
+            ("", ""),
+            (".", ""),
+            ("..", ""),
+            ("dir/.", ""),
+            ("dir/..", ""),
+            ("/", ""),
+        ];
+        for (prefix, relative_path) in invalid_cases {
+            assert!(
+                resolve_output_path(out, prefix, relative_path).is_err(),
+                "expected error for prefix={prefix:?}, relative_path={relative_path:?}"
+            );
+        }
+
+        #[cfg(target_os = "windows")]
+        for (prefix, relative_path) in [
+            ("dir", r"\evil.txt"),
+            ("dir", r"/C:evil.txt"),
+            ("dir", r"/C:\evil.txt"),
+            ("dir", r"/..\evil.txt"),
+            ("dir", r"/a\."),
+            ("dir/C:evil.txt", ""),
+            ("dir/C:", ""),
+        ] {
+            assert!(
+                resolve_output_path(out, prefix, relative_path).is_err(),
+                "expected Windows error for prefix={prefix:?}, relative_path={relative_path:?}"
+            );
+        }
+    }
+
+    fn expect_list(client: &mut Client, bucket: &str, prefix: &str, objects: &[&str]) {
+        let query_prefix = prefix.strip_prefix('/').unwrap_or(prefix);
+        let list_url = Url::parse_with_params(
+            &format!("https://www.googleapis.com/storage/v1/b/{bucket}/o"),
+            &[
+                ("prefix", query_prefix),
+                ("prettyPrint", "false"),
+                ("fields", "nextPageToken,items/name"),
+            ],
+        )
+        .expect("list url");
+        let list_req = Request::builder()
+            .method(Method::GET)
+            .uri(list_url.to_string())
+            .body(Body::default())
+            .expect("list req");
+        let body = serde_json::json!({
+            "items": objects.iter().map(|name| serde_json::json!({ "name": name })).collect::<Vec<_>>()
+        })
+        .to_string();
+        let list_res = http::Response::builder().status(StatusCode::OK).body(Body::from(body));
+        client.https.expect(list_req, list_res);
+    }
+
+    fn expect_download(client: &mut Client, bucket: &str, object: &str, payload: &str) {
+        let mut download_url = Url::parse("https://storage.googleapis.com").expect("storage base");
+        {
+            let object = object.strip_prefix('/').unwrap_or(object);
+            let mut segments = download_url.path_segments_mut().expect("path segments");
+            segments.pop_if_empty().push(bucket).extend(object.split('/'));
+        }
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(download_url.to_string())
+            .body(Body::default())
+            .expect("download req");
+        let res =
+            http::Response::builder().status(StatusCode::OK).body(Body::from(payload.to_string()));
+        client.https.expect(req, res);
+    }
+
+    #[test]
+    fn test_fetch_all_happy_path() {
+        fuchsia_async::TestExecutor::new().run_singlethreaded(async {
+            let mut client = Client::initial().expect("creating client");
+            expect_list(&mut client, "bkt", "dir", &["dir/sub/ok.txt"]);
+            expect_download(&mut client, "bkt", "dir/sub/ok.txt", "hello");
+
+            let out_dir = tempfile::tempdir().expect("out_dir");
+            client
+                .fetch_all("bkt", "dir", out_dir.path(), &|_, _| Ok(ProgressResponse::Continue))
+                .await
+                .expect("fetch_all should succeed");
+
+            let downloaded = out_dir.path().join("sub/ok.txt");
+            assert_eq!(read_to_string(downloaded).expect("read"), "hello");
+        });
+    }
+
+    #[test]
+    fn test_fetch_all_rejects_absolute_path_escape() {
+        fuchsia_async::TestExecutor::new().run_singlethreaded(async {
+            let outside_dir = tempfile::tempdir().expect("outside_dir");
+            let outside_target = outside_dir.path().join("pwned");
+            let double_slash_with_prefix = format!("dir/{}/pwned", outside_dir.path().display());
+            let double_slash_empty_prefix = format!("/{}/pwned", outside_dir.path().display());
+            let single_slash_empty_prefix = format!("{}/pwned", outside_dir.path().display());
+
+            for (prefix, malicious_object) in [
+                ("dir", double_slash_with_prefix.as_str()),
+                ("", double_slash_empty_prefix.as_str()),
+                ("", single_slash_empty_prefix.as_str()),
+            ] {
+                let mut client = Client::initial().expect("creating client");
+                expect_list(&mut client, "bkt", prefix, &[malicious_object]);
+                let out_dir = tempfile::tempdir().expect("out_dir");
+                let err = client
+                    .fetch_all("bkt", prefix, out_dir.path(), &|_, _| {
+                        Ok(ProgressResponse::Continue)
+                    })
+                    .await
+                    .expect_err("fetch_all must reject absolute path");
+                assert!(
+                    format!("{err:?}").contains("Unsafe GCS object relative path"),
+                    "unexpected error for prefix={prefix:?}, object={malicious_object:?}: {err:?}"
+                );
+                assert!(
+                    !outside_target.exists(),
+                    "must not write outside output_dir for {malicious_object:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn test_fetch_all_rejects_mixed_listing_before_writes() {
+        fuchsia_async::TestExecutor::new().run_singlethreaded(async {
+            let mut client = Client::initial().expect("creating client");
+            expect_list(&mut client, "bkt", "dir", &["dir/sub/good.txt", "dir//../escape"]);
+
+            let out_dir = tempfile::tempdir().expect("out_dir");
+            let err = client
+                .fetch_all("bkt", "dir", out_dir.path(), &|_, _| Ok(ProgressResponse::Continue))
+                .await
+                .expect_err("fetch_all must reject mixed unsafe listing");
+            assert!(format!("{err:?}").contains("Unsafe GCS object relative path"));
+            assert!(!out_dir.path().join("sub").exists());
+        });
     }
 }
