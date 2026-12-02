@@ -977,8 +977,7 @@ TEST_F(PlatformBusTest, InterruptFragmentDefaultProperties) {
     EXPECT_THAT(platform_node.children().at("test-irq-device-irq000").GetProperties(),
                 ::testing::ElementsAre(
                     fdf::MakeProperty2(bind_fuchsia::NAME, "test-irq-device-irq000"),
-                    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, kInstanceId),
-                    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INTERRUPT_ID, uint32_t{1})));
+                    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, kInstanceId)));
   });
 }
 

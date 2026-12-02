@@ -337,11 +337,9 @@ fn deprecated_keys() -> Vec<(String, u32)> {
     keys.push(("BIND_PLATFORM_DEV_PID".to_string(), 0x0301));
     keys.push(("BIND_PLATFORM_DEV_DID".to_string(), 0x0302));
     keys.push(("BIND_PLATFORM_DEV_INSTANCE_ID".to_string(), 0x0304));
-    keys.push(("BIND_PLATFORM_DEV_INTERRUPT_ID".to_string(), 0x0305));
 
     // ACPI binding variables at 0x04XX
     keys.push(("BIND_ACPI_BUS_TYPE".to_string(), 0x0400));
-    keys.push(("BIND_ACPI_ID".to_string(), 0x0401));
 
     // Serial binding variables at 0x06XX
     keys.push(("BIND_SERIAL_CLASS".to_string(), 0x0600));
@@ -399,11 +397,9 @@ pub fn get_deprecated_key_identifier_str(key: u32) -> Option<&'static str> {
         0x0301 => Some("fuchsia.BIND_PLATFORM_DEV_PID"),
         0x0302 => Some("fuchsia.BIND_PLATFORM_DEV_DID"),
         0x0304 => Some("fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"),
-        0x0305 => Some("fuchsia.BIND_PLATFORM_DEV_INTERRUPT_ID"),
 
         // ACPI binding variables at 0x04XX.
         0x0400 => Some("fuchsia.BIND_ACPI_BUS_TYPE"),
-        0x0401 => Some("fuchsia.BIND_ACPI_ID"),
 
         // Serial binding variables at 0x06XX.
         0x0600 => Some("fuchsia.BIND_SERIAL_CLASS"),
@@ -442,11 +438,9 @@ pub fn get_deprecated_key_value(key: &str) -> Option<u32> {
         "fuchsia.BIND_PLATFORM_DEV_PID" => Some(0x0301),
         "fuchsia.BIND_PLATFORM_DEV_DID" => Some(0x0302),
         "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID" => Some(0x0304),
-        "fuchsia.BIND_PLATFORM_DEV_INTERRUPT_ID" => Some(0x0305),
 
         // ACPI binding variables at 0x04XX
         "fuchsia.BIND_ACPI_BUS_TYPE" => Some(0x0400),
-        "fuchsia.BIND_ACPI_ID" => Some(0x0401),
 
         // Serial binding variables at 0x06XX
         "fuchsia.BIND_SERIAL_CLASS" => Some(0x0600),

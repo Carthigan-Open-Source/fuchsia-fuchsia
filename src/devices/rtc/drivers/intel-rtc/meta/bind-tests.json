@@ -27,8 +27,7 @@
                 "name": "Match",
                 "expected": "match",
                 "device": {
-                    "fuchsia.Service": "\"fuchsia.hardware.interrupt.Service\"",
-                    "fuchsia.BIND_PLATFORM_DEV_INTERRUPT_ID": "1"
+                    "fuchsia.Service": "\"fuchsia.hardware.interrupt.Service\""
                 }
             }
         ]

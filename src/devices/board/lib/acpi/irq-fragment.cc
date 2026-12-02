@@ -11,6 +11,7 @@
 #include "fidl/fuchsia.hardware.interrupt/cpp/wire_messaging.h"
 #include "lib/component/outgoing/cpp/handlers.h"
 #include "lib/component/outgoing/cpp/outgoing_directory.h"
+#include "src/devices/board/lib/acpi/device-builder.h"
 #include "src/devices/board/lib/acpi/device.h"
 
 namespace acpi {
@@ -63,8 +64,8 @@ zx::result<> IrqFragment::Init(uint32_t device_id) {
   // the bind rules in device-builder.cc.
   // LINT.IfChange
   zx_device_str_prop_t properties[] = {
-      ddk::MakeStrProperty(bind_fuchsia::ACPI_ID, device_id),
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_INTERRUPT_ID, irq_index_ + 1),
+      ddk::MakeStrProperty(kAcpiDeviceIdProp, device_id),
+      ddk::MakeStrProperty(bind_fuchsia::ID, irq_index_ + 1),
   };
   // LINT.ThenChange(device-builder.cc)
 

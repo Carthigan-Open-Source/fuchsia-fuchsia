@@ -91,6 +91,10 @@ using DeviceChildEntry = std::variant<PciTopo, fuchsia_hardware_spi_businfo::Spi
 using BusMetadata = std::variant<std::monostate, fuchsia_hardware_spi_businfo::SpiBusMetadata,
                                  fuchsia_hardware_i2c_businfo::I2CBusMetadata>;
 
+// Internal property key used to pair ACPI devices and their IRQ fragments with their composite
+// node specs without colliding with standard `fuchsia.ID` / `fuchsia.NAME` bus properties.
+inline constexpr char kAcpiDeviceIdProp[] = "fuchsia.acpi.internal.DEVICE_ID";
+
 // Represents a device that's been discovered inside the ACPI tree.
 class DeviceBuilder {
  public:
@@ -101,7 +105,7 @@ class DeviceBuilder {
         parent_(parent),
         state_(state),
         device_id_(device_id) {
-    str_props_.emplace_back(OwnedStringProp(bind_fuchsia::ACPI_ID, device_id_));
+    str_props_.emplace_back(OwnedStringProp(kAcpiDeviceIdProp, device_id_));
   }
 
   static DeviceBuilder MakeRootDevice(ACPI_HANDLE handle, zx_device_t* acpi_root) {

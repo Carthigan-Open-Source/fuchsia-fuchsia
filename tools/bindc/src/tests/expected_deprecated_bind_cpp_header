@@ -52,11 +52,7 @@ static const char PLATFORM_DEV_DID[] = "fuchsia.BIND_PLATFORM_DEV_DID";
 
 static const char PLATFORM_DEV_INSTANCE_ID[] = "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID";
 
-static const char PLATFORM_DEV_INTERRUPT_ID[] = "fuchsia.BIND_PLATFORM_DEV_INTERRUPT_ID";
-
 static const char ACPI_BUS_TYPE[] = "fuchsia.BIND_ACPI_BUS_TYPE";
-
-static const char ACPI_ID[] = "fuchsia.BIND_ACPI_ID";
 
 static const char SERIAL_CLASS[] = "fuchsia.BIND_SERIAL_CLASS";
 

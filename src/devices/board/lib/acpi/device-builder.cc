@@ -324,17 +324,15 @@ zx::result<> DeviceBuilder::BuildComposite(acpi::Manager* manager,
   }
 
   for (uint32_t i = 0; i < irq_count_; i++) {
-    auto bind_platform_dev_interrupt_id = i + 1;
+    const uint32_t irq_id = i + 1;
     composite_node_spec.AddParentSpec(
         std::vector<ddk::BindRule>{
-            ddk::MakeAcceptBindRule(bind_fuchsia::ACPI_ID, device_id_),
-            ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INTERRUPT_ID,
-                                    bind_platform_dev_interrupt_id),
+            ddk::MakeAcceptBindRule(kAcpiDeviceIdProp, device_id_),
+            ddk::MakeAcceptBindRule(bind_fuchsia::ID, irq_id),
             ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.interrupt.Service")},
         std::vector<device_bind_prop_t>{
-            ddk::MakeProperty(bind_fuchsia::ACPI_ID, device_id_),
-            ddk::MakeProperty(bind_fuchsia::PLATFORM_DEV_INTERRUPT_ID,
-                              bind_platform_dev_interrupt_id),
+            ddk::MakeProperty(kAcpiDeviceIdProp, device_id_),
+            ddk::MakeProperty(bind_fuchsia::ID, irq_id),
             ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.hardware.interrupt.Service")});
   }
 

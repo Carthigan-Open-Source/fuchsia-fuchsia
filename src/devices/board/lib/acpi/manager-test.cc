@@ -725,8 +725,8 @@ TEST_F(AcpiManagerCmosRtcTest, PresentButDisabledRtcIsNotForceEnabled) {
   Device* hidden = AddRtc("RTC1", 0);
   ASSERT_NO_FATAL_FAILURE(DiscoverConfigure());
 
-  // The present-but-disabled RTC remains discovered without decoding _CRS (so only ACPI_ID is
-  // populated), and suppresses force-enabling the hidden RTC.
+  // The present-but-disabled RTC remains discovered without decoding _CRS (so only the internal
+  // ACPI device ID property is populated), and suppresses force-enabling the hidden RTC.
   acpi::DeviceBuilder* builder = manager_.LookupDevice(present_disabled);
   ASSERT_NOT_NULL(builder);
   EXPECT_EQ(builder->GetStrProps().size(), 1u);
