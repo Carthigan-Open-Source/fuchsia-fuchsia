@@ -197,7 +197,7 @@ void Flatland::Bind(fidl::ServerEnd<fuchsia_ui_composition::Flatland> server_end
                     std::function<void()> destroy_instance_function) {
   if (config_.use_trusted_flatland_api) {
     // A trusted session must run on the main thread. This is a correctness requirement, not an
-    // optimization: `ReleaseImageImmediately()`, which only trusted sessions have, depends on it
+    // optimization: `ReleaseImageImmediately2()`, which only trusted sessions have, depends on it
     // in its interaction with `ImageImporterImpl` (image_import/DESIGN.md#trusted-on-main).
     FX_CHECK(utils::IsOnMainThread());
   }
@@ -2925,79 +2925,6 @@ void Flatland::SetDebugName(std::string name) {
 
   error_reporter_->SetPrefix(stream.str());
   debug_name_ = std::move(name);
-}
-
-void Flatland::ReleaseImageImmediately(ReleaseImageImmediatelyRequestView request,
-                                       ReleaseImageImmediatelyCompleter::Sync& completer) {
-  ReleaseImageImmediately(ContentId(request->image_id.value));
-}
-
-void Flatland::ReleaseImageImmediately(ContentId image_id) {
-  if (config_.use_flatland2) {
-    error_reporter_->ERROR() << "ReleaseImageImmediately is illegal because Flatland2 is enabled";
-    CloseConnection(FlatlandError::kBadOperation);
-    return;
-  }
-
-  if (!config_.use_trusted_flatland_api) {
-    error_reporter_->ERROR()
-        << "ReleaseImageImmediately called on a Flatland instance not created via "
-           "TrustedFlatlandFactory.";
-    CloseConnection(FlatlandError::kBadOperation);
-    return;
-  }
-
-  if (image_id == kInvalidContentId) {
-    error_reporter_->ERROR() << "ReleaseImageImmediately called with image_id 0";
-    CloseConnection(FlatlandError::kBadOperation);
-    return;
-  }
-
-  auto content_kv = content_handles_.find(image_id);
-
-  if (content_kv == content_handles_.end()) {
-    error_reporter_->ERROR() << "ReleaseImageImmediately failed, image_id " << image_id
-                             << " not found";
-    CloseConnection(FlatlandError::kBadOperation);
-    return;
-  }
-
-  allocation::GlobalImageId identifier = allocation::kInvalidImageId;
-
-  auto* image_content = GetFacadeLayerImageContent(content_kv->second);
-  if (!image_content) {
-    error_reporter_->ERROR() << "ReleaseImageImmediately failed, content_id " << image_id
-                             << " is not an Image";
-    CloseConnection(FlatlandError::kBadOperation);
-    return;
-  }
-  identifier = image_content->image_id;
-  image_content->image_id = allocation::kInvalidImageId;  // revert to invisible
-  image_content->image_width = 0;
-  image_content->image_height = 0;
-  image_content->image.reset();
-
-  FLATLAND_VERBOSE_LOG << "Flatland::ReleaseImageImmediately() session_id=" << session_id_
-                       << "  client_image_id=" << image_id
-                       << "  image_handle=" << content_kv->second;
-
-  bool erased_from_graph = transform_graph_.ReleaseTransform(content_kv->second);
-  FX_DCHECK(erased_from_graph);
-  content_handles_.erase(image_id);
-
-  // Immediate release bypasses the ImageObject ref count on purpose: this is
-  // the trusted, synchronous path, and on the Flatland1 facade the binding
-  // cleared above is the image's only ref.
-  std::shared_ptr<ImportedImage> image;
-  {
-    auto image_it = image_objects_.find(identifier);
-    FX_CHECK(image_it != image_objects_.end() && image_it->second.ref_count == 1);
-    image = std::move(image_it->second.image);
-    image_objects_.erase(image_it);
-  }
-
-  // Release the image from the importer immediately, and drop its import token.
-  ReleaseImages({&image, 1});
 }
 
 void Flatland::ReleaseImageImmediately2(ReleaseImageImmediately2RequestView request,

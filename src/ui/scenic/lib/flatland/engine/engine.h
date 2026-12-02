@@ -134,7 +134,7 @@ class Engine {
   bool HasRenderables(const FlatlandDisplay& display);
 
   // Returns all renderables reachable from the display's root transform, dropping any layers
-  // whose client images were released via `ReleaseImageImmediately()` and ensuring GPU imports
+  // whose client images were released via `ReleaseImageImmediately2()` and ensuring GPU imports
   // are terminal on the rest via `DisplayCompositor::PrepareLayersForGpuComposition()`. Main
   // thread only; every `ResolvedLayer::ImageContent::image` in the resolved layers must be
   // non-null.

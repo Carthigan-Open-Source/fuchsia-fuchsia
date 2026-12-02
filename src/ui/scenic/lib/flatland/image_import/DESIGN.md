@@ -47,8 +47,8 @@ rules that no single header can express.
   ([fxb/590424391](https://fxbug.dev/590424391)), so direct-to-display scanout
   continues and GPU fallback omits the layer instead. A failed display import is
   also not a client error: the image is composited on the GPU instead.
-- `ReleaseImage()`, `ReleaseImage2()`, `ReleaseImageImmediately()`, and
-  `ReleaseImageImmediately2()` are safe while either import is in flight.
+- `ReleaseImage()`, `ReleaseImage2()`, and `ReleaseImageImmediately2()` are
+  safe while either import is in flight.
 - Aside from keeping `reply_loop` running until `StopOnMain()` returns so
   `StopOnMain()` can drain in-flight display import replies on it
   (`#cleanup-on-main`), Scenic's shutdown order does not matter to the
@@ -316,20 +316,20 @@ Escher's single-threaded state is touched only on main.
 
 - **Main-thread binding requirement:** Trusted sessions run on the main thread,
   and binding a trusted session elsewhere is fatal (`Flatland::Bind()`). This
-  requirement exists specifically for `ReleaseImageImmediately()` and
-  `ReleaseImageImmediately2()`: because those two trusted calls are not
-  fence-gated, an already-published `UberStruct` may still name an image they
-  release, and keeping trusted sessions on main guarantees no immediate release
-  can set `released` while `RenderFrame()` is executing on main. Running
-  trusted sessions on main is also why main runs GPU jobs only for frames that
-  need them, or one at a time in its idle window when there are no workers: an
-  inline GPU job would delay incoming `schedule_asap` presents.
-- **If `ReleaseImageImmediately()` and `ReleaseImageImmediately2()` are
-  removed:** Removing them makes every release fence-gated, so the frame's
-  released-layer drop can become an `FX_CHECK`, the trusted-session main-thread
-  check and the code comments that depend on it can go, and the Composer HAL's
-  session can move to its own thread. `released` stays, for release during an
-  in-flight import.
+  requirement exists specifically for `ReleaseImageImmediately2()` (the sole
+  immediate-release API after the classic Flatland1 equivalent was removed):
+  because that trusted call is not fence-gated, an already-published
+  `UberStruct` may still name an image it releases, and keeping trusted
+  sessions on main guarantees no immediate release can set `released` while
+  `RenderFrame()` is executing on main. Running trusted sessions on main is
+  also why main runs GPU jobs only for frames that need them, or one at a time
+  in its idle window when there are no workers: an inline GPU job would delay
+  incoming `schedule_asap` presents.
+- **If `ReleaseImageImmediately2()` is removed:** Removing it makes every
+  release fence-gated, so the frame's released-layer drop can become an
+  `FX_CHECK`, the trusted-session main-thread check and the code comments that
+  depend on it can go, and the Composer HAL's session can move to its own
+  thread. `released` stays, for release during an in-flight import.
 
 ## Frame protocol {#frame}
 

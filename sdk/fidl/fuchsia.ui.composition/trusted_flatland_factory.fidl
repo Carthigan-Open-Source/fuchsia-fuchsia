@@ -81,22 +81,60 @@ closed protocol TrustedFlatlandFactory {
 /// are only available if the Flatland session was created via [TrustedFlatlandFactory].
 @available(added=HEAD)
 closed protocol TrustedFlatland {
-    /// Releases an image immediately, without waiting for the next present.
-    strict ReleaseImageImmediately(struct {
-        image_id ContentId;
-    });
-
-    /// Releases an Image immediately, without waiting for the next present. This is a trusted
-    /// memory-eviction path.
+    /// Releases an `Image` immediately, bypassing [`Flatland.Present`] and frame-retirement
+    /// gating. This is a privileged memory-eviction path for trusted clients.
     ///
-    /// The Image is forcibly unbound from any Layers that currently reference it. Those Layers
-    /// behave as if their image was simply never set (they are invisible, but retain their image
-    /// properties) until their next `SetLayerImage()`.
+    /// ## Preconditions
     ///
-    /// Any pending release fences for the evicted Image's bindings will signal at the earliest
-    /// safe point.
+    /// Violating any precondition closes the channel with [`FlatlandError.BAD_OPERATION`]:
+    /// - The session must have been created via [`TrustedFlatlandFactory`] with
+    ///   [`TrustedFlatlandConfig.use_flatland2_api`] set to `true`.
+    /// - `image_id` must refer to a valid, unreleased `Image` created via
+    ///   [`Flatland2.CreateImage2`] (not `0`, unknown, or already passed to
+    ///   [`Flatland2.ReleaseImage2`] or `ReleaseImageImmediately2`).
     ///
-    /// This method is only available if Flatland2 is enabled and the session is trusted.
+    /// On success, `image_id` is freed for reuse immediately.
+    ///
+    /// ## Immediate resource teardown and client safety requirements
+    ///
+    /// Unlike [`Flatland2.ReleaseImage2`], `ReleaseImageImmediately2` does not wait for a
+    /// [`Flatland.Present`] or vsync retirement: Scenic immediately marks the image released,
+    /// drops its import token, and tears down its display-coordinator
+    /// (`fuchsia.hardware.display/Coordinator.ReleaseImage`) and Vulkan resources on Scenic's main
+    /// thread (once any in-flight asynchronous import finishes), even if a previously presented
+    /// scene still referenced the image.
+    ///
+    /// Scenic does **not** verify that the image is off-screen before releasing it:
+    /// - Calling `ReleaseImageImmediately2` while the image is actively displayed on a powered-on
+    ///   display immediately retires the image from the display coordinator's active hardware
+    ///   configuration and drops its layer(s) from any subsequent Scenic frame without waiting for
+    ///   a replacement frame from this session, causing visible flicker or missing content.
+    /// - `ReleaseImageImmediately2` **does not wait** for in-flight GPU composition or display
+    ///   scanout to finish reading the underlying Sysmem buffer.
+    ///
+    /// Before calling `ReleaseImageImmediately2` (and before reclaiming, unpinning, or overwriting
+    /// the backing Sysmem buffer), the client **must** ensure the image is not actively displayed
+    /// or being read by an in-flight render or scanout, specifically either:
+    /// 1. The image was never presented in a visible layer stack, or
+    /// 2. The client has already presented a scene that no longer displays the image (for example,
+    ///    removing its layer(s) from the active `LayerStack` via [`Flatland2.SetStackLayers`],
+    ///    switching `composition_mode` away from [`CompositionMode.IMAGE`], or presenting a blank
+    ///    scene before powering off the display) **and** waited for that replacement or blanking
+    ///    [`Flatland.Present`] to take effect (or powered off the display after blanking).
+    ///
+    /// ## Layer unbinding and fence semantics
+    ///
+    /// - Every `Layer` in this session currently bound to `image_id` has its image binding
+    ///   forcibly ended (equivalent to [`Flatland2.ResetLayerImage`]): all stored
+    ///   [`LayerProperties`] (including `composition_mode`) remain intact, so a layer in
+    ///   [`CompositionMode.IMAGE`] mode contributes nothing until its next
+    ///   [`Flatland2.SetLayerImage`], and any un-waited `acquire_fence` on those bindings is
+    ///   dropped so a subsequent [`Flatland.Present`] will not block on it.
+    /// - Each ended binding's `release_fence` is **not** signaled synchronously by
+    ///   `ReleaseImageImmediately2`; it is staged to signal on the first frame retire after **this
+    ///   session's next [`Flatland.Present`]** (matching [`Flatland2.ResetLayerImage`]). Clients
+    ///   must not block waiting on an evicted binding's `release_fence` before issuing their next
+    ///   [`Flatland.Present`] (for example, while the display is off).
     strict ReleaseImageImmediately2(struct {
         image_id ImageId;
     });

@@ -133,9 +133,8 @@ class DisplayCompositor final : public std::enable_shared_from_this<DisplayCompo
   // False for a display this compositor does not have. Only called from the main thread.
   bool IsDisplayDark(display::DisplayId display_id) const;
 
-  // Drops layers whose image was released by `ReleaseImageImmediately()` or
-  // `ReleaseImageImmediately2()` and ensures remaining client images reach a terminal GPU import
-  // state (`kReady`, `kFailed`, or `kReleased`) before
+  // Drops layers whose image was released by `ReleaseImageImmediately2()` and ensures remaining
+  // client images reach a terminal GPU import state (`kReady`, `kFailed`, or `kReleased`) before
   // `Engine::PrepareRenderablesForGpuComposition()` hands `layers` to screen capture. Failed images
   // stay in `layers` for the renderer to skip. Main thread only; every
   // `ResolvedLayer::ImageContent::image` in `layers` must be non-null (`FX_CHECK`ed).

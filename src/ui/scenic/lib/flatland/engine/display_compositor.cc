@@ -112,10 +112,9 @@ DisplayCompositor::~DisplayCompositor() {
 void DisplayCompositor::PrepareLayersForGpuComposition(std::vector<ResolvedLayer>& layers) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
 
-  // Drop layers whose image was released by `ReleaseImageImmediately()` or
-  // `ReleaseImageImmediately2()`. One read on the main thread suffices; see the class comment on
-  // `EngineImageImporter` (image_import/DESIGN.md#frame,
-  // image_import/DESIGN.md#trusted-on-main).
+  // Drop layers whose image was released by `ReleaseImageImmediately2()`. One read on the main
+  // thread suffices; see the class comment on `EngineImageImporter`
+  // (image_import/DESIGN.md#frame, image_import/DESIGN.md#trusted-on-main).
   const uint64_t dropped_released_layers = std::erase_if(layers, IsReleasedImageLayer);
   TRACE_COUNTER("gfx", "Scenic dropped released layers", 0, "count",
                 TA_UINT64(dropped_released_layers));
@@ -433,11 +432,11 @@ DisplayCompositor::RenderFrameResult DisplayCompositor::RenderFrame(
   const uint64_t trace_flow_id = TRACE_NONCE();
   TRACE_FLOW_BEGIN("gfx", "render_frame_to_vsync", trace_flow_id);
 
-  // Drop layers whose image was released by `ReleaseImageImmediately()` or
-  // `ReleaseImageImmediately2()` before choosing between direct-to-display and GPU composition so
-  // a released image neither forces GPU fallback nor makes the frame wait on its imports. One read
-  // at the start of the frame suffices; see the class comment on `EngineImageImporter`
-  // (image_import/DESIGN.md#frame, image_import/DESIGN.md#trusted-on-main).
+  // Drop layers whose image was released by `ReleaseImageImmediately2()` before choosing between
+  // direct-to-display and GPU composition so a released image neither forces GPU fallback nor
+  // makes the frame wait on its imports. One read at the start of the frame suffices; see the
+  // class comment on `EngineImageImporter` (image_import/DESIGN.md#frame,
+  // image_import/DESIGN.md#trusted-on-main).
   uint64_t dropped_released_layers = 0;
   bool any_released = false;
   size_t total_layer_count = 0;

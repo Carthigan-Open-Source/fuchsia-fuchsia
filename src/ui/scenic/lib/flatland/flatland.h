@@ -328,10 +328,6 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   void SetDebugName(std::string name);
 
   // |fuchsia_ui_composition::TrustedFlatland|
-  void ReleaseImageImmediately(ReleaseImageImmediatelyRequestView request,
-                               ReleaseImageImmediatelyCompleter::Sync& completer) override;
-  void ReleaseImageImmediately(ContentId image_id);
-
   void ReleaseImageImmediately2(ReleaseImageImmediately2RequestView request,
                                 ReleaseImageImmediately2Completer::Sync& completer) override;
   void ReleaseImageImmediately2(ImageId image_id);
@@ -677,7 +673,7 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
 
   // Releases `images` through `image_importer_` and forgets their import
   // tokens. Called when a frame's release fence signals, or synchronously from
-  // `ReleaseImageImmediately()` and `ReleaseImageImmediately2()`.
+  // `ReleaseImageImmediately2()`.
   void ReleaseImages(std::span<const std::shared_ptr<ImportedImage>> images);
 
   // Invoked on the session thread when an image import fails.

@@ -17,7 +17,7 @@
 namespace flatland {
 
 // Reasons why a composed frame left out a scene-graph layer. Layers dropped
-// after an explicit `ReleaseImageImmediately()` call do not count as omitted,
+// after an explicit `ReleaseImageImmediately2()` call do not count as omitted,
 // because the client asked Scenic to stop using the image at once.
 enum class OmittedLayerReason : uint8_t {
   kGpuImportFailed = 0,

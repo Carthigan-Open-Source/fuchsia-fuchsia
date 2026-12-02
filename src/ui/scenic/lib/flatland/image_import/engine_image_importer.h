@@ -46,14 +46,14 @@ struct FrameReport {
 // method taking images requires unique, non-null images whose `released()` is
 // unset (DESIGN.md#frame).
 //
-// Main-thread dependency: `ReleaseImageImmediately()` and
-// `ReleaseImageImmediately2()` are trusted-session calls that are not
-// fence-gated, so an already-published `UberStruct` may still name an image
-// they release. Reading `released()` once at the start of `RenderFrame()` holds
-// for the entire frame because trusted sessions run on the main thread, every
-// other release is fence-gated, and nothing inside `RenderFrame()` pumps main's
-// loop (the importer's reply loop runs instead, and cleanup triggered by a
-// reply is posted to main's loop; DESIGN.md#trusted-on-main).
+// Main-thread dependency: `ReleaseImageImmediately2()` is a trusted-session
+// call that is not fence-gated, so an already-published `UberStruct` may still
+// name an image it releases. Reading `released()` once at the start of
+// `RenderFrame()` holds for the entire frame because trusted sessions run on
+// the main thread, every other release is fence-gated, and nothing inside
+// `RenderFrame()` pumps main's loop (the importer's reply loop runs instead,
+// and cleanup triggered by a reply is posted to main's loop;
+// DESIGN.md#trusted-on-main).
 class EngineImageImporter {
  public:
   virtual ~EngineImageImporter() = default;

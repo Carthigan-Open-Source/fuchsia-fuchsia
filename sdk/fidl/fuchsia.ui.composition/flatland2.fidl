@@ -289,7 +289,6 @@ type SignalFence = strict resource union {
 /// - [`fuchsia.ui.composition/Flatland.SetSolidFill`]
 /// - [`fuchsia.ui.composition/Flatland.SetImageSampleRegion`]
 /// - [`fuchsia.ui.composition/Flatland.SetViewportProperties`]
-/// - [`fuchsia.ui.composition/TrustedFlatland.ReleaseImageImmediately`]
 @available(added=HEAD)
 closed protocol Flatland2 {
     /// A Layer is a type of `Content` that composites either a single `Image` or a solid
