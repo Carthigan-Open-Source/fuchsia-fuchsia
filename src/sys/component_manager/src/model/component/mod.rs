@@ -38,9 +38,9 @@ use component_id_index::InstanceId;
 use config_encoder::ConfigFields;
 use directed_graph::DirectedGraph;
 use errors::{
-    ActionError, AddDynamicChildError, DestroyActionError, ModelError, OpenExposedDirError,
-    OpenOutgoingDirError, ResolveActionError, StartActionError, StopActionError,
-    StructuredConfigError,
+    ActionError, ActionErrorKind, AddDynamicChildError, DestroyActionError, ModelError,
+    OpenExposedDirError, OpenOutgoingDirError, ResolveActionError, StartActionError,
+    StopActionError, StructuredConfigError,
 };
 use fidl::endpoints::{Proxy, create_proxy};
 use fidl_fuchsia_component as fcomponent;
@@ -1118,8 +1118,14 @@ impl ComponentInstance {
                     match component.ensure_started(&StartReason::Eager).await {
                         Ok(()) => {}
                         Err(err) => {
+                            let level = match err.kind() {
+                                ActionErrorKind::StartError {
+                                    err: StartActionError::EagerStartupForbidden { .. },
+                                } => log::Level::Error,
+                                _ => log::Level::Warn,
+                            };
                             this.log(
-                                log::Level::Warn,
+                                level,
                                 format!("eager child of {} failed to start", this.moniker),
                                 &[
                                     &("moniker", format!("{}", component.moniker).as_str()),

@@ -860,6 +860,12 @@ pub enum StartActionError {
         #[source]
         err: PolicyError,
     },
+    #[error("`{moniker}` uses `\"startup\": \"eager\"` but is disallowed by policy:\n\t{err}")]
+    EagerStartupForbidden {
+        moniker: Moniker,
+        #[source]
+        err: PolicyError,
+    },
     #[error("creating program input dictionary for `{moniker}`")]
     InputDictionaryError { moniker: Moniker },
     #[error("creating namespace: {0}")]
@@ -895,7 +901,8 @@ impl StartActionError {
             StartActionError::StartProgramError { .. }
             | StartActionError::StructuredConfigError { .. }
             | StartActionError::EagerStartError { .. } => zx::Status::INTERNAL,
-            StartActionError::RebootOnTerminateForbidden { err, .. } => err.as_zx_status(),
+            StartActionError::RebootOnTerminateForbidden { err, .. }
+            | StartActionError::EagerStartupForbidden { err, .. } => err.as_zx_status(),
             StartActionError::ResolveRunnerError { err, .. } => err.as_zx_status(),
             StartActionError::CreateNamespaceError(err) => err.as_zx_status(),
             StartActionError::InputDictionaryError { .. } => zx::Status::NOT_FOUND,
@@ -922,7 +929,8 @@ impl Into<fcomponent::Error> for StartActionError {
     fn into(self) -> fcomponent::Error {
         match self {
             StartActionError::ResolveActionError { .. } => fcomponent::Error::InstanceCannotResolve,
-            StartActionError::RebootOnTerminateForbidden { .. } => fcomponent::Error::AccessDenied,
+            StartActionError::RebootOnTerminateForbidden { .. }
+            | StartActionError::EagerStartupForbidden { .. } => fcomponent::Error::AccessDenied,
             StartActionError::InstanceShutDown { .. } => fcomponent::Error::InstanceDied,
             StartActionError::InstanceDestroyed { .. } => fcomponent::Error::InstanceDied,
             _ => fcomponent::Error::InstanceCannotStart,

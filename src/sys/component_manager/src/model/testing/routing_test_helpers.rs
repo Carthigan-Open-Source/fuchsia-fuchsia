@@ -172,6 +172,12 @@ impl RoutingTestBuilder {
         self
     }
 
+    #[cfg(feature = "src_model_tests")]
+    pub fn set_eager_startup_policy(mut self, allowlist: Vec<AllowlistEntry>) -> Self {
+        self.child_policy.eager_startup = Some(allowlist);
+        self
+    }
+
     /// Add a resolver blocker for `name`.
     pub fn add_blocker(
         mut self,

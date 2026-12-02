@@ -476,6 +476,127 @@ async fn reboot_on_terminate_disallowed() {
     });
 }
 
+#[fuchsia::test]
+async fn eager_startup_disallowed() {
+    let components = vec![
+        (
+            "root",
+            ComponentDeclBuilder::new()
+                .child(ChildBuilder::new().name("unlisted_daemon").eager())
+                .build(),
+        ),
+        ("unlisted_daemon", ComponentDeclBuilder::new().build()),
+    ];
+    let test = RoutingTestBuilder::new("root", components)
+        .set_eager_startup_policy(vec![AllowlistEntryBuilder::new().exact("allowed_other").build()])
+        .build()
+        .await;
+
+    let expected_moniker = Moniker::try_from(["unlisted_daemon"]).unwrap();
+    let res = test.model.root().start_instance(&expected_moniker, &StartReason::Eager).await;
+    assert_matches!(res, Err(ModelError::ActionError { err }) => {
+        assert_matches!(err.kind(), ActionErrorKind::StartError {
+            err: StartActionError::EagerStartupForbidden {
+                err: PolicyError::ChildPolicyDisallowed {
+                    policy,
+                    moniker: m2
+                },
+                moniker: m1
+            }
+        } if policy == "eager_startup" && m1 == &expected_moniker && m2 == &expected_moniker);
+    });
+}
+
+#[fuchsia::test]
+async fn eager_startup_allowed_when_allowlisted() {
+    let components = vec![
+        (
+            "root",
+            ComponentDeclBuilder::new().child(ChildBuilder::new().name("core").eager()).build(),
+        ),
+        (
+            "core",
+            ComponentDeclBuilder::new()
+                .child(ChildBuilder::new().name("allowed_daemon").eager())
+                .build(),
+        ),
+        ("allowed_daemon", ComponentDeclBuilder::new().build()),
+    ];
+    let test = RoutingTestBuilder::new("root", components)
+        .set_eager_startup_policy(vec![
+            AllowlistEntryBuilder::new().exact("core").build(),
+            AllowlistEntryBuilder::new().exact("core").exact("allowed_daemon").build(),
+        ])
+        .build()
+        .await;
+
+    test.model.root().start_instance(&Moniker::root(), &StartReason::Root).await.unwrap();
+    let daemon = test
+        .model
+        .root()
+        .find_and_maybe_resolve(&["core", "allowed_daemon"].try_into().unwrap())
+        .await
+        .unwrap();
+    assert!(daemon.is_started().await);
+}
+
+#[fuchsia::test]
+async fn eager_startup_allowed_under_lazy_parent() {
+    // Internal `eager` helper children of a `lazy` parent do not run at system boot, so they
+    // should start with their parent without needing an `eager_startup` allowlist entry.
+    let components = vec![
+        ("root", ComponentDeclBuilder::new().child(ChildBuilder::new().name("lazy_realm")).build()),
+        (
+            "lazy_realm",
+            ComponentDeclBuilder::new()
+                .child(ChildBuilder::new().name("internal_helper").eager())
+                .build(),
+        ),
+        ("internal_helper", ComponentDeclBuilder::new().build()),
+    ];
+    let test =
+        RoutingTestBuilder::new("root", components).set_eager_startup_policy(vec![]).build().await;
+
+    test.model
+        .root()
+        .start_instance(&["lazy_realm"].try_into().unwrap(), &StartReason::Debug)
+        .await
+        .unwrap();
+    let helper = test
+        .model
+        .root()
+        .find_and_maybe_resolve(&["lazy_realm", "internal_helper"].try_into().unwrap())
+        .await
+        .unwrap();
+    assert!(helper.is_started().await);
+}
+
+#[fuchsia::test]
+async fn eager_startup_allowed_for_dynamic_collection_child() {
+    // Dynamic children created in collections (e.g. `Realm.CreateChild` in sessions, elements, or
+    // tests) are exempt from the static boot-eager allowlist.
+    let components = vec![
+        ("root", ComponentDeclBuilder::new().collection_default("coll").use_realm().build()),
+        ("dynamic_eager", ComponentDeclBuilder::new().build()),
+    ];
+    let test =
+        RoutingTestBuilder::new("root", components).set_eager_startup_policy(vec![]).build().await;
+
+    test.create_dynamic_child(
+        &Moniker::root(),
+        "coll",
+        ChildBuilder::new().name("dynamic_eager").eager(),
+    )
+    .await;
+    let child = test
+        .model
+        .root()
+        .find_and_maybe_resolve(&["coll:dynamic_eager"].try_into().unwrap())
+        .await
+        .unwrap();
+    assert!(child.is_started().await);
+}
+
 const REBOOT_PROTOCOL: &str = fstatecontrol::AdminMarker::DEBUG_NAME;
 
 #[fuchsia::test]

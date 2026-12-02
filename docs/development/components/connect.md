@@ -483,13 +483,15 @@ system boot and holds resources before any client requests a capability.
 Therefore, root-reachable `eager` components are governed by the
 `child_policy.eager_startup` policy allowlist in
 [`//src/security/policy/component_manager_policy_base.json5`][src-security-policy]
-(and its `_userdebug` / `_eng` counterparts). Prefer default on-demand
-capability routing whenever a client connects to an exposed capability, or
-implement [stopping idle components](/docs/development/components/stop_idle.md)
+(and its `_userdebug` / `_eng` counterparts), which is verified at build time
+by Scrutiny and enforced at runtime by `component_manager`. Prefer default
+on-demand capability routing whenever a client connects to an exposed
+capability, or implement
+[stopping idle components](/docs/development/components/stop_idle.md)
 (`OnEscrow` and `delivery: "on_readable"`) if your component only performs
 one-shot boot verification or infrequent work. Internal `eager` children of a
-`lazy` parent component and dynamic children in collections (such as test
-realms) do not require an allowlist entry.
+`lazy` parent component and dynamic children in collections (such as sessions
+and test realms) do not require an allowlist entry.
 
 If the eager child fails to start for any reason (such as a missing component),
 component manager exhibits the following behavior:

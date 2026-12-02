@@ -7,7 +7,9 @@ use crate::model::actions::{Action, ActionKey};
 use crate::model::component::instance::{
     InstanceState, ResolvedInstanceState, StartedInstanceState,
 };
-use crate::model::component::{ComponentInstance, IncomingCapabilities, StartReason};
+use crate::model::component::{
+    ComponentInstance, IncomingCapabilities, StartReason, WeakExtendedInstance,
+};
 use crate::model::namespace::create_namespace;
 use crate::model::program::{Program, StartInfo};
 use crate::runner::RemoteRunner;
@@ -165,6 +167,47 @@ fn open_protocols_with_numbered_handle(
         .collect()
 }
 
+/// Returns `true` if `component` has `startup: "eager"` along an unbroken chain of static `eager`
+/// ancestors down from the root component.
+///
+/// Children under a `lazy` ancestor (such as internal helper children of an on-demand component)
+/// and dynamic instances inside collections (such as `Realm.CreateChild` elements or test realms)
+/// return `false`.
+///
+/// Note: Because `/core/session-manager/session:session` is launched into the `session`
+/// collection, eager children inside a product session are intentionally exempt here until
+/// per-product session allowlists (`ProductConfig.eager_startup`) are populated across product
+/// repositories.
+fn is_root_reachable_static_eager(component: &Arc<ComponentInstance>) -> bool {
+    if component.moniker.is_root() || component.startup != fdecl::StartupMode::Eager {
+        return false;
+    }
+    if component.moniker.path().iter().any(|child| child.collection().is_some()) {
+        // Dynamic collection instances (including `/core/session-manager/session:session` until
+        // product-configured session allowlists are rolled out) are exempt from the static
+        // platform allowlist.
+        return false;
+    }
+    let mut current = component.clone();
+    loop {
+        if current.startup != fdecl::StartupMode::Eager {
+            return false;
+        }
+        match &current.parent {
+            WeakExtendedInstance::Component(weak_parent) => {
+                let Ok(parent) = weak_parent.upgrade() else {
+                    return true;
+                };
+                if parent.moniker.is_root() {
+                    return true;
+                }
+                current = parent;
+            }
+            WeakExtendedInstance::AboveRoot(_) => return true,
+        }
+    }
+}
+
 async fn do_start(
     component: &Arc<ComponentInstance>,
     start_reason: &StartReason,
@@ -179,6 +222,12 @@ async fn do_start(
         "moniker" => component.moniker.as_str(),
         "start_reason" => start_reason_str.as_ref()
     );
+
+    if is_root_reachable_static_eager(component) {
+        component.policy_checker().eager_startup_allowed(&component.moniker).map_err(|err| {
+            StartActionError::EagerStartupForbidden { moniker: component.moniker.clone(), err }
+        })?;
+    }
 
     // Translates the error when a long running future is aborted.
     let abort_error =
