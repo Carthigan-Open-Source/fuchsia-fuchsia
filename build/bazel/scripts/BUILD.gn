@@ -8,14 +8,6 @@ import("//build/python/python_library.gni")
 import("//build/testing/python_build_time_tests.gni")
 
 if (is_host) {
-  # The python_build_time_tests() below that test libraries defined in
-  # BUILD.bazel are GN copies of the host_py_test() targets there, which
-  # bazel2gn can't translate yet. These run the same tests at build time.
-  python_build_time_tests("bazel_compdb_utils_test") {
-    tests = [ "bazel_compdb_utils_tests.py" ]
-    deps = [ ":bazel_compdb_utils" ]
-  }
-
   # Stays GN-only because git_test_utils invokes the host git binary, which is
   # not available in the Swarming test environment where host_py_test runs.
   python_build_time_tests("get_git_head_commit_test") {
@@ -48,11 +40,6 @@ if (is_host) {
     ]
   }
 
-  python_build_time_tests("bazel_action_file_copy_utils_test") {
-    tests = [ "bazel_action_file_copy_utils_test.py" ]
-    deps = [ ":bazel_action_file_copy_utils" ]
-  }
-
   python_library("bazel_action_utils") {
     sources = [ "bazel_action_utils.py" ]
     library_deps = [
@@ -65,26 +52,6 @@ if (is_host) {
   python_build_time_tests("bazel_action_utils_test") {
     tests = [ "bazel_action_utils_test.py" ]
     deps = [ ":bazel_action_utils" ]
-  }
-
-  python_build_time_tests("bazel_build_events_test") {
-    tests = [ "bazel_build_events_test.py" ]
-    deps = [ ":bazel_build_events" ]
-  }
-
-  python_build_time_tests("compile_fx_python_stdlib_zip_test") {
-    tests = [ "compile_fx_python_stdlib_zip_test.py" ]
-    deps = [ ":compile_fx_python_stdlib_zip" ]
-  }
-
-  python_build_time_tests("generate_fx_host_tool_test") {
-    tests = [ "generate_fx_host_tool_test.py" ]
-    deps = [ ":generate_fx_host_tool" ]
-  }
-
-  python_build_time_tests("generate_host_test_wrapper_test") {
-    tests = [ "generate_host_test_wrapper_test.py" ]
-    deps = [ ":generate_host_test_wrapper" ]
   }
 
   python_library("generate_invocation_bazelrc") {
@@ -103,11 +70,6 @@ if (is_host) {
     deps = [ ":generate_invocation_bazelrc" ]
   }
 
-  python_build_time_tests("bazel_invocation_test") {
-    tests = [ "bazel_invocation_test.py" ]
-    deps = [ ":bazel_invocation" ]
-  }
-
   python_library("remote_services_utils") {
     sources = [ "remote_services_utils.py" ]
     library_deps = [
@@ -119,31 +81,6 @@ if (is_host) {
   python_build_time_tests("remote_services_utils_test") {
     tests = [ "remote_services_utils_test.py" ]
     deps = [ ":remote_services_utils" ]
-  }
-
-  python_build_time_tests("workspace_utils_test") {
-    tests = [ "workspace_utils_test.py" ]
-    deps = [ ":workspace_utils" ]
-  }
-
-  python_build_time_tests("runfiles_utils_test") {
-    tests = [ "runfiles_utils_test.py" ]
-    deps = [ ":runfiles_utils" ]
-  }
-
-  python_build_time_tests("bazel_rust_analyzer_utils_test") {
-    tests = [ "bazel_rust_analyzer_utils_test.py" ]
-    deps = [ ":bazel_rust_analyzer_utils" ]
-  }
-
-  python_build_time_tests("bazel_source_path_mapper_test") {
-    tests = [ "bazel_source_path_mapper_test.py" ]
-    deps = [ ":bazel_source_path_mapper" ]
-  }
-
-  python_build_time_tests("stdio_redirection_test") {
-    tests = [ "stdio_redirection_test.py" ]
-    deps = [ ":stdio_redirection" ]
   }
 
   python_library("minimal_workspace") {
@@ -247,16 +184,6 @@ if (is_host) {
     deps = [ ":bazel_ninja_delayed_actions" ]
   }
 
-  python_build_time_tests("bazel_build_args_test") {
-    tests = [ "bazel_build_args_test.py" ]
-    deps = [ ":bazel_build_args" ]
-  }
-
-  python_build_time_tests("bazel_build_flags_test") {
-    tests = [ "bazel_build_flags_test.py" ]
-    deps = [ ":bazel_build_flags" ]
-  }
-
   python_library("bazel_besproxy_wrap") {
     sources = [ "bazel_besproxy_wrap.py" ]
     library_deps = [
@@ -271,21 +198,6 @@ if (is_host) {
   python_build_time_tests("bazel_besproxy_wrap_test") {
     tests = [ "bazel_besproxy_wrap_test.py" ]
     deps = [ ":bazel_besproxy_wrap" ]
-  }
-
-  python_build_time_tests("bazel_label_mapper_test") {
-    tests = [ "bazel_label_mapper_test.py" ]
-    deps = [ ":bazel_label_mapper" ]
-  }
-
-  python_build_time_tests("bazel_repository_utils_test") {
-    tests = [ "bazel_repository_utils_test.py" ]
-    deps = [ ":bazel_repository_utils" ]
-  }
-
-  python_build_time_tests("fetch_cipd_prebuilt_test") {
-    tests = [ "fetch_cipd_prebuilt_test.py" ]
-    deps = [ ":fetch_cipd_prebuilt" ]
   }
 
   python_library("copy_bazel_debug_symbols") {
@@ -362,39 +274,22 @@ bazel_test_suite("bazel_tests") {
 group("tests") {
   testonly = true
   deps = [
-    ":bazel_action_file_copy_utils_test($host_toolchain)",
     ":bazel_action_utils_test($host_toolchain)",
     ":bazel_besproxy_wrap_test($host_toolchain)",
-    ":bazel_build_args_test($host_toolchain)",
-    ":bazel_build_events_test($host_toolchain)",
-    ":bazel_build_flags_test($host_toolchain)",
-    ":bazel_compdb_utils_test($host_toolchain)",
-    ":bazel_invocation_test($host_toolchain)",
-    ":bazel_label_mapper_test($host_toolchain)",
     ":bazel_ninja_delayed_actions_test($host_toolchain)",
-    ":bazel_repository_utils_test($host_toolchain)",
-    ":bazel_rust_analyzer_utils_test($host_toolchain)",
-    ":bazel_source_path_mapper_test($host_toolchain)",
     ":bazel_test_packages_test($host_toolchain)",
     ":bazel_tests",
     ":bazel_tests_utils_test($host_toolchain)",
     ":build_utils_test($host_toolchain)",
-    ":compile_fx_python_stdlib_zip_test($host_toolchain)",
     ":compute_content_hash_test($host_toolchain)",
     ":copy_bazel_debug_symbols_test($host_toolchain)",
     ":export_rules_fuchsia_test($host_toolchain)",
-    ":fetch_cipd_prebuilt_test($host_toolchain)",
-    ":generate_fx_host_tool_test($host_toolchain)",
-    ":generate_host_test_wrapper_test($host_toolchain)",
     ":generate_invocation_bazelrc_test($host_toolchain)",
     ":get_git_head_commit_test($host_toolchain)",
     ":minimal_workspace_test($host_toolchain)",
     ":remote_services_utils_test($host_toolchain)",
-    ":runfiles_utils_test($host_toolchain)",
-    ":stdio_redirection_test($host_toolchain)",
     ":trim_visibility_test($host_toolchain)",
     ":update_bazel_vendor_dir_test($host_toolchain)",
-    ":workspace_utils_test($host_toolchain)",
     "//build/python/modules/bazel_labels:bazel_labels_test($host_toolchain)",
   ]
 }

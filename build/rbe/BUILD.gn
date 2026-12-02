@@ -43,7 +43,6 @@ group("tests") {
     ":rustc_remote_wrapper_test($host_toolchain)",
     ":rustc_test($host_toolchain)",
     ":tablefmt_test($host_toolchain)",
-    ":textpb_test($host_toolchain)",
     ":type_checked_scripts($host_toolchain)",
   ]
 }
@@ -111,11 +110,6 @@ if (is_host) {
   python_build_time_tests("tablefmt_test") {
     tests = [ "tablefmt_test.py" ]
     deps = [ ":tablefmt" ]
-  }
-
-  python_build_time_tests("textpb_test") {
-    tests = [ "textpb_test.py" ]
-    deps = [ ":textpb" ]
   }
 
   python_build_time_tests("rbe_diagnose_test") {

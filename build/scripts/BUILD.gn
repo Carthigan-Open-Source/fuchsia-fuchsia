@@ -5,14 +5,6 @@
 import("//build/testing/python_build_time_tests.gni")
 
 if (is_host) {
-  python_build_time_tests("lock_utils_test") {
-    tests = [ "lock_utils_test.py" ]
-    deps = [
-      ":lock_utils",
-      "//build/profile:procfs_test_utils",
-    ]
-  }
-
   python_build_time_tests("main_build_test") {
     tests = [ "main_build_test.py" ]
     deps = [
@@ -98,7 +90,6 @@ group("tests") {
   deps = [
     ":build_timeout_test($host_toolchain)",
     ":graceful_timeout_test($host_toolchain)",
-    ":lock_utils_test($host_toolchain)",
     ":main_build_test($host_toolchain)",
     ":managed_process_test($host_toolchain)",
     ":ninjatrace2json_test($host_toolchain)",
