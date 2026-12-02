@@ -42,22 +42,17 @@ BITS_IN_BYTE = 8
 
 def create(
     configs: list[ControllerConfig],
-) -> list[IPerfServer | IPerfServerOverSsh]:
+) -> list[IPerfServerOverSsh]:
     """Factory method for iperf servers.
 
-    The function creates iperf servers based on at least one config.
-    If configs only specify a port number, a regular local IPerfServer object
-    will be created. If configs contain ssh settings,
-    remote iperf servers will be started on those devices.
+    The function creates remote iperf servers over SSH based on config.
 
     Args:
         configs: config parameters for the iperf server
     """
-    results: list[IPerfServer | IPerfServerOverSsh] = []
+    results: list[IPerfServerOverSsh] = []
     for c in configs:
-        if isinstance(c, (str, int)) and str(c).isdigit():
-            results.append(IPerfServer(int(c)))
-        elif isinstance(c, dict) and "ssh_config" in c:
+        if "ssh_config" in c:
             config = MapValidator(c)
             results.append(
                 IPerfServerOverSsh(
@@ -75,20 +70,19 @@ def create(
 
 
 def destroy(
-    objects: list[IPerfServer | IPerfServerOverSsh],
+    objects: list[IPerfServerOverSsh],
 ) -> None:
     for iperf_server in objects:
         try:
             iperf_server.stop()
             # Explicitly close any active SSH sessions to prevent lingering connections on DUT.
-            if isinstance(iperf_server, IPerfServerOverSsh):
-                iperf_server.close_ssh()
+            iperf_server.close_ssh()
         except Exception:
             logging.exception(f"Unable to properly clean up {iperf_server}.")
 
 
 def get_info(
-    objects: list[IPerfServer | IPerfServerOverSsh],
+    objects: list[IPerfServerOverSsh],
 ) -> list[Json]:
     return []
 
