@@ -114,9 +114,7 @@ AttachmentKeys DiskBackedSystemLog::GetKeys() const {
 ::fpromise::promise<AttachmentDataMap> DiskBackedSystemLog::Get(uint64_t ticket) {
   FX_CHECK(!completers_.contains(ticket)) << "Ticket used twice: " << ticket;
 
-  AttachmentMetadata metadata({
-      {feedback_data::kAttachmentMetadataSourceKey, feedback_data::kAttachmentMetadataSourceDisk},
-  });
+  AttachmentMetadata metadata{.source = feedback_data::kAttachmentMetadataSourceDisk};
 
   if (!client_.is_valid()) {
     return ::fpromise::make_ok_promise(
@@ -214,7 +212,7 @@ AttachmentKeys DiskBackedSystemLog::GetKeys() const {
 
     LogData& data = result.value();
     if (data.source.has_value()) {
-      metadata = {{feedback_data::kAttachmentMetadataSourceKey, *data.source}};
+      metadata.source = *data.source;
     }
 
     // The logs are sorted, so we can assume the platform's log buffer is at capacity if the

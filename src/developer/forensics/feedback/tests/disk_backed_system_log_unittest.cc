@@ -33,7 +33,6 @@ namespace {
 
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
-using ::testing::Pair;
 using ::testing::UnorderedElementsAreArray;
 
 class DiskBackedSystemLogTest : public UnitTestFixture {
@@ -375,8 +374,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsSourceDisk) {
 
   RunLoopUntilIdle();
   ASSERT_TRUE(result.HasValue());
-  EXPECT_THAT(result.Metadata(), ElementsAre(Pair(feedback_data::kAttachmentMetadataSourceKey,
-                                                  feedback_data::kAttachmentMetadataSourceDisk)));
+  EXPECT_EQ(result.Metadata(),
+            AttachmentMetadata{.source = feedback_data::kAttachmentMetadataSourceDisk});
 }
 
 TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsSourceStream) {
@@ -400,8 +399,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsSourceStream) {
 
   RunLoopUntilIdle();
   ASSERT_TRUE(result.HasValue());
-  EXPECT_THAT(result.Metadata(), ElementsAre(Pair(feedback_data::kAttachmentMetadataSourceKey,
-                                                  feedback_data::kAttachmentMetadataSourceStream)));
+  EXPECT_EQ(result.Metadata(),
+            AttachmentMetadata{.source = feedback_data::kAttachmentMetadataSourceStream});
 }
 
 TEST_F(DiskBackedSystemLogTest, ForceCompletionUnknownTicketIsNoOp) {
@@ -602,8 +601,7 @@ TEST_F(DiskBackedSystemLogTest, AddsSourceMetadata) {
   RunLoopUntilIdle();
   EXPECT_TRUE(callback_called);
   EXPECT_EQ(result.Metadata(),
-            AttachmentMetadata({{feedback_data::kAttachmentMetadataSourceKey,
-                                 feedback_data::kAttachmentMetadataSourceDisk}}));
+            AttachmentMetadata{.source = feedback_data::kAttachmentMetadataSourceDisk});
 }
 
 TEST_F(DiskBackedSystemLogTest, AddsSourceMetadataOnError) {
@@ -627,8 +625,7 @@ TEST_F(DiskBackedSystemLogTest, AddsSourceMetadataOnError) {
   RunLoopUntilIdle();
   EXPECT_TRUE(callback_called);
   EXPECT_EQ(result.Metadata(),
-            AttachmentMetadata({{feedback_data::kAttachmentMetadataSourceKey,
-                                 feedback_data::kAttachmentMetadataSourceDisk}}));
+            AttachmentMetadata{.source = feedback_data::kAttachmentMetadataSourceDisk});
 }
 
 }  // namespace

@@ -10,6 +10,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -20,7 +21,12 @@ namespace forensics::feedback {
 
 using AttachmentKey = std::string;
 using AttachmentKeys = std::set<AttachmentKey>;
-using AttachmentMetadata = std::map<std::string, std::string>;
+
+struct AttachmentMetadata {
+  std::optional<std::string> source;
+
+  bool operator==(const AttachmentMetadata&) const = default;
+};
 
 enum class AttachmentState {
   kComplete,

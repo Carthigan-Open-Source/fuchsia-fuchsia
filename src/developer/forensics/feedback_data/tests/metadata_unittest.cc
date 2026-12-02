@@ -344,7 +344,7 @@ TEST_F(MetadataTest, FormatAttachmentWithSourceDisk) {
   };
 
   feedback::AttachmentData attachment_data(
-      "log content", {{kAttachmentMetadataSourceKey, kAttachmentMetadataSourceDisk}});
+      "log content", feedback::AttachmentMetadata{.source = kAttachmentMetadataSourceDisk});
   feedback::Attachments attachments;
   attachments.insert(
       {"log.system.txt", feedback::AttachmentValue(std::move(attachment_data), zx::msec(10))});
@@ -364,7 +364,7 @@ TEST_F(MetadataTest, FormatAttachmentWithSourceStream) {
   };
 
   feedback::AttachmentData attachment_data(
-      "log content", {{kAttachmentMetadataSourceKey, kAttachmentMetadataSourceStream}});
+      "log content", feedback::AttachmentMetadata{.source = kAttachmentMetadataSourceStream});
   feedback::Attachments attachments;
   attachments.insert(
       {"log.system.txt", feedback::AttachmentValue(std::move(attachment_data), zx::msec(10))});
@@ -385,7 +385,7 @@ TEST_F(MetadataTest, FormatPartialAttachmentWithSource) {
 
   feedback::AttachmentData attachment_data(
       "partial log content", Error::kTimeout,
-      {{kAttachmentMetadataSourceKey, kAttachmentMetadataSourceDisk}});
+      feedback::AttachmentMetadata{.source = kAttachmentMetadataSourceDisk});
   feedback::Attachments attachments;
   attachments.insert(
       {"log.system.txt", feedback::AttachmentValue(std::move(attachment_data), zx::msec(10))});
@@ -405,7 +405,8 @@ TEST_F(MetadataTest, FormatMissingAttachmentWithSource) {
   };
 
   feedback::AttachmentData attachment_data(
-      Error::kFileReadFailure, {{kAttachmentMetadataSourceKey, kAttachmentMetadataSourceStream}});
+      Error::kFileReadFailure,
+      feedback::AttachmentMetadata{.source = kAttachmentMetadataSourceStream});
   feedback::Attachments attachments;
   attachments.insert(
       {"log.system.txt", feedback::AttachmentValue(std::move(attachment_data), zx::msec(10))});
@@ -696,110 +697,100 @@ class AnnotationsJsonStateTest : public MetadataTest,
                                  public testing::WithParamInterface<TestParam> {};
 
 INSTANTIATE_TEST_SUITE_P(WithVariousAnnotations, AnnotationsJsonStateTest,
-                         ::testing::ValuesIn(
-                             std::vector<TestParam>(
-                                 {
-                                     TestParam{
-                                         .test_name = "CompletePlatform_CompleteNonPlatform",
-                                         .annotation_allowlist = {"platform"},
-                                         .annotations =
-                                             {
-                                                 {"platform", ErrorOrString("")},
-                                                 {"non-platform", ErrorOrString("")},
-                                             },
-                                         .missing_non_platform_annotations = false,
-                                         .state = "complete",
+                         ::testing::ValuesIn(std::vector<TestParam>({
+                             TestParam{
+                                 .test_name = "CompletePlatform_CompleteNonPlatform",
+                                 .annotation_allowlist = {"platform"},
+                                 .annotations = {
+                                     {"platform", ErrorOrString("")},
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "complete",
 
-                                     },
-                                     TestParam{
-                                         .test_name = "CompletePlatform_PartialNonPlatform",
-                                         .annotation_allowlist = {"platform"},
-                                         .annotations =
-                                             {
-                                                 {"platform", ErrorOrString("")},
-                                                 {"non-platform", ErrorOrString("")},
-                                             },
-                                         .missing_non_platform_annotations = true,
-                                         .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "CompletePlatform_PartialNonPlatform",
+                                 .annotation_allowlist = {"platform"},
+                                 .annotations = {
+                                     {"platform", ErrorOrString("")},
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "partial",
 
-                                     },
-                                     TestParam{
-                                         .test_name = "CompletePlatform_MissingNonPlatform",
-                                         .annotation_allowlist = {"platform"},
-                                         .annotations =
-                                             {
-                                                 {"platform", ErrorOrString("")},
-                                             },
-                                         .missing_non_platform_annotations = true,
-                                         .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "CompletePlatform_MissingNonPlatform",
+                                 .annotation_allowlist = {"platform"},
+                                 .annotations = {
+                                     {"platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "partial",
 
-                                     },
-                                     TestParam{
-                                         .test_name = "PartialPlatform_CompleteNonPlatform",
-                                         .annotation_allowlist = {"platform 1", "platform 2"},
-                                         .annotations =
-                                             {
-                                                 {"platform 1", ErrorOrString("")},
-                                                 {"non-platform", ErrorOrString("")},
-                                             },
-                                         .missing_non_platform_annotations = false,
-                                         .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "PartialPlatform_CompleteNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString("")},
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "partial",
 
-                                     },
-                                     TestParam{
-                                         .test_name = "PartialPlatform_PartialNonPlatform",
-                                         .annotation_allowlist = {"platform 1", "platform 2"},
-                                         .annotations =
-                                             {
-                                                 {"platform 1", ErrorOrString("")},
-                                                 {"non-platform", ErrorOrString("")},
-                                             },
-                                         .missing_non_platform_annotations = true,
-                                         .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "PartialPlatform_PartialNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString("")},
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "partial",
 
-                                     },
-                                     TestParam{
-                                         .test_name = "PartialPlatform_MissingNonPlatform",
-                                         .annotation_allowlist = {"platform 1", "platform 2"},
-                                         .annotations =
-                                             {
-                                                 {"platform 1", ErrorOrString("")},
-                                             },
-                                         .missing_non_platform_annotations = true,
-                                         .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "PartialPlatform_MissingNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "partial",
 
-                                     },
-                                     TestParam{
-                                         .test_name = "MissingPlatform_CompleteNonPlatform",
-                                         .annotation_allowlist = {"platform"},
-                                         .annotations =
-                                             {
-                                                 {"non-platform", ErrorOrString("")},
-                                             },
-                                         .missing_non_platform_annotations = false,
-                                         .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "MissingPlatform_CompleteNonPlatform",
+                                 .annotation_allowlist = {"platform"},
+                                 .annotations = {
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "partial",
 
-                                     },
-                                     TestParam{
-                                         .test_name = "MissingPlatform_PartialNonPlatform",
-                                         .annotation_allowlist = {"platform"},
-                                         .annotations =
-                                             {
-                                                 {"non-platform", ErrorOrString("")},
-                                             },
-                                         .missing_non_platform_annotations = true,
-                                         .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "MissingPlatform_PartialNonPlatform",
+                                 .annotation_allowlist = {"platform"},
+                                 .annotations = {
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "partial",
 
-                                     },
-                                     TestParam{
-                                         .test_name = "MissingPlatform_MissingNonPlatform",
-                                         .annotation_allowlist = {"platform"},
-                                         .annotations = {},
-                                         .missing_non_platform_annotations = true,
-                                         .state = "missing",
+                             },
+                             TestParam{
+                                 .test_name = "MissingPlatform_MissingNonPlatform",
+                                 .annotation_allowlist = {"platform"},
+                                 .annotations = {},
+                                 .missing_non_platform_annotations = true,
+                                 .state = "missing",
 
-                                     },
-                                 })),
+                             },
+                         })),
                          [](const testing::TestParamInfo<TestParam>& info) {
                            return info.param.test_name;
                          });

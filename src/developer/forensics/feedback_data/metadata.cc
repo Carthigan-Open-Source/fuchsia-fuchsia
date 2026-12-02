@@ -152,8 +152,8 @@ void AddAttachments(const feedback::AttachmentKeys& attachment_allowlist,
     }
     file.AddMember("collection_duration_monotonic_nanos",
                    Value().SetInt64(v.CollectionDuration().get()), allocator);
-    for (const auto& [meta_key, meta_val] : v.Metadata()) {
-      file.AddMember(MakeValue(meta_key), MakeValue(meta_val), allocator);
+    if (v.Metadata().source.has_value()) {
+      file.AddMember(kAttachmentMetadataSourceKey, MakeValue(*v.Metadata().source), allocator);
     }
 
     (*metadata_json)["files"].AddMember(MakeValue(name), file, allocator);
