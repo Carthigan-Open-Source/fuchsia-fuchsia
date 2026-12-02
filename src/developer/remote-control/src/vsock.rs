@@ -4,19 +4,14 @@
 
 use crate::fdomain::serve_fdomain_connection;
 use anyhow::Result;
-use circuit::multi_stream::multi_stream_node_connection_to_async;
 use fidl_fuchsia_vsock as vsock;
 use fuchsia_async as fasync;
-use futures::future::ready;
-use futures::{AsyncReadExt, AsyncWriteExt, StreamExt, pin_mut};
-use overnet_core::Router;
+use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
 use remote_control::RemoteControlService;
-use std::rc::{Rc, Weak as WeakRc};
-use std::sync::Weak;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 const FDOMAIN_VSOCK_PORT: u32 = 203;
-const OVERNET_VSOCK_PORT: u32 = 202;
 const IDENTIFY_VSOCK_PORT: u32 = 201;
 
 /// Default delay before reconnecting to the VSOCK connector upon disconnect or error.
@@ -66,22 +61,16 @@ fn is_unsupported_error(err: &anyhow::Error) -> bool {
     }
 }
 
-pub async fn run_vsocks(router: Weak<Router>, service: WeakRc<RemoteControlService>) -> Result<()> {
-    run_vsocks_internal(
-        router,
-        service,
-        ReconnectBackoff::Duration(DEFAULT_RECONNECT_DELAY),
-        || {
-            fuchsia_component::client::connect_to_protocol::<vsock::ConnectorMarker>()
-                .map_err(Into::into)
-        },
-    )
+pub async fn run_vsocks(service: Weak<RemoteControlService>) -> Result<()> {
+    run_vsocks_internal(service, ReconnectBackoff::Duration(DEFAULT_RECONNECT_DELAY), || {
+        fuchsia_component::client::connect_to_protocol::<vsock::ConnectorMarker>()
+            .map_err(Into::into)
+    })
     .await
 }
 
 async fn run_vsocks_internal<F>(
-    router: Weak<Router>,
-    service: WeakRc<RemoteControlService>,
+    service: Weak<RemoteControlService>,
     reconnect_backoff: ReconnectBackoff,
     mut connector_factory: F,
 ) -> Result<()>
@@ -89,8 +78,8 @@ where
     F: FnMut() -> Result<vsock::ConnectorProxy>,
 {
     loop {
-        if router.upgrade().is_none() || service.upgrade().is_none() {
-            log::info!("Router or service dropped; exiting VSOCK supervision loop");
+        if service.upgrade().is_none() {
+            log::info!("Service dropped; exiting VSOCK supervision loop");
             return Ok(());
         }
 
@@ -109,7 +98,7 @@ where
             }
         };
 
-        match serve_vsocks_session(&connector, &router, &service).await {
+        match serve_vsocks_session(&connector, &service).await {
             Ok(()) => {
                 log::info!("VSOCK session ended normally");
                 return Ok(());
@@ -128,117 +117,37 @@ where
 
 async fn serve_vsocks_session(
     connector: &vsock::ConnectorProxy,
-    router: &Weak<Router>,
-    service: &WeakRc<RemoteControlService>,
+    service: &Weak<RemoteControlService>,
 ) -> Result<()> {
-    let (client, overnet_requests) = fidl::endpoints::create_request_stream();
-    connector.listen(OVERNET_VSOCK_PORT, client).await?.map_err(fidl::Status::err_from_raw)?;
-
-    let (client, fdomain_requests) = fidl::endpoints::create_request_stream();
+    let (client, mut requests) = fidl::endpoints::create_request_stream();
     connector.listen(FDOMAIN_VSOCK_PORT, client).await?.map_err(fidl::Status::err_from_raw)?;
 
-    enum TaggedRequest {
-        Overnet(vsock::AcceptorRequest),
-        FDomain(vsock::AcceptorRequest),
-        OvernetClosed,
-        FDomainClosed,
-    }
-
-    let overnet_stream = overnet_requests
-        .map(|r| r.map(TaggedRequest::Overnet))
-        .chain(futures::stream::once(ready(Ok(TaggedRequest::OvernetClosed))));
-
-    let fdomain_stream = fdomain_requests
-        .map(|r| r.map(TaggedRequest::FDomain))
-        .chain(futures::stream::once(ready(Ok(TaggedRequest::FDomainClosed))));
-
-    let requests = futures::stream::select(overnet_stream, fdomain_stream);
-    pin_mut!(requests);
-
     while let Some(request) = requests.next().await {
-        match request? {
-            TaggedRequest::OvernetClosed => {
-                return Err(anyhow::anyhow!("Overnet VSOCK port listener closed"));
+        let vsock::AcceptorRequest::Accept { addr, responder } = request?;
+        debug_assert!(addr.local_port == FDOMAIN_VSOCK_PORT);
+
+        if service.upgrade().is_none() {
+            return Ok(());
+        }
+
+        let (client, con) = fidl::endpoints::create_endpoints();
+        let (data, socket) = fidl::Socket::create_stream();
+        let socket = fuchsia_async::Socket::from_socket(socket);
+        fasync::Task::local({
+            let service = service.clone();
+            async move {
+                let _client = client;
+
+                serve_fdomain_connection(service, socket).await;
             }
-            TaggedRequest::FDomainClosed => {
-                return Err(anyhow::anyhow!("FDomain VSOCK port listener closed"));
-            }
-            TaggedRequest::Overnet(vsock::AcceptorRequest::Accept { addr, responder }) => {
-                log::info!(addr:? = addr; "Accepted Overnet VSOCK connection");
+        })
+        .detach();
 
-                let (client, con) = fidl::endpoints::create_endpoints();
-                let (data, socket) = fidl::Socket::create_stream();
-                let socket = fuchsia_async::Socket::from_socket(socket);
-                let (mut reader, mut writer) = socket.split();
-                let (err_sender, mut err_receiver) = futures::channel::mpsc::unbounded();
-
-                let scope = fasync::Scope::new();
-                scope.spawn(async move {
-                    while let Some(error) = err_receiver.next().await {
-                        log::debug!(
-                            error:? = error;
-                            "Stream error for VSOCK link"
-                        )
-                    }
-                });
-
-                let Some(router) = router.upgrade() else { return Ok(()) };
-
-                scope.spawn(async move {
-                    let _client = client;
-
-                    if let Err(error) = multi_stream_node_connection_to_async(
-                        router.circuit_node(),
-                        &mut reader,
-                        &mut writer,
-                        true,
-                        circuit::Quality::LOCAL_SOCKET,
-                        err_sender,
-                        format!("VSOCK {addr:?}"),
-                    )
-                    .await
-                    {
-                        log::info!(
-                            addr:? = addr,
-                            error:? = error;
-                            "VSOCK link terminated",
-                        );
-                    }
-                });
-
-                scope.detach();
-
-                if let Err(e) = responder.send(Some(vsock::ConnectionTransport { data, con })) {
-                    log::warn!(e:?; "Failed to send Overnet accept response");
-                }
-            }
-            TaggedRequest::FDomain(vsock::AcceptorRequest::Accept { addr, responder }) => {
-                debug_assert!(addr.local_port == FDOMAIN_VSOCK_PORT);
-
-                if service.upgrade().is_none() {
-                    return Ok(());
-                }
-
-                let (client, con) = fidl::endpoints::create_endpoints();
-                let (data, socket) = fidl::Socket::create_stream();
-                let socket = fuchsia_async::Socket::from_socket(socket);
-                fasync::Task::local({
-                    let service = service.clone();
-                    async move {
-                        let _client = client;
-
-                        serve_fdomain_connection(service, socket).await;
-                    }
-                })
-                .detach();
-
-                if let Err(e) = responder.send(Some(vsock::ConnectionTransport { data, con })) {
-                    log::warn!(e:?; "Failed to send FDomain accept response");
-                }
-            }
+        if let Err(e) = responder.send(Some(vsock::ConnectionTransport { data, con })) {
+            log::warn!(e:?; "Failed to send FDomain accept response");
         }
     }
-    Err(anyhow::anyhow!("VSOCK request stream ended unexpectedly"))
+    Err(anyhow::anyhow!("FDomain VSOCK port listener closed"))
 }
 
 pub async fn run_identify_vsock(service: Rc<RemoteControlService>) -> Result<()> {
@@ -256,7 +165,7 @@ pub async fn run_identify_vsock(service: Rc<RemoteControlService>) -> Result<()>
 }
 
 async fn run_identify_vsock_internal<F>(
-    service: WeakRc<RemoteControlService>,
+    service: Weak<RemoteControlService>,
     reconnect_backoff: ReconnectBackoff,
     mut connector_factory: F,
 ) -> Result<()>
@@ -358,8 +267,6 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_run_vsocks_reconnects_on_channel_closure() {
-        let router = overnet_core::Router::new(None).expect("failed to create router");
-        let weak_router = Arc::downgrade(&router);
         let service = Rc::new(RemoteControlService::new_with_default_allocator(|_, _| ()).await);
         let weak_service = Rc::downgrade(&service);
 
@@ -377,51 +284,34 @@ mod tests {
         };
 
         let supervision_task = fasync::Task::local(async move {
-            run_vsocks_internal(
-                weak_router,
-                weak_service,
-                ReconnectBackoff::Immediate,
-                connector_factory,
-            )
-            .await
+            run_vsocks_internal(weak_service, ReconnectBackoff::Immediate, connector_factory).await
         });
 
         // First session:
         let (count0, mut stream0) = receiver.next().await.expect("received stream 0");
         assert_eq!(count0, 0);
 
-        let (port1, acceptor1, resp1) = expect_listen(&mut stream0).await;
-        assert_eq!(port1, OVERNET_VSOCK_PORT);
-        resp1.send(Ok(())).expect("sent ok");
-
-        let (port2, acceptor2, resp2) = expect_listen(&mut stream0).await;
-        assert_eq!(port2, FDOMAIN_VSOCK_PORT);
-        resp2.send(Ok(())).expect("sent ok");
+        let (port, acceptor, resp) = expect_listen(&mut stream0).await;
+        assert_eq!(port, FDOMAIN_VSOCK_PORT);
+        resp.send(Ok(())).expect("sent ok");
 
         // Simulate vsock_service crashing/restarting:
-        drop(acceptor1);
-        drop(acceptor2);
+        drop(acceptor);
         drop(stream0);
 
         // Second session: supervision loop should reconnect!
         let (count1, mut stream1) = receiver.next().await.expect("received stream 1");
         assert_eq!(count1, 1);
 
-        let (port1_re, _acceptor1_re, resp1_re) = expect_listen(&mut stream1).await;
-        assert_eq!(port1_re, OVERNET_VSOCK_PORT);
-        resp1_re.send(Ok(())).expect("sent ok");
+        let (port_re, _acceptor_re, resp_re) = expect_listen(&mut stream1).await;
+        assert_eq!(port_re, FDOMAIN_VSOCK_PORT);
+        resp_re.send(Ok(())).expect("sent ok");
 
-        let (port2_re, _acceptor2_re, resp2_re) = expect_listen(&mut stream1).await;
-        assert_eq!(port2_re, FDOMAIN_VSOCK_PORT);
-        resp2_re.send(Ok(())).expect("sent ok");
-
-        // Drop router and service to signal shutdown to the supervision loop
-        drop(router);
+        // Drop service to signal shutdown to the supervision loop
         drop(service);
 
-        // Drop acceptors and stream to finish session 2
-        drop(_acceptor1_re);
-        drop(_acceptor2_re);
+        // Drop acceptor and stream to finish session 2
+        drop(_acceptor_re);
         drop(stream1);
 
         let result = supervision_task.await;
@@ -431,8 +321,6 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_run_vsocks_unsupported_exits_cleanly() {
-        let router = overnet_core::Router::new(None).expect("failed to create router");
-        let weak_router = Arc::downgrade(&router);
         let service = Rc::new(RemoteControlService::new_with_default_allocator(|_, _| ()).await);
         let weak_service = Rc::downgrade(&service);
 
@@ -442,21 +330,14 @@ mod tests {
             Ok(proxy)
         };
 
-        let result = run_vsocks_internal(
-            weak_router,
-            weak_service,
-            ReconnectBackoff::Immediate,
-            connector_factory,
-        )
-        .await;
+        let result =
+            run_vsocks_internal(weak_service, ReconnectBackoff::Immediate, connector_factory).await;
 
         assert!(result.is_ok(), "expected clean Ok exit for unsupported vsock, got: {result:?}");
     }
 
     #[fuchsia::test]
     async fn test_run_vsocks_factory_error_reconnects() {
-        let router = overnet_core::Router::new(None).expect("failed to create router");
-        let weak_router = Arc::downgrade(&router);
         let service = Rc::new(RemoteControlService::new_with_default_allocator(|_, _| ()).await);
         let weak_service = Rc::downgrade(&service);
 
@@ -480,28 +361,16 @@ mod tests {
         };
 
         let supervision_task = fasync::Task::local(async move {
-            run_vsocks_internal(
-                weak_router,
-                weak_service,
-                ReconnectBackoff::Immediate,
-                connector_factory,
-            )
-            .await
+            run_vsocks_internal(weak_service, ReconnectBackoff::Immediate, connector_factory).await
         });
 
         let mut stream = receiver.next().await.expect("received stream");
-        let (port1, _a1, resp1) = expect_listen(&mut stream).await;
-        assert_eq!(port1, OVERNET_VSOCK_PORT);
-        resp1.send(Ok(())).expect("sent ok");
+        let (port, _acceptor, resp) = expect_listen(&mut stream).await;
+        assert_eq!(port, FDOMAIN_VSOCK_PORT);
+        resp.send(Ok(())).expect("sent ok");
 
-        let (port2, _a2, resp2) = expect_listen(&mut stream).await;
-        assert_eq!(port2, FDOMAIN_VSOCK_PORT);
-        resp2.send(Ok(())).expect("sent ok");
-
-        drop(router);
         drop(service);
-        drop(_a1);
-        drop(_a2);
+        drop(_acceptor);
         drop(stream);
 
         let result = supervision_task.await;
@@ -643,8 +512,6 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_run_vsocks_start_error_exits_cleanly() {
-        let router = overnet_core::Router::new(None).expect("failed to create router");
-        let weak_router = Arc::downgrade(&router);
         let service = Rc::new(RemoteControlService::new_with_default_allocator(|_, _| ()).await);
         let weak_service = Rc::downgrade(&service);
 
@@ -662,13 +529,8 @@ mod tests {
             Ok(proxy)
         };
 
-        let result = run_vsocks_internal(
-            weak_router,
-            weak_service,
-            ReconnectBackoff::Immediate,
-            connector_factory,
-        )
-        .await;
+        let result =
+            run_vsocks_internal(weak_service, ReconnectBackoff::Immediate, connector_factory).await;
 
         assert!(result.is_ok(), "expected clean Ok exit for INTERNAL start error, got: {result:?}");
         assert_eq!(attempts.load(Ordering::SeqCst), 1);

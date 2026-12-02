@@ -5,6 +5,8 @@
 use anyhow::Error;
 use diagnostics_log::PublishOptions;
 use fidl::prelude::*;
+use fidl_fuchsia_developer_remotecontrol as rcs;
+use fuchsia_async as fasync;
 use fuchsia_component::server::ServiceFs;
 use futures::channel::mpsc::unbounded;
 use futures::join;
@@ -14,7 +16,6 @@ use remote_control::{ConnectionRequest, RemoteControlService, http};
 use remote_control_config::Config;
 use std::rc::Rc;
 use std::sync::Arc;
-use {fidl_fuchsia_developer_remotecontrol as rcs, fuchsia_async as fasync};
 
 mod fdomain;
 mod vsock;
@@ -93,13 +94,12 @@ async fn exec_server(config: &Config) -> Result<(), Error> {
         sc.serve_stream(rcs::RemoteControlRequestStream::from_channel(chan))
     });
 
-    let weak_router_vsock = Arc::downgrade(&router);
     let weak_service_vsock = Rc::downgrade(&service);
     std::mem::drop(router);
     let vsock_fut = async move {
         // TODO(https://fxbug.dev/296283299): Change this info! to error! Once
         // we can return normally if VSOCK support is disabled
-        if let Err(e) = vsock::run_vsocks(weak_router_vsock, weak_service_vsock).await {
+        if let Err(e) = vsock::run_vsocks(weak_service_vsock).await {
             info!("VSOCK serving failed with error {e:?}");
         }
     };
