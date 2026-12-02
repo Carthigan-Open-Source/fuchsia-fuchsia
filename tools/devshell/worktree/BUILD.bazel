@@ -9,6 +9,20 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 package(default_applicable_licenses = ["//:license"])
 
 py_library(
+    name = "worktree_lib",
+    srcs = [
+        "build_dir.py",
+        "utils.py",
+        "worktree.py",
+        "worktree_metrics.py",
+        "worktree_pool.py",
+        "worktree_printer.py",
+    ],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+py_library(
     name = "subcommands",
     srcs = [
         "subcommands/__init__.py",
@@ -23,41 +37,50 @@ py_library(
     ],
     imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":worktree_lib"],
 )
-
-_WORKTREE_SOURCES = [
-    "build_dir.py",
-    "main.py",
-    "utils.py",
-    "worktree.py",
-    "worktree_metrics.py",
-    "worktree_pool.py",
-    "worktree_printer.py",
-]
 
 host_py_test(
     name = "test_build_dir",
-    srcs = ["tests/test_build_dir.py"] + _WORKTREE_SOURCES,
+    srcs = [
+        "main.py",
+        "tests/test_build_dir.py",
+    ],
     imports = ["."],
     main = "tests/test_build_dir.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [":subcommands"],
+    deps = [
+        ":subcommands",
+        ":worktree_lib",
+    ],
 )
 
 host_py_test(
     name = "test_metrics",
-    srcs = ["tests/test_metrics.py"] + _WORKTREE_SOURCES,
+    srcs = [
+        "main.py",
+        "tests/test_metrics.py",
+    ],
     imports = ["."],
     main = "tests/test_metrics.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [":subcommands"],
+    deps = [
+        ":subcommands",
+        ":worktree_lib",
+    ],
 )
 
 host_py_test(
     name = "test_pool",
-    srcs = ["tests/test_pool.py"] + _WORKTREE_SOURCES,
+    srcs = [
+        "main.py",
+        "tests/test_pool.py",
+    ],
     imports = ["."],
     main = "tests/test_pool.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [":subcommands"],
+    deps = [
+        ":subcommands",
+        ":worktree_lib",
+    ],
 )
