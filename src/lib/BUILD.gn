@@ -140,30 +140,10 @@ bazel_test_suite("bazel_tests") {
     # Run by //build:tests instead.
     "//src/lib/fostr/build/tests/...",
 
-    # Their own suites run the rest of these.
-    # TODO(https://fxbug.dev/585649932): Run the rest, or tag them
-    # "manual" if they can't run.
+    # Run by their own suites.
     "//src/lib/analytics/...",
     "//src/lib/assembly/...",
     "//src/lib/diagnostics/...",
     "//src/lib/testing/expectation/...",
-
-    # TODO(https://fxbug.dev/585649932): No test suite ran these before
-    # tests were found from patterns. Run them, or tag them "manual"
-    # if they can't run.
-    "//src/lib/agents:lib_test",
-    "//src/lib/bitrs:bitrs_test",
-    "//src/lib/fidl/rust_next/fidl_next:fidl_next_test_package",
-    "//src/lib/fuchsia-lockfile:lib_test",
-    "//src/lib/fuchsia-sync:fuchsia-sync_test",
-    "//src/lib/gcs:gcs_test",
-    "//src/lib/pkg_url:pkg_url_unittests",
-    "//src/lib/structured_ui:structured_ui_test",
-    "//src/lib/ui/fuchsia-vulkan/...",
-    "//src/lib/usb_rs:usb_rs_test",
-    "//src/lib/utf8_path:utf8_path_test",
-    "//src/lib/versioning/version-history/rust:rust_test",
-    "//src/lib/versioning/version-history/rust/data:data_test",
-    "//src/lib/versioning/version-history/rust/proc-macro:proc-macro_test",
   ]
 }

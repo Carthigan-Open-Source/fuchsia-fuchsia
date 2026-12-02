@@ -261,7 +261,8 @@ mod tests {
         // Set $HOME to /tmp/home, while saving the previous $HOME.
         let mock_home = tmp_path.join("home");
         std::fs::create_dir(&mock_home).unwrap();
-        let original_home = std::env::var("HOME").unwrap();
+        // Bazel runs tests without $HOME set.
+        let original_home = std::env::var_os("HOME");
         unsafe { std::env::set_var("HOME", &mock_home) };
 
         // A path in the home directory.
@@ -278,7 +279,10 @@ mod tests {
         assert_eq!(shorten_path(&path), path.to_string());
 
         // Restore $HOME.
-        unsafe { std::env::set_var("HOME", original_home) };
+        match original_home {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
     }
 
     struct TestPathType {}

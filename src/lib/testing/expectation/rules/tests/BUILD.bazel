@@ -116,6 +116,10 @@ fx_package(
 fx_test(
     name = "expectation-example-direct-component-package",
     package = ":expectation-example-direct-component-package.package",
+    # This only checks that the rules accept direct expectations and select().
+    # included_expectations.json5 only expects the passing cases to pass, so
+    # the example's failing cases fail the test.
+    tags = ["manual"],
 )
 
 # `fx_component_manifest()` does not use

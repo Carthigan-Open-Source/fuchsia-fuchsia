@@ -95,5 +95,8 @@ fx_test(
         "//build/testing/environments:vim3_env",
     ],
     package = ":fuchsia_vulkan_tests-package",
+    # The GN copy in BUILD.gn runs instead. Both publish a package named
+    # fuchsia_vulkan_tests, so building both breaks package publishing.
+    tags = ["manual"],
     test_type = "vulkan",
 )

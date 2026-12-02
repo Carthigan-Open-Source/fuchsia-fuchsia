@@ -39,10 +39,4 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/lib/ui/..." ]
-  exclude_tests = [
-    # TODO(https://fxbug.dev/585649932): No test suite ran these before
-    # tests were found from patterns. Run them, or tag them "manual"
-    # if they can't run.
-    "//src/lib/ui/fuchsia-vulkan:fuchsia_vulkan_tests",
-  ]
 }

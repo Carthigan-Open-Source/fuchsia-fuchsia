@@ -52,16 +52,4 @@ standardized_test_groups("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/lib/assembly/..." ]
-  exclude_tests = [
-    # TODO(https://fxbug.dev/585649932): No test suite ran these before
-    # tests were found from patterns. Run them, or tag them "manual"
-    # if they can't run.
-    "//src/lib/assembly/api:api_test",
-    "//src/lib/assembly/cli_args:cli_args_test",
-    "//src/lib/assembly/fvm:fvm_test",
-    "//src/lib/assembly/memory_buckets:memory_buckets_test",
-    "//src/lib/assembly/tool:tool_test",
-    "//src/lib/assembly/util:util_test",
-    "//src/lib/assembly/validate_util:validate_util_test",
-  ]
 }

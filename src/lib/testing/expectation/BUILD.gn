@@ -6,13 +6,6 @@ import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/lib/testing/expectation/..." ]
-  exclude_tests = [
-    # TODO(https://fxbug.dev/585649932): No test suite ran these before
-    # tests were found from patterns. Run them, or tag them "manual"
-    # if they can't run.
-    "//src/lib/testing/expectation/rules/tests:expectation-example-direct-component-package",
-    "//src/lib/testing/expectation/ser:ser_test",
-  ]
 }
 
 group("tests") {

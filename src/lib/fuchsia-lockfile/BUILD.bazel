@@ -19,7 +19,7 @@ rustc_library(
     test_deps = [
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-sync",
-        "//third_party/rust_crates:tempfile",
+        "//third_party/rust_crates/vendor:tempfile",
     ],
     version = "0.1.0",
     with_host_unit_tests = True,
