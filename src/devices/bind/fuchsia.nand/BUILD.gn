@@ -33,6 +33,7 @@ bind_library("fuchsia.nand") {
   visibility = [
     ":*",
     "//src/devices/block/drivers/ftl:*",
+    "//src/devices/nand/drivers/intel-spi-flash:*",
     "//src/devices/nand/drivers/nand:*",
     "//src/devices/nand/drivers/nandpart:*",
     "//src/devices/nand/drivers/ram-nand:*",

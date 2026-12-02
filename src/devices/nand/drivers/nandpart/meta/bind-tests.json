@@ -4,7 +4,7 @@
         "expected": "match",
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.PARTMAP"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.PARTMAP"
         }
     },
     {
@@ -12,7 +12,7 @@
         "expected": "abort",
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.TEST"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.TEST"
         }
     },
     {
@@ -27,14 +27,14 @@
         "expected": "abort",
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.bluetooth.BIND_PROTOCOL.DEVICE",
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.PARTMAP"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.PARTMAP"
         }
     },
     {
         "name": "MissingProtocol",
         "expected": "abort",
         "device": {
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.PARTMAP"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.PARTMAP"
         }
     }
 ]

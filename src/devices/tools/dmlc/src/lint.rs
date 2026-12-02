@@ -368,7 +368,7 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
             ShorthandLocation::Top("id"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_NAND_CLASS" => Some(ShorthandSpec::new(
+        "fuchsia.nand.CLASS" => Some(ShorthandSpec::new(
             "nand: ...",
             ShorthandLocation::Top("nand"),
             ShorthandValueKind::RuleValue,
@@ -2121,7 +2121,7 @@ mod tests {
             "fuchsia.BIND_ACPI_BUS_TYPE",
             "fuchsia.NAME",
             "fuchsia.ID",
-            "fuchsia.BIND_NAND_CLASS",
+            "fuchsia.nand.CLASS",
         ];
         assert_eq!(all_keys.len(), 23);
 

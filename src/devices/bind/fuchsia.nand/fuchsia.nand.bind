@@ -9,7 +9,7 @@ extend uint fuchsia.BIND_PROTOCOL {
 };
 
 // Must be synced with fuchsia.hardware.nand/Class FIDL definition.
-extend uint fuchsia.BIND_NAND_CLASS {
+uint CLASS {
   UNKNOWN = 0x0, // Unknown device.
   PARTMAP = 0x01, // NAND device contains multiple partitions.
   FTL = 0x02, // NAND device is a FTL partition.

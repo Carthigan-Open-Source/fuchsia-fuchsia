@@ -38,7 +38,7 @@ fn shorthand_for_rule_key(key: &str) -> Option<&'static str> {
         "fuchsia.BIND_ACPI_BUS_TYPE" => Some("acpi: { bus_type: ... }"),
         "fuchsia.NAME" => Some("node_name: ... (or match_name: true)"),
         "fuchsia.ID" => Some("id: ..."),
-        "fuchsia.BIND_NAND_CLASS" => Some("nand: ..."),
+        "fuchsia.nand.CLASS" => Some("nand: ..."),
         _ => None,
     }
 }
@@ -326,7 +326,7 @@ fn generate_simple_bind_statements_excluding(
     }
     if !matches!(trigger, Some(TriggerKind::Nand(_))) {
         if let Some(nand) = &bind.nand {
-            emit_property_rule(&mut content, "fuchsia.BIND_NAND_CLASS", nand)?;
+            emit_property_rule(&mut content, "fuchsia.nand.CLASS", nand)?;
         }
     }
     if let Some(rules) = &bind.rules {
@@ -571,7 +571,7 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
         && is_single_bind_value(nand)
     {
         return Ok(Some(TriggerKind::Nand(format!(
-            "fuchsia.BIND_NAND_CLASS == {}",
+            "fuchsia.nand.CLASS == {}",
             format_bind_val(nand)?
         ))));
     }
@@ -1447,25 +1447,25 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         let bind: DmlBind = serde_json::from_value(serde_json::json!({
             "instance_id": 0,
             "id": "fuchsia.test.ID.PRIMARY",
-            "nand": "fuchsia.nand.BIND_NAND_CLASS.PARTMAP",
+            "nand": "fuchsia.nand.CLASS.PARTMAP",
         }))
         .unwrap();
         let content = generate_bind_file("shorthand_driver", &bind, &[], "2026").unwrap();
-        let expected = "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;\nfuchsia.ID == fuchsia.test.ID.PRIMARY;\nfuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.PARTMAP;\n";
+        let expected = "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;\nfuchsia.ID == fuchsia.test.ID.PRIMARY;\nfuchsia.nand.CLASS == fuchsia.nand.CLASS.PARTMAP;\n";
         assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
 
         let one_of_bind: DmlBind = serde_json::from_value(serde_json::json!({
             "one_of": [
                 { "instance_id": 0, "vid": [1, 2] },
                 { "id": "fuchsia.test.ID.PRIMARY" },
-                { "nand": "fuchsia.nand.BIND_NAND_CLASS.BBS" },
-                { "nand": ["fuchsia.nand.BIND_NAND_CLASS.FTL", "fuchsia.nand.BIND_NAND_CLASS.TEST"] },
+                { "nand": "fuchsia.nand.CLASS.BBS" },
+                { "nand": ["fuchsia.nand.CLASS.FTL", "fuchsia.nand.CLASS.TEST"] },
             ]
         }))
         .unwrap();
         let one_of_content =
             generate_bind_file("shorthand_one_of", &one_of_bind, &[], "2026").unwrap();
-        let expected_one_of = "if fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0 {\n    accept fuchsia.BIND_PLATFORM_DEV_VID {\n      1,\n      2,\n    }\n} else if fuchsia.ID == fuchsia.test.ID.PRIMARY {\n    true;\n} else if fuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.BBS {\n    true;\n} else {\n    accept fuchsia.BIND_NAND_CLASS {\n      fuchsia.nand.BIND_NAND_CLASS.FTL,\n      fuchsia.nand.BIND_NAND_CLASS.TEST,\n    }\n}\n";
+        let expected_one_of = "if fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0 {\n    accept fuchsia.BIND_PLATFORM_DEV_VID {\n      1,\n      2,\n    }\n} else if fuchsia.ID == fuchsia.test.ID.PRIMARY {\n    true;\n} else if fuchsia.nand.CLASS == fuchsia.nand.CLASS.BBS {\n    true;\n} else {\n    accept fuchsia.nand.CLASS {\n      fuchsia.nand.CLASS.FTL,\n      fuchsia.nand.CLASS.TEST,\n    }\n}\n";
         assert!(
             one_of_content.ends_with(expected_one_of),
             "Expected:\n{expected_one_of}\n\nGot:\n{one_of_content}"
@@ -1632,7 +1632,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             ("fuchsia.BIND_ACPI_BUS_TYPE", "acpi: { bus_type: ... }"),
             ("fuchsia.NAME", "node_name: ... (or match_name: true)"),
             ("fuchsia.ID", "id: ..."),
-            ("fuchsia.BIND_NAND_CLASS", "nand: ..."),
+            ("fuchsia.nand.CLASS", "nand: ..."),
         ];
 
         for (key, expected_shorthand) in cases {
@@ -1686,7 +1686,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
                 {
                     "vid": 1,
                     "one_of": [
-                        { "rules": { "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.FTL" } },
+                        { "rules": { "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.FTL" } },
                     ],
                 },
             ]

@@ -12,6 +12,7 @@ bind_library(
     category = "partner",
     visibility = [
         "//src/devices/block/drivers/ftl:__pkg__",
+        "//src/devices/nand/drivers/intel-spi-flash:__pkg__",
         "//src/devices/nand/drivers/nand:__pkg__",
         "//src/devices/nand/drivers/nandpart:__pkg__",
         "//src/devices/nand/drivers/ram-nand:__pkg__",

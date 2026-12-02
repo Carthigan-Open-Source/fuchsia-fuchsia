@@ -370,7 +370,7 @@
                 },
                 "nand": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "NAND class rule (fuchsia.BIND_NAND_CLASS)."
+                    "description": "NAND class rule (fuchsia.nand.CLASS)."
                 },
                 "one_of": {
                     "type": "array",

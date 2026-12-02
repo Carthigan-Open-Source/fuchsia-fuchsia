@@ -48,9 +48,6 @@ uint BIND_ACPI_ID;
 // Serial bind properties.
 uint BIND_SERIAL_CLASS;
 
-// NAND bind properties.
-uint BIND_NAND_CLASS;
-
 // SDIO bind properties.
 uint BIND_SDIO_VID;
 uint BIND_SDIO_PID;

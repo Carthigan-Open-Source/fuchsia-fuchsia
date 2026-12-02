@@ -217,7 +217,7 @@ zx::result<> NandPartDevice::Init(uint32_t copy_count,
   extra_partition_copy_count_ = copy_count;
   const std::vector<fuchsia_driver_framework::NodeProperty2> properties = {
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_nand::BIND_PROTOCOL_DEVICE),
-      fdf::MakeProperty2(bind_fuchsia::NAND_CLASS, nand_info_.nand_class),
+      fdf::MakeProperty2(bind_fuchsia_nand::CLASS, nand_info_.nand_class),
   };
   std::vector<uint8_t> metadata(sizeof(extra_partition_copy_count_));
   memcpy(metadata.data(), &extra_partition_copy_count_, sizeof(extra_partition_copy_count_));

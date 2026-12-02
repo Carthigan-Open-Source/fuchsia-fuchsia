@@ -347,7 +347,7 @@ zx::result<> NandDriver::Start(fdf::DriverContext context) {
   const std::array<fuchsia_driver_framework::NodeProperty2, 2> properties = {
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL,
                          static_cast<uint32_t>(bind_fuchsia_nand::BIND_PROTOCOL_DEVICE)),
-      fdf::MakeProperty2(bind_fuchsia::NAND_CLASS, NAND_CLASS_PARTMAP),
+      fdf::MakeProperty2(bind_fuchsia_nand::CLASS, bind_fuchsia_nand::CLASS_PARTMAP),
   };
 
   std::vector<fuchsia_driver_framework::Offer> offers = compat_server_.CreateOffers2();

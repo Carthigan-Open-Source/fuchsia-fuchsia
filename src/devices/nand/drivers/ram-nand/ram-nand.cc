@@ -237,7 +237,7 @@ zx::result<std::string> NandDevice::Init(
   const std::vector<fuchsia_driver_framework::NodeProperty2> properties = {
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL,
                          static_cast<uint32_t>(bind_fuchsia_nand::BIND_PROTOCOL_DEVICE)),
-      fdf::MakeProperty2(bind_fuchsia::NAND_CLASS, params_.nand_class),
+      fdf::MakeProperty2(bind_fuchsia_nand::CLASS, params_.nand_class),
   };
 
   zx::result child =

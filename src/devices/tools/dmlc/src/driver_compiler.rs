@@ -1710,7 +1710,7 @@ mod tests {
                             function: 1,
                         },
                         id: "fuchsia.test.ID.PRIMARY",
-                        nand: "fuchsia.nand.BIND_NAND_CLASS.PARTMAP",
+                        nand: "fuchsia.nand.CLASS.PARTMAP",
                     },
                 },
             ],
@@ -1744,7 +1744,7 @@ mod tests {
             "  fuchsia.BIND_SDIO_PID == fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458;\n",
             "  fuchsia.BIND_SDIO_FUNCTION == 1;\n",
             "  fuchsia.ID == fuchsia.test.ID.PRIMARY;\n",
-            "  fuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.PARTMAP;\n",
+            "  fuchsia.nand.CLASS == fuchsia.nand.CLASS.PARTMAP;\n",
             "}\n",
         );
         assert!(bind_content.contains(expected), "Expected:\n{expected}\n\nGot:\n{bind_content}");

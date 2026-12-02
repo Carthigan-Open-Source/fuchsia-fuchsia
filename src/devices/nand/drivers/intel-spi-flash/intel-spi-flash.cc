@@ -15,7 +15,7 @@
 
 #include <cstddef>
 
-#include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/nand/cpp/bind.h>
 #include <ddktl/device.h>
 #include <safemath/checked_math.h>
 
@@ -52,7 +52,8 @@ zx_status_t SpiFlashDevice::Bind() {
   io_thread_ = std::thread(&SpiFlashDevice::IoThread, this);
 
   zx_device_str_prop_t props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::NAND_CLASS, NAND_CLASS_INTEL_FLASH_DESCRIPTOR),
+      ddk::MakeStrProperty(bind_fuchsia_nand::CLASS,
+                           bind_fuchsia_nand::CLASS_INTEL_FLASH_DESCRIPTOR),
   };
   return DdkAdd(ddk::DeviceAddArgs("intel-spi-flash")
                     .set_inspect_vmo(inspect_.DuplicateVmo())

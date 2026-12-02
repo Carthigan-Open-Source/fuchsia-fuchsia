@@ -15,7 +15,7 @@
                 },
                 {
                     banjo: "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-                    nand: "fuchsia.nand.BIND_NAND_CLASS.BBS",
+                    nand: "fuchsia.nand.CLASS.BBS",
                 },
             ],
         },

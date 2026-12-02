@@ -614,12 +614,12 @@ fuchsia.BIND_SDIO_FUNCTION == 1;
 Additional high-frequency bind properties have first-class shorthands:
 
 * `id`: Emits `fuchsia.ID` (e.g. `id: 1`).
-* `nand`: Emits `fuchsia.BIND_NAND_CLASS` (e.g. `nand: "fuchsia.nand.BIND_NAND_CLASS.PARTMAP"`).
+* `nand`: Emits `fuchsia.nand.CLASS` (e.g. `nand: "fuchsia.nand.CLASS.PARTMAP"`).
 
 ```json5
 bind: {
   id: 1,
-  nand: "fuchsia.nand.BIND_NAND_CLASS.PARTMAP"
+  nand: "fuchsia.nand.CLASS.PARTMAP"
 }
 ```
 
@@ -627,7 +627,7 @@ Generated bind rules:
 
 ```bind
 fuchsia.ID == 1;
-fuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.PARTMAP;
+fuchsia.nand.CLASS == fuchsia.nand.CLASS.PARTMAP;
 ```
 
 ---
@@ -803,7 +803,7 @@ Supported trigger properties in `one_of` include:
 * `pci.vid`, `pci.did`, `pci.class`
 * `usb.vid`, `usb.pid`, `usb.class`
 * `sdio.vid`, `sdio.pid`, `sdio.function`
-* `id` (`fuchsia.ID`) and `nand` (`fuchsia.BIND_NAND_CLASS`)
+* `id` (`fuchsia.ID`) and `nand` (`fuchsia.nand.CLASS`)
 * Custom `rules` keys without a first-class shorthand (e.g. `fuchsia.BIND_AUTOBIND`)
 
 An alternative inside `one_of` may itself contain a nested `one_of` to emit a nested conditional inside that branch:

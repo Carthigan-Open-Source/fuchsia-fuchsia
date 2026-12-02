@@ -5,7 +5,7 @@
         "device": {
             "fuchsia.BIND_AUTOBIND": "1",
             "fuchsia.BIND_PROTOCOL": "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.BBS"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.BBS"
         }
     },
     {
@@ -14,7 +14,7 @@
         "device": {
             "fuchsia.BIND_AUTOBIND": "0",
             "fuchsia.BIND_PROTOCOL": "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.BBS"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.BBS"
         }
     },
     {
@@ -23,7 +23,7 @@
         "device": {
             "fuchsia.BIND_AUTOBIND": "1",
             "fuchsia.BIND_PROTOCOL": "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.TEST"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.TEST"
         }
     },
     {
@@ -32,7 +32,7 @@
         "device": {
             "fuchsia.BIND_AUTOBIND": "0",
             "fuchsia.BIND_PROTOCOL": "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.TEST"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.TEST"
         }
     },
     {
@@ -57,7 +57,7 @@
         "device": {
             "fuchsia.BIND_AUTOBIND": "1",
             "fuchsia.BIND_PROTOCOL": "fuchsia.bluetooth.BIND_PROTOCOL.DEVICE",
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.BBS"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.BBS"
         }
     },
     {
@@ -66,7 +66,7 @@
         "device": {
             "fuchsia.BIND_AUTOBIND": "0",
             "fuchsia.BIND_PROTOCOL": "fuchsia.bluetooth.BIND_PROTOCOL.DEVICE",
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.BBS"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.BBS"
         }
     },
     {
@@ -74,7 +74,7 @@
         "expected": "abort",
         "device": {
             "fuchsia.BIND_AUTOBIND": "1",
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.BBS"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.BBS"
         }
     },
     {
@@ -82,7 +82,7 @@
         "expected": "abort",
         "device": {
             "fuchsia.BIND_AUTOBIND": "0",
-            "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.BBS"
+            "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.BBS"
         }
     }
 ]

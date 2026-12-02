@@ -60,8 +60,6 @@ static const char ACPI_ID[] = "fuchsia.BIND_ACPI_ID";
 
 static const char SERIAL_CLASS[] = "fuchsia.BIND_SERIAL_CLASS";
 
-static const char NAND_CLASS[] = "fuchsia.BIND_NAND_CLASS";
-
 static const char SDIO_VID[] = "fuchsia.BIND_SDIO_VID";
 
 static const char SDIO_PID[] = "fuchsia.BIND_SDIO_PID";
