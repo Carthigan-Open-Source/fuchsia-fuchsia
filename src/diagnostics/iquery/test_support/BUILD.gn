@@ -39,11 +39,9 @@ rustc_library("iquery_test_support") {
     "//src/developer/ffx/lib/testing/*",
     "//src/diagnostics/iquery/*",
   ]
-  deps = [
-    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+  deps = []
+  deps += [
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust_fdomain",
-    "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
     "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust_fdomain",
     "//sdk/rust/zx-status",
     "//src/lib/fdomain/client",
@@ -53,4 +51,15 @@ rustc_library("iquery_test_support") {
     "//third_party/rust_crates:byteorder",
     "//third_party/rust_crates:futures",
   ]
+  if (is_fuchsia) {
+    deps += [
+      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+      "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
+    ]
+  } else {
+    deps += [
+      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_common",
+    ]
+  }
 }

@@ -7,12 +7,15 @@ use fdomain_client::AsHandleRef;
 use fdomain_client::fidl::{RequestStream as FRequestStream, ServerEnd as FServerEnd};
 use fdomain_fuchsia_io as fio_f;
 use fdomain_fuchsia_sys2 as fsys2_f;
+#[cfg(target_os = "fuchsia")]
 use fidl::endpoints::{ServerEnd, create_endpoints, create_proxy};
 use fidl_fuchsia_component_decl::{
     Capability, Component, Dictionary, Expose, ExposeDictionary, ExposeProtocol, ParentRef,
     Protocol, Ref, SelfRef,
 };
+#[cfg(target_os = "fuchsia")]
 use fidl_fuchsia_io as fio;
+#[cfg(target_os = "fuchsia")]
 use fidl_fuchsia_sys2 as fsys2;
 use futures::{StreamExt, TryStreamExt};
 use moniker::Moniker;
@@ -133,6 +136,7 @@ impl MockRealmQueryBuilderInner {
         }
     }
 
+    #[cfg(target_os = "fuchsia")]
     pub fn serve_exposed_dir(&self, server_end: ServerEnd<fio::DirectoryMarker>, path: &str) {
         let mut mock_dir_top = MockDir::new("expose".to_owned());
         let mut mock_accessors = MockDir::new("diagnostics-accessors".to_owned());
@@ -165,6 +169,20 @@ impl MockRealmQueryBuilderInner {
         }
     }
 
+    fn to_instance_f(&self) -> fsys2_f::Instance {
+        fsys2_f::Instance {
+            moniker: Some(self.moniker.to_string()),
+            url: Some("".to_owned()),
+            instance_id: None,
+            resolved_info: Some(fsys2_f::ResolvedInfo {
+                resolved_url: Some("".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(target_os = "fuchsia")]
     fn to_instance(&self) -> fsys2::Instance {
         fsys2::Instance {
             moniker: Some(self.moniker.to_string()),
@@ -342,7 +360,7 @@ impl MockRealmQuery {
                 fsys2_f::RealmQueryRequest::GetInstance { moniker, responder } => {
                     let query_moniker = Moniker::from_str(moniker.as_str()).unwrap();
                     let res = self.mapping.get(&query_moniker.to_string()).unwrap();
-                    responder.send(Ok(&res.to_instance())).unwrap();
+                    responder.send(Ok(&res.to_instance_f())).unwrap();
                 }
                 fsys2_f::RealmQueryRequest::OpenDirectory {
                     moniker,
@@ -387,7 +405,7 @@ impl MockRealmQuery {
                 }
                 fsys2_f::RealmQueryRequest::GetAllInstances { responder } => {
                     let instances: Vec<fsys2_f::Instance> =
-                        self.mapping.values().map(|m| m.to_instance()).collect();
+                        self.mapping.values().map(|m| m.to_instance_f()).collect();
 
                     let (client_end, server_end) =
                         client.create_endpoints::<fsys2_f::InstanceIteratorMarker>();
@@ -411,6 +429,7 @@ impl MockRealmQuery {
     }
 
     /// Serves the `RealmQuery` interface asynchronously and runs until the program terminates.
+    #[cfg(target_os = "fuchsia")]
     pub async fn serve(self: Rc<Self>, object: ServerEnd<fsys2::RealmQueryMarker>) {
         let mut stream = object.into_stream();
         while let Ok(Some(request)) = stream.try_next().await {
@@ -487,6 +506,7 @@ impl MockRealmQuery {
     /// Serves the `RealmQuery` interface asynchronously and runs until the program terminates.
     /// Then, instead of needing the client to discover the protocol, return the proxy for futher
     /// test use.
+    #[cfg(target_os = "fuchsia")]
     pub async fn get_proxy(self: Rc<Self>) -> fsys2::RealmQueryProxy {
         let (proxy, server_end) = create_proxy::<fsys2::RealmQueryMarker>();
         fuchsia_async::Task::local(async move { self.serve(server_end).await }).detach();
@@ -496,6 +516,7 @@ impl MockRealmQuery {
 
 // Mock directory structure.
 pub trait Entry {
+    #[cfg(target_os = "fuchsia")]
     fn open(self: Rc<Self>, path: &str, object: fidl::Channel);
     fn open_f(self: Rc<Self>, path: &str, object: fdomain_client::Channel);
     fn encode(&self, buf: &mut Vec<u8>);
@@ -555,6 +576,7 @@ impl MockDir {
         }
     }
 
+    #[cfg(target_os = "fuchsia")]
     async fn serve(self: Rc<Self>, object: ServerEnd<fio::DirectoryMarker>) {
         let mut stream = object.into_stream();
         while let Ok(Some(request)) = stream.try_next().await {
@@ -596,6 +618,7 @@ fn encode_entries(subdirs: &HashMap<String, Rc<dyn Entry>>) -> Vec<u8> {
 }
 
 impl Entry for MockDir {
+    #[cfg(target_os = "fuchsia")]
     fn open(self: Rc<Self>, path: &str, object: fidl::Channel) {
         let path = Path::new(path);
         let mut path_iter = path.iter();
@@ -648,9 +671,9 @@ impl Entry for MockDir {
     }
 
     fn encode(&self, buf: &mut Vec<u8>) {
-        buf.write_u64::<LittleEndian>(fio::INO_UNKNOWN).expect("writing mockdir ino to work");
+        buf.write_u64::<LittleEndian>(fio_f::INO_UNKNOWN).expect("writing mockdir ino to work");
         buf.write_u8(self.name.len() as u8).expect("writing mockdir size to work");
-        buf.write_u8(fio::DirentType::Directory.into_primitive())
+        buf.write_u8(fio_f::DirentType::Directory.into_primitive())
             .expect("writing mockdir type to work");
         buf.write_all(self.name.as_ref()).expect("writing mockdir name to work");
     }
@@ -674,6 +697,7 @@ impl MockFile {
 }
 
 impl Entry for MockFile {
+    #[cfg(target_os = "fuchsia")]
     fn open(self: Rc<Self>, _path: &str, _object: fidl::Channel) {
         unimplemented!();
     }
@@ -683,9 +707,9 @@ impl Entry for MockFile {
     }
 
     fn encode(&self, buf: &mut Vec<u8>) {
-        buf.write_u64::<LittleEndian>(fio::INO_UNKNOWN).expect("writing mockdir ino to work");
+        buf.write_u64::<LittleEndian>(fio_f::INO_UNKNOWN).expect("writing mockdir ino to work");
         buf.write_u8(self.name.len() as u8).expect("writing mockdir size to work");
-        buf.write_u8(fio::DirentType::Service.into_primitive())
+        buf.write_u8(fio_f::DirentType::Service.into_primitive())
             .expect("writing mockdir type to work");
         buf.write_all(self.name.as_ref()).expect("writing mockdir name to work");
     }
