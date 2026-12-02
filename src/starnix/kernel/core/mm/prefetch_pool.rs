@@ -5,12 +5,12 @@
 use crate::mm::memory::MemoryObject;
 use crate::task::ThreadLockupDetector;
 use crate::task::dynamic_thread_spawner::{DynamicThreadSpawner, SpawnRequestBuilder};
+use fuchsia_sync::oneshot::{self, Receiver};
 use starnix_logging::log_debug;
 use starnix_sync::{CondVar, LockDepMutex, PrefetchQueueStateLock, PrefetchWorkerReceiversLock};
 use static_assertions::const_assert;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, sync_channel};
 
 /// Default maximum number of bytes of requests waiting in the queue at a time (100 MiB).
 const DEFAULT_PREFETCH_QUEUE_MAX_BYTES: u64 = 100 * 1024 * 1024;
@@ -103,7 +103,7 @@ fn worker_loop(queue: &Arc<PrefetchQueue>) {
 /// requests are optional, and often time sensitive.
 pub struct PrefetchThreadPool {
     queue: Arc<PrefetchQueue>,
-    worker_receivers: LockDepMutex<Vec<Receiver<()>>, PrefetchWorkerReceiversLock>,
+    worker_receivers: LockDepMutex<Vec<Receiver<'static, ()>>, PrefetchWorkerReceiversLock>,
 }
 
 impl PrefetchThreadPool {
@@ -115,10 +115,11 @@ impl PrefetchThreadPool {
         let mut worker_receivers = Vec::with_capacity(WORKER_THREAD_COUNT);
         for _ in 0..WORKER_THREAD_COUNT {
             let queue_clone = queue.clone();
-            let (sender, receiver) = sync_channel(1);
+            let (sender, receiver) = oneshot::channel();
             let req = SpawnRequestBuilder::new()
                 .with_debug_name("kthread-prefetch")
                 .with_sync_closure(move |_current_task| {
+                    let sender = sender.claim();
                     worker_loop(&queue_clone);
                     let _ = sender.send(());
                 })

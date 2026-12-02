@@ -150,14 +150,17 @@ where
     pub fn build_with_sync_result(self) -> (impl FnOnce() -> Result<T, Errno>, SpawnRequest) {
         let Self { role, closure_kind, debug_name } = self;
         let closure = closure_kind;
-        let (sender, receiver) = sync_channel::<T>(0);
+        let (sender, receiver) = fuchsia_sync::oneshot::channel::<T>();
         let result_fn = move || {
             receiver.recv().map_err(|err| errno!(EINTR, format!("while receiving: {err:?}")))
         };
-        let closure = maybe_apply_role(role, closure);
+        let closure = maybe_apply_role(role, move |current_task| {
+            let sender = sender.claim();
+            let _ = sender.send(closure(current_task));
+        });
         let closure = Box::new(move |current_task: &CurrentTask| {
             fuchsia_trace::duration!(CATEGORY_STARNIX, debug_name);
-            let _ = sender.send(closure(current_task));
+            closure(current_task);
         });
         (result_fn, SpawnRequest { closure, debug_name })
     }
@@ -324,11 +327,13 @@ impl DynamicThreadSpawner {
         }
 
         // A new thread must be created. It needs to be done from the persistent thread.
-        let (sender, receiver) = sync_channel::<RunningThread>(0);
+        let mut channel = std::pin::pin!(fuchsia_sync::oneshot::Oneshot::<RunningThread>::new());
+        let (sender, receiver) = channel.as_mut().split();
         let dispatch_function: BoxedClosure = Box::new({
             let state = self.state.clone();
             let system_task = self.system_task.clone();
             move |_| {
+                let sender = sender.claim();
                 sender
                     .send(RunningThread::new(
                         state,

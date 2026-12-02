@@ -176,7 +176,13 @@ trait Work: Send + 'static {
     async fn run(self: Box<Self>, current_task: &CurrentTask, file: &FileHandle);
 }
 
-struct EitherSender<R>(Either<futures::channel::oneshot::Sender<R>, std::sync::mpsc::Sender<R>>);
+struct EitherSender<R>(
+    Either<futures::channel::oneshot::Sender<R>, fuchsia_sync::oneshot::Sender<R>>,
+);
+
+struct EitherClaimedSender<R>(
+    Either<futures::channel::oneshot::Sender<R>, fuchsia_sync::oneshot::ClaimedSender<R>>,
+);
 
 impl<R> From<futures::channel::oneshot::Sender<R>> for EitherSender<R> {
     fn from(v: futures::channel::oneshot::Sender<R>) -> Self {
@@ -184,14 +190,23 @@ impl<R> From<futures::channel::oneshot::Sender<R>> for EitherSender<R> {
     }
 }
 
-impl<R> From<std::sync::mpsc::Sender<R>> for EitherSender<R> {
-    fn from(v: std::sync::mpsc::Sender<R>) -> Self {
+impl<R> From<fuchsia_sync::oneshot::Sender<R>> for EitherSender<R> {
+    fn from(v: fuchsia_sync::oneshot::Sender<R>) -> Self {
         Self(Either::Right(v))
     }
 }
 
 impl<R> EitherSender<R> {
-    async fn send(self, r: R) {
+    fn claim(self) -> EitherClaimedSender<R> {
+        match self.0 {
+            Either::Left(s) => EitherClaimedSender(Either::Left(s)),
+            Either::Right(s) => EitherClaimedSender(Either::Right(s.claim())),
+        }
+    }
+}
+
+impl<R> EitherClaimedSender<R> {
+    fn send(self, r: R) {
         match self.0 {
             Either::Left(s) => {
                 let _ = s.send(r);
@@ -219,9 +234,10 @@ where
     F: AsyncFnOnce(&CurrentTask, &FileHandle) -> R + Send + 'static,
 {
     async fn run(self: Box<Self>, current_task: &CurrentTask, file: &FileHandle) {
+        let sender = self.sender.claim();
         let f: F = self.f;
         let r = f(current_task, file).await;
-        self.sender.send(r).await;
+        sender.send(r);
     }
 }
 
@@ -346,7 +362,8 @@ impl StarnixNodeConnection {
         F: AsyncFnOnce(&CurrentTask, &FileHandle) -> Result<R, E> + Send + 'static,
         Errno: From<E>,
     {
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut channel = std::pin::pin!(fuchsia_sync::oneshot::Oneshot::new());
+        let (sender, receiver) = channel.as_mut().split();
         self.work_sender
             .unbounded_send(Box::new(WorkWrapper { f, sender: sender.into() }))
             .map_err(|_| errno!(EIO))?;

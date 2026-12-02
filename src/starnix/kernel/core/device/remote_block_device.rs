@@ -90,11 +90,13 @@ pub struct SyncBlockClient {
 
 impl SyncBlockClient {
     fn new(kthreads: &KernelThreads, block: ClientEnd<BlockMarker>) -> Result<Arc<Self>, Errno> {
-        let (init_tx, init_rx) = std::sync::mpsc::channel();
+        let mut init_channel = std::pin::pin!(fuchsia_sync::oneshot::Oneshot::new());
+        let (init_tx, init_rx) = init_channel.as_mut().split();
         let (terminate_tx, terminate_rx) = oneshot::channel();
 
         // Spawn a thread to run the executor.
         let closure = move |_: &CurrentTask| async move {
+            let init_tx = init_tx.claim();
             let proxy = block.into_proxy();
             match RemoteBlockClient::new(proxy).await {
                 Ok(client) => {

@@ -5,13 +5,14 @@
 use crate::execution::loop_entry::enter_syscall_loop;
 use crate::task::{CurrentTask, DelayedReleaser, ExitStatus, TaskBuilder, ZirconThread};
 use anyhow::Error;
+use fuchsia_sync::oneshot::{self, Oneshot, Receiver};
 use starnix_logging::{log_error, log_warn};
 use starnix_sync::{ExecutorVmarManagerLock, LockDepMutex};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::{errno, error};
 use std::os::unix::thread::JoinHandleExt;
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::JoinHandle;
 use thread_create_vmars::{GrowableVmars, ThreadCreateVmars};
 
@@ -43,18 +44,22 @@ where
     R: Send + Sync + 'static,
     G: FnOnce(Result<ExitStatus, Error>) + Send + Sync + 'static,
 {
-    let (sender, receiver) = sync_channel::<Result<R, Errno>>(1);
+    let mut channel = pin!(Oneshot::<Result<R, Errno>>::new());
+    let (sender, receiver) = channel.as_mut().split();
     execute_task(
         task_builder,
-        move |current_task| match pre_run(current_task) {
-            Err(errno) => {
-                let _ = sender.send(Err(errno.clone()));
-                Err(errno)
+        move |current_task| {
+            let sender = sender.claim();
+            match pre_run(current_task) {
+                Err(errno) => {
+                    let _ = sender.send(Err(errno.clone()));
+                    Err(errno)
+                }
+                Ok(value) => sender.send(Ok(value)).map_err(|error| {
+                    log_error!("Unable to send `pre_run` result: {error:?}");
+                    errno!(EINVAL)
+                }),
             }
-            Ok(value) => sender.send(Ok(value)).map_err(|error| {
-                log_error!("Unable to send `pre_run` result: {error:?}");
-                errno!(EINVAL)
-            }),
         },
         task_complete,
     )?;
@@ -117,7 +122,7 @@ where
 
     // Spawn the process' thread. Note, the thread ends up executing in the process referred to by
     // `process_handle`.
-    let (mut sender, receiver) = sync_channel::<(TaskBuilder, F, G)>(1);
+    let (mut sender, receiver) = oneshot::channel::<(TaskBuilder, F, G)>();
     let mut result = spawn_user_thread(receiver);
     if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) {
         // One of the current VMARs is full. Probe for VMARs with free space and retry once.
@@ -134,7 +139,7 @@ where
         // SAFETY: See above.
         unsafe { thrd_set_zx_create_handles(handles) };
         let receiver;
-        (sender, receiver) = sync_channel(1);
+        (sender, receiver) = oneshot::channel();
         result = spawn_user_thread(receiver);
     }
     let join_handle = match result {
@@ -148,6 +153,7 @@ where
             }
         }
     };
+    let sender = sender.claim();
     // Drop the VMAR manager lock immediately after thread creation completes to avoid holding
     // the mutex across post-spawn operations (like setting thread roles and handle duplication).
     // Local ownership of `task_builder` guarantees that the task and its VMAR remain valid
@@ -196,7 +202,7 @@ where
 /// Spawns the thread that runs a user task. The `TaskBuilder` and callbacks are sent over
 /// `receiver` only after the spawn succeeds, so a failed spawn can be retried.
 fn spawn_user_thread<F, G>(
-    receiver: Receiver<(TaskBuilder, F, G)>,
+    receiver: Receiver<'static, (TaskBuilder, F, G)>,
 ) -> std::io::Result<JoinHandle<()>>
 where
     F: FnOnce(&mut CurrentTask) -> Result<(), Errno> + Send + Sync + 'static,
@@ -211,10 +217,6 @@ where
         let (task_builder, pre_run, task_complete) =
             receiver.recv().expect("caller should always send task builder before disconnecting");
         let mut current_task: CurrentTask = task_builder.into();
-
-        // We don't need the receiver anymore. If we don't drop the receiver now, we'll keep it
-        // allocated for the lifetime of the thread.
-        std::mem::drop(receiver);
 
         let pre_run_result = { pre_run(&mut current_task) };
         if pre_run_result.is_err() {
