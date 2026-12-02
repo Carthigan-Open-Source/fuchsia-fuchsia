@@ -73,8 +73,10 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
 when required, or minor string-literal additions/removals in existing lists in `.bzl`/`.gni` files
 outside `//build/`, which are routed to a designated Bazel reviewer with an unresolvable CL
 comment). Planter must NEVER modify `//zircon/vdso/**` or `//build/**` (except
-`//build/beads/**` and removing allowlist entries from
-`build/bazel/rules/rust/generate_unit_tests.bzl`), and must NEVER add or modify macros or rules in
+`//build/beads/**`, removing allowlist entries from
+`build/bazel/rules/rust/generate_unit_tests.bzl`, and adding `.build_id` entries to the Bazel shared
+library entries of `//build:non_hermetic_deps` in `build/BUILD.gn` for imported IDK shared
+libraries), and must NEVER add or modify macros or rules in
 `.bzl` or `.gni` files. Note that needing to modify `//build/config/**` should be rare and Planter
 does not handle it well, which can lead to lots of dispute comments; if a human tells Planter to
 continue, `//build/config/**` changes must be separated into a separate CL and not treated as a
@@ -95,8 +97,8 @@ use `570694755` for general Bazel migration tech debt) and leave dead code unmig
 `summary`). Carry target comments into `BUILD.bazel`, dropping or rewriting ones about GN-only
 mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-sync comments with
 `LINT.IfChange`. Never evade a shac or check finding by rewriting the flagged string (e.g.
-`"%s/..." % "prebuilt"`); if a target requires changes under `//build/` (such as
-`build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_needed: true` and
+`"%s/..." % "prebuilt"`); if a target requires other changes under `//build/` than the exceptions
+above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_needed: true` and
 `macro_handoff_markdown`.
 
 ## Target & Language Recipes
@@ -122,6 +124,17 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   standalone `dlopen()` test `.so` fixtures), system libraries to `fx_cc_shared_library_zx`, and
   drivers to `cc_driver` (or `deprecated_do_not_use_legacy_dfv1_cc_driver` for allowlisted
   `legacy = true` DFv1 drivers; see §5).
+- **Import migrated IDK shared libraries into GN**: an `idk_cc_shared_library{,_zx}` ships in both
+  GN- and Bazel-built packages unless GN uses the Bazel build (see
+  `//build/bazel/bazel_shared_library.gni`). Annotate the macro with
+  `# @bazel2gn:raw_attribute:bazel_target = ":<name>_gn_outputs"`, below a plain comment saying
+  that GN uses the Bazel-built library (in a hand-written `BUILD.gn`, set `bazel_target` on the GN
+  target instead), and add `"//<dir>:<name>.build_id"` to the sorted Bazel shared library entries
+  of `//build:non_hermetic_deps` in `build/BUILD.gn` (an allowed `//build/` edit). Only import if
+  `llvm-readelf -d` shows that the Bazel library needs nothing but `libc.so`, `libzircon.so`, and
+  libraries in its `deps` (GN `public_deps`), since the import doesn't package private deps;
+  otherwise leave it GN-built and say why in the commit message. `fx_cc_shared_library` can't be
+  imported yet (`bazel2gn` has no support for it): leave it GN-built.
 - **Platform constraints**: Only `if (is_fuchsia)`/`assert(is_fuchsia)` targets, packaged device
   `rustc_test`s, or unguarded Zircon/FIDL headers (comment why) set
   `target_compatible_with = ["@platforms//os:fuchsia"]` (never unguarded dual-built libs/binaries).

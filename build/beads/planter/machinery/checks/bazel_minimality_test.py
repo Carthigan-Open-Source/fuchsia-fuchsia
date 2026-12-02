@@ -5184,6 +5184,181 @@ class BazelMinimalityScopeAndMacroTest(unittest.TestCase):
                 [(gen_rel, "bazel_rules_modification_forbidden")],
             )
 
+    def _non_hermetic_deps_build_gn(
+        self, entries: list[str], extra: str = "", raw_list: str | None = None
+    ) -> str:
+        """Returns a build/BUILD.gn with the given Bazel shared library entries.
+
+        `raw_list`, if set, replaces the generated `visibility += [ ... ]` list.
+        """
+        if raw_list is not None:
+            entry_list = raw_list
+        elif len(entries) == 1:
+            entry_list = f'  visibility += [ "{entries[0]}" ]\n'
+        else:
+            entry_list = (
+                "  visibility += [\n"
+                + "".join(f'    "{e}",\n' for e in entries)
+                + "  ]\n"
+            )
+        return (
+            HEADER
+            + 'group("non_hermetic_deps") {\n'
+            + '  visibility = [ "//vendor/*" ]\n'
+            + extra
+            + "\n"
+            + "  # TODO(https://fxbug.dev/42060773): Hermetic deps checking is disabled on\n"
+            + "  # build_id_entry, which is used by bazel_shared_library_import() for\n"
+            + "  # Bazel-built shared libraries (see //build/bazel/bazel_shared_library.gni).\n"
+            + entry_list
+            + "}\n"
+        )
+
+    def _non_hermetic_deps_findings(
+        self, edited: str, base_txt: str | None = None
+    ) -> list[tuple[str, str]]:
+        rel = "build/BUILD.gn"
+        if base_txt is None:
+            base_txt = self._non_hermetic_deps_build_gn(
+                ["//sdk/lib/fdio:fdio.build_id"]
+            )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(tmpdir, {rel: base_txt})
+            with open(os.path.join(tmpdir, rel), "w", encoding="utf-8") as f:
+                f.write(edited)
+            _git(tmpdir, "add", ".")
+            _git(tmpdir, "commit", "-q", "-m", "[bazel_migration] edit")
+            findings = _run_minimality(tmpdir, base, "src/foo", [rel])
+            return [(f["file"], f["category"]) for f in findings]
+
+    def test_non_hermetic_deps_build_id_addition_allowed(self):
+        self.assertEqual(
+            self._non_hermetic_deps_findings(
+                self._non_hermetic_deps_build_gn(
+                    [
+                        "//sdk/lib/fdio:fdio.build_id",
+                        "//src/foo:foo.build_id",
+                    ]
+                )
+            ),
+            [],
+        )
+
+    def test_non_hermetic_deps_build_id_removal_forbidden(self):
+        self.assertEqual(
+            self._non_hermetic_deps_findings(
+                self._non_hermetic_deps_build_gn(["//src/foo:foo.build_id"])
+            ),
+            [("build/BUILD.gn", "build_directory_modification_forbidden")],
+        )
+
+    def test_non_hermetic_deps_non_build_id_addition_forbidden(self):
+        self.assertEqual(
+            self._non_hermetic_deps_findings(
+                self._non_hermetic_deps_build_gn(
+                    ["//sdk/lib/fdio:fdio.build_id", "//src/foo:*"]
+                )
+            ),
+            [("build/BUILD.gn", "build_directory_modification_forbidden")],
+        )
+
+    def test_non_hermetic_deps_other_edits_forbidden(self):
+        self.assertEqual(
+            self._non_hermetic_deps_findings(
+                self._non_hermetic_deps_build_gn(
+                    [
+                        "//sdk/lib/fdio:fdio.build_id",
+                        "//src/foo:foo.build_id",
+                    ],
+                    extra='  visibility += [ "//src/foo:*" ]\n',
+                )
+            ),
+            [("build/BUILD.gn", "build_directory_modification_forbidden")],
+        )
+
+    def test_non_hermetic_deps_out_of_scope_addition_forbidden(self):
+        # The change is scoped to src/foo, so it can't exempt src/bar.
+        self.assertEqual(
+            self._non_hermetic_deps_findings(
+                self._non_hermetic_deps_build_gn(
+                    [
+                        "//sdk/lib/fdio:fdio.build_id",
+                        "//src/bar:bar.build_id",
+                    ]
+                )
+            ),
+            [("build/BUILD.gn", "build_directory_modification_forbidden")],
+        )
+
+    def test_non_hermetic_deps_empty_path_segment_forbidden(self):
+        self.assertEqual(
+            self._non_hermetic_deps_findings(
+                self._non_hermetic_deps_build_gn(
+                    [
+                        "//sdk/lib/fdio:fdio.build_id",
+                        "//src//foo:foo.build_id",
+                    ]
+                )
+            ),
+            [("build/BUILD.gn", "build_directory_modification_forbidden")],
+        )
+
+    def test_non_hermetic_deps_commented_out_entry_forbidden(self):
+        # Commenting out an entry removes it, even though it is still quoted.
+        self.assertEqual(
+            self._non_hermetic_deps_findings(
+                self._non_hermetic_deps_build_gn(
+                    [],
+                    raw_list=(
+                        "  visibility += [\n"
+                        '    # "//sdk/lib/fdio:fdio.build_id",\n'
+                        '    "//src/foo:foo.build_id",\n'
+                        "  ]\n"
+                    ),
+                )
+            ),
+            [("build/BUILD.gn", "build_directory_modification_forbidden")],
+        )
+
+    def test_non_hermetic_deps_comment_with_bracket_allowed(self):
+        # A `]` in a comment must not end the list early, which would make a
+        # valid addition after the comment look like an edit outside the list.
+        def build_gn(entries: list[str]) -> str:
+            return self._non_hermetic_deps_build_gn(
+                [],
+                raw_list=(
+                    "  visibility += [\n"
+                    '    "//sdk/lib/fdio:fdio.build_id",\n'
+                    "    # See [link]\n"
+                    + "".join(f'    "{e}",\n' for e in entries)
+                    + "  ]\n"
+                ),
+            )
+
+        self.assertEqual(
+            self._non_hermetic_deps_findings(
+                build_gn(["//src/foo:foo.build_id"]), base_txt=build_gn([])
+            ),
+            [],
+        )
+
+    def test_non_hermetic_deps_unquoted_entry_forbidden(self):
+        self.assertEqual(
+            self._non_hermetic_deps_findings(
+                self._non_hermetic_deps_build_gn(
+                    [],
+                    raw_list=(
+                        "  visibility += [\n"
+                        '    "//sdk/lib/fdio:fdio.build_id",\n'
+                        '    "//src/foo:foo.build_id",\n'
+                        "    host_toolchain,\n"
+                        "  ]\n"
+                    ),
+                )
+            ),
+            [("build/BUILD.gn", "build_directory_modification_forbidden")],
+        )
+
     def test_macro_and_rule_modifications_forbidden(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             base = _init_repo(

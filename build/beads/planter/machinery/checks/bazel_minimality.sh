@@ -153,6 +153,17 @@ ALLOWED_BAZEL_RULES_ALLOWLIST_FILES = (
     "build/bazel/rules/rust/generate_unit_tests.bzl",
 )
 
+# IMPORTANT: Agents must NEVER modify these values. Changes require explicit
+# human review and approval.
+# The only allowed change to NON_HERMETIC_DEPS_FILE is adding the `.build_id`
+# target of an IDK shared library that GN imports from Bazel to the visibility
+# list that follows NON_HERMETIC_DEPS_BAZEL_SHLIB_MARKER. See
+# //build/bazel/bazel_shared_library.gni.
+NON_HERMETIC_DEPS_FILE = "build/BUILD.gn"
+NON_HERMETIC_DEPS_BAZEL_SHLIB_MARKER = (
+    "# Bazel-built shared libraries (see //build/bazel/bazel_shared_library.gni)."
+)
+
 SHARED_BAZEL_RULE_PREFIXES = (
     "build/bazel/rules/",
     "build/bazel/aspects/",
@@ -1503,6 +1514,121 @@ def is_allowed_bazel_rules_allowlist_removal(norm: str) -> bool:
     return True
 
 
+def _split_bazel_shlib_build_id_list(txt: str):
+    """Splits out the Bazel shared library `.build_id` list of build/BUILD.gn.
+
+    Returns `(rest, entries, comments)`, where `rest` is `txt` without the
+    `visibility += [ ... ]` list that follows
+    NON_HERMETIC_DEPS_BAZEL_SHLIB_MARKER, `entries` are the strings in that
+    list, and `comments` are the `#` comments inside it. Returns None if the
+    list can't be found, or if it contains anything other than comma-separated
+    string literals and comments.
+    """
+    marker = txt.find(NON_HERMETIC_DEPS_BAZEL_SHLIB_MARKER)
+    if marker < 0:
+        return None
+    opening = "visibility += ["
+    start = txt.find(opening, marker)
+    if start < 0:
+        return None
+    # Scan the list, skipping `#` comments (which may contain `]` or quotes),
+    # up to the closing `]` that is not in a string or a comment.
+    body = []
+    comments = []
+    in_string = False
+    end = None
+    i = start + len(opening)
+    while i < len(txt):
+        c = txt[i]
+        if in_string:
+            if c == "\n":
+                return None
+            if c == '"':
+                in_string = False
+            body.append(c)
+        elif c == '"':
+            in_string = True
+            body.append(c)
+        elif c == "#":
+            line_end = txt.find("\n", i)
+            if line_end < 0:
+                line_end = len(txt)
+            comments.append(txt[i:line_end].strip())
+            i = line_end
+            continue
+        elif c == "]":
+            end = i
+            break
+        else:
+            body.append(c)
+        i += 1
+    if end is None:
+        return None
+    body_txt = "".join(body)
+    if not re.fullmatch(r'\s*(?:"[^"\n]*"\s*,\s*)*(?:"[^"\n]*"\s*,?\s*)?', body_txt):
+        return None
+    entries = re.findall(r'"([^"\n]*)"', body_txt)
+    return txt[:start] + txt[end + 1 :], entries, comments
+
+
+def _is_valid_build_id_label(entry: str) -> bool:
+    """Whether `entry` is a `//<pkg>:<name>.build_id` label with a valid path."""
+    m = re.fullmatch(r"//([^:]+):([A-Za-z0-9_.+-]+)\.build_id", entry)
+    if not m:
+        return False
+    segments = m.group(1).split("/")
+    return all(
+        re.fullmatch(r"[A-Za-z0-9_.+-]+", seg) and seg not in (".", "..")
+        for seg in segments
+    )
+
+
+def _is_build_id_label_in_scope(entry: str) -> bool:
+    """Whether the package of `entry` is a target directory or has a changed build file."""
+    pkg = entry[2:].split(":", 1)[0]
+    if pkg in target_dirs:
+        return True
+    return any(
+        os.path.dirname(p.strip("/")) == pkg
+        and os.path.basename(p) in ("BUILD.gn", "BUILD.bazel")
+        for p in changed
+    )
+
+
+def is_allowed_non_hermetic_build_id_addition(norm: str) -> bool:
+    """Only adding Bazel shared library `.build_id` entries to build/BUILD.gn is allowed.
+
+    The rest of the file, including any comments inside the list, must be
+    unchanged, no entry may be removed, and each added entry must name a
+    `<name>.build_id` target in a package that is in the scope of the change.
+    """
+    if norm != NON_HERMETIC_DEPS_FILE:
+        return False
+    base_txt = git_out(["show", f"{change_base}:{norm}"])
+    if not base_txt:
+        return False
+    try:
+        with open(os.path.join(workdir, norm), encoding="utf-8") as f:
+            cur_txt = f.read()
+    except OSError:
+        return False
+    base_split = _split_bazel_shlib_build_id_list(base_txt)
+    cur_split = _split_bazel_shlib_build_id_list(cur_txt)
+    if base_split is None or cur_split is None:
+        return False
+    base_rest, base_entries, base_comments = base_split
+    cur_rest, cur_entries, cur_comments = cur_split
+    if base_rest.strip() != cur_rest.strip() or base_comments != cur_comments:
+        return False
+    if set(base_entries) - set(cur_entries):
+        return False
+    added = set(cur_entries) - set(base_entries)
+    return all(
+        _is_valid_build_id_label(entry) and _is_build_id_label_in_scope(entry)
+        for entry in added
+    )
+
+
 def is_minor_string_list_bzl_or_gni_edit(norm: str) -> bool:
     """Allow only minor string-literal additions/removals in existing lists in .bzl/.gni files outside //build/."""
     if not norm.endswith((".bzl", ".gni")) or norm.startswith(("build/", "zircon/vdso/")):
@@ -2372,6 +2498,8 @@ def is_allowed_scope(path: str) -> bool:
             pass
         elif norm in ALLOWED_BAZEL_RULES_ALLOWLIST_FILES:
             return is_allowed_bazel_rules_allowlist_removal(norm)
+        elif norm == NON_HERMETIC_DEPS_FILE:
+            return is_allowed_non_hermetic_build_id_addition(norm)
         else:
             return False
     if norm in ALLOWED_GLOBAL_FILES:
@@ -2605,8 +2733,10 @@ for path in sorted(changed):
                 1,
                 (
                     f"Planter must not modify files under '//build/' ('{path}') except "
-                    f"'//build/beads/**' and removing allowlist entries from "
-                    f"{allowlist_desc}."
+                    f"'//build/beads/**', removing allowlist entries from "
+                    f"{allowlist_desc}, and adding '.build_id' entries for imported IDK "
+                    f"shared libraries to the Bazel shared library entries of "
+                    f"'//build:non_hermetic_deps' in '{NON_HERMETIC_DEPS_FILE}'."
                 ),
                 (
                     f"Revert '{path}' (`git checkout {change_base} -- {path}` or `rm -f {path}`). "

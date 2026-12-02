@@ -141,6 +141,42 @@ same code. `bazel2gn` doesn't select the GN shared library toolchain: a
 `BUILD.gn` file that must only be evaluated in `${default_toolchain}-shared`
 keeps its own `assert()` above the sentinel.
 
+#### IDK shared libraries
+
+`idk_cc_shared_library()` and `idk_cc_shared_library_zx()` (from
+`//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl`) map to GN
+`sdk_shared_library()` and `zx_library()` respectively. Once such a library is
+migrated, both builds produce it, and without further changes both copies ship:
+GN-built packages contain the GN-built `.so`, and Bazel-built packages contain
+the Bazel-built one. To avoid this, make GN use the Bazel-built library in the
+toolchain that matches Bazel's build configuration (see
+`//build/bazel/bazel_shared_library.gni`). Both macros define a
+`<name>_gn_outputs` target for this, which is passed to GN as `bazel_target`
+with a `raw_attribute` annotation:
+
+```bzl
+# In GN, the Bazel-built library replaces the GN-built one in the toolchain that
+# matches Bazel's build configuration. See //build/bazel/bazel_shared_library.gni.
+# @bazel2gn:raw_attribute:bazel_target = ":foo_gn_outputs"
+idk_cc_shared_library(
+    name = "foo",
+    ...
+)
+```
+
+Two more requirements apply:
+
+*   The GN `<name>.build_id` target that imports the library uses
+    `build_id_entry()`, so it must be added to the `//build:non_hermetic_deps`
+    allowlist in `//build/BUILD.gn`.
+*   The import only provides the library itself and its `public_deps` (the
+    macro's `deps`). If the Bazel-built library needs other shared libraries at
+    runtime, check with `llvm-readelf -d`: anything other than `libc.so`,
+    `libzircon.so`, and libraries from `deps` would not be packaged.
+
+`fx_cc_shared_library()` doesn't support this yet, as GN `bazel_target` is not
+supported on the GN `shared_library()` it maps to.
+
 #### `compiled_action()`
 
 GN `compiled_action()` targets, which run a tool built in the same build, map to

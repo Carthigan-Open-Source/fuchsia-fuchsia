@@ -1,6 +1,6 @@
 # Bazel migration guidelines
 
-Last update: [2025-03-06](#document-history)
+Last update: [2026-11-18](#document-history)
 
 This page provides important Bazel-related guidelines for Fuchsia developers
 working in-tree (i.e. with a fuchsia.git checkout). As the Bazel migration is
@@ -225,7 +225,28 @@ target definitions that need to be tracked for the rest of the migration.
 
 [fuchsia-build-discuss]: mailto:fuchsia-build-discuss@google.com
 
+## Dual-built C++ shared libraries {:#dual-built-cpp-shared-libraries}
+
+When a C++ shared library has both `BUILD.bazel` and `BUILD.gn` definitions,
+both builds produce it. Without further changes, products ship both copies:
+packages built by GN contain the GN-built library, and packages built by Bazel
+contain the Bazel-built one.
+
+To ship a single copy, make GN use the Bazel-built library in the GN toolchain
+that matches Bazel's build configuration, by setting `bazel_target` on the GN
+target. Other GN toolchains still build the library with GN. These are the
+variant toolchains that don't match Bazel's build configuration, such as
+`novariant` toolchains in builds with a global instrumented variant, or
+toolchains for per-target `select_variant` entries, as well as IDK sub-builds.
+This is currently supported for IDK shared libraries (`idk_cc_shared_library()`
+and `idk_cc_shared_library_zx()`).
+See the [`bazel2gn` documentation][bazel2gn-idk-shared-libraries] for the
+required annotation and other requirements.
+
+[bazel2gn-idk-shared-libraries]: /build/tools/bazel2gn/README.md#idk-shared-libraries
+
 ## Document history {:#document-history}
 
+2026-11-18: Add guidance on dual-built C++ shared libraries.
 2025-03-06: Fix example on how to export Bazel package to GN.
 2025-02-21: Initial version
