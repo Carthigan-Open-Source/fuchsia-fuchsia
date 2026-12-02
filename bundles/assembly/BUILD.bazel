@@ -254,7 +254,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/gpio/drivers/gpio:package",
+            "package_target": "//src/devices/gpio/drivers/gpio:package",
             "driver_components": ["meta/gpio.cm"],
         },
         {
