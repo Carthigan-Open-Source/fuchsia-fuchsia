@@ -37,10 +37,6 @@
             url: "power-broker#meta/power-broker.cm",
         },
         {
-            name: "fake-shutdown-shim",
-            url: "fake-shutdown-shim#meta/fake-shutdown-shim.cm",
-        },
-        {
             name: "test-system-activity-governor",
             url: "system-activity-governor#meta/system-activity-governor.cm",
         },
@@ -111,11 +107,6 @@
             protocol: [ "fuchsia.erofs.Erofs" ],
             from: "#erofs",
             to: [ "#kernel" ],
-        },
-        {
-            protocol: [ "fuchsia.hardware.power.statecontrol.ShutdownWatcherRegister" ],
-            from: "#fake-shutdown-shim",
-            to: [ "#test-system-activity-governor" ],
         },
         {
             protocol: [ "fuchsia.power.broker.Topology" ],

@@ -54,10 +54,8 @@
                 "fuchsia.power.system.ActivityGovernor",
             ],
 
-            // Used if `power_topology_integration_enabled: true` (suspend blocker),
-            // or by wake alarms (`serve_fuchsia_time_alarms: true`) via
-            // `ActivityGovernor` to hold wake leases for sub-resolution timers and
-            // overdue-alarm flushes.
+            // Only used if the structured config option is set:
+            //      `power_topology_integration_enabled: true`
             // See:
             //      `//src/sys/time/timekeeper/config.shard.cml`
             availability: "optional",
