@@ -27,8 +27,8 @@ class CpuBreakdownTest(unittest.TestCase):
             for key in first_breakdown_metric:
                 if key in {"percent", "normalized_percent"}:
                     self.assertAlmostEqual(
-                        cast(float, first_breakdown_metric[key]),  # type: ignore
-                        cast(float, second_breakdown_metric[key]),  # type: ignore
+                        first_breakdown_metric[key],  # type: ignore
+                        second_breakdown_metric[key],  # type: ignore
                         places=places,
                     )
                 else:

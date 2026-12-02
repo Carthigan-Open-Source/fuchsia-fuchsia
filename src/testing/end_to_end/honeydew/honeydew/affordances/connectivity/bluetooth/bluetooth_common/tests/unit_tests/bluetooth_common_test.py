@@ -8,7 +8,7 @@ import asyncio
 import types
 import unittest
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any
 from unittest import mock
 
 import fidl_fuchsia_bluetooth as f_bt
@@ -73,7 +73,7 @@ def _custom_test_name_func(
     testcase_func: Callable[..., None], _: str, param_arg: param
 ) -> str:
     """Custom name function method."""
-    test_func_name: str = cast(Any, testcase_func).__name__
+    test_func_name: str = testcase_func.__name__
 
     params_dict: dict[str, Any] = param_arg.args[0]
     test_label: str = parameterized.to_safe_name(params_dict["label"])
@@ -148,11 +148,8 @@ class BluetoothCommonTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reset_state(self) -> None:
         """Test for BluetoothGap.reset_state() method."""
-        # Neither MagicMock or AsyncMock are suitable for mocking an asyncio.Task.
-        # Use an asyncio.Future() instead since the base implementation is sufficient
-        # for this test.
-        self.bluetooth_common_obj._pairing_delegate_server = cast(
-            Any, asyncio.Future()
+        self.bluetooth_common_obj._pairing_delegate_server = (
+            asyncio.create_task(asyncio.sleep(10))
         )
 
         await self.bluetooth_common_obj.reset_state()
@@ -485,9 +482,9 @@ class BluetoothCommonTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(bluetooth_errors.BluetoothError):
                 await self.bluetooth_common_obj.run_pairing_delegate()
         else:
-            f: asyncio.Future[None] = asyncio.Future()
-            f.set_result(None)
-            self.bluetooth_common_obj._pairing_delegate_server = cast(Any, f)
+            self.bluetooth_common_obj._pairing_delegate_server = (
+                asyncio.create_task(asyncio.sleep(0))
+            )
             await self.bluetooth_common_obj.run_pairing_delegate()
             self.assertEqual(self.bluetooth_common_obj._async_op_count, 1)
 

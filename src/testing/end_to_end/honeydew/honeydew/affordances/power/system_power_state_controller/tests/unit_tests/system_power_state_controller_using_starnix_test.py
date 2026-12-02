@@ -151,7 +151,7 @@ def _custom_test_name_func(
     testcase_func: Callable[..., None], _: str, param_obj: param
 ) -> str:
     """Custom test name function method."""
-    test_func_name: str = cast(Any, testcase_func).__name__
+    test_func_name: str = testcase_func.__name__
     test_label: str = parameterized.to_safe_name(param_obj.kwargs["label"])
     return f"{test_func_name}_with_{test_label}"
 

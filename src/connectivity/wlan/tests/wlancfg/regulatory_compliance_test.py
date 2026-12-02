@@ -6,7 +6,7 @@
 
 import logging
 from datetime import timedelta
-from typing import Literal, NamedTuple, cast
+from typing import NamedTuple
 
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
@@ -147,13 +147,17 @@ class RegulatoryComplianceTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         )
         if self.openwrt_ap:
             band = Band.BAND_2G if channel <= MAX_2_4_CHANNEL else Band.BAND_5G
-            bw_literal = cast(Literal[20, 40, 80, 160, 320], channel_bandwidth)
 
             phy_mode: PhyMode
-            if bw_literal == 320:
-                phy_mode = EhtMode(bw=320)
-            else:
-                phy_mode = HeMode(bw=bw_literal)
+            match channel_bandwidth:
+                case 20 | 40 | 80 | 160:
+                    phy_mode = HeMode(bw=channel_bandwidth)
+                case 320:
+                    phy_mode = EhtMode(bw=320)
+                case _:
+                    raise ValueError(
+                        f"Unsupported channel bandwidth: {channel_bandwidth}"
+                    )
 
             config = AccessPointConfig(
                 radios=[
