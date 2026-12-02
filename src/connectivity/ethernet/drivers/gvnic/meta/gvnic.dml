@@ -3,7 +3,11 @@
 // found in the LICENSE file.
 {
     name: "gvnic",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
+    constants: { GVNIC_DID: 0x0042 },
     capabilities: [
         { service: "fuchsia.hardware.network.driver.Service" },
     ],
@@ -14,8 +18,8 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.GOOGLE",
-                    did: "0x0042",
+                    vid: "pci.VID.GOOGLE",
+                    did: "GVNIC_DID",
                 },
             },
         },

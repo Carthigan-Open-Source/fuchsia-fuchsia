@@ -16,6 +16,7 @@ dml_outputs(
     name = "nvme-dml",
     dml = "meta/nvme.dml",
     driver_name = "nvme",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
 )
 
 driver_bind_bytecode(

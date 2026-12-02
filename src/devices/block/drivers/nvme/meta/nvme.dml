@@ -4,7 +4,10 @@
 {
     name: "nvme_bind",
     composite_name: "nvme",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/nvme.so",
         allowed_scheduler_roles: [ "fuchsia.devices.block.drivers.nvme.worker" ],
@@ -20,8 +23,8 @@
             primary: true,
             bind: {
                 pci: {
-                    class: "fuchsia.pci.BIND_PCI_CLASS.MASS_STORAGE",
-                    subclass: "fuchsia.pci.massstorage.BIND_PCI_SUBCLASS.NVMEM",
+                    class: "pci.CLASS.MASS_STORAGE",
+                    subclass: "pci.MASS_STORAGE_SUBCLASS.NVMEM",
                     interface: "2",
                 },
             },

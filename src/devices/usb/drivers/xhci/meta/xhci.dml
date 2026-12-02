@@ -3,7 +3,10 @@
 // found in the LICENSE file.
 {
     name: "xhci",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         allowed_scheduler_roles: [ "fuchsia.devices.usb.drivers.xhci.interrupter" ],
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -22,9 +25,9 @@
                     {
                         service: "fuchsia.hardware.pci.Service",
                         pci: {
-                            class: "fuchsia.pci.BIND_PCI_CLASS.SERIAL_BUS_CONTROLLER",
-                            subclass: "fuchsia.pci.serial.BIND_PCI_SUBCLASS.USB",
-                            interface: "fuchsia.pci.serial.usb.BIND_PCI_INTERFACE.XHCI",
+                            class: "pci.CLASS.SERIAL_BUS_CONTROLLER",
+                            subclass: "pci.SERIAL_SUBCLASS.USB",
+                            interface: "pci.SERIAL_USB_INTERFACE.XHCI",
                         },
                     },
                     { compat: "generic-xhci" },
