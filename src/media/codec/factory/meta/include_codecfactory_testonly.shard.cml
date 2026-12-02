@@ -60,5 +60,11 @@
             from: "parent",
             to: "#codec-factory",
         },
+        {
+            config: "fuchsia.mediacodec.AllowedMagmaCodecUrls",
+            from: "void",
+            to: "#codec-factory",
+            availability: "optional",
+        },
     ],
 }

@@ -47,10 +47,18 @@ source_set("factory_source") {
   deps = [ "//sdk/lib/vfs/cpp" ]
 }
 
-fuchsia_component("codec_factory_component") {
-  manifest = "meta/codec_factory.cml"
-  deps = [ ":codec_factory_bin" ]
+fuchsia_component_manifest("codec_factory_manifest") {
   component_name = "codec_factory"
+  manifest = "meta/codec_factory.cml"
+}
+
+fuchsia_structured_config_cpp_elf_lib("codec_factory_config") {
+  cm_label = ":codec_factory_manifest"
+}
+
+fuchsia_component("codec_factory_component") {
+  cm_label = ":codec_factory_manifest"
+  deps = [ ":codec_factory_bin" ]
 }
 
 executable("codec_factory_bin") {
@@ -58,7 +66,10 @@ executable("codec_factory_bin") {
 
   sources = [ "main.cc" ]
 
-  deps = [ ":factory_source" ]
+  deps = [
+    ":codec_factory_config",
+    ":factory_source",
+  ]
 }
 
 cc_test_executable("codec_detect_hw_encode_test_bin") {
@@ -178,4 +189,20 @@ fuchsia_unittest_package("codec_factory_integration_test") {
     ":fake_codec_factory",
   ]
   manifest = "meta/codec_factory_integration_test.cml"
+}
+
+cc_test_executable("codec_isolate_unittest_bin") {
+  output_name = "codec_isolate_unittest"
+  testonly = true
+
+  sources = [ "test/codec_isolate_unittest.cc" ]
+
+  deps = [
+    ":factory_source",
+    "//src/lib/fxl/test:gtest_main",
+  ]
+}
+
+fuchsia_unittest_package("codec_factory_unittests") {
+  deps = [ ":codec_isolate_unittest_bin" ]
 }

@@ -63,6 +63,20 @@
             protocol: "fuchsia.component.Realm",
             from: "framework",
         },
+        {
+            // Default to an empty allowlist so untrusted magma drivers cannot
+            // launch arbitrary components in #magma-codecs.
+            config: "fuchsia.mediacodec.AllowedMagmaCodecUrls",
+            key: "allowed_magma_codec_urls",
+            type: "vector",
+            max_count: 8,
+            element: {
+                type: "string",
+                max_size: 512,
+            },
+            availability: "transitional",
+            default: [],
+        },
     ],
     offer: [
         {

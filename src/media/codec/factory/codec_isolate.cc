@@ -10,9 +10,20 @@
 #include <lib/fit/defer.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include <algorithm>
+#include <array>
 #include <utility>
 
 #include "src/lib/fxl/strings/string_printf.h"
+
+namespace {
+
+constexpr std::array<std::string_view, 5> kAllowedSwIsolateUrls = {
+    kIsolateRelativeUrlSbc,    kIsolateRelativeUrlAac, kIsolateRelativeUrlCvsd,
+    kIsolateRelativeUrlFfmpeg, kIsolateRelativeUrlLc3,
+};
+
+}  // namespace
 
 std::string GetCollectionFromIsolate(IsolateType type) {
   switch (type) {
@@ -25,11 +36,31 @@ std::string GetCollectionFromIsolate(IsolateType type) {
   }
 }
 
+bool IsAllowedIsolateUrl(std::string_view component_url, IsolateType type,
+                         const std::vector<std::string>& allowed_magma_urls) {
+  if (component_url.empty() || component_url.find('\0') != std::string_view::npos) {
+    return false;
+  }
+  switch (type) {
+    case IsolateType::kSw:
+      return std::ranges::find(kAllowedSwIsolateUrls, component_url) != kAllowedSwIsolateUrls.end();
+    case IsolateType::kMagma:
+      return std::ranges::find(allowed_magma_urls, component_url) != allowed_magma_urls.end();
+    default:
+      return false;
+  }
+}
+
 void ForwardToIsolate(std::string component_url, IsolateType type,
                       sys::ComponentContext* component_context,
+                      const std::vector<std::string>& allowed_magma_urls,
                       fit::function<void(fuchsia::mediacodec::CodecFactoryPtr)> connect_func,
                       fit::function<void(void)> failure_func) {
   auto failure_defer = fit::defer_callback(std::move(failure_func));
+  if (!IsAllowedIsolateUrl(component_url, type, allowed_magma_urls)) {
+    FX_LOGS(WARNING) << "Rejecting non-allowlisted isolate component_url: " << component_url;
+    return;
+  }
   fuchsia::component::decl::Child isolate;
   uint64_t rand_num;
   zx_cprng_draw(&rand_num, sizeof rand_num);

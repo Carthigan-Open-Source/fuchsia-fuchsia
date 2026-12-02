@@ -33,12 +33,6 @@ namespace {
 // their device and sending the server end of a (local) CodecFactory to the
 // driver.
 
-const std::string kIsolateRelativeUrlSbc = "#meta/codec_runner_sw_sbc.cm";
-const std::string kIsolateRelativeUrlAac = "#meta/codec_runner_sw_aac.cm";
-const std::string kIsolateRelativeUrlCvsd = "#meta/codec_runner_sw_cvsd.cm";
-const std::string kIsolateRelativeUrlFfmpeg = "#meta/codec_runner_sw_ffmpeg.cm";
-const std::string kIsolateRelativeUrlLc3 = "#meta/codec_runner_sw_lc3.cm";
-
 bool IsIsolatePresentInPkg(std::string_view isolate_relative_url) {
   constexpr std::string_view kMetaPrefix = "#meta/";
   ZX_DEBUG_ASSERT(isolate_relative_url.starts_with(kMetaPrefix));
@@ -54,7 +48,7 @@ struct EncoderSupportsCodec {
 };
 
 struct EncoderSupportSpec {
-  std::string isolate_url;
+  std::string_view isolate_url;
   bool is_isolate_present = false;
   std::vector<EncoderSupportsCodec> codecs;
   bool supports(const std::string& mime_type, const fuchsia::media::EncoderSettings& settings,
@@ -150,7 +144,7 @@ struct MimeTypeAndCodecSpecifier {
 };
 
 struct DecoderSupportSpec {
-  std::string isolate_url;
+  std::string_view isolate_url;
   bool is_isolate_present = false;
   std::vector<MimeTypeAndCodecSpecifier> mime_types_and_codec_specifiers;
   bool supports(const std::string& mime_type,
@@ -233,7 +227,7 @@ std::optional<std::string> FindEncoder(const std::string& mime_type,
     return std::nullopt;
   }
 
-  return encoder->isolate_url;
+  return std::string(encoder->isolate_url);
 }
 
 std::optional<std::string> FindDecoder(const std::string& mime_type,
@@ -248,7 +242,7 @@ std::optional<std::string> FindDecoder(const std::string& mime_type,
     return std::nullopt;
   }
 
-  return decoder->isolate_url;
+  return std::string(decoder->isolate_url);
 }
 
 }  // namespace
@@ -395,6 +389,7 @@ void CodecFactoryImpl::CreateDecoder(
 
   ForwardToIsolate(
       *maybe_decoder_isolate_url, isolate_type, component_context_,
+      app_->allowed_magma_codec_urls(),
       [self = self_, params = std::move(params), decoder = std::move(decoder)](
           fuchsia::mediacodec::CodecFactoryPtr factory_delegate) mutable {
         // Forward the request to the factory_delegate_ as-is. This
@@ -490,6 +485,7 @@ void CodecFactoryImpl::CreateEncoder(
 
   ForwardToIsolate(
       *maybe_encoder_isolate_url, isolate_type, component_context_,
+      app_->allowed_magma_codec_urls(),
       [self = self_, encoder_params = std::move(encoder_params),
        encoder_request = std::move(encoder_request)](
           fuchsia::mediacodec::CodecFactoryPtr factory_delegate) mutable {

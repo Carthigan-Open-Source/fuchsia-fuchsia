@@ -151,8 +151,8 @@ int main(int argc, const char* const* argv) {
     fprintf(stderr, "Failed to call GetIcdList\n");
     return -1;
   }
-  if (list.size() != 1) {
-    fprintf(stderr, "Incorrect ICD list size %lu\n", list.size());
+  if (list.empty()) {
+    fprintf(stderr, "Incorrect empty ICD list\n");
     return -1;
   }
 

@@ -171,11 +171,13 @@ fuchsia::mediacodec::CodecDescription CreateDeprecatedCodecDescriptionFromDetail
 
 // board_name_ initialization requires startup_context_ already initialized.
 // policy_ initialization requires board_name_ already initialized.
-CodecFactoryApp::CodecFactoryApp(async_dispatcher_t* dispatcher, ProdOrTest prod_or_test)
+CodecFactoryApp::CodecFactoryApp(async_dispatcher_t* dispatcher, ProdOrTest prod_or_test,
+                                 std::vector<std::string> allowed_magma_codec_urls)
     : dispatcher_(dispatcher),
       prod_or_test_(prod_or_test),
       startup_context_(sys::ComponentContext::Create()),
       board_name_(GetBoardName()),
+      allowed_magma_codec_urls_(std::move(allowed_magma_codec_urls)),
       policy_(this) {
   inspector_ =
       std::make_unique<inspect::ComponentInspector>(dispatcher_, inspect::PublishOptions{});
@@ -490,6 +492,12 @@ void CodecFactoryApp::TeardownMagmaCodec(
 void CodecFactoryApp::DiscoverMagmaCodecDriversAndListenForMoreAsync() {
   num_codec_discoveries_in_flight_++;
 
+  if (allowed_magma_codec_urls_.empty()) {
+    FX_LOGS(INFO) << "No magma codec URLs are allowlisted; skipping magma codec discovery.";
+    async::PostTask(dispatcher_, [this] { IdledCodecDiscovery(); });
+    return;
+  }
+
   // Pre-check if fuchsia.gpu.magma.Service is routed to codec_factory.
   // We can do this by checking if the service directory is present in /svc.
   // If it is not routed, we immediately report we are "idle" for magma discovery.
@@ -527,9 +535,16 @@ void CodecFactoryApp::DiscoverMagmaCodecDriversAndListenForMoreAsync() {
                       fuchsia::gpu::magma::IcdFlags::SUPPORTS_MEDIA_CODEC_FACTORY)) {
                   continue;
                 }
+                if (!IsAllowedIsolateUrl(icd_entry.component_url(), IsolateType::kMagma,
+                                         allowed_magma_codec_urls_)) {
+                  FX_LOGS(WARNING) << "Rejecting non-allowlisted magma codec component_url: "
+                                   << icd_entry.component_url();
+                  continue;
+                }
                 discovery_entry->component_url = icd_entry.component_url();
                 ForwardToIsolate(
                     icd_entry.component_url(), IsolateType::kMagma, startup_context_.get(),
+                    allowed_magma_codec_urls_,
                     [this, magma_device](fuchsia::mediacodec::CodecFactoryPtr ptr) {
                       auto it = std::find_if(
                           device_discovery_queue_.begin(), device_discovery_queue_.end(),

@@ -21,6 +21,8 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <string>
+#include <vector>
 
 #include "codec_factory_policy.h"
 #include "src/lib/fsl/io/device_watcher.h"
@@ -42,7 +44,8 @@ class CodecFactoryApp {
     kTesting,
   };
 
-  CodecFactoryApp(async_dispatcher_t* dispatcher, ProdOrTest prod_or_test);
+  CodecFactoryApp(async_dispatcher_t* dispatcher, ProdOrTest prod_or_test,
+                  std::vector<std::string> allowed_magma_codec_urls = {});
 
   // The caller must only call this on the FIDL thread, and the returned * is
   // only valid for use until the caller returns from the caller's work on the
@@ -65,6 +68,9 @@ class CodecFactoryApp {
   [[nodiscard]] const std::string& board_name() { return board_name_; }
 
   [[nodiscard]] CodecFactoryPolicy& policy() { return policy_; }
+  [[nodiscard]] const std::vector<std::string>& allowed_magma_codec_urls() const {
+    return allowed_magma_codec_urls_;
+  }
 
  private:
   struct CodecListEntry {
@@ -120,6 +126,7 @@ class CodecFactoryApp {
   std::unique_ptr<inspect::ComponentInspector> inspector_;
   inspect::Node hardware_factory_nodes_;
   std::string board_name_;
+  std::vector<std::string> allowed_magma_codec_urls_;
 
   // Per-board (or similar) hardware codec admission policy.
   CodecFactoryPolicy policy_;

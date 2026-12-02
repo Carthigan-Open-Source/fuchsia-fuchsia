@@ -9,8 +9,10 @@
 #include <lib/trace-provider/provider.h>
 
 #include <string>
+#include <utility>
 
 #include "codec_factory_app.h"
+#include "src/media/codec/factory/codec_factory_config.h"
 
 int main(int argc, char* argv[]) {
   async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
@@ -19,7 +21,9 @@ int main(int argc, char* argv[]) {
 
   trace::TraceProviderWithFdio trace_provider(loop.dispatcher(), "codec_factory trace provider");
 
-  CodecFactoryApp app(loop.dispatcher(), CodecFactoryApp::ProdOrTest::kProduction);
+  auto config = codec_factory_config::Config::TakeFromStartupHandle();
+  CodecFactoryApp app(loop.dispatcher(), CodecFactoryApp::ProdOrTest::kProduction,
+                      std::move(config.allowed_magma_codec_urls()));
 
   loop.Run();
 

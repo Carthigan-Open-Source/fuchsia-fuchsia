@@ -51,17 +51,25 @@ class MockSysInfoComponent : public LocalComponentImpl {
 
 class FakeMagmaDevice : public fuchsia::gpu::magma::testing::CombinedDevice_TestBase {
  public:
+  struct TestIcd {
+    std::string component_url;
+    fuchsia::gpu::magma::IcdFlags flags;
+  };
+
   void NotImplemented_(const std::string& name) override {
     fprintf(stderr, "Magma doing notimplemented with %s\n", name.c_str());
   }
 
   void GetIcdList(GetIcdListCallback callback) override {
+    get_icd_list_calls_++;
     std::vector<fuchsia::gpu::magma::IcdInfo> vec;
     if (has_icds_) {
-      fuchsia::gpu::magma::IcdInfo info;
-      info.set_component_url("#meta/fake_codec_factory.cm");
-      info.set_flags(fuchsia::gpu::magma::IcdFlags::SUPPORTS_MEDIA_CODEC_FACTORY);
-      vec.push_back(std::move(info));
+      for (const auto& icd : icds_) {
+        fuchsia::gpu::magma::IcdInfo info;
+        info.set_component_url(icd.component_url);
+        info.set_flags(icd.flags);
+        vec.push_back(std::move(info));
+      }
     }
     callback(std::move(vec));
   }
@@ -73,10 +81,19 @@ class FakeMagmaDevice : public fuchsia::gpu::magma::testing::CombinedDevice_Test
   void CloseAll() { bindings_.CloseAll(); }
 
   void set_has_icds(bool has_icds) { has_icds_ = has_icds; }
+  void set_icds(std::vector<TestIcd> icds) { icds_ = std::move(icds); }
+  uint32_t get_icd_list_calls() const { return get_icd_list_calls_; }
 
  private:
   fidl::BindingSet<fuchsia::gpu::magma::CombinedDevice> bindings_;
   bool has_icds_ = true;
+  std::vector<TestIcd> icds_ = {
+      {
+          .component_url = "#meta/fake_codec_factory.cm",
+          .flags = fuchsia::gpu::magma::IcdFlags::SUPPORTS_MEDIA_CODEC_FACTORY,
+      },
+  };
+  uint32_t get_icd_list_calls_ = 0;
 };
 
 class FakeStreamProcessor : public fuchsia::media::testing::StreamProcessor_TestBase {
@@ -243,9 +260,23 @@ class Integration : public gtest::RealLoopFixture {
  protected:
   Integration() = default;
 
-  void InitializeRoutes(RealmBuilder& builder, bool route_magma = true,
-                        bool route_mediacodec = true) {
+  void InitializeRoutes(
+      RealmBuilder& builder, bool route_magma = true, bool route_mediacodec = true,
+      std::optional<std::vector<std::string>> allowed_magma_codec_urls = std::nullopt) {
     builder.AddChild(kCodecFactoryName, "#meta/codec_factory.cm");
+    if (allowed_magma_codec_urls.has_value()) {
+      std::vector<ConfigCapability> configurations;
+      configurations.push_back({
+          .name = "fuchsia.mediacodec.AllowedMagmaCodecUrls",
+          .value = ConfigValue(std::move(*allowed_magma_codec_urls)),
+      });
+      builder.AddConfiguration(std::move(configurations));
+      builder.AddRoute(Route{
+          .capabilities = {Config{.name = "fuchsia.mediacodec.AllowedMagmaCodecUrls"}},
+          .source = SelfRef{},
+          .targets = {ChildRef{kCodecFactoryName}},
+      });
+    }
     builder.AddRoute(Route{
         .capabilities = {Protocol{"fuchsia.logger.LogSink"}, Dictionary{"diagnostics"}},
         .source = ParentRef(),
@@ -307,7 +338,8 @@ class Integration : public gtest::RealLoopFixture {
 
 TEST_F(Integration, MagmaDevice) {
   auto builder = RealmBuilder::Create();
-  InitializeRoutes(builder);
+  InitializeRoutes(builder, /*route_magma=*/true, /*route_mediacodec=*/true,
+                   std::vector<std::string>{"#meta/fake_codec_factory.cm"});
   auto realm = builder.Build(dispatcher());
   auto cleanup = fit::defer([&]() {
     bool complete = false;
@@ -367,7 +399,8 @@ TEST_F(Integration, MagmaDevice) {
 // If the Magma Device doesn't list any ICDs, creating a hardware codec should fail but not hang.
 TEST_F(Integration, MagmaDeviceNoIcd) {
   auto builder = RealmBuilder::Create();
-  InitializeRoutes(builder);
+  InitializeRoutes(builder, /*route_magma=*/true, /*route_mediacodec=*/true,
+                   std::vector<std::string>{"#meta/fake_codec_factory.cm"});
   magma_device_.set_has_icds(false);
 
   auto realm = builder.Build(dispatcher());
@@ -401,11 +434,13 @@ TEST_F(Integration, MagmaDeviceNoIcd) {
   };
 
   RunLoopUntil([&]() { return processor_failed || HasFailure(); });
+  EXPECT_EQ(magma_device_.get_icd_list_calls(), 1u);
 }
 
 TEST_F(Integration, MagmaEncoder) {
   auto builder = RealmBuilder::Create();
-  InitializeRoutes(builder);
+  InitializeRoutes(builder, /*route_magma=*/true, /*route_mediacodec=*/true,
+                   std::vector<std::string>{"#meta/fake_codec_factory.cm"});
   auto realm = builder.Build(dispatcher());
   auto cleanup = fit::defer([&]() {
     bool complete = false;
@@ -470,7 +505,8 @@ TEST_F(Integration, MagmaEncoder) {
 
 TEST_F(Integration, NoMediaCodecService) {
   auto builder = RealmBuilder::Create();
-  InitializeRoutes(builder, /*route_magma=*/true, /*route_mediacodec=*/false);
+  InitializeRoutes(builder, /*route_magma=*/true, /*route_mediacodec=*/false,
+                   std::vector<std::string>{"#meta/fake_codec_factory.cm"});
   auto realm = builder.Build(dispatcher());
   auto cleanup = fit::defer([&]() {
     bool complete = false;
@@ -482,17 +518,26 @@ TEST_F(Integration, NoMediaCodecService) {
   factory.set_error_handler([&](zx_status_t status) { FAIL() << zx_status_get_string(status); });
 
   bool got_description = false;
+  bool got_h264 = false;
   factory->GetDetailedCodecDescriptions(
       [&](fuchsia::mediacodec::CodecFactoryGetDetailedCodecDescriptionsResponse response) {
         got_description = true;
+        ASSERT_TRUE(response.has_codecs());
+        for (const auto& codec : response.codecs()) {
+          if (codec.mime_type() == "video/h264") {
+            got_h264 = true;
+          }
+        }
       });
 
   RunLoopUntil([&]() { return got_description || HasFailure(); });
+  EXPECT_TRUE(got_h264);
 }
 
 TEST_F(Integration, NoMagmaCodecService) {
   auto builder = RealmBuilder::Create();
-  InitializeRoutes(builder, /*route_magma=*/false, /*route_mediacodec=*/true);
+  InitializeRoutes(builder, /*route_magma=*/false, /*route_mediacodec=*/true,
+                   std::vector<std::string>{"#meta/fake_codec_factory.cm"});
   auto realm = builder.Build(dispatcher());
   auto cleanup = fit::defer([&]() {
     bool complete = false;
@@ -514,7 +559,8 @@ TEST_F(Integration, NoMagmaCodecService) {
 
 TEST_F(Integration, NoMagmaOrMediaCodecService) {
   auto builder = RealmBuilder::Create();
-  InitializeRoutes(builder, /*route_magma=*/false, /*route_mediacodec=*/false);
+  InitializeRoutes(builder, /*route_magma=*/false, /*route_mediacodec=*/false,
+                   std::vector<std::string>{"#meta/fake_codec_factory.cm"});
   auto realm = builder.Build(dispatcher());
   auto cleanup = fit::defer([&] {
     bool complete = false;
@@ -576,6 +622,167 @@ TEST_F(Integration, MediaCodecDevice) {
   fuchsia::mediacodec::CreateDecoder_Params params;
   fuchsia::media::FormatDetails input_details;
   input_details.set_mime_type("video/hevc");
+  params.set_input_details(std::move(input_details));
+  params.set_require_hw(true);
+  fuchsia::media::StreamProcessorPtr processor;
+  factory->CreateDecoder(std::move(params), processor.NewRequest());
+  processor.set_error_handler([&](zx_status_t status) { FAIL() << zx_status_get_string(status); });
+
+  bool on_input_constraints_called = false;
+  processor.events().OnInputConstraints = [&](fuchsia::media::StreamBufferConstraints constraints) {
+    on_input_constraints_called = true;
+    processor.Unbind();
+  };
+
+  RunLoopUntil([&]() { return on_input_constraints_called || HasFailure(); });
+}
+
+// By default (without AllowedMagmaCodecUrls routed), codec_factory must not query GetIcdList()
+// or launch any magma codec isolate.
+TEST_F(Integration, MagmaDeviceDefaultRejectsIcd) {
+  auto builder = RealmBuilder::Create();
+  InitializeRoutes(builder);
+  auto realm = builder.Build(dispatcher());
+  auto cleanup = fit::defer([&]() {
+    bool complete = false;
+    realm.Teardown([&](fit::result<fuchsia::component::Error> result) { complete = true; });
+    RunLoopUntil([&]() { return complete; });
+  });
+  auto factory = realm.component().Connect<fuchsia::mediacodec::CodecFactory>();
+
+  factory.set_error_handler([&](zx_status_t status) { FAIL() << zx_status_get_string(status); });
+
+  bool got_description = false;
+  bool got_h264 = false;
+  factory->GetDetailedCodecDescriptions(
+      [&](fuchsia::mediacodec::CodecFactoryGetDetailedCodecDescriptionsResponse response) {
+        got_description = true;
+        ASSERT_TRUE(response.has_codecs());
+        for (const auto& codec : response.codecs()) {
+          if (codec.mime_type() == "video/h264") {
+            got_h264 = true;
+          }
+        }
+      });
+  RunLoopUntil([&]() { return got_description || HasFailure(); });
+  EXPECT_FALSE(got_h264);
+  EXPECT_EQ(magma_device_.get_icd_list_calls(), 0u);
+
+  fuchsia::mediacodec::CreateDecoder_Params params;
+  fuchsia::media::FormatDetails input_details;
+  input_details.set_mime_type("video/h264");
+  params.set_input_details(std::move(input_details));
+  params.set_require_hw(true);
+  fuchsia::media::StreamProcessorPtr processor;
+  factory->CreateDecoder(std::move(params), processor.NewRequest());
+  bool processor_failed = false;
+  processor.set_error_handler([&](zx_status_t status) { processor_failed = true; });
+  processor.events().OnInputConstraints = [&](fuchsia::media::StreamBufferConstraints constraints) {
+    FAIL() << "Unexpected OnInputConstraints from disallowed magma codec";
+  };
+  RunLoopUntil([&]() { return processor_failed || HasFailure(); });
+}
+
+// Even when an allowlist is configured, non-allowlisted URLs returned by GetIcdList() must be
+// rejected before launching a child component.
+TEST_F(Integration, MagmaDeviceRejectsHostileUrls) {
+  magma_device_.set_icds({
+      {
+          .component_url = "fuchsia-pkg://fuchsia.com/some-base-pkg#meta/unrelated_component.cm",
+          .flags = fuchsia::gpu::magma::IcdFlags::SUPPORTS_MEDIA_CODEC_FACTORY,
+      },
+      {
+          .component_url = "#meta/codec_factory.cm",
+          .flags = fuchsia::gpu::magma::IcdFlags::SUPPORTS_MEDIA_CODEC_FACTORY,
+      },
+      {
+          .component_url = "#meta/../../../etc",
+          .flags = fuchsia::gpu::magma::IcdFlags::SUPPORTS_MEDIA_CODEC_FACTORY,
+      },
+      {
+          .component_url = "cast:00000000",
+          .flags = fuchsia::gpu::magma::IcdFlags::SUPPORTS_MEDIA_CODEC_FACTORY,
+      },
+      {
+          .component_url = "#meta/fake_codec_factory.cm?evil",
+          .flags = fuchsia::gpu::magma::IcdFlags::SUPPORTS_MEDIA_CODEC_FACTORY,
+      },
+  });
+
+  auto builder = RealmBuilder::Create();
+  InitializeRoutes(builder, /*route_magma=*/true, /*route_mediacodec=*/true,
+                   std::vector<std::string>{"#meta/fake_codec_factory.cm"});
+  auto realm = builder.Build(dispatcher());
+  auto cleanup = fit::defer([&]() {
+    bool complete = false;
+    realm.Teardown([&](fit::result<fuchsia::component::Error> result) { complete = true; });
+    RunLoopUntil([&]() { return complete; });
+  });
+  auto factory = realm.component().Connect<fuchsia::mediacodec::CodecFactory>();
+
+  factory.set_error_handler([&](zx_status_t status) { FAIL() << zx_status_get_string(status); });
+
+  bool got_description = false;
+  bool got_h264 = false;
+  factory->GetDetailedCodecDescriptions(
+      [&](fuchsia::mediacodec::CodecFactoryGetDetailedCodecDescriptionsResponse response) {
+        got_description = true;
+        ASSERT_TRUE(response.has_codecs());
+        for (const auto& codec : response.codecs()) {
+          if (codec.mime_type() == "video/h264") {
+            got_h264 = true;
+          }
+        }
+      });
+  RunLoopUntil([&]() { return got_description || HasFailure(); });
+  EXPECT_FALSE(got_h264);
+  EXPECT_EQ(magma_device_.get_icd_list_calls(), 1u);
+
+  fuchsia::mediacodec::CreateDecoder_Params params;
+  fuchsia::media::FormatDetails input_details;
+  input_details.set_mime_type("video/h264");
+  params.set_input_details(std::move(input_details));
+  params.set_require_hw(true);
+  fuchsia::media::StreamProcessorPtr processor;
+  factory->CreateDecoder(std::move(params), processor.NewRequest());
+  bool processor_failed = false;
+  processor.set_error_handler([&](zx_status_t status) { processor_failed = true; });
+  processor.events().OnInputConstraints = [&](fuchsia::media::StreamBufferConstraints constraints) {
+    FAIL() << "Unexpected OnInputConstraints from rejected magma codec";
+  };
+  RunLoopUntil([&]() { return processor_failed || HasFailure(); });
+}
+
+// Disallowed entries in GetIcdList() should be skipped while still allowing a subsequent
+// allowlisted entry to be used.
+TEST_F(Integration, MagmaDeviceSkipsDisallowedAndUsesAllowlistedIcd) {
+  magma_device_.set_icds({
+      {
+          .component_url = "fuchsia-pkg://fuchsia.com/some-base-pkg#meta/unrelated_component.cm",
+          .flags = fuchsia::gpu::magma::IcdFlags::SUPPORTS_MEDIA_CODEC_FACTORY,
+      },
+      {
+          .component_url = "#meta/fake_codec_factory.cm",
+          .flags = fuchsia::gpu::magma::IcdFlags::SUPPORTS_MEDIA_CODEC_FACTORY,
+      },
+  });
+
+  auto builder = RealmBuilder::Create();
+  InitializeRoutes(builder, /*route_magma=*/true, /*route_mediacodec=*/true,
+                   std::vector<std::string>{"#meta/fake_codec_factory.cm"});
+  auto realm = builder.Build(dispatcher());
+  auto cleanup = fit::defer([&]() {
+    bool complete = false;
+    realm.Teardown([&](fit::result<fuchsia::component::Error> result) { complete = true; });
+    RunLoopUntil([&]() { return complete; });
+  });
+  auto factory = realm.component().Connect<fuchsia::mediacodec::CodecFactory>();
+
+  factory.set_error_handler([&](zx_status_t status) { FAIL() << zx_status_get_string(status); });
+
+  fuchsia::mediacodec::CreateDecoder_Params params;
+  fuchsia::media::FormatDetails input_details;
+  input_details.set_mime_type("video/h264");
   params.set_input_details(std::move(input_details));
   params.set_require_hw(true);
   fuchsia::media::StreamProcessorPtr processor;

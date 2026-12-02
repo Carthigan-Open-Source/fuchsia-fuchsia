@@ -70,6 +70,12 @@
             to: "#codec_factory",
         },
         {
+            config: "fuchsia.mediacodec.AllowedMagmaCodecUrls",
+            from: "void",
+            to: "#codec_factory",
+            availability: "optional",
+        },
+        {
             protocol: "fuchsia.mediacodec.CodecFactory",
             from: "#codec_factory",
             to: "self/toolbox",
