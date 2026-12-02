@@ -382,7 +382,7 @@
                 },
                 "rules": {
                     "type": "object",
-                    "description": "Arbitrary bind rules matching property names to values, accept arrays, or inequality constraints.",
+                    "description": "Arbitrary bind rules matching property names to values, accept arrays, or inequality constraints. Only valid for properties without a first-class shorthand field; dmlc rejects shorthand properties in 'rules'.",
                     "additionalProperties": {
                         "$ref": "#/definitions/RuleValue"
                     }

@@ -240,6 +240,7 @@ pub struct DmlOffer {
 }
 
 #[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct DriverDml {
     pub name: String,
     #[serde(default, alias = "composite_name")]

@@ -6,6 +6,77 @@ use crate::parser::DmlBind;
 use anyhow::anyhow;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::collections::HashMap;
+
+fn shorthand_for_rule_key(key: &str) -> Option<&'static str> {
+    match key {
+        "fuchsia.BIND_PROTOCOL" => Some("protocol: ..."),
+        "fuchsia.Service" => Some("service: ..."),
+        "fuchsia.BIND_PLATFORM_DEV_VID" => Some("vid: ..."),
+        "fuchsia.BIND_PLATFORM_DEV_PID" => Some("pid: ..."),
+        "fuchsia.BIND_PLATFORM_DEV_DID" => Some("did: ..."),
+        "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID" => Some("instance_id: ..."),
+        "fuchsia.COMPATIBLE" => Some("compat: ..."),
+        "fuchsia.BIND_PCI_VID" => Some("pci: { vid: ... }"),
+        "fuchsia.BIND_PCI_DID" => Some("pci: { did: ... }"),
+        "fuchsia.BIND_PCI_CLASS" => Some("pci: { class: ... }"),
+        "fuchsia.BIND_PCI_SUBCLASS" => Some("pci: { subclass: ... }"),
+        "fuchsia.BIND_PCI_INTERFACE" => Some("pci: { interface: ... }"),
+        "fuchsia.BIND_PCI_REVISION" => Some("pci: { revision: ... }"),
+        "fuchsia.BIND_PCI_TOPO" => Some("pci: { topo: ... }"),
+        "fuchsia.BIND_USB_VID" => Some("usb: { vid: ... }"),
+        "fuchsia.BIND_USB_PID" => Some("usb: { pid: ... }"),
+        "fuchsia.BIND_USB_CLASS" => Some("usb: { class: ... }"),
+        "fuchsia.BIND_USB_SUBCLASS" => Some("usb: { subclass: ... }"),
+        "fuchsia.BIND_USB_PROTOCOL" => Some("usb: { protocol: ... }"),
+        "fuchsia.BIND_USB_INTERFACE_NUMBER" => Some("usb: { interface_number: ... }"),
+        "fuchsia.BIND_SDIO_VID" => Some("sdio: { vid: ... }"),
+        "fuchsia.BIND_SDIO_PID" => Some("sdio: { pid: ... }"),
+        "fuchsia.BIND_SDIO_FUNCTION" => Some("sdio: { function: ... }"),
+        "fuchsia.acpi.HID" => Some("acpi: { hid: ... }"),
+        "fuchsia.acpi.FIRST_CID" => Some("acpi: { first_cid: ... }"),
+        "fuchsia.BIND_ACPI_BUS_TYPE" => Some("acpi: { bus_type: ... }"),
+        "fuchsia.NAME" => Some("node_name: ... (or match_name: true)"),
+        "fuchsia.ID" => Some("id: ..."),
+        "fuchsia.BIND_NAND_CLASS" => Some("nand: ..."),
+        _ => None,
+    }
+}
+
+fn validate_rules_map(rules: &HashMap<String, Value>) -> Result<(), anyhow::Error> {
+    let mut sorted_keys: Vec<_> = rules.keys().collect();
+    sorted_keys.sort_unstable();
+    for key in sorted_keys {
+        if let Some(shorthand) = shorthand_for_rule_key(key) {
+            return Err(anyhow!(
+                "Bind rule key '{}' in 'rules' has a first-class shorthand; use '{}' instead.",
+                key,
+                shorthand
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates that no `rules` block (including inside `primary` and nested `one_of` alternatives)
+/// uses a bind property key that has a first-class shorthand field.
+pub fn validate_no_shorthand_rules(bind: &DmlBind) -> Result<(), anyhow::Error> {
+    if let Some(rules) = &bind.rules {
+        validate_rules_map(rules)?;
+    }
+    if let Some(primary) = &bind.primary {
+        if let Some(rules) = &primary.rules {
+            validate_rules_map(rules)?;
+        }
+        for alt in primary.one_of.iter().flatten() {
+            validate_no_shorthand_rules(alt)?;
+        }
+    }
+    for alt in bind.one_of.iter().flatten() {
+        validate_no_shorthand_rules(alt)?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 pub struct AdditionalParentInfo {
@@ -364,29 +435,9 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
                 format!("fuchsia.BIND_AUTOBIND == {}", format_bind_val(autobind_val)?),
             )));
         }
-        if let Some(acpi_bus) = rules.get("fuchsia.BIND_ACPI_BUS_TYPE")
-            && is_single_bind_value(acpi_bus)
-        {
-            return Ok(Some(TriggerKind::Rule(
-                "fuchsia.BIND_ACPI_BUS_TYPE".to_string(),
-                acpi_bus.clone(),
-                format!("fuchsia.BIND_ACPI_BUS_TYPE == {}", format_bind_val(acpi_bus)?),
-            )));
-        }
     }
     if let Some(Value::String(s)) = &alt.compat {
         return Ok(Some(TriggerKind::Compat(format!("fuchsia.COMPATIBLE == \"{}\"", s))));
-    }
-    if let Some(rules) = &alt.rules {
-        if let Some(hid) = rules.get("fuchsia.acpi.HID")
-            && is_single_bind_value(hid)
-        {
-            return Ok(Some(TriggerKind::Rule(
-                "fuchsia.acpi.HID".to_string(),
-                hid.clone(),
-                format!("fuchsia.acpi.HID == {}", format_bind_val(hid)?),
-            )));
-        }
     }
     if let Some(proto) = get_effective_protocol(alt) {
         if is_single_bind_value(&proto) {
@@ -627,6 +678,13 @@ pub fn generate_bind_file(
     additional_parents: &[AdditionalParentInfo],
     year: &str,
 ) -> Result<String, anyhow::Error> {
+    validate_no_shorthand_rules(bind)?;
+    for parent in additional_parents {
+        if let Some(parent_bind) = &parent.bind {
+            validate_no_shorthand_rules(parent_bind)?;
+        }
+    }
+
     let mut content = String::new();
 
     let is_composite = bind.primary.is_some() || !additional_parents.is_empty();
@@ -861,16 +919,13 @@ mod tests {
 
     #[test]
     fn test_generate_bind_file_name_branching_and_fallback_else() {
-        let mut rules_adc0 = std::collections::HashMap::new();
-        rules_adc0.insert("fuchsia.NAME".to_string(), Value::String("adc-0".to_string()));
-
-        let mut rules_chan = std::collections::HashMap::new();
-        rules_chan.insert("fuchsia.ID".to_string(), Value::Number(0.into()));
-
         let bind = DmlBind {
             one_of: Some(vec![
-                DmlBind { rules: Some(rules_adc0), ..Default::default() },
-                DmlBind { rules: Some(rules_chan), ..Default::default() },
+                DmlBind {
+                    node_name: Some(Value::String("adc-0".to_string())),
+                    ..Default::default()
+                },
+                DmlBind { id: Some(Value::Number(0.into())), ..Default::default() },
             ]),
             ..Default::default()
         };
@@ -1195,7 +1250,7 @@ mod tests {
     fn test_generate_bind_file_non_equality_rule_list() {
         let mut rules = std::collections::HashMap::new();
         rules.insert(
-            "fuchsia.BIND_PCI_DID".to_string(),
+            "fuchsia.test.CUSTOM_PROP".to_string(),
             serde_json::json!({ "neq": ["0x191b", "0x1912", 7] }),
         );
         let bind = DmlBind {
@@ -1208,18 +1263,18 @@ mod tests {
         };
 
         let content = generate_bind_file("display", &bind, &[], "2026").unwrap();
-        let expected = "fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;\nfuchsia.BIND_PCI_DID != 0x191b;\nfuchsia.BIND_PCI_DID != 0x1912;\nfuchsia.BIND_PCI_DID != 7;\n";
+        let expected = "fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;\nfuchsia.test.CUSTOM_PROP != 0x191b;\nfuchsia.test.CUSTOM_PROP != 0x1912;\nfuchsia.test.CUSTOM_PROP != 7;\n";
         assert!(content.ends_with(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
     }
 
     #[test]
     fn test_generate_bind_file_non_equality_rule_empty_list_errors() {
         let mut rules = std::collections::HashMap::new();
-        rules.insert("fuchsia.BIND_PCI_DID".to_string(), serde_json::json!({ "neq": [] }));
+        rules.insert("fuchsia.test.CUSTOM_PROP".to_string(), serde_json::json!({ "neq": [] }));
         let bind = DmlBind { rules: Some(rules), ..Default::default() };
 
         let err = generate_bind_file("display", &bind, &[], "2026").unwrap_err().to_string();
-        assert!(err.contains("Empty 'neq' list for rule 'fuchsia.BIND_PCI_DID'"), "{err}");
+        assert!(err.contains("Empty 'neq' list for rule 'fuchsia.test.CUSTOM_PROP'"), "{err}");
     }
 
     #[test]
@@ -1549,5 +1604,118 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             let res: Result<DmlBind, _> = serde_json::from_value(bad_json.clone());
             assert!(res.is_err(), "Expected unknown field rejection for {bad_json}");
         }
+    }
+
+    #[test]
+    fn test_rejects_all_shorthand_keys_in_rules() {
+        let cases = [
+            ("fuchsia.BIND_PROTOCOL", "protocol: ..."),
+            ("fuchsia.Service", "service: ..."),
+            ("fuchsia.BIND_PLATFORM_DEV_VID", "vid: ..."),
+            ("fuchsia.BIND_PLATFORM_DEV_PID", "pid: ..."),
+            ("fuchsia.BIND_PLATFORM_DEV_DID", "did: ..."),
+            ("fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID", "instance_id: ..."),
+            ("fuchsia.COMPATIBLE", "compat: ..."),
+            ("fuchsia.BIND_PCI_VID", "pci: { vid: ... }"),
+            ("fuchsia.BIND_PCI_DID", "pci: { did: ... }"),
+            ("fuchsia.BIND_PCI_CLASS", "pci: { class: ... }"),
+            ("fuchsia.BIND_PCI_SUBCLASS", "pci: { subclass: ... }"),
+            ("fuchsia.BIND_PCI_INTERFACE", "pci: { interface: ... }"),
+            ("fuchsia.BIND_PCI_REVISION", "pci: { revision: ... }"),
+            ("fuchsia.BIND_PCI_TOPO", "pci: { topo: ... }"),
+            ("fuchsia.BIND_USB_VID", "usb: { vid: ... }"),
+            ("fuchsia.BIND_USB_PID", "usb: { pid: ... }"),
+            ("fuchsia.BIND_USB_CLASS", "usb: { class: ... }"),
+            ("fuchsia.BIND_USB_SUBCLASS", "usb: { subclass: ... }"),
+            ("fuchsia.BIND_USB_PROTOCOL", "usb: { protocol: ... }"),
+            ("fuchsia.BIND_USB_INTERFACE_NUMBER", "usb: { interface_number: ... }"),
+            ("fuchsia.BIND_SDIO_VID", "sdio: { vid: ... }"),
+            ("fuchsia.BIND_SDIO_PID", "sdio: { pid: ... }"),
+            ("fuchsia.BIND_SDIO_FUNCTION", "sdio: { function: ... }"),
+            ("fuchsia.acpi.HID", "acpi: { hid: ... }"),
+            ("fuchsia.acpi.FIRST_CID", "acpi: { first_cid: ... }"),
+            ("fuchsia.BIND_ACPI_BUS_TYPE", "acpi: { bus_type: ... }"),
+            ("fuchsia.NAME", "node_name: ... (or match_name: true)"),
+            ("fuchsia.ID", "id: ..."),
+            ("fuchsia.BIND_NAND_CLASS", "nand: ..."),
+        ];
+
+        for (key, expected_shorthand) in cases {
+            let mut rules = HashMap::new();
+            rules.insert(key.to_string(), Value::Number(1.into()));
+            let bind = DmlBind { rules: Some(rules), ..Default::default() };
+            let err =
+                generate_bind_file("bad_shorthand", &bind, &[], "2026").unwrap_err().to_string();
+            let expected = format!(
+                "Bind rule key '{}' in 'rules' has a first-class shorthand; use '{}' instead.",
+                key, expected_shorthand
+            );
+            assert_eq!(err, expected, "Mismatch for key {key}");
+        }
+    }
+
+    #[test]
+    fn test_rejects_shorthand_keys_in_primary_nested_one_of_and_additional_parents() {
+        // 1. Inside BindPrimary.rules
+        let primary_rules: DmlBind = serde_json::from_value(serde_json::json!({
+            "primary": {
+                "node": "pci",
+                "rules": { "fuchsia.BIND_PCI_VID": "0x8086" },
+            }
+        }))
+        .unwrap();
+        let err = generate_bind_file("test", &primary_rules, &[], "2026").unwrap_err().to_string();
+        assert!(err.contains("pci: { vid: ... }"), "{err}");
+
+        // 2. Inside BindPrimary.one_of (nested)
+        let primary_one_of: DmlBind = serde_json::from_value(serde_json::json!({
+            "primary": {
+                "node": "pdev",
+                "one_of": [
+                    {
+                        "vid": 1,
+                        "one_of": [
+                            { "rules": { "fuchsia.ID": 2 } },
+                        ],
+                    },
+                ],
+            }
+        }))
+        .unwrap();
+        let err = generate_bind_file("test", &primary_one_of, &[], "2026").unwrap_err().to_string();
+        assert!(err.contains("id: ..."), "{err}");
+
+        // 3. Inside top-level nested one_of
+        let nested_one_of: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                {
+                    "vid": 1,
+                    "one_of": [
+                        { "rules": { "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.FTL" } },
+                    ],
+                },
+            ]
+        }))
+        .unwrap();
+        let err = generate_bind_file("test", &nested_one_of, &[], "2026").unwrap_err().to_string();
+        assert!(err.contains("nand: ..."), "{err}");
+
+        // 4. Inside additional_parents
+        let parent_bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "rules": { "fuchsia.BIND_SDIO_FUNCTION": 1 }
+        }))
+        .unwrap();
+        let additional = vec![AdditionalParentInfo {
+            parent_name: "sdio-function-1".to_string(),
+            service_name: Some("fuchsia.hardware.sdio.Service".to_string()),
+            banjo_name: None,
+            transport: "Zircon".to_string(),
+            optional: false,
+            bind: Some(parent_bind),
+        }];
+        let err = generate_bind_file("test", &DmlBind::default(), &additional, "2026")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sdio: { function: ... }"), "{err}");
     }
 }

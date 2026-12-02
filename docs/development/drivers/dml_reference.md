@@ -800,7 +800,7 @@ if fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL {
 
 Supported trigger properties in `one_of` include:
 
-* `node_name` / `fuchsia.NAME`
+* `node_name` (`fuchsia.NAME`)
 * `acpi.hid` and `acpi.bus_type`
 * `compat` (`fuchsia.COMPATIBLE`)
 * `protocol` / `banjo` (`fuchsia.BIND_PROTOCOL`)
@@ -810,7 +810,7 @@ Supported trigger properties in `one_of` include:
 * `usb.vid`, `usb.pid`, `usb.class`
 * `sdio.vid`, `sdio.pid`, `sdio.function`
 * `id` (`fuchsia.ID`) and `nand` (`fuchsia.BIND_NAND_CLASS`)
-* Custom `rules` keys (e.g. `fuchsia.BIND_AUTOBIND`)
+* Custom `rules` keys without a first-class shorthand (e.g. `fuchsia.BIND_AUTOBIND`)
 
 An alternative inside `one_of` may itself contain a nested `one_of` to emit a nested conditional inside that branch:
 
@@ -849,9 +849,11 @@ if fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.GENER
 }
 ```
 
-### 6.3 Inequality constraints
+### 6.3 Inequality constraints and custom rules
 
-To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `vid`, `pid`, `did`, `instance_id`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`, `sdio.*`, `id`, `nand`) or in `rules`. A non-empty list emits one `!=` constraint per value:
+To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `vid`, `pid`, `did`, `instance_id`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`, `sdio.*`, `id`, `nand`) or in `rules`. A non-empty list emits one `!=` constraint per value.
+
+Note: `rules` is strictly for bind properties that do not have a first-class shorthand. `dmlc` rejects any key in `rules` that has a dedicated shorthand field (for example, `fuchsia.BIND_PCI_VID` must use `pci: { vid: ... }` and `fuchsia.NAME` must use `node_name` or `match_name`).
 
 ```json5
 bind: {

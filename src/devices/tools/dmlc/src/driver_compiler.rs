@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::bind_generator::{AdditionalParentInfo, generate_bind_file};
+use crate::bind_generator::{
+    AdditionalParentInfo, generate_bind_file, validate_no_shorthand_rules,
+};
 use crate::cml_generator::de_duplicate_use_entries;
 use crate::constants::{IncludeOptions, write_depfile};
 use crate::parser::*;
@@ -143,6 +145,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                 check_no_legacy_pci_fields(bind_val)?;
                 bind_config = serde_json::from_value(bind_val.clone())
                     .context("Failed to parse structured 'requirements' block in DML program")?;
+                validate_no_shorthand_rules(&bind_config)?;
                 if bind_config.protocol.is_none() {
                     if let Some(usb) = &bind_config.usb {
                         if let Some(bp) = &usb.bind_protocol {
@@ -228,6 +231,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                         .context("Failed to parse 'bind' block in use entry")?;
 
                     if let Some(b) = &mut bind {
+                        validate_no_shorthand_rules(b)?;
                         fill_match_name(b, parent_name);
                     }
 
@@ -1935,6 +1939,87 @@ mod tests {
         };
         let err = compile_driver(&no_output_args, "2026").unwrap_err().to_string();
         assert!(err.contains("--depfile requires at least one output path"), "Got: {err}");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_driver_rejects_unknown_top_level_fields() {
+        let temp_dir = std::env::temp_dir().join("test_temp_rejects_unknown_top_level_fields");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dml_path = temp_dir.join("sample.dml");
+        std::fs::write(&dml_path, r#"{ name: "bad", composite: "foo" }"#).unwrap();
+
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: None,
+            bind_output: None,
+            namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
+        };
+
+        let err = compile_driver(&args, "2026").unwrap_err();
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("unknown field `composite`"),
+            "Expected unknown top-level field error, got: {err_chain}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_driver_rejects_shorthand_rules() {
+        let temp_dir = std::env::temp_dir().join("test_temp_rejects_shorthand_rules");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dml_path = temp_dir.join("sample.dml");
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: None,
+            bind_output: None,
+            namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
+        };
+
+        let cases = [
+            (
+                r#"{ name: "bad", program: { bind: { rules: { "fuchsia.BIND_PCI_VID": "0x8086" } } } }"#,
+                "pci: { vid: ... }",
+            ),
+            (
+                r#"{ name: "bad", program: { bind: { one_of: [ { rules: { "fuchsia.BIND_USB_CLASS": "0x03" } } ] } } }"#,
+                "usb: { class: ... }",
+            ),
+            (
+                r#"{ name: "bad", use: [ { name: "p", primary: true, bind: { rules: { "fuchsia.NAME": "p" } } } ] }"#,
+                "node_name: ... (or match_name: true)",
+            ),
+            (
+                r#"{ name: "bad", use: [ { service: "fuchsia.hardware.gpio.Service", name: "g", bind: { rules: { "fuchsia.ID": 1 } } } ] }"#,
+                "id: ...",
+            ),
+        ];
+
+        for (bad_dml, expected_hint) in cases {
+            std::fs::write(&dml_path, bad_dml).unwrap();
+            let err = compile_driver(&args, "2026").unwrap_err().to_string();
+            assert!(
+                err.contains(expected_hint),
+                "Expected '{expected_hint}' in error for {bad_dml}, got: {err}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
