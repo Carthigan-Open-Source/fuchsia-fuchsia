@@ -97,16 +97,22 @@ rustc_library("pcap-compile") {
     ":*",
     "//src/connectivity/network/*",
   ]
-  deps = _COMMON_DEPS + [
-           "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
-           "//sdk/fidl/fuchsia.net.debug:fuchsia.net.debug_rust",
-           "//src/lib/fidl/rust/fidl",
-           "//src/lib/fuchsia-async",
-           "//src/starnix/lib/ebpf",
-           "//src/starnix/lib/ebpf_api",
-           "//src/starnix/lib/linux_uapi",
-           "//third_party/rust_crates:futures",
-         ]
+  deps = []
+  deps += _COMMON_DEPS
+  deps += [
+    "//sdk/fidl/fuchsia.net.debug:fuchsia.net.debug_rust_common",
+    "//src/starnix/lib/ebpf",
+    "//src/starnix/lib/ebpf_api",
+    "//src/starnix/lib/linux_uapi",
+  ]
+  if (is_fuchsia) {
+    deps += [
+      "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
+      "//src/lib/fidl/rust/fidl",
+      "//src/lib/fuchsia-async",
+      "//third_party/rust_crates:futures",
+    ]
+  }
 }
 
 rustc_test("pcap_test") {

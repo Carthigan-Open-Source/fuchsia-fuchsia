@@ -61,15 +61,19 @@ rustc_library(
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     visibility = ["//src/connectivity/network:__subpackages__"],
     deps = _COMMON_DEPS + [
-        "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
-        "//sdk/fidl/fuchsia.net.debug:fuchsia.net.debug_rust",
-        "//src/lib/fidl/rust/fidl",
-        "//src/lib/fuchsia-async",
+        "//sdk/fidl/fuchsia.net.debug:fuchsia.net.debug_rust_common",
         "//src/starnix/lib/ebpf",
         "//src/starnix/lib/ebpf_api",
         "//src/starnix/lib/linux_uapi",
-        "//third_party/rust_crates/vendor:futures",
-    ],
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
+            "//src/lib/fidl/rust/fidl",
+            "//src/lib/fuchsia-async",
+            "//third_party/rust_crates/vendor:futures",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rustc_test(

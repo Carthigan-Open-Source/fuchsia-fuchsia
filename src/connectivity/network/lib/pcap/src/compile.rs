@@ -2,8 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#[cfg(target_os = "fuchsia")]
 use fidl_fuchsia_ebpf as febpf;
-use fidl_fuchsia_net_debug as fnet_debug;
+use fidl_fuchsia_net_debug_common as fnet_debug;
+#[cfg(target_os = "fuchsia")]
 use futures::StreamExt as _;
 
 use std::ffi::{CString, NulError};
@@ -105,6 +107,7 @@ pub fn compile_filter_bytecode(filter: &str) -> Result<Vec<u64>, CompilationErro
 /// Compiles a pcap filter string to a [`febpf::VerifiedProgram`].
 ///
 /// Currently the pcap filter is intended for Ethernet links.
+#[cfg(target_os = "fuchsia")]
 pub fn compile_filter(filter: &str) -> Result<febpf::VerifiedProgram, CompilationError> {
     let instructions = compile_filter_bytecode(filter)?;
     let (client_end, server_end) =
