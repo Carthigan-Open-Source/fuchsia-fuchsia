@@ -204,6 +204,16 @@ impl<'a> Ip6AddressInfo<'a> {
         self.0.mPreferred()
     }
 
+    /// Returns true if this address is a mesh-local unicast/anycast address.
+    pub fn is_mesh_local(&self) -> bool {
+        self.0.mMeshLocal()
+    }
+
+    /// Returns true if this address is a mesh-local 16-bit locator (RLOC or ALOC).
+    pub fn is_locator(&self) -> bool {
+        self.0.mIsLocator()
+    }
+
     /// Returns the prefix length of this address.
     pub fn prefix_len(&self) -> u8 {
         self.0.mPrefixLength
@@ -698,5 +708,38 @@ impl From<otBorderRoutingDhcp6PdState> for BorderRoutingDhcp6PdState {
 impl From<BorderRoutingDhcp6PdState> for otBorderRoutingDhcp6PdState {
     fn from(x: BorderRoutingDhcp6PdState) -> Self {
         x as otBorderRoutingDhcp6PdState
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ip6_address_info_flags() {
+        let addr = Ip6Address::new(0xfd00, 0x1234, 0x5678, 0x9abc, 0, 0, 0, 1);
+        let mut raw = otIp6AddressInfo {
+            mAddress: addr.as_ot_ptr(),
+            mPrefixLength: 64,
+            ..Default::default()
+        };
+        raw.set_mScope(Scope::REALM_LOCAL.0);
+        raw.set_mPreferred(true);
+        raw.set_mMeshLocal(true);
+        raw.set_mIsLocator(false);
+
+        let info = Ip6AddressInfo::ref_from_ot_ref(&raw);
+        assert_eq!(info.addr(), &addr);
+        assert_eq!(info.prefix_len(), 64);
+        assert_eq!(info.scope(), Scope::REALM_LOCAL);
+        assert!(info.is_preferred());
+        assert!(info.is_mesh_local());
+        assert!(!info.is_locator());
+
+        raw.set_mPreferred(false);
+        raw.set_mIsLocator(true);
+        let info = Ip6AddressInfo::ref_from_ot_ref(&raw);
+        assert!(!info.is_preferred());
+        assert!(info.is_locator());
     }
 }

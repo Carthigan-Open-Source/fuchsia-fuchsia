@@ -216,6 +216,22 @@ impl TunNetworkInterface {
     }
 }
 
+fn address_parameters(preference: AddressPreference) -> fnetifadmin::AddressParameters {
+    let preferred_lifetime_info = match preference {
+        AddressPreference::Preferred => {
+            fnetifext::PreferredLifetimeInfo::preferred_forever().to_fidl()
+        }
+        AddressPreference::Deprecated => fnetifext::PreferredLifetimeInfo::Deprecated.to_fidl(),
+    };
+    fnetifadmin::AddressParameters {
+        initial_properties: Some(fnetifadmin::AddressProperties {
+            preferred_lifetime_info: Some(preferred_lifetime_info),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 #[async_trait]
 impl NetworkInterface for TunNetworkInterface {
     fn get_index(&self) -> u64 {
@@ -301,27 +317,32 @@ impl NetworkInterface for TunNetworkInterface {
         Ok(())
     }
 
-    fn add_address_from_spinel_subnet(&self, addr: &Subnet) -> Result<(), Error> {
+    fn add_address_from_spinel_subnet(
+        &self,
+        addr: &Subnet,
+        preference: AddressPreference,
+    ) -> Result<(), Error> {
         let device_addr = fnet::Subnet {
             addr: fnetext::IpAddress(addr.addr.into()).into(),
             prefix_len: addr.prefix_len,
         };
-        self.add_address(device_addr)
+        self.add_address(device_addr, preference)
     }
 
-    fn add_address(&self, addr: fidl_fuchsia_net::Subnet) -> Result<(), Error> {
-        info!("TunNetworkInterface: Adding Address: {:?}", addr);
+    fn add_address(
+        &self,
+        addr: fidl_fuchsia_net::Subnet,
+        preference: AddressPreference,
+    ) -> Result<(), Error> {
+        info!("TunNetworkInterface: Adding Address: {:?} ({:?})", addr, preference);
         let (address_state_provider, server_end) = fidl::endpoints::create_proxy::<
             fidl_fuchsia_net_interfaces_admin::AddressStateProviderMarker,
         >();
         address_state_provider.detach()?;
 
         let device_addr = addr;
-        self.control_sync.lock().add_address(
-            &device_addr,
-            &fidl_fuchsia_net_interfaces_admin::AddressParameters::default(),
-            server_end,
-        )?;
+        let params = address_parameters(preference);
+        self.control_sync.lock().add_address(&device_addr, &params, server_end)?;
 
         info!("TunNetworkInterface: Successfully added address {:?}", addr);
 
@@ -711,5 +732,45 @@ impl NetworkInterface for TunNetworkInterface {
             .context("set configuration")?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fidl_fuchsia_net_interfaces as fnetif;
+
+    #[test]
+    fn address_parameters_for_preferred_address_sets_infinite_preferred_lifetime() {
+        let params = address_parameters(AddressPreference::Preferred);
+        assert_eq!(
+            params,
+            fnetifadmin::AddressParameters {
+                initial_properties: Some(fnetifadmin::AddressProperties {
+                    preferred_lifetime_info: Some(fnetif::PreferredLifetimeInfo::PreferredUntil(
+                        zx::MonotonicInstant::INFINITE.into_nanos()
+                    )),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn address_parameters_for_deprecated_address_sets_deprecated_lifetime() {
+        let params = address_parameters(AddressPreference::Deprecated);
+        assert_eq!(
+            params,
+            fnetifadmin::AddressParameters {
+                initial_properties: Some(fnetifadmin::AddressProperties {
+                    preferred_lifetime_info: Some(fnetif::PreferredLifetimeInfo::Deprecated(
+                        fnetif::Empty
+                    )),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        );
     }
 }

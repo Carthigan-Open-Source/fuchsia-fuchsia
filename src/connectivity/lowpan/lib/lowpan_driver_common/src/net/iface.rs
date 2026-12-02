@@ -21,6 +21,13 @@ pub enum NetworkInterfaceEvent {
     InterfaceAdded(),
 }
 
+/// Initial preference state for an IP address added to a [`NetworkInterface`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressPreference {
+    Preferred,
+    Deprecated,
+}
+
 #[async_trait()]
 pub trait NetworkInterface: Send + Sync {
     /// Returns the network interface index.
@@ -53,13 +60,21 @@ pub trait NetworkInterface: Send + Sync {
     // TODO(https://fxbug.dev/42143339): Consider making this method async. This method is
     //       currently synchronous so that it can be used directly from
     //       `Driver::on_prop_value_is`, which is also synchronous.
-    fn add_address_from_spinel_subnet(&self, addr: &Subnet) -> Result<(), Error>;
+    fn add_address_from_spinel_subnet(
+        &self,
+        addr: &Subnet,
+        preference: AddressPreference,
+    ) -> Result<(), Error>;
 
     /// Adds the given address to this interface.
     // TODO(https://fxbug.dev/42143339): Consider making this method async. This method is
     //       currently synchronous so that it can be used directly from
     //       `Driver::on_prop_value_is`, which is also synchronous.
-    fn add_address(&self, addr: fidl_fuchsia_net::Subnet) -> Result<(), Error>;
+    fn add_address(
+        &self,
+        addr: fidl_fuchsia_net::Subnet,
+        preference: AddressPreference,
+    ) -> Result<(), Error>;
 
     /// Removes the given address of Spinel::Subnet type from this interface.
     // TODO(https://fxbug.dev/42143339): Consider making this method async. This method is
@@ -118,9 +133,30 @@ pub trait NetworkInterface: Send + Sync {
 use fuchsia_sync::Mutex;
 use futures::channel::mpsc;
 
+/// An IPv6 subnet and its preference recorded by [`DummyNetworkInterface`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedAddress {
+    pub subnet: Subnet,
+    pub preference: AddressPreference,
+}
+
 pub struct DummyNetworkInterface {
     event_receiver: Mutex<Option<mpsc::Receiver<Result<NetworkInterfaceEvent, Error>>>>,
     event_sender: Mutex<mpsc::Sender<Result<NetworkInterfaceEvent, Error>>>,
+    added_addresses: Mutex<Vec<AddedAddress>>,
+    removed_addresses: Mutex<Vec<Subnet>>,
+}
+
+impl DummyNetworkInterface {
+    /// Drains and returns the addresses added via `add_address_from_spinel_subnet`.
+    pub fn take_added_addresses(&self) -> Vec<AddedAddress> {
+        std::mem::take(&mut *self.added_addresses.lock())
+    }
+
+    /// Drains and returns the addresses removed via `remove_address_from_spinel_subnet`.
+    pub fn take_removed_addresses(&self) -> Vec<Subnet> {
+        std::mem::take(&mut *self.removed_addresses.lock())
+    }
 }
 
 impl std::fmt::Debug for DummyNetworkInterface {
@@ -135,6 +171,8 @@ impl Default for DummyNetworkInterface {
         DummyNetworkInterface {
             event_receiver: Mutex::new(Some(event_receiver)),
             event_sender: Mutex::new(event_sender),
+            added_addresses: Mutex::new(Vec::new()),
+            removed_addresses: Mutex::new(Vec::new()),
         }
     }
 }
@@ -175,18 +213,28 @@ impl NetworkInterface for DummyNetworkInterface {
         Ok(())
     }
 
-    fn add_address_from_spinel_subnet(&self, addr: &Subnet) -> Result<(), Error> {
-        info!("Address Added: {:?}", addr);
+    fn add_address_from_spinel_subnet(
+        &self,
+        addr: &Subnet,
+        preference: AddressPreference,
+    ) -> Result<(), Error> {
+        info!("Address Added: {:?} ({:?})", addr, preference);
+        self.added_addresses.lock().push(AddedAddress { subnet: addr.clone(), preference });
         Ok(())
     }
 
-    fn add_address(&self, addr: fidl_fuchsia_net::Subnet) -> Result<(), Error> {
-        info!("Address Added: {:?}", addr);
+    fn add_address(
+        &self,
+        addr: fidl_fuchsia_net::Subnet,
+        preference: AddressPreference,
+    ) -> Result<(), Error> {
+        info!("Address Added: {:?} ({:?})", addr, preference);
         Ok(())
     }
 
     fn remove_address_from_spinel_subnet(&self, addr: &Subnet) -> Result<(), Error> {
         info!("Address Removed: {:?}", addr);
+        self.removed_addresses.lock().push(addr.clone());
         Ok(())
     }
 

@@ -7,6 +7,7 @@ use super::*;
 use futures::prelude::*;
 
 use log::{debug, error, info, trace, warn};
+use lowpan_driver_common::net::AddressPreference;
 use lowpan_driver_common::spinel::Subnet;
 
 impl<OT, NI, BI> OtDriver<OT, NI, BI>
@@ -105,24 +106,27 @@ where
         } else if is_added {
             debug!("OpenThread ADDED address: {:?}", info);
 
-            // TODO(b/235498515): If it looks like an RLOC, don't add it for the time being.
-            if subnet.addr.segments()[4..7] == [0x0, 0xff, 0xfe00] {
-                info!(
-                    "HACK(b/235498515): Refusing to add {:?} because it looks like an RLOC",
-                    subnet.addr
-                );
-            } else if let Err(err) =
-                self.net_if.add_address_from_spinel_subnet(&subnet).ignore_already_exists()
-            {
-                warn!("Unable to add address `{:?}` to interface: {:?}", subnet, err);
+            // Do not add Thread RLOC/ALOC locator addresses to netstack (b/235498515).
+            if info.is_locator() {
+                info!("Skipping locator address {:?} on interface add", subnet.addr);
+            } else {
+                let preference = if info.is_preferred() {
+                    AddressPreference::Preferred
+                } else {
+                    AddressPreference::Deprecated
+                };
+                if let Err(err) = self
+                    .net_if
+                    .add_address_from_spinel_subnet(&subnet, preference)
+                    .ignore_already_exists()
+                {
+                    warn!("Unable to add address `{:?}` to interface: {:?}", subnet, err);
+                }
             }
         } else {
             debug!("OpenThread REMOVED address: {:?}", info);
-            if subnet.addr.segments()[4..7] == [0x0, 0xff, 0xfe00] {
-                info!(
-                    "HACK(b/235498515): Refusing to remove {:?} because it looks like an RLOC",
-                    subnet.addr
-                );
+            if info.is_locator() {
+                info!("Skipping locator address {:?} on interface remove", subnet.addr);
             } else if let Err(err) =
                 self.net_if.remove_address_from_spinel_subnet(&subnet).ignore_not_found()
             {

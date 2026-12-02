@@ -1118,3 +1118,129 @@ async fn test_epskc_callback_captures_intermediate_states_before_async_handling(
 
     ot::set_logging_level(ot::LogLevel::None);
 }
+
+/// Runs `fun` against an `OtDriver` backed by the fake spinel RCP and dummy
+/// network interfaces without starting the driver main loop.
+fn with_ot_driver(
+    fun: impl FnOnce(&OtDriver<OtInstanceBox, DummyNetworkInterface, DummyBackboneInterface>),
+) {
+    let _singleton_lock = TEST_HARNESS_SINGLETON_LOCK.lock();
+    let (sink, stream, ncp_task) = new_fake_spinel_pair();
+    let _ncp = BackgroundNcp::spawn(ncp_task);
+
+    let instance = ot::Instance::new(Platform::build().init(move || (sink, stream)));
+    ot::set_logging_level(ot::LogLevel::Crit);
+
+    let (sender, _receiver) = mpsc::channel(100);
+    let (border_agent_sender, _border_agent_receiver) = mpsc::channel(10);
+    let driver = OtDriver::new(
+        instance,
+        DummyNetworkInterface::default(),
+        DummyBackboneInterface::default(),
+        ProductMetadata::default(),
+        sender,
+        border_agent_sender,
+    );
+
+    fun(&driver);
+
+    ot::set_logging_level(ot::LogLevel::None);
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_on_ot_ip6_address_info_adds_preferred_mesh_local_address() {
+    use openthread::ot::OtCastable as _;
+    use openthread::otsys::otIp6AddressInfo;
+
+    with_ot_driver(|driver| {
+        let addr =
+            ot::Ip6Address::new(0xfdaa, 0xbbbb, 0xcccc, 0xdddd, 0x4a7e, 0x91c3, 0x0b58, 0xf201);
+        let mut raw = otIp6AddressInfo {
+            mAddress: addr.as_ot_ptr(),
+            mPrefixLength: 64,
+            ..Default::default()
+        };
+        raw.set_mScope(ot::Scope::REALM_LOCAL.0);
+        raw.set_mPreferred(true);
+        raw.set_mMeshLocal(true);
+        raw.set_mIsLocator(false);
+
+        let info = *ot::Ip6AddressInfo::ref_from_ot_ref(&raw);
+        assert!(info.is_preferred());
+        assert!(info.is_mesh_local());
+        assert!(!info.is_locator());
+
+        driver.on_ot_ip6_address_info(info, true);
+
+        assert_eq!(
+            driver.net_if.take_added_addresses(),
+            vec![AddedAddress {
+                subnet: Subnet { addr, prefix_len: 64 },
+                preference: AddressPreference::Preferred,
+            }]
+        );
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_on_ot_ip6_address_info_adds_deprecated_address() {
+    use openthread::ot::OtCastable as _;
+    use openthread::otsys::otIp6AddressInfo;
+
+    with_ot_driver(|driver| {
+        let addr =
+            ot::Ip6Address::new(0xfd01, 0x1111, 0x2222, 0x3333, 0x1234, 0x5678, 0x9abc, 0xdef0);
+        let mut raw = otIp6AddressInfo {
+            mAddress: addr.as_ot_ptr(),
+            mPrefixLength: 64,
+            ..Default::default()
+        };
+        raw.set_mScope(ot::Scope::GLOBAL.0);
+        raw.set_mPreferred(false);
+        raw.set_mMeshLocal(false);
+        raw.set_mIsLocator(false);
+
+        let info = *ot::Ip6AddressInfo::ref_from_ot_ref(&raw);
+        assert!(!info.is_preferred());
+        assert!(!info.is_mesh_local());
+        assert!(!info.is_locator());
+
+        driver.on_ot_ip6_address_info(info, true);
+
+        assert_eq!(
+            driver.net_if.take_added_addresses(),
+            vec![AddedAddress {
+                subnet: Subnet { addr, prefix_len: 64 },
+                preference: AddressPreference::Deprecated,
+            }]
+        );
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_on_ot_ip6_address_info_skips_locator_address() {
+    use openthread::ot::OtCastable as _;
+    use openthread::otsys::otIp6AddressInfo;
+
+    with_ot_driver(|driver| {
+        let addr = ot::Ip6Address::new(0xfdaa, 0xbbbb, 0xcccc, 0xdddd, 0x0, 0xff, 0xfe00, 0xfc00);
+        let mut raw = otIp6AddressInfo {
+            mAddress: addr.as_ot_ptr(),
+            mPrefixLength: 64,
+            ..Default::default()
+        };
+        raw.set_mScope(ot::Scope::REALM_LOCAL.0);
+        raw.set_mPreferred(true);
+        raw.set_mMeshLocal(true);
+        raw.set_mIsLocator(true);
+
+        let info = *ot::Ip6AddressInfo::ref_from_ot_ref(&raw);
+        assert!(info.is_locator());
+
+        driver.on_ot_ip6_address_info(info, true);
+        driver.on_ot_ip6_address_info(info, false);
+
+        assert_eq!(driver.net_if.take_added_addresses(), Vec::new());
+        assert_eq!(driver.net_if.take_removed_addresses(), Vec::new());
+    });
+}
