@@ -14,9 +14,9 @@
         // ship them as meta/bind/da7219.bindbc.
         {
             name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
             primary: true,
             bind: {
-                protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                 acpi: {
                     bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C",
                     hid: "DLGS7219",
@@ -27,7 +27,6 @@
             name: "irq000",
             service: "fuchsia.hardware.interrupt.Service",
         },
-        { service: "fuchsia.hardware.acpi.Service" },
         { service: "fuchsia.hardware.i2c.Service" },
         { service: "fuchsia.driver.compat.Service" },
     ],

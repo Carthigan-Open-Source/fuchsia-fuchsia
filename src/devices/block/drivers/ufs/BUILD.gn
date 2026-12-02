@@ -19,7 +19,6 @@ driver_bind_rules("ufs-pci-bind") {
   tests = "meta/bind_tests_pci.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
     "//src/devices/bind/fuchsia.pci.massstorage",
   ]

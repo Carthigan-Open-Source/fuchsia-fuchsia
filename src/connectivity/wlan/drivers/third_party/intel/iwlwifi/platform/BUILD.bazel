@@ -33,7 +33,6 @@ fuchsia_driver_bind_bytecode(
     rules = ":iwlwifi_dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
-        "@fuchsia_sdk//bind/fuchsia.acpi",
         "@fuchsia_sdk//bind/fuchsia.pci",
     ],
 )

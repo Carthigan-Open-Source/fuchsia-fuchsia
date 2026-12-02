@@ -9,12 +9,11 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
     use: [
-        { service: "fuchsia.hardware.acpi.Service" },
         {
             name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
             primary: true,
             bind: {
-                banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                 one_of: [
                     {
                         acpi: { hid: "PNP0B00" },

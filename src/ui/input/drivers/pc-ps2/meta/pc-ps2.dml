@@ -15,15 +15,14 @@
     use: [
         {
             name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
             primary: true,
             bind: {
                 one_of: [
                     {
-                        protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                         acpi: { hid: "PNP0303" },
                     },
                     {
-                        protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                         acpi: { first_cid: "PNP0303" },
                     },
                 ],

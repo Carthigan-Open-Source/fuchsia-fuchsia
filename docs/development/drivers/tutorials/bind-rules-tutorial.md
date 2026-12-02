@@ -237,7 +237,7 @@ if fuchsia.driver.framework.dfv2 == true {
     fuchsia.acpi.first_cid == "PNP0303";
   }
 } else {
-  fuchsia.BIND_PROTOCOL == fuchsia.acpi.BIND_PROTOCOL.DEVICE;
+  fuchsia.Service == "fuchsia.hardware.acpi.Service";
 }
 ```
 

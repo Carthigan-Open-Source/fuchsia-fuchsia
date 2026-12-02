@@ -18,7 +18,6 @@
             service: "fuchsia.hardware.acpi.Service",
             primary: true,
             bind: {
-                banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                 acpi: { hid: "INT3403" },
             },
         },

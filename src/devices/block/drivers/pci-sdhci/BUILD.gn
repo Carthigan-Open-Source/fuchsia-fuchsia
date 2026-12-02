@@ -16,7 +16,6 @@ driver_bind_rules("pci-sdhci-bind") {
   tests = "meta/pci-sdhci-bind-test.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
   ]
 }

@@ -31,7 +31,7 @@
         },
         {
             name: "acpi",
-            banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+            service: "fuchsia.hardware.acpi.Service",
             availability: "optional",
         },
     ],

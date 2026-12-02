@@ -121,7 +121,6 @@ Used by individual device drivers (standalone or composite).
       name: "acpi",
       primary: true,
       bind: {
-        banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
         acpi: {
           hid: "PNP0C0A"
         }
