@@ -8,7 +8,7 @@ group("drivers") {
     "drivers/aml-meson-power",
     "drivers/aml-pwm-regulator",
     "drivers/fusb302",
-    "drivers/nelson-brownout-protection",
+    "drivers/nelson-brownout-protection:nelson-brownout-protection-component",
     "drivers/power",
     "drivers/ti-ina231",
   ]
