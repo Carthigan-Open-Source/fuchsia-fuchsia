@@ -328,4 +328,143 @@ TYPED_TEST(ElfldltlLoaderTests, VmarBias) {
 }
 #endif
 
+TEST(ElfldltlMmapLoaderCustomMapperTests, ReclaimAndMove) {
+  struct Stats {
+    size_t reserve_calls = 0;
+    size_t reclaim_calls = 0;
+    size_t make_readonly_calls = 0;
+    int last_reclaim_id = -1;
+    int last_readonly_id = -1;
+  };
+
+  struct TrackingMmapper : elfldltl::PosixMmapper {
+    Stats* stats = nullptr;
+    int id = 0;
+    int read_error = 0;
+
+    TrackingMmapper() = default;
+    TrackingMmapper(Stats* s, int i, int err = 0) : stats(s), id(i), read_error(err) {}
+    TrackingMmapper(const TrackingMmapper&) = delete;
+    TrackingMmapper& operator=(const TrackingMmapper&) = delete;
+    TrackingMmapper(TrackingMmapper&& other) noexcept
+        : stats(std::exchange(other.stats, nullptr)),
+          id(std::exchange(other.id, -1)),
+          read_error(other.read_error) {}
+    TrackingMmapper& operator=(TrackingMmapper&& other) noexcept {
+      if (this != &other) {
+        stats = std::exchange(other.stats, nullptr);
+        id = std::exchange(other.id, -1);
+        read_error = other.read_error;
+      }
+      return *this;
+    }
+
+    fit::result<int, void*> Reserve(size_t vaddr_size) const {
+      EXPECT_NE(stats, nullptr);
+      if (stats) {
+        ++stats->reserve_calls;
+      }
+      return elfldltl::PosixMmapper::Reserve(vaddr_size);
+    }
+
+    void Reclaim(void* ptr, size_t size) const {
+      ASSERT_NE(stats, nullptr);
+      ++stats->reclaim_calls;
+      stats->last_reclaim_id = id;
+      elfldltl::PosixMmapper::Reclaim(ptr, size);
+    }
+
+    fit::result<int> ReadFromFile(void* ptr, size_t size, int fd, off_t offset) const {
+      if (read_error != 0) {
+        return fit::error{read_error};
+      }
+      return elfldltl::PosixMmapper::ReadFromFile(ptr, size, fd, offset);
+    }
+
+    fit::result<int> MakeReadOnly(void* ptr, size_t size) const {
+      EXPECT_NE(stats, nullptr);
+      if (stats) {
+        ++stats->make_readonly_calls;
+        stats->last_readonly_id = id;
+      }
+      return elfldltl::PosixMmapper::MakeReadOnly(ptr, size);
+    }
+  };
+  static_assert(elfldltl::MmapperApi<TrackingMmapper>);
+
+  using Elf = elfldltl::Elf<>;
+  using LoadInfo = elfldltl::LoadInfo<Elf, elfldltl::StdContainer<std::vector>::Container>;
+  using Phdr = Elf::Phdr;
+
+  const size_t page_size = TrackingMmapper::page_size();
+  auto diag = elfldltl::testing::ExpectOkDiagnostics();
+  LoadInfo info;
+  ASSERT_TRUE(info.AddSegment(diag, page_size,
+                              Phdr{
+                                  .type = elfldltl::ElfPhdrType::kLoad,
+                                  .flags = Phdr::kRead | Phdr::kWrite,
+                                  .offset = 0,
+                                  .vaddr = 0,
+                                  .filesz = 0,
+                                  .memsz = page_size * 2,
+                              }));
+
+  Stats stats;
+  {
+    elfldltl::MmapLoader loader1{TrackingMmapper{&stats, 10}};
+    ASSERT_TRUE(loader1.Load(diag, info, -1));
+    EXPECT_EQ(stats.reserve_calls, 1u);
+    EXPECT_EQ(stats.reclaim_calls, 0u);
+
+    // Move-construct preserves mapper state without reclaiming yet.
+    elfldltl::MmapLoader loader2{std::move(loader1)};
+    EXPECT_EQ(stats.reclaim_calls, 0u);
+
+    // Move-assigning over a live uncommitted loader reclaims its mapping first.
+    elfldltl::MmapLoader loader3{TrackingMmapper{&stats, 30}};
+    ASSERT_TRUE(loader3.Load(diag, info, -1));
+    EXPECT_EQ(stats.reserve_calls, 2u);
+
+    loader2 = std::move(loader3);
+    EXPECT_EQ(stats.reclaim_calls, 1u);
+    EXPECT_EQ(stats.last_reclaim_id, 10);
+  }
+  // Destroying uncommitted loader2 calls TrackingMmapper::Reclaim with id 30.
+  EXPECT_EQ(stats.reclaim_calls, 2u);
+  EXPECT_EQ(stats.last_reclaim_id, 30);
+
+  // Committing moves the mapper into Relro without calling Reclaim on ~MmapLoader.
+  void* committed_addr = nullptr;
+  {
+    elfldltl::MmapLoader loader{TrackingMmapper{&stats, 42}};
+    ASSERT_TRUE(loader.Load(diag, info, -1));
+    committed_addr = loader.memory().image().data();
+    LoadInfo::Region relro{.start = 0, .end = page_size};
+    auto relro_cap = std::move(loader).Commit(relro);
+    ASSERT_TRUE(std::move(relro_cap).Commit(diag));
+    EXPECT_EQ(stats.make_readonly_calls, 1u);
+    EXPECT_EQ(stats.last_readonly_id, 42);
+  }
+  EXPECT_EQ(stats.reclaim_calls, 2u);
+  ASSERT_EQ(munmap(committed_addr, info.vaddr_size()), 0);
+
+  // Verify ReadFromFile failure diagnostic formatting on an intersecting page.
+  LoadInfo partial_info;
+  ASSERT_TRUE(partial_info.AddSegment(diag, page_size,
+                                      Phdr{
+                                          .type = elfldltl::ElfPhdrType::kLoad,
+                                          .flags = Phdr::kRead | Phdr::kWrite,
+                                          .offset = page_size,
+                                          .vaddr = 0,
+                                          .filesz = 16,
+                                          .memsz = page_size,
+                                      }));
+  elfldltl::MmapLoader fail_loader{TrackingMmapper{&stats, 99, EIO}};
+  elfldltl::testing::ExpectedSingleError expected{
+      "couldn't pread ",         size_t{16}, " bytes", elfldltl::FileOffset{page_size}, ": ",
+      elfldltl::PosixError{EIO},
+  };
+  EXPECT_FALSE(fail_loader.Load(expected, partial_info, -1));
+}
+
 }  // namespace

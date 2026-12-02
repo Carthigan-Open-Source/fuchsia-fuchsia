@@ -137,7 +137,7 @@ class MmapLoader {
   // MmapLoader's destructor.
   //
   // Note this object holds the Mmapper object moved from the creating
-  // MmapLoader, and will that same object for its MakeReadOnly call.
+  // MmapLoader, and will use that same object for its MakeReadOnly call.
   class Relro {
    public:
     Relro() = default;
@@ -193,17 +193,25 @@ class MmapLoader {
       : mapper_(std::move(mapper)), page_size_(page_size) {}
 
   MmapLoader(MmapLoader&& other) noexcept
-      : memory_{std::exchange(other.memory_, {})}, page_size_(other.page_size_) {}
+      : memory_{std::exchange(other.memory_, {})},
+        mapper_(std::move(other.mapper_)),
+        page_size_(other.page_size_) {}
 
   MmapLoader& operator=(MmapLoader&& other) noexcept {
-    memory_ = std::exchange(other.memory_, {});
-    page_size_ = other.page_size_;
+    if (this != &other) {
+      if (!image().empty()) {
+        mapper_.Reclaim(image().data(), image().size());
+      }
+      memory_ = std::exchange(other.memory_, {});
+      mapper_ = std::move(other.mapper_);
+      page_size_ = other.page_size_;
+    }
     return *this;
   }
 
   ~MmapLoader() {
     if (!image().empty()) {
-      munmap(image().data(), image().size());
+      mapper_.Reclaim(image().data(), image().size());
     }
   }
 
@@ -293,8 +301,8 @@ class MmapLoader {
       if (copy_size > 0) {
         auto result = mapper_.ReadFromFile(addr, copy_size, fd, segment.offset() + map_size);
         if (result.is_error()) [[unlikely]] {
-          diag.SystemError("couldn't pread ", copy_size, " bytes ",
-                           FileOffset{segment.offset() + map_size},
+          diag.SystemError("couldn't pread ", copy_size, " bytes",
+                           FileOffset{segment.offset() + map_size}, ": ",
                            PosixError{result.error_value()});
           return false;
         }
@@ -338,7 +346,6 @@ class MmapLoader {
 
  private:
   std::span<std::byte> image() const { return memory_.image(); }
-  uintptr_t base() const { return memory_.base(); }
 
   DirectMemory memory_;
   [[no_unique_address]] Mmapper mapper_;
