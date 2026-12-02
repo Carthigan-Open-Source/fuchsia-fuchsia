@@ -78,6 +78,51 @@ impl<const N: usize> FxfsSerialization for [u8; N] {
     fn fingerprint() -> String {
         format!("[u8;{N}]")
     }
+
+    #[inline(always)]
+    fn serialize_slice<W: Writer>(slice: &[Self], writer: &mut W) -> Result<(), SerializeError> {
+        slice.len().serialize_into(writer)?;
+        writer.write_bytes(slice.as_flattened())
+    }
+
+    #[inline(always)]
+    fn deserialize_vec<R: Reader>(reader: &mut R) -> Result<Vec<Self>, DeserializeError> {
+        // Disallow zero-length arrays in `Vec<[u8; N]>` because `[u8; 0]` is a zero-sized type and
+        // consumes 0 bytes per element, which would allow a corrupt `u64::MAX` length prefix to
+        // claim an unbounded length from 0 input bytes.
+        const {
+            assert!(
+                N > 0,
+                "FxfsSerialization cannot deserialize Vec<[u8; 0]> because [u8; 0] consumes 0 bytes"
+            );
+        }
+        let len = usize::deserialize_from(reader)?;
+        let byte_len = len.checked_mul(N).ok_or(DeserializeError::UnexpectedEof)?;
+        if byte_len > reader.remaining() {
+            return Err(DeserializeError::UnexpectedEof);
+        }
+        let mut vec = Vec::<[u8; N]>::with_capacity(len);
+        // SAFETY: `vec.spare_capacity_mut()` has capacity for at least `len` elements of `[u8; N]`,
+        // which has layout compatible with `byte_len = len * N` bytes of `MaybeUninit<u8>`.
+        let dst_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                vec.spare_capacity_mut().as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                byte_len,
+            )
+        };
+        reader.read_bytes_uninit(dst_bytes)?;
+        // SAFETY: `read_bytes_uninit` initialized `byte_len = len * N` bytes (`len` elements of
+        // `[u8; N]`).
+        unsafe {
+            vec.set_len(len);
+        }
+        Ok(vec)
+    }
+
+    #[inline(always)]
+    fn slice_serialized_size(slice: &[Self]) -> u64 {
+        slice.len().serialized_size() + (slice.len() as u64) * (N as u64)
+    }
 }
 
 impl<T: FxfsSerialization> FxfsSerialization for Option<T> {
@@ -132,59 +177,17 @@ impl<T: FxfsSerialization> FxfsSerialization for Range<T> {
     }
 }
 
-/// Serializes a slice by writing its length as a `usize` varint followed by each element in
-/// order.
-fn serialize_slice<T: FxfsSerialization, W: Writer>(
-    slice: &[T],
-    writer: &mut W,
-) -> Result<(), SerializeError> {
-    slice.len().serialize_into(writer)?;
-    for item in slice {
-        item.serialize_into(writer)?;
-    }
-    Ok(())
-}
-
-/// Deserializes a length-prefixed sequence of `T` elements into a `Vec<T>`.
-fn deserialize_slice<T: FxfsSerialization, R: Reader>(
-    reader: &mut R,
-) -> Result<Vec<T>, DeserializeError> {
-    let len = usize::deserialize_from(reader)?;
-    // Reject length prefixes that exceed remaining input bytes so corrupt varints (such as
-    // `u64::MAX`) fail immediately without looping unboundedly on zero-wire-byte types (e.g. `()`).
-    // This assumes every element consumes at least 1 wire byte; non-empty collections of
-    // zero-wire-byte types without trailing bytes return `UnexpectedEof`.
-    if len > reader.remaining() {
-        return Err(DeserializeError::UnexpectedEof);
-    }
-    let mut vec = Vec::with_capacity(prealloc_capacity::<T>(len));
-    for _ in 0..len {
-        vec.push(T::deserialize_from(reader)?);
-    }
-    Ok(vec)
-}
-
-/// Computes the serialized byte length of a slice (varint length prefix plus the sum of each
-/// element's serialized size).
-fn slice_serialized_size<T: FxfsSerialization>(slice: &[T]) -> u64 {
-    let mut size = slice.len().serialized_size();
-    for item in slice {
-        size += item.serialized_size();
-    }
-    size
-}
-
 impl<T: FxfsSerialization> FxfsSerialization for Vec<T> {
     fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
-        serialize_slice(self, writer)
+        T::serialize_slice(self, writer)
     }
 
     fn deserialize_from<R: Reader>(reader: &mut R) -> Result<Self, DeserializeError> {
-        deserialize_slice(reader)
+        T::deserialize_vec(reader)
     }
 
     fn serialized_size(&self) -> u64 {
-        slice_serialized_size(self)
+        T::slice_serialized_size(self)
     }
 
     fn fingerprint() -> String {
@@ -194,15 +197,15 @@ impl<T: FxfsSerialization> FxfsSerialization for Vec<T> {
 
 impl<T: FxfsSerialization> FxfsSerialization for Box<[T]> {
     fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
-        serialize_slice(self, writer)
+        T::serialize_slice(self, writer)
     }
 
     fn deserialize_from<R: Reader>(reader: &mut R) -> Result<Self, DeserializeError> {
-        Ok(deserialize_slice(reader)?.into_boxed_slice())
+        Ok(T::deserialize_vec(reader)?.into_boxed_slice())
     }
 
     fn serialized_size(&self) -> u64 {
-        slice_serialized_size(self)
+        T::slice_serialized_size(self)
     }
 
     fn fingerprint() -> String {
@@ -389,12 +392,12 @@ impl<T: FxfsSerialization + Eq + Hash, S: std::hash::BuildHasher + Default> Fxfs
 // storage blocks followed by the bit count `nbits: usize`.
 impl FxfsSerialization for bit_vec::BitVec<u32> {
     fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
-        serialize_slice(self.storage(), writer)?;
+        u32::serialize_slice(self.storage(), writer)?;
         self.len().serialize_into(writer)
     }
 
     fn deserialize_from<R: Reader>(reader: &mut R) -> Result<Self, DeserializeError> {
-        let storage = deserialize_slice::<u32, R>(reader)?;
+        let storage = u32::deserialize_vec(reader)?;
         let nbits = usize::deserialize_from(reader)?;
 
         // `BitVec` requires that the backing `Vec<u32>` has exact length `nbits.div_ceil(32)` and
@@ -424,7 +427,7 @@ impl FxfsSerialization for bit_vec::BitVec<u32> {
     }
 
     fn serialized_size(&self) -> u64 {
-        slice_serialized_size(self.storage()) + self.len().serialized_size()
+        u32::slice_serialized_size(self.storage()) + self.len().serialized_size()
     }
 
     fn fingerprint() -> String {
@@ -502,6 +505,8 @@ mod tests {
     fn test_vec_and_box() {
         assert_roundtrip(&Vec::<u8>::new(), "Vec<u8>");
         assert_roundtrip(&vec![0u8, 1, 250, 251, 255], "Vec<u8>");
+        assert_roundtrip(&Vec::<[u8; 4]>::new(), "Vec<[u8;4]>");
+        assert_roundtrip(&vec![[1u8, 2, 3, 4], [5, 6, 7, 8]], "Vec<[u8;4]>");
         assert_roundtrip(&(0..300u32).collect::<Vec<u32>>(), "Vec<u32>");
         assert_roundtrip(&vec![vec![1u16, 2], vec![], vec![251, u16::MAX]], "Vec<Vec<u16>>");
 
@@ -509,6 +514,8 @@ mod tests {
         assert_roundtrip(&empty_boxed_slice, "Box<[u64]>");
         let boxed_slice: Box<[u64]> = vec![0u64, 1, 250, 251, u64::MAX].into_boxed_slice();
         assert_roundtrip(&boxed_slice, "Box<[u64]>");
+        let boxed_u8_arrays: Box<[[u8; 4]]> = vec![[1u8, 2, 3, 4], [9, 8, 7, 6]].into_boxed_slice();
+        assert_roundtrip(&boxed_u8_arrays, "Box<[[u8;4]]>");
 
         assert_roundtrip(&Box::new(42u64), "Box<u64>");
         assert_roundtrip(&Box::new("boxed string".to_owned()), "Box<String>");
@@ -537,6 +544,18 @@ mod tests {
             deserialize_from::<Vec<()>, _>(corrupt_len.as_slice()),
             Err(DeserializeError::UnexpectedEof)
         );
+        assert_eq!(
+            deserialize_from::<Vec<[u8; 4]>, _>(&mut corrupt_len.as_slice()),
+            Err(DeserializeError::UnexpectedEof)
+        );
+        assert_eq!(
+            deserialize_from::<Box<[[u8; 4]]>, _>(&mut corrupt_len.as_slice()),
+            Err(DeserializeError::UnexpectedEof)
+        );
+        assert_eq!(
+            deserialize_from::<Vec<u64>, _>(&mut corrupt_len.as_slice()),
+            Err(DeserializeError::UnexpectedEof)
+        );
     }
 
     #[test]
@@ -550,7 +569,9 @@ mod tests {
         assert_eq!(prealloc_capacity::<[u8; 2 * 1024 * 1024]>(10), 0);
 
         // A 1 MiB buffer claiming `len = 1_048_576` elements passes `len <= reader.remaining()`,
-        // and without `prealloc_capacity` would request ~4 GiB upfront for `[u8; 4096]` elements.
+        // and without `prealloc_capacity` would request ~4 GiB upfront for 4 KiB elements.
+        // Include `(u8, [u8; 4096])` so the default `FxfsSerialization::deserialize_vec` loop is
+        // exercised alongside the specialized `[u8; N]::deserialize_vec` fast path.
         const LEN: usize = 1024 * 1024;
         let mut buf = Vec::with_capacity(LEN + 9);
         LEN.serialize_into(&mut buf).unwrap();
@@ -562,6 +583,14 @@ mod tests {
         );
         assert_eq!(
             deserialize_from::<Box<[[u8; 4096]]>, _>(buf.as_slice()),
+            Err(DeserializeError::UnexpectedEof)
+        );
+        assert_eq!(
+            deserialize_from::<Vec<(u8, [u8; 4096])>, _>(buf.as_slice()),
+            Err(DeserializeError::UnexpectedEof)
+        );
+        assert_eq!(
+            deserialize_from::<Box<[(u8, [u8; 4096])]>, _>(buf.as_slice()),
             Err(DeserializeError::UnexpectedEof)
         );
         assert_eq!(

@@ -76,6 +76,23 @@ impl FxfsSerialization for u8 {
     fn fingerprint() -> String {
         "u8".to_owned()
     }
+
+    #[inline(always)]
+    fn serialize_slice<W: Writer>(slice: &[Self], writer: &mut W) -> Result<(), SerializeError> {
+        slice.len().serialize_into(writer)?;
+        writer.write_bytes(slice)
+    }
+
+    #[inline(always)]
+    fn deserialize_vec<R: Reader>(reader: &mut R) -> Result<Vec<Self>, DeserializeError> {
+        let len = usize::deserialize_from(reader)?;
+        reader.read_bytes(len)
+    }
+
+    #[inline(always)]
+    fn slice_serialized_size(slice: &[Self]) -> u64 {
+        slice.len().serialized_size() + slice.len() as u64
+    }
 }
 
 impl FxfsSerialization for i8 {

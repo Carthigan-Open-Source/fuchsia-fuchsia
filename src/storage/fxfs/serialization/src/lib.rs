@@ -94,6 +94,73 @@ pub trait FxfsSerialization: Sized {
     /// Fingerprints are used in host-side tests to detect unintended on-disk format changes to
     /// versioned Fxfs structures without a corresponding version bump.
     fn fingerprint() -> String;
+
+    /// Serializes a slice of `Self` into `writer` by writing its length as a `usize` varint
+    /// followed by each element in order.
+    ///
+    /// Types whose in-memory representation matches their wire format (such as `u8` and `[u8; N]`)
+    /// override this method to write the slice with a single bulk copy rather than looping element
+    /// by element.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SerializeError::BufferTooSmall`] if a fixed-capacity writer runs out of space,
+    /// [`SerializeError::LimitExceeded`] if a [`LimitedWriter`] limit is exceeded, or
+    /// [`SerializeError::SkippedVariant`] if any element is (or contains) an enum variant annotated
+    /// with `#[fxfs_serialize(skip)]`. On `Err`, partial bytes may already have been written to
+    /// `writer`.
+    #[inline(always)]
+    fn serialize_slice<W: Writer>(slice: &[Self], writer: &mut W) -> Result<(), SerializeError> {
+        slice.len().serialize_into(writer)?;
+        for item in slice {
+            item.serialize_into(writer)?;
+        }
+        Ok(())
+    }
+
+    /// Deserializes a length-prefixed sequence of `Self` elements from `reader` into a
+    /// `Vec<Self>`.
+    ///
+    /// Types whose in-memory representation matches their wire format (such as `u8` and `[u8; N]`)
+    /// override this method to read the elements with a single bulk copy rather than looping
+    /// element by element.
+    ///
+    /// Note: the `[u8; N]` specialization rejects zero-length arrays (`[u8; 0]`) at compile time
+    /// via a `const` assertion rather than failing at runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeserializeError::UnexpectedEof`] if the length prefix exceeds
+    /// `reader.remaining()` or `reader` ends before all elements are decoded, or any other
+    /// [`DeserializeError`] produced by decoding the length prefix or an element. On `Err`, the
+    /// cursor position of `reader` is unspecified.
+    #[inline(always)]
+    fn deserialize_vec<R: Reader>(reader: &mut R) -> Result<Vec<Self>, DeserializeError> {
+        let len = usize::deserialize_from(reader)?;
+        // Reject length prefixes that exceed remaining input bytes so corrupt varints (such as
+        // `u64::MAX`) fail immediately without looping unboundedly on zero-wire-byte types (e.g.
+        // `()`). Cap upfront capacity to `MAX_PREALLOC_BYTES` to avoid OOM from corrupt length
+        // prefixes.
+        if len > reader.remaining() {
+            return Err(DeserializeError::UnexpectedEof);
+        }
+        let mut vec = Vec::with_capacity(crate::collections::prealloc_capacity::<Self>(len));
+        for _ in 0..len {
+            vec.push(Self::deserialize_from(reader)?);
+        }
+        Ok(vec)
+    }
+
+    /// Returns the exact number of bytes that [`Self::serialize_slice`] will write for `slice`
+    /// (varint length prefix plus the sum of each element's serialized size).
+    #[inline(always)]
+    fn slice_serialized_size(slice: &[Self]) -> u64 {
+        let mut size = slice.len().serialized_size();
+        for item in slice {
+            size += item.serialized_size();
+        }
+        size
+    }
 }
 
 #[cfg(test)]

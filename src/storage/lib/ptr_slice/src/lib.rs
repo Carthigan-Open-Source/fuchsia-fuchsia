@@ -28,8 +28,8 @@
 //!
 //! [`PtrByteSlice`] and [`MutPtrByteSlice`] wrap raw pointers and provide a safe API tailored to
 //! each access pattern:
-//! 1. **Bulk copies and fills** (`copy_to_slice`, `to_vec`, `append_to`, `copy_from_slice`,
-//!    `copy_from_ptr_slice`, `fill`): perform `std::ptr::copy_nonoverlapping` or
+//! 1. **Bulk copies and fills** (`copy_to_slice`, `copy_to_uninit_slice`, `to_vec`, `append_to`,
+//!    `copy_from_slice`, `copy_from_ptr_slice`, `fill`): perform `std::ptr::copy_nonoverlapping` or
 //!    `std::ptr::write_bytes` (preserving platform-optimized `memcpy`/`memset` throughput) followed
 //!    by a zero-instruction inline-assembly compiler barrier on the destination pointer. Because
 //!    the `asm!` block omits `nomem` and `readonly`, LLVM treats the destination buffer as both
@@ -49,6 +49,7 @@
 //! Callers remain responsible for higher-level synchronization and TOCTOU validation.
 
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 /// Wrapper with 1-byte alignment so `std::ptr::read_volatile` and `std::ptr::write_volatile` can
@@ -159,6 +160,32 @@ impl<'a> PtrByteSlice<'a> {
             std::ptr::copy_nonoverlapping(self.as_ptr(), dest.as_mut_ptr(), len);
         }
         compiler_barrier(dest.as_mut_ptr());
+    }
+
+    /// Copies the contents of this slice into an uninitialized slice of bytes and returns the
+    /// initialized mutable byte slice.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lengths of the slices do not match.
+    #[inline]
+    pub fn copy_to_uninit_slice<'b>(&self, dest: &'b mut [MaybeUninit<u8>]) -> &'b mut [u8] {
+        let len = self.len();
+        assert_eq!(dest.len(), len);
+        let dest_ptr = dest.as_mut_ptr().cast::<u8>();
+        if len > 0 {
+            // SAFETY:
+            // - `self.as_ptr()` is valid for reads of `len` bytes (guaranteed by `Self::new`).
+            // - `dest` is valid for writes of `len` bytes (ensured by the assert).
+            // - The memory regions do not overlap because `dest` is an exclusive Rust reference.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.as_ptr(), dest_ptr, len);
+            }
+            compiler_barrier(dest_ptr);
+        }
+        // SAFETY: All `len` bytes of `dest` were initialized above (or `len == 0`), and `dest_ptr`
+        // is non-null, aligned for `u8`, and valid for `len` bytes for lifetime `'b`.
+        unsafe { std::slice::from_raw_parts_mut(dest_ptr, len) }
     }
 
     /// Copies the contents of this slice into `dest` starting at byte offset `vmo_offset` within
@@ -376,6 +403,17 @@ impl<'a> MutPtrByteSlice<'a> {
     #[inline]
     pub fn copy_to_slice(&self, dest: &mut [u8]) {
         self.as_ptr_slice().copy_to_slice(dest);
+    }
+
+    /// Copies the contents of this slice into an uninitialized slice of bytes and returns the
+    /// initialized mutable byte slice.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lengths of the slices do not match.
+    #[inline]
+    pub fn copy_to_uninit_slice<'b>(&self, dest: &'b mut [MaybeUninit<u8>]) -> &'b mut [u8] {
+        self.as_ptr_slice().copy_to_uninit_slice(dest)
     }
 
     /// Copies the contents of another read-only pointer slice into this mutable slice.
@@ -1098,6 +1136,38 @@ mod tests {
         assert_eq!(&bytes[..], &[1, 2, 3, 4]);
     }
 
+    #[test]
+    fn test_copy_to_uninit_slice() {
+        let mut src = [10u8, 20, 30, 40];
+        let ptr_slice = PtrByteSlice::from(&src[..]);
+        let mut dst = [MaybeUninit::<u8>::uninit(); 4];
+        let init = ptr_slice.copy_to_uninit_slice(&mut dst);
+        assert_eq!(init, &[10, 20, 30, 40]);
+
+        let mut_slice = MutPtrByteSlice::from(&mut src[..]);
+        let mut dst2 = [MaybeUninit::<u8>::uninit(); 4];
+        let init2 = mut_slice.copy_to_uninit_slice(&mut dst2);
+        assert_eq!(init2, &[10, 20, 30, 40]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_copy_to_uninit_slice_too_small_panic() {
+        let src = [10u8, 20, 30, 40];
+        let ptr_slice = PtrByteSlice::from(&src[..]);
+        let mut dst = [MaybeUninit::<u8>::uninit(); 3];
+        ptr_slice.copy_to_uninit_slice(&mut dst);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_copy_to_uninit_slice_too_large_panic() {
+        let src = [10u8, 20, 30, 40];
+        let ptr_slice = PtrByteSlice::from(&src[..]);
+        let mut dst = [MaybeUninit::<u8>::uninit(); 5];
+        ptr_slice.copy_to_uninit_slice(&mut dst);
+    }
+
     #[cfg(target_os = "fuchsia")]
     #[test]
     fn test_copy_to_and_from_vmo() {
@@ -1157,6 +1227,7 @@ mod tests {
         slice.fill(0);
         slice.copy_from_slice(&[]);
         slice.copy_from_ptr_slice(PtrByteSlice::from(&[][..]));
+        assert!(slice.copy_to_uninit_slice(&mut []).is_empty());
         let mut vec = Vec::new();
         slice.append_to(&mut vec);
         assert!(vec.is_empty());
