@@ -478,6 +478,8 @@ def _perfcompare_cl(
         "perfcompare_with_cl:",
         "-p",
         f"runs_per_shard={runs_per_shard}",
+        "-p",
+        "perf_tests_only=true",
         # Using these options is necessary for applying a CL against a
         # past revision.  However, using cherry_pick_patches will only
         # apply a single CL, not a stack of CLs.  We should address

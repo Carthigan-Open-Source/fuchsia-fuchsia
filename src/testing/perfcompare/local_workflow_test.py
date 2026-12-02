@@ -1038,6 +1038,7 @@ class LocalWorkflowTest(TempDirTestCase):
                 )
                 self.assertIn("-t perfcompare_with_cl:", output)
                 self.assertIn("-p runs_per_shard=5", output)
+                self.assertIn("-p perf_tests_only=true", output)
                 self.assertIn("cherry_pick_patches", output)
                 self.assertIn(builder_target, output)
 
@@ -1093,6 +1094,7 @@ class LocalWorkflowTest(TempDirTestCase):
                         "tags": ["perfcompare_with_cl:"],
                         "input_properties": {
                             "runs_per_shard": 5,
+                            "perf_tests_only": True,
                             "$fuchsia/checkout": {
                                 "cherry_pick_patches": True,
                                 "respect_gitiles_commit_with_gerrit_change": True,
