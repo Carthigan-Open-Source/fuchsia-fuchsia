@@ -901,6 +901,57 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RestartWritesMessageAndAppendsLogs)
   EXPECT_EQ(result->deduplicated_message_count, 4u);
 }
 
+TEST_F(SystemLogRecorderMultiDispatcherTest, AnnotationsFileOnlyDoesNotTriggerRestart) {
+  std::unique_ptr<async::LoopInterface> write_loop = test_loop().StartNewLoop();
+
+  const zx::duration kArchivePeriod = zx::msec(750);
+  const zx::duration kWriterPeriod = zx::sec(1);
+
+  const std::vector<std::string> batch({
+      BuildLogMessage("line 0", zx::sec(0)),
+      BuildLogMessage("line 1", zx::sec(1)),
+  });
+
+  stubs::DiagnosticsArchive archive(
+      dispatcher(),
+      std::make_unique<stubs::DiagnosticsBatchIteratorNeverRespondsAfterOneBatch>(batch));
+  InjectServiceProvider(&archive, kLogsArchiveAccessorName);
+
+  files::ScopedTempDir temp_dir;
+  const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
+  ASSERT_TRUE(files::CreateDirectory(logs_dir));
+  ASSERT_TRUE(files::WriteFile(files::JoinPath(logs_dir, kAttachmentAnnotations),
+                               R"({"build.version":"1.0"})"));
+
+  const StorageSize kWriteSize = StorageSize::Kilobytes(1);
+  SystemLogRecorder recorder(dispatcher(), write_loop->dispatcher(), services(),
+                             SystemLogRecorder::WriteParameters{
+                                 .period = kWriterPeriod,
+                                 .max_write_size = kWriteSize,
+                                 .logs_dir = logs_dir,
+                                 .max_num_files = 4u,
+                                 .total_log_size = 4u * kWriteSize,
+                                 .fallback_buffer_size = kFallbackLogBufferSize,
+                             },
+                             std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
+                             std::make_unique<ProductionEncoder>(),
+                             std::make_unique<ProductionDecoder>());
+  recorder.Start();
+
+  RunLoopFor(kArchivePeriod);
+  RunLoopFor(kWriterPeriod);
+
+  ProductionDecoder decoder;
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
+  ASSERT_TRUE(result.is_ok());
+
+  // No restart warning should be inserted even though `logs_dir` already existed.
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
+[15605.000][07559][07687][] INFO: line 1
+)");
+}
+
 TEST_F(SystemLogRecorderMultiDispatcherTest, RestartResumesPersistingAfterCachePurge) {
   std::unique_ptr<async::LoopInterface> write_loop = test_loop().StartNewLoop();
 

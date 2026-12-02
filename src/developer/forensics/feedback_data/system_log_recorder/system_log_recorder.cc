@@ -11,9 +11,9 @@
 #include <string>
 #include <utility>
 
+#include "src/developer/forensics/feedback_data/system_log_recorder/log_files.h"
 #include "src/developer/forensics/feedback_data/system_log_recorder/reader.h"
 #include "src/developer/forensics/utils/purge_memory.h"
-#include "src/lib/files/directory.h"
 
 namespace forensics {
 namespace feedback_data {
@@ -33,6 +33,10 @@ constexpr zx::duration kNoRateLimitDuration = zx::sec(60);
 // disabled for the first 60 seconds.
 constexpr zx::duration kPurgeMemoryDuration = zx::sec(150);
 
+// Feedback writes `annotations.json` to `logs_dir` at startup when retaining multiple previous
+// boots, so the presence of persisted log files indicates whether log persistence has run before.
+bool IsRestart(const std::string& logs_dir) { return HasLogFiles(logs_dir); }
+
 }  // namespace
 
 SystemLogRecorder::SystemLogRecorder(async_dispatcher_t* archive_dispatcher,
@@ -47,7 +51,7 @@ SystemLogRecorder::SystemLogRecorder(async_dispatcher_t* archive_dispatcher,
       redactor_(std::move(redactor)),
       write_period_(write_parameters.period),
       fallback_buffer_size_(write_parameters.fallback_buffer_size),
-      is_restart_(files::IsDirectory(write_parameters.logs_dir)),
+      is_restart_(IsRestart(write_parameters.logs_dir)),
       store_(write_parameters.total_log_size / write_parameters.max_num_files,
              write_parameters.max_write_size, redactor_.get(), std::move(encoder),
              // On a restart, |log_source_| re-subscribes to Archivist with
