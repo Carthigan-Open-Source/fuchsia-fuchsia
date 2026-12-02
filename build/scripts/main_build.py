@@ -1995,7 +1995,13 @@ def find_fuchsia_dir(from_path: pathlib.Path | None = None) -> pathlib.Path:
 
 
 # Timeout for probing whether the Ninja persistent server is responding.
-_NINJA_SERVER_PROBE_TIMEOUT_S = 5
+#
+# A newly started server binds its socket before loading the build graph and
+# doesn't answer until loading finishes, which can take well over 5 seconds
+# for large build directories. Waiting for that is free since the build would
+# block on the graph load anyway, so only a truly wedged server pays the full
+# timeout.
+_NINJA_SERVER_PROBE_TIMEOUT_S = 60
 
 
 def _kill_ninja_persistent_server(
