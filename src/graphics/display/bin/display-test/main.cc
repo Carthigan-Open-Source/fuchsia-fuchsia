@@ -335,7 +335,13 @@ zx_status_t wait_for_vsync(async::Loop& coordinator_listener_loop,
 
 zx_status_t set_minimum_rgb(uint8_t min_rgb) {
   auto resp = dc->SetMinimumRgb(min_rgb);
-  return resp.status();
+  if (!resp.ok()) {
+    return resp.status();
+  }
+  if (resp->is_error()) {
+    return resp->error_value();
+  }
+  return ZX_OK;
 }
 
 zx_status_t capture_setup(Display& display) {
@@ -346,6 +352,11 @@ zx_status_t capture_setup(Display& display) {
   if (!support_resp.ok()) {
     printf("%s: %s\n", __func__, support_resp.FormatDescription().c_str());
     return ZX_ERR_NOT_SUPPORTED;
+  }
+  if (support_resp->is_error()) {
+    printf("%s: IsCaptureSupported failed: %s\n", __func__,
+           zx_status_get_string(support_resp->error_value()));
+    return support_resp->error_value();
   }
   if (!support_resp->value()->supported) {
     return ZX_ERR_NOT_SUPPORTED;
@@ -418,6 +429,10 @@ zx_status_t capture_setup(Display& display) {
     printf("Could not import token: %s\n", import_resp.FormatDescription().c_str());
     return import_resp.status();
   }
+  if (import_resp->is_error()) {
+    printf("Could not import token: %s\n", zx_status_get_string(import_resp->error_value()));
+    return import_resp->error_value();
+  }
 
   // set buffer constraints
   fuchsia_hardware_display_types::wire::ImageBufferUsage image_buffer_usage = {
@@ -428,6 +443,11 @@ zx_status_t capture_setup(Display& display) {
   if (constraints_resp.status() != ZX_OK) {
     printf("Could not set capture constraints %s\n", constraints_resp.FormatDescription().c_str());
     return constraints_resp.status();
+  }
+  if (constraints_resp->is_error()) {
+    printf("Could not set capture constraints: %s\n",
+           zx_status_get_string(constraints_resp->error_value()));
+    return constraints_resp->error_value();
   }
 
   // setup our our constraints for buffer to be allocated
@@ -502,6 +522,11 @@ zx_status_t capture_setup(Display& display) {
     printf("Failed to start capture: %s\n", import_capture_result.FormatDescription().c_str());
     return import_capture_result.status();
   }
+  if (import_capture_result->is_error()) {
+    printf("Failed to import capture image: %s\n",
+           zx_status_get_string(import_capture_result->error_value()));
+    return import_capture_result->error_value();
+  }
   return ZX_OK;
 }
 
@@ -512,6 +537,11 @@ zx_status_t capture_start() {
   if (start_capture_result.status() != ZX_OK) {
     printf("Could not start capture: %s\n", start_capture_result.FormatDescription().c_str());
     return start_capture_result.status();
+  }
+  if (start_capture_result->is_error()) {
+    printf("Could not start capture: %s\n",
+           zx_status_get_string(start_capture_result->error_value()));
+    return start_capture_result->error_value();
   }
   // wait for capture to complete
   uint32_t observed;
