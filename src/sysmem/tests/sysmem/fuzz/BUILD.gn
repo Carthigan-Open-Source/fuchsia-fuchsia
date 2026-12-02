@@ -73,6 +73,7 @@ rustc_fuzzer("sysmem_fuzzer") {
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
     "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuzzing/rust:fuzz",
     "//third_party/rust_crates:arbitrary",
   ]
 }
@@ -89,6 +90,7 @@ rustc_fuzzer("sysmem_fuzzer_multi") {
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
     "//sdk/rust/zx",
     "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuzzing/rust:fuzz",
     "//third_party/rust_crates:arbitrary",
   ]
 }

@@ -7,31 +7,13 @@
 use arbitrary::{Arbitrary, Unstructured};
 use fidl::endpoints::{Proxy as _, create_endpoints};
 use fidl_fuchsia_sysmem2 as fsysmem2;
+use fuzz::fuzz;
 use sysmem_fuzz_common::{arbitrary_v2_constraints, connect_v2_allocator, with_inproc_sysmem};
-
-// TODO(https://fxbug.dev/590948474): Use #[fuzz] from //src/lib/fuzzing/rust:fuzz once
-// //src/sysmem/* is added to its visibility list.
-const _: () = {
-    #[cfg(fuzz_target = "sysmem_fuzzer_multi")]
-    // SAFETY: This symbol is only exported once because we only compile one fuzz target at a time.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) -> i32 {
-        let data = if data.is_null() || size == 0 {
-            &[]
-        } else {
-            // SAFETY: libFuzzer passes a valid, immutable buffer of `size` bytes for the duration
-            // of this callback.
-            unsafe { std::slice::from_raw_parts(data, size) }
-        };
-        sysmem_fuzzer_multi(data);
-        0
-    }
-};
 
 /// Multi-participant sysmem fuzzer exercising three participants on one shared collection (setting
 /// independent fuzzed or empty constraints across separate `Allocator` connections, checking pre-
 /// and post-allocation status, and releasing cleanly).
-#[cfg(fuzz_target = "sysmem_fuzzer_multi")]
+#[fuzz]
 fn sysmem_fuzzer_multi(data: &[u8]) {
     let mut u = Unstructured::new(data);
     if u.len() < 4 {

@@ -9,6 +9,7 @@ use fidl::endpoints::create_endpoints;
 #[allow(deprecated)]
 use fidl_fuchsia_sysmem as fsysmem;
 use fidl_fuchsia_sysmem2 as fsysmem2;
+use fuzz::fuzz;
 use sysmem_fuzz_common::{
     arbitrary_v1_constraints, arbitrary_v2_constraints, connect_v1_allocator, connect_v2_allocator,
     default_v1_buffer_collection_constraints, with_inproc_sysmem,
@@ -25,28 +26,9 @@ enum SingleFuzzInput {
     },
 }
 
-// TODO(https://fxbug.dev/590948474): Use #[fuzz] from //src/lib/fuzzing/rust:fuzz once
-// //src/sysmem/* is added to its visibility list.
-const _: () = {
-    #[cfg(fuzz_target = "sysmem_fuzzer")]
-    // SAFETY: This symbol is only exported once because we only compile one fuzz target at a time.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) -> i32 {
-        let data = if data.is_null() || size == 0 {
-            &[]
-        } else {
-            // SAFETY: libFuzzer passes a valid, immutable buffer of `size` bytes for the duration
-            // of this callback.
-            unsafe { std::slice::from_raw_parts(data, size) }
-        };
-        sysmem_fuzzer(data);
-        0
-    }
-};
-
 /// Single-participant sysmem fuzzer exercising both V1 and V2 `BufferCollection` constraint
 /// negotiation directly against an in-process `SysmemServer` instance.
-#[cfg(fuzz_target = "sysmem_fuzzer")]
+#[fuzz]
 fn sysmem_fuzzer(data: &[u8]) {
     let mut u = Unstructured::new(data);
     if u.len() < 2 {
