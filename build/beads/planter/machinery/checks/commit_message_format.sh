@@ -1255,7 +1255,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         }
         # Check whether a Bazel test target is an unpackaged test binary/component
         # (such as fx_cc_test_binary / cc_test_executable) or was unwired in base
-        # BUILD.gn and no `bazel_test_suite` pattern or ancestor BUILD file selects it
+        # BUILD.gn and no `bazel_test_suite` pattern selects it
         # (so fx test --dry cannot find it in tests.json).
         _, tj_lbls = load_tests_json_labels()
         def is_unwired_cutover_fx_test(pkg_p, t_name):
@@ -1333,21 +1333,6 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 return False
             if re.search(r'":' + re.escape(t_name) + r'(?:\(|")', base_gn):
                 return False
-            parts = [p for p in pkg_p.split("/") if p]
-            for i in range(len(parts), 0, -1):
-                anc = "/".join(parts[:i])
-                for fn in ("BUILD.bazel", "BUILD.gn"):
-                    anc_p = os.path.join(workdir, anc, fn)
-                    if not os.path.isfile(anc_p):
-                        continue
-                    try:
-                        anc_txt = open(anc_p, encoding="utf-8").read()
-                    except OSError:
-                        continue
-                    if f"//{pkg_p}:{t_name}" in anc_txt:
-                        return False
-                    if t_name == os.path.basename(pkg_p) and f'"//{pkg_p}"' in anc_txt:
-                        return False
             return True
 
         gn_actions, _ = collect_build_target_catalog(build_files)
@@ -2960,9 +2945,8 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             if dir_required_bmt:
                 required_bmt_targets.extend(dir_required_bmt)
             elif not base_gn_names:
-                # A new package with one migrated target needs its footer, but an ancestor
-                # `test_suite` (e.g. a new `target_tests` aggregator) or companion
-                # `*_headers` helper is not a migrated target.
+                # A new package with one migrated target needs its footer, but a
+                # `test_suite` or companion `*_headers` helper is not a migrated target.
                 non_suite = [
                     l
                     for l in new_dir_targets

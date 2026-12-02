@@ -407,11 +407,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   tests through recursive patterns (`"//<area>/..."`) and labels, so a package under an existing
   area pattern needs no wiring; `fx gen` picks up new tests automatically. If an area
   `bazel_test_suite()` exists but its patterns don't cover `<dir>`, add a `"//<dir>/..."` pattern or
-  the test label to its `tests`. If no area suite exists, don't create one (see below). Many area
-  suites still also list legacy `host_tests`/`target_tests` `test_suite()` rollups. Those keep
-  working until they're deleted, but don't add tests to them or to the `test_suite()`s they list,
-  since the area's `tests` pattern already finds new tests. When you rename or delete a test that
-  one of those `test_suite()`s lists, update or remove that entry too. Add matched
+  the test label to its `tests`. If no area suite exists, don't create one (see below). Add matched
   tests that shouldn't run to that suite's `exclude_tests`: GN/Bazel twins that only GN should run
   for now, and tests a check reports as external-repo blocked (`external_repo_*_bazel_test_export`,
   `unbuildable_external_dep_device_test`, or a `gn_build` failure in `third_party/` repos). For the

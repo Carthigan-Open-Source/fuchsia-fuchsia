@@ -316,11 +316,6 @@ re-uploading).
       when an area GN `bazel_test_suite()` already matches the package through
       its `tests` patterns (for example `tests = [ "//src/foo/..." ]`). This is
       the usual case.
-    * Many area suites still also list legacy `host_tests`/`target_tests` Bazel
-      `test_suite()` rollups. Those keep working until they're deleted, but
-      don't add tests to them or to the `test_suite()`s they list: the area's
-      `tests` pattern already finds new tests. When you rename or delete a test
-      that one of those `test_suite()`s lists, update or remove that entry too.
     * If an area suite exists but its patterns don't cover the package, add a
       `"//<pkg>/..."` pattern or the test label to its `tests`. Use
       `exclude_tests` for matched tests that shouldn't run, such as GN/Bazel

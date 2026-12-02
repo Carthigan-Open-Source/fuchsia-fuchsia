@@ -2729,62 +2729,6 @@ def is_bridge_stub_bazel_package(pkg: str) -> bool:
     return rule_calls > 0
 
 
-# Check whether a package's BUILD.bazel only defines test_suite() targets that already
-# existed at the change base, i.e. the change at most deleted some of a legacy
-# aggregation package's test_suite()s. Patterns select tests now, so adding new
-# test_suite() wiring isn't collateral.
-def is_test_suite_only_bazel_package(pkg: str) -> bool:
-    bz_path = os.path.join(workdir, pkg, "BUILD.bazel")
-    if not os.path.isfile(bz_path):
-        return False
-    try:
-        with open(bz_path, encoding="utf-8") as f:
-            tree = ast.parse(f.read(), filename=bz_path)
-    except Exception:
-        return False
-    rule_calls = 0
-    for stmt in tree.body:
-        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
-            continue
-        fn = (
-            stmt.value.func.id
-            if isinstance(stmt.value.func, ast.Name)
-            else (
-                stmt.value.func.attr
-                if isinstance(stmt.value.func, ast.Attribute)
-                else ""
-            )
-        )
-        if fn in ("load", "package", "exports_files", "licenses", "visibility"):
-            continue
-        if fn != "test_suite":
-            return False
-        rule_calls += 1
-    if not rule_calls:
-        return False
-    return _test_suite_names(git_out(["show", f"{change_base}:{pkg}/BUILD.bazel"])) >= (
-        _test_suite_names(ast.unparse(tree))
-    )
-
-
-def _test_suite_names(src: str) -> set[str]:
-    try:
-        tree = ast.parse(src)
-    except SyntaxError:
-        return set()
-    names = set()
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "test_suite"
-        ):
-            for kw in node.keywords:
-                if kw.arg == "name" and isinstance(kw.value, ast.Constant):
-                    names.add(kw.value.value)
-    return names
-
-
 # Resolve migrated packages that belong directly to an assigned target directory
 # or its same-scope child subpackage hierarchy (Patterns 2.B & 2.D).
 def assigned_subtree_packages(pkgs):
@@ -2812,51 +2756,20 @@ required_upstream_deps |= (
 
 # Check whether a modified BUILD.bazel outside target_dirs only performs an ancillary
 # edit (exports_files/header stub, surgical upstream repair, collateral visibility or
-# HOST_OS_CONSTRAINTS edit on an existing package, or test_suite() deletion).
+# HOST_OS_CONSTRAINTS edit on an existing package).
 def _is_ancillary_only_bazel_edit(norm: str) -> bool:
     pkg = os.path.dirname(norm.strip("/"))
     if not pkg:
         return True
-    if (
+    return (
         is_exports_files_only_bazel_pkg(pkg)
         or is_upstream_file_or_header_stub_pkg(pkg)
         or is_bridge_stub_bazel_package(pkg)
-        or is_test_suite_only_bazel_package(pkg)
         or is_surgical_upstream_dep_repair(norm)
         or is_collateral_existing_bazel_edit(pkg)
         or is_collateral_upstream_bazel_update(pkg)
         or is_host_os_constraints_upgrade_edit(norm)
-    ):
-        return True
-    if any(td.startswith(pkg + "/") for td in target_dirs) and f"{pkg}/BUILD.gn" not in changed:
-        base_bz = git_out(["show", f"{change_base}:{norm}"])
-        if base_bz:
-            base_non_suite = {
-                n
-                for n in extract_bazel_target_names(base_bz, norm)
-                if not re.search(
-                    r'\btest_suite\s*\([^)]*\bname\s*=\s*"' + re.escape(n) + r'"',
-                    base_bz,
-                    re.S,
-                )
-            }
-            try:
-                with open(os.path.join(workdir, norm), encoding="utf-8") as f:
-                    cur_bz = f.read()
-            except OSError:
-                cur_bz = ""
-            cur_non_suite = {
-                n
-                for n in extract_bazel_target_names(cur_bz, norm)
-                if not re.search(
-                    r'\btest_suite\s*\([^)]*\bname\s*=\s*"' + re.escape(n) + r'"',
-                    cur_bz,
-                    re.S,
-                )
-            }
-            if cur_non_suite == base_non_suite:
-                return True
-    return False
+    )
 
 
 # Enforce CL directory count (<= 5) and added-line count (<= ~500 for multi-directory CLs)
@@ -2910,8 +2823,6 @@ def check_cl_scoping_guidelines():
         if norm in in_scope_module_repo_files:
             continue
         pkg = os.path.dirname(norm)
-        if pkg and is_test_suite_only_bazel_package(pkg):
-            continue
         if os.path.basename(norm) in ("BUILD.bazel", "BUILD.gn") and (
             is_exports_files_only_bazel_pkg(pkg)
             or is_collateral_existing_bazel_edit(pkg)

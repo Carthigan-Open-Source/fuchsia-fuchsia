@@ -22,6 +22,7 @@ sys.path.insert(0, str(_CHECKS_DIR))
 import verify_tests_json_parity as vtp
 
 _FAKE_GIT_PY = """\
+import fnmatch
 import hashlib
 import json
 import os
@@ -289,6 +290,27 @@ def main() -> int:
             if _matches_filters(k, paths):
                 print(k)
         return 0
+
+    # Only the `git grep -l` forms that the checks use to find GN files:
+    # `-E <regex>`, `-e <pattern>`..., or a lone pattern, optionally with
+    # `--fixed-strings`, followed by `-- <globs>`.
+    if cmd == "grep":
+        dd = sub.index("--") if "--" in sub else len(sub)
+        opts, globs = sub[:dd], sub[dd + 1 :]
+        fixed = "--fixed-strings" in opts or "-F" in opts
+        patterns = [
+            opts[i + 1]
+            for i, a in enumerate(opts[:-1])
+            if a in ("-e", "-E") and not opts[i + 1].startswith("-")
+        ] or [a for a in opts if not a.startswith("-")][-1:]
+        regexes = [re.compile(re.escape(p) if fixed else p) for p in patterns]
+        found = False
+        for k, text in sorted(_scan_worktree(repo).items()):
+            if not globs or any(fnmatch.fnmatch(k, g) for g in globs):
+                if any(r.search(text) for r in regexes):
+                    print(k)
+                    found = True
+        return 0 if found else 1
 
     if cmd == "diff":
         if "--" in sub:
@@ -1337,9 +1359,8 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
         #    - `test_data` component-only fixture wrapping `rustc_test` with
         #      `fx_component(testonly = True, deps = [":concurrency_test_bin"])`
         #      (fxr/1922326),
-        #    - `test_suite(name = "host_tests")` / `tests = []` without
-        #      `target_compatible_with`, plus `build_test(tags = ["manual"])`
-        #      wrapped by `host_test` (fxr/1932668), and
+        #    - `build_test(tags = ["manual"])` wrapped by `host_test`
+        #      (fxr/1932668), and
         #    - pre-existing `tags = ["manual"]` fixtures (fxr/1932747).
         cq_script = _CHECKS_DIR / "cq_reachability.sh"
         with tempfile.TemporaryDirectory() as shim_tmp, tempfile.TemporaryDirectory() as repo_tmp:
@@ -1406,15 +1427,14 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Set up `build/bazel/host_tests` with `test_suite(name = "host_tests")`
-            # and `build_test(tags = ["manual"])` wrapped by `host_test`, plus a
-            # manual `fx_unittest_package` fixture.
+            # Set up `build/bazel/host_tests` with `build_test(tags = ["manual"])`
+            # wrapped by `host_test`, plus a manual `fx_unittest_package` fixture.
             ht_pkg = repo / "build" / "bazel" / "host_tests"
             ht_pkg.mkdir(parents=True)
             (ht_pkg / "BUILD.gn").write_text(
                 'import("//build/bazel/bazel_test_suite.gni")\n'
                 'bazel_test_suite("bazel_host_tests") {\n'
-                '  host_tests = [ "//build/bazel/host_tests:host_tests" ]\n'
+                '  tests = [ "//build/bazel/host_tests/..." ]\n'
                 "}\n"
                 'group("tests") {\n'
                 "  testonly = true\n"
@@ -1435,10 +1455,6 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
                 "fx_unittest_package(\n"
                 '    name = "manual_fixture_pkg",\n'
                 '    tags = ["manual"],\n'
-                ")\n"
-                "test_suite(\n"
-                '    name = "host_tests",\n'
-                "    tests = [],\n"
                 ")\n",
                 encoding="utf-8",
             )

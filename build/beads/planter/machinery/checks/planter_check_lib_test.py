@@ -1170,22 +1170,18 @@ rustc_library(
                 with open(p, "w", encoding="utf-8") as f:
                     f.write(textwrap.dedent(content))
 
-            # Set up origin/main commit and ancestor aggregation structure.
+            # Set up origin/main commit, including a pre-existing test_suite().
             write(
                 "build/bazel/rules/testing/fx_test.bzl",
                 "def fx_test(**kw): pass\n",
-            )
-            write(
-                "build/bazel/bazel_test_suite.gni",
-                "# Args: tests, exclude_tests\n",
             )
             write(
                 "src/area/BUILD.bazel",
                 """
                 # @bazel2gn:skip
                 test_suite(
-                    name = "area_tests",
-                    tests = ["//src/area/sub:sub_tests"],
+                    name = "analysis_tests",
+                    tests = [],
                 )
                 """,
             )
@@ -1207,12 +1203,8 @@ rustc_library(
             write(
                 "src/dual_anc/BUILD.gn",
                 """
-                bazel_test_suite("bazel_tests") {
-                  target_tests = [ "//src/dual_anc:target_tests" ]
-                }
                 group("tests") {
                   testonly = true
-                  deps = [ ":bazel_tests" ]
                 }
                 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
                 rustc_library("dual_anc") {}
@@ -1355,9 +1347,9 @@ rustc_library(
                 )
             )
 
-            # 3. With no `bazel_test_suite()` pattern above the package (only a legacy
-            # `target_tests` list), cq_reachability asks the coder to dispute instead
-            # of adding a `test_suite()`, and never asks for `# @bazel2gn:skip`.
+            # 3. With no `bazel_test_suite()` pattern above the package,
+            # cq_reachability asks the coder to dispute instead of adding a
+            # `test_suite()`, and never asks for `# @bazel2gn:skip`.
             write(
                 "src/dual_anc/child/BUILD.bazel",
                 """
@@ -1635,8 +1627,8 @@ rustc_library(
                 """
                 # @bazel2gn:skip
                 test_suite(
-                    name = "area_tests",
-                    tests = ["//src/area/sub:sub_tests"],
+                    name = "analysis_tests",
+                    tests = [],
                 )
 
                 test_suite(
@@ -2236,10 +2228,6 @@ class BazelTestPatternTest(unittest.TestCase):
               tests += [ "//src/other:manual_test" ]
             }
 
-            bazel_test_suite("legacy") {
-              host_tests = [ "//src/foo:host_tests" ]
-            }
-
             bazel_test_suite("pb_tests") {
               tests = [ "//src/pb/..." ]
               exclude_tests = [ "//src/pb/skip/..." ]
@@ -2249,7 +2237,7 @@ class BazelTestPatternTest(unittest.TestCase):
         groups = pcl.parse_bazel_test_pattern_groups(gn, "src/BUILD.gn")
         self.assertEqual(
             [(g.name, g.line) for g in groups],
-            [("bazel_tests", 4), ("pb_tests", 17)],
+            [("bazel_tests", 4), ("pb_tests", 13)],
         )
         suite, pb = groups
         self.assertEqual(

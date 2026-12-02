@@ -17,10 +17,10 @@ set -euo pipefail
 #    `<name>_test` host test of `rustc_*(with_unit_tests = "host"|"both")` or
 #    `with_host_unit_tests = True`) must be selected by the `tests` patterns of a GN
 #    `bazel_test_suite` (`//pkg/...` or `//pkg:name`, minus `exclude_tests`) that a
-#    reachable GN `group("tests")` references. The deprecated `host_tests`/`target_tests`
-#    lists still count. Otherwise it is missing from tests.json and neither `fx test` nor
-#    infra runs it. The GN copy bazel2gn generates for a dual-build library's test runs the GN build
-#    of the test, not the Bazel one, so the Bazel test needs to be selected too. A new
+#    reachable GN `group("tests")` references. Otherwise it is missing from tests.json and
+#    neither `fx test` nor infra runs it. The GN copy bazel2gn generates for a dual-build
+#    library's test runs the GN build of the test, not the Bazel one, so the Bazel test
+#    needs to be selected too. A new
 #    package `test_suite()` is flagged as unneeded (`unneeded_test_suite`).
 # 4. Every Rust device test binary (`rustc_test`, or the `<name>_test` of
 #    `rustc_*(with_unit_tests = "fuchsia"|"both")`) must be packaged by an
@@ -145,15 +145,8 @@ HOST_TEST_RULES = pcl.HOST_TEST_RULES
 RUST_TEST_OWNERS = {"rustc_library", "rustc_binary", "rustc_proc_macro"}
 # Checkouts without fx_test keep tests in GN (the old path): skip the export check there.
 FX_TEST_AVAILABLE = os.path.isfile(os.path.join(workdir, "build/bazel/rules/testing/fx_test.bzl"))
-# Checkouts whose bazel_test_suite() can't select tests with patterns still use test_suite()s.
-try:
-    with open(os.path.join(workdir, "build/bazel/bazel_test_suite.gni"), encoding="utf-8") as _f:
-        TEST_PATTERNS_AVAILABLE = "exclude_tests" in _f.read()
-except OSError:
-    TEST_PATTERNS_AVAILABLE = False
 SENTINEL_RE = re.compile(r"^##\s*BAZEL2GN SENTINEL|#LOCAL_BAZEL_BUILD_SENTINEL", re.M)
 SUITE_RE = re.compile(r'\bbazel_test_suite\(\s*"([^"]+)"\s*\)\s*\{')
-SUITE_LIST_RE = re.compile(r"\b(host_tests|target_tests)\s*\+?=\s*\[([^\]]*)\]")
 
 
 def bazel_strings(node):
@@ -191,13 +184,6 @@ def split_label(label, pkg):
 def local_name(label, pkg):
     parts = split_label(label, pkg)
     return parts[1] if parts and parts[0] == pkg else None
-
-
-def label_target(label, pkg):
-    """Name of the target in pkg that an (absolute) bazel_test_suite label designates."""
-    if not re.match(r"^@{0,2}//", label.strip()):
-        return None  # Relative labels do not resolve: bazel_test_suite labels must be absolute.
-    return local_name(label, pkg)
 
 
 def gn_code(text):
@@ -397,47 +383,6 @@ def read_gn(rel):
 def gn_block(code, template, name):
     m = re.search(r"\b" + re.escape(template) + r'\(\s*"' + re.escape(name) + r'"\s*\)\s*\{', code)
     return code[m.end() : closing(code, m.end() - 1)] if m else ""
-
-
-_pkg_mention_cache = {}  # pkg -> BUILD.gn/BUILD.bazel paths mentioning //pkg: or //pkg"
-
-
-def _build_files_mentioning(pkg):
-    # `git grep` scans the whole worktree, so run it once per package rather than once per call.
-    if pkg not in _pkg_mention_cache:
-        try:
-            out = subprocess.run(
-                ["git", "-C", workdir, "grep", "-l", "--fixed-strings", "-e", f"//{pkg}:", "-e", f'//{pkg}"',
-                 "--", "BUILD.gn", "*/BUILD.gn", "BUILD.bazel", "*/BUILD.bazel"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=300,
-            ).stdout
-            _pkg_mention_cache[pkg] = [l.strip() for l in out.splitlines() if l.strip()]
-        except (OSError, subprocess.SubprocessError):
-            return []
-    return _pkg_mention_cache[pkg]
-
-
-def bazel_test_suites_for(pkg):
-    """[(gn_rel, suite, line, param, labels)] for GN bazel_test_suite targets that may list tests
-    of pkg: in pkg's BUILD.gn, its ancestors' BUILD.gn, any BUILD.gn mentioning //pkg, and the
-    BUILD.gn next to any BUILD.bazel mentioning //pkg (whose test_suite may aggregate pkg's tests)."""
-    rels = []
-    d = pkg
-    while True:
-        rels.append(os.path.join(d, "BUILD.gn") if d else "BUILD.gn")
-        if not d:
-            break
-        d = os.path.dirname(d)
-    rels += [re.sub(r"BUILD\.bazel$", "BUILD.gn", l) for l in _build_files_mentioning(pkg)]
-    result = []
-    for rel in dict.fromkeys(rels):
-        code = read_gn(rel)
-        for m in SUITE_RE.finditer(code):
-            body = code[m.end() : closing(code, m.end() - 1)]
-            line = code.count("\n", 0, m.start()) + 1
-            for lm in SUITE_LIST_RE.finditer(body):
-                result.append((rel, m.group(1), line, lm.group(1), re.findall(r'"([^"]+)"', lm.group(2))))
-    return result
 
 
 def refs_local(code, d, name):
@@ -650,8 +595,6 @@ def selects_only_own_package(entry, pkg):
 
 def check_new_test_suites():
     """Flags test_suite()s that the change adds to any BUILD.bazel."""
-    if not TEST_PATTERNS_AVAILABLE:
-        return
     for rel in sorted(task_changed_files):
         if os.path.basename(rel) != "BUILD.bazel" or rel.startswith("build/bazel/"):
             # Pure-Bazel analysistest suites under //build/bazel run via `bazel test`.
@@ -712,38 +655,6 @@ def list_strings(node):
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         return list_strings(node.left) + list_strings(node.right)
     return bazel_strings(node)
-
-
-_bazel_suites_cache = {}
-
-
-# Parse `test_suite` targets in `pkg/BUILD.bazel`, stripping git conflict marker lines
-# on syntax error so an unmerged ancestor `BUILD.bazel` does not hide its `test_suite`
-# and trigger a misleading leaf `unexported_bazel_test` error during rebase resolution.
-def bazel_suites_of(pkg):
-    """{test_suite name: [test labels], or None when `tests` is omitted} of pkg's BUILD.bazel."""
-    if pkg not in _bazel_suites_cache:
-        found = {}
-        try:
-            with open(os.path.join(workdir, pkg, "BUILD.bazel"), "r", encoding="utf-8") as f:
-                raw = f.read()
-            try:
-                t = ast.parse(raw)
-            except SyntaxError:
-                cleaned = re.sub(r"(?m)^(?:<{7}|={7}|\|{7}|>{7})[^\n]*$", "", raw)
-                t = ast.parse(cleaned)
-            for node in ast.walk(t):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "test_suite":
-                    kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
-                    n = kws.get("name")
-                    if isinstance(n, ast.Constant) and isinstance(n.value, str):
-                        tests_kw = kws.get("tests")
-                        tests_list = None if tests_kw is None else list_strings(tests_kw)
-                        found[n.value] = tests_list if tests_list else None
-        except Exception:
-            pass
-        _bazel_suites_cache[pkg] = found
-    return _bazel_suites_cache[pkg]
 
 
 # Find closing `]` matching `code[i] == "["` outside GN string literals.
@@ -876,22 +787,6 @@ def find_bazel_duplicate_targets(bazel_text, bazel_rel=""):
         else:
             seen[t_name] = line_no
     return dups
-
-
-def foreign_suite_tests(label, pkg, td, seen):
-    """Names of td's targets that label (written in pkg) runs, following Bazel test_suite targets
-    of other packages (e.g. an ancestor's aggregate suite that a GN bazel_test_suite exports)."""
-    parts = split_label(label, pkg)
-    if not parts or parts in seen:
-        return set()
-    seen.add(parts)
-    l_pkg, l_name = parts
-    if l_pkg == td:
-        return {l_name}
-    out = set()
-    for m in bazel_suites_of(l_pkg).get(l_name) or []:  # Without `tests`: only l_pkg's own tests.
-        out |= foreign_suite_tests(m, l_pkg, td, seen)
-    return out
 
 
 # Read the base version of a package's BUILD.bazel to check pre-existing test_suite entries.
@@ -5500,7 +5395,7 @@ for td in effective_target_dirs:
 
     # Dual-built packages blocked by an upstream external repository keep running their
     # tests via the generated GN copy: skip fx_test packaging/preservation requirements and
-    # handle Bazel test_suite export specially below. A blocked package that is not
+    # handle their `bazel_test_suite()` export specially below. A blocked package that is not
     # dual-built is reported by migration_sanity unbuildable_external_dep_device_test.
     ext_blockers_by_kind = {
         "target": _external_repo_test_blockers(td, bazel_src, tree, device=True),
@@ -5692,47 +5587,11 @@ for td in effective_target_dirs:
         return False
 
     # Check whether test target t_name of pkg_dir is selected by a wired GN pattern group
-    # (`bazel_test_suite(tests = ...)`), or listed by a wired legacy `bazel_test_suite(host_tests/target_tests = ...)`,
-    # directly or via Bazel test_suite targets.
+    # (`bazel_test_suite(tests = ...)`).
     # This covers Bazel-only host tests (e.g. host tools bridged to GN with bazel_host_tool()
     # instead of bazel2gn), which intentionally have no GN test target or group("tests").
     def wired_via_bazel_test_suite(pkg_dir, t_name):
-        if any(pattern_group_is_wired(g) for g in test_pattern_selection(pkg_dir, t_name)[0]):
-            return True
-        local_suites = bazel_suites_of(pkg_dir)
-
-        def expand(name, seen):
-            if name in seen:
-                return set()
-            seen.add(name)
-            if name not in local_suites:
-                return {name}
-            if not local_suites[name]:
-                return {t_name}
-            out = set()
-            for m in local_suites[name]:
-                ln = local_name(m, pkg_dir)
-                if ln is not None:
-                    out |= expand(ln, seen)
-            return out
-
-        for s_rel, s_name, _, _, labels in bazel_test_suites_for(pkg_dir):
-            if not suite_is_wired(s_rel, s_name):
-                continue
-            for label in labels:
-                m = label_target(label, pkg_dir)
-                if m is not None:
-                    found = {m}
-                elif re.match(r"^@{0,2}//", label.strip()):
-                    found = foreign_suite_tests(label, pkg_dir, pkg_dir, set())
-                else:
-                    continue
-                names = set()
-                for f_name in found:
-                    names |= expand(f_name, set())
-                if t_name in names:
-                    return True
-        return False
+        return any(pattern_group_is_wired(g) for g in test_pattern_selection(pkg_dir, t_name)[0])
 
     bazel_lines = bazel_src.splitlines()
     base_gn_clean = gn_code(base_gn_src) if base_gn_src else ""
@@ -6657,11 +6516,8 @@ for td in effective_target_dirs:
             })
 
     # Bazel tests reach Fuchsia test runners only through the patterns of GN
-    # `bazel_test_suite`s or legacy test lists.
+    # `bazel_test_suite`s.
     exportable = []  # (name, kind, rule, lineno)
-    suites = {}  # test_suite name -> list of member names, or None for "every test"
-    suite_lines = {}  # test_suite name -> start line number in BUILD.bazel
-    all_tests = []  # names of non-manual test targets of the package (for empty test_suite)
 
     # Collect local test binary target names wrapped by `wrap_host_rust_test` or
     # `host_test` in the same BUILD.bazel so the underlying `rustc_test`/`rust_test`
@@ -6774,24 +6630,6 @@ for td in effective_target_dirs:
                 exportable.append((t_name, "host", rule_name, lineno))
             elif rule_name in RUST_TEST_OWNERS and "host" in unit_test_envs(kws):
                 exportable.append((t_name + "_test", "host", f"{rule_name}(with_unit_tests)", lineno))
-        if rule_name == "test_suite":
-            suite_lines[t_name] = lineno
-            tests_v = kws.get("tests")
-            tests_list = None if tests_v is None else [
-                local_name(s, td) for s in bazel_strings(tests_v)
-            ]
-            suites[t_name] = tests_list if tests_list else None
-        if (
-            not manual
-            and t_name not in host_wrapped_bins
-            and (
-                rule_name in DEVICE_TEST_RULES | HOST_TEST_RULES
-                or rule_name.endswith("_test")
-            )
-        ):
-            all_tests.append(t_name)
-        if rule_name in RUST_TEST_OWNERS and "host" in unit_test_envs(kws):
-            all_tests.append(t_name + "_test")
         if rule_name == "rustc_test" or (rule_name in RUST_TEST_OWNERS and "fuchsia" in unit_test_envs(kws)):
             device_bin = t_name if rule_name == "rustc_test" else t_name + "_test"
             packaged_in_bin = re.search(
@@ -6844,20 +6682,14 @@ for td in effective_target_dirs:
         if src and not SENTINEL_RE.search(src):
             td_base_gn_src = src
             break
-    if TEST_PATTERNS_AVAILABLE and gn_rel:
+    if gn_rel:
         base_gn_suites = set(SUITE_RE.findall(gn_code(td_base_gn_src)))
         new_groups = {g.name: g for g in pcl.parse_bazel_test_pattern_groups(gn_src, gn_rel)}
         for m_suite in SUITE_RE.finditer(gn_code(gn_src)):
             s_name = m_suite.group(1)
             if s_name in base_gn_suites:
                 continue
-            if s_name in new_groups:
-                entries = new_groups[s_name].tests
-            else:
-                body = gn_code(gn_src)[m_suite.end() : closing(gn_code(gn_src), m_suite.end() - 1)]
-                entries = [
-                    l for lm in SUITE_LIST_RE.finditer(body) for l in re.findall(r'"([^"]+)"', lm.group(2))
-                ]
+            entries = new_groups[s_name].tests if s_name in new_groups else []
             # An area root with child packages may hold the area suite; only a suite
             # that selects nothing but this one package is per-package.
             if not entries or not all(selects_only_own_package(e, td) for e in entries):
@@ -6884,40 +6716,6 @@ for td in effective_target_dirs:
     if not exportable or not FX_TEST_AVAILABLE:
         continue
 
-    def members(suite, seen):
-        """Local test names a Bazel test_suite of this package runs (recursively)."""
-        if suite in seen:
-            return set()
-        seen.add(suite)
-        listed = suites[suite] if suites[suite] else all_tests
-        out = set()
-        for m in listed:
-            if m is None:
-                continue
-            if m in suites:
-                out |= members(m, seen)
-            else:
-                out.add(m)
-        return out
-
-    # The deprecated `host_tests`/`target_tests` lists of `bazel_test_suite()` still run
-    # the tests they name, directly or through Bazel `test_suite()`s.
-    listed_in = {}  # local test name -> [(gn_rel, suite, param, line)]
-    for s_rel, s_name, s_line, param, labels in bazel_test_suites_for(td):
-        for label in labels:
-            m = label_target(label, td)
-            if m is not None:
-                found = {m}
-            elif re.match(r"^@{0,2}//", label.strip()):
-                found = foreign_suite_tests(label, td, td, set())
-            else:
-                continue
-            names = set()
-            for f_name in found:
-                names |= members(f_name, set()) if f_name in suites else {f_name}
-            for n in names:
-                listed_in.setdefault(n, []).append((s_rel, s_name, param, s_line))
-
     gn_pre = gn_src[: SENTINEL_RE.search(gn_src).start()] if SENTINEL_RE.search(gn_src) else gn_src
     # Tests that the loop below asks to keep out of tests.json, so `_unexport_step`
     # can tell when a narrow `//td/...` entry would end up matching nothing.
@@ -6935,13 +6733,11 @@ for td in effective_target_dirs:
             unexporting.add(t_name)
     exportable_names = {e[0] for e in exportable}
     for t_name, kind, rule_name, lineno in exportable:
-        param = "target_tests" if kind == "target" else "host_tests"
-        entries = listed_in.get(t_name, [])
         # Pattern discovery only finds `fx_test` and `host_test` rules, so a raw host
         # `rustc_test` needs a wrapper even when a pattern covers its package.
         discoverable = is_pattern_discoverable_rule(bazel_test_rule_info(td, t_name)[0])
         selecting, excluding = test_pattern_selection(td, t_name)
-        exported = bool(selecting or entries)
+        exported = bool(selecting)
         label = f"//{td}:{t_name}"
 
         def _unexport_step(g):
@@ -6977,11 +6773,7 @@ for td in effective_target_dirs:
                 )
             return "; ".join(steps)
 
-        unexport_steps = [_unexport_step(g) for g in selecting] + [
-            f"remove `{label}` (or the `test_suite()` naming it) from `{s_param}` of "
-            f"`bazel_test_suite(\"{s_name}\")` in '{s_rel}'"
-            for s_rel, s_name, s_param, _ in entries
-        ]
+        unexport_steps = [_unexport_step(g) for g in selecting]
         unexport_text = "; ".join(unexport_steps)
         unexport_text = unexport_text[:1].upper() + unexport_text[1:]
         kind_ext_blockers = ext_blockers_by_kind.get(kind, [])
@@ -7007,9 +6799,7 @@ for td in effective_target_dirs:
             })
             continue
         if kind_ext_blockers and SENTINEL_RE.search(gn_src):
-            if any(pattern_group_is_wired(g) for g in selecting) or any(
-                suite_is_wired(s_rel, s_name) for s_rel, s_name, _, _ in entries
-            ):
+            if any(pattern_group_is_wired(g) for g in selecting):
                 findings.append({
                     "source": "cq_reachability",
                     "category": "external_repo_incompatible_bazel_test_export",
@@ -7064,9 +6854,7 @@ for td in effective_target_dirs:
             )
             for nm in gn_cand_names
         ):
-            if any(pattern_group_is_wired(g) for g in selecting) or any(
-                suite_is_wired(s_rel, s_name) for s_rel, s_name, _, _ in entries
-            ):
+            if any(pattern_group_is_wired(g) for g in selecting):
                 findings.append({
                     "source": "cq_reachability",
                     "category": "unwired_base_test_package_enabled",
@@ -7125,36 +6913,9 @@ for td in effective_target_dirs:
                 "remediation": rem_text,
             })
             continue
-        for s_rel, s_name, s_param, s_line in entries:
-            if s_param != param:
-                findings.append({
-                    "source": "cq_reachability",
-                    "category": "bazel_test_suite_kind_mismatch",
-                    "severity": "error",
-                    "file": s_rel,
-                    "line": s_line,
-                    "message": (
-                        f"`bazel_test_suite(\"{s_name}\")` in '{s_rel}' lists {rule_name} ':{t_name}' in "
-                        f"`{s_param}`, but {'device tests (`fx_test`)' if kind == 'target' else 'host tests'} "
-                        f"belong in `{param}` (they are built in a different Bazel configuration)."
-                    ),
-                    "remediation": (
-                        f"Move `{label}` from `{s_param}` to `{param}`, or better, cover the "
-                        "package with a `tests` pattern instead of the deprecated "
-                        "`host_tests`/`target_tests` lists."
-                    ),
-                })
-        wired = [g for g in selecting if pattern_group_is_wired(g)] + [
-            e for e in entries if suite_is_wired(e[0], e[1])
-        ]
-        if wired:
+        if any(pattern_group_is_wired(g) for g in selecting):
             continue
-        if selecting:
-            s_rel, s_name, s_line = selecting[0].gn_file, selecting[0].name, selecting[0].line
-            how = "matches it with its `tests` patterns"
-        else:
-            s_rel, s_name, _, s_line = entries[0]
-            how = "lists it"
+        s_rel, s_name, s_line = selecting[0].gn_file, selecting[0].name, selecting[0].line
         if (s_rel, s_name) in unwired_reported:
             continue
         unwired_reported.add((s_rel, s_name))
@@ -7167,8 +6928,9 @@ for td in effective_target_dirs:
             "line": s_line,
             "message": (
                 f"Bazel test ':{t_name}' ({rule_name}) is only selected by "
-                f"`bazel_test_suite(\"{s_name}\")` in '{s_rel}', which {how}, but no "
-                "reachable `group(\"tests\")` in the GN build graph references that suite, "
+                f"`bazel_test_suite(\"{s_name}\")` in '{s_rel}', which matches it with its "
+                "`tests` patterns, but no reachable `group(\"tests\")` in the GN build graph "
+                "references that suite, "
                 "so it is not reachable from the test roots and stays out of tests.json."
             ),
             "remediation": (

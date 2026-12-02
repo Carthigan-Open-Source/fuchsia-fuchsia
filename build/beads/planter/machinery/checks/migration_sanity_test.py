@@ -990,7 +990,7 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
             self.assertIn("redundant_bazel2gn_skip", cats, findings)
             self.assertIn("unused_gn_import", cats, findings)
 
-    def test_case2_bib_driver_and_target_tests_pass_cleanly(self):
+    def test_case2_bib_driver_and_tests_pass_cleanly(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             constants_go = (
                 "package bazel2gn\n"
@@ -1091,17 +1091,11 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
                         HEADER
                         + 'fuchsia_board_input_bundle(\n    name = "main",\n    drivers = ["//src/devices/adc/saradc"],\n)\n'
                     ),
-                    "src/devices/BUILD.bazel": (
-                        HEADER
-                        + 'test_suite(\n    name = "target_tests",\n    tests = [],\n)\n\n'
-                        + 'test_suite(\n    name = "host_tests",\n    tests = [],\n)\n'
-                    ),
                     "src/devices/BUILD.gn": (
                         HEADER
                         + 'import("//build/bazel/bazel_test_suite.gni")\n\n'
                         + 'bazel_test_suite("bazel_tests") {\n'
-                        + '  target_tests = [ "//src/devices:target_tests" ]\n'
-                        + '  host_tests = [ "//src/devices:host_tests" ]\n'
+                        + '  tests = [ "//src/devices/..." ]\n'
                         + "}\n\n"
                         + 'group("tests") {\n'
                         + "  testonly = true\n"
@@ -1116,13 +1110,6 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
             )
             _write_file(
                 tmpdir,
-                "src/devices/BUILD.bazel",
-                HEADER
-                + 'test_suite(\n    name = "target_tests",\n    tests = ["//src/devices/adc/saradc:target_tests"],\n)\n\n'
-                + 'test_suite(\n    name = "host_tests",\n    tests = ["//src/devices/adc/saradc:host_tests"],\n)\n',
-            )
-            _write_file(
-                tmpdir,
                 "src/devices/adc/saradc/BUILD.bazel",
                 HEADER
                 + 'load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")\n'
@@ -1134,16 +1121,6 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
                 + 'load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")\n'
                 + 'load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")\n'
                 + 'load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")\n\n'
-                + "test_suite(\n"
-                + '    name = "target_tests",\n'
-                + '    tests = [":saradc-test"],\n'
-                + '    visibility = ["//src/devices:__pkg__"],\n'
-                + ")\n\n"
-                + "test_suite(\n"
-                + '    name = "host_tests",\n'
-                + '    tests = [":saradc_bind_test"],\n'
-                + '    visibility = ["//src/devices:__pkg__"],\n'
-                + ")\n\n"
                 + "driver_bind_bytecode(\n"
                 + '    name = "saradc_bind",\n'
                 + '    bind_output = "saradc.bindbc",\n'
@@ -1243,7 +1220,6 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
             changed = [
                 "src/devices/adc/saradc/BUILD.bazel",
                 "src/devices/adc/saradc/BUILD.gn",
-                "src/devices/BUILD.bazel",
             ]
             for check_script in (
                 "migration_sanity.sh",

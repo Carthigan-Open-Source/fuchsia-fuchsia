@@ -251,7 +251,7 @@ _EXCLUDED_DEP_LIST_RE = re.compile(
 # Entries in these bazel_test_suite() lists are test-selection patterns (`//pkg/...`) or
 # labels resolved at `fx gen` time, not GN deps, so they never make a package an rdep.
 _SUITE_LIST_RE = re.compile(
-    r"\b(?:tests|exclude_tests|target_tests|host_tests)\s*\+?=\s*\[[^\]]*\]",
+    r"\b(?:tests|exclude_tests)\s*\+?=\s*\[[^\]]*\]",
     re.DOTALL,
 )
 _BAZEL_TEST_SUITE_OPEN_RE = re.compile(

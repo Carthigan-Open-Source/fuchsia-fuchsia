@@ -386,8 +386,8 @@ all_changed_build_dirs = {
 
 # Check whether an ancestor directory of a target_dir (or of another changed BUILD directory
 # when target_dirs is empty) was only modified to wire tests (bazel_test_suite patterns or
-# group("tests") in BUILD.gn, or a legacy test_suite in BUILD.bazel) rather than migrating
-# non-test targets of its own.
+# group("tests") in BUILD.gn, plus collateral label entries such as visibility in
+# BUILD.bazel) rather than migrating non-test targets of its own.
 def _is_ancestor_test_wiring_only(d):
     descendant_dirs = target_dirs or all_changed_build_dirs
     if d in target_dirs or not any(td.startswith(d + "/") for td in descendant_dirs):
@@ -404,24 +404,18 @@ def _is_ancestor_test_wiring_only(d):
             if not s or s.startswith("#") or s in ("{", "}", "]", ")", "],", "),"):
                 continue
             if fn == "BUILD.bazel":
-                if re.match(
-                    r'^(?:test_suite\s*\(|name\s*=\s*"(?:target_|host_)?tests"|'
-                    r"tests\s*=\s*\[|target_compatible_with\s*=|"
-                    r'"//[^"]+"[,]?$|load\()',
-                    s,
-                ):
+                if re.match(r'^(?:"//[^"]+"[,]?$|load\()', s):
                     continue
                 return False
-            else:
-                if re.match(
-                    r'^(?:import\("//build/bazel/bazel_test_suite\.gni"\)|'
-                    r'bazel_test_suite\s*\(|group\(\s*"tests"\s*\)|'
-                    r"testonly\s*=\s*true|(?:deps|host_tests|target_tests|tests|exclude_tests)\s*\+?=\s*\[|"
-                    r'"[^"]+"[,]?$)',
-                    s,
-                ):
-                    continue
-                return False
+            if re.match(
+                r'^(?:import\("//build/bazel/bazel_test_suite\.gni"\)|'
+                r'bazel_test_suite\s*\(|group\(\s*"tests"\s*\)|'
+                r"testonly\s*=\s*true|(?:deps|tests|exclude_tests)\s*\+?=\s*\[|"
+                r'"[^"]+"[,]?$)',
+                s,
+            ):
+                continue
+            return False
     return True
 
 
@@ -633,9 +627,8 @@ _bazel_test_pattern_groups = _pcl.find_bazel_test_pattern_groups(workdir) if _pc
 
 
 def _export_unless_left_out(kind, lbl, rule, tagged_manual):
-    # Every leaf test is expected in tests.json, as before patterns existed (legacy
-    # host_tests/target_tests lists may still select it), except tests that a
-    # pattern deliberately leaves out: an `exclude_tests` entry, or a "manual" tag on
+    # Every leaf test is expected in tests.json, except tests that a pattern
+    # deliberately leaves out: an `exclude_tests` entry, or a "manual" tag on
     # a rule that forwards it.
     manual = tagged_manual and rule in _pcl.MANUAL_TAG_FORWARDING_TEST_RULES if _pcl else False
     if _pcl:
@@ -3298,7 +3291,7 @@ def _only_ext_angled_include_main_diags(output):
 
 # Check whether a GN `bazel_test_suite` pattern pulls the migrated packages' Bazel tests
 # into `fx build` on presubmit builders, or the change adds a reference to one of their
-# labels (e.g. in a deprecated `host_tests`/`target_tests` list).
+# labels (e.g. in the `tests` of a `bazel_test_suite()`).
 def _migrated_bazel_tests_selected():
     if _selected_bazel_tests:
         return True

@@ -1991,8 +1991,7 @@ def _gn_string_list(body, attr):
 def parse_bazel_test_pattern_groups(gn_text, gn_file):
     """Returns the `BazelTestPatternGroup`s defined in one GN file's text.
 
-    Targets that only use the deprecated `host_tests`/`target_tests` lists are
-    skipped.
+    Targets without `tests` are skipped.
     """
     code = blank_comments(gn_text)
     groups = []

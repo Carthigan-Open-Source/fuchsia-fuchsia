@@ -2221,8 +2221,9 @@ for pkg in sorted(candidate_dirs):
             if is_migrated_test_or_group_dep(info, in_gn_now):
                 continue
             # A GN `driver_bind_rules(tests = ...)` host test removed from `group("tests")`
-            # when migrated to `driver_bind_bytecode_test` in BUILD.bazel runs via Bazel
-            # `host_tests` (`driver_bind_bytecode_test` has no GN equivalent).
+            # when migrated to `driver_bind_bytecode_test` in BUILD.bazel runs in Bazel
+            # through `bazel_test_suite()` patterns (`driver_bind_bytecode_test` has no GN
+            # equivalent).
             if tmpl == "group" and info is None and not in_gn_now and exists_now:
                 dep_bz = gn_code(new_text(f"{dep_pkg}/BUILD.bazel") or "")
                 dep_tname = split(label)[1]
