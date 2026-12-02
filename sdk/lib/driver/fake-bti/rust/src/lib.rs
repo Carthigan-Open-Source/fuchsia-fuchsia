@@ -195,7 +195,7 @@ impl FakeBti {
 
             let mut paddrs = paddrs.into_iter();
             if let Some(a) = paddrs.next() {
-                let mut offset = 0;
+                let mut offset = info.offset;
                 let mut range = a..a + page_size;
                 for a in paddrs {
                     if a == range.end {
@@ -420,5 +420,65 @@ mod tests {
         let info = bti.info().expect("info failed");
         assert_eq!(info.pmo_count, 0);
         assert_eq!(info.quarantine_count, 0);
+    }
+
+    #[fuchsia::test]
+    fn test_get_pinned_vmo_nonzero_offset() {
+        let page_size = zx::system_get_page_size() as usize;
+        let page_size_u64 = page_size as u64;
+        let bti = FakeBti::create().expect("create failed");
+        bti.set_paddrs(&[0x10 * page_size, 0x11 * page_size, 0x13 * page_size]);
+
+        let vmo = zx::Vmo::create(4 * page_size_u64).expect("create VMO failed");
+        let page0_val = 0xaaaa_0000_0000_0000u64;
+        let page1_val = 0x1111_2222_3333_4444u64;
+        let page2_val = 0x5555_6666_7777_8888u64;
+        let page3_val = 0x9999_aaaa_bbbb_ccccu64;
+        vmo.write(&page0_val.to_ne_bytes(), 0).expect("write page 0 failed");
+        vmo.write(&page1_val.to_ne_bytes(), page_size_u64).expect("write page 1 failed");
+        vmo.write(&page2_val.to_ne_bytes(), 2 * page_size_u64).expect("write page 2 failed");
+        vmo.write(&page3_val.to_ne_bytes(), 3 * page_size_u64).expect("write page 3 failed");
+
+        let mut paddrs = [0; 3];
+        let pmt = bti
+            .pin(
+                zx::BtiOptions::PERM_READ | zx::BtiOptions::PERM_WRITE,
+                &vmo,
+                page_size_u64,
+                3 * page_size_u64,
+                &mut paddrs,
+            )
+            .expect("pin failed");
+        assert_eq!(paddrs, [0x10 * page_size, 0x11 * page_size, 0x13 * page_size]);
+
+        let pinned = bti.get_pinned_vmo();
+        let koid = vmo.koid().unwrap();
+
+        let (v0, r0) = pinned.find_phys(0x10 * page_size).expect("lookup page 1 failed");
+        assert_eq!(v0.koid().unwrap(), koid);
+        assert_eq!(r0, page_size_u64..(3 * page_size_u64));
+
+        let (v1, r1) = pinned.find_phys(0x11 * page_size).expect("lookup page 2 failed");
+        assert_eq!(v1.koid().unwrap(), koid);
+        assert_eq!(r1, (2 * page_size_u64)..(3 * page_size_u64));
+
+        let (v2, r2) = pinned.find_phys(0x13 * page_size).expect("lookup page 3 failed");
+        assert_eq!(v2.koid().unwrap(), koid);
+        assert_eq!(r2, (3 * page_size_u64)..(4 * page_size_u64));
+
+        assert_eq!(pinned.read::<u64>(0x10 * page_size).unwrap(), page1_val);
+        assert_eq!(pinned.read::<u64>(0x11 * page_size).unwrap(), page2_val);
+        assert_eq!(pinned.read::<u64>(0x13 * page_size).unwrap(), page3_val);
+
+        let new_page3_val = 0xdead_beef_cafe_babeu64;
+        pinned.write::<u64>(0x13 * page_size, new_page3_val).expect("write via phys failed");
+        let mut buf = [0u8; 8];
+        vmo.read(&mut buf, 3 * page_size_u64).expect("read page 3 failed");
+        assert_eq!(u64::from_ne_bytes(buf), new_page3_val);
+        vmo.read(&mut buf, 0).expect("read page 0 failed");
+        assert_eq!(u64::from_ne_bytes(buf), page0_val);
+
+        // SAFETY: No hardware DMA is active on this FakeBti.
+        unsafe { pmt.unpin() }.expect("unpin failed");
     }
 }
