@@ -241,8 +241,7 @@ fn handle_notification(
     }
 }
 
-/// Attempt an outgoing L2CAP connection to remote's AVRCP control channel.
-/// TODO(https://fxbug.dev/42166696): Refactor logic into RemotePeer to avoid multiple lock accesses.
+/// Attempt an outgoing L2CAP connection to remote's AVRCP control or browse channel.
 async fn make_connection(peer: Arc<RwLock<RemotePeer>>, conn_type: AVCTPConnectionType) {
     let random_delay: zx::MonotonicDuration =
         zx::MonotonicDuration::from_nanos(rand::random_range(
@@ -253,44 +252,13 @@ async fn make_connection(peer: Arc<RwLock<RemotePeer>>, conn_type: AVCTPConnecti
 
     // While waiting to initiate an outgoing connection, if there was an incoming connection, don't
     // make the outgoing connection.
-    {
-        let mut lock = peer.write();
-        match conn_type {
-            AVCTPConnectionType::Control => {
-                if lock.control_connected() {
-                    return;
-                }
-                lock.control_channel.connecting();
-            }
-            AVCTPConnectionType::Browse => {
-                if lock.browse_connected() {
-                    return;
-                }
-                lock.browse_channel.connecting();
-            }
-        }
-    }
-
-    // Initiate outgoing connection.
-    let peer_id = peer.read().peer_id;
-    let conn_call = peer.write().connect(conn_type);
+    let Some(conn_call) = peer.write().connect(conn_type) else {
+        return;
+    };
 
     match conn_call.await {
-        Err(fidl_err) => {
-            warn!("Profile service connect error for {peer_id}: {fidl_err:?}");
-            peer.write().connect_failed(conn_type, true);
-        }
-        Ok(Ok(channel)) => match channel.try_into() {
-            Ok(chan) => peer.write().connected(conn_type, chan),
-            Err(e) => {
-                error!("Can't make peer {peer_id} channel: {e:?}");
-                peer.write().connect_failed(conn_type, true);
-            }
-        },
-        Ok(Err(e)) => {
-            error!(e:?, peer_id:%; "Couldn't connect to peer for {conn_type:?}");
-            peer.write().connect_failed(conn_type, false);
-        }
+        Ok(chan) => peer.write().connected(conn_type, chan),
+        Err(e) => peer.write().connect_failed(conn_type, e),
     }
 }
 

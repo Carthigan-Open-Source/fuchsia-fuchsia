@@ -15,7 +15,7 @@ use fuchsia_sync::RwLock;
 use futures::Future;
 use futures::channel::mpsc;
 use futures::stream::StreamExt;
-use log::{debug, info, trace, warn};
+use log::{debug, error, info, trace, warn};
 use packet_encoding::{Decodable, Encodable};
 use std::collections::{HashMap, HashSet};
 use std::mem::{Discriminant, discriminant};
@@ -107,6 +107,10 @@ impl<T> PeerChannel<T> {
 
     pub fn is_connecting(&self) -> bool {
         matches!(self.state, PeerChannelState::Connecting)
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self.state, PeerChannelState::Disconnected)
     }
 
     pub fn disconnect(&mut self) {
@@ -223,6 +227,15 @@ impl BrowsablePlayer {
     fn uid_counter(&self) -> u16 {
         self.uid_counter.map_or(0, Into::into)
     }
+}
+
+/// Categorizes an outbound L2CAP connection failure.
+#[derive(Copy, Clone, Debug)]
+enum ConnectError {
+    /// The Profile FIDL call or channel conversion failed; reset connections unconditionally.
+    Fatal,
+    /// The peer or BR/EDR stack rejected the connection; only reset if still connecting.
+    Protocol,
 }
 
 /// Internal object to manage a remote peer
@@ -450,38 +463,53 @@ impl RemotePeer {
         self.reset_control_connection(attempt_reconnection);
     }
 
-    fn is_connecting(&self, conn_type: AVCTPConnectionType) -> bool {
-        match conn_type {
-            AVCTPConnectionType::Control => self.control_channel.is_connecting(),
-            AVCTPConnectionType::Browse => self.browse_channel.is_connecting(),
-        }
-    }
-
-    /// Method for initiating outbound connection request.
-    /// Immediately resolves to Ok(Err(ErrorCode::BadState)) if the connection type is not ready to
-    /// connect.
-    pub fn connect(
+    /// Initiates an outbound L2CAP connection request for `conn_type`.
+    /// Transitions the channel to `Connecting` and returns a future resolving to the established
+    /// [`Channel`], or `None` if the channel is not ready to connect (already connected or
+    /// connecting, or attempting a browse connection without an active control channel).
+    fn connect(
         &mut self,
         conn_type: AVCTPConnectionType,
-    ) -> impl Future<
-        Output = Result<Result<bredr::Channel, fidl_fuchsia_bluetooth::ErrorCode>, fidl::Error>,
-    > + use<> {
-        let connect_parameters = self.is_connecting(conn_type).then(|| {
-            conn_type.connect_parameters(&self.controller_descriptor, &self.target_descriptor)
-        });
-
-        let peer_id = self.peer_id.into();
-        let proxy = self.profile_proxy.clone();
-        async move {
-            let Some(params) = connect_parameters else {
-                return Ok(Err(fidl_fuchsia_bluetooth::ErrorCode::BadState));
-            };
-            proxy.connect(&peer_id, &params).await
+    ) -> Option<impl Future<Output = Result<Channel, ConnectError>> + use<>> {
+        match conn_type {
+            AVCTPConnectionType::Control => {
+                if !self.control_channel.is_disconnected() {
+                    return None;
+                }
+                self.control_channel.connecting();
+            }
+            AVCTPConnectionType::Browse => {
+                if !self.browse_channel.is_disconnected() || !self.control_connected() {
+                    return None;
+                }
+                self.browse_channel.connecting();
+            }
         }
+
+        let params =
+            conn_type.connect_parameters(&self.controller_descriptor, &self.target_descriptor);
+        let peer_id = self.peer_id;
+        let proxy = self.profile_proxy.clone();
+        Some(async move {
+            match proxy.connect(&peer_id.into(), &params).await {
+                Err(fidl_err) => {
+                    warn!("Profile service connect error for {peer_id}: {fidl_err:?}");
+                    Err(ConnectError::Fatal)
+                }
+                Ok(Ok(channel)) => channel.try_into().map_err(|e| {
+                    error!("Can't make peer {peer_id} channel: {e:?}");
+                    ConnectError::Fatal
+                }),
+                Ok(Err(e)) => {
+                    error!(e:?, peer_id:%; "Couldn't connect to peer for {conn_type:?}");
+                    Err(ConnectError::Protocol)
+                }
+            }
+        })
     }
 
     /// Called when outgoing L2CAP connection was successfully established.
-    pub fn connected(&mut self, conn_type: AVCTPConnectionType, channel: Channel) {
+    fn connected(&mut self, conn_type: AVCTPConnectionType, channel: Channel) {
         // Set up the appropriate connections. If an incoming l2cap connection
         // was made while we were making an outgoing one, reset the channel(s).
         match conn_type {
@@ -499,7 +527,8 @@ impl RemotePeer {
                         max_tx_size = channel.max_tx_size();
                         "Outgoing browse channel max TX SDU size is below minimum {MIN_BROWSE_TX_SDU_SIZE}, disconnecting"
                     );
-                    return self.connect_failed(AVCTPConnectionType::Browse, false);
+                    return self
+                        .connect_failed(AVCTPConnectionType::Browse, ConnectError::Protocol);
                 }
                 if self.browse_channel.is_connecting() {
                     return self.set_browse_connection(channel);
@@ -510,11 +539,11 @@ impl RemotePeer {
     }
 
     /// Called when outgoing L2CAP connection was not established successfully.
-    /// When always_reset is true, connections are reset unconditionally.
-    /// Otherwise, they are only reset if the channel was in `is_connecting`
-    /// state.
-    pub fn connect_failed(&mut self, conn_type: AVCTPConnectionType, always_reset: bool) {
+    /// `ConnectError::Fatal` resets connections unconditionally; `ConnectError::Protocol`
+    /// only resets if the channel is still in `Connecting` state.
+    fn connect_failed(&mut self, conn_type: AVCTPConnectionType, error: ConnectError) {
         self.inspect().metrics().connection_error();
+        let always_reset = matches!(error, ConnectError::Fatal);
         match conn_type {
             AVCTPConnectionType::Control => {
                 if always_reset || self.control_channel.is_connecting() {
@@ -2524,6 +2553,260 @@ pub(crate) mod tests {
                 connection_errors: 1u64,
                 control_connections: 1u64,
                 browse_connections: 1u64,
+            }
+        });
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn incoming_connection_during_delay_skips_outgoing_connect(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let id = PeerId(42);
+        let (mut peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
+
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        peer_handle.request_control_connection();
+
+        let mut next_request_fut = pin!(profile_requests.next());
+        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+
+        // Incoming connection arrives while the outgoing connection task is sleeping.
+        let mut remote = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        // Expire the outgoing connection delay; no outgoing connect request should be made.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        assert!(peer_handle.is_control_connected());
+        expect_channel_writable(&mut exec, &mut remote);
+
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                control: "Connected",
+            },
+            metrics: contains {
+                connection_errors: 0u64,
+                control_connections: 1u64,
+            }
+        });
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn outgoing_protocol_error_preserves_incoming_connection(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let id = PeerId(43);
+        let (mut peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
+
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        peer_handle.request_control_connection();
+
+        let mut next_request_fut = pin!(profile_requests.next());
+        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+
+        // Expire the delay so the outgoing Profile.Connect request is in flight.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let responder = match exec.run_until_stalled(&mut next_request_fut) {
+            Poll::Ready(Some(Ok(bredr::ProfileRequest::Connect { responder, .. }))) => responder,
+            x => panic!("Expected ready profile connection, got: {x:?}"),
+        };
+
+        // Incoming connection arrives before the outgoing attempt resolves.
+        let mut remote = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        // Outgoing attempt fails with a protocol error; the incoming connection should stay up.
+        responder.send(Err(ErrorCode::Failed)).expect("FIDL response should be ok");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        expect_channel_writable(&mut exec, &mut remote);
+
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                control: "Connected",
+            },
+            metrics: contains {
+                connection_errors: 1u64,
+                control_connections: 1u64,
+            }
+        });
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn outgoing_channel_conversion_error_resets_incoming_connection(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let id = PeerId(44);
+        let (mut peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
+
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        peer_handle.request_control_connection();
+
+        let mut next_request_fut = pin!(profile_requests.next());
+        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+
+        // Expire the delay so the outgoing Profile.Connect request is in flight.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let responder = match exec.run_until_stalled(&mut next_request_fut) {
+            Poll::Ready(Some(Ok(bredr::ProfileRequest::Connect { responder, .. }))) => responder,
+            x => panic!("Expected ready profile connection, got: {x:?}"),
+        };
+
+        // Incoming connection arrives before the outgoing attempt resolves.
+        let _remote = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        // Returning an invalid bredr::Channel fails TryInto (ConnectError::Fatal) and resets
+        // connections unconditionally without scheduling reconnection.
+        responder.send(Ok(bredr::Channel::default())).expect("FIDL response should be ok");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let mut next_request_fut = pin!(profile_requests.next());
+        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                control: "Disconnected",
+            },
+            metrics: contains {
+                connection_errors: 1u64,
+                control_connections: 1u64,
+            }
+        });
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn outgoing_fidl_error_resets_incoming_connection(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let id = PeerId(45);
+        let (mut peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
+
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        peer_handle.request_control_connection();
+
+        let mut next_request_fut = pin!(profile_requests.next());
+        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+
+        // Expire the delay so the outgoing Profile.Connect request is in flight.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let responder = match exec.run_until_stalled(&mut next_request_fut) {
+            Poll::Ready(Some(Ok(bredr::ProfileRequest::Connect { responder, .. }))) => responder,
+            x => panic!("Expected ready profile connection, got: {x:?}"),
+        };
+
+        // Incoming connection arrives before the outgoing attempt resolves.
+        let _remote = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        // Closing the Profile server causes a FIDL transport error (ConnectError::Fatal),
+        // which resets connections unconditionally.
+        drop(responder);
+        drop(next_request_fut);
+        drop(profile_requests);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                control: "Disconnected",
+            },
+            metrics: contains {
+                connection_errors: 1u64,
+                control_connections: 1u64,
+            }
+        });
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn control_disconnect_during_browse_delay_skips_outgoing_browse_connect(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let id = PeerId(46);
+        let (mut peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
+
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+
+        // Establish an incoming control connection; state_watcher spawns the delayed outgoing
+        // browse connection task.
+        let remote_control = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        let mut next_request_fut = pin!(profile_requests.next());
+        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+
+        // Control disconnects while the browse connection task is still sleeping.
+        drop(remote_control);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+
+        // Expire the browse connection delay; no outgoing browse connect request should be made.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        assert!(!peer_handle.is_control_connected());
+        assert!(!peer_handle.is_browse_connected());
+
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                control: "Disconnected",
+                browse: "Disconnected",
+            },
+            metrics: contains {
+                connection_errors: 0u64,
+                control_connections: 1u64,
             }
         });
     }
