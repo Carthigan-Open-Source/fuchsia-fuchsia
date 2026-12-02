@@ -1694,7 +1694,10 @@ mod tests {
                     } else {
                         0
                     };
-                    for batch in 0..(base_count / 50) {
+                    // Use 25-entry batches so each transaction stays well within
+                    // `TRANSACTION_MAX_JOURNAL_USAGE` (24 KiB) even when concurrent compaction pads
+                    // up to a full journal block (`BLOCK_SIZE = 4 KiB`).
+                    for batch in 0..(base_count / 25) {
                         let mut txn = store
                             .new_transaction(
                                 lock_keys![LockKey::object(store_id, root_dir_id)],
@@ -1702,8 +1705,8 @@ mod tests {
                             )
                             .await
                             .expect("new_transaction failed");
-                        for j in 0..50 {
-                            let idx = batch * 50 + j;
+                        for j in 0..25 {
+                            let idx = batch * 25 + j;
                             txn.add(
                                 store_id,
                                 Mutation::replace_or_insert_object(
