@@ -16,7 +16,7 @@ pub const METADATA_SPACE_OFFSET: usize = 8;
 /// Byte offset within the 64-byte header where `fifo_state` `AtomicU64` is stored.
 pub const FIFO_STATE_OFFSET: usize = 16;
 
-/// Flag bit in `fifo_state` indicating that the FIFO has been fused closed.
+/// Flag bit in `fifo_state` indicating that the FIFO has been closed.
 pub const FIFO_STATE_CLOSED: u64 = 1 << 0;
 
 /// The maximum allowed capacity slots (`1 << 15` = 32,768 slots) to prevent 16-bit sequence
@@ -138,5 +138,48 @@ impl SharedStateWord {
     #[inline]
     pub const fn is_newer_layer(observed: u32, known: u32) -> bool {
         ((observed.wrapping_sub(known)) as i32) > 0
+    }
+
+    /// Validates peer state and returns an updated word with `read_ptr` advanced, or `None` if
+    /// corrupted.
+    #[inline]
+    pub(crate) const fn try_advance_read_ptr(
+        self,
+        expected_read_ptr: u16,
+        expected_layer_seq: u32,
+        new_read_ptr: u16,
+        capacity_slots: u32,
+    ) -> Option<Self> {
+        let total_pending = self.write_ptr().wrapping_sub(expected_read_ptr);
+        let consumed_pending = new_read_ptr.wrapping_sub(expected_read_ptr);
+        if self.read_ptr() != expected_read_ptr
+            || self.layer_seq() != expected_layer_seq
+            || (total_pending as u32) > capacity_slots
+            || total_pending < consumed_pending
+        {
+            None
+        } else {
+            Some(self.with_read_ptr(new_read_ptr))
+        }
+    }
+
+    /// Validates peer state and returns an updated word with `layer_seq` incremented, or `None` if
+    /// corrupted.
+    #[inline]
+    pub(crate) const fn try_seal_layer(
+        self,
+        expected_read_ptr: u16,
+        expected_layer_seq: u32,
+        capacity_slots: u32,
+    ) -> Option<Self> {
+        let pending = self.write_ptr().wrapping_sub(expected_read_ptr);
+        if self.read_ptr() != expected_read_ptr
+            || self.layer_seq() != expected_layer_seq
+            || (pending as u32) > capacity_slots
+        {
+            None
+        } else {
+            Some(self.with_incremented_layer_seq())
+        }
     }
 }

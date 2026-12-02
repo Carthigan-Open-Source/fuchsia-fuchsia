@@ -27,7 +27,12 @@ pub enum FifoError {
     #[error("Invalid FIFO or metadata space state (peer tampering detected)")]
     InvalidState,
 
-    /// The FIFO has been closed or fused due to an unrecoverable error.
-    #[error("FIFO is in an unrecoverable bad/fused state")]
+    /// Host-side [`crate::ReadBatch`] lifecycle violation (waiting or starting a drain while an
+    /// uncommitted batch is active, or committing a missing/mismatched batch).
+    #[error("Invalid ReadBatch lifecycle state (uncommitted or mismatched batch)")]
+    InvalidBatchState,
+
+    /// The FIFO has been closed.
+    #[error("FIFO is closed")]
     BadState,
 }

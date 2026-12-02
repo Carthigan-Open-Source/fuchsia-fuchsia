@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Safe, decoupled shared-VMO FIFO (`transaction_fifo`) library for passing metadata transactions
-//! between an external volume (e.g. Starnix) and the Fxfs filesystem.
+//! between an external volume and the Fxfs filesystem.
 //!
 //! # Overview
 //!
@@ -48,7 +48,7 @@
 //!     for reservation-backed transactions. The reader validates that the peer never illegally
 //!     increments this value.
 //! - **`fifo_state` (`AtomicU64`)**:
-//!   - Tracks lifecycle flags such as [`FIFO_STATE_CLOSED`] so writers can observe a fused/closed
+//!   - Tracks lifecycle flags such as [`FIFO_STATE_CLOSED`] so writers can observe a closed
 //!     FIFO directly in shared memory without polling kernel VMO signals.
 //! - **Slots Region**:
 //!   - Contains a power-of-two number of slots (`capacity_slots`, capped at [`MAX_CAPACITY_SLOTS`]
@@ -64,7 +64,7 @@
 //!   `capacity_slots` is a power of two, sequence numbers naturally wrap without discontinuous
 //!   slot index jumps.
 //! - Packing `read_ptr`, `write_ptr`, and `layer_seq` into a single 64-bit atomic word allows
-//!   both reader and writer to perform atomic compare-and-swap (`try_update` / `update`)
+//!   reader and writer to perform atomic compare-and-swap (bounded strong CAS / `update`)
 //!   operations with Acquire/Release memory ordering, guaranteeing consistent snapshots across
 //!   concurrent reads and writes.
 //!
@@ -88,16 +88,16 @@
 //! # Reader Role ([`FifoReader`])
 //!
 //! 1. Waits on [`FIFO_READABLE_SIGNAL`] when the FIFO is empty.
-//! 2. Drains pending transactions up to the captured `write_ptr`, deserializing payloads safely
-//!    from shared memory and applying mutations via a caller-provided closure.
-//! 3. Atomically advances `read_ptr` to the consumed sequence number with `Release` ordering.
-//! 4. If the FIFO was previously full, signals [`FIFO_WRITABLE_SIGNAL`] to wake waiting writers.
-//! 5. **Compaction and Layer Sealing ([`FifoReader::seal_layer_and_consume`])**:
-//!    - Atomically increments `layer_seq` and snapshots `write_ptr` at that exact linearization
-//!      point.
-//!    - Drains all transactions up to that snapshot into the current mutable layer.
-//!    - Calls `seal_fn(new_layer_seq)` to close the active layer and open the new layer file.
-//!    - Advances `read_ptr`. Transactions committed after the linearization point observed
+//! 2. Drains pending commands into a [`ReadBatch`], deserializing payloads safely from shared
+//!    memory while deferring the shared `read_ptr` update.
+//! 3. Commits the batch, replenishes metadata credits, and calls [`FifoReader::commit_batch`] to
+//!    advance `read_ptr` with `Release` ordering (signaling [`FIFO_WRITABLE_SIGNAL`] if full and
+//!    re-asserting [`FIFO_READABLE_SIGNAL`] if new entries arrived).
+//! 4. **Compaction and Layer Sealing ([`FifoReader::seal_layer_and_drain`])**:
+//!    - Atomically increments `layer_seq` and drains all entries up to that linearization point
+//!      into a [`ReadBatch`].
+//!    - Applies the batch to the current mutable layer, seals the layer, and calls
+//!      [`FifoReader::commit_batch`]. Entries committed after the linearization point observed
 //!      the incremented `layer_seq` and will be drained into the new layer.
 
 mod errors;
@@ -107,12 +107,13 @@ mod writer;
 
 use bitflags::bitflags;
 pub use errors::FifoError;
+pub use fxfs::object_store::AttributeId;
 use fxfs::object_store::transaction::{Mutation, Transaction};
 pub use header::{
     FIFO_STATE_CLOSED, FIFO_STATE_OFFSET, HEADER_SIZE, MAX_CAPACITY_SLOTS, METADATA_SPACE_OFFSET,
     ReservationBacked, SharedStateWord, TRANSACTION_METADATA_MAX_AMOUNT,
 };
-pub use reader::FifoReader;
+pub use reader::{FifoReader, ReadBatch};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
@@ -174,6 +175,37 @@ impl From<&Transaction<'_>> for WireTransaction {
         }
         let mutations = transaction.mutations().iter().map(|m| m.mutation.clone()).collect();
         Self { flags, mutations }
+    }
+}
+
+/// A command sent over the remote-volume transaction FIFO.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum WireCommand {
+    /// A metadata transaction to validate and commit to the object store.
+    Transaction(WireTransaction),
+    /// Queues a graveyarded object or out-of-line extended attribute to be purged asynchronously
+    /// once all active VMO children and in-flight operations have completed.
+    Purge {
+        object_id: u64,
+        /// When `None`, tombstones the entire object (`GraveyardEntry`).
+        /// When `Some(attribute_id)`, tombstones a single out-of-line extended attribute
+        /// (`GraveyardAttributeEntry`).
+        attribute_id: Option<AttributeId>,
+    },
+}
+
+impl ReservationBacked for WireCommand {
+    fn needs_reservation(&self) -> bool {
+        match self {
+            Self::Transaction(tx) => tx.needs_reservation(),
+            Self::Purge { .. } => false,
+        }
+    }
+}
+
+impl From<WireTransaction> for WireCommand {
+    fn from(tx: WireTransaction) -> Self {
+        Self::Transaction(tx)
     }
 }
 
@@ -329,7 +361,7 @@ mod tests {
     use fxfs::object_store::volume::root_volume;
     use fxfs::object_store::{HandleOptions, NewChildStoreOptions, ObjectStore};
     use serde::{Deserialize, Serialize};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
@@ -390,13 +422,13 @@ mod tests {
         assert_eq!(reader.pending_transactions_count(), 1);
 
         let mut consumed_ids = Vec::new();
-        let consumed_count = reader
-            .consume_transactions(|seq, read_tx: &TestTransaction| -> Result<(), FifoError> {
-                assert_eq!(*read_tx, tx);
-                consumed_ids.push(seq);
-                Ok(())
-            })
-            .expect("consume_transactions");
+        let mut batch = reader.drain_batch(usize::MAX).expect("drain_batch").unwrap();
+        let consumed_count = batch.len();
+        for (seq, read_tx) in batch.drain() {
+            assert_eq!(read_tx, tx);
+            consumed_ids.push(seq);
+        }
+        reader.commit_batch(batch).expect("commit_batch");
 
         assert_eq!(consumed_count, 1);
         assert_eq!(consumed_ids, vec![0]);
@@ -417,7 +449,8 @@ mod tests {
 
         reader.add_available_metadata_space(1000).unwrap();
 
-        reader.consume_transactions(|_, _| Ok::<(), FifoError>(())).unwrap();
+        let batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        reader.commit_batch(batch).unwrap();
 
         // Subsequent replenishments must succeed without a false-positive tamper error.
         reader
@@ -426,7 +459,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_consume_transactions_if_any_match() {
+    fn test_drain_batch_if_any_match() {
         let (vmo_writer, vmo_reader) = create_vmo_pair(4);
         let mut writer = FifoWriter::<TestTransaction>::new(vmo_writer, 4).expect("FifoWriter new");
         let mut reader = FifoReader::<TestTransaction>::new(vmo_reader, 4).expect("FifoReader new");
@@ -440,32 +473,21 @@ mod tests {
         assert_eq!(reader.pending_transactions_count(), 2);
 
         // 1. Predicate does not match any transaction (tx_id == 30).
-        let mut consumed_count = 0;
-        let consumed = reader
-            .consume_transactions_if_any_match(
-                |tx| tx.tx_id == 30,
-                |_seq, _tx| {
-                    consumed_count += 1;
-                    Ok::<(), FifoError>(())
-                },
-            )
-            .expect("consume_transactions_if_any_match");
+        let maybe_batch = reader
+            .drain_batch_if_any_match(usize::MAX, |tx| tx.tx_id == 30)
+            .expect("drain_batch_if_any_match");
 
-        assert_eq!(consumed, 0);
-        assert_eq!(consumed_count, 0);
+        assert!(maybe_batch.is_none());
         assert_eq!(reader.pending_transactions_count(), 2); // Read ptr unchanged!
 
-        // 2. Predicate matches tx2 (tx_id == 20). Both tx1 and tx2 must be consumed in order.
-        let mut consumed_ids = Vec::new();
-        let consumed = reader
-            .consume_transactions_if_any_match(
-                |tx| tx.tx_id == 20,
-                |_seq, tx| {
-                    consumed_ids.push(tx.tx_id);
-                    Ok::<(), FifoError>(())
-                },
-            )
-            .expect("consume_transactions_if_any_match");
+        // 2. Predicate matches tx2 (tx_id == 20). Both tx1 and tx2 must be drained in order.
+        let mut batch = reader
+            .drain_batch_if_any_match(usize::MAX, |tx| tx.tx_id == 20)
+            .expect("drain_batch_if_any_match")
+            .expect("expected matching batch");
+        let consumed = batch.len();
+        let consumed_ids = drain_tx_ids(&mut batch);
+        reader.commit_batch(batch).expect("commit_batch");
 
         assert_eq!(consumed, 2);
         assert_eq!(consumed_ids, vec![10, 20]);
@@ -489,8 +511,10 @@ mod tests {
         let err = writer.write_transaction(&tx3);
         assert_eq!(err, Err(FifoError::Full));
 
-        // Reader consumes all pending transactions (both slots).
-        reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }).unwrap();
+        // Reader drains and commits all pending transactions (both slots).
+        let batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        assert_eq!(batch.len(), 2);
+        reader.commit_batch(batch).unwrap();
         assert!(writer.has_room());
 
         // Now writer can write tx3
@@ -506,25 +530,13 @@ mod tests {
         let tx1 = TestTransaction { tx_id: 10, payload: [10; 24] };
         writer.write_transaction(&tx1).unwrap();
 
-        let mut drained_ids = Vec::new();
-        let mut sealed_layers = Vec::new();
-
-        let new_layer_seq = reader
-            .seal_layer_and_consume(
-                |seq, tx: &TestTransaction| -> Result<(), FifoError> {
-                    drained_ids.push((seq, tx.tx_id));
-                    Ok(())
-                },
-                |layer_seq| -> Result<(), FifoError> {
-                    sealed_layers.push(layer_seq);
-                    Ok(())
-                },
-            )
-            .expect("seal_layer_and_consume");
+        let (new_layer_seq, mut batch) =
+            reader.seal_layer_and_drain().expect("seal_layer_and_drain");
+        let drained_ids: Vec<(u16, u64)> = batch.drain().map(|(seq, tx)| (seq, tx.tx_id)).collect();
+        reader.commit_batch(batch).expect("commit_batch");
 
         assert_eq!(new_layer_seq, 1);
         assert_eq!(drained_ids, vec![(0, 10)]);
-        assert_eq!(sealed_layers, vec![1]);
 
         // When writer writes next transaction, it should observe the new layer_seq = 1 and
         // layers_sealed = 1
@@ -581,26 +593,17 @@ mod tests {
 
         while total_consumed < total_items {
             cycle += 1;
-            if cycle % 5 == 0 {
+            let batch = if cycle % 5 == 0 {
                 // Perform a compaction seal every 5 iterations
-                let _ = reader
-                    .seal_layer_and_consume(
-                        |_, tx: &TestTransaction| -> Result<(), FifoError> {
-                            received_items.push(tx.tx_id);
-                            total_consumed += 1;
-                            Ok(())
-                        },
-                        |_| -> Result<(), FifoError> { Ok(()) },
-                    )
-                    .unwrap();
+                Some(reader.seal_layer_and_drain().unwrap().1)
             } else {
-                let _count = reader
-                    .consume_transactions(|_, tx: &TestTransaction| -> Result<(), FifoError> {
-                        received_items.push(tx.tx_id);
-                        total_consumed += 1;
-                        Ok(())
-                    })
-                    .unwrap();
+                reader.drain_batch(usize::MAX).unwrap()
+            };
+            if let Some(mut batch) = batch {
+                let ids = drain_tx_ids(&mut batch);
+                total_consumed += ids.len() as u64;
+                received_items.extend(ids);
+                reader.commit_batch(batch).unwrap();
             }
             std::thread::yield_now();
         }
@@ -638,14 +641,12 @@ mod tests {
                     wait_fut.await.expect("wait_for_data");
                 }
 
-                let count = reader
-                    .consume_transactions(|seq, tx: &TestTransaction| -> Result<(), FifoError> {
-                        assert_eq!(tx.tx_id, 100);
-                        assert_eq!(seq, 0);
-                        Ok(())
-                    })
-                    .expect("consume_transactions");
-                assert_eq!(count, 1);
+                let mut batch1 = reader.drain_batch(usize::MAX).expect("drain_batch").unwrap();
+                assert_eq!(batch1.len(), 1);
+                let items1: Vec<(u16, u64)> =
+                    batch1.drain().map(|(seq, tx)| (seq, tx.tx_id)).collect();
+                assert_eq!(items1, vec![(0, 100)]);
+                reader.commit_batch(batch1).expect("commit_batch");
 
                 // Step 2: Tell writer we are ready for the fill, wait until writer blocks in
                 // wait_for_room (confirming both slots are populated), then drain both slots.
@@ -653,22 +654,16 @@ mod tests {
                 rx_writer_sleeping.next().await.unwrap();
                 reader.wait_for_data().await.expect("wait_for_data");
 
-                let count = reader
-                    .consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) })
-                    .expect("consume");
-                assert_eq!(count, 2);
+                let batch2 = reader.drain_batch(usize::MAX).expect("drain_batch").unwrap();
+                assert_eq!(batch2.len(), 2);
+                reader.commit_batch(batch2).expect("commit_batch");
 
-                // Step 3: Wait for and consume tx4 written after wait_for_room unblocked.
+                // Step 3: Wait for and drain tx4 written after wait_for_room unblocked.
                 reader.wait_for_data().await.expect("wait_for_data tx4");
-                let mut tx4_ids = Vec::new();
-                let count = reader
-                    .consume_transactions(|_, tx: &TestTransaction| -> Result<(), FifoError> {
-                        tx4_ids.push(tx.tx_id);
-                        Ok(())
-                    })
-                    .expect("consume tx4");
-                assert_eq!(count, 1);
-                assert_eq!(tx4_ids, vec![103]);
+                let mut batch4 = reader.drain_batch(usize::MAX).expect("drain_batch tx4").unwrap();
+                assert_eq!(batch4.len(), 1);
+                assert_eq!(drain_tx_ids(&mut batch4), vec![103]);
+                reader.commit_batch(batch4).expect("commit_batch tx4");
             })
         });
 
@@ -711,12 +706,9 @@ mod tests {
         let reader_thread = std::thread::spawn(move || {
             rx_sleeping.recv().unwrap();
 
-            let new_layer = reader
-                .seal_layer_and_consume(
-                    |_, _| -> Result<(), FifoError> { Ok(()) },
-                    |_| -> Result<(), FifoError> { Ok(()) },
-                )
-                .expect("seal");
+            let (new_layer, batch) = reader.seal_layer_and_drain().expect("seal");
+            assert_eq!(batch.len(), 2);
+            reader.commit_batch(batch).expect("commit_batch");
             assert_eq!(new_layer, 1);
         });
 
@@ -753,28 +745,20 @@ mod tests {
             assert_eq!(commit_res.new_layer_seq, Some(1));
         }));
 
-        let mut drained_ids = Vec::new();
-        let new_layer_seq = reader
-            .seal_layer_and_consume(
-                |seq, tx: &TestTransaction| -> Result<(), FifoError> {
-                    drained_ids.push((seq, tx.tx_id));
-                    Ok(())
-                },
-                |_| -> Result<(), FifoError> { Ok(()) },
-            )
-            .expect("seal_layer_and_consume");
+        let (new_layer_seq, mut batch1) =
+            reader.seal_layer_and_drain().expect("seal_layer_and_drain");
+        let drained_ids: Vec<(u16, u64)> =
+            batch1.drain().map(|(seq, tx)| (seq, tx.tx_id)).collect();
+        reader.commit_batch(batch1).expect("commit_batch");
 
         assert_eq!(new_layer_seq, 1);
         assert_eq!(drained_ids, vec![(0, 10)]);
         assert_eq!(reader.pending_transactions_count(), 1);
 
-        let mut next_drained_ids = Vec::new();
-        reader
-            .consume_transactions(|seq, tx: &TestTransaction| -> Result<(), FifoError> {
-                next_drained_ids.push((seq, tx.tx_id));
-                Ok(())
-            })
-            .expect("consume_transactions");
+        let mut batch2 = reader.drain_batch(usize::MAX).expect("drain_batch").unwrap();
+        let next_drained_ids: Vec<(u16, u64)> =
+            batch2.drain().map(|(seq, tx)| (seq, tx.tx_id)).collect();
+        reader.commit_batch(batch2).expect("commit_batch");
         assert_eq!(next_drained_ids, vec![(1, 20)]);
         assert_eq!(reader.pending_transactions_count(), 0);
     }
@@ -788,15 +772,10 @@ mod tests {
 
         let reader_clone = Arc::clone(&reader);
         writer.callback_after_payload_write = Some(Arc::new(move || {
-            let new_layer_seq = reader_clone
-                .lock()
-                .seal_layer_and_consume(
-                    |_, _| -> Result<(), FifoError> {
-                        panic!("Should not drain any items when write_ptr is 0");
-                    },
-                    |_| -> Result<(), FifoError> { Ok(()) },
-                )
-                .unwrap();
+            let mut guard = reader_clone.lock();
+            let (new_layer_seq, batch) = guard.seal_layer_and_drain().unwrap();
+            assert!(batch.is_empty(), "Should not drain any items when write_ptr is 0");
+            guard.commit_batch(batch).unwrap();
             assert_eq!(new_layer_seq, 1);
         }));
 
@@ -825,13 +804,12 @@ mod tests {
             assert_eq!(commit_res.tx_seq, 1);
         }));
 
-        let count = reader
-            .consume_transactions(|seq, _| -> Result<(), FifoError> {
-                assert_eq!(seq, 0);
-                Ok(())
-            })
-            .unwrap();
+        let mut batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        let count = batch.len();
+        let seqs: Vec<u16> = batch.drain().map(|(seq, _)| seq).collect();
+        reader.commit_batch(batch).unwrap();
         assert_eq!(count, 1);
+        assert_eq!(seqs, vec![0]);
 
         assert_eq!(reader.pending_transactions_count(), 1);
     }
@@ -937,8 +915,9 @@ mod tests {
         assert_eq!(rx_step.recv().unwrap(), "waiting_started");
         let _ = rx_sleeping.recv().unwrap();
 
-        // Reader consumes 1 transaction (frees 1 slot and signals USER_1)
-        let _ = reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }).unwrap();
+        // Reader drains and commits 1 transaction (frees 1 slot and signals USER_1)
+        let batch1 = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        reader.commit_batch(batch1).unwrap();
 
         // Task B (stealer) inserted its transaction inside the hook!
         let stealer_res = rx_interleaved.recv().unwrap();
@@ -947,8 +926,10 @@ mod tests {
         // Wait for Task A to re-enter sleep state in wait_for_room
         let _ = rx_sleeping.recv().unwrap();
 
-        // Now reader consumes another transaction so Task A can finally wake up and succeed
-        let _ = reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }).unwrap();
+        // Now reader drains and commits another transaction so Task A can finally wake up and
+        // succeed
+        let batch2 = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        reader.commit_batch(batch2).unwrap();
 
         assert_eq!(rx_step.recv().unwrap(), "wait_completed");
         thread_handle.join().unwrap();
@@ -969,7 +950,8 @@ mod tests {
         writer.lock().write_transaction(&tx2).unwrap();
 
         // Reader frees 1 slot before wait_for_room is invoked
-        reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }).unwrap();
+        let batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        reader.commit_batch(batch).unwrap();
 
         // Calling wait_for_room with an existing slot available should return immediately
         FifoWriter::wait_for_room(&writer).unwrap();
@@ -1018,13 +1000,15 @@ mod tests {
 
         let mut completed = Vec::new();
 
-        // Gradually consume remaining slots until all 5 tasks finish
+        // Gradually drain remaining slots until all 5 tasks finish
         for _ in 0..num_writers {
             fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
                 zx::MonotonicDuration::from_millis(10),
             ))
             .await;
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }).unwrap();
+            if let Some(batch) = reader.drain_batch(usize::MAX).unwrap() {
+                reader.commit_batch(batch).unwrap();
+            }
             let res = rx_done.next().await.unwrap();
             completed.push(res);
         }
@@ -1062,13 +1046,11 @@ mod tests {
         assert_eq!(reader.pending_transactions_count(), 4);
         assert!(!writer.has_room());
 
-        let mut consumed_seqs = Vec::new();
-        let count = reader
-            .consume_transactions(|seq, tx: &TestTransaction| -> Result<(), FifoError> {
-                consumed_seqs.push((seq, tx.tx_id));
-                Ok(())
-            })
-            .unwrap();
+        let mut batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        let count = batch.len();
+        let consumed_seqs: Vec<(u16, u64)> =
+            batch.drain().map(|(seq, tx)| (seq, tx.tx_id)).collect();
+        reader.commit_batch(batch).unwrap();
 
         assert_eq!(count, 4);
         assert_eq!(consumed_seqs, vec![(0xFFFE, 1), (0xFFFF, 2), (0x0000, 3), (0x0001, 4)]);
@@ -1216,18 +1198,13 @@ mod tests {
                 let commit_res = writer.write_transaction(&tx).unwrap();
                 assert_eq!(commit_res.tx_seq, current_seq);
 
-                let mut consumed_seq = None;
-                let count = reader
-                    .consume_transactions(
-                        |seq, read_tx: &TestTransaction| -> Result<(), FifoError> {
-                            assert_eq!(read_tx.tx_id, i);
-                            consumed_seq = Some(seq);
-                            Ok(())
-                        },
-                    )
-                    .unwrap();
+                let mut batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+                let count = batch.len();
+                let (seq, read_tx) = batch.drain().next().unwrap();
+                assert_eq!(read_tx.tx_id, i);
+                reader.commit_batch(batch).unwrap();
                 assert_eq!(count, 1);
-                assert_eq!(consumed_seq, Some(current_seq));
+                assert_eq!(seq, current_seq);
 
                 current_seq = current_seq.wrapping_add(1);
             }
@@ -1245,16 +1222,10 @@ mod tests {
         reader.set_initial_sequence_for_test(0, 0xFFFF_FFFE);
 
         // First seal: 0xFFFF_FFFE -> 0xFFFF_FFFF
-        let new_layer = reader
-            .seal_layer_and_consume(
-                |_, _| -> Result<(), FifoError> { Ok(()) },
-                |layer| -> Result<(), FifoError> {
-                    assert_eq!(layer, 0xFFFF_FFFF);
-                    Ok(())
-                },
-            )
-            .unwrap();
+        let (new_layer, batch) = reader.seal_layer_and_drain().unwrap();
         assert_eq!(new_layer, 0xFFFF_FFFF);
+        assert!(batch.is_empty());
+        reader.commit_batch(batch).unwrap();
 
         let tx1 = TestTransaction::borrowing(1);
         let res1 = writer.write_transaction(&tx1).unwrap();
@@ -1262,20 +1233,11 @@ mod tests {
         assert_eq!(res1.layers_sealed, 1);
 
         // Second seal: 0xFFFF_FFFF -> 0x0000_0000 (Rollover!)
-        let new_layer = reader
-            .seal_layer_and_consume(
-                |seq, tx: &TestTransaction| -> Result<(), FifoError> {
-                    assert_eq!(seq, 0);
-                    assert_eq!(tx.tx_id, 1);
-                    Ok(())
-                },
-                |layer| -> Result<(), FifoError> {
-                    assert_eq!(layer, 0x0000_0000);
-                    Ok(())
-                },
-            )
-            .unwrap();
+        let (new_layer, mut batch) = reader.seal_layer_and_drain().unwrap();
         assert_eq!(new_layer, 0x0000_0000);
+        let items: Vec<(u16, u64)> = batch.drain().map(|(seq, tx)| (seq, tx.tx_id)).collect();
+        assert_eq!(items, vec![(0, 1)]);
+        reader.commit_batch(batch).unwrap();
 
         let tx2 = TestTransaction::borrowing(2);
         let res2 = writer.write_transaction(&tx2).unwrap();
@@ -1328,18 +1290,13 @@ mod tests {
             let tx_overflow = TestTransaction::borrowing(99999);
             assert_eq!(writer.write_transaction(&tx_overflow), Err(FifoError::Full));
 
-            // Reader consumes the single slot
-            let mut read_count = 0;
-            let count = reader
-                .consume_transactions(|seq, read_tx: &TestTransaction| -> Result<(), FifoError> {
-                    assert_eq!(seq, expected_seq);
-                    assert_eq!(read_tx.tx_id, i);
-                    read_count += 1;
-                    Ok(())
-                })
-                .unwrap();
+            // Reader drains and commits the single slot
+            let mut batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+            let count = batch.len();
+            let items: Vec<(u16, u64)> = batch.drain().map(|(seq, tx)| (seq, tx.tx_id)).collect();
+            reader.commit_batch(batch).unwrap();
             assert_eq!(count, 1);
-            assert_eq!(read_count, 1);
+            assert_eq!(items, vec![(expected_seq, i)]);
 
             // Buffer is now empty again
             assert!(writer.has_room());
@@ -1392,13 +1349,10 @@ mod tests {
             assert_eq!(writer.write_transaction(&tx_overflow), Err(FifoError::Full));
 
             // Drain all 8 slots at once
-            let mut drained_ids = Vec::new();
-            let count = reader
-                .consume_transactions(|_, tx: &TestTransaction| -> Result<(), FifoError> {
-                    drained_ids.push(tx.tx_id);
-                    Ok(())
-                })
-                .unwrap();
+            let mut batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+            let count = batch.len();
+            let drained_ids = drain_tx_ids(&mut batch);
+            reader.commit_batch(batch).unwrap();
 
             assert_eq!(count, capacity as usize);
             assert_eq!(drained_ids.len(), capacity as usize);
@@ -1427,13 +1381,10 @@ mod tests {
         let commit_res = writer.write_transaction(&exact_fit_tx).expect("Exact fit should succeed");
         assert_eq!(commit_res.tx_seq, 0);
 
-        let mut read_tx = None;
-        let count = reader
-            .consume_transactions(|_, tx: &DynamicTestTransaction| -> Result<(), FifoError> {
-                read_tx = Some(tx.clone());
-                Ok(())
-            })
-            .unwrap();
+        let mut batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        let count = batch.len();
+        let read_tx = batch.drain().next().map(|(_, tx)| tx);
+        reader.commit_batch(batch).unwrap();
         assert_eq!(count, 1);
         assert_eq!(read_tx, Some(exact_fit_tx));
 
@@ -1452,10 +1403,7 @@ mod tests {
         let corrupted_len = (slot_size_bytes as u32) - 3;
         reader.vmo().write(&corrupted_len.to_ne_bytes(), slot_1_offset).unwrap();
 
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::InvalidConfiguration)
-        );
+        assert_eq!(reader.drain_batch(usize::MAX).unwrap_err(), FifoError::InvalidConfiguration);
     }
 
     #[fuchsia::test]
@@ -1472,17 +1420,13 @@ mod tests {
         let res = writer.write_transaction(&ZeroSizedTransaction).unwrap();
         assert_eq!(res.tx_seq, 0);
 
-        let mut read_tx = None;
-        let count = reader
-            .consume_transactions(|seq, tx: &ZeroSizedTransaction| -> Result<(), FifoError> {
-                assert_eq!(seq, 0);
-                read_tx = Some(tx.clone());
-                Ok(())
-            })
-            .unwrap();
+        let mut batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        let count = batch.len();
+        let items: Vec<_> = batch.drain().collect();
+        reader.commit_batch(batch).unwrap();
 
         assert_eq!(count, 1);
-        assert_eq!(read_tx, Some(ZeroSizedTransaction));
+        assert_eq!(items, vec![(0, ZeroSizedTransaction)]);
     }
 
     #[fuchsia::test]
@@ -1502,13 +1446,10 @@ mod tests {
         writer.write_transaction(&tx_reserving_empty).expect("Reserving empty mutations write");
         writer.write_transaction(&tx_borrowing_empty).expect("Borrowing empty mutations write");
 
-        let mut received = Vec::new();
-        let count = reader
-            .consume_transactions(|seq, tx: &WireTransaction| -> Result<(), FifoError> {
-                received.push((seq, tx.clone()));
-                Ok(())
-            })
-            .unwrap();
+        let mut batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        let count = batch.len();
+        let received: Vec<_> = batch.drain().collect();
+        reader.commit_batch(batch).unwrap();
 
         assert_eq!(count, 2);
         assert_eq!(received[0], (0, tx_reserving_empty));
@@ -1567,13 +1508,13 @@ mod tests {
             ))
             .await;
 
-            let _ = reader
-                .consume_transactions(|seq, tx: &TestTransaction| -> Result<(), FifoError> {
+            if let Some(mut batch) = reader.drain_batch(usize::MAX).unwrap() {
+                for (seq, tx) in batch.drain() {
                     received_seqs.push(seq);
                     received_ids.push(tx.tx_id);
-                    Ok(())
-                })
-                .unwrap();
+                }
+                reader.commit_batch(batch).unwrap();
+            }
         }
 
         for task in tasks {
@@ -1648,28 +1589,18 @@ mod tests {
             .await;
 
             if total_seals < 5 && total_drained < total_txs - 10 {
-                let mut layer_items = Vec::new();
-                let layer_seq = reader
-                    .seal_layer_and_consume(
-                        |seq, tx: &TestTransaction| -> Result<(), FifoError> {
-                            layer_items.push((seq, tx.tx_id));
-                            total_drained += 1;
-                            Ok(())
-                        },
-                        |_| -> Result<(), FifoError> { Ok(()) },
-                    )
-                    .unwrap();
+                let (layer_seq, mut batch) = reader.seal_layer_and_drain().unwrap();
+                let layer_items: Vec<(u16, u64)> =
+                    batch.drain().map(|(seq, tx)| (seq, tx.tx_id)).collect();
+                total_drained += layer_items.len();
+                reader.commit_batch(batch).unwrap();
                 drained_by_layer.push((Some(layer_seq), layer_items));
                 total_seals += 1;
-            } else {
-                let mut batch_items = Vec::new();
-                let _ = reader
-                    .consume_transactions(|seq, tx: &TestTransaction| -> Result<(), FifoError> {
-                        batch_items.push((seq, tx.tx_id));
-                        total_drained += 1;
-                        Ok(())
-                    })
-                    .unwrap();
+            } else if let Some(mut batch) = reader.drain_batch(usize::MAX).unwrap() {
+                let batch_items: Vec<(u16, u64)> =
+                    batch.drain().map(|(seq, tx)| (seq, tx.tx_id)).collect();
+                total_drained += batch_items.len();
+                reader.commit_batch(batch).unwrap();
                 if !batch_items.is_empty() {
                     drained_by_layer.push((None, batch_items));
                 }
@@ -1738,21 +1669,19 @@ mod tests {
         assert!(writer.write_transaction(&tx_reserving).is_ok());
         assert_eq!(reader.available_metadata_space(), 0);
         assert_eq!(writer.write_transaction(&tx_reserving), Err(FifoError::NoSpace));
-        reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }).unwrap();
+        let batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        reader.commit_batch(batch).unwrap();
         assert_eq!(reader.last_known_available_metadata_space(), 0);
 
         // 4. Tampering: Untrusted peer writes u64::MAX to offset 8 in VMO
         vmo_bad_peer.write(&u64::MAX.to_ne_bytes(), METADATA_SPACE_OFFSET as u64).unwrap();
         assert_eq!(reader.available_metadata_space(), u64::MAX);
 
-        // Fxfs attempts to add space and detects tampering -> returns InvalidState and fuses FIFO
+        // Fxfs attempts to add space and detects tampering -> returns InvalidState and closes FIFO
         assert_eq!(reader.add_available_metadata_space(1000), Err(FifoError::InvalidState));
-        assert!(reader.is_fused());
+        assert!(reader.is_closed());
         assert_eq!(writer.write_transaction(&tx_reserving), Err(FifoError::BadState));
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::BadState)
-        );
+        assert_eq!(reader.drain_batch(usize::MAX).unwrap_err(), FifoError::BadState);
 
         // 5a. Tampering slot payload length to 1 byte past the slot boundary
         // (`actual_slot_size - 3`, exceeding max payload `actual_slot_size - 4`)
@@ -1769,11 +1698,8 @@ mod tests {
         let boundary_overflow_len = (actual_slot_size - 3) as u32;
         vmo_bad_peer.write(&boundary_overflow_len.to_le_bytes(), slot_0_offset).unwrap();
 
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::InvalidConfiguration)
-        );
-        assert!(reader.is_fused());
+        assert_eq!(reader.drain_batch(usize::MAX).unwrap_err(), FifoError::InvalidConfiguration);
+        assert!(reader.is_closed());
         assert_eq!(writer.write_transaction(&tx_valid), Err(FifoError::BadState));
 
         // 5b. Tampering slot payload length to u32::MAX (arithmetic overflow guard on `len + 4`)
@@ -1783,11 +1709,8 @@ mod tests {
         let mut reader = FifoReader::<TestTransaction>::new(vmo_reader, 4).unwrap();
         writer.write_transaction(&tx_valid).unwrap();
         vmo_bad_peer.write(&u32::MAX.to_le_bytes(), slot_0_offset).unwrap();
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::InvalidConfiguration)
-        );
-        assert!(reader.is_fused());
+        assert_eq!(reader.drain_batch(usize::MAX).unwrap_err(), FifoError::InvalidConfiguration);
+        assert!(reader.is_closed());
 
         // 6a. Tampering slot payload with truncated length (non-deserializable)
         let (vmo_writer, vmo_reader) = create_vmo_pair(4);
@@ -1800,11 +1723,8 @@ mod tests {
         vmo_bad_peer.write(&garbage_len.to_le_bytes(), slot_0_offset).unwrap();
         vmo_bad_peer.write(&[0xFF; 20], slot_0_offset + 4).unwrap();
 
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::InvalidConfiguration)
-        );
-        assert!(reader.is_fused());
+        assert_eq!(reader.drain_batch(usize::MAX).unwrap_err(), FifoError::InvalidConfiguration);
+        assert!(reader.is_closed());
         assert_eq!(writer.write_transaction(&tx_valid), Err(FifoError::BadState));
 
         // 6b. Tampering slot payload length to include trailing unconsumed bytes
@@ -1819,11 +1739,8 @@ mod tests {
         let trailing_len = u32::from_le_bytes(raw_len) + 1;
         vmo_bad_peer.write(&trailing_len.to_le_bytes(), slot_0_offset).unwrap();
 
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::InvalidConfiguration)
-        );
-        assert!(reader.is_fused());
+        assert_eq!(reader.drain_batch(usize::MAX).unwrap_err(), FifoError::InvalidConfiguration);
+        assert!(reader.is_closed());
     }
 
     #[fuchsia::test]
@@ -1838,8 +1755,9 @@ mod tests {
         writer.lock().write_transaction(&tx).unwrap();
         assert!(!writer.lock().has_room());
 
-        // Reader consumes 1 slot -> asserts USER_1
-        reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }).unwrap();
+        // Reader drains and commits 1 slot -> asserts USER_1
+        let batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        reader.commit_batch(batch).unwrap();
 
         // New wait_for_room must resolve cleanly
         FifoWriter::wait_for_room(&writer).unwrap();
@@ -1849,7 +1767,8 @@ mod tests {
         writer.lock().write_transaction(&tx).unwrap();
 
         // 2. Repeatedly spawn and cancel wait_for_data on reader 200 times
-        reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }).unwrap();
+        let batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        reader.commit_batch(batch).unwrap();
         assert_eq!(reader.pending_transactions_count(), 0);
 
         for _ in 0..200 {
@@ -1879,18 +1798,9 @@ mod tests {
 
         let tampered_write = SharedStateWord(0).with_read_ptr(0).with_write_ptr(10);
         vmo_bad_peer.write(&tampered_write.0.to_ne_bytes(), 0).unwrap();
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::InvalidState)
-        );
-        assert!(reader.is_fused());
-        assert_eq!(
-            reader.seal_layer_and_consume(
-                |_, _| -> Result<(), FifoError> { Ok(()) },
-                |_| -> Result<(), FifoError> { Ok(()) },
-            ),
-            Err(FifoError::BadState)
-        );
+        assert_eq!(reader.drain_batch(usize::MAX).unwrap_err(), FifoError::InvalidState);
+        assert!(reader.is_closed());
+        assert_eq!(reader.seal_layer_and_drain().unwrap_err(), FifoError::BadState);
         assert_eq!(writer.write_transaction(&tx1), Err(FifoError::BadState));
 
         // 2. Peer tampers read_ptr so read_ptr != last_known_write_ptr
@@ -1902,21 +1812,12 @@ mod tests {
 
         let tampered_read = SharedStateWord(0).with_read_ptr(1).with_write_ptr(2);
         vmo_bad_peer.write(&tampered_read.0.to_ne_bytes(), 0).unwrap();
-        assert_eq!(
-            reader.seal_layer_and_consume(
-                |_, _| -> Result<(), FifoError> { Ok(()) },
-                |_| -> Result<(), FifoError> { Ok(()) },
-            ),
-            Err(FifoError::InvalidState)
-        );
-        assert!(reader.is_fused());
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::BadState)
-        );
+        assert_eq!(reader.seal_layer_and_drain().unwrap_err(), FifoError::InvalidState);
+        assert!(reader.is_closed());
+        assert_eq!(reader.drain_batch(usize::MAX).unwrap_err(), FifoError::BadState);
         assert_eq!(writer.write_transaction(&tx1), Err(FifoError::BadState));
 
-        // 3. Valid state (read_ptr = 0, write_ptr = 1), then tamper read_ptr mid-consume
+        // 3. Valid state (read_ptr = 0, write_ptr = 1), then tamper read_ptr before commit_batch
         let (vmo_writer, vmo_reader) = create_vmo_pair(4);
         let vmo_bad_peer = vmo_writer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
         let mut writer = FifoWriter::<TestTransaction>::new(vmo_writer, 4).unwrap();
@@ -1928,15 +1829,13 @@ mod tests {
             let tampered = SharedStateWord(0).with_read_ptr(3).with_write_ptr(1);
             vmo_bad_peer_clone.write(&tampered.0.to_ne_bytes(), 0).unwrap();
         }));
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::InvalidState)
-        );
-        assert!(reader.is_fused());
+        let batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        assert_eq!(reader.commit_batch(batch), Err(FifoError::InvalidState));
+        assert!(reader.is_closed());
         assert_eq!(writer.write_transaction(&tx1), Err(FifoError::BadState));
 
-        // 4. Peer tampers reader-owned layer_seq before consume_transactions and before
-        // seal_layer_and_consume
+        // 4. Peer tampers reader-owned layer_seq before drain_batch and before
+        // seal_layer_and_drain
         let (vmo_writer, vmo_reader) = create_vmo_pair(4);
         let vmo_bad_peer = vmo_writer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
         let mut writer = FifoWriter::<TestTransaction>::new(vmo_writer, 4).unwrap();
@@ -1946,11 +1845,8 @@ mod tests {
         let tampered_layer =
             SharedStateWord(0).with_read_ptr(0).with_write_ptr(1).with_layer_seq(9);
         vmo_bad_peer.write(&tampered_layer.0.to_ne_bytes(), 0).unwrap();
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::InvalidState)
-        );
-        assert!(reader.is_fused());
+        assert_eq!(reader.drain_batch(usize::MAX).unwrap_err(), FifoError::InvalidState);
+        assert!(reader.is_closed());
 
         let (vmo_writer, vmo_reader) = create_vmo_pair(4);
         let vmo_bad_peer = vmo_writer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
@@ -1958,14 +1854,8 @@ mod tests {
         let mut reader = FifoReader::<TestTransaction>::new(vmo_reader, 4).unwrap();
         writer.write_transaction(&tx1).unwrap();
         vmo_bad_peer.write(&tampered_layer.0.to_ne_bytes(), 0).unwrap();
-        assert_eq!(
-            reader.seal_layer_and_consume(
-                |_, _| -> Result<(), FifoError> { Ok(()) },
-                |_| -> Result<(), FifoError> { Ok(()) },
-            ),
-            Err(FifoError::InvalidState)
-        );
-        assert!(reader.is_fused());
+        assert_eq!(reader.seal_layer_and_drain().unwrap_err(), FifoError::InvalidState);
+        assert!(reader.is_closed());
     }
 
     #[fuchsia::test]
@@ -1999,11 +1889,12 @@ mod tests {
 
         assert!(!writer.lock().is_closed());
 
-        // Reader fuses the FIFO via reader.fuse() (sets FIFO_STATE_CLOSED in header and asserts
+        // Reader closes the FIFO via reader.close() (sets FIFO_STATE_CLOSED in header and asserts
         // FIFO_CLOSED_SIGNAL on VMO).
-        reader.fuse();
-        assert!(reader.is_fused());
+        reader.close();
+        assert!(reader.is_closed());
         assert!(writer.lock().is_closed());
+        assert_eq!(reader.drain_batch(1).unwrap_err(), FifoError::BadState);
 
         // Clear FIFO_CLOSED_SIGNAL on the VMO to verify that fast-path checks use the shared
         // header word (`fifo_state`) rather than querying VMO signals.
@@ -2043,9 +1934,10 @@ mod tests {
         writer.write_transaction(&tx_reserving).unwrap();
         writer.write_transaction(&tx_borrowing).unwrap();
 
-        // Consume transactions
-        let consumed =
-            reader.consume_transactions(|_seq, _tx| -> Result<(), FifoError> { Ok(()) }).unwrap();
+        // Drain transactions
+        let batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        let consumed = batch.len();
+        reader.commit_batch(batch).unwrap();
         assert_eq!(consumed, 2);
 
         // Reader's last_known_available_metadata_space decremented by 1 *
@@ -2062,9 +1954,8 @@ mod tests {
             .unwrap();
         writer.write_transaction(&tx_borrowing).unwrap();
 
-        // Consuming must detect tampering (vmo_available > last_known_available_metadata_space)
-        let res = reader.consume_transactions(|_seq, _tx| -> Result<(), FifoError> { Ok(()) });
-        assert_eq!(res, Err(FifoError::InvalidState));
+        // Draining must detect tampering (vmo_available > last_known_available_metadata_space)
+        assert_eq!(reader.drain_batch(usize::MAX).unwrap_err(), FifoError::InvalidState);
     }
 
     #[fuchsia::test]
@@ -2127,22 +2018,19 @@ mod tests {
         assert!(wire_borrowed.borrow_metadata_space());
         assert!(!wire_borrowed.needs_reservation());
 
-        // 3. Push both over FifoWriter and consume on FifoReader
+        // 3. Push both over FifoWriter and drain on FifoReader
         writer.write_transaction(&wire_new).expect("write wire_new");
         assert_eq!(reader.available_metadata_space(), TRANSACTION_METADATA_MAX_AMOUNT);
         writer.write_transaction(&wire_borrowed).expect("write wire_borrowed");
         assert_eq!(reader.available_metadata_space(), TRANSACTION_METADATA_MAX_AMOUNT);
 
-        let mut consumed = Vec::new();
-        let count = reader
-            .consume_transactions_if_any_match(
-                |tx| tx.borrow_metadata_space(),
-                |seq, tx| -> Result<(), FifoError> {
-                    consumed.push((seq, tx.clone()));
-                    Ok(())
-                },
-            )
-            .expect("consume_transactions_if_any_match");
+        let mut batch = reader
+            .drain_batch_if_any_match(usize::MAX, |tx| tx.borrow_metadata_space())
+            .expect("drain_batch_if_any_match")
+            .unwrap();
+        let count = batch.len();
+        let consumed: Vec<_> = batch.drain().collect();
+        reader.commit_batch(batch).expect("commit_batch");
         assert_eq!(count, 2);
         assert_eq!(consumed, vec![(0, wire_new), (1, wire_borrowed)]);
 
@@ -2150,7 +2038,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_callback_error_propagation() {
+    fn test_uncommitted_batch_close_on_caller_error() {
         let (vmo_writer, vmo_reader) = create_vmo_pair(4);
         let mut writer = FifoWriter::<TestTransaction>::new(vmo_writer, 4).unwrap();
         let mut reader = FifoReader::<TestTransaction>::new(vmo_reader, 4).unwrap();
@@ -2158,35 +2046,34 @@ mod tests {
         writer.write_transaction(&TestTransaction::borrowing(1)).unwrap();
         writer.write_transaction(&TestTransaction::borrowing(2)).unwrap();
 
-        // Error in consume_transactions apply_fn fuses the FIFO closed for both reads and writes
-        let res = reader.consume_transactions(|_, _| Err(FifoError::NoSpace));
-        assert_eq!(res, Err(FifoError::NoSpace));
-        assert!(reader.is_fused());
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::BadState)
-        );
+        // Closing after a caller error while holding an uncommitted `ReadBatch` closes the FIFO
+        // for both reads and writes and clears `has_uncommitted_batch()`.
+        let batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        assert!(reader.has_uncommitted_batch());
+        reader.close();
+        assert!(reader.is_closed());
+        assert!(!reader.has_uncommitted_batch());
+        assert_eq!(reader.commit_batch(batch), Err(FifoError::BadState));
+        assert_eq!(reader.drain_batch(1).unwrap_err(), FifoError::BadState);
         assert_eq!(
             writer.write_transaction(&TestTransaction::borrowing(3)),
             Err(FifoError::BadState)
         );
 
-        // Error in seal_layer_and_consume seal_fn propagates error and fuses the FIFO
+        // Closing after a caller error while holding an uncommitted `seal_layer_and_drain` batch
+        // closes the FIFO and clears `has_uncommitted_batch()`.
         let (vmo_writer2, vmo_reader2) = create_vmo_pair(4);
         let mut writer2 = FifoWriter::<TestTransaction>::new(vmo_writer2, 4).unwrap();
         let mut reader2 = FifoReader::<TestTransaction>::new(vmo_reader2, 4).unwrap();
         writer2.write_transaction(&TestTransaction::borrowing(1)).unwrap();
 
-        let res = reader2.seal_layer_and_consume(
-            |_, _| -> Result<(), FifoError> { Ok(()) },
-            |_| Err(FifoError::NoSpace),
-        );
-        assert_eq!(res, Err(FifoError::NoSpace));
-        assert!(reader2.is_fused());
-        assert_eq!(
-            reader2.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::BadState)
-        );
+        let (_, batch2) = reader2.seal_layer_and_drain().unwrap();
+        assert!(reader2.has_uncommitted_batch());
+        reader2.close();
+        assert!(reader2.is_closed());
+        assert!(!reader2.has_uncommitted_batch());
+        assert_eq!(reader2.commit_batch(batch2), Err(FifoError::BadState));
+        assert_eq!(reader2.drain_batch(1).unwrap_err(), FifoError::BadState);
         assert_eq!(
             writer2.write_transaction(&TestTransaction::borrowing(2)),
             Err(FifoError::BadState)
@@ -2195,10 +2082,10 @@ mod tests {
 
     #[fuchsia::test]
     fn test_adversarial_infinite_reservation_tamper_detection() {
-        // Case 1: Peer replenishes metadata space to overdraw reservations during
-        // `consume_transactions`. Even though the shared atomic returns to 0, `FifoReader` tracks
+        // Case 1: Peer replenishes metadata space to overdraw reservations during `drain_batch`.
+        // Even though the shared atomic returns to 0, `FifoReader` tracks
         // `last_known_available_metadata_space` and rejects the unbacked 2nd transaction before
-        // invoking `apply_fn` for it, fusing the FIFO closed.
+        // returning a batch, closing the FIFO.
         let (vmo_writer, vmo_reader) = create_vmo_pair(4);
         let vmo_bad_peer = vmo_writer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
         let mut writer = FifoWriter::<TestTransaction>::new(vmo_writer, 4).unwrap();
@@ -2219,30 +2106,20 @@ mod tests {
         // 4. Writer writes a 2nd reserving transaction. Shared space -> 0 (illegal overdraw).
         writer.write_transaction(&TestTransaction::reserving(2)).unwrap();
 
-        // 5. Fxfs attempts to consume both: tx 1 consumes the sole reservation; tx 2 immediately
-        // fails with `InvalidState` before `apply_fn` runs for it, fusing the FIFO.
-        let mut applied_ids = Vec::new();
-        let err = reader
-            .consume_transactions(|_, tx| -> Result<(), FifoError> {
-                applied_ids.push(tx.tx_id);
-                Ok(())
-            })
-            .unwrap_err();
+        // 5. Fxfs attempts to drain both: batch validation rejects the unbacked 2nd transaction
+        // with `InvalidState` before returning a batch, closing the FIFO.
+        let err = reader.drain_batch(usize::MAX).unwrap_err();
         assert_eq!(err, FifoError::InvalidState);
-        assert_eq!(applied_ids, vec![1]);
-        assert!(reader.is_fused());
+        assert!(reader.is_closed());
         assert_eq!(reader.add_available_metadata_space(100), Err(FifoError::BadState));
-        assert_eq!(
-            reader.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }),
-            Err(FifoError::BadState)
-        );
+        assert_eq!(reader.drain_batch(usize::MAX).unwrap_err(), FifoError::BadState);
         assert_eq!(
             writer.write_transaction(&TestTransaction::borrowing(3)),
             Err(FifoError::BadState)
         );
 
-        // Case 2: Same overdraw during `seal_layer_and_consume` rejects the unbacked 2nd
-        // transaction before calling `apply_fn` on it or invoking `seal_fn`.
+        // Case 2: Same overdraw during `seal_layer_and_drain` rejects the tampered batch before
+        // returning it.
         let (vmo_writer2, vmo_reader2) = create_vmo_pair(4);
         let vmo_bad_peer2 = vmo_writer2.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
         let mut writer2 = FifoWriter::<TestTransaction>::new(vmo_writer2, 4).unwrap();
@@ -2254,24 +2131,9 @@ mod tests {
             .unwrap();
         writer2.write_transaction(&TestTransaction::reserving(2)).unwrap();
 
-        let mut sealed_ids = Vec::new();
-        let mut seal_called = false;
-        let err2 = reader2
-            .seal_layer_and_consume(
-                |_, tx| -> Result<(), FifoError> {
-                    sealed_ids.push(tx.tx_id);
-                    Ok(())
-                },
-                |_| -> Result<(), FifoError> {
-                    seal_called = true;
-                    Ok(())
-                },
-            )
-            .unwrap_err();
+        let err2 = reader2.seal_layer_and_drain().unwrap_err();
         assert_eq!(err2, FifoError::InvalidState);
-        assert_eq!(sealed_ids, vec![1]);
-        assert!(!seal_called);
-        assert!(reader2.is_fused());
+        assert!(reader2.is_closed());
 
         // Case 3: Peer inflates credit to 2 * MAX_AMOUNT and pushes 1 reserving transaction,
         // leaving shared credit (MAX_AMOUNT) > updated `last_known_available_metadata_space` (0).
@@ -2288,9 +2150,580 @@ mod tests {
             .unwrap();
         writer3.write_transaction(&TestTransaction::reserving(1)).unwrap();
 
-        let err3 =
-            reader3.consume_transactions(|_, _| -> Result<(), FifoError> { Ok(()) }).unwrap_err();
+        let err3 = reader3.drain_batch(usize::MAX).unwrap_err();
         assert_eq!(err3, FifoError::InvalidState);
-        assert!(reader3.is_fused());
+        assert!(reader3.is_closed());
+    }
+
+    fn create_fifo_pair<T>(capacity_slots: u32) -> (FifoWriter<T>, FifoReader<T>) {
+        let (vmo_writer, vmo_reader) = create_vmo_pair(capacity_slots);
+        (
+            FifoWriter::new(vmo_writer, capacity_slots).unwrap(),
+            FifoReader::new(vmo_reader, capacity_slots).unwrap(),
+        )
+    }
+
+    fn drain_tx_ids(batch: &mut ReadBatch<TestTransaction>) -> Vec<u64> {
+        batch.drain().map(|(_, tx)| tx.tx_id).collect()
+    }
+
+    #[fuchsia::test]
+    fn test_deferred_commit_batch_wakes_writer_after_credit_replenishment() {
+        let (writer, mut reader) = create_fifo_pair::<TestTransaction>(2);
+        let writer = Arc::new(Mutex::new(writer));
+        reader.set_available_metadata_space(TRANSACTION_METADATA_MAX_AMOUNT * 2);
+
+        writer.lock().write_transaction(&TestTransaction::reserving(1)).unwrap();
+        writer.lock().write_transaction(&TestTransaction::reserving(2)).unwrap();
+        assert!(!writer.lock().has_room());
+        assert_eq!(writer.lock().available_metadata_space(), 0);
+
+        let (tx_sleeping, rx_sleeping) = mpsc::channel();
+        writer.lock().callback_before_wait_for_room_sleep = Some(Arc::new(move || {
+            let _ = tx_sleeping.send(());
+        }));
+
+        let writer_clone = Arc::clone(&writer);
+        let writer_thread = std::thread::spawn(move || {
+            FifoWriter::wait_for_room(&writer_clone).expect("wait_for_room");
+            // Immediately reserve metadata space on wakeup: must observe credits replenished
+            // prior to `commit_batch` rather than failing with spurious `FifoError::NoSpace`.
+            writer_clone
+                .lock()
+                .write_transaction(&TestTransaction::reserving(3))
+                .expect("write_transaction after wakeup");
+        });
+
+        rx_sleeping.recv().unwrap();
+
+        let mut batch = reader.drain_batch(2).unwrap().expect("expected pending batch");
+        assert_eq!(batch.len(), 2);
+        // Before `commit_batch`, slots remain occupied in shared memory.
+        assert!(!writer.lock().has_room());
+        assert_eq!(drain_tx_ids(&mut batch), vec![1, 2]);
+
+        // Replenish credits BEFORE publishing `read_ptr` via `commit_batch`.
+        reader.add_available_metadata_space(TRANSACTION_METADATA_MAX_AMOUNT * 2).unwrap();
+        reader.commit_batch(batch).unwrap();
+
+        writer_thread.join().expect("writer thread join");
+        assert_eq!(reader.pending_transactions_count(), 1);
+    }
+
+    #[fuchsia::test]
+    fn test_partial_drain_batch_and_seal_layer_and_drain() {
+        let (mut writer, mut reader) = create_fifo_pair::<TestTransaction>(4);
+        assert_eq!(reader.capacity_slots(), 4);
+        assert_eq!(reader.layer_seq(), 0);
+
+        for id in 1..=4 {
+            writer.write_transaction(&TestTransaction::borrowing(id)).unwrap();
+        }
+        assert!(!writer.has_room());
+
+        // Drain only 2 of the 4 pending items.
+        let mut batch1 = reader.drain_batch(2).unwrap().unwrap();
+        assert_eq!(drain_tx_ids(&mut batch1), vec![1, 2]);
+        reader.commit_batch(batch1).unwrap();
+        assert!(writer.has_room());
+        assert_eq!(reader.pending_transactions_count(), 2);
+
+        // Drain the remaining 2 items via `seal_layer_and_drain`.
+        let (new_layer_seq, mut batch2) = reader.seal_layer_and_drain().unwrap();
+        assert_eq!(new_layer_seq, 1);
+        assert_eq!(reader.layer_seq(), 1);
+        assert_eq!(drain_tx_ids(&mut batch2), vec![3, 4]);
+        reader.commit_batch(batch2).unwrap();
+        assert_eq!(reader.pending_transactions_count(), 0);
+
+        // Starting a second drain while an uncommitted batch is active fails and closes the FIFO.
+        let (_, _uncommitted) = reader.seal_layer_and_drain().unwrap();
+        assert_eq!(reader.drain_batch(1).unwrap_err(), FifoError::InvalidBatchState);
+        assert!(reader.is_closed());
+    }
+
+    #[fuchsia::test]
+    fn test_drain_batch_if_any_match_chunks_until_target_item() {
+        let (mut writer, mut reader) = create_fifo_pair::<TestTransaction>(8);
+        for id in 1..=7 {
+            writer.write_transaction(&TestTransaction::borrowing(id)).unwrap();
+        }
+
+        // Predicate with no match leaves all items pending.
+        assert!(reader.drain_batch_if_any_match(3, |tx| tx.tx_id == 99).unwrap().is_none());
+        assert_eq!(reader.pending_transactions_count(), 7);
+
+        // Matching item #5 drains in bounded chunks of 3 until item #5 is consumed, then stops
+        // without draining trailing non-matching items (#7).
+        let mut batch1 = reader.drain_batch_if_any_match(3, |tx| tx.tx_id == 5).unwrap().unwrap();
+        assert_eq!(drain_tx_ids(&mut batch1), vec![1, 2, 3]);
+        reader.commit_batch(batch1).unwrap();
+
+        let mut batch2 = reader.drain_batch_if_any_match(3, |tx| tx.tx_id == 5).unwrap().unwrap();
+        assert_eq!(drain_tx_ids(&mut batch2), vec![4, 5, 6]);
+        reader.commit_batch(batch2).unwrap();
+
+        assert!(reader.drain_batch_if_any_match(3, |tx| tx.tx_id == 5).unwrap().is_none());
+        assert_eq!(reader.pending_transactions_count(), 1);
+    }
+
+    #[fuchsia::test]
+    fn test_wire_command_transaction_and_purge_round_trip() {
+        let (mut writer, mut reader) = create_fifo_pair::<WireCommand>(4);
+
+        // Purge does not require metadata space reservation even when available space is 0.
+        let purge_obj = WireCommand::Purge { object_id: 42, attribute_id: None };
+        let purge_attr = WireCommand::Purge { object_id: 42, attribute_id: Some(AttributeId(64)) };
+        assert!(!purge_obj.needs_reservation());
+        assert!(!purge_attr.needs_reservation());
+        writer.write_transaction(&purge_obj).unwrap();
+        writer.write_transaction(&purge_attr).unwrap();
+
+        let tx_cmd = WireCommand::from(WireTransaction {
+            flags: WireTransactionFlags::BORROW_METADATA,
+            mutations: vec![],
+        });
+        assert!(!tx_cmd.needs_reservation());
+        writer.write_transaction(&tx_cmd).unwrap();
+
+        let reserving_cmd = WireCommand::Transaction(WireTransaction {
+            flags: WireTransactionFlags::empty(),
+            mutations: vec![],
+        });
+        assert!(reserving_cmd.needs_reservation());
+        assert_eq!(writer.write_transaction(&reserving_cmd), Err(FifoError::NoSpace));
+
+        reader.add_available_metadata_space(TRANSACTION_METADATA_MAX_AMOUNT).unwrap();
+        writer.write_transaction(&reserving_cmd).unwrap();
+
+        let mut batch = reader.drain_batch(4).unwrap().unwrap();
+        let seen: Vec<WireCommand> = batch.drain().map(|(_, cmd)| cmd).collect();
+        reader.commit_batch(batch).unwrap();
+        assert_eq!(seen, vec![purge_obj, purge_attr, tx_cmd, reserving_cmd]);
+    }
+
+    #[fuchsia::test]
+    fn test_commit_batch_reasserts_readable_signal_when_new_items_arrived() {
+        let (mut writer, mut reader) = create_fifo_pair::<TestTransaction>(4);
+        let is_readable = |vmo: &zx::Vmo| {
+            vmo.wait_one(FIFO_READABLE_SIGNAL, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result()
+                .is_ok_and(|s| s.contains(FIFO_READABLE_SIGNAL))
+        };
+
+        // 1. Writer pushes item #1; reader drains it into an uncommitted ReadBatch.
+        writer.write_transaction(&TestTransaction::borrowing(1)).unwrap();
+        let mut batch1 = reader.drain_batch(1).unwrap().unwrap();
+        assert_eq!(reader.pending_transactions_count(), 0);
+
+        // 2. Simulate `fifo_consumer_loop` clearing `FIFO_READABLE_SIGNAL` while `batch1` is still
+        // uncommitted (`read_ptr == 0, write_ptr == 1`).
+        reader.vmo().signal(FIFO_READABLE_SIGNAL, zx::Signals::empty()).unwrap();
+        assert!(!is_readable(reader.vmo()));
+
+        // 3. Writer appends item #2 while `batch1` is uncommitted. Because shared memory is
+        // non-empty (`read_ptr=0 != write_ptr=1`), the writer does NOT assert
+        // `FIFO_READABLE_SIGNAL`.
+        writer.write_transaction(&TestTransaction::borrowing(2)).unwrap();
+        assert!(!is_readable(reader.vmo()));
+
+        // 4. `commit_batch(batch1)` advances `read_ptr` from 0 -> 1 and sees `write_ptr (2) != 1`,
+        // so it must re-assert `FIFO_READABLE_SIGNAL` to wake any sleeping consumer.
+        assert_eq!(drain_tx_ids(&mut batch1), vec![1]);
+        reader.commit_batch(batch1).unwrap();
+        assert!(
+            is_readable(reader.vmo()),
+            "commit_batch must assert FIFO_READABLE_SIGNAL when unread items remain"
+        );
+
+        // 5. Draining and committing the final item with no further writes leaves no readable
+        // signal asserted after clearing.
+        let mut batch2 = reader.drain_batch(1).unwrap().unwrap();
+        reader.vmo().signal(FIFO_READABLE_SIGNAL, zx::Signals::empty()).unwrap();
+        assert_eq!(drain_tx_ids(&mut batch2), vec![2]);
+        reader.commit_batch(batch2).unwrap();
+        assert!(!is_readable(reader.vmo()));
+    }
+
+    #[fuchsia::test]
+    fn test_empty_seal_and_partial_drain_signals_across_u16_wraparound() {
+        let has_signal = |vmo: &zx::Vmo, sig: zx::Signals| {
+            vmo.wait_one(sig, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result()
+                .is_ok_and(|s| s.contains(sig))
+        };
+
+        let (mut writer, mut reader) = create_fifo_pair::<TestTransaction>(4);
+        writer.set_initial_sequence_for_test(0xFFFE, 0xFFFE, 0);
+        reader.set_initial_sequence_for_test(0xFFFE, 0);
+
+        // 1. Empty `seal_layer_and_drain` at 0xFFFE: `batch.is_empty()`, `has_uncommitted_batch()`
+        // is true while `pending_transactions_count()` is 0. Fill all 4 slots across
+        // 0xFFFE..=0x0001 so the ring becomes full (`write_ptr = 0x0002`, `read_ptr = 0xFFFE`),
+        // clear signals, and commit `empty_batch`. Because `consumed_pending == 0`, `commit_batch`
+        // must re-assert `FIFO_READABLE_SIGNAL` without spuriously asserting `FIFO_WRITABLE_SIGNAL`
+        // even though `prev_state.is_full(4)` is true.
+        assert!(!reader.has_uncommitted_batch());
+        let (sealed_seq, empty_batch) = reader.seal_layer_and_drain().unwrap();
+        assert_eq!(sealed_seq, 1);
+        assert!(empty_batch.is_empty());
+        assert_eq!(empty_batch.len(), 0);
+        assert!(reader.has_uncommitted_batch());
+        assert_eq!(reader.pending_transactions_count(), 0);
+
+        let commit_res = writer.write_transaction(&TestTransaction::borrowing(10)).unwrap();
+        assert_eq!(commit_res.tx_seq, 0xFFFE);
+        assert_eq!(commit_res.new_layer_seq, Some(1));
+        for id in [11, 12, 13] {
+            writer.write_transaction(&TestTransaction::borrowing(id)).unwrap();
+        }
+        assert!(!writer.has_room());
+        reader
+            .vmo()
+            .signal(FIFO_READABLE_SIGNAL | FIFO_WRITABLE_SIGNAL, zx::Signals::empty())
+            .unwrap();
+
+        reader.commit_batch(empty_batch).unwrap();
+        assert!(!reader.has_uncommitted_batch());
+        assert!(has_signal(reader.vmo(), FIFO_READABLE_SIGNAL));
+        assert!(!has_signal(reader.vmo(), FIFO_WRITABLE_SIGNAL));
+
+        // 2. Clear signals and drain 2 items across 0xFFFE, 0xFFFF -> `new_read_ptr = 0x0000`.
+        reader
+            .vmo()
+            .signal(FIFO_READABLE_SIGNAL | FIFO_WRITABLE_SIGNAL, zx::Signals::empty())
+            .unwrap();
+        let mut batch1 = reader.drain_batch(2).unwrap().unwrap();
+        assert!(!batch1.is_empty());
+        assert!(reader.has_uncommitted_batch());
+        assert_eq!(reader.pending_transactions_count(), 2);
+        let seqs_and_ids: Vec<(u16, u64)> =
+            batch1.drain().map(|(seq, tx)| (seq, tx.tx_id)).collect();
+        assert_eq!(seqs_and_ids, vec![(0xFFFE, 10), (0xFFFF, 11)]);
+        assert!(batch1.is_empty());
+
+        // `commit_batch` frees 2 slots from a full ring AND sees 2 unread items at 0x0000..0x0002,
+        // so both `FIFO_WRITABLE_SIGNAL` and `FIFO_READABLE_SIGNAL` must be asserted.
+        reader.commit_batch(batch1).unwrap();
+        assert!(!reader.has_uncommitted_batch());
+        assert!(has_signal(reader.vmo(), FIFO_WRITABLE_SIGNAL));
+        assert!(has_signal(reader.vmo(), FIFO_READABLE_SIGNAL));
+
+        let mut batch2 = reader.drain_batch(4).unwrap().unwrap();
+        let seqs_and_ids2: Vec<(u16, u64)> =
+            batch2.drain().map(|(seq, tx)| (seq, tx.tx_id)).collect();
+        assert_eq!(seqs_and_ids2, vec![(0x0000, 12), (0x0001, 13)]);
+        reader.commit_batch(batch2).unwrap();
+        assert_eq!(reader.pending_transactions_count(), 0);
+    }
+
+    #[fuchsia::test]
+    fn test_batch_lifecycle_misuse_errors_close_fifo() {
+        // 1. Re-entering `drain_batch`, `drain_batch_if_any_match`, or `seal_layer_and_drain`
+        // while an uncommitted batch is active returns `InvalidBatchState` and closes the FIFO.
+        for mode in 0..3 {
+            let (mut writer, mut reader) = create_fifo_pair::<TestTransaction>(4);
+            writer.write_transaction(&TestTransaction::borrowing(1)).unwrap();
+            let _held = reader.drain_batch(1).unwrap().unwrap();
+            assert!(reader.has_uncommitted_batch());
+
+            let err = match mode {
+                0 => reader.drain_batch(1).unwrap_err(),
+                1 => reader.drain_batch_if_any_match(1, |_| true).unwrap_err(),
+                _ => reader.seal_layer_and_drain().unwrap_err(),
+            };
+            assert_eq!(err, FifoError::InvalidBatchState);
+            assert!(reader.is_closed());
+            assert!(!reader.has_uncommitted_batch());
+            assert_eq!(
+                writer.write_transaction(&TestTransaction::borrowing(2)),
+                Err(FifoError::BadState)
+            );
+        }
+
+        // 2. Committing a `ReadBatch` from a different `FifoReader` (even with matching sequence
+        // pointers `0..0` or `0..1`) returns `InvalidBatchState` and closes the target reader.
+        let (_writer_a, mut reader_a) = create_fifo_pair::<TestTransaction>(4);
+        let (_writer_b, mut reader_b) = create_fifo_pair::<TestTransaction>(4);
+        let (_, batch_from_a) = reader_a.seal_layer_and_drain().unwrap();
+        let (_, _batch_from_b) = reader_b.seal_layer_and_drain().unwrap();
+
+        assert_eq!(reader_b.commit_batch(batch_from_a), Err(FifoError::InvalidBatchState));
+        assert!(reader_b.is_closed());
+        assert!(!reader_b.has_uncommitted_batch());
+
+        // 3. Committing when no uncommitted batch is active returns `InvalidBatchState` and closes.
+        let (_writer_c, mut reader_c) = create_fifo_pair::<TestTransaction>(4);
+        let (_, batch_from_a2) = {
+            let (_w, mut r) = create_fifo_pair::<TestTransaction>(4);
+            r.seal_layer_and_drain().unwrap()
+        };
+        assert_eq!(reader_c.commit_batch(batch_from_a2), Err(FifoError::InvalidBatchState));
+        assert!(reader_c.is_closed());
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_for_data_rejects_uncommitted_batch() {
+        let is_readable = |vmo: &zx::Vmo| {
+            vmo.wait_one(FIFO_READABLE_SIGNAL, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result()
+                .is_ok_and(|s| s.contains(FIFO_READABLE_SIGNAL))
+        };
+
+        // 1. Non-empty uncommitted batch: `wait_for_data` fails before clearing
+        // `FIFO_READABLE_SIGNAL` and does not close the FIFO.
+        let (mut writer, mut reader) = create_fifo_pair::<TestTransaction>(4);
+        writer.write_transaction(&TestTransaction::borrowing(1)).unwrap();
+        let batch = reader.drain_batch(1).unwrap().unwrap();
+        assert_eq!(reader.pending_transactions_count(), 0);
+        assert!(is_readable(reader.vmo()));
+
+        assert_eq!(reader.wait_for_data().await, Err(FifoError::InvalidBatchState));
+        assert!(!reader.is_closed());
+        assert!(reader.has_uncommitted_batch());
+        assert!(is_readable(reader.vmo()));
+
+        reader.commit_batch(batch).unwrap();
+        writer.write_transaction(&TestTransaction::borrowing(2)).unwrap();
+        assert!(reader.wait_for_data().await.is_ok());
+        let batch2 = reader.drain_batch(1).unwrap().unwrap();
+        reader.commit_batch(batch2).unwrap();
+
+        // 2. Empty uncommitted batch from `seal_layer_and_drain` also returns `InvalidBatchState`,
+        // while `close()` takes precedence (`BadState`).
+        let (_, empty_batch) = reader.seal_layer_and_drain().unwrap();
+        assert!(empty_batch.is_empty());
+        assert_eq!(reader.wait_for_data().await, Err(FifoError::InvalidBatchState));
+        assert!(!reader.is_closed());
+
+        reader.close();
+        assert_eq!(reader.wait_for_data().await, Err(FifoError::BadState));
+    }
+
+    #[fuchsia::test]
+    fn test_honest_max_cas_contention_succeeds() {
+        const CAPACITY: u32 = 4;
+        const EXPECTED_MAX_ATTEMPTS: usize = CAPACITY as usize + 1;
+
+        // 1. `seal_layer_and_drain` tolerates `capacity_slots` honest writer commits between CAS
+        // retries and succeeds on the `(capacity_slots + 1)`th attempt.
+        let (writer, mut reader) = create_fifo_pair::<TestTransaction>(CAPACITY);
+        let writer = Arc::new(Mutex::new(writer));
+        let writer_cb = Arc::clone(&writer);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        reader.callback_before_cas_attempt = Some(Arc::new(move |attempt| {
+            attempts_cb.store(attempt + 1, Ordering::Relaxed);
+            if attempt < CAPACITY as usize {
+                writer_cb
+                    .lock()
+                    .write_transaction(&TestTransaction::borrowing(attempt as u64))
+                    .unwrap();
+            }
+        }));
+        let (layer_seq, mut batch) = reader.seal_layer_and_drain().unwrap();
+        reader.callback_before_cas_attempt = None;
+        assert_eq!(attempts.load(Ordering::Relaxed), EXPECTED_MAX_ATTEMPTS);
+        assert!(!reader.is_closed());
+        assert_eq!(layer_seq, 1);
+        assert_eq!(drain_tx_ids(&mut batch), vec![0, 1, 2, 3]);
+        reader.commit_batch(batch).unwrap();
+
+        // 2. `commit_batch` on a partial batch tolerates maximal remaining honest writer commits
+        // (`capacity_slots - 1`) while `old_read_ptr` has not yet advanced.
+        let (mut writer, mut reader) = create_fifo_pair::<TestTransaction>(CAPACITY);
+        writer.write_transaction(&TestTransaction::borrowing(10)).unwrap();
+        let mut batch = reader.drain_batch(1).unwrap().unwrap();
+        assert_eq!(batch.drain().count(), 1);
+        let writer = Arc::new(Mutex::new(writer));
+        let writer_cb = Arc::clone(&writer);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        reader.callback_before_cas_attempt = Some(Arc::new(move |attempt| {
+            attempts_cb.store(attempt + 1, Ordering::Relaxed);
+            if attempt < CAPACITY as usize - 1 {
+                writer_cb
+                    .lock()
+                    .write_transaction(&TestTransaction::borrowing(11 + attempt as u64))
+                    .unwrap();
+            }
+        }));
+        reader.commit_batch(batch).unwrap();
+        reader.callback_before_cas_attempt = None;
+        assert_eq!(attempts.load(Ordering::Relaxed), CAPACITY as usize);
+        assert!(!reader.is_closed());
+        let mut rem_batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        assert_eq!(drain_tx_ids(&mut rem_batch), vec![11, 12, 13]);
+        reader.commit_batch(rem_batch).unwrap();
+
+        // 3. `commit_batch` on an empty batch from `seal_layer_and_drain` tolerates all
+        // `capacity_slots` concurrent writer commits and succeeds on attempt `capacity_slots + 1`.
+        let (writer, mut reader) = create_fifo_pair::<TestTransaction>(CAPACITY);
+        let (_, empty_batch) = reader.seal_layer_and_drain().unwrap();
+        assert!(empty_batch.is_empty());
+        let writer = Arc::new(Mutex::new(writer));
+        let writer_cb = Arc::clone(&writer);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        reader.callback_before_cas_attempt = Some(Arc::new(move |attempt| {
+            attempts_cb.store(attempt + 1, Ordering::Relaxed);
+            if attempt < CAPACITY as usize {
+                writer_cb
+                    .lock()
+                    .write_transaction(&TestTransaction::borrowing(30 + attempt as u64))
+                    .unwrap();
+            }
+        }));
+        reader.commit_batch(empty_batch).unwrap();
+        reader.callback_before_cas_attempt = None;
+        assert_eq!(attempts.load(Ordering::Relaxed), EXPECTED_MAX_ATTEMPTS);
+        assert!(!reader.is_closed());
+        let mut rem_batch = reader.drain_batch(usize::MAX).unwrap().unwrap();
+        assert_eq!(drain_tx_ids(&mut rem_batch), vec![30, 31, 32, 33]);
+        reader.commit_batch(rem_batch).unwrap();
+
+        // 4. `add_available_metadata_space` tolerates `capacity_slots` honest reservations.
+        let (writer, mut reader) = create_fifo_pair::<TestTransaction>(CAPACITY);
+        reader
+            .add_available_metadata_space(CAPACITY as u64 * TRANSACTION_METADATA_MAX_AMOUNT)
+            .unwrap();
+        let writer = Arc::new(Mutex::new(writer));
+        let writer_cb = Arc::clone(&writer);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        reader.callback_before_cas_attempt = Some(Arc::new(move |attempt| {
+            attempts_cb.store(attempt + 1, Ordering::Relaxed);
+            if attempt < CAPACITY as usize {
+                writer_cb
+                    .lock()
+                    .write_transaction(&TestTransaction::reserving(20 + attempt as u64))
+                    .unwrap();
+            }
+        }));
+        let new_space = reader.add_available_metadata_space(123).unwrap();
+        reader.callback_before_cas_attempt = None;
+        assert_eq!(attempts.load(Ordering::Relaxed), EXPECTED_MAX_ATTEMPTS);
+        assert!(!reader.is_closed());
+        assert_eq!(new_space, 123);
+    }
+
+    #[fuchsia::test]
+    fn test_adversarial_cas_livelock_closes_fifo() {
+        const CAPACITY: u32 = 4;
+        const EXPECTED_MAX_ATTEMPTS: usize = CAPACITY as usize + 1;
+
+        // 1. Bounded CAS livelock protection in `add_available_metadata_space`.
+        let (writer, mut reader) = create_fifo_pair::<TestTransaction>(CAPACITY);
+        let vmo_bad_peer = writer.vmo().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        reader.add_available_metadata_space(1000).unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        reader.callback_before_cas_attempt = Some(Arc::new(move |attempt| {
+            attempts_cb.store(attempt + 1, Ordering::Relaxed);
+            // Decrease metadata space monotonically (passes tampering check) right before each CAS.
+            let next_val = 999u64 - attempt as u64;
+            vmo_bad_peer.write(&next_val.to_ne_bytes(), METADATA_SPACE_OFFSET as u64).unwrap();
+        }));
+        assert_eq!(reader.add_available_metadata_space(100), Err(FifoError::InvalidState));
+        assert!(reader.is_closed());
+        assert!(writer.is_closed());
+        assert_eq!(reader.last_known_available_metadata_space(), 1000);
+        assert_eq!(reader.layer_seq(), 0);
+        assert!(!reader.has_uncommitted_batch());
+        assert_eq!(attempts.load(Ordering::Relaxed), EXPECTED_MAX_ATTEMPTS);
+
+        // 2. Bounded CAS livelock protection in `seal_layer_and_drain`.
+        let (writer, mut reader) = create_fifo_pair::<TestTransaction>(CAPACITY);
+        let vmo_bad_peer = writer.vmo().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        reader.callback_before_cas_attempt =
+            Some(Arc::new(move |attempt| {
+                attempts_cb.store(attempt + 1, Ordering::Relaxed);
+                // Flip `write_ptr` between valid in-capacity values 1 and 2 right before each CAS.
+                let toggled = SharedStateWord(0)
+                    .with_read_ptr(0)
+                    .with_write_ptr(if attempt % 2 == 0 { 1 } else { 2 });
+                vmo_bad_peer.write(&toggled.0.to_ne_bytes(), 0).unwrap();
+            }));
+        assert_eq!(reader.seal_layer_and_drain().unwrap_err(), FifoError::InvalidState);
+        assert!(reader.is_closed());
+        assert!(writer.is_closed());
+        assert_eq!(reader.layer_seq(), 0);
+        assert!(!reader.has_uncommitted_batch());
+        assert_eq!(attempts.load(Ordering::Relaxed), EXPECTED_MAX_ATTEMPTS);
+
+        // 3. Bounded CAS livelock protection in `commit_batch` (`advance_read_ptr`).
+        let (mut writer, mut reader) = create_fifo_pair::<TestTransaction>(CAPACITY);
+        writer.write_transaction(&TestTransaction::borrowing(1)).unwrap();
+        let batch = reader.drain_batch(1).unwrap().unwrap();
+        let vmo_bad_peer = writer.vmo().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        reader.callback_before_cas_attempt =
+            Some(Arc::new(move |attempt| {
+                attempts_cb.store(attempt + 1, Ordering::Relaxed);
+                // Toggle `write_ptr` between valid pending counts 2 and 3 right before each CAS.
+                let toggled = SharedStateWord(0)
+                    .with_read_ptr(0)
+                    .with_write_ptr(if attempt % 2 == 0 { 2 } else { 3 });
+                vmo_bad_peer.write(&toggled.0.to_ne_bytes(), 0).unwrap();
+            }));
+        assert_eq!(reader.commit_batch(batch), Err(FifoError::InvalidState));
+        assert!(reader.is_closed());
+        assert!(writer.is_closed());
+        assert!(!reader.has_uncommitted_batch());
+        assert_eq!(attempts.load(Ordering::Relaxed), EXPECTED_MAX_ATTEMPTS);
+    }
+
+    #[fuchsia::test]
+    fn test_shared_state_word_cas_predicates() {
+        let cap = 4;
+
+        // Valid wrap-around advance: read 0xFFFF -> 0x0001 while write is 0x0002 (pending = 3 <= 4,
+        // consumed = 2 <= 3).
+        let word =
+            SharedStateWord(0).with_read_ptr(0xFFFF).with_write_ptr(0x0002).with_layer_seq(7);
+        assert_eq!(
+            word.try_advance_read_ptr(0xFFFF, 7, 0x0001, cap),
+            Some(word.with_read_ptr(0x0001))
+        );
+
+        // Mismatched `read_ptr` or `layer_seq` is rejected.
+        assert_eq!(word.try_advance_read_ptr(0xFFFE, 7, 0x0001, cap), None);
+        assert_eq!(word.try_advance_read_ptr(0xFFFF, 6, 0x0001, cap), None);
+        assert_eq!(word.try_seal_layer(0xFFFE, 7, cap), None);
+        assert_eq!(word.try_seal_layer(0xFFFF, 6, cap), None);
+
+        // `total_pending < consumed_pending` (writer rolled backwards behind `new_read_ptr`).
+        let rolled_back_write =
+            SharedStateWord(0).with_read_ptr(0xFFFF).with_write_ptr(0x0000).with_layer_seq(7);
+        assert_eq!(rolled_back_write.try_advance_read_ptr(0xFFFF, 7, 0x0001, cap), None);
+
+        // Overflowed `total_pending > capacity_slots`.
+        let overflowed =
+            SharedStateWord(0).with_read_ptr(0xFFFF).with_write_ptr(0x0004).with_layer_seq(7);
+        assert_eq!(overflowed.try_advance_read_ptr(0xFFFF, 7, 0x0001, cap), None);
+        assert_eq!(overflowed.try_seal_layer(0xFFFF, 7, cap), None);
+
+        // `MAX_CAPACITY_SLOTS` boundary.
+        let max_full = SharedStateWord(0)
+            .with_read_ptr(100)
+            .with_write_ptr(100u16.wrapping_add(MAX_CAPACITY_SLOTS as u16))
+            .with_layer_seq(9);
+        assert_eq!(
+            max_full.try_seal_layer(100, 9, MAX_CAPACITY_SLOTS),
+            Some(max_full.with_incremented_layer_seq())
+        );
+        assert_eq!(
+            max_full.try_advance_read_ptr(100, 9, 105, MAX_CAPACITY_SLOTS),
+            Some(max_full.with_read_ptr(105))
+        );
+        let too_many = SharedStateWord(0)
+            .with_read_ptr(100)
+            .with_write_ptr(100u16.wrapping_add(MAX_CAPACITY_SLOTS as u16 + 1))
+            .with_layer_seq(9);
+        assert_eq!(too_many.try_seal_layer(100, 9, MAX_CAPACITY_SLOTS), None);
+        assert_eq!(too_many.try_advance_read_ptr(100, 9, 105, MAX_CAPACITY_SLOTS), None);
     }
 }
