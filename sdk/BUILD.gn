@@ -616,7 +616,6 @@ sdk_molecule("core_bindlib") {
     "//src/devices/bind/fuchsia:fuchsia_sdk",
     "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_sdk",
     "//src/devices/bind/fuchsia.amlogic.platform:fuchsia.amlogic.platform_sdk",
-    "//src/devices/bind/fuchsia.amlogic.platform.a311d:fuchsia.amlogic.platform.a311d_sdk",
     "//src/devices/bind/fuchsia.arm.platform:fuchsia.arm.platform_sdk",
     "//src/devices/bind/fuchsia.broadcom.platform:fuchsia.broadcom.platform_sdk",
     "//src/devices/bind/fuchsia.broadcom.platform.sdio:fuchsia.broadcom.platform.sdio_sdk",

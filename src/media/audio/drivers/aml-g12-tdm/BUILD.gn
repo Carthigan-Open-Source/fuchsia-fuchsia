@@ -197,7 +197,6 @@ driver_bind_rules("aml-g12-composite-bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.amlogic.platform.a311d",
     "//src/devices/bind/fuchsia.platform",
   ]
 }

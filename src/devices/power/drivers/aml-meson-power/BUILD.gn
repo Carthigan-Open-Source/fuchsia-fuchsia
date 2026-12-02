@@ -20,10 +20,7 @@ driver_bind_rules("aml-meson-power-bind") {
   dml_label = ":aml-meson-power-dml"
   bind_output = "aml-meson-power.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform.a311d",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {
