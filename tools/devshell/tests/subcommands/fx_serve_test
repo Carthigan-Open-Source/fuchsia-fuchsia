@@ -5,13 +5,10 @@
 
 ### Test expected behavior of fx serve
 
-# Source platform.sh so that we can point to jq and include it as a runtime dependency.
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../../lib/platform.sh" || exit $?
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
 
 BT_FILE_DEPS=(
-  "prebuilt/third_party/jq/${HOST_PLATFORM}/bin/jq"
   "scripts/fx"
-  "tools/devshell/jq.fx"
   "tools/devshell/lib/agent_session_ids.txt"
   "tools/devshell/lib/agents.txt"
   "tools/devshell/lib/fx-cmd-locator.sh"
@@ -23,6 +20,7 @@ BT_FILE_DEPS=(
   "tools/devshell/lib/vars.sh"
   "tools/devshell/serve"
 )
+btf::add_fx_metadata_deps "tools/devshell/jq.fx" || exit $?
 
 BT_MOCKED_TOOLS=(
   "tools/devshell/build"

@@ -6,6 +6,7 @@
 ### Test the helper functions defined in //tools/devshell/README.md#helper-functions
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/../../lib/vars.sh || exit $?
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/../lib/fuchsia-mock.sh || exit $?
 
 declare fx ffx
 
@@ -16,8 +17,6 @@ BT_SET_UP() {
 }
 
 BT_FILE_DEPS=(
-  "prebuilt/third_party/jq/${HOST_PLATFORM}/bin/jq"
-  "tools/devshell/jq.fx"
   "tools/devshell/lib/fx-cmd-locator.sh"
   "tools/devshell/lib/fx-optional-features.sh"
   "tools/devshell/lib/generate-ssh-config.sh"
@@ -27,6 +26,7 @@ BT_FILE_DEPS=(
   "tools/devshell/lib/agents.txt"
   "tools/devshell/lib/platform.sh"
 )
+btf::add_fx_metadata_deps "tools/devshell/jq.fx" || exit $?
 
 unset -f fx-gen
 
@@ -142,6 +142,42 @@ TEST_is-remote-workflow-device() {
   BT_EXPECT is-remote-workflow-device
 
   mv "${ffx}_unbuilt" "${ffx}"
+}
+
+TEST_btf_add_fx_metadata_deps() {
+  BT_FILE_DEPS=()
+  BT_ASSERT btf::add_fx_metadata_deps "tools/devshell/jq.fx"
+  BT_ASSERT_EQ "${#BT_FILE_DEPS[@]}" 2
+  BT_EXPECT_EQ "${BT_FILE_DEPS[0]}" "tools/devshell/jq.fx"
+  BT_EXPECT_NOT_EMPTY "${BT_FILE_DEPS[1]}"
+  BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/${BT_FILE_DEPS[1]}"
+
+  # Trailing arguments after the executable path should be stripped.
+  cat > "${BT_TEMP_DIR}/tools/devshell/fake_tool.fx" <<'EOF'
+#### EXECUTABLE=${FUCHSIA_DIR}/tools/fake/bin/tool --some-flag
+EOF
+  BT_FILE_DEPS=()
+  BT_ASSERT btf::add_fx_metadata_deps "tools/devshell/fake_tool.fx"
+  BT_ASSERT_EQ "${#BT_FILE_DEPS[@]}" 2
+  BT_EXPECT_EQ "${BT_FILE_DEPS[0]}" "tools/devshell/fake_tool.fx"
+  BT_EXPECT_EQ "${BT_FILE_DEPS[1]}" "tools/fake/bin/tool"
+
+  # An executable resolving outside the root, or to a directory/root, must fail
+  # without modifying BT_FILE_DEPS.
+  cat > "${BT_TEMP_DIR}/tools/devshell/outside_tool.fx" <<'EOF'
+#### EXECUTABLE=/usr/bin/env
+EOF
+  cat > "${BT_TEMP_DIR}/tools/devshell/dir_tool.fx" <<'EOF'
+#### EXECUTABLE=${FUCHSIA_DIR}/tools/devshell
+EOF
+  BT_FILE_DEPS=()
+  BT_EXPECT_FAIL btf::add_fx_metadata_deps "tools/devshell/outside_tool.fx" 2>/dev/null
+  BT_EXPECT_FAIL btf::add_fx_metadata_deps "tools/devshell/dir_tool.fx" 2>/dev/null
+  BT_EXPECT_FAIL btf::add_fx_metadata_deps "tools/devshell/does_not_exist.fx" 2>/dev/null
+  BT_EXPECT_FAIL 'btf::add_fx_metadata_deps ""' 2>/dev/null
+  BT_EXPECT_FAIL btf::add_fx_metadata_deps 2>/dev/null
+  BT_EXPECT_FAIL btf::add_fx_metadata_deps "tools/devshell" 2>/dev/null
+  BT_EXPECT_EQ "${#BT_FILE_DEPS[@]}" 0
 }
 
 BT_RUN_TESTS "$@"

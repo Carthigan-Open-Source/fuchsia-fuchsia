@@ -5,14 +5,13 @@
 
 ### Test "list-build-artifacts" script.
 
-# Source platform.sh so that we can point to jq and include it as a runtime dependency.
+# Source platform.sh for HOST_OS and HOST_CPU.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../../lib/platform.sh" || exit $?
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
 
 BT_FILE_DEPS=(
   "scripts/fx"
-  "prebuilt/third_party/jq/${HOST_PLATFORM}/bin/jq"
   "tools/devshell/list-build-artifacts"
-  "tools/devshell/jq.fx"
   "tools/devshell/lib/fx-optional-features.sh"
   "tools/devshell/lib/fx-cmd-locator.sh"
   "tools/devshell/lib/generate-ssh-config.sh"
@@ -22,6 +21,7 @@ BT_FILE_DEPS=(
   "tools/devshell/lib/agents.txt"
   "tools/devshell/lib/platform.sh"
 )
+btf::add_fx_metadata_deps "tools/devshell/jq.fx" || exit $?
 
 BT_MKDIR_DEPS=(
   "out/default"

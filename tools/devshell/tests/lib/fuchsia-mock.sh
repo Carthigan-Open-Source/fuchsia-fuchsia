@@ -5,6 +5,48 @@
 #
 # Common helpers specific for Fuchsia in-tree testing.
 
+# Appends a devshell `.fx` metadata file (e.g., `tools/devshell/jq.fx`) and
+# the executable it declares to BT_FILE_DEPS, without mutating the caller's
+# environment or readonly platform variables.
+#
+# Note: bash_test_framework.sh re-sources the test script inside BT_TEMP_DIR
+# (with BT_DEPS_ROOT unset) for each isolated TEST_* subshell. Callers invoking
+# this helper at top level must include tools/devshell/lib/platform.sh and
+# tools/devshell/lib/fx-cmd-locator.sh in BT_FILE_DEPS, and must not mock them
+# in BT_MOCKED_TOOLS.
+btf::add_fx_metadata_deps() {
+  local -r rel_fx_path="${1:-}"
+  local root="${BT_DEPS_ROOT:-}"
+  if [[ -z "${root}" ]]; then
+    root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." >/dev/null 2>&1 && pwd)"
+  fi
+  root="${root%/}"
+  if [[ -z "${rel_fx_path}" || "${rel_fx_path}" == /* || ! -f "${root}/${rel_fx_path}" ]]; then
+    echo >&2 "ERROR: ${rel_fx_path} is not a file under ${root}"
+    return 1
+  fi
+  local resolved
+  resolved="$(
+    /usr/bin/env -i \
+      PATH="${PATH}" \
+      FUCHSIA_DIR="${root}" \
+      bash -c '
+        fx-error() { echo >&2 "ERROR: $*"; }
+        source "${FUCHSIA_DIR}/tools/devshell/lib/platform.sh" || exit $?
+        source "${FUCHSIA_DIR}/tools/devshell/lib/fx-cmd-locator.sh" || exit $?
+        find_exec_from_path "$1"
+      ' _ "${root}/${rel_fx_path}"
+  )" || return $?
+  # Strip any arguments following the executable path (e.g., interpreter + script).
+  resolved="${resolved%% *}"
+  local -r rel_resolved="${resolved#"${root}/"}"
+  if [[ -z "${resolved}" || "${resolved}" != "${root}/"* || -z "${rel_resolved}" || -d "${resolved}" ]]; then
+    echo >&2 "ERROR: ${rel_fx_path} resolved to an invalid path under ${root}: ${resolved}"
+    return 1
+  fi
+  BT_FILE_DEPS+=("${rel_fx_path}" "${rel_resolved}")
+}
+
 btf::setup_fx() {
   if [[ -z "${BT_TEMP_DIR}" ]]; then
     echo "Cannot proceed, BT_TEMP_DIR is unset" 1>&2

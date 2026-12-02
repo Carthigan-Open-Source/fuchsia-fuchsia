@@ -2,19 +2,11 @@
 # Copyright 2020 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-#
-# Source platform.sh so that we can point to jq and include it as a runtime dependency. We need to
-# do it in a subfunction since platform.sh defines readonly variables, and it gets re-sourced to
-# avoid conflicts.
-function read_host_platform() {
-  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../../lib/platform.sh" || exit $?
-  echo "$HOST_PLATFORM"
-}
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
 
 BT_FILE_DEPS=(
-  "prebuilt/third_party/jq/$(read_host_platform)/bin/jq"
   "scripts/fx"
-  "tools/devshell/jq.fx"
   "tools/devshell/lib/fx-cmd-locator.sh"
   "tools/devshell/lib/fx-optional-features.sh"
   "tools/devshell/lib/generate-ssh-config.sh"
@@ -25,6 +17,7 @@ BT_FILE_DEPS=(
   "tools/devshell/lib/agents.txt"
   "tools/devshell/ota"
 )
+btf::add_fx_metadata_deps "tools/devshell/jq.fx" || exit $?
 
 BT_MOCKED_TOOLS=(
   "tools/devshell/build"

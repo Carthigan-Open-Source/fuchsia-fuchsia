@@ -5,8 +5,7 @@
 
 ### Test expected usage of host-tool in fx scripts
 
-# Source platform.sh so that we can point to jq and include it as a runtime dependency.
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../../lib/platform.sh" || exit $?
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
 
 BT_FILE_DEPS=(
   "build/bazel/config/bazel_top_dir"
@@ -14,7 +13,6 @@ BT_FILE_DEPS=(
   "build/scripts/lock_utils.py"
   "scripts/fx"
   "scripts/fx-reentry"
-  "prebuilt/third_party/jq/${HOST_PLATFORM}/bin/jq"
   "tools/devshell/fx_cli/__init__.py"
   "tools/devshell/fx_cli/builder.py"
   "tools/devshell/fx_cli/fx_builtins.py"
@@ -35,8 +33,8 @@ BT_FILE_DEPS=(
   "tools/devshell/lib/platform.sh"
   "tools/devshell/host-tool"
   "tools/devshell/list-build-artifacts"
-  "tools/devshell/jq.fx"
 )
+btf::add_fx_metadata_deps "tools/devshell/jq.fx" || exit $?
 
 BT_MOCKED_TOOLS=(
   "tools/devshell/build"

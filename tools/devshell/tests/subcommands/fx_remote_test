@@ -5,17 +5,10 @@
 
 ### Test fx remote scripts
 
-# Source platform.sh so that we can point to jq and include it as a runtime dependency. We need to
-# do it in a subfunction since platform.sh defines readonly variables, and it gets re-sourced to
-# avoid conflicts.
-function read_host_platform() {
-  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../../lib/platform.sh" || exit $?
-  echo "$HOST_PLATFORM"
-}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
 
 BT_FILE_DEPS=(
   "scripts/fx"
-  "prebuilt/third_party/jq/$(read_host_platform)/bin/jq"
   "tools/devshell/flash-remote"
   "tools/devshell/serve-remote"
   "tools/devshell/lib/fvm.sh"
@@ -31,8 +24,8 @@ BT_FILE_DEPS=(
   "tools/devshell/lib/agents.txt"
   "tools/devshell/lib/verify-default-keys.sh"
   "tools/devshell/lib/updates.sh"
-  "tools/devshell/jq.fx"
 )
+btf::add_fx_metadata_deps "tools/devshell/jq.fx" || exit $?
 
 declare fx ssh_mock scp_mock compare_remote_and_local_mock
 
