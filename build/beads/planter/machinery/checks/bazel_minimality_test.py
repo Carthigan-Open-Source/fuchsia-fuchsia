@@ -6140,5 +6140,81 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             self.assertEqual(len(hits_case1), 1, findings_case1)
 
 
+class BazelMinimalityPreexistingTodoTest(unittest.TestCase):
+    def test_preexisting_todo_ignored_and_added_todo_flagged(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "pkg/upstream/BUILD.bazel": (
+                        HEADER
+                        + "# TODO: Pre-existing comment without bug link.\n"
+                        + 'package(default_applicable_licenses = ["//:license"])\n'
+                    ),
+                    "pkg/edited/BUILD.bazel": (
+                        HEADER
+                        + "# TODO: Keep this pre-existing line untouched.\n"
+                        + 'package(default_applicable_licenses = ["//:license"])\n'
+                    ),
+                },
+            )
+            edited_path = os.path.join(tmpdir, "pkg/edited/BUILD.bazel")
+            with open(edited_path, "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + "# TODO: Newly introduced comment without bug link.\n"
+                    + "# TODO: Keep this pre-existing line untouched.\n"
+                    + 'package(default_applicable_licenses = ["//:license"])\n'
+                )
+            findings = _run_minimality(
+                tmpdir,
+                base,
+                "pkg/upstream pkg/edited",
+                ["pkg/edited/BUILD.bazel"],
+            )
+            todo_hits = [
+                hit
+                for hit in findings
+                if hit["category"] == "invalid_todo_format"
+            ]
+            self.assertEqual(len(todo_hits), 1, todo_hits)
+            self.assertEqual(todo_hits[0]["file"], "pkg/edited/BUILD.bazel")
+            self.assertEqual(todo_hits[0]["line"], 5)
+
+    def test_duplicate_todo_inserted_above_preexisting_flagged(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "pkg/dup/BUILD.bazel": (
+                        HEADER
+                        + 'package(default_applicable_licenses = ["//:license"])\n'
+                        + "# TODO: Pre-existing bare comment.\n"
+                    ),
+                },
+            )
+            dup_path = os.path.join(tmpdir, "pkg/dup/BUILD.bazel")
+            with open(dup_path, "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + "# TODO: Pre-existing bare comment.\n"
+                    + 'package(default_applicable_licenses = ["//:license"])\n'
+                    + "# TODO: Pre-existing bare comment.\n"
+                )
+            findings = _run_minimality(
+                tmpdir,
+                base,
+                "pkg/dup",
+                ["pkg/dup/BUILD.bazel"],
+            )
+            todo_hits = [
+                hit
+                for hit in findings
+                if hit["category"] == "invalid_todo_format"
+            ]
+            self.assertEqual(len(todo_hits), 1, todo_hits)
+            self.assertEqual(todo_hits[0]["line"], 5)
+
+
 if __name__ == "__main__":
     unittest.main()

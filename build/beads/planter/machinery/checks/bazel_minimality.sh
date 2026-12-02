@@ -4354,19 +4354,64 @@ for rel_path, full_path in bazel_files:
             )
 
 
-    # Flag TODO comments missing the required fxbug.dev link format.
-    for idx_l, raw_l in enumerate(src_lines, start=1):
-        if re.search(r"^\s*#.*?\bTODO\b", raw_l):
-            if "https://fxbug.dev/" not in raw_l:
-                _emit(
-                    findings,
-                    "invalid_todo_format",
-                    "error",
-                    rel_path,
-                    idx_l,
-                    f"Line contains a TODO comment without the required tracking bug format.",
-                    f"Update the TODO in '{rel_path}' to use the `TODO(https://fxbug.dev/<id>)` format.",
-                )
+    def check_invalid_todo_format():
+        """Flag added or modified TODO comments missing an https://fxbug.dev/ link."""
+        base_nonempty = [
+            re.sub(r"\s+", "", ln)
+            for ln in base_bazel_text.splitlines()
+            if ln.strip()
+        ]
+        cur_nonempty = []
+        cur_linenos = []
+        for idx_l, raw_l in enumerate(src_lines, start=1):
+            if raw_l.strip():
+                cur_nonempty.append(re.sub(r"\s+", "", raw_l))
+                cur_linenos.append(idx_l)
+
+        # Match unchanged lines in place first so inserting a duplicate TODO
+        # above a pre-existing one flags the newly added line rather than the old one.
+        matched_cur = set()
+        rem_base_counts = {}
+        if base_nonempty:
+            matcher = difflib.SequenceMatcher(
+                None, base_nonempty, cur_nonempty, autojunk=False
+            )
+            matched_base = set()
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                if tag == "equal":
+                    for off in range(i2 - i1):
+                        matched_base.add(i1 + off)
+                        matched_cur.add(cur_linenos[j1 + off])
+            for bi, b_norm in enumerate(base_nonempty):
+                if bi not in matched_base:
+                    rem_base_counts[b_norm] = rem_base_counts.get(b_norm, 0) + 1
+
+        for idx_l, raw_l in enumerate(src_lines, start=1):
+            if not re.search(r"^\s*#.*?\bTODO\b", raw_l):
+                continue
+            if "https://fxbug.dev/" in raw_l:
+                continue
+            if idx_l in matched_cur:
+                continue
+            norm_l = re.sub(r"\s+", "", raw_l)
+            if rem_base_counts.get(norm_l, 0) > 0:
+                rem_base_counts[norm_l] -= 1
+                continue
+            _emit(
+                findings,
+                "invalid_todo_format",
+                "error",
+                rel_path,
+                idx_l,
+                "Line contains a TODO comment without the required tracking bug format.",
+                (
+                    f"Update the TODO in '{rel_path}' to use the "
+                    "`TODO(https://fxbug.dev/<id>)` format."
+                ),
+            )
+
+    # Flag newly added or modified TODO comments missing the required fxbug.dev link format.
+    check_invalid_todo_format()
 
     # Flag WLAN-only tracking bug 543568916 when cited in non-WLAN packages.
     if pkg_dir and not pkg_dir.startswith("src/connectivity/wlan"):
