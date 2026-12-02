@@ -11,7 +11,7 @@
 
 #include <zircon/types.h>
 
-#include <src/developer/debug/shared/peered_object_watcher.h>
+#include "src/developer/debug/shared/peered_object_watcher.h"
 
 namespace debug {
 // Currently the only use case we have for EventPairs is to monitor when they are closed, so there

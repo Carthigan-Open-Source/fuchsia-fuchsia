@@ -12,8 +12,6 @@
 #include <ostream>
 #include <string_view>
 
-#include <src/lib/fostr/indent.h>
-
 #include "src/developer/forensics/crash_reports/filing_result.h"
 #include "src/developer/forensics/crash_reports/item_location.h"
 #include "src/developer/forensics/crash_reports/product.h"
@@ -21,6 +19,7 @@
 #include "src/developer/forensics/feedback/reboot_log/graceful_shutdown_info.h"
 #include "src/developer/forensics/feedback/stop_signals.h"
 #include "src/developer/forensics/utils/errors.h"
+#include "src/lib/fostr/indent.h"
 
 namespace fit {
 

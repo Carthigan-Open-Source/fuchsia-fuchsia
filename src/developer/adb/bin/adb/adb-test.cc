@@ -28,10 +28,10 @@
 #include <fbl/auto_lock.h>
 #include <fbl/mutex.h>
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
 
 #include "src/developer/adb/bin/adb/state-controller.h"
 #include "src/developer/adb/third_party/adb/socket.h"
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 namespace adb {
 

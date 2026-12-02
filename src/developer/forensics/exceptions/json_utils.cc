@@ -5,8 +5,8 @@
 
 #include <lib/syslog/cpp/macros.h>
 
-#include <third_party/rapidjson/include/rapidjson/document.h>
-#include <third_party/rapidjson/include/rapidjson/error/en.h>
+#include <rapidjson/document.h>
+#include <rapidjson/error/en.h>
 
 namespace forensics {
 namespace exceptions {
