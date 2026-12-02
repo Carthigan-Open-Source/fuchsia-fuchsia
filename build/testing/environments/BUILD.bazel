@@ -13,6 +13,7 @@ There are no targets for the environment lists in environments.gni:
     of absolute labels of these targets in a .bzl file in this package.
 """
 
+load("@fuchsia_build_info//:args.bzl", "target_cpu")
 load(
     "//build/bazel/rules/testing:fx_test_environment.bzl",
     "fx_test_environment",
@@ -20,6 +21,10 @@ load(
 load(":device_types.bzl", "device_types", "host_device_types")
 
 package(default_applicable_licenses = ["//:license"])
+
+# Like environments.gni, CPU-specific environments depend on GN's `target_cpu`
+# rather than on the platform of the test, so that they're the same for
+# fx_test() and for host_test(), which is built for the host platform.
 
 # Only environments that tests all over the tree use are public. The others are
 # visible to the areas whose GN tests reference them directly, or private if no
@@ -75,11 +80,7 @@ fx_test_environment(
 
 alias(
     name = "crosvm_env",
-    actual = select({
-        "//build/bazel/platforms:is_fuchsia_x64": ":crosvm_x64_env",
-        "//build/bazel/platforms:is_fuchsia_arm64": ":crosvm_arm64_env",
-        "//conditions:default": ":crosvm_x64_env",
-    }),
+    actual = ":crosvm_arm64_env" if target_cpu == "arm64" else ":crosvm_x64_env",
     visibility = ["//zircon/kernel:__subpackages__"],
 )
 
@@ -369,13 +370,11 @@ fx_test_environment(
     visibility = ["//visibility:public"],
 )
 
-_QEMU_DIMENSIONS = select({
-    "//build/bazel/platforms:is_fuchsia_arm64": {
-        "device_type": device_types.qemu,
-        "host_device_type": host_device_types.gcp_c4a_highmem_96_bm,
-    },
-    "//conditions:default": {"device_type": device_types.qemu},
-})
+_QEMU_DIMENSIONS = {
+    "device_type": device_types.qemu,
+} | ({
+    "host_device_type": host_device_types.gcp_c4a_highmem_96_bm,
+} if target_cpu == "arm64" else {})
 
 fx_test_environment(
     name = "qemu_env",
@@ -386,20 +385,10 @@ fx_test_environment(
 fx_test_environment(
     name = "qemu_1cpu_env",
     dimensions = _QEMU_DIMENSIONS,
-    emulator = select({
-        "//build/bazel/platforms:is_fuchsia_x64": {
-            "device": "x64-emu-min",
-            "name": "1cpu",
-        },
-        "//build/bazel/platforms:is_fuchsia_arm64": {
-            "device": "arm64-emu-min",
-            "name": "1cpu",
-        },
-        "//build/bazel/platforms:is_fuchsia_riscv64": {
-            "device": "riscv64-emu-min",
-            "name": "1cpu",
-        },
-    }),
+    emulator = {
+        "device": target_cpu + "-emu-min",
+        "name": "1cpu",
+    },
     visibility = ["//zircon/kernel:__subpackages__"],
 )
 
@@ -437,11 +426,10 @@ fx_test_environment(
 # The default emulator for the target CPU.
 alias(
     name = "emu_env",
-    actual = select({
-        "//build/bazel/platforms:is_fuchsia_x64": ":aemu_env",
-        "//build/bazel/platforms:is_fuchsia_arm64": ":c4a_env",
-        "//conditions:default": ":qemu_env",
-    }),
+    actual = {
+        "arm64": ":c4a_env",
+        "x64": ":aemu_env",
+    }.get(target_cpu, ":qemu_env"),
     visibility = ["//visibility:public"],
 )
 

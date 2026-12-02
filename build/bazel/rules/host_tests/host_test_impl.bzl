@@ -29,8 +29,16 @@ load(
     "PY_TOOLCHAIN_ATTRS",
     "generate_python_build_action",
 )
+load(
+    "//build/bazel/rules/testing:fx_test_environment.bzl",
+    "FxTestEnvironmentInfo",
+)
 
-visibility("private")
+visibility([
+    "//build/bazel/rules/host_tests",
+    # Checks FuchsiaHostTestInfo.
+    "//build/bazel/rules/host_tests/tests/environments",
+])
 
 FuchsiaHostTestInfo = provider(
     doc = "Provider for Bazel host tests visible to Fuchsia test runners (`fx test` and `botanist`).",
@@ -46,8 +54,30 @@ FuchsiaHostTestInfo = provider(
         "list_cases_argument": "Optional command line argument to list test cases.",
         "timeout_secs": "Optional test timeout in seconds for Fuchsia test runners (0 means use runner default).",
         "skipped_test_exit_code": "Optional non-zero exit code indicating the test was skipped (0 disables exit-code-based skip detection).",
+        # TODO(https://fxbug.dev/576736818): Emit the fields below in
+        # tests.json, once Bazel test discovery supports E2E tests.
+        "environments": "A list of environment dicts, in the form tests.json expects, " +
+                        "describing the devices the test runs against, or an empty list " +
+                        "for a host-only test.",
+        "expects_ssh": "Whether the test expects to reach the device over SSH, i.e. " +
+                       "whether it has `environments`.",
+        "product_bundle": "The name of the product bundle the test runs against, or an " +
+                          "empty string for the build's default product bundle.",
     },
 )
+
+def _collect_environments(ctx):
+    environments = []
+    seen = {}
+    for target in ctx.attr.environments:
+        env = target[FxTestEnvironmentInfo].environment
+
+        # Like fx_test(), dedupe identical environments.
+        key = json.encode(env)
+        if key not in seen:
+            seen[key] = True
+            environments.append(env)
+    return environments
 
 def _host_test_impl(ctx):
     # This generates three outputs:
@@ -227,6 +257,13 @@ def _host_test_impl(ctx):
     if ctx.attr.skipped_test_exit_code < 0:
         fail("skipped_test_exit_code must be non-negative, got: {}".format(ctx.attr.skipped_test_exit_code))
 
+    environments = _collect_environments(ctx)
+    if ctx.attr.require_environments and not environments:
+        fail("`environments` must not be empty, since this test runs against a device.")
+    if ctx.attr.product_bundle and not environments:
+        fail("`product_bundle` requires `environments`, since only tests that run " +
+             "against a device use a product bundle.")
+
     return [
         DefaultInfo(
             files = depset(default_outputs),
@@ -244,6 +281,11 @@ def _host_test_impl(ctx):
             list_cases_argument = ctx.attr.list_cases_argument,
             timeout_secs = ctx.attr.timeout_secs,
             skipped_test_exit_code = ctx.attr.skipped_test_exit_code,
+            environments = environments,
+            # Host tests that run against a device always reach it over SSH,
+            # like GN host tests with device environments.
+            expects_ssh = bool(environments),
+            product_bundle = ctx.attr.product_bundle,
         ),
     ]
 
@@ -343,6 +385,25 @@ host_test = rule(
         "_per_test_timeout_allowlist": attr.label(
             default = "//build/testing/timeouts:per_test_timeout_allowlist",
             providers = [PackageSpecificationInfo],
+        ),
+        "environments": attr.label_list(
+            doc = "The `fx_test_environment()` targets of the devices that the test runs " +
+                  "against, for end-to-end tests that drive a Fuchsia device from the host " +
+                  "(e.g. //build/testing/environments:emu_env). Leave empty for host-only " +
+                  "tests.",
+            default = [],
+            providers = [FxTestEnvironmentInfo],
+        ),
+        "require_environments": attr.bool(
+            doc = "Whether to fail if `environments` is empty, e.g. from a `select()`, " +
+                  "for tests that always run against a device, like python_mobly_test().",
+            default = False,
+        ),
+        "product_bundle": attr.string(
+            doc = "The name of the product bundle that the test runs against, like GN's " +
+                  "`product_bundle`. Defaults to the build's default product bundle. " +
+                  "Requires `environments`.",
+            default = "",
         ),
         "_generate_host_test_wrapper": attr.label(
             doc = "Internal script used to generate the final test wrapper script.",

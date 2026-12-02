@@ -35,6 +35,10 @@ _SSH = "//build/prebuilt/cipd:ssh"
 
 _VALID_TARGET_ADDRESS_TYPES = ("ip", "usb")
 
+# The default environment of Mobly tests: the emulator for the target CPU, like
+# GN's `emu_env`.
+_DEFAULT_ENVIRONMENTS = ["//build/testing/environments:emu_env"]
+
 def python_mobly_test(
         name,
         main,
@@ -55,6 +59,8 @@ def python_mobly_test(
         multi_fuchsia_device = False,
         target_address_type = None,
         list_cases_argument = "list_mobly_tests",
+        environments = None,
+        product_bundle = None,
         tags = [],
         target_compatible_with = None,
         visibility = None,
@@ -72,9 +78,9 @@ def python_mobly_test(
     (`--hermetic`).
 
     Not supported yet (see https://fxbug.dev/585395922): hermetic test
-    binaries (GN `enable_hermetic_exe`), and test environments (e.g. AEMU)
-    and other infra metadata (GN `environments`, `isolated`,
-    `needs_package_server`, `package_deps`, `produces_perf_results`).
+    binaries (GN `enable_hermetic_exe`), and other infra metadata (GN
+    `isolated`, `needs_package_server`, `package_deps`,
+    `produces_perf_results`).
 
     Args:
       name: The name of the host test.
@@ -103,6 +109,11 @@ def python_mobly_test(
       target_address_type: Optional. Either "ip" or "usb".
       list_cases_argument: Optional. The argument used by `fx test` to list
         the test cases.
+      environments: Optional. The `fx_test_environment()` targets of the
+        devices that the test runs against, like GN `environments`. Defaults
+        to the emulator for the target CPU, like GN `emu_env`.
+      product_bundle: Optional. The name of the product bundle that the test
+        runs against. Defaults to the build's default product bundle.
       tags: Optional. Tags applied to the host test and its private targets.
       target_compatible_with: Optional. Platform constraints for the
         generated targets. Defaults to HOST_OS_CONSTRAINTS.
@@ -122,6 +133,9 @@ def python_mobly_test(
         fail("python_mobly_test() does not support `testonly`: Mobly tests are always testonly.")
     if params != None and params_source != None:
         fail("Only one of `params` or `params_source` can be set.")
+    if environments == []:
+        fail("`environments` must not be empty: Mobly tests run against a device. " +
+             "Omit it to use the default emulator.")
     if target_address_type != None and target_address_type not in _VALID_TARGET_ADDRESS_TYPES:
         fail("`target_address_type` must be one of {}, got: {}".format(
             _VALID_TARGET_ADDRESS_TYPES,
@@ -265,6 +279,10 @@ def python_mobly_test(
             "--hermetic",
         ] + driver_args,
         list_cases_argument = list_cases_argument,
+        environments = _DEFAULT_ENVIRONMENTS if environments == None else environments,
+        # Mobly tests always run against a device, which they reach over SSH.
+        require_environments = True,
+        product_bundle = product_bundle or "",
         tags = test_tags,
         target_compatible_with = target_compatible_with,
         # Like all test targets, the host test itself is implicitly testonly.

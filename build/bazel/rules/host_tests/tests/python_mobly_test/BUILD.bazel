@@ -6,6 +6,7 @@ load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+load("//build/bazel/rules/host_tests/tests/environments:verify_host_test_info.bzl", "verify_host_test_info")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -19,6 +20,38 @@ test_suite(
         ":python_mobly_test_args_test",
     ],
     visibility = ["//build/bazel/rules/host_tests/tests:__pkg__"],
+)
+
+# Analysis-time checks of the E2E infra metadata that python_mobly_test() sets.
+# Listed in the `test_data` of python_mobly_test_args_test, which already
+# depends on these Mobly tests, so that they're checked without building
+# anything more.
+verify_host_test_info(
+    name = "verify_fake_mobly_test_default",
+    testonly = True,
+    # Like GN, the emulator for the target CPU.
+    expected_environments = ["//build/testing/environments:emu_env"],
+    expected_expects_ssh = True,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test = ":fake_mobly_test_default",
+)
+
+verify_host_test_info(
+    name = "verify_fake_mobly_test_environments",
+    testonly = True,
+    expected_environments = ["//build/testing/environments:astro_env"],
+    expected_expects_ssh = True,
+    expected_product_bundle = "fake.product_bundle",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test = ":fake_mobly_test_environments",
+)
+
+python_mobly_test(
+    name = "fake_mobly_test_environments",
+    environments = ["//build/testing/environments:astro_env"],
+    main = "fake_mobly_test.py",
+    product_bundle = "fake.product_bundle",
+    tags = ["manual"],
 )
 
 host_py_test(
@@ -40,6 +73,8 @@ host_py_test(
         ":fake_mobly_test_custom",
         ":fake_mobly_test_default",
         ":fake_mobly_test_params_source",
+        ":verify_fake_mobly_test_default",
+        ":verify_fake_mobly_test_environments",
     ],
     deps = ["@rules_python//python/runfiles"],
 )
