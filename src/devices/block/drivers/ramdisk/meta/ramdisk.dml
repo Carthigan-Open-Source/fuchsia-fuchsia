@@ -4,12 +4,7 @@
 {
     name: "ramdisk",
     program: {
-        bind: {
-            protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-            vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-            pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-            did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.RAM_DISK",
-        },
+        bind: { compat: "fuchsia,ram-disk" },
     },
     capabilities: [
         { service: "fuchsia.hardware.ramdisk.Service" },

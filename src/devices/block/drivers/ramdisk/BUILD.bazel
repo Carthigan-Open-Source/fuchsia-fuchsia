@@ -27,7 +27,7 @@ driver_bind_bytecode(
     name = "ramdisk_bind",
     bind_output = "ramdisk.bindbc",
     dml = ":ramdisk-dml",
-    deps = ["//src/devices/bind/fuchsia.platform"],
+    deps = ["//src/devices/bind/fuchsia"],
 )
 
 driver_bind_bytecode_test(

@@ -4,10 +4,13 @@
 
 #include <fidl/fuchsia.hardware.platform.bus/cpp/driver/fidl.h>
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 
 #include <cstddef>
 #include <cstdint>
+
+#include <bind/fuchsia/cpp/bind.h>
 
 #ifdef __aarch64__
 #include <bind/fuchsia/platform/cpp/bind.h>
@@ -25,6 +28,7 @@ zx::result<> Virt::RtcInit() {
 #ifdef __aarch64__
   // From QEMU hw/arm/virt.c memmap[VIRT_RTC].
   constexpr const char* kRtcName = "pl031";
+  constexpr const char* kRtcCompatible = "arm,pl031";
   constexpr uint32_t kRtcVid = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC;
   constexpr uint32_t kRtcPid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
   constexpr uint32_t kRtcDid = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RTC_PL031;
@@ -33,6 +37,7 @@ zx::result<> Virt::RtcInit() {
 #elifdef __riscv
   // From QEMU hw/riscv/virt.c memmap[VIRT_RTC].
   constexpr const char* kRtcName = "goldfish-rtc";
+  constexpr const char* kRtcCompatible = "google,goldfish-rtc";
   constexpr uint32_t kRtcVid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE;
   constexpr uint32_t kRtcPid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_GOLDFISH;
   constexpr uint32_t kRtcDid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_DID_GOLDFISH_RTC;
@@ -52,6 +57,7 @@ zx::result<> Virt::RtcInit() {
   rtc_dev.pid() = kRtcPid;
   rtc_dev.did() = kRtcDid;
   rtc_dev.mmio() = {{rtc_mmio}};
+  rtc_dev.properties() = {{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, kRtcCompatible)}};
 
   fidl::Arena<> fidl_arena;
   fdf::Arena arena('RTC_');

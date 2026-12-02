@@ -15,7 +15,7 @@ driver_bind_rules("goldfish_rtc_bind") {
   bind_output = "goldfish-rtc.bindbc"
   dml_label = ":goldfish-rtc-dml"
   tests = "meta/bind-tests.json"
-  deps = [ "//src/devices/bind/fuchsia.google.platform" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_rust_driver("goldfish-rtc-driver") {

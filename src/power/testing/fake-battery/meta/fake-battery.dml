@@ -6,11 +6,7 @@
     include: [ "driver_component/driver.shard.cml" ],
     program: {
         binary: "driver/fake_battery.so",
-        bind: {
-            vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-            pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-            did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.FAKE_BATTERY",
-        },
+        bind: { compat: "fuchsia,fake-battery" },
     },
     capabilities: [
         {

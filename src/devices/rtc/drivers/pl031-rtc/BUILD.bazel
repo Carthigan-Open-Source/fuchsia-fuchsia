@@ -26,7 +26,7 @@ driver_bind_bytecode(
     name = "pl031_rtc_bind",
     bind_output = "pl031-rtc.bindbc",
     dml = ":pl031-rtc-dml",
-    deps = ["//src/devices/bind/fuchsia.platform"],
+    deps = ["//src/devices/bind/fuchsia"],
 )
 
 driver_bind_bytecode_test(

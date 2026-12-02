@@ -3,33 +3,19 @@
         "name": "All Match",
         "expected": "match",
         "device": {
-            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-            "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.GOLDFISH",
-            "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.google.platform.BIND_PLATFORM_DEV_DID.GOLDFISH_RTC"
+            "fuchsia.COMPATIBLE": "\"google,goldfish-rtc\""
         }
     },
     {
-        "name": "Missing Platform Device VID",
+        "name": "Wrong Compatible",
         "expected": "abort",
         "device": {
-            "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.GOLDFISH",
-            "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.google.platform.BIND_PLATFORM_DEV_DID.GOLDFISH_RTC"
+            "fuchsia.COMPATIBLE": "\"arm,pl031\""
         }
     },
     {
-        "name": "Missing Platform Device PID",
+        "name": "Missing Compatible",
         "expected": "abort",
-        "device": {
-            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-            "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.google.platform.BIND_PLATFORM_DEV_DID.GOLDFISH_RTC"
-        }
-    },
-    {
-        "name": "Missing Platform Device DID",
-        "expected": "abort",
-        "device": {
-            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-            "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.GOLDFISH"
-        }
+        "device": {}
     }
 ]

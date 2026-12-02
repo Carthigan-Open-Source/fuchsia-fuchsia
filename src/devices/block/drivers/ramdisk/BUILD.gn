@@ -40,7 +40,7 @@ fuchsia_driver_dml("ramdisk-dml") {
 driver_bind_rules("ramdisk_bind") {
   bind_output = "ramdisk.bindbc"
   dml_label = ":ramdisk-dml"
-  deps = [ "//src/devices/bind/fuchsia.platform" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_rust_driver("ramdisk-driver") {

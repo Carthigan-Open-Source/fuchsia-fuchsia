@@ -1,0 +1,21 @@
+[
+    {
+        "device": {
+            "fuchsia.COMPATIBLE": "\"fuchsia,fake-battery\""
+        },
+        "expected": "match",
+        "name": "Success"
+    },
+    {
+        "device": {
+            "fuchsia.COMPATIBLE": "\"fuchsia,ram-disk\""
+        },
+        "expected": "abort",
+        "name": "WrongCompatible"
+    },
+    {
+        "device": {},
+        "expected": "abort",
+        "name": "MissingCompatible"
+    }
+]

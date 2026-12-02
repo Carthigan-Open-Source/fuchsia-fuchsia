@@ -42,7 +42,7 @@ fuchsia_driver_dml("pl031-rtc-dml") {
 driver_bind_rules("pl031_rtc_bind") {
   bind_output = "pl031-rtc.bindbc"
   dml_label = ":pl031-rtc-dml"
-  deps = [ "//src/devices/bind/fuchsia.platform" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("pl031-rtc-driver") {

@@ -14,8 +14,8 @@ fuchsia_driver_dml("fake-battery_dml") {
 driver_bind_rules("fake_battery_bind") {
   dml_label = ":fake-battery_dml"
   bind_output = "fake-battery.bindbc"
+  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
-  deps += [ "//src/devices/bind/fuchsia.platform" ]
 }
 
 source_set("common") {
@@ -104,6 +104,7 @@ fuchsia_unittest_package("integration_tests") {
 group("tests") {
   testonly = true
   deps = [
+    ":fake_battery_bind_test",
     ":fake_battery_driver_tests",
     ":integration_tests",
     "tool:tests",

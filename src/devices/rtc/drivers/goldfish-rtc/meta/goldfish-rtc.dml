@@ -4,11 +4,7 @@
 {
     name: "goldfish-rtc",
     program: {
-        bind: {
-            vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-            pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.GOLDFISH",
-            did: "fuchsia.google.platform.BIND_PLATFORM_DEV_DID.GOLDFISH_RTC",
-        },
+        bind: { compat: "google,goldfish-rtc" },
     },
     capabilities: [
         { service: "fuchsia.hardware.rtc.Service" },

@@ -47,6 +47,7 @@ if (current_cpu == "arm64" || current_cpu == "riscv64") {
       "//sdk/lib/driver/component/cpp",
       "//sdk/lib/driver/logging/cpp",
       "//sdk/lib/inspect/component/cpp",
+      "//src/devices/bind/fuchsia:fuchsia_cpp",
       "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
       "//src/devices/lib/driver:driver_runtime",
       "//src/devices/pci/lib/pci",
