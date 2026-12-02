@@ -16,11 +16,7 @@ driver_bind_rules("aml-thermal-s905d2g-legacy-bind") {
   dml_label = ":aml-thermal-s905d2g-legacy-dml"
   bind_output = "aml-thermal-s905d2g-legacy.bindbc"
   tests = "meta/aml-thermal-s905d2g-legacy-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("aml-thermal-s905d2g-legacy-driver") {

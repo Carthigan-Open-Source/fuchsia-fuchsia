@@ -72,10 +72,7 @@ driver_bind_rules("msd_vsi_bind") {
   dml_label = ":msd-vsi-vip-dml"
   bind_output = "msd_vsi.bindbc"
   tests = "tests/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 entry_deps = [

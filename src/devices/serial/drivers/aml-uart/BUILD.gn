@@ -25,11 +25,7 @@ driver_bind_rules("aml_uart_bind") {
   dml_label = ":aml-uart-dml"
   bind_output = "aml-uart.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("aml-uart-source") {

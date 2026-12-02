@@ -14,7 +14,6 @@
 #include <memory>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 
 #include "s905d3-nna-regs.h"
 #include "t931-nna-regs.h"
@@ -227,7 +226,6 @@ zx::result<> AmlNnaDriver::Start(fdf::DriverContext context) {
   offers.push_back(fdf::MakeOffer2<fuchsia_hardware_vsi::PowerParentService>());
 
   std::vector properties = {
-      fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "verisilicon,vip"),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
   };

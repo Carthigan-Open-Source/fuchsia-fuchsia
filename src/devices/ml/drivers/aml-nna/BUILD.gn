@@ -17,11 +17,7 @@ driver_bind_rules("aml_nna_bind") {
   dml_label = ":aml-nna-dml"
   bind_output = "aml-nna.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {
@@ -38,7 +34,6 @@ source_set("common") {
   ]
   deps = [
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//zircon/system/ulib/ddk-platform-defs",
   ]
