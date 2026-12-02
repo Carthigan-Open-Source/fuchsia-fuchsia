@@ -15,7 +15,6 @@
 #include <utility>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/sdio/cpp/bind.h>
 #include <fbl/alloc_checker.h>
 
 #include "sdio-controller-device.h"
@@ -43,7 +42,7 @@ zx_status_t SdioFunctionDevice::AddDevice(const sdio_func_hw_info_t& hw_info) {
     const std::string path_from_parent = std::string(sdio_parent_->parent()->driver_name()) + "/" +
                                          std::string(sdio_parent_->kDeviceName) + "/";
     compat::DeviceServer::BanjoConfig banjo_config;
-    banjo_config.callbacks[bind_fuchsia_sdio::BIND_PROTOCOL_DEVICE] = sdio_server_.callback();
+    banjo_config.callbacks[ZX_PROTOCOL_SDIO] = sdio_server_.callback();
 
     auto result = compat_server_.Initialize(
         sdio_parent_->parent()->driver_incoming(), sdio_parent_->parent()->driver_outgoing(),
@@ -109,29 +108,25 @@ zx_status_t SdioFunctionDevice::AddDevice(const sdio_func_hw_info_t& hw_info) {
   const std::string bind_function_name = std::format("sdio-function-{}", function_);
   const uint32_t id = id_.value_or(static_cast<uint32_t>(function_));
 
-  fidl::VectorView<fuchsia_driver_framework::wire::NodeProperty2> legacy_properties(arena, 7);
-  legacy_properties[0] =
-      fdf::MakeProperty2(arena, bind_fuchsia::PROTOCOL, bind_fuchsia_sdio::BIND_PROTOCOL_DEVICE);
-  legacy_properties[1] = fdf::MakeProperty2(arena, bind_fuchsia::SDIO_VID, hw_info.manufacturer_id);
-  legacy_properties[2] = fdf::MakeProperty2(arena, bind_fuchsia::SDIO_PID, hw_info.product_id);
+  fidl::VectorView<fuchsia_driver_framework::wire::NodeProperty2> legacy_properties(arena, 6);
+  legacy_properties[0] = fdf::MakeProperty2(arena, bind_fuchsia::SDIO_VID, hw_info.manufacturer_id);
+  legacy_properties[1] = fdf::MakeProperty2(arena, bind_fuchsia::SDIO_PID, hw_info.product_id);
+  legacy_properties[2] =
+      fdf::MakeProperty2(arena, bind_fuchsia::SDIO_FUNCTION, static_cast<uint32_t>(function_));
   legacy_properties[3] =
-      fdf::MakeProperty2(arena, bind_fuchsia::SDIO_FUNCTION, static_cast<uint32_t>(function_));
-  legacy_properties[4] =
       fdf::MakeProperty2(arena, bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service");
-  legacy_properties[5] = fdf::MakeProperty2(arena, bind_fuchsia::NAME, bind_function_name);
-  legacy_properties[6] = fdf::MakeProperty2(arena, bind_fuchsia::ID, id);
+  legacy_properties[4] = fdf::MakeProperty2(arena, bind_fuchsia::NAME, bind_function_name);
+  legacy_properties[5] = fdf::MakeProperty2(arena, bind_fuchsia::ID, id);
 
-  fidl::VectorView<fuchsia_driver_framework::wire::NodeProperty2> driver_properties(arena, 7);
-  driver_properties[0] =
-      fdf::MakeProperty2(arena, bind_fuchsia::PROTOCOL, bind_fuchsia_sdio::BIND_PROTOCOL_DEVICE);
-  driver_properties[1] = fdf::MakeProperty2(arena, bind_fuchsia::SDIO_VID, hw_info.manufacturer_id);
-  driver_properties[2] = fdf::MakeProperty2(arena, bind_fuchsia::SDIO_PID, hw_info.product_id);
-  driver_properties[3] =
+  fidl::VectorView<fuchsia_driver_framework::wire::NodeProperty2> driver_properties(arena, 6);
+  driver_properties[0] = fdf::MakeProperty2(arena, bind_fuchsia::SDIO_VID, hw_info.manufacturer_id);
+  driver_properties[1] = fdf::MakeProperty2(arena, bind_fuchsia::SDIO_PID, hw_info.product_id);
+  driver_properties[2] =
       fdf::MakeProperty2(arena, bind_fuchsia::SDIO_FUNCTION, static_cast<uint32_t>(function_));
-  driver_properties[4] =
+  driver_properties[3] =
       fdf::MakeProperty2(arena, bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.DriverService");
-  driver_properties[5] = fdf::MakeProperty2(arena, bind_fuchsia::NAME, bind_function_name);
-  driver_properties[6] = fdf::MakeProperty2(arena, bind_fuchsia::ID, id);
+  driver_properties[4] = fdf::MakeProperty2(arena, bind_fuchsia::NAME, bind_function_name);
+  driver_properties[5] = fdf::MakeProperty2(arena, bind_fuchsia::ID, id);
 
   std::vector<fuchsia_driver_framework::wire::Offer> legacy_offers =
       compat_server_.CreateOffers2(arena);

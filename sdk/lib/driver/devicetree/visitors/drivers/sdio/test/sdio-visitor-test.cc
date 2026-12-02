@@ -12,7 +12,6 @@
 #include <lib/driver/devicetree/visitors/registry.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/sdio/cpp/bind.h>
 #include <gtest/gtest.h>
 
 #include "dts/sdio.h"
@@ -69,7 +68,6 @@ TEST(SdioVisitorTest, TestSdioFunctionDevices) {
       sdio_nodes[0].properties(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{
-          fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_sdio::BIND_PROTOCOL_DEVICE),
           fdf::MakeAcceptBindRule(bind_fuchsia::SDIO_FUNCTION, uint32_t{SDIO_FUNCTION_1}),
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
       }},
@@ -84,7 +82,6 @@ TEST(SdioVisitorTest, TestSdioFunctionDevices) {
       sdio_nodes[1].properties(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{
-          fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_sdio::BIND_PROTOCOL_DEVICE),
           fdf::MakeAcceptBindRule(bind_fuchsia::SDIO_FUNCTION, uint32_t{SDIO_FUNCTION_2}),
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
       }},

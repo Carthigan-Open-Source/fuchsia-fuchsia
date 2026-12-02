@@ -13,7 +13,6 @@
 
 #include <bind/fuchsia/broadcom/platform/sdio/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/sdio/cpp/bind.h>
 
 #include "src/devices/lib/broadcom/commands.h"
 
@@ -58,8 +57,6 @@ zx::result<> Vim3WifiVisitor::DriverVisit(fdf_devicetree::Node& node,
     auto sdio_node = fuchsia_driver_framework::ParentSpec2{
         {.bind_rules =
              {
-                 fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                                         bind_fuchsia_sdio::BIND_PROTOCOL_DEVICE),
                  fdf::MakeAcceptBindRule(
                      bind_fuchsia::SDIO_VID,
                      bind_fuchsia_broadcom_platform_sdio::BIND_SDIO_VID_BROADCOM),

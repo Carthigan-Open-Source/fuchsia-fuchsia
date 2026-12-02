@@ -10,7 +10,6 @@
 #include <lib/driver/logging/cpp/logger.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/sdio/cpp/bind.h>
 
 namespace sdio_dt {
 
@@ -61,8 +60,6 @@ zx::result<> SdioVisitor::ParseChild(fdf_devicetree::Node& parent,
     auto sdio_parent = fuchsia_driver_framework::ParentSpec2{
         {.bind_rules =
              {
-                 fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                                         bind_fuchsia_sdio::BIND_PROTOCOL_DEVICE),
                  fdf::MakeAcceptBindRule(bind_fuchsia::SDIO_FUNCTION, func),
                  // Require the base SDIO service to explicitly avoid binding to
                  // the sibling `-driver` node (fuchsia.hardware.sdio.DriverService).

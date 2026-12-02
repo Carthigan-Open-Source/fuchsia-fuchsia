@@ -103,7 +103,6 @@ template("sherlock_driver") {
       "//src/devices/bind/fuchsia.broadcom.platform.sdio:fuchsia.broadcom.platform.sdio_cpp",
       "//src/devices/bind/fuchsia.google.platform:fuchsia.google.platform_cpp",
       "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
-      "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_cpp",
       "//src/devices/bind/fuchsia.ti.platform:fuchsia.ti.platform_cpp",
       "//src/devices/lib/amlogic",
       "//src/devices/lib/broadcom",
