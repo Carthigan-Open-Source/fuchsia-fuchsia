@@ -35,7 +35,9 @@ fx_cc_library(
     ],
     deps = [
         "//sdk/lib/stdcompat",
-        "//zircon/system/public",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",
     ],

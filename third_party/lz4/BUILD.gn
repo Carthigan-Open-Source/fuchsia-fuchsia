@@ -14,6 +14,17 @@ library_headers("headers") {
 
 # LINT.IfChange
 static_library("lz4") {
+  visibility = [
+    ":*",
+    "//src/developer/forensics/feedback_data/system_log_recorder/encoding:*",
+    "//src/storage/fvm:*",
+    "//src/storage/volume_image/fvm:*",
+    "//src/storage/volume_image/utils:*",
+    "//third_party/lz4/rust/sys:*",
+    "//third_party/lz4/test:*",
+    "//zircon/tools/zbi:*",
+  ]
+
   public_deps = [ ":headers" ]
 
   sources = [
