@@ -1989,6 +1989,34 @@ impl LockManager {
         debug_assert_not_too_long!(self.lock(lock_keys, LockState::WriteLock)).right().unwrap()
     }
 
+    /// Synchronous equivalent of [`LockManager::read_lock`] that blocks the calling thread until
+    /// the read lock is acquired.
+    ///
+    /// Does not require an active `fuchsia_async` executor. Callers must not invoke this from
+    /// within `futures::executor::block_on` (which will panic), or when the lock is held by
+    /// another task on the same single-threaded executor (which would deadlock because blocking
+    /// the thread prevents that task from running and releasing the lock).
+    #[track_caller]
+    pub fn blocking_read_lock<'a>(&'a self, lock_keys: LockKeys) -> ReadGuard<'a> {
+        debug_assert_not_too_long_blocking!(self.lock(lock_keys, LockState::ReadLock))
+            .left()
+            .unwrap()
+    }
+
+    /// Synchronous equivalent of [`LockManager::write_lock`] that blocks the calling thread until
+    /// the write lock is acquired.
+    ///
+    /// Does not require an active `fuchsia_async` executor. Callers must not invoke this from
+    /// within `futures::executor::block_on` (which will panic), or when the lock is held by
+    /// another task on the same single-threaded executor (which would deadlock because blocking
+    /// the thread prevents that task from running and releasing the lock).
+    #[track_caller]
+    pub fn blocking_write_lock<'a>(&'a self, lock_keys: LockKeys) -> WriteGuard<'a> {
+        debug_assert_not_too_long_blocking!(self.lock(lock_keys, LockState::WriteLock))
+            .right()
+            .unwrap()
+    }
+
     /// Downgrades locks from the WriteLock state to Locked state.  This will panic if the locks are
     /// not in the WriteLock state.
     pub fn downgrade_locks(&self, lock_keys: &LockKeys) {
@@ -2201,7 +2229,7 @@ mod tests {
         AssocObj, AssociatedObject, AttributeId, LockKey, LockKeys, LockManager, LockState,
         Mutation, ObjectItem, ObjectManager, ObjectMutationIterator, ObjectStoreMutation, Options,
         ReservationOptions, Transaction, TransactionConcurrencyLimiter, TransactionSink,
-        TxnMutation,
+        TxnMutation, WakerState,
     };
     use crate::filesystem::FxFilesystem;
     use crate::object_store::allocator::{Reservation, ReservationOwner};
@@ -2218,8 +2246,8 @@ mod tests {
     use futures::stream::FuturesUnordered;
     use futures::{StreamExt, join, pin_mut};
     use std::collections::BTreeSet;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::task::Poll;
     use std::time::Duration;
     use storage_device::DeviceHolder;
@@ -2542,6 +2570,95 @@ mod tests {
         // If we drop the write lock now, the read should be unblocked.
         std::mem::drop(guard);
         assert!(futures::poll!(read2).is_ready());
+    }
+
+    #[test]
+    fn test_blocking_locks_uncontended_and_shared_reads() {
+        let manager = LockManager::default();
+        let keys = lock_keys![LockKey::object(1, 2)];
+
+        {
+            let _write = manager.blocking_write_lock(keys.clone());
+        }
+
+        let _read1 = manager.blocking_read_lock(keys.clone());
+        let _read2 = manager.blocking_read_lock(keys.clone());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _read3 = manager.blocking_read_lock(keys.clone());
+            });
+        });
+    }
+
+    fn wait_for_registered_waiter(
+        manager: &LockManager,
+        key: LockKey,
+        acquired_rx: &mpsc::Receiver<()>,
+    ) {
+        loop {
+            assert_eq!(
+                acquired_rx.try_recv(),
+                Err(mpsc::TryRecvError::Empty),
+                "lock acquired while conflicting lock was held",
+            );
+            {
+                let locks = manager.locks.lock();
+                if let Some(entry) = locks.keys.get(&key) {
+                    // SAFETY: We hold `manager.locks`, which guards `LockWaker::waker`.
+                    if !entry.head.is_null()
+                        && unsafe {
+                            matches!(*(*entry.head).waker.get(), WakerState::Registered(_))
+                        }
+                    {
+                        break;
+                    }
+                }
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            acquired_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "lock acquired while conflicting lock was held",
+        );
+    }
+
+    #[test]
+    fn test_blocking_read_lock_blocks_on_write_lock() {
+        let manager = LockManager::default();
+        let key = LockKey::object(1, 2);
+        let keys = lock_keys![key];
+        let write_guard = manager.blocking_write_lock(keys.clone());
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _read_guard = manager.blocking_read_lock(keys.clone());
+                acquired_tx.send(()).unwrap();
+            });
+            wait_for_registered_waiter(&manager, key, &acquired_rx);
+            drop(write_guard);
+            acquired_rx.recv().unwrap();
+        });
+    }
+
+    #[test]
+    fn test_blocking_write_lock_blocks_on_read_lock() {
+        let manager = LockManager::default();
+        let key = LockKey::object(1, 2);
+        let keys = lock_keys![key];
+        let read_guard = manager.blocking_read_lock(keys.clone());
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _write_guard = manager.blocking_write_lock(keys.clone());
+                acquired_tx.send(()).unwrap();
+            });
+            wait_for_registered_waiter(&manager, key, &acquired_rx);
+            drop(read_guard);
+            acquired_rx.recv().unwrap();
+        });
     }
 
     static LOCK_KEY_1: LockKey = LockKey::flush(1);
