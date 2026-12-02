@@ -2153,6 +2153,275 @@ rustc_library(
             ]
             self.assertEqual(len(disguised2), 2, findings2)
 
+    def test_preexisting_narrow_vis_and_fx_package_not_widened(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        vis_audit_sh = os.path.join(checks_dir, "visibility_audit.sh")
+
+        # Unit check: package_targets use narrow caller visibility rather than
+        # repository-wide subpackage rollup even when testonly across 3 areas.
+        multi_area_callers = [
+            "src/alpha/sub/tests/a",
+            "src/beta/tests/b",
+            "src/gamma/tests/c",
+        ]
+        self.assertEqual(
+            rl.recommend_visibility(
+                multi_area_callers,
+                "src/alpha/sub",
+                is_test_support=True,
+                target_name="pkg-debug",
+                package_targets={"pkg-debug"},
+            ),
+            [
+                "//src/alpha/sub/tests/a:__pkg__",
+                "//src/beta/tests/b:__pkg__",
+                "//src/gamma/tests/c:__pkg__",
+            ],
+        )
+        self.assertEqual(
+            rl.recommend_visibility(
+                multi_area_callers,
+                "src/alpha/sub",
+                is_test_support=True,
+                target_name="support_lib",
+                package_targets={"pkg-debug"},
+            ),
+            ["//:__subpackages__"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", tmpdir, *args],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            def write(rel: str, content: str) -> None:
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(textwrap.dedent(content))
+
+            git("init", "-q")
+            git("config", "user.email", "test-user")
+            git("config", "user.name", "Test")
+
+            # Upstream package with pre-existing narrow visibility on both a
+            # testonly fx_package and a testonly rustc_library, plus unrestricted
+            # GN targets in BUILD.gn.
+            write(
+                "src/alpha/svc/BUILD.gn",
+                """
+                bazel_fuchsia_package("pkg-debug") {
+                  testonly = true
+                }
+                rustc_library("preexisting_helper") {
+                  testonly = true
+                }
+                rustc_library("new_helper") {
+                  testonly = true
+                }
+                """,
+            )
+            write(
+                "src/alpha/svc/BUILD.bazel",
+                """
+                fx_package(
+                    name = "pkg-debug",
+                    testonly = True,
+                    components = [":cmp"],
+                    visibility = [
+                        "//src/alpha/caller:__pkg__",
+                        "//src/beta/caller:__pkg__",
+                    ],
+                )
+
+                rustc_library(
+                    name = "preexisting_helper",
+                    srcs = ["helper.rs"],
+                    testonly = True,
+                    visibility = [
+                        "//src/alpha/caller:__pkg__",
+                        "//src/beta/caller:__pkg__",
+                    ],
+                )
+                """,
+            )
+            write(
+                "src/alpha/caller/BUILD.bazel",
+                """
+                fx_package(
+                    name = "a_test",
+                    testonly = True,
+                    subpackages = ["//src/alpha/svc:pkg-debug"],
+                )
+                rustc_test(
+                    name = "a_unit",
+                    deps = [
+                        "//src/alpha/svc:new_helper",
+                        "//src/alpha/svc:preexisting_helper",
+                    ],
+                )
+                """,
+            )
+            write(
+                "src/beta/caller/BUILD.bazel",
+                """
+                fx_package(
+                    name = "b_test",
+                    testonly = True,
+                    subpackages = ["//src/alpha/svc:pkg-debug"],
+                )
+                rustc_test(
+                    name = "b_unit",
+                    deps = [
+                        "//src/alpha/svc:new_helper",
+                        "//src/alpha/svc:preexisting_helper",
+                    ],
+                )
+                """,
+            )
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+
+            # Now a third-area caller is added to the pre-existing narrow lists,
+            # while a newly migrated fx_package keeps narrow visibility and a
+            # newly migrated GN-synced testonly library narrows unrestricted GN
+            # visibility across 3 areas.
+            write(
+                "src/gamma/caller/BUILD.bazel",
+                """
+                fx_package(
+                    name = "c_test",
+                    testonly = True,
+                    subpackages = [
+                        "//src/alpha/svc:pkg-debug",
+                        "//src/alpha/svc:new-pkg-debug",
+                    ],
+                )
+                rustc_test(
+                    name = "c_unit",
+                    deps = [
+                        "//src/alpha/svc:new_helper",
+                        "//src/alpha/svc:preexisting_helper",
+                    ],
+                )
+                """,
+            )
+            write(
+                "src/alpha/caller/BUILD.bazel",
+                """
+                fx_package(
+                    name = "a_test",
+                    testonly = True,
+                    subpackages = [
+                        "//src/alpha/svc:pkg-debug",
+                        "//src/alpha/svc:new-pkg-debug",
+                    ],
+                )
+                rustc_test(
+                    name = "a_unit",
+                    deps = [
+                        "//src/alpha/svc:new_helper",
+                        "//src/alpha/svc:preexisting_helper",
+                    ],
+                )
+                """,
+            )
+            write(
+                "src/beta/caller/BUILD.bazel",
+                """
+                fx_package(
+                    name = "b_test",
+                    testonly = True,
+                    subpackages = [
+                        "//src/alpha/svc:pkg-debug",
+                        "//src/alpha/svc:new-pkg-debug",
+                    ],
+                )
+                rustc_test(
+                    name = "b_unit",
+                    deps = [
+                        "//src/alpha/svc:new_helper",
+                        "//src/alpha/svc:preexisting_helper",
+                    ],
+                )
+                """,
+            )
+            write(
+                "src/alpha/svc/BUILD.bazel",
+                """
+                fx_package(
+                    name = "pkg-debug",
+                    testonly = True,
+                    components = [":cmp"],
+                    visibility = [
+                        "//src/alpha/caller:__pkg__",
+                        "//src/beta/caller:__pkg__",
+                        "//src/gamma/caller:__pkg__",
+                    ],
+                )
+
+                fx_package(
+                    name = "new-pkg-debug",
+                    testonly = True,
+                    components = [":cmp"],
+                    visibility = [
+                        "//src/alpha/caller:__pkg__",
+                        "//src/beta/caller:__pkg__",
+                        "//src/gamma/caller:__pkg__",
+                    ],
+                )
+
+                rustc_library(
+                    name = "preexisting_helper",
+                    srcs = ["helper.rs"],
+                    testonly = True,
+                    visibility = [
+                        "//src/alpha/caller:__pkg__",
+                        "//src/beta/caller:__pkg__",
+                        "//src/gamma/caller:__pkg__",
+                    ],
+                )
+
+                rustc_library(
+                    name = "new_helper",
+                    srcs = ["new_helper.rs"],
+                    testonly = True,
+                    visibility = [
+                        "//src/alpha/caller:__pkg__",
+                        "//src/beta/caller:__pkg__",
+                        "//src/gamma/caller:__pkg__",
+                    ],
+                )
+                """,
+            )
+            git("add", ".")
+            git("commit", "-q", "-m", "add third area caller")
+
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/gamma/caller"
+            env["PLANTER_CHANGE_BASE"] = "HEAD~1"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            out = subprocess.check_output([vis_audit_sh], env=env, text=True)
+            narrow_errs = [
+                f
+                for f in json.loads(out)
+                if f.get("category") == "overly_narrow_global_visibility"
+            ]
+            # Only the newly migrated GN-synced library `new_helper` should be
+            # flagged; pre-existing narrow lists and fx_package targets stay ok.
+            self.assertEqual(len(narrow_errs), 1, narrow_errs)
+            self.assertIn("new_helper", narrow_errs[0]["message"])
+
     def test_visibility_allowlist_files_not_external_rdeps(self):
         import rdeps_lib
 

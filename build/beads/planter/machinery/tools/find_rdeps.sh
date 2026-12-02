@@ -108,6 +108,7 @@ def rec_vis(rset, is_test_support=False, target_name=None):
         workdir=workdir,
         orig_gn_unrestricted_targets=orig_gn_unrestricted_targets,
         idk_targets=idk_targets,
+        package_targets=package_targets,
     )
 
 print(json.dumps({
@@ -134,7 +135,8 @@ print(json.dumps({
         t: rec_vis(
             rset,
             is_test_support=(
-                is_test_pkg or t in testonly_targets or t in shard_targets
+                (is_test_pkg or t in testonly_targets or t in shard_targets)
+                and t not in package_targets
             ),
             target_name=t,
         )

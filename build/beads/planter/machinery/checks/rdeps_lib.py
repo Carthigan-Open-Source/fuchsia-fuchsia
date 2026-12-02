@@ -875,6 +875,7 @@ def recommend_visibility(
     workdir=None,
     orig_gn_unrestricted_targets=None,
     idk_targets=(),
+    package_targets=(),
 ):
     pkg_norm = (pkg_path or "").strip("/")
     pkgs = sorted(
@@ -919,10 +920,14 @@ def recommend_visibility(
         )
         if preserved:
             return preserved
-    is_shared_test_bench = is_test_support or (
-        target_name is not None
-        and target_name not in non_gn_synced_targets
-        and has_only_test_or_bench_rdeps(pkgs, pkg_norm)
+    is_pkg_target = target_name is not None and target_name in package_targets
+    is_shared_test_bench = not is_pkg_target and (
+        is_test_support
+        or (
+            target_name is not None
+            and target_name not in non_gn_synced_targets
+            and has_only_test_or_bench_rdeps(pkgs, pkg_norm)
+        )
     )
     distinct_areas = get_distinct_areas(pkgs, pkg_norm)
     if is_shared_test_bench and len(distinct_areas) >= 2:

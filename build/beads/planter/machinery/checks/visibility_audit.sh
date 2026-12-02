@@ -2039,7 +2039,7 @@ for rel_path in sorted(candidate_files):
         rec_target_vis = rl.recommend_visibility(
             target_rdeps,
             pkg_path,
-            is_test_support=allow_broad_test_vis,
+            is_test_support=allow_broad_test_vis and target_name not in package_targets,
             target_name=target_name,
             orig_gn_vis_map=orig_gn_vis_map,
             vis_only_pkgs=vis_only_pkgs,
@@ -2048,6 +2048,7 @@ for rel_path in sorted(candidate_files):
             workdir=workdir,
             orig_gn_unrestricted_targets=orig_gn_unrestricted_targets,
             idk_targets=idk_targets,
+            package_targets=package_targets,
         )
         is_globally_used = rl.is_globally_used_target(target_rdeps, pkg_path)
         if pkg_path.startswith("src/lib/assembly/"):
@@ -2223,10 +2224,22 @@ for rel_path in sorted(candidate_files):
 
         max_rollup_entries = max(15, len(area_rollup_vis))
         new_entries = [(val, lineno) for (val, lineno) in entries if val not in preexisting_vis]
+        # Avoid forcing repository-wide rollup on targets whose BUILD.bazel already
+        # had an explicit narrow visibility allowlist before this change unless >10
+        # new visibility entries are added at once.
+        has_preexisting_narrow_vis = (
+            target_name in preexisting_narrow_vis_targets and len(new_entries) <= 10
+        )
+        # Check GN-synced shared test/benchmark support libraries against narrowing
+        # unrestricted pre-migration GN visibility; skip pre-existing narrow allowlists
+        # and non-GN-synced package targets (fx_package is not converted by bazel2gn).
         if (
             not is_test_rule
             and not is_shard_rule
             and allow_broad_test_vis
+            and not has_preexisting_narrow_vis
+            and target_name not in package_targets
+            and is_gn_synced_target
             and not preserved_gn_vis
             and target_name not in orig_gn_vis_map
             and len(distinct_areas) >= 3
@@ -2255,12 +2268,6 @@ for rel_path in sorted(candidate_files):
             )
             continue
 
-        # Avoid forcing repository-wide rollup on targets whose BUILD.bazel already
-        # had an explicit narrow visibility allowlist before this change unless >10
-        # new visibility entries are added at once.
-        has_preexisting_narrow_vis = (
-            target_name in preexisting_narrow_vis_targets and len(new_entries) <= 10
-        )
         if (
             is_unrestricted_public_lib
             and not has_preexisting_narrow_vis
@@ -2376,7 +2383,7 @@ for rel_path in sorted(candidate_files):
                     continue
                 if is_test_rule:
                     rem = TEST_VISIBILITY_REMEDIATION.format(target_name=target_name)
-                elif allow_broad_test_vis:
+                elif allow_broad_test_vis and target_name not in package_targets:
                     rem = (
                         "Never use '//visibility:public' when migrating GN targets to Bazel (per "
                         "determining_bazel_visibility/SKILL.md). Replace '//visibility:public' with "
