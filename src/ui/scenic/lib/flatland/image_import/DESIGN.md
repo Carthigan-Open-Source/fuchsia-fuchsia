@@ -229,6 +229,9 @@ acquired in this order, never in reverse:
 3. `ImageImporterImpl::collections_mutex_`
 4. `ImageImporterImpl::queue_mutex_`
 5. `ImageImporterImpl::pending_signal_mutex_`
+6. `ImageImporterImpl::MainDispatcherGate::mutex`: leaf lock guarding off-main
+   `async::PostTask()` onto `main_dispatcher_` against main-loop teardown;
+   always acquired alone and never nested with locks 1-5.
 
 A thread holding `gpu_run_mutex_` releases it right after the terminal CAS,
 before taking `queue_mutex_` or `pending_signal_mutex_`. Main waits on a GPU

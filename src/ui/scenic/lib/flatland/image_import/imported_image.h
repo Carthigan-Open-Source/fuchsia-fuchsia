@@ -111,14 +111,17 @@ constexpr bool IsReadyForGpuComposition(ImportWord word) {
 
 // Per-present countdown state shared via `std::shared_ptr` across each waiting image's
 // `PendingEntry` (which `ImportedImage` holds by value in `pending_`); not for renderer use.
-// `countdown` is guarded by `ImageImporterImpl::pending_signal_mutex_`.
+// `countdown`, `has_wait_for_imports`, and `has_gpu_only_image` are guarded by
+// `ImageImporterImpl::pending_signal_mutex_`.
 struct PendingSignal {
   zx::event event;
   size_t countdown = 0;
   zx::time_monotonic created_at{0};
   bool has_wait_for_imports = false;
-  // Set only once a present naming a GPU-only image has finished waiting for its imports.
-  bool names_gpu_only = false;
+  // Records, while the present waits, whether any image in the present is GPU-only
+  // (`kUnsupported` or `kFailed`) so `ImageImporterImpl::gpu_only_image_presented_` is set
+  // once `countdown` reaches zero.
+  bool has_gpu_only_image = false;
 };
 
 // One entry per waiting image per `SignalWhenReady()` call, erased under
@@ -222,14 +225,14 @@ class alignas(kCacheLineBytes) ImportedImage final
   // Number of frames that composited this image on the GPU.
   uint32_t gpu_frames_ = 0;
   bool gpu_omission_logged_ = false;
-  const ImageReadinessPolicy policy_;
 
-  // Cross-thread state, worker mutex, and present signaling.
-  // `alignas(kCacheLineBytes)` guarantees `word_` and `frame_stamp_` share one
-  // cache line regardless of `std::make_shared()` control-block prefixes
-  // (DESIGN.md#one-word).
+  // Cross-thread state, read-mostly policy, worker mutex, and present signaling.
+  // `alignas(kCacheLineBytes)` guarantees `word_`, `frame_stamp_`, and `policy_`
+  // share one cache line regardless of `std::make_shared()` control-block prefixes,
+  // isolated from main-only counters above (DESIGN.md#one-word).
   alignas(kCacheLineBytes) std::atomic<uint32_t> word_{ImportWord::ToBits(ImportWord{})};
   std::atomic<uint64_t> frame_stamp_{0};
+  const ImageReadinessPolicy policy_;
 
   // Held for the full duration of the GPU import job so main blocking on an
   // in-flight worker job lends main's deadline via futex priority inheritance

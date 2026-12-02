@@ -202,15 +202,19 @@ TEST(ImportedImageLayoutTest, CacheLineAlignmentSeparatesColdFieldsAndPacksWordW
     const auto cold_end = ImageImportTestPeer::LastColdFieldEndAddress(*img);
     const auto word_addr = ImageImportTestPeer::WordAddress(*img);
     const auto stamp_addr = ImageImportTestPeer::FrameStampAddress(*img);
+    const auto policy_addr = ImageImportTestPeer::PolicyAddress(*img);
 
     EXPECT_EQ(base_addr % kCacheLineBytes, 0u);
     EXPECT_EQ(word_addr % kCacheLineBytes, 0u);
-    // These two checks document the cache-line separation (`cold_end <= word_addr`
-    // and distinct cache lines) guaranteed by member declaration order and
+    // These checks document the cache-line separation (`cold_end <= word_addr`
+    // and distinct cache lines) and hot packing (`word_`, `frame_stamp_`, and `policy_`
+    // sharing one cache line) guaranteed by member declaration order and
     // `alignas(kCacheLineBytes)`.
     EXPECT_LE(cold_end, word_addr);
     EXPECT_LT((cold_end - 1) / kCacheLineBytes, word_addr / kCacheLineBytes);
     EXPECT_EQ(word_addr / kCacheLineBytes, (stamp_addr + sizeof(uint64_t) - 1) / kCacheLineBytes);
+    EXPECT_EQ(word_addr / kCacheLineBytes,
+              (policy_addr + sizeof(ImageReadinessPolicy) - 1) / kCacheLineBytes);
 
     heap_images.push_back(std::move(img));
   }

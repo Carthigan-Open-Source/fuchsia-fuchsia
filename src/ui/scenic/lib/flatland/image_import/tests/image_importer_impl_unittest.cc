@@ -37,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -165,17 +166,11 @@ class FakeSysmem final {
     fail_create_children_sync_index_ = index;
     create_children_sync_count_ = 0;
   }
-  void SetFailBindSharedCollectionIndex(int index) {
-    fail_bind_shared_collection_index_ = index;
-    bind_shared_collection_count_ = 0;
-  }
   void ResetFailureInjections() {
     fail_duplicate_sync_index_ = -1;
     duplicate_sync_count_ = 0;
     fail_create_children_sync_index_ = -1;
     create_children_sync_count_ = 0;
-    fail_bind_shared_collection_index_ = -1;
-    bind_shared_collection_count_ = 0;
   }
 
   Stats GetStats(uint64_t index) const {
@@ -436,10 +431,6 @@ class FakeSysmem final {
       if (!request.token().has_value() || !request.buffer_collection_request().has_value()) {
         return;
       }
-      if (parent_.bind_shared_collection_count_.fetch_add(1) ==
-          parent_.fail_bind_shared_collection_index_.load()) {
-        return;
-      }
       const zx_koid_t server_koid = fsl::GetRelatedKoid(request.token()->channel().get());
       TokenRoute route;
       {
@@ -497,8 +488,6 @@ class FakeSysmem final {
   std::atomic<int> duplicate_sync_count_{0};
   std::atomic<int> fail_create_children_sync_index_{-1};
   std::atomic<int> create_children_sync_count_{0};
-  std::atomic<int> fail_bind_shared_collection_index_{-1};
-  std::atomic<int> bind_shared_collection_count_{0};
   mutable std::mutex mutex_;
   uint64_t next_index_ FXL_GUARDED_BY(mutex_) = 0;
   std::unordered_map<uint64_t, std::shared_ptr<CollectionState>> collections_
@@ -543,7 +532,7 @@ class ControllableRenderer final : public Renderer {
       owner_.live_gpu_images_.fetch_add(1, std::memory_order_relaxed);
     }
     ~TrackedGpuImage() override {
-      // Only sampled slots must be destroyed on main (DESIGN.md#renderer-contract).
+      // Only sampled slots must be destroyed on main (../DESIGN.md#renderer-contract).
       if (!utils::IsOnMainThread()) {
         (sampled_ ? owner_.off_main_destructions_ : owner_.unsampled_off_main_destructions_)
             .fetch_add(1, std::memory_order_relaxed);
@@ -701,6 +690,9 @@ class ImageImporterImplTest : public gtest::RealLoopFixture {
       coord_loop_->Shutdown();
       coord_loop_.reset();
     }
+    if (mock_coordinator_) {
+      EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+    }
     mock_coordinator_.reset();
 
     sysmem_allocator_ = {};
@@ -722,7 +714,7 @@ class ImageImporterImplTest : public gtest::RealLoopFixture {
     gtest::RealLoopFixture::TearDown();
   }
 
-  void CreateImporter(ImageImporterImpl::Config config = {}, std::string raw_policy = "") {
+  void CreateImporter(ImageImporterImpl::Config config = {}, std::string_view raw_policy = "") {
     if (importer_) {
       importer_->StopOnMain();
       importer_.reset();
@@ -736,6 +728,9 @@ class ImageImporterImplTest : public gtest::RealLoopFixture {
     if (coord_loop_) {
       coord_loop_->Shutdown();
       coord_loop_.reset();
+    }
+    if (mock_coordinator_) {
+      EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
     }
     mock_coordinator_.reset();
 
@@ -787,7 +782,7 @@ class ImageImporterImplTest : public gtest::RealLoopFixture {
           }
           return next_wakeup_time_;
         },
-        inspector_.GetRoot().CreateChild("image_import"), std::move(raw_policy));
+        inspector_.GetRoot().CreateChild("image_import"), raw_policy);
   }
 
   struct RegisteredCollection {
@@ -811,7 +806,7 @@ class ImageImporterImplTest : public gtest::RealLoopFixture {
     RunLoopUntil([&] { return ok.has_value(); });
     RunLoopUntilIdle();
     if (*ok && spec.auto_allocate) {
-      const bool expect_display_release = importer_->config().enable_direct_to_display;
+      const bool expect_display_release = importer_->SupportsDirectToDisplay();
       RunLoopUntil([&] {
         const auto stats = fake_sysmem_->GetStats(sysmem_index);
         return stats.root_releases == 1u &&
@@ -1295,24 +1290,31 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMa
   EXPECT_EQ(*pre_bounds_err, ImportImageError::kImageTooLarge);
   EXPECT_EQ(pre_bounds_img->gpu_error(), ImportImageError::kImageTooLarge);
 
-  // Dimensions exceeding `INT32_MAX` are rejected with `kImageTooLarge` even when sysmem
-  // `max_size` allows `UINT32_MAX`.
+  // Dimensions exceeding `INT32_MAX` (both width and height) are rejected with `kImageTooLarge`
+  // even when sysmem `max_size` allows `UINT32_MAX`.
   auto huge_max_coll = RegisterCollection(CollectionSpec{
       .min_size = {1, 1},
       .max_size = {UINT32_MAX, UINT32_MAX},
   });
   ASSERT_TRUE(huge_max_coll.registered_ok);
-  std::optional<ImportImageError> int32_overflow_err;
-  auto int32_overflow_img = importer_->ImportImage(
-      MakeMetadata(huge_max_coll.id, 0, /*width=*/0x80000000u, /*height=*/64),
-      ImageReadinessPolicy::kWaitForImports, reply_holder_,
-      [&](allocation::GlobalImageId, ImportImageError e) { int32_overflow_err = e; });
-  RunLoopUntil([&] { return int32_overflow_err.has_value(); });
-  EXPECT_EQ(*int32_overflow_err, ImportImageError::kImageTooLarge);
-  EXPECT_EQ(int32_overflow_img->gpu_error(), ImportImageError::kImageTooLarge);
-  EXPECT_EQ(
-      GetInspectUint(*ReadInspectRoot().GetByPath({"image_import"}), "image_imports_rejected"),
-      12u);
+  for (const auto& [w, h] :
+       std::array<std::pair<uint32_t, uint32_t>, 2>{{{0x80000000u, 64}, {64, 0x80000000u}}}) {
+    SCOPED_TRACE(::testing::Message() << "int32_overflow=" << w << "x" << h);
+    std::optional<ImportImageError> int32_overflow_err;
+    auto int32_overflow_img = importer_->ImportImage(
+        MakeMetadata(huge_max_coll.id, 0, w, h), ImageReadinessPolicy::kWaitForImports,
+        reply_holder_,
+        [&](allocation::GlobalImageId, ImportImageError e) { int32_overflow_err = e; });
+    RunLoopUntil([&] { return int32_overflow_err.has_value(); });
+    EXPECT_EQ(*int32_overflow_err, ImportImageError::kImageTooLarge);
+    EXPECT_EQ(int32_overflow_img->gpu_error(), ImportImageError::kImageTooLarge);
+  }
+  {
+    const auto root = ReadInspectRoot();
+    const auto* node = root.GetByPath({"image_import"});
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(GetInspectUint(*node, "image_imports_rejected"), 13u);
+  }
 
   // 5. Tearing down an unallocated (`kRegistered`) collection sends sysmem `Release()`.
   auto unallocated_coll = RegisterCollection(CollectionSpec{.auto_allocate = false});
@@ -1551,7 +1553,7 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationErrorAndCancelPaths) {
     EXPECT_EQ(renderer_->live_gpu_collections(), 0u);
   }
 
-  // Recreate a live importer after subcase 7's `StopOnMain()` so subcases 8-12 exercise
+  // Recreate a live importer after subcase 7's `StopOnMain()` so subcases 8-11 exercise
   // active registration failure paths.
   CreateImporter(cfg);
 
@@ -1703,8 +1705,12 @@ TEST_F(ImageImporterImplTest, GpuImportFailureOnLiveImageFiresCallbackAndIncreme
   EXPECT_EQ(wait_img->gpu_state(), ImportState::kFailed);
   EXPECT_EQ(wait_img->gpu_error(), ImportImageError::kGpuImportFailed);
   EXPECT_EQ(wait_ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
-  EXPECT_EQ(GetInspectUint(*ReadInspectRoot().GetByPath({"image_import"}), "gpu_imports_failed"),
-            1u);
+  {
+    const auto root = ReadInspectRoot();
+    const auto* node = root.GetByPath({"image_import"});
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(GetInspectUint(*node, "gpu_imports_failed"), 1u);
+  }
 
   std::optional<ImportImageError> opt_err;
   bool opt_cb_on_main = false;
@@ -1719,8 +1725,12 @@ TEST_F(ImageImporterImplTest, GpuImportFailureOnLiveImageFiresCallbackAndIncreme
   EXPECT_EQ(*opt_err, ImportImageError::kGpuImportFailed);
   EXPECT_EQ(opt_img->gpu_state(), ImportState::kFailed);
   EXPECT_EQ(opt_img->gpu_error(), ImportImageError::kGpuImportFailed);
-  EXPECT_EQ(GetInspectUint(*ReadInspectRoot().GetByPath({"image_import"}), "gpu_imports_failed"),
-            2u);
+  {
+    const auto root = ReadInspectRoot();
+    const auto* node = root.GetByPath({"image_import"});
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(GetInspectUint(*node, "gpu_imports_failed"), 2u);
+  }
 }
 
 TEST_F(ImageImporterImplTest, ImportImageAfterStopOnMainReturnsStoppedWithoutLeakingLiveImage) {
@@ -1754,6 +1764,15 @@ TEST_F(ImageImporterImplTest, ImportImageAfterStopOnMainReturnsStoppedWithoutLea
   EXPECT_EQ(GetInspectUint(*node_after, "gpu_imports_failed"), failed_before);
   EXPECT_EQ(GetInspectUint(*node_after, "image_imports_rejected"), rejected_before);
   EXPECT_EQ(ImageImporterImplTestPeer::LiveImagesCount(*importer_), 0u);
+
+  // Post-stop `ImportBufferCollection()` releases the passed token and returns an error promise;
+  // post-stop `ReleaseBufferCollection()` is a safe no-op.
+  auto post_stop_coll = RegisterCollection();
+  EXPECT_FALSE(post_stop_coll.registered_ok);
+  RunLoopUntil(
+      [&] { return fake_sysmem_->GetStats(post_stop_coll.sysmem_index).token_releases == 1u; });
+  importer_->ReleaseBufferCollection(coll.id, allocation::BufferCollectionUsage::kClientImage);
+  RunLoopUntilIdle();
 }
 
 TEST_F(ImageImporterImplTest, DirectToDisplayDisabledSkipsTokenGroupAndCoordinator) {
@@ -1786,6 +1805,16 @@ TEST_F(ImageImporterImplDeathTest, LegacyBufferCollectionImporterImageMethodsAbo
                                          allocation::BufferCollectionUsage::kClientImage),
       "");
   EXPECT_DEATH(importer_->ReleaseBufferImage(allocation::GlobalImageId(1)), "");
+}
+
+TEST_F(ImageImporterImplDeathTest, ReplyLoopMatchingMainDispatcherAborts) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = false;
+  EXPECT_DEATH((void)ImageImporterImpl::New(
+                   cfg, dispatcher(), /*coordinator=*/nullptr, loop(), renderer_,
+                   []() -> std::optional<zx::time> { return std::nullopt; },
+                   inspector_.GetRoot().CreateChild("same_loop"), ""),
+               "");
 }
 
 class ReplyThreadModeTest : public ImageImporterImplTest,
@@ -1980,6 +2009,11 @@ TEST_P(ReplyThreadModeTest, AsyncTeardownWhileReadableWaitArmedDoesNotAssertOrUa
     EXPECT_EQ(importer_->PrepareForDirectToDisplay(arr), FrameOutcome::kDisplayImportFailed);
     EXPECT_EQ(coordinator_->channel_handle(), ZX_HANDLE_INVALID);
 
+    // `PrepareForDirectToDisplay()` marked `channel_closed` so subsequent registrations fail
+    // synchronously without touching the closed channel.
+    auto post_teardown_coll = RegisterCollection();
+    EXPECT_FALSE(post_teardown_coll.registered_ok);
+
     importer_->StopOnMain();
     importer_.reset();
     RunLoopUntilIdle();
@@ -2022,6 +2056,53 @@ TEST_P(ReplyThreadModeTest, AsyncTeardownWhileReadableWaitArmedDoesNotAssertOrUa
     // it, and `TearDown()` shuts down `coord_loop_` before destroying `mock_coordinator_`.
     import_returned.Wait();
     img.reset();
+    importer_.reset();
+    RunLoopUntilIdle();
+  }
+
+  // 3. `AsyncTeardown()` pumped inside `OnReplyChannelReadable()` closes the borrowed handle
+  // without firing `on_fidl_error()`; `OnReplyChannelReadable()` must detect the invalid handle,
+  // mark `channel_closed`, skip re-arming `readable_wait`, and fail later coordinator operations
+  // synchronously.
+  {
+    ImageImporterImpl::Config cfg;
+    cfg.display_reply_thread = false;
+    cfg.never_shown_imports = NeverShownImports::kWhenFree;
+    CreateImporter(cfg);
+
+    auto coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
+    ASSERT_TRUE(coll.registered_ok);
+
+    libsync::Completion import_started;
+    libsync::Completion release_import;
+    mock_coordinator_->set_import_image_fn(
+        [&](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*) {
+          import_started.Signal();
+          release_import.Wait();
+        });
+
+    auto img0 = importer_->ImportImage(MakeMetadata(coll.id, 0, 64, 64),
+                                       ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+    RunLoopUntil([&] { return import_started.signaled(); });
+
+    // Queue `AsyncTeardown()` on `reply_loop_`, then release the coordinator reply so
+    // `OnReplyChannelReadable()` pumps both the reply and `AsyncTeardown()`.
+    coordinator_->raw().AsyncTeardown();
+    release_import.Signal();
+    RunLoopUntil([&] { return coordinator_->channel_handle() == ZX_HANDLE_INVALID; });
+    RunLoopUntilIdle();
+    mock_coordinator_->set_import_image_fn(nullptr);
+
+    // Subsequent collection registration and display import observe `channel_closed == true`
+    // immediately rather than posting to the torn-down coordinator.
+    auto post_teardown_coll = RegisterCollection();
+    EXPECT_FALSE(post_teardown_coll.registered_ok);
+
+    auto img1 = importer_->ImportImage(MakeMetadata(coll.id, 1, 64, 64),
+                                       ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+    RunLoopUntil([&] { return img1->display_state() == ImportState::kFailed; });
+
+    importer_->StopOnMain();
     importer_.reset();
     RunLoopUntilIdle();
   }
@@ -2230,54 +2311,88 @@ TEST_F(ImageImporterImplTest, DisplayReplyHistogramAndFrameDurationMetrics) {
     EXPECT_GE(GetInspectHistogramCount(*node, "display_reply_handling_delay_us"), 1u);
   }
 
-  // 4. Stale `pending_channel_readable_timestamp_ < sent_at` (left by a reply drained
-  // synchronously inside `PrepareForDirectToDisplay()` before `main_dispatcher_` ran the wait
-  // packet) is ignored by a later `OnDisplayImportComplete()` rather than clamping
-  // `display_import_duration_` toward 0.
+  // 4. Stale `pending_channel_readable_timestamp_ < sent_at` (when an earlier reply on the channel
+  // armed a `ZX_CHANNEL_READABLE` packet at `T0`, a later `SendDisplayImport()` sent `img1` at
+  // `T1 > T0`, and `OnReplyChannelReadable()` drained both replies under `T0`) is ignored by
+  // `OnDisplayImportComplete(img1)` rather than clamping `display_import_duration_` toward 0 or
+  // recording a bogus `display_reply_handling_delay_us` sample.
   {
     ImageImporterImpl::Config stale_cfg;
     stale_cfg.display_reply_thread = false;
-    stale_cfg.never_shown_imports = NeverShownImports::kWhenFree;
-    // With `kPredictedKindFirst`, a GPU job still running on the worker would keep `img1`'s display
-    // import from being sent before `second_reply_sent.Wait()` blocks main.
+    stale_cfg.display_import_cap = 2;
+    stale_cfg.never_shown_imports = NeverShownImports::kNever;
     stale_cfg.import_kinds = ImportKinds::kConcurrent;
     CreateImporter(stale_cfg);
 
     auto coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
     ASSERT_TRUE(coll.registered_ok);
 
-    libsync::Completion second_reply_sent;
+    libsync::Completion img0_entered;
+    libsync::Completion allow_img0;
+    libsync::Completion img1_replied;
     std::atomic<uint32_t> call_count{0};
+    mock_coordinator_->set_import_image_result(ZX_ERR_NOT_SUPPORTED);
     mock_coordinator_->set_import_image_fn(
         [&](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*) {
-          zx::nanosleep(zx::deadline_after(zx::msec(4)));
-          if (call_count.fetch_add(1) == 1) {
-            second_reply_sent.Signal();
+          const uint32_t idx = call_count.fetch_add(1);
+          if (idx == 0) {
+            img0_entered.Signal();
+            allow_img0.Wait();
+          } else {
+            zx::nanosleep(zx::deadline_after(zx::msec(4)));
+            img1_replied.Signal();
           }
         });
 
-    next_wakeup_from_now_ = zx::msec(1);
+    // `img0` fails, so it inserts 0 samples into `display_import_duration_` (leaving only the 3 ms
+    // seed) and 1 sample into `display_reply_handling_delay_us`.
     auto img0 = importer_->ImportImage(MakeMetadata(coll.id, 0), ImageReadinessPolicy::kOptimistic,
                                        reply_holder_, nullptr);
-    // Drain `img0` synchronously on `reply_loop_` without pumping `main_dispatcher_`, leaving an
-    // older kernel `ZX_CHANNEL_READABLE` packet timestamp queued on `main_dispatcher_`.
-    ImportedImage* arr0[] = {img0.get()};
-    EXPECT_EQ(importer_->PrepareForDirectToDisplay(arr0), FrameOutcome::kDirect);
-
-    zx::nanosleep(zx::deadline_after(zx::msec(5)));
-    next_wakeup_from_now_.reset();
     auto img1 = importer_->ImportImage(MakeMetadata(coll.id, 1), ImageReadinessPolicy::kOptimistic,
                                        reply_holder_, nullptr);
-    importer_->OnCpuWorkDone();
-    RunLoopUntilIdle();
-    second_reply_sent.Wait();
+    ImageImporterImplTestPeer::SendDisplayImportForTest(*importer_, img0);
+    img0_entered.Wait();
+
+    // Post a main-loop task ahead of `img0`'s `ZX_CHANNEL_READABLE` packet so it runs after
+    // `T0` is stamped on the port packet but before `OnReplyChannelReadable()` fires.
+    bool task_ran = false;
+    async::PostTask(dispatcher(), [&] {
+      task_ran = true;
+      zx::nanosleep(zx::deadline_after(zx::msec(5)));
+      mock_coordinator_->set_import_image_result(ZX_OK);
+      ImageImporterImplTestPeer::SendDisplayImportForTest(*importer_, img1);
+      img1_replied.Wait();
+      // Wait for a barrier task on the single-threaded `coord_loop_` so `completer.Reply(...)`
+      // for `img1` is guaranteed to have been written to the channel before main drains replies.
+      libsync::Completion coord_flushed;
+      async::PostTask(coord_loop_->dispatcher(), [&] { coord_flushed.Signal(); });
+      coord_flushed.Wait();
+    });
+
+    allow_img0.Signal();
     ASSERT_EQ(zx_object_wait_one(coordinator_->channel_handle(), ZX_CHANNEL_READABLE,
                                  zx::time::infinite().get(), nullptr),
               ZX_OK);
 
-    RunLoopUntil([&] { return img1->display_state() == ImportState::kReady; });
+    const uint64_t readable_calls_before =
+        ImageImporterImplTestPeer::ReplyChannelReadableCalls(*importer_);
+    RunLoopUntil([&] {
+      return img0->display_state() == ImportState::kFailed &&
+             img1->display_state() == ImportState::kReady;
+    });
+    EXPECT_TRUE(task_ran);
+    EXPECT_EQ(ImageImporterImplTestPeer::ReplyChannelReadableCalls(*importer_),
+              readable_calls_before + 1u);
     EXPECT_GT(ImageImporterImplTestPeer::DisplayImportDurationPrediction(*importer_), zx::msec(3));
+    {
+      const auto root = ReadInspectRoot();
+      const auto* node = root.GetByPath({"image_import"});
+      ASSERT_NE(node, nullptr);
+      // Only `img0` (whose `sent_at <= T0`) recorded a reply-handling delay; `img1` skipped it.
+      EXPECT_EQ(GetInspectHistogramCount(*node, "display_reply_handling_delay_us"), 1u);
+    }
     mock_coordinator_->set_import_image_fn(nullptr);
+    mock_coordinator_->set_import_image_result(ZX_OK);
   }
 }
 
@@ -2297,39 +2412,43 @@ TEST_F(ImageImporterImplTest, PriorityClassesOptimisticPrecedenceAndOccludedExpi
   // Defer inline execution using `next_wakeup_time_` while queuing candidates across all 3 classes.
   next_wakeup_time_ = async::Now(dispatcher());
 
-  // Advance `frames_composed_` to 2 with placeholder composed frames so we can test off-screen
-  // stamps.
+  // Advance `frames_composed_` to 3 with placeholder composed frames so we have two distinct
+  // off-screen stamps (`seed1` at frame 1 and `seed_mid` at frame 2) to verify `kMostRecentFirst`.
   auto seed1 = importer_->ImportImage(MakeMetadata(coll.id, 0), ImageReadinessPolicy::kOptimistic,
                                       reply_holder_, nullptr);
+  auto seed_mid = importer_->ImportImage(MakeMetadata(coll.id, 10),
+                                         ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
   auto seed2 = importer_->ImportImage(MakeMetadata(coll.id, 1), ImageReadinessPolicy::kOptimistic,
                                       reply_holder_, nullptr);
   auto seed2_wait = importer_->ImportImage(
       MakeMetadata(coll.id, 2), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
   ImportedImage* s1_arr[] = {seed1.get()};
+  ImportedImage* smid_arr[] = {seed_mid.get()};
   ImportedImage* s2_arr[] = {seed2.get(), seed2_wait.get()};
   importer_->OnFrameCommitted(FrameReport{.outcome = FrameOutcome::kGpuForced, .images = s1_arr});
+  importer_->OnFrameCommitted(FrameReport{.outcome = FrameOutcome::kGpuForced, .images = smid_arr});
   importer_->OnFrameCommitted(FrameReport{.outcome = FrameOutcome::kGpuForced, .images = s2_arr});
-  // `seed1` now has Class 2 stamp 1 (`< frames_composed_`), `seed2` and `seed2_wait` have stamp 2.
+  // `seed1` has Class 2 stamp 1, `seed_mid` has stamp 2, `seed2` and `seed2_wait` have stamp 3.
 
-  // Stamp `occluded_opt` at frame 3 (`2 + 1`), then compose frame 3 without `occluded_opt` so its
-  // `kNamedByPresent` stamp passively expires to Class 2 (`3 <= frames_composed_`).
+  // Stamp `occluded_opt` at frame 4 (`3 + 1`), then compose frame 4 without `occluded_opt` so its
+  // `kNamedByPresent` stamp passively expires to Class 2 (`4 <= frames_composed_`).
   auto occluded_opt = importer_->ImportImage(
       MakeMetadata(coll.id, 3), ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
   ImportedImage* occ_arr[] = {occluded_opt.get()};
   (void)importer_->SignalWhenReady(occ_arr);
 
-  // `waiting_old` stamped at frame 3 stays in Class 1 even after frame 3 composes because
+  // `waiting_old` stamped at frame 4 stays in Class 1 even after frame 4 composes because
   // `kWaitForImports` presents are blocked in `FenceQueue` until their imports finish.
   auto waiting_old = importer_->ImportImage(
       MakeMetadata(coll.id, 4), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
   ImportedImage* w_old_arr[] = {waiting_old.get()};
   (void)importer_->SignalWhenReady(w_old_arr);
 
-  // Compose frame 3 with `seed2` and `seed2_wait` (`frames_composed_` becomes 3).
+  // Compose frame 4 with `seed2` and `seed2_wait` (`frames_composed_` becomes 4).
   importer_->OnFrameCommitted(FrameReport{.outcome = FrameOutcome::kGpuForced, .images = s2_arr});
 
-  // Now at `frames_composed_ == 3`, stamp `waiting_new`, `active_opt`, and `active_opt2` for
-  // frame 4.
+  // Now at `frames_composed_ == 4`, stamp `waiting_new`, `active_opt`, and `active_opt2` for
+  // frame 5.
   auto waiting_new = importer_->ImportImage(
       MakeMetadata(coll.id, 5), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
   ImportedImage* w_new_arr[] = {waiting_new.get()};
@@ -2346,7 +2465,7 @@ TEST_F(ImageImporterImplTest, PriorityClassesOptimisticPrecedenceAndOccludedExpi
   (void)importer_->SignalWhenReady(act2_arr);
 
   // In Class 3: import `never_wait` before `never_named` (so its `image_id` is smaller).
-  // `never_named` (kOptimistic) beats `never_wait` (kWaitForImports).
+  // `never_named` (`kOptimistic`) beats `never_wait` (`kWaitForImports`).
   auto never_wait = importer_->ImportImage(
       MakeMetadata(coll.id, 8), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
   (void)never_wait;
@@ -2369,10 +2488,11 @@ TEST_F(ImageImporterImplTest, PriorityClassesOptimisticPrecedenceAndOccludedExpi
       waiting_new->id().value(),
       // Class 2: current/future stamps (`>= frames_composed_`: `kOptimistic` ordered by
       // `image_id` (`seed2`, `occluded_opt`), then `kWaitForImports` (`seed2_wait`)), then
-      // off-screen (`seed1`, frame 1).
+      // off-screen most-recent-first (`seed_mid` frame 2 before `seed1` frame 1).
       seed2->id().value(),
       occluded_opt->id().value(),
       seed2_wait->id().value(),
+      seed_mid->id().value(),
       seed1->id().value(),
       // Class 3: stamp 0 (`kOptimistic` before `kWaitForImports`: `never_named` beats
       // `never_wait`).
@@ -2457,7 +2577,7 @@ TEST_F(ImageImporterImplTest, PredictedKindFirstDefersOtherKindAndHonorsPresentG
   // display-capable image while deferring main's idle-window display `ImportImage()` calls via
   // `next_wakeup_time_`. Because both images already satisfy readiness (`gpu_only_img` is `kReady`
   // and `img2` is `kOptimistic` on an allocated collection), `SignalWhenReady()` latches
-  // `present_named_gpu_only_` immediately so the worker imports `img2`'s GPU side in Class 1.
+  // `gpu_only_image_presented_` immediately so the worker imports `img2`'s GPU side in Class 1.
   auto gpu_only_img = importer_->ImportImage(
       MakeMetadata(gpu_coll.id, 0), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
   RunLoopUntil([&] { return gpu_only_img->gpu_state() == ImportState::kReady; });
@@ -2510,7 +2630,7 @@ TEST_F(ImageImporterImplTest, PredictedKindFirstDefersOtherKindAndHonorsPresentG
   RunLoopUntil([&] { return deferred_gpu->gpu_state() == ImportState::kReady; });
 
   // Readiness latch on a waiting mixed present: `pre_gpu_only` (`kWaitForImports`) on an
-  // unallocated GPU-only collection does NOT set `present_named_gpu_only_` while its import is
+  // unallocated GPU-only collection does NOT set `gpu_only_image_presented_` while its import is
   // still unfinished, even after allocation completes; once its GPU import finishes and the
   // present becomes ready, the hint latches and wakes GPU work.
   auto unalloc_gpu_coll = RegisterCollection(
@@ -2553,7 +2673,7 @@ TEST_F(ImageImporterImplTest, PredictedKindFirstDefersOtherKindAndHonorsPresentG
     EXPECT_EQ(GetInspectUint(*node, "predictions_from_present_hint_correct"), 2u);
   }
 
-  // Multi-session subcase (A18): a fence-blocked `kWaitForImports` Session B naming a `kGpuOnly`
+  // Multi-session subcase: a fence-blocked `kWaitForImports` Session B naming a `kGpuOnly`
   // image neither demotes Session A's `kOptimistic` display imports during Frame N nor loses its
   // GPU-only hint when Session A commits Frame N direct-to-display.
   importer_->OnFrameCommitted(FrameReport{.outcome = FrameOutcome::kDirect, .images = direct_imgs});
@@ -2610,11 +2730,14 @@ TEST_F(ImageImporterImplTest, PredictedKindFirstDefersOtherKindAndHonorsPresentG
   b_worker_entered.Wait();
   importer_->OnFrameCommitted(
       FrameReport{.outcome = FrameOutcome::kDirect, .images = session_a_imgs});
-  EXPECT_EQ(GetInspectUint(*ReadInspectRoot().GetByPath({"image_import"}),
-                           "predictions_from_present_hint"),
-            2u);
+  {
+    const auto root = ReadInspectRoot();
+    const auto* node = root.GetByPath({"image_import"});
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(GetInspectUint(*node, "predictions_from_present_hint"), 2u);
+  }
 
-  // Completing Session B's GPU import unblocks its present and latches `present_named_gpu_only_`
+  // Completing Session B's GPU import unblocks its present and latches `gpu_only_image_presented_`
   // for Frame N+1.
   renderer_->SetCreateGpuImageHook(nullptr);
   allow_b_worker.Signal();
@@ -2977,7 +3100,7 @@ TEST_F(ImageImporterImplTest, DispatcherFitMathAndDisplayImportCap) {
   }
 
   // 2. Display fit math: `+ 3100 us` (inside 3 ms seed + 250 us safety margin = 3250 us) defers
-  // the job; `+ 4 ms` dispatches it while a wakeup is armed.
+  // the job; `+ 1 s` dispatches it while a wakeup is armed.
   {
     ImageImporterImpl::Config disp_cfg;
     disp_cfg.never_shown_imports = NeverShownImports::kWhenFree;
@@ -2998,7 +3121,7 @@ TEST_F(ImageImporterImplTest, DispatcherFitMathAndDisplayImportCap) {
     RunLoopUntil([&] { return img->display_state() == ImportState::kReady; });
   }
 
-  // 3. Inline GPU fit math (`worker_pool_size = 0`): `+ 3100 us` defers; `+ 4 ms` dispatches.
+  // 3. Inline GPU fit math (`worker_pool_size = 0`): `+ 3100 us` defers; `+ 1 s` dispatches.
   {
     ImageImporterImpl::Config inline_cfg;
     inline_cfg.enable_direct_to_display = false;
@@ -3021,9 +3144,9 @@ TEST_F(ImageImporterImplTest, DispatcherFitMathAndDisplayImportCap) {
     RunLoopUntil([&] { return img->gpu_state() == ImportState::kReady; });
   }
 
-  // 4. Multi-import fit math: with `display_import_cap = 2` and 1 in flight (`outstanding == 1`),
-  // required budget is `(outstanding + 1) * 3 ms + 250 us = 6250 us`.
-  // `next_wakeup_from_now_ = 5 ms` defers the second import; 7 ms dispatches it.
+  // 4. Multi-import fit math: with `display_import_cap = 2` and 1 in flight (`in_flight == 1`),
+  // required budget is `(in_flight + 1) * 3 ms + 250 us = 6250 us`.
+  // `next_wakeup_from_now_ = 5 ms` defers the second import; `1 s` dispatches it.
   {
     ImageImporterImpl::Config cap_cfg;
     cap_cfg.display_import_cap = 2;
@@ -3068,7 +3191,8 @@ TEST_F(ImageImporterImplTest, DispatcherFitMathAndDisplayImportCap) {
   }
 
   // 5. `OnCpuWorkDone()` posts `RunDispatcher()` instead of running it inline, so a task posted
-  // before `OnCpuWorkDone()` runs first and moves `next_wakeup_` tight enough to defer the job.
+  // before `OnCpuWorkDone()` runs first and moves `next_wakeup_from_now_` tight enough to defer
+  // the job.
   {
     ImageImporterImpl::Config post_cfg;
     post_cfg.enable_direct_to_display = false;
@@ -3101,8 +3225,8 @@ TEST_F(ImageImporterImplTest, DispatcherFitMathAndDisplayImportCap) {
   }
 
   // 6. `wakeup_retry_task_`: a `kWaitForImports` display import or inline GPU import deferred only
-  // because `fits == false` is retried when `*wakeup` passes even if `next_wakeup_` clears without
-  // any `OnCpuWorkDone()` call.
+  // because `fits == false` is retried when `*wakeup` passes even if `next_wakeup_()` clears
+  // without any `OnCpuWorkDone()` call.
   {
     ImageImporterImpl::Config retry_disp_cfg;
     retry_disp_cfg.never_shown_imports = NeverShownImports::kNever;
@@ -3171,7 +3295,7 @@ TEST_F(ImageImporterImplTest, DispatcherFitMathAndDisplayImportCap) {
     renderer_->SetCreateGpuImageHook(
         [](ControllableRenderer& r, const allocation::ImageMetadata& meta, uint64_t) {
           if (meta.vmo_index == 0) {
-            zx::nanosleep(zx::deadline_after(zx::msec(6)));
+            zx::nanosleep(zx::deadline_after(zx::msec(20)));
           }
           return r.MakeTrackedImage(meta.identifier);
         });
@@ -3185,15 +3309,16 @@ TEST_F(ImageImporterImplTest, DispatcherFitMathAndDisplayImportCap) {
     }
     renderer_->SetCreateGpuImageHook(nullptr);
 
-    EXPECT_GE(ImageImporterImplTestPeer::FirstGpuImportDurationPrediction(*importer_), zx::msec(5));
-    EXPECT_LT(ImageImporterImplTestPeer::LaterGpuImportDurationPrediction(*importer_), zx::msec(1));
+    EXPECT_GE(ImageImporterImplTestPeer::FirstGpuImportDurationPrediction(*importer_),
+              zx::msec(15));
+    EXPECT_LT(ImageImporterImplTestPeer::LaterGpuImportDurationPrediction(*importer_), zx::msec(5));
 
     auto coll_b = RegisterCollection(CollectionSpec{.buffer_count = 2});
     ASSERT_TRUE(coll_b.registered_ok);
 
-    // Budget of 2 ms fits `LaterGpuImportDurationPrediction() + 250 us` (< 1.25 ms) on `coll_a`,
-    // but does not fit `FirstGpuImportDurationPrediction() + 250 us` (> 5.25 ms) on `coll_b`.
-    next_wakeup_from_now_ = zx::msec(2);
+    // Budget of 10 ms fits `LaterGpuImportDurationPrediction() + 250 us` (< 5.25 ms) on `coll_a`,
+    // but does not fit `FirstGpuImportDurationPrediction() + 250 us` (> 15.25 ms) on `coll_b`.
+    next_wakeup_from_now_ = zx::msec(10);
     auto first_b = importer_->ImportImage(
         MakeMetadata(coll_b.id, 0), ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
     RunLoopUntilIdle();
@@ -3212,6 +3337,26 @@ TEST_F(ImageImporterImplTest, DispatcherFitMathAndDisplayImportCap) {
 }
 
 TEST_F(ImageImporterImplTest, FrameWaitContentionOnWorkerAndDisplayInFlightAndFailure) {
+  zx::thread main_thread;
+  ASSERT_EQ(zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &main_thread), ZX_OK);
+  // Returns once `main_thread` has been in `expected_state` for two polls about 1 ms apart, so a
+  // brief wait elsewhere (such as in thread creation) is not mistaken for main waiting on the
+  // expected import lock/port.
+  auto wait_until_main_blocked = [&main_thread](zx_thread_state_t expected_state) {
+    const zx::time deadline = zx::deadline_after(zx::sec(2));
+    int consecutive_blocked = 0;
+    while (consecutive_blocked < 2 && zx::clock::get_monotonic() < deadline) {
+      zx_info_thread_t info{};
+      const bool blocked =
+          main_thread.get_info(ZX_INFO_THREAD, &info, sizeof(info), nullptr, nullptr) == ZX_OK &&
+          info.state == expected_state;
+      consecutive_blocked = blocked ? consecutive_blocked + 1 : 0;
+      if (consecutive_blocked < 2) {
+        zx::nanosleep(zx::deadline_after(blocked ? zx::msec(1) : zx::usec(50)));
+      }
+    }
+  };
+
   // 1. `PrepareForGpuComposition()` contends on `gpu_run_mutex_` while a worker holds the import.
   {
     ImageImporterImpl::Config gpu_cfg;
@@ -3236,27 +3381,8 @@ TEST_F(ImageImporterImplTest, FrameWaitContentionOnWorkerAndDisplayInFlightAndFa
                                       reply_holder_, nullptr);
     worker_entered.Wait();
 
-    zx::thread main_thread;
-    ASSERT_EQ(zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &main_thread), ZX_OK);
-    // Returns once `main_thread` has been blocked on a futex for two polls about 1 ms apart, so a
-    // brief futex wait elsewhere (such as in thread creation) is not mistaken for main waiting on
-    // `gpu_run_mutex_`.
-    auto wait_until_main_blocked = [&main_thread] {
-      const zx::time deadline = zx::deadline_after(zx::sec(2));
-      int consecutive_blocked = 0;
-      while (consecutive_blocked < 2 && zx::clock::get_monotonic() < deadline) {
-        zx_info_thread_t info{};
-        const bool blocked =
-            main_thread.get_info(ZX_INFO_THREAD, &info, sizeof(info), nullptr, nullptr) == ZX_OK &&
-            info.state == ZX_THREAD_STATE_BLOCKED_FUTEX;
-        consecutive_blocked = blocked ? consecutive_blocked + 1 : 0;
-        if (consecutive_blocked < 2) {
-          zx::nanosleep(zx::deadline_after(blocked ? zx::msec(1) : zx::usec(50)));
-        }
-      }
-    };
     std::thread releaser([&] {
-      wait_until_main_blocked();
+      wait_until_main_blocked(ZX_THREAD_STATE_BLOCKED_FUTEX);
       zx::nanosleep(zx::deadline_after(zx::usec(100)));
       allow_worker_finish.Signal();
     });
@@ -3292,7 +3418,7 @@ TEST_F(ImageImporterImplTest, FrameWaitContentionOnWorkerAndDisplayInFlightAndFa
         MakeMetadata(coll.id, 1), ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
     worker2_entered.Wait();
     std::thread releaser2([&] {
-      wait_until_main_blocked();
+      wait_until_main_blocked(ZX_THREAD_STATE_BLOCKED_FUTEX);
       zx::nanosleep(zx::deadline_after(zx::usec(100)));
       allow_worker2_finish.Signal();
     });
@@ -3336,6 +3462,7 @@ TEST_F(ImageImporterImplTest, FrameWaitContentionOnWorkerAndDisplayInFlightAndFa
     ASSERT_EQ(inflight_img->display_state(), ImportState::kImporting);
 
     std::thread ok_releaser([&] {
+      wait_until_main_blocked(ZX_THREAD_STATE_BLOCKED_PORT);
       zx::nanosleep(zx::deadline_after(zx::usec(200)));
       allow_disp.Signal();
     });
@@ -3381,6 +3508,7 @@ TEST_F(ImageImporterImplTest, FrameWaitContentionOnWorkerAndDisplayInFlightAndFa
 
     std::thread fail_releaser([&] {
       fail_entered.Wait();
+      wait_until_main_blocked(ZX_THREAD_STATE_BLOCKED_PORT);
       zx::nanosleep(zx::deadline_after(zx::usec(200)));
       allow_fail.Signal();
     });
@@ -4125,8 +4253,381 @@ TEST_F(ImageImporterImplTest, ReleaseQueuedClass3ImagePrunesQueueWithoutLaterImp
   EXPECT_TRUE(weak_img.expired());
 }
 
-TEST_F(ImageImporterImplTest, SteadySceneTakesNoQueueMutexOnMain) {
+TEST_F(ImageImporterImplTest, SteadySceneTakesNoImporterMutexesOnMain) {
   ImageImporterImpl::Config cfg;
+  cfg.never_shown_imports = NeverShownImports::kWhenIdle;
+  cfg.idle_after = zx::msec(50);
+  CreateImporter(cfg);
+
+  auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 1});
+  auto gpu_coll =
+      RegisterCollection(CollectionSpec{.display_branch_succeeds = false, .buffer_count = 1});
+  ASSERT_TRUE(disp_coll.registered_ok);
+  ASSERT_TRUE(gpu_coll.registered_ok);
+
+  auto disp_img = importer_->ImportImage(
+      MakeMetadata(disp_coll.id, 0), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  auto gpu_img = importer_->ImportImage(
+      MakeMetadata(gpu_coll.id, 0), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  ImportedImage* init_arr[] = {disp_img.get(), gpu_img.get()};
+  zx::event ev = importer_->SignalWhenReady(init_arr);
+  if (ev.is_valid()) {
+    RunLoopUntil([&] {
+      return ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr) == ZX_OK;
+    });
+  }
+  RunLoopUntilIdle();
+  ASSERT_EQ(disp_img->display_state(), ImportState::kReady);
+  ASSERT_EQ(disp_img->gpu_state(), ImportState::kReady);
+  ASSERT_EQ(gpu_img->display_state(), ImportState::kUnsupported);
+  ASSERT_EQ(gpu_img->gpu_state(), ImportState::kReady);
+
+  libsync::Completion helper_locked;
+  libsync::Completion main_done;
+  std::atomic<bool> timed_out{false};
+  std::thread helper([&] {
+    auto coll_lock = ImageImporterImplTestPeer::LockCollectionsMutex(*importer_);
+    auto qlock = ImageImporterImplTestPeer::LockQueueMutex(*importer_);
+    auto plock = ImageImporterImplTestPeer::LockPendingSignalMutex(*importer_);
+    auto glock = ImageImporterImplTestPeer::LockMainDispatcherGateMutex(*importer_);
+    helper_locked.Signal();
+    if (main_done.Wait(zx::sec(5)) != ZX_OK) {
+      timed_out.store(true, std::memory_order_relaxed);
+    }
+  });
+  helper_locked.Wait();
+
+  // Direct-to-display steady cycle (including `PrepareForGpuComposition()`).
+  ImportedImage* disp_arr[] = {disp_img.get()};
+  EXPECT_FALSE(importer_->SignalWhenReady(disp_arr).is_valid());
+  importer_->BeginFrame();
+  EXPECT_EQ(importer_->CheckDisplayStates(disp_arr), FrameOutcome::kDirect);
+  EXPECT_EQ(importer_->PrepareForDirectToDisplay(disp_arr), FrameOutcome::kDirect);
+  importer_->PrepareForGpuComposition(disp_arr);
+  const zx::time frame_now = async::Now(dispatcher());
+  importer_->OnFrameCommitted(FrameReport{
+      .outcome = FrameOutcome::kDirect,
+      .images = disp_arr,
+      .config_stamp = display::WireConfigStamp{10},
+      .target_presentation_time = frame_now + zx::msec(8),
+      .vsync_interval = zx::msec(8),
+  });
+  importer_->OnVsync(display::WireConfigStamp{10}, frame_now + zx::sec(1));
+  importer_->OnCpuWorkDone();
+  RunLoopUntilIdle();
+
+  // Steady GPU-only scene across repeated `OnFrameCommitted()` -> `SignalWhenReady()` cycles must
+  // also take none of the importer's mutexes when `queued_jobs_ == 0`.
+  ImportedImage* gpu_arr[] = {gpu_img.get()};
+  for (uint64_t stamp = 11; stamp <= 13; ++stamp) {
+    EXPECT_FALSE(importer_->SignalWhenReady(gpu_arr).is_valid());
+    importer_->BeginFrame();
+    EXPECT_EQ(importer_->CheckDisplayStates(gpu_arr), FrameOutcome::kGpuOnlyImage);
+    importer_->PrepareForGpuComposition(gpu_arr);
+    importer_->OnFrameCommitted(FrameReport{
+        .outcome = FrameOutcome::kGpuOnlyImage,
+        .images = gpu_arr,
+        .config_stamp = display::WireConfigStamp{stamp},
+        .target_presentation_time = frame_now + zx::msec(8),
+        .vsync_interval = zx::msec(8),
+    });
+    importer_->OnVsync(display::WireConfigStamp{stamp}, frame_now + zx::msec(16));
+    importer_->OnCpuWorkDone();
+    RunLoopUntilIdle();
+  }
+
+  main_done.Signal();
+  helper.join();
+  EXPECT_FALSE(timed_out.load(std::memory_order_relaxed));
+}
+
+TEST_F(ImageImporterImplTest,
+       PrepareForGpuCompositionRunsUnclaimedQueuedJobInlineAndReportsFailure) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = false;
+  cfg.never_shown_imports = NeverShownImports::kNever;
+  CreateImporter(cfg);
+
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
+  ASSERT_TRUE(coll.registered_ok);
+
+  // 1. Unclaimed `kQueued` image runs inline on main without pumping the loop.
+  auto ok_img = importer_->ImportImage(MakeMetadata(coll.id, 0), ImageReadinessPolicy::kOptimistic,
+                                       reply_holder_, nullptr);
+  ASSERT_EQ(ok_img->gpu_state(), ImportState::kQueued);
+
+  importer_->BeginFrame();
+  ImportedImage* ok_arr[] = {ok_img.get()};
+  importer_->PrepareForGpuComposition(ok_arr);
+  EXPECT_EQ(ok_img->gpu_state(), ImportState::kReady);
+  EXPECT_NE(ok_img->gpu_image(), nullptr);
+  EXPECT_GT(ImageImporterImplTestPeer::CurrentFrameGpuWait(*importer_), zx::duration{0});
+  {
+    const auto root = ReadInspectRoot();
+    const auto* node = root.GetByPath({"image_import"});
+    ASSERT_NE(node, nullptr);
+    EXPECT_GT(GetInspectUint(*node, "prepare_for_gpu_composition_ns"), 0u);
+    EXPECT_EQ(GetInspectHistogramCount(*node, "image_wait_gpu_us"), 1u);
+  }
+
+  // 2. Inline `CreateGpuImage()` failure marks `kFailed` and posts `on_failure(kGpuImportFailed)`.
+  renderer_->SetCreateGpuImageHook(
+      [](ControllableRenderer&, const allocation::ImageMetadata&, uint64_t) {
+        return fit::error(ImportImageError::kGpuImportFailed);
+      });
+  std::optional<ImportImageError> err;
+  auto fail_img = importer_->ImportImage(
+      MakeMetadata(coll.id, 1), ImageReadinessPolicy::kOptimistic, reply_holder_,
+      [&](allocation::GlobalImageId, ImportImageError e) { err = e; });
+  ASSERT_EQ(fail_img->gpu_state(), ImportState::kQueued);
+
+  ImportedImage* fail_arr[] = {fail_img.get()};
+  importer_->PrepareForGpuComposition(fail_arr);
+  EXPECT_EQ(fail_img->gpu_state(), ImportState::kFailed);
+  EXPECT_EQ(fail_img->gpu_error(), ImportImageError::kGpuImportFailed);
+  RunLoopUntil([&] { return err.has_value(); });
+  EXPECT_EQ(*err, ImportImageError::kGpuImportFailed);
+  renderer_->SetCreateGpuImageHook(nullptr);
+}
+
+TEST_F(ImageImporterImplTest, SignalWhenReadyMultiImageMultiWaiterEmptyAndCleanUpDrain) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = false;
+  cfg.worker_pool_size = 1;
+  cfg.never_shown_imports = NeverShownImports::kNever;
+  CreateImporter(cfg);
+
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 4});
+  ASSERT_TRUE(coll.registered_ok);
+
+  // 1. Empty and null-only spans return an invalid event.
+  EXPECT_FALSE(importer_->SignalWhenReady({}).is_valid());
+  ImportedImage* null_only[] = {nullptr};
+  EXPECT_FALSE(importer_->SignalWhenReady(null_only).is_valid());
+
+  // 2. Multi-image `SignalWhenReady({img_a, img_b})` waits for BOTH images (`countdown == 2`),
+  // and two separate `SignalWhenReady()` calls on one image both signal.
+  libsync::Completion a_entered;
+  libsync::Completion allow_a;
+  libsync::Completion b_entered;
+  libsync::Completion allow_b;
+  renderer_->SetCreateGpuImageHook(
+      [&](ControllableRenderer& r, const allocation::ImageMetadata& meta, uint64_t) {
+        if (meta.vmo_index == 0) {
+          a_entered.Signal();
+          allow_a.Wait();
+        } else if (meta.vmo_index == 1) {
+          b_entered.Signal();
+          allow_b.Wait();
+        }
+        return r.MakeTrackedImage(meta.identifier);
+      });
+
+  auto img_a = importer_->ImportImage(
+      MakeMetadata(coll.id, 0), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  auto img_b = importer_->ImportImage(
+      MakeMetadata(coll.id, 1), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+
+  ImportedImage* pair_arr[] = {img_a.get(), img_b.get()};
+  zx::event pair_ev = importer_->SignalWhenReady(pair_arr);
+  ASSERT_TRUE(pair_ev.is_valid());
+
+  ImportedImage* single_b_arr[] = {img_b.get()};
+  zx::event extra_waiter_ev = importer_->SignalWhenReady(single_b_arr);
+  ASSERT_TRUE(extra_waiter_ev.is_valid());
+
+  a_entered.Wait();
+  allow_a.Signal();
+  RunLoopUntil([&] { return img_a->gpu_state() == ImportState::kReady; });
+  b_entered.Wait();
+  // `img_a` finished, but `img_b` is still importing -> neither event is signaled yet.
+  EXPECT_EQ(pair_ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_ERR_TIMED_OUT);
+  EXPECT_EQ(extra_waiter_ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_ERR_TIMED_OUT);
+
+  allow_b.Signal();
+  RunLoopUntil([&] {
+    return pair_ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr) == ZX_OK &&
+           extra_waiter_ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr) == ZX_OK;
+  });
+  renderer_->SetCreateGpuImageHook(nullptr);
+
+  // 3. Releasing an unallocated image with a pending waiter drains `pending_` in `CleanUp()`,
+  // signaling the event and allowing `~ImportedImage()` without hitting its empty-pending check.
+  auto unalloc_coll = RegisterCollection(CollectionSpec{.auto_allocate = false, .buffer_count = 1});
+  ASSERT_TRUE(unalloc_coll.registered_ok);
+
+  auto doomed = importer_->ImportImage(MakeMetadata(unalloc_coll.id, 0),
+                                       ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+  ImportedImage* doomed_arr[] = {doomed.get()};
+  zx::event doomed_ev = importer_->SignalWhenReady(doomed_arr);
+  ASSERT_TRUE(doomed_ev.is_valid());
+  EXPECT_EQ(doomed_ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_ERR_TIMED_OUT);
+
+  std::weak_ptr<ImportedImage> weak_doomed = doomed;
+  importer_->ReleaseImage(doomed);
+  doomed.reset();
+  RunLoopUntilIdle();
+  EXPECT_TRUE(weak_doomed.expired());
+  EXPECT_EQ(doomed_ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
+}
+
+TEST_F(ImageImporterImplTest, NonPredictedOptimisticGpuJobDemotedBelowWaitForImports) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = true;
+  cfg.import_kinds = ImportKinds::kConcurrent;
+  cfg.worker_pool_size = 0;
+  cfg.never_shown_imports = NeverShownImports::kNever;
+  CreateImporter(cfg);
+
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 3});
+  ASSERT_TRUE(coll.registered_ok);
+  ASSERT_FALSE(ImageImporterImplTestPeer::PredictedNextKindIsGpu(*importer_));
+
+  // Defer execution until both images are stamped.
+  next_wakeup_time_ = async::Now(dispatcher());
+  auto opt_img = importer_->ImportImage(MakeMetadata(coll.id, 0), ImageReadinessPolicy::kOptimistic,
+                                        reply_holder_, nullptr);
+  auto wait_img = importer_->ImportImage(
+      MakeMetadata(coll.id, 1), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  ImportedImage* both[] = {opt_img.get(), wait_img.get()};
+  zx::event ev = importer_->SignalWhenReady(both);
+  ASSERT_TRUE(ev.is_valid());
+  RunLoopUntilIdle();
+  ASSERT_EQ(opt_img->gpu_state(), ImportState::kQueued);
+  ASSERT_EQ(wait_img->gpu_state(), ImportState::kQueued);
+
+  // Under `PredictedNextKind() == JobKind::kDisplay`, `opt_img`'s non-predicted GPU job is
+  // demoted from Class 1 to Class 2, so `wait_img`'s Class 1 GPU job runs ahead of it even though
+  // `opt_img` has a smaller `image_id` and is `kOptimistic`.
+  renderer_->TakeCreatedImageOrder();
+  next_wakeup_time_.reset();
+  importer_->OnCpuWorkDone();
+  RunLoopUntil([&] {
+    return opt_img->gpu_state() == ImportState::kReady &&
+           wait_img->gpu_state() == ImportState::kReady;
+  });
+
+  const std::vector<uint64_t> expected_gpu_order = {wait_img->id().value(), opt_img->id().value()};
+  EXPECT_EQ(renderer_->TakeCreatedImageOrder(), expected_gpu_order);
+}
+
+TEST_F(ImageImporterImplTest, ResolvePendingEntriesGpuOnlyHintWakesDeferredGpuJob) {
+  ImageImporterImpl::Config cfg;
+  cfg.import_kinds = ImportKinds::kPredictedKindFirst;
+  cfg.worker_pool_size = 1;
+  cfg.never_shown_imports = NeverShownImports::kWhenFree;
+  CreateImporter(cfg);
+
+  auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
+  auto unalloc_gpu_coll = RegisterCollection(
+      CollectionSpec{.auto_allocate = false, .display_branch_succeeds = false, .buffer_count = 2});
+  ASSERT_TRUE(disp_coll.registered_ok);
+  ASSERT_TRUE(unalloc_gpu_coll.registered_ok);
+  ASSERT_FALSE(ImageImporterImplTestPeer::PredictedNextKindIsGpu(*importer_));
+
+  // Block idle display dispatch with a tight wakeup so a queued display job keeps GPU deferred
+  // (`gpu_jobs_deferred_ == true`) while `PredictedNextKind() == kDisplay`. Stamp `deferred_disp`
+  // into Class 2 so `gpu_opt` (Class 2) ties it in `EnqueueLocked()` and stays deferred until
+  // `OnGpuOnlyImagePresented()` flips `PredictedNextKind()` to `kGpu`.
+  next_wakeup_time_ = async::Now(dispatcher());
+  auto deferred_disp = importer_->ImportImage(
+      MakeMetadata(disp_coll.id, 0), ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+  ImportedImage* disp_frame[] = {deferred_disp.get()};
+  importer_->OnFrameCommitted(FrameReport{.outcome = FrameOutcome::kDirect, .images = disp_frame});
+  RunLoopUntilIdle();
+  ASSERT_EQ(deferred_disp->display_state(), ImportState::kQueued);
+  ASSERT_TRUE(ImageImporterImplTestPeer::GpuJobsDeferred(*importer_));
+
+  // Present a `kOptimistic` image on the unallocated `kGpuOnly` collection. Its `SignalWhenReady()`
+  // waits on allocation; when allocation completes, `ResolvePendingEntries()` drains `pending_`,
+  // latches `gpu_only_image_presented_`, and wakes the GPU worker despite `deferred_disp`.
+  auto gpu_opt = importer_->ImportImage(MakeMetadata(unalloc_gpu_coll.id, 0),
+                                        ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+  ImportedImage* opt_arr[] = {gpu_opt.get()};
+  zx::event ev = importer_->SignalWhenReady(opt_arr);
+  ASSERT_TRUE(ev.is_valid());
+  EXPECT_FALSE(ImageImporterImplTestPeer::PredictedNextKindIsGpu(*importer_));
+
+  fake_sysmem_->CompleteAllocation(unalloc_gpu_coll.sysmem_index);
+  RunLoopUntil([&] {
+    return ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr) == ZX_OK &&
+           gpu_opt->gpu_state() == ImportState::kReady;
+  });
+  EXPECT_TRUE(ImageImporterImplTestPeer::PredictedNextKindIsGpu(*importer_));
+  EXPECT_EQ(deferred_disp->display_state(), ImportState::kQueued);
+  next_wakeup_time_.reset();
+}
+
+TEST_P(ReplyThreadModeTest, PrepareForDirectToDisplayPipelinesMultipleMissingImports) {
+  ImageImporterImpl::Config cfg;
+  cfg.display_reply_thread = GetParam();
+  cfg.never_shown_imports = NeverShownImports::kNever;
+  CreateImporter(cfg);
+
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 4});
+  ASSERT_TRUE(coll.registered_ok);
+
+  // 1. Both display imports are sent before waiting for either reply: while the single-threaded
+  // coordinator handles `img0`'s `ImportImage()`, `img1` is already transitioned to `kImporting`
+  // (its FIDL request has already been pipelined onto the channel before main blocks waiting).
+  auto img0 = importer_->ImportImage(MakeMetadata(coll.id, 0), ImageReadinessPolicy::kOptimistic,
+                                     reply_holder_, nullptr);
+  auto img1 = importer_->ImportImage(MakeMetadata(coll.id, 1), ImageReadinessPolicy::kOptimistic,
+                                     reply_holder_, nullptr);
+  ASSERT_EQ(img0->display_state(), ImportState::kQueued);
+  ASSERT_EQ(img1->display_state(), ImportState::kQueued);
+
+  std::atomic<uint32_t> calls{0};
+  std::atomic<bool> saw_second_importing_during_first{false};
+  mock_coordinator_->set_import_image_fn(
+      [&](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*) {
+        if (calls.fetch_add(1) == 0) {
+          // Wait briefly if `img1` hasn't been sent yet, proving both calls are sent up front
+          // before `PrepareForDirectToDisplay()` waits for the first reply.
+          const zx::time deadline = zx::deadline_after(zx::sec(2));
+          while (img1->display_state() != ImportState::kImporting &&
+                 zx::clock::get_monotonic() < deadline) {
+            zx::nanosleep(zx::deadline_after(zx::usec(50)));
+          }
+          saw_second_importing_during_first.store(img1->display_state() == ImportState::kImporting,
+                                                  std::memory_order_relaxed);
+        }
+      });
+
+  ImportedImage* both[] = {img0.get(), img1.get()};
+  EXPECT_EQ(importer_->PrepareForDirectToDisplay(both), FrameOutcome::kDirect);
+  EXPECT_TRUE(saw_second_importing_during_first.load(std::memory_order_relaxed));
+  EXPECT_EQ(calls.load(), 2u);
+  EXPECT_EQ(img0->display_state(), ImportState::kReady);
+  EXPECT_EQ(img1->display_state(), ImportState::kReady);
+
+  // 2. Mixed success/failure across two pipelined imports returns `kDisplayImportFailed`.
+  calls.store(0);
+  mock_coordinator_->set_import_image_fn(
+      [&](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*) {
+        if (calls.fetch_add(1) == 1) {
+          mock_coordinator_->set_import_image_result(ZX_ERR_NOT_SUPPORTED);
+        }
+      });
+  auto img2 = importer_->ImportImage(MakeMetadata(coll.id, 2), ImageReadinessPolicy::kOptimistic,
+                                     reply_holder_, nullptr);
+  auto img3 = importer_->ImportImage(MakeMetadata(coll.id, 3), ImageReadinessPolicy::kOptimistic,
+                                     reply_holder_, nullptr);
+  ImportedImage* mixed[] = {img2.get(), img3.get()};
+  EXPECT_EQ(importer_->PrepareForDirectToDisplay(mixed), FrameOutcome::kDisplayImportFailed);
+  EXPECT_EQ(img2->display_state(), ImportState::kReady);
+  EXPECT_EQ(img3->display_state(), ImportState::kFailed);
+
+  mock_coordinator_->set_import_image_fn(nullptr);
+  mock_coordinator_->set_import_image_result(ZX_OK);
+}
+
+TEST_F(ImageImporterImplTest, NeverShownWhenIdleDefersDisplayJobsUntilVsyncIdle) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = true;
   cfg.never_shown_imports = NeverShownImports::kWhenIdle;
   cfg.idle_after = zx::msec(50);
   CreateImporter(cfg);
@@ -4136,48 +4637,397 @@ TEST_F(ImageImporterImplTest, SteadySceneTakesNoQueueMutexOnMain) {
 
   auto img = importer_->ImportImage(MakeMetadata(coll.id, 0), ImageReadinessPolicy::kWaitForImports,
                                     reply_holder_, nullptr);
-  ImportedImage* arr[] = {img.get()};
-  zx::event ev = importer_->SignalWhenReady(arr);
-  if (ev.is_valid()) {
-    RunLoopUntil([&] {
-      return ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr) == ZX_OK;
-    });
-  }
   RunLoopUntilIdle();
-  ASSERT_EQ(img->display_state(), ImportState::kReady);
-  ASSERT_EQ(img->gpu_state(), ImportState::kReady);
+  EXPECT_EQ(img->display_state(), ImportState::kQueued);
 
-  libsync::Completion helper_locked;
-  libsync::Completion main_done;
-  std::atomic<bool> timed_out{false};
-  std::thread helper([&] {
-    auto qlock = ImageImporterImplTestPeer::LockQueueMutex(*importer_);
-    helper_locked.Signal();
-    if (main_done.Wait(zx::sec(5)) != ZX_OK) {
-      timed_out.store(true, std::memory_order_relaxed);
+  // A vsync before `idle_after` elapses does not start the never-shown display job.
+  const zx::time now = async::Now(dispatcher());
+  importer_->OnVsync(display::WireConfigStamp{1}, now + zx::msec(10));
+  RunLoopUntilIdle();
+  EXPECT_EQ(img->display_state(), ImportState::kQueued);
+
+  // A vsync at or past `idle_after` marks Scenic idle and runs the Class 3 display import.
+  importer_->OnVsync(display::WireConfigStamp{2}, now + zx::msec(60));
+  RunLoopUntil([&] { return img->display_state() == ImportState::kReady; });
+}
+
+TEST_F(ImageImporterImplTest, CleanUpOfHigherPriorityGpuJobSchedulesWaitingDisplayJob) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = true;
+  cfg.import_kinds = ImportKinds::kPredictedKindFirst;
+  cfg.worker_pool_size = 0;
+  cfg.never_shown_imports = NeverShownImports::kNever;
+  CreateImporter(cfg);
+
+  auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
+  ASSERT_TRUE(disp_coll.registered_ok);
+  ASSERT_FALSE(ImageImporterImplTestPeer::PredictedNextKindIsGpu(*importer_));
+
+  // Give `disp_img` a Class 2 stamp (committed without deferral) so Class 1 `high_gpu` outranks
+  // it, while once `high_gpu` is released `disp_img`'s display job beats its own GPU job on the
+  // Class 2 tie (`PredictedNextKind() == JobKind::kDisplay`).
+  auto disp_img = importer_->ImportImage(MakeMetadata(disp_coll.id, 0),
+                                         ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+  ImportedImage* frame_arr[] = {disp_img.get()};
+  importer_->OnFrameCommitted(FrameReport{.outcome = FrameOutcome::kDirect, .images = frame_arr});
+
+  // `high_gpu` is on a display-capable collection whose display import is already `kReady`, so it
+  // has only a queued GPU job and releasing it does not latch `gpu_only_image_presented_`.
+  auto high_gpu = importer_->ImportImage(
+      MakeMetadata(disp_coll.id, 1), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  ImportedImage* high_gpu_arr[] = {high_gpu.get()};
+  ASSERT_EQ(importer_->PrepareForDirectToDisplay(high_gpu_arr), FrameOutcome::kDirect);
+  ASSERT_EQ(high_gpu->display_state(), ImportState::kReady);
+  ASSERT_EQ(high_gpu->gpu_state(), ImportState::kQueued);
+
+  // Seed a large first-GPU duration so `high_gpu` (10 s predicted) does not fit before the 5 s
+  // wakeup, while `disp_img`'s display import (3 ms seed) fits immediately once `high_gpu` is
+  // released.
+  ImageImporterImplTestPeer::SeedFirstGpuImportDurationForTest(*importer_, zx::sec(10));
+  next_wakeup_time_ = async::Now(dispatcher()) + zx::sec(5);
+
+  zx::event ev = importer_->SignalWhenReady(high_gpu_arr);
+  ASSERT_TRUE(ev.is_valid());
+  RunLoopUntilIdle();
+  // Class 1 `high_gpu` blocks Class 2 `disp_img`, and `high_gpu` itself is deferred by the wakeup.
+  ASSERT_EQ(disp_img->display_state(), ImportState::kQueued);
+  ASSERT_EQ(high_gpu->gpu_state(), ImportState::kQueued);
+
+  // Releasing `high_gpu` drains its waiter and must schedule `RunDispatcher()` from `CleanUp()` so
+  // `disp_img`'s display import runs immediately without waiting 5 seconds for
+  // `wakeup_retry_task_`.
+  importer_->ReleaseImage(high_gpu);
+  high_gpu.reset();
+  RunLoopUntil([&] { return disp_img->display_state() == ImportState::kReady; });
+  EXPECT_EQ(ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
+  EXPECT_LT(async::Now(dispatcher()), *next_wakeup_time_);
+  next_wakeup_time_.reset();
+}
+
+TEST_F(ImageImporterImplTest, SignalWhenReadyRacingCollectionAllocationDoesNotHang) {
+  for (const NeverShownImports mode : {NeverShownImports::kWhenIdle, NeverShownImports::kNever}) {
+    SCOPED_TRACE(::testing::Message() << "never_shown_imports=" << static_cast<int>(mode));
+    ImageImporterImpl::Config cfg;
+    cfg.enable_direct_to_display = false;
+    cfg.worker_pool_size = 1;
+    cfg.never_shown_imports = mode;
+    cfg.idle_after = zx::sec(60);
+    CreateImporter(cfg);
+
+    // Run several iterations racing a session thread's `SignalWhenReady()` against main's
+    // `MaybeFinishCollectionAllocation()` so `kWaitForImports` never hangs without idle.
+    for (int iter = 0; iter < 16; ++iter) {
+      auto coll = RegisterCollection(CollectionSpec{.auto_allocate = false, .buffer_count = 1});
+      ASSERT_TRUE(coll.registered_ok);
+
+      auto img = importer_->ImportImage(
+          MakeMetadata(coll.id, 0), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+
+      libsync::Completion start_race;
+      zx::event ev;
+      std::thread session([&] {
+        start_race.Wait();
+        ImportedImage* arr[] = {img.get()};
+        ev = importer_->SignalWhenReady(arr);
+      });
+
+      start_race.Signal();
+      fake_sysmem_->CompleteAllocation(coll.sysmem_index);
+      RunLoopUntil([&] { return img->word().allocated; });
+      session.join();
+
+      if (ev.is_valid()) {
+        RunLoopUntil([&] {
+          return ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr) == ZX_OK;
+        });
+      }
+      EXPECT_EQ(img->gpu_state(), ImportState::kReady);
     }
-  });
-  helper_locked.Wait();
+  }
+}
 
-  EXPECT_FALSE(importer_->SignalWhenReady(arr).is_valid());
-  importer_->BeginFrame();
-  EXPECT_EQ(importer_->CheckDisplayStates(arr), FrameOutcome::kDirect);
-  EXPECT_EQ(importer_->PrepareForDirectToDisplay(arr), FrameOutcome::kDirect);
-  const zx::time frame_now = async::Now(dispatcher());
-  importer_->OnFrameCommitted(FrameReport{
-      .outcome = FrameOutcome::kDirect,
-      .images = arr,
-      .config_stamp = display::WireConfigStamp{10},
-      .target_presentation_time = frame_now + zx::msec(8),
-      .vsync_interval = zx::msec(8),
-  });
-  importer_->OnVsync(display::WireConfigStamp{10}, frame_now + zx::sec(1));
-  importer_->OnCpuWorkDone();
-  RunLoopUntilIdle();
+TEST_F(ImageImporterImplTest, OffMainReleaseAndSignalAfterStopAndMainLoopDestruction) {
+  std::shared_ptr<ImageImporterImpl> local_importer;
+  std::shared_ptr<ImportedImage> held_img;
+  {
+    auto local_reply_loop = std::make_unique<async::Loop>(&kAsyncLoopConfigNoAttachToCurrentThread);
+    auto local_renderer = std::make_shared<ControllableRenderer>();
 
-  main_done.Signal();
-  helper.join();
-  EXPECT_FALSE(timed_out.load(std::memory_order_relaxed));
+    main_setter_.reset();
+    std::thread isolated_main([&] {
+      async::Loop local_main_loop(&kAsyncLoopConfigAttachToCurrentThread);
+      utils::ScopedThreadDispatcherSetter setter(local_main_loop.dispatcher(),
+                                                 local_main_loop.dispatcher());
+      fidl::WireClient<fuchsia_sysmem2::Allocator> local_sysmem_allocator =
+          fake_sysmem_->ConnectAllocator(local_main_loop.dispatcher());
+      ImageImporterImpl::Config cfg;
+      cfg.enable_direct_to_display = false;
+      cfg.never_shown_imports = NeverShownImports::kNever;
+      local_importer = ImageImporterImpl::New(
+          cfg, local_main_loop.dispatcher(), /*coordinator=*/nullptr, *local_reply_loop,
+          local_renderer, []() -> std::optional<zx::time> { return std::nullopt; }, inspect::Node(),
+          "");
+
+      const auto coll_id = allocation::GenerateUniqueBufferCollectionId();
+      auto [sysmem_idx, token] = fake_sysmem_->CreateRootToken(CollectionSpec{.buffer_count = 1});
+      std::optional<bool> ok;
+      async::Executor exec(local_main_loop.dispatcher());
+      exec.schedule_task(local_importer
+                             ->ImportBufferCollection(
+                                 coll_id, local_sysmem_allocator, std::move(token),
+                                 allocation::BufferCollectionUsage::kClientImage, std::nullopt)
+                             .then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
+      while (!ok.has_value()) {
+        local_main_loop.RunUntilIdle();
+      }
+      while (fake_sysmem_->GetStats(sysmem_idx).root_releases != 1u) {
+        local_main_loop.RunUntilIdle();
+      }
+
+      held_img = local_importer->ImportImage(
+          MakeMetadata(coll_id, 0), ImageReadinessPolicy::kWaitForImports, nullptr, nullptr);
+      local_importer->StopOnMain();
+      local_sysmem_allocator = {};
+      local_main_loop.Shutdown();
+    });
+    isolated_main.join();
+    // `local_main_loop` is now destroyed while `local_importer` and `held_img` remain alive.
+    local_reply_loop->Shutdown();
+    local_reply_loop.reset();
+    main_setter_.emplace(dispatcher(), dispatcher());
+  }
+
+  // Calling `SignalWhenReady()` and `ReleaseImage()` from an off-main thread after `StopOnMain()`
+  // and main-loop destruction must not post to the destroyed dispatcher; also directly exercise
+  // `ScheduleDispatcher()` and `PostCleanUp()` against the closed `MainDispatcherGate`.
+  std::thread off_main([&] {
+    ImportedImage* arr[] = {held_img.get()};
+    EXPECT_FALSE(local_importer->SignalWhenReady(arr).is_valid());
+    local_importer->ReleaseImage(held_img);
+    ImageImporterImplTestPeer::ExerciseClosedMainDispatcherGate(*local_importer, held_img->id());
+    EXPECT_FALSE(ImageImporterImplTestPeer::DispatchPosted(*local_importer));
+    held_img.reset();
+    local_importer.reset();
+  });
+  off_main.join();
+}
+
+TEST_F(ImageImporterImplTest, StopOnMainReleasesRendererAndAllowsOffMainDestruction) {
+  auto local_renderer = std::make_shared<ControllableRenderer>();
+  std::weak_ptr<ControllableRenderer> weak_renderer = local_renderer;
+  auto wakeup_capture = std::make_shared<int>(42);
+  std::weak_ptr<int> weak_wakeup_capture = wakeup_capture;
+  auto local_reply_loop = std::make_unique<async::Loop>(&kAsyncLoopConfigNoAttachToCurrentThread);
+
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = false;
+  auto local_importer = ImageImporterImpl::New(
+      cfg, dispatcher(), /*coordinator=*/nullptr, *local_reply_loop, std::move(local_renderer),
+      [cap = std::move(wakeup_capture)]() -> std::optional<zx::time> {
+        (void)cap;
+        return std::nullopt;
+      },
+      inspect::Node(), "");
+  std::shared_ptr<ImageImporter> session_ref = local_importer;
+
+  EXPECT_FALSE(weak_renderer.expired());
+  EXPECT_FALSE(weak_wakeup_capture.expired());
+  local_importer->StopOnMain();
+  // `StopOnMain()` drops `renderer_` and `next_wakeup_` immediately even while a session still
+  // holds `ImageImporter`.
+  EXPECT_TRUE(weak_renderer.expired());
+  EXPECT_TRUE(weak_wakeup_capture.expired());
+
+  local_importer.reset();
+  std::thread session_thread([ref = std::move(session_ref)]() mutable { ref.reset(); });
+  session_thread.join();
+  local_reply_loop->Shutdown();
+}
+
+TEST_F(ImageImporterImplTest, StopOnMainReapsUnsampledGpuImageOutsideQueueMutex) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = false;
+  cfg.worker_pool_size = 1;
+  cfg.never_shown_imports = NeverShownImports::kWhenFree;
+  CreateImporter(cfg);
+
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
+  ASSERT_TRUE(coll.registered_ok);
+
+  class QueueMutexProbeGpuImage : public ImportedImage::GpuImage {
+   public:
+    QueueMutexProbeGpuImage(ImageImporterImpl* importer, std::atomic<bool>* destroyed,
+                            std::atomic<bool>* destroyed_on_main,
+                            std::atomic<bool>* queue_mutex_unlocked)
+        : importer_(importer),
+          destroyed_(destroyed),
+          destroyed_on_main_(destroyed_on_main),
+          queue_mutex_unlocked_(queue_mutex_unlocked) {}
+    ~QueueMutexProbeGpuImage() override {
+      auto lock = ImageImporterImplTestPeer::TryLockQueueMutex(*importer_);
+      queue_mutex_unlocked_->store(lock.owns_lock(), std::memory_order_relaxed);
+      destroyed_on_main_->store(utils::IsOnMainThread(), std::memory_order_relaxed);
+      destroyed_->store(true, std::memory_order_relaxed);
+    }
+
+   private:
+    ImageImporterImpl* importer_;
+    std::atomic<bool>* destroyed_;
+    std::atomic<bool>* destroyed_on_main_;
+    std::atomic<bool>* queue_mutex_unlocked_;
+  };
+
+  std::atomic<bool> probe_destroyed{false};
+  std::atomic<bool> destroyed_on_main{false};
+  std::atomic<bool> queue_mutex_unlocked{false};
+  libsync::Completion blocker_entered;
+  libsync::Completion release_blocker;
+  std::atomic<uint32_t> create_calls{0};
+  renderer_->SetCreateGpuImageHook(
+      [&](ControllableRenderer& r, const allocation::ImageMetadata& meta,
+          uint64_t) -> fit::result<ImportImageError, std::unique_ptr<ImportedImage::GpuImage>> {
+        if (create_calls.fetch_add(1) == 0) {
+          return fit::ok(std::make_unique<QueueMutexProbeGpuImage>(
+              importer_.get(), &probe_destroyed, &destroyed_on_main, &queue_mutex_unlocked));
+        }
+        blocker_entered.Signal();
+        release_blocker.Wait();
+        return r.MakeTrackedImage(meta.identifier);
+      });
+
+  // Import `probe_img` so it has an unsampled `QueueMutexProbeGpuImage`, then occupy the sole
+  // worker with `blocker_img` so releasing `probe_img` leaves its slot queued in `reaper_queue_`
+  // when `StopOnMain()` runs.
+  auto probe_img = importer_->ImportImage(
+      MakeMetadata(coll.id, 0), ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+  RunLoopUntil([&] { return probe_img->gpu_state() == ImportState::kReady; });
+
+  auto blocker_img = importer_->ImportImage(
+      MakeMetadata(coll.id, 1), ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+  blocker_entered.Wait();
+
+  importer_->ReleaseImage(probe_img);
+  EXPECT_FALSE(probe_destroyed.load(std::memory_order_relaxed));
+
+  // Unblock the worker only after `StopOnMain()` sets `stopping_ = true` so the worker exits
+  // without reaping `reaper_queue_`, leaving `StopOnMain()` to destroy `probe_img`'s slot on main.
+  std::thread unblocker([&] {
+    while (!ImageImporterImplTestPeer::IsStopping(*importer_)) {
+      zx::nanosleep(zx::deadline_after(zx::usec(100)));
+    }
+    release_blocker.Signal();
+  });
+  importer_->StopOnMain();
+  unblocker.join();
+
+  EXPECT_TRUE(probe_destroyed.load(std::memory_order_relaxed));
+  EXPECT_TRUE(destroyed_on_main.load(std::memory_order_relaxed));
+  EXPECT_TRUE(queue_mutex_unlocked.load(std::memory_order_relaxed));
+  renderer_->SetCreateGpuImageHook(nullptr);
+}
+
+TEST_F(ImageImporterImplTest, InlineGpuPathArmsDisplayDeferralTimeoutAndRefreshesDeferredFlag) {
+  // 1. Dark display (`OnVsync()` never arrives) with `worker_pool_size = 0`: running a Class 1 GPU
+  // job inline unblocks a deferred Class 2 display job and arms `undisplayed_frame_deferral_`'s
+  // timeout so the display job runs once the deadline elapses.
+  {
+    ImageImporterImpl::Config cfg;
+    cfg.enable_direct_to_display = true;
+    cfg.import_kinds = ImportKinds::kPredictedKindFirst;
+    cfg.worker_pool_size = 0;
+    cfg.never_shown_imports = NeverShownImports::kWhenFree;
+    CreateImporter(cfg);
+
+    auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
+    auto gpu_coll =
+        RegisterCollection(CollectionSpec{.display_branch_succeeds = false, .buffer_count = 2});
+    ASSERT_TRUE(disp_coll.registered_ok);
+    ASSERT_TRUE(gpu_coll.registered_ok);
+
+    next_wakeup_time_ = async::Now(dispatcher());
+    auto d2 = importer_->ImportImage(MakeMetadata(disp_coll.id, 0),
+                                     ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+    auto g1 = importer_->ImportImage(MakeMetadata(gpu_coll.id, 0),
+                                     ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+    RunLoopUntilIdle();
+
+    // Commit a frame referencing `d2` (giving `d2` Class 2 stamp 1) and arming deferral with a
+    // short 20 ms deadline (and no vsync).
+    ImportedImage* frame_imgs[] = {d2.get()};
+    const zx::time now = async::Now(dispatcher());
+    importer_->OnFrameCommitted(FrameReport{
+        .outcome = FrameOutcome::kDirect,
+        .images = frame_imgs,
+        .config_stamp = display::WireConfigStamp{10},
+        .target_presentation_time = now,
+        .vsync_interval = zx::msec(20),
+    });
+
+    // Stamp `g1` into Class 1 (`kWaitForImports`), outranking Class 2 `d2`.
+    ImportedImage* g1_arr[] = {g1.get()};
+    zx::event g1_ev = importer_->SignalWhenReady(g1_arr);
+    ASSERT_TRUE(g1_ev.is_valid());
+
+    next_wakeup_time_.reset();
+    importer_->OnCpuWorkDone();
+    RunLoopUntil([&] { return g1->gpu_state() == ImportState::kReady; });
+    EXPECT_EQ(g1_ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
+    // Without calling `OnVsync()` or `OnCpuWorkDone()`, the armed timeout expires and runs `d2`.
+    RunLoopUntil([&] { return d2->display_state() == ImportState::kReady; });
+  }
+
+  // 2. After an inline GPU job runs and leaves a deferred Class 2 display job ahead of a lower-
+  // ranked Class 3 GPU job `g2`, `gpu_jobs_deferred_` is refreshed to true so releasing `d2`
+  // wakes `g2` from `CleanUp()`.
+  {
+    ImageImporterImpl::Config cfg;
+    cfg.enable_direct_to_display = true;
+    cfg.import_kinds = ImportKinds::kPredictedKindFirst;
+    cfg.worker_pool_size = 0;
+    cfg.never_shown_imports = NeverShownImports::kWhenFree;
+    CreateImporter(cfg);
+
+    auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
+    auto gpu_coll =
+        RegisterCollection(CollectionSpec{.display_branch_succeeds = false, .buffer_count = 2});
+    ASSERT_TRUE(disp_coll.registered_ok);
+    ASSERT_TRUE(gpu_coll.registered_ok);
+
+    next_wakeup_time_ = async::Now(dispatcher());
+    auto d2 = importer_->ImportImage(MakeMetadata(disp_coll.id, 0),
+                                     ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+    auto g1 = importer_->ImportImage(MakeMetadata(gpu_coll.id, 0),
+                                     ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+    auto g2 = importer_->ImportImage(MakeMetadata(gpu_coll.id, 1),
+                                     ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+    RunLoopUntilIdle();
+
+    ImportedImage* frame_imgs[] = {d2.get()};
+    const zx::time now = async::Now(dispatcher());
+    importer_->OnFrameCommitted(FrameReport{
+        .outcome = FrameOutcome::kDirect,
+        .images = frame_imgs,
+        .config_stamp = display::WireConfigStamp{10},
+        .target_presentation_time = now,
+        .vsync_interval = zx::sec(30),
+    });
+
+    ImportedImage* g1_arr[] = {g1.get()};
+    (void)importer_->SignalWhenReady(g1_arr);
+
+    next_wakeup_time_.reset();
+    importer_->OnCpuWorkDone();
+    RunLoopUntil([&] { return g1->gpu_state() == ImportState::kReady; });
+    RunLoopUntilIdle();
+
+    EXPECT_EQ(d2->display_state(), ImportState::kQueued);
+    EXPECT_EQ(g2->gpu_state(), ImportState::kQueued);
+    EXPECT_TRUE(ImageImporterImplTestPeer::GpuJobsDeferred(*importer_));
+
+    importer_->ReleaseImage(d2);
+    d2.reset();
+    RunLoopUntil([&] { return g2->gpu_state() == ImportState::kReady; });
+  }
 }
 
 }  // namespace

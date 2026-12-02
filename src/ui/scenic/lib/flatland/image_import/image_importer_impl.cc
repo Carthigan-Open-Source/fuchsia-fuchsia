@@ -39,6 +39,10 @@ namespace {
 // wakeup, task scheduling, and presentation dispatch overhead.
 constexpr zx::duration kWakeupSafetyMargin = zx::usec(250);
 
+// Minimum backoff when retrying a job deferred by `next_wakeup_()` so a wakeup already at or
+// before `now` cannot spin the main loop tightly.
+constexpr zx::duration kMinWakeupRetryDelay = zx::msec(1);
+
 // High-bit prefix XORed with `GlobalImageId` so per-image trace flows never
 // collide with frame numbers or small integer counters (DESIGN.md#metrics).
 constexpr uint64_t kImageTraceFlowOffset = 0x494d470000000000ull;
@@ -427,9 +431,11 @@ ImageImporterImpl::ImageImporterImpl(Config config, async_dispatcher_t* main_dis
       reply_loop_(reply_loop),
       watch_state_(std::make_shared<ChannelWatchState>()),
       last_frame_time_(async::Now(main_dispatcher)),
+      main_dispatcher_gate_(std::make_shared<MainDispatcherGate>(main_dispatcher)),
       inspect_node_(std::move(inspect_node)) {
   FX_CHECK(utils::IsOnMainThread());
   FX_CHECK(main_dispatcher_ != nullptr);
+  FX_CHECK(reply_loop_.dispatcher() != main_dispatcher_);
   FX_CHECK(renderer_ != nullptr);
   FX_CHECK(next_wakeup_ != nullptr);
   FX_CHECK(config_.display_import_cap >= 1);
@@ -455,8 +461,6 @@ ImageImporterImpl::ImageImporterImpl(Config config, async_dispatcher_t* main_dis
   }
 
   wakeup_retry_task_.set_handler([this] { ScheduleDispatcher(); });
-  main_dispatcher_gate_ = std::make_shared<MainDispatcherGate>();
-  main_dispatcher_gate_->dispatcher = main_dispatcher_;
 
   if (!config_.display_reply_thread && coordinator_) {
     coordinator_->SetOnFidlErrorCallback(
@@ -490,7 +494,6 @@ ImageImporterImpl::ImageImporterImpl(Config config, async_dispatcher_t* main_dis
 }
 
 ImageImporterImpl::~ImageImporterImpl() {
-  FX_CHECK(utils::IsOnMainThread());
   FX_CHECK(stopped_) << "ImageImporterImpl::StopOnMain() must run before destruction";
 }
 
@@ -641,9 +644,13 @@ void ImageImporterImpl::StopOnMain() {
   }
   gpu_workers_.clear();
   {
-    // Destroy anything the workers did not reap before they stopped.
-    std::scoped_lock lock(queue_mutex_);
-    reaper_queue_.clear();
+    // Destroy anything the workers did not reap before they stopped, outside `queue_mutex_`
+    // so `vkDestroyImage()` never runs under an importer lock (DESIGN.md#no-blocking-under-locks).
+    std::vector<std::unique_ptr<ImportedImage::GpuImage>> to_reap;
+    {
+      std::scoped_lock lock(queue_mutex_);
+      to_reap.swap(reaper_queue_);
+    }
   }
 
   // Drain any in-flight display imports so no coordinator callback can touch an
@@ -713,6 +720,8 @@ void ImageImporterImpl::StopOnMain() {
     coordinator_->SetOnFidlErrorCallback(nullptr);
     coordinator_.reset();
   }
+  renderer_.reset();
+  next_wakeup_ = nullptr;
   stopped_ = true;
 }
 
@@ -799,14 +808,11 @@ void ImageImporterImpl::FinishCoordinatorCollectionImportOnMain(
       wire_collection_id, usage,
       [weak_this = weak_from_this(), gate = main_dispatcher_gate_,
        collection_id](zx::result<> constraints_res) {
-        std::scoped_lock lock(gate->mutex);
-        if (gate->dispatcher != nullptr) {
-          async::PostTask(gate->dispatcher, [weak_this, collection_id, constraints_res]() {
-            if (auto inner = weak_this.lock()) {
-              inner->FinishCollectionRegistrationOnMain(collection_id, constraints_res.is_ok());
-            }
-          });
-        }
+        gate->Post([weak_this, collection_id, constraints_res]() {
+          if (auto inner = weak_this.lock()) {
+            inner->FinishCollectionRegistrationOnMain(collection_id, constraints_res.is_ok());
+          }
+        });
       });
 }
 
@@ -907,16 +913,12 @@ fpromise::promise<> ImageImporterImpl::ImportBufferCollection(
       wire_collection_id, std::move(participants->display_token),
       [weak_this = weak_from_this(), gate = main_dispatcher_gate_, collection_id,
        wire_collection_id](zx::result<> import_res) {
-        std::scoped_lock lock(gate->mutex);
-        if (gate->dispatcher != nullptr) {
-          async::PostTask(gate->dispatcher,
-                          [weak_this, collection_id, wire_collection_id, import_res]() {
-                            if (auto self = weak_this.lock()) {
-                              self->FinishCoordinatorCollectionImportOnMain(
-                                  collection_id, wire_collection_id, import_res);
-                            }
-                          });
-        }
+        gate->Post([weak_this, collection_id, wire_collection_id, import_res]() {
+          if (auto self = weak_this.lock()) {
+            self->FinishCoordinatorCollectionImportOnMain(collection_id, wire_collection_id,
+                                                          import_res);
+          }
+        });
       });
 
   auto gpu_res = renderer_->CreateGpuCollection(collection_id, std::move(*gpu_token));
@@ -1181,31 +1183,23 @@ void ImageImporterImpl::WakeGpuRunner() {
   }
 }
 
-bool ImageImporterImpl::SignalPendingEntriesLocked(ImportedImage& image, zx::time now) {
-  const ImportState disp = image.display_state();
-  const bool image_is_gpu_only = disp == ImportState::kUnsupported || disp == ImportState::kFailed;
-  bool newly_hinted = false;
-  for (auto& entry : image.pending_) {
-    FX_CHECK(entry.signal->countdown > 0);
-    if (image_is_gpu_only) {
-      entry.signal->names_gpu_only = true;
-    }
-    if (--entry.signal->countdown == 0) {
-      const uint64_t delay_us = ToMicrosClamped(now - entry.signal->created_at);
-      if (entry.signal->has_wait_for_imports) {
-        inspect_present_delay_wait_for_imports_us_.Insert(delay_us);
-      } else {
-        inspect_present_delay_optimistic_us_.Insert(delay_us);
-      }
-      if (entry.signal->names_gpu_only && config_.enable_direct_to_display &&
-          !present_named_gpu_only_.exchange(true, std::memory_order_relaxed)) {
-        newly_hinted = true;
-      }
-      entry.signal->event.signal(0, ZX_EVENT_SIGNALED);
-    }
+void ImageImporterImpl::OnGpuOnlyImagePresented() {
+  if (stopping_.load(std::memory_order_relaxed) ||
+      queued_jobs_.load(std::memory_order_seq_cst) == 0) {
+    return;
   }
-  image.pending_.clear();
-  return newly_hinted;
+  bool wake_gpu = false;
+  {
+    std::scoped_lock lock(queue_mutex_);
+    // Latching `gpu_only_image_presented_` can only make GPU more eligible, so
+    // skip scanning queues if GPU jobs are not currently deferred.
+    wake_gpu = gpu_jobs_deferred_ && RefreshGpuCanStartLocked();
+  }
+  if (wake_gpu) {
+    WakeGpuRunner();
+  } else {
+    ScheduleDispatcher();
+  }
 }
 
 void ImageImporterImpl::MaybeFinishCollectionAllocation(
@@ -1270,6 +1264,10 @@ void ImageImporterImpl::MaybeFinishCollectionAllocation(
 
   bool wake_gpu = false;
   if (!to_enqueue.empty()) {
+    // Store-load barrier paired with `SignalWhenReady()`'s `seq_cst` fence after storing
+    // `frame_stamp_`: ensures either `EnqueueLocked()` sees a concurrent stamp or
+    // `SignalWhenReady()` sees `kQueued` from `MarkImageAllocated()`.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     std::scoped_lock lock(queue_mutex_);
     wake_gpu = EnqueueLocked(to_enqueue);
   }
@@ -1300,8 +1298,8 @@ std::shared_ptr<ImportedImage> ImageImporterImpl::ImportImage(
   TRACE_DURATION("gfx", "ImageImporterImpl::ImportImage", "image_id", assigned.identifier.value(),
                  "collection_id", assigned.collection_id);
 
-  auto image = std::make_shared<ImportedImage>(assigned, policy, std::move(reply_dispatcher),
-                                               std::move(on_failure));
+  auto image =
+      std::make_shared<ImportedImage>(assigned, policy, reply_dispatcher, std::move(on_failure));
 
   bool allocated = false;
   bool display_capable = false;
@@ -1401,7 +1399,7 @@ std::shared_ptr<ImportedImage> ImageImporterImpl::ImportImage(
     // Avoid waking main on session `ImportImage()` calls during active frames
     // under `kWhenIdle`; only schedule main immediately when stamp-0 jobs are
     // already eligible (`kWhenFree`, or `idle_` set).
-    if (!stopping_.load(std::memory_order_relaxed) && NeverShownEligibleLocked()) {
+    if (NeverShownEligibleLocked()) {
       schedule_main = (display_capable && CanStartKindNextLocked(JobKind::kDisplay)) ||
                       (config_.worker_pool_size == 0 && !gpu_jobs_deferred_);
     }
@@ -1463,46 +1461,52 @@ zx::event ImageImporterImpl::SignalWhenReady(std::span<ImportedImage* const> ima
     return {};
   }
 
-  const uint64_t next_stamp =
-      (frames_composed_.load(std::memory_order_relaxed) + 1) | ImportedImage::kNamedByPresent;
-
+  uint64_t next_stamp = 0;
   bool any_gpu_only = false;
+  bool any_non_terminal = false;
   bool any_queued = false;
   bool all_satisfied = true;
 
   for (ImportedImage* img : unique) {
     const ImportWord w = img->word();
-    const bool already_terminal =
-        IsTerminalImportState(w.gpu) &&
-        (!config_.enable_direct_to_display || IsTerminalImportState(w.display));
-    if (!already_terminal) {
-      img->frame_stamp_.store(next_stamp, std::memory_order_relaxed);
+    if (IsTerminalImportState(w.gpu) && IsTerminalImportState(w.display)) {
+      if (w.display == ImportState::kUnsupported || w.display == ImportState::kFailed) {
+        any_gpu_only = true;
+      }
+      continue;
     }
-    if (w.display == ImportState::kUnsupported || w.display == ImportState::kFailed) {
-      any_gpu_only = true;
+    if (next_stamp == 0) {
+      // Load lazily so steady-state presents (all images terminal) skip touching
+      // the Group 1 cache line (`frames_composed_`).
+      next_stamp =
+          (frames_composed_.load(std::memory_order_relaxed) + 1) | ImportedImage::kNamedByPresent;
     }
-    if (w.display == ImportState::kQueued || w.gpu == ImportState::kQueued) {
-      any_queued = true;
-    }
-    if (!SatisfiesReadiness(w, img->policy())) {
-      all_satisfied = false;
+    img->frame_stamp_.store(next_stamp, std::memory_order_relaxed);
+    any_non_terminal = true;
+  }
+
+  if (any_non_terminal) {
+    // Store-load barrier paired with `MaybeFinishCollectionAllocation()`'s `seq_cst` fence after
+    // `MarkImageAllocated()`: either `EnqueueLocked()` observes `frame_stamp_ != 0`, or the
+    // re-read below observes `kQueued` and wakes workers / the dispatcher.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (ImportedImage* img : unique) {
+      const ImportWord w = img->word();
+      if (w.display == ImportState::kUnsupported || w.display == ImportState::kFailed) {
+        any_gpu_only = true;
+      }
+      if (w.display == ImportState::kQueued || w.gpu == ImportState::kQueued) {
+        any_queued = true;
+      }
+      if (!SatisfiesReadiness(w, img->policy())) {
+        all_satisfied = false;
+      }
     }
   }
 
   bool newly_hinted_gpu_only = false;
-  if (any_gpu_only && config_.enable_direct_to_display) {
-    if (all_satisfied) {
-      newly_hinted_gpu_only = !present_named_gpu_only_.exchange(true, std::memory_order_relaxed);
-    }
-  }
-
-  bool wake_gpu = false;
-  if (any_queued || newly_hinted_gpu_only) {
-    std::scoped_lock lock(queue_mutex_);
-    const bool was_deferred = gpu_jobs_deferred_;
-    // Stamping `unique` into class 1 or setting `present_named_gpu_only_` may
-    // make an already-queued GPU job eligible.
-    wake_gpu = RefreshGpuCanStartLocked() && (any_queued || was_deferred);
+  if (any_gpu_only && config_.enable_direct_to_display && all_satisfied) {
+    newly_hinted_gpu_only = !gpu_only_image_presented_.exchange(true, std::memory_order_seq_cst);
   }
 
   zx::event ready_event;
@@ -1519,16 +1523,15 @@ zx::event ImageImporterImpl::SignalWhenReady(std::span<ImportedImage* const> ima
     signal->event = std::move(local_event);
     signal->created_at = zx::clock::get_monotonic();
 
-    bool hint_latched_under_pending = false;
     {
       std::scoped_lock lock(pending_signal_mutex_);
       if (any_gpu_only) {
-        signal->names_gpu_only = true;
+        signal->has_gpu_only_image = true;
       }
       for (ImportedImage* img : unique) {
         const ImportWord w = img->word();
         if (w.display == ImportState::kUnsupported || w.display == ImportState::kFailed) {
-          signal->names_gpu_only = true;
+          signal->has_gpu_only_image = true;
         }
         if (!SatisfiesReadiness(w, img->policy())) {
           ++num_unsatisfied;
@@ -1541,50 +1544,76 @@ zx::event ImageImporterImpl::SignalWhenReady(std::span<ImportedImage* const> ima
       }
       if (signal->countdown > 0) {
         ready_event = std::move(caller_event);
-      } else if (signal->names_gpu_only && config_.enable_direct_to_display) {
-        hint_latched_under_pending =
-            !present_named_gpu_only_.exchange(true, std::memory_order_relaxed);
-      }
-    }
-    if (hint_latched_under_pending) {
-      std::scoped_lock lock(queue_mutex_);
-      const bool was_deferred = gpu_jobs_deferred_;
-      if (RefreshGpuCanStartLocked() && was_deferred) {
-        wake_gpu = true;
+      } else if (signal->has_gpu_only_image && config_.enable_direct_to_display) {
+        newly_hinted_gpu_only =
+            !gpu_only_image_presented_.exchange(true, std::memory_order_seq_cst);
       }
     }
   }
 
-  if (wake_gpu) {
-    WakeGpuRunner();
-  }
   if (any_queued) {
+    bool wake_gpu = false;
+    {
+      std::scoped_lock lock(queue_mutex_);
+      // Stamping `unique` into class 1 or setting `gpu_only_image_presented_` may
+      // make an already-queued GPU job eligible.
+      wake_gpu = RefreshGpuCanStartLocked();
+    }
+    if (wake_gpu) {
+      WakeGpuRunner();
+    }
     ScheduleDispatcher();
+  } else if (newly_hinted_gpu_only) {
+    OnGpuOnlyImagePresented();
   }
   return ready_event;
 }
 
 void ImageImporterImpl::ResolvePendingEntries(ImportedImage& image) {
-  const zx::time now = zx::clock::get_monotonic();
-  bool newly_hinted = false;
+  struct DrainedPendingSignal {
+    zx::event event;
+    uint64_t delay_us = 0;
+    bool has_wait_for_imports = false;
+  };
+  bool newly_hinted_gpu_only = false;
+  std::vector<DrainedPendingSignal> drained;
   {
     std::scoped_lock lock(pending_signal_mutex_);
     if (!image.pending_.empty() && SatisfiesReadiness(image.word(), image.policy())) {
-      newly_hinted = SignalPendingEntriesLocked(image, now);
+      const zx::time now = zx::clock::get_monotonic();
+      const ImportState disp = image.display_state();
+      const bool image_is_gpu_only =
+          disp == ImportState::kUnsupported || disp == ImportState::kFailed;
+      for (auto& entry : image.pending_) {
+        FX_CHECK(entry.signal->countdown > 0);
+        if (image_is_gpu_only) {
+          entry.signal->has_gpu_only_image = true;
+        }
+        if (--entry.signal->countdown == 0) {
+          if (entry.signal->has_gpu_only_image && config_.enable_direct_to_display &&
+              !gpu_only_image_presented_.exchange(true, std::memory_order_seq_cst)) {
+            newly_hinted_gpu_only = true;
+          }
+          drained.push_back(DrainedPendingSignal{
+              .event = std::move(entry.signal->event),
+              .delay_us = ToMicrosClamped(now - entry.signal->created_at),
+              .has_wait_for_imports = entry.signal->has_wait_for_imports,
+          });
+        }
+      }
+      image.pending_.clear();
     }
   }
-  if (newly_hinted && !stopping_.load(std::memory_order_relaxed)) {
-    bool wake_gpu = false;
-    {
-      std::scoped_lock lock(queue_mutex_);
-      const bool was_deferred = gpu_jobs_deferred_;
-      wake_gpu = RefreshGpuCanStartLocked() && was_deferred;
-    }
-    if (wake_gpu) {
-      WakeGpuRunner();
+  for (auto& item : drained) {
+    if (item.has_wait_for_imports) {
+      inspect_present_delay_wait_for_imports_us_.Insert(item.delay_us);
     } else {
-      ScheduleDispatcher();
+      inspect_present_delay_optimistic_us_.Insert(item.delay_us);
     }
+    item.event.signal(0, ZX_EVENT_SIGNALED);
+  }
+  if (newly_hinted_gpu_only) {
+    OnGpuOnlyImagePresented();
   }
 }
 
@@ -1594,6 +1623,11 @@ FrameOutcome ImageImporterImpl::CheckDisplayStates(std::span<ImportedImage* cons
   bool any_failed = false;
   for (ImportedImage* img : images) {
     const ImportState disp = img->display_state();
+    if (disp == ImportState::kReady) {
+      FX_DCHECK(img->collection() &&
+                img->collection()->state() == ImportedCollection::State::kDisplayCapable);
+      continue;
+    }
     if (disp == ImportState::kUnsupported) {
       return FrameOutcome::kGpuOnlyImage;
     }
@@ -1642,29 +1676,37 @@ FrameOutcome ImageImporterImpl::PrepareForDirectToDisplay(std::span<ImportedImag
     }
   }
 
+  // Cancel `readable_wait` while pumping `reply_loop_` inline so replies
+  // consumed here do not leave a spurious wakeup (and stale timestamp) on
+  // `main_dispatcher_`, and so `main_dispatcher_` holds no wait on the borrowed
+  // channel handle if `reply_loop_` unbinds `coordinator_`. Re-arm on exit so
+  // any other in-flight coordinator replies still wake main.
+  const bool any_importing = !config_.display_reply_thread &&
+                             std::ranges::any_of(waiters_scratch_, [](const WaitItem& item) {
+                               return item.image->display_state() == ImportState::kImporting;
+                             });
+  if (any_importing) {
+    watch_state_->readable_wait.Cancel();
+  }
+  auto rearm_wait = fit::defer([this, any_importing] {
+    if (any_importing) {
+      RearmReplyChannelWait();
+    }
+  });
+
   for (const WaitItem& item : waiters_scratch_) {
     if (item.image->display_state() != ImportState::kImporting) {
       continue;
     }
-
     TRACE_DURATION("gfx", "ImageImporterImpl::PrepareForDirectToDisplay[wait]", "image_id",
                    item.image->id().value(), "sent_by_frame", item.sent_by_frame);
     const zx::time start = zx::clock::get_monotonic();
     if (!config_.display_reply_thread) {
-      watch_state_->readable_wait.Cancel();
       while (item.image->display_state() == ImportState::kImporting) {
         const zx_status_t status = reply_loop_.Run(zx::time::infinite(), /*once=*/true);
         FX_CHECK(status == ZX_OK)
             << "reply_loop must remain running during PrepareForDirectToDisplay: "
             << zx_status_get_string(status);
-      }
-      if (!watch_state_->channel_closed.load(std::memory_order_relaxed) &&
-          !stopping_.load(std::memory_order_relaxed) && coordinator_ &&
-          coordinator_->channel_handle() != ZX_HANDLE_INVALID) {
-        const zx_status_t rearm = watch_state_->readable_wait.Begin(main_dispatcher_);
-        if (rearm != ZX_OK && rearm != ZX_ERR_BAD_STATE) {
-          watch_state_->channel_closed.store(true, std::memory_order_relaxed);
-        }
       }
     } else {
       std::unique_lock<std::mutex> lock(pending_signal_mutex_);
@@ -1696,7 +1738,7 @@ void ImageImporterImpl::PrepareForGpuComposition(std::span<ImportedImage* const>
   uint64_t first_waiting_id = 0;
   for (ImportedImage* img : images) {
     const ImportWord w = img->word();
-    if (!IsTerminalImportState(w.gpu)) {
+    if (!IsReadyForGpuComposition(w)) {
       if (pending_count == 0) {
         first_waiting_id = img->id().value();
       }
@@ -1713,7 +1755,7 @@ void ImageImporterImpl::PrepareForGpuComposition(std::span<ImportedImage* const>
 
   for (ImportedImage* img : images) {
     const ImportWord w0 = img->word();
-    if (IsTerminalImportState(w0.gpu)) {
+    if (IsReadyForGpuComposition(w0)) {
       continue;
     }
     // `SignalWhenReady()` gates presents until `allocated` is set or GPU
@@ -1869,17 +1911,19 @@ void ImageImporterImpl::OnDisplayImportComplete(std::shared_ptr<ImportedImage> i
       PostCleanUp(image->id());
     }
 
-    if (!stopping_.load(std::memory_order_relaxed)) {
-      ScheduleDispatcher();
-    }
+    ScheduleDispatcher();
   }
 
   // Finish all importer and `image` work first, then decrement
-  // `display_imports_outstanding_` and notify `display_import_done_` under
-  // `pending_signal_mutex_` as the final access to `this` so `StopOnMain()`
-  // can safely return and let the owner destroy the importer on main
-  // (DESIGN.md#cleanup-on-main).
+  // `display_imports_outstanding_` as the final access to `this`. In
+  // `display_reply_thread` mode, notify `display_import_done_` under
+  // `pending_signal_mutex_` so `StopOnMain()` can safely return and let the
+  // owner destroy the importer on main (DESIGN.md#cleanup-on-main).
   image.reset();
+  if (!config_.display_reply_thread) {
+    display_imports_outstanding_.fetch_sub(1, std::memory_order_acq_rel);
+    return;
+  }
   std::function<void()> post_decrement_hook;
   {
     std::scoped_lock slock(pending_signal_mutex_);
@@ -1892,7 +1936,7 @@ void ImageImporterImpl::OnDisplayImportComplete(std::shared_ptr<ImportedImage> i
   }
 }
 
-void ImageImporterImpl::OnReplyChannelReadable(async_dispatcher_t* dispatcher,
+void ImageImporterImpl::OnReplyChannelReadable(async_dispatcher_t* /*dispatcher*/,
                                                async::Wait* /*wait*/, zx_status_t status,
                                                const zx_packet_signal_t* signal) {
   FX_DCHECK(utils::IsOnMainThread());
@@ -1917,18 +1961,35 @@ void ImageImporterImpl::OnReplyChannelReadable(async_dispatcher_t* dispatcher,
     watch_state_->channel_closed.store(true, std::memory_order_relaxed);
   }
 
-  if (!watch_state_->channel_closed.load(std::memory_order_relaxed) &&
-      !stopping_.load(std::memory_order_relaxed)) {
-    const zx_status_t rearm = watch_state_->readable_wait.Begin(dispatcher);
-    if (rearm != ZX_OK && rearm != ZX_ERR_BAD_STATE) {
-      watch_state_->channel_closed.store(true, std::memory_order_relaxed);
-    }
+  RearmReplyChannelWait();
+}
+
+void ImageImporterImpl::RearmReplyChannelWait() {
+  FX_DCHECK(utils::IsOnMainThread());
+  if (watch_state_->channel_closed.load(std::memory_order_relaxed) ||
+      stopping_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  if (!coordinator_ || coordinator_->channel_handle() == ZX_HANDLE_INVALID) {
+    watch_state_->channel_closed.store(true, std::memory_order_relaxed);
+    return;
+  }
+  const zx_status_t rearm = watch_state_->readable_wait.Begin(main_dispatcher_);
+  if (rearm != ZX_OK && rearm != ZX_ERR_BAD_STATE) {
+    FX_DCHECK(rearm != ZX_ERR_ALREADY_EXISTS);
+    FX_LOGS(WARNING) << "Failed to re-arm coordinator reply wait (" << zx_status_get_string(rearm)
+                     << "); treating coordinator channel as closed";
+    watch_state_->channel_closed.store(true, std::memory_order_relaxed);
   }
 }
 
 ImageImporterImpl::JobKind ImageImporterImpl::PredictedNextKind() const {
-  if (!config_.enable_direct_to_display ||
-      present_named_gpu_only_.load(std::memory_order_relaxed)) {
+  return PredictedNextKind(gpu_only_image_presented_.load(std::memory_order_seq_cst));
+}
+
+ImageImporterImpl::JobKind ImageImporterImpl::PredictedNextKind(
+    bool gpu_only_image_presented) const {
+  if (!config_.enable_direct_to_display || gpu_only_image_presented) {
     return JobKind::kGpu;
   }
   return last_outcome_.load(std::memory_order_relaxed) == FrameOutcome::kDirect ? JobKind::kDisplay
@@ -1937,7 +1998,8 @@ ImageImporterImpl::JobKind ImageImporterImpl::PredictedNextKind() const {
 
 bool ImageImporterImpl::NeverShownEligibleLocked() const {
   return config_.never_shown_imports == NeverShownImports::kWhenFree ||
-         (config_.never_shown_imports == NeverShownImports::kWhenIdle && idle_);
+         (config_.never_shown_imports == NeverShownImports::kWhenIdle &&
+          idle_.load(std::memory_order_seq_cst));
 }
 
 ImageImporterImpl::JobPriority ImageImporterImpl::ComputeJobPriority(const ImportedImage& image,
@@ -2026,17 +2088,13 @@ ImageImporterImpl::FindBestEligibleJobLocked(JobKind kind) const {
     if (!IsQueuedJob(kind, img)) {
       continue;
     }
-    // Avoid calling `ComputeJobPriority()` and pulling in the cold cache line (policy, id)
-    // when never-shown images (`stamp == 0`) are ineligible during active rendering.
+    // Avoid calling `ComputeJobPriority()` and pulling in the cold cache line (`id`) when
+    // never-shown images (`stamp == 0`) are ineligible during active rendering.
     if (!allow_class_3 && img.frame_stamp() == 0) {
       continue;
     }
 
     const JobPriority prio = ComputeJobPriority(img, kind, frames, predicted);
-    if (prio.cls == JobClass::kNeverNamed && !allow_class_3) {
-      continue;
-    }
-
     if (!best.has_value() || IsJobBetter(prio, best->second, frames)) {
       best = std::make_pair(i, prio);
     }
@@ -2044,27 +2102,24 @@ ImageImporterImpl::FindBestEligibleJobLocked(JobKind kind) const {
   return best;
 }
 
-bool ImageImporterImpl::CanStartKindNextLocked(JobKind kind) const {
+std::optional<size_t> ImageImporterImpl::FindStartableJobLocked(JobKind kind) const {
   if (stopping_.load(std::memory_order_relaxed)) {
-    return false;
+    return std::nullopt;
   }
-  // Callers re-run `FindBestEligibleJobLocked()` when popping because realistic
-  // queues hold 0-10 jobs and `FindBestEligibleJobLocked()`'s `TRACE_DURATION`
-  // measures whether caching the index is ever worth the coupling.
+  if (config_.import_kinds == ImportKinds::kPredictedKindFirst) {
+    if (kind == JobKind::kGpu && display_imports_in_flight_.load(std::memory_order_acquire) > 0) {
+      return std::nullopt;
+    }
+    if (kind == JobKind::kDisplay && gpu_jobs_running_ > 0) {
+      return std::nullopt;
+    }
+  }
   const auto candidate = FindBestEligibleJobLocked(kind);
   if (!candidate.has_value()) {
-    return false;
+    return std::nullopt;
   }
   if (config_.import_kinds == ImportKinds::kConcurrent) {
-    return true;
-  }
-
-  const uint32_t disp_running = display_imports_in_flight_.load(std::memory_order_acquire);
-  if (kind == JobKind::kGpu && disp_running > 0) {
-    return false;
-  }
-  if (kind == JobKind::kDisplay && gpu_jobs_running_ > 0) {
-    return false;
+    return candidate->first;
   }
 
   // A GPU job does not start while a higher-ranked display job is queued, because a
@@ -2072,12 +2127,18 @@ bool ImageImporterImpl::CanStartKindNextLocked(JobKind kind) const {
   const JobKind other_kind = (kind == JobKind::kDisplay) ? JobKind::kGpu : JobKind::kDisplay;
   const auto other = FindBestEligibleJobLocked(other_kind);
   if (!other.has_value()) {
-    return true;
+    return candidate->first;
   }
   if (candidate->second.cls != other->second.cls) {
-    return std::to_underlying(candidate->second.cls) < std::to_underlying(other->second.cls);
+    return std::to_underlying(candidate->second.cls) < std::to_underlying(other->second.cls)
+               ? std::optional<size_t>(candidate->first)
+               : std::nullopt;
   }
-  return PredictedNextKind() == kind;
+  return PredictedNextKind() == kind ? std::optional<size_t>(candidate->first) : std::nullopt;
+}
+
+bool ImageImporterImpl::CanStartKindNextLocked(JobKind kind) const {
+  return FindStartableJobLocked(kind).has_value();
 }
 
 bool ImageImporterImpl::HasQueuedStampZeroJobLocked() const {
@@ -2096,11 +2157,13 @@ bool ImageImporterImpl::IsQueuedJob(JobKind kind, const ImportedImage& image) {
 }
 
 void ImageImporterImpl::PruneStaleQueueEntriesLocked() {
-  std::erase_if(display_queue_,
-                [](const auto& img) { return !IsQueuedJob(JobKind::kDisplay, *img); });
-  std::erase_if(gpu_queue_, [](const auto& img) { return !IsQueuedJob(JobKind::kGpu, *img); });
-  queued_jobs_.store(static_cast<uint32_t>(display_queue_.size() + gpu_queue_.size()),
-                     std::memory_order_release);
+  const size_t erased =
+      std::erase_if(display_queue_,
+                    [](const auto& img) { return !IsQueuedJob(JobKind::kDisplay, *img); }) +
+      std::erase_if(gpu_queue_, [](const auto& img) { return !IsQueuedJob(JobKind::kGpu, *img); });
+  if (erased > 0) {
+    EmitQueueTraceCountersLocked();
+  }
 }
 
 size_t ImageImporterImpl::QueuedJobCountLocked(JobKind kind) const {
@@ -2120,18 +2183,23 @@ std::shared_ptr<ImportedImage> ImageImporterImpl::PopQueueAtLocked(JobKind kind,
 }
 
 std::shared_ptr<ImportedImage> ImageImporterImpl::PopBestGpuJobForWorkerLocked() {
-  const auto best = FindBestEligibleJobLocked(JobKind::kGpu);
-  if (!best.has_value()) {
+  if (gpu_jobs_deferred_) {
+    return nullptr;
+  }
+  const auto best_index = FindStartableJobLocked(JobKind::kGpu);
+  if (!best_index.has_value()) {
     return nullptr;
   }
   // Count the job before `PopQueueAtLocked()` so its trace counter reflects both changes.
   ++gpu_jobs_running_;
-  return PopQueueAtLocked(JobKind::kGpu, best->first);
+  return PopQueueAtLocked(JobKind::kGpu, *best_index);
 }
 
 void ImageImporterImpl::EmitQueueTraceCountersLocked() {
+  // `seq_cst` store forms Dekker store-load barriers with `idle_` and
+  // `gpu_only_image_presented_` on ARM64.
   queued_jobs_.store(static_cast<uint32_t>(display_queue_.size() + gpu_queue_.size()),
-                     std::memory_order_release);
+                     std::memory_order_seq_cst);
   // `TRACE_COUNTER` evaluates the counts only when `"gfx"` tracing is enabled.
   TRACE_COUNTER("gfx", "ImageImporter::Queues", 0, "display_queued",
                 QueuedJobCountLocked(JobKind::kDisplay), "gpu_queued",
@@ -2139,26 +2207,31 @@ void ImageImporterImpl::EmitQueueTraceCountersLocked() {
 }
 
 void ImageImporterImpl::ScheduleDispatcher() {
-  if (stopping_.load(std::memory_order_relaxed)) {
+  if (stopping_.load(std::memory_order_relaxed) ||
+      queued_jobs_.load(std::memory_order_acquire) == 0) {
     return;
   }
-  // Uses `async::PostTask()` guarded by `dispatch_posted_` rather than a member
-  // `async::TaskClosure` because `ScheduleDispatcher()` is called from session,
-  // worker, and reply threads while `async::TaskBase` is single-threaded.
+  // Uses `async::PostTask()` guarded by `dispatch_posted_` and `main_dispatcher_gate_` rather than
+  // a member `async::TaskClosure` because `ScheduleDispatcher()` is called from session, worker,
+  // and reply threads while `async::TaskBase` is single-threaded, and off-main callers can race
+  // with `StopOnMain()` tearing down `main_dispatcher_`.
   if (!dispatch_posted_.exchange(true, std::memory_order_acq_rel)) {
-    async::PostTask(main_dispatcher_, [weak_this = weak_from_this()] {
-      TRACE_DURATION("gfx", "ImageImporterImpl::ScheduleDispatcher[post]");
-      if (auto self = weak_this.lock()) {
-        self->RunDispatcher();
-      }
-    });
+    if (!main_dispatcher_gate_->Post([weak_this = weak_from_this()] {
+          TRACE_DURATION("gfx", "ImageImporterImpl::ScheduleDispatcher[post]");
+          if (auto self = weak_this.lock()) {
+            self->RunDispatcher();
+          }
+        })) {
+      // Gate closed or loop shutting down; roll back since `RunDispatcher()` will not run.
+      dispatch_posted_.store(false, std::memory_order_release);
+    }
   }
 }
 
 void ImageImporterImpl::RunDispatcher() {
   FX_DCHECK(utils::IsOnMainThread());
   const bool was_posted = dispatch_posted_.exchange(false, std::memory_order_acq_rel);
-  if (stopped_ || stopping_.load(std::memory_order_relaxed)) {
+  if (stopping_.load(std::memory_order_relaxed)) {
     return;
   }
   FX_DCHECK(was_posted) << "RunDispatcher() runs only as the task ScheduleDispatcher() posts";
@@ -2171,6 +2244,7 @@ void ImageImporterImpl::RunDispatcher() {
   }
 
   const std::optional<zx::time> wakeup = next_wakeup_();
+  std::optional<zx::time> retry_at;
 
   // Make display `ImportImage()` calls up to `display_import_cap` while the
   // last frame's display config is not deferring calls and while they fit
@@ -2182,21 +2256,21 @@ void ImageImporterImpl::RunDispatcher() {
       std::scoped_lock lock(queue_mutex_);
       PruneStaleQueueEntriesLocked();
       const uint32_t in_flight = display_imports_in_flight_.load(std::memory_order_acquire);
-      if (in_flight < config_.display_import_cap && CanStartKindNextLocked(JobKind::kDisplay)) {
-        if (undisplayed_frame_deferral_.IsDeferred(async::Now(main_dispatcher_))) {
-          deferred_until_frame_displayed = true;
-        } else {
+      if (in_flight < config_.display_import_cap) {
+        if (auto best_index = FindStartableJobLocked(JobKind::kDisplay); best_index.has_value()) {
           const zx::time now = async::Now(main_dispatcher_);
-          const zx::duration expected =
-              display_import_duration_.GetPrediction() * (static_cast<int64_t>(in_flight) + 1);
-          const bool fits =
-              !wakeup.has_value() || (now + expected + kWakeupSafetyMargin <= *wakeup);
-          if (fits) {
-            if (auto best = FindBestEligibleJobLocked(JobKind::kDisplay); best.has_value()) {
-              display_job = PopQueueAtLocked(JobKind::kDisplay, best->first);
-            }
+          if (undisplayed_frame_deferral_.IsDeferred(now)) {
+            deferred_until_frame_displayed = true;
           } else {
-            wakeup_retry_task_.PostForTime(main_dispatcher_, std::max(*wakeup, now + zx::msec(1)));
+            const zx::duration expected =
+                display_import_duration_.GetPrediction() * (static_cast<int64_t>(in_flight) + 1);
+            const bool fits =
+                !wakeup.has_value() || (now + expected + kWakeupSafetyMargin <= *wakeup);
+            if (fits) {
+              display_job = PopQueueAtLocked(JobKind::kDisplay, *best_index);
+            } else {
+              retry_at = std::max(*wakeup, now + kMinWakeupRetryDelay);
+            }
           }
         }
       }
@@ -2219,6 +2293,10 @@ void ImageImporterImpl::RunDispatcher() {
     });
     if (swapped.has_value()) {
       SendDisplayImport(std::move(display_job));
+      if (display_imports_in_flight_.load(std::memory_order_acquire) >=
+          config_.display_import_cap) {
+        break;
+      }
     }
   }
 
@@ -2230,12 +2308,13 @@ void ImageImporterImpl::RunDispatcher() {
   std::shared_ptr<ImportedImage> inline_gpu_job;
   {
     std::scoped_lock lock(queue_mutex_);
-    const bool gpu_can_start = RefreshGpuCanStartLocked();
     if (config_.worker_pool_size > 0) {
-      wake_workers = gpu_can_start;
-    } else if (gpu_can_start) {
-      if (auto best = FindBestEligibleJobLocked(JobKind::kGpu); best.has_value()) {
-        const ImportedImage& candidate = *gpu_queue_[best->first];
+      wake_workers = RefreshGpuCanStartLocked();
+    } else {
+      const auto best_index = FindStartableJobLocked(JobKind::kGpu);
+      gpu_jobs_deferred_ = !best_index.has_value();
+      if (best_index.has_value()) {
+        const ImportedImage& candidate = *gpu_queue_[*best_index];
         const bool is_first =
             !candidate.collection() ||
             !candidate.collection()->first_gpu_import_claimed_.load(std::memory_order_relaxed);
@@ -2244,12 +2323,16 @@ void ImageImporterImpl::RunDispatcher() {
                                                : later_gpu_import_duration_.GetPrediction();
         const bool fits = !wakeup.has_value() || (now + expected + kWakeupSafetyMargin <= *wakeup);
         if (fits) {
-          inline_gpu_job = PopQueueAtLocked(JobKind::kGpu, best->first);
-        } else {
-          wakeup_retry_task_.PostForTime(main_dispatcher_, std::max(*wakeup, now + zx::msec(1)));
+          inline_gpu_job = PopQueueAtLocked(JobKind::kGpu, *best_index);
+        } else if (!retry_at.has_value()) {
+          retry_at = std::max(*wakeup, now + kMinWakeupRetryDelay);
         }
       }
     }
+  }
+
+  if (retry_at.has_value()) {
+    wakeup_retry_task_.PostForTime(main_dispatcher_, *retry_at);
   }
 
   if (wake_workers) {
@@ -2271,15 +2354,27 @@ void ImageImporterImpl::RunDispatcher() {
       }
     }
 
-    // Re-post if further inline GPU or display work remains eligible.
+    // Re-evaluate GPU deferral state and check whether further inline GPU or display work is now
+    // eligible (including arming the deferral timeout if a newly unblocked display job is waiting
+    // on an undisplayed frame).
     bool more_work = false;
+    bool arm_display_deferral_timeout = false;
     {
       std::scoped_lock lock(queue_mutex_);
-      more_work = CanStartKindNextLocked(JobKind::kGpu) ||
-                  (!undisplayed_frame_deferral_.IsDeferred(async::Now(main_dispatcher_)) &&
-                   display_imports_in_flight_.load(std::memory_order_acquire) <
-                       config_.display_import_cap &&
-                   CanStartKindNextLocked(JobKind::kDisplay));
+      if (RefreshGpuCanStartLocked()) {
+        more_work = true;
+      }
+      if (display_imports_in_flight_.load(std::memory_order_acquire) < config_.display_import_cap &&
+          CanStartKindNextLocked(JobKind::kDisplay)) {
+        if (undisplayed_frame_deferral_.IsDeferred(async::Now(main_dispatcher_))) {
+          arm_display_deferral_timeout = true;
+        } else {
+          more_work = true;
+        }
+      }
+    }
+    if (arm_display_deferral_timeout) {
+      undisplayed_frame_deferral_.ArmTimeout();
     }
     if (more_work) {
       ScheduleDispatcher();
@@ -2317,6 +2412,8 @@ void ImageImporterImpl::GpuWorkerLoop(uint32_t worker_index) {
 
     {
       std::unique_lock<std::mutex> lock(queue_mutex_);
+      // Outer loop: sleep until woken because an eligible GPU job or reaper item is available
+      // (or shutdown begins).
       gpu_queue_nonempty_.wait(lock, [this]() FXL_NO_THREAD_SAFETY_ANALYSIS {
         return stopping_.load(std::memory_order_relaxed) || !reaper_queue_.empty() ||
                (!gpu_jobs_deferred_ && CanStartKindNextLocked(JobKind::kGpu));
@@ -2328,9 +2425,7 @@ void ImageImporterImpl::GpuWorkerLoop(uint32_t worker_index) {
       // `wait()` guarantees `queue_mutex_` is held upon return.
       [&]() FXL_NO_THREAD_SAFETY_ANALYSIS {
         // GPU imports take priority; reap only when no GPU job is eligible.
-        if (!gpu_jobs_deferred_ && CanStartKindNextLocked(JobKind::kGpu)) {
-          job = PopBestGpuJobForWorkerLocked();
-        }
+        job = PopBestGpuJobForWorkerLocked();
         if (!job && !reaper_queue_.empty()) {
           to_reap = std::move(reaper_queue_.back());
           reaper_queue_.pop_back();
@@ -2348,6 +2443,8 @@ void ImageImporterImpl::GpuWorkerLoop(uint32_t worker_index) {
     }
     inspect_worker_wakeups_.Add(1);
 
+    // Inner loop: process GPU jobs as long as any remain eligible, then return to the outer loop
+    // to reap or sleep.
     while (job) {
       {
         std::unique_lock<std::mutex> gpu_lock(job->gpu_run_mutex_, std::try_to_lock);
@@ -2374,11 +2471,8 @@ void ImageImporterImpl::GpuWorkerLoop(uint32_t worker_index) {
         FX_CHECK(gpu_jobs_running_ > 0);
         --gpu_jobs_running_;
         EmitQueueTraceCountersLocked();
-        if (!stopping_.load(std::memory_order_relaxed) && !gpu_jobs_deferred_ &&
-            CanStartKindNextLocked(JobKind::kGpu)) {
-          next_job = PopBestGpuJobForWorkerLocked();
-        } else if (gpu_jobs_running_ == 0 && !stopping_.load(std::memory_order_relaxed) &&
-                   CanStartKindNextLocked(JobKind::kDisplay)) {
+        next_job = PopBestGpuJobForWorkerLocked();
+        if (!next_job && gpu_jobs_running_ == 0 && CanStartKindNextLocked(JobKind::kDisplay)) {
           gpu_jobs_deferred_ = true;
           schedule_main_for_display = true;
         }
@@ -2486,7 +2580,9 @@ void ImageImporterImpl::OnFrameCommitted(const FrameReport& report) {
   frame_composed_since_last_cpu_done_ = true;
   last_frame_time_ = async::Now(main_dispatcher_);
 
-  const uint64_t frame_num = frames_composed_.fetch_add(1, std::memory_order_relaxed) + 1;
+  // Main thread is the sole writer of `frames_composed_`, so load + store avoids an atomic RMW.
+  const uint64_t frame_num = frames_composed_.load(std::memory_order_relaxed) + 1;
+  frames_composed_.store(frame_num, std::memory_order_relaxed);
 
   struct InspectDeltas {
     bool correct = false;
@@ -2501,8 +2597,15 @@ void ImageImporterImpl::OnFrameCommitted(const FrameReport& report) {
   } d;
   d.outcome = report.outcome;
 
-  const JobKind predicted = PredictedNextKind();
-  const bool used_present_hint = present_named_gpu_only_.exchange(false, std::memory_order_relaxed);
+  // Read and reset `gpu_only_image_presented_` once so `predicted` and `used_present_hint`
+  // cannot disagree if a session thread sets it concurrently. Guard the write with a relaxed
+  // load so the common 120 Hz case (false) stays read-only and avoids dirtying the cache line;
+  // main is the sole clearer, so a plain store suffices when true.
+  const bool used_present_hint = gpu_only_image_presented_.load(std::memory_order_relaxed);
+  if (used_present_hint) {
+    gpu_only_image_presented_.store(false, std::memory_order_relaxed);
+  }
+  const JobKind predicted = PredictedNextKind(used_present_hint);
   if (!report.images.empty() && report.outcome != FrameOutcome::kGpuForced) {
     const JobKind actual =
         (report.outcome == FrameOutcome::kDirect) ? JobKind::kDisplay : JobKind::kGpu;
@@ -2551,7 +2654,9 @@ void ImageImporterImpl::OnFrameCommitted(const FrameReport& report) {
     }
   }
 
-  idle_.store(false, std::memory_order_relaxed);
+  if (idle_.load(std::memory_order_relaxed)) {
+    idle_.store(false, std::memory_order_relaxed);
+  }
 
   if (report.config_stamp.value != fuchsia_hardware_display::wire::kInvalidConfigStampValue &&
       config_.enable_direct_to_display) {
@@ -2569,14 +2674,18 @@ void ImageImporterImpl::OnFrameCommitted(const FrameReport& report) {
   d.gpu_us = ToMicrosClamped(current_frame_gpu_wait_);
 
   inspect_node_.AtomicUpdate([this, &d](inspect::Node&) {
-    if (d.correct)
+    if (d.correct) {
       inspect_predictions_correct_.Add(1);
-    if (d.wrong)
+    }
+    if (d.wrong) {
       inspect_predictions_wrong_.Add(1);
-    if (d.from_present_hint)
+    }
+    if (d.from_present_hint) {
       inspect_predictions_from_present_hint_.Add(1);
-    if (d.from_present_hint_correct)
+    }
+    if (d.from_present_hint_correct) {
       inspect_predictions_from_present_hint_correct_.Add(1);
+    }
 
     switch (d.outcome) {
       case FrameOutcome::kDirect:
@@ -2642,11 +2751,11 @@ void ImageImporterImpl::OnVsync(display::WireConfigStamp stamp, zx::time_monoton
   if (config_.never_shown_imports == NeverShownImports::kWhenIdle &&
       !idle_.load(std::memory_order_relaxed) &&
       timestamp - last_frame_time_ >= config_.idle_after) {
-    idle_.store(true, std::memory_order_relaxed);
+    idle_.store(true, std::memory_order_seq_cst);
     idle_became_true = true;
   }
 
-  if ((stamp_released || idle_became_true) && queued_jobs_.load(std::memory_order_acquire) > 0) {
+  if ((stamp_released || idle_became_true) && queued_jobs_.load(std::memory_order_seq_cst) > 0) {
     std::scoped_lock lock(queue_mutex_);
     if (stamp_released && CanStartKindNextLocked(JobKind::kDisplay)) {
       schedule_main = true;
@@ -2669,7 +2778,7 @@ void ImageImporterImpl::OnVsync(display::WireConfigStamp stamp, zx::time_monoton
 }
 
 void ImageImporterImpl::PostCleanUp(allocation::GlobalImageId id) {
-  async::PostTask(main_dispatcher_, [weak_this = weak_from_this(), id] {
+  main_dispatcher_gate_->Post([weak_this = weak_from_this(), id] {
     if (auto self = weak_this.lock()) {
       self->CleanUpById(id);
     }
@@ -2749,25 +2858,7 @@ void ImageImporterImpl::CleanUp(const std::shared_ptr<ImportedImage>& image) {
 
   // Drain any remaining `PendingEntry` waiters so a released image never blocks
   // a waiting present (DESIGN.md#cleanup-on-main).
-  bool hint_set = false;
-  {
-    const zx::time now = zx::clock::get_monotonic();
-    std::scoped_lock lock(pending_signal_mutex_);
-    hint_set = SignalPendingEntriesLocked(*image, now);
-  }
-  if (hint_set) {
-    bool wake_gpu = false;
-    {
-      std::scoped_lock lock(queue_mutex_);
-      const bool was_deferred = gpu_jobs_deferred_;
-      wake_gpu = RefreshGpuCanStartLocked() && was_deferred;
-    }
-    if (wake_gpu) {
-      WakeGpuRunner();
-    } else {
-      ScheduleDispatcher();
-    }
-  }
+  ResolvePendingEntries(*image);
 
   std::shared_ptr<ImportedCollection> coll_to_tear_down;
   {
@@ -2789,16 +2880,24 @@ void ImageImporterImpl::CleanUp(const std::shared_ptr<ImportedImage>& image) {
     TearDown(*coll_to_tear_down);
   }
 
-  if (!stopping_.load(std::memory_order_relaxed)) {
+  if (!stopping_.load(std::memory_order_relaxed) &&
+      queued_jobs_.load(std::memory_order_acquire) > 0) {
     bool wake_gpu = false;
+    bool schedule_display = false;
     {
       std::scoped_lock lock(queue_mutex_);
       PruneStaleQueueEntriesLocked();
       const bool was_deferred = gpu_jobs_deferred_;
       wake_gpu = RefreshGpuCanStartLocked() && was_deferred;
+      schedule_display =
+          display_imports_in_flight_.load(std::memory_order_acquire) < config_.display_import_cap &&
+          CanStartKindNextLocked(JobKind::kDisplay);
     }
     if (wake_gpu) {
       WakeGpuRunner();
+    }
+    if (schedule_display) {
+      ScheduleDispatcher();
     }
   }
 }

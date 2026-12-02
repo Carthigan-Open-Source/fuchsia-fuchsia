@@ -86,6 +86,8 @@ class EngineImageImporter {
 
   // Ensures every image is GPU `kReady`, `kFailed`, or `kReleased`, running
   // unclaimed jobs inline and waiting only on a job a worker already holds.
+  // Requires every non-terminal image to already satisfy readiness
+  // (`word().allocated == true`, guaranteed by `ImageImporter::SignalWhenReady()`).
   // For images a frame references, `released()` does not change while the
   // frame runs because immediate releases run on main and other releases are
   // fence-gated until no frame references the image.

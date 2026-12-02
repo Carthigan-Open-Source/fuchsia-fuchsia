@@ -91,8 +91,13 @@ class ImageImportTestPeer {
     return reinterpret_cast<uintptr_t>(&image.frame_stamp_);
   }
 
+  static uintptr_t PolicyAddress(const ImportedImage& image) {
+    return reinterpret_cast<uintptr_t>(&image.policy_);
+  }
+
   static uintptr_t LastColdFieldEndAddress(const ImportedImage& image) {
-    return reinterpret_cast<uintptr_t>(&image.policy_) + sizeof(image.policy_);
+    return reinterpret_cast<uintptr_t>(&image.gpu_omission_logged_) +
+           sizeof(image.gpu_omission_logged_);
   }
 
   static void SetCollectionState(
