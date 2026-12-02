@@ -328,6 +328,9 @@ class OpenWrtAP:
         self._iperf_server: IPerfServerOverSsh | None = None
         self.dhcp.reset_dhcp_config()
         self.reset_wifi_config()
+        # TODO(https://fxbug.dev/592281162): Remove once the custom OpenWrt One
+        # image with packet_steering disabled is rolled out to infra testbeds.
+        self.disable_packet_steering()
 
     @property
     def tcpdump(self) -> LinuxTcpdumpCommand:
@@ -903,6 +906,43 @@ class OpenWrtAP:
                 option encryption 'none'
         """
         self.ssh.run(" && ".join(_build_reset_wifi_config_commands()))
+
+    # TODO(https://fxbug.dev/592281162): Remove once the custom OpenWrt One
+    # image with packet_steering disabled is rolled out to infra testbeds.
+    def disable_packet_steering(self) -> None:
+        """Disables OpenWrt packet_steering and unpins mt76/napi kernel threads.
+
+        On dual-core MT7981 DBDC devices (such as OpenWrt One running mt7915e),
+        both 2.4 GHz (phy0) and 5 GHz (phy1) share a single WMAC whose kernel
+        threads (`mt76-tx phy0` at SCHED_FIFO and `napi/phy0-*` at SCHED_OTHER)
+        are all named after phy0. With OpenWrt's default packet_steering enabled,
+        bringing up 2.4 GHz (`phy0-ap0`) first triggers
+        `/usr/libexec/network/packet-steering.uc` to hard-pin all shared Wi-Fi
+        threads onto CPU 1, serializing TX submission against TX-completion and
+        RX-ACK NAPI and capping 5 GHz 80 MHz TCP RX at ~660 Mbps instead of
+        ~800+ Mbps.
+
+        Because `packet-steering.uc 0` only resets affinity for currently active
+        phy0 netdevs, this also explicitly restores `mt76*` and `napi/phy*`
+        thread affinities to all online CPUs so previously pinned APs recover
+        without a reboot.
+        """
+        self.ssh.run(
+            "uci set network.@globals[0].packet_steering='0' && "
+            "uci commit network && "
+            "/etc/init.d/packet_steering reload"
+        )
+        self.ssh.run(
+            "set -e; "
+            "cpus=$(cat /sys/devices/system/cpu/online); "
+            "for f in /proc/[0-9]*/comm; do "
+            "p=${f#/proc/}; p=${p%/comm}; "
+            'c=$(cat "$f" 2>/dev/null) || continue; '
+            'case "$c" in mt76*|napi/phy*) '
+            'taskset -pc "$cpus" "$p" >/dev/null || [ ! -d "/proc/$p" ];; '
+            "esac; "
+            "done"
+        )
 
     def get_addr(
         self,
