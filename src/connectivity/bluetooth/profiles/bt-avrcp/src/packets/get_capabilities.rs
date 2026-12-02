@@ -76,58 +76,34 @@ impl Encodable for GetCapabilitiesCommand {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Hash)]
-pub enum Capability {
-    CompanyId(u8, u8, u8),
-    EventId(u8),
-}
+const BT_SIG_COMPANY_ID: [u8; 3] = [0x00, 0x19, 0x58];
 
-#[derive(Debug)]
-/// AVRCP 1.6.1 section 6.4 Capabilities PDUs - GetCapabilities
-pub struct GetCapabilitiesResponse {
-    capability_id: GetCapabilitiesCapabilityId,
-    capabilities: Vec<Capability>,
+/// AVRCP 1.6.1 section 6.4 Capabilities PDUs - GetCapabilities.
+#[derive(Debug, PartialEq)]
+pub enum GetCapabilitiesResponse {
+    /// 3-byte company IDs supported by the target.
+    CompanyIds(Vec<[u8; 3]>),
+    /// Notification event IDs supported by the target.
+    EventIds(Vec<u8>),
 }
-
-const BT_SIG_COMPANY_ID: Capability = Capability::CompanyId(0x00, 0x19, 0x58);
 
 impl GetCapabilitiesResponse {
-    // Generic BT SIG company ID response
+    /// Returns the generic BT SIG company ID response.
     pub fn new_btsig_company() -> GetCapabilitiesResponse {
-        GetCapabilitiesResponse {
-            capability_id: GetCapabilitiesCapabilityId::CompanyId,
-            capabilities: vec![BT_SIG_COMPANY_ID], // BT_SIG generic company ID
-        }
+        Self::CompanyIds(vec![BT_SIG_COMPANY_ID])
     }
 
+    /// Returns an events response containing `event_ids`.
     pub fn new_events(event_ids: &[u8]) -> GetCapabilitiesResponse {
-        let capabilities = event_ids.iter().map(|id| Capability::EventId(*id)).collect();
-        GetCapabilitiesResponse {
-            capability_id: GetCapabilitiesCapabilityId::EventsId,
-            capabilities,
-        }
+        Self::EventIds(event_ids.to_vec())
     }
 
-    #[allow(dead_code)]
+    /// Returns the wire capability ID matching this response variant.
     pub fn capability_id(&self) -> GetCapabilitiesCapabilityId {
-        self.capability_id
-    }
-
-    #[allow(dead_code)]
-    pub fn has_bt_sig_company(&self) -> bool {
-        assert_eq!(self.capability_id, GetCapabilitiesCapabilityId::CompanyId);
-
-        self.capabilities.contains(&BT_SIG_COMPANY_ID)
-    }
-
-    pub fn event_ids(&self) -> Vec<u8> {
-        self.capabilities
-            .iter()
-            .map(|f| match f {
-                Capability::EventId(id) => *id,
-                _ => panic!("Capabilities contains non events"),
-            })
-            .collect()
+        match self {
+            Self::CompanyIds(_) => GetCapabilitiesCapabilityId::CompanyId,
+            Self::EventIds(_) => GetCapabilitiesCapabilityId::EventsId,
+        }
     }
 }
 
@@ -146,36 +122,26 @@ impl Decodable for GetCapabilitiesResponse {
             return Err(Error::InvalidMessageLength);
         }
         let capability_id = GetCapabilitiesCapabilityId::try_from(buf[0])?;
-        let capability_count = buf[1] as usize;
-        if capability_count > 0 && buf.len() == 2 {
+        let capability_count = usize::from(buf[1]);
+        let payload = &buf[2..];
+        if capability_count > 0 && payload.is_empty() {
             return Err(Error::InvalidMessageLength);
         }
-        let capabilities = match capability_id {
+        match capability_id {
             GetCapabilitiesCapabilityId::CompanyId => {
-                let mut company_ids = vec![];
-                let mut chunks = buf[2..].chunks_exact(3);
-                while let Some(chunk) = chunks.next() {
-                    company_ids.push(Capability::CompanyId(chunk[0], chunk[1], chunk[2]));
-                }
-                if chunks.remainder().len() > 0 {
+                let (company_ids, remainder) = payload.as_chunks::<3>();
+                if !remainder.is_empty() || company_ids.len() != capability_count {
                     return Err(Error::InvalidMessage);
                 }
-                company_ids
+                Ok(Self::CompanyIds(company_ids.to_vec()))
             }
             GetCapabilitiesCapabilityId::EventsId => {
-                let mut event_ids = vec![];
-                for chunk in &buf[2..] {
-                    event_ids.push(Capability::EventId(*chunk))
+                if payload.len() != capability_count {
+                    return Err(Error::InvalidMessage);
                 }
-                event_ids
+                Ok(Self::EventIds(payload.to_vec()))
             }
-        };
-
-        if capabilities.len() != capability_count {
-            return Err(Error::InvalidMessage);
         }
-
-        Ok(Self { capability_id, capabilities })
     }
 }
 
@@ -184,9 +150,9 @@ impl Encodable for GetCapabilitiesResponse {
 
     fn encoded_len(&self) -> usize {
         const PREFIX_LENGTH: usize = 2; // capability_id + count
-        match self.capability_id {
-            GetCapabilitiesCapabilityId::CompanyId => PREFIX_LENGTH + (self.capabilities.len() * 3),
-            GetCapabilitiesCapabilityId::EventsId => PREFIX_LENGTH + (self.capabilities.len() * 1),
+        match self {
+            Self::CompanyIds(ids) => PREFIX_LENGTH + (ids.len() * 3),
+            Self::EventIds(ids) => PREFIX_LENGTH + ids.len(),
         }
     }
 
@@ -195,33 +161,21 @@ impl Encodable for GetCapabilitiesResponse {
             return Err(Error::BufferLengthOutOfRange);
         }
 
-        buf[0] = u8::from(&self.capability_id);
-        buf[1] =
-            u8::try_from(self.capabilities.len()).map_err(|_| Error::ParameterEncodingError)?;
-        match self.capability_id {
-            GetCapabilitiesCapabilityId::CompanyId => {
-                let mut i = 2;
-                for capability in self.capabilities.iter() {
-                    if let Capability::CompanyId(b1, b2, b3) = capability {
-                        buf[i] = *b1;
-                        buf[i + 1] = *b2;
-                        buf[i + 2] = *b3;
-                        i += 3;
-                    } else {
-                        return Err(Error::ParameterEncodingError);
-                    }
-                }
+        let count = match self {
+            Self::CompanyIds(ids) => ids.len(),
+            Self::EventIds(ids) => ids.len(),
+        };
+        let count = u8::try_from(count).map_err(|_| Error::ParameterEncodingError)?;
+
+        buf[0] = u8::from(&self.capability_id());
+        buf[1] = count;
+        match self {
+            Self::CompanyIds(ids) => {
+                let bytes = ids.as_flattened();
+                buf[2..2 + bytes.len()].copy_from_slice(bytes);
             }
-            GetCapabilitiesCapabilityId::EventsId => {
-                let mut i = 2;
-                for capability in self.capabilities.iter() {
-                    if let Capability::EventId(b1) = capability {
-                        buf[i] = *b1;
-                        i += 1;
-                    } else {
-                        return Err(Error::InvalidParameter);
-                    }
-                }
+            Self::EventIds(ids) => {
+                buf[2..2 + ids.len()].copy_from_slice(ids);
             }
         }
         Ok(())
@@ -237,7 +191,7 @@ mod tests {
     /// Test GetCapabilitiesResponse company encoding
     fn test_get_capabilities_response_company_encode() {
         let b = GetCapabilitiesResponse::new_btsig_company();
-        assert!(b.has_bt_sig_company());
+        assert_eq!(b, GetCapabilitiesResponse::CompanyIds(vec![BT_SIG_COMPANY_ID]));
         assert_eq!(b.raw_pdu_id(), u8::from(&PduId::GetCapabilities));
         assert_eq!(b.capability_id(), GetCapabilitiesCapabilityId::CompanyId);
         assert_eq!(b.encoded_len(), 5); // 1 company + len + capability id
@@ -256,16 +210,26 @@ mod tests {
     #[test]
     /// Test GetCapabilitiesResponse company decoding
     fn test_get_capabilities_response_company_decode() {
-        assert!(
-            GetCapabilitiesResponse::decode(&[
-                0x02, // company_id
-                0x02, // len
-                0x00, 0x19, 0x58, // BT_SIG Company ID
-                0xff, 0xff, 0xff, // random
-            ])
-            .unwrap()
-            .has_bt_sig_company()
+        let resp = GetCapabilitiesResponse::decode(&[
+            0x02, // company_id
+            0x02, // len
+            0x00, 0x19, 0x58, // BT_SIG Company ID
+            0xff, 0xff, 0xff, // random
+        ]);
+        assert_eq!(
+            resp,
+            Ok(GetCapabilitiesResponse::CompanyIds(vec![BT_SIG_COMPANY_ID, [0xff, 0xff, 0xff]]))
         );
+    }
+
+    #[test]
+    /// Test GetCapabilitiesResponse empty company list decoding
+    fn test_get_capabilities_response_company_decode_empty() {
+        let resp = GetCapabilitiesResponse::decode(&[
+            0x02, // company_id
+            0x00, // len
+        ]);
+        assert_eq!(resp, Ok(GetCapabilitiesResponse::CompanyIds(vec![])));
     }
 
     #[test]
@@ -276,6 +240,21 @@ mod tests {
                 0x02, // company_id
                 0x02, // len
                 0x00, 0x19,
+            ])
+            .is_err()
+        );
+        assert!(
+            GetCapabilitiesResponse::decode(&[
+                0x02, // company_id
+                0x02, // len
+                0x00, 0x19, 0x58, // only 1 company id when count is 2
+            ])
+            .is_err()
+        );
+        assert!(
+            GetCapabilitiesResponse::decode(&[
+                0x02, // company_id
+                0x01, // len > 0 with empty payload
             ])
             .is_err()
         );
@@ -322,8 +301,17 @@ mod tests {
             0x02, // len
             0x01, 0x02, // two events
         ]);
-        assert!(resp.is_ok(), "unable to decode {:?}", resp.err());
-        assert_eq!(resp.unwrap().event_ids(), &[0x01, 0x02]);
+        assert_eq!(resp, Ok(GetCapabilitiesResponse::EventIds(vec![0x01, 0x02])));
+    }
+
+    #[test]
+    /// Test GetCapabilitiesResponse empty event list decoding
+    fn test_get_capabilities_response_event_decode_empty() {
+        let resp = GetCapabilitiesResponse::decode(&[
+            0x03, // event id
+            0x00, // len
+        ]);
+        assert_eq!(resp, Ok(GetCapabilitiesResponse::EventIds(vec![])));
     }
 
     #[test]

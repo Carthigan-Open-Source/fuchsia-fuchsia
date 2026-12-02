@@ -849,8 +849,15 @@ async fn get_supported_events_internal(
     debug!("Getting supported events: {:?}", cmd);
     let buf = send_vendor_dependent_command_internal(peer.clone(), &cmd).await?;
     let capabilities = GetCapabilitiesResponse::decode(&buf[..])?;
+    let GetCapabilitiesResponse::EventIds(raw_event_ids) = capabilities else {
+        warn!(
+            "Received unexpected GetCapabilities response {:?} for EventsId request",
+            capabilities.capability_id()
+        );
+        return Err(Error::UnexpectedResponse);
+    };
     let mut event_ids = HashSet::new();
-    for event_id in capabilities.event_ids() {
+    for event_id in raw_event_ids {
         let _ = event_ids.insert(NotificationEventId::try_from(event_id)?);
     }
     Ok(event_ids)
@@ -2809,5 +2816,49 @@ pub(crate) mod tests {
                 control_connections: 1u64,
             }
         });
+    }
+
+    /// Verifies that a CompanyId response (empty or non-empty) to a `GetCapabilities(EventsId)`
+    /// request is rejected as `Error::UnexpectedResponse` without panicking.
+    #[test_case(GetCapabilitiesResponse::new_btsig_company() ; "non_empty_company_id")]
+    #[test_case(GetCapabilitiesResponse::CompanyIds(vec![]) ; "empty_company_id")]
+    #[fuchsia::test]
+    fn company_id_response_to_get_supported_events_is_handled(response: GetCapabilitiesResponse) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (peer_handle, _target_delegate, _profile_requests) = setup_remote_peer(PeerId(842));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let remote = set_incoming_control_connection(&peer_handle, Transport::Fidl);
+        let remote_avc_peer = AvcPeer::new(remote);
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+
+        // The notifications task sends GetCapabilities(EventsId) automatically when the control
+        // channel connects to a peer with a Target record.
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+        let (pdu_id, params) = decode_avc_vendor_command(&command).expect("should have succeeded");
+        assert_eq!(pdu_id, PduId::GetCapabilities);
+        let cmd = GetCapabilitiesCommand::decode(params).expect("valid command");
+        assert_eq!(cmd.capability_id(), GetCapabilitiesCapabilityId::EventsId);
+
+        let packet = response.encode_packet().expect("should not fail");
+        let _ = command
+            .send_response(AvcResponseType::ImplementedStable, &packet[..])
+            .expect("should succeed");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // A direct request for supported events returns UnexpectedResponse.
+        let mut events_fut = pin!(peer_handle.get_supported_events());
+        exec.run_until_stalled(&mut events_fut).expect_pending("should not be ready");
+        let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+        let _ = command
+            .send_response(AvcResponseType::ImplementedStable, &packet[..])
+            .expect("should succeed");
+        let result = exec.run_until_stalled(&mut events_fut).expect("should be ready");
+        assert_matches!(result, Err(Error::UnexpectedResponse));
     }
 }
