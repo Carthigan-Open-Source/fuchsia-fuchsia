@@ -972,32 +972,6 @@ TEST_F(FrameSchedulerTest, ScheduleAsapWithZeroTime_ShouldScheduleASAP) {
 }
 
 TEST_F(FrameSchedulerTest,
-       ScheduleAsap_WhenPreviousFrameStillInFlight_ShouldRenderImmediatelyAfterPresentation) {
-  constexpr SessionId kSessionId = 1;
-
-  // Render frame 1 and leave it in flight.
-  ScheduleUpdate(kSessionId, Now(), /*squashable=*/true, /*schedule_asap=*/true);
-  RunLoopUntilIdle();
-  EXPECT_EQ(update_sessions_call_count_, 1u);
-  ASSERT_TRUE(frame_presented_callback_.has_value());
-
-  // Advance slightly and schedule frame 2 with `schedule_asap=true` while frame 1 is still in
-  // flight. Frame 2 will latch updates and then skip rendering until frame 1 completes.
-  RunLoopFor(zx::msec(5));
-  ScheduleUpdate(kSessionId, Now(), /*squashable=*/true, /*schedule_asap=*/true);
-  RunLoopUntilIdle();
-  EXPECT_EQ(update_sessions_call_count_, 2u);
-  EXPECT_EQ(cpu_work_done_count_, 1u);
-
-  // Completing frame 1 should reschedule the skipped ASAP frame to render immediately (`now`), not
-  // defer it to the next predicted latch point.
-  FireFramePresentedCallback();
-  RunLoopUntilIdle();
-  EXPECT_EQ(cpu_work_done_count_, 2u);
-  EXPECT_TRUE(frame_presented_callback_.has_value());
-}
-
-TEST_F(FrameSchedulerTest,
        ScheduleAsap_FutureAsapUpdateOnOtherSession_ShouldNotForceImmediateWakeupForNormalSession) {
   constexpr SessionId kAsapSessionId = 1;
   constexpr SessionId kNormalSessionId = 2;
@@ -1379,7 +1353,7 @@ TEST_F(FrameSchedulerTest, VrrFastTeGrid_OnTimeJitterPreservesWakeupAndScheduleA
   EXPECT_EQ(rendered_targets[3], zx::time(0) + zx::msec(36));
 }
 
-TEST_F(FrameSchedulerTest, VrrFastTeGrid_InFlightLatchedRecoveryWakesImmediatelyForFullBudget) {
+TEST_F(FrameSchedulerTest, VrrFastTeGrid_InFlightLatchedRecoveryPacesForFullBudget) {
   constexpr SessionId kSessionId1 = 1;
   constexpr SessionId kSessionId2 = 2;
 
@@ -1419,14 +1393,14 @@ TEST_F(FrameSchedulerTest, VrrFastTeGrid_InFlightLatchedRecoveryWakesImmediately
   RunLoopUntil(zx::time(0) + zx::msec(11));
   ASSERT_EQ(rendered_targets.size(), 1u);
 
-  // Frame 1 presents 1 TE tick late at 12ms. `HandleFramePresented()` must resume the latched
-  // frame immediately at 12ms (targeting 20ms) so it keeps the full 8ms render headroom rather
-  // than delaying wakeup to 17ms (which would leave only 3ms < 5ms).
+  // Frame 1 presents 1 TE tick late at 12ms. `HandleFramePresented()` paces the latched normal
+  // frame via `FramePredictor` to wake at 15ms (targeting 20ms), preserving the full 5ms render
+  // budget without waking immediately at 12ms.
   RunLoopUntil(zx::time(0) + zx::msec(12));
   vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(12));
   DeliverPresent(pending_present_cb, zx::time(0) + zx::msec(11), zx::time(0) + zx::msec(12));
-  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(12));
-  RunLoopUntil(zx::time(0) + zx::msec(12));
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(15));
+  RunLoopUntil(zx::time(0) + zx::msec(15));
   ASSERT_EQ(rendered_targets.size(), 2u);
   EXPECT_EQ(rendered_targets[1], zx::time(0) + zx::msec(20));
 }

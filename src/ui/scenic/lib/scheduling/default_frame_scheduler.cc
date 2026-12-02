@@ -567,14 +567,10 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
   sessions_with_unsquashable_updates_pending_presentation_.clear();
 
   if (!last_frame_is_presented_ || render_continuously_ || force_render_next_frame_) {
-    // `!last_frame_is_presented_` means `MaybeRenderFrame` already woke up at its scheduled time
-    // and latched updates, skipping `RenderScheduledFrame` only because the previous frame was
-    // still in flight. Render that already-latched frame (or a pending `ForceRenderFrame()`, whose
-    // wakeup `CancelPendingWakeupIfViolatesMinFrameInterval()` may have just cancelled with no
-    // session request to re-arm it) at the earliest allowed VSync now that the display is free;
-    // otherwise (`render_continuously_`), pace the next empty frame via `FramePredictor`.
-    RequestFrame(zx::time(0),
-                 /*schedule_asap=*/!last_frame_is_presented_ || force_render_next_frame_);
+    // Re-arm a pending `ForceRenderFrame()` immediately (whose wakeup
+    // `CancelPendingWakeupIfViolatesMinFrameInterval()` may have just cancelled with no session
+    // request to re-arm it); otherwise pace via `FramePredictor`.
+    RequestFrame(zx::time(0), /*schedule_asap=*/force_render_next_frame_);
   }
   // Schedule next frame if any unhandled presents are left.
   HandleNextFrameRequest();
