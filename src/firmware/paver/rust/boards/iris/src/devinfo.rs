@@ -160,6 +160,34 @@ impl IrisSlotData {
     }
 }
 
+/// Evaluated boot status for an Iris A/B slot, matching `fuchsia.paver.BootManager` semantics.
+///
+/// Iris's on-disk `devinfo` metadata does not persist `fuchsia.paver.UnbootableReason`, so
+/// unbootable slots carry no reason (callers report `UnbootableReason::None`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrisSlotState {
+    /// Slot booted and was verified healthy.
+    Healthy,
+    /// Slot is pending verification with elapsed boot attempts (`0..=IRIS_MAX_RETRY_COUNT`).
+    Pending {
+        /// Number of boot attempts used so far (`0..=IRIS_MAX_RETRY_COUNT`).
+        boot_attempts: u8,
+    },
+    /// Slot cannot be booted.
+    Unbootable,
+}
+
+impl From<IrisSlotState> for fpaver::ConfigurationStatus {
+    /// Converts this evaluated slot state to the high-level `fuchsia.paver.ConfigurationStatus`.
+    fn from(state: IrisSlotState) -> Self {
+        match state {
+            IrisSlotState::Healthy => Self::Healthy,
+            IrisSlotState::Pending { .. } => Self::Pending,
+            IrisSlotState::Unbootable => Self::Unbootable,
+        }
+    }
+}
+
 /// Iris `devinfo` A/B slot metadata pair (8 bytes at offset 48 in `devinfo`).
 #[derive(
     Clone,
@@ -256,6 +284,112 @@ impl IrisAbData {
         self.slot_mut(active_slot).set_active(true);
         self.slot_mut(active_slot.other()).set_active(false);
         active_slot
+    }
+
+    /// Returns `true` if `slot_index` is currently running its final boot attempt.
+    ///
+    /// On the final boot attempt, the bootloader has decremented `retry_count` to 0 without
+    /// setting `unbootable` or `successful`, making [`IrisSlotData::is_bootable`] return `false`
+    /// even though the slot is currently booted and pending health verification.
+    pub fn is_final_boot_attempt(
+        &self,
+        slot_index: SlotIndex,
+        current_configuration: fpaver::Configuration,
+    ) -> bool {
+        let slot = self.slot(slot_index);
+        !slot.unbootable()
+            && !slot.successful()
+            && slot.retry_count() == 0
+            && current_configuration == fpaver::Configuration::from(slot_index)
+    }
+
+    /// Evaluates the [`IrisSlotState`] for `slot_index` given the currently booted configuration.
+    pub fn slot_state(
+        &self,
+        slot_index: SlotIndex,
+        current_configuration: fpaver::Configuration,
+    ) -> IrisSlotState {
+        let slot = self.slot(slot_index);
+        if slot.unbootable() {
+            IrisSlotState::Unbootable
+        } else if slot.successful() {
+            IrisSlotState::Healthy
+        } else if slot.retry_count() > 0 {
+            IrisSlotState::Pending {
+                boot_attempts: IRIS_MAX_RETRY_COUNT.saturating_sub(slot.retry_count()),
+            }
+        } else if current_configuration == fpaver::Configuration::from(slot_index) {
+            IrisSlotState::Pending { boot_attempts: IRIS_MAX_RETRY_COUNT }
+        } else {
+            IrisSlotState::Unbootable
+        }
+    }
+
+    /// Marks `slot_index` as the active boot slot (`Pending` with [`IRIS_MAX_RETRY_COUNT`] tries
+    /// remaining) and clears the `active` bit on the opposite slot.
+    pub fn mark_slot_active(&mut self, slot_index: SlotIndex) {
+        let target = self.slot_mut(slot_index);
+        target.set_retry_count(IRIS_MAX_RETRY_COUNT);
+        target.set_unbootable(false);
+        target.set_successful(false);
+        target.set_active(true);
+
+        self.slot_mut(slot_index.other()).set_active(false);
+    }
+
+    /// Marks `slot_index` unbootable (`retry_count = 0`, `successful = false`, `unbootable = true`)
+    /// and synchronizes the `active` bit to the remaining bootable slot (defaulting to
+    /// [`SlotIndex::A`] if neither slot is bootable), returning the resulting active slot for UFS
+    /// `bBootLunEn`.
+    pub fn mark_slot_unbootable(&mut self, slot_index: SlotIndex) -> SlotIndex {
+        let target = self.slot_mut(slot_index);
+        target.set_retry_count(0);
+        target.set_successful(false);
+        target.set_unbootable(true);
+
+        self.sync_active_slot()
+    }
+
+    /// Marks `slot_index` healthy (`successful = true`, `unbootable = false`), clears any
+    /// `successful` flag on the opposite slot (refreshing its retry count if it is bootable), and
+    /// synchronizes the `active` bit, returning the resulting active slot for UFS `bBootLunEn`.
+    ///
+    /// When `from_unbootable_ok` is `true` (used on a slot's final boot attempt), an unbootable
+    /// target slot is promoted to healthy and restored as the active slot.
+    ///
+    /// # Errors
+    ///
+    /// - Returns `Err(zx::Status::INVALID_ARGS)` if `slot_index` is not bootable and
+    ///   `from_unbootable_ok` is `false`.
+    pub fn mark_slot_healthy(
+        &mut self,
+        slot_index: SlotIndex,
+        from_unbootable_ok: bool,
+    ) -> Result<SlotIndex, zx::Status> {
+        let is_bootable = self.slot(slot_index).is_bootable();
+        if !is_bootable && !from_unbootable_ok {
+            return Err(zx::Status::INVALID_ARGS);
+        }
+
+        let target = self.slot_mut(slot_index);
+        target.set_unbootable(false);
+        target.set_successful(true);
+        if !is_bootable {
+            target.set_active(true);
+        }
+
+        // Remove any success mark on the opposite slot so an incompatible previous slot does not
+        // remain permanently marked healthy, and refresh its retry count if it is bootable.
+        let other = self.slot_mut(slot_index.other());
+        if !is_bootable {
+            other.set_active(false);
+        }
+        if other.is_bootable() {
+            other.set_successful(false);
+            other.set_retry_count(IRIS_MAX_RETRY_COUNT);
+        }
+
+        Ok(self.sync_active_slot())
     }
 }
 
@@ -448,5 +582,202 @@ mod tests {
         assert_eq!(none_bootable.sync_active_slot(), SlotIndex::A);
         assert!(none_bootable.slot(SlotIndex::A).active());
         assert!(!none_bootable.slot(SlotIndex::B).active());
+    }
+
+    #[fuchsia::test]
+    fn test_slot_state_healthy_and_pending_boot_attempts() {
+        let ab = IrisAbData {
+            slots: [make_slot(0, false, true, true), make_slot(2, false, false, false)],
+        };
+        let state_a = ab.slot_state(SlotIndex::A, fpaver::Configuration::A);
+        assert_eq!(state_a, IrisSlotState::Healthy);
+        assert_eq!(
+            fpaver::ConfigurationStatus::from(state_a),
+            fpaver::ConfigurationStatus::Healthy
+        );
+
+        // retry_count = 2 -> 3 - 2 = 1 attempt used.
+        let state_b = ab.slot_state(SlotIndex::B, fpaver::Configuration::A);
+        assert_eq!(state_b, IrisSlotState::Pending { boot_attempts: 1 });
+        assert_eq!(
+            fpaver::ConfigurationStatus::from(state_b),
+            fpaver::ConfigurationStatus::Pending
+        );
+
+        // Freshly activated slot (retry_count = 3 -> 0 attempts) and raw out-of-range retry_count
+        // (> IRIS_MAX_RETRY_COUNT -> saturates to 0 attempts).
+        let fresh = IrisAbData {
+            slots: [
+                make_slot(IRIS_MAX_RETRY_COUNT, false, false, true),
+                IrisSlotData::read_from_bytes(&[IRIS_MAX_RETRY_COUNT + 2, 0, 0, 0]).unwrap(),
+            ],
+        };
+        assert_eq!(
+            fresh.slot_state(SlotIndex::A, fpaver::Configuration::A),
+            IrisSlotState::Pending { boot_attempts: 0 }
+        );
+        assert_eq!(
+            fresh.slot_state(SlotIndex::B, fpaver::Configuration::A),
+            IrisSlotState::Pending { boot_attempts: 0 }
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_slot_state_unbootable() {
+        // Explicit unbootable flag overrides successful/retry_count and reports Unbootable even on
+        // the currently booted slot.
+        let explicit = IrisAbData {
+            slots: [make_slot(3, true, true, false), make_slot(0, false, true, true)],
+        };
+        let state_a = explicit.slot_state(SlotIndex::A, fpaver::Configuration::A);
+        assert_eq!(state_a, IrisSlotState::Unbootable);
+        assert_eq!(
+            fpaver::ConfigurationStatus::from(state_a),
+            fpaver::ConfigurationStatus::Unbootable
+        );
+
+        // Non-current slot with retry_count == 0, !successful, and !unbootable -> Unbootable.
+        let exhausted = IrisAbData {
+            slots: [make_slot(0, false, true, true), make_slot(0, false, false, false)],
+        };
+        assert_eq!(
+            exhausted.slot_state(SlotIndex::B, fpaver::Configuration::A),
+            IrisSlotState::Unbootable
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_slot_state_final_boot_attempt() {
+        // Bootloader decremented B's retry_count to 0 while booting B.
+        let ab = IrisAbData {
+            slots: [make_slot(0, true, false, false), make_slot(0, false, false, true)],
+        };
+        assert!(ab.is_final_boot_attempt(SlotIndex::B, fpaver::Configuration::B));
+        assert_eq!(
+            ab.slot_state(SlotIndex::B, fpaver::Configuration::B),
+            IrisSlotState::Pending { boot_attempts: IRIS_MAX_RETRY_COUNT }
+        );
+
+        // Not final boot attempt when booted into another config or when the on-disk unbootable
+        // bit is set.
+        assert!(!ab.is_final_boot_attempt(SlotIndex::B, fpaver::Configuration::A));
+        assert!(!ab.is_final_boot_attempt(SlotIndex::B, fpaver::Configuration::Recovery));
+        assert!(!ab.is_final_boot_attempt(SlotIndex::A, fpaver::Configuration::A));
+
+        // Not final boot attempt when the slot is already successful or still has retries left.
+        let healthy_and_pending = IrisAbData {
+            slots: [make_slot(0, false, true, true), make_slot(1, false, false, false)],
+        };
+        assert!(!healthy_and_pending.is_final_boot_attempt(SlotIndex::A, fpaver::Configuration::A));
+        assert!(!healthy_and_pending.is_final_boot_attempt(SlotIndex::B, fpaver::Configuration::B));
+    }
+
+    #[fuchsia::test]
+    fn test_mark_slot_active_updates_flags_and_preserves_unknown_bits() {
+        let preserved = SLOT_FLAG_FASTBOOT_OK | SLOT_FLAG_BL1_BOOTABLE;
+        let slot_b_raw = [0, preserved | SLOT_FLAG_UNBOOTABLE, 0xef, 0x01];
+        let mut ab = IrisAbData {
+            slots: [
+                make_slot(0, false, true, true),
+                IrisSlotData::read_from_bytes(&slot_b_raw).unwrap(),
+            ],
+        };
+
+        ab.mark_slot_active(SlotIndex::B);
+
+        let slot_b = ab.slot(SlotIndex::B);
+        assert_eq!(slot_b.retry_count(), IRIS_MAX_RETRY_COUNT);
+        assert!(slot_b.active());
+        assert!(!slot_b.unbootable());
+        assert!(!slot_b.successful());
+        assert_eq!(slot_b.as_bytes()[1] & preserved, preserved);
+        assert_eq!(&slot_b.as_bytes()[2..4], &[0xef, 0x01]);
+
+        let slot_a = ab.slot(SlotIndex::A);
+        assert!(!slot_a.active());
+        assert!(slot_a.successful());
+        assert!(!slot_a.unbootable());
+    }
+
+    #[fuchsia::test]
+    fn test_mark_slot_unbootable_switches_active_slot() {
+        let mut ab = IrisAbData {
+            slots: [make_slot(0, false, true, false), make_slot(3, false, false, true)],
+        };
+
+        assert_eq!(ab.mark_slot_unbootable(SlotIndex::B), SlotIndex::A);
+        assert!(ab.slot(SlotIndex::A).active());
+        assert!(!ab.slot(SlotIndex::B).active());
+        assert!(ab.slot(SlotIndex::B).unbootable());
+        assert!(!ab.slot(SlotIndex::B).successful());
+        assert_eq!(ab.slot(SlotIndex::B).retry_count(), 0);
+
+        // Idempotent when called again on an already-unbootable slot.
+        let before = ab;
+        assert_eq!(ab.mark_slot_unbootable(SlotIndex::B), SlotIndex::A);
+        assert_eq!(ab, before);
+
+        // Marking the last remaining bootable slot unbootable defaults active to A.
+        assert_eq!(ab.mark_slot_unbootable(SlotIndex::A), SlotIndex::A);
+        assert!(ab.slot(SlotIndex::A).active());
+        assert!(ab.slot(SlotIndex::A).unbootable());
+    }
+
+    #[fuchsia::test]
+    fn test_mark_slot_healthy_clears_other_slot_success() {
+        let mut ab = IrisAbData {
+            slots: [make_slot(0, false, true, false), make_slot(2, false, false, true)],
+        };
+
+        assert_eq!(ab.mark_slot_healthy(SlotIndex::B, false), Ok(SlotIndex::B));
+        assert!(ab.slot(SlotIndex::B).successful());
+        assert!(!ab.slot(SlotIndex::B).unbootable());
+        assert!(ab.slot(SlotIndex::B).active());
+        // Preserves target slot's existing retry_count.
+        assert_eq!(ab.slot(SlotIndex::B).retry_count(), 2);
+
+        // Opposite bootable slot loses its successful mark and gets max retries.
+        assert!(!ab.slot(SlotIndex::A).successful());
+        assert!(!ab.slot(SlotIndex::A).unbootable());
+        assert!(!ab.slot(SlotIndex::A).active());
+        assert_eq!(ab.slot(SlotIndex::A).retry_count(), IRIS_MAX_RETRY_COUNT);
+
+        // Re-marking healthy when metadata is unchanged is a no-op.
+        let before = ab;
+        assert_eq!(ab.mark_slot_healthy(SlotIndex::B, false), Ok(SlotIndex::B));
+        assert_eq!(ab, before);
+    }
+
+    #[fuchsia::test]
+    fn test_mark_slot_healthy_unbootable_and_final_boot_attempt() {
+        // Rejects unbootable slot when from_unbootable_ok == false without mutating metadata.
+        let mut ab = IrisAbData {
+            slots: [make_slot(0, true, false, false), make_slot(0, false, false, true)],
+        };
+        let before = ab;
+        assert_eq!(ab.mark_slot_healthy(SlotIndex::A, false), Err(zx::Status::INVALID_ARGS));
+        assert_eq!(ab.mark_slot_healthy(SlotIndex::B, false), Err(zx::Status::INVALID_ARGS));
+        assert_eq!(ab, before);
+
+        // Promotes final-boot-attempt slot when from_unbootable_ok == true; unbootable opposite
+        // slot stays unbootable.
+        assert_eq!(ab.mark_slot_healthy(SlotIndex::B, true), Ok(SlotIndex::B));
+        assert!(ab.slot(SlotIndex::B).successful());
+        assert!(!ab.slot(SlotIndex::B).unbootable());
+        assert!(ab.slot(SlotIndex::B).active());
+        assert!(ab.slot(SlotIndex::A).unbootable());
+        assert!(!ab.slot(SlotIndex::A).active());
+
+        // Even if the bootloader already switched `active` to healthy slot A when exhausting B's
+        // retries, promoting B restores B as active and clears A's successful mark.
+        let mut fallback = IrisAbData {
+            slots: [make_slot(0, false, true, true), make_slot(0, false, false, false)],
+        };
+        assert_eq!(fallback.mark_slot_healthy(SlotIndex::B, true), Ok(SlotIndex::B));
+        assert!(fallback.slot(SlotIndex::B).successful());
+        assert!(fallback.slot(SlotIndex::B).active());
+        assert!(!fallback.slot(SlotIndex::A).active());
+        assert!(!fallback.slot(SlotIndex::A).successful());
+        assert_eq!(fallback.slot(SlotIndex::A).retry_count(), IRIS_MAX_RETRY_COUNT);
     }
 }
