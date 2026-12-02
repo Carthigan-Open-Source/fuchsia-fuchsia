@@ -28,6 +28,7 @@ from honeydew.affordances.connectivity.thread import thread
 from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
 from honeydew.affordances.drivers.battery import battery as battery_affordance
+from honeydew.affordances.drivers.charger import charger as charger_affordance
 from honeydew.affordances.drivers.fake_battery import fake_battery
 from honeydew.affordances.hello_fuchsia import (
     hello_fuchsia_using_fc,
@@ -806,6 +807,23 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_find_capability_monikers.assert_called_once_with(
             self.fd_fc_obj.component,
             battery_affordance.BATTERY_SERVICE,
+        )
+
+    @mock.patch.object(
+        component.Component,
+        "find_capability_monikers",
+        return_value=("bootstrap/boot-drivers:charger",),
+        autospec=True,
+    )
+    def test_charger(self, mock_find_capability_monikers: mock.Mock) -> None:
+        """Verifies that `fuchsia_device` exposes the `charger` affordance."""
+        self.assertIsInstance(
+            self.fd_fc_obj.charger,
+            charger_affordance.Charger,
+        )
+        mock_find_capability_monikers.assert_called_once_with(
+            self.fd_fc_obj.component,
+            charger_affordance.CHARGER_SERVICE,
         )
 
     @mock.patch.object(
