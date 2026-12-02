@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+# This executable is used for unit tests that manipulate processes.
+# Note: Fuchsia-only target matching platform-only deps and Zircon headers.
+fx_cc_test_binary(
+    name = "test-target",
+    srcs = [
+        "target-main.cc",
+        "target-main.h",
+    ],
+    gn_output_name = "realmfuzzer_test_target",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/realmfuzzer/engine:__pkg__"],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/sys/fuzzing/common",
+        "//zircon/system/ulib/zx",
+    ],
+)
