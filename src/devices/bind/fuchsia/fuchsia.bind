@@ -56,9 +56,6 @@ uint BIND_SDIO_VID;
 uint BIND_SDIO_PID;
 uint BIND_SDIO_FUNCTION;
 
-// Init Step bind properties.
-uint BIND_INIT_STEP;
-
 // The FIDL service offered to the node.
 string Service;
 

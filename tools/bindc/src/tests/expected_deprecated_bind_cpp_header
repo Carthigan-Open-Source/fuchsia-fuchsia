@@ -68,8 +68,6 @@ static const char SDIO_PID[] = "fuchsia.BIND_SDIO_PID";
 
 static const char SDIO_FUNCTION[] = "fuchsia.BIND_SDIO_FUNCTION";
 
-static const char INIT_STEP[] = "fuchsia.BIND_INIT_STEP";
-
 static const char SERVICE[] = "fuchsia.Service";
 
 }  // namespace bind_fuchsia
