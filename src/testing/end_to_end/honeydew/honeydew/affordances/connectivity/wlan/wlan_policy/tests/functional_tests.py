@@ -8,7 +8,6 @@ from typing import AsyncIterator
 
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
-from honeydew.affordances.connectivity.netstack.types import PortClass
 from honeydew.affordances.connectivity.wlan.utils.errors import (
     HoneydewWlanError,
 )
@@ -32,15 +31,9 @@ DEFAULT_GET_UPDATE_TIMEOUT = 60
 class WlanPolicyTests(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """WlanPolicy affordance tests"""
 
-    async def setup_class(self) -> None:
-        """setup_class is called once before running tests."""
-        await super().setup_class()
-
-        await self.wait_for_interface(self.dut.netstack, PortClass.WLAN_CLIENT)
-
     async def setup_test(self) -> None:
         await super().setup_test()
-        await self.dut.wlan_policy.remove_all_networks()
+        await self.dut.wlan_policy.ensure_clean_state()
 
     async def teardown_test(self) -> None:
         if self.access_point is not None:
@@ -301,6 +294,10 @@ class WlanPolicyTests(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         self,
     ) -> None:
         """Verify remove() works without enabling client connections."""
+        await self.dut.wlan_policy.stop_client_connections(
+            wait_for_confirmation=True
+        )
+
         test_ssid = AccessPointConfig.random_string()
 
         # Removing a network that doesn't exist shouldn't error.

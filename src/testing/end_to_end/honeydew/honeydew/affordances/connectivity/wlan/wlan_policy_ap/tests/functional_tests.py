@@ -8,7 +8,6 @@ import string
 
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
-from honeydew.affordances.connectivity.netstack.types import PortClass
 from mobly import asserts, test_runner
 
 
@@ -29,12 +28,6 @@ def random_str(
 
 class WlanPolicyApTests(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """WlanPolicyAp affordance tests"""
-
-    async def setup_class(self) -> None:
-        """setup_class is called once before running tests."""
-        await super().setup_class()
-
-        await self.wait_for_interface(self.dut.netstack, PortClass.WLAN_CLIENT)
 
     async def teardown_test(self) -> None:
         # Don't allow access points to leak into other tests.
