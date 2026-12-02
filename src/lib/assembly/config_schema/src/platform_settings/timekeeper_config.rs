@@ -34,7 +34,8 @@ pub struct TimekeeperConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub utc_start_at_startup_when_invalid_rtc: bool,
     /// If set, Timekeeper will serve `fuchsia.time.alarms` and will connect
-    /// to the appropriate hardware device to do so.
+    /// to the appropriate hardware device (and `ActivityGovernor` for wake
+    /// leases on sub-resolution timers and overdue-alarm flushes) to do so.
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub serve_fuchsia_time_alarms: bool,
     /// If set, the hardware has a counter that is always on and operates even
@@ -66,7 +67,10 @@ pub struct TimekeeperConfig {
     /// This is always expressed as a non-negative value.
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub utc_max_allowed_delta_future_sec: u64,
-    /// If set, timekeeper will use the capabilities related to power management.
+    /// If set, timekeeper will register a suspend blocker with the System
+    /// Activity Governor to take part in suspend/resume transitions. Wake
+    /// alarms (`serve_fuchsia_time_alarms`) connect to `ActivityGovernor`
+    /// independently for wake leases.
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub power_topology_integration_enabled: bool,
     /// If set, Timekeeper will use connectivity information to gauge whether

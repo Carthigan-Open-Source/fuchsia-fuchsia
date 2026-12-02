@@ -153,9 +153,11 @@
             default: false,
         },
         {
-            // If set, timekeeper will attempt to contact the System Activity
-            // Governor, and/or Power Broker to take part in the system's power
-            // topology.
+            // If set, timekeeper will register a suspend blocker with the
+            // System Activity Governor to take part in suspend/resume
+            // transitions. Wake alarms (`serve_fuchsia_time_alarms`) also
+            // connect to `ActivityGovernor` independently to acquire wake
+            // leases for sub-resolution timers and overdue-alarm flushes.
             config: "fuchsia.time.config.PowerTopologyIntegrationEnabled",
             from: "parent",
             key: "power_topology_integration_enabled",
@@ -184,7 +186,8 @@
         },
         {
             // If set, Timekeeper will serve `fuchsia.time.alarms` and will connect
-            // to the appropriate hardware device to do so.
+            // to the appropriate hardware device (and `ActivityGovernor` for wake
+            // leases on sub-resolution timers and overdue-alarm flushes) to do so.
             config: "fuchsia.time.config.ServeFuchsiaTimeAlarms",
             from: "parent",
             key: "serve_fuchsia_time_alarms",

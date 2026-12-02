@@ -386,20 +386,17 @@ async fn main() -> Result<()> {
     };
 
     let loop_inspect = inspector_root.create_child("wake_alarms");
-    let activity_governor = if config.power_topology_integration_enabled() {
-        match fuchsia_component::client::connect_to_protocol::<fps::ActivityGovernorMarker>() {
-            Ok(proxy) => Some(proxy),
-            Err(err) => {
-                error!("could not connect to ActivityGovernor for wake leases: {err:?}");
-                None
-            }
-        }
-    } else {
-        None
-    };
     let timer_loop = if serve_fuchsia_time_alarms {
         // Instantiate connections to wake alarms. Wait for hrtimer device to enumerate before
         // proceeding and exit if it is failed to be found.
+        let activity_governor =
+            match fuchsia_component::client::connect_to_protocol::<fps::ActivityGovernorMarker>() {
+                Ok(proxy) => Some(proxy),
+                Err(err) => {
+                    error!("could not connect to ActivityGovernor for wake leases: {err:?}");
+                    None
+                }
+            };
         let proxy = hrtimer_proxy
             .clone()
             .expect("hrtimer_proxy must be present if serve_fuchsia_time_alarms is true");
