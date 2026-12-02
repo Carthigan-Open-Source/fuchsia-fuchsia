@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,7 +65,7 @@ func TestDomainAllowlist(t *testing.T) {
 		"example.com",
 		"localhost",
 		"127.0.0.1",
-		"10.0.2.2",
+		"198.18.0.2",
 		"169.254.169.254",
 		"[::1]",
 	}
@@ -316,7 +317,7 @@ func TestEmuNetProxyDHCPAndDNS(t *testing.T) {
 		}
 	}
 
-	// 2. Send a guest DHCPDISCOVER and verify DHCPOFFER includes Router (Option 3) = 10.0.2.2.
+	// 2. Send a guest DHCPDISCOVER and verify DHCPOFFER includes Router (Option 3) = slirpGatewayIP.
 	guestMAC := [6]byte{0x52, 0x54, 0x00, 0x12, 0x34, 0x56}
 	writeFrame(buildDHCPDiscoverFrame(guestMAC, 0xdeadbeef))
 	offerFrame := readFrame()
@@ -327,11 +328,11 @@ func TestEmuNetProxyDHCPAndDNS(t *testing.T) {
 	if !bytes.Equal(bootpOffer[16:20], slirpGuestIP[:]) {
 		t.Errorf("expected yiaddr %v, got %v", slirpGuestIP, bootpOffer[16:20])
 	}
-	if !bytes.Contains(bootpOffer[240:], []byte{3, 4, 10, 0, 2, 2}) {
-		t.Errorf("expected DHCPOFFER to include Option 3 (Router = 10.0.2.2)")
+	if !bytes.Contains(bootpOffer[240:], append([]byte{3, 4}, slirpGatewayIP[:]...)) {
+		t.Errorf("expected DHCPOFFER to include Option 3 (Router = %v)", slirpGatewayIP)
 	}
 
-	// 3. Send a DNS A query for accounts.google.com to 8.8.8.8:53 -> expect 10.0.2.100.
+	// 3. Send a DNS A query for accounts.google.com to 8.8.8.8:53 -> expect slirpProxyIP.
 	dnsServerIP := [4]byte{8, 8, 8, 8}
 	allowedDNSQuery := buildTestDNSQuery(0x1234, "accounts.google.com", 1)
 	writeFrame(buildUDPEthernetFrame(slirpGatewayMAC, guestMAC, slirpGuestIP, dnsServerIP, 54321, 53, allowedDNSQuery))
@@ -863,4 +864,51 @@ func buildTestTLSClientHello(sni string) []byte {
 	binary.BigEndian.PutUint16(rec[3:5], uint16(len(hs)))
 	copy(rec[5:], hs)
 	return rec
+}
+
+// TestSLiRPAddressLayout checks that the proxy is reachable through SLiRP but
+// off-link from the guest, so that guests don't treat it as a local network
+// address.
+func TestSLiRPAddressLayout(t *testing.T) {
+	// slirpNetwork must match `net=` in ffx's emulator flag templates.
+	slirpNetwork := netip.MustParsePrefix("198.18.0.0/23")
+	ones, bits := net.IPMask(guestSubnetMask[:]).Size()
+	if bits != 32 {
+		t.Fatalf("guestSubnetMask %v is not a valid IPv4 mask", guestSubnetMask)
+	}
+	guestSubnet := netip.PrefixFrom(netip.AddrFrom4(slirpGuestIP), ones).Masked()
+	// A guest may assume a /24 prefix whatever the DHCP subnet mask is.
+	guestAssumedSubnet := netip.PrefixFrom(netip.AddrFrom4(slirpGuestIP), 24).Masked()
+
+	for name, ip := range map[string][4]byte{
+		"gateway": slirpGatewayIP,
+		"DNS":     slirpDNSIP,
+		"guest":   slirpGuestIP,
+		"proxy":   slirpProxyIP,
+	} {
+		// libslirp rejects guestfwd rules for addresses outside its network.
+		if addr := netip.AddrFrom4(ip); !slirpNetwork.Contains(addr) {
+			t.Errorf("%s address %v is outside the SLiRP network %v", name, addr, slirpNetwork)
+		}
+	}
+	for name, ip := range map[string][4]byte{"gateway": slirpGatewayIP, "DNS": slirpDNSIP} {
+		if addr := netip.AddrFrom4(ip); !guestSubnet.Contains(addr) {
+			t.Errorf("%s address %v is outside the guest's subnet %v", name, addr, guestSubnet)
+		}
+	}
+
+	proxy := netip.AddrFrom4(slirpProxyIP)
+	for _, subnet := range []netip.Prefix{guestSubnet, guestAssumedSubnet} {
+		if subnet.Contains(proxy) {
+			t.Errorf("proxy address %v is on-link in the guest's subnet %v", proxy, subnet)
+		}
+	}
+	if proxy.IsPrivate() || proxy.IsLinkLocalUnicast() || netip.MustParsePrefix("100.64.0.0/10").Contains(proxy) {
+		t.Errorf("proxy address %v is in a private, link-local, or CGNAT range", proxy)
+	}
+
+	wantMAC := [6]byte{0x52, 0x55, slirpGatewayIP[0], slirpGatewayIP[1], slirpGatewayIP[2], slirpGatewayIP[3]}
+	if slirpGatewayMAC != wantMAC {
+		t.Errorf("slirpGatewayMAC = %x, want %x (libslirp derives it from the gateway address)", slirpGatewayMAC, wantMAC)
+	}
 }

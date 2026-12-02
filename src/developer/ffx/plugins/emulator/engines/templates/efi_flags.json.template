@@ -190,13 +190,17 @@
                     product netcfg configs (https://fxbug.dev/419096678) only provision the
                     primary PCI slot (00:04.0) for FuchsiaNetworkProvider. Set restrict=on
                     and ipv6=off on user0 so SLiRP blocks direct host/internet access
-                    (only allowing guestfwd rules) and does not emit IPv6 RAs onto TAP. }}
+                    (only allowing guestfwd rules) and does not emit IPv6 RAs onto TAP. Use
+                    net=198.18.0.0/23, which must match the addresses in
+                    //tools/botanist/targets/emu_net_proxy.go, so that the proxy is outside
+                    both the guest's subnet and the private, CGNAT, and link-local ranges that
+                    guests may treat as local network addresses. }}
                 "-netdev",
                 "type=tap,ifname=qemu,id=tap0,script=no,downscript=no",
                 "-netdev",
                 "type=hubport,id=hubport0,hubid=0,netdev=tap0",
                 "-netdev",
-                "type=user,id=user0,restrict=on,ipv6=off{{~#each host.guestfwd~}},guestfwd={{this}}{{~/each~}}",
+                "type=user,id=user0,net=198.18.0.0/23,restrict=on,ipv6=off{{~#each host.guestfwd~}},guestfwd={{this}}{{~/each~}}",
                 "-netdev",
                 "type=hubport,id=hubport1,hubid=0,netdev=user0",
                 {{#if host.netdev_socket}}

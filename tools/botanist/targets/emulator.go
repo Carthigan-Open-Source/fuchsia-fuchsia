@@ -124,7 +124,7 @@ func getBinaryName(emuType string, target Target) (string, error) {
 }
 
 // IPv4 returns nil: an emulator's IPv4 address, if any, is on QEMU's internal
-// SLiRP network (e.g. 10.0.2.15 with internet access enabled) and isn't
+// SLiRP network (e.g. 198.18.0.50 with internet access enabled) and isn't
 // reachable from the host, which uses the IPv6 link-local address over the TAP
 // interface instead. This matches how Device and GCE return nil from IPv6().
 func (t *Emulator) IPv4() (net.IP, error) {

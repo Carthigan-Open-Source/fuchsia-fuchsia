@@ -1615,8 +1615,8 @@ mod tests {
         // via hubport onto net0, and include guestfwd and netdev_socket when specified.
         config.host.internet = true;
         config.host.guestfwd = vec![
-            "tcp:10.0.2.100:443-cmd:/bin/proxy 443".to_string(),
-            "tcp:10.0.2.100:80-cmd:/bin/proxy 80".to_string(),
+            "tcp:198.18.1.100:443-cmd:/bin/proxy 443".to_string(),
+            "tcp:198.18.1.100:80-cmd:/bin/proxy 80".to_string(),
         ];
         config.host.netdev_socket = Some("127.0.0.1:12345".to_string());
         let actual_internet = process_flag_template(&config).expect("ok processing");
@@ -1632,7 +1632,7 @@ mod tests {
         );
         assert!(
             actual_internet.args.contains(
-                &"type=user,id=user0,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:443-cmd:/bin/proxy 443,guestfwd=tcp:10.0.2.100:80-cmd:/bin/proxy 80".to_string()
+                &"type=user,id=user0,net=198.18.0.0/23,restrict=on,ipv6=off,guestfwd=tcp:198.18.1.100:443-cmd:/bin/proxy 443,guestfwd=tcp:198.18.1.100:80-cmd:/bin/proxy 80".to_string()
             )
         );
         assert!(

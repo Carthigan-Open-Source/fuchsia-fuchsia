@@ -113,7 +113,7 @@ func TestAdversarialDNS(t *testing.T) {
 		"xn--ggle-55da.com",
 		"localhost",
 		"127.0.0.1",
-		"10.0.2.2",
+		"198.18.0.2",
 		"metadata.google.internal",
 		strings.Repeat("a", 63) + ".example.com",
 	}
@@ -198,7 +198,7 @@ func TestAdversarialTLS(t *testing.T) {
 		"SNI with path":               buildTestTLSClientHello("accounts.google.com/evil"),
 		"SNI with NUL":                buildTestTLSClientHello("accounts.google.com\x00.evil.com"),
 		"loopback IP SNI":             buildTestTLSClientHello("127.0.0.1"),
-		"gateway IP SNI":              buildTestTLSClientHello("10.0.2.2"),
+		"gateway IP SNI":              buildTestTLSClientHello("198.18.0.2"),
 		"metadata IP SNI":             buildTestTLSClientHello("169.254.169.254"),
 		"IPv6 loopback SNI":           buildTestTLSClientHello("::1"),
 		"decimal IP SNI":              buildTestTLSClientHello("2130706433"),
@@ -278,7 +278,7 @@ func TestAdversarialHTTP(t *testing.T) {
 		{"subdomain of allowed host", "GET / HTTP/1.1\r\nHost: evil.accounts.google.com\r\n\r\n", "HTTP/1.1 403"},
 		{"userinfo in Host", "GET / HTTP/1.1\r\nHost: accounts.google.com@evil.com\r\n\r\n", "HTTP/1.1 403"},
 		{"loopback IP Host", "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "HTTP/1.1 403"},
-		{"gateway IP Host", "GET / HTTP/1.1\r\nHost: 10.0.2.2:8080\r\n\r\n", "HTTP/1.1 403"},
+		{"gateway IP Host", "GET / HTTP/1.1\r\nHost: 198.18.0.2:8080\r\n\r\n", "HTTP/1.1 403"},
 		{"metadata IP Host", "GET / HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n", "HTTP/1.1 403"},
 		{"IPv6 loopback Host", "GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n", "HTTP/1.1 403"},
 		{"decimal IP Host", "GET / HTTP/1.1\r\nHost: 2130706433\r\n\r\n", "HTTP/1.1 403"},
@@ -360,7 +360,7 @@ func TestAdversarialUpstreamResolution(t *testing.T) {
 	// never dialed.
 	for _, ip := range []string{
 		"127.0.0.1", "10.0.2.2", "192.168.1.1", "172.16.0.1", "169.254.169.254",
-		"100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fc00::1", "::",
+		"198.18.0.2", "198.18.1.100", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fc00::1", "::",
 	} {
 		resolveTo(ip)
 		if conn, err := proxy.dialAllowedHost(context.Background(), "accounts.google.com", 443); err == nil {

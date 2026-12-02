@@ -25,13 +25,24 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
+// The SLiRP network (`net=198.18.0.0/23` in ffx's emulator flag templates)
+// is in the benchmarking range (RFC 2544), which isn't routed on the
+// internet. Guests may stop apps from connecting to local network addresses:
+// private, CGNAT, and link-local addresses, and addresses on a directly
+// connected subnet. So the proxy is off-link from the guest's 198.18.0.0/24,
+// rather than on it, and outside the whole /24 rather than just the DHCP
+// subnet, because a guest may assume a /24 prefix whatever the subnet mask is.
 var (
-	slirpGatewayMAC = [6]byte{0x52, 0x55, 0x0a, 0x00, 0x02, 0x02}
-	slirpGatewayIP  = [4]byte{10, 0, 2, 2}
-	slirpDNSIP      = [4]byte{10, 0, 2, 3}
-	slirpGuestIP    = [4]byte{10, 0, 2, 50}
-	slirpProxyIP    = [4]byte{10, 0, 2, 100}
-	slirpSubnetMask = [4]byte{255, 255, 255, 0}
+	// libslirp's gateway MAC is 52:55 followed by the gateway's IPv4 address.
+	slirpGatewayMAC = [6]byte{0x52, 0x55, 0xc6, 0x12, 0x00, 0x02}
+	slirpGatewayIP  = [4]byte{198, 18, 0, 2}
+	slirpDNSIP      = [4]byte{198, 18, 0, 3}
+	slirpGuestIP    = [4]byte{198, 18, 0, 50}
+	slirpProxyIP    = [4]byte{198, 18, 1, 100}
+	// guestSubnetMask is the /24 mask handed to the guest over DHCP, not
+	// SLiRP's /23 network mask. slirpProxyIP must stay outside the guest's
+	// /24; TestSLiRPAddressLayout checks this.
+	guestSubnetMask = [4]byte{255, 255, 255, 0}
 	broadcastMAC    = [6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	broadcastIP     = [4]byte{255, 255, 255, 255}
 	zeroIP          = [4]byte{0, 0, 0, 0}
@@ -69,17 +80,17 @@ func RunTCPForward(addr string, r io.Reader, w io.Writer) int {
 }
 
 // emuNetProxy provides a domain-restricted network proxy for QEMU/FEMU running
-// with `-netdev user,id=user0,restrict=on,ipv6=off`:
+// with `-netdev user,id=user0,net=198.18.0.0/23,restrict=on,ipv6=off`:
 //
 //  1. Because libslirp's `restrict=on` mode omits DHCP Option 3 (Router) in
 //     bootp.c and drops all UDP packets (including DNS to 8.8.8.8/8.8.4.4) in
 //     udp.c, emuNetProxy attaches a companion `-netdev socket` (`netproxy0`) to
 //     `hubid=0` that pre-allocates libslirp's 16 BOOTP slots, replies to the
-//     guest's DHCP requests with a default gateway (`10.0.2.2`), and answers
-//     UDP port 53 DNS queries (`A 10.0.2.100` for allowlisted domains,
+//     guest's DHCP requests with a default gateway (`198.18.0.2`), and
+//     answers UDP port 53 DNS queries (`A 198.18.1.100` for allowlisted domains,
 //     `NXDOMAIN` for all other domains).
-//  2. Guest TCP traffic to `10.0.2.100:443`, `10.0.2.100:5228`, and
-//     `10.0.2.100:80` is forwarded by SLiRP `guestfwd` rules to host-side TLS
+//  2. Guest TCP traffic to `198.18.1.100:443`, `198.18.1.100:5228`, and
+//     `198.18.1.100:80` is forwarded by SLiRP `guestfwd` rules to host-side TLS
 //     SNI and HTTP Host proxies that validate the target domain against the
 //     allowlist and verify that resolved IPs are global public unicast
 //     addresses (blocking host loopback `127.0.0.0/8`, private networks, and
@@ -898,13 +909,13 @@ func handleDHCPPacket(bootp []byte) []byte {
 	q := resp[240:240]
 	// Option 53: DHCP Message Type
 	q = append(q, 53, 1, replyMsgType)
-	// Option 54: Server Identifier (10.0.2.2)
+	// Option 54: Server Identifier (the gateway)
 	q = append(q, 54, 4, slirpGatewayIP[0], slirpGatewayIP[1], slirpGatewayIP[2], slirpGatewayIP[3])
-	// Option 1: Subnet Mask (255.255.255.0)
-	q = append(q, 1, 4, slirpSubnetMask[0], slirpSubnetMask[1], slirpSubnetMask[2], slirpSubnetMask[3])
-	// Option 3: Router / Default Gateway (10.0.2.2)
+	// Option 1: Subnet Mask
+	q = append(q, 1, 4, guestSubnetMask[0], guestSubnetMask[1], guestSubnetMask[2], guestSubnetMask[3])
+	// Option 3: Router / Default Gateway
 	q = append(q, 3, 4, slirpGatewayIP[0], slirpGatewayIP[1], slirpGatewayIP[2], slirpGatewayIP[3])
-	// Option 6: DNS Server (10.0.2.3)
+	// Option 6: DNS Server
 	q = append(q, 6, 4, slirpDNSIP[0], slirpDNSIP[1], slirpDNSIP[2], slirpDNSIP[3])
 	// Option 51: IP Address Lease Time
 	var leaseBytes [4]byte

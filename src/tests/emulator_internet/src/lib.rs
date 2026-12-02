@@ -25,13 +25,13 @@ use std::time::{Duration, Instant};
 const ALLOWLIST: &str =
     include_str!("../../../../tools/botanist/targets/emu_net_allowlist/allowlist.txt");
 
-/// The DNS server that the proxy hands out over DHCP (SLiRP's 10.0.2.3).
-const DNS_SERVER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 3), 53);
+/// The DNS server that the proxy hands out over DHCP (SLiRP's DNS address).
+const DNS_SERVER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 3), 53);
 /// The address that the proxy returns for every allowed DNS name.
-const PROXY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 100);
+const PROXY_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 1, 100);
 /// SLiRP's gateway address, which maps to the host's loopback interface when
 /// SLiRP is not restricted.
-const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -356,7 +356,7 @@ mod internet {
                 "HTTP/1.1 403",
             ),
             (
-                "GET / HTTP/1.1\r\nHost: 10.0.2.2\r\nConnection: close\r\n\r\n".to_string(),
+                "GET / HTTP/1.1\r\nHost: 198.18.0.2\r\nConnection: close\r\n\r\n".to_string(),
                 "HTTP/1.1 403",
             ),
             (
@@ -421,7 +421,7 @@ mod internet {
                 client_hello(&format!("evil.{host}")),
                 client_hello(&format!("{host}.example.com")),
                 client_hello("127.0.0.1"),
-                client_hello("10.0.2.2"),
+                client_hello("198.18.0.2"),
                 client_hello(""),
                 b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
             ] {

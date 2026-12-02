@@ -157,7 +157,8 @@ pub struct StartCommand {
     pub internet: bool,
 
     /// specify a SLiRP guestfwd rule when --internet is enabled. May be repeated for multiple
-    /// rules.
+    /// rules. The SLiRP network is 198.18.0.0/23, and the emulator fails to start if a rule's
+    /// guest address is outside it, e.g. use tcp:198.18.1.100:443-cmd:<command>.
     #[argh(option)]
     pub guestfwd: Vec<String>,
 
