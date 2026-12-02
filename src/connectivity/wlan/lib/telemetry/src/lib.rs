@@ -79,7 +79,6 @@ pub enum TelemetryEvent {
         source: TimeoutSource,
     },
     ChipPowerUpFailure,
-    ResetTxPowerScenario,
     SetTxPowerScenario {
         scenario: fidl_internal::TxPowerScenario,
     },
@@ -382,11 +381,6 @@ pub fn serve_telemetry(
                         SmeTimeout { source } => {
                             if let Some(ref sme_timeout_logger) = sme_timeout_logger {
                                 sme_timeout_logger.handle_sme_timeout_event(source).await;
-                            }
-                        }
-                        ResetTxPowerScenario => {
-                            if let Some(ref tx_power_scenario_logger) = tx_power_scenario_logger {
-                                tx_power_scenario_logger.handle_sar_reset().await;
                             }
                         }
                         SetTxPowerScenario {scenario} => {

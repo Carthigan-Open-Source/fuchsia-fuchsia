@@ -45,15 +45,6 @@ impl TxPowerScenarioLogger {
         Self { cobalt_proxy }
     }
 
-    pub async fn handle_sar_reset(&self) {
-        let metric_events = vec![MetricEvent {
-            metric_id: metrics::SAR_SCENARIO_RESET_METRIC_ID,
-            event_codes: vec![],
-            payload: MetricEventPayload::Count(1),
-        }];
-        log_cobalt_batch!(self.cobalt_proxy, &metric_events, "handle_sar_reset");
-    }
-
     pub async fn handle_set_sar(&self, scenario: TxPowerScenario) {
         let mut metric_events = vec![MetricEvent {
             metric_id: metrics::SET_SAR_SCENARIO_OCCURRENCE_METRIC_ID,
@@ -80,22 +71,6 @@ mod tests {
     use futures::task::Poll;
     use std::pin::pin;
     use test_case::test_case;
-
-    #[fuchsia::test]
-    fn test_handle_reset_event() {
-        let mut test_helper = setup_test();
-        let logger = TxPowerScenarioLogger::new(test_helper.filtered_cobalt_logger());
-
-        let mut test_fut = pin!(logger.handle_sar_reset());
-        assert_eq!(
-            test_helper.run_until_stalled_drain_cobalt_events(&mut test_fut),
-            Poll::Ready(())
-        );
-
-        let metrics = test_helper.get_logged_metrics(metrics::SAR_SCENARIO_RESET_METRIC_ID);
-        assert_eq!(metrics.len(), 1);
-        assert_eq!(metrics[0].payload, MetricEventPayload::Count(1));
-    }
 
     #[fuchsia::test]
     fn test_handle_set_event() {

@@ -275,7 +275,9 @@ impl IfaceManager for DeviceMonitorIfaceManager {
     }
 
     async fn reset_tx_power_scenario(&self, phy_id: u16) -> Result<(), Error> {
-        self.telemetry_sender.send(TelemetryEvent::ResetTxPowerScenario);
+        self.telemetry_sender.send(TelemetryEvent::SetTxPowerScenario {
+            scenario: fidl_internal::TxPowerScenario::Default,
+        });
         match self.monitor_svc.reset_tx_power_scenario(phy_id).await {
             Ok(result) => match result {
                 Ok(()) => Ok(()),
@@ -4228,7 +4230,9 @@ mod tests {
             test_values
                 .exec
                 .run_until_stalled(&mut test_values.telemetry_receiver.select_next_some()),
-            Poll::Ready(TelemetryEvent::ResetTxPowerScenario)
+            Poll::Ready(TelemetryEvent::SetTxPowerScenario { scenario }) => {
+                assert_eq!(scenario, fidl_internal::TxPowerScenario::Default);
+            }
         );
 
         // Run the future to completion.
@@ -4263,7 +4267,9 @@ mod tests {
             test_values
                 .exec
                 .run_until_stalled(&mut test_values.telemetry_receiver.select_next_some()),
-            Poll::Ready(TelemetryEvent::ResetTxPowerScenario)
+            Poll::Ready(TelemetryEvent::SetTxPowerScenario { scenario }) => {
+                assert_eq!(scenario, fidl_internal::TxPowerScenario::Default);
+            }
         );
 
         // Run the future to completion.
