@@ -6,9 +6,14 @@
 #include <fidl/test.basic.protocol/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/fit/defer.h>
+#include <lib/fit/function.h>
 #include <lib/sync/cpp/completion.h>
+#include <pthread.h>
+#include <zircon/compiler.h>
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -425,6 +430,92 @@ TEST(SharedClient, OwnedErrorHandlerStillInvokedAfterDestroyOnEncodeError) {
   loop.RunUntilIdle();
   EXPECT_TRUE(error_called);
   EXPECT_TRUE(handler_destroyed);
+}
+
+__NO_INLINE void OccupyStackAndRun(fit::inline_function<void()> fn) {
+  __UNINITIALIZED volatile uint8_t occupied[16 * 1024];
+  volatile uint8_t* ptr = occupied;
+  __asm__ volatile("" : "+r"(ptr) : : "memory");
+  ptr[0] = 0x5a;
+  ptr[sizeof(occupied) - 1] = 0xa5;
+  fn();
+  ZX_ASSERT(ptr[0] == 0x5a && ptr[sizeof(occupied) - 1] == 0xa5);
+}
+
+struct SmallStackClientArgs {
+  fidl::ClientEnd<Values> client_end;
+  const std::vector<std::string>* payloads = nullptr;
+  std::vector<std::string> replies;
+  zx_status_t status = ZX_OK;
+};
+
+void* RunWireClientOnSmallStack(void* raw_args) {
+  auto* args = static_cast<SmallStackClientArgs*>(raw_args);
+  OccupyStackAndRun([args] {
+    async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+    fidl::WireClient<Values> client(std::move(args->client_end), loop.dispatcher());
+    for (const std::string& payload : *args->payloads) {
+      client->Echo(fidl::StringView::FromExternal(payload))
+          .ThenExactlyOnce([args, &loop](fidl::WireUnownedResult<Values::Echo>& result) {
+            if (!result.ok()) {
+              args->status = result.status();
+            } else {
+              args->replies.emplace_back(result.value().s.get());
+            }
+            loop.Quit();
+          });
+      loop.Run();
+      loop.ResetQuit();
+      if (args->status != ZX_OK) {
+        return;
+      }
+    }
+  });
+  return nullptr;
+}
+
+TEST(WireClient, SmallThreadStackAsyncTwoWay) {
+  struct EchoServer final : public fidl::WireServer<Values> {
+    void Echo(EchoRequestView request, EchoCompleter::Sync& completer) override {
+      completer.Reply(request->s);
+    }
+    void OneWay(OneWayRequestView request, OneWayCompleter::Sync& completer) override {}
+  };
+
+  EchoServer server;
+  async::Loop server_loop(&kAsyncLoopConfigNeverAttachToThread);
+  ASSERT_OK(server_loop.StartThread("values-echo-server"));
+
+  auto [client_end, server_end] = fidl::Endpoints<Values>::Create();
+  fidl::BindServer(server_loop.dispatcher(), std::move(server_end), &server);
+
+  // Test inline (<= 512 B), exact 512 B boundary (16 B header + 16 B StringView + 480 B body),
+  // just over 512 B (488 B body -> 520 B), and multi-page (16 KiB) messages on a 64 KiB stack.
+  const std::vector<std::string> payloads = {
+      "hello",
+      std::string(480, 'a'),
+      std::string(488, 'b'),
+      std::string(16 * 1024, 'c'),
+  };
+
+  SmallStackClientArgs args{
+      .client_end = std::move(client_end),
+      .payloads = &payloads,
+  };
+
+  pthread_attr_t attr;
+  ASSERT_EQ(0, pthread_attr_init(&attr));
+  ASSERT_EQ(0, pthread_attr_setstacksize(&attr, 64 * 1024));
+  pthread_t thread;
+  int create_err = pthread_create(&thread, &attr, &RunWireClientOnSmallStack, &args);
+  ASSERT_EQ(0, pthread_attr_destroy(&attr));
+  ASSERT_EQ(0, create_err);
+  ASSERT_EQ(0, pthread_join(thread, nullptr));
+
+  EXPECT_OK(args.status);
+  EXPECT_EQ(args.replies, payloads);
+
+  server_loop.Shutdown();
 }
 
 }  // namespace

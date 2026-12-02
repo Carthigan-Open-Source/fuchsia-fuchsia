@@ -7,9 +7,11 @@
 #include <lib/fidl/cpp/wire/message.h>
 #include <lib/fidl/cpp/wire/message_storage.h>
 #include <lib/fidl/internal.h>
+#include <zircon/compiler.h>
 #include <zircon/syscalls.h>
 
 #include <cstring>
+#include <memory>
 
 namespace fidl {
 namespace internal {
@@ -185,28 +187,65 @@ TransportWaiter::CancellationResult ChannelWaiter::Cancel() {
 void ChannelWaiter::HandleWaitFinished(async_dispatcher_t* dispatcher, zx_status_t status,
                                        const zx_packet_signal_t* signal) {
   if (status != ZX_OK) {
-    return failure_handler_(fidl::UnbindInfo::DispatcherError(status));
+    failure_handler_(fidl::UnbindInfo::DispatcherError(status));
+    return;
   }
   if (!(signal->observed & ZX_CHANNEL_READABLE)) {
     ZX_ASSERT(signal->observed & ZX_CHANNEL_PEER_CLOSED);
-    return failure_handler_(fidl::UnbindInfo::PeerClosed(ZX_ERR_PEER_CLOSED));
+    failure_handler_(fidl::UnbindInfo::PeerClosed(ZX_ERR_PEER_CLOSED));
+    return;
   }
 
-  __UNINITIALIZED InlineMessageBuffer<ZX_CHANNEL_MAX_MSG_BYTES> bytes;
+  __UNINITIALIZED InlineMessageBuffer<kMaxMessageSizeOnStack> inline_bytes;
+  std::unique_ptr<uint8_t[]> boxed_bytes;
   __UNINITIALIZED zx_handle_t handles[ZX_CHANNEL_MAX_MSG_HANDLES];
   __UNINITIALIZED fidl_channel_handle_metadata_t handle_metadata[ZX_CHANNEL_MAX_MSG_HANDLES];
   ChannelMessageStorageView storage_view{
-      .bytes = bytes.view(),
+      .bytes = inline_bytes.view(),
       .handles = handles,
       .handle_metadata = handle_metadata,
       .handle_capacity = ZX_CHANNEL_MAX_MSG_HANDLES,
   };
-  IncomingHeaderAndMessage msg =
-      fidl::MessageRead(zx::unowned_channel(async_wait_t::object), storage_view);
-  if (!msg.ok()) {
-    return failure_handler_(fidl::UnbindInfo{msg});
+  void* result_bytes;
+  fidl_handle_t* result_handles;
+  fidl_handle_metadata_t* result_handle_metadata;
+  uint32_t actual_num_bytes = 0u;
+  uint32_t actual_num_handles = 0u;
+  ReadArgs read_args{
+      .storage_view = &storage_view,
+      .out_data = &result_bytes,
+      .out_handles = &result_handles,
+      .out_handle_metadata = &result_handle_metadata,
+      .out_data_actual_count = &actual_num_bytes,
+      .out_handles_actual_count = &actual_num_handles,
+  };
+  zx_status_t read_status = channel_read(async_wait_t::object, {}, read_args);
+  if (unlikely(read_status == ZX_ERR_BUFFER_TOO_SMALL)) {
+    uint32_t alloc_size = static_cast<uint32_t>(FIDL_ALIGN(actual_num_bytes));
+    boxed_bytes.reset(new uint8_t[alloc_size]);
+    ZX_DEBUG_ASSERT(FidlIsAligned(boxed_bytes.get()));
+    storage_view.bytes = BufferSpan(boxed_bytes.get(), alloc_size);
+    read_status = channel_read(async_wait_t::object, {}, read_args);
+    if (unlikely(read_status == ZX_ERR_BUFFER_TOO_SMALL)) {
+      boxed_bytes.reset(new uint8_t[ZX_CHANNEL_MAX_MSG_BYTES]);
+      ZX_DEBUG_ASSERT(FidlIsAligned(boxed_bytes.get()));
+      storage_view.bytes = BufferSpan(boxed_bytes.get(), ZX_CHANNEL_MAX_MSG_BYTES);
+      read_status = channel_read(async_wait_t::object, {}, read_args);
+    }
   }
-  return success_handler_(msg, &storage_view);
+  if (unlikely(read_status != ZX_OK)) {
+    failure_handler_(fidl::UnbindInfo{fidl::Status::TransportError(read_status)});
+    return;
+  }
+  IncomingHeaderAndMessage msg = IncomingHeaderAndMessage::Create<ChannelTransport>(
+      static_cast<uint8_t*>(result_bytes), actual_num_bytes, result_handles,
+      reinterpret_cast<fidl_channel_handle_metadata_t*>(result_handle_metadata),
+      actual_num_handles);
+  if (unlikely(!msg.ok())) {
+    failure_handler_(fidl::UnbindInfo{msg});
+    return;
+  }
+  success_handler_(msg, &storage_view);
 }
 
 namespace {
