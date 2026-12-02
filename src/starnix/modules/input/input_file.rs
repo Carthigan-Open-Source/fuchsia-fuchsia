@@ -17,7 +17,7 @@ use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::time::{duration_from_timeval, timeval_from_duration};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::user_address::{ArchSpecific, MultiArchUserRef, UserAddress, UserRef};
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
     ABS_CNT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_PRESSURE, ABS_MT_SLOT,
@@ -31,13 +31,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use zerocopy::IntoBytes as _; // for `as_bytes()`
-
-uapi::check_arch_independent_layout! {
-    input_id {}
-    input_absinfo {}
-}
-
-type InputEventPtr = MultiArchUserRef<uapi::input_event, uapi::arch32::input_event>;
 
 pub struct InputFileStatus {
     /// The number of FIDL events received by this file from Fuchsia input system.
@@ -1162,13 +1155,13 @@ impl FileOps for InputFile {
     fn read(
         &self,
         _file: &FileObject,
-        current_task: &CurrentTask,
+        _current_task: &CurrentTask,
         offset: usize,
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
         fuchsia_trace::duration!("input", "InputFile::read");
         debug_assert!(offset == 0);
-        let input_event_size = InputEventPtr::size_of_object_for(current_task);
+        let input_event_size = std::mem::size_of::<uapi::input_event>();
 
         // The limit of the buffer is determined by taking the available bytes
         // and using integer division on the size of uapi::input_event in bytes.
@@ -1192,16 +1185,8 @@ impl FileOps for InputFile {
             }
         }
 
-        if current_task.is_arch32() {
-            let events: Vec<uapi::arch32::input_event> = events
-                .iter()
-                .map(|e| uapi::arch32::input_event::try_from(e.event).map_err(|_| errno!(EINVAL)))
-                .collect::<Result<Vec<_>, _>>()?;
-            data.write_all(events.as_bytes())
-        } else {
-            let events: Vec<uapi::input_event> = events.iter().map(|e| e.event).collect();
-            data.write_all(events.as_bytes())
-        }
+        let events: Vec<uapi::input_event> = events.iter().map(|e| e.event).collect();
+        data.write_all(events.as_bytes())
     }
 
     fn write(

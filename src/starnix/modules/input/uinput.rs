@@ -26,10 +26,11 @@ use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::user_address::{MultiArchUserRef, UserRef};
+use starnix_uapi::user_address::UserRef;
 use starnix_uapi::{device_id, errno, error, uapi};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use zerocopy::FromBytes;
 
 // Return the current uinput API version 5, it also told caller this uinput
 // supports UI_DEV_SETUP.
@@ -38,8 +39,6 @@ const UINPUT_VERSION: u32 = 5;
 const DEFAULT_TOUCHSCREEN_WIDTH: i32 = 1280;
 const DEFAULT_TOUCHSCREEN_HEIGHT: i32 = 800;
 const DEFAULT_UINPUT_DEVICE_NAME: &str = "starnix_uinput";
-
-type InputEventPtr = MultiArchUserRef<uapi::input_event, uapi::arch32::input_event>;
 
 #[derive(Clone)]
 enum DeviceId {
@@ -507,13 +506,13 @@ impl FileOps for UinputDeviceFile {
     fn write(
         &self,
         _file: &vfs::FileObject,
-        current_task: &starnix_core::task::CurrentTask,
+        _current_task: &starnix_core::task::CurrentTask,
         _offset: usize,
         data: &mut dyn vfs::buffers::InputBuffer,
     ) -> Result<usize, Errno> {
         let content = data.read_all()?;
-        let event =
-            InputEventPtr::read_from_prefix(current_task, &content).map_err(|_| errno!(EINVAL))?;
+        let (event, _) =
+            uapi::input_event::read_from_prefix(&content).map_err(|_| errno!(EINVAL))?;
         let mut inner = self.inner.lock();
 
         match &mut inner.created_device {

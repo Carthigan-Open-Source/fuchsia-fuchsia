@@ -2,8 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::util::maur::{self, TaskWritable};
-use crate::util::{KgslCmdBatchFlags, KgslContextFlags, KgslMemFlags};
+use crate::util::{KgslCmdBatchFlags, KgslContextFlags, KgslMemFlags, TaskWritable};
 use fdio::service_connect;
 use kgsl_libmagma::{
     Buffer, Connection, Context, Device, QueryOutput, Semaphore, initialize_logging,
@@ -235,8 +234,8 @@ impl KgslFile {
         current_task: &CurrentTask,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let params_ref = maur::kgsl_device_getproperty::new(current_task, arg);
-        let params = current_task.read_multi_arch_object(params_ref)?;
+        let params_ref = UserRef::<uapi::kgsl_device_getproperty>::from(arg);
+        let params = current_task.read_object(params_ref)?;
         kgsl_debug!("kgsl_device_getproperty {:?}", params);
 
         let params_size: usize = params.sizebytes.try_into().map_err(|_| errno!(EINVAL))?;
@@ -385,8 +384,8 @@ impl KgslFile {
         current_task: &CurrentTask,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let params_ref = maur::kgsl_gpuobj_alloc::new(current_task, arg);
-        let mut params = current_task.read_multi_arch_object(params_ref)?;
+        let params_ref = UserRef::<uapi::kgsl_gpuobj_alloc>::from(arg);
+        let mut params = current_task.read_object(params_ref)?;
         kgsl_debug!("kgsl_gpuobj_alloc {:?}", params);
 
         let flags = KgslMemFlags::try_from(params.flags).map_err(|bits| {
@@ -418,7 +417,7 @@ impl KgslFile {
         params.mmapsize = size;
         params.id = id;
 
-        current_task.write_multi_arch_object(params_ref, params)?;
+        current_task.write_object(params_ref, &params)?;
         Ok(SUCCESS)
     }
 
@@ -427,8 +426,8 @@ impl KgslFile {
         current_task: &CurrentTask,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let params_ref = maur::kgsl_gpuobj_free::new(current_task, arg);
-        let params = current_task.read_multi_arch_object(params_ref)?;
+        let params_ref = UserRef::<uapi::kgsl_gpuobj_free>::from(arg);
+        let params = current_task.read_object(params_ref)?;
         kgsl_debug!("kgsl_gpuobj_free {:?}", params);
 
         if let Entry::Occupied(entry) = self.gpuobjs.lock().entry(params.id) {
@@ -445,8 +444,8 @@ impl KgslFile {
         current_task: &CurrentTask,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let params_ref = maur::kgsl_gpuobj_info::new(current_task, arg);
-        let mut params = current_task.read_multi_arch_object(params_ref)?;
+        let params_ref = UserRef::<uapi::kgsl_gpuobj_info>::from(arg);
+        let mut params = current_task.read_object(params_ref)?;
         kgsl_debug!("kgsl_gpuobj_info {:?}", params);
 
         let gpuobjs = self.gpuobjs.lock();
@@ -459,7 +458,7 @@ impl KgslFile {
         params.va_addr = 0;
         drop(gpuobjs);
 
-        current_task.write_multi_arch_object(params_ref, params)?;
+        current_task.write_object(params_ref, &params)?;
         Ok(SUCCESS)
     }
 
@@ -468,8 +467,8 @@ impl KgslFile {
         current_task: &CurrentTask,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let params_ref = maur::kgsl_syncsource_create::new(current_task, arg);
-        let mut params = current_task.read_multi_arch_object(params_ref)?;
+        let params_ref = UserRef::<uapi::kgsl_syncsource_create>::from(arg);
+        let mut params = current_task.read_object(params_ref)?;
         kgsl_debug!("kgsl_syncsource_create {:?}", params);
 
         let semaphore = self.connection.create_semaphore().map_err(|_| errno!(ENOMEM))?;
@@ -484,7 +483,7 @@ impl KgslFile {
 
         params.id = id;
 
-        current_task.write_multi_arch_object(params_ref, params)?;
+        current_task.write_object(params_ref, &params)?;
         Ok(SUCCESS)
     }
 
@@ -493,8 +492,8 @@ impl KgslFile {
         current_task: &CurrentTask,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let params_ref = maur::kgsl_syncsource_destroy::new(current_task, arg);
-        let params = current_task.read_multi_arch_object(params_ref)?;
+        let params_ref = UserRef::<uapi::kgsl_syncsource_destroy>::from(arg);
+        let params = current_task.read_object(params_ref)?;
         kgsl_debug!("kgsl_syncsource_destroy {:?}", params);
 
         if self.syncsources.lock().remove(&params.id).is_some() {
@@ -509,8 +508,8 @@ impl KgslFile {
         current_task: &CurrentTask,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let params_ref = maur::kgsl_drawctxt_create::new(current_task, arg);
-        let mut params = current_task.read_multi_arch_object(params_ref)?;
+        let params_ref = UserRef::<uapi::kgsl_drawctxt_create>::from(arg);
+        let mut params = current_task.read_object(params_ref)?;
         kgsl_debug!("kgsl_drawctxt_create {:?}", params);
         let flags = KgslContextFlags::try_from(params.flags).map_err(|bits| {
             log_error!("kgsl: unknown context flags {:#x}", bits);
@@ -527,7 +526,7 @@ impl KgslFile {
         }
         self.contexts.lock().insert(id, context);
         params.drawctxt_id = id;
-        current_task.write_multi_arch_object(params_ref, params)?;
+        current_task.write_object(params_ref, &params)?;
         Ok(SUCCESS)
     }
 
@@ -536,8 +535,8 @@ impl KgslFile {
         current_task: &CurrentTask,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let params_ref = maur::kgsl_drawctxt_destroy::new(current_task, arg);
-        let params = current_task.read_multi_arch_object(params_ref)?;
+        let params_ref = UserRef::<uapi::kgsl_drawctxt_destroy>::from(arg);
+        let params = current_task.read_object(params_ref)?;
         kgsl_debug!("kgsl_drawctxt_destroy {:?}", params);
         if self.contexts.lock().remove(&params.drawctxt_id).is_some() {
             Ok(SUCCESS)
@@ -551,8 +550,8 @@ impl KgslFile {
         current_task: &CurrentTask,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let params_ref = maur::kgsl_gpu_command::new(current_task, arg);
-        let params = current_task.read_multi_arch_object(params_ref)?;
+        let params_ref = UserRef::<uapi::kgsl_gpu_command>::from(arg);
+        let params = current_task.read_object(params_ref)?;
         kgsl_debug!("kgsl_gpu_command {:?}", params);
         if !self.contexts.lock().contains_key(&params.context_id) {
             return error!(EINVAL);
@@ -661,7 +660,7 @@ impl FileOps for KgslFile {
             }
             return Ok(SUCCESS);
         }
-        match crate::util::canonicalize_ioctl_request(current_task, request) {
+        match request {
             uapi::IOCTL_KGSL_DEVICE_GETPROPERTY => self.kgsl_device_getproperty(current_task, arg),
             uapi::IOCTL_KGSL_GPUOBJ_ALLOC => self.kgsl_gpuobj_alloc(current_task, arg),
             uapi::IOCTL_KGSL_GPUOBJ_FREE => self.kgsl_gpuobj_free(current_task, arg),

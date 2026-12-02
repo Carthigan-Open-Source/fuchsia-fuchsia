@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::canonicalize_ioctl_request;
 use crate::dma_heap::{Alloc, dma_heap_device_register};
 use bitfield::bitfield;
 use bstr::ByteSlice;
@@ -25,27 +24,21 @@ use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::{Errno, ErrnoCode};
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::user_address::{MultiArchUserRef, UserCString, UserRef};
+use starnix_uapi::user_address::{UserCString, UserRef};
 use starnix_uapi::{errno, error};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-type IoctlInvokeFdPtr = MultiArchUserRef<
-    linux_uapi::fastrpc_ioctl_invoke_fd,
-    linux_uapi::arch32::fastrpc_ioctl_invoke_fd,
->;
+type IoctlInvokeFdPtr = UserRef<linux_uapi::fastrpc_ioctl_invoke_fd>;
 
-type IoctlInvoke2Ptr =
-    MultiArchUserRef<linux_uapi::fastrpc_ioctl_invoke2, linux_uapi::arch32::fastrpc_ioctl_invoke2>;
+type IoctlInvoke2Ptr = UserRef<linux_uapi::fastrpc_ioctl_invoke2>;
 
-type IoctlInitPtr =
-    MultiArchUserRef<linux_uapi::fastrpc_ioctl_init, linux_uapi::arch32::fastrpc_ioctl_init>;
+type IoctlInitPtr = UserRef<linux_uapi::fastrpc_ioctl_init>;
 
-type IoctlInvokePtr =
-    MultiArchUserRef<linux_uapi::fastrpc_ioctl_invoke, linux_uapi::arch32::fastrpc_ioctl_invoke>;
+type IoctlInvokePtr = UserRef<linux_uapi::fastrpc_ioctl_invoke>;
 
-type RemoteBufPtr = MultiArchUserRef<linux_uapi::remote_buf, linux_uapi::arch32::remote_buf>;
+type RemoteBufPtr = UserRef<linux_uapi::remote_buf>;
 
 const FASTRPC_MAX_DSP_ATTRIBUTES: usize = 256;
 const FASTRPC_MAX_ATTRIBUTES: usize = 260;
@@ -176,7 +169,7 @@ impl FileOps for DmaBufFile {
         request: u32,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        match canonicalize_ioctl_request(current_task, request) {
+        match request {
             linux_uapi::DMA_BUF_SET_NAME_B => {
                 let name = current_task.read_c_string_to_vec(
                     UserCString::new(current_task, arg),
@@ -322,10 +315,8 @@ impl FastRPCFile {
             return error!(ENOSYS);
         }
 
-        let remote_bufs = current_task.read_multi_arch_objects_to_vec(
-            RemoteBufPtr::new(current_task, info.pra),
-            length as usize,
-        )?;
+        let remote_bufs = current_task
+            .read_objects_to_vec(RemoteBufPtr::new(info.pra.into()), length as usize)?;
         let merged_buffers = Self::merge_buffers(&fd_vmos, &remote_bufs)?;
         let payload = Self::get_payload_info(
             current_task,
@@ -446,10 +437,9 @@ impl FastRPCFile {
         request: u32,
         arg: SyscallArg,
     ) -> Result<ParsedInvoke, Errno> {
-        match canonicalize_ioctl_request(current_task, request) {
+        match request {
             linux_uapi::FASTRPC_IOCTL_INVOKE_FD => {
-                let info = current_task
-                    .read_multi_arch_object(IoctlInvokeFdPtr::new(current_task, arg))?;
+                let info = current_task.read_object(IoctlInvokeFdPtr::from(arg))?;
                 log_debug!("FastRPC ioctl invoke_fd {:?}", info);
 
                 let scalar = Scalar(info.inv.sc);
@@ -485,8 +475,7 @@ impl FastRPCFile {
                 Ok(ParsedInvoke { invoke: info.inv, scalar, fd_vmos: Some(fd_vmos) })
             }
             linux_uapi::FASTRPC_IOCTL_INVOKE => {
-                let info =
-                    current_task.read_multi_arch_object(IoctlInvokePtr::new(current_task, arg))?;
+                let info = current_task.read_object(IoctlInvokePtr::from(arg))?;
                 let scalar = Scalar(info.sc);
                 Ok(ParsedInvoke { invoke: info, scalar, fd_vmos: None })
             }
@@ -790,7 +779,7 @@ impl FileOps for FastRPCFile {
             return error!(EPERM);
         }
 
-        match canonicalize_ioctl_request(current_task, request) {
+        match request {
             linux_uapi::FASTRPC_IOCTL_INVOKE | linux_uapi::FASTRPC_IOCTL_INVOKE_FD => {
                 self.invoke(current_task, request, arg)
             }
@@ -826,8 +815,6 @@ impl FileOps for FastRPCFile {
                 Ok(SUCCESS)
             }
             linux_uapi::FASTRPC_IOCTL_GET_DSP_INFO => {
-                // UserRef note:
-                // fastrpc_ioctl_capability is checked for check_arch_independent_layout.
                 let user_ref = UserRef::<linux_uapi::fastrpc_ioctl_capability>::new(arg.into());
                 let mut info = current_task.read_object(user_ref)?;
                 log_debug!(
@@ -840,8 +827,7 @@ impl FileOps for FastRPCFile {
                 Ok(SUCCESS)
             }
             linux_uapi::FASTRPC_IOCTL_INVOKE2 => {
-                let info =
-                    current_task.read_multi_arch_object(IoctlInvoke2Ptr::new(current_task, arg))?;
+                let info = current_task.read_object(IoctlInvoke2Ptr::from(arg))?;
                 if info.req > INVOKE2_MAX {
                     log_debug!("FastRPC ioctl invoke2 out of bounds req number {}", info.req);
                     return error!(ENOTTY);
@@ -851,8 +837,7 @@ impl FileOps for FastRPCFile {
                 error!(ENOSYS)
             }
             linux_uapi::FASTRPC_IOCTL_INIT => {
-                let info =
-                    current_task.read_multi_arch_object(IoctlInitPtr::new(current_task, arg))?;
+                let info = current_task.read_object(IoctlInitPtr::from(arg))?;
 
                 if info.filelen >= INIT_FILELEN_MAX || info.memlen >= INIT_MEMLEN_MAX {
                     return error!(EFBIG);

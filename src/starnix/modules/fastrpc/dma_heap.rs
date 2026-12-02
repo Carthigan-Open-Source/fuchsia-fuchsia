@@ -50,10 +50,8 @@ impl<A: Alloc> FileOps for DmaHeapFile<A> {
         request: u32,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        match crate::canonicalize_ioctl_request(current_task, request) {
+        match request {
             linux_uapi::DMA_HEAP_IOCTL_ALLOC => {
-                // UserRef note:
-                // dma_heap_allocation_data is checked for check_arch_independent_layout.
                 let user_info = UserRef::<dma_heap_allocation_data>::from(arg);
                 let info = current_task.read_object(user_info)?;
                 log_debug!("DmaHeapFile ioctl alloc {:?}", info);

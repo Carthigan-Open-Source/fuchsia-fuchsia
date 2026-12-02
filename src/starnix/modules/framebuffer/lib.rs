@@ -37,7 +37,7 @@ use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::user_address::{MultiArchUserRef, UserAddress};
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::{
     FB_BLANK_POWERDOWN, FB_BLANK_UNBLANK, FB_TYPE_PACKED_PIXELS, FB_VISUAL_TRUECOLOR, FBIOBLANK,
     FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPUT_VSCREENINFO, errno, error, fb_bitfield,
@@ -274,10 +274,8 @@ struct FramebufferDevice {
     framebuffer: Arc<Framebuffer>,
 }
 
-type FbFixScreeninfoPtr =
-    MultiArchUserRef<uapi::fb_fix_screeninfo, uapi::arch32::fb_fix_screeninfo>;
-type FbVarScreeninfoPtr =
-    MultiArchUserRef<uapi::fb_var_screeninfo, uapi::arch32::fb_var_screeninfo>;
+type FbFixScreeninfoPtr = UserRef<uapi::fb_fix_screeninfo>;
+type FbVarScreeninfoPtr = UserRef<uapi::fb_var_screeninfo>;
 
 fn set_display_power(mode: fuidisplay::PowerMode) -> Result<(), Errno> {
     let singleton_display_power =
@@ -335,21 +333,21 @@ impl FileOps for Framebuffer {
                     line_length: info.bits_per_pixel / 8 * info.xres,
                     ..fb_fix_screeninfo::default()
                 };
-                let user_ref = FbFixScreeninfoPtr::new(current_task, user_addr);
-                current_task.write_multi_arch_object(user_ref, finfo)?;
+                let user_ref = FbFixScreeninfoPtr::new(user_addr);
+                current_task.write_object(user_ref, &finfo)?;
                 Ok(SUCCESS)
             }
 
             FBIOGET_VSCREENINFO => {
                 let info = self.info.read();
-                let user_ref = FbVarScreeninfoPtr::new(current_task, user_addr);
-                current_task.write_multi_arch_object(user_ref, *info)?;
+                let user_ref = FbVarScreeninfoPtr::new(user_addr);
+                current_task.write_object(user_ref, &*info)?;
                 Ok(SUCCESS)
             }
 
             FBIOPUT_VSCREENINFO => {
-                let user_ref = FbVarScreeninfoPtr::new(current_task, user_addr);
-                let new_info: fb_var_screeninfo = current_task.read_multi_arch_object(user_ref)?;
+                let user_ref = FbVarScreeninfoPtr::new(user_addr);
+                let new_info: fb_var_screeninfo = current_task.read_object(user_ref)?;
                 let old_info = self.info.read();
                 // We don't yet support actually changing anything
                 if new_info.as_bytes() != old_info.as_bytes() {

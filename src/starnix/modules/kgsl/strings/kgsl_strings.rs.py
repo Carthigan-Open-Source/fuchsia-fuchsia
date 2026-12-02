@@ -48,7 +48,7 @@ def make_string_func(lines: list[str], prefix: str) -> str:
         f"    match value {{\n"
     )
     for symbol in get_strings(lines, prefix):
-        func += f'        uapi::{symbol} | uapi::arch32::{symbol} => "{symbol}".to_string(),\n'
+        func += f'        uapi::{symbol} => "{symbol}".to_string(),\n'
     func += (
         f'        _ => format!("Unknown {prefix} ({{value:#08x}})"),\n'
         f"    }}\n"
