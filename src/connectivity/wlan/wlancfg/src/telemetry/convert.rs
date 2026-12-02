@@ -278,6 +278,9 @@ pub fn convert_to_wlan_telemetry_event(
         crate::telemetry::TelemetryEvent::SmeScanResult { result } => {
             Some(wlan_telemetry::TelemetryEvent::ScanResult { result: *result })
         }
+        crate::telemetry::TelemetryEvent::SuspendImminent => {
+            Some(wlan_telemetry::TelemetryEvent::SuspendImminent)
+        }
         _ => None,
     }
 }
@@ -547,6 +550,14 @@ mod tests {
             Some(wlan_telemetry::TelemetryEvent::ScanResult {
                 result: wlan_telemetry::ScanResult::Complete { num_results: 5 }
             })
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_convert_suspend_imminent() {
+        assert_matches!(
+            convert_to_wlan_telemetry_event(&crate::telemetry::TelemetryEvent::SuspendImminent),
+            Some(wlan_telemetry::TelemetryEvent::SuspendImminent)
         );
     }
 

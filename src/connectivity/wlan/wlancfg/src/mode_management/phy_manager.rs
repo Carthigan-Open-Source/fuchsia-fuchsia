@@ -969,6 +969,7 @@ impl PhyManagerApi for PhyManager {
     }
 
     async fn on_before_suspend(&mut self) {
+        self.telemetry_sender.send(TelemetryEvent::SuspendImminent);
         info!("Modifying WLAN driver lease to 'suspend' level");
         for (phy_id, phy_container) in self.phys.iter_mut() {
             if let Err(e) = Self::set_phy_power_element_lease(
@@ -5247,7 +5248,7 @@ mod tests {
     #[fuchsia::test]
     fn test_power_leases_suspend_and_resume() {
         let mut exec = TestExecutor::new();
-        let test_values = test_setup();
+        let mut test_values = test_setup();
         let mut phy_manager = PhyManager::new(
             test_values.monitor_proxy,
             recovery::lookup_recovery_profile(""),
@@ -5277,6 +5278,10 @@ mod tests {
             let calls = test_values.power_manager.calls.lock();
             assert!(calls.contains(&"wlancfg-phy-0-level-1-dependency".to_string()));
         }
+        assert_matches!(
+            test_values.telemetry_receiver.try_recv(),
+            Ok(TelemetryEvent::SuspendImminent)
+        );
 
         // AfterResume
         {
@@ -5289,6 +5294,7 @@ mod tests {
             let calls = test_values.power_manager.calls.lock();
             assert!(calls.contains(&"wlancfg-phy-0-level-2-dependency".to_string()));
         }
+        assert_matches!(test_values.telemetry_receiver.try_recv(), Err(_));
     }
 
     #[fuchsia::test]

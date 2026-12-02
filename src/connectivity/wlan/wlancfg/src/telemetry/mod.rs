@@ -402,6 +402,8 @@ pub enum TelemetryEvent {
         result: wlan_telemetry::ScanResult,
     },
     ChipPowerUpFailure,
+    /// System suspension imminent
+    SuspendImminent,
 }
 
 #[derive(Clone, Debug)]
@@ -1754,7 +1756,9 @@ impl Telemetry {
                         .await
                 }
             }
-            TelemetryEvent::SmeScanStart | TelemetryEvent::SmeScanResult { .. } => {}
+            TelemetryEvent::SmeScanStart
+            | TelemetryEvent::SmeScanResult { .. }
+            | TelemetryEvent::SuspendImminent => {}
             TelemetryEvent::ChipPowerUpFailure => {
                 self.stats_logger.log_chip_power_up_failure().await;
             }

@@ -340,8 +340,6 @@ pub fn serve_telemetry(
                                 power_logger.log_iface_power_event(iface_power_level, iface_id).await;
                             }
                         }
-                        // TODO(b/340921554): either watch for suspension directly in the library,
-                        // or plumb this from callers once suspend mechanisms are integrated
                         SuspendImminent => {
                             if let Some(ref power_logger) = power_logger {
                                 power_logger.handle_suspend_imminent().await;

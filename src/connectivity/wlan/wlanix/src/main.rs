@@ -3488,11 +3488,13 @@ async fn handle_scheduled_scan_events(
 async fn serve_suspend_blocker<P: PowerManager>(
     state: Arc<Mutex<WifiState>>,
     power_manager: Arc<P>,
+    telemetry_sender: TelemetrySender,
     mut requests: fsystem::SuspendBlockerRequestStream,
 ) -> Result<(), Error> {
     while let Some(req) = requests.next().await {
         match req {
             Ok(fsystem::SuspendBlockerRequest::BeforeSuspend { responder }) => {
+                telemetry_sender.send(TelemetryEvent::SuspendImminent);
                 info!("Modifying WLAN driver lease to 'suspend' level");
                 let tokens: Vec<(u16, fidl_fuchsia_power_broker::DependencyToken)> = {
                     let state_lock = state.lock();
@@ -3744,6 +3746,7 @@ async fn main() {
             Box::pin(serve_suspend_blocker(
                 Arc::clone(&wifi_state),
                 Arc::clone(&power_manager),
+                telemetry_sender.clone(),
                 blocker.into_stream_dropping_init_lease(),
             ))
         } else {
@@ -8032,5 +8035,39 @@ mod tests {
             Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload
         );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
+    }
+
+    #[fuchsia::test]
+    fn test_serve_suspend_blocker_sends_suspend_imminent() {
+        let mut exec = fasync::TestExecutor::new();
+        let wifi_state = Arc::new(Mutex::new(WifiState {
+            power_dependency_leases: vec![(1, zx::Event::create(), zx::EventPair::create().0)],
+            ..Default::default()
+        }));
+        let power_manager = Arc::new(TestPowerManager::new());
+        let (telemetry_tx, mut telemetry_rx) = mpsc::channel(10);
+        let telemetry_sender = TelemetrySender::new(telemetry_tx);
+        let (blocker_proxy, blocker_stream) =
+            create_proxy_and_stream::<fsystem::SuspendBlockerMarker>();
+
+        let mut serve_fut = pin!(serve_suspend_blocker(
+            Arc::clone(&wifi_state),
+            Arc::clone(&power_manager),
+            telemetry_sender,
+            blocker_stream,
+        ));
+        assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
+
+        let mut before_suspend_fut = blocker_proxy.before_suspend();
+        assert_matches!(exec.run_until_stalled(&mut before_suspend_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut before_suspend_fut), Poll::Ready(Ok(())));
+        assert_matches!(telemetry_rx.try_recv(), Ok(TelemetryEvent::SuspendImminent));
+
+        let mut after_resume_fut = blocker_proxy.after_resume();
+        assert_matches!(exec.run_until_stalled(&mut after_resume_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut after_resume_fut), Poll::Ready(Ok(())));
+        assert_matches!(telemetry_rx.try_recv(), Err(_));
     }
 }
