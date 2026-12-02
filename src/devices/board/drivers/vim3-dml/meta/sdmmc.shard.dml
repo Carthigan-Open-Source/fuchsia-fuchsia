@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [ "g12b-clk.constants.dml" ],
     children: [
         {
             name: "mmc-ffe03000",
@@ -91,7 +92,7 @@
             service: "fuchsia.hardware.clock.Service",
             from: "#clock-controller-ff63c000",
             to: "#mmc-ffe07000",
-            constraints: { clock_id: 65548 },
+            constraints: { clock_id: "g12b_clk.EMMC_C" },
         },
         {
             name: "gpio-reset",

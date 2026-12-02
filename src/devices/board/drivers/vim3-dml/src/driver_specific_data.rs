@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::Context;
+use dml_g12b_clk_constants::g12b_clk;
 use fidl_fuchsia_driver_metadata as fdr;
 use fidl_fuchsia_hardware_clockimpl as clockimpl;
 use fidl_fuchsia_hardware_sdmmc;
@@ -152,50 +153,50 @@ fn get_clock_init_metadata() -> anyhow::Result<Vec<u8>> {
     let metadata = clockimpl::InitMetadata {
         steps: vec![
             InitStep {
-                id: Some(0x20002),
+                id: Some(g12b_clk::HIFI_PLL),
                 call: Some(InitCall::Disable(DisableType {})),
                 ..Default::default()
             },
             InitStep {
-                id: Some(0x20002),
+                id: Some(g12b_clk::HIFI_PLL),
                 call: Some(InitCall::RateHz(768_000_000)),
                 ..Default::default()
             },
             InitStep {
-                id: Some(0x20002),
+                id: Some(g12b_clk::HIFI_PLL),
                 call: Some(InitCall::Enable(EnableType {})),
                 ..Default::default()
             },
-            // Configure PCIE_PLL (0x20001) to 100MHz and enable it
+            // Configure PCIE_PLL to 100MHz and enable it
             InitStep {
-                id: Some(0x20001),
+                id: Some(g12b_clk::PCIE_PLL),
                 call: Some(InitCall::Disable(DisableType {})),
                 ..Default::default()
             },
             InitStep {
-                id: Some(0x20001),
+                id: Some(g12b_clk::PCIE_PLL),
                 call: Some(InitCall::RateHz(100_000_000)),
                 ..Default::default()
             },
             InitStep {
-                id: Some(0x20001),
+                id: Some(g12b_clk::PCIE_PLL),
                 call: Some(InitCall::Enable(EnableType {})),
                 ..Default::default()
             },
-            // Enable USB Gate (0x10008)
+            // Enable USB Gate
             InitStep {
-                id: Some(0x10008),
+                id: Some(g12b_clk::USB),
                 call: Some(InitCall::Enable(EnableType {})),
                 ..Default::default()
             },
-            // Enable USB1 to DDR Gate (0x10009)
+            // Enable USB1 to DDR Gate
             InitStep {
-                id: Some(0x10009),
+                id: Some(g12b_clk::USB1_TO_DDR),
                 call: Some(InitCall::Enable(EnableType {})),
                 ..Default::default()
             },
             InitStep {
-                id: Some(0x1000d),
+                id: Some(g12b_clk::TSENSOR),
                 call: Some(InitCall::Enable(EnableType {})),
                 ..Default::default()
             },

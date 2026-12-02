@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [ "g12b-clk.constants.dml" ],
     children: [
         {
             name: "video-decoder-ffd00000",
@@ -22,14 +23,14 @@
             service: "fuchsia.hardware.clock.Service",
             from: "#clock-controller-ff63c000",
             to: "#video-decoder-ffd00000",
-            constraints: { clock_id: 65543 },
+            constraints: { clock_id: "g12b_clk.DOS" },
         },
         {
             name: "clock-dos-vdec",
             service: "fuchsia.hardware.clock.Service",
             from: "#clock-controller-ff63c000",
             to: "#video-decoder-ffd00000",
-            constraints: { clock_id: 65541 },
+            constraints: { clock_id: "g12b_clk.DOS_GCLK_VDEC" },
         },
         {
             name: "pdev",

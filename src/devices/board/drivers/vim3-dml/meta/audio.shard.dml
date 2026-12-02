@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [ "g12b-clk.constants.dml" ],
     children: [
         {
             name: "audio-controller-ff642000",
@@ -21,14 +22,14 @@
             service: "fuchsia.hardware.clock.Service",
             from: "#clock-controller-ff63c000",
             to: "#audio-controller-ff642000",
-            constraints: { clock_id: 0x1000b },
+            constraints: { clock_id: "g12b_clk.AUDIO" },
         },
         {
             name: "clock-pll",
             service: "fuchsia.hardware.clock.Service",
             from: "#clock-controller-ff63c000",
             to: "#audio-controller-ff642000",
-            constraints: { clock_id: 0x20002 },
+            constraints: { clock_id: "g12b_clk.HIFI_PLL" },
         },
         {
             name: "pin-states-0",
