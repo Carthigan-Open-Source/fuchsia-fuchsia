@@ -1224,6 +1224,23 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
 
     /// Reads an entire attribute.
     pub async fn read_attr(&self, attribute_id: AttributeId) -> Result<Option<Box<[u8]>>, Error> {
+        self.read_attr_impl(attribute_id, /* decrypt: */ true).await
+    }
+
+    /// Reads an entire attribute without decrypting it (e.g. pre-encrypted fscrypt symlink
+    /// targets stored in `AttributeId::DATA`).
+    pub async fn read_raw_attr(
+        &self,
+        attribute_id: AttributeId,
+    ) -> Result<Option<Box<[u8]>>, Error> {
+        self.read_attr_impl(attribute_id, /* decrypt: */ false).await
+    }
+
+    async fn read_attr_impl(
+        &self,
+        attribute_id: AttributeId,
+        decrypt: bool,
+    ) -> Result<Option<Box<[u8]>>, Error> {
         let store = self.store();
         let tree = &store.tree;
         let layer_set = tree.layer_set();
@@ -1232,7 +1249,9 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         let iter = merger.query(Query::FullRange(&key)).await?;
         match iter.get() {
             Some(item) if item.key == &key => match item.value {
-                ObjectValue::Attribute { .. } => Ok(Some(self.read_attr_from_iter(iter).await?)),
+                ObjectValue::Attribute { .. } => {
+                    Ok(Some(self.read_attr_from_iter_impl(iter, decrypt).await?))
+                }
                 // Attribute was deleted.
                 ObjectValue::None => Ok(None),
                 _ => Err(FxfsError::Inconsistent.into()),
@@ -2120,16 +2139,10 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         let chunks = data.chunks(WRITE_ATTR_BATCH_SIZE);
         let num_chunks = chunks.len();
         if num_chunks > 1 {
-            transaction.add(
-                self.store().store_object_id,
-                Mutation::replace_or_insert_object(
-                    ObjectKey::graveyard_attribute_entry(
-                        self.store().graveyard_directory_object_id(),
-                        self.object_id(),
-                        attribute_id,
-                    ),
-                    ObjectValue::Some,
-                ),
+            self.store().add_attribute_to_graveyard(
+                &mut transaction,
+                self.object_id(),
+                attribute_id,
             );
         }
         let mut start_offset = 0;
@@ -2321,7 +2334,6 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
     ) -> Result<(), Error> {
         ensure!(name.len() <= MAX_XATTR_NAME_SIZE, FxfsError::TooBig);
         ensure!(value.len() <= MAX_XATTR_VALUE_SIZE, FxfsError::TooBig);
-        let tree = self.store().tree();
         let object_key = ObjectKey::extended_attribute(self.object_id(), name.clone());
 
         let existing_attribute_id = match (mode, self.lookup_extended_attribute(name).await?) {
@@ -2352,47 +2364,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             // attribute records specifically, instead of the extended attribute records, because
             // even if the extended attribute record is removed the attribute may not be fully
             // trimmed yet.
-            let mut attribute_id = AttributeId::XATTR_RANGE_START;
-            let layer_set = tree.layer_set();
-            let mut merger = layer_set.merger();
-            let key = ObjectKey::attribute(self.object_id(), attribute_id, AttributeKey::Attribute);
-            let mut iter = merger.query(Query::FullRange(&key)).await?;
-            loop {
-                match iter.get() {
-                    // None means the key passed to seek wasn't found. That means the first
-                    // attribute is available and we can just stop right away.
-                    None => break,
-                    Some(ItemRef {
-                        key: ObjectKey { object_id, data: ObjectKeyData::Attribute(attr_id, _) },
-                        value,
-                        ..
-                    }) if *object_id == self.object_id() => {
-                        if matches!(value, ObjectValue::None) {
-                            // This attribute was once used but is now deleted, so it's safe to use
-                            // again.
-                            break;
-                        }
-                        if attribute_id < *attr_id {
-                            // We found a gap - use it.
-                            break;
-                        } else if attribute_id == *attr_id {
-                            // This attribute id is in use, try the next one.
-                            attribute_id = attribute_id.next();
-                            if attribute_id == AttributeId::XATTR_RANGE_END {
-                                bail!(FxfsError::NoSpace);
-                            }
-                        }
-                        // If we don't hit either of those cases, we are still moving through the
-                        // extent keys for the current attribute, so just keep advancing until the
-                        // attribute id changes.
-                    }
-                    // As we are working our way through the iterator, if we hit anything that
-                    // doesn't have our object id or attribute key data, we've gone past the end of
-                    // this section and can stop.
-                    _ => break,
-                }
-                iter.advance().await?;
-            }
+            let attribute_id = self.find_unused_xattr_attribute_id(|_| true).await?;
 
             // We know this won't need trimming because it's a new attribute.
             let _ = self.write_attr(transaction, attribute_id, &value).await?;
@@ -2406,6 +2378,130 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         }
 
         Ok(())
+    }
+
+    /// Returns the lowest unused attribute ID in `XATTR_RANGE_START..XATTR_RANGE_END` for which
+    /// `filter` returns `true`, or `FxfsError::NoSpace` if none is available.
+    ///
+    /// Scans both `Attribute` records and `GraveyardAttributeEntry` records (ignoring deleted
+    /// tombstones) so attribute IDs staged in or queued for the graveyard are not reused before
+    /// they are reaped. Callers should hold `LockKey::object(store_id, self.object_id())`.
+    async fn find_unused_xattr_attribute_id(
+        &self,
+        filter: impl Fn(AttributeId) -> bool,
+    ) -> Result<AttributeId, Error> {
+        let store = self.store();
+        let object_id = self.object_id();
+        let graveyard_dir_id = store.graveyard_directory_object_id();
+
+        let mut candidates = (AttributeId::XATTR_RANGE_START.raw()
+            ..AttributeId::XATTR_RANGE_END.raw())
+            .map(AttributeId)
+            .filter(|&id| filter(id))
+            .peekable();
+        let Some(&first) = candidates.peek() else {
+            return Err(FxfsError::NoSpace.into());
+        };
+
+        let layer_set = store.tree().layer_set();
+        let mut attr_merger = layer_set.merger();
+        let mut attr_iter = attr_merger
+            .query(Query::FullRange(&ObjectKey::attribute(
+                object_id,
+                first,
+                AttributeKey::Attribute,
+            )))
+            .await?;
+
+        let mut graveyard_merger = layer_set.merger();
+        let mut graveyard_iter = graveyard_merger
+            .query(Query::FullRange(&ObjectKey::graveyard_attribute_entry(
+                graveyard_dir_id,
+                object_id,
+                first,
+            )))
+            .await?;
+
+        for candidate in candidates {
+            let mut attr_collision = false;
+            while let Some(ItemRef { key, value, .. }) = attr_iter.get() {
+                let ObjectKey {
+                    object_id: k_oid,
+                    data: ObjectKeyData::Attribute(attr_id, attr_key),
+                } = key
+                else {
+                    break;
+                };
+                if *k_oid != object_id || *attr_id >= AttributeId::XATTR_RANGE_END {
+                    break;
+                }
+                let is_deleted = matches!(value, ObjectValue::None)
+                    || matches!(
+                        (attr_key, value),
+                        (AttributeKey::Extent(_), ObjectValue::Extent(ExtentValue::None))
+                    );
+                if *attr_id < candidate || is_deleted {
+                    attr_iter.advance().await?;
+                } else {
+                    attr_collision = *attr_id == candidate;
+                    break;
+                }
+            }
+            if attr_collision {
+                continue;
+            }
+
+            let mut graveyard_collision = false;
+            while let Some(ItemRef { key, value, .. }) = graveyard_iter.get() {
+                let ObjectKey {
+                    object_id: k_oid,
+                    data:
+                        ObjectKeyData::GraveyardAttributeEntry {
+                            object_id: target_oid,
+                            attribute_id: attr_id,
+                        },
+                } = key
+                else {
+                    break;
+                };
+                if *k_oid != graveyard_dir_id
+                    || *target_oid != object_id
+                    || *attr_id >= AttributeId::XATTR_RANGE_END
+                {
+                    break;
+                }
+                if *attr_id < candidate || matches!(value, ObjectValue::None) {
+                    graveyard_iter.advance().await?;
+                } else {
+                    graveyard_collision = *attr_id == candidate;
+                    break;
+                }
+            }
+            if !graveyard_collision {
+                return Ok(candidate);
+            }
+        }
+
+        Err(FxfsError::NoSpace.into())
+    }
+
+    /// Allocates an unused attribute ID in `XATTR_RANGE_START..XATTR_RANGE_END` matching `filter`,
+    /// writes `value` to it, and inserts a `GraveyardAttributeEntry` in `transaction` so the
+    /// attribute is automatically reaped on crash if not adopted.
+    ///
+    /// Callers must hold `LockKey::object(store_id, self.object_id())` in `transaction`.
+    pub async fn create_graveyarded_extended_attribute(
+        &self,
+        transaction: &mut Transaction<'_>,
+        value: &[u8],
+        filter: impl Fn(AttributeId) -> bool,
+    ) -> Result<AttributeId, Error> {
+        ensure!(value.len() <= MAX_XATTR_VALUE_SIZE, FxfsError::TooBig);
+        let attribute_id = self.find_unused_xattr_attribute_id(filter).await?;
+        let needs_trim = self.write_attr(transaction, attribute_id, value).await?;
+        assert!(!needs_trim.0);
+        self.store().add_attribute_to_graveyard(transaction, self.object_id(), attribute_id);
+        Ok(attribute_id)
     }
 
     pub async fn remove_extended_attribute(&self, name: Vec<u8>) -> Result<(), Error> {
@@ -2571,14 +2667,16 @@ mod tests {
     use crate::object_store::extent_record::{ExtentMode, ExtentValue};
     use crate::object_store::object_record::ObjectKeyData;
     use crate::object_store::transaction::{Mutation, ObjectStoreMutation, Options, lock_keys};
+    use crate::object_store::volume::root_volume;
     use crate::object_store::{
         AttributeId, AttributeKey, DataObjectHandle, Directory, ExtendedAttributeValue,
-        HandleOptions, LockKey, ObjectKey, ObjectStore, ObjectValue, SetExtendedAttributeMode,
-        StoreObjectHandle,
+        FSCRYPT_KEY_ID, HandleOptions, LockKey, NewChildStoreOptions, ObjectKey, ObjectStore,
+        ObjectValue, SetExtendedAttributeMode, StoreObjectHandle, StoreOptions, VOLUME_DATA_KEY_ID,
     };
     use fidl_fuchsia_io as fio;
     use fuchsia_async as fasync;
     use futures::{TryStreamExt, join};
+    use fxfs_insecure_crypto::new_insecure_crypt;
     use std::sync::Arc;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
@@ -3337,6 +3435,342 @@ mod tests {
             )
             .await
             .unwrap();
+
+        fs.close().await.expect("close failed");
+    }
+
+    async fn create_graveyarded_xattr(
+        object: &DataObjectHandle<ObjectStore>,
+        value: &[u8],
+        filter: impl Fn(AttributeId) -> bool,
+    ) -> Result<AttributeId, anyhow::Error> {
+        let mut transaction = object.new_transaction().await.unwrap();
+        let id =
+            object.create_graveyarded_extended_attribute(&mut transaction, value, filter).await?;
+        transaction.commit().await.unwrap();
+        Ok(id)
+    }
+
+    #[fuchsia::test]
+    async fn create_graveyarded_extended_attribute_and_tombstone() {
+        let (fs, object) = test_filesystem_and_empty_object().await;
+        let store = object.owner().clone();
+        let object_id = object.object_id();
+
+        // Values larger than MAX_XATTR_VALUE_SIZE are rejected.
+        let err =
+            create_graveyarded_xattr(&object, &vec![0xaa; super::MAX_XATTR_VALUE_SIZE + 1], |_| {
+                true
+            })
+            .await
+            .unwrap_err();
+        is_error(err, FxfsError::TooBig);
+
+        // Filtering out all xattr IDs returns NoSpace.
+        let err = create_graveyarded_xattr(&object, &[1; 300], |_| false).await.unwrap_err();
+        is_error(err, FxfsError::NoSpace);
+
+        // Filtering out XATTR_RANGE_START skips directly to XATTR_RANGE_START + 1.
+        let payload_a = vec![0x42; 5000];
+        let attr_a = create_graveyarded_xattr(&object, &payload_a, |id| {
+            id != AttributeId::XATTR_RANGE_START
+        })
+        .await
+        .unwrap();
+        assert_eq!(attr_a, AttributeId::XATTR_RANGE_START.next());
+        assert_eq!(object.read_attr(attr_a).await.unwrap().as_deref(), Some(payload_a.as_slice()));
+
+        // A second allocation without filtering claims the gap at XATTR_RANGE_START (even with
+        // empty value).
+        let attr_b = create_graveyarded_xattr(&object, &[], |_| true).await.unwrap();
+        assert_eq!(attr_b, AttributeId::XATTR_RANGE_START);
+        assert_eq!(object.read_attr(attr_b).await.unwrap().as_deref(), Some(&[][..]));
+
+        // A third allocation skips both live attributes (start, start + 1) and filtered-out
+        // start + 2 -> start + 3.
+        let payload_c = vec![0x77; 1024];
+        let attr_c = create_graveyarded_xattr(&object, &payload_c, |id| {
+            id != AttributeId(AttributeId::XATTR_RANGE_START.raw() + 2)
+        })
+        .await
+        .unwrap();
+        assert_eq!(attr_c, AttributeId(AttributeId::XATTR_RANGE_START.raw() + 3));
+        assert_eq!(object.read_attr(attr_c).await.unwrap().as_deref(), Some(payload_c.as_slice()));
+
+        // Staged graveyarded xattr attributes must pass fsck with zero warnings.
+        let strict_fsck = crate::fsck::FsckOptions { fail_on_warning: true, ..Default::default() };
+        crate::fsck::fsck_with_options(fs.clone(), &strict_fsck).await.unwrap();
+
+        // Tombstoning cleans up the attribute and its graveyard entry, allowing ID reuse.
+        for attr_id in [attr_a, attr_b, attr_c] {
+            store.tombstone_attribute(object_id, attr_id, Options::default()).await.unwrap();
+            assert_eq!(object.read_attr(attr_id).await.unwrap(), None);
+        }
+        crate::fsck::fsck_with_options(fs.clone(), &strict_fsck).await.unwrap();
+
+        // After tombstoning XATTR_RANGE_START, filtering it out skips the deleted entry and picks
+        // XATTR_RANGE_START.next().
+        let attr_reused = create_graveyarded_xattr(&object, &payload_a, |id| {
+            id != AttributeId::XATTR_RANGE_START
+        })
+        .await
+        .unwrap();
+        assert_eq!(attr_reused, AttributeId::XATTR_RANGE_START.next());
+        store.tombstone_attribute(object_id, attr_reused, Options::default()).await.unwrap();
+        crate::fsck::fsck_with_options(fs.clone(), &strict_fsck).await.unwrap();
+
+        // Verify a fresh `StoreObjectHandle` can stage and read graveyarded xattrs after
+        // dropping the original `DataObjectHandle`.
+        drop(object);
+        let fresh_handle = StoreObjectHandle::new(
+            store.clone(),
+            object_id,
+            HandleOptions::default(),
+            /* trace: */ false,
+        );
+        let fresh_id = {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), object_id)],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            let id = fresh_handle
+                .create_graveyarded_extended_attribute(&mut transaction, &payload_c, |_| true)
+                .await
+                .unwrap();
+            transaction.commit().await.unwrap();
+            id
+        };
+        assert_eq!(fresh_id, AttributeId::XATTR_RANGE_START);
+        assert_eq!(
+            fresh_handle.read_attr(fresh_id).await.unwrap().as_deref(),
+            Some(payload_c.as_slice())
+        );
+        store.tombstone_attribute(object_id, fresh_id, Options::default()).await.unwrap();
+        crate::fsck::fsck_with_options(fs.clone(), &strict_fsck).await.unwrap();
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn find_unused_xattr_skips_graveyard_and_reuses_deleted_slots() {
+        let (fs, object) = test_filesystem_and_empty_object().await;
+        let store = object.store();
+        let object_id = object.object_id();
+        let id0 = AttributeId::XATTR_RANGE_START;
+        let id1 = id0.next();
+        let id2 = id1.next();
+
+        // 1. Insert a standalone GraveyardAttributeEntry on `id0` without an Attribute record
+        // (simulating a staged/purging slot before cleanup completes).
+        {
+            let mut transaction = object.new_transaction().await.unwrap();
+            store.add_attribute_to_graveyard(&mut transaction, object_id, id0);
+            transaction.commit().await.unwrap();
+        }
+
+        // 2. Staging and set_extended_attribute must skip `id0` and allocate `id1` and `id2`.
+        let staged_id = create_graveyarded_xattr(&object, &[0x11; 4096], |_| true).await.unwrap();
+        assert_eq!(staged_id, id1);
+
+        object
+            .set_extended_attribute(
+                b"user.first".to_vec(),
+                vec![0x22; 8192],
+                SetExtendedAttributeMode::Create,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            object.lookup_extended_attribute(b"user.first".to_vec()).await.unwrap(),
+            Some(ExtendedAttributeValue::AttributeId(id2))
+        );
+
+        // 3. Remove the standalone graveyard entry for `id0`, tombstone `id1`, and remove
+        // "user.first" (leaving deleted 8192-byte extent markers on `id2`).
+        {
+            let mut transaction = object.new_transaction().await.unwrap();
+            store.remove_attribute_from_graveyard(&mut transaction, object_id, id0);
+            transaction.commit().await.unwrap();
+        }
+        store.tombstone_attribute(object_id, staged_id, Options::default()).await.unwrap();
+        object.remove_extended_attribute(b"user.first".to_vec()).await.unwrap();
+
+        // 4. Subsequent creates must cleanly reuse `id0`, `id1`, and `id2` with intact readback.
+        for (name, expected_id, byte) in [
+            (&b"user.r0"[..], id0, 0x33u8),
+            (&b"user.r1"[..], id1, 0x44u8),
+            (&b"user.r2"[..], id2, 0x55u8),
+        ] {
+            let val = vec![byte; 4096];
+            object
+                .set_extended_attribute(
+                    name.to_vec(),
+                    val.clone(),
+                    SetExtendedAttributeMode::Create,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                object.lookup_extended_attribute(name.to_vec()).await.unwrap(),
+                Some(ExtendedAttributeValue::AttributeId(expected_id))
+            );
+            assert_eq!(object.get_extended_attribute(name.to_vec()).await.unwrap(), val);
+        }
+
+        let strict_fsck = crate::fsck::FsckOptions { fail_on_warning: true, ..Default::default() };
+        crate::fsck::fsck_with_options(fs.clone(), &strict_fsck).await.unwrap();
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn read_raw_attr_skips_decryption_on_encrypted_store() {
+        let fs = test_filesystem().await;
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume(
+                "vol",
+                NewChildStoreOptions {
+                    options: StoreOptions {
+                        crypt: Some(Arc::new(new_insecure_crypt())),
+                        ..StoreOptions::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
+
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(
+                    store.store_object_id(),
+                    store.root_directory_object_id()
+                )],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let object =
+            ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+                .await
+                .expect("create_object failed");
+        let root_dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+        root_dir
+            .add_child_file(&mut transaction, TEST_OBJECT_NAME, &object)
+            .await
+            .expect("add_child_file failed");
+        transaction.commit().await.expect("commit failed");
+
+        let encrypted_attr = AttributeId(100);
+        let raw_attr = AttributeId(101);
+        let plaintext = b"volume-key-encrypted-attribute-payload";
+        let pre_encrypted = b"pre-encrypted-fscrypt-symlink-ciphertext";
+
+        {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), object.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            object
+                .write_new_attr_in_txn(
+                    &mut transaction,
+                    encrypted_attr,
+                    plaintext,
+                    VOLUME_DATA_KEY_ID,
+                    /* encrypt: */ true,
+                )
+                .await
+                .expect("write_new_attr_in_txn encrypted failed");
+            object
+                .write_new_attr_in_txn(
+                    &mut transaction,
+                    raw_attr,
+                    pre_encrypted,
+                    FSCRYPT_KEY_ID,
+                    /* encrypt: */ false,
+                )
+                .await
+                .expect("write_new_attr_in_txn raw failed");
+            transaction.commit().await.expect("commit failed");
+        }
+
+        // `read_attr` decrypts `VOLUME_DATA_KEY_ID` attributes, whereas `read_raw_attr` returns
+        // the raw on-disk ciphertext.
+        assert_eq!(
+            object.read_attr(encrypted_attr).await.unwrap().as_deref(),
+            Some(plaintext.as_slice())
+        );
+        let raw_of_encrypted = object.read_raw_attr(encrypted_attr).await.unwrap().unwrap();
+        assert_eq!(raw_of_encrypted.len(), plaintext.len());
+        assert_ne!(raw_of_encrypted.as_ref(), plaintext);
+
+        // `read_raw_attr` returns exact pre-encrypted bytes written with `encrypt: false`.
+        assert_eq!(
+            object.read_raw_attr(raw_attr).await.unwrap().as_deref(),
+            Some(pre_encrypted.as_slice())
+        );
+
+        // Missing attribute returns None.
+        assert_eq!(object.read_raw_attr(AttributeId(102)).await.unwrap(), None);
+
+        // Fresh `StoreObjectHandle`s work identically after dropping the original handle on an
+        // encrypted store, leaving unwrapped keys in `KeyManager`'s timed cache on drop.
+        let object_id = object.object_id();
+        drop(object);
+        store.clear_caches();
+        assert!(store.key_manager().get(object_id).await.unwrap().is_none());
+        let fresh_handle = StoreObjectHandle::new(
+            store.clone(),
+            object_id,
+            HandleOptions::default(),
+            /* trace: */ false,
+        );
+        assert_eq!(
+            fresh_handle.read_raw_attr(encrypted_attr).await.unwrap().as_deref(),
+            Some(raw_of_encrypted.as_ref())
+        );
+        assert!(store.key_manager().get(object_id).await.unwrap().is_none());
+        assert_eq!(
+            fresh_handle.read_raw_attr(raw_attr).await.unwrap().as_deref(),
+            Some(pre_encrypted.as_slice())
+        );
+        assert_eq!(fresh_handle.read_raw_attr(AttributeId(102)).await.unwrap(), None);
+        assert_eq!(
+            fresh_handle.read_attr(encrypted_attr).await.unwrap().as_deref(),
+            Some(plaintext.as_slice())
+        );
+        assert!(store.key_manager().get(object_id).await.unwrap().is_some());
+
+        let staged_attr = {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), object_id)],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            let id = fresh_handle
+                .create_graveyarded_extended_attribute(&mut transaction, plaintext, |_| true)
+                .await
+                .unwrap();
+            transaction.commit().await.unwrap();
+            id
+        };
+        assert_eq!(
+            fresh_handle.read_attr(staged_attr).await.unwrap().as_deref(),
+            Some(plaintext.as_slice())
+        );
+        drop(fresh_handle);
+        assert!(store.key_manager().get(object_id).await.unwrap().is_some());
+        store.tombstone_attribute(object_id, staged_attr, Options::default()).await.unwrap();
 
         fs.close().await.expect("close failed");
     }

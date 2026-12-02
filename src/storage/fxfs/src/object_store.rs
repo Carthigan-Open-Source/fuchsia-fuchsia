@@ -3009,6 +3009,24 @@ impl ObjectStore {
         );
     }
 
+    /// Adds the specified attribute to the graveyard.
+    pub fn add_attribute_to_graveyard(
+        &self,
+        transaction: &mut Transaction<'_>,
+        object_id: u64,
+        attribute_id: AttributeId,
+    ) {
+        let graveyard_id = self.graveyard_directory_object_id();
+        assert_ne!(graveyard_id, INVALID_OBJECT_ID);
+        transaction.add(
+            self.store_object_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_attribute_entry(graveyard_id, object_id, attribute_id),
+                ObjectValue::Some,
+            ),
+        );
+    }
+
     /// Removes the specified attribute from the graveyard. Unlike object graveyard entries,
     /// attribute graveyard entries only have one functionality (i.e. to purge deleted attributes)
     /// so the caller does not need to be concerned about replacing the graveyard attribute entry

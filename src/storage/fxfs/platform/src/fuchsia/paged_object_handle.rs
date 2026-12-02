@@ -144,8 +144,8 @@ struct Inner {
     pending_shrink: PendingShrink,
 
     /// This bit is set at the top of enable_verity(). Once this bit is set, all future calls to
-    /// mark_dirty() and truncate() will fail. This ensures that the contents and size of the
-    /// file do not change while the merkle tree is being computed or thereon after.
+    /// mark_dirty(), truncate(), and allocate() will fail. This ensures that the contents and size
+    /// of the file do not change while the merkle tree is being computed or thereon after.
     read_only: bool,
 
     /// True if the file is currently being flushed. There can be only one task flushing at a time.
@@ -526,9 +526,10 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
     }
 
     pub async fn enable_verity(&self, options: fio::VerificationOptions) -> Result<(), Error> {
-        // `read_only` MUST be set before `flush()`. `flush()` acquires and releases the truncate
-        // lock (`truncate_guard`), acting as a barrier to ensure that any subsequent `truncate()`
-        // call will observe `read_only == true` under `truncate_guard` and fail.
+        // `read_only` MUST be set before acquiring `truncate_guard`. Acquiring and releasing
+        // `truncate_guard` acts as a barrier ensuring any in-flight `truncate()` or `allocate()`
+        // completes first, and any subsequent `truncate()` or `allocate()` will observe
+        // `read_only == true` under `truncate_guard` and fail.
         {
             let mut inner = self.inner.lock();
             if inner.read_only {
@@ -543,7 +544,15 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         let guard = scopeguard::guard((), |()| {
             self.inner.lock().read_only = false;
         });
-        self.flush(FlushType::Sync).await?;
+        {
+            let store = self.handle.store();
+            let fs = store.filesystem();
+            let truncate_guard =
+                fs.truncate_guard(store.store_object_id(), self.handle.object_id()).await;
+            self.flush_locked(&truncate_guard, FlushType::Sync)
+                .await
+                .inspect_err(|error| error!(error:?; "Failed to flush"))?;
+        }
         self.handle.enable_verity(options).await?;
         scopeguard::ScopeGuard::into_inner(guard);
         Ok(())
@@ -1304,9 +1313,7 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
 
     /// Pre-allocate a region of this file on-disk.
     pub async fn allocate(&self, range: Range<u64>) -> Result<(), Error> {
-        if range.start == range.end {
-            return Err(anyhow!(FxfsError::InvalidArgs));
-        }
+        ensure!(range.start < range.end, FxfsError::InvalidArgs);
         // Allocate can grow the file to `range.end`, so it must respect the same limit as truncate.
         // MAX_FILE_SIZE is page aligned, so the block-aligned allocation end stays within it too.
         ensure!(range.end <= MAX_FILE_SIZE, FxfsError::TooBig);
@@ -1316,6 +1323,9 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         let store = self.store();
         let fs = store.filesystem();
         let truncate_guard = fs.truncate_guard(store.store_object_id(), self.object_id()).await;
+        if self.inner.lock().read_only {
+            bail!(anyhow!(FxfsError::AccessDenied).context("Cannot allocate on verity file"));
+        }
 
         // There are potentially pending shrink operations. We don't particularly care about the
         // performance of allocate, just correctness, so we flush while holding the truncate lock
@@ -5363,6 +5373,39 @@ mod tests {
             // Shrink via `set_stream_size` below `previous_content_size` before flushing.
             vmo.set_stream_size(25).expect("set_stream_size failed");
             proxy.sync().await.unwrap().expect("Syncing");
+        }
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 3)]
+    async fn test_allocate_bounds_and_verity() {
+        let fixture = TestFixture::new().await;
+        {
+            let (proxy, fx_file, stream) = open_file_proxy_object_and_stream(&fixture).await;
+            let handle = fx_file.handle();
+            assert!(!handle.is_read_only());
+            for (range, expected) in [
+                (4096..4096, FxfsError::InvalidArgs),
+                (Range { start: 8192, end: 4096 }, FxfsError::InvalidArgs),
+                (0..MAX_FILE_SIZE + 1, FxfsError::TooBig),
+            ] {
+                assert!(expected.matches(&handle.allocate(range).await.unwrap_err()));
+            }
+
+            stream.write_at(zx::StreamWriteOptions::empty(), 0, &[0xcd; 4096]).unwrap();
+            handle.flush(FlushType::Sync).await.expect("flush failed");
+
+            let verity_opts = fio::VerificationOptions {
+                hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                salt: Some(vec![0u8; 8]),
+                ..Default::default()
+            };
+            handle.enable_verity(verity_opts).await.expect("enable_verity failed");
+            assert!(handle.is_read_only());
+            assert!(FxfsError::AccessDenied.matches(&handle.allocate(0..8192).await.unwrap_err()));
+            assert_eq!(handle.get_size(), 4096);
+
+            close_file_checked(proxy).await;
         }
         fixture.close().await;
     }

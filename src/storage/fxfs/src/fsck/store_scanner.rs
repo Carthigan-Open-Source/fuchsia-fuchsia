@@ -1602,12 +1602,10 @@ fn validate_attributes(
 
     for attribute in attributes {
         if attribute.attribute_id.is_xattr() {
-            // For all the attributes in the extended attribute range, make sure there is an
-            // extended attribute record for them.
-            if extended_attributes
-                .iter()
-                .find(|xattr_id| attribute.attribute_id == **xattr_id)
-                .is_none()
+            // For all the attributes in the extended attribute range, make sure there is either
+            // an extended attribute record or a graveyard attribute entry for them.
+            if !extended_attributes.contains(&attribute.attribute_id)
+                && !tombstoned_attributes.contains(&attribute.attribute_id)
             {
                 fsck.warning(FsckWarning::OrphanedExtendedAttribute(
                     store_id,

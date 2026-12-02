@@ -1778,6 +1778,61 @@ async fn test_orphaned_extended_attribute() {
 }
 
 #[fuchsia::test]
+async fn test_graveyarded_extended_attribute_is_not_orphaned() {
+    let mut test = FsckTest::new().await;
+
+    let store_id = {
+        let fs = test.filesystem();
+        let root_volume = root_volume(fs.clone()).await.unwrap();
+        let store = root_volume
+            .new_volume(
+                "vol",
+                NewChildStoreOptions {
+                    options: StoreOptions {
+                        crypt: Some(test.get_crypt()),
+                        ..StoreOptions::default()
+                    },
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut items = vec![
+            Item::new(
+                ObjectKey::attribute(
+                    store.root_directory_object_id(),
+                    AttributeId::XATTR_RANGE_START,
+                    AttributeKey::Attribute,
+                ),
+                ObjectValue::attribute(100, false),
+            ),
+            Item::new(
+                ObjectKey::graveyard_attribute_entry(
+                    store.graveyard_directory_object_id(),
+                    store.root_directory_object_id(),
+                    AttributeId::XATTR_RANGE_START,
+                ),
+                ObjectValue::Some,
+            ),
+        ];
+        items.sort_by(|a, b| a.key.cmp(&b.key));
+        install_items_in_store(&fs, store.as_ref(), items).await;
+        store.store_object_id()
+    };
+
+    test.remount().await.expect("Remount failed");
+    test.run(TestOptions {
+        volume_store_id: Some(store_id),
+        halt_on_error: true,
+        ..Default::default()
+    })
+    .await
+    .expect("Fsck should succeed for a graveyarded xattr attribute");
+    assert!(test.errors().is_empty(), "unexpected fsck issues: {:?}", test.errors());
+}
+
+#[fuchsia::test]
 async fn test_orphaned_attribute() {
     let mut test = FsckTest::new().await;
 
