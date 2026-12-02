@@ -351,3 +351,9 @@ lcov.info
 
 # Benchmarking outputs
 nohup.out
+
+# Leftover directories from removed Jiri hooks (https://fxbug.dev/588431861) so
+# existing checkouts do not accidentally commit previously-ignored generated
+# files.
+/build/icu/jiri_generated/
+/build/info/jiri_generated/
