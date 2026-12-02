@@ -33,11 +33,16 @@ class _UnsafePgidCase:
     expect_getpgid_called: bool = True
 
 
-def _make_process_mock() -> mock.Mock:
+def _make_process_mock(
+    *,
+    returncode: int | None = None,
+    spec_set: bool = True,
+) -> mock.NonCallableMock:
     process_mock = mock.create_autospec(
-        asyncio.subprocess.Process, instance=True, spec_set=True
+        asyncio.subprocess.Process, instance=True, spec_set=spec_set
     )
-    process_mock.returncode = None
+    assert isinstance(process_mock, mock.NonCallableMock)
+    process_mock.returncode = returncode
     return process_mock
 
 
@@ -1627,7 +1632,7 @@ class TestStartCleanup(unittest.IsolatedAsyncioTestCase):
 
     def _configure_blocking_proc_wait_and_kill(
         self,
-        process_mock: mock.Mock,
+        process_mock: mock.NonCallableMock,
         *,
         kill_error: Exception | None = None,
         wait_returncode: int = -9,
@@ -1664,7 +1669,7 @@ class TestStartCleanup(unittest.IsolatedAsyncioTestCase):
         exit_on_sig: signal.Signals = signal.SIGKILL,
         probe_side_effect: type[BaseException] | None = None,
         probe_event: asyncio.Event | None = None,
-    ) -> mock.Mock:
+    ) -> mock.NonCallableMock:
         mock_os.getpgrp = mock.create_autospec(
             os.getpgrp, spec_set=True, return_value=1000
         )
@@ -1674,10 +1679,9 @@ class TestStartCleanup(unittest.IsolatedAsyncioTestCase):
             return_value=pgid,
             side_effect=getpgid_side_effect,
         )
-        process_mock = mock.create_autospec(
-            asyncio.subprocess.Process, instance=True, spec_set=not set_pid
+        process_mock = _make_process_mock(
+            returncode=returncode, spec_set=not set_pid
         )
-        process_mock.returncode = returncode
         if set_pid:
             process_mock.pid = pid
         pgid_alive = True
