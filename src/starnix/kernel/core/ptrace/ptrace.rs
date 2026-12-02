@@ -11,8 +11,8 @@ use crate::signals::{
     SignalDetail, SignalInfo, UncheckedSignalInfo, send_signal_first, send_standard_signal,
 };
 use crate::task::{
-    CurrentTask, Pid, PidTableGuard, ProcessSelector, Task, TaskMutableState, ThreadGroup,
-    ThreadState, WaitQueue, ZombieNotification, ZombieProcess,
+    CurrentTask, Pid, PidTableGuard, ProcessSelector, Task, TaskMutableState, TaskWriteGuard,
+    ThreadGroup, ThreadState, WaitQueue, ZombieNotification, ZombieProcess,
 };
 use starnix_logging::track_stub;
 use starnix_registers::HeapRegs;
@@ -141,6 +141,11 @@ pub struct PtraceCoreState {
 impl PtraceCoreState {
     pub fn has_option(&self, option: PtraceOptions) -> bool {
         self.options.contains(option)
+    }
+
+    /// Returns true if `thread_group` is the tracer.
+    pub fn is_traced_by(&self, thread_group: &Arc<ThreadGroup>) -> bool {
+        self.thread_group.upgrade().is_some_and(|tg| Arc::ptr_eq(&tg, thread_group))
     }
 }
 
@@ -701,8 +706,24 @@ fn ptrace_cont(
     Ok(())
 }
 
-fn ptrace_interrupt(tracee: &Task) -> Result<(), Errno> {
-    let mut state = tracee.write();
+/// Locks `tracee` and returns its state, or fails with ESRCH if `tracer` is not its tracer.
+///
+/// The tracee can be detached, or attached to another tracer, after the check in
+/// `ptrace_dispatch`, so requests check again while holding the tracee lock, as `ptrace_cont`
+/// does.
+fn lock_tracee<'a>(
+    tracer: &Arc<ThreadGroup>,
+    tracee: &'a Task,
+) -> Result<TaskWriteGuard<'a>, Errno> {
+    let state = tracee.write();
+    if !state.ptrace.as_ref().is_some_and(|ptrace| ptrace.core_state.is_traced_by(tracer)) {
+        return error!(ESRCH);
+    }
+    Ok(state)
+}
+
+fn ptrace_interrupt(tracer: &Arc<ThreadGroup>, tracee: &Task) -> Result<(), Errno> {
+    let mut state = lock_tracee(tracer, tracee)?;
     if let Some(ptrace) = &mut state.ptrace {
         if !ptrace.is_seized() {
             return error!(EIO);
@@ -730,8 +751,8 @@ fn ptrace_interrupt(tracee: &Task) -> Result<(), Errno> {
     Ok(())
 }
 
-fn ptrace_listen(tracee: &Task) -> Result<(), Errno> {
-    let mut state = tracee.write();
+fn ptrace_listen(tracer: &Arc<ThreadGroup>, tracee: &Task) -> Result<(), Errno> {
+    let mut state = lock_tracee(tracer, tracee)?;
     if let Some(ptrace) = &mut state.ptrace {
         if !ptrace.is_seized()
             || (ptrace.last_signal_waitable
@@ -775,16 +796,14 @@ pub fn ptrace_dispatch(
     data: UserAddress,
 ) -> Result<SyscallResult, Errno> {
     let tracee = pid.get_task()?;
+    let tracer = current_task.thread_group();
 
-    if let Some(ptrace) = &tracee.read().ptrace {
-        let is_tracer = ptrace
-            .core_state
-            .thread_group
-            .upgrade()
-            .is_some_and(|tg| Arc::ptr_eq(&tg, current_task.thread_group()));
-        if !is_tracer {
-            return error!(ESRCH);
-        }
+    // Every request handled here requires that the caller is the tracee's tracer, including
+    // requests such as PTRACE_KILL that do not require the tracee to be stopped.
+    let is_tracer =
+        tracee.read().ptrace.as_ref().is_some_and(|ptrace| ptrace.core_state.is_traced_by(tracer));
+    if !is_tracer {
+        return error!(ESRCH);
     }
 
     // These requests may be run without the thread in a stop state, or
@@ -796,15 +815,17 @@ pub fn ptrace_dispatch(
                 (SIGTRAP.number() | PTRACE_KILL << 8) as i32,
                 SignalDetail::None,
             );
-            send_standard_signal(&tracee, siginfo);
+            // Unlike send_standard_signal(), send_signal_first() takes the already-locked tracee.
+            // SIGKILL is never queued, so both deliver it the same way.
+            send_signal_first(&tracee, lock_tracee(tracer, &tracee)?, siginfo);
             return Ok(starnix_syscalls::SUCCESS);
         }
         PTRACE_INTERRUPT => {
-            ptrace_interrupt(tracee.as_ref())?;
+            ptrace_interrupt(tracer, tracee.as_ref())?;
             return Ok(starnix_syscalls::SUCCESS);
         }
         PTRACE_LISTEN => {
-            ptrace_listen(&tracee)?;
+            ptrace_listen(tracer, &tracee)?;
             return Ok(starnix_syscalls::SUCCESS);
         }
         PTRACE_CONT => {
@@ -830,7 +851,7 @@ pub fn ptrace_dispatch(
     }
 
     // The remaining requests (to be added) require the thread to be stopped.
-    let mut state = tracee.write();
+    let mut state = lock_tracee(tracer, &tracee)?;
     if !state.can_accept_ptrace_commands() {
         return error!(ESRCH);
     }

@@ -2724,6 +2724,69 @@ TEST(PtraceTest, WaitidReportsPerThreadTraceeRealUid) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+TEST(PtraceTest, CommandsOnUntracedTask) {
+  test_helper::ScopedPipe exit_pipe;
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  pid_t child_pid = helper.RunInForkedProcess([&exit_pipe] {
+    exit_pipe.WriteSide().reset();
+    char c = 0;
+    ASSERT_THAT(HANDLE_EINTR(read(exit_pipe.ReadSide().get(), &c, 1)), SyscallSucceedsWithValue(0));
+  });
+  exit_pipe.ReadSide().reset();
+
+  // Every request requires the caller to be the tracer, including requests handled before the
+  // stopped-tracee check.
+  EXPECT_THAT(ptrace(PTRACE_KILL, child_pid, nullptr, nullptr), SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(ptrace(PTRACE_INTERRUPT, child_pid, nullptr, nullptr), SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(ptrace(PTRACE_LISTEN, child_pid, nullptr, nullptr), SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(ptrace(PTRACE_CONT, child_pid, nullptr, nullptr), SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(ptrace(PTRACE_SYSCALL, child_pid, nullptr, nullptr), SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(ptrace(PTRACE_DETACH, child_pid, nullptr, nullptr), SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(ptrace(PTRACE_SETOPTIONS, child_pid, nullptr, nullptr), SyscallFailsWithErrno(ESRCH));
+
+  // The child must not have been killed.
+  int status = 0;
+  EXPECT_THAT(waitpid(child_pid, &status, WNOHANG), SyscallSucceedsWithValue(0));
+
+  exit_pipe.WriteSide().reset();
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PtraceTest, CommandsOnTaskTracedByAnotherProcess) {
+  test_helper::ScopedPipe exit_pipe;
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t tracee_pid = helper.RunInForkedProcess([&exit_pipe] {
+    exit_pipe.WriteSide().reset();
+    char c = 0;
+    ASSERT_THAT(HANDLE_EINTR(read(exit_pipe.ReadSide().get(), &c, 1)), SyscallSucceedsWithValue(0));
+  });
+  exit_pipe.ReadSide().reset();
+
+  // PTRACE_SEIZE attaches without stopping the tracee.
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, tracee_pid, nullptr, nullptr), SyscallSucceeds());
+
+  // Requests handled before the stopped-tracee check fail for a process other than the tracer.
+  pid_t non_tracer_pid = helper.RunInForkedProcess([tracee_pid] {
+    EXPECT_THAT(ptrace(PTRACE_KILL, tracee_pid, nullptr, nullptr), SyscallFailsWithErrno(ESRCH));
+    EXPECT_THAT(ptrace(PTRACE_INTERRUPT, tracee_pid, nullptr, nullptr),
+                SyscallFailsWithErrno(ESRCH));
+    EXPECT_THAT(ptrace(PTRACE_LISTEN, tracee_pid, nullptr, nullptr), SyscallFailsWithErrno(ESRCH));
+  });
+  EXPECT_TRUE(helper.WaitForChild(non_tracer_pid).determined_result);
+
+  // The tracee must not have been killed or stopped.
+  int status = 0;
+  EXPECT_THAT(waitpid(tracee_pid, &status, WNOHANG), SyscallSucceedsWithValue(0));
+
+  exit_pipe.WriteSide().reset();
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 class PtraceThreadTracerTest : public ::testing::Test {
  protected:
   pid_t tracee_pid() const { return tracee_pid_; }
