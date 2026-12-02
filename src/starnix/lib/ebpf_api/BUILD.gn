@@ -63,7 +63,6 @@ rustc_library("ebpf_api") {
   ]
   deps = []
   deps += [
-    "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
     "//src/starnix/lib/ebpf",
     "//src/starnix/lib/linux_uapi",
     "//third_party/rust_crates:thiserror",
@@ -71,6 +70,7 @@ rustc_library("ebpf_api") {
   ]
   if (is_fuchsia) {
     deps += [
+      "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
       "//sdk/rust/zx",
       "//src/lib/diagnostics/inspect/contrib/stubs:inspect_stubs",
       "//src/lib/fuchsia-runtime",
@@ -79,6 +79,8 @@ rustc_library("ebpf_api") {
       "//third_party/rust_crates:smallvec",
       "//third_party/rust_crates:static_assertions",
     ]
+  } else {
+    deps += [ "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust_common" ]
   }
 }
 
@@ -105,7 +107,6 @@ rustc_test("ebpf_api_lib_test") {
   lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   deps = []
   deps += [
-    "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
     "//src/starnix/lib/ebpf",
     "//src/starnix/lib/linux_uapi",
     "//third_party/rust_crates:thiserror",
@@ -113,6 +114,7 @@ rustc_test("ebpf_api_lib_test") {
   ]
   if (is_fuchsia) {
     deps += [
+      "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
       "//sdk/rust/zx",
       "//src/lib/diagnostics/inspect/contrib/stubs:inspect_stubs",
       "//src/lib/fuchsia",
@@ -123,6 +125,8 @@ rustc_test("ebpf_api_lib_test") {
       "//third_party/rust_crates:static_assertions",
       "//third_party/rust_crates:test-case",
     ]
+  } else {
+    deps += [ "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust_common" ]
   }
 }
 

@@ -7,7 +7,10 @@ use ebpf::{
     FunctionSignatureBuilder, HelperDefinition, MapSchema, MapTypeFilter, MemoryId,
     MemoryParameterSize, PointerOrigin, ProgramArgument, StructDescriptor, Type, new_memory_id,
 };
+#[cfg(target_os = "fuchsia")]
 use fidl_fuchsia_ebpf as febpf;
+#[cfg(not(target_os = "fuchsia"))]
+use fidl_fuchsia_ebpf_common as febpf;
 use linux_uapi::{
     __sk_buff, bpf_attach_type_BPF_CGROUP_DEVICE, bpf_attach_type_BPF_CGROUP_GETSOCKOPT,
     bpf_attach_type_BPF_CGROUP_INET_EGRESS, bpf_attach_type_BPF_CGROUP_INET_INGRESS,
