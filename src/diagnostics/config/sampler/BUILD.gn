@@ -25,7 +25,6 @@ generate_sampler_config("default-config") {
     "//src/diagnostics/config/sampler/bt_hci_broadcom.json5",
     "//src/diagnostics/config/sampler/bt_host.json5",
     "//src/diagnostics/config/sampler/fshost.json5",
-    "//src/diagnostics/config/sampler/netstack.json5",
     "//src/diagnostics/config/sampler/netstack3.json5",
     "//src/diagnostics/config/sampler/odpm.json5",
     "//src/diagnostics/config/sampler/power_metrics_recorder.json5",
