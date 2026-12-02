@@ -134,7 +134,7 @@ fuchsia_board_configuration(
     board_name = "guest-smoke-board",
     filesystems = {
         "zbi": {
-            "compression": "zstd.18" if compilation_mode == "debug" else "zstd",
+            "compression": "zstd.16" if compilation_mode == "debug" else "zstd",
         },
     },
     partitions_configuration = "//build/bazel/assembly/partitions_configurations:default",
