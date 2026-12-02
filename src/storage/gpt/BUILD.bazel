@@ -29,9 +29,6 @@ fx_cc_source_library_zx(
         "include/gpt/gpt.h",
         "include/gpt/guid.h",
     ],
-    # include/gpt/guid.h and gpt.cc use workspace-root angled
-    # `#include <src/lib/uuid/uuid.h>`; GN adds `-I.` via default_include_dirs.
-    copts = ["-I."],  # @bazel2gn:skip
     deps = [
         "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
         "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",

@@ -9,10 +9,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "lsblk",
     srcs = ["main.cc"],
-    # `//src/storage/gpt`'s public header `include/gpt/guid.h` uses angled
-    # workspace-root `#include <src/lib/uuid/uuid.h>`; GN adds `-I.` via
-    # `default_include_dirs`.
-    copts = ["-I."],  # @bazel2gn:skip
     # Uses Fuchsia-only Zircon, fzl, and FIDL headers/dependencies.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [

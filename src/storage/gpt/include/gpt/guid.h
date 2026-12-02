@@ -17,7 +17,8 @@
 #include <string_view>
 
 #include <gpt/gpt.h>
-#include <src/lib/uuid/uuid.h>
+
+#include "src/lib/uuid/uuid.h"
 
 namespace gpt {
 

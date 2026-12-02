@@ -10,7 +10,8 @@
 #include <cstring>
 
 #include <gtest/gtest.h>
-#include <src/storage/lib/vfs/cpp/vfs_types.h>
+
+#include "src/storage/lib/vfs/cpp/vfs_types.h"
 
 namespace fs {
 // Helper class to check entries of a directory

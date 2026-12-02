@@ -245,10 +245,6 @@ fx_cc_test_binary(
         "tests/watcher_test.cc",
     ],
     aspect_hints = [":death_test"],
-    # tests/dir_test_util.h uses `#include <src/storage/lib/vfs/cpp/vfs_types.h>`
-    # relative to workspace root; GN adds `-I.` via default_include_dirs.
-    # @bazel2gn:skip
-    copts = ["-I."],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":cpp",

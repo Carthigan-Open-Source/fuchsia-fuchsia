@@ -7,7 +7,7 @@
 
 #include <lib/inspect/component/cpp/component.h>
 #include <lib/zx/time.h>
-#include <zircon/system/public/zircon/compiler.h>
+#include <zircon/compiler.h>
 
 #include <mutex>
 

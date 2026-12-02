@@ -18,8 +18,8 @@
 #include <vector>
 
 #include <fbl/unique_fd.h>
-#include <src/lib/uuid/uuid.h>
 
+#include "src/lib/uuid/uuid.h"
 #include "src/storage/lib/fs_management/cpp/format.h"
 
 namespace fs_management {

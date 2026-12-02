@@ -20,8 +20,8 @@
 #include <thread>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
 
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 #include "src/storage/blobfs/blobfs_metrics.h"
 #include "src/storage/blobfs/format.h"
 

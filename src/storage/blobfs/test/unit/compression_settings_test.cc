@@ -5,8 +5,8 @@
 #include "src/storage/blobfs/compression_settings.h"
 
 #include <gtest/gtest.h>
-#include <src/lib/chunked-compression/compression-params.h>
 
+#include "src/lib/chunked-compression/compression-params.h"
 #include "src/storage/blobfs/format.h"
 
 namespace blobfs {
