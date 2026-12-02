@@ -31,6 +31,10 @@ void MoveFileWithFallback(const std::string& from, const std::string& legacy_fro
 
 // Feedback data
 //
+// Returns the approximate timestamp of the last message in |dir|, if any.
+std::optional<zx::time_boot> ReadLastPersistedLogTimestamp(
+    const std::string& dir = kCurrentLogsDir);
+
 // Decompress and concatenate the logs from the previous boot in |dir| and store them at
 // |write_path|. Also logs metrics about the previous boot logs to |cobalt|.
 //

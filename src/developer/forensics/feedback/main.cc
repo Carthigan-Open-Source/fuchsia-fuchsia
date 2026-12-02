@@ -121,11 +121,8 @@ int main() {
   std::unique_ptr<RedactorBase> redactor =
       RedactorFromConfig(component.InspectRoot(), feedback_config->build_type_config);
 
-  std::optional<zx::time_boot> last_log_timestamp;
-  if (component.IsFirstInstance()) {
-    last_log_timestamp =
-        CreatePreviousLogsFile(cobalt.get(), feedback_config->persisted_logs_total_size);
-  }
+  const std::optional<zx::time_boot> last_log_timestamp =
+      component.IsFirstInstance() ? ReadLastPersistedLogTimestamp() : std::nullopt;
 
   RebootLog reboot_log = RebootLog::ParseRebootLog(
       "/boot/log/last-panic.txt", kPreviousGracefulShutdownInfoFile,
@@ -138,6 +135,10 @@ int main() {
   if (component.IsFirstInstance() && !reboot_log.IsUptimeFromLogs()) {
     LogPreviousBootLogLastTimestampDelta(cobalt.get(), last_log_timestamp,
                                          reboot_log.GetFinalShutdownInfo().Uptime());
+  }
+
+  if (component.IsFirstInstance()) {
+    CreatePreviousLogsFile(cobalt.get(), feedback_config->persisted_logs_total_size);
   }
 
   std::optional<std::string> local_device_id_path = kDeviceIdPath;
@@ -179,10 +180,9 @@ int main() {
               .snapshot_config = *snapshot_config,
               .snapshot_exclusion_config = *snapshot_exclusion_config,
               .limit_inspect_data = feedback_config->build_type_config.enable_limit_inspect_data,
-              .persisted_logs_config =
-                  PersistedLogsConfig{
-                      .max_previous_boot_age_uptime = kMaxPreviousBootAgeUptime,
-                  },
+              .persisted_logs_config = PersistedLogsConfig{
+                  .max_previous_boot_age_uptime = kMaxPreviousBootAgeUptime,
+              },
               .root_job = GetRootJobForInspect(),
           }});
 

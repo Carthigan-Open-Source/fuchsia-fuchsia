@@ -78,6 +78,11 @@ bool TestAndSetNotAFdr(const std::string& not_a_fdr_file) {
   return false;
 }
 
+std::optional<zx::time_boot> ReadLastPersistedLogTimestamp(const std::string& dir) {
+  feedback_data::system_log_recorder::ProductionDecoder decoder;
+  return feedback_data::system_log_recorder::ApproximateLastTimestamp(dir, &decoder);
+}
+
 std::optional<zx::time_boot> CreatePreviousLogsFile(cobalt::Logger* cobalt,
                                                     const StorageSize max_decompressed_size,
                                                     const std::string& dir,

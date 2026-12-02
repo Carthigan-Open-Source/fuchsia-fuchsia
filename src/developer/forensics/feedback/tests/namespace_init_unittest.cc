@@ -283,6 +283,20 @@ TEST_F(NamespaceInitTest, MoveAndRecordBuildVersion) {
   EXPECT_EQ(ReadFile(from), "build-version-4");
 }
 
+TEST_F(NamespaceInitTest, ReadLastPersistedLogTimestamp) {
+  EXPECT_EQ(ReadLastPersistedLogTimestamp(MakeFilepath(RootdDir(), "missing")), std::nullopt);
+
+  std::string logs_dir;
+  ASSERT_TRUE(temp_dir_.NewTempDir(&logs_dir));
+  EXPECT_EQ(ReadLastPersistedLogTimestamp(logs_dir), std::nullopt);
+
+  feedback_data::system_log_recorder::ProductionEncoder encoder;
+  const std::string str = Format(BuildLogMessage(FUCHSIA_LOG_INFO, "Log message"));
+  WriteFile(MakeFilepath(logs_dir, 0), encoder.Encode(str));
+
+  EXPECT_EQ(ReadLastPersistedLogTimestamp(logs_dir), kLogMessageBaseTimestamp);
+}
+
 TEST_F(NamespaceInitTest, CreatePreviousLogsFile) {
   timekeeper::TestClock clock;
   cobalt::Logger cobalt(dispatcher(), services(), &clock);
