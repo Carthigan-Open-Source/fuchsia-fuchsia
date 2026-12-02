@@ -54,7 +54,13 @@ impl<'a> CurrentTaskPtrace<'a> {
     fn syscall_stop(self, stop_state: StopState, is_error: Option<bool>) {
         {
             let mut state = self.current_task.write();
-            self.current_task.trace_syscalls.store(false, Ordering::Relaxed);
+            // The caller checked `trace_syscalls` without this lock, and since then the tracer may
+            // have turned syscall tracing off, or detached and been replaced by another tracer.
+            // Every write to `trace_syscalls` holds this lock, so check and clear it again here.
+            if !self.current_task.trace_syscalls.write(&state).swap(false, Ordering::Relaxed) {
+                return;
+            }
+            debug_assert!(state.ptrace.is_some(), "syscall tracing is on for an untraced task");
             let Some(ptrace) = &mut state.ptrace else {
                 return;
             };

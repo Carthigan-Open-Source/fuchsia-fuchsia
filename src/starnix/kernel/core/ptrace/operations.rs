@@ -37,6 +37,7 @@ use starnix_uapi::{
 };
 use zerocopy::IntoBytes;
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 #[cfg(target_arch = "x86_64")]
@@ -72,18 +73,33 @@ impl<'a> PtraceTracer<'a> {
     }
 }
 
+/// Indicates the way that [`ptrace_cont`] resumes a stopped tracee.
+///
+/// Regardless of how it was resumed, an attached tracee stops for signals and ptrace events. The
+/// variants differ only in whether the tracee also stops at syscalls and whether the tracer
+/// detaches.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PtraceResumeType {
+    /// Resumed with PTRACE_CONT.
+    Continue,
+    /// Resumed with PTRACE_SYSCALL, which also stops at the next syscall entry or exit.
+    TraceSyscalls,
+    /// Resumed with PTRACE_DETACH, or detached because the tracer is exiting.
+    Detach,
+}
+
 /// Continues the target thread, optionally detaching from it.
 ///
 /// # Arguments
 /// * `tracer` - The context of the tracer performing the operation.
 /// * `tracee` - The target thread to continue.
 /// * `data` - Is treated as it is in PTRACE_CONT.
-/// * `detach` - If true, the tracer will detach from the tracee.
+/// * `resume_type` - How to resume the tracee. See [`PtraceResumeType`].
 fn ptrace_cont(
     tracer: PtraceTracer<'_>,
     tracee: &Task,
     data: &UserAddress,
-    detach: bool,
+    resume_type: PtraceResumeType,
 ) -> Result<(), Errno> {
     let data = data.ptr() as u64;
     let new_state;
@@ -117,11 +133,11 @@ fn ptrace_cont(
     let is_listen = state.is_ptrace_listening();
 
     if tracee.load_stopped().is_waking_or_awake() && !is_listen {
-        if detach && matches!(tracer, PtraceTracer::Exiting(_)) {
+        if matches!((resume_type, tracer), (PtraceResumeType::Detach, PtraceTracer::Exiting(_))) {
             // If the tracer thread group is exiting, we must force-detach even if the
             // tracee is currently running (waking/awake), otherwise the tracee would
             // be left permanently attached to a dead tracer.
-            state.set_ptrace(None)?;
+            state.clear_ptrace();
             return Ok(());
         }
         // Manual PTRACE_DETACH via syscall (tracer is CurrentTask) is not allowed
@@ -129,9 +145,14 @@ fn ptrace_cont(
         return error!(EIO);
     }
 
-    if !state.can_accept_ptrace_commands() && !detach {
+    if !state.can_accept_ptrace_commands() && resume_type != PtraceResumeType::Detach {
         return error!(ESRCH);
     }
+
+    tracee
+        .trace_syscalls
+        .write(&state)
+        .store(resume_type == PtraceResumeType::TraceSyscalls, Ordering::Relaxed);
 
     let signal_mask = state.signal_mask();
     if let Some(ptrace) = &mut state.ptrace {
@@ -186,8 +207,8 @@ fn ptrace_cont(
         drop(state);
         tracee.thread_group().set_stopped(StopState::Waking, None);
     }
-    if detach {
-        tracee.write().set_ptrace(None)?;
+    if resume_type == PtraceResumeType::Detach {
+        tracee.write().clear_ptrace();
     }
     Ok(())
 }
@@ -263,7 +284,7 @@ pub fn ptrace_detach(
     let thread_group = tracer.thread_group();
     {
         let mut ptracees = thread_group.ptracees.lock();
-        ptrace_cont(tracer, tracee, &data, true)?;
+        ptrace_cont(tracer, tracee, &data, PtraceResumeType::Detach)?;
         ptracees.remove(&tracee.persistent_info);
     }
     let zombie_notification = thread_group.write().zombie_ptracees.detach(pids, &tracee.tid);
@@ -429,12 +450,21 @@ pub fn ptrace_dispatch(
             return Ok(starnix_syscalls::SUCCESS);
         }
         PTRACE_CONT => {
-            ptrace_cont(PtraceTracer::Syscall(&current_task.task), tracee.as_ref(), &data, false)?;
+            ptrace_cont(
+                PtraceTracer::Syscall(&current_task.task),
+                tracee.as_ref(),
+                &data,
+                PtraceResumeType::Continue,
+            )?;
             return Ok(starnix_syscalls::SUCCESS);
         }
         PTRACE_SYSCALL => {
-            tracee.trace_syscalls.store(true, std::sync::atomic::Ordering::Relaxed);
-            ptrace_cont(PtraceTracer::Syscall(&current_task.task), tracee.as_ref(), &data, false)?;
+            ptrace_cont(
+                PtraceTracer::Syscall(&current_task.task),
+                tracee.as_ref(),
+                &data,
+                PtraceResumeType::TraceSyscalls,
+            )?;
             return Ok(starnix_syscalls::SUCCESS);
         }
         PTRACE_DETACH => {
@@ -679,12 +709,12 @@ fn do_attach(
 
     let process_state = &mut task.thread_group().write();
     let mut state = task.write();
-    state.set_ptrace(Some(PtraceState::new(
+    state.attach_ptrace(PtraceState::new(
         tracer_task,
         thread_group.weak_self.clone(),
         attach_type,
         options,
-    )))?;
+    ))?;
 
     ptracees.insert(task.persistent_info.clone());
 

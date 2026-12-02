@@ -632,19 +632,28 @@ impl TaskMutableState<Base = Task> {
         None
     }
 
-    pub fn set_ptrace(&mut self, tracer: Option<Box<PtraceState>>) -> Result<(), Errno> {
-        if tracer.is_some() && self.ptrace.is_some() {
+    /// Attaches this task to a tracer by installing its [`PtraceState`], or fails with EPERM if
+    /// this task is already traced.
+    pub fn attach_ptrace(&mut self, tracer: Box<PtraceState>) -> Result<(), Errno> {
+        if self.ptrace.is_some() {
             return error!(EPERM);
         }
-
-        if tracer.is_none() {
-            // Handle the case where this is called while the thread group is being released.
-            if let Ok(tg_stop_state) = self.base.thread_group().load_stopped().as_in_progress() {
-                self.set_stopped(tg_stop_state, None, None, None);
-            }
-        }
-        self.ptrace = tracer;
+        // Syscall tracing is only turned on for a traced task and `clear_ptrace()` turns it off,
+        // both under this lock, so an untraced task never has it on.
+        debug_assert!(!self.base.trace_syscalls.load(Ordering::Relaxed));
+        self.ptrace = Some(tracer);
         Ok(())
+    }
+
+    /// Detaches this task from its tracer, dropping its [`PtraceState`] and disabling syscall
+    /// tracing.
+    pub fn clear_ptrace(&mut self) {
+        // Handle the case where this is called while the thread group is being released.
+        if let Ok(tg_stop_state) = self.base.thread_group().load_stopped().as_in_progress() {
+            self.set_stopped(tg_stop_state, None, None, None);
+        }
+        self.base.trace_syscalls.write(self).store(false, Ordering::Relaxed);
+        self.ptrace = None;
     }
 
     pub fn can_accept_ptrace_commands(&mut self) -> bool {
@@ -1051,7 +1060,7 @@ pub struct Task {
     pub seccomp_filter_state: SeccompState,
 
     /// Tell you whether you are tracing syscall entry / exit without a lock.
-    pub trace_syscalls: AtomicBool,
+    pub(crate) trace_syscalls: LockGuarded<AtomicBool, TaskMutableState>,
 
     /// Whether this task has dequeued a stop signal and is acquiring the [`ThreadGroup`] write
     /// lock to initiate group-stop.
@@ -1268,7 +1277,7 @@ impl Task {
                 scheduler_state: LockDepMutex::new(scheduler_state),
                 persistent_info: TaskPersistentInfoState::new(tid, pid, command, creds),
                 seccomp_filter_state,
-                trace_syscalls: AtomicBool::new(false),
+                trace_syscalls: LockGuarded::new(AtomicBool::new(false)),
                 stop_in_delivery: AtomicBool::new(false),
             };
 

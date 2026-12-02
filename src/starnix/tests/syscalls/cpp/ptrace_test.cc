@@ -282,6 +282,137 @@ TEST(PtraceTest, TraceSyscall) {
   ASSERT_EQ(ptrace(PTRACE_CONT, child_pid, 0, 0), 0);
 }
 
+TEST(PtraceTest, FailedSyscallRequestLeavesSyscallTracingOff) {
+  test_helper::ScopedPipe exit_pipe;
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t child_pid = helper.RunInForkedProcess([&exit_pipe] {
+    exit_pipe.WriteSide().reset();
+    char c = 0;
+    ASSERT_THAT(HANDLE_EINTR(read(exit_pipe.ReadSide().get(), &c, 1)), SyscallSucceedsWithValue(0));
+  });
+  exit_pipe.ReadSide().reset();
+
+  // PTRACE_SEIZE attaches without stopping the tracee.
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, nullptr, PTRACE_O_TRACESYSGOOD), SyscallSucceeds());
+
+  // PTRACE_SYSCALL fails on a running tracee, and must not turn on syscall tracing.
+  EXPECT_THAT(ptrace(PTRACE_SYSCALL, child_pid, nullptr, nullptr), SyscallFails());
+
+  // Unblock the tracee, which must exit without a syscall-stop.
+  exit_pipe.WriteSide().reset();
+  EXPECT_TRUE(helper.WaitForChild(child_pid).determined_result);
+}
+
+// Forks a tracee that blocks reading from `exit_pipe` until its write side is closed, seizes it
+// with PTRACE_O_TRACESYSGOOD, and leaves it in signal-delivery-stop with syscall tracing still on.
+void ForkTraceeStoppedWithSyscallTracingOn(test_helper::ForkHelper &helper,
+                                           test_helper::ScopedPipe &exit_pipe, pid_t *tracee_pid) {
+  test_helper::Rendezvous tracee_ready = test_helper::MakeRendezvous();
+  pid_t child_pid = helper.RunInForkedProcess([&exit_pipe,
+                                               ready = std::move(tracee_ready.poker)]() mutable {
+    exit_pipe.WriteSide().reset();
+    ready.poke();
+    char c = 0;
+    ASSERT_THAT(HANDLE_EINTR(read(exit_pipe.ReadSide().get(), &c, 1)), SyscallSucceedsWithValue(0));
+  });
+  *tracee_pid = child_pid;
+  exit_pipe.ReadSide().reset();
+
+  // Newer glibc versions keep all signals blocked in a forked child until fork() is about to
+  // return. Seize the tracee only once fork() has returned in it, so that the SIGWINCH sent below
+  // isn't blocked.
+  tracee_ready.holder.hold();
+
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, nullptr, PTRACE_O_TRACESYSGOOD), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_INTERRUPT, child_pid, nullptr, nullptr), SyscallSucceeds());
+  int status = 0;
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+  ASSERT_EQ(status >> 8, SIGTRAP | (PTRACE_EVENT_STOP << 8)) << "status " << status;
+
+  // With SIGWINCH pending, a tracee resumed with PTRACE_SYSCALL stops to deliver it before it
+  // makes another syscall, so syscall tracing is still on at that stop.
+  ASSERT_THAT(kill(child_pid, SIGWINCH), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_SYSCALL, child_pid, nullptr, nullptr), SyscallSucceeds());
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGWINCH) << "status " << status;
+}
+
+TEST(PtraceTest, ContTurnsOffSyscallTracing) {
+  test_helper::ScopedPipe exit_pipe;
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t child_pid = -1;
+  ASSERT_NO_FATAL_FAILURE(ForkTraceeStoppedWithSyscallTracingOn(helper, exit_pipe, &child_pid));
+
+  // PTRACE_CONT turns syscall tracing off, so the unblocked tracee exits without a syscall-stop.
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, nullptr, nullptr), SyscallSucceeds());
+  exit_pipe.WriteSide().reset();
+  EXPECT_TRUE(helper.WaitForChild(child_pid).determined_result);
+}
+
+TEST(PtraceTest, DetachTurnsOffSyscallTracing) {
+  test_helper::ScopedPipe exit_pipe;
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t child_pid = -1;
+  ASSERT_NO_FATAL_FAILURE(ForkTraceeStoppedWithSyscallTracingOn(helper, exit_pipe, &child_pid));
+
+  // PTRACE_DETACH turns syscall tracing off, so the next tracer doesn't inherit it. Seized again,
+  // the unblocked tracee exits without a syscall-stop.
+  ASSERT_THAT(ptrace(PTRACE_DETACH, child_pid, nullptr, nullptr), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, nullptr, PTRACE_O_TRACESYSGOOD), SyscallSucceeds());
+  exit_pipe.WriteSide().reset();
+  EXPECT_TRUE(helper.WaitForChild(child_pid).determined_result);
+}
+
+TEST(PtraceTest, TracerExitTurnsOffSyscallTracing) {
+  test_helper::ScopedPipe exit_pipe;
+  test_helper::Rendezvous tracee_ready = test_helper::MakeRendezvous();
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t tracee_pid = helper.RunInForkedProcess([&exit_pipe,
+                                                ready = std::move(tracee_ready.poker)]() mutable {
+    exit_pipe.WriteSide().reset();
+    // Allow a tracer that is not an ancestor.
+    SAFE_SYSCALL(prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0));
+    ready.poke();
+    char c = 0;
+    ASSERT_THAT(HANDLE_EINTR(read(exit_pipe.ReadSide().get(), &c, 1)), SyscallSucceedsWithValue(0));
+  });
+  exit_pipe.ReadSide().reset();
+  tracee_ready.holder.hold();
+
+  // The first tracer resumes the tracee into read() with PTRACE_SYSCALL, and exits while the tracee
+  // is blocked there with syscall tracing on.
+  pid_t tracer_pid = helper.RunInForkedProcess([&exit_pipe, tracee_pid] {
+    exit_pipe.WriteSide().reset();
+    ASSERT_THAT(ptrace(PTRACE_SEIZE, tracee_pid, nullptr, PTRACE_O_TRACESYSGOOD),
+                SyscallSucceeds());
+    ASSERT_THAT(ptrace(PTRACE_INTERRUPT, tracee_pid, nullptr, nullptr), SyscallSucceeds());
+    int status = 0;
+    ASSERT_THAT(waitpid(tracee_pid, &status, 0), SyscallSucceedsWithValue(tracee_pid));
+    ASSERT_EQ(status >> 8, SIGTRAP | (PTRACE_EVENT_STOP << 8)) << "status " << status;
+    ASSERT_NO_FATAL_FAILURE(StepToSyscallEntry(tracee_pid, {__NR_read}));
+    ASSERT_THAT(ptrace(PTRACE_SYSCALL, tracee_pid, nullptr, nullptr), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChild(tracer_pid).determined_result);
+
+  // The exiting tracer detached the tracee, so it can be traced again. Unblocked, it must exit
+  // without stopping at the exit of read().
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, tracee_pid, nullptr, nullptr), SyscallSucceeds());
+  exit_pipe.WriteSide().reset();
+  EXPECT_TRUE(helper.WaitForChild(tracee_pid).determined_result);
+}
+
 static constexpr int kUnmaskedSignal = SIGUSR1;
 static constexpr int kERESTARTSYS = 512;
 
