@@ -198,6 +198,13 @@ pub struct SubmittedTogetherInfo {
     pub non_visible_changes: u32,
 }
 
+/// Response envelope of Gerrit's `/revert_submission` endpoint.
+#[derive(Debug, Deserialize)]
+struct RevertSubmissionResponse {
+    #[serde(alias = "revert_change_info")]
+    revert_changes: Vec<ChangeDetail>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RevertInput {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,6 +216,12 @@ pub struct RevertInput {
     /// Rubber Stamper ignores WIP changes.
     #[serde(default)]
     pub work_in_progress: bool,
+}
+
+/// Request body of Gerrit's `PUT /changes/{id}/message` endpoint.
+#[derive(Debug, Serialize)]
+struct CommitMessageInput<'a> {
+    message: &'a str,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +263,16 @@ pub trait GerritFetcher {
     ) -> Result<Vec<RelatedChangeAndCommitInfo>>;
     /// Runs a Gerrit change search query (e.g. `status:merged message:I1234`) on `host`.
     fn query_changes(&self, host: &str, query: &str) -> Result<Vec<ChangeDetail>>;
+    /// Reverts every change in the submission containing `change_id` on `host` via Gerrit's
+    /// `/revert_submission` endpoint, using `message` (if set) as the revert commit message and
+    /// `topic` (if set) as the topic of the created reverts. Returns the created revert changes.
+    fn revert_submission(
+        &self,
+        host: &str,
+        change_id: &str,
+        message: Option<&str>,
+        topic: Option<&str>,
+    ) -> Result<Vec<ChangeDetail>>;
     /// Reverts the single merged change `change_id` on `host` via Gerrit's `/revert` endpoint,
     /// using `message` (if set) as the revert commit message and `topic` (if set) as its topic.
     /// Returns the created revert change.
@@ -260,6 +283,10 @@ pub trait GerritFetcher {
         message: Option<&str>,
         topic: Option<&str>,
     ) -> Result<ChangeDetail>;
+    /// Replaces the commit message of open change `change_id` on `host` with `message` (via
+    /// Gerrit's `PUT /changes/{id}/message`), which creates a new patch set. A `Change-Id`
+    /// footer in `message` must be that of the change.
+    fn set_commit_message(&self, host: &str, change_id: &str, message: &str) -> Result<()>;
     /// Posts a review on the current revision of `change_id` on `host` that adds `reviewers`
     /// and applies the label votes in `labels` (e.g. `Fuchsia-Auto-Submit: +1`).
     fn post_review(
@@ -365,6 +392,14 @@ fn parse_submitted_together(body: &str, host: &str, change_id: &str) -> Result<V
     Ok(info.changes)
 }
 
+/// A JSON request body and the HTTP method used to send it.
+#[derive(Debug, Clone, Copy)]
+struct JsonRequest<'a> {
+    /// `POST` or `PUT`.
+    method: &'a str,
+    body: &'a str,
+}
+
 /// Gerrit client implemented on top of `gob-curl` (when available) or `curl`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CurlGerritFetcher;
@@ -394,14 +429,15 @@ impl CurlGerritFetcher {
         }
     }
 
-    fn curl_post_json(url: &str, json_body: &str) -> Result<String> {
+    fn curl_send_json(&self, method: &str, url: &str, json_body: &str) -> Result<String> {
         let auth_url = to_authenticated_url(url);
+        let request = Some(JsonRequest { method, body: json_body });
 
         if let Ok(gob_path) = which_gob_curl() {
-            match Self::run_curl_cmd(&gob_path, &auth_url, Some(json_body), false) {
+            match Self::run_curl_cmd(&gob_path, &auth_url, request, false) {
                 Ok(resp) => return resp.into_json_body(&gob_path, &auth_url),
                 Err(CurlError::Transport(e)) => {
-                    eprintln!("Warning: gob-curl POST failed ({e:#}); falling back to curl.");
+                    eprintln!("Warning: gob-curl {method} failed ({e:#}); falling back to curl.");
                 }
             }
         } else {
@@ -409,17 +445,44 @@ impl CurlGerritFetcher {
         }
 
         let use_cookies = dirs_cookie_path().is_some();
-        match Self::run_curl_cmd("curl", &auth_url, Some(json_body), use_cookies) {
+        match Self::run_curl_cmd("curl", &auth_url, request, use_cookies) {
             Ok(resp) => resp.into_json_body("curl", &auth_url),
             Err(CurlError::Transport(e)) => Err(e),
         }
     }
 
-    /// Runs `bin` (curl or gob-curl) against `url`. If `payload` is set, issues a JSON POST.
+    /// Posts a revert request for `change_id` on `host` to Gerrit's `action` endpoint
+    /// (`revert` or `revert_submission`) and deserializes the response.
+    fn post_revert<T: serde::de::DeserializeOwned>(
+        &self,
+        host: &str,
+        change_id: &str,
+        action: &str,
+        message: Option<&str>,
+        topic: Option<&str>,
+    ) -> Result<T> {
+        let url = format!("https://{host}/changes/{change_id}/{action}");
+        let input = RevertInput {
+            message: message.map(String::from),
+            topic: topic.map(String::from),
+            work_in_progress: false,
+        };
+        let payload = serde_json::to_string(&input)?;
+        let body = self.curl_send_json("POST", &url, &payload)?;
+        serde_json::from_str(&body).with_context(|| {
+            format!(
+                "Failed to parse {action} response from Gerrit ({url}):\n{}",
+                truncate_for_error(&body)
+            )
+        })
+    }
+
+    /// Runs `bin` (curl or gob-curl) against `url`. If `request` is set, sends its JSON body with
+    /// its HTTP method; otherwise issues a GET.
     fn run_curl_cmd(
         bin: &str,
         url: &str,
-        payload: Option<&str>,
+        request: Option<JsonRequest<'_>>,
         use_cookies: bool,
     ) -> std::result::Result<CurlResponse, CurlError> {
         let mut cmd = Command::new(bin);
@@ -453,14 +516,14 @@ impl CurlGerritFetcher {
             // cookie file (`~/.gitcookies`), which holds Gerrit authentication cookies.
             cmd.arg("-b").arg(cookie_path);
         }
-        if payload.is_some() {
+        if let Some(request) = request {
             // Pass the request body over stdin (`--data-binary @-`) rather than as a command-line
             // argument. `gob-curl` strips any argv entry containing the target hostname, which
             // would silently drop a `-d <json>` argument whenever the quoted commit message
             // contains a `Reviewed-on: https://<host>/...` footer.
             //
-            // `-X POST` (`--request`): issue a POST request instead of the default GET.
-            cmd.arg("-X").arg("POST");
+            // `-X <method>` (`--request`): issue a POST or PUT request instead of the default GET.
+            cmd.arg("-X").arg(request.method);
             // `-H <header>` (`--header`): declare the request body as JSON for Gerrit.
             cmd.arg("-H").arg("Content-Type: application/json");
             // `--data-binary @-`: send the request body read from stdin exactly as-is (unlike
@@ -475,12 +538,12 @@ impl CurlGerritFetcher {
         let mut child = cmd.spawn().map_err(|e| {
             CurlError::Transport(anyhow!("Failed to execute {bin} for URL {url}: {e}"))
         })?;
-        if let Some(payload) = payload
+        if let Some(request) = request
             && let Some(mut stdin) = child.stdin.take()
         {
             // Ignore BrokenPipe here; if curl exited early, wait_with_output below will report
             // its exit status and stderr.
-            let _ = stdin.write_all(payload.as_bytes());
+            let _ = stdin.write_all(request.body.as_bytes());
         }
 
         let output = child.wait_with_output().map_err(|e| {
@@ -581,6 +644,18 @@ impl GerritFetcher for CurlGerritFetcher {
         })
     }
 
+    fn revert_submission(
+        &self,
+        host: &str,
+        change_id: &str,
+        message: Option<&str>,
+        topic: Option<&str>,
+    ) -> Result<Vec<ChangeDetail>> {
+        let resp: RevertSubmissionResponse =
+            self.post_revert(host, change_id, "revert_submission", message, topic)?;
+        Ok(resp.revert_changes)
+    }
+
     fn revert_single(
         &self,
         host: &str,
@@ -588,20 +663,15 @@ impl GerritFetcher for CurlGerritFetcher {
         message: Option<&str>,
         topic: Option<&str>,
     ) -> Result<ChangeDetail> {
-        let url = format!("https://{host}/changes/{change_id}/revert");
-        let input = RevertInput {
-            message: message.map(String::from),
-            topic: topic.map(String::from),
-            work_in_progress: false,
-        };
-        let payload = serde_json::to_string(&input)?;
-        let body = Self::curl_post_json(&url, &payload)?;
-        serde_json::from_str::<ChangeDetail>(&body).with_context(|| {
-            format!(
-                "Failed to parse revert response from Gerrit ({url}):\n{}",
-                truncate_for_error(&body)
-            )
-        })
+        self.post_revert(host, change_id, "revert", message, topic)
+    }
+
+    fn set_commit_message(&self, host: &str, change_id: &str, message: &str) -> Result<()> {
+        let url = format!("https://{host}/changes/{change_id}/message");
+        let payload = serde_json::to_string(&CommitMessageInput { message })?;
+        // Any 2xx status is success; the response body carries no information.
+        let _ = self.curl_send_json("PUT", &url, &payload)?;
+        Ok(())
     }
 
     fn post_review(
@@ -621,7 +691,7 @@ impl GerritFetcher for CurlGerritFetcher {
             message: None,
         };
         let payload = serde_json::to_string(&review_input)?;
-        let _ = Self::curl_post_json(&url, &payload)?;
+        let _ = self.curl_send_json("POST", &url, &payload)?;
         Ok(())
     }
 }
@@ -629,6 +699,7 @@ impl GerritFetcher for CurlGerritFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::test_util::{wait_until_executable, write_executable};
 
     #[fuchsia::test]
     fn test_gerrit_url_parse() {
@@ -714,6 +785,7 @@ mod tests {
     #[fuchsia::test]
     fn test_split_body_and_status() {
         assert_eq!(split_body_and_status("{}\n200"), Some(("{}".to_string(), 200)));
+        assert_eq!(split_body_and_status("\n204"), Some(("".to_string(), 204)));
         assert_eq!(
             split_body_and_status("Not found\nmore\n404"),
             Some(("Not found\nmore".to_string(), 404))
@@ -726,6 +798,12 @@ mod tests {
     fn test_curl_response_into_json_body() {
         let ok = CurlResponse { status: 200, body: ")]}'\n{\"a\":1}".into() };
         assert_eq!(ok.into_json_body("curl", "u").unwrap(), "{\"a\":1}");
+
+        let no_content = CurlResponse { status: 204, body: String::new() };
+        assert_eq!(no_content.into_json_body("curl", "u").unwrap(), "");
+
+        let ok_str = CurlResponse { status: 200, body: ")]}'\n\"ok\"".into() };
+        assert_eq!(ok_str.into_json_body("curl", "u").unwrap(), "\"ok\"");
 
         let err = CurlResponse { status: 403, body: "Forbidden: not allowed".into() };
         let msg = format!("{:#}", err.into_json_body("curl", "u").unwrap_err());
@@ -756,9 +834,65 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_run_curl_cmd_pipes_payload_over_stdin() {
-        use crate::git::test_util::{wait_until_executable, write_executable};
+    fn test_revert_submission_response_deserialize() {
+        let raw = r#")]}'
+        {
+            "revert_changes": [
+                {
+                    "id": "fuchsia~main~I1111",
+                    "project": "fuchsia",
+                    "branch": "main",
+                    "change_id": "I1111",
+                    "_number": 1001,
+                    "subject": "Revert \"Foo\"",
+                    "status": "NEW",
+                    "revert_of": 900
+                },
+                {
+                    "id": "fuchsia~main~I2222",
+                    "project": "fuchsia",
+                    "branch": "main",
+                    "change_id": "I2222",
+                    "_number": 1002,
+                    "subject": "Revert \"Bar\"",
+                    "status": "NEW"
+                }
+            ]
+        }"#;
+        let json_body = strip_xssi_prefix(raw);
+        let resp: RevertSubmissionResponse = serde_json::from_str(&json_body).unwrap();
+        assert_eq!(resp.revert_changes.len(), 2);
+        assert_eq!(resp.revert_changes[0].number, 1001);
+        assert_eq!(resp.revert_changes[0].revert_of, Some(900));
+        assert_eq!(resp.revert_changes[1].number, 1002);
+        assert_eq!(resp.revert_changes[1].revert_of, None);
 
+        let alias_raw = r#"{
+            "revert_change_info": [
+                {
+                    "id": "fuchsia~main~I3333",
+                    "project": "fuchsia",
+                    "branch": "main",
+                    "change_id": "I3333",
+                    "_number": 1003,
+                    "subject": "Revert \"Baz\"",
+                    "status": "NEW"
+                }
+            ]
+        }"#;
+        let alias_resp: RevertSubmissionResponse = serde_json::from_str(alias_raw).unwrap();
+        assert_eq!(alias_resp.revert_changes.len(), 1);
+        assert_eq!(alias_resp.revert_changes[0].number, 1003);
+
+        assert!(serde_json::from_str::<RevertSubmissionResponse>("{}").is_err());
+
+        let empty_resp: RevertSubmissionResponse =
+            serde_json::from_str(r#"{"revert_changes": []}"#).unwrap();
+        assert!(empty_resp.revert_changes.is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_run_curl_cmd_pipes_payload_over_stdin() {
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("fake-gob-curl.sh");
         // Mimic gob-curl: reject if any non-final argument contains the target hostname, and
@@ -784,12 +918,51 @@ mod tests {
         let resp = CurlGerritFetcher::run_curl_cmd(
             script.to_str().unwrap(),
             "https://fuchsia-review.googlesource.com/a/changes/1885744/revert",
-            Some(payload),
+            Some(JsonRequest { method: "POST", body: payload }),
             false,
         )
         .unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, payload);
+    }
+
+    #[fuchsia::test]
+    fn test_run_curl_cmd_sends_put_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake-curl-put.sh");
+        write_executable(
+            &script,
+            "#!/bin/sh\n\
+             method=''\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = '-X' ]; then\n\
+                 shift\n\
+                 method=\"$1\"\n\
+               fi\n\
+               shift\n\
+             done\n\
+             printf '%s:' \"$method\"\n\
+             cat\n\
+             printf '\\n204'\n",
+        );
+        wait_until_executable(&script);
+
+        let payload = r#"{"message":"Revert\n\nChange-Id: I1\n"}"#;
+        let resp = CurlGerritFetcher::run_curl_cmd(
+            script.to_str().unwrap(),
+            "https://fuchsia-review.googlesource.com/a/changes/90000/message",
+            Some(JsonRequest { method: "PUT", body: payload }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(resp.status, 204);
+        assert_eq!(resp.body, format!("PUT:{payload}"));
+    }
+
+    #[fuchsia::test]
+    fn test_commit_message_input_serialization() {
+        let input = CommitMessageInput { message: "S\n\nChange-Id: I1\n" };
+        assert_eq!(serde_json::to_string(&input).unwrap(), r#"{"message":"S\n\nChange-Id: I1\n"}"#);
     }
 
     #[fuchsia::test]

@@ -5,8 +5,8 @@
 //! Shared Gerrit and Git test fixtures for the `revert` module tests.
 
 use anyhow::{Result, anyhow};
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::{
@@ -19,7 +19,9 @@ use crate::gerrit::{
 };
 use crate::git::GitRepo;
 use crate::git::test_util::{commit_files, init_repo};
+use crate::graph::{DependsOnKey, PlannedRevert};
 use crate::jiri::JiriProjectMap;
+use crate::message::ParsedCommitMessage;
 
 pub(super) const FUCHSIA_HOST: &str = "fuchsia-review.googlesource.com";
 pub(super) const INTERNAL_HOST: &str = "turquoise-internal-review.googlesource.com";
@@ -32,10 +34,26 @@ pub(super) fn init_checkout(path: &Path) -> GitRepo {
     repo
 }
 
-/// Recorded (host, change ref, message, topic) of a `revert_single` call.
+/// Recorded (host, change ref, message, topic) of a `revert_single` or `revert_submission`
+/// call.
 pub(super) type RevertCall = (String, String, String, String);
 /// Recorded (host, change ref, reviewers, labels) of a `post_review` call.
 pub(super) type ReviewCall = (String, String, Vec<String>, HashMap<String, i32>);
+
+/// Scripted outcome of one `fetch_change_detail` call on a created revert.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Poll {
+    Error,
+    Status(&'static str),
+}
+
+/// Kind of a mutating Gerrit call, ordered by the step of a wave it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Call {
+    Create,
+    SetCommitMessage,
+    PostReview,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct MockFetcher {
@@ -48,14 +66,23 @@ pub(super) struct MockFetcher {
     pub(super) failing_query_hosts: HashSet<String>,
     /// Queries that fail on every host.
     pub(super) failing_queries: HashSet<String>,
+    /// `(host, change_id)` pairs for which `revert_single` returns an error.
+    pub(super) failing_reverts: HashSet<(String, String)>,
+    pub(super) fail_set_commit_message: bool,
+    pub(super) empty_revert_submission: bool,
     /// Hook triggered once when `query_changes` receives a matching query: updates `(ref, sha)`
     /// in the given repository to simulate a concurrent landing mid-plan.
     pub(super) land_on_query: Mutex<HashMap<String, (GitRepo, String, String)>>,
     pub(super) submitted_together_calls: Mutex<Vec<(String, String)>>,
     pub(super) revert_single_calls: Mutex<Vec<RevertCall>>,
+    pub(super) revert_submission_calls: Mutex<Vec<RevertCall>>,
+    pub(super) set_commit_message_calls: Mutex<Vec<(String, String, String)>>,
     pub(super) post_review_calls: Mutex<Vec<ReviewCall>>,
+    pub(super) call_log: Mutex<Vec<Call>>,
     /// (host, number) -> created revert.
     pub(super) created: Mutex<HashMap<(String, String), ChangeDetail>>,
+    /// Scripted outcomes for polls of created reverts; empty means `MERGED`.
+    pub(super) polls: Mutex<VecDeque<Poll>>,
 }
 
 impl MockFetcher {
@@ -88,7 +115,7 @@ impl MockFetcher {
             change_id: format!("Irevert{number}"),
             number,
             subject: format!("Revert \"{}\"", original.subject),
-            status: STATUS_MERGED.into(),
+            status: "NEW".into(),
             current_revision: None,
             revisions: HashMap::new(),
             submitted: None,
@@ -104,7 +131,13 @@ impl MockFetcher {
 impl GerritFetcher for MockFetcher {
     fn fetch_change_detail(&self, host: &str, change_id: &str) -> Result<ChangeDetail> {
         if let Some(c) = self.created.lock().unwrap().get(&(host.into(), change_id.into())) {
-            return Ok(c.clone());
+            let mut c = c.clone();
+            match self.polls.lock().unwrap().pop_front() {
+                Some(Poll::Error) => return Err(anyhow!("transient network error")),
+                Some(Poll::Status(status)) => c.status = status.into(),
+                None => c.status = STATUS_MERGED.into(),
+            }
+            return Ok(c);
         }
         if self.changes_by_change_id(host, change_id).len() > 1 {
             return Err(anyhow!("HTTP 404: Multiple changes found for {change_id} on {host}"));
@@ -168,6 +201,36 @@ impl GerritFetcher for MockFetcher {
             .unwrap_or_default())
     }
 
+    fn revert_submission(
+        &self,
+        host: &str,
+        change_id: &str,
+        message: Option<&str>,
+        topic: Option<&str>,
+    ) -> Result<Vec<ChangeDetail>> {
+        self.revert_submission_calls.lock().unwrap().push((
+            host.into(),
+            change_id.into(),
+            message.unwrap_or_default().into(),
+            topic.unwrap_or_default().into(),
+        ));
+        self.call_log.lock().unwrap().push(Call::Create);
+        if self.empty_revert_submission {
+            return Ok(Vec::new());
+        }
+        let target = self.fetch_change_detail(host, change_id)?;
+        let mut peers: Vec<ChangeDetail> = self
+            .changes
+            .iter()
+            .filter(|((h, key), c)| {
+                h == host && *key == c.number.to_string() && c.submission_id == target.submission_id
+            })
+            .map(|(_, c)| c.clone())
+            .collect();
+        peers.sort_by_key(|c| c.number);
+        Ok(peers.iter().map(|c| self.create_revert(host, c)).collect())
+    }
+
     fn revert_single(
         &self,
         host: &str,
@@ -181,8 +244,33 @@ impl GerritFetcher for MockFetcher {
             message.unwrap_or_default().into(),
             topic.unwrap_or_default().into(),
         ));
+        self.call_log.lock().unwrap().push(Call::Create);
+        if self.failing_reverts.contains(&(host.into(), change_id.into())) {
+            return Err(anyhow!("HTTP 409: failed to revert {change_id} on {host}"));
+        }
         let original = self.fetch_change_detail(host, change_id)?;
         Ok(self.create_revert(host, &original))
+    }
+
+    fn set_commit_message(&self, host: &str, change_id: &str, message: &str) -> Result<()> {
+        self.set_commit_message_calls.lock().unwrap().push((
+            host.into(),
+            change_id.into(),
+            message.into(),
+        ));
+        self.call_log.lock().unwrap().push(Call::SetCommitMessage);
+        if self.fail_set_commit_message {
+            return Err(anyhow!("HTTP 500: failed to update commit message"));
+        }
+        let created = self.created.lock().unwrap();
+        let rev = created
+            .get(&(host.into(), change_id.into()))
+            .ok_or_else(|| anyhow!("HTTP 404: revert change {change_id} not found on {host}"))?;
+        if ParsedCommitMessage::parse(message).change_id.as_deref() != Some(rev.change_id.as_str())
+        {
+            return Err(anyhow!("HTTP 409: wrong Change-Id footer"));
+        }
+        Ok(())
     }
 
     fn post_review(
@@ -198,7 +286,30 @@ impl GerritFetcher for MockFetcher {
             reviewers.iter().map(|r| r.to_string()).collect(),
             labels.clone(),
         ));
+        self.call_log.lock().unwrap().push(Call::PostReview);
         Ok(())
+    }
+}
+
+pub(super) fn planned_revert(
+    host: &str,
+    number: u64,
+    submission_id: Option<&str>,
+    atomic_partners: Vec<DependsOnKey>,
+) -> PlannedRevert {
+    PlannedRevert {
+        original_change_id: format!("I_{number}"),
+        original_change_number: number,
+        submission_id: submission_id.map(String::from),
+        original_commit_sha: format!("{number:040x}"),
+        project: "fuchsia".into(),
+        host: host.into(),
+        repo_path: PathBuf::from("/fuchsia"),
+        branch: "main".into(),
+        subject: format!("Change {number}"),
+        raw_message: format!("Change {number}\n\nChange-Id: I_{number}"),
+        original_depends_on: Vec::new(),
+        atomic_partners,
     }
 }
 

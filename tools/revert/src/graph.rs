@@ -17,6 +17,7 @@ pub type DependsOnKey = (String, String);
 pub struct PlannedRevert {
     pub original_change_id: String,
     pub original_change_number: u64,
+    /// Gerrit submission this change is reverted with as a unit (via `revert_submission`), if any.
     pub submission_id: Option<String>,
     pub original_commit_sha: String,
     pub project: String,
@@ -197,20 +198,15 @@ impl<'a> From<&'a PlannedRevert> for EdgeItem<'a> {
     }
 }
 
-/// Returns the entries of `candidates` other than `self_idx`, preferring those for which
-/// `on_same_branch` holds when the key is ambiguous (e.g. a change cherry-picked to several
-/// branches).
-fn select_candidates(
+/// Returns the entries of `candidates` other than `self_idx` on the same branch (`on_same_branch`
+/// holds). `Depends-on` footers only relate changes targeting the same branch, matching dependency
+/// expansion and revert footer linking.
+fn select_same_branch_candidates(
     candidates: &[usize],
     self_idx: usize,
     on_same_branch: impl Fn(usize) -> bool,
-) -> Vec<usize> {
-    let others: Vec<usize> = candidates.iter().copied().filter(|&c| c != self_idx).collect();
-    if others.len() <= 1 {
-        return others;
-    }
-    let same_branch: Vec<usize> = others.iter().copied().filter(|&c| on_same_branch(c)).collect();
-    if same_branch.is_empty() { others } else { same_branch }
+) -> impl Iterator<Item = usize> {
+    candidates.iter().copied().filter(move |&c| c != self_idx && on_same_branch(c))
 }
 
 /// Forward dependency edges between items. Edge `(u, v)` means `u` landed after (or declared a
@@ -258,8 +254,10 @@ impl Edges {
                 else {
                     continue;
                 };
-                let targets = select_candidates(candidates, u, |c| items[c].branch == item.branch);
-                dep.extend(targets.into_iter().map(|v| (u, v)));
+                let targets = select_same_branch_candidates(candidates, u, |c| {
+                    items[c].branch == item.branch
+                });
+                dep.extend(targets.map(|v| (u, v)));
             }
         }
         Self { git, dep }
@@ -292,15 +290,22 @@ impl Edges {
 }
 
 impl PlannedRevert {
-    /// Formats the pure revert commit message with the given `Depends-on` footers.
-    pub fn revert_message(&self, reason: &str, depends_on: &[String]) -> String {
+    /// Formats the pure revert commit message with the given `Depends-on` footers. `change_id`
+    /// is the Change-Id of the revert CL when replacing the message of an existing revert CL,
+    /// or `None` when creating it (Gerrit then generates the Change-Id).
+    pub fn revert_message(
+        &self,
+        reason: &str,
+        depends_on: &[String],
+        change_id: Option<&str>,
+    ) -> String {
         format_pure_revert_message(
             &self.original_commit_sha,
             &self.subject,
             &self.raw_message,
             reason,
             depends_on,
-            None,
+            change_id,
         )
     }
 
@@ -512,7 +517,9 @@ impl RevertGraphBuilder {
         for (i, item) in planned.iter().enumerate() {
             for partner in &item.atomic_partners {
                 let Some(candidates) = key_to_items.get(partner) else { continue };
-                for p in select_candidates(candidates, i, |c| planned[c].branch == item.branch) {
+                for p in select_same_branch_candidates(candidates, i, |c| {
+                    planned[c].branch == item.branch
+                }) {
                     groups.union(cluster_of[i], cluster_of[p]);
                 }
             }
@@ -676,9 +683,15 @@ mod tests {
             plan[0].depends_on_key(),
             key("fuchsia", "I1111111111111111111111111111111111111111")
         );
-        let message = plan[0].revert_message("Tree closure", &[]);
+        let message = plan[0].revert_message("Tree closure", &[], None);
         assert!(message.starts_with("Revert \"Fix issue A\"\n\n"), "{message}");
         assert!(!message.contains("\nChange-Id: "), "{message}");
+
+        let updated_message = plan[0].revert_message("R", &["fuchsia:Ix".into()], Some("Inew"));
+        assert!(
+            updated_message.ends_with("\nDepends-on: fuchsia:Ix\nChange-Id: Inew\n"),
+            "{updated_message}"
+        );
 
         let waves = builder.compute_revert_waves(&plan).unwrap();
         assert_eq!(waves.len(), 1);
@@ -1171,5 +1184,48 @@ mod tests {
             })
             .collect();
         assert_eq!(shas, vec![vec![a, x_main], vec![x_release]]);
+    }
+
+    #[fuchsia::test]
+    fn test_changes_without_submission_are_ordered_by_ancestry() {
+        let mut builder = RevertGraphBuilder::new();
+        let base_sha = "1111111111111111111111111111111111111111";
+        let top_sha = "2222222222222222222222222222222222222222";
+
+        let mut base = node("I_base", "sub", base_sha, FUCHSIA_HOST, "/f", &[], 100);
+        base.submission_id = None;
+        let mut top = node("I_top", "sub", top_sha, FUCHSIA_HOST, "/f", &[], 200);
+        top.submission_id = None;
+        builder.add_node(base);
+        builder.add_node(top);
+        builder.add_parent_relation(top_sha, base_sha);
+
+        let plan = builder.compute_revert_plan().unwrap();
+        let waves = builder.compute_revert_waves(&plan).unwrap();
+        assert_eq!(
+            wave_change_ids(&waves),
+            vec![vec![vec!["I_top".to_string()]], vec![vec!["I_base".to_string()]]]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_cross_branch_mutual_depends_on_is_not_atomic_pair() {
+        let mut builder = RevertGraphBuilder::new();
+        let a_sha = "1111111111111111111111111111111111111111";
+        let b_sha = "2222222222222222222222222222222222222222";
+
+        let mut a =
+            node("I_a", "sub_a", a_sha, FUCHSIA_HOST, "/f", &["turquoise-internal:I_b"], 100);
+        a.branch = "releases/f30".into();
+        let b = node("I_b", "sub_b", b_sha, INTERNAL_HOST, "/vendor/google", &["fuchsia:I_a"], 200);
+        builder.add_node(a);
+        builder.add_node(b);
+
+        let plan = builder.compute_revert_plan().unwrap();
+        assert!(plan.iter().all(|p| p.atomic_partners.is_empty()), "{plan:?}");
+
+        let waves = builder.compute_revert_waves(&plan).unwrap();
+        assert_eq!(waves.len(), 1);
+        assert_eq!(waves[0].clusters.len(), 2);
     }
 }

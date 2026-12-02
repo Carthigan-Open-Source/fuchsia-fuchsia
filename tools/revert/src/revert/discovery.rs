@@ -97,6 +97,10 @@ pub(super) struct DiscoveryState {
     unreachable_hosts: HashSet<String>,
     /// Cached active revert lookups.
     pub(super) reverted_cache: RevertedCache,
+    /// `(host, submission_id)` of submissions with a change that is already reverted on
+    /// Gerrit. `revert_submission` would revert that change again, so the remaining changes
+    /// of these submissions are reverted individually.
+    pub(super) partial_submissions: HashSet<(String, String)>,
 }
 
 impl DiscoveryState {
@@ -479,8 +483,15 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
                 }
                 let ch = self.with_revisions(&host, ch)?;
                 if self.is_actively_reverted(&host, &ch, &mut state.reverted_cache) {
+                    // `revert_submission` would revert `ch` again, so the remaining changes of this
+                    // submission are reverted individually. Already-reverted changes skipped
+                    // elsewhere need no such handling: if one shares a submission with a planned
+                    // change, that change's `submitted_together` query returns it here too.
+                    for sid in [&ch.submission_id, &current.submission_id].into_iter().flatten() {
+                        state.partial_submissions.insert((host.clone(), sid.clone()));
+                    }
                     println!(
-                        "    - Skipping submitted_together peer [{}] {} ({}): already reverted on Gerrit",
+                        "    - Skipping submitted_together peer [{}] {} ({}): already reverted on Gerrit; the other changes of its submission will be reverted individually",
                         ch.project, ch.subject, ch.change_id
                     );
                     continue;
@@ -739,12 +750,14 @@ fn depends_on_targets(parsed: &ParsedCommitMessage, host: &str) -> Vec<(String, 
 mod tests {
     use super::*;
     use crate::git::test_util::{commit_files, require_git};
+    use crate::revert::RevertExecutor;
     use crate::revert::test_util::{
-        FUCHSIA_HOST, INTERNAL_HOST, MockFetcher, TARGET_URL, atomic_pair_setup, change,
+        Call, FUCHSIA_HOST, INTERNAL_HOST, MockFetcher, TARGET_URL, atomic_pair_setup, change,
         commit_reviewed, compute_plan, init_checkout, options, plan_ids, plan_numbers,
         plan_numbers_and_shas, reland_setup, related_entry, reverse_dependency_setup,
         revert_change, separate_submission_stack_setup, single_change_setup,
     };
+    use std::time::Duration;
 
     #[fuchsia::test]
     fn test_parse_dep_target() {
@@ -774,7 +787,7 @@ mod tests {
         require_git!();
         let (temp_dir, fetcher) = atomic_pair_setup();
         let url = "https://fuchsia-review.googlesource.com/c/fuchsia/+/200";
-        let opts = options(temp_dir.path(), url, false);
+        let opts = options(temp_dir.path(), url, true);
 
         let plan = compute_plan(&fetcher, &opts).unwrap();
         assert_eq!(plan.reverts.len(), 2);
@@ -792,6 +805,44 @@ mod tests {
         assert!(st_calls.contains(&(INTERNAL_HOST.to_string(), "300".to_string())), "{st_calls:?}");
         assert_eq!(a.atomic_partners, vec![("turquoise-internal".to_string(), "I_b".to_string())]);
         assert_eq!(b.atomic_partners, vec![("fuchsia".to_string(), "I_a".to_string())]);
+
+        RevertExecutor::new(&fetcher).execute(&plan, &opts).unwrap();
+        let calls = fetcher.revert_single_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let hosts: HashSet<&str> = calls.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(hosts, HashSet::from([FUCHSIA_HOST, INTERNAL_HOST]));
+        assert!(calls.iter().all(|(h, r, _, _)| (h == FUCHSIA_HOST) == (r == "200")));
+        let first_prefix =
+            if calls[0].0 == FUCHSIA_HOST { "fuchsia" } else { "turquoise-internal" };
+        let second_prefix =
+            if calls[1].0 == FUCHSIA_HOST { "fuchsia" } else { "turquoise-internal" };
+        assert!(
+            calls[1].2.contains(&format!("\nDepends-on: {first_prefix}:Irevert90000")),
+            "{}",
+            calls[1].2
+        );
+
+        let updates = fetcher.set_commit_message_calls.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, calls[0].0);
+        assert_eq!(updates[0].1, "90000");
+        assert!(
+            updates[0].2.ends_with(&format!(
+                "\nBug: 789\nDepends-on: {second_prefix}:Irevert90001\nChange-Id: Irevert90000\n"
+            )),
+            "{}",
+            updates[0].2
+        );
+        assert_eq!(
+            *fetcher.call_log.lock().unwrap(),
+            vec![
+                Call::Create,
+                Call::Create,
+                Call::SetCommitMessage,
+                Call::PostReview,
+                Call::PostReview,
+            ]
+        );
     }
 
     #[fuchsia::test]
@@ -1093,7 +1144,12 @@ mod tests {
         // `I_parent` is NOT included; `I_c2`, `I_c1`, `I_t` ARE included (newest first).
         let ids: Vec<&str> = plan.reverts.iter().map(|r| r.original_change_id.as_str()).collect();
         assert_eq!(ids, vec!["I_c2", "I_c1", "I_t"]);
-        assert_eq!(plan.waves.len(), 3);
+
+        RevertExecutor::new(&fetcher)
+            .with_poll_interval(Duration::ZERO)
+            .execute(&plan, &opts)
+            .unwrap();
+        assert_eq!(fetcher.revert_single_calls.lock().unwrap().len(), 3);
     }
 
     #[fuchsia::test]
@@ -1110,6 +1166,12 @@ mod tests {
         assert_eq!(ids, vec!["I_c1", "I_t"]);
         assert_eq!(plan.excluded_related_changes.len(), 1);
         assert_eq!(plan.excluded_related_changes[0].change_number, 123458);
+
+        RevertExecutor::new(&fetcher)
+            .with_poll_interval(Duration::ZERO)
+            .execute(&plan, &opts)
+            .unwrap();
+        assert_eq!(fetcher.revert_single_calls.lock().unwrap().len(), 2);
     }
 
     #[fuchsia::test]

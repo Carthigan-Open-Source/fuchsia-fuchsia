@@ -41,10 +41,24 @@ automatically recognizes the reverts and approves them with `Bot-Commit +1` /
   physical conflicts. Prints their titles and URLs, and blocks `--upload` until
   the caller explicitly passes `--whole-stack`, `--no-whole-stack`, or
   `--include <cls> --no-whole-stack`.
-- **Topological Wave Graphs**: Builds a dependency graph of the planned reverts
-  and partitions it into topological waves of submission clusters
-  ($W_0, W_1, \dots$) that are printed with the plan. Uploading plans with more
-  than one revert is not supported yet; preview them with `--dry-run`.
+- **Topological Wave Sequencing**: For multi-repository or multi-submission
+  stacks, partitions reverts into topological waves ($W_0, W_1, \dots$) and
+  waits for preceding waves to merge before triggering dependent waves.
+  Transient Gerrit errors while polling are tolerated; abandoned reverts abort
+  execution. Without `--auto-submit`, the tool prints a reminder and waits for
+  each preceding wave's CLs to be submitted manually.
+- **`revert_submission` vs. `revert`**: Submission clusters containing several
+  changes (or submissions spanning several clusters) are reverted atomically
+  via Gerrit's `/revert_submission` endpoint; all other changes are reverted
+  individually via `/revert`. A submission is also reverted change by change,
+  in dependency order, when one of its changes has already been reverted on
+  Gerrit (`/revert_submission` would revert it again) or is part of an atomic
+  cross-repo pair.
+- **Atomic Pair Linking**: The reverts of atomic cross-repo `Depends-on` pairs
+  are created in the same wave and linked with `Depends-on` footers
+  referencing each other (the revert created first is updated once its
+  partner exists). Rubber Stamper and `Fuchsia-Auto-Submit` are only requested
+  once every revert CL of the wave has been created and linked.
 - **Rubber Stamper & Auto-Submit Integration**: Adds Rubber Stamper as a
   reviewer and optionally applies `Fuchsia-Auto-Submit +1` for hands-off tree
   unblocking.
@@ -135,8 +149,8 @@ fx revert https://fuchsia-review.googlesource.com/c/fuchsia/+/1783117 \
   --dry-run
 ```
 
-### 2. Execute a Pure Revert via REST API
-Upload the revert to Gerrit with Rubber Stamper reviewer:
+### 2. Execute Pure Reverts via REST API
+Upload the revert stack to Gerrit with Rubber Stamper reviewer:
 
 ```bash
 fx revert <gerrit_url> \
@@ -147,6 +161,10 @@ fx revert <gerrit_url> \
 ```
 
 The full plan summary is always printed before any Gerrit API calls are made.
+If execution fails part way through (e.g. a revert is abandoned or a wave does
+not merge in time), the URLs of any revert CLs that were already created are
+printed so they can be inspected, submitted, or abandoned manually before
+re-running `fx revert`.
 
 If the plan reports merged descendant CLs in the change's relation chain that
 were excluded because they do not physically conflict, inspect them for
@@ -159,7 +177,7 @@ fx revert <gerrit_url> --no-whole-stack --upload
 ```
 
 ### 3. Auto-Submit (+1)
-To automatically set `Fuchsia-Auto-Submit +1` on the created revert CL:
+To automatically set `Fuchsia-Auto-Submit +1` on the created revert CLs:
 
 ```bash
 fx revert <gerrit_url> \
@@ -180,12 +198,12 @@ fx revert <gerrit_url> \
   `go/bbid/...` or `https://ci.chromium.org/...`).
 - `-b, --bug`: Associated Buganizer issue tracker ID (e.g. `12345` or
   `b/12345`).
-- `--upload`: Create and upload the revert CL via Gerrit REST API with Rubber
+- `--upload`: Create and upload the revert CLs via Gerrit REST API with Rubber
   Stamper reviewer. Without this flag, the tool runs in dry-run mode.
 - `--dry-run`: Preview the planned revert stack and topological waves without
   executing API calls.
-- `--auto-submit`: Apply `Fuchsia-Auto-Submit +1` vote to the created revert
-  CL (default: off).
+- `--auto-submit`: Apply `Fuchsia-Auto-Submit +1` vote to created revert CLs
+  (default: off).
 - `--whole-stack`: Revert all merged descendant CLs in the Gerrit relation
   chain (stack), even if they do not physically conflict.
 - `--no-whole-stack`: Proceed with reverting only the planned CLs when other

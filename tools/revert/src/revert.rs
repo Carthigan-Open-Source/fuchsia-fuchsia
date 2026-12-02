@@ -225,6 +225,7 @@ fn current_commit_message(ch: &ChangeDetail) -> String {
 }
 
 fn print_plan_summary(plan: &RevertPlan, opts: &RevertOptions, dry_run: bool) {
+    let submission_cluster_counts = execute::count_submission_clusters(&plan.waves);
     println!("\n========================================================");
     if dry_run {
         println!("                   DRY RUN EXECUTION PLAN               ");
@@ -251,14 +252,17 @@ fn print_plan_summary(plan: &RevertPlan, opts: &RevertOptions, dry_run: bool) {
     for wave in &plan.waves {
         println!("\n[Wave {}] ({} cluster(s)):", wave.wave_index + 1, wave.clusters.len());
         for (c_idx, cluster) in wave.clusters.iter().enumerate() {
+            let use_submission =
+                execute::uses_revert_submission(cluster, &submission_cluster_counts);
             println!(
-                "  Cluster {}.{} - Project: '{}' on {} (Submission: {:?}, {} change(s)):",
+                "  Cluster {}.{} - Project: '{}' on {} (Submission: {:?}, {} change(s), via {}):",
                 wave.wave_index + 1,
                 c_idx + 1,
                 cluster.project,
                 cluster.host,
                 cluster.submission_id,
-                cluster.changes.len()
+                cluster.changes.len(),
+                if use_submission { "revert_submission" } else { "revert" }
             );
             println!("      Local repository: {}", cluster.repo_path.display());
             for item in &cluster.changes {
@@ -275,10 +279,14 @@ fn print_plan_summary(plan: &RevertPlan, opts: &RevertOptions, dry_run: bool) {
                     item.project, item.subject, orig_url
                 );
                 for (prefix, change_id) in &item.atomic_partners {
-                    println!("      Atomic cross-repo partner: {prefix}:{change_id}");
+                    println!(
+                        "      Depends-on (resolved at upload): revert of {prefix}:{change_id}"
+                    );
                 }
+            }
+            if !use_submission {
                 println!("      Revert commit message:");
-                let message = item.revert_message(&plan.reason, &[]);
+                let message = cluster.changes[0].revert_message(&plan.reason, &[], None);
                 println!("{}", indent_lines(message.trim(), "      | "));
             }
         }
@@ -360,6 +368,7 @@ mod tests {
         let engine = RevertEngine::with_fetcher(fetcher);
         engine.run(options(temp_dir.path(), TARGET_URL, false)).unwrap();
         assert!(engine.fetcher.revert_single_calls.lock().unwrap().is_empty());
+        assert!(engine.fetcher.revert_submission_calls.lock().unwrap().is_empty());
         assert!(engine.fetcher.post_review_calls.lock().unwrap().is_empty());
 
         // `--dry-run` overrides `--upload`.
@@ -377,6 +386,7 @@ mod tests {
         let engine = RevertEngine::with_fetcher(fetcher);
         engine.run(options(temp_dir.path(), TARGET_URL, true)).unwrap();
 
+        assert!(engine.fetcher.revert_submission_calls.lock().unwrap().is_empty());
         let calls = engine.fetcher.revert_single_calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         let (host, change_ref, message, topic) = &calls[0];

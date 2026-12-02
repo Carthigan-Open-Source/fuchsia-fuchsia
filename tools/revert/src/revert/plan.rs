@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use super::discovery::{ActiveRevert, Discovery, DiscoveryState, HostedChange};
@@ -18,7 +18,7 @@ use super::{
 };
 use crate::gerrit::{GerritFetcher, GerritUrl};
 use crate::git::GitRepo;
-use crate::graph::{DependencyNode, RevertGraphBuilder};
+use crate::graph::{DependencyNode, PlannedRevert, RevertGraphBuilder};
 use crate::jiri::JiriProjectMap;
 use crate::message::ParsedCommitMessage;
 
@@ -124,7 +124,8 @@ impl<'a, F: GerritFetcher> RevertPlanner<'a, F> {
                 }
             }
 
-            let planned = builder.compute_revert_plan()?;
+            let mut planned = builder.compute_revert_plan()?;
+            split_unrevertible_submissions(&mut planned, &state.partial_submissions);
             // Reject dependency cycles before spending time on (meaningless) merge simulations
             // of an arbitrarily ordered plan.
             let waves = builder.compute_revert_waves(&planned)?;
@@ -417,14 +418,35 @@ fn refresh_base_for_revert(
     }
 }
 
+/// Clears the submission of every change in `planned` whose submission cannot be reverted
+/// as a unit via `revert_submission`, so that its changes are reverted individually (via
+/// `revert`, in dependency order):
+/// - submissions in `partial_submissions`, which contain a change that is already
+///   reverted (Gerrit would revert it again), and
+/// - submissions with a change that has atomic partners (the `Depends-on` footers that
+///   link the reverts of atomic partners are added to individually created reverts).
+fn split_unrevertible_submissions(
+    planned: &mut [PlannedRevert],
+    partial_submissions: &HashSet<(String, String)>,
+) {
+    let submission = |p: &PlannedRevert| Some((p.host.clone(), p.submission_id.clone()?));
+    let mut split = partial_submissions.clone();
+    split.extend(planned.iter().filter(|p| !p.atomic_partners.is_empty()).filter_map(submission));
+    for p in planned.iter_mut() {
+        if submission(p).is_some_and(|s| split.contains(&s)) {
+            p.submission_id = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::git::test_util::{commit_files, require_git};
     use crate::revert::test_util::{
-        FUCHSIA_HOST, MockFetcher, TARGET_URL, change, commit_reviewed, compute_plan,
-        conflict_setup, init_checkout, options, plan_ids, plan_numbers, reland_setup,
-        single_change_setup,
+        FUCHSIA_HOST, INTERNAL_HOST, MockFetcher, TARGET_URL, change, commit_reviewed,
+        compute_plan, conflict_setup, init_checkout, options, plan_ids, plan_numbers,
+        planned_revert, reland_setup, single_change_setup,
     };
 
     #[fuchsia::test]
@@ -742,5 +764,31 @@ mod tests {
         assert!(!contains(revert("I_rev", 203, None)));
         assert!(!contains(revert("I_missing", 202, None)));
         assert!(!contains(revert("not-a-change-id", 202, None)));
+    }
+
+    #[fuchsia::test]
+    fn test_split_unrevertible_submissions() {
+        let mut planned = vec![
+            planned_revert(FUCHSIA_HOST, 100, Some("s1"), Vec::new()),
+            planned_revert(FUCHSIA_HOST, 101, Some("s1"), Vec::new()),
+            planned_revert(INTERNAL_HOST, 200, Some("s1"), Vec::new()),
+            planned_revert(FUCHSIA_HOST, 300, Some("s2"), Vec::new()),
+            planned_revert(
+                FUCHSIA_HOST,
+                301,
+                Some("s2"),
+                vec![("turquoise-internal".into(), "I_v".into())],
+            ),
+            planned_revert(FUCHSIA_HOST, 400, Some("s3"), Vec::new()),
+        ];
+        let partial = HashSet::from([(FUCHSIA_HOST.to_string(), "s1".to_string())]);
+        split_unrevertible_submissions(&mut planned, &partial);
+
+        assert_eq!(planned[0].submission_id, None);
+        assert_eq!(planned[1].submission_id, None);
+        assert_eq!(planned[2].submission_id.as_deref(), Some("s1"));
+        assert_eq!(planned[3].submission_id, None);
+        assert_eq!(planned[4].submission_id, None);
+        assert_eq!(planned[5].submission_id.as_deref(), Some("s3"));
     }
 }
