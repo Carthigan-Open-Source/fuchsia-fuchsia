@@ -80,7 +80,7 @@
             "properties": {
                 "key": {
                     "type": "string",
-                    "description": "Bind property key to match against (e.g. 'fuchsia.BIND_PLATFORM_DEV_VID')."
+                    "description": "Bind property key to match against (e.g. 'fuchsia.COMPATIBLE')."
                 },
                 "condition": {
                     "type": "string",

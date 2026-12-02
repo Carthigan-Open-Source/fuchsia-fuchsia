@@ -489,24 +489,18 @@ DML provides structured blocks for major hardware interconnects and discovery pr
 
 ### 4.1 Platform bus & devicetree
 
-Platform devices match on Vendor ID (VID), Product ID (PID), Device ID (DID), Instance ID (`instance_id`), or Devicetree `compatible` strings:
+Platform devices match on Devicetree/platform `compatible` strings (`compat`) or Instance ID (`instance_id`):
 
 ```json5
 bind: {
-  vid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_VID.KHADAS",
-  pid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_PID.VIM3",
-  did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.GPIO",
-  instance_id: 0,
-  compat: "fuchsia,gpio-buttons"
+  compat: "fuchsia,gpio-buttons",
+  instance_id: 0
 }
 ```
 
 Generated bind rules:
 
 ```bind
-fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.khadas.platform.BIND_PLATFORM_DEV_VID.KHADAS;
-fuchsia.BIND_PLATFORM_DEV_PID == fuchsia.khadas.platform.BIND_PLATFORM_DEV_PID.VIM3;
-fuchsia.BIND_PLATFORM_DEV_DID == fuchsia.platform.BIND_PLATFORM_DEV_DID.GPIO;
 fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;
 fuchsia.COMPATIBLE == "fuchsia,gpio-buttons";
 ```
@@ -761,7 +755,7 @@ accept fuchsia.BIND_PCI_DID {
 }
 ```
 
-Works for `protocol`, `compat`, `vid`, `pid`, `did`, `instance_id`, `node_name`, `id`, `nand`, PCI properties, USB properties, ACPI properties, SDIO properties, and custom `rules`.
+Works for `protocol`, `compat`, `instance_id`, `node_name`, `id`, `nand`, PCI properties, USB properties, ACPI properties, SDIO properties, and custom `rules`.
 
 ### 6.2 Conditional branching (one_of)
 
@@ -805,7 +799,7 @@ Supported trigger properties in `one_of` include:
 * `compat` (`fuchsia.COMPATIBLE`)
 * `protocol` / `banjo` (`fuchsia.BIND_PROTOCOL`)
 * `service` (`fuchsia.Service`)
-* `vid`, `pid`, `did`, `instance_id`
+* `instance_id` (`fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID`)
 * `pci.vid`, `pci.did`, `pci.class`
 * `usb.vid`, `usb.pid`, `usb.class`
 * `sdio.vid`, `sdio.pid`, `sdio.function`
@@ -818,10 +812,10 @@ An alternative inside `one_of` may itself contain a nested `one_of` to emit a ne
 bind: {
   one_of: [
     {
-      vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
+      service: "fuchsia.hardware.pci.Service",
       one_of: [
-        { pid: "0x01", did: "0x10" },
-        { pid: "0x02", did: "0x20" }
+        { pci: { vid: "0x10de", did: "0x01" } },
+        { pci: { vid: "0x8086", did: "0x02" } }
       ]
     },
     {
@@ -834,11 +828,11 @@ bind: {
 Generated bind rules:
 
 ```bind
-if fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC {
-    if fuchsia.BIND_PLATFORM_DEV_PID == 0x01 {
-        fuchsia.BIND_PLATFORM_DEV_DID == 0x10;
-    } else if fuchsia.BIND_PLATFORM_DEV_PID == 0x02 {
-        fuchsia.BIND_PLATFORM_DEV_DID == 0x20;
+if fuchsia.Service == "fuchsia.hardware.pci.Service" {
+    if fuchsia.BIND_PCI_VID == 0x10de {
+        fuchsia.BIND_PCI_DID == 0x01;
+    } else if fuchsia.BIND_PCI_VID == 0x8086 {
+        fuchsia.BIND_PCI_DID == 0x02;
     } else {
         false;
     }
@@ -851,14 +845,14 @@ if fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.GENER
 
 ### 6.3 Inequality constraints and custom rules
 
-To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `vid`, `pid`, `did`, `instance_id`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`, `sdio.*`, `id`, `nand`) or in `rules`. A non-empty list emits one `!=` constraint per value.
+To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `instance_id`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`, `sdio.*`, `id`, `nand`) or in `rules`. A non-empty list emits one `!=` constraint per value.
 
 Note: `rules` is strictly for bind properties that do not have a first-class shorthand. `dmlc` rejects any key in `rules` that has a dedicated shorthand field (for example, `fuchsia.BIND_PCI_VID` must use `pci: { vid: ... }` and `fuchsia.NAME` must use `node_name` or `match_name`).
 
 ```json5
 bind: {
   protocol: { neq: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
-  pid: { neq: [ 1, 2 ] },
+  compat: { neq: [ "acme,legacy-a", "acme,legacy-b" ] },
   rules: {
     "fuchsia.BIND_COMPOSITE": { neq: 1 }
   }
@@ -869,8 +863,8 @@ Generated bind rules:
 
 ```bind
 fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;
-fuchsia.BIND_PLATFORM_DEV_PID != 1;
-fuchsia.BIND_PLATFORM_DEV_PID != 2;
+fuchsia.COMPATIBLE != "acme,legacy-a";
+fuchsia.COMPATIBLE != "acme,legacy-b";
 fuchsia.BIND_COMPOSITE != 1;
 ```
 

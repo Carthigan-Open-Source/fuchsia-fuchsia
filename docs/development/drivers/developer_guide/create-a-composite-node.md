@@ -141,11 +141,10 @@ For example, these bind rules are from a composite driver:
 composite focaltech_touch;
 
 using fuchsia;
-using fuchsia.i2c;
 
 primary parent "i2c" {
   fuchsia.Service == "fuchsia.hardware.i2c.Service";
-  fuchsia.BIND_I2C_ADDRESS == fuchsia.i2c.BIND_I2C_ADDRESS.FOCALTECH_TOUCH;
+  fuchsia.BIND_I2C_ADDRESS == 0x38;
 }
 
 parent "gpio-int" {
@@ -223,11 +222,11 @@ rejected ones.
 For example, a parent specification can contain the following bind rules:
 
 - Accept `fuchsia.BIND_PROTOCOL` values `15` and `17`.
-- Reject `fuchsia.BIND_PLATFORM_DEV_VID` values `Intel`.
+- Reject `fuchsia.COMPATIBLE` value `"acme,legacy"`.
 
 Using these bind rules, a node can be matched only if it contains a value of
 `15` or `17` for the `fuchsia.BIND_PROTOCOL` property and doesn't have the
-`Intel` value for the `fuchsia.BIND_PLATFORM_DEV_VID` property.
+`"acme,legacy"` value for the `fuchsia.COMPATIBLE` property.
 
 ## 1. Prepare parent specifications {:#prepare-parent-specifications}
 
@@ -282,48 +281,20 @@ node:
 - `fuchsia.I2C_ADDRESS` = `0x000038`
 - `fuchsia.Service` = `"fuchsia.hardware.i2c.Service"`
 
-To see which property values are acceptable, you can look up the bind libraries
-in the Fuchsia codebase (for example, in the [`src/devices/bind`][bind-dir]
-directory). In this example, since the node is an I2C node, the property values
-are found in the `fuchsia.i2c` bind library as shown below:
-
-```none {:.devsite-disable-click-to-copy}
-extend uint fuchsia.BIND_I2C_BUS_ID {
-  I2C_A0_0 = 0,
-  I2C_2 = 1,
-  I2C_3 = 2,
-};
-
-extend uint fuchsia.BIND_I2C_ADDRESS {
-  BACKLIGHT = 0x2C,
-  ETH = 0x18,
-  FOCALTECH_TOUCH = 0x38,
-  AMBIENTLIGHT = 0x39,
-  AUDIO_CODEC = 0x48,
-  GOODIX_TOUCH = 0x5d,
-  TI_INA231_MLB = 0x49,
-  TI_INA231_SPEAKERS = 0x40,
-  TI_INA231_MLB_PROTO = 0x46,
-};
-```
-
-Using the property values found in the bind library, you can remap the node
-properties as shown below:
-
-- `fuchsia.BIND_I2C_BUS_ID` = `fuchsia.i2c.BIND_I2C_BUS_ID.I2C_2`
-- `fuchsia.BIND_I2C_ADDRESS` = `fuchsia.i2c.BIND_I2C_ADDRESS.FOCALTECH_TOUCH`
-- `fuchsia.Service` = `"fuchsia.hardware.i2c.Service"`
-
-You can access these bind library values in your driver source code through its
-generated libraries. (For more information, see the
+To see which property values are acceptable, you can match literal values
+directly or look up named constants in bind libraries in the Fuchsia codebase
+(for example, in the [`src/devices/bind`][bind-dir] directory). You can access
+bind library values in your driver source code through its generated libraries.
+(For more information, see the
 [Bind libraries codegen tutorial][bind-libraries-codegen-tutorial].)
 
-The bind rules that match these properties are defined as shown below:
+In this example, the `i2c-1-56` node has bus ID `1` and I2C address `0x38`, so
+the bind rules that match these properties are defined as shown below:
 
 ```none {:.devsite-disable-click-to-copy}
 accept fuchsia.Service { "fuchsia.hardware.i2c.Service" }
-accept BIND_I2C_BUS_ID { fuchsia.i2c.BIND_I2C_BUS_ID.I2C_2 }
-accept BIND_I2C_ADDRESS { fuchsia.i2c.BIND_I2C_ADDRESS.FOCALTECH_TOUCH }
+accept BIND_I2C_BUS_ID { 1 }
+accept BIND_I2C_ADDRESS { 0x38 }
 ```
 
 #### Defining bind rules {:#defining-bind-rules}
@@ -342,10 +313,8 @@ write the following:
 auto i2c_bind_rules = std::vector {
     MakeAcceptBindRule(bind_fuchsia::SERVICE,
                        "fuchsia.hardware.i2c.Service"),
-    MakeAcceptBindRule(bind_fuchsia::I2C_BUS_ID,
-                       bind_fuchsia_i2c::BIND_I2C_BUS_ID_I2C_2),
-    MakeAcceptBindRule(bind_fuchsia::I2C_ADDRESS,
-                       bind_fuchsia_focaltech_platform::BIND_I2C_ADDRESS_TOUCH),
+    MakeAcceptBindRule(bind_fuchsia::I2C_BUS_ID, 1u),
+    MakeAcceptBindRule(bind_fuchsia::I2C_ADDRESS, 0x38u),
 };
 ```
 
@@ -371,8 +340,7 @@ can be used to simplify defining properties. You can define properties using the
 
 ```none {:.devsite-disable-click-to-copy}
 auto i2c_properties[] = std::vector {
-    ddk::MakeProperty(bind_fuchsia::I2C_ADDRESS,
-                      bind_fuchsia_focaltech_platform::BIND_I2C_ADDRESS_TOUCH),
+    ddk::MakeProperty(bind_fuchsia::I2C_ADDRESS, 0x38u),
 };
 ```
 
@@ -421,15 +389,13 @@ For example, say we defined the following composite node specification:
 std::vector<fuchsia_driver_framework::BindRule> bind_rules = {
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
         "fuchsia.hardware.i2c.Service"),
-    fdf::MakeAcceptBindRule(bind_fuchsia::I2C_ADDRESS,
-        bind_fuchsia_i2c::BIND_I2C_ADDRESS_BACKLIGHT),
+    fdf::MakeAcceptBindRule(bind_fuchsia::I2C_ADDRESS, 0x2cu),
 };
 
 std::vector<fuchsia_driver_framework::NodeProperty> properties = {
     fdf::MakeProperty(bind_fuchsia::SERVICE,
         "fuchsia.hardware.i2c.Service"),
-    fdf::MakeProperty(bind_fuchsia::I2C_ADDRESS,
-        bind_fuchsia_i2c::BIND_I2C_ADDRESS_BACKLIGHT),
+    fdf::MakeProperty(bind_fuchsia::I2C_ADDRESS, 0x2cu),
 };
 {% verbatim %}
 std::vector<fuchsia_driver_framework::ParentSpec> spec = {
@@ -454,9 +420,9 @@ driver framework. It then creates and adds the platform device, for example:
 ```cpp {:.devsite-disable-click-to-copy}
 fpbus::Node dev;
 dev.name() = "backlight";
-dev.vid() = PDEV_VID_TI;  // 0x10
-dev.pid() = PDEV_PID_TI_LP8556; // 0x01
-dev.did() = PDEV_DID_TI_BACKLIGHT;  // 0x01
+dev.properties() = std::vector{
+    fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ti,lp8556"),
+};
 
 auto endpoints =
     fdf::CreateEndpoints<fuchsia_hardware_platform_bus::PlatformBus>();
@@ -484,14 +450,14 @@ Name      : backlight
 Driver    : fuchsia-boot:///#meta/ti-lp8556.cm
 Nodes     : 2
 Node 0    : None
-  3 Bind Rules
-  [ 1/ 3] : Accept "fuchsia.BIND_PLATFORM_DEV_VID" { 0x000010 }
-  [ 2/ 3] : Accept "fuchsia.BIND_PLATFORM_DEV_PID" { 0x000001 }
-  [ 2/ 3] : Accept "fuchsia.BIND_PLATFORM_DEV_DID" { 0x000001 }
-  3 Properties
-  [ 1/ 3] : Key "fuchsia.BIND_PLATFORM_DEV_VID"   Value 0x000010
-  [ 2/ 3] : Key "fuchsia.BIND_PLATFORM_DEV_PID"   Value 0x000001
-  [ 3/ 3] : Key "fuchsia.BIND_PLATFORM_DEV_DID"   Value 0x000001
+  2 Bind Rules
+  [ 1/ 2] : Accept "fuchsia.BIND_PROTOCOL" { 0x000055 }
+  [ 2/ 2] : Accept "fuchsia.NAME" { "backlight" }
+  4 Properties
+  [ 1/ 4] : Key "fuchsia.BIND_PROTOCOL"                Value 0x000055
+  [ 2/ 4] : Key "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID" Value 0x000000
+  [ 3/ 4] : Key "fuchsia.Service"                      Value "fuchsia.hardware.platform.device.Service"
+  [ 4/ 4] : Key "fuchsia.COMPATIBLE"                   Value "ti,lp8556"
 Node 1    : None
   2 Bind Rules
   [ 1/ 2] : Accept "fuchsia.Service" { "fuchsia.hardware.i2c.Service" }
@@ -504,10 +470,13 @@ Node 1    : None
 
 The first node (`Node 0`) shown in the composite node specification example
 above matches the platform device created from `AddCompositeNodeSpec()`. The
-first parent specification is inserted by `AddCompositeSpec()` and is targeted
-for matching the platform device, which contains bind rules and properties from
-the `VID, PID`, and `DID` provided in `fpbus::Node dev`. The remaining parent
-specifications are from the passed-in composite node specification.
+first parent specification is inserted by `AddCompositeNodeSpec()` and is
+targeted for matching the platform device: its bind rules match
+`fuchsia.BIND_PROTOCOL` (`0x55`) and `fuchsia.NAME` from `fpbus::Node dev`, and
+its properties include the platform device defaults (`fuchsia.BIND_PROTOCOL`,
+`fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID`, and `fuchsia.Service`) along with any
+forwarded `dev.properties()` (such as `fuchsia.COMPATIBLE`). The remaining
+parent specifications are from the passed-in composite node specification.
 
 ## 3. Define bind rules for the composite driver {:#define-bind-rules-for-the-composite-driver}
 
@@ -524,7 +493,7 @@ parent specifications:
 ```cpp {:.devsite-disable-click-to-copy}
 i2c parent specification properties {
      fuchsia.Service: "fuchsia.hardware.i2c.Service",
-     fuchsia.BIND_I2C_ADDRESS: fuchsia.focaltech.platform.BIND_I2C_ADDRESS_TOUCH,
+     fuchsia.BIND_I2C_ADDRESS: 0x38,
 }
 
 gpio-interrupt parent specification properties {
@@ -541,11 +510,10 @@ specifications:
 composite focaltech_touch;
 
 using fuchsia;
-using fuchsia.i2c;
 
 primary parent "i2c" {
   fuchsia.Service == "fuchsia.hardware.i2c.Service";
-  fuchsia.BIND_I2C_ADDRESS == fuchsia.i2c.BIND_I2C_ADDRESS.FOCALTECH_TOUCH;
+  fuchsia.BIND_I2C_ADDRESS == 0x38;
 }
 
 parent "gpio-int" {

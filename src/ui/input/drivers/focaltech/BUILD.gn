@@ -46,7 +46,6 @@ driver_bind_rules("focaltech_touch_bind") {
   tests = "meta/bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.focaltech.platform",
     "//src/devices/bind/fuchsia.platform",
   ]
 }

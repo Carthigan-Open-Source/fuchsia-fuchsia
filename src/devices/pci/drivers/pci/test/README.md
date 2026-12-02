@@ -51,7 +51,7 @@ Validates the `fuchsia.hardware.pci.Device` protocol and `fuchsia.hardware.pci.S
 The integration test uses the `TestFixture` struct to manage DriverTestRealm lifecycle:
 
 * **Realm Construction**: Builds a hermetic test realm via `RealmBuilder::new()` and `driver_test_realm_setup()`.
-* **Root Driver & Software Device**: Sets `platform-bus` as the root driver and publishes a software platform device named `pci` matching `fake-bus-pci`'s bind rules (`fuchsia.BIND_PLATFORM_DEV_DID == 0`).
+* **Root Driver & Software Device**: Sets `platform-bus` as the root driver and publishes a software platform device named `pci` matching `fake-bus-pci`'s bind rules (`fuchsia.COMPATIBLE == "fuchsia,pci"`).
 * **Capability Routing**: Routes `fuchsia.kernel.IoportResource` into `DriverTestRealm` via `driver_offers` and exposes `fuchsia.hardware.pci.Service` directly to the test via `driver_exposes`.
 * **Client Connection**: Waits for realm bootup (`instance.wait_for_bootup()`) and connects to `fuchsia.hardware.pci.Service` to acquire a `DeviceProxy`.
 

@@ -71,7 +71,6 @@ driver_bind_rules("intel_i2c_bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.acpi",
-    "//src/devices/bind/fuchsia.intel.platform",
     "//src/devices/bind/fuchsia.intel.platform.pci",
     "//src/devices/bind/fuchsia.pci",
   ]
@@ -88,7 +87,6 @@ driver_bind_rules("intel_i2c_bind_dfv2") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.acpi",
-    "//src/devices/bind/fuchsia.intel.platform",
     "//src/devices/bind/fuchsia.intel.platform.pci",
     "//src/devices/bind/fuchsia.pci",
     "//src/devices/bind/fuchsia.platform",

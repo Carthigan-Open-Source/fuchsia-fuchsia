@@ -27,7 +27,6 @@ driver_bind_bytecode(
     deps = [
         "//src/devices/bind/fuchsia",
         "//src/devices/bind/fuchsia.acpi",
-        "//src/devices/bind/fuchsia.intel.platform",
         "//src/devices/bind/fuchsia.intel.platform.pci",
         "//src/devices/bind/fuchsia.pci",
     ],
@@ -52,7 +51,6 @@ driver_bind_bytecode(
     deps = [
         "//src/devices/bind/fuchsia",
         "//src/devices/bind/fuchsia.acpi",
-        "//src/devices/bind/fuchsia.intel.platform",
         "//src/devices/bind/fuchsia.intel.platform.pci",
         "//src/devices/bind/fuchsia.pci",
         "//src/devices/bind/fuchsia.platform",

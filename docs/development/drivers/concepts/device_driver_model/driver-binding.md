@@ -183,19 +183,17 @@ An example composite bind rule file can be found at
 ```
 composite gizmo_pci;
 
-using fuchsia.pci;
-using fuchsia.platform;
-using fuchsia.tee;
+using fuchsia;
 
 primary parent "pci" {
-  fuchsia.BIND_PROTOCOL == fuchsia.pci.BIND_PROTOCOL.DEVICE;
+  fuchsia.Service == "fuchsia.hardware.pci.Service";
 }
 
 parent "tee" {
-  if fuchsia.BIND_PROTOCOL == fuchsia.tee.BIND_PROTOCOL.DEVICE {
-    fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC;
+  if fuchsia.Service == "fuchsia.hardware.tee.Service" {
+    fuchsia.COMPATIBLE == "fuchsia,tee";
   } else {
-    fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.QEMU;
+    fuchsia.COMPATIBLE == "fuchsia,tee-fallback";
   }
 }
 ```
@@ -280,14 +278,35 @@ bind rules match a device with the listed properties.
                 "name": "Match",
                 "expected": "match",
                 "device": {
-                    "fuchsia.BIND_PROTOCOL": "fuchsia.pci.BIND_PROTOCOL.DEVICE"
+                    "fuchsia.Service": "\"fuchsia.hardware.pci.Service\""
                 }
             },
             {
                 "name": "Abort pci",
                 "expected": "abort",
                 "device": {
-                    "fuchsia.BIND_PROTOCOL": "fuchsia.tee.BIND_PROTOCOL.DEVICE"
+                    "fuchsia.Service": "\"fuchsia.hardware.tee.Service\""
+                }
+            }
+        ]
+    },
+    {
+        "node": "tee",
+        "tests": [
+            {
+                "name": "Match tee",
+                "expected": "match",
+                "device": {
+                    "fuchsia.COMPATIBLE": "\"fuchsia,tee\"",
+                    "fuchsia.Service": "\"fuchsia.hardware.tee.Service\""
+                }
+            },
+            {
+                "name": "Abort tee",
+                "expected": "abort",
+                "device": {
+                    "fuchsia.COMPATIBLE": "\"fuchsia,tee-fallback\"",
+                    "fuchsia.Service": "\"fuchsia.hardware.tee.Service\""
                 }
             }
         ]

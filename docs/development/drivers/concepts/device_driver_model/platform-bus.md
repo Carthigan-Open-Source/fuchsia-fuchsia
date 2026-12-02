@@ -23,8 +23,8 @@ present on the device/board.
 It is important that the correct board driver is bound to the node. This is done by setting the bind
 properties of the platform bus driver's child node to allow only a specific board driver to bind to
 it. The platform bus driver sets these properties by inspecting the `ZBI_TYPE_PLATFORM_ID` record
-within the [ZBI data][zbi-data] provided by the bootloader. These bind properties include vendor ID
-(`fuchsia.BIND_PLATFORM_DEV_VID`) and product ID (`fuchsia.BIND_PLATFORM_DEV_PID`).
+within the [ZBI data][zbi-data] provided by the bootloader and emitting the board's compatible
+string (`fuchsia.COMPATIBLE`).
 
 The platform bus driver exposes the [`fuchsia.hardware.platform.bus/PlatformBus`][platform-bus-fidl]
 and [`fuchsia.hardware.platform.bus/Firmware`][platform-bus-fidl] FIDL protocols to the board
@@ -46,11 +46,9 @@ BTIs, and SMCs.
 
 The board driver will send `NodeAdd` or `AddCompositeNodeSpec` requests to the platform
 bus for it to create child nodes that act as the platform devices. The request includes
-the node's name (e.g. `"gpio"`), identifiers used to populate bind properties on the node
-(`fuchsia.BIND_PLATFORM_DEV_VID`, `fuchsia.BIND_PLATFORM_DEV_PID`, `fuchsia.BIND_PLATFORM_DEV_DID`,
-and `fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID`, along with any custom properties such as
-`fuchsia.COMPATIBLE`), and the resources that the node requires (e.g. MMIO ranges, IRQs, BTIs, and
-SMC ranges):
+the node's name (e.g. `"gpio"`), properties used to populate bind properties on the node
+(such as `fuchsia.COMPATIBLE` and `fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID`), and the resources
+that the node requires (e.g. MMIO ranges, IRQs, BTIs, and SMC ranges):
 
 - **Standalone platform devices** - If a driver only needs platform bus resources, the board driver
   calls `NodeAdd` and the driver binds directly to the resulting platform device node.

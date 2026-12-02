@@ -18,17 +18,7 @@ Once the bind migration is complete, we can stop supporting the old integer-base
 
 Existing properties can be updated so they utilize the features of the new system. For example, the `BIND_COMPOSITE` property is a flag that is only set for composite devices. However, since the old system only supports integer values, an integer instead of a boolean represents the property value. With the old bind system removed, the property value can be changed to a boolean.
 
-Other changes that can be made is how VIDs can be represented. Instead of assigning a unique integer number to a VID, we can use the VID name. For instance, the Intel VID is currently represented by the integer value `0x8`:
-
-```
-library fuchsia.intel.platform;
-
-extend uint fuchsia.BIND_PLATFORM_DEV_VID {
-  INTEL = 0x8,
-};
-```
-
-With the new bind system, VIDs can be potentially represented by string values or even enums.
+Other changes include replacing integer identifiers with string values or enums. For instance, platform drivers match on string-based `fuchsia.COMPATIBLE` properties (such as `"intel,i2c"`) instead of integer vendor and device IDs, and bind libraries can define string or enum values directly.
 
 ## Looking up node properties {:#looking-up-node-properties}
 
@@ -221,9 +211,9 @@ If statements must have else blocks and are terminal. This restriction increases
 
 ```
 if fuchsia.Service == "fuchsia.hardware.tee.Service" {
-  fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC;
+  fuchsia.COMPATIBLE == "fuchsia,tee";
 } else {
-  fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.QEMU;
+  fuchsia.COMPATIBLE == "fuchsia,tee-fallback";
 }
 ```
 

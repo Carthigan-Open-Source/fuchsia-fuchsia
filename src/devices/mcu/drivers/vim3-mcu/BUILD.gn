@@ -17,10 +17,7 @@ driver_bind_rules("vim3_mcu_bind") {
   bind_output = "vim3-mcu.bindbc"
   dml_label = ":vim3-mcu-dml"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.khadas.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common_sources") {

@@ -12,8 +12,8 @@ primary parent "pci" {
 
 parent "tee" {
   if fuchsia.Service == "fuchsia.hardware.tee.Service" {
-    fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC;
+    fuchsia.COMPATIBLE == "fuchsia,tee";
   } else {
-    fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.QEMU;
+    fuchsia.COMPATIBLE == "fuchsia,tee-fallback";
   }
 }

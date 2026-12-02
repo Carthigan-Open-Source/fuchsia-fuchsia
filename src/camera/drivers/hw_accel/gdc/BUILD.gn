@@ -27,7 +27,6 @@ driver_bind_rules("gdc_bind") {
   tests = "meta/bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.arm.platform",
     "//src/devices/bind/fuchsia.platform",
   ]
 }

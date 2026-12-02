@@ -30,67 +30,11 @@ pub fn stringify_protocol(val: u64) -> String {
     format!("{} ({})", name, val)
 }
 
-pub fn stringify_vid(val: u64) -> String {
-    let name = match val {
-        0 => "GENERIC",
-        1 => "QEMU",
-        3 => "GOOGLE",
-        5 => "AMLOGIC",
-        6 => "BROADCOM",
-        8 => "NXP",
-        9 => "QUALCOMM",
-        _ => return val.to_string(),
-    };
-    format!("{} ({})", name, val)
-}
-
-pub fn stringify_pid(vid: u64, val: u64) -> String {
-    let name = if vid == 3 {
-        // PDEV_VID_GOOGLE
-        match val {
-            1 => "GAUSS",
-            2 => "MACHINA",
-            3 => "ASTRO",
-            4 => "SHERLOCK",
-            5 => "CLEO",
-            6 => "EAGLE",
-            7 => "VISALIA",
-            8 => "C18",
-            11 => "NELSON",
-            12 => "VS680_EVK",
-            13 => "LUIS",
-            14 => "GOLDFISH",
-            15 => "MOTMOT",
-            16 => "AV400",
-            17 => "PINECREST",
-            18 => "CLOVER",
-            19 => "VIOLET",
-            20 => "KOLA",
-            21 => "IRIS",
-            _ => "",
-        }
-    } else {
-        ""
-    };
-    if name.is_empty() { val.to_string() } else { format!("{} ({})", name, val) }
-}
-
-pub fn stringify_did(vid: u64, pid: u64, val: u64) -> String {
-    let name = if vid == 0 && pid == 0 && val == 50 { "DEVICETREE" } else { "" };
-    if name.is_empty() { val.to_string() } else { format!("{} ({})", name, val) }
-}
-
-pub fn stringify_property_value(val: &PropertyValue, key: &str, vid: u32, pid: u32) -> String {
+pub fn stringify_property_value(val: &PropertyValue, key: &str) -> String {
     match val {
         PropertyValue::IntValue(v) => {
             if key == "fuchsia.BIND_PROTOCOL" {
                 stringify_protocol(*v)
-            } else if key == "fuchsia.BIND_PLATFORM_DEV_VID" {
-                stringify_vid(*v)
-            } else if key == "fuchsia.BIND_PLATFORM_DEV_PID" {
-                stringify_pid(vid as u64, *v)
-            } else if key == "fuchsia.BIND_PLATFORM_DEV_DID" {
-                stringify_did(vid as u64, pid as u64, *v)
             } else {
                 v.to_string()
             }
@@ -100,69 +44,14 @@ pub fn stringify_property_value(val: &PropertyValue, key: &str, vid: u32, pid: u
     }
 }
 
-fn get_vid_from_props(props: &[NodeProperty]) -> u32 {
-    for prop in props {
-        if prop.key == "fuchsia.BIND_PLATFORM_DEV_VID" {
-            if let PropertyValue::IntValue(v) = &prop.value {
-                return *v as u32;
-            }
-        }
-    }
-    0
-}
-
-fn get_pid_from_props(props: &[NodeProperty]) -> u32 {
-    for prop in props {
-        if prop.key == "fuchsia.BIND_PLATFORM_DEV_PID" {
-            if let PropertyValue::IntValue(v) = &prop.value {
-                return *v as u32;
-            }
-        }
-    }
-    0
-}
-
-fn get_vid_from_rules(rules: &[BindRule]) -> u32 {
-    for rule in rules {
-        if rule.key == "fuchsia.BIND_PLATFORM_DEV_VID" {
-            for val in &rule.values {
-                if let PropertyValue::IntValue(v) = val {
-                    return *v as u32;
-                }
-            }
-        }
-    }
-    0
-}
-
-fn get_pid_from_rules(rules: &[BindRule]) -> u32 {
-    for rule in rules {
-        if rule.key == "fuchsia.BIND_PLATFORM_DEV_PID" {
-            for val in &rule.values {
-                if let PropertyValue::IntValue(v) = val {
-                    return *v as u32;
-                }
-            }
-        }
-    }
-    0
-}
-
-pub fn format_properties(
-    props: &[NodeProperty],
-    indent: &str,
-    override_vid: Option<u32>,
-    override_pid: Option<u32>,
-) -> String {
+pub fn format_properties(props: &[NodeProperty], indent: &str) -> String {
     let mut out = String::new();
-    let vid = override_vid.unwrap_or_else(|| get_vid_from_props(props));
-    let pid = override_pid.unwrap_or_else(|| get_pid_from_props(props));
     for prop in props {
         out.push_str(&format!(
             "{}property {{ {} = {} }}\n",
             indent,
             prop.key,
-            stringify_property_value(&prop.value, &prop.key, vid, pid)
+            stringify_property_value(&prop.value, &prop.key)
         ));
     }
     out
@@ -174,21 +63,12 @@ pub fn format_parent_spec(spec: &ParentSpec, indent: &str) -> String {
         return out;
     }
 
-    let mut vid = get_vid_from_rules(&spec.bind_rules);
-    if vid == 0 {
-        vid = get_vid_from_props(&spec.properties);
-    }
-    let mut pid = get_pid_from_rules(&spec.bind_rules);
-    if pid == 0 {
-        pid = get_pid_from_props(&spec.properties);
-    }
-
     if !spec.bind_rules.is_empty() {
         out.push_str(&format!("{}bind_rules {{\n", indent));
         for rule in &spec.bind_rules {
             out.push_str(&format!("{}  {}({}, [", indent, rule.condition, rule.key));
             for (i, val) in rule.values.iter().enumerate() {
-                out.push_str(&stringify_property_value(val, &rule.key, vid, pid));
+                out.push_str(&stringify_property_value(val, &rule.key));
                 if i + 1 < rule.values.len() {
                     out.push_str(", ");
                 }
@@ -200,12 +80,7 @@ pub fn format_parent_spec(spec: &ParentSpec, indent: &str) -> String {
 
     if !spec.properties.is_empty() {
         out.push_str(&format!("{}properties {{\n", indent));
-        out.push_str(&format_properties(
-            &spec.properties,
-            &format!("{}  ", indent),
-            Some(vid),
-            Some(pid),
-        ));
+        out.push_str(&format_properties(&spec.properties, &format!("{}  ", indent)));
         out.push_str(&format!("{}}}\n", indent));
     }
 
@@ -216,19 +91,13 @@ pub fn format_platform_bus_node(node: &PlatformBusNode) -> String {
     let mut out = String::new();
     out.push_str(&format!("  \"{}\" {{\n", node.name));
     if let Some(vid) = node.vid {
-        out.push_str(&format!("    vid = {}\n", stringify_vid(vid as u64)));
+        out.push_str(&format!("    vid = {}\n", vid));
     }
     if let Some(pid) = node.pid {
-        out.push_str(&format!(
-            "    pid = {}\n",
-            stringify_pid(node.vid.unwrap_or(0) as u64, pid as u64)
-        ));
+        out.push_str(&format!("    pid = {}\n", pid));
     }
     if let Some(did) = node.did {
-        out.push_str(&format!(
-            "    did = {}\n",
-            stringify_did(node.vid.unwrap_or(0) as u64, node.pid.unwrap_or(0) as u64, did as u64)
-        ));
+        out.push_str(&format!("    did = {}\n", did));
     }
     if let Some(inst) = node.instance_id {
         out.push_str(&format!("    instance_id = {}\n", inst));
@@ -267,7 +136,7 @@ pub fn format_platform_bus_node(node: &PlatformBusNode) -> String {
         }
         if !irq.properties.is_empty() {
             out.push_str("      properties {\n");
-            out.push_str(&format_properties(&irq.properties, "        ", None, None));
+            out.push_str(&format_properties(&irq.properties, "        "));
             out.push_str("      }\n");
         }
         out.push_str("    }\n");
@@ -335,7 +204,7 @@ pub fn format_platform_bus_node(node: &PlatformBusNode) -> String {
     }
 
     if !node.properties.is_empty() {
-        out.push_str(&format_properties(&node.properties, "    ", node.vid, node.pid));
+        out.push_str(&format_properties(&node.properties, "    "));
     }
 
     if let Some(dh) = &node.driver_host {
@@ -385,7 +254,7 @@ pub fn format_board_dump(dump: &ParsedBoardDump) -> String {
             out.push_str(&format!("    bus_info = \"{}\"\n", bi));
         }
         if !node.properties.is_empty() {
-            out.push_str(&format_properties(&node.properties, "    ", None, None));
+            out.push_str(&format_properties(&node.properties, "    "));
         }
         out.push_str("  }\n\n");
     }

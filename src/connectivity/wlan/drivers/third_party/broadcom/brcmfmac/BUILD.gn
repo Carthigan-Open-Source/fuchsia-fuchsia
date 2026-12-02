@@ -223,7 +223,6 @@ driver_bind_rules("brcmfmac_sdio_bind") {
   tests = "test/meta/bind_sdio_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.broadcom.platform",
     "//src/devices/bind/fuchsia.platform",
   ]
 }

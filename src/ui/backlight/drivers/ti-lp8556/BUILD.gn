@@ -20,7 +20,6 @@ driver_bind_rules("ti-lp8556-bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.ti.platform",
   ]
 }
 

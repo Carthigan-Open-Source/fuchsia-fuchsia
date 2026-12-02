@@ -21,8 +21,5 @@ bind_test("example_bind_test") {
 bind_test("example_composite_bind_test") {
   rules = "composite-gizmo.bind"
   tests = "composite-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }

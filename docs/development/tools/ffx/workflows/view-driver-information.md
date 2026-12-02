@@ -406,9 +406,7 @@ $ ffx driver node show virtual-audio
                  Platform  Stable     virtual-audio
 
   Node Properties:  Key                                       Value
-                    fuchsia.BIND_PLATFORM_DEV_VID             0
-                    fuchsia.BIND_PLATFORM_DEV_PID             0
-                    fuchsia.BIND_PLATFORM_DEV_DID             57
+                    fuchsia.COMPATIBLE                        fuchsia,virtual-audio
                     fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID     0
                     fuchsia.BIND_PROTOCOL                     85
                     fuchsia.Service                           fuchsia.hardware.platform.device.Service

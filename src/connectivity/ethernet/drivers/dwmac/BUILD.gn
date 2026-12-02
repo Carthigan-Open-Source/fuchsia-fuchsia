@@ -15,7 +15,6 @@ driver_bind_rules("dwmac_bind") {
   tests = "meta/bind-tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.designware.platform",
     "//src/devices/bind/fuchsia.platform",
   ]
 }

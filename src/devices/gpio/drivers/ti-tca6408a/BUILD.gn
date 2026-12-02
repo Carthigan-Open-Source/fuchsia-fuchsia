@@ -19,7 +19,6 @@ driver_bind_rules("ti-tca6408a-bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.ti.platform",
   ]
 }
 

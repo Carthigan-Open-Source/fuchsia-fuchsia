@@ -20,7 +20,6 @@ driver_bind_rules("log-test-driver-bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
   ]
 }
 

@@ -245,18 +245,14 @@ For example, let's say a composite driver has the following bind rules:
 ```none {:.devsite-disable-click-to-copy}
 composite mali;
 
-using fuchsia.arm.platform;
-using fuchsia.platform;
+using fuchsia;
 
 primary parent "mali" {
   fuchsia.Service == "fuchsia.hardware.gpu.mali.Service";
 }
 
 parent "pdev" {
-  fuchsia.BIND_PROTOCOL == fuchsia.platform.BIND_PROTOCOL.DEVICE;
-  fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.arm.platform.BIND_PLATFORM_DEV_VID.ARM;
-  fuchsia.BIND_PLATFORM_DEV_PID == fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC;
-  fuchsia.BIND_PLATFORM_DEV_DID == fuchsia.arm.platform.BIND_PLATFORM_DEV_DID.MAGMA_MALI;
+  fuchsia.COMPATIBLE == "arm,mali-gpu";
 }
 ```
 

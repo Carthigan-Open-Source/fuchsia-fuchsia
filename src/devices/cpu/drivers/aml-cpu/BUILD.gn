@@ -18,7 +18,6 @@ driver_bind_rules("aml-cpu-bind") {
   tests = "meta/bind-tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.google.platform",
     "//src/devices/bind/fuchsia.platform",
   ]
 }
