@@ -5,7 +5,6 @@
 use std::cmp;
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
-use std::marker::PhantomData;
 use std::sync::atomic::{self, AtomicI64, AtomicUsize};
 use std::sync::{Arc, Weak};
 
@@ -13,15 +12,22 @@ use async_utils::futures::YieldToExecutorOnce;
 use fuchsia_async as fasync;
 use futures::{FutureExt, StreamExt as _};
 use log::{trace, warn};
-use netstack3_core::MonotonicTimer;
+use netstack3_core::TimerType;
+use static_assertions::const_assert_eq;
 
+use crate::bindings::BindingsCtx;
 use crate::bindings::sync::CoreMutex;
+use crate::bindings::time::{BootStackTime, StackTime};
 use crate::bindings::util::{NeedsDataNotifier, NeedsDataWatcher, ScopeExt as _};
 
 pub(crate) use scheduled_instant::ScheduledInstant;
 
-/// A special time that is used as a marker for an unscheduled timer.
-const UNSCHEDULED_SENTINEL: fasync::MonotonicInstant = fasync::MonotonicInstant::INFINITE;
+/// A special time (in nanoseconds) that is used as a marker for an unscheduled
+/// timer.
+const UNSCHEDULED_SENTINEL_NANOS: i64 = i64::MAX;
+
+const_assert_eq!(fasync::MonotonicInstant::INFINITE.into_nanos(), UNSCHEDULED_SENTINEL_NANOS);
+const_assert_eq!(fasync::BootInstant::INFINITE.into_nanos(), UNSCHEDULED_SENTINEL_NANOS);
 
 /// The maximum number of timers that will fire without yielding to the
 /// executor.
@@ -30,11 +36,73 @@ const UNSCHEDULED_SENTINEL: fasync::MonotonicInstant = fasync::MonotonicInstant:
 /// timers firing at the same time.
 const YIELD_TIMER_COUNT: usize = 10;
 
-pub(crate) struct TimerDispatcher<T> {
-    inner: Arc<TimerDispatcherInner<T>>,
+/// Abstraction over instant types supported by [`TimerDispatcher`].
+pub(crate) trait TimerInstant:
+    Copy + Clone + Ord + Eq + Debug + Send + Sync + 'static
+{
+    /// A special sentinel value used as a marker for an unscheduled timer.
+    const UNSCHEDULED_SENTINEL: Self;
+
+    fn now() -> Self;
+    fn from_nanos(nanos: i64) -> Self;
+    fn into_nanos(self) -> i64;
+    fn new_timer(self) -> fasync::Timer;
+    fn reset_timer(timer: &mut std::pin::Pin<Box<fasync::Timer>>, time: Self);
 }
 
-impl<T> Default for TimerDispatcher<T> {
+impl TimerInstant for StackTime {
+    const UNSCHEDULED_SENTINEL: Self = StackTime::new(fasync::MonotonicInstant::INFINITE);
+
+    fn now() -> Self {
+        StackTime::now()
+    }
+
+    fn from_nanos(nanos: i64) -> Self {
+        StackTime::new(fasync::MonotonicInstant::from_nanos(nanos))
+    }
+
+    fn into_nanos(self) -> i64 {
+        self.into_fuchsia_time().into_nanos()
+    }
+
+    fn new_timer(self) -> fasync::Timer {
+        fasync::Timer::new(self.into_fuchsia_time())
+    }
+
+    fn reset_timer(timer: &mut std::pin::Pin<Box<fasync::Timer>>, time: Self) {
+        timer.as_mut().reset(time.into_fuchsia_time());
+    }
+}
+
+impl TimerInstant for BootStackTime {
+    const UNSCHEDULED_SENTINEL: Self = BootStackTime::new(fasync::BootInstant::INFINITE);
+
+    fn now() -> Self {
+        BootStackTime::now()
+    }
+
+    fn from_nanos(nanos: i64) -> Self {
+        BootStackTime::new(fasync::BootInstant::from_nanos(nanos))
+    }
+
+    fn into_nanos(self) -> i64 {
+        self.into_fuchsia_time().into_nanos()
+    }
+
+    fn new_timer(self) -> fasync::Timer {
+        fasync::Timer::new(self.into_fuchsia_time())
+    }
+
+    fn reset_timer(timer: &mut std::pin::Pin<Box<fasync::Timer>>, time: Self) {
+        *timer = Box::pin(fasync::Timer::new(time.into_fuchsia_time()));
+    }
+}
+
+pub(crate) struct TimerDispatcher<T, TT: TimerType> {
+    inner: Arc<TimerDispatcherInner<T, TT>>,
+}
+
+impl<T, TT: TimerType> Default for TimerDispatcher<T, TT> {
     fn default() -> Self {
         let notifier = NeedsDataNotifier::default();
         let watcher = notifier.watcher();
@@ -51,10 +119,15 @@ impl<T> Default for TimerDispatcher<T> {
     }
 }
 
-impl<T: Clone + Send + Sync + Debug + 'static> TimerDispatcher<T> {
-    /// Spawns a worker for this `TimerDispatcher`.
+impl<T, TT> TimerDispatcher<T, TT>
+where
+    TT::Instant<BindingsCtx>: TimerInstant,
+    T: Clone + Send + Sync + Debug + 'static,
+    TT: TimerType + 'static,
+{
+    /// Spawns a local-timer worker for this `TimerDispatcher`.
     ///
-    /// The worker task will only end when `close` is called on this
+    /// The worker task will only end when `stop` is called on this
     /// `TimerDispatcher`.
     ///
     /// `handler` is called whenever a timer is fired.
@@ -78,17 +151,18 @@ impl<T: Clone + Send + Sync + Debug + 'static> TimerDispatcher<T> {
     }
 
     /// Creates a new timer with identifier `dispatch` on this `dispatcher`.
-    pub(crate) fn new_timer(&self, dispatch: T) -> Timer<T, MonotonicTimer> {
+    pub(crate) fn new_timer(&self, dispatch: T) -> Timer<T, TT> {
         let _: usize = self.inner.timer_count.fetch_add(1, atomic::Ordering::SeqCst);
         Timer {
             heap: Arc::clone(&self.inner),
             state: Arc::new(TimerState {
                 dispatch,
-                scheduled: AtomicI64::new(UNSCHEDULED_SENTINEL.into_nanos()),
+                scheduled: AtomicI64::new(
+                    TT::Instant::<BindingsCtx>::UNSCHEDULED_SENTINEL.into_nanos(),
+                ),
                 gc_generation: AtomicUsize::new(0),
             }),
             _no_clone: NoCloneGuard,
-            _timer_type: PhantomData,
         }
     }
 
@@ -107,7 +181,7 @@ impl<T: Clone + Send + Sync + Debug + 'static> TimerDispatcher<T> {
     async fn worker<H: FnMut(T, UniqueTimerId<T>)>(
         mut handler: H,
         mut watcher: NeedsDataWatcher,
-        inner: Arc<TimerDispatcherInner<T>>,
+        inner: Arc<TimerDispatcherInner<T, TT>>,
     ) {
         let mut timer_scheduled_instant = None;
         let mut timer = futures::future::pending().left_future();
@@ -131,13 +205,13 @@ impl<T: Clone + Send + Sync + Debug + 'static> TimerDispatcher<T> {
             // the heap.
             if std::mem::replace(&mut timer_scheduled_instant, next_wakeup) != next_wakeup {
                 if let Some(next_wakeup) = next_wakeup {
-                    let next_wakeup = next_wakeup.into();
+                    let next_wakeup: TT::Instant<BindingsCtx> = next_wakeup.into_inner();
                     match &mut timer {
                         futures::future::Either::Left(futures::future::Pending { .. }) => {
-                            timer = Box::pin(fasync::Timer::new(next_wakeup)).right_future();
+                            timer = Box::pin(next_wakeup.new_timer()).right_future();
                         }
                         futures::future::Either::Right(timer) => {
-                            timer.as_mut().reset(next_wakeup);
+                            TT::Instant::<BindingsCtx>::reset_timer(timer, next_wakeup);
                         }
                     }
                 } else {
@@ -187,11 +261,14 @@ impl<T: Clone + Send + Sync + Debug + 'static> TimerDispatcher<T> {
     /// accumulated due to timer scheduling/cancelation thrash.
     ///
     /// Returns the heap length after GC.
-    fn gc_timer_heap(inner: &CoreMutex<TimerDispatcherState<T>>, generation: usize) -> usize {
+    fn gc_timer_heap(
+        inner: &CoreMutex<TimerDispatcherState<T, TT::Instant<BindingsCtx>>>,
+        generation: usize,
+    ) -> usize {
         let mut guard = inner.lock();
         let TimerDispatcherState { heap, notifier: _, watcher: _ } = &mut *guard;
         heap.retain(|TimeAndValue { time, value }| {
-            let current = fasync::MonotonicInstant::from_nanos(
+            let current = TT::Instant::<BindingsCtx>::from_nanos(
                 value.scheduled.load(atomic::Ordering::SeqCst),
             );
             // Retain all the entries that are still valid.
@@ -215,8 +292,8 @@ impl<T: Clone + Send + Sync + Debug + 'static> TimerDispatcher<T> {
     /// entries in the internal heap.
     async fn check_timer_heap<H: FnMut(T, UniqueTimerId<T>)>(
         handler: &mut H,
-        inner: &CoreMutex<TimerDispatcherState<T>>,
-    ) -> (Option<ScheduledInstant>, usize) {
+        inner: &CoreMutex<TimerDispatcherState<T, TT::Instant<BindingsCtx>>>,
+    ) -> (Option<ScheduledInstant<TT::Instant<BindingsCtx>>>, usize) {
         let mut fired_count = 0;
         loop {
             let (dispatch, unique_id) = {
@@ -227,7 +304,7 @@ impl<T: Clone + Send + Sync + Debug + 'static> TimerDispatcher<T> {
                     // Nothing to wait for.
                     return (None, heap_len);
                 };
-                if !front.should_fire_at(fasync::MonotonicInstant::now()) {
+                if !front.should_fire_at(TT::Instant::<BindingsCtx>::now()) {
                     // Wait until the time at the front of the heap to fire.
                     return (ScheduledInstant::new(front.time), heap_len);
                 }
@@ -253,37 +330,37 @@ impl<T: Clone + Send + Sync + Debug + 'static> TimerDispatcher<T> {
     }
 }
 
-struct TimerDispatcherState<T> {
-    heap: BinaryHeap<TimerScheduledEntry<T>>,
+struct TimerDispatcherState<T, I> {
+    heap: BinaryHeap<TimerScheduledEntry<T, I>>,
     // Notifier is removed on close.
     notifier: Option<NeedsDataNotifier>,
     // Watcher is taken on spawn.
     watcher: Option<NeedsDataWatcher>,
 }
 
-struct TimerDispatcherInner<T> {
+struct TimerDispatcherInner<T, TT: TimerType> {
     timer_count: AtomicUsize,
-    state: CoreMutex<TimerDispatcherState<T>>,
+    state: CoreMutex<TimerDispatcherState<T, TT::Instant<BindingsCtx>>>,
 }
 
 /// A reusable struct to place a value and a timestamp in a [`BinaryHeap`].
 ///
 /// Its `Ord` implementation is tuned to make [`BinaryHeap`] a min heap.
-struct TimeAndValue<T> {
-    time: fasync::MonotonicInstant,
+struct TimeAndValue<I, T> {
+    time: I,
     value: T,
 }
 
 // Boilerplate to implement a heap entry.
-impl<T> PartialEq for TimeAndValue<T> {
+impl<I: PartialEq, T> PartialEq for TimeAndValue<I, T> {
     fn eq(&self, other: &Self) -> bool {
         self.time == other.time
     }
 }
 
-impl<T> Eq for TimeAndValue<T> {}
+impl<I: Eq, T> Eq for TimeAndValue<I, T> {}
 
-impl<T> Ord for TimeAndValue<T> {
+impl<I: Ord, T> Ord for TimeAndValue<I, T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // Note that we flip the argument order here to make the `BinaryHeap` a
         // min heap.
@@ -291,14 +368,14 @@ impl<T> Ord for TimeAndValue<T> {
     }
 }
 
-impl<T> PartialOrd for TimeAndValue<T> {
+impl<I: Ord, T> PartialOrd for TimeAndValue<I, T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(Ord::cmp(self, other))
     }
 }
 
 /// An entry in the [`TimerDispatcher`] heap.
-type TimerScheduledEntry<T> = TimeAndValue<Arc<TimerState<T>>>;
+type TimerScheduledEntry<T, I> = TimeAndValue<I, Arc<TimerState<T>>>;
 
 /// The validity state of a [`TimerScheduledEntry`].
 enum ScheduledEntryValidity {
@@ -313,11 +390,8 @@ enum ScheduledEntryValidity {
 impl ScheduledEntryValidity {
     /// Evaluates the validity of a scheduled entry with `current_value` and
     /// cached `scheduled_entry`.
-    fn new(
-        current_value: fasync::MonotonicInstant,
-        scheduled_entry: fasync::MonotonicInstant,
-    ) -> Self {
-        if current_value == UNSCHEDULED_SENTINEL {
+    fn new<I: TimerInstant>(current_value: I, scheduled_entry: I) -> Self {
+        if current_value == I::UNSCHEDULED_SENTINEL {
             return Self::Invalid;
         }
         match current_value.cmp(&scheduled_entry) {
@@ -332,13 +406,13 @@ impl ScheduledEntryValidity {
     }
 }
 
-impl<T: Clone> TimerScheduledEntry<T> {
+impl<T: Clone, I: TimerInstant> TimerScheduledEntry<T, I> {
     /// Consumes the entry in an attempt to fire the timer.
-    fn try_fire(self) -> TryFireResult<T> {
+    fn try_fire(self) -> TryFireResult<T, I> {
         let Self { value: timer_state, time: scheduled_for } = self;
         match timer_state.scheduled.compare_exchange(
             scheduled_for.into_nanos(),
-            UNSCHEDULED_SENTINEL.into_nanos(),
+            I::UNSCHEDULED_SENTINEL.into_nanos(),
             atomic::Ordering::SeqCst,
             atomic::Ordering::SeqCst,
         ) {
@@ -349,9 +423,9 @@ impl<T: Clone> TimerScheduledEntry<T> {
                 UniqueTimerId(Arc::downgrade(&timer_state)),
             ),
             Err(next) => {
-                let next = fasync::MonotonicInstant::from_nanos(next);
+                let next = I::from_nanos(next);
                 match ScheduledEntryValidity::new(next, scheduled_for) {
-                    // If the timer state is  valid for a later time, we need to
+                    // If the timer state is valid for a later time, we need to
                     // put it back into the heap to be fired later.
                     ScheduledEntryValidity::ValidForLaterTime => {
                         TryFireResult::Reschedule(Self { value: timer_state, time: next })
@@ -367,19 +441,19 @@ impl<T: Clone> TimerScheduledEntry<T> {
     }
 
     /// Returns whether this entry should fire for the current time.
-    fn should_fire_at(&self, now: fasync::MonotonicInstant) -> bool {
+    fn should_fire_at(&self, now: I) -> bool {
         self.time <= now
     }
 }
 
 /// The result of operating a valid timer entry.
-enum TryFireResult<T> {
+enum TryFireResult<T, I> {
     /// Fire this timer with the provided dispatch id.
     Fire(T, UniqueTimerId<T>),
     /// Timer entry is stale, ignore it.
     Ignore,
     /// Reschedule with this new entry.
-    Reschedule(TimerScheduledEntry<T>),
+    Reschedule(TimerScheduledEntry<T, I>),
 }
 
 /// The state kept in each timer.
@@ -402,12 +476,11 @@ struct NoCloneGuard;
 /// `T` is the dispatch ID yielded when the timer fires, and `TT` is the
 /// [`TimerType`](netstack3_core::TimerType) marker identifying the timer's
 /// timeline and wake behavior.
-pub(crate) struct Timer<T, TT> {
+pub(crate) struct Timer<T, TT: TimerType> {
     state: Arc<TimerState<T>>,
-    heap: Arc<TimerDispatcherInner<T>>,
+    heap: Arc<TimerDispatcherInner<T, TT>>,
     /// This type must not become Clone, see explanation in [`Timer::schedule`].
     _no_clone: NoCloneGuard,
-    _timer_type: PhantomData<fn() -> TT>,
 }
 
 pub(crate) struct UniqueTimerId<T>(Weak<TimerState<T>>);
@@ -422,36 +495,57 @@ impl<T> PartialEq for UniqueTimerId<T> {
 
 impl<T> Eq for UniqueTimerId<T> {}
 
-impl<T, TT> Debug for Timer<T, TT> {
+impl<T, TT: TimerType> Debug for Timer<T, TT> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Many structs in core that use timers are self-referential so we need
         // to be careful in the Debug impl here, especially around the opaque
         // type T.
-        let Self { state, heap: _, _no_clone: _, _timer_type: _ } = self;
+        let Self { state, heap: _, _no_clone: _ } = self;
         let TimerState { scheduled, dispatch: _, gc_generation: _ } = &**state;
-        let scheduled = ScheduledInstant::new(fasync::MonotonicInstant::from_nanos(
-            scheduled.load(atomic::Ordering::Relaxed),
-        ));
+        let scheduled = scheduled.load(atomic::Ordering::Relaxed);
+        let scheduled = (scheduled != UNSCHEDULED_SENTINEL_NANOS).then_some(scheduled);
         f.debug_struct("Timer").field("scheduled", &scheduled).finish_non_exhaustive()
     }
 }
 
-impl<T, TT> Drop for Timer<T, TT> {
+impl<T, TT: TimerType> Drop for Timer<T, TT> {
     fn drop(&mut self) {
-        let _: Option<ScheduledInstant> = self.cancel();
+        let _: i64 = self.cancel_raw();
         let _: usize = self.heap.timer_count.fetch_sub(1, atomic::Ordering::SeqCst);
     }
 }
 
-impl<T, TT> Timer<T, TT> {
-    pub(crate) fn schedule(&mut self, when: fasync::MonotonicInstant) -> Option<ScheduledInstant> {
-        let prev = self.state.scheduled.swap(when.into_nanos(), atomic::Ordering::SeqCst);
-        let prev = fasync::MonotonicInstant::from_nanos(prev);
+impl<T, TT: TimerType> Timer<T, TT> {
+    /// Cancels the timer and returns the previously scheduled timestamp in
+    /// nanoseconds, or [`UNSCHEDULED_SENTINEL_NANOS`] if it was not scheduled.
+    ///
+    /// This is separated from [`Timer::cancel`] so [`Drop::drop`] can cancel
+    /// the timer without requiring a [`TimerInstant`] bound.
+    fn cancel_raw(&mut self) -> i64 {
+        self.state.scheduled.swap(UNSCHEDULED_SENTINEL_NANOS, atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn unique_id(&self) -> UniqueTimerId<T> {
+        UniqueTimerId(Arc::downgrade(&self.state))
+    }
+}
+
+impl<T, TT: TimerType> Timer<T, TT>
+where
+    TT::Instant<BindingsCtx>: TimerInstant,
+{
+    pub(crate) fn schedule(
+        &mut self,
+        when: TT::Instant<BindingsCtx>,
+    ) -> Option<ScheduledInstant<TT::Instant<BindingsCtx>>> {
+        let prev = TT::Instant::<BindingsCtx>::from_nanos(
+            self.state.scheduled.swap(when.into_nanos(), atomic::Ordering::SeqCst),
+        );
 
         // CRITICAL SECTION HERE.
         //
         // A timer *cannot* be cloned because there must be only one instance of
-        // if that can schedule; the cloned state may only be used by the heap
+        // it that can schedule; the cloned state may only be used by the heap
         // to invalidate, by setting the scheduled time to infinite future.
         //
         // If we raced with a different scheduling operation here the simple
@@ -500,18 +594,14 @@ impl<T, TT> Timer<T, TT> {
         ScheduledInstant::new(prev)
     }
 
-    pub(crate) fn cancel(&mut self) -> Option<ScheduledInstant> {
-        self.schedule(UNSCHEDULED_SENTINEL)
+    pub(crate) fn cancel(&mut self) -> Option<ScheduledInstant<TT::Instant<BindingsCtx>>> {
+        ScheduledInstant::new(TT::Instant::<BindingsCtx>::from_nanos(self.cancel_raw()))
     }
 
-    pub(crate) fn scheduled_time(&self) -> Option<ScheduledInstant> {
-        ScheduledInstant::new(fasync::MonotonicInstant::from_nanos(
+    pub(crate) fn scheduled_time(&self) -> Option<ScheduledInstant<TT::Instant<BindingsCtx>>> {
+        ScheduledInstant::new(TT::Instant::<BindingsCtx>::from_nanos(
             self.state.scheduled.load(atomic::Ordering::SeqCst),
         ))
-    }
-
-    pub(crate) fn unique_id(&self) -> UniqueTimerId<T> {
-        UniqueTimerId(Arc::downgrade(&self.state))
     }
 }
 
@@ -520,41 +610,46 @@ const MIN_TARGET_HEAP_SIZE: usize = 10;
 /// A separate module for [`ScheduledInstant`] so it can't be constructed
 /// violating its invariants.
 mod scheduled_instant {
-    use crate::bindings::time::StackTime;
+    use crate::bindings::time::{BootStackTime, StackTime};
 
-    use super::{UNSCHEDULED_SENTINEL, fasync};
+    use super::TimerInstant;
 
     /// A time that stands as a witness for a valid schedule time.
     ///
-    /// It can only be constructed with an [`fasync::MonotonicInstant`] that is not
-    /// `INFINITE_FUTURE`.
+    /// It can only be constructed with a [`TimerInstant`] that is not
+    /// [`TimerInstant::UNSCHEDULED_SENTINEL`].
     #[derive(Eq, PartialEq, Copy, Clone)]
-    pub(crate) struct ScheduledInstant(fasync::MonotonicInstant);
+    pub(crate) struct ScheduledInstant<I>(I);
 
-    impl std::fmt::Debug for ScheduledInstant {
+    impl<I: TimerInstant> std::fmt::Debug for ScheduledInstant<I> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             let Self(time) = self;
             f.debug_tuple("ScheduledInstant").field(&time.into_nanos()).finish()
         }
     }
 
-    impl ScheduledInstant {
+    impl<I: TimerInstant> ScheduledInstant<I> {
         /// Constructs a new `ScheduledInstant` if `time` is not
-        /// `INFINITE_FUTURE`.
-        pub(super) fn new(time: fasync::MonotonicInstant) -> Option<Self> {
-            (time != UNSCHEDULED_SENTINEL).then_some(Self(time))
+        /// [`TimerInstant::UNSCHEDULED_SENTINEL`].
+        pub(super) fn new(time: I) -> Option<Self> {
+            (time != I::UNSCHEDULED_SENTINEL).then_some(Self(time))
+        }
+
+        pub(super) fn into_inner(self) -> I {
+            let Self(time) = self;
+            time
         }
     }
 
-    impl From<ScheduledInstant> for fasync::MonotonicInstant {
-        fn from(ScheduledInstant(value): ScheduledInstant) -> Self {
+    impl From<ScheduledInstant<StackTime>> for StackTime {
+        fn from(ScheduledInstant(value): ScheduledInstant<StackTime>) -> Self {
             value
         }
     }
 
-    impl From<ScheduledInstant> for StackTime {
-        fn from(value: ScheduledInstant) -> Self {
-            StackTime::new(value.into())
+    impl From<ScheduledInstant<BootStackTime>> for BootStackTime {
+        fn from(ScheduledInstant(value): ScheduledInstant<BootStackTime>) -> Self {
+            value
         }
     }
 }
@@ -563,11 +658,13 @@ mod scheduled_instant {
 mod tests {
     use std::pin::pin;
     use std::task::Poll;
+    use std::time::Duration;
 
     use crate::bindings::integration_tests::set_logger_for_test;
 
     use futures::Future;
     use futures::channel::mpsc;
+    use netstack3_core::{BootTimer, Instant as _, MonotonicTimer};
     use test_case::test_case;
 
     use super::*;
@@ -575,7 +672,7 @@ mod tests {
     fn new_test_executor() -> fasync::TestExecutor {
         let executor = fasync::TestExecutor::new_with_fake_time();
         // Set to zero to simplify logs in tests.
-        executor.set_fake_time(T0);
+        executor.set_fake_time(T0.into_fuchsia_time());
         executor
     }
 
@@ -591,10 +688,10 @@ mod tests {
         }
     }
 
-    const T0: fasync::MonotonicInstant = fasync::MonotonicInstant::from_nanos(0);
-    const T1: fasync::MonotonicInstant = fasync::MonotonicInstant::from_nanos(1);
-    const T2: fasync::MonotonicInstant = fasync::MonotonicInstant::from_nanos(2);
-    const T3: fasync::MonotonicInstant = fasync::MonotonicInstant::from_nanos(3);
+    const T0: StackTime = StackTime::new(fasync::MonotonicInstant::from_nanos(0));
+    const T1: StackTime = StackTime::new(fasync::MonotonicInstant::from_nanos(1));
+    const T2: StackTime = StackTime::new(fasync::MonotonicInstant::from_nanos(2));
+    const T3: StackTime = StackTime::new(fasync::MonotonicInstant::from_nanos(3));
 
     #[derive(Debug, Eq, PartialEq, Clone)]
     enum TimerId {
@@ -605,7 +702,7 @@ mod tests {
     }
 
     struct TestContext {
-        dispatcher: TimerDispatcher<TimerId>,
+        dispatcher: TimerDispatcher<TimerId, MonotonicTimer>,
         fired: mpsc::UnboundedReceiver<TimerId>,
         scope: fasync::Scope,
     }
@@ -670,10 +767,10 @@ mod tests {
         assert_eq!(timer_a.schedule(T1), None);
         assert_eq!(timer_b.schedule(T3), None);
 
-        executor.set_fake_time(T1);
+        executor.set_fake_time(T1.into_fuchsia_time());
         assert_eq!(t.next_timer(&mut executor), TimerId::A);
 
-        executor.set_fake_time(T3);
+        executor.set_fake_time(T3.into_fuchsia_time());
         assert_eq!(t.next_timer(&mut executor), TimerId::B);
 
         // Reschedule for a time in the past should fire immediately.
@@ -697,10 +794,10 @@ mod tests {
         // Reschedule for later doesn't create a new heap entry.
         assert_eq!(t.heap_len(), 1);
 
-        executor.set_fake_time(T1);
+        executor.set_fake_time(T1.into_fuchsia_time());
         t.assert_no_timers(&mut executor);
 
-        executor.set_fake_time(T2);
+        executor.set_fake_time(T2.into_fuchsia_time());
         assert_eq!(t.next_timer(&mut executor), TimerId::A);
 
         (t, executor)
@@ -720,10 +817,10 @@ mod tests {
         // Rescheduling for earlier creates a new heap entry.
         assert_eq!(t.heap_len(), 2);
 
-        executor.set_fake_time(T1);
+        executor.set_fake_time(T1.into_fuchsia_time());
         assert_eq!(t.next_timer(&mut executor), TimerId::A);
 
-        executor.set_fake_time(T2);
+        executor.set_fake_time(T2.into_fuchsia_time());
         t.assert_no_timers(&mut executor);
 
         (t, executor)
@@ -744,7 +841,7 @@ mod tests {
         t.assert_no_timers(&mut executor);
         assert_eq!(timer.cancel().map(Into::into), Some(T1));
 
-        executor.set_fake_time(T1);
+        executor.set_fake_time(T1.into_fuchsia_time());
         t.assert_no_timers(&mut executor);
 
         // Can cancel an already canceled timer.
@@ -753,7 +850,7 @@ mod tests {
         // Dropping the timer also cancels it.
         assert_eq!(timer.schedule(T2), None);
         std::mem::drop(timer);
-        executor.set_fake_time(T2);
+        executor.set_fake_time(T2.into_fuchsia_time());
         t.assert_no_timers(&mut executor);
 
         (t, executor)
@@ -772,7 +869,7 @@ mod tests {
         assert_eq!(timer_b.schedule(T2), None);
         assert_eq!(timer_c.schedule(T3), None);
 
-        executor.set_fake_time(T3);
+        executor.set_fake_time(T3.into_fuchsia_time());
         assert_eq!(
             executor.run_until_stalled(&mut futures::future::pending::<()>()),
             Poll::Pending
@@ -804,8 +901,8 @@ mod tests {
         assert_eq!(t.heap_len(), 1);
 
         let mut reschedule = || {
-            let prev: fasync::MonotonicInstant = timer.cancel().unwrap().into();
-            assert_eq!(timer.schedule(prev + zx::MonotonicDuration::from_seconds(1)), None);
+            let prev: StackTime = timer.cancel().unwrap().into();
+            assert_eq!(timer.schedule(prev.saturating_add(Duration::from_secs(1))), None);
         };
 
         // Canceling and rescheduling creates a new heap entry.
@@ -835,5 +932,47 @@ mod tests {
         assert_eq!(t.dispatcher.inner.timer_count.load(atomic::Ordering::SeqCst), 0);
 
         (t, executor)
+    }
+
+    const B1: BootStackTime = BootStackTime::new(fasync::BootInstant::from_nanos(1));
+    const B2: BootStackTime = BootStackTime::new(fasync::BootInstant::from_nanos(2));
+
+    #[test]
+    fn boot_timer_advances_during_suspend() {
+        set_logger_for_test();
+        let mut executor = new_test_executor();
+        let dispatcher = TimerDispatcher::<TimerId, BootTimer>::default();
+        let (sender, mut fired) = mpsc::unbounded();
+        let scope = fasync::Scope::new_with_name("boot_timer_test");
+        let _: fasync::JoinHandle<()> =
+            dispatcher.spawn(scope.as_handle(), move |dispatch, _timer_id| {
+                sender.unbounded_send(dispatch).expect("failed to send fired timer")
+            });
+
+        let mut timer_a = dispatcher.new_timer(TimerId::A);
+        let mut timer_b = dispatcher.new_timer(TimerId::B);
+        assert_eq!(timer_a.schedule(B2), None);
+        assert_eq!(executor.run_until_stalled(&mut fired.next()), Poll::Pending);
+
+        // Scheduling an earlier boot timer exercises BootInstant::reset_timer.
+        assert_eq!(timer_b.schedule(B1), None);
+        assert_eq!(executor.run_until_stalled(&mut fired.next()), Poll::Pending);
+
+        // Advance boot time without advancing monotonic time (simulating
+        // suspension).
+        executor.set_fake_boot_to_mono_offset(zx::BootDuration::from_nanos(1));
+        assert_eq!(executor.now(), T0.into_fuchsia_time());
+        assert_eq!(executor.boot_now(), B1.into_fuchsia_time());
+        assert_eq!(run_in_executor(&mut executor, &mut fired.next()), Some(TimerId::B));
+
+        executor.set_fake_boot_to_mono_offset(zx::BootDuration::from_nanos(2));
+        assert_eq!(executor.now(), T0.into_fuchsia_time());
+        assert_eq!(executor.boot_now(), B2.into_fuchsia_time());
+        assert_eq!(run_in_executor(&mut executor, &mut fired.next()), Some(TimerId::A));
+
+        let scope = scope.cancel();
+        dispatcher.stop();
+        run_in_executor(&mut executor, scope);
+        assert_eq!(executor.wake_next_boot_timer(), None, "boot timer leak");
     }
 }

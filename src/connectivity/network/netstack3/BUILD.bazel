@@ -208,6 +208,7 @@ _COMMON_DEPS = [
     "//third_party/rust_crates/vendor:rand",
     "//third_party/rust_crates/vendor:scopeguard",
     "//third_party/rust_crates/vendor:smallvec",
+    "//third_party/rust_crates/vendor:static_assertions",
     "//third_party/rust_crates/vendor:thiserror",
     "//third_party/rust_crates/vendor:zerocopy",
 ]

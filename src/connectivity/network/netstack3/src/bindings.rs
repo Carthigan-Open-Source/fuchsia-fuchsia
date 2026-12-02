@@ -129,7 +129,7 @@ use netstack3_core::udp::{
     ReceiveUdpError, UdpBindingsTypes, UdpPacketMeta, UdpReceiveBindingsContext, UdpSocketId,
 };
 use netstack3_core::{
-    CoreTxMetadata, DeferredResourceRemovalContext, EventContext, InstantBindingsTypes,
+    BootTimer, CoreTxMetadata, DeferredResourceRemovalContext, EventContext, InstantBindingsTypes,
     InstantContext, IpExt, MatcherBindingsTypes, MonotonicTimer, RngContext, StackState,
     StackStateBuilder, TimerBindingsTypes, TimerContext, TimerId, TimerType,
     TxMetadataBindingsTypes, neighbor,
@@ -422,7 +422,8 @@ impl Default for GlobalConfig {
 }
 
 pub(crate) struct BindingsCtxInner {
-    timers: timers::TimerDispatcher<TimerId<BindingsCtx>>,
+    timers: timers::TimerDispatcher<TimerId<BindingsCtx>, MonotonicTimer>,
+    boot_timers: timers::TimerDispatcher<TimerId<BindingsCtx>, BootTimer>,
     devices: Devices<DeviceId<BindingsCtx>>,
     routes: routes::ChangeSink,
     ndp_ra_sink: ndp_watcher::WorkerRouterAdvertisementSink,
@@ -451,6 +452,7 @@ impl BindingsCtxInner {
     ) -> Self {
         Self {
             timers: Default::default(),
+            boot_timers: Default::default(),
             devices: Default::default(),
             routes: routes_change_sink,
             ndp_ra_sink,
@@ -572,7 +574,7 @@ impl TimerContext<MonotonicTimer> for BindingsCtx {
         time: Self::Instant,
         timer: &mut Self::Timer<MonotonicTimer>,
     ) -> Option<Self::Instant> {
-        timer.schedule(time.into_fuchsia_time()).map(Into::into)
+        timer.schedule(time).map(Into::into)
     }
 
     fn cancel_timer(&mut self, timer: &mut Self::Timer<MonotonicTimer>) -> Option<Self::Instant> {
@@ -584,6 +586,32 @@ impl TimerContext<MonotonicTimer> for BindingsCtx {
     }
 
     fn unique_timer_id(&self, timer: &Self::Timer<MonotonicTimer>) -> Self::UniqueTimerId {
+        timer.unique_id()
+    }
+}
+
+impl TimerContext<BootTimer> for BindingsCtx {
+    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer<BootTimer> {
+        self.boot_timers.new_timer(id)
+    }
+
+    fn schedule_timer_instant(
+        &mut self,
+        time: Self::BootInstant,
+        timer: &mut Self::Timer<BootTimer>,
+    ) -> Option<Self::BootInstant> {
+        timer.schedule(time).map(Into::into)
+    }
+
+    fn cancel_timer(&mut self, timer: &mut Self::Timer<BootTimer>) -> Option<Self::BootInstant> {
+        timer.cancel().map(Into::into)
+    }
+
+    fn scheduled_instant(&self, timer: &mut Self::Timer<BootTimer>) -> Option<Self::BootInstant> {
+        timer.scheduled_time().map(Into::into)
+    }
+
+    fn unique_timer_id(&self, timer: &Self::Timer<BootTimer>) -> Self::UniqueTimerId {
         timer.unique_id()
     }
 }
@@ -1394,6 +1422,13 @@ impl NetstackSeed {
                 timer_handler_ctx.api().handle_timer(dispatch, timer);
             },
         );
+        let mut boot_timer_handler_ctx = netstack.ctx.clone();
+        let _: fasync::JoinHandle<()> = netstack.ctx.bindings_ctx().boot_timers.spawn(
+            level1_workers.as_handle(),
+            move |dispatch, timer| {
+                boot_timer_handler_ctx.api().handle_timer(dispatch, timer);
+            },
+        );
 
         let (dispatchers_v4, dispatchers_v6) = routes_change_runner.update_dispatchers();
 
@@ -1742,8 +1777,9 @@ impl NetstackSeed {
         loopback_stopper
             .send(fnet_interfaces_admin::InterfaceRemovedReason::PortClosed)
             .expect("loopback task must still be running");
-        // Stop the timer dispatcher.
+        // Stop the timer dispatchers.
         ctx.bindings_ctx().timers.stop();
+        ctx.bindings_ctx().boot_timers.stop();
         // Stop the interfaces watcher worker.
         std::mem::drop(interfaces_watcher_sink);
         // Stop the ndp watcher worker.
