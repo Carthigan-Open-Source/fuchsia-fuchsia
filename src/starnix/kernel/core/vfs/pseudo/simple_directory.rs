@@ -5,9 +5,9 @@
 use crate::task::CurrentTask;
 use crate::vfs::{
     CloseFreeSafe, DirEntry, DirEntryOps, DirectoryEntryType, DirentSink, FileObject, FileOps,
-    FileSystemHandle, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, SymlinkNode,
-    emit_dotdot, fileops_impl_directory, fileops_impl_noop_sync, fileops_impl_unbounded_seek,
-    fs_node_impl_dir_readonly,
+    FileSystemHandle, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString,
+    RevalidateResult, SymlinkNode, emit_dotdot, fileops_impl_directory, fileops_impl_noop_sync,
+    fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
 };
 use starnix_rcu::RcuReadScope;
 use starnix_sync::{LockDepMutex, SimpleDirectoryEntriesLock, allow_subclass};
@@ -442,19 +442,24 @@ impl FsNodeOps for Arc<SimpleDirectory> {
 }
 
 impl DirEntryOps for Arc<SimpleDirectory> {
-    fn revalidate(&self, _: &CurrentTask, child: &DirEntry) -> Result<bool, Errno> {
+    fn revalidate(&self, _: &CurrentTask, child: &DirEntry) -> Result<RevalidateResult, Errno> {
         // Entries of a `SimpleDirectory` can be removed or replaced without going through the VFS
         // (e.g. when a device is removed from sysfs), which would otherwise leave stale
-        // `DirEntry`s in the cache of the file system. Revalidation evicts a cached child
+        // `DirEntry`s in the cache of the file system. Revalidation destroys a cached child
         // `DirEntry` once its node is no longer present under the same name in its parent
         // `SimpleDirectory`.
         let scope = RcuReadScope::new();
-        Ok(self
+        if self
             .state
             .lock()
             .entries
             .get(child.local_name(&scope))
-            .is_some_and(|node| Arc::ptr_eq(node, &child.node)))
+            .is_some_and(|node| Arc::ptr_eq(node, &child.node))
+        {
+            Ok(RevalidateResult::Valid)
+        } else {
+            Ok(RevalidateResult::Destroy)
+        }
     }
 }
 

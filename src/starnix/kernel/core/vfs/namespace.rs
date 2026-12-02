@@ -1970,10 +1970,10 @@ impl NamespaceNode {
     pub fn enter_mount(self) -> NamespaceNode {
         // `Mounts::register_mount()` sets `HAS_MOUNTS` before a submount is published and
         // `Mounts::unregister_mount()` clears it only after the last mount on this `DirEntry` is
-        // removed, so we can skip the slow path when it is clear. `DirEntry::destroy()` also lowers
-        // `HAS_MOUNTS` before `Mounts::unmount()` detaches any remaining submounts, which is
-        // harmless here because the entry has already been unlinked from its parent's children and
-        // marked `IS_DEAD`.
+        // removed, so we can skip the slow path when it is clear. `DirEntry::destroy()` and
+        // `DirEntry::evict()` also lower `HAS_MOUNTS` before `Mounts::unmount()` detaches any
+        // remaining submounts, which is harmless here because the entry has already been removed
+        // from its parent's children.
         if !self.entry.has_mounts() {
             return self;
         }

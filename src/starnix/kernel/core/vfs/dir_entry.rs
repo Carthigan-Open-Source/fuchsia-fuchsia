@@ -55,6 +55,19 @@ bitflags! {
     }
 }
 
+/// Outcome of [`DirEntryOps::revalidate`] for a cached [`DirEntry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevalidateResult {
+    /// The cached entry is still valid.
+    Valid,
+    /// Evict the entry and any cached descendants from parent and filesystem caches (and detach
+    /// any mounts on them) without marking them `IS_DEAD` or firing deletion notifications.
+    Evict,
+    /// Destroy the entry, removing it from caches, marking it `IS_DEAD`, detaching any mounts on
+    /// it, and firing deletion notifications.
+    Destroy,
+}
+
 pub trait DirEntryOps: Send + Sync + 'static {
     /// Revalidate the [`DirEntry`], if needed.
     ///
@@ -70,10 +83,10 @@ pub trait DirEntryOps: Send + Sync + 'static {
     ///  - https://lwn.net/Articles/649115/
     ///  - https://www.infradead.org/~mchehab/kernel_docs/filesystems/path-walking.html
     ///
-    /// Returns `Ok(valid)` where `valid` indicates if the `DirEntry` is still valid,
-    /// or an error.
-    fn revalidate(&self, _: &CurrentTask, _: &DirEntry) -> Result<bool, Errno> {
-        Ok(true)
+    /// Returns a [`RevalidateResult`] indicating whether the cached `DirEntry` is still valid,
+    /// should be evicted from caches, or should be destroyed, or an error.
+    fn revalidate(&self, _: &CurrentTask, _: &DirEntry) -> Result<RevalidateResult, Errno> {
+        Ok(RevalidateResult::Valid)
     }
 }
 
@@ -104,6 +117,12 @@ atomic_bitflags! {
         /// root). May remain set spuriously after the parent is cleared, but is never clear while
         /// the parent is on another filesystem.
         const CROSS_FS_PARENT = 1 << 4;
+
+        /// Whether this entry has been evicted from parent and filesystem caches without being
+        /// marked `IS_DEAD`. Evicted entries remain usable through existing open descriptors,
+        /// but do not cache children, register descendants in the filesystem dentry cache, or
+        /// populate `canonical_dir_entry` unless reparented into a live parent via `rename`.
+        const IS_EVICTED = 1 << 5;
     }
 }
 
@@ -323,7 +342,9 @@ impl DirEntry {
 
     /// Set the parent of this DirEntry.
     fn set_parent(self: &DirEntryHandle, parent: DirEntryHandle, is_dir: bool) {
-        if is_dir {
+        if parent.is_evicted() {
+            self.clear_canonical_dir_entry();
+        } else if is_dir {
             *self.node.canonical_dir_entry.lock() =
                 CanonicalDirEntry { parent: Arc::downgrade(&parent), entry: Arc::downgrade(self) };
         }
@@ -338,6 +359,9 @@ impl DirEntry {
     }
 
     fn clear_canonical_dir_entry(&self) {
+        if !self.node.is_dir() {
+            return;
+        }
         let mut canonical = self.node.canonical_dir_entry.lock();
         if std::ptr::eq(canonical.entry.as_ptr(), self) {
             *canonical = Default::default();
@@ -381,7 +405,7 @@ impl DirEntry {
     ///
     /// Returns the flags of this DirEntry before the flags were raised.
     pub fn raise_flags(&self, flags: DirEntryFlags) -> DirEntryFlags {
-        if flags.contains(DirEntryFlags::IS_DEAD) {
+        if flags.intersects(DirEntryFlags::IS_DEAD | DirEntryFlags::IS_EVICTED) {
             self.clear_canonical_dir_entry();
         }
         self.flags.fetch_or(flags, Ordering::AcqRel)
@@ -399,22 +423,31 @@ impl DirEntry {
         self.flags().contains(DirEntryFlags::IS_DEAD)
     }
 
+    /// Returns true if this DirEntry has been evicted from parent and filesystem caches.
+    pub fn is_evicted(&self) -> bool {
+        self.flags().contains(DirEntryFlags::IS_EVICTED)
+    }
+
     /// Returns true if this DirEntry was resolved via a ciphertext no-key name while its parent
     /// directory lacked its encryption key.
     pub fn has_nokey_name(&self) -> bool {
         self.flags().contains(DirEntryFlags::NO_KEY)
     }
 
-    /// Returns true if this directory is allowed to cache children (neither a no-key entry nor a
-    /// locked encrypted directory).
+    /// Returns true if this directory is allowed to cache children (neither a no-key entry, an
+    /// evicted entry, nor a locked encrypted directory).
     fn can_cache_children(&self, current_task: &CurrentTask) -> bool {
-        !self.has_nokey_name() && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
+        !self.has_nokey_name()
+            && !self.is_evicted()
+            && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
     }
 
     /// Returns true if this directory is allowed to cache children using a pre-acquired
     /// `FsNodeInfo` guard.
     fn can_cache_children_with_info(&self, current_task: &CurrentTask, info: &FsNodeInfo) -> bool {
-        !self.has_nokey_name() && self.node.fail_if_locked(current_task, info).is_ok()
+        !self.has_nokey_name()
+            && !self.is_evicted()
+            && self.node.fail_if_locked(current_task, info).is_ok()
     }
 
     /// Look up a directory entry with the given name as direct child of this
@@ -690,6 +723,52 @@ impl DirEntry {
         Ok(())
     }
 
+    /// Evicts this directory entry and any cached descendants from filesystem caches (draining
+    /// cached children of `self` and directory descendants) and detaches any mounts on them
+    /// without marking them `IS_DEAD` or firing deletion notifications.
+    ///
+    /// Callers must have already removed `self` from its parent's `children` map and cleared
+    /// `self`'s `canonical_dir_entry` (for example, via [`Self::remove_matching_child`]).
+    ///
+    /// Notice that this method takes `self` by value to drop this reference.
+    fn evict(self: DirEntryHandle, mounts: &Mounts) {
+        self.evict_subtree(Some(mounts));
+    }
+
+    fn evict_subtree(self: DirEntryHandle, mounts: Option<&Mounts>) {
+        if !self.node.is_dir() {
+            self.raise_flags(DirEntryFlags::IS_EVICTED);
+            self.evict_from_cache(mounts);
+            return;
+        }
+        let mut to_evict = vec![self];
+        // Retain visited entries until traversal finishes and drop them in reverse
+        // (child-before-parent) order so `DirEntry::drop` never recurses along a deep subtree.
+        let mut evicted = Vec::new();
+        while let Some(entry) = to_evict.pop() {
+            if entry.node.is_dir() {
+                // Raise `IS_EVICTED` and drain cached children under `entry.children.write()` so
+                // concurrent lookups or creations through open directory descriptors cannot
+                // repopulate `entry.children`, `dcache`, or `canonical_dir_entry` after draining,
+                // then release the lock before traversing descendants or touching `dcache`/mounts.
+                let mut children = entry.children.write();
+                entry.raise_flags(DirEntryFlags::IS_EVICTED);
+                let start = to_evict.len();
+                to_evict.extend(children.drain().filter_map(|child| child.upgrade()));
+                for child in &to_evict[start..] {
+                    child.clear_canonical_dir_entry();
+                }
+            } else {
+                entry.raise_flags(DirEntryFlags::IS_EVICTED);
+            }
+            entry.evict_from_cache(mounts);
+            evicted.push(entry);
+        }
+        while let Some(entry) = evicted.pop() {
+            std::mem::drop(entry);
+        }
+    }
+
     /// Destroy this directory entry.
     ///
     /// Notice that this method takes `self` by value to destroy this reference.
@@ -699,13 +778,19 @@ impl DirEntry {
         if was_already_dead {
             return;
         }
-        let unmount =
-            self.lower_flags(DirEntryFlags::HAS_MOUNTS).contains(DirEntryFlags::HAS_MOUNTS);
-        self.node.fs().will_destroy_dir_entry(&self);
-        if unmount {
-            mounts.unmount(&self);
-        }
+        self.evict_from_cache(Some(mounts));
         self.notify_deletion();
+    }
+
+    fn evict_from_cache(self: &DirEntryHandle, mounts: Option<&Mounts>) {
+        let unmount = mounts.is_some()
+            && self.lower_flags(DirEntryFlags::HAS_MOUNTS).contains(DirEntryFlags::HAS_MOUNTS);
+        self.node.fs().will_destroy_dir_entry(self);
+        if let Some(mounts) = mounts
+            && unmount
+        {
+            mounts.unmount(self);
+        }
     }
 
     /// Returns whether this entry is a descendant of |other|, comparing `DirEntry` identity.
@@ -826,8 +911,10 @@ impl DirEntry {
         let is_cross_handle_casefold_self_rename;
         let mut register_replaced_in_dcache = false;
         let mut evict_replaced_from_dcache = false;
+        let mut evict_replaced_subtree = false;
         let mut register_renamed_in_dcache = false;
         let mut evict_renamed_from_dcache = false;
+        let mut evict_renamed_subtree = false;
 
         {
             // Before we take any locks, we need to take the rename mutex on
@@ -1081,6 +1168,8 @@ impl DirEntry {
                     .get(new_basename)
                     .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(r)))
             });
+            let old_parent_evicted = old_parent.is_evicted();
+            let new_parent_evicted = new_parent.is_evicted();
             let new_parent_info_ref =
                 state.new_parent_info().unwrap_or_else(|| state.old_parent_info());
             let new_parent_can_cache =
@@ -1107,6 +1196,11 @@ impl DirEntry {
                 // Reparent `replaced` when exchanging.
                 let replaced =
                     maybe_replaced.as_ref().expect("replaced expected with RENAME_EXCHANGE");
+                if old_parent_evicted {
+                    evict_replaced_subtree = true;
+                } else {
+                    replaced.lower_flags(DirEntryFlags::IS_EVICTED);
+                }
                 replaced.set_parent(old_parent.clone(), replaced_is_dir);
                 replaced.local_name.update(old_basename.to_owned());
                 if old_parent_can_cache {
@@ -1138,11 +1232,16 @@ impl DirEntry {
 
             // We need to update the parent and local name for the DirEntry
             // we are renaming to reflect its new parent and its new name.
+            if new_parent_evicted {
+                evict_renamed_subtree = true;
+            } else {
+                renamed.lower_flags(DirEntryFlags::IS_EVICTED);
+            }
             renamed.set_parent(new_parent.clone(), renamed_is_dir);
             renamed.local_name.update(new_basename.to_owned());
 
             // Add the renamed child to `new_parent`'s child cache unless `new_parent` cannot
-            // cache children (e.g. an unspliced no-key entry).
+            // cache children (e.g. an unspliced no-key or evicted entry).
             if new_parent_can_cache {
                 state.new_parent_children().children.insert(new_basename, Arc::downgrade(&renamed));
                 register_renamed_in_dcache = !renamed_was_cached;
@@ -1176,13 +1275,17 @@ impl DirEntry {
             fs.will_destroy_dir_entry(peer);
         }
         if let Some(replaced) = maybe_replaced.as_ref() {
-            if register_replaced_in_dcache {
+            if evict_replaced_subtree {
+                replaced.clone().evict_subtree(None);
+            } else if register_replaced_in_dcache {
                 fs.did_create_dir_entry(replaced);
             } else if evict_replaced_from_dcache {
                 fs.will_destroy_dir_entry(replaced);
             }
         }
-        if register_renamed_in_dcache {
+        if evict_renamed_subtree {
+            renamed.clone().evict_subtree(None);
+        } else if register_renamed_in_dcache {
             fs.did_create_dir_entry(&renamed);
         } else if evict_renamed_from_dcache {
             fs.will_destroy_dir_entry(&renamed);
@@ -1327,14 +1430,28 @@ impl DirEntry {
         let child = self.children.read().get(name).and_then(Weak::upgrade);
         if let Some(child) = child {
             if !child.has_nokey_name() {
-                if child.ops.revalidate(current_task, &child)? {
-                    // Do not cache a child in a locked or no-key directory.
-                    child.record_dcache_use(|| self.can_cache_children(current_task));
-                    return Ok((child, CreationStatus::Existed));
+                match child.ops.revalidate(current_task, &child)? {
+                    RevalidateResult::Valid => {
+                        // Do not cache a child in a locked or no-key directory.
+                        child.record_dcache_use(|| self.can_cache_children(current_task));
+                        return Ok((child, CreationStatus::Existed));
+                    }
+                    RevalidateResult::Evict => {
+                        // The cached child is stale. Evict it from caches without marking it
+                        // `IS_DEAD` or firing deletion notifications, so `create_fn` provides a
+                        // fresh entry.
+                        if self.remove_matching_child(name, &child) {
+                            child.evict(&current_task.kernel().mounts);
+                        }
+                    }
+                    RevalidateResult::Destroy => {
+                        // The cached child is no longer valid. Destroy it so that `create_fn`
+                        // provides a fresh node.
+                        if self.remove_matching_child(name, &child) {
+                            child.destroy(&current_task.kernel().mounts);
+                        }
+                    }
                 }
-                // The cached child is stale. Evict it so that create_fn provides a fresh node.
-                self.internal_remove_child(&child);
-                child.destroy(&current_task.kernel().mounts);
             }
         }
 
@@ -1357,6 +1474,16 @@ impl DirEntry {
     pub fn copy_child_names(&self) -> Vec<FsString> {
         let scope = RcuReadScope::new();
         self.children.read().copy_child_names(&scope)
+    }
+
+    fn remove_matching_child(&self, name: &FsStr, child: &DirEntry) -> bool {
+        let mut children = self.children.write();
+        if children.remove_if_child_matches(name, child) {
+            child.clear_canonical_dir_entry();
+            true
+        } else {
+            false
+        }
     }
 
     fn internal_remove_child(&self, child: &DirEntry) {
@@ -1581,6 +1708,11 @@ impl DirEntryChildren {
         false
     }
 
+    /// Removes and yields all cached weak child entries while preserving `casefold`.
+    pub fn drain(&mut self) -> impl Iterator<Item = Weak<DirEntry>> {
+        std::mem::take(&mut self.entries).into_values()
+    }
+
     #[cfg(test)]
     /// Extracts a snapshot of all active child names, retaining the exact casing currently
     /// stored on each child node and filtering out dropped entries.
@@ -1636,7 +1768,8 @@ impl<'a> DirEntryLockedChildren<'a> {
     ) -> Result<(DirEntryHandle, CreationStatus), Errno> {
         if let Some(child) = self.children.get(name).and_then(Weak::upgrade) {
             debug_assert!(!child.has_nokey_name());
-            // Do not cache a child in a locked or no-key directory.
+            debug_assert!(!self.entry.is_evicted());
+            // Do not cache a child in a locked, no-key, or evicted directory.
             child.record_dcache_use(|| self.entry.can_cache_children(current_task));
             return Ok((child, CreationStatus::Existed));
         }
@@ -1657,8 +1790,9 @@ impl<'a> DirEntryLockedChildren<'a> {
 
         let parent_unlocked = parent_unlocked_before
             && self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_ok();
+        let parent_evicted = self.entry.is_evicted();
 
-        let reusable_dir = if node_mode.is_dir() {
+        let reusable_dir = if node_mode.is_dir() && !parent_evicted {
             let canonical = node.canonical_dir_entry.lock();
             if std::ptr::eq(canonical.parent.as_ptr(), Arc::as_ptr(self.entry)) {
                 canonical.entry.upgrade()
@@ -1688,7 +1822,7 @@ impl<'a> DirEntryLockedChildren<'a> {
                 child.parent.update(None);
                 return Err(err);
             }
-            if node_mode.is_dir() {
+            if node_mode.is_dir() && !parent_evicted {
                 *child.node.canonical_dir_entry.lock() = CanonicalDirEntry {
                     parent: Arc::downgrade(self.entry),
                     entry: Arc::downgrade(&child),
@@ -1697,14 +1831,17 @@ impl<'a> DirEntryLockedChildren<'a> {
             child
         };
 
+        if parent_evicted {
+            child.raise_flags(DirEntryFlags::IS_EVICTED);
+        }
         if !parent_unlocked_before || (status == CreationStatus::Existed && !parent_unlocked) {
             child.raise_flags(DirEntryFlags::NO_KEY);
         } else {
             child.lower_flags(DirEntryFlags::NO_KEY);
         }
 
-        // Do not cache a child in a locked or no-key directory.
-        if parent_unlocked && !self.entry.has_nokey_name() {
+        // Do not cache a child in a locked, no-key, or evicted directory.
+        if parent_unlocked && !self.entry.has_nokey_name() && !parent_evicted {
             self.children.insert(name, Arc::downgrade(&child));
             child.node.fs().did_create_dir_entry(&child);
         } else {
@@ -2031,21 +2168,24 @@ impl Drop for DirEntry {
 mod tests {
     use super::*;
     use crate::testing::{PanickingFile, spawn_kernel_and_run};
+    use crate::vfs::inotify_hook::{InotifyWatchers, NotifyHook};
     use crate::vfs::pseudo::simple_directory::SimpleDirectory;
     use crate::vfs::{
-        CacheConfig, CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
-        FileSystemOptions, FsNode, FsNodeOps, FscryptPolicyFlags, LookupContext,
-        MemoryDirectoryFile, Namespace, SymlinkNode, WhatToMount, fs_node_impl_not_dir,
+        CacheConfig, CacheMode, DirectoryEntryType, DirentSink, FileOps, FileSystem,
+        FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode, FsNodeOps, FscryptPolicyFlags,
+        LookupContext, MemoryDirectoryFile, Namespace, SymlinkNode, WdNumber, WhatToMount,
+        fs_node_impl_not_dir,
     };
     use starnix_crypt::CryptService;
     use starnix_sync::Mutex;
     use starnix_types::vfs::default_statfs;
+    use starnix_uapi::arc_key::WeakKey;
     use starnix_uapi::auth::FsCred;
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::vfs::ResolveFlags;
-    use starnix_uapi::{errno, statfs};
+    use starnix_uapi::{errno, ino_t, off_t, statfs};
     use std::sync::atomic::AtomicUsize;
 
     #[fuchsia::test]
@@ -2153,6 +2293,14 @@ mod tests {
 
         /// The number of times that the entry of a `CountingFileNode` was revalidated.
         revalidate_count: AtomicUsize,
+
+        /// Outcome returned by `CountingDirEntryOps::revalidate` (defaults to `Valid`).
+        revalidate_result: Mutex<Option<RevalidateResult>>,
+
+        /// Optional one-shot hook invoked inside `CountingDirEntryOps::revalidate` to simulate
+        /// concurrent operations (such as `rename()`) during revalidation.
+        on_revalidate:
+            Mutex<Option<Box<dyn FnOnce(&CurrentTask, &DirEntry) -> RevalidateResult + Send>>>,
 
         /// The number of times `FileSystemOps::rename` was invoked.
         rename_count: AtomicUsize,
@@ -2280,6 +2428,10 @@ mod tests {
             Ok(Box::new(MemoryDirectoryFile::new()))
         }
 
+        fn create_dir_entry_ops(&self) -> Box<dyn DirEntryOps> {
+            Box::new(CountingDirEntryOps)
+        }
+
         fn lookup(
             &self,
             entry: &DirEntry,
@@ -2405,9 +2557,19 @@ mod tests {
 
     struct CountingDirEntryOps;
     impl DirEntryOps for CountingDirEntryOps {
-        fn revalidate(&self, _current_task: &CurrentTask, entry: &DirEntry) -> Result<bool, Errno> {
-            counting_fs(&entry.node.fs()).revalidate_count.fetch_add(1, Ordering::SeqCst);
-            Ok(true)
+        fn revalidate(
+            &self,
+            current_task: &CurrentTask,
+            entry: &DirEntry,
+        ) -> Result<RevalidateResult, Errno> {
+            let file_system = entry.node.fs();
+            let fs = counting_fs(&file_system);
+            fs.revalidate_count.fetch_add(1, Ordering::SeqCst);
+            let hook = fs.on_revalidate.lock().take();
+            if let Some(hook) = hook {
+                return Ok(hook(current_task, entry));
+            }
+            Ok(fs.revalidate_result.lock().unwrap_or(RevalidateResult::Valid))
         }
     }
 
@@ -3097,6 +3259,761 @@ mod tests {
 
             cross_entry.set_parent(root1.entry.clone(), false);
             assert!(!cross_entry.has_cross_fs_parent());
+        })
+        .await;
+    }
+
+    struct RecordingNotifyHook {
+        events: Mutex<Vec<(InotifyMask, FsString)>>,
+    }
+
+    impl NotifyHook for RecordingNotifyHook {
+        fn notify(
+            &self,
+            _watchers: &InotifyWatchers,
+            event_mask: InotifyMask,
+            _cookie: u32,
+            name: &FsStr,
+            _mode: FileMode,
+            _is_dead: bool,
+        ) {
+            self.events.lock().push((event_mask, name.to_owned()));
+        }
+
+        fn get_next_cookie(&self) -> u32 {
+            1
+        }
+    }
+
+    #[derive(Default)]
+    struct NoopDirentSink {
+        offset: off_t,
+    }
+
+    impl DirentSink for NoopDirentSink {
+        fn add(
+            &mut self,
+            _inode_num: ino_t,
+            offset: off_t,
+            _entry_type: DirectoryEntryType,
+            _name: &FsStr,
+        ) -> Result<(), Errno> {
+            self.offset = offset;
+            Ok(())
+        }
+
+        fn offset(&self) -> off_t {
+            self.offset
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_revalidate_evict_vs_destroy() {
+        spawn_kernel_and_run(async |current_task| {
+            let hook = Arc::new(RecordingNotifyHook { events: Mutex::new(Vec::new()) });
+            let hook_for_expando: Arc<dyn NotifyHook> = hook.clone();
+            current_task.kernel().expando.get_or_init(move || hook_for_expando);
+
+            let (fs, lookup_count) = create_counting_fs(&current_task);
+            let root = Namespace::new(fs.clone()).root();
+            let make_dir = || CountingDirNode {
+                lookup_count: lookup_count.clone(),
+                entries: Default::default(),
+            };
+
+            let evict_dir_node = fs.create_node_and_allocate_node_id(
+                make_dir(),
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let destroy_dir_node = fs.create_node_and_allocate_node_id(
+                make_dir(),
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let unref_file_node = fs.create_node_and_allocate_node_id(
+                CountingFileNode,
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+            );
+            let mount_dir_node = fs.create_node_and_allocate_node_id(
+                make_dir(),
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let nested_child_node = fs.create_node_and_allocate_node_id(
+                CountingFileNode,
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+            );
+            let unref_subdir_ops = make_dir();
+            unref_subdir_ops.entries.lock().insert("nested".into(), nested_child_node);
+            let unref_subdir_node = fs.create_node_and_allocate_node_id(
+                unref_subdir_ops,
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let unref_dir_ops = make_dir();
+            unref_dir_ops.entries.lock().insert("subdir".into(), unref_subdir_node);
+            let unref_dir_node = fs.create_node_and_allocate_node_id(
+                unref_dir_ops,
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let submount_child_node = fs.create_node_and_allocate_node_id(
+                make_dir(),
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let submount_parent_ops = make_dir();
+            submount_parent_ops.entries.lock().insert("submount".into(), submount_child_node);
+            let submount_parent_node = fs.create_node_and_allocate_node_id(
+                submount_parent_ops,
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            {
+                let mut root_entries = dir_entries(&root.entry.node).lock();
+                root_entries.insert("evict_dir".into(), evict_dir_node);
+                root_entries.insert("destroy_dir".into(), destroy_dir_node);
+                root_entries.insert("unref_file".into(), unref_file_node);
+                root_entries.insert("mount_dir".into(), mount_dir_node);
+                root_entries.insert("unref_dir".into(), unref_dir_node);
+                root_entries.insert("submount_parent".into(), submount_parent_node);
+            }
+
+            let evict_dir = root
+                .lookup_child(&current_task, &mut LookupContext::default(), "evict_dir".into())
+                .expect("lookup evict_dir");
+            let evict_dir_file =
+                evict_dir.open(&current_task, OpenFlags::RDONLY).expect("open evict_dir");
+
+            let destroy_dir = root
+                .lookup_child(&current_task, &mut LookupContext::default(), "destroy_dir".into())
+                .expect("lookup destroy_dir");
+            let destroy_dir_file =
+                destroy_dir.open(&current_task, OpenFlags::RDONLY).expect("open destroy_dir");
+
+            // Hold only a weak reference to `unref_file`'s `DirEntry` so cache eviction drops it.
+            let weak_unref_file = {
+                let entry = root
+                    .lookup_child(&current_task, &mut LookupContext::default(), "unref_file".into())
+                    .expect("lookup unref_file");
+                Arc::downgrade(&entry.entry)
+            };
+            assert!(weak_unref_file.upgrade().is_some());
+
+            // Cache a multi-level unreferenced directory tree (`unref_dir/subdir/nested`), keeping
+            // only weak handles to verify iterative eviction drops every level's `DirEntry` and
+            // `FsNode`.
+            let (
+                weak_unref_dir,
+                weak_unref_dir_node,
+                weak_subdir,
+                weak_subdir_node,
+                weak_nested,
+                weak_nested_node,
+            ) = {
+                let dir_entry = root
+                    .lookup_child(&current_task, &mut LookupContext::default(), "unref_dir".into())
+                    .expect("lookup unref_dir");
+                let subdir_entry = dir_entry
+                    .lookup_child(&current_task, &mut LookupContext::default(), "subdir".into())
+                    .expect("lookup unref_dir/subdir");
+                let child_entry = subdir_entry
+                    .lookup_child(&current_task, &mut LookupContext::default(), "nested".into())
+                    .expect("lookup unref_dir/subdir/nested");
+                (
+                    Arc::downgrade(&dir_entry.entry),
+                    Arc::downgrade(&dir_entry.entry.node),
+                    Arc::downgrade(&subdir_entry.entry),
+                    Arc::downgrade(&subdir_entry.entry.node),
+                    Arc::downgrade(&child_entry.entry),
+                    Arc::downgrade(&child_entry.entry.node),
+                )
+            };
+            assert!(weak_unref_dir.upgrade().is_some());
+            assert!(weak_subdir.upgrade().is_some());
+            assert!(weak_nested.upgrade().is_some());
+
+            // Attach a bind mount onto `mount_dir` and onto a descendant `submount_parent/submount`
+            // to verify `Evict` detaches mounts on both the entry and cached descendants.
+            let mount_dir = root
+                .lookup_child(&current_task, &mut LookupContext::default(), "mount_dir".into())
+                .expect("lookup mount_dir");
+            mount_dir
+                .mount(WhatToMount::Bind(evict_dir.clone()), MountpointFlags::empty())
+                .expect("bind mount on mount_dir");
+            assert!(mount_dir.entry.has_mounts());
+
+            let submount_parent = root
+                .lookup_child(
+                    &current_task,
+                    &mut LookupContext::default(),
+                    "submount_parent".into(),
+                )
+                .expect("lookup submount_parent");
+            let submount_child = submount_parent
+                .lookup_child(&current_task, &mut LookupContext::default(), "submount".into())
+                .expect("lookup submount_parent/submount");
+            submount_child
+                .mount(WhatToMount::Bind(evict_dir.clone()), MountpointFlags::empty())
+                .expect("bind mount on submount_parent/submount");
+            assert!(submount_child.entry.has_mounts());
+            assert!(Arc::ptr_eq(
+                &submount_child
+                    .entry
+                    .node
+                    .canonical_dir_entry
+                    .lock()
+                    .entry
+                    .upgrade()
+                    .expect("submount_child canonical entry before evict"),
+                &submount_child.entry,
+            ));
+
+            // Register inotify watchers on `root`, `evict_dir`, `destroy_dir`, `submount_parent`,
+            // and `submount_child`.
+            let watcher_key = WeakKey::from(&evict_dir_file);
+            root.entry.node.ensure_watchers().add(
+                InotifyMask::ALL_EVENTS,
+                WdNumber::from_raw(1),
+                watcher_key.clone(),
+            );
+            evict_dir.entry.node.ensure_watchers().add(
+                InotifyMask::ALL_EVENTS,
+                WdNumber::from_raw(2),
+                watcher_key.clone(),
+            );
+            destroy_dir.entry.node.ensure_watchers().add(
+                InotifyMask::ALL_EVENTS,
+                WdNumber::from_raw(3),
+                watcher_key.clone(),
+            );
+            submount_parent.entry.node.ensure_watchers().add(
+                InotifyMask::ALL_EVENTS,
+                WdNumber::from_raw(4),
+                watcher_key.clone(),
+            );
+            submount_child.entry.node.ensure_watchers().add(
+                InotifyMask::ALL_EVENTS,
+                WdNumber::from_raw(5),
+                watcher_key,
+            );
+            hook.events.lock().clear();
+
+            // `RevalidateResult::Evict` removes cached entries and detaches mounts without marking
+            // them `IS_DEAD` or firing deletion notifications.
+            *counting_fs(&fs).revalidate_result.lock() = Some(RevalidateResult::Evict);
+            let fresh_evict_dir = root
+                .lookup_child(&current_task, &mut LookupContext::default(), "evict_dir".into())
+                .expect("re-lookup evict_dir");
+            assert!(!Arc::ptr_eq(&fresh_evict_dir.entry, &evict_dir.entry));
+            assert!(evict_dir.entry.is_evicted());
+            assert!(!evict_dir.entry.is_dead());
+            assert!(!fresh_evict_dir.entry.is_evicted());
+            assert!(hook.events.lock().is_empty());
+            let mut sink = NoopDirentSink::default();
+            evict_dir_file
+                .readdir(&current_task, &mut sink)
+                .expect("readdir on evicted open dir should not fail with ENOENT");
+            hook.events.lock().clear();
+
+            // Unreferenced entries evicted from cache are dropped from the filesystem dcache.
+            dir_entries(&root.entry.node).lock().remove("unref_file".as_bytes());
+            assert_eq!(
+                root.lookup_child(
+                    &current_task,
+                    &mut LookupContext::default(),
+                    "unref_file".into()
+                )
+                .unwrap_err(),
+                errno!(ENOENT)
+            );
+            assert!(weak_unref_file.upgrade().is_none());
+
+            // Evicting an unreferenced multi-level directory tree iteratively evicts cached
+            // descendants (`subdir` and `nested`) so no `DirEntry` or `FsNode` remains pinned in
+            // `dcache` or `FsNodeCache`.
+            dir_entries(&root.entry.node).lock().remove("unref_dir".as_bytes());
+            assert_eq!(
+                root.lookup_child(&current_task, &mut LookupContext::default(), "unref_dir".into())
+                    .unwrap_err(),
+                errno!(ENOENT)
+            );
+            assert!(weak_nested.upgrade().is_none());
+            assert!(weak_subdir.upgrade().is_none());
+            assert!(weak_unref_dir.upgrade().is_none());
+            assert!(weak_unref_dir_node.upgrade().is_none());
+            // Flush delayed `FsNode` release across both directory levels so `unref_dir` drops
+            // `subdir` and `subdir` drops `nested`.
+            current_task.trigger_delayed_releaser();
+            assert!(weak_subdir_node.upgrade().is_none());
+            current_task.trigger_delayed_releaser();
+            assert!(weak_nested_node.upgrade().is_none());
+
+            // Evicting a mountpoint or an ancestor of a mountpoint detaches mounts and clears
+            // descendant `canonical_dir_entry` references without marking any evicted entry
+            // `IS_DEAD` or firing deletion notifications.
+            let fresh_mount_dir = root
+                .lookup_child(&current_task, &mut LookupContext::default(), "mount_dir".into())
+                .expect("re-lookup mount_dir");
+            assert!(!Arc::ptr_eq(&fresh_mount_dir.entry, &mount_dir.entry));
+            assert!(mount_dir.entry.is_evicted());
+            assert!(!mount_dir.entry.is_dead());
+            assert!(!mount_dir.entry.has_mounts());
+
+            let fresh_submount_parent = root
+                .lookup_child(
+                    &current_task,
+                    &mut LookupContext::default(),
+                    "submount_parent".into(),
+                )
+                .expect("re-lookup submount_parent");
+            assert!(!Arc::ptr_eq(&fresh_submount_parent.entry, &submount_parent.entry));
+            assert!(submount_parent.entry.is_evicted());
+            assert!(submount_child.entry.is_evicted());
+            assert!(!submount_parent.entry.is_dead());
+            assert!(!submount_child.entry.is_dead());
+            assert!(!submount_child.entry.has_mounts());
+            assert!(submount_child.entry.node.canonical_dir_entry.lock().entry.upgrade().is_none());
+            assert!(hook.events.lock().is_empty());
+
+            // `RevalidateResult::Destroy` marks the evicted entry `IS_DEAD`, causes `readdir` on
+            // the open directory descriptor to fail with `ENOENT`, and fires deletion events.
+            *counting_fs(&fs).revalidate_result.lock() = Some(RevalidateResult::Destroy);
+            let fresh_destroy_dir = root
+                .lookup_child(&current_task, &mut LookupContext::default(), "destroy_dir".into())
+                .expect("re-lookup destroy_dir");
+            assert!(!Arc::ptr_eq(&fresh_destroy_dir.entry, &destroy_dir.entry));
+            assert!(destroy_dir.entry.is_dead());
+            let mut sink = NoopDirentSink::default();
+            assert_eq!(
+                destroy_dir_file.readdir(&current_task, &mut sink).unwrap_err(),
+                errno!(ENOENT)
+            );
+            assert!(
+                hook.events
+                    .lock()
+                    .iter()
+                    .any(|(mask, name)| *mask == InotifyMask::DELETE && name == "destroy_dir")
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_evicted_dir_does_not_repopulate_caches() {
+        spawn_kernel_and_run(async |current_task| {
+            // Use `CacheMode::Permanent` so any child erroneously registered in `dcache` stays
+            // strongly pinned forever, making cache-pinning regressions deterministic.
+            let lookup_count = Arc::new(AtomicUsize::new(0));
+            let fs = FileSystem::new(
+                current_task.kernel(),
+                CacheMode::Permanent,
+                CountingTestFs::default(),
+                FileSystemOptions::default(),
+            )
+            .expect("create permanent counting fs");
+            let root_ino = fs.allocate_ino();
+            fs.create_root(
+                root_ino,
+                CountingDirNode { lookup_count: lookup_count.clone(), entries: Default::default() },
+            );
+            let root = Namespace::new(fs.clone()).root();
+
+            let evicted_dir = root
+                .create_node(&current_task, "dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            let sub = evicted_dir
+                .create_node(&current_task, "sub".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir/sub");
+            let _ = sub
+                .create_node(&current_task, "leaf".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create dir/sub/leaf");
+            drop(sub);
+
+            // Evict `dir` while keeping `evicted_dir` open/referenced, and establish a live
+            // canonical `DirEntry` under `fresh_dir/sub`.
+            *counting_fs(&fs).revalidate_result.lock() = Some(RevalidateResult::Evict);
+            let fresh_dir = root
+                .lookup_child(&current_task, &mut LookupContext::default(), "dir".into())
+                .expect("re-lookup dir");
+            *counting_fs(&fs).revalidate_result.lock() = None;
+            assert!(evicted_dir.entry.is_evicted());
+            assert!(!evicted_dir.entry.is_dead());
+            assert!(evicted_dir.entry.children.read().is_empty());
+
+            let fresh_sub = fresh_dir
+                .lookup_child(&current_task, &mut LookupContext::default(), "sub".into())
+                .expect("lookup fresh_dir/sub");
+            assert!(!fresh_sub.entry.is_evicted());
+
+            // Lookups and creations through the evicted handle succeed, propagate `IS_EVICTED`,
+            // do not repopulate `children` or `dcache`, and do not overwrite live
+            // `canonical_dir_entry` pointers.
+            let (
+                weak_detached_sub,
+                weak_detached_leaf,
+                weak_created_file,
+                weak_created_dir,
+                weak_created_grandchild,
+            ) = {
+                let detached_sub = evicted_dir
+                    .lookup_child(&current_task, &mut LookupContext::default(), "sub".into())
+                    .expect("lookup sub via evicted dir");
+                assert!(detached_sub.entry.is_evicted());
+                assert!(!detached_sub.entry.is_dead());
+                assert!(!Arc::ptr_eq(&detached_sub.entry, &fresh_sub.entry));
+
+                let detached_leaf = detached_sub
+                    .lookup_child(&current_task, &mut LookupContext::default(), "leaf".into())
+                    .expect("lookup leaf via detached sub");
+                assert!(detached_leaf.entry.is_evicted());
+
+                let created_file = evicted_dir
+                    .create_node(
+                        &current_task,
+                        "created_file".into(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                    )
+                    .expect("create file in evicted dir");
+                assert!(created_file.entry.is_evicted());
+
+                let created_dir = evicted_dir
+                    .create_node(
+                        &current_task,
+                        "created_dir".into(),
+                        mode!(IFDIR, 0o755),
+                        DeviceId::NONE,
+                    )
+                    .expect("create dir in evicted dir");
+                assert!(created_dir.entry.is_evicted());
+                assert!(
+                    created_dir.entry.node.canonical_dir_entry.lock().entry.upgrade().is_none()
+                );
+
+                let created_grandchild = created_dir
+                    .create_node(
+                        &current_task,
+                        "grandchild".into(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                    )
+                    .expect("create grandchild in detached dir");
+                assert!(created_grandchild.entry.is_evicted());
+
+                assert!(evicted_dir.entry.children.read().is_empty());
+                assert!(detached_sub.entry.children.read().is_empty());
+                assert!(created_dir.entry.children.read().is_empty());
+                {
+                    let canonical = fresh_sub.entry.node.canonical_dir_entry.lock();
+                    assert!(Arc::ptr_eq(
+                        &canonical.entry.upgrade().expect("live canonical entry intact"),
+                        &fresh_sub.entry,
+                    ));
+                    assert!(Arc::ptr_eq(
+                        &canonical.parent.upgrade().expect("live canonical parent intact"),
+                        &fresh_dir.entry,
+                    ));
+                }
+
+                (
+                    Arc::downgrade(&detached_sub.entry),
+                    Arc::downgrade(&detached_leaf.entry),
+                    Arc::downgrade(&created_file.entry),
+                    Arc::downgrade(&created_dir.entry),
+                    Arc::downgrade(&created_grandchild.entry),
+                )
+            };
+            assert!(weak_detached_sub.upgrade().is_none());
+            assert!(weak_detached_leaf.upgrade().is_none());
+            assert!(weak_created_file.upgrade().is_none());
+            assert!(weak_created_dir.upgrade().is_none());
+            assert!(weak_created_grandchild.upgrade().is_none());
+
+            // Renaming out of an evicted directory into a live directory clears `IS_EVICTED`,
+            // restores `canonical_dir_entry`, and caches the entry under the live parent.
+            let live_dir = root
+                .create_node(&current_task, "live_dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create live_dir");
+            NamespaceNode::rename(
+                &current_task,
+                &evicted_dir,
+                "created_dir".into(),
+                &live_dir,
+                "rescued".into(),
+                RenameFlags::empty(),
+            )
+            .expect("rename out of evicted dir");
+            let lookups_before = lookup_count.load(Ordering::SeqCst);
+            let rescued = live_dir
+                .lookup_child(&current_task, &mut LookupContext::default(), "rescued".into())
+                .expect("lookup rescued");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), lookups_before);
+            assert!(!rescued.entry.is_evicted());
+            {
+                let canonical = rescued.entry.node.canonical_dir_entry.lock();
+                assert!(Arc::ptr_eq(
+                    &canonical.entry.upgrade().expect("rescued canonical entry"),
+                    &rescued.entry,
+                ));
+                assert!(Arc::ptr_eq(
+                    &canonical.parent.upgrade().expect("rescued canonical parent"),
+                    &live_dir.entry,
+                ));
+            }
+
+            // Renaming a live directory with a cached descendant into an evicted directory evicts
+            // the moved subtree from caches so `evicted_dir` is not pinned in `dcache`.
+            let (weak_evicted_dir, weak_moved_in, weak_moved_child) = {
+                let moved_in = live_dir
+                    .create_node(
+                        &current_task,
+                        "to_evicted".into(),
+                        mode!(IFDIR, 0o755),
+                        DeviceId::NONE,
+                    )
+                    .expect("create to_evicted");
+                let moved_child = moved_in
+                    .create_node(&current_task, "child".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                    .expect("create to_evicted/child");
+                NamespaceNode::rename(
+                    &current_task,
+                    &live_dir,
+                    "to_evicted".into(),
+                    &evicted_dir,
+                    "moved_in".into(),
+                    RenameFlags::empty(),
+                )
+                .expect("rename into evicted dir");
+                assert!(moved_in.entry.is_evicted());
+                assert!(moved_child.entry.is_evicted());
+                assert!(moved_in.entry.children.read().is_empty());
+                assert!(evicted_dir.entry.children.read().is_empty());
+                assert!(moved_in.entry.node.canonical_dir_entry.lock().entry.upgrade().is_none());
+                let weak_evicted_dir = Arc::downgrade(&evicted_dir.entry);
+                let weak_moved_in = Arc::downgrade(&moved_in.entry);
+                let weak_moved_child = Arc::downgrade(&moved_child.entry);
+                drop(evicted_dir);
+                (weak_evicted_dir, weak_moved_in, weak_moved_child)
+            };
+            assert!(weak_moved_child.upgrade().is_none());
+            assert!(weak_moved_in.upgrade().is_none());
+            assert!(weak_evicted_dir.upgrade().is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_revalidate_concurrent_rename_preserves_moved_entry() {
+        spawn_kernel_and_run(async |current_task| {
+            let hook = Arc::new(RecordingNotifyHook { events: Mutex::new(Vec::new()) });
+            let hook_for_expando: Arc<dyn NotifyHook> = hook.clone();
+            current_task.kernel().expando.get_or_init(move || hook_for_expando);
+
+            let (fs, _lookup_count) = create_counting_fs(&current_task);
+            let root = Namespace::new(fs.clone()).root();
+            let mount_target = root
+                .create_node(&current_task, "target".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create mount target");
+            let watcher_file =
+                mount_target.open(&current_task, OpenFlags::RDONLY).expect("open mount target");
+            let watcher_key = WeakKey::from(&watcher_file);
+            let mut next_wd = 1i32;
+
+            let cases = [
+                (true, RevalidateResult::Evict, false, "same_evict"),
+                (true, RevalidateResult::Destroy, false, "same_destroy"),
+                (false, RevalidateResult::Evict, false, "cross_evict"),
+                (false, RevalidateResult::Destroy, false, "cross_destroy"),
+                (true, RevalidateResult::Evict, true, "same_evict_replaced"),
+                (true, RevalidateResult::Destroy, true, "same_destroy_replaced"),
+                (false, RevalidateResult::Evict, true, "cross_evict_replaced"),
+                (false, RevalidateResult::Destroy, true, "cross_destroy_replaced"),
+            ];
+
+            for (same_parent, result, replace_source, prefix) in cases {
+                let old_dir = root
+                    .create_node(
+                        &current_task,
+                        format!("{prefix}_old").as_str().into(),
+                        mode!(IFDIR, 0o755),
+                        DeviceId::NONE,
+                    )
+                    .expect("create old_dir");
+                let new_dir = if same_parent {
+                    old_dir.clone()
+                } else {
+                    root.create_node(
+                        &current_task,
+                        format!("{prefix}_new").as_str().into(),
+                        mode!(IFDIR, 0o755),
+                        DeviceId::NONE,
+                    )
+                    .expect("create new_dir")
+                };
+
+                let child = old_dir
+                    .create_node(&current_task, "a".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                    .expect("create a");
+                let child_file = child.open(&current_task, OpenFlags::RDONLY).expect("open a");
+                let sub = child
+                    .create_node(&current_task, "sub".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                    .expect("create a/sub");
+                sub.mount(WhatToMount::Bind(mount_target.clone()), MountpointFlags::empty())
+                    .expect("bind mount on a/sub");
+                assert!(sub.entry.has_mounts());
+
+                for node in [&old_dir.entry.node, &child.entry.node, &sub.entry.node] {
+                    node.ensure_watchers().add(
+                        InotifyMask::ALL_EVENTS,
+                        WdNumber::from_raw(next_wd),
+                        watcher_key.clone(),
+                    );
+                    next_wd += 1;
+                }
+                if !same_parent {
+                    new_dir.entry.node.ensure_watchers().add(
+                        InotifyMask::ALL_EVENTS,
+                        WdNumber::from_raw(next_wd),
+                        watcher_key.clone(),
+                    );
+                    next_wd += 1;
+                }
+
+                // Perform a concurrent rename of `old_dir/a` -> `new_dir/b` (and when
+                // `replace_source` is set, create a fresh replacement at `old_dir/a` to exercise
+                // the `std::ptr::eq` mismatch check in `remove_if_child_matches`) while
+                // `revalidate()` on `old_dir/a` is in flight, then return `Evict` or `Destroy`.
+                let old_dir_for_hook = old_dir.clone();
+                let new_dir_for_hook = new_dir.clone();
+                let child_entry_for_hook = child.entry.clone();
+                let mount_target_for_hook = mount_target.clone();
+                let notify_hook_for_revalidate = hook.clone();
+                let replacement_slot: Arc<Mutex<Option<(NamespaceNode, NamespaceNode)>>> =
+                    Arc::new(Mutex::new(None));
+                let replacement_slot_for_hook = replacement_slot.clone();
+                *counting_fs(&fs).on_revalidate.lock() = Some(Box::new(move |task, entry| {
+                    assert!(std::ptr::eq(entry, Arc::as_ptr(&child_entry_for_hook)));
+                    NamespaceNode::rename(
+                        task,
+                        &old_dir_for_hook,
+                        "a".into(),
+                        &new_dir_for_hook,
+                        "b".into(),
+                        RenameFlags::empty(),
+                    )
+                    .expect("concurrent rename during revalidate");
+                    let moved_b = new_dir_for_hook
+                        .lookup_child(task, &mut LookupContext::default(), "b".into())
+                        .expect("lookup moved b");
+                    assert!(Arc::ptr_eq(&moved_b.entry, &child_entry_for_hook));
+                    moved_b
+                        .mount(
+                            WhatToMount::Bind(mount_target_for_hook.clone()),
+                            MountpointFlags::empty(),
+                        )
+                        .expect("bind mount on moved b");
+                    if replace_source {
+                        let replacement = old_dir_for_hook
+                            .create_node(task, "a".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                            .expect("create replacement a");
+                        let replacement_sub = replacement
+                            .create_node(task, "sub".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                            .expect("create replacement a/sub");
+                        replacement_sub
+                            .mount(
+                                WhatToMount::Bind(mount_target_for_hook),
+                                MountpointFlags::empty(),
+                            )
+                            .expect("bind mount on replacement a/sub");
+                        *replacement_slot_for_hook.lock() = Some((replacement, replacement_sub));
+                    }
+                    notify_hook_for_revalidate.events.lock().clear();
+                    result
+                }));
+
+                let lookup_res =
+                    old_dir.lookup_child(&current_task, &mut LookupContext::default(), "a".into());
+                assert!(counting_fs(&fs).on_revalidate.lock().is_none());
+
+                if replace_source {
+                    let (replacement, replacement_sub) =
+                        replacement_slot.lock().take().expect("replacement created");
+                    let looked_up = lookup_res.expect("lookup sees replacement a");
+                    assert!(Arc::ptr_eq(&looked_up.entry, &replacement.entry));
+                    assert!(!Arc::ptr_eq(&looked_up.entry, &child.entry));
+                    let cached_a = old_dir
+                        .entry
+                        .children
+                        .read()
+                        .get("a".into())
+                        .and_then(Weak::upgrade)
+                        .expect("replacement still cached at old_dir/a");
+                    assert!(Arc::ptr_eq(&cached_a, &replacement.entry));
+                    {
+                        let canonical = replacement.entry.node.canonical_dir_entry.lock();
+                        assert!(Arc::ptr_eq(
+                            &canonical.entry.upgrade().expect("replacement canonical entry"),
+                            &replacement.entry,
+                        ));
+                        assert!(Arc::ptr_eq(
+                            &canonical.parent.upgrade().expect("replacement canonical parent"),
+                            &old_dir.entry,
+                        ));
+                    }
+                    assert!(replacement_sub.entry.has_mounts());
+                    assert!(!replacement.entry.is_dead());
+                    assert!(!replacement.entry.is_evicted());
+                    assert!(!replacement_sub.entry.is_dead());
+                    assert!(!replacement_sub.entry.is_evicted());
+                } else {
+                    assert_eq!(lookup_res.unwrap_err(), errno!(ENOENT));
+                }
+
+                // The moved entry remains cached at its destination with its child,
+                // `canonical_dir_entry`, and mounts intact, is not marked `IS_DEAD` or `IS_EVICTED`,
+                // and emits no deletion notifications.
+                let cached_b = new_dir
+                    .entry
+                    .children
+                    .read()
+                    .get("b".into())
+                    .and_then(Weak::upgrade)
+                    .expect("moved entry still cached at destination");
+                assert!(Arc::ptr_eq(&cached_b, &child.entry));
+                let cached_sub = child
+                    .entry
+                    .children
+                    .read()
+                    .get("sub".into())
+                    .and_then(Weak::upgrade)
+                    .expect("sub still cached under moved entry");
+                assert!(Arc::ptr_eq(&cached_sub, &sub.entry));
+
+                {
+                    let canonical = child.entry.node.canonical_dir_entry.lock();
+                    assert!(Arc::ptr_eq(
+                        &canonical.entry.upgrade().expect("moved canonical entry"),
+                        &child.entry,
+                    ));
+                    assert!(Arc::ptr_eq(
+                        &canonical.parent.upgrade().expect("moved canonical parent"),
+                        &new_dir.entry,
+                    ));
+                }
+                {
+                    let sub_canonical = sub.entry.node.canonical_dir_entry.lock();
+                    assert!(Arc::ptr_eq(
+                        &sub_canonical.entry.upgrade().expect("sub canonical entry"),
+                        &sub.entry,
+                    ));
+                }
+                assert!(child.entry.has_mounts());
+                assert!(sub.entry.has_mounts());
+                assert!(!child.entry.is_dead());
+                assert!(!child.entry.is_evicted());
+                assert!(!sub.entry.is_dead());
+                assert!(!sub.entry.is_evicted());
+                assert!(hook.events.lock().is_empty());
+                let mut sink = NoopDirentSink::default();
+                child_file
+                    .readdir(&current_task, &mut sink)
+                    .expect("readdir on moved open dir should succeed");
+            }
         })
         .await;
     }

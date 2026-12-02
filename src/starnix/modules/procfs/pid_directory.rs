@@ -22,10 +22,11 @@ use starnix_core::vfs::{
     CallbackSymlinkNode, CheckAccessReason, CloseFreeSafe, DirEntry, DirEntryOps,
     DirectoryEntryType, DirentSink, FdFlags, FdNumber, FileHandle, FileObject, FileOps,
     FileSystemHandle, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString,
-    MountNamespaceFile, Namespace, ProcMountinfoFile, ProcMountsFile, SeekTarget, StatxFlags,
-    SymlinkTarget, default_seek, emit_dotdot, fileops_impl_directory, fileops_impl_noop_sync,
-    fileops_impl_seekable, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
-    fs_node_impl_dir_readonly_ops, fs_node_impl_not_dir, fs_node_impl_symlink,
+    MountNamespaceFile, Namespace, ProcMountinfoFile, ProcMountsFile, RevalidateResult, SeekTarget,
+    StatxFlags, SymlinkTarget, default_seek, emit_dotdot, fileops_impl_directory,
+    fileops_impl_noop_sync, fileops_impl_seekable, fileops_impl_unbounded_seek,
+    fs_node_impl_dir_readonly, fs_node_impl_dir_readonly_ops, fs_node_impl_not_dir,
+    fs_node_impl_symlink,
 };
 use starnix_logging::{bug_ref, track_stub};
 use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, LockDepWriteGuard};
@@ -193,12 +194,16 @@ struct TaskDirectoryDirEntryOps {
 }
 
 impl DirEntryOps for TaskDirectoryDirEntryOps {
-    fn revalidate(&self, current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+    fn revalidate(
+        &self,
+        current_task: &CurrentTask,
+        dir_entry: &DirEntry,
+    ) -> Result<RevalidateResult, Errno> {
         let Some(task) = resolve_visible_task(&self.target, current_task, &dir_entry.node)? else {
-            return Ok(false);
+            return Ok(RevalidateResult::Destroy);
         };
         update_task_node_info(&dir_entry.node, &task);
-        Ok(true)
+        Ok(RevalidateResult::Valid)
     }
 }
 
@@ -213,12 +218,16 @@ struct TaskChildDirEntryOps {
 }
 
 impl DirEntryOps for TaskChildDirEntryOps {
-    fn revalidate(&self, _current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+    fn revalidate(
+        &self,
+        _current_task: &CurrentTask,
+        dir_entry: &DirEntry,
+    ) -> Result<RevalidateResult, Errno> {
         let Ok(task) = self.target.get_task() else {
-            return Ok(false);
+            return Ok(RevalidateResult::Destroy);
         };
         update_task_node_info(&dir_entry.node, &task);
-        Ok(true)
+        Ok(RevalidateResult::Valid)
     }
 }
 
@@ -510,9 +519,13 @@ struct FdDirEntryOps {
 }
 
 impl DirEntryOps for FdDirEntryOps {
-    fn revalidate(&self, _current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+    fn revalidate(
+        &self,
+        _current_task: &CurrentTask,
+        dir_entry: &DirEntry,
+    ) -> Result<RevalidateResult, Errno> {
         let Some((task, fd, file)) = resolve_open_fd_entry(&self.target, dir_entry) else {
-            return Ok(false);
+            return Ok(RevalidateResult::Destroy);
         };
         let need_update = {
             let creds = task.real_creds().euid_as_fscred();
@@ -521,10 +534,10 @@ impl DirEntryOps for FdDirEntryOps {
             info.uid != creds.uid || info.gid != creds.gid || info.mode != mode
         };
         if !need_update {
-            return Ok(true);
+            return Ok(RevalidateResult::Valid);
         }
         let Ok(running_state) = task.running_state() else {
-            return Ok(false);
+            return Ok(RevalidateResult::Destroy);
         };
         let current_file = {
             // Hold `running_state.files` across `update_info` so `unshare(CLONE_FILES)` cannot swap
@@ -543,7 +556,11 @@ impl DirEntryOps for FdDirEntryOps {
                 })
             })
         };
-        Ok(current_file.is_some())
+        if current_file.is_some() {
+            Ok(RevalidateResult::Valid)
+        } else {
+            Ok(RevalidateResult::Destroy)
+        }
     }
 }
 
@@ -949,19 +966,23 @@ struct NsDirEntryOps {
 }
 
 impl DirEntryOps for NsDirEntryOps {
-    fn revalidate(&self, current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+    fn revalidate(
+        &self,
+        current_task: &CurrentTask,
+        dir_entry: &DirEntry,
+    ) -> Result<RevalidateResult, Errno> {
         let Ok(task) = self.target.get_task() else {
-            return Ok(false);
+            return Ok(RevalidateResult::Destroy);
         };
         // Bind outside the `match` scrutinee so `RcuReadScope` is dropped before the arms take
         // locks or drop `Arc<Namespace>`.
         let parsed = parse_ns_entry_name(dir_entry.local_name(&RcuReadScope::new()));
         match parsed {
-            None => Ok(false),
+            None => Ok(RevalidateResult::Destroy),
             Some((_ns_type, None)) => {
                 // Only the links follow the task's owner; `<ns>:[<id>]` entries stay root-owned.
                 update_task_node_info(&dir_entry.node, &task);
-                Ok(true)
+                Ok(RevalidateResult::Valid)
             }
             Some((ns_type, Some(id))) => {
                 // Linux requires ptrace access to read or follow a `/proc/<pid>/ns` link but not
@@ -969,7 +990,11 @@ impl DirEntryOps for NsDirEntryOps {
                 // up its `<ns>:[<id>]` target in this directory, so such entries require the same
                 // access.
                 check_ns_ptrace_access(current_task, &task)?;
-                Ok(ns_type.namespace_id(&task).is_ok_and(|current_id| current_id == id))
+                if ns_type.namespace_id(&task).is_ok_and(|current_id| current_id == id) {
+                    Ok(RevalidateResult::Valid)
+                } else {
+                    Ok(RevalidateResult::Destroy)
+                }
             }
         }
     }
@@ -1071,12 +1096,16 @@ struct FdInfoDirEntryOps {
 }
 
 impl DirEntryOps for FdInfoDirEntryOps {
-    fn revalidate(&self, _current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+    fn revalidate(
+        &self,
+        _current_task: &CurrentTask,
+        dir_entry: &DirEntry,
+    ) -> Result<RevalidateResult, Errno> {
         let Some((task, _fd, _file)) = resolve_open_fd_entry(&self.target, dir_entry) else {
-            return Ok(false);
+            return Ok(RevalidateResult::Destroy);
         };
         update_task_node_info(&dir_entry.node, &task);
-        Ok(true)
+        Ok(RevalidateResult::Valid)
     }
 }
 

@@ -21,8 +21,9 @@ use starnix_core::vfs::pseudo::simple_file::{
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{
     DirEntry, DirEntryOps, DirectoryEntryType, DirentSink, FileObject, FileOps, FileSystemHandle,
-    FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, emit_dotdot, fileops_impl_directory,
-    fileops_impl_noop_sync, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
+    FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, RevalidateResult, emit_dotdot,
+    fileops_impl_directory, fileops_impl_noop_sync, fileops_impl_unbounded_seek,
+    fs_node_impl_dir_readonly,
 };
 use starnix_logging::{bug_ref, log_error, log_warn, track_stub};
 
@@ -161,8 +162,16 @@ struct NetstackDeviceDirEntryOps {
 }
 
 impl DirEntryOps for NetstackDeviceDirEntryOps {
-    fn revalidate(&self, current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
-        Ok(is_netstack_device_valid(current_task, dir_entry, self.interface_id))
+    fn revalidate(
+        &self,
+        current_task: &CurrentTask,
+        dir_entry: &DirEntry,
+    ) -> Result<RevalidateResult, Errno> {
+        if is_netstack_device_valid(current_task, dir_entry, self.interface_id) {
+            Ok(RevalidateResult::Valid)
+        } else {
+            Ok(RevalidateResult::Destroy)
+        }
     }
 }
 
@@ -174,12 +183,16 @@ struct NetstackDeviceChildDirEntryOps {
 }
 
 impl DirEntryOps for NetstackDeviceChildDirEntryOps {
-    fn revalidate(&self, current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+    fn revalidate(
+        &self,
+        current_task: &CurrentTask,
+        dir_entry: &DirEntry,
+    ) -> Result<RevalidateResult, Errno> {
         let Some(parent) = dir_entry.parent() else {
-            return Ok(false);
+            return Ok(RevalidateResult::Destroy);
         };
         if !is_netstack_device_valid(current_task, &parent, self.interface_id) {
-            return Ok(false);
+            return Ok(RevalidateResult::Destroy);
         }
         <Arc<SimpleDirectory> as DirEntryOps>::revalidate(&self.dir, current_task, dir_entry)
     }

@@ -25,9 +25,10 @@ use starnix_core::vfs::{
     DirentSink, FallocMode, FdNumber, FileObject, FileObjectState, FileOps, FileSystem,
     FileSystemHandle, FileSystemOps, FileSystemOptions, FsLockDepType, FsNode, FsNodeAttrFlags,
     FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, NamespaceNode,
-    PeekBufferSegmentsCallback, RenameContext, SeekTarget, StatxFlags, SymlinkTarget, ValueOrSize,
-    WeakFileHandle, XattrOp, default_eof_offset, default_fcntl, default_seek,
-    fileops_impl_nonseekable, fileops_impl_noop_sync, fs_args, fs_node_impl_dir_readonly,
+    PeekBufferSegmentsCallback, RenameContext, RevalidateResult, SeekTarget, StatxFlags,
+    SymlinkTarget, ValueOrSize, WeakFileHandle, XattrOp, default_eof_offset, default_fcntl,
+    default_seek, fileops_impl_nonseekable, fileops_impl_noop_sync, fs_args,
+    fs_node_impl_dir_readonly,
 };
 use starnix_lifecycle::AtomicCounter;
 use starnix_logging::{log_error, log_trace, log_warn, track_stub};
@@ -1333,20 +1334,24 @@ struct FuseDirEntry {
 }
 
 impl DirEntryOps for FuseDirEntry {
-    fn revalidate(&self, current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+    fn revalidate(
+        &self,
+        current_task: &CurrentTask,
+        dir_entry: &DirEntry,
+    ) -> Result<RevalidateResult, Errno> {
         // Relaxed because the attributes valid until atomic is not used to synchronize
         // anything.
         const VALID_UNTIL_ORDERING: Ordering = Ordering::Relaxed;
 
         let now = zx::MonotonicInstant::get();
         if self.valid_until.load(VALID_UNTIL_ORDERING) >= now {
-            return Ok(true);
+            return Ok(RevalidateResult::Valid);
         }
 
         let node = FuseNode::from_node(&dir_entry.node);
         if node.nodeid == FUSE_ROOT_ID_U64 {
             // The root node entry is always valid.
-            return Ok(true);
+            return Ok(RevalidateResult::Valid);
         }
 
         // Perform a lookup on this entry's parent FUSE node to revalidate this
@@ -1376,7 +1381,7 @@ impl DirEntryOps for FuseDirEntry {
             Err(errno) => {
                 if errno == ENOENT {
                     // The entry no longer exists.
-                    return Ok(false);
+                    return Ok(RevalidateResult::Destroy);
                 } else {
                     return Err(errno);
                 };
@@ -1387,7 +1392,7 @@ impl DirEntryOps for FuseDirEntry {
             // A new entry exists with the name. This `DirEntry` is no longer
             // valid. The caller should attempt to restart the path walk at this
             // node.
-            return Ok(false);
+            return Ok(RevalidateResult::Destroy);
         }
 
         validate_fuse_attr(&attr)?;
@@ -1404,7 +1409,7 @@ impl DirEntryOps for FuseDirEntry {
             self.valid_until.store(entry_valid_until, VALID_UNTIL_ORDERING);
         });
 
-        Ok(true)
+        Ok(RevalidateResult::Valid)
     }
 }
 
