@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#![forbid(unsafe_code)]
+
 use crate::reply::Reply;
 
 use chrono::Duration;
@@ -177,12 +179,15 @@ async fn read_and_log_info<T: AsyncRead + Unpin>(interface: &mut T) -> Result<Re
     read_and_log_info_with_timeout(interface, Duration::seconds(DEFAULT_READ_TIMEOUT_SECS)).await
 }
 
+fn clamp_to_std_duration(duration: Duration) -> std::time::Duration {
+    duration.max(Duration::zero()).to_std().expect("converting non-negative chrono Duration to std")
+}
+
 pub async fn read_and_log_info_with_timeout<T: AsyncRead + Unpin>(
     interface: &mut T,
     duration: Duration,
 ) -> Result<Reply, ReadError> {
-    let std_duration = duration.to_std().expect("converting chrono Duration to std");
-    read_with_timeout(interface, &LogInfoListener, std_duration).await
+    read_with_timeout(interface, &LogInfoListener, clamp_to_std_duration(duration)).await
 }
 
 /// Returns true if an I/O error represents a transient USB read timeout during polling.
@@ -356,7 +361,7 @@ pub async fn send_with_timeout<T: AsyncRead + AsyncWrite + Unpin>(
     let bytes = Vec::<u8>::try_from(&cmd)?;
     log::debug!("Fastboot: writing command {cmd:?}: {}", String::from_utf8_lossy(&bytes));
     interface.write_all(&bytes).await?;
-    let std_timeout = timeout.to_std().expect("converting chrono Duration to std");
+    let std_timeout = clamp_to_std_duration(timeout);
     Ok(read_with_timeout(interface, &LogInfoListener, std_timeout).await?)
 }
 
@@ -409,7 +414,7 @@ pub async fn upload_with_read_timeout<
     let _lock = ctx.lock_transfer().await;
     // We are sending "Download" in our "upload" function because we are the
     // host -- from the device's point of view, it is a download
-    let reply = send(ctx.clone(), Command::Download(size), interface).await?;
+    let reply = send_with_timeout(ctx.clone(), Command::Download(size), interface, timeout).await?;
     let Reply::Data(s) = reply else {
         return Err(FastbootError::Upload(UploadError::UnexpectedReply { reply }));
     };
@@ -454,7 +459,7 @@ pub async fn upload_with_read_timeout<
     });
 
     let write_timeout = std::cmp::min(
-        timeout.to_std().unwrap_or(std::time::Duration::from_secs(DEFAULT_WRITE_TIMEOUT_SECS)),
+        clamp_to_std_duration(timeout),
         std::time::Duration::from_secs(DEFAULT_WRITE_TIMEOUT_SECS),
     );
     let mut upload_err = None;
@@ -520,7 +525,7 @@ pub async fn upload_from_reader<T: AsyncRead + AsyncWrite + Unpin, R: Read + ?Si
     timeout: Duration,
 ) -> Result<Reply, FastbootError> {
     let _lock = ctx.lock_transfer().await;
-    let reply = send(ctx.clone(), Command::Download(size), interface).await?;
+    let reply = send_with_timeout(ctx.clone(), Command::Download(size), interface, timeout).await?;
     let Reply::Data(s) = reply else {
         return Err(FastbootError::Upload(UploadError::UnexpectedReply { reply }));
     };
@@ -535,7 +540,7 @@ pub async fn upload_from_reader<T: AsyncRead + AsyncWrite + Unpin, R: Read + ?Si
     log::debug!("fastboot: writing {} bytes", size);
 
     let write_timeout = std::cmp::min(
-        timeout.to_std().unwrap_or(std::time::Duration::from_secs(DEFAULT_WRITE_TIMEOUT_SECS)),
+        clamp_to_std_duration(timeout),
         std::time::Duration::from_secs(DEFAULT_WRITE_TIMEOUT_SECS),
     );
     let mut remaining = size as usize;
@@ -1372,5 +1377,134 @@ mod test {
 
         assert_eq!(reply, Reply::Okay("done".to_string()));
         assert_eq!(written, payload);
+    }
+
+    #[fuchsia::test]
+    async fn test_upload_download_command_honors_caller_timeout_on_stalled_data_reply() {
+        let data = [0u8; 64];
+        let events = Arc::new(Mutex::new(Vec::<UploadEvent>::new()));
+        let listener = PushEventsUploadProgressListener { event_queue: events.clone() };
+        let ctx = FastbootContext::new();
+
+        // Device accepts `download:00000040` write but pends waiting for prior async tasks to
+        // release a download buffer; must honor the caller's 40ms timeout instead of waiting 30s.
+        let mut transport1 = MockWriteStallTransport::new(std::iter::empty(), usize::MAX);
+        let res1 = upload_with_read_timeout(
+            ctx.clone(),
+            64,
+            Cursor::new(data),
+            &mut transport1,
+            &listener,
+            Duration::milliseconds(40),
+        )
+        .on_timeout(std::time::Instant::now() + std::time::Duration::from_secs(5), || {
+            panic!("upload_with_read_timeout ignored caller timeout during Command::Download")
+        })
+        .await;
+        assert!(matches!(res1, Err(FastbootError::Read(ReadError::Timeout))));
+
+        let mut transport2 = MockWriteStallTransport::new(std::iter::empty(), usize::MAX);
+        let mut reader = &data[..];
+        let res2 = upload_from_reader(
+            ctx,
+            64,
+            &mut reader,
+            &mut transport2,
+            &listener,
+            Duration::milliseconds(40),
+        )
+        .on_timeout(std::time::Instant::now() + std::time::Duration::from_secs(5), || {
+            panic!("upload_from_reader ignored caller timeout during Command::Download")
+        })
+        .await;
+        assert!(matches!(res2, Err(FastbootError::Read(ReadError::Timeout))));
+    }
+
+    #[fuchsia::test]
+    async fn test_upload_negative_timeout_clamps_write_timeout_to_zero() {
+        let data = [0u8; 64];
+        let events = Arc::new(Mutex::new(Vec::<UploadEvent>::new()));
+        let listener = PushEventsUploadProgressListener { event_queue: events.clone() };
+        let ctx = FastbootContext::new();
+
+        // Allow the `download:` header write and buffer `DATA`, then stall on payload write.
+        // A negative caller timeout must clamp `write_timeout` to 0s rather than falling back to
+        // DEFAULT_WRITE_TIMEOUT_SECS (30s).
+        let mut transport1 = MockWriteStallTransport::new([b"DATA00000040".to_vec()], 1);
+        let res1 = upload_with_read_timeout(
+            ctx.clone(),
+            64,
+            Cursor::new(data),
+            &mut transport1,
+            &listener,
+            Duration::seconds(-5),
+        )
+        .on_timeout(std::time::Instant::now() + std::time::Duration::from_secs(5), || {
+            panic!("upload_with_read_timeout fell back to 30s on negative timeout")
+        })
+        .await;
+        assert!(matches!(
+            res1,
+            Err(FastbootError::Upload(UploadError::CouldNotWriteToInterface(ref e)))
+                if e.kind() == std::io::ErrorKind::TimedOut
+        ));
+
+        let mut transport2 = MockWriteStallTransport::new([b"DATA00000040".to_vec()], 1);
+        let mut reader = &data[..];
+        let res2 = upload_from_reader(
+            ctx,
+            64,
+            &mut reader,
+            &mut transport2,
+            &listener,
+            Duration::seconds(-5),
+        )
+        .on_timeout(std::time::Instant::now() + std::time::Duration::from_secs(5), || {
+            panic!("upload_from_reader fell back to 30s on negative timeout")
+        })
+        .await;
+        assert!(matches!(
+            res2,
+            Err(FastbootError::Upload(UploadError::CouldNotWriteToInterface(ref e)))
+                if e.kind() == std::io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[fuchsia::test]
+    async fn test_upload_download_command_retries_usb_polling_timeouts_before_data_reply() {
+        let data = [0x5au8; 64];
+        let events = Arc::new(Mutex::new(Vec::<UploadEvent>::new()));
+        let listener = PushEventsUploadProgressListener { event_queue: events.clone() };
+        let ctx = FastbootContext::new();
+
+        let make_transport = || {
+            MockRawTransport::new([
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "usb poll tick 1")),
+                Ok(b"INFODraining async storage task".to_vec()),
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "usb poll tick 2")),
+                Ok(b"DATA00000040".to_vec()),
+                Ok(b"OKAYDone".to_vec()),
+            ])
+        };
+
+        let mut t1 = make_transport();
+        let r1 = upload_with_read_timeout(
+            ctx.clone(),
+            64,
+            Cursor::new(data),
+            &mut t1,
+            &listener,
+            Duration::seconds(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1, Reply::Okay("Done".to_string()));
+
+        let mut t2 = make_transport();
+        let mut reader = &data[..];
+        let r2 = upload_from_reader(ctx, 64, &mut reader, &mut t2, &listener, Duration::seconds(5))
+            .await
+            .unwrap();
+        assert_eq!(r2, Reply::Okay("Done".to_string()));
     }
 }
