@@ -1521,7 +1521,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3122435773 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-g12a-saradc" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,meson-g12a-saradc" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1538,7 +1537,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1411392393 }
         property { fuchsia.COMPATIBLE = "fuchsia,adc-buttons" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "fuchsia,adc-buttons" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1549,7 +1547,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.adc.Service" }
-        property { fuchsia.hardware.adc.Service = "fuchsia.hardware.adc.Service.ZirconTransport" }
         property { fuchsia.NAME = "adc-2" }
       }
     }
@@ -1566,7 +1563,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1329828876 }
         property { fuchsia.COMPATIBLE = "arm,mali-gpu" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "arm,mali-gpu" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1576,7 +1572,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpu.mali.Service" }
-        property { fuchsia.hardware.gpu.mali.Service = "fuchsia.hardware.gpu.mali.Service.DriverTransport" }
         property { fuchsia.NAME = "mali" }
       }
     }
@@ -1593,7 +1588,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 530743963 }
         property { fuchsia.COMPATIBLE = "amlogic,audio-controller" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,audio-controller" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1613,7 +1607,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
-        property { fuchsia.hardware.clock.Service = "fuchsia.hardware.clock.Service.ZirconTransport" }
         property { fuchsia.NAME = "clock-gate" }
       }
     }
@@ -1624,7 +1617,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
-        property { fuchsia.hardware.clock.Service = "fuchsia.hardware.clock.Service.ZirconTransport" }
         property { fuchsia.NAME = "clock-pll" }
       }
     }
@@ -1635,7 +1627,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "gpio-tdm-a-sclk" }
       }
     }
@@ -1646,7 +1637,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "gpio-tdm-b-sclk" }
       }
     }
@@ -1657,7 +1647,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -1674,7 +1663,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 4058353671 }
         property { fuchsia.COMPATIBLE = "amlogic,bt-uart" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,bt-uart" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1685,7 +1673,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -1711,7 +1698,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1967393931 }
         property { fuchsia.COMPATIBLE = "amlogic,canvas" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,canvas" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1728,7 +1714,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3650398947 }
         property { fuchsia.COMPATIBLE = "amlogic,g12b-clk" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,g12b-clk" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1745,7 +1730,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 428967849 }
         property { fuchsia.COMPATIBLE = "amlogic,cpu" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,cpu" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1756,7 +1740,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
-        property { fuchsia.hardware.clock.Service = "fuchsia.hardware.clock.Service.ZirconTransport" }
         property { fuchsia.NAME = "sys-cpu-div16" }
       }
     }
@@ -1767,7 +1750,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
-        property { fuchsia.hardware.clock.Service = "fuchsia.hardware.clock.Service.ZirconTransport" }
         property { fuchsia.NAME = "sys-cpu-big-clk" }
       }
     }
@@ -1778,7 +1760,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
-        property { fuchsia.hardware.clock.Service = "fuchsia.hardware.clock.Service.ZirconTransport" }
         property { fuchsia.NAME = "sys-cpub-div16" }
       }
     }
@@ -1789,7 +1770,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
-        property { fuchsia.hardware.clock.Service = "fuchsia.hardware.clock.Service.ZirconTransport" }
         property { fuchsia.NAME = "sys-cpu-little-clk" }
       }
     }
@@ -1800,7 +1780,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
-        property { fuchsia.hardware.clock.Service = "fuchsia.hardware.clock.Service.ZirconTransport" }
         property { fuchsia.NAME = "sys-pll-div16" }
       }
     }
@@ -1811,7 +1790,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
-        property { fuchsia.hardware.clock.Service = "fuchsia.hardware.clock.Service.ZirconTransport" }
         property { fuchsia.NAME = "sys-pllb-div16" }
       }
     }
@@ -1822,7 +1800,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.power.Service" }
-        property { fuchsia.hardware.power.Service = "fuchsia.hardware.power.Service.ZirconTransport" }
         property { fuchsia.NAME = "power-01" }
       }
     }
@@ -1833,7 +1810,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.power.Service" }
-        property { fuchsia.hardware.power.Service = "fuchsia.hardware.power.Service.ZirconTransport" }
         property { fuchsia.NAME = "power-02" }
       }
     }
@@ -1850,7 +1826,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3982401893 }
         property { fuchsia.COMPATIBLE = "amlogic,display" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,display" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1861,7 +1836,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.amlogiccanvas.Service" }
-        property { fuchsia.hardware.amlogiccanvas.Service = "fuchsia.hardware.amlogiccanvas.Service.ZirconTransport" }
         property { fuchsia.NAME = "canvas" }
       }
     }
@@ -1872,7 +1846,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "gpio-lcd-reset" }
       }
     }
@@ -1883,7 +1856,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "gpio-hdmi-hotplug-detect" }
       }
     }
@@ -1900,7 +1872,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1508159440 }
         property { fuchsia.COMPATIBLE = "fuchsia,dummy-dt-root" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "fuchsia,dummy-dt-root" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1917,7 +1888,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3031464799 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-g12a-dwmac" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,meson-g12a-dwmac" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1928,7 +1898,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.ethernet.board.Service" }
-        property { fuchsia.hardware.ethernet.board.Service = "fuchsia.hardware.ethernet.board.Service.ZirconTransport" }
         property { fuchsia.NAME = "eth-board" }
       }
     }
@@ -1945,7 +1914,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 998300204 }
         property { fuchsia.COMPATIBLE = "amlogic,ethernet-phy" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,ethernet-phy" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -1956,7 +1924,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "gpio-int" }
       }
     }
@@ -1967,7 +1934,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -1981,7 +1947,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "gpio-int" }
       }
     }
@@ -1992,7 +1957,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.i2c.Service" }
-        property { fuchsia.hardware.i2c.Service = "fuchsia.hardware.i2c.Service.ZirconTransport" }
         property { fuchsia.NAME = "i2c" }
       }
     }
@@ -2009,7 +1973,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3425963318 }
         property { fuchsia.COMPATIBLE = "fuchsia,gpio-buttons" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "fuchsia,gpio-buttons" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2020,7 +1983,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "power" }
       }
     }
@@ -2031,7 +1993,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -2048,7 +2009,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 2164391206 }
         property { fuchsia.COMPATIBLE = "ti,tca6408a" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "ti,tca6408a" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2059,7 +2019,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.i2c.Service" }
-        property { fuchsia.hardware.i2c.Service = "fuchsia.hardware.i2c.Service.ZirconTransport" }
         property { fuchsia.NAME = "i2c" }
       }
     }
@@ -2076,7 +2035,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1517285659 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-g12a-gpio" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,meson-g12a-gpio" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2093,7 +2051,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 584700629 }
         property { fuchsia.COMPATIBLE = "amlogic,gpu" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,gpu" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2104,7 +2061,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.registers.Service" }
-        property { fuchsia.hardware.registers.Service = "fuchsia.hardware.registers.Service.ZirconTransport" }
         property { fuchsia.NAME = "register-reset" }
       }
     }
@@ -2121,7 +2077,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 538226353 }
         property { fuchsia.COMPATIBLE = "amlogic,hrtimer" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,hrtimer" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2138,7 +2093,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3222665378 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-axg-i2c" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,meson-axg-i2c" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2149,7 +2103,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -2166,7 +2119,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 711041103 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-axg-i2c" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,meson-axg-i2c" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2177,7 +2129,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -2194,7 +2145,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 574219092 }
         property { fuchsia.COMPATIBLE = "arm,gic-400" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "arm,gic-400" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2211,7 +2161,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 980323565 }
         property { fuchsia.COMPATIBLE = "khadas,vim3-mcu" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "khadas,vim3-mcu" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2222,7 +2171,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.i2c.Service" }
-        property { fuchsia.hardware.i2c.Service = "fuchsia.hardware.i2c.Service.ZirconTransport" }
         property { fuchsia.NAME = "i2c" }
       }
     }
@@ -2239,7 +2187,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 4036268533 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-axg-mmc" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,meson-axg-mmc" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2250,7 +2197,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "gpio-reset" }
       }
     }
@@ -2261,7 +2207,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -2287,7 +2232,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 920542163 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-axg-mmc" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,meson-axg-mmc" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2298,7 +2242,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -2315,7 +2258,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 276954513 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-axg-mmc" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,meson-axg-mmc" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2326,7 +2268,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
-        property { fuchsia.hardware.clock.Service = "fuchsia.hardware.clock.Service.ZirconTransport" }
         property { fuchsia.NAME = "clock-gate" }
       }
     }
@@ -2337,7 +2278,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "gpio-reset" }
       }
     }
@@ -2348,7 +2288,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -2365,7 +2304,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 271341874 }
         property { fuchsia.COMPATIBLE = "amlogic,nna" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,nna" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2376,7 +2314,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.registers.Service" }
-        property { fuchsia.hardware.registers.Service = "fuchsia.hardware.registers.Service.ZirconTransport" }
         property { fuchsia.NAME = "register-reset" }
       }
     }
@@ -2390,7 +2327,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "gpio-header-pin-37" }
       }
     }
@@ -2407,7 +2343,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3931309397 }
         property { fuchsia.COMPATIBLE = "amlogic,power" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,power" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2418,7 +2353,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.vreg.Service" }
-        property { fuchsia.hardware.vreg.Service = "fuchsia.hardware.vreg.Service.ZirconTransport" }
         property { fuchsia.NAME = "vreg-pwm-big" }
       }
     }
@@ -2429,7 +2363,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.vreg.Service" }
-        property { fuchsia.hardware.vreg.Service = "fuchsia.hardware.vreg.Service.ZirconTransport" }
         property { fuchsia.NAME = "vreg-pwm-little" }
       }
     }
@@ -2446,7 +2379,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1629126523 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-g12a-ee-pwm" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,meson-g12a-ee-pwm" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2460,7 +2392,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "gpio-bt" }
       }
     }
@@ -2471,7 +2402,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -2482,7 +2412,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pwm.Service" }
-        property { fuchsia.hardware.pwm.Service = "fuchsia.hardware.pwm.Service.ZirconTransport" }
         property { fuchsia.NAME = "pwm" }
       }
     }
@@ -2499,7 +2428,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 464954313 }
         property { fuchsia.COMPATIBLE = "amlogic,pwm-regulator" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,pwm-regulator" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2510,7 +2438,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -2521,7 +2448,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pwm.Service" }
-        property { fuchsia.hardware.pwm.Service = "fuchsia.hardware.pwm.Service.ZirconTransport" }
         property { fuchsia.NAME = "pwm" }
       }
     }
@@ -2538,7 +2464,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 2753552672 }
         property { fuchsia.COMPATIBLE = "amlogic,pwm-regulator" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,pwm-regulator" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2549,7 +2474,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -2560,7 +2484,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pwm.Service" }
-        property { fuchsia.hardware.pwm.Service = "fuchsia.hardware.pwm.Service.ZirconTransport" }
         property { fuchsia.NAME = "pwm" }
       }
     }
@@ -2577,7 +2500,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 2925574243 }
         property { fuchsia.COMPATIBLE = "fuchsia,registers" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "fuchsia,registers" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2594,7 +2516,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 152906853 }
         property { fuchsia.COMPATIBLE = "nxp,pcf8563" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "nxp,pcf8563" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2605,7 +2526,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.i2c.Service" }
-        property { fuchsia.hardware.i2c.Service = "fuchsia.hardware.i2c.Service.ZirconTransport" }
         property { fuchsia.NAME = "i2c" }
       }
     }
@@ -2622,7 +2542,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 2968375139 }
         property { fuchsia.COMPATIBLE = "generic,suspend" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "generic,suspend" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2639,7 +2558,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1768249302 }
         property { fuchsia.COMPATIBLE = "amlogic,g12a-thermal" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,g12a-thermal" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2665,7 +2583,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1780179219 }
         property { fuchsia.COMPATIBLE = "amlogic,g12a-thermal" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,g12a-thermal" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2691,7 +2608,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 582249092 }
         property { fuchsia.COMPATIBLE = "snps,dwc2" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "snps,dwc2" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2702,7 +2618,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.usb.phy.Service" }
-        property { fuchsia.hardware.usb.phy.Service = "fuchsia.hardware.usb.phy.Service.ZirconTransport" }
         property { fuchsia.NAME = "dwc2-phy" }
       }
     }
@@ -2719,7 +2634,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 648552861 }
         property { fuchsia.COMPATIBLE = "generic-xhci" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "generic-xhci" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2730,7 +2644,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.usb.phy.Service" }
-        property { fuchsia.hardware.usb.phy.Service = "fuchsia.hardware.usb.phy.Service.ZirconTransport" }
         property { fuchsia.NAME = "xhci" }
       }
     }
@@ -2747,7 +2660,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 735095942 }
         property { fuchsia.COMPATIBLE = "amlogic,g12b-usb-phy" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,g12b-usb-phy" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2767,7 +2679,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.pin.PinStatesService" }
-        property { fuchsia.hardware.pin.PinStatesService = "fuchsia.hardware.pin.PinStatesService.ZirconTransport" }
         property { fuchsia.NAME = "pin-states-0" }
       }
     }
@@ -2778,7 +2689,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.registers.Service" }
-        property { fuchsia.hardware.registers.Service = "fuchsia.hardware.registers.Service.ZirconTransport" }
         property { fuchsia.NAME = "register-reset" }
       }
     }
@@ -2795,7 +2705,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1598718096 }
         property { fuchsia.COMPATIBLE = "amlogic,g12b-vdec" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "amlogic,g12b-vdec" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2806,7 +2715,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.amlogiccanvas.Service" }
-        property { fuchsia.hardware.amlogiccanvas.Service = "fuchsia.hardware.amlogiccanvas.Service.ZirconTransport" }
         property { fuchsia.NAME = "canvas" }
       }
     }
@@ -2817,7 +2725,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
-        property { fuchsia.hardware.clock.Service = "fuchsia.hardware.clock.Service.ZirconTransport" }
         property { fuchsia.NAME = "clock-dos" }
       }
     }
@@ -2828,7 +2735,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
-        property { fuchsia.hardware.clock.Service = "fuchsia.hardware.clock.Service.ZirconTransport" }
         property { fuchsia.NAME = "clock-dos-vdec" }
       }
     }
@@ -2845,7 +2751,6 @@ composite_node_specs {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 120087624 }
         property { fuchsia.COMPATIBLE = "broadcom,bcm4359" }
-        property { fuchsia.devicetree.FIRST_COMPATIBLE = "broadcom,bcm4359" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -2856,7 +2761,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.gpio.Service" }
-        property { fuchsia.hardware.gpio.Service = "fuchsia.hardware.gpio.Service.ZirconTransport" }
         property { fuchsia.NAME = "gpio-oob" }
       }
     }
@@ -2867,7 +2771,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.sdio.Service" }
-        property { fuchsia.hardware.sdio.Service = "fuchsia.hardware.sdio.Service.ZirconTransport" }
         property { fuchsia.BIND_SDIO_FUNCTION = 1 }
         property { fuchsia.NAME = "sdio-function-1" }
       }
@@ -2879,7 +2782,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.sdio.Service" }
-        property { fuchsia.hardware.sdio.Service = "fuchsia.hardware.sdio.Service.ZirconTransport" }
         property { fuchsia.BIND_SDIO_FUNCTION = 2 }
         property { fuchsia.NAME = "sdio-function-2" }
       }

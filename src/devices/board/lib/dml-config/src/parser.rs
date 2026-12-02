@@ -443,29 +443,13 @@ pub fn generate_parent_spec_generic(
         .unwrap_or(&DEFAULT_ID_SERVICE_BIND_CONFIG);
 
     match service_config.transport {
-        TransportType::Zircon => {
+        TransportType::Zircon | TransportType::Driver => {
             add_rule_and_property(
                 &mut bind_rules,
                 &mut properties,
                 "fuchsia.Service",
                 property_string(service_name),
             );
-            properties.push(make_property2(
-                service_name,
-                property_string(&format!("{service_name}.ZirconTransport")),
-            ));
-        }
-        TransportType::Driver => {
-            add_rule_and_property(
-                &mut bind_rules,
-                &mut properties,
-                "fuchsia.Service",
-                property_string(service_name),
-            );
-            properties.push(make_property2(
-                service_name,
-                property_string(&format!("{service_name}.DriverTransport")),
-            ));
         }
         TransportType::None => {}
     }
@@ -842,10 +826,6 @@ pub fn prepare_dml_devices(
                     ),
                     make_property2("fuchsia.COMPATIBLE", property_string(compatible)),
                     make_property2(
-                        "fuchsia.devicetree.FIRST_COMPATIBLE",
-                        property_string(compatible),
-                    ),
-                    make_property2(
                         "fuchsia.Service",
                         property_string("fuchsia.hardware.platform.device.Service"),
                     ),
@@ -1101,6 +1081,70 @@ mod tests {
         assert!(parent.properties.iter().any(|p| p.key == "fuchsia.BIND_PCI_DID"
             && p.value == fdf_framework::NodePropertyValue::IntValue(0x7212)));
         assert!(!parent.properties.iter().any(|p| p.key == "fuchsia.BIND_PCI_TOPO"));
+    }
+
+    #[test]
+    fn test_omits_legacy_transport_and_first_compatible() {
+        let parser_config = DmlParserConfig {
+            service_configs: phf::phf_map! {
+                "acme.zircon.Service" => ServiceBindConfig {
+                    transport: TransportType::Zircon,
+                    ..DEFAULT_SERVICE_BIND_CONFIG
+                },
+                "acme.driver.Service" => ServiceBindConfig {
+                    transport: TransportType::Driver,
+                    ..DEFAULT_SERVICE_BIND_CONFIG
+                },
+            },
+        };
+
+        for service in ["acme.zircon.Service", "acme.driver.Service"] {
+            let res = ResourceEntry {
+                name: Some("svc".to_string()),
+                node: Some("dev".to_string()),
+                constraint: Some(fdr::Dictionary::default()),
+                ..Default::default()
+            };
+            let agg = AggregateEntry {
+                provider: Some("prov".to_string()),
+                service: Some(service.to_string()),
+                resources: Some(vec![res.clone()]),
+                ..Default::default()
+            };
+            let (parent, _) = generate_parent_spec_generic(&agg, &res, None, &parser_config)
+                .expect("should succeed")
+                .expect("should return parent spec");
+            assert!(parent.bind_rules.iter().any(|r| {
+                r.key == "fuchsia.Service" && r.values == vec![property_string(service)]
+            }));
+            assert!(
+                parent
+                    .properties
+                    .iter()
+                    .any(|p| { p.key == "fuchsia.Service" && p.value == property_string(service) })
+            );
+            assert!(!parent.properties.iter().any(|p| p.key == service));
+        }
+
+        let config = BoardConfig {
+            devices: Some(vec![crate::Device {
+                name: Some("dev".to_string()),
+                compatible: Some("acme,dev".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let prepared = prepare_dml_devices(&config, &DEFAULT_DML_PARSER_CONFIG, None, None, &[])
+            .expect("should succeed");
+        let parents = prepared[0].1.as_ref().unwrap().parents2.as_ref().unwrap();
+        assert!(
+            parents[0].properties.iter().any(|p| {
+                p.key == "fuchsia.COMPATIBLE" && p.value == property_string("acme,dev")
+            })
+        );
+        assert!(
+            !parents[0].properties.iter().any(|p| p.key == "fuchsia.devicetree.FIRST_COMPATIBLE")
+        );
     }
 
     #[test]

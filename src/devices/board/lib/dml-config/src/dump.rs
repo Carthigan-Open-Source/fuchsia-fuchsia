@@ -716,7 +716,6 @@ composite_node_specs {{
         property {{ fuchsia.BIND_PROTOCOL = PDEV (85) }}
         property {{ fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = {expected_id} }}
         property {{ fuchsia.COMPATIBLE = \"google,Steppe-uart\" }}
-        property {{ fuchsia.devicetree.FIRST_COMPATIBLE = \"google,Steppe-uart\" }}
         property {{ fuchsia.Service = \"fuchsia.hardware.platform.device.Service\" }}
       }}
     }}
