@@ -6,7 +6,7 @@ import("//build/components.gni")
 import("//build/rust/rustc_test.gni")
 
 # TODO(https://fxbug.dev/571945302): Migrate the unit tests to Bazel once
-# //src/devices/bind/fuchsia.sysmem.heap and
+# //src/sysmem/bind/fuchsia.sysmem.heap and
 # //src/media/stream_processors/test:stream_processor_test_lib are in Bazel.
 rustc_test("fuchsia-audio-codec_test") {
   edition = "2024"
@@ -18,7 +18,6 @@ rustc_test("fuchsia-audio-codec_test") {
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
     "//sdk/rust/zx",
     "//src/connectivity/bluetooth/lib/async-helpers:async-test-helpers",
-    "//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
@@ -28,6 +27,7 @@ rustc_test("fuchsia-audio-codec_test") {
     "//src/lib/testing/fixture",
     "//src/media/stream_processors/fuchsia-stream-processors",
     "//src/media/stream_processors/test:stream_processor_test_lib",
+    "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:byteorder",
     "//third_party/rust_crates:futures",

@@ -41,11 +41,11 @@ fx_cc_library(
         ":one_shot_event",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/syslog/cpp",
-        # GN `bind_library()` generates `:fuchsia.amlogic.platform.sysmem.heap_cpp`, while Bazel uses `_cc`.
-        "//src/devices/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cc",  # @bazel2gn:path_overwrite://src/devices/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp
-        # GN `bind_library()` generates `:fuchsia.sysmem.heap_cpp`, while Bazel uses `_cc`.
-        "//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cc",  # @bazel2gn:path_overwrite://src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp
         "//src/lib/fsl",
+        # GN `bind_library()` generates `:fuchsia.amlogic.platform.sysmem.heap_cpp`, while Bazel uses `_cc`.
+        "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cc",  # @bazel2gn:path_overwrite://src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp
+        # GN `bind_library()` generates `:fuchsia.sysmem.heap_cpp`, while Bazel uses `_cc`.
+        "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cc",  # @bazel2gn:path_overwrite://src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp
     ],
     includes = ["include"],
     public_configs = [":media_test_include_config"],

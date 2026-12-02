@@ -8,7 +8,7 @@ package(default_applicable_licenses = ["//:license"])
 
 # TODO(https://fxbug.dev/576688557): Migrate `fuchsia-framebuffer_test` and
 # `fuchsia-framebuffer-tests` from BUILD.gn once a Bazel rule is available for
-# `//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust` (generated
+# `//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust` (generated
 # by GN's `_bind_library_rust` template in `//build/bind/bind.gni`).
 rustc_library(
     name = "fuchsia-framebuffer",

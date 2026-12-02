@@ -43,8 +43,8 @@ if (is_fuchsia) {
       "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
       "//sdk/lib/fit",
       "//sdk/lib/memory_barriers",
-      "//src/devices/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
-      "//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",
+      "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
+      "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/sysmem-version",
     ]

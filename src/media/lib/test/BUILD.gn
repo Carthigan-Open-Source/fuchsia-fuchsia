@@ -65,9 +65,9 @@ if (is_fuchsia) {
       ":one_shot_event",
       "//sdk/lib/async:async-cpp",
       "//sdk/lib/syslog/cpp",
-      "//src/devices/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
-      "//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",
       "//src/lib/fsl",
+      "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
+      "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",
     ]
     public_configs = [ ":media_test_include_config" ]
     visibility = [
