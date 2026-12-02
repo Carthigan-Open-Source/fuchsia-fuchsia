@@ -11,6 +11,7 @@ import struct
 import tempfile
 import typing as T
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +20,7 @@ from build.bazel.scripts import (
     bazel_action_impl,
     bazel_action_utils,
     bazel_build_events,
+    bazel_ninja_delayed_actions,
     build_utils,
 )
 from build.bazel.scripts.bazel_action_utils import (
@@ -26,14 +28,17 @@ from build.bazel.scripts.bazel_action_utils import (
 )
 from build.bazel.scripts.bazel_ninja_delayed_actions import (
     DelayedAction,
+    DelayedActionsRequest,
     DelayedActionsResponse,
     DelayedActionStatus,
     TargetWithPlatform,
+    _execute_delayed_actions,
     _format_bazel_action_error,
     compute_debug_symbols_by_owner,
     compute_per_action_statuses,
     compute_sources_by_owner,
     find_failed_action_ids,
+    main,
     read_extra_bazel_targets,
     record_parent_action_ids_file,
     should_update_stamp,
@@ -41,6 +46,8 @@ from build.bazel.scripts.bazel_ninja_delayed_actions import (
     validate_extra_bazel_targets,
 )
 from build.rbe import rbe_settings
+from build.resultstore import related_invocations as rel_inv
+from build.resultstore import rsclient
 
 _HOST = "//build/bazel/platforms:linux_x64"
 _FUCHSIA = "//build/bazel/platforms:fuchsia_x64"
@@ -2542,6 +2549,297 @@ class RecordParentActionIdsFileTest(unittest.TestCase):
                 self.assertEqual(path_tmp.read_text(encoding="utf-8"), content)
             finally:
                 path_tmp.unlink(missing_ok=True)
+
+
+class ExecuteDelayedActionsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.fuchsia_dir = Path(self._td.name) / "fuchsia"
+        self.fuchsia_dir.mkdir()
+        (self.fuchsia_dir / ".jiri_manifest").write_text("")
+        build_utils.BazelPaths.write_topdir_config_for_test(
+            self.fuchsia_dir, "gen/build/bazel"
+        )
+        self.build_dir = self.fuchsia_dir / "out/default"
+        self.build_dir.mkdir(parents=True)
+        self.bazel_paths = build_utils.BazelPaths(
+            self.fuchsia_dir, self.build_dir
+        )
+        self.bazel_paths.workspace.mkdir(parents=True)
+        self.global_args = bazel_action_utils.BazelGlobalArguments(
+            quiet=True,
+            sandbox_debug=False,
+            auto_refresh_compdb=False,
+            rust_sysroot=self.fuchsia_dir / "sysroot",
+            package_tool="package-tool",
+        )
+
+    def _make_batch(
+        self,
+        specs: Sequence[tuple[int, str, str]],
+    ) -> tuple[
+        DelayedActionsRequest,
+        dict[str, dict[str, bazel_action_utils.BazelTargetInfo]],
+        dict[TargetWithPlatform, tuple[DelayedAction, Path]],
+    ]:
+        raw_infos = []
+        actions = []
+        for action_id, target, platform in specs:
+            name = target.split(":")[-1]
+            manifest_path = self.build_dir / f"gen/{name}.manifest"
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text("[]")
+
+            out_rel = f"obj/{name}.out"
+            stamp_rel = f"obj/{name}.stamp"
+            depfile_path = self.build_dir / f"gen/{name}.d"
+            depfile_path.parent.mkdir(parents=True, exist_ok=True)
+            (self.build_dir / out_rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.build_dir / out_rel).write_text("built")
+
+            raw_infos.append(
+                {
+                    "bazel_target": target,
+                    "bazel_platform_label": platform,
+                    "bazel_platform_config": "host",
+                    "ninja_depfile": str(depfile_path),
+                    "gn_targets_manifest": str(manifest_path),
+                    "stamp_path": stamp_rel,
+                    "update_rust_project": False,
+                    "type": "file",
+                    "bazel_file": f"bazel-out/{name}",
+                    "ninja_file": out_rel,
+                }
+            )
+            actions.append(
+                DelayedAction(
+                    action_id=action_id,
+                    command=f"cmd {name}",
+                    description=f"BAZEL {target}",
+                    ninja_outputs=[stamp_rel, out_rel],
+                    ninja_depfile=depfile_path,
+                )
+            )
+
+        infos_map = BazelTargetInfosMap(raw_infos)
+        targets_by_platform: dict[
+            str, dict[str, bazel_action_utils.BazelTargetInfo]
+        ] = {}
+        target_request_map: dict[
+            TargetWithPlatform, tuple[DelayedAction, Path]
+        ] = {}
+        for action, info in zip(actions, infos_map.all_infos()):
+            owner = TargetWithPlatform(
+                info.bazel_target, info.bazel_platform_label
+            )
+            target_request_map[owner] = (
+                action,
+                self.build_dir / info.stamp_path,
+            )
+            targets_by_platform.setdefault(info.bazel_platform_label, {})[
+                info.bazel_target
+            ] = info
+
+        return (
+            DelayedActionsRequest(request_id=1, actions=actions),
+            targets_by_platform,
+            target_request_map,
+        )
+
+    @mock.patch.object(
+        bazel_ninja_delayed_actions,
+        "update_gn_targets_symlink",
+        autospec=True,
+    )
+    def test_env_controls_besproxy_parent_action_ids_without_reading_os_environ(
+        self, _mock_symlink: mock.MagicMock
+    ) -> None:
+        request, targets_by_platform, target_request_map = self._make_batch(
+            ((1, "//pkg:host_ok", _HOST),)
+        )
+        observed_extra_envs: list[dict[str, str]] = []
+        observed_file_existed: list[bool] = []
+
+        runner = mock.create_autospec(
+            bazel_action_impl.BazelActionRunner, instance=True
+        )
+
+        def fake_run(
+            *, extra_env: dict[str, str], **kwargs: T.Any
+        ) -> bazel_action_impl.BazelActionResult:
+            observed_extra_envs.append(dict(extra_env))
+            parent_file = rel_inv.ParentLineage.from_environ(
+                extra_env
+            ).parent_action_ids_file
+            observed_file_existed.append(
+                bool(parent_file and Path(parent_file).is_file())
+            )
+            return bazel_action_impl.BazelActionResult(
+                configured_args=[],
+                output_files=[Path("obj/host_ok.out")],
+                source_files={"//pkg:host_ok": ["src/host_ok.cc"]},
+                rust_crates=[],
+                successful_targets={"//pkg:host_ok"},
+            )
+
+        runner.run.side_effect = fake_run
+
+        # Ambient os.environ has besproxy enabled, but explicit env={} disables it.
+        with mock.patch.dict(
+            os.environ,
+            {rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY: "1"},
+            clear=False,
+        ):
+            statuses = _execute_delayed_actions(
+                ninja_request=request,
+                targets_by_platform=targets_by_platform,
+                target_request_map=target_request_map,
+                extra_targets_by_owner={},
+                bazel_paths=self.bazel_paths,
+                global_bazel_args=self.global_args,
+                bazel_action_runner=runner,
+                time_profile=build_utils.TimeProfile(),
+                env={},
+            )
+
+        self.assertEqual(
+            statuses, [DelayedActionStatus(action_id=1, status=0, output="")]
+        )
+        self.assertEqual(observed_extra_envs[0], {})
+        self.assertFalse(observed_file_existed[0])
+
+        # Explicit env enables besproxy even when ambient os.environ does not.
+        logdir = self.build_dir / "besproxy_logs"
+        with mock.patch.dict(
+            os.environ,
+            {rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY: "0"},
+            clear=False,
+        ):
+            statuses = _execute_delayed_actions(
+                ninja_request=request,
+                targets_by_platform=targets_by_platform,
+                target_request_map=target_request_map,
+                extra_targets_by_owner={},
+                bazel_paths=self.bazel_paths,
+                global_bazel_args=self.global_args,
+                bazel_action_runner=runner,
+                time_profile=build_utils.TimeProfile(),
+                env={
+                    rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY: "1",
+                    "FX_BUILD_LOGDIR": str(logdir),
+                },
+            )
+
+        self.assertEqual(
+            statuses, [DelayedActionStatus(action_id=1, status=0, output="")]
+        )
+        parent_file_str = rel_inv.ParentLineage.from_environ(
+            observed_extra_envs[1]
+        ).parent_action_ids_file
+        self.assertIsNotNone(parent_file_str)
+        assert parent_file_str is not None
+        self.assertTrue(observed_file_existed[1])
+        self.assertEqual(
+            Path(parent_file_str).parent,
+            (logdir / "parent_action_ids").resolve(),
+        )
+        # Cleaned up in finally block after run completes.
+        self.assertFalse(Path(parent_file_str).exists())
+
+    def test_main_writes_v2_response_and_forwards_env(self) -> None:
+        (self.build_dir / "bazel_args").mkdir(parents=True, exist_ok=True)
+        (self.build_dir / "bazel_args/global_args.json").write_text(
+            json.dumps(
+                {
+                    "auto_refresh_compdb": False,
+                    "rust_sysroot": "sysroot",
+                    "package_tool": "package-tool",
+                }
+            )
+        )
+        (self.build_dir / "bazel_target_infos.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "bazel_target": "//pkg:host_ok",
+                        "bazel_platform_label": _HOST,
+                        "bazel_platform_config": "host",
+                        "ninja_depfile": "gen/host_ok.d",
+                        "gn_targets_manifest": "gen/host_ok.manifest",
+                        "stamp_path": "obj/host_ok.stamp",
+                        "update_rust_project": False,
+                        "type": "file",
+                        "bazel_file": "bazel-out/host_ok",
+                        "ninja_file": "obj/host_ok.out",
+                    }
+                ]
+            )
+        )
+        req_path = self.build_dir / "request.json"
+        resp_path = self.build_dir / "response.json"
+        req_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "request_id": 42,
+                    "actions": [
+                        {
+                            "action_id": 1,
+                            "command": "cmd host_ok",
+                            "description": "BAZEL //pkg:host_ok",
+                            "ninja_outputs": [
+                                "obj/host_ok.stamp",
+                                "obj/host_ok.out",
+                            ],
+                            "ninja_depfile": "gen/host_ok.d",
+                        }
+                    ],
+                }
+            )
+        )
+
+        custom_env = {"FX_BUILD_LOGDIR": "/tmp/custom_logs"}
+        expected_statuses = [
+            DelayedActionStatus(action_id=1, status=0, output="")
+        ]
+        with (
+            mock.patch.object(
+                bazel_action_impl, "BazelActionRunner", autospec=True
+            ),
+            mock.patch.object(
+                bazel_ninja_delayed_actions,
+                "_execute_delayed_actions",
+                autospec=True,
+                return_value=expected_statuses,
+            ) as mock_exec,
+        ):
+            rc = main(
+                [
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--build-dir",
+                    str(self.build_dir),
+                    "--delayed-actions-request",
+                    str(req_path),
+                    "--delayed-actions-response",
+                    str(resp_path),
+                ],
+                custom_env,
+            )
+
+        self.assertEqual(rc, 0)
+        mock_exec.assert_called_once()
+        self.assertIs(mock_exec.call_args.kwargs["env"], custom_env)
+        response_json = json.loads(resp_path.read_text())
+        self.assertEqual(
+            response_json,
+            {
+                "version": 2,
+                "request_id": 42,
+                "actions": [{"action_id": 1, "status": 0, "output": ""}],
+            },
+        )
 
 
 if __name__ == "__main__":

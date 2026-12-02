@@ -14,6 +14,7 @@ import sys
 import tempfile
 import typing as T
 import uuid
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 # LINT.IfChange(imports)
@@ -540,7 +541,7 @@ def record_parent_action_ids_file(
         return Path(f.name)
 
 
-def main() -> int:
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     time_profile = build_utils.TimeProfile()
     parser = argparse.ArgumentParser(description=__doc__)
 
@@ -571,7 +572,7 @@ def main() -> int:
         help="Path to a json file to write describing the status of the action.",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     time_profile.start("load_config", "Load the configuration files.")
 
@@ -685,6 +686,43 @@ def main() -> int:
         global_bazel_args,
         query_cache,
     )
+    per_action_statuses = _execute_delayed_actions(
+        ninja_request=ninja_request,
+        targets_by_platform=targets_by_platform,
+        target_request_map=target_request_map,
+        extra_targets_by_owner=extra_targets_by_owner,
+        bazel_paths=bazel_paths,
+        global_bazel_args=global_bazel_args,
+        bazel_action_runner=bazel_action_runner,
+        time_profile=time_profile,
+        env=env,
+    )
+
+    response = DelayedActionsResponse(
+        request_id=ninja_request.request_id,
+        actions=per_action_statuses,
+    )
+    write_file_if_changed(args.delayed_actions_response, response.to_json())
+
+    # Done!  (Don't return the 'rc' from above, that's for the action itself,
+    # here we need to return 0 to tell Ninja that the script exited successfully.)
+    return 0
+
+
+def _execute_delayed_actions(
+    ninja_request: "DelayedActionsRequest",
+    targets_by_platform: Mapping[str, Mapping[str, BazelTargetInfo]],
+    target_request_map: Mapping[
+        TargetWithPlatform, tuple["DelayedAction", Path]
+    ],
+    extra_targets_by_owner: dict[TargetWithPlatform, list[str]],
+    bazel_paths: build_utils.BazelPaths,
+    global_bazel_args: BazelGlobalArguments,
+    bazel_action_runner: bazel_action_impl.BazelActionRunner,
+    time_profile: build_utils.TimeProfile,
+    env: Mapping[str, str],
+) -> list["DelayedActionStatus"]:
+    """Executes all platform batches and computes Protocol v2 per-action statuses."""
     # Track actions completed across all platforms in this batch.
     completed_action_ids: set[int] = set()
     failure_output = ""
@@ -773,7 +811,7 @@ def main() -> int:
             # when besproxy is enabled, and clean up the file once the batch finishes.
             extra_env: dict[str, str] = {}
             parent_actions_file: Path | None = None
-            if os.environ.get(rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY) not in (
+            if env.get(rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY) not in (
                 "0",
                 "",
                 None,
@@ -781,7 +819,7 @@ def main() -> int:
                 parent_actions_file = record_parent_action_ids_file(
                     actions=ninja_request.actions,
                     platform_config=platform_config,
-                    logdir=os.environ.get(_ENV_FX_BUILD_LOGDIR),
+                    logdir=env.get(_ENV_FX_BUILD_LOGDIR),
                 )
                 extra_env = rel_inv.ParentLineage(
                     parent_action_ids_file=str(parent_actions_file.resolve())
@@ -1076,15 +1114,7 @@ def main() -> int:
             for i, action in enumerate(ninja_request.actions)
         ]
 
-    response = DelayedActionsResponse(
-        request_id=ninja_request.request_id,
-        actions=per_action_statuses,
-    )
-    write_file_if_changed(args.delayed_actions_response, response.to_json())
-
-    # Done!  (Don't return the 'rc' from above, that's for the action itself,
-    # here we need to return 0 to tell Ninja that the script exited successfully.)
-    return 0
+    return per_action_statuses
 
 
 def compute_per_action_statuses(
@@ -1286,5 +1316,4 @@ def is_debugging_output(output: str) -> bool:
 
 
 if __name__ == "__main__":
-    rc = main()
-    sys.exit(rc)
+    sys.exit(main(sys.argv[1:], os.environ))
