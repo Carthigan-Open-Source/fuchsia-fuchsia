@@ -316,9 +316,6 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
         let mut primary_bind = BindPrimary {
             node: parent_name,
             compat: None,
-            vid: None,
-            pid: None,
-            did: None,
             instance_id: None,
             protocol,
             service,
@@ -341,9 +338,6 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                 bind_config.composite_name = b.composite_name.clone();
             }
             primary_bind.compat = b.compat;
-            primary_bind.vid = b.vid;
-            primary_bind.pid = b.pid;
-            primary_bind.did = b.did;
             primary_bind.instance_id = b.instance_id;
             primary_bind.pci = b.pci;
             primary_bind.usb = b.usb.clone();
@@ -1651,10 +1645,10 @@ mod tests {
                     bind: {
                         one_of: [
                             {
-                                vid: 1,
-                                one_of: [ { did: 2 }, { match_name: true } ],
+                                id: 1,
+                                one_of: [ { instance_id: 2 }, { match_name: true } ],
                             },
-                            { vid: 3 },
+                            { id: 3 },
                         ],
                     },
                 },

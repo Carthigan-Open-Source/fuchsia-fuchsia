@@ -415,8 +415,13 @@ fn legacy_bind_property(key: &str, scope_has_compat: bool) -> Option<(LintLevel,
         )),
         "fuchsia.BIND_PLATFORM_DEV_VID"
         | "fuchsia.BIND_PLATFORM_DEV_PID"
-        | "fuchsia.BIND_PLATFORM_DEV_DID"
-        | "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID" => {
+        | "fuchsia.BIND_PLATFORM_DEV_DID" => Some((
+            LintLevel::Error,
+            format!(
+                "Legacy platform-device bind property '{key}' is no longer supported; match on 'compat' instead."
+            ),
+        )),
+        "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID" => {
             if scope_has_compat {
                 Some((
                     LintLevel::Error,
@@ -1684,7 +1689,14 @@ impl<'a> Linter<'a> {
             if bind_obj.contains_key(key) {
                 let mut p = bind_path.to_vec();
                 p.push(PathSeg::Key(key.into()));
-                let (level, msg) = if scope_has_compat {
+                let (level, msg) = if key != "instance_id" {
+                    (
+                        LintLevel::Error,
+                        format!(
+                            "Legacy platform-device field '{key}' is no longer supported; match on 'compat' instead."
+                        ),
+                    )
+                } else if scope_has_compat {
                     (
                         LintLevel::Error,
                         format!(
@@ -2620,8 +2632,8 @@ mod tests {
 
     #[test]
     fn test_legacy_vid_pid_did_warning_vs_error_and_bus_exclusions() {
-        // Standalone vid/pid/did/instance_id -> Warning.
-        let warn_dml = r#"{
+        // Removed top-level vid/pid/did -> Error; standalone instance_id -> Warning.
+        let top_level_dml = r#"{
     name: "drv",
     program: {
         bind: {
@@ -2632,12 +2644,13 @@ mod tests {
         },
     },
 }"#;
-        let warn_findings = lint_str("meta/drv.dml", warn_dml);
-        let hits = find_by_rule(&warn_findings, "legacy-vid-pid-did");
+        let top_findings = lint_str("meta/drv.dml", top_level_dml);
+        let hits = find_by_rule(&top_findings, "legacy-vid-pid-did");
         assert_eq!(hits.len(), 4);
-        assert!(hits.iter().all(|f| f.level == LintLevel::Warning));
+        assert_eq!(hits.iter().filter(|f| f.level == LintLevel::Error).count(), 3);
+        assert_eq!(hits.iter().filter(|f| f.level == LintLevel::Warning).count(), 1);
 
-        // Sibling one_of with compat -> Error!
+        // Sibling one_of with compat -> Error for vid/did/instance_id!
         let err_dml = r#"{
     name: "drv",
     program: {
@@ -3526,9 +3539,6 @@ mod tests {
             "fuchsia.BIND_ACPI_ID",
             "fuchsia.BIND_SERIAL_CLASS",
             "fuchsia.test.TEST_CHILD",
-            "fuchsia.BIND_PLATFORM_DEV_VID",
-            "fuchsia.BIND_PLATFORM_DEV_PID",
-            "fuchsia.BIND_PLATFORM_DEV_DID",
             "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID",
         ];
         for key in warning_keys {
@@ -3553,6 +3563,9 @@ mod tests {
             "fuchsia.BIND_PLATFORM_DEV_INTERRUPT_ID",
             "fuchsia.BIND_PCI_REVISION",
             "fuchsia.BIND_USB_INTERFACE_NUMBER",
+            "fuchsia.BIND_PLATFORM_DEV_VID",
+            "fuchsia.BIND_PLATFORM_DEV_PID",
+            "fuchsia.BIND_PLATFORM_DEV_DID",
         ];
         for key in error_keys {
             assert!(

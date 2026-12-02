@@ -324,18 +324,6 @@
                     "type": "string",
                     "description": "Transport mechanism (e.g. 'Zircon', 'Driver', 'Banjo')."
                 },
-                "vid": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "Platform device Vendor ID (fuchsia.BIND_PLATFORM_DEV_VID)."
-                },
-                "pid": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "Platform device Product ID (fuchsia.BIND_PLATFORM_DEV_PID)."
-                },
-                "did": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "Platform device Device ID (fuchsia.BIND_PLATFORM_DEV_DID)."
-                },
                 "instance_id": {
                     "$ref": "#/definitions/RuleValue",
                     "description": "Platform device Instance ID (fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID)."
@@ -411,15 +399,6 @@
                     "description": "Name of the primary parent node."
                 },
                 "compat": {
-                    "$ref": "#/definitions/RuleValue"
-                },
-                "vid": {
-                    "$ref": "#/definitions/RuleValue"
-                },
-                "pid": {
-                    "$ref": "#/definitions/RuleValue"
-                },
-                "did": {
                     "$ref": "#/definitions/RuleValue"
                 },
                 "instance_id": {

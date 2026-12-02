@@ -55,9 +55,6 @@ pub struct SdioBind {
 pub struct BindPrimary {
     pub node: String,
     pub compat: Option<Value>,
-    pub vid: Option<Value>,
-    pub pid: Option<Value>,
-    pub did: Option<Value>,
     pub instance_id: Option<Value>,
     pub protocol: Option<Value>,
     pub service: Option<String>,
@@ -82,9 +79,6 @@ pub struct DmlBind {
     pub service: Option<String>,
     pub banjo: Option<String>,
     pub transport: Option<String>,
-    pub vid: Option<Value>,
-    pub pid: Option<Value>,
-    pub did: Option<Value>,
     pub instance_id: Option<Value>,
     pub compat: Option<Value>,
     pub pci: Option<PciBind>,
@@ -1276,8 +1270,7 @@ mod tests {
     bind: {
       service: "fuchsia.hardware.platform.bus.Service",
       transport: "Driver",
-      vid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_VID.KHADAS",
-      pid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_PID.VIM3"
+      compat: "khadas,vim3"
     }
   },
   include: [

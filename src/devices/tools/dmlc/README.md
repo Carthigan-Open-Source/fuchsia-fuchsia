@@ -142,8 +142,7 @@ Used by board drivers (e.g. `vim3.dml`, `test-board.dml`) to instantiate platfor
     bind: {
       service: "fuchsia.hardware.platform.bus.Service",
       transport: "Driver",
-      vid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_VID.KHADAS",
-      pid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_PID.VIM3"
+      compat: "khadas,vim3"
     }
   },
   include: [
