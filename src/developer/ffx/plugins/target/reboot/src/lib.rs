@@ -11,6 +11,8 @@ use ffx_config::EnvironmentContext;
 use ffx_reboot_args::RebootCommand;
 use ffx_writer::MachineWriter;
 use fho::{Deferred, FfxContext, FfxMain, FfxTool};
+extern crate fidl_fuchsia_developer_ffx_common as fidl_fuchsia_developer_ffx;
+
 use fidl_fuchsia_developer_ffx::TargetRebootState;
 use target_holders::moniker;
 use tokio::sync::mpsc::channel;
