@@ -20,6 +20,7 @@ import types
 from collections.abc import Iterator
 from importlib import resources
 from pathlib import Path
+from typing import Literal
 
 from honeydew import errors
 from honeydew.affordances.usb import usb as usb_affordance
@@ -47,6 +48,17 @@ _COLLECT_ADB_DEVICES_TIMEOUT_SECS: float = 10.0
 # `is_adb_root`).
 _ROOT_CHECK_TIMEOUT_SECS: float = 10.0
 _ROOT_CHECK_RETRY_DELAY_SECS: float = 0.2
+
+# Retry policy for the `adb root` and `adb unroot` commands themselves. adbd
+# acknowledges the request and immediately restarts, which can close the
+# connection before the host reads the reply ("adb: unable to connect for root:
+# closed"). The number of attempts is the `attempts` argument (the instance's
+# default, 3, matches Mobly's `AdbProxy.root()`), and so is the per-attempt
+# timeout. The backoff (2s, then 4s) is shorter than Mobly's 10s so that
+# root/unroot fits common 30s timeouts, while still giving USB time to
+# re-enumerate.
+_ROOT_CMD_ATTEMPT_TIMEOUT_SECS: float = 5.0
+_ROOT_CMD_INITIAL_RETRY_DELAY_SECS: float = 2.0
 
 # Serializes `adb forward` and `adb reverse` calls across all Adb instances in
 # this process. The ADB server has known concurrency issues when it creates or
@@ -1419,6 +1431,118 @@ class Adb(transport.Transport):
         )
         return self._is_root
 
+    def _run_root_or_unroot(
+        self,
+        action: Literal["root", "unroot"],
+        start_time: float,
+        timeout: float | None,
+        attempts: int,
+    ) -> str:
+        """Runs `adb root` or `adb unroot`, then waits for the device.
+
+        The command is retried on the adbd restart race. Each attempt runs with
+        `attempts=1`, so `run()` never calls `_recover_adb_server()`, which
+        would kill the adbd that is restarting. Attempts are capped at
+        _ROOT_CMD_ATTEMPT_TIMEOUT_SECS and retried with exponential backoff,
+        within the caller's remaining timeout. For TCP targets, retries first
+        re-run `adb connect`, since an adbd restart drops the TCP connection.
+
+        Args:
+            action: "root" or "unroot".
+            start_time: The start time (from `time.time()`) of the caller.
+            timeout: The caller's total timeout in seconds, or None.
+            attempts: Maximum number of times to run the command.
+
+        Returns:
+            The stripped output of the command.
+
+        Raises:
+            AdbUnauthorizedError: If the device is unauthorized.
+            AdbCommandError: If every attempt fails, or `wait-for-device` fails.
+            AdbConnectionError: If reconnecting to a TCP target fails.
+            AdbTimeoutError: If every attempt times out, or the timeout expires.
+        """
+        attempts = max(1, attempts)
+        attempt = 1
+        retry_delay = _ROOT_CMD_INITIAL_RETRY_DELAY_SECS
+        while True:
+            attempt_timeout = self._get_remaining_timeout(
+                start_time=start_time, timeout=timeout, operation=action
+            )
+            if (
+                attempt_timeout is None
+                or attempt_timeout > _ROOT_CMD_ATTEMPT_TIMEOUT_SECS
+            ):
+                attempt_timeout = _ROOT_CMD_ATTEMPT_TIMEOUT_SECS
+            try:
+                run_timeout: float | None = attempt_timeout
+                if attempt > 1 and is_tcp_serial(self._serial_number):
+                    # The reconnect and the command share one attempt's budget.
+                    attempt_start_time = time.time()
+                    self._connect_tcp(timeout=attempt_timeout)
+                    run_timeout = self._get_remaining_timeout(
+                        start_time=attempt_start_time,
+                        timeout=attempt_timeout,
+                        operation=action,
+                    )
+                output = self.run(
+                    [action], timeout=run_timeout, attempts=1
+                ).strip()
+                break
+            except adb_errors.AdbUnauthorizedError:
+                raise
+            except (
+                adb_errors.AdbCommandError,
+                adb_errors.AdbConnectionError,
+                adb_errors.AdbTimeoutError,
+            ) as err:
+                if attempt >= attempts:
+                    raise
+                remaining_timeout = self._get_remaining_timeout(
+                    start_time=start_time, timeout=timeout, operation=action
+                )
+                if (
+                    remaining_timeout is not None
+                    and remaining_timeout <= retry_delay
+                ):
+                    # Not enough budget left to retry; keep the original error.
+                    raise
+                _LOGGER.warning(
+                    "`adb %s` failed on %s (attempt %d/%d), retrying in %ss: %s",
+                    action,
+                    self._device_name,
+                    attempt,
+                    attempts,
+                    retry_delay,
+                    err,
+                )
+                time.sleep(retry_delay)
+                retry_delay *= 2
+                attempt += 1
+
+        if is_tcp_serial(self._serial_number):
+            # The adbd restart drops the TCP connection, so re-run
+            # `adb connect`. If it runs before adbd drops the old socket, it
+            # reports "already connected"; the host ADB server then reconnects
+            # on its own once adbd is back.
+            self._connect_tcp(
+                timeout=self._get_remaining_timeout(
+                    start_time=start_time, timeout=timeout, operation=action
+                )
+            )
+        # Wait once with the whole remaining timeout: `wait-for-device` already
+        # blocks until the device is back, and a retry would make `run()` call
+        # `_recover_adb_server()`, which kills the restarting adbd.
+        self.run(
+            ["wait-for-device"],
+            timeout=self._get_remaining_timeout(
+                start_time=start_time, timeout=timeout, operation=action
+            ),
+            attempts=1,
+            log_devices_on_failure=True,
+        )
+        return output
+
     def root(
         self,
         timeout: float | None = None,
@@ -1426,18 +1550,24 @@ class Adb(transport.Transport):
     ) -> None:
         """Restarts ADB daemon on device as the root user.
 
+        The `adb root` command itself is retried up to `attempts` times,
+        because adbd can drop the connection while restarting.
+
         Args:
             timeout: Maximum amount of time in seconds to wait for the command to finish.
-            attempts: Maximum number of attempts to run the command. Defaults to the
-                instance's configured default attempts.
+            attempts: Maximum number of times to run the command. Defaults to
+                the instance's configured default attempts. Neither the command
+                nor `wait-for-device` goes through `run()`'s ADB server
+                recovery, which would kill the restarting adbd.
 
         Raises:
             AdbTimeoutError: If the command times out.
+            AdbUnauthorizedError: If the device is unauthorized for ADB
+                connections.
             AdbCommandError: If the command fails, or adbd is not running as
                 root afterwards (e.g. on a production build).
             AdbConnectionError: If reconnecting to a TCP target fails.
         """
-        attempts = self._attempts if attempts is None else attempts
         _LOGGER.info("Enabling root-privileges on %s.", self._device_name)
         start_time: float = time.time()
         # `adb root` restarts the on-device adbd, which closes its FunctionFS
@@ -1445,38 +1575,19 @@ class Adb(transport.Transport):
         # USB affordance so FFX treats the drop as intentional.
         if self._usb is not None:
             self._usb.before_disconnect()
-        root_output = self.run(
-            ["root"],
-            timeout=timeout / attempts if timeout is not None else None,
-            attempts=attempts,
-        ).strip()
-        remaining_timeout: float | None = self._get_remaining_timeout(
-            start_time=start_time, timeout=timeout, operation="root"
-        )
-        if is_tcp_serial(self._serial_number):
-            # `adb root` restarts the on-device adbd daemon as root, which drops
-            # the active TCP socket connection. Re-run `adb connect` so the host
-            # ADB server reconnects before `wait-for-device`.
-            self._connect_tcp(timeout=remaining_timeout)
-            remaining_timeout = self._get_remaining_timeout(
-                start_time=start_time, timeout=timeout, operation="root"
-            )
-        self.run(
-            ["wait-for-device"],
-            timeout=(
-                remaining_timeout / attempts
-                if remaining_timeout is not None
-                else None
-            ),
-            attempts=attempts,
-            log_devices_on_failure=True,
-        )
-        remaining_timeout = self._get_remaining_timeout(
-            start_time=start_time, timeout=timeout, operation="root"
+        root_output = self._run_root_or_unroot(
+            "root",
+            start_time=start_time,
+            timeout=timeout,
+            attempts=self._attempts if attempts is None else attempts,
         )
         # `adb root` can exit successfully without granting root (e.g. "adbd
         # cannot run as root in production builds"), so check the device.
-        if not self.verify_root(timeout=remaining_timeout):
+        if not self.verify_root(
+            timeout=self._get_remaining_timeout(
+                start_time=start_time, timeout=timeout, operation="root"
+            )
+        ):
             reason = "adbd is still not root although the build is debuggable"
             try:
                 check_timeout = self._get_remaining_timeout(
@@ -1493,6 +1604,9 @@ class Adb(transport.Transport):
                     reason = (
                         "`ro.debuggable` is not 1 (e.g. a production build)"
                     )
+            except adb_errors.AdbUnauthorizedError:
+                # Keep it as is; the `AdbError` clause below would wrap it.
+                raise
             except adb_errors.AdbError as err:
                 reason = f"could not check `ro.debuggable`: {err}"
             raise adb_errors.AdbCommandError(
@@ -1514,17 +1628,24 @@ class Adb(transport.Transport):
     ) -> None:
         """Restarts ADB daemon on device as the shell user.
 
+        The `adb unroot` command itself is retried up to `attempts` times,
+        because adbd can drop the connection while restarting.
+
         Args:
             timeout: Maximum amount of time in seconds to wait for the command to finish.
-            attempts: Maximum number of attempts to run the command. Defaults to the
-                instance's configured default attempts.
+            attempts: Maximum number of times to run the command. Defaults to
+                the instance's configured default attempts. Neither the command
+                nor `wait-for-device` goes through `run()`'s ADB server
+                recovery, which would kill the restarting adbd.
 
         Raises:
             AdbTimeoutError: If the command times out.
-            AdbCommandError: If the command fails.
+            AdbUnauthorizedError: If the device is unauthorized for ADB
+                connections.
+            AdbCommandError: If the command fails, or adbd still runs as root
+                afterwards.
             AdbConnectionError: If reconnecting to a TCP target fails.
         """
-        attempts = self._attempts if attempts is None else attempts
         _LOGGER.info("Disabling root-privileges on %s.", self._device_name)
         start_time: float = time.time()
         # `adb unroot` restarts the on-device adbd, which closes its FunctionFS
@@ -1532,33 +1653,25 @@ class Adb(transport.Transport):
         # USB affordance so FFX treats the drop as intentional.
         if self._usb is not None:
             self._usb.before_disconnect()
-        self.run(
-            ["unroot"],
-            timeout=timeout / attempts if timeout is not None else None,
-            attempts=attempts,
+        unroot_output = self._run_root_or_unroot(
+            "unroot",
+            start_time=start_time,
+            timeout=timeout,
+            attempts=self._attempts if attempts is None else attempts,
         )
-        remaining_timeout: float | None = self._get_remaining_timeout(
-            start_time=start_time, timeout=timeout, operation="unroot"
-        )
-        if is_tcp_serial(self._serial_number):
-            # `adb unroot` restarts the on-device adbd daemon as the shell user,
-            # which drops the active TCP socket connection. Re-run `adb connect`
-            # so the host ADB server reconnects before `wait-for-device`.
-            self._connect_tcp(timeout=remaining_timeout)
-            remaining_timeout = self._get_remaining_timeout(
+        # On builds where adbd always runs as root (e.g. `ro.secure=0`),
+        # `adb unroot` can exit successfully without dropping it.
+        if self.verify_root(
+            timeout=self._get_remaining_timeout(
                 start_time=start_time, timeout=timeout, operation="unroot"
             )
-        self.run(
-            ["wait-for-device"],
-            timeout=(
-                remaining_timeout / attempts
-                if remaining_timeout is not None
-                else None
-            ),
-            attempts=attempts,
-            log_devices_on_failure=True,
-        )
-        self._is_root = False
+        ):
+            raise adb_errors.AdbCommandError(
+                f"`adb unroot` did not make adbd run as the shell user on "
+                f"{self._device_name} (output: {unroot_output!r})"
+            )
+        # Only cleared on success, so a failed unroot() inside `use_adb_root()`
+        # still lets the context manager unroot on exit.
         self._rooted_by_context = False
         # `adb unroot` terminates the running adbd process and spawns a new adbd
         # process as shell (UID 2000) with a new PID; update the cached PID.
