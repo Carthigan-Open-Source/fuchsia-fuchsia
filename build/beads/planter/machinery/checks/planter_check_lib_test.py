@@ -1128,6 +1128,108 @@ rustc_library(
             )
             self.assertIn("shared_new", wt_errors[0]["message"])
 
+    def test_includecode_repoint_and_fence_language_update(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", tmpdir, *args],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            def write(rel: str, content: str) -> None:
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(textwrap.dedent(content))
+
+            git("init", "-q")
+            git("config", "user.email", "test-user")
+            git("config", "user.name", "Test")
+            write(
+                "src/ex/BUILD.gn",
+                """
+                # [START ex_cfg]
+                fuchsia_structured_config("cfg") {}
+                # [END ex_cfg]
+                """,
+            )
+            write(
+                "docs/ex/page.md",
+                """
+                Example:
+
+                ```gn
+                {% includecode gerrit_path="src/ex/BUILD.gn" region_tag="ex_cfg" adjust_indentation="auto" %}
+                ```
+
+                Unrelated snippet:
+
+                ```gn
+                group("other") {}
+                ```
+                """,
+            )
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+
+            write("src/ex/BUILD.gn", "")
+            write(
+                "src/ex/BUILD.bazel",
+                """
+                # [START ex_cfg]
+                fx_structured_config(name = "cfg")
+                # [END ex_cfg]
+                """,
+            )
+            # Paired ```gn -> ```bazel fence around repointed includecode passes.
+            write(
+                "docs/ex/page.md",
+                """
+                Example:
+
+                ```bazel
+                {% includecode gerrit_path="src/ex/BUILD.bazel" region_tag="ex_cfg" adjust_indentation="auto" %}
+                ```
+
+                Unrelated snippet:
+
+                ```gn
+                group("other") {}
+                ```
+                """,
+            )
+            self.assertTrue(
+                pcl.is_includecode_repoint_edit(
+                    tmpdir, "HEAD", "docs/ex/page.md"
+                )
+            )
+
+            # Switching an unrelated ```gn fence not wrapping a repointed block fails.
+            write(
+                "docs/ex/page.md",
+                """
+                Example:
+
+                ```bazel
+                {% includecode gerrit_path="src/ex/BUILD.bazel" region_tag="ex_cfg" adjust_indentation="auto" %}
+                ```
+
+                Unrelated snippet:
+
+                ```bazel
+                group("other") {}
+                ```
+                """,
+            )
+            self.assertFalse(
+                pcl.is_includecode_repoint_edit(
+                    tmpdir, "HEAD", "docs/ex/page.md"
+                )
+            )
+
     def test_strip_non_dep_lists_drops_bazel_test_patterns(self):
         gn = textwrap.dedent(
             """

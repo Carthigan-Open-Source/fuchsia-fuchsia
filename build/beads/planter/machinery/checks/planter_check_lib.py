@@ -1566,9 +1566,11 @@ def blank_comments(text):
 # BUILD.bazel. migration_sanity's includecode_region_tag_removed blocks removing a
 # doc-referenced `# [START x]` / `# [END x]` region from BUILD.gn, so a migration that moves
 # the region into the same directory's BUILD.bazel must repoint the directive in the same
-# CL; build_only_scope and bazel_minimality accept exactly that docs edit and nothing else.
-# Example: examples/components/routing echo packages (cl/1973114).
+# CL; build_only_scope and bazel_minimality accept exactly that docs edit (plus a paired
+# ```gn -> ```bazel fence language update wrapping the repointed block) and nothing else.
+# Example: examples/components/routing echo packages (cl/1973114), structured_config (cl/1980114).
 _INCLUDECODE_LINE_RE = re.compile(r"\{%\s*includecode\b.*%\}")
+_INCLUDECODE_FENCE_RE = re.compile(r"^(\s*```)gn(\s*)$")
 _INCLUDECODE_GERRIT_PATH_RE = re.compile(r'\bgerrit_path\s*=\s*"([^"]+)"')
 _INCLUDECODE_REGION_TAG_RE = re.compile(r'\bregion_tag\s*=\s*"([^"]+)"')
 _BUILD_REGION_MARKER_RE = re.compile(
@@ -1620,6 +1622,12 @@ def _is_valid_includecode_repoint(workdir, change_base, old_line, new_line):
     return tag in _complete_region_tags(_read_worktree_text(workdir, bazel_rel))
 
 
+def _is_valid_includecode_fence_pair(old_line, new_line):
+    """True if old/new only switches a ```gn Markdown code fence to ```bazel."""
+    m = _INCLUDECODE_FENCE_RE.match(old_line)
+    return bool(m and new_line == f"{m.group(1)}bazel{m.group(2)}")
+
+
 def is_includecode_repoint_edit(workdir, change_base, path):
     """True if every changed line of an existing docs/**/*.md file is an allowed repoint."""
     norm = path.strip("/")
@@ -1637,33 +1645,93 @@ def is_includecode_repoint_edit(workdir, change_base, path):
     diff = _git_out(
         workdir, ["diff", "-U0", "--no-renames", change_base, "--", norm]
     )
-    removed, added = [], []
+    removed, added, added_linenos = [], [], []
+    cur_new_line = 0
     for line in diff.splitlines():
         if line.startswith(("+++", "---")):
+            continue
+        if line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
+            cur_new_line = int(m.group(1)) if m else 0
             continue
         if line.startswith("-"):
             removed.append(line[1:])
         elif line.startswith("+"):
             added.append(line[1:])
+            added_linenos.append(cur_new_line)
+            if cur_new_line:
+                cur_new_line += 1
     if not removed or len(removed) != len(added):
         return False
-    if not all(_INCLUDECODE_LINE_RE.search(l) for l in removed + added):
+    # Separate includecode directive lines from optional ```gn -> ```bazel fence lines.
+    old_inc = [l for l in removed if _INCLUDECODE_LINE_RE.search(l)]
+    old_fence = [l for l in removed if not _INCLUDECODE_LINE_RE.search(l)]
+    new_inc = [
+        (l, ln)
+        for l, ln in zip(added, added_linenos)
+        if _INCLUDECODE_LINE_RE.search(l)
+    ]
+    new_fence = [
+        (l, ln)
+        for l, ln in zip(added, added_linenos)
+        if not _INCLUDECODE_LINE_RE.search(l)
+    ]
+    if (
+        not old_inc
+        or len(old_inc) != len(new_inc)
+        or len(old_fence) != len(new_fence)
+    ):
         return False
-    remaining = list(added)
-    for old_line in removed:
+    remaining_inc = list(new_inc)
+    repointed_pairs = set()
+    for old_line in old_inc:
         match = next(
             (
-                n
-                for n in remaining
+                pair
+                for pair in remaining_inc
                 if _is_valid_includecode_repoint(
-                    workdir, change_base, old_line, n
+                    workdir, change_base, old_line, pair[0]
                 )
             ),
             None,
         )
         if match is None:
             return False
-        remaining.remove(match)
+        remaining_inc.remove(match)
+        repointed_pairs.add((match[1], match[0]))
+    if not old_fence:
+        return True
+    # Only allow ```gn -> ```bazel fence updates that directly wrap a repointed includecode.
+    post_text = _read_worktree_text(workdir, norm)
+    post_lines = post_text.splitlines() if post_text is not None else []
+    remaining_fence = list(new_fence)
+    for old_line in old_fence:
+        match = next(
+            (
+                pair
+                for pair in remaining_fence
+                if _is_valid_includecode_fence_pair(old_line, pair[0])
+            ),
+            None,
+        )
+        if match is None:
+            return False
+        _, fence_lineno = match
+        if not fence_lineno:
+            return False
+        next_nonempty = next(
+            (
+                (ln, l)
+                for ln, l in enumerate(
+                    post_lines[fence_lineno:], start=fence_lineno + 1
+                )
+                if l.strip()
+            ),
+            None,
+        )
+        if next_nonempty not in repointed_pairs:
+            return False
+        remaining_fence.remove(match)
     return True
 
 
