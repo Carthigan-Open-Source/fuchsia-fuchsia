@@ -11,8 +11,8 @@
 
 namespace debug_agent {
 
-// Collects a zstd-compressed Zircon core dump for a process handle in a single
-// pass and streams it over |destination|.
+// Collects a zstd-compressed Zircon core dump (for a process handle) or job archive (for a
+// job handle) in a single pass and streams it over |destination|.
 zx_status_t StreamZxdump(zx::handle task, zx::socket destination);
 
 }  // namespace debug_agent

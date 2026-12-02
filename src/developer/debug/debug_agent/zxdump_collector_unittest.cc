@@ -202,11 +202,6 @@ TEST(ZxdumpCollector, RejectsInvalidAndUnsupportedHandles) {
   EXPECT_EQ(ZX_ERR_WRONG_TYPE, StreamZxdump(zx::handle(event.release()), std::move(remote)));
 
   ASSERT_EQ(ZX_OK, zx::socket::create(0, &local, &remote));
-  zx::job child_job;
-  ASSERT_EQ(ZX_OK, zx::job::create(*zx::job::default_job(), 0, &child_job));
-  EXPECT_EQ(ZX_ERR_WRONG_TYPE, StreamZxdump(zx::handle(child_job.release()), std::move(remote)));
-
-  ASSERT_EQ(ZX_OK, zx::socket::create(0, &local, &remote));
   ASSERT_EQ(ZX_OK, zx::process::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &self));
   EXPECT_EQ(ZX_ERR_NOT_SUPPORTED, StreamZxdump(zx::handle(self.release()), std::move(remote)));
 }
@@ -298,6 +293,67 @@ TEST(ZxdumpCollector, DumpsSingleProcess) {
     }
   }
   EXPECT_TRUE(found_build_id);
+}
+
+TEST(ZxdumpCollector, DumpsJobInSinglePass) {
+  zx::job root_job;
+  ASSERT_EQ(ZX_OK, zx::job::create(*zx::job::default_job(), 0, &root_job));
+
+  ScopedTestChild proc1;
+  ScopedTestChild proc2;
+  ASSERT_TRUE(proc1.Start(root_job));
+  ASSERT_TRUE(proc2.Start(root_job));
+
+  zx::job dup_job;
+  ASSERT_EQ(ZX_OK, root_job.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_job));
+
+  zx::socket local, remote;
+  ASSERT_EQ(ZX_OK, zx::socket::create(0, &local, &remote));
+  ASSERT_EQ(ZX_OK, remote.replace(ZX_RIGHT_WRITE | ZX_RIGHT_WAIT | ZX_RIGHT_INSPECT, &remote));
+
+  std::string compressed;
+  bool read_ok = false;
+  std::thread reader([&compressed, &read_ok, local = std::move(local)] mutable {
+    read_ok = fsl::BlockingCopyToString(std::move(local), &compressed);
+  });
+
+  EXPECT_EQ(ZX_OK, StreamZxdump(zx::handle(dup_job.release()), std::move(remote)));
+  reader.join();
+  ASSERT_TRUE(read_ok);
+  ASSERT_FALSE(compressed.empty());
+
+  // Both children must have resumed after StreamZxdump returned.
+  EXPECT_TRUE(proc1.Ping());
+  EXPECT_TRUE(proc2.Ping());
+
+  fbl::unique_fd fd = WriteToTempFile(compressed);
+  ASSERT_TRUE(fd);
+
+  zxdump::TaskHolder holder;
+  ASSERT_TRUE(holder.Insert(std::move(fd)).is_ok());
+
+  auto procs = holder.root_job().processes();
+  ASSERT_TRUE(procs.is_ok());
+  auto it1 = procs->get().find(proc1.koid);
+  auto it2 = procs->get().find(proc2.koid);
+  ASSERT_NE(it1, procs->get().end());
+  ASSERT_NE(it2, procs->get().end());
+  zxdump::Process* dumped1 = &it1->second;
+  zxdump::Process* dumped2 = &it2->second;
+
+  auto read1 = dumped1->read_memory<uint64_t>(proc1.magic_addr);
+  auto read2 = dumped2->read_memory<uint64_t>(proc2.magic_addr);
+  ASSERT_TRUE(read1.is_ok());
+  ASSERT_TRUE(read2.is_ok());
+  EXPECT_EQ(kMagic, *read1);
+  EXPECT_EQ(kMagic, *read2);
+
+  auto threads1 = dumped1->threads();
+  auto threads2 = dumped2->threads();
+  ASSERT_TRUE(threads1.is_ok());
+  ASSERT_TRUE(threads2.is_ok());
+  EXPECT_FALSE(threads1->get().empty());
+  EXPECT_FALSE(threads2->get().empty());
 }
 
 TEST(ZxdumpCollector, PeerClosedSocketReturnsPeerClosed) {
