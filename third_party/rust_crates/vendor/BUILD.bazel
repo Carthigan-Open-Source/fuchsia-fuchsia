@@ -2344,15 +2344,15 @@ alias(
 )
 
 alias(
-    name = "regex-1.13.1",
-    actual = "//third_party/rust_crates/vendor/regex-1.13.1:regex",
+    name = "regex-1.13.2",
+    actual = "//third_party/rust_crates/vendor/regex-1.13.2:regex",
     tags = ["manual"],
     visibility = ["//third_party/rust_crates:regex_visibility"],
 )
 
 alias(
     name = "regex",
-    actual = "//third_party/rust_crates/vendor/regex-1.13.1:regex",
+    actual = "//third_party/rust_crates/vendor/regex-1.13.2:regex",
     tags = ["manual"],
     visibility = ["//third_party/rust_crates:regex_visibility"],
 )
