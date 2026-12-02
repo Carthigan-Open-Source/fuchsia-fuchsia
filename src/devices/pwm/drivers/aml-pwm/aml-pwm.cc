@@ -175,7 +175,7 @@ bool IsValidConfig(const fuchsia_hardware_pwm::PwmConfig& config) {
 }
 
 fuchsia_hardware_pwm::PwmChannelsMetadata ConvertMetadata(
-    const pwm_metadata::PwmMetadata& generic) {
+    const pwm_metadata::PwmChannelsMetadata& generic) {
   std::vector<fuchsia_hardware_pwm::PwmChannelInfo> channels;
   for (const auto& c : generic.channels) {
     fuchsia_hardware_pwm::PwmChannelInfo info;
@@ -532,7 +532,7 @@ zx::result<> AmlPwmDriver::Start(fdf::DriverContext context) {
     zx::result generic_res = pdev.GetFidlMetadata<fuchsia_driver_metadata::Dictionary>(
         "fuchsia.hardware.pwm.PwmChannelsMetadata");
     if (generic_res.is_ok()) {
-      const std::optional parsed = pwm_metadata::PwmMetadata::Parse(generic_res.value());
+      const std::optional parsed = pwm_metadata::PwmChannelsMetadata::Parse(generic_res.value());
       if (parsed) {
         parsed_metadata = ConvertMetadata(*parsed);
       } else {

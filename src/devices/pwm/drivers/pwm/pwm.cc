@@ -19,9 +19,9 @@ namespace pwm {
 namespace {
 
 fuchsia_hardware_pwm::PwmChannelsMetadata ConvertMetadata(
-    const pwm_metadata::PwmMetadata& generic) {
+    const pwm_metadata::PwmChannelsMetadata& generic) {
   std::vector<fuchsia_hardware_pwm::PwmChannelInfo> channels;
-  for (const pwm_metadata::PwmChannelInfo& c : generic.channels) {
+  for (const pwm_metadata::Service& c : generic.channels) {
     fuchsia_hardware_pwm::PwmChannelInfo info;
     info.id(c.channel);
     if (c.id) {
@@ -46,7 +46,7 @@ zx::result<> Pwm::Start(fdf::DriverContext context) {
         fdf_metadata::GetMetadataFromFidlServiceIfExists<fuchsia_driver_metadata::Dictionary>(
             context.incoming().svc_dir(), "fuchsia.hardware.pwm.PwmChannelsMetadata");
     if (generic_res.is_ok() && generic_res.value().has_value()) {
-      const std::optional parsed = pwm_metadata::PwmMetadata::Parse(*generic_res.value());
+      const std::optional parsed = pwm_metadata::PwmChannelsMetadata::Parse(*generic_res.value());
       if (parsed) {
         metadata = ConvertMetadata(*parsed);
       } else {
