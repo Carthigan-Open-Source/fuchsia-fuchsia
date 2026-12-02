@@ -14,6 +14,9 @@ idk_cc_source_library_zx(
     api_area = "Kernel",
     category = "partner",
     idk_name = "async-loop",
+    # Needed on host in Bazel for <zircon/types.h> (https://fxbug.dev/429377203).
+    # @bazel2gn:skip
+    non_fuchsia_deps = ["//zircon/system/public"],
     stable = True,
     visibility = ["//visibility:public"],
     deps = [
@@ -30,6 +33,9 @@ idk_cc_source_library_zx(
     category = "partner",
     idk_name = "async-loop-cpp",
     implementation_deps = ["//sdk/lib/async"],
+    # Needed on host in Bazel for <zircon/types.h> (https://fxbug.dev/429377203).
+    # @bazel2gn:skip
+    non_fuchsia_deps = ["//zircon/system/public"],
     stable = True,
     visibility = ["//visibility:public"],
     deps = [
