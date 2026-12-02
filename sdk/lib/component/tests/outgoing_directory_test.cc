@@ -32,11 +32,12 @@
 #include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
-#include <src/lib/testing/predicates/status.h>
-#include <src/storage/lib/vfs/cpp/managed_vfs.h>
-#include <src/storage/lib/vfs/cpp/pseudo_dir.h>
-#include <src/storage/lib/vfs/cpp/pseudo_file.h>
+
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
+#include "src/lib/testing/predicates/status.h"
+#include "src/storage/lib/vfs/cpp/managed_vfs.h"
+#include "src/storage/lib/vfs/cpp/pseudo_dir.h"
+#include "src/storage/lib/vfs/cpp/pseudo_file.h"
 
 namespace {
 
@@ -165,14 +166,12 @@ class OutgoingDirectoryTest : public gtest::RealLoopFixture {
   // want to test failure paths.
   static fuchsia_examples::EchoService::InstanceHandler CreateNonEmptyServiceHandler() {
     return fuchsia_examples::EchoService::InstanceHandler({
-        .regular_echo =
-            [](fidl::ServerEnd<fuchsia_examples::Echo>) {
-              // no op
-            },
-        .reversed_echo =
-            [](fidl::ServerEnd<fuchsia_examples::Echo>) {
-              // no op
-            },
+        .regular_echo = [](fidl::ServerEnd<fuchsia_examples::Echo>) {
+          // no op
+        },
+        .reversed_echo = [](fidl::ServerEnd<fuchsia_examples::Echo>) {
+          // no op
+        },
     });
   }
 

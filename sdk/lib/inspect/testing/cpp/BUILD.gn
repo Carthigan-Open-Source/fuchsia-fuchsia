@@ -32,6 +32,7 @@ if (is_fuchsia) {
     testonly = true
     sources = [ "inspect.cc" ]
     public = [ "inspect.h" ]
+    public_configs = [ "//sdk/config" ]
     visibility = [ "//*" ]
     public_deps = []
     public_deps += [ "//third_party/googletest:gtest" ]
@@ -44,6 +45,7 @@ if (is_fuchsia) {
   source_set("zxtest") {
     sources = [ "zxtest/inspect.cc" ]
     public = [ "zxtest/inspect.h" ]
+    public_configs = [ "//sdk/config" ]
     visibility = [ "//*" ]
     public_deps = [
       "//sdk/lib/fit-promise",

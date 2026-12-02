@@ -12,7 +12,7 @@
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
 
-#include <sdk/lib/driver_test_realm/dtr_support_config.h>
+#include "sdk/lib/driver_test_realm/dtr_support_config.h"
 
 int main(int argc, const char** argv) {
   async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);

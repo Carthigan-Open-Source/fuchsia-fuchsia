@@ -33,11 +33,6 @@ fx_cc_library(
         "inspect.h",
         "logs.h",
     ],
-    # TODO(https://fxbug.dev/570694755): archive_reader.cc and logs.cc use
-    # angled `#include <src/lib/...>`, which GN resolves via its root `-I` flag
-    # while Bazel only adds `-iquote .`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     implementation_deps = [
         "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_cpp",
         "//sdk/lib/component/incoming/cpp",

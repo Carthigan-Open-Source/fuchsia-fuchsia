@@ -22,10 +22,10 @@
 
 #include <fbl/ref_ptr.h>
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
-#include <src/storage/lib/vfs/cpp/service.h>
-#include <src/storage/lib/vfs/cpp/synchronous_vfs.h>
 
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
+#include "src/storage/lib/vfs/cpp/service.h"
+#include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
 #include "testing-common.h"
 
 namespace power_lib_test {

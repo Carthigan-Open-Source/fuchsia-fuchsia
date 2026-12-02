@@ -21,13 +21,13 @@
 
 #include <rapidjson/document.h>
 #include <rapidjson/rapidjson.h>
-#include <src/lib/fsl/vmo/strings.h>
-#include <src/lib/fxl/strings/join_strings.h>
 
 #include "lib/async/sequence_id.h"
 #include "lib/async/task.h"
 #include "lib/fpromise/promise.h"
 #include "lib/sync/completion.h"
+#include "src/lib/fsl/vmo/strings.h"
+#include "src/lib/fxl/strings/join_strings.h"
 
 namespace diagnostics::reader {
 

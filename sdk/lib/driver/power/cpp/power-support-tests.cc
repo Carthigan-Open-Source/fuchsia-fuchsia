@@ -50,11 +50,11 @@
 
 #include <fbl/ref_ptr.h>
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
-#include <src/storage/lib/vfs/cpp/pseudo_dir.h>
-#include <src/storage/lib/vfs/cpp/service.h>
-#include <src/storage/lib/vfs/cpp/synchronous_vfs.h>
 
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
+#include "src/storage/lib/vfs/cpp/pseudo_dir.h"
+#include "src/storage/lib/vfs/cpp/service.h"
+#include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
 #include "testing-common.h"
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
@@ -884,13 +884,12 @@ TEST_F(PowerLibTest, GetTokensOneDepOneLevel) {
   fdf_power::PowerDependency power_dep{
       .child = "n/a",
       .parent = parent,
-      .level_deps =
+      .level_deps = {
           {
-              {
-                  .child_level = 1,
-                  .parent_level = 2,
-              },
+              .child_level = 1,
+              .parent_level = 2,
           },
+      },
   };
 
   fdf_power::PowerElementConfiguration df_config = {.element = pe, .dependencies = {power_dep}};
@@ -957,17 +956,16 @@ TEST_F(PowerLibTest, GetTokensOneDepTwoLevels) {
   fdf_power::PowerDependency power_dep{
       .child = "n/a",
       .parent = parent,
-      .level_deps =
+      .level_deps = {
           {
-              {
-                  .child_level = 1,
-                  .parent_level = 2,
-              },
-              {
-                  .child_level = 2,
-                  .parent_level = 4,
-              },
+              .child_level = 1,
+              .parent_level = 2,
           },
+          {
+              .child_level = 2,
+              .parent_level = 4,
+          },
+      },
   };
 
   fdf_power::PowerElementConfiguration df_config{.element = pe, .dependencies = {power_dep}};
@@ -1041,13 +1039,12 @@ TEST_F(PowerLibTest, GetTokensTwoDepTwoLevels) {
   fdf_power::PowerDependency power_dep_one{
       .child = "n/a",
       .parent = parent_element1,
-      .level_deps =
+      .level_deps = {
           {
-              {
-                  .child_level = 1,
-                  .parent_level = 2,
-              },
+              .child_level = 1,
+              .parent_level = 2,
           },
+      },
   };
 
   // Create a dependency between a level on this element and a level on the
@@ -1055,13 +1052,12 @@ TEST_F(PowerLibTest, GetTokensTwoDepTwoLevels) {
   fdf_power::PowerDependency power_dep_two{
       .child = "n/a",
       .parent = parent_element2,
-      .level_deps =
+      .level_deps = {
           {
-              {
-                  .child_level = 2,
-                  .parent_level = 4,
-              },
+              .child_level = 2,
+              .parent_level = 4,
           },
+      },
   };
 
   fdf_power::PowerElementConfiguration df_config{.element = pe,
@@ -1300,13 +1296,12 @@ TEST_F(PowerLibTest, GetTokensOneLevelTwoDeps) {
   fdf_power::PowerDependency power_dep_one{
       .child = "n/a",
       .parent = parent_element1,
-      .level_deps =
+      .level_deps = {
           {
-              {
-                  .child_level = 1,
-                  .parent_level = 2,
-              },
+              .child_level = 1,
+              .parent_level = 2,
           },
+      },
   };
 
   // Create a dependency between a level on this element and a level on the
@@ -1314,13 +1309,12 @@ TEST_F(PowerLibTest, GetTokensOneLevelTwoDeps) {
   fdf_power::PowerDependency power_dep_two{
       .child = "n/a",
       .parent = parent_element2,
-      .level_deps =
+      .level_deps = {
           {
-              {
-                  .child_level = 1,
-                  .parent_level = 6,
-              },
+              .child_level = 1,
+              .parent_level = 6,
           },
+      },
   };
 
   fdf_power::PowerElementConfiguration df_config{.element = pe,

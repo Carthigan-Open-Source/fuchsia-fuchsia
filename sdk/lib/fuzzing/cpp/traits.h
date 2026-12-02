@@ -9,29 +9,29 @@
 #include <lib/fidl/cpp/interface_handle.h>
 #include <lib/fidl/cpp/interface_request.h>
 #include <lib/fuzzing/cpp/fuzz_input.h>
+#include <lib/zx/bti.h>
+#include <lib/zx/channel.h>
+#include <lib/zx/debuglog.h>
+#include <lib/zx/event.h>
+#include <lib/zx/eventpair.h>
+#include <lib/zx/exception.h>
+#include <lib/zx/fifo.h>
+#include <lib/zx/guest.h>
+#include <lib/zx/interrupt.h>
+#include <lib/zx/iommu.h>
 #include <lib/zx/object.h>
+#include <lib/zx/pager.h>
+#include <lib/zx/pmt.h>
+#include <lib/zx/port.h>
+#include <lib/zx/profile.h>
+#include <lib/zx/resource.h>
+#include <lib/zx/socket.h>
+#include <lib/zx/suspend_token.h>
+#include <lib/zx/timer.h>
+#include <lib/zx/vcpu.h>
+#include <lib/zx/vmar.h>
+#include <lib/zx/vmo.h>
 #include <zircon/assert.h>
-#include <zircon/system/ulib/zx/include/lib/zx/bti.h>
-#include <zircon/system/ulib/zx/include/lib/zx/channel.h>
-#include <zircon/system/ulib/zx/include/lib/zx/debuglog.h>
-#include <zircon/system/ulib/zx/include/lib/zx/event.h>
-#include <zircon/system/ulib/zx/include/lib/zx/eventpair.h>
-#include <zircon/system/ulib/zx/include/lib/zx/exception.h>
-#include <zircon/system/ulib/zx/include/lib/zx/fifo.h>
-#include <zircon/system/ulib/zx/include/lib/zx/guest.h>
-#include <zircon/system/ulib/zx/include/lib/zx/interrupt.h>
-#include <zircon/system/ulib/zx/include/lib/zx/iommu.h>
-#include <zircon/system/ulib/zx/include/lib/zx/pager.h>
-#include <zircon/system/ulib/zx/include/lib/zx/pmt.h>
-#include <zircon/system/ulib/zx/include/lib/zx/port.h>
-#include <zircon/system/ulib/zx/include/lib/zx/profile.h>
-#include <zircon/system/ulib/zx/include/lib/zx/resource.h>
-#include <zircon/system/ulib/zx/include/lib/zx/socket.h>
-#include <zircon/system/ulib/zx/include/lib/zx/suspend_token.h>
-#include <zircon/system/ulib/zx/include/lib/zx/timer.h>
-#include <zircon/system/ulib/zx/include/lib/zx/vcpu.h>
-#include <zircon/system/ulib/zx/include/lib/zx/vmar.h>
-#include <zircon/system/ulib/zx/include/lib/zx/vmo.h>
 #include <zircon/types.h>
 
 #include <array>
@@ -218,7 +218,8 @@ struct Allocate<std::string> {
 //
 // Caveat: When MinSize<T>() = 0, attempt to allocate S T-instances.
 //
-// TODO(https://fxbug.dev/42099318): Consume some input bytes to allocate pseudorandom number of items.
+// TODO(https://fxbug.dev/42099318): Consume some input bytes to allocate pseudorandom number of
+// items.
 template <typename T, size_t S>
 struct MinSize<std::array<T, S>> {
   constexpr operator size_t() const { return 0; }
@@ -272,7 +273,8 @@ struct Allocate<std::array<T, S>> {
 // Caveat: When MinSize<T>() = 0, treat T-instances as though they will
 // allocate 8 bytes, enough for a 64-bit pointer.
 //
-// TODO(https://fxbug.dev/42099318): Consume some input bytes to allocate pseudorandom number of items.
+// TODO(https://fxbug.dev/42099318): Consume some input bytes to allocate pseudorandom number of
+// items.
 template <typename T>
 struct MinSize<std::vector<T>> {
   constexpr operator size_t() const { return 0; }

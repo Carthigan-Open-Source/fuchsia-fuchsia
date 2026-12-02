@@ -27,10 +27,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_test_binary(
     name = "inspect_service_llcpp_unittests_bin",
     srcs = ["service_unittests.cc"],
-    # TODO(https://fxbug.dev/570694755): service_unittests.cc uses angled
-    # `#include <src/lib/...>`, which GN resolves via its root `-I` flag while
-    # Bazel only adds `-iquote .`.
-    copts = ["-I."],
     deps = [
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
         "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",

@@ -2,11 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/inspect/contrib/cpp/read_visitor.h>
 #include <lib/inspect/cpp/hierarchy.h>
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/inspect/cpp/reader.h>
 
-#include <sdk/lib/inspect/contrib/cpp/read_visitor.h>
 #include <zxtest/zxtest.h>
 
 namespace {

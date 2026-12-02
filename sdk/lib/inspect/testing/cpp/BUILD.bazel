@@ -19,6 +19,7 @@ fx_cc_library(
     ],
     # @bazel2gn:skip
     include_prefix = "lib/inspect/testing/cpp",
+    public_configs = ["//sdk/config"],  # For bazel2gn.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
     deps = [
@@ -45,6 +46,7 @@ fx_cc_library(
     ],
     # @bazel2gn:skip
     include_prefix = "lib/inspect/testing/cpp",
+    public_configs = ["//sdk/config"],  # For bazel2gn.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
     deps = [

@@ -17,10 +17,6 @@ fx_cc_test_binary(
         "task_scope_test.cc",
     ],
     aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
-    # task_queue_test.cc includes the private header
-    # <sdk/lib/async_patterns/cpp/internal/task_queue.h> relative to the
-    # source root, which GN puts on the include path by default.
-    copts = ["-I."],
     deps = [
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop:async-loop-cpp",

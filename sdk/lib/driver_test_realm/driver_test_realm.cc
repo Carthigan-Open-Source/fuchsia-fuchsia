@@ -16,7 +16,7 @@
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
 
-#include <sdk/lib/driver_test_realm/driver_test_realm_config.h>
+#include "sdk/lib/driver_test_realm/driver_test_realm_config.h"
 
 namespace {
 
@@ -216,12 +216,11 @@ class DriverTestRealm final : public fidl::Server<fuchsia_driver_test::Realm> {
           realm_builder_.AddRoute(Route{
               .capabilities = {converted.value()},
               .source = {ParentRef()},
-              .targets =
-                  {
-                      CollectionRef{"boot-drivers"},
-                      CollectionRef{"base-drivers"},
-                      CollectionRef{"full-drivers"},
-                  },
+              .targets = {
+                  CollectionRef{"boot-drivers"},
+                  CollectionRef{"base-drivers"},
+                  CollectionRef{"full-drivers"},
+              },
           });
         }
       }
@@ -265,26 +264,23 @@ class DriverTestRealm final : public fidl::Server<fuchsia_driver_test::Realm> {
         if (converted.has_value()) {
           realm_builder_.AddRoute(Route{
               .capabilities = {converted.value()},
-              .source =
-                  {
-                      CollectionRef{"boot-drivers"},
-                  },
+              .source = {
+                  CollectionRef{"boot-drivers"},
+              },
               .targets = {ParentRef()},
           });
           realm_builder_.AddRoute(Route{
               .capabilities = {converted.value()},
-              .source =
-                  {
-                      CollectionRef{"base-drivers"},
-                  },
+              .source = {
+                  CollectionRef{"base-drivers"},
+              },
               .targets = {ParentRef()},
           });
           realm_builder_.AddRoute(Route{
               .capabilities = {converted.value()},
-              .source =
-                  {
-                      CollectionRef{"full-drivers"},
-                  },
+              .source = {
+                  CollectionRef{"full-drivers"},
+              },
               .targets = {ParentRef()},
           });
         }
@@ -316,14 +312,13 @@ class DriverTestRealm final : public fidl::Server<fuchsia_driver_test::Realm> {
     });
     realm_builder_.AddConfiguration(std::move(configurations));
     realm_builder_.AddRoute({
-        .capabilities =
-            {
-                component_testing::Config{.name = "fuchsia.driver.BootDrivers"},
-                component_testing::Config{.name = "fuchsia.driver.BaseDrivers"},
-                component_testing::Config{.name = "fuchsia.driver.BindEager"},
-                component_testing::Config{.name = "fuchsia.driver.DisabledDrivers"},
-                component_testing::Config{.name = "fuchsia.driver.index.StopOnIdleTimeoutMillis"},
-            },
+        .capabilities = {
+            component_testing::Config{.name = "fuchsia.driver.BootDrivers"},
+            component_testing::Config{.name = "fuchsia.driver.BaseDrivers"},
+            component_testing::Config{.name = "fuchsia.driver.BindEager"},
+            component_testing::Config{.name = "fuchsia.driver.DisabledDrivers"},
+            component_testing::Config{.name = "fuchsia.driver.index.StopOnIdleTimeoutMillis"},
+        },
         .source = component_testing::SelfRef{},
         .targets = {component_testing::ChildRef{"driver-index"}},
     });
@@ -337,10 +332,9 @@ class DriverTestRealm final : public fidl::Server<fuchsia_driver_test::Realm> {
     });
     realm_builder_.AddConfiguration(std::move(configurations));
     realm_builder_.AddRoute({
-        .capabilities =
-            {
-                component_testing::Config{.name = "fuchsia.driver.manager.RootDriver"},
-            },
+        .capabilities = {
+            component_testing::Config{.name = "fuchsia.driver.manager.RootDriver"},
+        },
         .source = component_testing::SelfRef{},
         .targets = {component_testing::ChildRef{"driver_manager"}},
     });
@@ -352,10 +346,9 @@ class DriverTestRealm final : public fidl::Server<fuchsia_driver_test::Realm> {
     });
     realm_builder_.AddConfiguration(std::move(configurations));
     realm_builder_.AddRoute(
-        {.capabilities =
-             {
-                 component_testing::Config{.name = "fuchsia.power.WaitForSuspendingToken"},
-             },
+        {.capabilities = {
+             component_testing::Config{.name = "fuchsia.power.WaitForSuspendingToken"},
+         },
          .source = component_testing::SelfRef{},
          .targets = {component_testing::ChildRef{.name = "driver_manager"}}});
 
@@ -377,10 +370,9 @@ class DriverTestRealm final : public fidl::Server<fuchsia_driver_test::Realm> {
     }
     realm_builder_.AddConfiguration(std::move(configurations));
     realm_builder_.AddRoute({
-        .capabilities =
-            {
-                component_testing::Config{.name = "fuchsia.platform.bus.SoftwareDeviceNames"},
-            },
+        .capabilities = {
+            component_testing::Config{.name = "fuchsia.platform.bus.SoftwareDeviceNames"},
+        },
         .source = source,
         .targets = {component_testing::CollectionRef{"boot-drivers"}},
     });

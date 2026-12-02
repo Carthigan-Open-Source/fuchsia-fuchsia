@@ -10,8 +10,9 @@
 #include <lib/driver/outgoing/cpp/outgoing_directory.h>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
-#include <src/lib/testing/predicates/status.h>
+
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
+#include "src/lib/testing/predicates/status.h"
 
 namespace {
 

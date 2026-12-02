@@ -17,9 +17,9 @@
 #include <memory>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
 
 #include "lib/sys/cpp/service_directory.h"
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 namespace {
 

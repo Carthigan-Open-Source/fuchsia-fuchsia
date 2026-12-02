@@ -3,14 +3,13 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.scheduler/cpp/fidl.h>
+#include <lib/component/incoming/cpp/protocol.h>
 #include <lib/scheduler/role.h>
 #include <lib/zx/result.h>
 #include <zircon/availability.h>
 
 #include <shared_mutex>
 #include <variant>
-
-#include <sdk/lib/component/incoming/cpp/protocol.h>
 
 namespace {
 

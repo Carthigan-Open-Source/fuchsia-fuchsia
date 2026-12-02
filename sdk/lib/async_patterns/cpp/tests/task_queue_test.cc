@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <lib/async-loop/cpp/loop.h>
+#include <lib/async_patterns/cpp/internal/task_queue.h>
 #include <lib/fit/defer.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/time.h>
@@ -13,7 +14,6 @@
 #include <thread>
 
 #include <gtest/gtest.h>
-#include <sdk/lib/async_patterns/cpp/internal/task_queue.h>
 
 #include "src/lib/testing/predicates/status.h"
 

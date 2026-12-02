@@ -17,7 +17,8 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
+
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
 

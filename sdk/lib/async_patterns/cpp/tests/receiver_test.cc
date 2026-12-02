@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #include <lib/async-loop/cpp/loop.h>
+#include <lib/async_patterns/cpp/callback.h>
+#include <lib/async_patterns/cpp/receiver.h>
 #include <lib/fpromise/promise.h>
 #include <lib/fpromise/single_threaded_executor.h>
 #include <lib/sync/cpp/completion.h>
@@ -10,8 +12,6 @@
 #include <thread>
 
 #include <gtest/gtest.h>
-#include <sdk/lib/async_patterns/cpp/callback.h>
-#include <sdk/lib/async_patterns/cpp/receiver.h>
 
 #include "src/lib/testing/predicates/status.h"
 

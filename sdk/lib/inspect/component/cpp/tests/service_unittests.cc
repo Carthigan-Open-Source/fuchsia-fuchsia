@@ -21,7 +21,8 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
+
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 using inspect::Inspector;
 using inspect::InspectSettings;

@@ -23,6 +23,7 @@ alias(
 fx_cc_library(
     name = "read_visitor",
     hdrs = ["read_visitor.h"],
+    include_prefix = "lib/inspect/contrib/cpp",
     visibility = ["//:__subpackages__"],
     deps = [
         "//sdk/lib/fit",
@@ -35,9 +36,6 @@ fx_cc_library(
 fx_cc_test_binary(
     name = "read_visitor_test",
     srcs = ["read_visitor_unittest.cc"],
-    # TODO(https://fxbug.dev/570694755): Drop once the test includes
-    # read_visitor.h with quotes instead of a root path in angle brackets.
-    copts = ["-I."],
     tags = ["manual"],
     deps = [
         ":read_visitor",

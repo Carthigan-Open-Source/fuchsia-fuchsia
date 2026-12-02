@@ -23,9 +23,6 @@ fx_cc_library(
     name = "traits",
     testonly = True,
     hdrs = ["traits.h"],
-    # Needed for `#include <zircon/system/ulib/zx/include/lib/zx/*.h>`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     includes = ["../../.."],
     public_configs = ["//sdk/config"],  # For bazel2gn.
     deps = [
@@ -40,9 +37,6 @@ fx_cc_test_binary(
     name = "fuzzing_traits_unittests",
     srcs = ["traits_unittest.cc"],
     aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
-    # Needed for `#include <zircon/system/ulib/zx/include/lib/zx/*.h>` in traits.h.
-    # @bazel2gn:skip
-    copts = ["-I."],
     deps = [
         ":traits",
         "//src/lib/fxl/test:gtest_main",

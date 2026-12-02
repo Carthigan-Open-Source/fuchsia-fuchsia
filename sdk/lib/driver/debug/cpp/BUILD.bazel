@@ -29,8 +29,6 @@ fx_cc_library(
 fx_cc_test_binary(
     name = "cpp_test",
     srcs = ["debug_server_test.cc"],
-    # Includes <src/lib/testing/...> relative to workspace root.
-    copts = ["-I."],
     deps = [
         ":cpp",
         "//sdk/lib/async-loop:async-loop-cpp",

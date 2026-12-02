@@ -38,9 +38,6 @@ fx_cc_test_binary(
     name = "mmio-unittest",
     srcs = ["mmio-buffer-test.cc"],
     aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
-    # Includes <src/lib/testing/predicates/status.h> relative to workspace root.
-    # @bazel2gn:skip
-    copts = ["-I."],
     tags = ["manual"],
     deps = [
         ":cpp",

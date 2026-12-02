@@ -6,12 +6,12 @@
 #include <lib/async-loop/testing/cpp/real_loop.h>
 #include <lib/async/cpp/executor.h>
 #include <lib/async_patterns/cpp/dispatcher_bound.h>
+#include <lib/async_patterns/cpp/receiver.h>
 #include <lib/sync/cpp/completion.h>
 
 #include <thread>
 
 #include <gtest/gtest.h>
-#include <sdk/lib/async_patterns/cpp/receiver.h>
 
 #include "src/lib/testing/predicates/status.h"
 

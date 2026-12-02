@@ -3,10 +3,10 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.diagnostics.types/cpp/fidl.h>
+#include <lib/syslog/cpp/log_level.h>
+#include <lib/syslog/structured_backend/fuchsia_syslog.h>
 
 #include <gtest/gtest.h>
-#include <sdk/lib/syslog/cpp/log_level.h>
-#include <sdk/lib/syslog/structured_backend/fuchsia_syslog.h>
 
 template <typename T, size_t Count>
 static constexpr bool MultiEquals(const T values[Count]) {

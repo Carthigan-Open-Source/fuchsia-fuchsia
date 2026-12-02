@@ -7,7 +7,7 @@
 #include <lib/driver/power/cpp/power-support.h>
 #include <zircon/syscalls/object.h>
 
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
 

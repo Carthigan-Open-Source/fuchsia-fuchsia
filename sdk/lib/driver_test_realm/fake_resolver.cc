@@ -29,8 +29,9 @@
 
 #include <fbl/unique_fd.h>
 #include <rapidjson/document.h>
-#include <src/lib/files/directory.h>
-#include <src/lib/files/file.h>
+
+#include "src/lib/files/directory.h"
+#include "src/lib/files/file.h"
 
 namespace {
 

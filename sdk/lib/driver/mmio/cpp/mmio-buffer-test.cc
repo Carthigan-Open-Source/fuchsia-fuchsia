@@ -50,7 +50,8 @@ void RecordReadBarrier() {
 #include <optional>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/predicates/status.h>
+
+#include "src/lib/testing/predicates/status.h"
 
 namespace {
 
