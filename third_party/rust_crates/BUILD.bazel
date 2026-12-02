@@ -105,6 +105,7 @@ package_group(
         "//src/developer/ffx/command",
         "//src/developer/ffx/config",
         "//src/developer/ffx/lib/netext",
+        "//src/developer/ffx/lib/sdk",
         "//src/developer/ffx/lib/target_errors",
         "//src/developer/ffx/lib/trace",
         "//src/developer/ffx/playground",
