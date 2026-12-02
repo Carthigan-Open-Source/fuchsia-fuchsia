@@ -20,7 +20,10 @@
             to: "#system_recovery",
         },
         {
-            protocol: "fuchsia.hardware.power.statecontrol.Admin",
+            protocol: [
+                "fuchsia.hardware.power.statecontrol.Admin",
+                "fuchsia.sysinfo.SysInfo",
+            ],
             from: "parent",
             to: "#system_recovery",
         },
@@ -31,6 +34,12 @@
         },
         {
             protocol: [ "fuchsia.fshost.Recovery" ],
+            from: "parent",
+            to: "#system_recovery",
+            availability: "optional",
+        },
+        {
+            service: "fuchsia.hardware.usb.peripheral.Service",
             from: "parent",
             to: "#system_recovery",
             availability: "optional",

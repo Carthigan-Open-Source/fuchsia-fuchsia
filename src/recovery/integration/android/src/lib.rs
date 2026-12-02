@@ -15,19 +15,26 @@ use fidl_fuchsia_hardware_display as fdisplay;
 use fidl_fuchsia_hardware_power_statecontrol::{
     AdminMarker, ShutdownAction, ShutdownOptions, ShutdownReason,
 };
+use fidl_fuchsia_hardware_usb_peripheral as fperipheral;
 use fidl_fuchsia_input_report as finput;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_recovery::{FactoryResetMarker, FactoryResetRequest, FactoryResetRequestStream};
 use fidl_fuchsia_recovery_android as frecovery_android;
 use fidl_fuchsia_storage_block as fstorage_block;
+use fidl_fuchsia_sysinfo as fsysinfo;
 use fidl_fuchsia_sysmem2 as fsysmem2;
 use fidl_fuchsia_testing as ftesting;
 use fuchsia_component_test::{Capability, ChildOptions, RealmBuilder, RealmInstance, Ref, Route};
+use fuchsia_sync::Mutex;
 use futures::channel::mpsc;
 use futures::{FutureExt as _, SinkExt as _, StreamExt as _};
 use mock_reboot::MockRebootService;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use usb_peripheral_descriptors::{
+    ADB_FUNCTION_DESCRIPTOR, CDC_FUNCTION_DESCRIPTOR, FASTBOOT_FUNCTION_DESCRIPTOR, GOOGLE_USB_VID,
+    VSOCK_BRIDGE_FUNCTION_DESCRIPTOR, derive_pid_and_product,
+};
 use vfs::execution_scope::ExecutionScope;
 use vmo_backed_block_server::VmoBackedServer;
 use zerocopy::IntoBytes as _;
@@ -41,15 +48,27 @@ enum AdbEvent {
     Closed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UsbPeripheralEvent {
+    ClearFunctions,
+    SetConfiguration(Vec<Vec<fperipheral::FunctionDescriptor>>),
+}
+
 struct TestEnvBuilder {
     recovery_args: String,
     use_fake_clock: bool,
     hold_blob_mount: bool,
+    unconfigured_usb: bool,
 }
 
 impl TestEnvBuilder {
     fn new() -> Self {
-        Self { recovery_args: "".into(), use_fake_clock: false, hold_blob_mount: false }
+        Self {
+            recovery_args: "".into(),
+            use_fake_clock: false,
+            hold_blob_mount: false,
+            unconfigured_usb: false,
+        }
     }
 
     fn recovery_args(mut self, args: impl Into<String>) -> Self {
@@ -64,6 +83,11 @@ impl TestEnvBuilder {
 
     fn hold_blob_mount(mut self) -> Self {
         self.hold_blob_mount = true;
+        self
+    }
+
+    fn unconfigured_usb(mut self) -> Self {
+        self.unconfigured_usb = true;
         self
     }
 
@@ -86,6 +110,7 @@ impl TestEnvBuilder {
 
         let (factory_reset_sender, factory_reset_receiver) = mpsc::channel(1);
         let (adb_event_sender, adb_event_receiver) = mpsc::unbounded();
+        let (usb_event_sender, usb_event_receiver) = mpsc::unbounded();
         let (input_reader_sender, input_reader_receiver) = mpsc::unbounded();
         let (blob_mount_sender, blob_mount_receiver) = mpsc::unbounded();
         let hold_blob_mount = self.hold_blob_mount;
@@ -96,6 +121,16 @@ impl TestEnvBuilder {
 
         let mount_called = Arc::new(AtomicU32::new(0));
         let mock_fshost_mount_called = Arc::clone(&mount_called);
+
+        let usb_peripheral_state = Arc::new(Mutex::new(if self.unconfigured_usb {
+            Vec::new()
+        } else {
+            vec![vec![
+                CDC_FUNCTION_DESCRIPTOR,
+                ADB_FUNCTION_DESCRIPTOR,
+                VSOCK_BRIDGE_FUNCTION_DESCRIPTOR,
+            ]]
+        }));
 
         let service_reflector_root = vfs::pseudo_directory! {
             "block" => vfs::pseudo_directory! {
@@ -121,6 +156,15 @@ impl TestEnvBuilder {
                     let reboot_service = Arc::clone(&reboot_service);
                     async move {
                         let () = reboot_service.run_reboot_service(stream).await.unwrap();
+                    }
+                }),
+                fsysinfo::SysInfoMarker::PROTOCOL_NAME => vfs::service::host(move |mut stream: fsysinfo::SysInfoRequestStream| {
+                    async move {
+                        while let Some(Ok(request)) = stream.next().await {
+                            if let fsysinfo::SysInfoRequest::GetSerialNumber { responder } = request {
+                                responder.send(Ok("TESTSERIAL")).unwrap();
+                            }
+                        }
                     }
                 }),
                 fadb::StateControllerMarker::PROTOCOL_NAME => vfs::service::host(move |mut stream: fadb::StateControllerRequestStream| {
@@ -182,6 +226,73 @@ impl TestEnvBuilder {
                         }),
                     },
                 },
+                fperipheral::ServiceMarker::SERVICE_NAME => vfs::pseudo_directory! {
+                    "default" => vfs::pseudo_directory! {
+                        "device" => vfs::service::host(move |mut stream: fperipheral::DeviceRequestStream| {
+                            let usb_event_sender = usb_event_sender.clone();
+                            let usb_peripheral_state = Arc::clone(&usb_peripheral_state);
+                            async move {
+                                while let Some(Ok(request)) = stream.next().await {
+                                    match request {
+                                        fperipheral::DeviceRequest::GetConfiguration { responder } => {
+                                            let state = usb_peripheral_state.lock();
+                                            let (id_product, product) =
+                                                derive_pid_and_product(state.as_slice())
+                                                    .unwrap_or((0, String::new()));
+                                            let desc = fperipheral::DeviceDescriptor {
+                                                bcd_usb: 0x0200,
+                                                b_device_class: 0,
+                                                b_device_sub_class: 0,
+                                                b_device_protocol: 0,
+                                                b_max_packet_size0: 64,
+                                                id_vendor: GOOGLE_USB_VID,
+                                                id_product,
+                                                bcd_device: 0x0100,
+                                                manufacturer: "Zircon".to_string(),
+                                                product,
+                                                serial: "TESTSERIAL".to_string(),
+                                                b_num_configurations: state.len() as u8,
+                                            };
+                                            responder.send(Ok((&desc, state.as_slice()))).unwrap();
+                                        }
+                                        fperipheral::DeviceRequest::ClearFunctions { responder } => {
+                                            usb_peripheral_state.lock().clear();
+                                            let _ = usb_event_sender.unbounded_send(UsbPeripheralEvent::ClearFunctions);
+                                            responder.send().unwrap();
+                                        }
+                                        fperipheral::DeviceRequest::SetConfiguration {
+                                            device_desc,
+                                            config_descriptors,
+                                            responder,
+                                        } => {
+                                            assert_eq!(device_desc.id_vendor, GOOGLE_USB_VID);
+                                            assert_eq!(device_desc.serial, "TESTSERIAL");
+                                            assert_eq!(
+                                                device_desc.b_num_configurations,
+                                                config_descriptors.len() as u8
+                                            );
+                                            assert_eq!(
+                                                derive_pid_and_product(&config_descriptors),
+                                                Some((device_desc.id_product, device_desc.product))
+                                            );
+                                            let mut state = usb_peripheral_state.lock();
+                                            if !state.is_empty() {
+                                                responder.send(Err(zx::Status::ALREADY_BOUND.into_raw())).unwrap();
+                                                continue;
+                                            }
+                                            let _ = usb_event_sender.unbounded_send(
+                                                UsbPeripheralEvent::SetConfiguration(config_descriptors.clone()),
+                                            );
+                                            *state = config_descriptors;
+                                            responder.send(Ok(())).unwrap();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }),
+                    },
+                },
             },
         };
 
@@ -211,9 +322,11 @@ impl TestEnvBuilder {
                     )
                     .capability(Capability::protocol::<FactoryResetMarker>())
                     .capability(Capability::protocol::<AdminMarker>())
+                    .capability(Capability::protocol::<fsysinfo::SysInfoMarker>())
                     .capability(Capability::protocol::<RecoveryMarker>())
                     .capability(Capability::protocol::<fadb::StateControllerMarker>())
                     .capability(Capability::service::<finput::ServiceMarker>())
+                    .capability(Capability::service::<fperipheral::ServiceMarker>())
                     .from(&service_reflector)
                     .to(&system_recovery),
             )
@@ -338,6 +451,7 @@ impl TestEnvBuilder {
             reboot_receiver,
             factory_reset_receiver,
             adb_event_receiver,
+            usb_event_receiver,
             blob_mount_receiver,
             input_reader_receiver,
             input_reader_stream: None,
@@ -352,6 +466,7 @@ struct TestEnv {
     reboot_receiver: mpsc::UnboundedReceiver<ShutdownOptions>,
     factory_reset_receiver: mpsc::Receiver<FactoryResetRequest>,
     adb_event_receiver: mpsc::UnboundedReceiver<AdbEvent>,
+    usb_event_receiver: mpsc::UnboundedReceiver<UsbPeripheralEvent>,
     blob_mount_receiver: mpsc::UnboundedReceiver<RecoveryMountSystemBlobVolumeResponder>,
     input_reader_receiver: mpsc::UnboundedReceiver<finput::InputReportsReaderV2RequestStream>,
     input_reader_stream: Option<finput::InputReportsReaderV2RequestStream>,
@@ -396,6 +511,10 @@ impl TestEnv {
             AdbEvent::Closed => {}
             other => panic!("expected adb state controller close, got {other:?}"),
         }
+    }
+
+    async fn wait_for_usb_event(&mut self) -> UsbPeripheralEvent {
+        self.usb_event_receiver.next().await.expect("wait for usb peripheral event")
     }
 
     async fn wait_for_blob_mount_request(&mut self) -> RecoveryMountSystemBlobVolumeResponder {
@@ -489,6 +608,7 @@ async fn test_sideload_from_menu() {
     let mut env = TestEnvBuilder::new().build().await;
 
     // Move down past "Apply update from ADB" and back up to select it from the main menu.
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
@@ -587,6 +707,7 @@ async fn test_sideload_timeout_from_menu() {
 
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::Power).await;
 
     assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
@@ -662,6 +783,7 @@ async fn test_power_button_count_resets_on_other_button() {
     env.press_button(finput::ConsumerControlButton::Power).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::Power).await;
     assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
 
@@ -720,6 +842,7 @@ async fn test_power_button_ignored_during_sideload_update() {
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::Power).await;
     assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
 
@@ -735,4 +858,72 @@ async fn test_power_button_ignored_during_sideload_update() {
     env.flush_recovery_executor().await;
     env.realm.destroy().await.unwrap();
     assert!(env.reboot_receiver.try_recv().is_err());
+}
+
+#[fuchsia::test]
+async fn test_fastboot_from_bcb_and_return_to_recovery() {
+    let mut env = TestEnvBuilder::new().recovery_args("recovery\n--fastboot\n").build().await;
+
+    assert_eq!(env.wait_for_usb_event().await, UsbPeripheralEvent::ClearFunctions);
+    assert_eq!(
+        env.wait_for_usb_event().await,
+        UsbPeripheralEvent::SetConfiguration(vec![vec![
+            CDC_FUNCTION_DESCRIPTOR,
+            FASTBOOT_FUNCTION_DESCRIPTOR,
+            VSOCK_BRIDGE_FUNCTION_DESCRIPTOR,
+        ]])
+    );
+
+    // Select "Enter recovery" (index 1 in FASTBOOT_MENU) to return to the recovery main menu.
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+
+    assert_eq!(env.wait_for_usb_event().await, UsbPeripheralEvent::ClearFunctions);
+    assert_eq!(
+        env.wait_for_usb_event().await,
+        UsbPeripheralEvent::SetConfiguration(vec![vec![
+            CDC_FUNCTION_DESCRIPTOR,
+            ADB_FUNCTION_DESCRIPTOR,
+            VSOCK_BRIDGE_FUNCTION_DESCRIPTOR,
+        ]])
+    );
+}
+
+#[fuchsia::test]
+async fn test_enter_fastboot_from_menu() {
+    let mut env = TestEnvBuilder::new().build().await;
+
+    // Select "Enter fastboot" (index 2 in MAIN_MENU).
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+
+    assert_eq!(env.wait_for_usb_event().await, UsbPeripheralEvent::ClearFunctions);
+    assert_eq!(
+        env.wait_for_usb_event().await,
+        UsbPeripheralEvent::SetConfiguration(vec![vec![
+            CDC_FUNCTION_DESCRIPTOR,
+            FASTBOOT_FUNCTION_DESCRIPTOR,
+            VSOCK_BRIDGE_FUNCTION_DESCRIPTOR,
+        ]])
+    );
+
+    // Select "Reboot to bootloader" (index 2 in FASTBOOT_MENU) to verify FASTBOOT_MENU is active.
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::RebootToBootloader));
+}
+
+#[fuchsia::test]
+async fn test_unconfigured_usb_configures_standalone_adb() {
+    let mut env = TestEnvBuilder::new().unconfigured_usb().build().await;
+
+    assert_eq!(env.wait_for_usb_event().await, UsbPeripheralEvent::ClearFunctions);
+    assert_eq!(
+        env.wait_for_usb_event().await,
+        UsbPeripheralEvent::SetConfiguration(vec![vec![ADB_FUNCTION_DESCRIPTOR]])
+    );
 }

@@ -14,8 +14,8 @@ use assembly_config_schema::assembly_input_bundle::{
 };
 use assembly_config_schema::platform_settings::recovery_config::{RecoveryConfig, SystemRecovery};
 use assembly_constants::{
-    BootfsCompiledPackageDestination, CompiledPackageDestination, FileEntry, PackageDestination,
-    PackageSetDestination,
+    BoardFeature, BootfsCompiledPackageDestination, CompiledPackageDestination, FileEntry,
+    PackageDestination, PackageSetDestination,
 };
 use camino::Utf8PathBuf;
 
@@ -77,9 +77,17 @@ impl DefineSubsystemConfiguration<RecoveryConfig> for RecoverySubsystem {
                         "Android System Recovery",
                     )?;
                     builder.platform_bundle("recovery_android")?;
+                    if context.board_config.provides_feature(BoardFeature::UsbPeripheralSupport) {
+                        builder.platform_bundle("usb_adb_function")?;
+                        builder.platform_bundle("fastbootd_usb_support")?;
+                    }
                     configure_platform_system_recovery(context, config, builder)?;
                     builder.set_config_capability(
                         "fuchsia.adb.IsRecovery",
+                        Config::new(ConfigValueType::Bool, true.into()),
+                    )?;
+                    builder.set_config_capability(
+                        "fuchsia.fastboot.UseAndroidBcb",
                         Config::new(ConfigValueType::Bool, true.into()),
                     )?;
                     builder.set_config_capability(
@@ -216,4 +224,51 @@ fn configure_bootfs_recovery(
         .with_context(|| format!("Inserting compiled package: {destination}"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subsystems::ConfigurationBuilderImpl;
+    use assembly_config_schema::board_config::BoardConfig;
+    use assembly_config_schema::platform_settings::recovery_config::AndroidRecoveryConfig;
+    use camino::Utf8Path;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_android_recovery_bundles_fastboot_usb_support() {
+        let board_config = BoardConfig {
+            provided_features: vec![BoardFeature::UsbPeripheralSupport.as_ref().to_string()],
+            ..Default::default()
+        };
+        let dir = tempdir().unwrap();
+        let dir_path = Utf8Path::from_path(dir.path()).unwrap();
+        let resource_dir = dir_path.join("resources");
+        std::fs::create_dir_all(&resource_dir).unwrap();
+        std::fs::write(resource_dir.join("fuchsia-logo.riv"), []).unwrap();
+
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Utility,
+            build_type: &BuildType::Eng,
+            board_config: &board_config,
+            gendir: dir_path.join("gen"),
+            resource_dir,
+            developer_only_options: Default::default(),
+        };
+        let recovery_config = RecoveryConfig {
+            system_recovery: Some(SystemRecovery::Android(AndroidRecoveryConfig::default())),
+            ..Default::default()
+        };
+        let mut builder = ConfigurationBuilderImpl::default();
+
+        RecoverySubsystem::define_configuration(&context, &recovery_config, &mut builder).unwrap();
+        let completed = builder.build();
+        assert!(completed.bundles.contains("recovery_android"));
+        assert!(completed.bundles.contains("usb_adb_function"));
+        assert!(completed.bundles.contains("fastbootd_usb_support"));
+        assert_eq!(
+            completed.configuration_capabilities.get("fuchsia.fastboot.UseAndroidBcb"),
+            Some(&Config::new(ConfigValueType::Bool, true.into())),
+        );
+    }
 }

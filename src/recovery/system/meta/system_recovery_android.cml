@@ -45,7 +45,14 @@
             ],
         },
         {
-            protocol: [ "fuchsia.fshost.Recovery" ],
+            protocol: [
+                "fuchsia.fshost.Recovery",
+                "fuchsia.sysinfo.SysInfo",
+            ],
+            availability: "optional",
+        },
+        {
+            service: "fuchsia.hardware.usb.peripheral.Service",
             availability: "optional",
         },
         {

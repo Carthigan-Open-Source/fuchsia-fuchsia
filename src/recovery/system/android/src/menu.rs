@@ -5,10 +5,14 @@
 pub const MAIN_MENU: &[MenuItem] = &[
     MenuItem::Reboot,
     MenuItem::RebootBootloader,
+    MenuItem::EnterFastboot,
     MenuItem::Sideload,
     MenuItem::WipeData,
     MenuItem::PowerOff,
 ];
+
+pub const FASTBOOT_MENU: &[MenuItem] =
+    &[MenuItem::Reboot, MenuItem::EnterRecovery, MenuItem::RebootBootloader, MenuItem::PowerOff];
 
 pub const WIPE_DATA_MENU: &[MenuItem] = &[MenuItem::WipeDataCancel, MenuItem::WipeDataConfirm];
 
@@ -18,6 +22,8 @@ pub const PROMPT_WIPE_DATA_MENU: &[MenuItem] = &[MenuItem::Reboot, MenuItem::Wip
 pub enum MenuItem {
     Reboot,
     RebootBootloader,
+    EnterFastboot,
+    EnterRecovery,
     Sideload,
     WipeData,
     PowerOff,
@@ -30,6 +36,8 @@ impl MenuItem {
         match self {
             MenuItem::Reboot => "Reboot system now",
             MenuItem::RebootBootloader => "Reboot to bootloader",
+            MenuItem::EnterFastboot => "Enter fastboot",
+            MenuItem::EnterRecovery => "Enter recovery",
             MenuItem::Sideload => "Apply update from ADB",
             MenuItem::WipeData => "Wipe data/factory reset",
             MenuItem::PowerOff => "Power off",

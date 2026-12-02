@@ -57,15 +57,23 @@ impl BootloaderMessage {
 
     pub fn handle_recovery_actions(&self, handler: &mut impl RecoveryActionHandler) {
         let reason = self.reason();
-        for arg in self.recovery_args().filter(|arg| !arg.starts_with(REASON_PREFIX)) {
+        let mut has_extra_args = false;
+        for arg in self.recovery_args() {
+            if arg == "recovery" || arg.starts_with(REASON_PREFIX) {
+                continue;
+            }
+            has_extra_args = true;
             match arg {
-                "recovery" => {}
                 "--wipe_data" => handler.wipe_data(),
                 "--sideload" => handler.sideload(/*auto_reboot=*/ false),
                 "--sideload_auto_reboot" => handler.sideload(/*auto_reboot=*/ true),
                 "--prompt_and_wipe_data" => handler.prompt_and_wipe_data(reason),
+                "--fastboot" => handler.fastboot(),
                 _ => handler.other(arg, reason),
             }
+        }
+        if !has_extra_args && self.command.trim() == "boot-fastboot" {
+            handler.fastboot();
         }
     }
 }
@@ -128,6 +136,9 @@ pub trait RecoveryActionHandler {
 
     /// Invoked when the "prompt_and_wipe_data" recovery action is encountered.
     fn prompt_and_wipe_data(&mut self, reason: Option<&str>);
+
+    /// Invoked when the "fastboot" recovery action is encountered.
+    fn fastboot(&mut self);
 
     /// Invoked when an unknown recovery action is encountered.
     fn other(&mut self, arg: &str, reason: Option<&str>);
@@ -193,6 +204,7 @@ mod tests {
         wipe_data_called: bool,
         sideload_called: Vec<bool>,
         prompt_and_wipe_data_reason: Option<String>,
+        fastboot_count: usize,
         other_calls: Vec<(String, Option<String>)>,
     }
 
@@ -206,6 +218,9 @@ mod tests {
         fn prompt_and_wipe_data(&mut self, reason: Option<&str>) {
             self.prompt_and_wipe_data_reason = reason.map(String::from);
         }
+        fn fastboot(&mut self) {
+            self.fastboot_count += 1;
+        }
         fn other(&mut self, arg: &str, reason: Option<&str>) {
             self.other_calls.push((arg.to_string(), reason.map(String::from)));
         }
@@ -214,17 +229,73 @@ mod tests {
     #[test]
     fn test_handle_recovery_actions() {
         let msg = BootloaderMessage::with_args(
-            "recovery\n  \n--wipe_data\n--sideload\n--reason=test_reason\nunknown_arg",
+            "recovery\n  \n--wipe_data\n--sideload\n--fastboot\n--reason=test_reason\nunknown_arg",
         );
         let mut handler = MockHandler::default();
         msg.handle_recovery_actions(&mut handler);
 
         assert!(handler.wipe_data_called);
         assert_eq!(handler.sideload_called, [false]);
+        assert_eq!(handler.fastboot_count, 1);
         assert_eq!(
             handler.other_calls,
             [("unknown_arg".to_string(), Some("test_reason".to_string()))]
         );
+    }
+
+    #[test]
+    fn test_boot_fastboot_command() {
+        let msg = BootloaderMessage { command: "boot-fastboot".to_string(), ..Default::default() };
+        let mut handler = MockHandler::default();
+        msg.handle_recovery_actions(&mut handler);
+        assert_eq!(handler.fastboot_count, 1);
+
+        let msg_recovery_only = BootloaderMessage {
+            command: "boot-fastboot".to_string(),
+            recovery: "recovery\n".to_string(),
+            ..Default::default()
+        };
+        let mut handler = MockHandler::default();
+        msg_recovery_only.handle_recovery_actions(&mut handler);
+        assert_eq!(handler.fastboot_count, 1);
+
+        let msg_with_reason = BootloaderMessage {
+            command: "boot-fastboot".to_string(),
+            recovery: "recovery\n--reason=reboot_fastboot\n".to_string(),
+            ..Default::default()
+        };
+        let mut handler = MockHandler::default();
+        msg_with_reason.handle_recovery_actions(&mut handler);
+        assert_eq!(handler.fastboot_count, 1);
+
+        let msg_with_other_args = BootloaderMessage {
+            command: "boot-fastboot".to_string(),
+            recovery: "recovery\n--wipe_data\n".to_string(),
+            ..Default::default()
+        };
+        let mut handler = MockHandler::default();
+        msg_with_other_args.handle_recovery_actions(&mut handler);
+        assert!(handler.wipe_data_called);
+        assert_eq!(handler.fastboot_count, 0);
+
+        let msg_with_non_action_arg = BootloaderMessage {
+            command: "boot-fastboot".to_string(),
+            recovery: "recovery\n--locale=en-US\n".to_string(),
+            ..Default::default()
+        };
+        let mut handler = MockHandler::default();
+        msg_with_non_action_arg.handle_recovery_actions(&mut handler);
+        assert_eq!(handler.fastboot_count, 0);
+        assert_eq!(handler.other_calls, [("--locale=en-US".to_string(), None)]);
+
+        let msg_with_fastboot_arg = BootloaderMessage {
+            command: "boot-fastboot".to_string(),
+            recovery: "recovery\n--fastboot\n".to_string(),
+            ..Default::default()
+        };
+        let mut handler = MockHandler::default();
+        msg_with_fastboot_arg.handle_recovery_actions(&mut handler);
+        assert_eq!(handler.fastboot_count, 1);
     }
 
     #[test]
@@ -238,6 +309,7 @@ mod tests {
         assert!(!handler.wipe_data_called);
         assert!(handler.sideload_called.is_empty());
         assert!(handler.prompt_and_wipe_data_reason.is_none());
+        assert_eq!(handler.fastboot_count, 0);
         assert!(handler.other_calls.is_empty());
     }
 }

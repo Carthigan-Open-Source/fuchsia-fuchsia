@@ -26,9 +26,10 @@ use fidl_fuchsia_hardware_power_statecontrol::ShutdownAction;
 use fidl_fuchsia_input::ConsumerControlButton;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_recovery_android::{UpdaterMarker, UpdaterRequest, UpdaterRequestStream};
+use fidl_fuchsia_sysinfo as fsysinfo;
 use fuchsia_async::{self as fasync, TimeoutExt as _};
 use fuchsia_sync::Mutex;
-use futures::channel::oneshot;
+use futures::channel::{mpsc, oneshot};
 use futures::{TryFutureExt as _, TryStreamExt as _};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -40,6 +41,7 @@ use menu::Menu;
 mod fdr;
 mod power;
 mod update;
+mod usb;
 mod view_sender;
 use view_sender::ViewSender;
 
@@ -68,10 +70,15 @@ struct RecoveryAppAssistant {
     sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
     exposed_dir: Arc<vfs::directory::simple::Simple>,
     svc_dir: Arc<vfs::directory::simple::Simple>,
-    bootloader_message: BootloaderMessage,
+    bootloader_message: Option<BootloaderMessage>,
+    serial_number: Option<String>,
+    usb_mode: Rc<Cell<usb::UsbMode>>,
+    usb_mode_sender: mpsc::UnboundedSender<usb::UsbMode>,
+    _usb_switcher_task: fasync::Task<()>,
 }
 
 impl RecoveryAppAssistant {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         display_rotation: DisplayRotation,
         touch_screen_enabled: bool,
@@ -79,7 +86,11 @@ impl RecoveryAppAssistant {
         sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
         exposed_dir: Arc<vfs::directory::simple::Simple>,
         svc_dir: Arc<vfs::directory::simple::Simple>,
-        bootloader_message: BootloaderMessage,
+        bootloader_message: Option<BootloaderMessage>,
+        serial_number: Option<String>,
+        usb_mode: Rc<Cell<usb::UsbMode>>,
+        usb_mode_sender: mpsc::UnboundedSender<usb::UsbMode>,
+        usb_switcher_task: fasync::Task<()>,
     ) -> Self {
         Self {
             display_rotation,
@@ -89,6 +100,10 @@ impl RecoveryAppAssistant {
             exposed_dir,
             svc_dir,
             bootloader_message,
+            serial_number,
+            usb_mode,
+            usb_mode_sender,
+            _usb_switcher_task: usb_switcher_task,
         }
     }
 }
@@ -110,7 +125,10 @@ impl AppAssistant for RecoveryAppAssistant {
             Arc::clone(&self.sideload_request_sender),
             Arc::clone(&self.exposed_dir),
             Arc::clone(&self.svc_dir),
-            self.bootloader_message.clone(),
+            self.bootloader_message.take(),
+            self.serial_number.as_deref(),
+            Rc::clone(&self.usb_mode),
+            self.usb_mode_sender.clone(),
         )?))
     }
 
@@ -125,6 +143,7 @@ struct RecoveryViewAssistant {
     font_face: FontFace,
     logo_file: Option<rive_rs::File>,
     build_info: String,
+    fastboot_info: String,
     scene: Option<Scene>,
     menu: Menu,
     logs: Option<Vec<String>>,
@@ -140,12 +159,41 @@ struct RecoveryViewAssistant {
     svc_dir: Arc<vfs::directory::simple::Simple>,
     main_menu_items: &'static [menu::MenuItem],
     main_menu_message: Option<String>,
+    usb_mode: Rc<Cell<usb::UsbMode>>,
     show_text: bool,
     power_key_reboot_state: Rc<Cell<PowerKeyRebootState>>,
     sideload_task: Option<fasync::Task<()>>,
+    usb_mode_sender: mpsc::UnboundedSender<usb::UsbMode>,
+}
+
+fn initial_usb_mode(bootloader_message: &BootloaderMessage) -> usb::UsbMode {
+    struct Detector(usb::UsbMode);
+    impl RecoveryActionHandler for Detector {
+        fn wipe_data(&mut self) {}
+        fn sideload(&mut self, _auto_reboot: bool) {}
+        fn prompt_and_wipe_data(&mut self, _reason: Option<&str>) {}
+        fn fastboot(&mut self) {
+            self.0 = usb::UsbMode::Fastboot;
+        }
+        fn other(&mut self, _arg: &str, _reason: Option<&str>) {}
+    }
+    let mut detector = Detector(usb::UsbMode::Recovery);
+    bootloader_message.handle_recovery_actions(&mut detector);
+    detector.0
+}
+
+fn format_fastboot_info(product: &str, board: &str, serial_number: Option<&str>) -> String {
+    fn non_empty_or_na(value: &str) -> &str {
+        if value.is_empty() { "N/A" } else { value }
+    }
+    let product = non_empty_or_na(product);
+    let serial = non_empty_or_na(serial_number.unwrap_or(""));
+    let hw_version = non_empty_or_na(board);
+    format!("Product name - {product}\nSerial number - {serial}\nHW version - {hw_version}")
 }
 
 impl RecoveryViewAssistant {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         view_key: ViewKey,
         app_sender: AppSender,
@@ -154,7 +202,10 @@ impl RecoveryViewAssistant {
         sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
         exposed_dir: Arc<vfs::directory::simple::Simple>,
         svc_dir: Arc<vfs::directory::simple::Simple>,
-        bootloader_message: BootloaderMessage,
+        bootloader_message: Option<BootloaderMessage>,
+        serial_number: Option<&str>,
+        usb_mode: Rc<Cell<usb::UsbMode>>,
+        usb_mode_sender: mpsc::UnboundedSender<usb::UsbMode>,
     ) -> Result<RecoveryViewAssistant, Error> {
         let view_sender = ViewSender::new(app_sender, view_key);
         let font_face = recovery_ui::font::get_default_font_face().clone();
@@ -171,13 +222,19 @@ impl RecoveryViewAssistant {
         let product_version = read_build_info("product_version");
         let platform_version = read_build_info("platform_version");
         let build_info = format!("{product}/{board}:{product_version}/{platform_version}");
-        let menu = Menu::new(menu::MAIN_MENU);
+        let fastboot_info = format_fastboot_info(&product, &board, serial_number);
+        let menu = Menu::new(if usb_mode.get() == usb::UsbMode::Fastboot {
+            menu::FASTBOOT_MENU
+        } else {
+            menu::MAIN_MENU
+        });
 
         let mut assistant = RecoveryViewAssistant {
             view_sender,
             font_face,
             logo_file,
             build_info,
+            fastboot_info,
             scene: None,
             menu,
             logs: None,
@@ -192,19 +249,33 @@ impl RecoveryViewAssistant {
             svc_dir,
             main_menu_items: menu::MAIN_MENU,
             main_menu_message: None,
+            usb_mode,
             show_text: true,
             power_key_reboot_state: Rc::new(Cell::new(PowerKeyRebootState::Enabled {
                 consecutive_power_keys: 0,
             })),
             sideload_task: None,
+            usb_mode_sender,
         };
 
         // *NOTE*: Handling recovery actions may trigger immediate action without user intervention
         // depending on what actions were specified in the bootloader message. Recovery actions can
         // also change the state of the main menu presented to the user.
-        bootloader_message.handle_recovery_actions(&mut assistant);
+        if let Some(bootloader_message) = bootloader_message {
+            bootloader_message.handle_recovery_actions(&mut assistant);
+        }
 
         Ok(assistant)
+    }
+
+    fn in_fastboot(&self) -> bool {
+        self.usb_mode.get() == usb::UsbMode::Fastboot
+    }
+
+    fn set_usb_mode(&mut self, mode: usb::UsbMode) {
+        if self.usb_mode.replace(mode) != mode {
+            let _ = self.usb_mode_sender.unbounded_send(mode);
+        }
     }
 
     fn log(&mut self, log: impl Into<String>) {
@@ -246,6 +317,12 @@ impl RecoveryViewAssistant {
                 let action = ShutdownAction::RebootToBootloader;
                 self.view_sender.queue_message(RecoveryMessages::Shutdown { action });
             }
+            menu::MenuItem::EnterFastboot => {
+                self.enter_fastboot();
+            }
+            menu::MenuItem::EnterRecovery => {
+                self.enter_recovery();
+            }
             menu::MenuItem::PowerOff => {
                 self.disable_power_key_reboot();
                 self.log("Powering off...");
@@ -269,9 +346,26 @@ impl RecoveryViewAssistant {
         }
     }
 
+    fn enter_fastboot(&mut self) {
+        log::info!("Entering userspace fastboot mode.");
+        self.set_usb_mode(usb::UsbMode::Fastboot);
+        self.restore_main_menu();
+    }
+
+    fn enter_recovery(&mut self) {
+        log::info!("Leaving userspace fastboot mode and returning to recovery.");
+        self.set_usb_mode(usb::UsbMode::Recovery);
+        self.restore_main_menu();
+    }
+
     fn restore_main_menu(&mut self) {
-        self.menu = Menu::new(self.main_menu_items);
-        self.message = self.main_menu_message.clone();
+        if self.in_fastboot() {
+            self.menu = Menu::new(menu::FASTBOOT_MENU);
+            self.message = None;
+        } else {
+            self.menu = Menu::new(self.main_menu_items);
+            self.message = self.main_menu_message.clone();
+        }
         self.request_render();
     }
 }
@@ -304,6 +398,7 @@ impl ViewAssistant for RecoveryViewAssistant {
             })
             .unwrap_or(1.0);
 
+        let in_fastboot = self.in_fastboot();
         Some(self.scene.get_or_insert_with(|| {
             let mut builder =
                 SceneBuilder::new().background_color(BG_COLOR).round_scene_corners(true);
@@ -354,7 +449,7 @@ impl ViewAssistant for RecoveryViewAssistant {
                     let text_size = 25.0 * scale;
                     builder.text(
                         self.font_face.clone(),
-                        "Android Recovery",
+                        if in_fastboot { "Android Fastboot" } else { "Android Recovery" },
                         text_size,
                         Point::zero(),
                         TextFacetOptions {
@@ -373,7 +468,7 @@ impl ViewAssistant for RecoveryViewAssistant {
                             builder.space(size2(size.width * 0.1, text_size));
                             builder.text(
                                 self.font_face.clone(),
-                                &self.build_info,
+                                if in_fastboot { &self.fastboot_info } else { &self.build_info },
                                 text_size,
                                 Point::zero(),
                                 TextFacetOptions {
@@ -790,6 +885,10 @@ impl RecoveryActionHandler for RecoveryViewAssistant {
         self.restore_main_menu();
     }
 
+    fn fastboot(&mut self) {
+        self.enter_fastboot();
+    }
+
     fn other(&mut self, arg: &str, reason: Option<&str>) {
         log::warn!("Unknown recovery action: {arg} (reason: {reason:?})");
     }
@@ -887,6 +986,29 @@ async fn set_adb_system_type(
         .with_context(|| format!("adb failed to switch to {system_type:?}"))
 }
 
+async fn fetch_serial_number() -> Option<String> {
+    let proxy = fuchsia_component::client::connect_to_protocol::<fsysinfo::SysInfoMarker>()
+        .inspect_err(|e| log::warn!("Failed to connect to fuchsia.sysinfo.SysInfo: {e:?}"))
+        .ok()?;
+    match proxy.get_serial_number().await {
+        Ok(Ok(serial)) => {
+            let trimmed = serial.trim_end_matches('\0');
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Ok(Err(status)) => {
+            log::warn!(
+                "fuchsia.sysinfo.SysInfo/GetSerialNumber returned {:?}",
+                zx::Status::try_from_raw(status)
+            );
+            None
+        }
+        Err(e) => {
+            log::warn!("FIDL error calling fuchsia.sysinfo.SysInfo/GetSerialNumber: {e:?}");
+            None
+        }
+    }
+}
+
 /// Reads and clears the BCB in the /misc partition. Returns the bootloader message.
 async fn process_bootloader_message() -> Result<BootloaderMessage, Error> {
     let store = bootloader::BootloaderMessageStore::new()
@@ -930,6 +1052,11 @@ fn main() -> Result<(), Error> {
                     BootloaderMessage::default()
                 }
             };
+            let serial_number = fetch_serial_number().await;
+            let initial_mode = initial_usb_mode(&bootloader_message);
+            let (usb_mode_sender, usb_mode_receiver) = mpsc::unbounded();
+            let _ = usb_mode_sender.unbounded_send(initial_mode);
+            let usb_switcher_task = fasync::Task::spawn(usb::run_usb_switcher(usb_mode_receiver));
 
             let sideload_request_sender = Arc::new(Mutex::new(None));
 
@@ -967,7 +1094,11 @@ fn main() -> Result<(), Error> {
                 sideload_request_sender,
                 exposed_dir,
                 svc_dir,
-                bootloader_message,
+                Some(bootloader_message),
+                serial_number,
+                Rc::new(Cell::new(initial_mode)),
+                usb_mode_sender,
+                usb_switcher_task,
             ));
             Ok::<AppAssistantPtr, Error>(assistant)
         })
