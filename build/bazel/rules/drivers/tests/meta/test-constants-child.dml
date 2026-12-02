@@ -1,0 +1,22 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "//build/bazel/rules/drivers/tests/meta/test-constants.dml" ],
+    constants: {
+        child: {
+            VALUE: 0x2a,
+            U32_MAX: 0xffffffff,
+            U64_WIDE: 9223372036854775807,
+            I32_MIN: -2147483648,
+            I64_MIN: -9223372036854775808,
+            FLAG_TRUE: true,
+            FLAG_FALSE: false,
+            ESCAPED_NUL: "ab\u0000cd",
+            TRIGRAPH: "??=",
+            TRIPLE_TRIGRAPH: "???=",
+        },
+        UPPER_NS: { ITEM: 7 },
+        std: { PLAIN: "ok" },
+    },
+}

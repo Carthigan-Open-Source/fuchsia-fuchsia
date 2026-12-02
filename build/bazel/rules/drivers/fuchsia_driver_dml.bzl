@@ -7,7 +7,7 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_library_for_inherit_attrs = "cc_library")
 load("@rules_fuchsia//fuchsia:defs.bzl", "COMPATIBILITY")
-load(":dml_common.bzl", "dmlc_compile_driver")
+load(":dml_common.bzl", "collect_dml_includes", "dmlc_compile_driver")
 
 visibility([
     "//src/devices/...",
@@ -25,6 +25,10 @@ _DML_ATTRS = {
         mandatory = True,
         doc = "Name of the driver (used for parser class name and file names).",
     ),
+    "dml_includes": attr.label_list(
+        allow_files = [".dml"],
+        doc = "Extra `.dml` files or `dml_constants_library()` targets included by `dml`, needed in the Bazel action sandbox.",
+    ),
 }
 
 def _generate_dml_cc_sources_impl(ctx):
@@ -37,6 +41,7 @@ def _generate_dml_cc_sources_impl(ctx):
         dml = dml,
         driver_name = driver_name,
         cml_basename = driver_name + ".cml",
+        includes = collect_dml_includes(ctx, ctx.attr.dml_includes),
         mnemonic = "DmlCompiler",
     )
     bind = gen.bind
@@ -72,6 +77,7 @@ def _dml_cc_library_impl(
         name,
         dml,
         driver_name,
+        dml_includes,
         testonly,
         visibility,
         deps,
@@ -82,6 +88,7 @@ def _dml_cc_library_impl(
         name = dml_gen_name,
         dml = dml,
         driver_name = driver_name,
+        dml_includes = dml_includes,
         testonly = testonly,
     )
 

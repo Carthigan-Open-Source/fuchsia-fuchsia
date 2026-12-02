@@ -7,7 +7,12 @@
 load("//build/bazel/rules/bind:providers.bzl", "DriverDmlBindInfo")
 load("//build/bazel/rules/components:cml_shard.bzl", "FuchsiaCmlShardInfo")
 load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest")
-load(":dml_common.bzl", "dmlc_compile_board")
+load(
+    ":dml_common.bzl",
+    "collect_dml_includes",
+    "dmlc_compile_board",
+    "filter_cml_shard_includes",
+)
 load(":providers.bzl", "BoardDmlInfo")
 
 visibility(["//..."])
@@ -27,6 +32,7 @@ def _board_dmlc_compile_impl(ctx):
         dmlc = ctx.executable._dmlc,
         dml = ctx.file.dml,
         srcs = ctx.files.srcs,
+        includes = collect_dml_includes(ctx, ctx.attr.includes, allow_cml = True),
         board_name = board_name,
         out_dir = out_dir,
     )
@@ -55,6 +61,10 @@ _board_dmlc_compile = rule(
             doc = "Additional `.dml` shard files included by `dml`.",
             allow_files = [".dml"],
         ),
+        "includes": attr.label_list(
+            doc = "Manifest shards (`.cml` files or `cml_shard()` targets) and DML constant shards (`.dml` files or `dml_constants_library()` targets) included by `dml`; `.dml` files are added to the `dmlc` action sandbox.",
+            allow_files = [".cml", ".dml"],
+        ),
         "board_name": attr.string(
             doc = "Name of the board, used for generated `.cml` and `.bind` file names.",
             mandatory = True,
@@ -77,11 +87,12 @@ def _board_dml_cml_impl(ctx):
             cml_files,
         ))
     cml = cml_files[0]
+    cml_deps = filter_cml_shard_includes(ctx, ctx.attr.includes)
     transitive_shards = depset(
         [cml],
         transitive = [
             dep[FuchsiaCmlShardInfo].transitive_shards if FuchsiaCmlShardInfo in dep else dep[DefaultInfo].files
-            for dep in (ctx.attr.includes + ctx.attr._default_includes)
+            for dep in (cml_deps + ctx.attr._default_includes)
         ],
     )
     return [
@@ -101,8 +112,8 @@ _board_dml_cml = rule(
             mandatory = True,
         ),
         "includes": attr.label_list(
-            doc = "Extra manifest shards (`cml_shard` targets or `.cml` files) included by the generated `.cml`.",
-            allow_files = [".cml"],
+            doc = "Extra manifest shards (`cml_shard()` targets or `.cml` files) and DML constant shards (`dml_constants_library()` targets or `.dml` files) included by the `.dml` file; `.dml` entries are filtered out.",
+            allow_files = [".cml", ".dml"],
         ),
         # Private attribute so visibility of default shards (such as
         # //sdk/lib/inspect:client.shard) is checked against this package.
@@ -154,11 +165,12 @@ def board_dml_outputs(
             file names and `{name}_manifest` component name.
         srcs: Additional `.dml` shard files included by `dml`.
             GN equivalent: `sources`.
-        includes: Manifest shards (`cml_shard` targets or `.cml` files) included
-            by the `.dml` file beyond the default DML shards, needed in the
-            Bazel action sandbox when compiling `{name}_manifest` or
-            `driver_component(dml = ...)`. Bazel-only; GN discovers includes
-            through depfiles.
+        includes: Manifest shards (`cml_shard()` targets or `.cml` files) and
+            DML constant shards (`dml_constants_library()` targets or `.dml`
+            files) included by the `.dml` file beyond the default DML shards,
+            needed in the Bazel action sandbox when running `dmlc` and
+            compiling `{name}_manifest` or `driver_component(dml = ...)`.
+            Bazel-only; GN discovers both through depfiles.
         tags: Standard meaning.
         target_compatible_with: Standard meaning.
         testonly: Standard meaning.
@@ -171,6 +183,7 @@ def board_dml_outputs(
         name = name,
         dml = dml,
         srcs = srcs,
+        includes = includes,
         board_name = board_name,
         tags = tags,
         target_compatible_with = target_compatible_with,

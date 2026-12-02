@@ -4,7 +4,9 @@
 
 """Tests for the Fuchsia driver rules in //build/bazel/rules/drivers."""
 
+load("@rules_license//rules:license.bzl", "license")
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -22,12 +24,14 @@ load(
     "deprecated_do_not_use_legacy_dfv1_cc_driver",
     "deprecated_do_not_use_legacy_dfv1_driver_component",
 )
+load("//build/bazel/rules/drivers:dml_constants_library.bzl", "dml_constants_library")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
 load("//build/bazel/rules/drivers:dml_parser_rust_library.bzl", "dml_parser_rust_library")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load(
     "//build/bazel/rules/testing:defs.bzl",
@@ -37,6 +41,11 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 load(
     ":driver_rules_test.bzl",
     "build_driver_unittest_package",
+    "dml_cml_shards_test",
+    "dml_constants_attrs_test",
+    "dml_constants_cpp_info_test",
+    "dml_constants_rust_info_test",
+    "dml_constants_src_info_test",
     "dml_manifest_info_test",
     "dml_outputs_filegroup_test",
     "dml_outputs_info_test",
@@ -61,14 +70,35 @@ test_suite(
         ":cc_driver_component_info_test",
         ":cm_label_driver_component_info_test",
         ":config_driver_component_info_test",
+        ":dml_constants_attrs_cpp_test",
+        ":dml_constants_attrs_rust_test",
+        ":dml_constants_attrs_src_test",
+        ":dml_constants_custom_cpp_info_test",
+        ":dml_constants_custom_rust_info_test",
+        ":dml_constants_custom_src_info_test",
+        ":dml_constants_lib_cpp_info_test",
+        ":dml_constants_lib_rust_info_test",
+        ":dml_constants_lib_src_info_test",
+        ":dml_constants_no_ns_cpp_info_test",
+        ":dml_constants_no_ns_rust_info_test",
+        ":dml_constants_transitive_cpp_info_test",
+        ":dml_constants_transitive_rust_info_test",
+        ":dml_constants_transitive_src_info_test",
         ":dml_includes_default_component_name_failure_test",
         ":dml_manifest_custom_component_name_info_test",
         ":dml_manifest_default_component_name_info_test",
         ":dml_mismatched_component_name_failure_test",
         ":dml_outputs_bind_filegroup_test",
         ":dml_outputs_cml_filegroup_test",
+        ":dml_outputs_constants_cml_shards_test",
+        ":dml_outputs_constants_info_test",
+        ":dml_outputs_constants_lib_cml_shards_test",
+        ":dml_outputs_constants_lib_info_test",
+        ":dml_outputs_constants_transitive_cml_shards_test",
+        ":dml_outputs_constants_transitive_info_test",
         ":dml_outputs_disable_autobind_info_test",
         ":dml_outputs_info_test",
+        ":dml_outputs_unsupported_include_failure_test",
         ":dml_redundant_component_name_driver_component_info_test",
         ":dml_redundant_includes_driver_component_info_test",
         ":driver_bind_bytecode_deps_without_dml_bind_failure_test",
@@ -99,6 +129,39 @@ dml_outputs(
     testonly = True,
     dml = "meta/test-driver.dml",
     driver_name = "test_driver",
+)
+
+dml_outputs(
+    name = "test_constants_driver_dml",
+    testonly = True,
+    dml = "meta/test-constants-driver.dml",
+    driver_name = "test_constants_driver",
+    includes = [
+        "meta/test-constants.dml",
+        "//sdk/lib/driver_component:power_managed_dispatchers.shard",
+    ],
+)
+
+dml_outputs(
+    name = "test_constants_lib_driver_dml",
+    testonly = True,
+    dml = "meta/test-constants-driver.dml",
+    driver_name = "test_constants_lib_driver",
+    includes = [
+        ":test_constants_lib",
+        "//sdk/lib/driver_component:power_managed_dispatchers.shard",
+    ],
+)
+
+dml_outputs(
+    name = "test_constants_transitive_driver_dml",
+    testonly = True,
+    dml = "meta/test-constants-driver.dml",
+    driver_name = "test_constants_transitive_driver",
+    includes = [
+        ":test_constants_custom_lib",
+        "//sdk/lib/driver_component:power_managed_dispatchers.shard",
+    ],
 )
 
 dml_outputs(
@@ -155,6 +218,76 @@ dml_outputs_info_test(
     name = "dml_outputs_info_test",
     expected_has_bind = True,
     target_under_test = ":test_driver_dml",
+)
+
+dml_outputs_info_test(
+    name = "dml_outputs_constants_info_test",
+    expected_dml_includes = ["meta/test-constants.dml"],
+    expected_has_bind = True,
+    target_under_test = ":test_constants_driver_dml",
+)
+
+dml_cml_shards_test(
+    name = "dml_outputs_constants_cml_shards_test",
+    expected_transitive_shards = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+    forbidden_transitive_shards = ["meta/test-constants.dml"],
+    target_under_test = ":test_constants_driver_dml.cml",
+)
+
+dml_outputs_info_test(
+    name = "dml_outputs_constants_lib_info_test",
+    expected_dml_includes = ["meta/test-constants.dml"],
+    expected_has_bind = True,
+    target_under_test = ":test_constants_lib_driver_dml",
+)
+
+dml_cml_shards_test(
+    name = "dml_outputs_constants_lib_cml_shards_test",
+    expected_transitive_shards = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+    forbidden_transitive_shards = ["meta/test-constants.dml"],
+    target_under_test = ":test_constants_lib_driver_dml.cml",
+)
+
+dml_outputs_info_test(
+    name = "dml_outputs_constants_transitive_info_test",
+    expected_dml_includes = [
+        "meta/test-constants-child.dml",
+        "meta/test-constants.dml",
+    ],
+    expected_has_bind = True,
+    target_under_test = ":test_constants_transitive_driver_dml",
+)
+
+dml_cml_shards_test(
+    name = "dml_outputs_constants_transitive_cml_shards_test",
+    expected_transitive_shards = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+    forbidden_transitive_shards = [
+        "meta/test-constants-child.dml",
+        "meta/test-constants.dml",
+    ],
+    target_under_test = ":test_constants_transitive_driver_dml.cml",
+)
+
+filegroup(
+    name = "bad_dml_include_fg",
+    testonly = True,
+    srcs = ["meta/test-constants.dml"],
+    tags = ["manual"],
+)
+
+dml_outputs(
+    name = "bad_dml_include_driver_dml",
+    testonly = True,
+    dml = "meta/test-constants-driver.dml",
+    driver_name = "bad_dml_include_driver",
+    includes = [":bad_dml_include_fg"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "dml_outputs_unsupported_include_failure_test",
+    expected_message = "unsupported target",
+    target_under_test = ":bad_dml_include_driver_dml",
 )
 
 dml_outputs_info_test(
@@ -764,11 +897,212 @@ analysis_failure_test(
     target_under_test = ":bad_driver_bind_deps_with_autobind_disabled_dml",
 )
 
+dml_constants_library(
+    name = "test_constants_lib",
+    testonly = True,
+    src = "meta/test-constants.dml",
+)
+
+dml_constants_library(
+    name = "test_constants_custom_lib",
+    testonly = True,
+    src = "meta/test-constants-child.dml",
+    crate_name = "custom_test_constants",
+    header_path = "custom/test_constants.h",
+    includes = ["meta/test-constants.dml"],
+    namespace = "custom::ns",
+)
+
+dml_constants_library(
+    name = "test-constants.no-ns",
+    testonly = True,
+    src = "meta/test-constants.dml",
+    namespace = "",
+)
+
+dml_constants_library(
+    name = "test_constants_transitive_lib",
+    testonly = True,
+    src = "meta/test-constants-grandchild.dml",
+    includes = [":test_constants_custom_lib"],
+    namespace = "transitive::ns",
+)
+
+license(
+    name = "test_constants_license",
+    license_kinds = ["@rules_license//licenses/spdx:BSD-2-Clause"],
+    license_text = "meta/test-constants.dml",
+)
+
+dml_constants_library(
+    name = "test_constants_attrs_lib",
+    testonly = True,
+    src = "meta/test-constants.dml",
+    package_metadata = [":test_constants_license"],
+    tags = ["dml-constants-custom-tag"],
+)
+
+fx_cc_library(
+    name = "test_constants_cpp_consumer",
+    testonly = True,
+    srcs = ["test_constants_cpp_consumer.cc"],
+    deps = [
+        ":test-constants.no-ns_cpp",
+        ":test_constants_custom_lib_cpp",
+        ":test_constants_lib_cpp",
+        ":test_constants_transitive_lib_cpp",
+    ],
+)
+
+rustc_library(
+    name = "test_constants_rust_consumer",
+    testonly = True,
+    srcs = ["test_constants_rust_consumer.rs"],
+    edition = "2024",
+    deps = [
+        ":test-constants.no-ns_rust",
+        ":test_constants_custom_lib_rust",
+        ":test_constants_lib_rust",
+        ":test_constants_transitive_lib_rust",
+    ],
+)
+
+dml_constants_src_info_test(
+    name = "dml_constants_lib_src_info_test",
+    expected_src = "meta/test-constants.dml",
+    target_under_test = ":test_constants_lib",
+)
+
+dml_constants_src_info_test(
+    name = "dml_constants_custom_src_info_test",
+    expected_src = "meta/test-constants-child.dml",
+    expected_transitive_sources = ["meta/test-constants.dml"],
+    target_under_test = ":test_constants_custom_lib",
+)
+
+dml_constants_src_info_test(
+    name = "dml_constants_transitive_src_info_test",
+    expected_src = "meta/test-constants-grandchild.dml",
+    expected_transitive_sources = [
+        "meta/test-constants-child.dml",
+        "meta/test-constants.dml",
+    ],
+    target_under_test = ":test_constants_transitive_lib",
+)
+
+dml_constants_cpp_info_test(
+    name = "dml_constants_lib_cpp_info_test",
+    expected_header_path = "dml/test_constants_lib.h",
+    expected_namespace = "dml",
+    expected_src = "meta/test-constants.dml",
+    target_under_test = ":test_constants_lib_cpp",
+)
+
+dml_constants_rust_info_test(
+    name = "dml_constants_lib_rust_info_test",
+    expected_crate_name = "dml_test_constants_lib",
+    expected_output_basename = "test_constants_lib_rust_file_gen.rs",
+    expected_src = "meta/test-constants.dml",
+    target_under_test = ":test_constants_lib_rust",
+)
+
+dml_constants_cpp_info_test(
+    name = "dml_constants_custom_cpp_info_test",
+    expected_header_path = "custom/test_constants.h",
+    expected_includes = ["meta/test-constants.dml"],
+    expected_namespace = "custom::ns",
+    expected_src = "meta/test-constants-child.dml",
+    target_under_test = ":test_constants_custom_lib_cpp",
+)
+
+dml_constants_rust_info_test(
+    name = "dml_constants_custom_rust_info_test",
+    expected_crate_name = "custom_test_constants",
+    expected_includes = ["meta/test-constants.dml"],
+    expected_output_basename = "test_constants_custom_lib_rust_file_gen.rs",
+    expected_src = "meta/test-constants-child.dml",
+    target_under_test = ":test_constants_custom_lib_rust",
+)
+
+dml_constants_cpp_info_test(
+    name = "dml_constants_transitive_cpp_info_test",
+    expected_header_path = "dml/test_constants_transitive_lib.h",
+    expected_includes = [
+        "meta/test-constants-child.dml",
+        "meta/test-constants.dml",
+    ],
+    expected_namespace = "transitive::ns",
+    expected_src = "meta/test-constants-grandchild.dml",
+    target_under_test = ":test_constants_transitive_lib_cpp",
+)
+
+dml_constants_rust_info_test(
+    name = "dml_constants_transitive_rust_info_test",
+    expected_crate_name = "dml_test_constants_transitive_lib",
+    expected_includes = [
+        "meta/test-constants-child.dml",
+        "meta/test-constants.dml",
+    ],
+    expected_output_basename = "test_constants_transitive_lib_rust_file_gen.rs",
+    expected_src = "meta/test-constants-grandchild.dml",
+    target_under_test = ":test_constants_transitive_lib_rust",
+)
+
+dml_constants_cpp_info_test(
+    name = "dml_constants_no_ns_cpp_info_test",
+    expected_header_path = "dml/test-constants.no-ns.h",
+    expected_namespace = "",
+    expected_src = "meta/test-constants.dml",
+    target_under_test = ":test-constants.no-ns_cpp",
+)
+
+dml_constants_rust_info_test(
+    name = "dml_constants_no_ns_rust_info_test",
+    expected_crate_name = "dml_test_constants_no_ns",
+    expected_output_basename = "test-constants.no-ns_rust_file_gen.rs",
+    expected_src = "meta/test-constants.dml",
+    target_under_test = ":test-constants.no-ns_rust",
+)
+
+dml_constants_attrs_test(
+    name = "dml_constants_attrs_src_test",
+    expect_gen_target = False,
+    expected_license = ":test_constants_license",
+    expected_tags = ["dml-constants-custom-tag"],
+    target_under_test = ":test_constants_attrs_lib",
+)
+
+dml_constants_attrs_test(
+    name = "dml_constants_attrs_cpp_test",
+    expect_gen_target = True,
+    expected_license = ":test_constants_license",
+    expected_tags = ["dml-constants-custom-tag"],
+    target_under_test = ":test_constants_attrs_lib_cpp",
+)
+
+dml_constants_attrs_test(
+    name = "dml_constants_attrs_rust_test",
+    expect_gen_target = True,
+    expected_license = ":test_constants_license",
+    expected_tags = ["dml-constants-custom-tag"],
+    target_under_test = ":test_constants_attrs_lib_rust",
+)
+
 filegroup(
     name = "build_only_tests",
     testonly = True,
     srcs = [
         ":build_rust_driver_unittest_package",
+        ":test_constants_attrs_lib",
+        ":test_constants_cpp_consumer",
+        ":test_constants_driver_dml",
+        ":test_constants_driver_dml_manifest",
+        ":test_constants_lib",
+        ":test_constants_lib_driver_dml",
+        ":test_constants_lib_driver_dml_manifest",
+        ":test_constants_rust_consumer",
+        ":test_constants_transitive_driver_dml",
+        ":test_constants_transitive_driver_dml_manifest",
         ":test_driver_dml.bind",
         ":test_driver_dml.cml",
         ":test_driver_package",

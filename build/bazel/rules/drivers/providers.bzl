@@ -30,3 +30,10 @@ BoardDmlInfo = provider(
         "board_config": "The compiled `board-config.fidl` File produced by `dmlc compile-board`.",
     },
 )
+
+DmlConstantsInfo = provider(
+    doc = "Holds the transitive `.dml` constant source files of a `dml_constants_library()` target.",
+    fields = {
+        "transitive_sources": "Depset of `.dml` Files contributed by this library and its transitive `includes`.",
+    },
+)

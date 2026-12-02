@@ -7,8 +7,10 @@
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
 load("//build/bazel/rules/drivers:board_dml_outputs.bzl", "board_dml_outputs")
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_constants_library.bzl", "dml_constants_library")
 load("//build/bazel/rules/drivers:dml_parsed.bzl", "dml_parsed")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers/tests:driver_rules_test.bzl", "dml_cml_shards_test")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/testing:defs.bzl", "analysis_failure_test")
@@ -26,6 +28,10 @@ test_suite(
     name = "analysis_tests",
     tests = [
         ":board_dml_manifest_info_test",
+        ":board_dml_outputs_constants_cml_shards_test",
+        ":board_dml_outputs_constants_info_test",
+        ":board_dml_outputs_constants_lib_cml_shards_test",
+        ":board_dml_outputs_constants_lib_info_test",
         ":board_dml_outputs_info_test",
         ":board_package_info_test",
         ":config_only_board_dml_outputs_info_test",
@@ -50,6 +56,28 @@ board_dml_outputs(
     testonly = True,
     board_name = "config_only_board",
     dml = "meta/config-only-board.dml",
+)
+
+board_dml_outputs(
+    name = "test_constants_board_dml",
+    testonly = True,
+    board_name = "test_constants_board",
+    dml = "meta/test-constants-board.dml",
+    includes = ["meta/test-constants.dml"],
+)
+
+dml_constants_library(
+    name = "test_board_constants_lib",
+    testonly = True,
+    src = "meta/test-constants.dml",
+)
+
+board_dml_outputs(
+    name = "test_constants_lib_board_dml",
+    testonly = True,
+    board_name = "test_constants_lib_board",
+    dml = "meta/test-constants-board.dml",
+    includes = [":test_board_constants_lib"],
 )
 
 resource(
@@ -158,6 +186,32 @@ board_dml_outputs_info_test(
     target_under_test = ":config_only_board_dml",
 )
 
+board_dml_outputs_info_test(
+    name = "board_dml_outputs_constants_info_test",
+    expected_bind_basename = "test_constants_board.bind",
+    expected_dml_includes = ["meta/test-constants.dml"],
+    target_under_test = ":test_constants_board_dml",
+)
+
+dml_cml_shards_test(
+    name = "board_dml_outputs_constants_cml_shards_test",
+    forbidden_transitive_shards = ["meta/test-constants.dml"],
+    target_under_test = ":test_constants_board_dml.cml",
+)
+
+board_dml_outputs_info_test(
+    name = "board_dml_outputs_constants_lib_info_test",
+    expected_bind_basename = "test_constants_lib_board.bind",
+    expected_dml_includes = ["meta/test-constants.dml"],
+    target_under_test = ":test_constants_lib_board_dml",
+)
+
+dml_cml_shards_test(
+    name = "board_dml_outputs_constants_lib_cml_shards_test",
+    forbidden_transitive_shards = ["meta/test-constants.dml"],
+    target_under_test = ":test_constants_lib_board_dml.cml",
+)
+
 board_dml_manifest_info_test(
     name = "board_dml_manifest_info_test",
     expected_component_name = "test_board",
@@ -211,6 +265,10 @@ filegroup(
         ":test_board_package",
         ":test_board_parsed_custom",
         ":test_board_parsed_default",
+        ":test_constants_board_dml",
+        ":test_constants_board_dml_manifest",
+        ":test_constants_lib_board_dml",
+        ":test_constants_lib_board_dml_manifest",
     ],
     visibility = ["//build/bazel/rules/drivers/tests:__pkg__"],
 )

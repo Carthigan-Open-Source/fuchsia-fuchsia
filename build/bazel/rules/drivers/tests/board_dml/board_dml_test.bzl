@@ -16,6 +16,7 @@ load(
 )
 load("//build/bazel/rules/bind:providers.bzl", "DriverDmlBindInfo")
 load("//build/bazel/rules/drivers:providers.bzl", "BoardDmlInfo")
+load("//build/bazel/rules/drivers/tests:driver_rules_test.bzl", "assert_dmlc_includes")
 
 visibility("private")
 
@@ -44,15 +45,20 @@ def _board_dml_outputs_info_test_impl(ctx):
     asserts.equals(env, 1, len(groups.cml.to_list()))
     asserts.equals(env, 1, len(groups.bind.to_list()))
     asserts.false(env, hasattr(groups, "_validation"), "Expected no `_validation` output group.")
+    assert_dmlc_includes(env, "DmlcCompileBoard", ctx.files.expected_dml_includes)
     return _end_or_fail_build(env)
 
 board_dml_outputs_info_test = analysistest.make(
     _board_dml_outputs_info_test_impl,
-    doc = "Checks `DefaultInfo`, `BoardDmlInfo`, `DriverDmlBindInfo`, and `OutputGroupInfo` of a `board_dml_outputs()` target.",
+    doc = "Checks `DefaultInfo`, `BoardDmlInfo`, `DriverDmlBindInfo`, `OutputGroupInfo`, and `DmlcCompileBoard` action arguments of a `board_dml_outputs()` target.",
     attrs = {
         "expected_bind_basename": attr.string(
             doc = "Expected basename of the generated `.bind` file.",
             mandatory = True,
+        ),
+        "expected_dml_includes": attr.label_list(
+            doc = "Shared `.dml` constant shards expected in `DmlcCompileBoard` action inputs.",
+            allow_files = [".dml"],
         ),
     },
 )
