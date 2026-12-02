@@ -32,8 +32,7 @@ semantics changes.
 * Update integration tests
   * For larger language features, it may be worth adding test coverage in
     existing integration tests. For example, ensuring cross binding consistency
-    through the compatibility tests, or transitionability through the source
-    compatibility tests.
+    through the GIDL conformance tests and dynamic test suite (`dynsuite`).
 * For parser changes specifically:
   * Update the [`span_tests`][span-tests] to ensure that the parsed spans are
     correct, and not just that parsing succeeds
@@ -112,7 +111,6 @@ and wire).
 Add coverage to:
 
 * The [at-rest conformance suite].
-* The [dynamic compatibility suite].
 * The dynamic [client suite] and [server suite].
 * The [dangerous identifiers suite].
 
@@ -126,7 +124,6 @@ Add coverage to:
 [client suite]: /src/tests/fidl/dynsuite/client_suite/
 [dangerous identifiers suite]: /src/tests/fidl/dangerous_identifiers/
 [debugdata]: /sdk/lib/c/sanitizers/debugdata.cc
-[dynamic compatibility suite]: /src/tests/fidl/compatibility/
 [editors]: /docs/development/languages/fidl/guides/editors.md
 [fidl-codec]: /src/lib/fidl_codec
 [fidlc-tests]: /tools/fidl/fidlc/tests

@@ -242,9 +242,8 @@ For example:
 - [FIDL] uses a specific binary format (or [wire format][fidl-wire-format]) to
   encode FIDL messages that are exchanged between components over channels. FIDL
   client-side and server-side bindings and libraries exist in many languages
-  such as C, C++, Rust, Dart, and Go. The
-  [FIDL compatibility tests][fidl-compatibility-tests] and
-  [Golden FIDL (GIDL)][gidl] tests ensure that the different implementations are
+  such as C, C++, Rust, Dart, and Go. The [Golden FIDL (GIDL)][gidl] tests
+  ensure that the different implementations are
   binary-compatible, so that client and servers can talk to each other correctly
   and consistently regardless of their developer’s choice of programming
   language.
@@ -342,7 +341,6 @@ See also:
 [e2e-perf]: /src/tests/end_to_end/perf/README.md
 [fidl]: /docs/concepts/fidl/overview.md
 [fidl-benchmarks]: /src/tests/benchmarks/fidl/benchmark_suite/
-[fidl-compatibility-tests]: /src/tests/fidl/compatibility/README.md
 [fidl-wire-format]: /docs/reference/fidl/language/wire-format
 [fonts-tests-integration]: /src/fonts/tests/integration/README.md
 [fsi]: /docs/concepts/packages/system.md

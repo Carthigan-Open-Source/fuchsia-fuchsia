@@ -187,7 +187,6 @@ def _is_exempt_from_linting(package, excluded_checks):
         "//src/lib/fidl/rust/external_tests",
         "//src/tests/benchmarks/fidl/benchmark_suite",
         "//src/tests/fidl",
-        "//src/tests/fidl/compatibility/fidl",
         "//src/tests/fidl/conformance_suite",
         "//src/tests/fidl/dangerous_identifiers",
         "//src/tests/fidl/dynsuite/client_suite/fidl",

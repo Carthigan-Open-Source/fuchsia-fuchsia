@@ -67,13 +67,6 @@ The actual test targets for the conformance tests in each backend are generally
 defined alongside the [corresponding tests for that backend](#compiler-backends).
 Refer to the [Bindings tests](#bindings-tests) section for details.
 
-##### Compatibility
-
-Compatibility tests are integration tests that run FIDL clients
-and servers from different bindings with each other in order to test that they
-are compatible. Compatibility tests are found at
-[/src/tests/fidl/compatibility/].
-
 ##### Dangerous identifiers
 
 Dangerous identifier tests are found in
@@ -426,27 +419,6 @@ To run a specific test or to pass flags to a specific test, run `fidldev` with
 the `--dry-run`, `--no-build`, `--no-regen` flags to obtain the desired test
 commands.
 
-### Compatibility test
-
-Details about how the compatibility tests work and where the code is located can be
-found in the README at [//src/tests/fidl/compatibility][compat_readme].
-
-To run the compatibility tests, you first need to have Fuchsia running in an
-emulator:
-
-```sh
-Tab 1> fx build && fx serve
-
-Tab 2> fx qemu -kN
-```
-
-To run the compatibility tests:
-
-```sh
-Tab 3> fx set core.x64 --with //src/tests/fidl/compatibility
-Tab 3> fx test fidl-compatibility-test
-```
-
 ### GIDL
 
 To rebuild GIDL:
@@ -690,7 +662,6 @@ fidl fmt --library my_library.fidl -i
 [walker-tests]: /src/lib/fidl/c/walker_tests/
 [jsonir]: /docs/reference/fidl/language/json-ir.md
 [getting_started]: /docs/get-started/README.md
-[compat_readme]: /src/tests/fidl/compatibility/README.md
 [fidl-misc]: https://fuchsia.googlesource.com/fidl-misc
 [fidldev]: https://fuchsia.googlesource.com/fidl-misc/+/HEAD/fidldev
 [RFC-0042]: /docs/contribute/governance/rfcs/0042_non_nullable_types.md
@@ -717,7 +688,6 @@ fidl fmt --library my_library.fidl -i
 [/src/tests/benchmarks/fidl/benchmark_suite]: /src/tests/benchmarks/fidl/benchmark_suite
 [/src/tests/benchmarks/fidl]: /src/tests/benchmarks/fidl
 
-[/src/tests/fidl/compatibility/]: /src/tests/fidl/compatibility/
 [/src/tests/fidl/dangerous_identifiers]: /src/tests/fidl/dangerous_identifiers
 
 [/tools/fidl/fidldoc]: /tools/fidl/fidldoc

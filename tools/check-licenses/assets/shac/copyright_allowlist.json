@@ -136,7 +136,6 @@
         "src/testing/end_to_end/mobly_driver/tests/unit_tests/driver/__init__.py",
         "src/tests/end_to_end/diagnostics/__init__.py",
         "src/tests/end_to_end/snapshot/__init__.py",
-        "src/tests/fidl/compatibility/fidl/compatibility_imported.test.fidl",
         "src/ui/a11y/lib/util/boot_info_manager.h",
         "src/ui/a11y/lib/util/tests/boot_info_manager_test.cc",
         "src/ui/lib/escher/test/gtest_escher.cc",

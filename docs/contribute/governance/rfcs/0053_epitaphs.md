@@ -210,7 +210,7 @@ Not applicable.
 
 Unittests for this feature will be added to the appropriate FIDL bindings. After
 each supported FIDL binding gets support, we should augment the set of
-[FIDL compatibility tests](/src/tests/fidl/compatibility/).
+[FIDL compatibility tests][compat-tests].
 
 ## Drawbacks, alternatives, and unknowns
 
@@ -239,5 +239,6 @@ an explicit system call.  We are starting with the thread-unsafe version to
 further develop our understanding of the problem space.
 
 <!-- xrefs -->
+[compat-tests]: https://cs.opensource.google/fuchsia/fuchsia/+/3bea1cad5d9c258f2816cb4d8a0c696f5fa2d866:src/tests/fidl/compatibility/
 [wire-format-epitaph]: /docs/reference/fidl/language/wire-format/README.md#epitaph
 [epitaphs]: /docs/reference/fidl/language/language.md#protocols

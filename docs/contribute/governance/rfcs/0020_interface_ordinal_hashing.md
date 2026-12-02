@@ -389,7 +389,7 @@ We'll carefully consider how to test the case of an actual hash collision, since
 artificially generating hash collisions with a good hash is difficult (by design).
 
 Otherwise, the typical battery of unit tests, CQ tests,
-[compatibility tests](/src/tests/fidl/compatibility/README.md)
+[compatibility tests](https://cs.opensource.google/fuchsia/fuchsia/+/3bea1cad5d9c258f2816cb4d8a0c696f5fa2d866:src/tests/fidl/compatibility/README.md)
 and manual testing should suffice to ensure that ordinal hashing is robust.
 
 ## Drawbacks, alternatives, and unknowns
