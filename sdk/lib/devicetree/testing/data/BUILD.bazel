@@ -414,11 +414,23 @@ host_test_data_files(
     ],
     dest_dir = "test_data/devicetree",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//visibility:private"],
+)
+
+# Device and host test data need different rules, so `:data` picks the right
+# one per platform, letting dependents use a single label as in GN.
+alias(
+    name = "data",
+    testonly = True,
+    actual = select({
+        "@platforms//os:fuchsia": ":device_data",
+        "//conditions:default": ":host_data",
+    }),
     visibility = ["//sdk/lib/devicetree/testing:__pkg__"],
 )
 
 resource(
-    name = "data",
+    name = "device_data",
     srcs = [
         "banana-pi-f3.dtb",
         "crosvm-arm.dtb",
@@ -494,5 +506,5 @@ resource(
     ],
     outputs = ["data/{{source_file_part}}"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//sdk/lib/devicetree/testing:__pkg__"],
+    visibility = ["//visibility:private"],
 )

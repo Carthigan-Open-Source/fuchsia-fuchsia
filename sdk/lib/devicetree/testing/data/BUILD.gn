@@ -129,7 +129,7 @@ if (is_host) {
     curr = []
   }
 
-  host_test_data("data") {
+  host_test_data("host_data") {
     sources = dtb_all
     outputs = [ "$root_out_dir/$runtime_path/{{source_file_part}}" ]
     deps = dtb_synthetic_deps
@@ -409,8 +409,21 @@ dtb("qcom_msm_watchdog") {
 dtb("qcom_msm_watchdog_multiple_regs") {
   sources = [ "synthetic/qcom_msm_watchdog_multiple_regs.dts" ]
 }
+
+group("data") {
+  testonly = true
+  if (is_fuchsia) {
+    public_deps = [ ":device_data" ]
+  } else {
+    public_deps = [ ":host_data" ]
+  }
+  visibility = [
+    ":*",
+    "//sdk/lib/devicetree/testing:*",
+  ]
+}
 if (is_fuchsia) {
-  resource("data") {
+  resource("device_data") {
     sources = [
       "$target_out_dir/arm_gic2_no_msi.dtb",
       "$target_out_dir/arm_gic3_four_stride.dtb",
@@ -485,10 +498,7 @@ if (is_fuchsia) {
       "vision-five-2.dtb",
     ]
     outputs = [ "data/{{source_file_part}}" ]
-    visibility = [
-      ":*",
-      "//sdk/lib/devicetree/testing:*",
-    ]
+    visibility = [ ":*" ]
     deps = [
       ":arm_gic2_no_msi",
       ":arm_gic3_four_stride",
