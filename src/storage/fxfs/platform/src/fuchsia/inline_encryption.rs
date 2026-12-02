@@ -504,14 +504,9 @@ mod tests {
                 .expect("FxVolume::new failed"),
             );
             let file = FxFile::new(
-                ObjectStore::open_object(
-                    &vol,
-                    file_object.object_id(),
-                    HandleOptions::default(),
-                    None,
-                )
-                .await
-                .expect("open_object failed"),
+                ObjectStore::open_object(&vol, file_object.object_id(), HandleOptions::default())
+                    .await
+                    .expect("open_object failed"),
             );
             let attributes = file
                 .get_attributes(fio::NodeAttributesQuery::ENCRYPTION_POLICY)
@@ -691,7 +686,7 @@ mod tests {
         let dir = Directory::open(&store, dir_id).await.expect("open dir failed");
         let (file_id, _, _) =
             dir.lookup("file").await.expect("lookup file failed").expect("file not found");
-        let file = ObjectStore::open_object(&vol, file_id, HandleOptions::default(), None)
+        let file = ObjectStore::open_object(&vol, file_id, HandleOptions::default())
             .await
             .expect("open_object failed");
 

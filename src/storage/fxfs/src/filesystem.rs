@@ -98,11 +98,17 @@ pub trait PowerManager: Send + Sync {
 /// Services registration of layer files with a platform-specific layer pager.
 #[async_trait]
 pub trait LayerPager: Send + Sync + 'static {
+    /// Registers `handle` (and `unwrapped_key`, if encrypted) with the layer pager and returns a
+    /// paged `LayerObject`.
+    ///
+    /// Returns `Ok(None)` if the layer is not eligible for paging (e.g. empty layers or layers
+    /// whose block size exceeds the pager's supported block size), in which case the caller
+    /// should fall back to reading directly from `handle`.
     async fn open_layer(
         &self,
-        handle: DataObjectHandle<ObjectStore>,
-        unwrapped_key: Option<UnwrappedKey>,
-    ) -> Result<Arc<dyn LayerObject>, Error>;
+        handle: &DataObjectHandle<ObjectStore>,
+        unwrapped_key: Option<&UnwrappedKey>,
+    ) -> Result<Option<Arc<dyn LayerObject>>, Error>;
 }
 
 /// Holds information on an Fxfs Filesystem
@@ -2038,13 +2044,9 @@ mod tests {
                 transaction.commit().await.expect("commit failed");
 
                 // Write again to the test file if it exists.
-                if let Ok(test_file) = ObjectStore::open_object(
-                    &store,
-                    test_file_object_id,
-                    HandleOptions::default(),
-                    None,
-                )
-                .await
+                if let Ok(test_file) =
+                    ObjectStore::open_object(&store, test_file_object_id, HandleOptions::default())
+                        .await
                 {
                     // Check it has the contents we expect.
                     let mut buffer = test_file.allocate_buffer(4096).await;
@@ -2103,7 +2105,7 @@ mod tests {
                     .await
                     .expect("volume failed");
                 // We should be able to open the C object.
-                ObjectStore::open_object(&store, object_id, HandleOptions::default(), None)
+                ObjectStore::open_object(&store, object_id, HandleOptions::default())
                     .await
                     .expect("open_object failed");
 
@@ -2114,7 +2116,6 @@ mod tests {
                         &store,
                         test_file_object_id,
                         HandleOptions::default(),
-                        None,
                     )
                     .await
                     .expect("open_object failed");
@@ -2387,7 +2388,7 @@ mod tests {
                 .expect("open failed");
             let (object_id, _, _) =
                 root_dir.lookup("file").await.expect("lookup failed").expect("missing file");
-            let test_file = ObjectStore::open_object(&store, object_id, Default::default(), None)
+            let test_file = ObjectStore::open_object(&store, object_id, Default::default())
                 .await
                 .expect("open failed");
             // Write some more data.
@@ -2418,7 +2419,7 @@ mod tests {
                 .expect("open failed");
             let (object_id, _, _) =
                 root_dir.lookup("file").await.expect("lookup failed").expect("missing file");
-            let test_file = ObjectStore::open_object(&store, object_id, Default::default(), None)
+            let test_file = ObjectStore::open_object(&store, object_id, Default::default())
                 .await
                 .expect("open failed");
             let mut buffer = test_file.allocate_buffer(8192).await;
@@ -2517,10 +2518,9 @@ mod tests {
         let (object_id, descriptor, _) =
             root_directory.lookup("test").await.expect("lookup failed").unwrap();
         assert_eq!(descriptor, ObjectDescriptor::File);
-        let test_file =
-            ObjectStore::open_object(&root_store, object_id, HandleOptions::default(), None)
-                .await
-                .expect("open failed");
+        let test_file = ObjectStore::open_object(&root_store, object_id, HandleOptions::default())
+            .await
+            .expect("open failed");
         let mut read_buf =
             test_file.allocate_buffer(EXISTING_FILE_RANGE.length().unwrap() as usize).await;
         test_file.read_aligned(0, read_buf.as_mut()).await.expect("read failed");
@@ -3129,7 +3129,6 @@ mod tests {
                 &root_store,
                 target.store_info_handle_object_id().unwrap(),
                 HandleOptions::default(),
-                None,
             )
             .await
             .expect("open_object failed");

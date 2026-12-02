@@ -376,7 +376,7 @@ async fn test_fxfs_read_lblk32_ino_file() {
     );
 
     // Confirm fxfs also returns this data.
-    let fxfs_object = ObjectStore::open_object(&vol, ino as u64, HandleOptions::default(), None)
+    let fxfs_object = ObjectStore::open_object(&vol, ino as u64, HandleOptions::default())
         .await
         .expect("open object");
     if let Some(expected_data) = expected_data {

@@ -591,7 +591,6 @@ mod tests {
                 fixture.volume().volume(),
                 object_id,
                 HandleOptions::default(),
-                None
             )
             .await
             .is_ok(),
@@ -610,7 +609,6 @@ mod tests {
                 fixture.volume().volume(),
                 object_id,
                 HandleOptions::default(),
-                None
             )
             .await
             .is_err(),
@@ -721,7 +719,6 @@ mod tests {
                     fixture.volume().volume(),
                     old_object_id,
                     HandleOptions::default(),
-                    None
                 )
                 .await
                 .is_ok(),
@@ -751,7 +748,6 @@ mod tests {
                 fixture.volume().volume(),
                 old_object_id,
                 HandleOptions::default(),
-                None
             )
             .await
             .is_err(),
@@ -762,7 +758,6 @@ mod tests {
                 fixture.volume().volume(),
                 new_object_id,
                 HandleOptions::default(),
-                None
             )
             .await
             .is_ok(),
@@ -853,7 +848,6 @@ mod tests {
                 fixture.volume().volume(),
                 obj_id_2,
                 HandleOptions::default(),
-                None
             )
             .await
             .is_err(),
@@ -905,7 +899,6 @@ mod tests {
                 fixture.volume().volume(),
                 obj_id_1,
                 HandleOptions::default(),
-                None
             )
             .await
             .is_err(),
@@ -916,7 +909,6 @@ mod tests {
                 fixture.volume().volume(),
                 obj_id_3,
                 HandleOptions::default(),
-                None
             )
             .await
             .is_ok(),
@@ -1010,7 +1002,6 @@ mod tests {
                 fixture.volume().volume(),
                 obj_id_2,
                 HandleOptions::default(),
-                None
             )
             .await
             .is_err(),
@@ -1034,7 +1025,6 @@ mod tests {
                 fixture.volume().volume(),
                 obj_id_1,
                 HandleOptions::default(),
-                None
             )
             .await
             .is_ok(),
@@ -1057,7 +1047,6 @@ mod tests {
                 fixture.volume().volume(),
                 obj_id_1,
                 HandleOptions::default(),
-                None
             )
             .await
             .is_err(),

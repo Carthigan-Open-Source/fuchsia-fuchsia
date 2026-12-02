@@ -103,7 +103,7 @@ impl BlobFixture for TestFixture {
         let (object_id, _, _) =
             root_dir.lookup(name).await.expect("lookup failed").expect("file doesn't exist yet");
 
-        ObjectStore::open_object(self.volume().volume(), object_id, HandleOptions::default(), None)
+        ObjectStore::open_object(self.volume().volume(), object_id, HandleOptions::default())
             .await
             .expect("open_object failed")
     }

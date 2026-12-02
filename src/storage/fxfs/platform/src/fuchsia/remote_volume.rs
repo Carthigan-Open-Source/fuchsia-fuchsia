@@ -961,10 +961,9 @@ impl FxRemoteVolume {
                 if !matches!(kind, ObjectKind::File { .. }) {
                     return Err(zx::Status::NOT_SUPPORTED);
                 }
-                let handle =
-                    ObjectStore::open_object(self, object_id, HandleOptions::default(), None)
-                        .await
-                        .map_err(map_to_status)?;
+                let handle = ObjectStore::open_object(self, object_id, HandleOptions::default())
+                    .await
+                    .map_err(map_to_status)?;
                 let vmo = RemoteVmo::new(handle);
                 placeholder.commit(&vmo);
                 Ok(vmo)
@@ -1513,9 +1512,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let handle = ObjectStore::open_object(&store, file_id, HandleOptions::default(), None)
-            .await
-            .unwrap();
+        let handle =
+            ObjectStore::open_object(&store, file_id, HandleOptions::default()).await.unwrap();
         assert_eq!(handle.get_size(), 4096);
         let contents = handle.contents(4096).await.unwrap();
         assert_eq!(&contents[..21], b"survives cancellation");
@@ -1614,9 +1612,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&remote_vol), 1);
 
         let check_handle =
-            ObjectStore::open_object(&store, file_id, HandleOptions::default(), None)
-                .await
-                .unwrap();
+            ObjectStore::open_object(&store, file_id, HandleOptions::default()).await.unwrap();
         assert_eq!(check_handle.get_size(), 11);
         assert_eq!(&*check_handle.contents(11).await.unwrap(), b"base-bytes!");
         drop(check_handle);
@@ -1701,9 +1697,8 @@ mod tests {
         let fs = fxfs::filesystem::FxFilesystem::open(device).await.unwrap();
         let root_vol = root_volume(fs.clone()).await.unwrap();
         let store = root_vol.volume("dirty_pin_vol", Default::default()).await.unwrap();
-        let handle = ObjectStore::open_object(&store, file_id, HandleOptions::default(), None)
-            .await
-            .unwrap();
+        let handle =
+            ObjectStore::open_object(&store, file_id, HandleOptions::default()).await.unwrap();
         let contents = handle.contents(4096).await.unwrap();
         assert_eq!(&contents[..12], b"dirty-pinned");
         drop(handle);
@@ -1828,9 +1823,8 @@ mod tests {
         };
         assert!(futures::poll!(waiter_b.as_mut()).is_pending());
 
-        let handle = ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default(), None)
-            .await
-            .unwrap();
+        let handle =
+            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
         let vmo = RemoteVmo::new(handle);
         p2.commit(&vmo);
 
@@ -1891,9 +1885,7 @@ mod tests {
             VmoGetResult::Vmo(_) => panic!("expected placeholder"),
         };
         let handle0 =
-            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default(), None)
-                .await
-                .unwrap();
+            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
         let vmo0 = RemoteVmo::new(handle0);
         p0.commit(&vmo0);
         let _ = vmo0.handle.uncached_handle().get_key(None).await.unwrap();
@@ -1905,9 +1897,7 @@ mod tests {
         // A dead weak entry in `vmo_cache` does not block `get_or_reserve`, and dropping an
         // uncached/superseded `RemoteVmo` does not evict a live replacement's entry or key.
         let dead_handle =
-            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default(), None)
-                .await
-                .unwrap();
+            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
         let dead_vmo = RemoteVmo::new(dead_handle);
         let dead_weak = Arc::downgrade(&*dead_vmo);
         drop(dead_vmo);
@@ -1924,14 +1914,10 @@ mod tests {
             VmoGetResult::Vmo(_) => panic!("expected placeholder over dead weak entry"),
         };
         let stale_handle =
-            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default(), None)
-                .await
-                .unwrap();
+            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
         let stale_vmo = RemoteVmo::new(stale_handle);
         let live_handle =
-            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default(), None)
-                .await
-                .unwrap();
+            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
         let live_vmo = RemoteVmo::new(live_handle);
         p1.commit(&live_vmo);
         let _ = live_vmo.handle.uncached_handle().get_key(None).await.unwrap();
@@ -1956,9 +1942,7 @@ mod tests {
             VmoGetResult::Vmo(_) => panic!("expected placeholder"),
         };
         let after_lock_handle =
-            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default(), None)
-                .await
-                .unwrap();
+            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
         let after_lock_vmo = RemoteVmo::new(after_lock_handle);
         p2.commit(&after_lock_vmo);
         let _ = after_lock_vmo.handle.uncached_handle().get_key(None).await.unwrap();

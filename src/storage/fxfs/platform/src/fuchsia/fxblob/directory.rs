@@ -168,7 +168,6 @@ impl BlobDirectory {
                 let handle = StoreObjectHandle::new(
                     volume.clone(),
                     object_id,
-                    /*permanent_keys=*/ false,
                     HandleOptions::default(),
                     /*trace=*/ false,
                 );

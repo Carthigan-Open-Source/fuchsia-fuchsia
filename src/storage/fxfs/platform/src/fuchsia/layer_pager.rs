@@ -2,11 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::{Context, Error};
+use anyhow::{Context, Error, ensure};
 use async_trait::async_trait;
 use fidl_fuchsia_storage_block as fblock;
 use fuchsia_async as fasync;
 use futures::lock::Mutex as AsyncMutex;
+use fxfs::errors::FxfsError;
 use fxfs::filesystem::LayerPager;
 use fxfs::object_handle::{LayerObject, ObjectHandle, ReadObjectHandle};
 use fxfs::object_store::{DataObjectHandle, FileExtent, ObjectStore};
@@ -16,6 +17,7 @@ use mapping::{
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use storage_device::Device;
 use storage_device::buffer::{BufferFuture, MutableBufferRef};
 use storage_units::{BlockSize, page_size};
 use vmo_fifo::{Alignment, AsyncSender};
@@ -93,7 +95,9 @@ impl Drop for MappedVmo {
 }
 
 struct PagedLayerObject {
-    handle: DataObjectHandle<ObjectStore>,
+    device: Arc<dyn Device>,
+    object_id: u64,
+    block_size: BlockSize,
     mapped: MappedVmo,
     sender: Arc<AsyncMutex<AsyncSender<RawMappingCommand>>>,
     scope: fasync::ScopeHandle,
@@ -103,30 +107,38 @@ struct PagedLayerObject {
 
 impl ObjectHandle for PagedLayerObject {
     fn object_id(&self) -> u64 {
-        self.handle.object_id()
+        self.object_id
     }
 
     fn block_size(&self) -> BlockSize {
-        self.handle.block_size()
+        self.block_size
     }
 
     fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
-        self.handle.allocate_buffer(size)
-    }
-
-    fn set_trace(&self, v: bool) {
-        self.handle.set_trace(v)
+        self.device.allocate_buffer(size)
     }
 }
 
 #[async_trait]
 impl ReadObjectHandle for PagedLayerObject {
     async fn read_aligned(&self, offset: u64, buf: MutableBufferRef<'_>) -> Result<usize, Error> {
-        self.handle.read_aligned(offset, buf).await
+        ensure!(self.block_size.is_aligned(offset), FxfsError::InvalidArgs);
+        ensure!(self.block_size.is_aligned(buf.len() as u64), FxfsError::InvalidArgs);
+        let slice = self.mapped.as_slice();
+        let offset = offset as usize;
+        if offset >= slice.len() {
+            return Ok(0);
+        }
+        let len = std::cmp::min(buf.len(), slice.len() - offset);
+        buf.subslice_mut(0..len).copy_from_slice(&slice[offset..offset + len]);
+        if self.mapped.has_io_error() {
+            return Err(zx::Status::IO.into());
+        }
+        Ok(len)
     }
 
     fn get_size(&self) -> u64 {
-        self.handle.get_size()
+        self.mapped.len as u64
     }
 }
 
@@ -346,27 +358,27 @@ impl LayerPagerImpl {
 impl LayerPager for LayerPagerImpl {
     async fn open_layer(
         &self,
-        handle: DataObjectHandle<ObjectStore>,
-        unwrapped_key: Option<UnwrappedKey>,
-    ) -> Result<Arc<dyn LayerObject>, Error> {
+        handle: &DataObjectHandle<ObjectStore>,
+        unwrapped_key: Option<&UnwrappedKey>,
+    ) -> Result<Option<Arc<dyn LayerObject>>, Error> {
         let size = handle.get_size();
         if size == 0 || handle.block_size() > BlockSize::SIZE_4KIB {
-            return Ok(Arc::new(handle) as Arc<dyn LayerObject>);
+            return Ok(None);
         }
         let extents = handle.device_extents().await?;
-        let (key, vmo) = self
-            .register_layer(size, &extents, unwrapped_key.as_deref().map(|k| k.as_slice()))
-            .await?;
-        drop(unwrapped_key);
+        let (key, vmo) =
+            self.register_layer(size, &extents, unwrapped_key.map(|k| k.as_slice())).await?;
         let mapped = MappedVmo::new(vmo, size as usize).context("Failed to map layer VMO")?;
-        Ok(Arc::new(PagedLayerObject {
-            handle,
+        Ok(Some(Arc::new(PagedLayerObject {
+            device: handle.store().device().clone(),
+            object_id: handle.object_id(),
+            block_size: handle.block_size(),
             mapped,
             sender: self.sender.clone(),
             scope: self.scope.to_handle(),
             key,
             closed: AtomicBool::new(false),
-        }) as Arc<dyn LayerObject>)
+        }) as Arc<dyn LayerObject>))
     }
 }
 
@@ -374,6 +386,12 @@ impl LayerPager for LayerPagerImpl {
 mod tests {
     use super::*;
     use futures::StreamExt;
+    use fxfs::filesystem::FxFilesystem;
+    use fxfs::object_handle::WriteObjectHandle;
+    use fxfs::object_store::HandleOptions;
+    use fxfs::object_store::transaction::{Options, lock_keys};
+    use storage_device::DeviceHolder;
+    use storage_device::fake_device::FakeDevice;
     use vmo_fifo::Receiver;
 
     #[fuchsia::test]
@@ -468,6 +486,207 @@ mod tests {
                 cmd_raw.pop().expect("pop failed");
             })
             .await;
+        };
+
+        futures::join!(client_task, server_task);
+    }
+
+    #[fuchsia::test]
+    async fn test_paged_layer_object_read_aligned() {
+        const PAYLOAD_LEN: usize = 4096 + 1000;
+        let payload: Vec<u8> = (0..PAYLOAD_LEN).map(|i| (i % 251) as u8).collect();
+
+        let vmo = zx::Vmo::create(8192).unwrap();
+        vmo.write(&payload, 0).unwrap();
+        let vmo_dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+
+        let mapping_vmo = zx::Vmo::create(MAPPING_VMO_SIZE).unwrap();
+        let sender = AsyncSender::<RawMappingCommand>::new(
+            mapping_vmo,
+            Alignment::SIZE_8B,
+            PENDING_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+
+        let device: Arc<dyn Device> = Arc::new(FakeDevice::new(64, 512));
+        let scope = fasync::Scope::new_with_name("test_paged_layer");
+        let layer = PagedLayerObject {
+            device,
+            object_id: 42,
+            block_size: BlockSize::SIZE_4KIB,
+            mapped: MappedVmo::new(vmo, PAYLOAD_LEN).unwrap(),
+            sender: Arc::new(AsyncMutex::new(sender)),
+            scope: scope.to_handle(),
+            key: 1,
+            closed: AtomicBool::new(true),
+        };
+
+        assert_eq!(layer.object_id(), 42);
+        assert_eq!(layer.block_size(), BlockSize::SIZE_4KIB);
+        assert_eq!(layer.get_size(), PAYLOAD_LEN as u64);
+
+        // Full aligned first block.
+        let mut buf = layer.allocate_buffer(4096).await;
+        assert_eq!(layer.read_aligned(0, buf.as_mut()).await.unwrap(), 4096);
+        assert_eq!(buf.to_vec(), &payload[..4096]);
+
+        // Partial tail block is clamped to the mapped length.
+        let mut buf = layer.allocate_buffer(4096).await;
+        buf.fill(0xee);
+        assert_eq!(layer.read_aligned(4096, buf.as_mut()).await.unwrap(), 1000);
+        assert_eq!(buf.subslice(0..1000).to_vec(), &payload[4096..]);
+
+        // Multi-block read spanning EOF is clamped to the mapped length.
+        let mut buf = layer.allocate_buffer(8192).await;
+        assert_eq!(layer.read_aligned(0, buf.as_mut()).await.unwrap(), PAYLOAD_LEN);
+        assert_eq!(buf.subslice(0..PAYLOAD_LEN).to_vec(), &payload[..]);
+
+        // Past-EOF read returns 0.
+        let mut buf = layer.allocate_buffer(4096).await;
+        assert_eq!(layer.read_aligned(8192, buf.as_mut()).await.unwrap(), 0);
+
+        // Unaligned offset and unaligned buffer length are rejected with InvalidArgs.
+        let mut buf = layer.allocate_buffer(4096).await;
+        let err = layer.read_aligned(512, buf.as_mut()).await.unwrap_err();
+        assert!(FxfsError::InvalidArgs.matches(&err));
+
+        let mut small_buf = layer.allocate_buffer(512).await;
+        let err = layer.read_aligned(0, small_buf.as_mut()).await.unwrap_err();
+        assert!(FxfsError::InvalidArgs.matches(&err));
+
+        // Signalling USER_0 on the VMO causes read_aligned to fail with zx::Status::IO.
+        vmo_dup.signal(zx::Signals::empty(), zx::Signals::USER_0).unwrap();
+        let mut buf = layer.allocate_buffer(4096).await;
+        let err = layer.read_aligned(0, buf.as_mut()).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO));
+    }
+
+    #[fuchsia::test]
+    async fn test_layer_pager_open_layer() {
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+
+        let key_bytes = [0x5au8; 32];
+        let vmo_data = [0xa5u8; 4096];
+
+        let client_task = async move {
+            let layer_pager = LayerPagerImpl::new(&mapper_proxy).await.expect("new failed");
+
+            // Empty (size == 0) layer returns Ok(None) without registering with the mapper.
+            let fs = FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(8192, 512)))
+                .await
+                .expect("new_empty failed");
+            let root_store = fs.root_store();
+            let mut txn = root_store
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let empty_handle =
+                ObjectStore::create_object(&root_store, &mut txn, HandleOptions::default(), None)
+                    .await
+                    .expect("create_object failed");
+            txn.commit().await.expect("commit failed");
+            assert!(
+                layer_pager
+                    .open_layer(&empty_handle, None)
+                    .await
+                    .expect("open_layer failed")
+                    .is_none()
+            );
+
+            // Non-empty 4KiB encrypted layer registers with the mapper and returns Ok(Some(paged)).
+            let mut txn = root_store
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let handle =
+                ObjectStore::create_object(&root_store, &mut txn, HandleOptions::default(), None)
+                    .await
+                    .expect("create_object failed");
+            txn.commit().await.expect("commit failed");
+            let mut write_buf = handle.allocate_buffer(4096).await;
+            write_buf.fill(0x22);
+            handle.write_or_append(Some(0), write_buf.as_ref()).await.expect("write failed");
+
+            let unwrapped_key = UnwrappedKey::new(key_bytes.to_vec());
+            let paged = layer_pager
+                .open_layer(&handle, Some(&unwrapped_key))
+                .await
+                .expect("open_layer failed")
+                .expect("expected paged layer");
+            assert_eq!(paged.object_id(), handle.object_id());
+            assert_eq!(paged.block_size(), BlockSize::SIZE_4KIB);
+            assert_eq!(paged.get_size(), 4096);
+            assert_eq!(paged.as_slice(), Some(&vmo_data[..]));
+
+            let mut read_buf = paged.allocate_buffer(4096).await;
+            assert_eq!(paged.read_aligned(0, read_buf.as_mut()).await.unwrap(), 4096);
+            assert_eq!(read_buf.to_vec(), &vmo_data[..]);
+
+            paged.close().await;
+            fs.close().await.expect("close failed");
+        };
+
+        let server_task = async move {
+            let Some(Ok(fblock::MapperRequest::OpenSession {
+                session,
+                mapping_vmo,
+                responder,
+                ..
+            })) = mapper_stream.next().await
+            else {
+                panic!("Expected OpenSession");
+            };
+            responder.send(Ok(())).unwrap();
+
+            let mut session_stream = session.into_stream();
+            let Some(Ok(fblock::MapperSessionRequest::CreateVmo { size, responder, .. })) =
+                session_stream.next().await
+            else {
+                panic!("Expected CreateVmo");
+            };
+            assert_eq!(size, 4096);
+            let vmo = zx::Vmo::create(4096).unwrap();
+            vmo.write(&vmo_data, 0).unwrap();
+            responder.send(Ok((7, vmo))).unwrap();
+
+            fasync::unblock(move || {
+                let mut receiver =
+                    Receiver::<RawMappingCommand>::new(mapping_vmo, PENDING_COMMANDS_CAPACITY)
+                        .unwrap();
+
+                let cmd_raw = receiver.peek().expect("peek mappings failed");
+                let cmd = MappingCommand::try_from(*cmd_raw).expect("try_from mappings failed");
+                match cmd {
+                    MappingCommand::Mappings {
+                        key,
+                        offset,
+                        stored_size,
+                        extent_count,
+                        encrypted,
+                        ..
+                    } => {
+                        assert_eq!(key, 7);
+                        assert_eq!(stored_size, 4096);
+                        assert_eq!(extent_count, 1);
+                        assert!(encrypted);
+                        let key_payload =
+                            cmd_raw.payload_slice(offset + extent_count * 8, 32).to_vec();
+                        assert_eq!(key_payload, key_bytes);
+                    }
+                    other => panic!("Expected Mappings command, got {other:?}"),
+                }
+                cmd_raw.pop().expect("pop mappings failed");
+
+                let close_raw = receiver.peek().expect("peek close failed");
+                let close_cmd = MappingCommand::try_from(*close_raw).expect("try_from close");
+                assert!(matches!(close_cmd, MappingCommand::CloseBlob { key: 7 }));
+                close_raw.pop().expect("pop close failed");
+            })
+            .await;
+
+            // No extra CreateVmo calls should have been made for the size == 0 case.
+            assert!(session_stream.next().await.is_none());
         };
 
         futures::join!(client_task, server_task);

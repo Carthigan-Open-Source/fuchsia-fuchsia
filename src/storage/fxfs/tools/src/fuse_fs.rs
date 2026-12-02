@@ -224,13 +224,8 @@ impl FuseFs {
         // If object handle is not in cache, then it is called by functions that do not have a matching
         // create/open call. Hence do not store the handle in cache.
         let handle = Arc::new(
-            ObjectStore::open_object(
-                &self.default_store,
-                object_id,
-                HandleOptions::default(),
-                None,
-            )
-            .await?,
+            ObjectStore::open_object(&self.default_store, object_id, HandleOptions::default())
+                .await?,
         );
 
         Ok(handle)
@@ -249,13 +244,8 @@ impl FuseFs {
             Ok(handle.clone())
         } else {
             let handle = Arc::new(
-                ObjectStore::open_object(
-                    &self.default_store,
-                    object_id,
-                    HandleOptions::default(),
-                    None,
-                )
-                .await?,
+                ObjectStore::open_object(&self.default_store, object_id, HandleOptions::default())
+                    .await?,
             );
 
             object_handle_cache.insert(object_id, (handle.clone(), 1));

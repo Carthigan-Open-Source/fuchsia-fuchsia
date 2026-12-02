@@ -57,7 +57,6 @@ impl InternalFile {
             &upgrade_weak(&self.store)?,
             self.object_id,
             HandleOptions::default(),
-            None,
         )
         .await
         .map_err(map_to_status)

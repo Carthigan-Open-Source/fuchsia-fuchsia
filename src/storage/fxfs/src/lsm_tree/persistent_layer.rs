@@ -68,7 +68,7 @@ use crate::lsm_tree::types::{
 use crate::object_handle::{LayerObject, ObjectHandle, ReadObjectHandle, WriteBytes};
 use crate::object_store::caching_object_handle::{CHUNK_SIZE, CachedChunk, CachingObjectHandle};
 use crate::object_store::extent::MIN_BLOCK_SIZE;
-use crate::object_store::{DataObjectHandle, HandleOptions, KeyManager, ObjectStore};
+use crate::object_store::{DataObjectHandle, HandleOptions, ObjectStore, VOLUME_DATA_KEY_ID};
 use crate::serialized_types::serialized_key::{KeyDeserializer, compare_keys};
 use crate::serialized_types::{
     LATEST_VERSION, OLD_KEY_SERIALIZATION_VERSION, Version, Versioned, VersionedLatest,
@@ -80,7 +80,7 @@ use fprint::TypeFingerprint;
 use fuchsia_sync::Mutex;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, TryStreamExt};
-use fxfs_crypto::{Crypt, UnwrappedKey, WrappedKey};
+use fxfs_crypto::{Crypt, FxfsCipher, UnwrappedKey, WrappedKey};
 use serde::{Deserialize, Serialize};
 use static_assertions::const_assert;
 use std::cmp::Ordering;
@@ -88,6 +88,7 @@ use std::io::Read as _;
 use std::marker::PhantomData;
 use std::ops::Bound;
 use std::sync::Arc;
+use storage_device::buffer::{BufferFuture, MutableBufferRef};
 use storage_ptr_slice::PtrByteSlice;
 use storage_units::BlockSize;
 
@@ -126,31 +127,41 @@ pub struct LayerInfoV39 {
     bloom_filter_num_hashes: usize,
 }
 
-/// Evicts an encrypted layer file's `permanent` key from its parent `KeyManager` on drop.
-///
-/// Encrypted layer files register their unwrapped keys as `permanent: true`, so `KeyManager`'s
-/// timed purge and `clear_caches()` never evict them. Because `StoreObjectHandle::drop` does
-/// not evict keys and layers are not tracked in `NodeCache` or `RemoteNodeCache`, this guard
-/// ensures key cleanup when the layer is dropped (such as during `ObjectStore::lock` /
-/// `tree.reset()`, which drops layers without tombstoning them, or on error/cancellation
-/// during `open_layers` / `open_handle`). Storing it on `LayerData` covers both
-/// `PersistentLayer` and `SyncPersistentLayer` across `Arc<dyn LayerObject>` erasure.
-pub struct LayerKeyGuard {
-    key_manager: KeyManager,
-    object_id: u64,
+struct EncryptedLayerObject {
+    handle: DataObjectHandle<ObjectStore>,
+    cipher: FxfsCipher,
 }
 
-impl LayerKeyGuard {
-    pub(crate) fn new(key_manager: KeyManager, object_id: u64) -> Self {
-        Self { key_manager, object_id }
+impl ObjectHandle for EncryptedLayerObject {
+    fn set_trace(&self, v: bool) {
+        self.handle.set_trace(v);
+    }
+
+    fn object_id(&self) -> u64 {
+        self.handle.object_id()
+    }
+
+    fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+        self.handle.allocate_buffer(size)
+    }
+
+    fn block_size(&self) -> BlockSize {
+        self.handle.block_size()
     }
 }
 
-impl Drop for LayerKeyGuard {
-    fn drop(&mut self) {
-        let _ = self.key_manager.remove(self.object_id);
+#[async_trait]
+impl ReadObjectHandle for EncryptedLayerObject {
+    async fn read_aligned(&self, offset: u64, buf: MutableBufferRef<'_>) -> Result<usize, Error> {
+        self.handle.read_aligned_with_cipher(offset, buf, &self.cipher).await
+    }
+
+    fn get_size(&self) -> u64 {
+        self.handle.get_size()
     }
 }
+
+impl LayerObject for EncryptedLayerObject {}
 
 struct LayerData<K> {
     object_id: u64,
@@ -162,7 +173,6 @@ struct LayerData<K> {
     bloom_filter: Option<BloomFilterReader<K>>,
     bloom_filter_stats: Option<BloomFilterStats>,
     close_event: Mutex<Option<Arc<DropEvent>>>,
-    key_guard: Option<LayerKeyGuard>,
 }
 
 impl<K> LayerData<K> {
@@ -898,7 +908,6 @@ impl<K: FuzzyHash> LayerData<K> {
             bloom_filter,
             bloom_filter_stats,
             close_event: Mutex::new(Some(Arc::new(DropEvent::new()))),
-            key_guard: None,
         }
     }
 
@@ -1198,15 +1207,11 @@ impl<K: Key, V: LayerValue> PersistentLayer<K, V> {
     }
 
     pub async fn open_layer(handle: Arc<dyn LayerObject>) -> Result<Arc<dyn Layer<K, V>>, Error> {
-        Self::open_layer_with_key_guard(handle, None).await
-    }
-
-    async fn open_layer_with_key_guard(
-        handle: Arc<dyn LayerObject>,
-        key_guard: Option<LayerKeyGuard>,
-    ) -> Result<Arc<dyn Layer<K, V>>, Error> {
-        let mut data = LayerData::open(&handle).await?;
-        data.key_guard = key_guard;
+        let data = if handle.as_slice().is_some() {
+            LayerData::open_from_slice(&handle)?
+        } else {
+            LayerData::open(&handle).await?
+        };
         if handle.as_slice().is_some() && data.block_size <= page_size() {
             Ok(Arc::new(SyncPersistentLayer {
                 object_handle: handle,
@@ -1236,21 +1241,19 @@ impl<K: Key, V: LayerValue> PersistentLayer<K, V> {
     pub async fn open_handle(
         handle: DataObjectHandle<ObjectStore>,
         unwrapped_key: Option<UnwrappedKey>,
-        key_guard: Option<LayerKeyGuard>,
     ) -> Result<Arc<dyn Layer<K, V>>, Error> {
-        debug_assert!(key_guard.as_ref().is_none_or(|g| g.object_id == handle.object_id()));
-        let key_guard = key_guard.or_else(|| {
-            handle.is_encrypted().then(|| {
-                LayerKeyGuard::new(handle.store().key_manager().clone(), handle.object_id())
-            })
-        });
-        let layer_object: Arc<dyn LayerObject> =
-            if let Some(layer_pager) = handle.store().filesystem().layer_pager() {
-                layer_pager.open_layer(handle, unwrapped_key).await?
-            } else {
-                Arc::new(handle)
-            };
-        Self::open_layer_with_key_guard(layer_object, key_guard).await
+        let layer_object: Arc<dyn LayerObject> = if let Some(layer_pager) =
+            handle.store().filesystem().layer_pager()
+            && let Some(paged) = layer_pager.open_layer(&handle, unwrapped_key.as_ref()).await?
+        {
+            drop(unwrapped_key);
+            paged
+        } else if let Some(unwrapped_key) = unwrapped_key {
+            Arc::new(EncryptedLayerObject { handle, cipher: FxfsCipher::new(&unwrapped_key) })
+        } else {
+            Arc::new(handle)
+        };
+        Self::open_layer(layer_object).await
     }
 
     fn data_offset(&self) -> u64 {
@@ -1289,29 +1292,25 @@ impl<K: Key, V: LayerValue> SyncPersistentLayer<K, V> {
     }
 }
 
-/// Unwraps the encryption key for `object_id` if a `LayerPager` is active on `store`.
+/// Unwraps the encryption key for layer file `object_id`.
 async fn unwrap_layer_key(
     store: &ObjectStore,
     object_id: u64,
     crypt: &dyn Crypt,
-) -> Result<Option<UnwrappedKey>, Error> {
-    if store.filesystem().layer_pager().is_none() {
-        return Ok(None);
-    }
+) -> Result<UnwrappedKey, Error> {
     let keys = store
         .get_keys(object_id)
         .await
         .with_context(|| format!("Failed to get keys for layer file {object_id}"))?;
-    let (_, key) = keys
-        .first()
+    let key = keys
+        .get(VOLUME_DATA_KEY_ID)
         .ok_or_else(|| anyhow!(FxfsError::Inconsistent))
         .with_context(|| format!("Missing key for encrypted layer file {object_id}"))?;
     let wrapped_key = WrappedKey::from(key.clone());
-    let unwrapped = crypt
+    crypt
         .unwrap_key(&wrapped_key, object_id)
         .await
-        .with_context(|| format!("Failed to unwrap key for layer file {object_id}"))?;
-    Ok(Some(unwrapped))
+        .with_context(|| format!("Failed to unwrap key for layer file {object_id}"))
 }
 
 /// Opens a persistent layer from a newly created or existing `DataObjectHandle`.
@@ -1321,9 +1320,8 @@ async fn unwrap_layer_key(
 pub async fn layer_from_handle<K: Key, V: LayerValue>(
     handle: DataObjectHandle<ObjectStore>,
     unwrapped_key: Option<UnwrappedKey>,
-    key_guard: Option<LayerKeyGuard>,
 ) -> Result<Arc<dyn Layer<K, V>>, Error> {
-    PersistentLayer::open_handle(handle, unwrapped_key, key_guard).await
+    PersistentLayer::open_handle(handle, unwrapped_key).await
 }
 
 /// Opens persistent layers for `object_ids` from `store`.
@@ -1338,20 +1336,16 @@ pub async fn open_layers<K: Key, V: LayerValue>(
     let mut layers = Vec::new();
     let mut total_size = 0;
     for object_id in object_ids {
-        let handle =
-            ObjectStore::open_object(store, object_id, HandleOptions::default(), crypt.clone())
-                .await
-                .with_context(|| format!("Failed to open layer file {object_id}"))?;
-        let key_guard = handle
-            .is_encrypted()
-            .then(|| LayerKeyGuard::new(store.key_manager().clone(), object_id));
+        let handle = ObjectStore::open_object(store, object_id, HandleOptions::default())
+            .await
+            .with_context(|| format!("Failed to open layer file {object_id}"))?;
         total_size += handle.get_size();
         let unwrapped_key = if let Some(crypt) = &crypt {
-            unwrap_layer_key(store, object_id, crypt.as_ref()).await?
+            Some(unwrap_layer_key(store, object_id, crypt.as_ref()).await?)
         } else {
             None
         };
-        layers.push(PersistentLayer::open_handle(handle, unwrapped_key, key_guard).await?);
+        layers.push(PersistentLayer::open_handle(handle, unwrapped_key).await?);
     }
     Ok((layers, total_size))
 }
@@ -1827,7 +1821,7 @@ mod tests {
         BlockSize, BloomFilterOptions, FxfsError, LayerData, NUM_HEADER_BLOCKS, PersistentLayer,
         PersistentLayerWriter, SyncPersistentLayer,
     };
-    use crate::filesystem::MAX_BLOCK_SIZE;
+    use crate::filesystem::{FxFilesystemBuilder, LayerPager, MAX_BLOCK_SIZE};
     use crate::lsm_tree::LayerIterator;
     use crate::lsm_tree::testing::TestKey;
     use crate::lsm_tree::types::{
@@ -1837,10 +1831,15 @@ mod tests {
     use crate::object_handle::{
         LayerObject, ObjectHandle, ReadObjectHandle, WriteBytes, WriteObjectHandle,
     };
-    use crate::object_store::AttributeId;
     use crate::object_store::allocator::AllocatorKey;
     use crate::object_store::extent::{Extent, MIN_BLOCK_SIZE};
     use crate::object_store::object_record::{ObjectKey, ObjectValue};
+    use crate::object_store::transaction::{Options, lock_keys};
+    use crate::object_store::volume::root_volume;
+    use crate::object_store::{
+        AttributeId, DataObjectHandle, HandleOptions, NewChildStoreOptions, ObjectStore,
+        StoreOptions,
+    };
     use crate::round::round_up;
     use crate::serialized_types::OLD_KEY_SERIALIZATION_VERSION;
     use crate::testing::fake_object::{FakeObject, FakeObjectHandle};
@@ -1848,11 +1847,16 @@ mod tests {
     use anyhow::Error;
     use async_trait::async_trait;
     use fuchsia_inspect::{Inspector, reader};
+    use fuchsia_sync::Mutex;
+    use fxfs_crypto::{FxfsCipher, UnwrappedKey};
+    use fxfs_insecure_crypto::new_insecure_crypt;
     use std::fmt::Debug;
     use std::ops::{Bound, Range};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use storage_device::DeviceHolder;
     use storage_device::buffer::{BufferFuture, MutableBufferRef};
+    use storage_device::fake_device::FakeDevice;
 
     impl<W: WriteBytes> Debug for PersistentLayerWriter<W, i32, i32> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
@@ -3191,5 +3195,165 @@ mod tests {
                 assert_eq!(hierarchy.get_child("bloom_filter").is_some(), expect_kept);
             }
         }
+    }
+
+    struct FakePagedLayerObject {
+        object_id: u64,
+        block_size: BlockSize,
+        slice: Vec<u8>,
+    }
+
+    impl ObjectHandle for FakePagedLayerObject {
+        fn object_id(&self) -> u64 {
+            self.object_id
+        }
+
+        fn block_size(&self) -> BlockSize {
+            self.block_size
+        }
+
+        fn allocate_buffer(&self, _size: usize) -> BufferFuture<'_> {
+            unreachable!("paged layer should use open_from_slice")
+        }
+    }
+
+    #[async_trait]
+    impl ReadObjectHandle for FakePagedLayerObject {
+        async fn read_aligned(
+            &self,
+            _offset: u64,
+            _buf: MutableBufferRef<'_>,
+        ) -> Result<usize, Error> {
+            unreachable!("paged layer should use open_from_slice")
+        }
+
+        fn get_size(&self) -> u64 {
+            self.slice.len() as u64
+        }
+    }
+
+    #[async_trait]
+    impl LayerObject for FakePagedLayerObject {
+        fn as_slice(&self) -> Option<&[u8]> {
+            Some(&self.slice)
+        }
+    }
+
+    struct FakeLayerPager {
+        return_paged: AtomicBool,
+        calls: Mutex<Vec<(u64, bool)>>,
+    }
+
+    impl FakeLayerPager {
+        fn new(return_paged: bool) -> Self {
+            Self { return_paged: AtomicBool::new(return_paged), calls: Mutex::new(Vec::new()) }
+        }
+
+        fn take_calls(&self) -> Vec<(u64, bool)> {
+            std::mem::take(&mut *self.calls.lock())
+        }
+    }
+
+    #[async_trait]
+    impl LayerPager for FakeLayerPager {
+        async fn open_layer(
+            &self,
+            handle: &DataObjectHandle<ObjectStore>,
+            unwrapped_key: Option<&UnwrappedKey>,
+        ) -> Result<Option<Arc<dyn LayerObject>>, Error> {
+            self.calls.lock().push((handle.object_id(), unwrapped_key.is_some()));
+            if !self.return_paged.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+
+            let size = handle.get_size();
+            let aligned_size = handle.block_size().align_up(size).unwrap() as usize;
+            let mut buf = handle.allocate_buffer(aligned_size).await;
+            let read = if let Some(key) = unwrapped_key {
+                let cipher = FxfsCipher::new(key);
+                handle.read_aligned_with_cipher(0, buf.as_mut(), &cipher).await?
+            } else {
+                handle.read_aligned(0, buf.as_mut()).await?
+            };
+
+            Ok(Some(Arc::new(FakePagedLayerObject {
+                object_id: handle.object_id(),
+                block_size: handle.block_size(),
+                slice: buf.subslice(0..read).to_vec(),
+            })))
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_open_handle_encrypted_with_layer_pager() {
+        let pager = Arc::new(FakeLayerPager::new(true));
+        let fs = FxFilesystemBuilder::new()
+            .layer_pager(Some(pager.clone()))
+            .format(DeviceHolder::new(FakeDevice::new(8192, 512)))
+            .await
+            .expect("format failed");
+        let root_store = fs.root_store();
+        let crypt = Arc::new(new_insecure_crypt());
+
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume(
+                "test",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
+
+        let mut transaction = store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let child =
+            ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+                .await
+                .expect("create_object failed");
+        let child_id = child.object_id();
+        transaction.commit().await.expect("commit failed");
+
+        // Flush opens the encrypted layer via FakeLayerPager::open_layer returning Ok(Some(...)),
+        // taking the SyncPersistentLayer / open_from_slice path without calling read_aligned.
+        pager.take_calls();
+        store.flush().await.expect("flush failed");
+
+        let layer_oid = {
+            let layer_set = store.tree().immutable_layer_set();
+            assert_eq!(layer_set.layers.len(), 1);
+            let layer_handle = layer_set.layers[0].handle().expect("missing layer handle");
+            assert!(layer_handle.as_slice().is_some());
+            layer_handle.object_id()
+        };
+        assert_eq!(pager.take_calls(), vec![(layer_oid, true)]);
+        assert!(root_store.key_manager().get(layer_oid).await.unwrap().is_none());
+
+        store.tree().clear_cache();
+        assert!(store.tree().find(&ObjectKey::object(child_id)).await.unwrap().is_some());
+
+        // Returning Ok(None) from LayerPager::open_layer falls back to EncryptedLayerObject.
+        pager.return_paged.store(false, Ordering::Relaxed);
+        store.lock().await.expect("lock failed");
+        store.unlock(crypt).await.expect("unlock failed");
+
+        {
+            let layer_set = store.tree().immutable_layer_set();
+            assert_eq!(layer_set.layers.len(), 1);
+            let layer_handle = layer_set.layers[0].handle().expect("missing layer handle");
+            assert_eq!(layer_handle.object_id(), layer_oid);
+            assert!(layer_handle.as_slice().is_none());
+        }
+        assert_eq!(pager.take_calls(), vec![(layer_oid, true)]);
+        assert!(root_store.key_manager().get(layer_oid).await.unwrap().is_none());
+
+        store.tree().clear_cache();
+        assert!(store.tree().find(&ObjectKey::object(child_id)).await.unwrap().is_some());
+
+        fs.close().await.expect("close failed");
     }
 }

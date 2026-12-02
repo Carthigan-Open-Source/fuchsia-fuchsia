@@ -43,7 +43,6 @@ impl FxSymlink {
             handle: StoreObjectHandle::new(
                 volume,
                 object_id,
-                /* permanent_keys: */ false,
                 HandleOptions::default(),
                 /* trace: */ false,
             ),

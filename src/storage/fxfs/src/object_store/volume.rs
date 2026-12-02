@@ -360,7 +360,7 @@ mod tests {
         ObjectValue, StoreOptions,
     };
     use crate::serialized_types::{EARLIEST_SUPPORTED_VERSION, LATEST_VERSION};
-    use fxfs_crypto::{Crypt, EncryptionKey, KeyPurpose};
+    use fxfs_crypto::{Cipher, Crypt, EncryptionKey, FxfsCipher, KeyPurpose};
     use fxfs_insecure_crypto::new_insecure_crypt;
     use std::sync::Arc;
     use storage_device::DeviceHolder;
@@ -742,35 +742,40 @@ mod tests {
                 .new_transaction(lock_keys![], txn_options)
                 .await
                 .expect("new_transaction failed");
-            let new_layer_object = if let Some(crypt) = &crypt {
+            let (new_layer_object, cipher) = if let Some(crypt) = &crypt {
                 let raw_id = parent_store.get_next_object_id(&transaction).await.unwrap();
                 let (fxfs_key, unwrapped_key) =
                     crypt.create_key(raw_id.get(), KeyPurpose::Data).await.unwrap();
-                ObjectStore::create_object_with_key(
+                let handle = ObjectStore::create_object_with_key(
                     &parent_store,
                     &mut transaction,
                     raw_id,
                     HandleOptions { skip_journal_checks: true, ..Default::default() },
                     EncryptionKey::Fxfs(fxfs_key),
-                    unwrapped_key,
                 )
-                .await
-                .expect("create_object_with_key failed")
+                .expect("create_object_with_key failed");
+                (handle, Some(FxfsCipher::new(&unwrapped_key)))
             } else {
-                ObjectStore::create_object(
+                let handle = ObjectStore::create_object(
                     &parent_store,
                     &mut transaction,
                     HandleOptions { skip_journal_checks: true, ..Default::default() },
                     None,
                 )
                 .await
-                .expect("create_object failed")
+                .expect("create_object failed");
+                (handle, None)
             };
             transaction.commit().await.expect("commit failed");
 
             // Add an empty layer to the set with the old version.
             {
-                let layer_writer = DirectWriter::new(&new_layer_object, txn_options).await;
+                let layer_writer = DirectWriter::new_with_cipher(
+                    &new_layer_object,
+                    txn_options,
+                    cipher.as_ref().map(|c| c as &dyn Cipher),
+                )
+                .await;
                 let writer = PersistentLayerWriter::<_, ObjectKey, ObjectValue>::new_with_version(
                     layer_writer,
                     None,

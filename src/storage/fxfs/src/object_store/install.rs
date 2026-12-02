@@ -76,7 +76,7 @@ impl ObjectStore {
                 .await?
                 .ok_or(FxfsError::NotFound)
                 .context("could not find image file in pending volume")?;
-            ObjectStore::open_object(&src_vol, object_id, Default::default(), None).await?
+            ObjectStore::open_object(&src_vol, object_id, Default::default()).await?
         };
 
         // *NOTE*: We must ensure that no other objects in the pending volume have extent records,
@@ -211,7 +211,7 @@ impl ObjectStore {
         }
 
         let total_layer_size = new_layer.get_size();
-        let new_layers = vec![layer_from_handle(new_layer, None, None).await?];
+        let new_layers = vec![layer_from_handle(new_layer, None).await?];
 
         let old_store_info = inner_volume.store_info().unwrap();
         let new_store_info = StoreInfo {
@@ -565,9 +565,8 @@ mod tests {
         for (name, expected_contents) in files.iter() {
             let (object_id, _, _) =
                 dir.lookup(name).await.expect("lookup failed").expect("missing expected file");
-            let file = ObjectStore::open_object(&volume, object_id, Default::default(), None)
-                .await
-                .unwrap();
+            let file =
+                ObjectStore::open_object(&volume, object_id, Default::default()).await.unwrap();
             let contents = file.contents(usize::MAX).await.unwrap();
             assert_eq!(contents.as_ref(), expected_contents.as_bytes());
         }

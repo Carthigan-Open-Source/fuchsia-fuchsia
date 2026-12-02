@@ -494,7 +494,6 @@ impl SuperBlockManager {
             &root_store,
             instance.object_id(),
             HandleOptions { skip_journal_checks: true, ..Default::default() },
-            None,
         )
         .await
         .context("Failed to open superblock object")?;
@@ -827,7 +826,6 @@ mod tests {
             &fs.object_manager().root_store(),
             SuperBlockInstance::A.object_id(),
             HandleOptions::default(),
-            None,
         )
         .await
         .expect("open superblock failed");
@@ -836,7 +834,6 @@ mod tests {
             &fs.object_manager().root_store(),
             SuperBlockInstance::B.object_id(),
             HandleOptions::default(),
-            None,
         )
         .await
         .expect("open superblock failed");
@@ -855,7 +852,6 @@ mod tests {
                 &fs.root_store(),
                 SuperBlockInstance::A.object_id(),
                 HandleOptions::default(),
-                None,
             )
             .await
             .expect("open_object failed")
@@ -895,7 +891,6 @@ mod tests {
                 &fs.root_store(),
                 SuperBlockInstance::A.object_id(),
                 HandleOptions::default(),
-                None,
             )
             .await
             .expect("open_object failed")
@@ -1004,7 +999,6 @@ mod tests {
                 &fs.root_store(),
                 SuperBlockInstance::A.object_id(),
                 HandleOptions::default(),
-                None,
             )
             .await
             .expect("open_object failed")

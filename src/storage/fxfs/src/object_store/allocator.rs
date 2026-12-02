@@ -1023,7 +1023,7 @@ impl Allocator {
         self.inner.lock().strategy = strategy::BestFit::default();
 
         let handle =
-            ObjectStore::open_object(&root_store, self.object_id, HandleOptions::default(), None)
+            ObjectStore::open_object(&root_store, self.object_id, HandleOptions::default())
                 .await
                 .context("Failed to open allocator object")?;
 
@@ -2466,7 +2466,6 @@ impl<'a> Flusher<'a> {
             &root_store,
             self.allocator.object_id(),
             HandleOptions::default(),
-            None,
         )
         .await?;
 
@@ -2521,7 +2520,7 @@ impl<'a> Flusher<'a> {
         );
         root_store.remove_from_graveyard(&mut transaction, layer_object_handle.object_id());
 
-        let mut layers = vec![layer_from_handle(layer_object_handle, None, None).await?];
+        let mut layers = vec![layer_from_handle(layer_object_handle, None).await?];
         layers.extend(layers_to_keep.iter().map(|l| (*l).clone()));
         transaction
             .commit_with_callback(|_| {
@@ -4222,7 +4221,7 @@ mod tests {
         let (reopened_a_id, _, _) =
             reopened_dir.lookup("a").await.expect("lookup a failed").expect("a missing");
         let reopened_a =
-            ObjectStore::open_object(&reopened_vol, reopened_a_id, HandleOptions::default(), None)
+            ObjectStore::open_object(&reopened_vol, reopened_a_id, HandleOptions::default())
                 .await
                 .expect("open a failed");
         let mut read_buf = reopened_a.allocate_buffer(bs as usize).await;

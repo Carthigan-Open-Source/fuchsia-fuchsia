@@ -1045,7 +1045,6 @@ impl Journal {
                 &root_parent,
                 super_block.journal_object_id,
                 journal_handle_options(),
-                None,
             )
             .await
             .with_context(|| {
@@ -1592,7 +1591,6 @@ impl Journal {
             &root_store,
             SuperBlockInstance::A.object_id(),
             HandleOptions { skip_journal_checks: true, ..Default::default() },
-            None,
         )
         .await
         .context("open super block A")?;
@@ -1600,7 +1598,6 @@ impl Journal {
             &root_store,
             SuperBlockInstance::B.object_id(),
             HandleOptions { skip_journal_checks: true, ..Default::default() },
-            None,
         )
         .await
         .context("open super block B")?;
@@ -1698,13 +1695,9 @@ impl Journal {
     ) -> Result<Vec<JournaledTransaction>, Error> {
         let handle = self.handle.get().expect("No journal handle");
         // Reopen the handle since JournalReader needs an owned handle.
-        let handle = ObjectStore::open_object(
-            handle.owner(),
-            handle.object_id(),
-            journal_handle_options(),
-            None,
-        )
-        .await?;
+        let handle =
+            ObjectStore::open_object(handle.owner(), handle.object_id(), journal_handle_options())
+                .await?;
 
         let checkpoint = match self.objects.journal_checkpoint(object_id) {
             Some(checkpoint) => checkpoint,
@@ -2556,14 +2549,10 @@ mod tests {
             let device = fs.take_device().await;
             device.reopen(false);
             let fs = FxFilesystem::open(device).await.expect("open failed");
-            let handle = ObjectStore::open_object(
-                &fs.root_store(),
-                object_id,
-                HandleOptions::default(),
-                None,
-            )
-            .await
-            .expect("open_object failed");
+            let handle =
+                ObjectStore::open_object(&fs.root_store(), object_id, HandleOptions::default())
+                    .await
+                    .expect("open_object failed");
             let mut buf = handle.allocate_buffer(handle.block_size().get() as usize).await;
             assert_eq!(
                 handle.read_aligned(0, buf.as_mut()).await.expect("read failed"),
@@ -2646,14 +2635,10 @@ mod tests {
             let root_store = fs.root_store();
             // Check the first two objects which should exist.
             for &object_id in &object_ids[0..1] {
-                let handle = ObjectStore::open_object(
-                    &root_store,
-                    object_id,
-                    HandleOptions::default(),
-                    None,
-                )
-                .await
-                .expect("open_object failed");
+                let handle =
+                    ObjectStore::open_object(&root_store, object_id, HandleOptions::default())
+                        .await
+                        .expect("open_object failed");
                 let mut buf = handle.allocate_buffer(handle.block_size().get() as usize).await;
                 assert_eq!(
                     handle.read_aligned(0, buf.as_mut()).await.expect("read failed"),
@@ -2700,16 +2685,12 @@ mod tests {
 
             // Check the first two and the last objects.
             for &object_id in object_ids[0..1].iter().chain(object_ids.last().cloned().iter()) {
-                let handle = ObjectStore::open_object(
-                    &fs.root_store(),
-                    object_id,
-                    HandleOptions::default(),
-                    None,
-                )
-                .await
-                .unwrap_or_else(|e| {
-                    panic!("open_object failed (object_id: {}): {:?}", object_id, e)
-                });
+                let handle =
+                    ObjectStore::open_object(&fs.root_store(), object_id, HandleOptions::default())
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("open_object failed (object_id: {}): {:?}", object_id, e)
+                        });
                 let mut buf = handle.allocate_buffer(handle.block_size().get() as usize).await;
                 assert_eq!(
                     handle.read_aligned(0, buf.as_mut()).await.expect("read failed"),
@@ -4937,7 +4918,6 @@ mod tests {
             &fs.object_manager().root_parent_store(),
             fs.super_block_header().journal_object_id,
             super::journal_handle_options(),
-            None,
         )
         .await
         .expect("open journal failed");
@@ -5453,7 +5433,6 @@ mod tests {
                 &fs.root_store(),
                 instance.object_id(),
                 HandleOptions::default(),
-                None,
             )
             .await
             .expect("open superblock failed");
@@ -5723,7 +5702,6 @@ mod tests {
                 &fs.root_store(),
                 instance.object_id(),
                 HandleOptions::default(),
-                None,
             )
             .await
             .expect("open superblock failed");

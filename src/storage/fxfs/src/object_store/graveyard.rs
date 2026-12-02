@@ -642,10 +642,9 @@ mod tests {
         fs.graveyard().wait_for_reap().await;
         let root_store = fs.root_store();
 
-        let handle =
-            ObjectStore::open_object(&root_store, object_id, HandleOptions::default(), None)
-                .await
-                .expect("failed to open object");
+        let handle = ObjectStore::open_object(&root_store, object_id, HandleOptions::default())
+            .await
+            .expect("failed to open object");
 
         assert_eq!(handle.read_attr(AttributeId::TEST_ID).await.expect("read_attr failed"), None);
         fsck(fs.clone()).await.expect("fsck failed");
@@ -731,7 +730,7 @@ mod tests {
 
         let root_store = fs.root_store();
         if let Err(e) =
-            ObjectStore::open_object(&root_store, object_id, HandleOptions::default(), None).await
+            ObjectStore::open_object(&root_store, object_id, HandleOptions::default()).await
         {
             assert!(FxfsError::NotFound.matches(&e));
         } else {
@@ -804,10 +803,9 @@ mod tests {
 
         let root_store = fs.root_store();
 
-        let handle =
-            ObjectStore::open_object(&root_store, object_id, HandleOptions::default(), None)
-                .await
-                .expect("failed to open object");
+        let handle = ObjectStore::open_object(&root_store, object_id, HandleOptions::default())
+            .await
+            .expect("failed to open object");
 
         assert_eq!(handle.read_attr(AttributeId::TEST_ID).await.expect("read_attr failed"), None);
         fsck(fs.clone()).await.expect("fsck failed");

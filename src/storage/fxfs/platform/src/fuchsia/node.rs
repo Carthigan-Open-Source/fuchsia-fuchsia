@@ -213,8 +213,8 @@ struct NodeCacheInner {
     next_waker_sequence: u64,
 }
 
-/// NodeCache is an in-memory cache of weak node references and owns eviction of non-permanent
-/// cached encryption keys in [`KeyManager`] when cached nodes are torn down.
+/// NodeCache is an in-memory cache of weak node references and owns eviction of cached encryption
+/// keys in [`KeyManager`] when cached nodes are torn down.
 pub struct NodeCache {
     inner: Mutex<NodeCacheInner>,
     key_manager: Option<KeyManager>,
@@ -640,7 +640,6 @@ mod tests {
             key_manager.insert(
                 oid,
                 Arc::new(CipherSet::from(vec![(VOLUME_DATA_KEY_ID, CipherHolder::Cipher(cipher))])),
-                false,
             );
         };
 

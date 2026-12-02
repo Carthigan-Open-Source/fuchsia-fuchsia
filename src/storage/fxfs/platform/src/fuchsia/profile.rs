@@ -218,7 +218,6 @@ impl AttributeRecordingHandle {
         let handle = DataObjectHandle::new(
             volume.clone(),
             object_id,
-            false,
             AttributeId::PROFILE_RECORDING,
             0,
             HandleOptions::default(),
@@ -877,7 +876,6 @@ mod tests {
                 .expect("not found")
                 .0,
             HandleOptions::default(),
-            None,
         )
         .await
         .unwrap()

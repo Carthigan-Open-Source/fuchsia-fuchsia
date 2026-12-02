@@ -365,9 +365,7 @@ impl FxVolume {
         let profile_dir = self.get_profile_directory().await?;
         if let Some((id, descriptor, _)) = profile_dir.lookup(name).await? {
             ensure!(matches!(descriptor, ObjectDescriptor::File), FxfsError::Inconsistent);
-            Ok(Some(Box::new(
-                ObjectStore::open_object(self, id, HandleOptions::default(), None).await?,
-            )))
+            Ok(Some(Box::new(ObjectStore::open_object(self, id, HandleOptions::default()).await?)))
         } else {
             Ok(None)
         }
@@ -428,7 +426,6 @@ impl FxVolume {
                 Some(Box::new(DataObjectHandle::new(
                     self.clone(),
                     object_id,
-                    false,
                     AttributeId::PROFILE_RECORDING,
                     size,
                     HandleOptions::default(),
@@ -541,8 +538,7 @@ impl FxVolume {
             GetResult::Placeholder(placeholder) => {
                 let node = match object_descriptor {
                     ObjectDescriptor::File => FxFile::new(
-                        ObjectStore::open_object(self, object_id, HandleOptions::default(), None)
-                            .await?,
+                        ObjectStore::open_object(self, object_id, HandleOptions::default()).await?,
                     ) as Arc<dyn FxNode>,
                     ObjectDescriptor::Directory => {
                         // Can't use open_unchecked because we don't know if the dir is casefolded
@@ -1511,10 +1507,9 @@ mod tests {
             let data_has_persisted = || async {
                 // We have to reopen the object each time since this is a distinct handle from the
                 // one managed by the FxFile.
-                let object =
-                    ObjectStore::open_object(&volume, object_id, HandleOptions::default(), None)
-                        .await
-                        .expect("open_object failed");
+                let object = ObjectStore::open_object(&volume, object_id, HandleOptions::default())
+                    .await
+                    .expect("open_object failed");
                 let data = object.contents(8192).await.expect("read failed");
                 data.len() == 1 && data[..] == [123u8]
             };
@@ -1584,10 +1579,9 @@ mod tests {
             let data_has_persisted = || async {
                 // We have to reopen the object each time since this is a distinct handle from the
                 // one managed by the FxFile.
-                let object =
-                    ObjectStore::open_object(&volume, object_id, HandleOptions::default(), None)
-                        .await
-                        .expect("open_object failed");
+                let object = ObjectStore::open_object(&volume, object_id, HandleOptions::default())
+                    .await
+                    .expect("open_object failed");
                 let data = object.contents(8192).await.expect("read failed");
                 data.len() == 1 && data[..] == [123u8]
             };
@@ -1678,10 +1672,9 @@ mod tests {
             let data_has_persisted = || async {
                 // We have to reopen the object each time since this is a distinct handle from the
                 // one managed by the FxFile.
-                let object =
-                    ObjectStore::open_object(&volume, object_id, HandleOptions::default(), None)
-                        .await
-                        .expect("open_object failed");
+                let object = ObjectStore::open_object(&volume, object_id, HandleOptions::default())
+                    .await
+                    .expect("open_object failed");
                 let data = object.contents(8192).await.expect("read failed");
                 data.len() == 1 && data[..] == [123u8]
             };

@@ -1861,7 +1861,6 @@ mod tests {
                 fixture.volume().volume(),
                 blob_object_id,
                 HandleOptions::default(),
-                None,
             )
             .await
             .unwrap();

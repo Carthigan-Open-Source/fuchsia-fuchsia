@@ -250,14 +250,13 @@ pub struct HandleOptions {
 
 /// Parameters for encrypting a newly created object.
 pub struct ObjectEncryptionOptions {
-    /// If set, the keys are treated as permanent and never evicted from the KeyManager cache.
-    /// This is necessary when keys are managed by another store; for example, the layer files
-    /// of a child store are objects in the root store, but they are encrypted with keys from the
-    /// child store.  Generally, most objects should have this set to `false`.
-    pub permanent: bool,
     pub key_id: u64,
     pub key: EncryptionKey,
-    pub unwrapped_key: UnwrappedKey,
+
+    /// If `Some`, the unwrapped key is cached in `KeyManager`. If `None`, only the wrapped key
+    /// record is written to the store (used for layer files stored in the unencrypted root store,
+    /// whose cipher is passed explicitly by the layer/writer).
+    pub unwrapped_key: Option<UnwrappedKey>,
 }
 
 pub struct StoreOptions {
@@ -1154,7 +1153,7 @@ impl ObjectStore {
     }
 
     /// Clears all in-memory caches (LSM tree object cache, persistent layer chunk caches, and
-    /// non-permanent unwrapped keys) for this object store.
+    /// unwrapped keys) for this object store.
     pub fn clear_caches(&self) {
         self.tree.clear_cache();
         self.key_manager.clear_cached_keys();
@@ -1246,19 +1245,15 @@ impl ObjectStore {
         self.allocator().mark_allocated(transaction, store_object_id, device_range)
     }
 
-    /// `crypt` can be provided if the crypt service should be different to the default; see the
-    /// comment on create_object. Callers must ensure at most one `DataObjectHandle` exists per
-    /// `obj_id` at a time (typically by caching a container such as `FxFile`, `FxBlob`, or
+    /// Opens an existing data object. Callers must ensure at most one `DataObjectHandle` exists
+    /// per `obj_id` at a time (typically by caching a container such as `FxFile`, `FxBlob`, or
     /// `RemoteVmo`) because handles cache mutable object metadata. `KeyManager` key eviction is
-    /// managed by the containing lifecycle layer (`NodeCache`, `RemoteVmoCache`, or
-    /// `PersistentLayer`/`SyncPersistentLayer`) rather than `StoreObjectHandle::drop`; callers
-    /// that pass `crypt` (registering permanent keys) are responsible for removing the key from
-    /// `KeyManager` when done.
+    /// managed by the containing lifecycle layer (`NodeCache`, `RemoteVmoCache`) rather than
+    /// `StoreObjectHandle::drop`.
     pub async fn open_object<S: LocalHandleOwner>(
         owner: &Arc<S>,
         obj_id: u64,
         options: HandleOptions,
-        crypt: Option<Arc<dyn Crypt>>,
     ) -> Result<DataObjectHandle<S>, Error> {
         let store = owner.store();
         let mut fsverity_descriptor = None;
@@ -1345,32 +1340,9 @@ impl ObjectStore {
             }
         }
 
-        // If a crypt service has been specified, it needs to be a permanent key because cached
-        // keys can only use the store's crypt service.
-        let permanent = if let Some(crypt) = crypt {
-            store
-                .key_manager
-                .get_keys(
-                    obj_id,
-                    crypt.as_ref(),
-                    &mut Some(async || store.get_keys(obj_id).await),
-                    /* permanent= */ true,
-                    /* force= */ false,
-                )
-                .await?;
-            true
-        } else {
-            false
-        };
-        let key_cleanup = permanent.then(|| {
-            scopeguard::guard((), |_| {
-                let _ = store.key_manager.remove(obj_id);
-            })
-        });
         let data_object_handle = DataObjectHandle::new(
             owner.clone(),
             obj_id,
-            permanent,
             AttributeId::DATA,
             size,
             options,
@@ -1383,9 +1355,6 @@ impl ObjectStore {
                 .await
                 .context("Invalid or mismatched merkle tree")?;
         }
-        if let Some(guard) = key_cleanup {
-            ScopeGuard::into_inner(guard);
-        }
         Ok(data_object_handle)
     }
 
@@ -1397,6 +1366,7 @@ impl ObjectStore {
         encryption_options: Option<ObjectEncryptionOptions>,
     ) -> Result<DataObjectHandle<S>, Error> {
         let store = owner.store();
+
         // Don't permit creating unencrypted objects in an encrypted store.  The converse is OK.
         debug_assert!(store.crypt().is_none() || encryption_options.is_some());
         let now = Timestamp::now();
@@ -1421,24 +1391,21 @@ impl ObjectStore {
                 )
                 .is_none()
         );
-        let mut permanent_keys = false;
-        if let Some(ObjectEncryptionOptions { permanent, key_id, key, unwrapped_key }) =
-            encryption_options
-        {
-            permanent_keys = permanent;
-            let cipher = key_to_cipher(&key, &unwrapped_key)?;
-            store.key_manager.insert_fscrypt_file_cipher(&key, cipher.clone());
+        if let Some(ObjectEncryptionOptions { key_id, key, unwrapped_key }) = encryption_options {
+            if let Some(unwrapped_key) = unwrapped_key {
+                let cipher = key_to_cipher(&key, &unwrapped_key)?;
+                store.key_manager.insert_fscrypt_file_cipher(&key, cipher.clone());
+                store.key_manager.insert(
+                    object_id,
+                    Arc::new(vec![(key_id, CipherHolder::Cipher(cipher))].into()),
+                );
+            }
             transaction.add(
                 store.store_object_id(),
                 Mutation::insert_object(
                     ObjectKey::keys(object_id),
                     ObjectValue::keys(vec![(key_id, key)].into()),
                 ),
-            );
-            store.key_manager.insert(
-                object_id,
-                Arc::new(vec![(key_id, CipherHolder::Cipher(cipher))].into()),
-                permanent,
             );
         }
         transaction.add(
@@ -1452,7 +1419,6 @@ impl ObjectStore {
         Ok(DataObjectHandle::new(
             owner.clone(),
             object_id,
-            permanent_keys,
             AttributeId::DATA,
             0,
             options,
@@ -1491,7 +1457,7 @@ impl ObjectStore {
                     crypt.create_key(object_id.get(), KeyPurpose::Data).await?;
                 (EncryptionKey::Fxfs(fxfs_key), unwrapped_key)
             };
-            Some(ObjectEncryptionOptions { permanent: false, key_id, key, unwrapped_key })
+            Some(ObjectEncryptionOptions { key_id, key, unwrapped_key: Some(unwrapped_key) })
         } else {
             None
         };
@@ -1504,34 +1470,26 @@ impl ObjectStore {
         )
     }
 
-    /// Creates an object using explicitly provided keys.
+    /// Creates an object with an explicitly provided wrapped key record without caching the key
+    /// in `KeyManager`.
     ///
     /// There are some cases where an encrypted object needs to be created in an unencrypted store.
     /// For example, when layer files for a child store are created in the root store, but they must
-    /// be encrypted using the child store's keys.  This method exists for that purpose.
-    ///
-    /// Permanent keys registered here are not evicted automatically on handle drop; callers are
-    /// responsible for removing the key from `KeyManager` when done (for layer files,
-    /// `layer_from_handle` / `PersistentLayer::open_handle` takes over key eviction).
-    pub(crate) async fn create_object_with_key<S: LocalHandleOwner>(
+    /// be encrypted using the child store's keys. Callers pass the cipher explicitly when writing
+    /// or reading such objects (e.g. via `DirectWriter::new_with_cipher` and `layer_from_handle`).
+    pub fn create_object_with_key<S: LocalHandleOwner>(
         owner: &Arc<S>,
-        mut transaction: &mut Transaction<'_>,
+        transaction: &mut Transaction<'_>,
         object_id: ReservedId<'_>,
         options: HandleOptions,
         key: EncryptionKey,
-        unwrapped_key: UnwrappedKey,
     ) -> Result<DataObjectHandle<S>, Error> {
         ObjectStore::create_object_with_id(
             owner,
-            &mut transaction,
+            transaction,
             object_id,
             options,
-            Some(ObjectEncryptionOptions {
-                permanent: true,
-                key_id: VOLUME_DATA_KEY_ID,
-                key,
-                unwrapped_key,
-            }),
+            Some(ObjectEncryptionOptions { key_id: VOLUME_DATA_KEY_ID, key, unwrapped_key: None }),
         )
     }
 
@@ -2193,7 +2151,7 @@ impl ObjectStore {
         object_cache: Option<Box<dyn ObjectCache<ObjectKey, ObjectValue>>>,
     ) -> Result<Arc<ObjectStore>, Error> {
         let handle =
-            ObjectStore::open_object(parent_store, store_object_id, HandleOptions::default(), None)
+            ObjectStore::open_object(parent_store, store_object_id, HandleOptions::default())
                 .await?;
 
         let info = load_store_info(parent_store, store_object_id).await?;
@@ -2344,7 +2302,6 @@ impl ObjectStore {
                     &parent_store,
                     store_info.encrypted_mutations_object_id,
                     HandleOptions::default(),
-                    None,
                 )
                 .await?;
                 let mut cursor = std::io::Cursor::new(
@@ -3116,7 +3073,6 @@ impl ObjectStore {
                 let handle = StoreObjectHandle::new(
                     store,
                     object_id,
-                    /* permanent_keys: */ false,
                     HandleOptions::default(),
                     /* trace: */ false,
                 );
@@ -4027,7 +3983,7 @@ pub async fn load_store_info(
     store_object_id: u64,
 ) -> Result<StoreInfo, Error> {
     load_store_info_from_handle(
-        &ObjectStore::open_object(parent, store_object_id, HandleOptions::default(), None).await?,
+        &ObjectStore::open_object(parent, store_object_id, HandleOptions::default()).await?,
     )
     .await
 }
@@ -4067,7 +4023,7 @@ mod tests {
     use crate::lsm_tree::types::{
         BoxedLayerIterator, Existence, ItemRef, Layer, LayerIterator, MaybeContainsKey,
     };
-    use crate::lsm_tree::{Query, layer_from_handle};
+    use crate::lsm_tree::{Query, open_layers};
     use crate::object_handle::{
         INVALID_OBJECT_ID, LayerObject, ObjectHandle, WriteBytes, WriteObjectHandle,
     };
@@ -4164,10 +4120,9 @@ mod tests {
 
         transaction.commit().await.unwrap();
 
-        let handle =
-            ObjectStore::open_object(&store, object.object_id(), HandleOptions::default(), None)
-                .await
-                .expect("open_object failed");
+        let handle = ObjectStore::open_object(&store, object.object_id(), HandleOptions::default())
+            .await
+            .expect("open_object failed");
 
         assert!(handle.is_verified_file());
 
@@ -4191,10 +4146,9 @@ mod tests {
 
         transaction.commit().await.unwrap();
 
-        let handle =
-            ObjectStore::open_object(&store, object.object_id(), HandleOptions::default(), None)
-                .await
-                .expect("open_object failed");
+        let handle = ObjectStore::open_object(&store, object.object_id(), HandleOptions::default())
+            .await
+            .expect("open_object failed");
 
         assert!(!handle.is_verified_file());
 
@@ -4361,7 +4315,6 @@ mod tests {
             &store.parent_store.as_ref().unwrap(),
             object_id,
             HandleOptions::default(),
-            store.crypt(),
         )
         .await
         {
@@ -4447,69 +4400,17 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_permanent_key_evicted_on_layer_drop() {
+    async fn test_layer_keys_not_stored_in_key_manager() {
         let fs = test_filesystem().await;
         let root_store = fs.root_store();
         let crypt = Arc::new(new_insecure_crypt());
 
-        // 1. Bare handle drops must not evict permanent keys from KeyManager.
-        let mut transaction = root_store
-            .new_transaction(lock_keys![], Options::default())
-            .await
-            .expect("new_transaction failed");
-        let bare_id = root_store.get_next_object_id(&transaction).await.unwrap();
-        let bare_oid = bare_id.get();
-        let (key, unwrapped_key) = crypt.create_key(bare_oid, KeyPurpose::Data).await.unwrap();
-        let bare_handle = ObjectStore::create_object_with_key(
-            &root_store,
-            &mut transaction,
-            bare_id,
-            HandleOptions::default(),
-            EncryptionKey::Fxfs(key),
-            unwrapped_key,
-        )
-        .await
-        .expect("create_object_with_key failed");
-        transaction.commit().await.expect("commit failed");
-
-        assert!(root_store.key_manager().get(bare_oid).await.unwrap().is_some());
-        drop(bare_handle);
-        assert!(root_store.key_manager().get(bare_oid).await.unwrap().is_some());
-        root_store.key_manager().remove(bare_oid).await;
-        assert!(root_store.key_manager().get(bare_oid).await.unwrap().is_none());
-
-        // 2. Opening a malformed layer cleans up its permanent key via LayerKeyGuard.
-        let mut transaction = root_store
-            .new_transaction(lock_keys![], Options::default())
-            .await
-            .expect("new_transaction failed");
-        let empty_id = root_store.get_next_object_id(&transaction).await.unwrap();
-        let empty_oid = empty_id.get();
-        let (key, unwrapped_key) = crypt.create_key(empty_oid, KeyPurpose::Data).await.unwrap();
-        let empty_handle = ObjectStore::create_object_with_key(
-            &root_store,
-            &mut transaction,
-            empty_id,
-            HandleOptions::default(),
-            EncryptionKey::Fxfs(key),
-            unwrapped_key,
-        )
-        .await
-        .expect("create_object_with_key failed");
-        transaction.commit().await.expect("commit failed");
-
-        assert!(
-            layer_from_handle::<ObjectKey, ObjectValue>(empty_handle, None, None).await.is_err()
-        );
-        assert!(root_store.key_manager().get(empty_oid).await.unwrap().is_none());
-
-        // 3. Locking an encrypted child store drops its PersistentLayers and evicts layer keys.
         let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
         let store = root_volume
             .new_volume(
                 "test",
                 NewChildStoreOptions {
-                    options: StoreOptions { crypt: Some(crypt), ..StoreOptions::default() },
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
                     ..NewChildStoreOptions::default()
                 },
             )
@@ -4519,17 +4420,28 @@ mod tests {
             .new_transaction(lock_keys![], Options::default())
             .await
             .expect("new_transaction failed");
-        let _child =
+        let child =
             ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
                 .await
                 .expect("create_object failed");
+        let child_id = child.object_id();
         transaction.commit().await.expect("commit failed");
         store.flush().await.expect("flush failed");
 
         let layer_oid = store.tree().immutable_layer_set().layers[0].handle().unwrap().object_id();
-        assert!(root_store.key_manager().get(layer_oid).await.unwrap().is_some());
-        store.lock().await.expect("lock failed");
         assert!(root_store.key_manager().get(layer_oid).await.unwrap().is_none());
+
+        // Clearing root_store caches must not disrupt reading from the encrypted child store.
+        root_store.clear_caches();
+        store.tree().clear_cache();
+        assert!(store.tree().find(&ObjectKey::object(child_id)).await.unwrap().is_some());
+
+        // Locking and unlocking re-opens encrypted layers without inserting into KeyManager.
+        store.lock().await.expect("lock failed");
+        store.unlock(crypt).await.expect("unlock failed");
+        assert!(root_store.key_manager().get(layer_oid).await.unwrap().is_none());
+        assert!(store.tree().find(&ObjectKey::object(child_id)).await.unwrap().is_some());
+
         fs.close().await.expect("close failed");
     }
 
@@ -4704,14 +4616,10 @@ mod tests {
                         .await
                         .expect("volume failed");
 
-                    let object = ObjectStore::open_object(
-                        &volume,
-                        object_id,
-                        HandleOptions::default(),
-                        None,
-                    )
-                    .await
-                    .expect("open_object failed");
+                    let object =
+                        ObjectStore::open_object(&volume, object_id, HandleOptions::default())
+                            .await
+                            .expect("open_object failed");
                     let buf = object.read_bytes(0..1000).await.expect("read failed");
                     assert_eq!(buf.len(), 1000);
                     for (i, &byte) in buf.iter().enumerate() {
@@ -5625,10 +5533,9 @@ mod tests {
                 }
 
                 // Make sure there's an encrypted mutation.
-                let handle =
-                    ObjectStore::open_object(&store, object_id, HandleOptions::default(), None)
-                        .await
-                        .expect("open_object failed");
+                let handle = ObjectStore::open_object(&store, object_id, HandleOptions::default())
+                    .await
+                    .expect("open_object failed");
                 let buffer = handle.allocate_buffer(100).await;
                 handle
                     .write_or_append(Some(0), buffer.as_ref())
@@ -6382,8 +6289,7 @@ mod tests {
             };
             drop(fscrypt_dir);
 
-            // Evict non-permanent cached keys in place while preserving permanent store keys and
-            // `sub_dir`.
+            // Evict cached keys in place while keeping `sub_dir` open.
             store.clear_caches();
             crypt.reset_unwrap_count();
             let stalled_rx = crypt.stall_on_unwrap(0);
@@ -6434,8 +6340,8 @@ mod tests {
             );
             assert_eq!(crypt.unwrap_count(), 1);
 
-            // Dropping a bare `Directory` (outside `NodeCache`) leaves its non-permanent key in
-            // `KeyManager`'s timed cache until `clear_caches()` (or timer expiry/tombstone).
+            // Dropping a bare `Directory` (outside `NodeCache`) leaves its key in `KeyManager`'s
+            // timed cache until `clear_caches()` (or timer expiry/tombstone).
             drop(sub_dir);
             assert!(store.key_manager().get(sub_id).await.unwrap().is_some());
             store.clear_caches();
@@ -7268,10 +7174,9 @@ mod tests {
                 reserved_id,
                 HandleOptions::default(),
                 Some(ObjectEncryptionOptions {
-                    permanent: false,
                     key_id: 0,
                     key: EncryptionKey::Fxfs(fxfs_key),
-                    unwrapped_key,
+                    unwrapped_key: Some(unwrapped_key),
                 }),
             )
             .expect("create_object_with_id failed");
@@ -7317,11 +7222,10 @@ mod tests {
         let fs = FxFilesystem::open(device).await.expect("open failed");
 
         let store = fs.root_store();
-        assert!(
-            ObjectStore::open_object(&store, object_id, HandleOptions::default(), Some(crypt))
-                .await
-                .is_err()
-        );
+        assert!(matches!(
+            open_layers::<ObjectKey, ObjectValue>(&store, [object_id], Some(crypt)).await,
+            Err(e) if FxfsError::IntegrityError.matches(&e)
+        ));
 
         let res = store.get_keys(object_id).await;
         assert!(matches!(res, Err(e) if FxfsError::IntegrityError.matches(&e)));
@@ -7509,16 +7413,14 @@ mod tests {
             Some((new_file_oid, ObjectDescriptor::File, false))
         );
 
-        let old_file =
-            ObjectStore::open_object(&volume, old_file_oid, HandleOptions::default(), None)
-                .await
-                .expect("open old_file failed");
+        let old_file = ObjectStore::open_object(&volume, old_file_oid, HandleOptions::default())
+            .await
+            .expect("open old_file failed");
         assert_eq!(old_file.object_id(), old_file_oid);
 
-        let new_file =
-            ObjectStore::open_object(&volume, new_file_oid, HandleOptions::default(), None)
-                .await
-                .expect("open new_file failed");
+        let new_file = ObjectStore::open_object(&volume, new_file_oid, HandleOptions::default())
+            .await
+            .expect("open new_file failed");
         assert_eq!(new_file.object_id(), new_file_oid);
     }
 

@@ -34,6 +34,7 @@ use fsverity_merkle::{
 use fuchsia_sync::Mutex;
 use futures::TryStreamExt;
 use futures::stream::FuturesOrdered;
+use fxfs_crypto::Cipher;
 use fxfs_trace::trace;
 use std::cmp::min;
 use std::future::Future;
@@ -181,7 +182,6 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     pub fn new(
         owner: Arc<S>,
         object_id: u64,
-        permanent_keys: bool,
         attribute_id: AttributeId,
         size: u64,
         options: HandleOptions,
@@ -189,7 +189,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         overwrite_ranges: &[Range<u64>],
     ) -> Self {
         Self {
-            handle: StoreObjectHandle::new(owner, object_id, permanent_keys, options, trace),
+            handle: StoreObjectHandle::new(owner, object_id, options, trace),
             attribute_id,
             content_size: AtomicU64::new(size),
             state: Mutex::new(DataObjectState::Standard(AllocatedRanges::new(overwrite_ranges))),
@@ -447,16 +447,6 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
             ),
         );
         self.update_allocated_size(transaction, device_range.end - device_range.start, 0).await
-    }
-
-    // Returns a new aligned buffer (reading the head and tail blocks if necessary) with a copy of
-    // the data from `buf`.
-    async fn align_buffer(
-        &self,
-        offset: u64,
-        buf: BufferRef<'_>,
-    ) -> Result<(std::ops::Range<u64>, Buffer<'_>), Error> {
-        self.handle.align_buffer(self.attribute_id(), offset, buf).await
     }
 
     // Writes potentially unaligned data at `device_offset` and returns checksums if requested. The
@@ -1108,17 +1098,31 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         offset: u64,
         buf: BufferRef<'_>,
     ) -> Result<(), Error> {
+        self.txn_write_with_cipher(transaction, offset, buf, None).await
+    }
+
+    pub async fn txn_write_with_cipher<'a>(
+        &'a self,
+        transaction: &mut Transaction<'a>,
+        offset: u64,
+        buf: BufferRef<'_>,
+        cipher: Option<&dyn Cipher>,
+    ) -> Result<(), Error> {
         if buf.is_empty() {
             return Ok(());
         }
-        let (aligned, mut transfer_buf) = self.align_buffer(offset, buf).await?;
-        self.multi_write(
-            transaction,
-            self.attribute_id(),
-            std::slice::from_ref(&aligned),
-            transfer_buf.as_mut(),
-        )
-        .await?;
+        let (aligned, mut transfer_buf) =
+            self.handle.align_buffer_with_cipher(self.attribute_id(), offset, buf, cipher).await?;
+        self.handle
+            .multi_write_with_cipher(
+                transaction,
+                self.attribute_id(),
+                None,
+                cipher,
+                std::slice::from_ref(&aligned),
+                transfer_buf.as_mut(),
+            )
+            .await?;
         if offset + buf.len() as u64 > self.txn_get_size(transaction) {
             self.txn_update_size(transaction, offset + buf.len() as u64).await?;
         }
@@ -2007,7 +2011,17 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     async fn read_aligned_locked(
         &self,
         offset: u64,
+        buf: MutableBufferRef<'_>,
+        guard: &ReadGuard<'_>,
+    ) -> Result<usize, Error> {
+        self.read_aligned_locked_with_cipher(offset, buf, None, guard).await
+    }
+
+    async fn read_aligned_locked_with_cipher(
+        &self,
+        offset: u64,
         mut buf: MutableBufferRef<'_>,
+        cipher: Option<&dyn Cipher>,
         guard: &ReadGuard<'_>,
     ) -> Result<usize, Error> {
         let block_size = self.block_size();
@@ -2024,7 +2038,13 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         buf = buf.subslice_mut(0..aligned_length);
 
         self.handle
-            .read_aligned_unchecked(self.attribute_id(), offset, buf.reborrow(), guard)
+            .read_aligned_unchecked_with_cipher(
+                self.attribute_id(),
+                offset,
+                buf.reborrow(),
+                cipher,
+                guard,
+            )
             .await?;
         if self.is_verified_file() {
             self.verify_data(offset as usize, buf.subslice(0..length).as_ptr_slice())?;
@@ -2050,6 +2070,26 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         offset: u64,
         buf: MutableBufferRef<'_>,
     ) -> Result<usize, Error> {
+        self.read_aligned_with_optional_cipher(offset, buf, None).await
+    }
+
+    /// Like [`Self::read_aligned`], but decrypts using the explicitly provided `cipher` instead of
+    /// looking up keys in `KeyManager`.
+    pub async fn read_aligned_with_cipher(
+        &self,
+        offset: u64,
+        buf: MutableBufferRef<'_>,
+        cipher: &dyn Cipher,
+    ) -> Result<usize, Error> {
+        self.read_aligned_with_optional_cipher(offset, buf, Some(cipher)).await
+    }
+
+    async fn read_aligned_with_optional_cipher(
+        &self,
+        offset: u64,
+        buf: MutableBufferRef<'_>,
+        cipher: Option<&dyn Cipher>,
+    ) -> Result<usize, Error> {
         let block_size = self.block_size();
         ensure!(block_size.is_aligned(offset), FxfsError::InvalidArgs);
         ensure!(block_size.is_aligned(buf.len() as u64), FxfsError::InvalidArgs);
@@ -2062,7 +2102,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                 self.attribute_id(),
             )])
             .await;
-        self.read_aligned_locked(offset, buf, &guard).await
+        self.read_aligned_locked_with_cipher(offset, buf, cipher, &guard).await
     }
 }
 
@@ -2193,6 +2233,7 @@ impl<S: LocalHandleOwner> WriteObjectHandle for DataObjectHandle<S> {
 pub struct DirectWriter<'a, S: LocalHandleOwner> {
     handle: &'a DataObjectHandle<S>,
     options: transaction::Options<'a>,
+    cipher: Option<&'a dyn Cipher>,
     buffer: Buffer<'a>,
     offset: u64,
     buf_offset: usize,
@@ -2213,9 +2254,18 @@ impl<'a, S: LocalHandleOwner> DirectWriter<'a, S> {
         handle: &'a DataObjectHandle<S>,
         options: transaction::Options<'a>,
     ) -> DirectWriter<'a, S> {
+        Self::new_with_cipher(handle, options, None).await
+    }
+
+    pub async fn new_with_cipher(
+        handle: &'a DataObjectHandle<S>,
+        options: transaction::Options<'a>,
+        cipher: Option<&'a dyn Cipher>,
+    ) -> DirectWriter<'a, S> {
         Self {
             handle,
             options,
+            cipher,
             buffer: handle.allocate_buffer(BUFFER_SIZE).await,
             offset: 0,
             buf_offset: 0,
@@ -2225,7 +2275,12 @@ impl<'a, S: LocalHandleOwner> DirectWriter<'a, S> {
     async fn flush(&mut self) -> Result<(), Error> {
         let mut transaction = self.handle.new_transaction_with_options(self.options).await?;
         self.handle
-            .txn_write(&mut transaction, self.offset, self.buffer.subslice(0..self.buf_offset))
+            .txn_write_with_cipher(
+                &mut transaction,
+                self.offset,
+                self.buffer.subslice(0..self.buf_offset),
+                self.cipher,
+            )
             .await?;
         transaction.commit().await?;
         self.offset += self.buf_offset as u64;
@@ -2307,7 +2362,7 @@ mod tests {
     use futures::FutureExt;
     use futures::channel::oneshot::channel;
     use futures::stream::{FuturesUnordered, StreamExt};
-    use fxfs_crypto::{Crypt, EncryptionKey, KeyPurpose};
+    use fxfs_crypto::Crypt;
     use fxfs_insecure_crypto::new_insecure_crypt;
     use std::ops::Range;
     use std::sync::{Arc, Weak};
@@ -2331,69 +2386,76 @@ mod tests {
         FxFilesystem::new_empty(device).await.expect("new_empty failed")
     }
 
-    async fn create_object_with_key(
-        fs: Arc<FxFilesystem>,
-        crypt: Option<&dyn Crypt>,
+    async fn create_object_in_store(
+        store: &Arc<ObjectStore>,
         write_object_test_data: bool,
     ) -> DataObjectHandle<ObjectStore> {
-        let store = fs.root_store();
         let object;
-
-        let mut transaction = fs
-            .root_store()
-            .new_transaction(
-                lock_keys![LockKey::object(
-                    store.store_object_id(),
-                    store.root_directory_object_id()
-                )],
-                Options::default(),
-            )
-            .await
-            .expect("new_transaction failed");
-
-        object = if let Some(crypt) = crypt {
-            let object_id = store.get_next_object_id(&transaction).await.unwrap();
-            let (key, unwrapped_key) =
-                crypt.create_key(object_id.get(), KeyPurpose::Data).await.unwrap();
-            ObjectStore::create_object_with_key(
-                &store,
-                &mut transaction,
-                object_id,
-                HandleOptions::default(),
-                EncryptionKey::Fxfs(key),
-                unwrapped_key,
-            )
-            .await
-            .expect("create_object failed")
-        } else {
-            ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+        {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(
+                        store.store_object_id(),
+                        store.root_directory_object_id()
+                    )],
+                    Options::default(),
+                )
                 .await
-                .expect("create_object failed")
-        };
+                .expect("new_transaction failed");
 
-        let root_directory =
-            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
-        root_directory
-            .add_child_file(&mut transaction, TEST_OBJECT_NAME, &object)
-            .await
-            .expect("add_child_file failed");
+            object =
+                ObjectStore::create_object(store, &mut transaction, HandleOptions::default(), None)
+                    .await
+                    .expect("create_object failed");
 
-        if write_object_test_data {
-            let align = TEST_DATA_OFFSET as usize % TEST_DEVICE_BLOCK_SIZE as usize;
-            let mut buf = object.allocate_buffer(align + TEST_DATA.len()).await;
-            buf.subslice_mut(align..buf.len()).copy_from_slice(TEST_DATA);
-            object
-                .txn_write(&mut transaction, TEST_DATA_OFFSET, buf.subslice(align..buf.len()))
+            let root_directory = Directory::open(store, store.root_directory_object_id())
                 .await
-                .expect("write failed");
+                .expect("open failed");
+            root_directory
+                .add_child_file(&mut transaction, TEST_OBJECT_NAME, &object)
+                .await
+                .expect("add_child_file failed");
+
+            if write_object_test_data {
+                let align = TEST_DATA_OFFSET as usize % TEST_DEVICE_BLOCK_SIZE as usize;
+                let mut buf = object.allocate_buffer(align + TEST_DATA.len()).await;
+                buf.subslice_mut(align..buf.len()).copy_from_slice(TEST_DATA);
+                object
+                    .txn_write(&mut transaction, TEST_DATA_OFFSET, buf.subslice(align..buf.len()))
+                    .await
+                    .expect("write failed");
+            }
+            transaction.commit().await.expect("commit failed");
         }
-        transaction.commit().await.expect("commit failed");
         object.truncate(TEST_OBJECT_SIZE).await.expect("truncate failed");
         object
     }
 
+    async fn create_object_with_key(
+        fs: Arc<FxFilesystem>,
+        crypt: Option<Arc<dyn Crypt>>,
+        write_object_test_data: bool,
+    ) -> DataObjectHandle<ObjectStore> {
+        let store = if let Some(crypt) = crypt {
+            let root_vol = root_volume(fs).await.expect("root_volume failed");
+            root_vol
+                .new_volume(
+                    "test",
+                    NewChildStoreOptions {
+                        options: StoreOptions { crypt: Some(crypt), ..StoreOptions::default() },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("new_volume failed")
+        } else {
+            fs.root_store()
+        };
+        create_object_in_store(&store, write_object_test_data).await
+    }
+
     async fn test_filesystem_and_object_with_key(
-        crypt: Option<&dyn Crypt>,
+        crypt: Option<Arc<dyn Crypt>>,
         write_object_test_data: bool,
     ) -> (OpenFxFilesystem, DataObjectHandle<ObjectStore>) {
         let fs = test_filesystem().await;
@@ -2402,12 +2464,12 @@ mod tests {
     }
 
     async fn test_filesystem_and_object() -> (OpenFxFilesystem, DataObjectHandle<ObjectStore>) {
-        test_filesystem_and_object_with_key(Some(&new_insecure_crypt()), true).await
+        test_filesystem_and_object_with_key(Some(Arc::new(new_insecure_crypt())), true).await
     }
 
     async fn test_filesystem_and_empty_object() -> (OpenFxFilesystem, DataObjectHandle<ObjectStore>)
     {
-        test_filesystem_and_object_with_key(Some(&new_insecure_crypt()), false).await
+        test_filesystem_and_object_with_key(Some(Arc::new(new_insecure_crypt())), false).await
     }
 
     #[fuchsia::test]
@@ -2765,7 +2827,8 @@ mod tests {
         // 16MiB device size.
         let device = DeviceHolder::new(FakeDevice::new(32768, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-        let object = create_object_with_key(fs.clone(), Some(&new_insecure_crypt()), false).await;
+        let object =
+            create_object_with_key(fs.clone(), Some(Arc::new(new_insecure_crypt())), false).await;
 
         const FILE_SIZE: usize = 5 * 1024 * 1024;
         let mut data = vec![0u8; FILE_SIZE];
@@ -2953,17 +3016,14 @@ mod tests {
     #[fuchsia::test]
     async fn test_overwrite_when_preallocated_at_start_of_file() {
         // The standard test data we put in the test object would cause an extent with checksums
-        // to be created, which overwrite() doesn't support. So we create an empty object instead.
-        let (fs, object) = test_filesystem_and_empty_object().await;
+        // to be created, which overwrite() doesn't support, and preallocate_range() requires an
+        // unencrypted object.
+        let (fs, object) = test_filesystem_and_object_with_key(None, false).await;
 
-        let object = ObjectStore::open_object(
-            object.owner(),
-            object.object_id(),
-            HandleOptions::default(),
-            None,
-        )
-        .await
-        .expect("open_object failed");
+        let object =
+            ObjectStore::open_object(object.owner(), object.object_id(), HandleOptions::default())
+                .await
+                .expect("open_object failed");
 
         assert_eq!(fs.block_size(), 4096);
 
@@ -3004,6 +3064,7 @@ mod tests {
 
         // Now try to overwrite at offset 4096. We expect this to fail, since we only preallocated
         // one block earlier at offset 0
+        write_buf.fill(95);
         object
             .overwrite(4096, write_buf.as_mut(), OverwriteOptions::default())
             .await
@@ -3040,17 +3101,14 @@ mod tests {
     #[fuchsia::test]
     async fn test_overwrite_large_buffer_and_file_with_many_holes() {
         // The standard test data we put in the test object would cause an extent with checksums
-        // to be created, which overwrite() doesn't support. So we create an empty object instead.
-        let (fs, object) = test_filesystem_and_empty_object().await;
+        // to be created, which overwrite() doesn't support, and preallocate_range() requires an
+        // unencrypted object.
+        let (fs, object) = test_filesystem_and_object_with_key(None, false).await;
 
-        let object = ObjectStore::open_object(
-            object.owner(),
-            object.object_id(),
-            HandleOptions::default(),
-            None,
-        )
-        .await
-        .expect("open_object failed");
+        let object =
+            ObjectStore::open_object(object.owner(), object.object_id(), HandleOptions::default())
+                .await
+                .expect("open_object failed");
 
         assert_eq!(fs.block_size(), 4096);
         assert_eq!(object.get_size(), TEST_OBJECT_SIZE);
@@ -3118,6 +3176,7 @@ mod tests {
             object.read_aligned(16384, read_buf.as_mut()).await.expect("read failed");
             assert_eq!(&read_buf.to_vec()[..], &[0; 4096]);
         }
+        write_buf.fill(95);
         object
             .overwrite(16384, write_buf.as_mut(), OverwriteOptions::default())
             .await
@@ -3132,6 +3191,7 @@ mod tests {
             object.read_aligned(65536, read_buf.as_mut()).await.expect("read failed");
             assert_eq!(&read_buf.to_vec()[..], &[0; 4096]);
         }
+        write_buf.fill(95);
         object
             .overwrite(65536, write_buf.as_mut(), OverwriteOptions::default())
             .await
@@ -3146,6 +3206,7 @@ mod tests {
             object.read_aligned(262144, read_buf.as_mut()).await.expect("read failed");
             assert_eq!(&read_buf.to_vec()[..], &[0; 4096]);
         }
+        write_buf.fill(95);
         object
             .overwrite(262144, write_buf.as_mut(), OverwriteOptions::default())
             .await
@@ -3198,14 +3259,10 @@ mod tests {
         // to be created, which overwrite() doesn't support. So we create an empty object instead.
         let (fs, object) = test_filesystem_and_empty_object().await;
 
-        let object = ObjectStore::open_object(
-            object.owner(),
-            object.object_id(),
-            HandleOptions::default(),
-            None,
-        )
-        .await
-        .expect("open_object failed");
+        let object =
+            ObjectStore::open_object(object.owner(), object.object_id(), HandleOptions::default())
+                .await
+                .expect("open_object failed");
 
         assert_eq!(fs.block_size(), 4096);
 
@@ -3235,6 +3292,7 @@ mod tests {
         }
 
         // Now try to overwrite at the next block. This should fail if allocations are disabled
+        write_buf.fill(95);
         object
             .overwrite(4096, write_buf.as_mut(), OverwriteOptions::default())
             .await
@@ -3263,6 +3321,14 @@ mod tests {
             ..Default::default()
         };
         fsck_with_options(fs.clone(), &fsck_options).await.expect("fsck failed");
+        fsck_volume_with_options(
+            &fs,
+            &fsck_options,
+            object.store().store_object_id(),
+            object.store().crypt(),
+        )
+        .await
+        .expect("fsck_volume failed");
 
         fs.close().await.expect("Close failed");
     }
@@ -3273,14 +3339,10 @@ mod tests {
         // to be created, which overwrite() doesn't support. So we create an empty object instead.
         let (fs, object) = test_filesystem_and_empty_object().await;
 
-        let object = ObjectStore::open_object(
-            object.owner(),
-            object.object_id(),
-            HandleOptions::default(),
-            None,
-        )
-        .await
-        .expect("open_object failed");
+        let object =
+            ObjectStore::open_object(object.owner(), object.object_id(), HandleOptions::default())
+                .await
+                .expect("open_object failed");
 
         assert_eq!(fs.block_size(), 4096);
         assert_eq!(object.get_size(), TEST_OBJECT_SIZE);
@@ -3315,6 +3377,7 @@ mod tests {
 
         // Let's try to write at the next block, too
         let next_block_offset = round_up(TEST_OBJECT_SIZE, 4096 as u32).unwrap();
+        write_buf.fill(95);
 
         // Expected to fail with allocations disabled
         object
@@ -3346,6 +3409,14 @@ mod tests {
             ..Default::default()
         };
         fsck_with_options(fs.clone(), &fsck_options).await.expect("fsck failed");
+        fsck_volume_with_options(
+            &fs,
+            &fsck_options,
+            object.store().store_object_id(),
+            object.store().crypt(),
+        )
+        .await
+        .expect("fsck_volume failed");
 
         fs.close().await.expect("Close failed");
     }
@@ -3376,10 +3447,9 @@ mod tests {
             .await
             .expect("set verified file metadata failed");
 
-        let handle =
-            ObjectStore::open_object(&store, object.object_id(), HandleOptions::default(), None)
-                .await
-                .expect("open_object failed");
+        let handle = ObjectStore::open_object(&store, object.object_id(), HandleOptions::default())
+            .await
+            .expect("open_object failed");
 
         assert!(handle.is_verified_file());
 
@@ -3589,10 +3659,9 @@ mod tests {
         // On open, the filesystem will call initial_reap which will call queue_tombstone().
         let fs = FxFilesystem::open(device).await.expect("open failed");
         let root_store = fs.root_store();
-        let handle =
-            ObjectStore::open_object(&root_store, object_id, HandleOptions::default(), None)
-                .await
-                .expect("open_object failed");
+        let handle = ObjectStore::open_object(&root_store, object_id, HandleOptions::default())
+            .await
+            .expect("open_object failed");
         handle
             .enable_verity(fio::VerificationOptions {
                 hash_algorithm: Some(fio::HashAlgorithm::Sha256),
@@ -3769,10 +3838,9 @@ mod tests {
         }
         transaction.commit().await.unwrap();
 
-        let handle =
-            ObjectStore::open_object(&store, object.object_id(), HandleOptions::default(), None)
-                .await
-                .expect("open_object failed");
+        let handle = ObjectStore::open_object(&store, object.object_id(), HandleOptions::default())
+            .await
+            .expect("open_object failed");
 
         assert!(handle.is_verified_file());
 
@@ -3840,7 +3908,7 @@ mod tests {
 
         // Reopening the object should complain about the corrupted merkle tree.
         assert!(
-            ObjectStore::open_object(&fs.root_store(), object_id, HandleOptions::default(), None)
+            ObjectStore::open_object(&fs.root_store(), object_id, HandleOptions::default())
                 .await
                 .is_err()
         );
@@ -3883,7 +3951,7 @@ mod tests {
 
         // Even after opening the object again (simulating cache eviction), it must remain verified.
         let reopened =
-            ObjectStore::open_object(&store, object.object_id(), HandleOptions::default(), None)
+            ObjectStore::open_object(&store, object.object_id(), HandleOptions::default())
                 .await
                 .expect("open_object failed");
         assert!(reopened.is_verified_file());
@@ -4002,7 +4070,7 @@ mod tests {
         async fn expect_tombstoned(store: &Arc<ObjectStore>, object_id: u64) {
             loop {
                 if let Err(e) =
-                    ObjectStore::open_object(store, object_id, HandleOptions::default(), None).await
+                    ObjectStore::open_object(store, object_id, HandleOptions::default()).await
                 {
                     assert!(
                         FxfsError::NotFound.matches(&e),
@@ -4023,7 +4091,7 @@ mod tests {
                 .expect("open failed");
             let oid = root_directory.lookup("foo").await.expect("lookup failed");
             if let Some((oid, _, _)) = oid {
-                let object = ObjectStore::open_object(store, oid, HandleOptions::default(), None)
+                let object = ObjectStore::open_object(store, oid, HandleOptions::default())
                     .await
                     .expect("open_object failed");
                 let props = object.get_properties().await.expect("get_properties failed");
@@ -4300,16 +4368,15 @@ mod tests {
             transaction.commit().await.expect("commit failed");
         }
 
-        fsck_with_options(
-            fs.clone(),
-            &FsckOptions {
-                fail_on_warning: true,
-                on_error: Box::new(|err| println!("fsck error: {:?}", err)),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("fsck_with_options failed");
+        let fsck_options = FsckOptions {
+            fail_on_warning: true,
+            on_error: Box::new(|err| println!("fsck error: {:?}", err)),
+            ..Default::default()
+        };
+        fsck_with_options(fs.clone(), &fsck_options).await.expect("fsck_with_options failed");
+        fsck_volume_with_options(&fs, &fsck_options, store.store_object_id(), store.crypt())
+            .await
+            .expect("fsck_volume_with_options failed");
 
         fs.close().await.expect("Close failed");
     }
@@ -5303,7 +5370,8 @@ mod tests {
     async fn test_check_unwritten_zero() {
         let device = DeviceHolder::new(FakeDevice::new(256 * 1024, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-        let object = create_object_with_key(fs.clone(), Some(&new_insecure_crypt()), false).await;
+        let object =
+            create_object_with_key(fs.clone(), Some(Arc::new(new_insecure_crypt())), false).await;
         let block_size = fs.block_size();
 
         // Set up a file with eight blocks to look like this:
@@ -5359,7 +5427,8 @@ mod tests {
     async fn test_allocate_large_file() {
         let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-        let object = create_object_with_key(fs.clone(), Some(&new_insecure_crypt()), false).await;
+        let object =
+            create_object_with_key(fs.clone(), Some(Arc::new(new_insecure_crypt())), false).await;
         let block_size = fs.block_size().get();
 
         for i in (0..1600).step_by(2) {
@@ -5374,20 +5443,32 @@ mod tests {
     async fn test_bounded_extent_queries_skip_layers() {
         let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-        let store = fs.root_store();
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume(
+                "test",
+                NewChildStoreOptions {
+                    options: StoreOptions {
+                        crypt: Some(Arc::new(new_insecure_crypt())),
+                        ..StoreOptions::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
         let block_size = fs.block_size().get();
 
         // Populate enough objects and flush so the base persistent layer has a bloom filter.
         for _ in 0..200 {
-            let _ = create_object_with_key(fs.clone(), Some(&new_insecure_crypt()), false).await;
+            let _ = create_object_in_store(&store, false).await;
         }
         store.flush().await.expect("flush failed");
 
         // Find an object whose first extent bucket does not trigger a Bloom filter false positive
         // in the flushed base layer.
         let object = loop {
-            let candidate =
-                create_object_with_key(fs.clone(), Some(&new_insecure_crypt()), true).await;
+            let candidate = create_object_in_store(&store, true).await;
             let key =
                 ObjectKey::extent(candidate.object_id(), AttributeId::DATA, 0..block_size * 2);
             let layer_set = store.tree().layer_set();
@@ -5851,10 +5932,9 @@ mod tests {
 
         // Reopening before trimming finishes must not load untrimmed overwrite extents beyond
         // `align_up(size)`.
-        let reopened =
-            ObjectStore::open_object(&store, file.object_id(), HandleOptions::default(), None)
-                .await
-                .expect("open_object");
+        let reopened = ObjectStore::open_object(&store, file.object_id(), HandleOptions::default())
+            .await
+            .expect("open_object");
         assert!(reopened.overwrite_ranges_is_empty());
         drop(reopened);
 
@@ -6026,10 +6106,9 @@ mod tests {
             .await
             .expect("fsck after written overwrite straddling");
 
-        let reopened =
-            ObjectStore::open_object(&store, file.object_id(), HandleOptions::default(), None)
-                .await
-                .expect("open_object");
+        let reopened = ObjectStore::open_object(&store, file.object_id(), HandleOptions::default())
+            .await
+            .expect("open_object");
         let ranges: Vec<_> =
             reopened.with_overwrite_ranges(|r| r.unwrap().overlap(0..8192).collect());
         assert_eq!(
@@ -6076,10 +6155,9 @@ mod tests {
         assert!(has_overwrite_extents_flag(&store, file.object_id()).await);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck before trim");
 
-        let reopened =
-            ObjectStore::open_object(&store, file.object_id(), HandleOptions::default(), None)
-                .await
-                .expect("open_object");
+        let reopened = ObjectStore::open_object(&store, file.object_id(), HandleOptions::default())
+            .await
+            .expect("open_object");
         let ranges: Vec<_> =
             reopened.with_overwrite_ranges(|r| r.unwrap().overlap(0..226 * 8192).collect());
         assert_eq!(
@@ -6894,9 +6972,9 @@ mod tests {
     async fn test_grow_uninitialized_overwrite_partial_block_stays_zero(use_encryption: bool) {
         let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-        let crypt = use_encryption.then(new_insecure_crypt);
-        let crypt_ref: Option<&dyn Crypt> = crypt.as_ref().map(|c| c as &dyn Crypt);
-        let object = create_object_with_key(fs.clone(), crypt_ref, false).await;
+        let crypt: Option<Arc<dyn Crypt>> =
+            use_encryption.then(|| Arc::new(new_insecure_crypt()) as Arc<dyn Crypt>);
+        let object = create_object_with_key(fs.clone(), crypt.clone(), false).await;
         let block_size = fs.block_size().get();
 
         // `create_object_with_key` initializes the file to `TEST_OBJECT_SIZE`; truncate to 0
@@ -6956,9 +7034,13 @@ mod tests {
             "expected all zeros after growing uninitialized OverwritePartial block"
         );
 
-        fsck_with_options(fs.clone(), &FsckOptions { fail_on_warning: true, ..Default::default() })
-            .await
-            .expect("fsck_with_options failed");
+        let options = FsckOptions { fail_on_warning: true, ..Default::default() };
+        fsck_with_options(fs.clone(), &options).await.expect("fsck_with_options failed");
+        if let Some(crypt) = crypt {
+            fsck_volume_with_options(&fs, &options, object.store().store_object_id(), Some(crypt))
+                .await
+                .expect("fsck_volume_with_options failed");
+        }
         fs.close().await.expect("close failed");
     }
 
@@ -6968,9 +7050,9 @@ mod tests {
     async fn test_grow_uninitialized_overwrite_partial_nonzero_block_index(use_encryption: bool) {
         let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-        let crypt = use_encryption.then(new_insecure_crypt);
-        let crypt_ref: Option<&dyn Crypt> = crypt.as_ref().map(|c| c as &dyn Crypt);
-        let object = create_object_with_key(fs.clone(), crypt_ref, false).await;
+        let crypt: Option<Arc<dyn Crypt>> =
+            use_encryption.then(|| Arc::new(new_insecure_crypt()) as Arc<dyn Crypt>);
+        let object = create_object_with_key(fs.clone(), crypt.clone(), false).await;
         let block_size = fs.block_size().get();
         let partial_size = 100;
 
@@ -7044,9 +7126,13 @@ mod tests {
         expected[..block_size as usize].fill(0xcd);
         assert_eq!(read_buf.to_vec(), expected);
 
-        fsck_with_options(fs.clone(), &FsckOptions { fail_on_warning: true, ..Default::default() })
-            .await
-            .expect("fsck_with_options failed");
+        let options = FsckOptions { fail_on_warning: true, ..Default::default() };
+        fsck_with_options(fs.clone(), &options).await.expect("fsck_with_options failed");
+        if let Some(crypt) = crypt {
+            fsck_volume_with_options(&fs, &options, object.store().store_object_id(), Some(crypt))
+                .await
+                .expect("fsck_volume_with_options failed");
+        }
         fs.close().await.expect("close failed");
     }
 
@@ -7056,9 +7142,9 @@ mod tests {
     async fn test_grow_initialized_overwrite_partial_nonzero_block_index(use_encryption: bool) {
         let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-        let crypt = use_encryption.then(new_insecure_crypt);
-        let crypt_ref: Option<&dyn Crypt> = crypt.as_ref().map(|c| c as &dyn Crypt);
-        let object = create_object_with_key(fs.clone(), crypt_ref, false).await;
+        let crypt: Option<Arc<dyn Crypt>> =
+            use_encryption.then(|| Arc::new(new_insecure_crypt()) as Arc<dyn Crypt>);
+        let object = create_object_with_key(fs.clone(), crypt.clone(), false).await;
         let block_size = fs.block_size().get();
         let partial_size = 100;
 
@@ -7104,9 +7190,13 @@ mod tests {
         expected[block_size as usize..(block_size + partial_size) as usize].fill(0xcd);
         assert_eq!(read_buf.to_vec(), expected);
 
-        fsck_with_options(fs.clone(), &FsckOptions { fail_on_warning: true, ..Default::default() })
-            .await
-            .expect("fsck_with_options failed");
+        let options = FsckOptions { fail_on_warning: true, ..Default::default() };
+        fsck_with_options(fs.clone(), &options).await.expect("fsck_with_options failed");
+        if let Some(crypt) = crypt {
+            fsck_volume_with_options(&fs, &options, object.store().store_object_id(), Some(crypt))
+                .await
+                .expect("fsck_volume_with_options failed");
+        }
         fs.close().await.expect("close failed");
     }
 
@@ -7116,9 +7206,9 @@ mod tests {
     async fn test_grow_overwrite_extent_preserves_mode_and_zeros_tail(use_encryption: bool) {
         let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-        let crypt = use_encryption.then(new_insecure_crypt);
-        let crypt_ref: Option<&dyn Crypt> = crypt.as_ref().map(|c| c as &dyn Crypt);
-        let object = create_object_with_key(fs.clone(), crypt_ref, false).await;
+        let crypt: Option<Arc<dyn Crypt>> =
+            use_encryption.then(|| Arc::new(new_insecure_crypt()) as Arc<dyn Crypt>);
+        let object = create_object_with_key(fs.clone(), crypt.clone(), false).await;
         let block_size = fs.block_size().get();
         let partial_size = 100;
 
@@ -7163,9 +7253,13 @@ mod tests {
         expected[..shrunk_size as usize].fill(0xcd);
         assert_eq!(read_buf.to_vec(), expected);
 
-        fsck_with_options(fs.clone(), &FsckOptions { fail_on_warning: true, ..Default::default() })
-            .await
-            .expect("fsck_with_options failed");
+        let options = FsckOptions { fail_on_warning: true, ..Default::default() };
+        fsck_with_options(fs.clone(), &options).await.expect("fsck_with_options failed");
+        if let Some(crypt) = crypt {
+            fsck_volume_with_options(&fs, &options, object.store().store_object_id(), Some(crypt))
+                .await
+                .expect("fsck_volume_with_options failed");
+        }
         fs.close().await.expect("close failed");
     }
 }

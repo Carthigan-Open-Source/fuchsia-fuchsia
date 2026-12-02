@@ -8,7 +8,7 @@ use crate::errors::FxfsError;
 use crate::filesystem::{FlushReason, ForceMajor};
 use crate::log::*;
 use crate::lsm_tree::types::{ItemRef, LayerIterator, MaybeContainsKey};
-use crate::lsm_tree::{LSMTree, LayerKeyGuard, LockedLayer, layer_from_handle};
+use crate::lsm_tree::{LSMTree, LockedLayer, layer_from_handle};
 use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ReadObjectHandle};
 use crate::object_store::extent_record::ExtentValue;
 use crate::object_store::object_manager::{ObjectManager, ReservationUpdate};
@@ -23,7 +23,7 @@ use crate::object_store::{
 };
 use crate::serialized_types::{LATEST_VERSION, Version, VersionedLatest};
 use anyhow::{Context, Error, anyhow, bail};
-use fxfs_crypto::UnwrappedKey;
+use fxfs_crypto::{Cipher, FxfsCipher};
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
@@ -198,35 +198,31 @@ impl ObjectStore {
             }
         }?;
 
-        let (new_object_tree_layer, unwrapped_key, new_layer_key_guard) =
-            if let Some((raw_id, key, unwrapped_key)) = id_and_key {
-                let object_id = ReservedId::new(parent_store, raw_id);
-                let handle = ObjectStore::create_object_with_key(
-                    parent_store,
-                    &mut transaction,
-                    object_id,
-                    handle_options,
-                    key,
-                    UnwrappedKey::new(unwrapped_key.clone()),
-                )
-                .await?;
-                let key_guard =
-                    LayerKeyGuard::new(parent_store.key_manager().clone(), handle.object_id());
-                (handle, Some(unwrapped_key), Some(key_guard))
-            } else {
-                let handle = ObjectStore::create_object(
-                    parent_store,
-                    &mut transaction,
-                    handle_options,
-                    None,
-                )
-                .await?;
-                let key_guard = handle.is_encrypted().then(|| {
-                    LayerKeyGuard::new(parent_store.key_manager().clone(), handle.object_id())
-                });
-                (handle, None, key_guard)
-            };
-        let writer = DirectWriter::new(&new_object_tree_layer, txn_options).await;
+        let (new_object_tree_layer, unwrapped_key) = if let Some((raw_id, key, unwrapped_key)) =
+            id_and_key
+        {
+            let object_id = ReservedId::new(parent_store, raw_id);
+            let handle = ObjectStore::create_object_with_key(
+                parent_store,
+                &mut transaction,
+                object_id,
+                handle_options,
+                key,
+            )?;
+            (handle, Some(unwrapped_key))
+        } else {
+            let handle =
+                ObjectStore::create_object(parent_store, &mut transaction, handle_options, None)
+                    .await?;
+            (handle, None)
+        };
+        let cipher = unwrapped_key.as_ref().map(FxfsCipher::new);
+        let writer = DirectWriter::new_with_cipher(
+            &new_object_tree_layer,
+            txn_options,
+            cipher.as_ref().map(|c| c as &dyn Cipher),
+        )
+        .await;
         let new_object_tree_layer_object_id = new_object_tree_layer.object_id();
         parent_store.add_to_graveyard(&mut transaction, new_object_tree_layer_object_id);
 
@@ -250,10 +246,10 @@ impl ObjectStore {
         .await
         .context("Failed to flush tree")?;
 
+        drop(cipher);
+
         // Finalise the compaction.
-        let mut new_layers = vec![
-            layer_from_handle(new_object_tree_layer, unwrapped_key, new_layer_key_guard).await?,
-        ];
+        let mut new_layers = vec![layer_from_handle(new_object_tree_layer, unwrapped_key).await?];
         new_layers.extend(layers_to_keep.iter().map(|l| (*l).clone()));
 
         new_store_info.layers = Vec::new();
@@ -477,7 +473,6 @@ impl ObjectStore {
                 parent_store,
                 new_store_info.encrypted_mutations_object_id,
                 HandleOptions { skip_journal_checks: true, ..Default::default() },
-                None,
             )
             .await?
         };
@@ -661,11 +656,11 @@ mod tests {
         // Unlocking the store should replay that encrypted mutations file.
         store.unlock(crypt).await.expect("unlock failed");
 
-        ObjectStore::open_object(&store, foo.object_id(), HandleOptions::default(), None)
+        ObjectStore::open_object(&store, foo.object_id(), HandleOptions::default())
             .await
             .expect("open_object failed");
 
-        ObjectStore::open_object(&store, bar.object_id(), HandleOptions::default(), None)
+        ObjectStore::open_object(&store, bar.object_id(), HandleOptions::default())
             .await
             .expect("open_object failed");
 
@@ -963,7 +958,7 @@ mod tests {
             oid
         };
 
-        let data_file = ObjectStore::open_object(&store, data_oid, HandleOptions::default(), None)
+        let data_file = ObjectStore::open_object(&store, data_oid, HandleOptions::default())
             .await
             .expect("open_object failed");
         {

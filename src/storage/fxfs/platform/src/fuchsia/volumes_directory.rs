@@ -2589,7 +2589,7 @@ mod tests {
         assert!(other_store.tree().cache_len() > 0);
         assert!(store.key_manager().get(file_id).await.unwrap().is_some());
         assert!(
-            filesystem.root_store().key_manager().get(layer_object_id).await.unwrap().is_some()
+            filesystem.root_store().key_manager().get(layer_object_id).await.unwrap().is_none()
         );
 
         let debug_proxy = connect_to_protocol_at_dir_svc::<DebugMarker>(&dir_proxy)
@@ -2608,13 +2608,13 @@ mod tests {
         assert_eq!(store.tree().cache_len(), 0);
         assert_eq!(other_vol.volume().dirent_cache().len(), 0);
         assert_eq!(other_store.tree().cache_len(), 0);
-        // Verify non-permanent file key is evicted from the volume store.
+
+        // Verify the file key is evicted from the volume store.
         assert!(store.key_manager().get(file_id).await.unwrap().is_none());
 
-        // Verify permanent layer keys in root_store are preserved so reading from the encrypted
-        // volume continues to work.
+        // Verify reading from the encrypted volume continues to work after clearing caches.
         assert!(
-            filesystem.root_store().key_manager().get(layer_object_id).await.unwrap().is_some()
+            filesystem.root_store().key_manager().get(layer_object_id).await.unwrap().is_none()
         );
         let _ = store
             .tree()

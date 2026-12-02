@@ -162,7 +162,6 @@ impl<S: HandleOwner> Directory<S> {
             handle: StoreObjectHandle::new(
                 owner,
                 object_id,
-                /* permanent_keys: */ false,
                 HandleOptions::default(),
                 /* trace: */ false,
             ),
@@ -703,7 +702,6 @@ impl<S: LocalHandleOwner> Directory<S> {
                 store.key_manager.insert(
                     object_id,
                     Arc::new(vec![(FSCRYPT_KEY_ID, CipherHolder::Cipher(cipher))].into()),
-                    false,
                 );
             } else {
                 return Err(anyhow!("No crypt"));
@@ -1188,7 +1186,6 @@ impl<S: LocalHandleOwner> Directory<S> {
                         let handle = StoreObjectHandle::new(
                             self.owner().clone(),
                             symlink_id,
-                            /* permanent_keys: */ false,
                             HandleOptions::default(),
                             /* trace: */ false,
                         );
@@ -1252,12 +1249,11 @@ impl<S: LocalHandleOwner> Directory<S> {
                         // `ObjectKey::keys(symlink_id)` is still uncommitted in `transaction`.
                         // Unused keys are evicted by `key_manager`'s timed cache if the
                         // transaction aborts.
-                        store.key_manager.insert(symlink_id, cipher_set, false);
+                        store.key_manager.insert(symlink_id, cipher_set);
                     }
                     let handle = StoreObjectHandle::new(
                         self.owner().clone(),
                         symlink_id,
-                        /* permanent_keys: */ false,
                         HandleOptions::default(),
                         /* trace: */ false,
                     );
@@ -1287,7 +1283,7 @@ impl<S: LocalHandleOwner> Directory<S> {
             // transaction doesn't get committed. This shouldn't be a problem because unused keys
             // get purged on a standard timeout interval and this key shouldn't conflict with any
             // other keys.
-            store.key_manager.insert(symlink_id, cipher_set, false);
+            store.key_manager.insert(symlink_id, cipher_set);
         }
 
         let now = Timestamp::now();
@@ -2339,25 +2335,17 @@ mod tests {
             let (object_id, object_descriptor, _) =
                 child_dir.lookup("bar").await.expect("lookup failed").expect("not found");
             assert_eq!(object_descriptor, ObjectDescriptor::File);
-            let _child_dir_file = ObjectStore::open_object(
-                &fs.root_store(),
-                object_id,
-                HandleOptions::default(),
-                None,
-            )
-            .await
-            .expect("open object failed");
+            let _child_dir_file =
+                ObjectStore::open_object(&fs.root_store(), object_id, HandleOptions::default())
+                    .await
+                    .expect("open object failed");
             let (object_id, object_descriptor, _) =
                 dir.lookup("baz").await.expect("lookup failed").expect("not found");
             assert_eq!(object_descriptor, ObjectDescriptor::File);
-            let _child_file = ObjectStore::open_object(
-                &fs.root_store(),
-                object_id,
-                HandleOptions::default(),
-                None,
-            )
-            .await
-            .expect("open object failed");
+            let _child_file =
+                ObjectStore::open_object(&fs.root_store(), object_id, HandleOptions::default())
+                    .await
+                    .expect("open object failed");
             let (object_id, object_descriptor, _) =
                 dir.lookup("corge").await.expect("lookup failed").expect("not found");
             assert_eq!(object_id, 100);
@@ -3149,10 +3137,9 @@ mod tests {
         let (oid, object_descriptor, _) =
             child_dir2.lookup("bar").await.expect("lookup failed").expect("not found");
         assert_eq!(object_descriptor, ObjectDescriptor::File);
-        let bar =
-            ObjectStore::open_object(&child_dir2.owner(), oid, HandleOptions::default(), None)
-                .await
-                .expect("Open failed");
+        let bar = ObjectStore::open_object(&child_dir2.owner(), oid, HandleOptions::default())
+            .await
+            .expect("Open failed");
         let mut buf = bar.allocate_buffer(bar.block_size().get() as usize).await;
         assert_eq!(
             bar.read_aligned(0, buf.as_mut()).await.expect("read failed"),
@@ -4259,13 +4246,8 @@ mod tests {
             .expect("create_symlink failed");
         transaction.commit().await.expect("commit failed");
 
-        let symlink = StoreObjectHandle::new(
-            store.clone(),
-            symlink_id,
-            false,
-            HandleOptions::default(),
-            false,
-        );
+        let symlink =
+            StoreObjectHandle::new(store.clone(), symlink_id, HandleOptions::default(), false);
 
         fsck(filesystem.clone()).await.unwrap();
         fsck_volume(filesystem.as_ref(), store.store_object_id(), Some(crypt.clone()))
@@ -5455,10 +5437,9 @@ mod tests {
         assert_eq!(final_id_foo, file_id);
 
         // Verify survival of the underlying node handle (ObjectStore::open_object)
-        let file_handle =
-            ObjectStore::open_object(&dir.owner(), file_id, HandleOptions::default(), None)
-                .await
-                .expect("Underlying file object was prematurely tombstoned / graveyarded!");
+        let file_handle = ObjectStore::open_object(&dir.owner(), file_id, HandleOptions::default())
+            .await
+            .expect("Underlying file object was prematurely tombstoned / graveyarded!");
 
         // Assert reference count is exactly 1.
         let properties = file_handle.get_properties().await.unwrap();
@@ -5863,7 +5844,6 @@ mod tests {
             let handle = StoreObjectHandle::new(
                 store.clone(),
                 *spilled_4093_id,
-                /* permanent_keys: */ false,
                 HandleOptions::default(),
                 /* trace: */ false,
             );

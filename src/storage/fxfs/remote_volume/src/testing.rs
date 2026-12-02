@@ -284,7 +284,6 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
     let symlink = StoreObjectHandle::new(
         store.clone(),
         symlink_object_id,
-        /* permanent_keys: */ false,
         HandleOptions::default(),
         /* trace: */ false,
     );

@@ -41,13 +41,9 @@ pub async fn print_ls(dir: &Directory<ObjectStore>) -> Result<(), Error> {
     while let Some((name, object_id, descriptor)) = iter.get() {
         match descriptor {
             ObjectDescriptor::File => {
-                let handle = ObjectStore::open_object(
-                    dir.owner(),
-                    object_id,
-                    HandleOptions::default(),
-                    None,
-                )
-                .await?;
+                let handle =
+                    ObjectStore::open_object(dir.owner(), object_id, HandleOptions::default())
+                        .await?;
                 let properties = handle.get_properties().await?;
                 let size = properties.data_attribute_size;
                 let mtime = Utc
@@ -194,8 +190,7 @@ pub async fn get(vol: &Arc<ObjectStore>, src: &Path) -> Result<Vec<u8>, Error> {
             bail!("Expected File. Found {:?}", descriptor);
         }
         let handle =
-            ObjectStore::open_object(dir.owner(), object_id, HandleOptions::default(), None)
-                .await?;
+            ObjectStore::open_object(dir.owner(), object_id, HandleOptions::default()).await?;
         Ok(handle.contents(usize::MAX).await?.into_vec())
     } else {
         bail!("File not found: {}", src.display());
@@ -420,7 +415,7 @@ pub async fn enable_verity(vol: &Arc<ObjectStore>, dst: &Path) -> Result<(), Err
     let dir = walk_dir(vol, dst.parent().unwrap()).await?;
     let filename = dst.file_name().unwrap().to_str().unwrap();
     let handle = if let Some((oid, _, _)) = dir.lookup(filename).await? {
-        ObjectStore::open_object(vol, oid, HandleOptions::default(), None).await?
+        ObjectStore::open_object(vol, oid, HandleOptions::default()).await?
     } else {
         bail!("{} does not exist", filename);
     };
@@ -533,13 +528,7 @@ pub async fn set_extended_attribute_for_node(
     let dir = walk_dir(vol, path.parent().unwrap()).await?;
     let filename = path.file_name().unwrap().to_str().unwrap();
     let (node_id, _, _) = dir.lookup(filename).await?.ok_or(FxfsError::NotFound)?;
-    let handle = StoreObjectHandle::new(
-        vol.clone(),
-        node_id,
-        /* permanent_keys: */ false,
-        HandleOptions::default(),
-        false,
-    );
+    let handle = StoreObjectHandle::new(vol.clone(), node_id, HandleOptions::default(), false);
     handle
         .set_extended_attribute(name.to_vec(), value.to_vec(), SetExtendedAttributeMode::Set)
         .await

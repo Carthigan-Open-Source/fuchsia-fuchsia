@@ -32,12 +32,11 @@ const PURGE_TIMEOUT: Duration = Duration::from_secs(37);
 struct Cache<V> {
     hash: BTreeMap<u64, V>,
     pending_purge: BTreeMap<u64, V>,
-    permanent: BTreeMap<u64, V>,
 }
 
 impl<V> Cache<V> {
     fn new() -> Self {
-        Self { hash: BTreeMap::new(), pending_purge: BTreeMap::new(), permanent: BTreeMap::new() }
+        Self { hash: BTreeMap::new(), pending_purge: BTreeMap::new() }
     }
 
     fn get(&mut self, key: u64) -> Option<&V> {
@@ -45,21 +44,13 @@ impl<V> Cache<V> {
             Entry::Occupied(o) => Some(o.into_mut()),
             Entry::Vacant(v) => {
                 // If we find an entry in `pending_purge`, move it into `hash`.
-                if let Some(value) = self.pending_purge.remove(&key) {
-                    Some(v.insert(value))
-                } else {
-                    self.permanent.get(&key)
-                }
+                self.pending_purge.remove(&key).map(|value| &*v.insert(value))
             }
         }
     }
 
-    fn insert(&mut self, key: u64, value: V, permanent: bool) {
-        if permanent {
-            self.permanent.insert(key, value);
-        } else {
-            self.hash.insert(key, value);
-        }
+    fn insert(&mut self, key: u64, value: V) {
+        self.hash.insert(key, value);
     }
 
     fn merge(&mut self, key: u64, merge: impl FnOnce(Option<&V>) -> V) {
@@ -90,18 +81,11 @@ impl<V> Cache<V> {
     fn clear(&mut self) {
         self.hash.clear();
         self.pending_purge.clear();
-        self.permanent.clear();
-    }
-
-    fn clear_cached(&mut self) {
-        self.hash.clear();
-        self.pending_purge.clear();
     }
 
     fn remove(&mut self, key: u64) {
         self.hash.remove(&key);
         self.pending_purge.remove(&key);
-        self.permanent.remove(&key);
     }
 }
 
@@ -190,11 +174,11 @@ impl UnwrapResult {
         &self,
         inner: &Arc<Mutex<Inner>>,
         object_id: u64,
-        permanent: bool,
         keys_to_unwrap: &[(u64, EncryptionKey)],
         result: Result<Option<Arc<CipherSet>>, zx::Status>,
     ) -> bool {
         let mut guard = inner.lock();
+
         // SAFETY: Safe because we hold the lock on `inner`.
         let cancelled = unsafe { *self.cancelled.get() };
         let set_error = |error| {
@@ -233,7 +217,7 @@ impl UnwrapResult {
                                 }
                             }
                         }
-                        guard.keys.insert(object_id, keys.clone(), permanent);
+                        guard.keys.insert(object_id, keys.clone());
                         guard.start_purge_task(inner);
                     }
                 }
@@ -261,9 +245,8 @@ impl KeyManager {
 
     /// Retrieves the key with id VOLUME_DATA_KEY_ID from the cache but won't initiate unwrapping if
     /// no key is present.  If the key is currently in the process of being unwrapped, this will
-    /// wait until that has finished.  This should be used with permanent keys.  This will return
-    /// None if the key isn't present in the cache, but can also return None if they key isn't
-    /// present in the set of keys.
+    /// wait until that has finished.  This will return None if the key isn't present in the cache,
+    /// but can also return None if the key isn't present in the set of keys.
     pub async fn get(&self, object_id: u64) -> Result<Option<Arc<dyn Cipher>>, Error> {
         loop {
             let (unwrap_result, listener) = {
@@ -300,7 +283,6 @@ impl KeyManager {
         object_id: u64,
         crypt: &dyn Crypt,
         encryption_keys: &mut Option<impl AsyncFnOnce() -> Result<EncryptionKeys, Error>>,
-        permanent: bool,
         force: bool,
     ) -> Result<Arc<CipherSet>, Error> {
         let inner = self.inner.clone();
@@ -331,6 +313,7 @@ impl KeyManager {
             };
 
             listener.await;
+
             // SAFETY: This is safe because there can be no mutations happening at this
             // point.
             let error = unsafe { *unwrap_result.error.get() };
@@ -339,7 +322,7 @@ impl KeyManager {
 
         // Use a guard in case we're dropped.
         let mut result = scopeguard::guard(Ok(None), |result| {
-            unwrap_result.set(&inner, object_id, permanent, &[], result);
+            unwrap_result.set(&inner, object_id, &[], result);
         });
 
         let encryption_keys = match encryption_keys.take().unwrap()().await {
@@ -371,7 +354,7 @@ impl KeyManager {
         if keys_to_unwrap.is_empty() {
             let keys = Arc::new(CipherSet::from(cached_ciphers));
             let _ = ScopeGuard::into_inner(result);
-            if unwrap_result.set(&inner, object_id, permanent, &[], Ok(Some(keys.clone()))) {
+            if unwrap_result.set(&inner, object_id, &[], Ok(Some(keys.clone()))) {
                 return Err(zx::Status::CANCELED.into());
             } else {
                 return Ok(keys);
@@ -385,13 +368,7 @@ impl KeyManager {
                 }
                 let keys = Arc::new(cipher_set);
                 let _ = ScopeGuard::into_inner(result);
-                if unwrap_result.set(
-                    &inner,
-                    object_id,
-                    permanent,
-                    &keys_to_unwrap,
-                    Ok(Some(keys.clone())),
-                ) {
+                if unwrap_result.set(&inner, object_id, &keys_to_unwrap, Ok(Some(keys.clone()))) {
                     Err(zx::Status::CANCELED.into())
                 } else {
                     Ok(keys)
@@ -417,15 +394,7 @@ impl KeyManager {
         let mut encryption_keys = Some(encryption_keys);
         let mut force = false;
         loop {
-            let keys = self
-                .get_keys(
-                    object_id,
-                    crypt,
-                    &mut encryption_keys,
-                    /* permanent= */ false,
-                    force,
-                )
-                .await?;
+            let keys = self.get_keys(object_id, crypt, &mut encryption_keys, force).await?;
             return match keys.find_key(key_id) {
                 FindKeyResult::NotFound => Err(FxfsError::NotFound.into()),
                 FindKeyResult::Unavailable => {
@@ -454,15 +423,7 @@ impl KeyManager {
         let mut encryption_keys = Some(encryption_keys);
         let mut force = false;
         loop {
-            let keys = self
-                .get_keys(
-                    object_id,
-                    crypt,
-                    &mut encryption_keys,
-                    /* permanent= */ false,
-                    force,
-                )
-                .await?;
+            let keys = self.get_keys(object_id, crypt, &mut encryption_keys, force).await?;
             return match keys.find_key(FSCRYPT_KEY_ID) {
                 FindKeyResult::NotFound => {
                     Ok((VOLUME_DATA_KEY_ID, to_result(keys.find_key(VOLUME_DATA_KEY_ID))?))
@@ -492,15 +453,7 @@ impl KeyManager {
         let mut encryption_keys = Some(encryption_keys);
         let mut force = false;
         loop {
-            let keys = self
-                .get_keys(
-                    object_id,
-                    crypt,
-                    &mut encryption_keys,
-                    /* permanent= */ false,
-                    force,
-                )
-                .await?;
+            let keys = self.get_keys(object_id, crypt, &mut encryption_keys, force).await?;
             return match keys.find_key(FSCRYPT_KEY_ID) {
                 FindKeyResult::NotFound => Err(FxfsError::NotFound.into()),
                 FindKeyResult::Unavailable => {
@@ -518,9 +471,9 @@ impl KeyManager {
 
     /// This inserts the keys into the cache.  Any existing keys will be overwritten.  It's
     /// unspecified what happens if keys for the object are currently being unwrapped.
-    pub fn insert(&self, object_id: u64, keys: Arc<CipherSet>, permanent: bool) {
+    pub fn insert(&self, object_id: u64, keys: Arc<CipherSet>) {
         let mut inner = self.inner.lock();
-        inner.keys.insert(object_id, keys, permanent);
+        inner.keys.insert(object_id, keys);
         inner.start_purge_task(&self.inner);
     }
 
@@ -585,10 +538,10 @@ impl KeyManager {
         inner.unwrapping.clear();
     }
 
-    /// Clears only non-permanent cached keys, leaving permanent store keys intact.
+    /// Clears all cached keys while leaving in-flight unwraps intact.
     pub fn clear_cached_keys(&self) {
         let mut inner = self.inner.lock();
-        inner.keys.clear_cached();
+        inner.keys.clear();
         inner.fscrypt_file_ciphers.clear();
         inner.purge_task.take();
     }
@@ -735,13 +688,7 @@ mod tests {
             let mut plaintext = cipher_text(0);
             to_result(
                 manager1
-                    .get_keys(
-                        1,
-                        crypt1.as_ref(),
-                        &mut Some(async || Ok(encryption_keys())),
-                        false,
-                        false,
-                    )
+                    .get_keys(1, crypt1.as_ref(), &mut Some(async || Ok(encryption_keys())), false)
                     .await
                     .expect("get_keys failed")
                     .find_key(0),
@@ -755,13 +702,7 @@ mod tests {
             let mut plaintext = cipher_text(0);
             to_result(
                 manager2
-                    .get_keys(
-                        1,
-                        crypt2.as_ref(),
-                        &mut Some(async || Ok(encryption_keys())),
-                        false,
-                        false,
-                    )
+                    .get_keys(1, crypt2.as_ref(), &mut Some(async || Ok(encryption_keys())), false)
                     .await
                     .expect("get_keys failed")
                     .find_key(0),
@@ -797,7 +738,7 @@ mod tests {
     async fn test_insert_and_remove() {
         let manager = Arc::new(KeyManager::new());
 
-        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()), false);
+        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()));
         let mut plaintext = cipher_text(0);
         manager
             .get(1)
@@ -816,7 +757,7 @@ mod tests {
         TestExecutor::advance_to(MonotonicInstant::from_nanos(0)).await;
 
         let manager = Arc::new(KeyManager::new());
-        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()), false);
+        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()));
 
         TestExecutor::advance_to(MonotonicInstant::after(PURGE_TIMEOUT.into())).await;
 
@@ -835,41 +776,24 @@ mod tests {
     }
 
     #[fuchsia::test(allow_stalls = false)]
-    async fn test_permanent() {
-        TestExecutor::advance_to(MonotonicInstant::from_nanos(0)).await;
-
-        let manager = Arc::new(KeyManager::new());
-        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()), true);
-        manager.insert(2, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()), false);
-
-        // Skip forward two periods which should cause 2 to be purged but not 1.
-        TestExecutor::advance_to(MonotonicInstant::after((2 * PURGE_TIMEOUT).into())).await;
-
-        assert!(manager.get(1).await.expect("get failed").is_some());
-        assert!(manager.get(2).await.expect("get failed").is_none());
-    }
-
-    #[fuchsia::test(allow_stalls = false)]
     async fn test_clear() {
         TestExecutor::advance_to(MonotonicInstant::from_nanos(0)).await;
 
         let manager = Arc::new(KeyManager::new());
-        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()), true);
-        manager.insert(2, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()), false);
-        manager.insert(3, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()), false);
+        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()));
+        manager.insert(2, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()));
 
-        // Skip forward 1 period which should make keys 2 and 3 pending deletion.
+        // Skip forward 1 period which should make keys 1 and 2 pending deletion.
         TestExecutor::advance_to(MonotonicInstant::after(PURGE_TIMEOUT.into())).await;
 
-        // Touch the the second key which should promote it to the active list.
-        assert!(manager.get(2).await.expect("get failed").is_some());
+        // Touch the first key which should promote it to the active list.
+        assert!(manager.get(1).await.expect("get failed").is_some());
 
         manager.clear();
 
-        // Clearing should have removed all three keys.
+        // Clearing should have removed both keys.
         assert!(manager.get(1).await.expect("get failed").is_none());
         assert!(manager.get(2).await.expect("get failed").is_none());
-        assert!(manager.get(3).await.expect("get failed").is_none());
     }
 
     #[fuchsia::test(allow_stalls = false)]
@@ -885,13 +809,7 @@ mod tests {
         let task1 = fasync::Task::spawn(async move {
             assert!(
                 manager1
-                    .get_keys(
-                        1,
-                        crypt1.as_ref(),
-                        &mut Some(async || Ok(encryption_keys())),
-                        false,
-                        false,
-                    )
+                    .get_keys(1, crypt1.as_ref(), &mut Some(async || Ok(encryption_keys())), false)
                     .await
                     .is_err()
             );
@@ -899,13 +817,7 @@ mod tests {
         let task2 = fasync::Task::spawn(async move {
             assert!(
                 manager2
-                    .get_keys(
-                        1,
-                        crypt2.as_ref(),
-                        &mut Some(async || Ok(encryption_keys())),
-                        false,
-                        false,
-                    )
+                    .get_keys(1, crypt2.as_ref(), &mut Some(async || Ok(encryption_keys())), false)
                     .await
                     .is_err()
             );
@@ -937,11 +849,12 @@ mod tests {
                         }
                         let _on_drop = OnDrop(&dropped);
                         sender.send(()).unwrap();
+
                         // This should wait until both the remove calls below are waiting.
                         let _ = TestExecutor::poll_until_stalled(pending::<()>()).await;
                         Ok(encryption_keys())
                     });
-                    manager.get_keys(1, crypt.as_ref(), &mut unwrap_keys, false, false).await
+                    manager.get_keys(1, crypt.as_ref(), &mut unwrap_keys, false).await
                 },
                 async {
                     let _ = receiver.await;
@@ -967,25 +880,22 @@ mod tests {
         TestExecutor::advance_to(MonotonicInstant::from_nanos(0)).await;
 
         let manager = Arc::new(KeyManager::new());
-        // Key 1: permanent key (stored in `permanent`)
-        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()), true);
-        // Keys 2 & 3: non-permanent keys (initially stored in `hash`)
-        manager.insert(2, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()), false);
-        manager.insert(3, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()), false);
 
-        // Advance 1 purge period so keys 2 and 3 move from `hash` into `pending_purge`.
+        // Keys 1 & 2 initially live in `hash`.
+        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()));
+        manager.insert(2, Arc::new(vec![(0, CipherHolder::Cipher(cipher(0)))].into()));
+
+        // Advance 1 purge period so keys 1 and 2 move from `hash` into `pending_purge`.
         TestExecutor::advance_to(MonotonicInstant::after(PURGE_TIMEOUT.into())).await;
 
-        // Touch key 2 to promote it back to active `hash`, leaving key 3 in `pending_purge`.
-        assert!(manager.get(2).await.expect("get failed").is_some());
+        // Touch key 1 to promote it back to active `hash`, leaving key 2 in `pending_purge`.
+        assert!(manager.get(1).await.expect("get failed").is_some());
 
         manager.clear_cached_keys();
 
-        // Permanent key 1 must be preserved; non-permanent keys 2 (`hash`) and 3 (`pending_purge`)
-        // must be evicted.
-        assert!(manager.get(1).await.expect("get failed").is_some());
+        // Both key 1 (`hash`) and key 2 (`pending_purge`) must be evicted.
+        assert!(manager.get(1).await.expect("get failed").is_none());
         assert!(manager.get(2).await.expect("get failed").is_none());
-        assert!(manager.get(3).await.expect("get failed").is_none());
     }
 
     #[fuchsia::test]
@@ -1005,13 +915,7 @@ mod tests {
         let mut lblk32_ciphers = Vec::new();
         for object_id in [1u64, 2, 3] {
             let cipher_set = manager
-                .get_keys(
-                    object_id,
-                    crypt.as_ref(),
-                    &mut Some(async || Ok(lblk32_keys())),
-                    false,
-                    false,
-                )
+                .get_keys(object_id, crypt.as_ref(), &mut Some(async || Ok(lblk32_keys())), false)
                 .await
                 .expect("get_keys failed");
             let cipher = to_result(cipher_set.find_key(1)).expect("missing fscrypt key");
@@ -1033,13 +937,7 @@ mod tests {
         let mut lblk64_ciphers = Vec::new();
         for object_id in [10u64, 11] {
             let cipher_set = manager
-                .get_keys(
-                    object_id,
-                    crypt.as_ref(),
-                    &mut Some(async || Ok(lblk64_keys())),
-                    false,
-                    false,
-                )
+                .get_keys(object_id, crypt.as_ref(), &mut Some(async || Ok(lblk64_keys())), false)
                 .await
                 .expect("get_keys for lblk64 failed");
             let cipher = to_result(cipher_set.find_key(1)).expect("missing lblk64 fscrypt key");
@@ -1057,7 +955,7 @@ mod tests {
         // `get_keys` calls invoke `crypt.unwrap_key` again.
         manager.clear_cached();
         let cipher_set = manager
-            .get_keys(4, crypt.as_ref(), &mut Some(async || Ok(lblk32_keys())), false, false)
+            .get_keys(4, crypt.as_ref(), &mut Some(async || Ok(lblk32_keys())), false)
             .await
             .expect("get_keys after clear_cached failed");
         let cipher = to_result(cipher_set.find_key(1)).expect("missing fscrypt key");
@@ -1073,7 +971,7 @@ mod tests {
         let c = Arc::new(FxfsCipher::new(&UnwrappedKey::new(vec![0; FXFS_KEY_SIZE])));
 
         // `evict` removes an already-cached key immediately.
-        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(c))].into()), false);
+        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(c))].into()));
         assert!(manager.get(1).await.expect("get failed").is_some());
         manager.evict(1);
         assert!(manager.get(1).await.expect("get failed").is_none());
@@ -1087,7 +985,7 @@ mod tests {
                     let _ = TestExecutor::poll_until_stalled(pending::<()>()).await;
                     Ok(encryption_keys())
                 });
-                manager.get_keys(2, crypt.as_ref(), &mut unwrap_keys, false, false).await
+                manager.get_keys(2, crypt.as_ref(), &mut unwrap_keys, false).await
             },
             async {
                 let _ = receiver.await;

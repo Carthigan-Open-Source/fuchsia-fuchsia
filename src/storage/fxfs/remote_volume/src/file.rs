@@ -45,7 +45,6 @@ impl RemoteFile {
             handle: StoreObjectHandle::new(
                 store,
                 object_id,
-                /* permanent_keys: */ false,
                 HandleOptions::default(),
                 /* trace: */ false,
             ),

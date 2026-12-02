@@ -22,11 +22,11 @@ use crate::object_store::transaction::{
 };
 use crate::object_store::volume::root_volume;
 use crate::object_store::{
-    AttributeId, AttributeKey, BytesAndNodes, ChildValue, DirType, EncryptionKeys, ExtentMode,
-    ExtentValue, FsverityMetadata, HandleOptions, Mutation, NewChildStoreOptions, ObjectAttributes,
-    ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore, ObjectValue, PosixOwner,
-    ProjectId, RootDigest, SetExtendedAttributeMode, StoreInfo, StoreOptions, Timestamp,
-    VOLUME_DATA_KEY_ID,
+    AttributeId, AttributeKey, BytesAndNodes, ChildValue, DirType, DirectWriter, EncryptionKeys,
+    ExtentMode, ExtentValue, FsverityMetadata, HandleOptions, Mutation, NewChildStoreOptions,
+    ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore,
+    ObjectValue, PosixOwner, ProjectId, RootDigest, SetExtendedAttributeMode, StoreInfo,
+    StoreOptions, Timestamp, VOLUME_DATA_KEY_ID,
 };
 use crate::serialized_types::{OLD_KEY_SERIALIZATION_VERSION, VersionedLatest};
 use crate::testing::writer::Writer;
@@ -40,7 +40,8 @@ use futures::channel::oneshot;
 use futures::join;
 use fxfs_crypt_common::CryptBase;
 use fxfs_crypto::{
-    Crypt, EncryptionKey, FxfsKey, KeyPurpose, ObjectType, UnwrappedKey, WrappedKey, WrappingKeyId,
+    Cipher, Crypt, EncryptionKey, FxfsCipher, FxfsKey, KeyPurpose, ObjectType, UnwrappedKey,
+    WrappedKey, WrappingKeyId,
 };
 use fxfs_insecure_crypto::new_insecure_crypt;
 use mundane::hash::{Digest, Hasher, Sha256};
@@ -165,30 +166,40 @@ async fn install_items_in_store<K: Key, V: Value>(
         .new_transaction(lock_keys![], Options::default())
         .await
         .expect("new_transaction failed");
-    let layer_handle = if let Some(crypt) = store.crypt().as_deref() {
+    let (layer_handle, cipher) = if let Some(crypt) = store.crypt().as_deref() {
         let object_id = store.get_next_object_id(&transaction).await.unwrap();
         let (key, unwrapped_key) =
             crypt.create_key(object_id.get(), KeyPurpose::Data).await.unwrap();
-        ObjectStore::create_object_with_key(
+        let handle = ObjectStore::create_object_with_key(
             parent_store,
             &mut transaction,
             object_id,
             HandleOptions::default(),
             EncryptionKey::Fxfs(key),
-            unwrapped_key,
+        )
+        .expect("create_object failed");
+        (handle, Some(FxfsCipher::new(&unwrapped_key)))
+    } else {
+        let handle = ObjectStore::create_object(
+            parent_store,
+            &mut transaction,
+            HandleOptions::default(),
+            None,
         )
         .await
-        .expect("create_object failed")
-    } else {
-        ObjectStore::create_object(parent_store, &mut transaction, HandleOptions::default(), None)
-            .await
-            .expect("create_object failed")
+        .expect("create_object failed");
+        (handle, None)
     };
     transaction.commit().await.expect("commit failed");
 
     {
         let mut writer = PersistentLayerWriter::<_, K, V>::new(
-            Writer::new(&layer_handle).await,
+            DirectWriter::new_with_cipher(
+                &layer_handle,
+                Options::default(),
+                cipher.as_ref().map(|c| c as &dyn Cipher),
+            )
+            .await,
             Some(BloomFilterOptions { num_items: items.as_ref().len() }),
             filesystem.block_size(),
         )
@@ -208,7 +219,6 @@ async fn install_items_in_store<K: Key, V: Value>(
         parent_store,
         store.store_info_handle_object_id().unwrap(),
         HandleOptions::default(),
-        None,
     )
     .await
     .expect("open store info handle failed");
@@ -531,7 +541,6 @@ async fn test_malformed_allocation() {
             &root_store,
             fs.allocator().object_id(),
             HandleOptions::default(),
-            None,
         )
         .await
         .expect("open allocator handle failed");
@@ -4451,7 +4460,6 @@ async fn test_full_disk(read_only: bool) {
             &root_store,
             fs.allocator().object_id(),
             HandleOptions::default(),
-            None,
         )
         .await
         .expect("open allocator handle failed");
@@ -4478,7 +4486,6 @@ async fn test_full_disk(read_only: bool) {
             &root_store,
             fs.allocator().object_id(),
             HandleOptions::default(),
-            None,
         )
         .await
         .expect("open allocator handle failed");
@@ -4880,7 +4887,6 @@ async fn test_invalid_bloom_filter_for_volume() {
             &root_store,
             store.store_info_handle_object_id().unwrap(),
             HandleOptions::default(),
-            None,
         )
         .await
         .expect("open store info handle failed");

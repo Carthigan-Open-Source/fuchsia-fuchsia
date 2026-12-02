@@ -1882,10 +1882,9 @@ mod tests {
                         continue;
                     }
                     let (_, oid) = files[rng.random_range(0..files.len())];
-                    let handle =
-                        ObjectStore::open_object(&store, oid, HandleOptions::default(), None)
-                            .await
-                            .expect("open_object failed");
+                    let handle = ObjectStore::open_object(&store, oid, HandleOptions::default())
+                        .await
+                        .expect("open_object failed");
                     if rng.random_bool(0.5) {
                         if rng.random_bool(0.5) {
                             handle

@@ -525,7 +525,6 @@ pub async fn extract_blobs(image: PathBuf, out_dir: PathBuf) -> anyhow::Result<(
                 root_dir.owner(),
                 object_id,
                 fxfs::object_store::HandleOptions::default(),
-                None,
             )
             .await?;
 

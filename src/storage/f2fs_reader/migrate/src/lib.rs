@@ -795,7 +795,6 @@ pub async fn verify(
                         // Don't attempt to check verity settings if we're not checking contents.
                         // We need encryption keys to check contents, but also to open verity files.
                         HandleOptions { skip_fsverity: !check_file_contents, ..Default::default() },
-                        None,
                     )
                     .await
                     .context("open object")?;
@@ -1029,13 +1028,7 @@ pub async fn deep_copy_files(
 ) -> Result<(), Error> {
     for object_id in files_to_copy {
         let inode = f2fs.read_inode(object_id as u32).await?;
-        let object = ObjectStore::open_object(
-            &vol,
-            object_id,
-            HandleOptions::default(),
-            vol.crypt().clone(),
-        )
-        .await?;
+        let object = ObjectStore::open_object(&vol, object_id, HandleOptions::default()).await?;
         let inline_data = if inode.header.mode.is_symlink() {
             Some(f2fs.read_raw_symlink(&inode).await?)
         } else {

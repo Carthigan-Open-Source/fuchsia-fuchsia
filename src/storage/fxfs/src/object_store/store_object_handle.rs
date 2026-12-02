@@ -126,17 +126,18 @@ impl From<fio::SetExtendedAttributeMode> for SetExtendedAttributeMode {
     }
 }
 
-#[derive(Debug)]
-enum Encryption {
-    /// The object doesn't use encryption.
+#[derive(Clone, Copy)]
+enum ReadEncryption<'a> {
+    Raw,
+    Store,
+    Cipher(&'a dyn Cipher),
+}
+
+#[derive(Clone, Copy)]
+enum WriteEncryption<'a> {
     None,
-
-    /// The object has keys that are cached (which means unwrapping occurs on-demand) with
-    /// KeyManager.
-    CachedKeys,
-
-    /// The object has permanent keys registered with KeyManager.
-    PermanentKeys,
+    Store,
+    Cipher(&'a dyn Cipher),
 }
 
 #[derive(PartialEq, Debug)]
@@ -280,7 +281,7 @@ pub struct StoreObjectHandle<S: HandleOwner> {
     object_id: u64,
     options: HandleOptions,
     trace: AtomicBool,
-    encryption: Encryption,
+    is_encrypted: bool,
 }
 
 impl<S: HandleOwner> std::fmt::Debug for StoreObjectHandle<S> {
@@ -288,7 +289,7 @@ impl<S: HandleOwner> std::fmt::Debug for StoreObjectHandle<S> {
         f.debug_struct("StoreObjectHandle")
             .field("store_id", &self.store().store_object_id())
             .field("object_id", &self.object_id)
-            .field("encryption", &self.encryption)
+            .field("is_encrypted", &self.is_encrypted)
             .finish()
     }
 }
@@ -378,21 +379,9 @@ impl Watchdog {
 
 impl<S: HandleOwner> StoreObjectHandle<S> {
     /// Make a new StoreObjectHandle for the object with id [`object_id`] in store [`owner`].
-    pub fn new(
-        owner: Arc<S>,
-        object_id: u64,
-        permanent_keys: bool,
-        options: HandleOptions,
-        trace: bool,
-    ) -> Self {
-        let encryption = if permanent_keys {
-            Encryption::PermanentKeys
-        } else if owner.store().is_encrypted() {
-            Encryption::CachedKeys
-        } else {
-            Encryption::None
-        };
-        Self { owner, object_id, encryption, options, trace: AtomicBool::new(trace) }
+    pub fn new(owner: Arc<S>, object_id: u64, options: HandleOptions, trace: bool) -> Self {
+        let is_encrypted = owner.store().is_encrypted();
+        Self { owner, object_id, is_encrypted, options, trace: AtomicBool::new(trace) }
     }
 
     pub fn owner(&self) -> &Arc<S> {
@@ -412,7 +401,7 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
     }
 
     pub fn is_encrypted(&self) -> bool {
-        !matches!(self.encryption, Encryption::None)
+        self.is_encrypted
     }
 
     pub async fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Error> {
@@ -751,6 +740,16 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         offset: u64,
         buf: BufferRef<'_>,
     ) -> Result<(std::ops::Range<u64>, Buffer<'_>), Error> {
+        self.align_buffer_with_cipher(attribute_id, offset, buf, None).await
+    }
+
+    pub async fn align_buffer_with_cipher(
+        &self,
+        attribute_id: AttributeId,
+        offset: u64,
+        buf: BufferRef<'_>,
+        cipher: Option<&dyn Cipher>,
+    ) -> Result<(std::ops::Range<u64>, Buffer<'_>), Error> {
         let block_size = self.block_size();
         let end = offset + buf.len() as u64;
         let aligned = block_size.align_range_outwards(offset..end).ok_or(FxfsError::TooBig)?;
@@ -761,8 +760,14 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         // Deal with head alignment.
         if aligned.start < offset {
             let mut head_block = aligned_buf.subslice_mut(0..block_size.get() as usize);
-            let read =
-                self.read_aligned(attribute_id, aligned.start, head_block.reborrow()).await?;
+            let read = self
+                .read_aligned_with_cipher(
+                    attribute_id,
+                    aligned.start,
+                    head_block.reborrow(),
+                    cipher,
+                )
+                .await?;
             let len = head_block.len();
             head_block.subslice_mut(read..len).fill(0);
         }
@@ -770,12 +775,18 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         // Deal with tail alignment.
         if aligned.end > end {
             let end_block_offset = aligned.end - block_size;
+
             // There's no need to read the tail block if we read it as part of the head block.
             if offset <= end_block_offset {
                 let mut tail_block =
                     aligned_buf.subslice_mut(aligned_buf.len() - block_size.get() as usize..);
                 let read = self
-                    .read_aligned(attribute_id, end_block_offset, tail_block.reborrow())
+                    .read_aligned_with_cipher(
+                        attribute_id,
+                        end_block_offset,
+                        tail_block.reborrow(),
+                        cipher,
+                    )
                     .await?;
                 let len = tail_block.len();
                 tail_block.subslice_mut(read..len).fill(0);
@@ -840,15 +851,33 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         attribute_id: AttributeId,
         device_offset: u64,
         file_offset: u64,
-        mut buffer: MutableBufferRef<'_>,
+        buffer: MutableBufferRef<'_>,
         key_id: u64,
+    ) -> Result<(), Error> {
+        let (_key_id, key) = self.get_key(Some(key_id)).await?;
+        self.read_and_decrypt_with_cipher(
+            attribute_id,
+            device_offset,
+            file_offset,
+            buffer,
+            key.as_deref(),
+        )
+        .await
+    }
+
+    async fn read_and_decrypt_with_cipher(
+        &self,
+        attribute_id: AttributeId,
+        device_offset: u64,
+        file_offset: u64,
+        mut buffer: MutableBufferRef<'_>,
+        key: Option<&dyn Cipher>,
     ) -> Result<(), Error> {
         let store = self.store();
         store.device_read_ops.fetch_add(1, Ordering::Relaxed);
 
         let _watchdog = Watchdog::io("Read");
 
-        let (_key_id, key) = self.get_key(Some(key_id)).await?;
         if let Some(key) = key {
             if let Some((dun, slot)) =
                 key.crypt_ctx(self.object_id, attribute_id.raw(), file_offset)
@@ -887,39 +916,33 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         key_id: Option<u64>,
     ) -> Result<(u64, Option<Arc<dyn Cipher>>), Error> {
         let store = self.store();
-        let result = match self.encryption {
-            Encryption::None => (VOLUME_DATA_KEY_ID, None),
-            Encryption::CachedKeys => {
-                if let Some(key_id) = key_id {
-                    (
-                        key_id,
-                        Some(
-                            store
-                                .key_manager
-                                .get_key(
-                                    self.object_id,
-                                    store.crypt().ok_or_else(|| anyhow!("No crypt!"))?.as_ref(),
-                                    async || store.get_keys(self.object_id).await,
-                                    key_id,
-                                )
-                                .await?,
-                        ),
-                    )
-                } else {
-                    let (key_id, key) = store
+        let result = if !self.is_encrypted {
+            (VOLUME_DATA_KEY_ID, None)
+        } else if let Some(key_id) = key_id {
+            (
+                key_id,
+                Some(
+                    store
                         .key_manager
-                        .get_fscrypt_key_if_present(
+                        .get_key(
                             self.object_id,
                             store.crypt().ok_or_else(|| anyhow!("No crypt!"))?.as_ref(),
                             async || store.get_keys(self.object_id).await,
+                            key_id,
                         )
-                        .await?;
-                    (key_id, Some(key))
-                }
-            }
-            Encryption::PermanentKeys => {
-                (VOLUME_DATA_KEY_ID, Some(store.key_manager.get(self.object_id).await?.unwrap()))
-            }
+                        .await?,
+                ),
+            )
+        } else {
+            let (key_id, key) = store
+                .key_manager
+                .get_fscrypt_key_if_present(
+                    self.object_id,
+                    store.crypt().ok_or_else(|| anyhow!("No crypt!"))?.as_ref(),
+                    async || store.get_keys(self.object_id).await,
+                )
+                .await?;
+            (key_id, Some(key))
         };
 
         // Ensure that if the key we receive uses inline encryption, barriers should be enabled.
@@ -1004,9 +1027,8 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         ))
     }
 
-    /// This will only work for a non-permanent volume data key. This is designed to be used with
-    /// extended attributes where we'll only create the key on demand for directories and encrypted
-    /// files.
+    /// Creates a volume data key on demand. This is designed to be used with extended attributes
+    /// where we'll only create the key on demand for directories and encrypted files.
     async fn get_or_create_key(
         &self,
         transaction: &mut Transaction<'_>,
@@ -1031,7 +1053,6 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                         self.object_id,
                         crypt.as_ref(),
                         &mut Some(async || Ok(encryption_keys.clone())),
-                        /* permanent= */ false,
                         /* force= */ false,
                     )
                     .await
@@ -1072,11 +1093,11 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                 object_id: u64,
                 manager: &ObjectManager,
             ) {
-                manager.store(object_id).unwrap().key_manager.insert(
-                    self.object_id,
-                    self.new_keys.clone(),
-                    /* permanent= */ false,
-                );
+                manager
+                    .store(object_id)
+                    .unwrap()
+                    .key_manager
+                    .insert(self.object_id, self.new_keys.clone());
             }
         }
 
@@ -1108,7 +1129,17 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         &self,
         attribute_id: AttributeId,
         offset: u64,
+        buf: MutableBufferRef<'_>,
+    ) -> Result<usize, Error> {
+        self.read_aligned_with_cipher(attribute_id, offset, buf, None).await
+    }
+
+    pub async fn read_aligned_with_cipher(
+        &self,
+        attribute_id: AttributeId,
+        offset: u64,
         mut buf: MutableBufferRef<'_>,
+        cipher: Option<&dyn Cipher>,
     ) -> Result<usize, Error> {
         let block_size = self.block_size();
         ensure!(block_size.is_aligned(offset), FxfsError::InvalidArgs);
@@ -1141,7 +1172,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         let aligned_length =
             block_size.align_up(length as u64).ok_or(FxfsError::Inconsistent)? as usize;
         buf = buf.subslice_mut(0..aligned_length);
-        self.read_aligned_unchecked(attribute_id, offset, buf, &guard).await?;
+        self.read_aligned_unchecked_with_cipher(attribute_id, offset, buf, cipher, &guard).await?;
         Ok(length)
     }
 
@@ -1160,6 +1191,17 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         attribute_id: AttributeId,
         offset: u64,
         buf: MutableBufferRef<'_>,
+        guard: &ReadGuard<'_>,
+    ) -> Result<(), Error> {
+        self.read_aligned_unchecked_with_cipher(attribute_id, offset, buf, None, guard).await
+    }
+
+    pub async fn read_aligned_unchecked_with_cipher(
+        &self,
+        attribute_id: AttributeId,
+        offset: u64,
+        buf: MutableBufferRef<'_>,
+        cipher: Option<&dyn Cipher>,
         _guard: &ReadGuard<'_>,
     ) -> Result<(), Error> {
         if buf.is_empty() {
@@ -1176,7 +1218,8 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                 offset..end_offset,
             )))
             .await?;
-        self.read_aligned_impl(attribute_id, offset, buf, iter, /* decrypt: */ true).await
+        let encryption = cipher.map_or(ReadEncryption::Store, ReadEncryption::Cipher);
+        self.read_aligned_impl(attribute_id, offset, buf, iter, encryption).await
     }
 
     /// Reads an entire attribute.
@@ -1244,7 +1287,8 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             _ => bail!(FxfsError::InvalidArgs),
         };
         iter.advance().await?;
-        self.read_aligned_impl(attribute_id, 0, buffer.as_mut(), iter, decrypt).await?;
+        let encryption = if decrypt { ReadEncryption::Store } else { ReadEncryption::Raw };
+        self.read_aligned_impl(attribute_id, 0, buffer.as_mut(), iter, encryption).await?;
         Ok(buffer.as_ref().subslice(0..size).to_vec().into_boxed_slice())
     }
 
@@ -1253,15 +1297,15 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
     /// Both `offset` and `buf.len()` must be aligned to the object's `block_size()`, and `buf`'s
     /// memory buffer range start must be aligned to the device block size.
     ///
-    /// Extents from `iter` are read (and decrypted if `decrypt` is true) in parallel. Holes and any
-    /// unallocated portions within `buf` are zero-filled.
+    /// Extents from `iter` are read (and decrypted according to `encryption`) in parallel. Holes
+    /// and any unallocated portions within `buf` are zero-filled.
     async fn read_aligned_impl(
         &self,
         attribute_id: AttributeId,
         mut offset: u64,
         mut buf: MutableBufferRef<'_>,
         mut iter: MergerIterator<'_, '_, ObjectKey, ObjectValue>,
-        decrypt: bool,
+        encryption: ReadEncryption<'_>,
     ) -> Result<(), Error> {
         if buf.is_empty() {
             return Ok(());
@@ -1342,20 +1386,37 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                 _ => None,
             };
             reads.push(async move {
-                if decrypt {
-                    self.read_and_decrypt(
-                        attribute_id,
-                        device_offset,
-                        extent_key.start,
-                        to_read.reborrow(),
-                        key_id,
-                    )
-                    .await?;
-                } else {
-                    let store = self.store();
-                    store.device_read_ops.fetch_add(1, Ordering::Relaxed);
-                    let _watchdog = Watchdog::io("Read");
-                    store.device.read(device_offset, to_read.reborrow()).await?;
+                match encryption {
+                    ReadEncryption::Raw => {
+                        self.read_and_decrypt_with_cipher(
+                            attribute_id,
+                            device_offset,
+                            extent_key.start,
+                            to_read.reborrow(),
+                            None,
+                        )
+                        .await?;
+                    }
+                    ReadEncryption::Store => {
+                        self.read_and_decrypt(
+                            attribute_id,
+                            device_offset,
+                            extent_key.start,
+                            to_read.reborrow(),
+                            key_id,
+                        )
+                        .await?;
+                    }
+                    ReadEncryption::Cipher(cipher) => {
+                        self.read_and_decrypt_with_cipher(
+                            attribute_id,
+                            device_offset,
+                            extent_key.start,
+                            to_read.reborrow(),
+                            Some(cipher),
+                        )
+                        .await?;
+                    }
                 }
                 if let Some(bitmap) = maybe_bitmap {
                     apply_bitmap_zeroing(block_size, &bitmap, to_read);
@@ -1459,11 +1520,12 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         ranges: &[Range<u64>],
         buf: MutableBufferRef<'_>,
     ) -> Result<(), Error> {
+        let encryption = if encrypt { WriteEncryption::Store } else { WriteEncryption::None };
         self.multi_write_internal(
             transaction,
             attribute_id,
             key_id,
-            encrypt,
+            encryption,
             /* preallocation: */ None,
             ranges,
             buf,
@@ -1482,7 +1544,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         transaction: &mut Transaction<'_>,
         attribute_id: AttributeId,
         key_id: Option<u64>,
-        encrypt: bool,
+        encryption: WriteEncryption<'_>,
         mut preallocation: Option<&mut Preallocation>,
         ranges: &[Range<u64>],
         mut buf: MutableBufferRef<'_>,
@@ -1501,23 +1563,36 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         let store = self.store();
         let store_id = store.store_object_id();
 
-        // The only key we allow to be created on-the-fly is a non permanent key wrapped with the
-        // volume data key.
-        let (key_id, key) = if !encrypt {
-            (key_id.unwrap_or(VOLUME_DATA_KEY_ID), None)
-        } else if key_id == Some(VOLUME_DATA_KEY_ID)
-            && matches!(self.encryption, Encryption::CachedKeys)
-        {
-            (
-                VOLUME_DATA_KEY_ID,
-                Some(
-                    self.get_or_create_key(transaction)
-                        .await
-                        .context("get_or_create_key failed")?,
-                ),
-            )
-        } else {
-            self.get_key(key_id).await?
+        let owned_key;
+        let (key_id, key): (u64, Option<&dyn Cipher>) = match encryption {
+            WriteEncryption::None => (key_id.unwrap_or(VOLUME_DATA_KEY_ID), None),
+            WriteEncryption::Store => {
+                // Create a volume data key on-the-fly for encrypted stores when writing attributes
+                // with `VOLUME_DATA_KEY_ID`.
+                let (id, k) = if key_id == Some(VOLUME_DATA_KEY_ID) && self.is_encrypted {
+                    (
+                        VOLUME_DATA_KEY_ID,
+                        Some(
+                            self.get_or_create_key(transaction)
+                                .await
+                                .context("get_or_create_key failed")?,
+                        ),
+                    )
+                } else {
+                    self.get_key(key_id).await?
+                };
+                owned_key = k;
+                (id, owned_key.as_deref())
+            }
+            WriteEncryption::Cipher(cipher) => {
+                if cipher.crypt_ctx(self.object_id, attribute_id.raw(), 0).is_some()
+                    && !store.filesystem().options().barriers_enabled
+                {
+                    return Err(anyhow!(FxfsError::InvalidArgs)
+                        .context("Barriers must be enabled for inline encrypted writes."));
+                }
+                (key_id.unwrap_or(VOLUME_DATA_KEY_ID), Some(cipher))
+            }
         };
         if let Some(key) = &key {
             if !key.supports_inline_encryption() {
@@ -1702,6 +1777,28 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             .await
     }
 
+    pub async fn multi_write_with_cipher(
+        &self,
+        transaction: &mut Transaction<'_>,
+        attribute_id: AttributeId,
+        key_id: Option<u64>,
+        cipher: Option<&dyn Cipher>,
+        ranges: &[Range<u64>],
+        buf: MutableBufferRef<'_>,
+    ) -> Result<(), Error> {
+        let encryption = cipher.map_or(WriteEncryption::Store, WriteEncryption::Cipher);
+        self.multi_write_with_preallocation_impl(
+            transaction,
+            attribute_id,
+            key_id,
+            encryption,
+            None,
+            ranges,
+            buf,
+        )
+        .await
+    }
+
     /// Like [`Self::multi_write`], but first consumes space from `preallocation` (if present and
     /// non-empty) before falling back to [`Allocator::allocate`].  Callers must only write to new
     /// (previously unallocated) logical `ranges` while `preallocation` is alive so that nothing
@@ -1715,13 +1812,35 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         ranges: &[Range<u64>],
         buf: MutableBufferRef<'_>,
     ) -> Result<(), Error> {
+        self.multi_write_with_preallocation_impl(
+            transaction,
+            attribute_id,
+            key_id,
+            WriteEncryption::Store,
+            preallocation,
+            ranges,
+            buf,
+        )
+        .await
+    }
+
+    async fn multi_write_with_preallocation_impl(
+        &self,
+        transaction: &mut Transaction<'_>,
+        attribute_id: AttributeId,
+        key_id: Option<u64>,
+        encryption: WriteEncryption<'_>,
+        preallocation: Option<&mut Preallocation>,
+        ranges: &[Range<u64>],
+        buf: MutableBufferRef<'_>,
+    ) -> Result<(), Error> {
         let has_preallocation = preallocation.is_some();
         let (allocated, deallocated) = self
             .multi_write_internal(
                 transaction,
                 attribute_id,
                 key_id,
-                /* encrypt: */ true,
+                encryption,
                 preallocation,
                 ranges,
                 buf,
@@ -2094,12 +2213,13 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         let mut slice = buffer.as_mut_ptr_slice();
         slice.subslice_mut(0..chunk.len()).copy_from_slice(chunk);
         slice.subslice_mut(chunk.len()..slice.len()).fill(0);
+        let encryption = if encrypt { WriteEncryption::Store } else { WriteEncryption::None };
         let (allocated, deallocated) = self
             .multi_write_internal(
                 transaction,
                 attribute_id,
                 Some(key_id),
-                encrypt,
+                encryption,
                 /* preallocation: */ None,
                 &[start_offset..start_offset + rounded_len],
                 buffer.as_mut(),
@@ -2344,7 +2464,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
     /// Returns a future that will pre-fetches the keys so as to avoid paying the performance
     /// penalty later. Must ensure that the object is not removed before the future completes.
     pub fn pre_fetch_keys(&self) -> Option<impl Future<Output = ()> + use<S>> {
-        if let Encryption::CachedKeys = self.encryption {
+        if self.is_encrypted {
             let owner = self.owner.clone();
             let object_id = self.object_id;
             Some(async move {
@@ -2356,7 +2476,6 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                             object_id,
                             crypt.as_ref(),
                             &mut Some(async || store.get_keys(object_id).await),
-                            /* permanent= */ false,
                             /* force= */ false,
                         )
                         .await;
@@ -2525,7 +2644,6 @@ mod tests {
         let basic = StoreObjectHandle::new(
             object.owner().clone(),
             object.object_id(),
-            /* permanent_keys: */ false,
             HandleOptions::default(),
             false,
         );
@@ -2559,7 +2677,6 @@ mod tests {
         let basic = Arc::new(StoreObjectHandle::new(
             object.owner().clone(),
             object.object_id(),
-            /* permanent_keys: */ false,
             HandleOptions::default(),
             false,
         ));
@@ -2604,7 +2721,6 @@ mod tests {
         let basic = Arc::new(StoreObjectHandle::new(
             object.owner().clone(),
             object.object_id(),
-            /* permanent_keys: */ false,
             HandleOptions::default(),
             false,
         ));

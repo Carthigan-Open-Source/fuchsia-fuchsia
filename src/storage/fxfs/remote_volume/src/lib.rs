@@ -1655,7 +1655,6 @@ mod tests {
             let large_symlink = StoreObjectHandle::new(
                 store.clone(),
                 large_symlink_id,
-                /* permanent_keys: */ false,
                 HandleOptions::default(),
                 /* trace: */ false,
             );
