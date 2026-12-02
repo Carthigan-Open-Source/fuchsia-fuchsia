@@ -63,8 +63,8 @@ def _get_fastboot_binary() -> str:
         bin_fd = tempfile.NamedTemporaryFile(suffix="fastboot", delete=False)
         bin_path = bin_fd.name
         with resources.as_file(resources.files(data).joinpath("fastboot")) as f:
-            f.chmod(f.stat().st_mode | stat.S_IEXEC)
             shutil.copy2(f, bin_path)
+            os.chmod(bin_path, os.stat(bin_path).st_mode | stat.S_IEXEC)
         atexit.register(lambda: os.unlink(bin_path))
     except ImportError as e:
         raise errors.HoneydewDataResourceError(

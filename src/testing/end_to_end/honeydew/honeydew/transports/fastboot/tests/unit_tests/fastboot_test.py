@@ -3,8 +3,14 @@
 # found in the LICENSE file.
 """Unit tests for fastboot.py."""
 
+import atexit
+import contextlib
+import errno
 import os
+import pathlib
+import stat
 import sys
+import tempfile
 import unittest
 from collections.abc import Callable
 from importlib import resources
@@ -102,12 +108,16 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
     @mock.patch.object(resources, "files", autospec=True)
     @mock.patch.object(resources, "as_file", autospec=True)
     @mock.patch("atexit.register", autospec=True)
+    @mock.patch.object(os, "chmod", autospec=True)
+    @mock.patch.object(os, "stat", autospec=True)
     @mock.patch("shutil.copy2", autospec=True)
     @mock.patch("tempfile.NamedTemporaryFile", autospec=True)
     def test_get_fastboot_binary_with_resource_success(
         self,
         mock_tmp_file: mock.Mock,
         mock_copy: mock.Mock,
+        mock_stat: mock.Mock,
+        mock_chmod: mock.Mock,
         *unused_args: Any,
     ) -> None:
         """Test case for _get_fastboot_binary() when fastboot data exists"""
@@ -116,19 +126,78 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
             mock_fd = mock.Mock()
             mock_fd.name = "tmpfastboot"
             mock_tmp_file.return_value = mock_fd
+            mock_stat.return_value.st_mode = 0o444
             bin_name = fastboot._get_fastboot_binary()
             self.assertEqual(bin_name, "tmpfastboot")
             mock_copy.assert_called_with(mock.ANY, bin_name)
+            mock_chmod.assert_called_once_with(bin_name, 0o444 | stat.S_IEXEC)
 
+    @mock.patch.object(resources, "files", autospec=True)
     @mock.patch.object(resources, "as_file", autospec=True)
+    def test_get_fastboot_binary_with_readonly_resource_success(
+        self,
+        mock_as_file: mock.Mock,
+        mock_files: mock.Mock,
+    ) -> None:
+        """Test _get_fastboot_binary extracts cleanly from a read-only runfile."""
+        del mock_files
+        real_chmod = os.chmod
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            src_bin = pathlib.Path(tmp_dir) / "fastboot"
+            src_bin.write_bytes(b"fake-fastboot")
+            src_bin.chmod(0o444)
+
+            mock_as_file.return_value = contextlib.nullcontext(src_bin)
+
+            def _readonly_src_chmod(
+                path: Any, mode: int, *args: Any, **kwargs: Any
+            ) -> None:
+                if pathlib.Path(path).resolve() == src_bin.resolve():
+                    raise OSError(
+                        errno.EROFS, "Read-only file system", str(path)
+                    )
+                real_chmod(path, mode, *args, **kwargs)
+
+            bin_path: str | None = None
+            try:
+                with (
+                    mock.patch.dict(
+                        sys.modules, {"honeydew.data": mock.Mock()}
+                    ),
+                    mock.patch.dict(os.environ, {}, clear=True),
+                    mock.patch.object(
+                        atexit, "register", autospec=True
+                    ) as mock_atexit_register,
+                    mock.patch.object(
+                        os,
+                        "chmod",
+                        side_effect=_readonly_src_chmod,
+                        autospec=True,
+                    ),
+                ):
+                    bin_path = fastboot._get_fastboot_binary()
+
+                self.assertNotEqual(bin_path, str(src_bin))
+                self.assertEqual(
+                    pathlib.Path(bin_path).read_bytes(), b"fake-fastboot"
+                )
+                self.assertTrue(os.stat(bin_path).st_mode & stat.S_IEXEC)
+                self.assertEqual(stat.S_IMODE(src_bin.stat().st_mode), 0o444)
+                mock_atexit_register.assert_called_once()
+            finally:
+                if bin_path is not None and os.path.exists(bin_path):
+                    os.unlink(bin_path)
+                src_bin.chmod(0o644)
+
+    @mock.patch.object(
+        resources, "as_file", side_effect=ImportError, autospec=True
+    )
     def test_get_fastboot_binary_with_resource_fail(
         self, mock_as_file: mock.Mock
     ) -> None:
         """Test case for _get_fastboot_binary() when fastboot data does not
         exist"""
-        mock_file = mock.Mock()
-        mock_file.stat.side_effect = ImportError
-        mock_as_file.return_value.__enter__.return_value = mock_file
+        del mock_as_file
         with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(errors.HoneydewDataResourceError):
                 fastboot._get_fastboot_binary()

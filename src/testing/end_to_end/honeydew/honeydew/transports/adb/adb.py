@@ -191,8 +191,8 @@ def _get_adb_binary() -> str:
         bin_path = bin_fd.name
         bin_fd.close()
         with resources.as_file(resources.files(data).joinpath("adb")) as f:
-            f.chmod(f.stat().st_mode | stat.S_IEXEC)
             shutil.copy2(f, bin_path)
+            os.chmod(bin_path, os.stat(bin_path).st_mode | stat.S_IEXEC)
         atexit.register(os.unlink, bin_path)
         return bin_path
     except (ImportError, FileNotFoundError, AttributeError, TypeError):

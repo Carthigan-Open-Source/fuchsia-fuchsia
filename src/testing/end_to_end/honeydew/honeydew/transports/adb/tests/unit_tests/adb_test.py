@@ -4,11 +4,15 @@
 """Unit tests for adb.py."""
 
 import asyncio
+import atexit
 import concurrent.futures
+import contextlib
+import errno
 import io
 import os
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -353,12 +357,16 @@ class AdbTests(unittest.TestCase):
     @mock.patch.object(resources, "files", autospec=True)
     @mock.patch.object(resources, "as_file", autospec=True)
     @mock.patch("atexit.register", autospec=True)
+    @mock.patch.object(os, "chmod", autospec=True)
+    @mock.patch.object(os, "stat", autospec=True)
     @mock.patch("shutil.copy2", autospec=True)
     @mock.patch("tempfile.NamedTemporaryFile", autospec=True)
     def test_get_adb_binary_with_resource_success(
         self,
         mock_tmp_file: mock.Mock,
         mock_copy: mock.Mock,
+        mock_stat: mock.Mock,
+        mock_chmod: mock.Mock,
         *unused_args: Any,
     ) -> None:
         """Test _get_adb_binary when adb data resource exists."""
@@ -369,10 +377,69 @@ class AdbTests(unittest.TestCase):
             mock_fd = mock.Mock()
             mock_fd.name = "tmpadb"
             mock_tmp_file.return_value = mock_fd
+            mock_stat.return_value.st_mode = 0o444
             bin_name = adb._get_adb_binary()
             self.assertEqual(bin_name, "tmpadb")
             mock_fd.close.assert_called_once()
             mock_copy.assert_called_with(mock.ANY, bin_name)
+            mock_chmod.assert_called_once_with(bin_name, 0o444 | stat.S_IEXEC)
+
+    @mock.patch.object(resources, "files", autospec=True)
+    @mock.patch.object(resources, "as_file", autospec=True)
+    def test_get_adb_binary_with_readonly_resource_success(
+        self,
+        mock_as_file: mock.Mock,
+        mock_files: mock.Mock,
+    ) -> None:
+        """Test _get_adb_binary extracts cleanly from a read-only runfile."""
+        del mock_files
+        real_chmod = os.chmod
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            src_bin = Path(tmp_dir) / "adb"
+            src_bin.write_bytes(b"fake-adb")
+            src_bin.chmod(0o444)
+
+            mock_as_file.return_value = contextlib.nullcontext(src_bin)
+
+            def _readonly_src_chmod(
+                path: Any, mode: int, *args: Any, **kwargs: Any
+            ) -> None:
+                if Path(path).resolve() == src_bin.resolve():
+                    raise OSError(
+                        errno.EROFS, "Read-only file system", str(path)
+                    )
+                real_chmod(path, mode, *args, **kwargs)
+
+            bin_path: str | None = None
+            try:
+                with (
+                    mock.patch.dict(
+                        sys.modules, {"honeydew.data": mock.Mock()}
+                    ),
+                    mock.patch.dict(os.environ, {}, clear=True),
+                    mock.patch.object(
+                        atexit, "register", autospec=True
+                    ) as mock_atexit_register,
+                    mock.patch.object(
+                        os,
+                        "chmod",
+                        side_effect=_readonly_src_chmod,
+                        autospec=True,
+                    ),
+                ):
+                    bin_path = adb._get_adb_binary()
+
+                self.assertNotEqual(bin_path, str(src_bin))
+                self.assertEqual(Path(bin_path).read_bytes(), b"fake-adb")
+                self.assertTrue(os.stat(bin_path).st_mode & stat.S_IEXEC)
+                self.assertEqual(stat.S_IMODE(src_bin.stat().st_mode), 0o444)
+                mock_atexit_register.assert_called_once_with(
+                    os.unlink, bin_path
+                )
+            finally:
+                if bin_path is not None and os.path.exists(bin_path):
+                    os.unlink(bin_path)
+                src_bin.chmod(0o644)
 
     @mock.patch("shutil.which", return_value="/which/adb", autospec=True)
     @mock.patch.object(
