@@ -151,7 +151,6 @@ properties:
 
 | Property | Value |
 | -------- | ----- |
-| `fuchsia.spmi.CONTROLLER_ID` | `id` in `ControllerInfo` (if specified) |
 | `fuchsia.ID` | `id` in `TargetInfo` |
 | `fuchsia.NAME` | `name` in `TargetInfo` (if specified) |
 
@@ -172,7 +171,6 @@ range [0, `size`) and offset them by `address`.
 
 ## Resources
 
-- [SPMI bind rules][spmi.bind]
 - [SPMI devicetree visitor][spmi-visitor]
 - [SPMI FIDL protocol][spmi.fidl]
 - [SPMI metadata][metadata.fidl]
@@ -182,7 +180,6 @@ range [0, `size`) and offset them by `address`.
 [board-driver]: /docs/glossary/README.md#board-driver
 [composite-node-spec]: /docs/glossary/README.md#composite-node-specification
 [metadata.fidl]: /sdk/fidl/fuchsia.hardware.spmi/metadata.fidl
-[spmi.bind]: /src/devices/bind/fuchsia.spmi/fuchsia.spmi.bind
 [spmi.fidl]: /sdk/fidl/fuchsia.hardware.spmi/spmi.fidl
 [spmi.yaml]: /sdk/lib/driver/devicetree/visitors/drivers/spmi-controllers/spmi/spmi.yaml
 [spmi-visitor]: /sdk/lib/driver/devicetree/visitors/drivers/spmi-controllers/spmi

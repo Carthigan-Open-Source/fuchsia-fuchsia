@@ -16,7 +16,6 @@
 #include <string_view>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/spmi/cpp/bind.h>
 #include <gtest/gtest.h>
 
 namespace {
@@ -233,7 +232,6 @@ TEST(SpmiVisitorTest, TwoControllers) {
   ASSERT_TRUE(controller_1.is_ok());
 
   ASSERT_TRUE(controller_1->id());
-  const uint32_t controller_1_id = *controller_1->id();
 
   ASSERT_TRUE(controller_1->targets());
   ASSERT_EQ(controller_1->targets()->size(), 1u);
@@ -254,7 +252,6 @@ TEST(SpmiVisitorTest, TwoControllers) {
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.spmi.TargetService"),
-          fdf::MakeAcceptBindRule(bind_fuchsia_spmi::CONTROLLER_ID, controller_1_id),
           fdf::MakeAcceptBindRule(bind_fuchsia::ID, 0u),
       },
       (*target_c_0.parents2())[1].bind_rules(), false));
@@ -394,7 +391,6 @@ TEST(SpmiVisitorTest, PropertyReferencesTarget) {
       fidl::Unpersist<fuchsia_hardware_spmi::ControllerInfo>({metadata.data(), metadata.size()});
   ASSERT_TRUE(controller.is_ok());
   ASSERT_TRUE(controller->id());
-  const uint32_t controller_id = *controller->id();
 
   // target-a@0 is referenced by not-spmi@abce0000, so no node specs should be added for it.
   const auto target_a_list = spmi_tester->GetCompositeNodeSpecs("target-a-0");
@@ -410,7 +406,6 @@ TEST(SpmiVisitorTest, PropertyReferencesTarget) {
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.spmi.TargetService"),
-          fdf::MakeAcceptBindRule(bind_fuchsia_spmi::CONTROLLER_ID, controller_id),
           fdf::MakeAcceptBindRule(bind_fuchsia::ID, 0u),
       },
       (*not_spmi.parents2())[1].bind_rules(), false));
@@ -507,7 +502,6 @@ TEST(SpmiVisitorTest, TargetWithNonSpmiChild) {
   ASSERT_TRUE(controller.is_ok());
 
   ASSERT_TRUE(controller->id());
-  const uint32_t controller_id = *controller->id();
 
   // Verify the target is parsed, and has NO sub-targets (it is a leaf target in SPMI sense)
   ASSERT_TRUE(controller->targets());
@@ -528,7 +522,6 @@ TEST(SpmiVisitorTest, TargetWithNonSpmiChild) {
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.spmi.TargetService"),
-          fdf::MakeAcceptBindRule(bind_fuchsia_spmi::CONTROLLER_ID, controller_id),
           fdf::MakeAcceptBindRule(bind_fuchsia::ID, 2u),
       },
       (*target_node.parents2())[1].bind_rules(), false));
@@ -575,7 +568,6 @@ TEST(SpmiVisitorTest, MultiRegTarget) {
   ASSERT_TRUE(controller.is_ok());
 
   ASSERT_TRUE(controller->id());
-  const uint32_t controller_id = *controller->id();
 
   ASSERT_TRUE(controller->targets());
   // We expect 4 targets now: 0, 1 from target-a, and 3, 4 from target-b.
@@ -611,7 +603,6 @@ TEST(SpmiVisitorTest, MultiRegTarget) {
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.spmi.TargetService"),
-          fdf::MakeAcceptBindRule(bind_fuchsia_spmi::CONTROLLER_ID, controller_id),
           fdf::MakeAcceptBindRule(bind_fuchsia::ID, 3u),
       },
       (*target_b.parents2())[1].bind_rules(), false));
@@ -626,7 +617,6 @@ TEST(SpmiVisitorTest, MultiRegTarget) {
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.spmi.TargetService"),
-          fdf::MakeAcceptBindRule(bind_fuchsia_spmi::CONTROLLER_ID, controller_id),
           fdf::MakeAcceptBindRule(bind_fuchsia::ID, 4u),
       },
       (*target_b.parents2())[2].bind_rules(), false));
@@ -652,7 +642,6 @@ TEST(SpmiVisitorTest, MultiRegTarget) {
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.spmi.TargetService"),
-          fdf::MakeAcceptBindRule(bind_fuchsia_spmi::CONTROLLER_ID, controller_id),
           fdf::MakeAcceptBindRule(bind_fuchsia::ID, 0u),
       },
       (*target_a.parents2())[1].bind_rules(), false));
@@ -667,7 +656,6 @@ TEST(SpmiVisitorTest, MultiRegTarget) {
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.spmi.TargetService"),
-          fdf::MakeAcceptBindRule(bind_fuchsia_spmi::CONTROLLER_ID, controller_id),
           fdf::MakeAcceptBindRule(bind_fuchsia::ID, 1u),
       },
       (*target_a.parents2())[2].bind_rules(), false));

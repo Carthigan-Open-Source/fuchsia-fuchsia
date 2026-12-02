@@ -13,7 +13,6 @@
 #include <utility>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/spmi/cpp/bind.h>
 
 #include "spmi.h"
 
@@ -191,7 +190,7 @@ zx::result<> SpmiVisitor::ParseController(fdf_devicetree::Node& node) {
       }
 
       zx::result<fuchsia_hardware_spmi::TargetInfo> target =
-          ParseTarget(controller_id, target_id, target_name, child);
+          ParseTarget(target_id, target_name, child);
       if (target.is_error()) {
         return target.take_error();
       }
@@ -221,8 +220,7 @@ zx::result<> SpmiVisitor::ParseController(fdf_devicetree::Node& node) {
 }
 
 zx::result<fuchsia_hardware_spmi::TargetInfo> SpmiVisitor::ParseTarget(
-    uint32_t controller_id, uint32_t target_id, std::optional<std::string> target_name,
-    fdf_devicetree::ChildNode& node) {
+    uint32_t target_id, std::optional<std::string> target_name, fdf_devicetree::ChildNode& node) {
   node.set_register_type(fdf_devicetree::RegisterType::kSpmi);
 
   fuchsia_hardware_spmi::TargetInfo target{{
@@ -268,7 +266,6 @@ zx::result<fuchsia_hardware_spmi::TargetInfo> SpmiVisitor::ParseTarget(
             {
                 fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
                                         "fuchsia.hardware.spmi.TargetService"),
-                fdf::MakeAcceptBindRule(bind_fuchsia_spmi::CONTROLLER_ID, controller_id),
                 fdf::MakeAcceptBindRule(bind_fuchsia::ID, target_id),
             },
         .properties =
