@@ -33,9 +33,6 @@ static const std::vector<fpbus::Bti> astro_secure_mem_btis{
 static const fpbus::Node secure_mem_dev = []() {
   fpbus::Node dev = {};
   dev.name() = "secure-monitor";
-  dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2;
-  dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_SECURE_MEM;
   dev.bti() = astro_secure_mem_btis;
   dev.properties() = std::vector{
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,secure-mem"),

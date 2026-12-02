@@ -7,7 +7,6 @@
 #include <lib/ddk/binding.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/ot-radio/ot-radio.h>
@@ -59,9 +58,6 @@ zx_status_t Sherlock::OtRadioInit() {
 
   fpbus::Node dev;
   dev.name() = "nrf52840-radio";
-  dev.vid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC;
-  dev.pid() = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_SHERLOCK;
-  dev.did() = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_OT_RADIO;
   dev.properties() = std::vector{
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "nordic,nrf52840"),
   };

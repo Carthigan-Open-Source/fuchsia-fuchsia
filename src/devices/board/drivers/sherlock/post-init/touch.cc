@@ -5,7 +5,6 @@
 #include <fidl/fuchsia.hardware.input.focaltech/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
@@ -70,9 +69,6 @@ zx::result<> PostInit::InitTouch() {
 
   fpbus::Node node(
       {.name = "focaltech-touch-38",
-       .vid = PDEV_VID_GENERIC,
-       .pid = PDEV_PID_GENERIC,
-       .did = PDEV_DID_FOCALTOUCH,
        .metadata =
            std::vector<fpbus::Metadata>{
                {{

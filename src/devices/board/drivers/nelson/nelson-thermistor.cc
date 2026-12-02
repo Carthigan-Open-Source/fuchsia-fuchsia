@@ -7,7 +7,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/thermal/metadata.h>
@@ -95,9 +94,6 @@ zx_status_t Nelson::ThermistorInit() {
 
   fpbus::Node thermistor;
   thermistor.name() = "thermistor";
-  thermistor.vid() = PDEV_VID_GOOGLE;
-  thermistor.pid() = PDEV_PID_NELSON;
-  thermistor.did() = PDEV_DID_AMLOGIC_THERMISTOR;
   thermistor.metadata() = therm_metadata;
   thermistor.properties() = std::vector{
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "google,nelson-thermistor"),

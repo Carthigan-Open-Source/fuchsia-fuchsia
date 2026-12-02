@@ -8,7 +8,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <string.h>
@@ -39,9 +38,6 @@ zx_status_t AddTas5720Device(fdf::WireSyncClient<fuchsia_hardware_platform_bus::
                              uint32_t i2c_address, const uint32_t* instance_count) {
   fpbus::Node dev;
   dev.name() = device_name;
-  dev.pid() = PDEV_PID_GENERIC;
-  dev.vid() = PDEV_VID_TI;
-  dev.did() = PDEV_DID_TI_TAS5720;
   dev.instance_id() = device_instance_id;
   dev.properties() = std::vector{
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ti,tas5720"),
@@ -325,9 +321,6 @@ zx_status_t Sherlock::AudioInit() {
   char name[device_name_max_length];
   snprintf(name, sizeof(name), "audio-tdm-ff642000");
   tdm_dev.name() = name;
-  tdm_dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  tdm_dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_T931;
-  tdm_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_TDM;
   tdm_dev.instance_id() = tdm_instance_id++;
   tdm_dev.mmio() = audio_mmios;
   tdm_dev.bti() = tdm_btis;
@@ -400,9 +393,6 @@ zx_status_t Sherlock::AudioInit() {
     char tdm_name[device_name_max_length];
     snprintf(tdm_name, sizeof(tdm_name), "%s-pcm-dai-out", product_name);
     tdm_dev.name() = tdm_name;
-    tdm_dev.vid() = PDEV_VID_AMLOGIC;
-    tdm_dev.pid() = PDEV_PID_AMLOGIC_T931;
-    tdm_dev.did() = PDEV_DID_AMLOGIC_DAI_OUT;
     tdm_dev.instance_id() = tdm_instance_id++;
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_out_btis;
@@ -472,9 +462,6 @@ zx_status_t Sherlock::AudioInit() {
     char pdm_name[device_name_max_length];
     snprintf(pdm_name, sizeof(pdm_name), "audio-pdm-ff640000");
     dev_in.name() = pdm_name;
-    dev_in.vid() = PDEV_VID_AMLOGIC;
-    dev_in.pid() = PDEV_PID_AMLOGIC_T931;
-    dev_in.did() = PDEV_DID_AMLOGIC_PDM;
     dev_in.mmio() = pdm_mmios;
     dev_in.bti() = pdm_btis;
     dev_in.irq() = toddr_b_irqs;
@@ -545,9 +532,6 @@ zx_status_t Sherlock::AudioInit() {
     char name[device_name_max_length];
     snprintf(name, sizeof(name), "%s-pcm-dai-in", product_name);
     tdm_dev.name() = name;
-    tdm_dev.vid() = PDEV_VID_AMLOGIC;
-    tdm_dev.pid() = PDEV_PID_AMLOGIC_T931;
-    tdm_dev.did() = PDEV_DID_AMLOGIC_DAI_IN;
     tdm_dev.instance_id() = tdm_instance_id++;
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_in_btis;

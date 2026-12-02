@@ -70,9 +70,6 @@ static const std::vector<fpbus::Metadata> nna_metadata{
 static const fpbus::Node nna_dev = []() {
   fpbus::Node dev = {};
   dev.name() = "nna-ff100000";
-  dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_T931;
-  dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_NNA;
   dev.mmio() = sherlock_nna_mmios;
   dev.bti() = nna_btis;
   dev.irq() = nna_irqs;

@@ -5,7 +5,6 @@
 #include <fidl/fuchsia.hardware.platform.bus/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/device-protocol/display-panel.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
@@ -115,9 +114,6 @@ zx::result<> PostInit::InitDisplay() {
 
   fpbus::Node display_dev;
   display_dev.name() = "display";
-  display_dev.vid() = PDEV_VID_AMLOGIC;
-  display_dev.pid() = PDEV_PID_AMLOGIC_S905D3;
-  display_dev.did() = PDEV_DID_AMLOGIC_DISPLAY;
   display_dev.metadata() = display_panel_metadata;
   display_dev.mmio() = display_mmios;
   display_dev.irq() = display_irqs;

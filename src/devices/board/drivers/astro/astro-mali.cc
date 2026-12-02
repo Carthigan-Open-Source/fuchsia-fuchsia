@@ -71,9 +71,6 @@ zx_status_t Astro::MaliInit() {
   {
     fpbus::Node aml_gpu_dev;
     aml_gpu_dev.name() = "gpu-ffe40000";
-    aml_gpu_dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-    aml_gpu_dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2;
-    aml_gpu_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_MALI_INIT;
     aml_gpu_dev.mmio() = aml_gpu_mmios;
     aml_gpu_dev.properties() = std::vector{
         fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,gpu"),
@@ -150,9 +147,6 @@ zx_status_t Astro::MaliInit() {
   {
     fpbus::Node mali_dev;
     mali_dev.name() = "arm-mali-0";
-    mali_dev.vid() = bind_fuchsia_arm_platform::BIND_PLATFORM_DEV_VID_ARM;
-    mali_dev.pid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-    mali_dev.did() = bind_fuchsia_arm_platform::BIND_PLATFORM_DEV_DID_MAGMA_MALI;
     mali_dev.mmio() = mali_mmios;
     mali_dev.irq() = mali_irqs;
     mali_dev.bti() = mali_btis;

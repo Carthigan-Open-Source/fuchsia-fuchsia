@@ -88,9 +88,6 @@ zx::result<> CreateThermalPllNode(
 
   static const fpbus::Node node{{
       .name = "temperature-sensor-ff634800",
-      .vid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC,
-      .pid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2,
-      .did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_THERMAL_PLL,
       .mmio = kMmios,
       .irq = kIrqs,
       .metadata = std::move(metadata),
@@ -172,9 +169,6 @@ zx::result<> CreateThermalDdrNode(
 
   fpbus::Node node{{
       .name = "temperature-sensor-ff634c00",
-      .vid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC,
-      .pid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2,
-      .did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_THERMAL_DDR,
       .mmio = kMmios,
       .irq = kIrqs,
       .metadata = std::move(metadata),

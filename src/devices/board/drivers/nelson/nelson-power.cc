@@ -8,7 +8,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
@@ -58,9 +57,6 @@ zx_status_t AddMlbComposite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
 
   fpbus::Node node({
       .name = "ti-ina231-mlb",
-      .vid = bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_VID_TI,
-      .pid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_NELSON,
-      .did = bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_DID_INA231_MLB,
       .metadata =
           std::vector<fpbus::Metadata>{
               {{
@@ -125,9 +121,6 @@ zx_status_t AddSpeakerComposite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
 
   fpbus::Node node({
       .name = "ti-ina231-speakers",
-      .vid = bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_VID_TI,
-      .pid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_NELSON,
-      .did = bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_DID_INA231_SPEAKERS,
       .metadata =
           std::vector<fpbus::Metadata>{
               {{

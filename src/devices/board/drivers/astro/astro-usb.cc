@@ -125,9 +125,6 @@ zx_status_t AddUsbPhyComposite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
 
   fpbus::Node usb_phy_dev{{
       .name = "usb-phy-ffe09000",
-      .vid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC,
-      .pid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2,
-      .did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_USB_PHY_V2,
       .mmio = usb_phy_mmios,
       .irq = usb_phy_irqs,
       .bti = usb_btis,
@@ -192,9 +189,6 @@ zx_status_t AddDwc2Composite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
 
   fpbus::Node dwc2_node({
       .name = "dwc2",
-      .vid = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC,
-      .pid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC,
-      .did = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_USB_DWC2,
       .mmio = dwc2_mmios,
       .irq = dwc2_irqs,
       .bti = dwc2_btis,

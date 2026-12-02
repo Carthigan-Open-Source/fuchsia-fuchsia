@@ -214,13 +214,10 @@ zx_status_t Astro::AudioInit() {
     };
 
     fpbus::Node tdm_dev;
-    tdm_dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-    tdm_dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2;
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_out_btis;
     tdm_dev.metadata() = tdm_metadata;
     tdm_dev.name() = "astro-pcm-dai-out";
-    tdm_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_DAI_OUT;
     tdm_dev.properties() = std::vector{
         fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,t931-audio-dai"),
     };
@@ -267,8 +264,6 @@ zx_status_t Astro::AudioInit() {
 
     fpbus::Node dev;
     dev.name() = "audio-codec-48";
-    dev.vid() = bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_VID_TI;
-    dev.did() = bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_DID_TAS2770;
     dev.properties() = std::vector{
         fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ti,tas2770"),
     };
@@ -347,9 +342,6 @@ zx_status_t Astro::AudioInit() {
 
     fpbus::Node tdm_dev;
     tdm_dev.name() = "astro-i2s-audio-out";
-    tdm_dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-    tdm_dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2;
-    tdm_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_TDM;
     tdm_dev.instance_id() = tdm_instance_id++;
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = tdm_btis;
@@ -413,13 +405,10 @@ zx_status_t Astro::AudioInit() {
         }},
     };
     fpbus::Node tdm_dev;
-    tdm_dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-    tdm_dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2;
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_in_btis;
     tdm_dev.metadata() = tdm_metadata;
     tdm_dev.name() = "astro-pcm-dai-in";
-    tdm_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_DAI_IN;
     tdm_dev.properties() = std::vector{
         fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,t931-audio-dai"),
     };
@@ -479,9 +468,6 @@ zx_status_t Astro::AudioInit() {
 
     fpbus::Node dev_in;
     dev_in.name() = "astro-audio-pdm-in";
-    dev_in.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-    dev_in.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2;
-    dev_in.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_PDM;
     dev_in.mmio() = pdm_mmios;
     dev_in.bti() = pdm_btis;
     dev_in.irq() = toddr_b_irqs;

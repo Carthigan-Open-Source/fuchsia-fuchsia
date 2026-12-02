@@ -110,9 +110,6 @@ zx::result<> AddFocaltechTouch(
   }
 
   fpbus::Node node({.name = "focaltech-touch-38",
-                    .vid = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC,
-                    .pid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC,
-                    .did = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_FOCALTOUCH,
                     .metadata =
                         std::vector<fpbus::Metadata>{
                             {{

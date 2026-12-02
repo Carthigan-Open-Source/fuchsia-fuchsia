@@ -101,9 +101,6 @@ zx_status_t Astro::ThermistorInit() {
 
   fpbus::Node thermistor;
   thermistor.name() = "thermistor";
-  thermistor.vid() = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE;
-  thermistor.pid() = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_ASTRO;
-  thermistor.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_THERMISTOR;
   thermistor.metadata() = therm_metadata;
   thermistor.properties() = std::vector{
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "google,astro-thermistor"),

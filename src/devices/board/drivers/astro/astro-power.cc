@@ -60,9 +60,6 @@ zx_status_t AddPowerImpl(fdf::WireSyncClient<fuchsia_hardware_platform_bus::Plat
 
   fpbus::Node node(
       {.name = "power-controller",
-       .vid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE,
-       .pid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_ASTRO,
-       .did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_POWER,
        .metadata =
            std::vector<fpbus::Metadata>{
                {{

@@ -6,7 +6,6 @@
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.ti.metadata/cpp/fidl.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <zircon/compiler.h>
@@ -78,9 +77,6 @@ zx::result<> PostInit::InitBacklight() {
 
   fpbus::Node backlight_dev;
   backlight_dev.name() = "backlight";
-  backlight_dev.vid() = PDEV_VID_TI;
-  backlight_dev.pid() = PDEV_PID_TI_LP8556;
-  backlight_dev.did() = PDEV_DID_TI_BACKLIGHT;
   backlight_dev.mmio() = backlight_mmios;
   backlight_dev.metadata() = backlight_metadata;
   backlight_dev.properties() = std::vector{

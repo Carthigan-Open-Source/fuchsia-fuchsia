@@ -7,7 +7,6 @@
 #include <lib/ddk/binding.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
@@ -85,9 +84,6 @@ const std::vector<fuchsia_driver_framework::NodeProperty2> kClkDosProperties = s
 static const fpbus::Node video_enc_dev = []() {
   fpbus::Node dev = {};
   dev.name() = "video-encoder-ffd00000";
-  dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_T931;
-  dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_VIDEO_ENC;
   dev.mmio() = sherlock_video_enc_mmios;
   dev.bti() = sherlock_video_enc_btis;
   dev.irq() = sherlock_video_enc_irqs;

@@ -126,9 +126,6 @@ zx_status_t Astro::RawNandInit() {
 
   fpbus::Node raw_nand_dev{{
       .name = "nand-ffe07800",
-      .vid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC,
-      .pid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC,
-      .did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_RAW_NAND,
       .mmio = raw_nand_mmios,
       .irq = raw_nand_irqs,
       .bti = raw_nand_btis,

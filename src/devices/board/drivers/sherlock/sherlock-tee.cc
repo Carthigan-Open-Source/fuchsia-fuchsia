@@ -9,7 +9,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/stdcompat/span.h>
@@ -98,9 +97,6 @@ zx_status_t Sherlock::TeeInit() {
 
   fpbus::Node node{{
       .name = "tee-5300000",
-      .vid = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC,
-      .pid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC,
-      .did = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_OPTEE,
       .mmio = sherlock_tee_mmios,
       .bti = sherlock_tee_btis,
       .smc = sherlock_tee_smcs,

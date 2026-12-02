@@ -50,9 +50,6 @@ zx_status_t TestBoard::GpioInit() {
 
   fpbus::Node gpio_dev{{
       .name = "gpio",
-      .vid = PDEV_VID_TEST,
-      .pid = PDEV_PID_PBUS_TEST,
-      .did = PDEV_DID_TEST_GPIO,
       .metadata = std::move(gpio_metadata),
       .properties = {{{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-gpio")}}},
   }};

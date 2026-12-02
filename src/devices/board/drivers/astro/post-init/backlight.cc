@@ -89,9 +89,6 @@ zx::result<> PostInit::InitBacklight() {
 
   fpbus::Node backlight_dev = {};
   backlight_dev.name() = backlight_name;
-  backlight_dev.vid() = bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_VID_TI;
-  backlight_dev.pid() = bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_PID_LP8556;
-  backlight_dev.did() = bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_DID_BACKLIGHT;
   backlight_dev.metadata() = backlight_metadata;
   backlight_dev.mmio() = backlight_mmios;
   backlight_dev.properties() = std::vector{

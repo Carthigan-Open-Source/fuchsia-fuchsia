@@ -35,9 +35,6 @@ static const std::vector<fpbus::Bti> astro_canvas_btis{
 static const fpbus::Node canvas_dev = []() {
   fpbus::Node dev = {};
   dev.name() = "canvas-ff638000";
-  dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  dev.pid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-  dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_CANVAS;
   dev.mmio() = astro_canvas_mmios;
   dev.bti() = astro_canvas_btis;
   dev.properties() = std::vector{

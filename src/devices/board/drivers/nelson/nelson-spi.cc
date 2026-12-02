@@ -173,9 +173,6 @@ zx_status_t Nelson::Spi0Init() {
 
   fpbus::Node spi_0_dev;
   spi_0_dev.name() = "spi-0";
-  spi_0_dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  spi_0_dev.pid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-  spi_0_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_SPI;
   spi_0_dev.instance_id() = 0;
   spi_0_dev.mmio() = spi_0_mmios;
   spi_0_dev.irq() = spi_0_irqs;
@@ -285,9 +282,6 @@ zx_status_t Nelson::Spi1Init() {
 
   fpbus::Node spi_1_dev;
   spi_1_dev.name() = "spi-1";
-  spi_1_dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  spi_1_dev.pid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-  spi_1_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_SPI;
   spi_1_dev.instance_id() = 1;
   spi_1_dev.mmio() = spi_1_mmios;
   spi_1_dev.irq() = spi_1_irqs;

@@ -9,7 +9,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 
 #include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
@@ -145,9 +144,6 @@ zx_status_t Nelson::RegistersInit() {
 
   fpbus::Node registers_dev;
   registers_dev.name() = "registers";
-  registers_dev.vid() = PDEV_VID_GENERIC;
-  registers_dev.pid() = PDEV_PID_GENERIC;
-  registers_dev.did() = PDEV_DID_REGISTERS;
   registers_dev.mmio() = registers_mmios;
   registers_dev.metadata() = registers_metadata;
   registers_dev.properties() = std::vector{

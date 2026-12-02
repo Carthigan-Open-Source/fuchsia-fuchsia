@@ -137,9 +137,6 @@ zx_status_t Sherlock::SpiInit() {
 
   fpbus::Node spi_dev;
   spi_dev.name() = "spi-13000";
-  spi_dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  spi_dev.pid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-  spi_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_SPI;
   spi_dev.mmio() = spi_mmios;
   spi_dev.irq() = spi_irqs;
   spi_dev.metadata() = std::move(spi_metadata);

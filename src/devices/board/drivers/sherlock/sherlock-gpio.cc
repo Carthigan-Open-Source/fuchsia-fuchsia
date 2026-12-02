@@ -7,7 +7,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <sdk/lib/driver/component/cpp/composite_node_spec.h>
@@ -228,9 +227,6 @@ zx_status_t CreateGpioCPlatformDevice(
 
   fpbus::Node gpio_c_dev{{
       .name = "gpio-controller-c-ff634400",
-      .vid = PDEV_VID_AMLOGIC,
-      .pid = PDEV_PID_AMLOGIC_T931,
-      .did = PDEV_DID_AMLOGIC_GPIO,
       .instance_id = 1,
       .mmio = kGpioMmios,
       .metadata = std::move(gpio_c_metadata),
@@ -291,9 +287,6 @@ zx_status_t CreateTestGpioPlatformDevice(
 
   fpbus::Node gpio_test_dev{{
       .name = "sherlock-gpio-test",
-      .vid = PDEV_VID_GENERIC,
-      .pid = PDEV_PID_GENERIC,
-      .did = PDEV_DID_GPIO_TEST,
       .metadata = std::move(gpio_metadata),
   }};
 
@@ -341,9 +334,6 @@ zx_status_t Sherlock::CreateGpioPlatformDevice() {
 
   fpbus::Node gpio_dev{{
       .name = "gpio-controller-ff634400",
-      .vid = PDEV_VID_AMLOGIC,
-      .pid = PDEV_PID_AMLOGIC_T931,
-      .did = PDEV_DID_AMLOGIC_GPIO,
       .instance_id = 0,
       .mmio = kGpioMmios,
       .irq = kGpioIrqs,

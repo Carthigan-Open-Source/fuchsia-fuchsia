@@ -90,9 +90,6 @@ zx_status_t Astro::TeeInit() {
 
   fpbus::Node node{{
       .name = "tee-5300000",
-      .vid = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC,
-      .pid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC,
-      .did = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_OPTEE,
       .mmio = astro_tee_mmios,
       .bti = astro_tee_btis,
       .smc = astro_tee_smcs,

@@ -9,7 +9,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
@@ -258,9 +257,6 @@ zx::result<> CreateThermalPllNode(
 
   const fpbus::Node node{{
       .name = "temperature-sensor-ff634800",
-      .vid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC,
-      .pid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_T931,
-      .did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_THERMAL_PLL,
       .mmio = thermal_mmios_pll,
       .irq = thermal_irqs_pll,
       .metadata = std::move(metadata),
@@ -355,9 +351,6 @@ zx::result<> CreateThermalDdrNode(
 
   fpbus::Node node{{
       .name = "temperature-sensor-ff634c00",
-      .vid = PDEV_VID_AMLOGIC,
-      .pid = PDEV_PID_AMLOGIC_T931,
-      .did = PDEV_DID_AMLOGIC_THERMAL_DDR,
       .mmio = thermal_mmios_ddr,
       .irq = thermal_irqs_ddr,
       .metadata = std::move(metadata),

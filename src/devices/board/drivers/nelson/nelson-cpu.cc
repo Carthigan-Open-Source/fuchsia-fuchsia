@@ -6,7 +6,6 @@
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
-#include <lib/ddk/platform-defs.h>
 
 #include "nelson.h"
 
@@ -16,9 +15,6 @@ namespace fpbus = fuchsia_hardware_platform_bus;
 static const fpbus::Node cpu_dev = []() {
   fpbus::Node dev = {};
   dev.name() = "nelson-cpu";
-  dev.vid() = PDEV_VID_AMLOGIC;
-  dev.pid() = PDEV_PID_AMLOGIC_S905D3;
-  dev.did() = PDEV_DID_AMLOGIC_CPU;
   return dev;
 }();
 

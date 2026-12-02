@@ -10,7 +10,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/fit/defer.h>
@@ -129,9 +128,6 @@ zx_status_t AddUsbPhyComposite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
 
   fpbus::Node usb_phy_dev{{
       .name = "usb-phy-ffe09000",
-      .vid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC,
-      .pid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_T931,
-      .did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_USB_PHY_V2,
       .mmio = usb_phy_mmios,
       .irq = usb_phy_irqs,
       .bti = usb_btis,
@@ -195,9 +191,6 @@ zx_status_t AddDwc2Composite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
 
   fpbus::Node dwc2_dev = {};
   dwc2_dev.name() = "usb-ff400000";
-  dwc2_dev.vid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC;
-  dwc2_dev.pid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-  dwc2_dev.did() = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_USB_DWC2;
   dwc2_dev.mmio() = dwc2_mmios;
   dwc2_dev.irq() = dwc2_irqs;
   dwc2_dev.bti() = dwc2_btis;

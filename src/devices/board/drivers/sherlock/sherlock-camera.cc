@@ -7,7 +7,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
@@ -57,9 +56,6 @@ static const fpbus::Node ge2d_dev = []() {
   // GE2D
   fpbus::Node dev = {};
   dev.name() = "ge2d";
-  dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_T931;
-  dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_GE2D;
   dev.mmio() = ge2d_mmios;
   dev.bti() = ge2d_btis;
   dev.irq() = ge2d_irqs;
@@ -99,9 +95,6 @@ static const fpbus::Node gdc_dev = []() {
   // GDC
   fpbus::Node dev = {};
   dev.name() = "gdc";
-  dev.vid() = bind_fuchsia_arm_platform::BIND_PLATFORM_DEV_VID_ARM;
-  dev.pid() = bind_fuchsia_arm_platform::BIND_PLATFORM_DEV_PID_GDC;
-  dev.did() = bind_fuchsia_arm_platform::BIND_PLATFORM_DEV_DID_MALI_IV010;
   dev.mmio() = gdc_mmios;
   dev.bti() = gdc_btis;
   dev.irq() = gdc_irqs;
@@ -149,9 +142,6 @@ static const fpbus::Node isp_dev = []() {
   // ISP
   fpbus::Node dev = {};
   dev.name() = "isp";
-  dev.vid() = PDEV_VID_ARM;
-  dev.pid() = PDEV_PID_ARM_ISP;
-  dev.did() = PDEV_DID_ARM_MALI_IV009;
   dev.mmio() = isp_mmios;
   dev.bti() = isp_btis;
   dev.irq() = isp_irqs;
@@ -203,9 +193,6 @@ static const fpbus::Node mipi_dev = []() {
   // MIPI CSI PHY ADAPTER
   fpbus::Node dev = {};
   dev.name() = "mipi-csi-ff650000";
-  dev.vid() = PDEV_VID_AMLOGIC;
-  dev.pid() = PDEV_PID_AMLOGIC_T931;
-  dev.did() = PDEV_DID_AMLOGIC_MIPI_CSI;
   dev.mmio() = mipi_mmios;
   dev.bti() = mipi_btis;
   dev.irq() = mipi_irqs;
@@ -219,9 +206,6 @@ static const fpbus::Node mipi_dev = []() {
 static const fpbus::Node sensor_dev_sherlock = []() {
   fpbus::Node dev = {};
   dev.name() = "imx227-sensor";
-  dev.vid() = bind_fuchsia_sony_platform::BIND_PLATFORM_DEV_VID_SONY;
-  dev.pid() = bind_fuchsia_sony_platform::BIND_PLATFORM_DEV_PID_IMX227;
-  dev.did() = bind_fuchsia_sony_platform::BIND_PLATFORM_DEV_DID_CAMERA_SENSOR;
   dev.properties() = std::vector{
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "sony,imx227"),
   };

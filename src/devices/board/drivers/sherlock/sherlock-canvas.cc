@@ -6,7 +6,6 @@
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
-#include <lib/ddk/platform-defs.h>
 #include <limits.h>
 
 #include <bind/fuchsia/cpp/bind.h>
@@ -36,9 +35,6 @@ static const std::vector<fpbus::Bti> sherlock_canvas_btis{
 static const fpbus::Node canvas_dev = []() {
   fpbus::Node dev = {};
   dev.name() = "canvas-ff638000";
-  dev.vid() = PDEV_VID_AMLOGIC;
-  dev.pid() = PDEV_PID_GENERIC;
-  dev.did() = PDEV_DID_AMLOGIC_CANVAS;
   dev.mmio() = sherlock_canvas_mmios;
   dev.bti() = sherlock_canvas_btis;
   dev.properties() = std::vector{

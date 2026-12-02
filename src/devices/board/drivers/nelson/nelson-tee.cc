@@ -9,7 +9,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <zircon/syscalls/smc.h>
@@ -100,9 +99,6 @@ zx_status_t Nelson::TeeInit() {
 
   fpbus::Node node{{
       .name = "tee",
-      .vid = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC,
-      .pid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC,
-      .did = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_OPTEE,
       .mmio = nelson_tee_mmios,
       .bti = nelson_tee_btis,
       .smc = nelson_tee_smcs,

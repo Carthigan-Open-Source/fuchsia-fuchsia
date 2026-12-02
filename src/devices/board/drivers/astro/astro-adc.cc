@@ -49,9 +49,6 @@ static const fidl_metadata::adc::Channel kAdcChannels[] = {
 zx::result<> Astro::AdcInit() {
   fuchsia_hardware_platform_bus::Node node;
   node.name() = "adc-9000";
-  node.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  node.pid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-  node.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_ADC;
   node.mmio() = saradc_mmios;
   node.irq() = saradc_irqs;
   node.properties() = std::vector{

@@ -108,9 +108,6 @@ zx_status_t CreateTestGpioPlatformDevice(
 
   const fpbus::Node kTestGpioDev{{
       .name = "nelson-gpio-test",
-      .vid = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC,
-      .pid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC,
-      .did = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_GPIO_TEST,
       .metadata = std::move(gpio_metadata),
   }};
 
@@ -189,9 +186,6 @@ zx_status_t Astro::CreateGpioPlatformDevice() {
 
   fpbus::Node gpio_dev{{
       .name = "gpio-controller-ff634400",
-      .vid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC,
-      .pid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2,
-      .did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_GPIO,
       .mmio = kGpioMmios,
       .irq = kGpioIrqs,
       .metadata = std::move(gpio_metadata),

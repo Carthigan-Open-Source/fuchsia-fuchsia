@@ -7,7 +7,6 @@
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/ddk/binding.h>
 #include <lib/ddk/debug.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <zircon/syscalls/smc.h>
@@ -80,9 +79,6 @@ zx_status_t Nelson::MaliInit() {
   {
     fpbus::Node aml_gpu_dev;
     aml_gpu_dev.name() = "aml_gpu";
-    aml_gpu_dev.vid() = PDEV_VID_AMLOGIC;
-    aml_gpu_dev.pid() = PDEV_PID_AMLOGIC_S905D3;
-    aml_gpu_dev.did() = PDEV_DID_AMLOGIC_MALI_INIT;
     aml_gpu_dev.mmio() = aml_gpu_mmios;
     aml_gpu_dev.smc() = nelson_aml_gpu_smcs;
     aml_gpu_dev.properties() = std::vector{
@@ -159,9 +155,6 @@ zx_status_t Nelson::MaliInit() {
   {
     fpbus::Node mali_dev;
     mali_dev.name() = "mali-composite";
-    mali_dev.vid() = PDEV_VID_ARM;
-    mali_dev.pid() = PDEV_PID_GENERIC;
-    mali_dev.did() = PDEV_DID_ARM_MAGMA_MALI;
     mali_dev.mmio() = mali_mmios;
     mali_dev.irq() = mali_irqs;
     mali_dev.bti() = mali_btis;

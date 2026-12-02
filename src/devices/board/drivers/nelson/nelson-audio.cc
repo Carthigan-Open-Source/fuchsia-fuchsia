@@ -229,9 +229,6 @@ zx_status_t Nelson::AudioInit() {
 
   fpbus::Node controller_out;
   controller_out.name() = "nelson-audio-i2s-out";
-  controller_out.vid() = PDEV_VID_AMLOGIC;
-  controller_out.pid() = PDEV_PID_AMLOGIC_S905D3;
-  controller_out.did() = PDEV_DID_AMLOGIC_TDM;
   controller_out.mmio() = audio_mmios;
   controller_out.bti() = btis_out;
   controller_out.irq() = frddr_b_irqs;
@@ -372,9 +369,6 @@ zx_status_t Nelson::AudioInit() {
 
     fpbus::Node tdm_dev;
     tdm_dev.name() = "nelson-pcm-dai-out";
-    tdm_dev.vid() = PDEV_VID_AMLOGIC;
-    tdm_dev.pid() = PDEV_PID_AMLOGIC_S905D3;
-    tdm_dev.did() = PDEV_DID_AMLOGIC_DAI_OUT;
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_out_btis;
     tdm_dev.metadata() = tdm_metadata;
@@ -441,9 +435,6 @@ zx_status_t Nelson::AudioInit() {
     };
     fpbus::Node tdm_dev;
     tdm_dev.name() = "nelson-pcm-dai-in";
-    tdm_dev.vid() = PDEV_VID_AMLOGIC;
-    tdm_dev.pid() = PDEV_PID_AMLOGIC_S905D3;
-    tdm_dev.did() = PDEV_DID_AMLOGIC_DAI_IN;
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_in_btis;
     tdm_dev.metadata() = tdm_metadata;
@@ -490,9 +481,6 @@ zx_status_t Nelson::AudioInit() {
 
     fpbus::Node dev_in;
     dev_in.name() = "nelson-audio-pdm-in";
-    dev_in.vid() = PDEV_VID_AMLOGIC;
-    dev_in.pid() = PDEV_PID_AMLOGIC_S905D3;
-    dev_in.did() = PDEV_DID_AMLOGIC_PDM;
     dev_in.mmio() = pdm_mmios;
     dev_in.bti() = btis_in;
     dev_in.irq() = toddr_b_irqs;

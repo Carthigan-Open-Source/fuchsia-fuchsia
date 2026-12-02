@@ -10,7 +10,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
@@ -88,9 +87,6 @@ zx_status_t Sherlock::ButtonsInit() {
   fdf::Arena buttons_arena('BTTN');
 
   fpbus::Node dev({.name = "gpio-buttons",
-                   .vid = PDEV_VID_GENERIC,
-                   .pid = PDEV_PID_GENERIC,
-                   .did = PDEV_DID_BUTTONS,
                    .metadata = std::vector<fpbus::Metadata>{{{
                        .id = fuchsia_buttons::GpioButtonsMetadata::kSerializableName,
                        .data = std::move(persisted_metadata.value()),

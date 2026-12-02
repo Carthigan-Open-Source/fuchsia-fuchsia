@@ -119,9 +119,6 @@ zx::result<> PostInit::InitDisplay() {
   const fpbus::Node display_dev = [&]() {
     fpbus::Node dev = {};
     dev.name() = display_name;
-    dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-    dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2;
-    dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_DISPLAY;
     dev.metadata() = display_panel_metadata;
     dev.mmio() = display_mmios;
     dev.irq() = display_irqs;

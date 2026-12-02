@@ -8,7 +8,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <sdk/lib/driver/component/cpp/composite_node_spec.h>
@@ -125,9 +124,6 @@ zx_status_t CreateGpioHPlatformDevice(
 
   fpbus::Node gpio_h_dev{{
       .name = "gpio-h",
-      .vid = PDEV_VID_AMLOGIC,
-      .pid = PDEV_PID_AMLOGIC_S905D3,
-      .did = PDEV_DID_AMLOGIC_GPIO,
       .instance_id = 1,
       .mmio = kGpioMmios,
       .metadata = std::move(gpio_h_metadata),
@@ -185,9 +181,6 @@ zx_status_t CreateGpioCPlatformDevice(
 
   fpbus::Node gpio_c_dev{{
       .name = "gpio-c",
-      .vid = PDEV_VID_AMLOGIC,
-      .pid = PDEV_PID_AMLOGIC_S905D3,
-      .did = PDEV_DID_AMLOGIC_GPIO,
       .instance_id = 2,
       .mmio = kGpioMmios,
       .metadata = std::move(gpio_c_metadata),
@@ -246,9 +239,6 @@ zx_status_t CreateTestGpioPlatformDevice(
 
   const fpbus::Node kTestGpioDev{{
       .name = "nelson-gpio-test",
-      .vid = PDEV_VID_GENERIC,
-      .pid = PDEV_PID_GENERIC,
-      .did = PDEV_DID_GPIO_TEST,
       .metadata = std::move(gpio_metadata),
   }};
 
@@ -387,9 +377,6 @@ zx_status_t Nelson::CreateGpioPlatformDevice() {
   };
 
   fpbus::Node gpio_dev{{.name = "gpio",
-                        .vid = PDEV_VID_AMLOGIC,
-                        .pid = PDEV_PID_AMLOGIC_S905D3,
-                        .did = PDEV_DID_AMLOGIC_GPIO,
                         .mmio = kGpioMmios,
                         .irq = kGpioIrqs,
                         .metadata = std::move(gpio_metadata),

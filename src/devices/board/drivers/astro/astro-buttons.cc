@@ -90,9 +90,6 @@ zx_status_t Astro::ButtonsInit() {
   fdf::Arena buttons_arena('BTTN');
 
   fpbus::Node dev({.name = "gpio-buttons",
-                   .vid = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC,
-                   .pid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC,
-                   .did = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_BUTTONS,
                    .metadata =
                        std::vector<fpbus::Metadata>{
                            {{

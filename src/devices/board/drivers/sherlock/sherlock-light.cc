@@ -10,7 +10,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <zircon/compiler.h>
@@ -49,9 +48,6 @@ zx_status_t Sherlock::LightInit() {
 
   const fpbus::Node tcs3400_light_node({
       .name = "tcs3400-light-39",
-      .vid = PDEV_VID_GENERIC,
-      .pid = PDEV_PID_GENERIC,
-      .did = PDEV_DID_TCS3400_LIGHT,
       .metadata =
           std::vector<fpbus::Metadata>{
               {{
@@ -145,9 +141,6 @@ zx_status_t Sherlock::LightInit() {
 
   fpbus::Node light_node;
   light_node.name() = "aml-light";
-  light_node.vid() = PDEV_VID_AMLOGIC;
-  light_node.pid() = PDEV_PID_GENERIC;
-  light_node.did() = PDEV_DID_GPIO_LIGHT;
   light_node.metadata() = {
       {{
           .id = fuchsia_hardware_light::Metadata::kSerializableName,

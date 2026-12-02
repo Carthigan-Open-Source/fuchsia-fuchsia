@@ -7,7 +7,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/thermal/metadata.h>
@@ -71,8 +70,6 @@ zx_status_t Sherlock::ThermistorInit() {
 
   fpbus::Node thermistor;
   thermistor.name() = "thermistor";
-  thermistor.vid() = PDEV_VID_GOOGLE;
-  thermistor.did() = PDEV_DID_AMLOGIC_THERMISTOR;
 
   thermal::NtcChannel ntc_channels[] = {
       {.adc_channel = SHERLOCK_THERMISTOR_BASE,
@@ -104,7 +101,6 @@ zx_status_t Sherlock::ThermistorInit() {
       }},
   };
 
-  thermistor.pid() = PDEV_PID_SHERLOCK;
   thermistor.metadata() = std::move(therm_metadata);
   thermistor.properties() = std::vector{
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "google,sherlock-thermistor"),

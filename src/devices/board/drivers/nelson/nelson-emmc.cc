@@ -9,7 +9,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/mmio/cpp/mmio.h>
@@ -128,9 +127,6 @@ zx_status_t Nelson::EmmcInit() {
   static const fpbus::Node emmc_dev = []() {
     fpbus::Node dev = {};
     dev.name() = "nelson-emmc";
-    dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-    dev.pid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-    dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_SDMMC_C;
     dev.mmio() = emmc_mmios;
     dev.irq() = emmc_irqs;
     dev.bti() = emmc_btis;

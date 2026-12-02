@@ -107,9 +107,6 @@ zx_status_t Astro::RegistersInit() {
 
   fpbus::Node registers_dev;
   registers_dev.name() = "register-controller-1000";
-  registers_dev.vid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC;
-  registers_dev.pid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-  registers_dev.did() = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_REGISTERS;
   registers_dev.mmio() = registers_mmios;
   registers_dev.metadata() = registers_metadata;
   registers_dev.properties() = std::vector{

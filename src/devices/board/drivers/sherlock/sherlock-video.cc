@@ -7,7 +7,6 @@
 #include <lib/ddk/binding.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <zircon/syscalls/smc.h>
@@ -101,9 +100,6 @@ static const std::vector<fpbus::Smc> sherlock_video_smcs{
 static const fpbus::Node video_dev = []() {
   fpbus::Node dev = {};
   dev.name() = "video-decoder-ffd00000";
-  dev.vid() = PDEV_VID_AMLOGIC;
-  dev.pid() = PDEV_PID_AMLOGIC_T931;
-  dev.did() = PDEV_DID_AMLOGIC_VIDEO;
   dev.mmio() = sherlock_video_mmios;
   dev.bti() = sherlock_video_btis;
   dev.irq() = sherlock_video_irqs;

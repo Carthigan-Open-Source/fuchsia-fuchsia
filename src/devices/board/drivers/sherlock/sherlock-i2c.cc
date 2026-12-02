@@ -8,7 +8,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
@@ -143,9 +142,6 @@ zx_status_t AddI2cBus(const I2cBus& bus,
 
   fpbus::Node dev;
   dev.name() = bus.name;
-  dev.vid() = PDEV_VID_AMLOGIC;
-  dev.pid() = PDEV_PID_GENERIC;
-  dev.did() = PDEV_DID_AMLOGIC_I2C;
   dev.mmio() = mmios;
   dev.irq() = irqs;
   dev.metadata() = std::move(metadata);

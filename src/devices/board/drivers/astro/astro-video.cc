@@ -104,9 +104,6 @@ static const std::vector<fpbus::Smc> astro_video_smcs{
 static const fpbus::Node video_dev = []() {
   fpbus::Node dev = {};
   dev.name() = "video-decoder-ffd00000";
-  dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2;
-  dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_VIDEO;
   dev.mmio() = astro_video_mmios;
   dev.bti() = astro_video_btis;
   dev.irq() = astro_video_irqs;

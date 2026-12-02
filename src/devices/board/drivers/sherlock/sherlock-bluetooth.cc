@@ -116,9 +116,6 @@ zx_status_t Sherlock::BluetoothInit() {
   const fpbus::Node bt_uart_dev = [&]() {
     fpbus::Node dev = {};
     dev.name() = "bt-uart-ffd24000";
-    dev.vid() = PDEV_VID_AMLOGIC;
-    dev.pid() = PDEV_PID_GENERIC;
-    dev.did() = PDEV_DID_AMLOGIC_UART;
     dev.mmio() = bt_uart_mmios;
     dev.irq() = bt_uart_irqs;
     dev.metadata() = bt_uart_metadata;

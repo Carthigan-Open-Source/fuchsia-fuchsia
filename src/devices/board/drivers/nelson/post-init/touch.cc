@@ -6,7 +6,6 @@
 #include <fidl/fuchsia.hardware.platform.bus/cpp/driver/fidl.h>
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/incoming/cpp/namespace.h>
@@ -101,8 +100,6 @@ zx::result<> PostInit::InitTouch(const fdf::Namespace& incoming) {
 
   fpbus::Node touch_dev;
   touch_dev.name() = "goodix-gt6853-touch";
-  touch_dev.vid() = PDEV_VID_GOODIX;
-  touch_dev.did() = PDEV_DID_GOODIX_GT6853;
   touch_dev.metadata() = display_panel_metadata;
   touch_dev.properties() = std::vector{
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "goodix,gt6853"),

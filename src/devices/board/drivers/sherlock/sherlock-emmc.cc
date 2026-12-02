@@ -9,7 +9,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/mmio/cpp/mmio.h>
@@ -139,9 +138,6 @@ zx_status_t Sherlock::EmmcInit() {
 
   fpbus::Node emmc_dev;
   emmc_dev.name() = "mmc-ffe07000";
-  emmc_dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  emmc_dev.pid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-  emmc_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_SDMMC_C;
   emmc_dev.mmio() = emmc_mmios;
   emmc_dev.irq() = emmc_irqs;
   emmc_dev.bti() = emmc_btis;

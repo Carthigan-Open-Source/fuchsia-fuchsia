@@ -54,9 +54,6 @@ static const std::vector<fpbus::Irq> nna_irqs{
 static const fpbus::Node nna_dev = []() {
   fpbus::Node dev = {};
   dev.name() = "aml-nna";
-  dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-  dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D3;
-  dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_NNA;
   dev.mmio() = nna_mmios;
   dev.bti() = nna_btis;
   dev.irq() = nna_irqs;

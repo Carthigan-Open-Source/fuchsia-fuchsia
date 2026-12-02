@@ -114,9 +114,6 @@ zx_status_t Astro::BluetoothInit() {
   const fpbus::Node bt_uart_dev = [&]() {
     fpbus::Node dev = {};
     dev.name() = "bt-uart-ffd24000";
-    dev.vid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC;
-    dev.pid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-    dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_UART;
     dev.mmio() = bt_uart_mmios;
     dev.irq() = bt_uart_irqs;
     dev.metadata() = bt_uart_metadata;

@@ -7,7 +7,6 @@
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
-#include <lib/ddk/platform-defs.h>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <sdk/lib/driver/component/cpp/composite_node_spec.h>
@@ -91,9 +90,6 @@ zx_status_t Nelson::ClkInit() {
   const fpbus::Node clk_dev = [&clock_metadata]() {
     fpbus::Node dev = {};
     dev.name() = "nelson-clk";
-    dev.vid() = PDEV_VID_AMLOGIC;
-    dev.pid() = PDEV_PID_AMLOGIC_S905D3;
-    dev.did() = PDEV_DID_AMLOGIC_SM1_CLK;
     dev.mmio() = clk_mmios;
     dev.metadata() = clock_metadata;
     dev.properties() = std::vector{

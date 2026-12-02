@@ -97,9 +97,6 @@ zx_status_t Astro::CpuInit() {
 
   const fpbus::Node node({
       .name = "cpu-controller-0",
-      .vid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE,
-      .pid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_ASTRO,
-      .did = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_DID_GOOGLE_AMLOGIC_CPU,
       .mmio = cpu_mmios,
       .metadata = std::vector<fpbus::Metadata>{{{
           .id = fuchsia_hardware_amlogic_metadata::CpuMetadata::kSerializableName,

@@ -51,9 +51,6 @@ const std::vector<fpbus::Metadata> cpu_metadata{
 const fpbus::Node cpu_dev = []() {
   fpbus::Node result = {};
   result.name() = "cpu-controller-0";
-  result.vid() = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE;
-  result.pid() = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_SHERLOCK;
-  result.did() = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_DID_GOOGLE_AMLOGIC_CPU;
   result.metadata() = cpu_metadata;
   result.mmio() = cpu_mmios;
   result.properties() = std::vector{

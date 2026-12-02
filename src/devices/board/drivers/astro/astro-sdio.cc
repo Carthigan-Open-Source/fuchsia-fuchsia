@@ -208,9 +208,6 @@ zx::result<> AddWifiNode(fdf::WireSyncClient<fpbus::PlatformBus>& pbus) {
 
   fpbus::Node node{{
       .name = "wifi-1",
-      .vid = bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_VID_BROADCOM,
-      .pid = bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_PID_BCM43458,
-      .did = bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_DID_WIFI,
       .metadata = std::move(metadata),
       .boot_metadata = wifi_boot_metadata,
       .properties =
@@ -289,9 +286,6 @@ zx::result<> AddSdEmmcNode(fdf::WireSyncClient<fuchsia_hardware_platform_bus::Pl
 
   fpbus::Node node{{
       .name = "mmc-ffe05000",
-      .vid = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC,
-      .pid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC,
-      .did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_SDMMC_B,
       .mmio = sd_emmc_mmios,
       .irq = sd_emmc_irqs,
       .bti = sd_emmc_btis,

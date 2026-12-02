@@ -6,7 +6,6 @@
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
@@ -38,9 +37,6 @@ static const std::vector<fpbus::Irq> sherlock_ram_ctl_irqs{
 static const fpbus::Node ramctl_dev = []() {
   fpbus::Node dev = {};
   dev.name() = "ram-controller-ff638000";
-  dev.vid() = PDEV_VID_AMLOGIC;
-  dev.pid() = PDEV_PID_AMLOGIC_T931;
-  dev.did() = PDEV_DID_AMLOGIC_RAM_CTL;
   dev.mmio() = sherlock_ram_ctl_mmios;
   dev.irq() = sherlock_ram_ctl_irqs;
   dev.properties() = std::vector{
