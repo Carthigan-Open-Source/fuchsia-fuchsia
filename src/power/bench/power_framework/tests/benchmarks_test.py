@@ -29,7 +29,7 @@ class PowerBenchmarksTest(fuchsia_base_test.FuchsiaBaseTest):
             buffer_size=36,
             download=True,
             directory=host_output_path,
-            trace_file="trace.fxt",
+            trace_file="trace.fxt.zst",
         ):
             self.dut.ffx.run_test_component(
                 "fuchsia-pkg://fuchsia.com/power-framework-bench-integration-tests#meta/integration.cm",
@@ -46,9 +46,18 @@ class PowerBenchmarksTest(fuchsia_base_test.FuchsiaBaseTest):
                 capture_output=False,
             )
 
-        json_trace_file: str = trace_importing.convert_trace_file_to_json(
-            os.path.join(host_output_path, "trace.fxt")
+        # trace2json only reads uncompressed FXT.
+        # TODO(https://fxbug.dev/587470364): Read the compressed trace directly.
+        fxt_path = os.path.join(host_output_path, "trace.fxt")
+        trace_importing.decompress_trace_file(
+            os.path.join(host_output_path, "trace.fxt.zst"), fxt_path
         )
+        try:
+            json_trace_file: str = trace_importing.convert_trace_file_to_json(
+                fxt_path
+            )
+        finally:
+            os.remove(fxt_path)
         _LOGGER.info("Json Trace file name: %s", json_trace_file)
 
 

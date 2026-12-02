@@ -15,6 +15,14 @@ from trace_processing import trace_importing
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def _is_zstd(path: str) -> bool:
+    with open(path, "rb") as f:
+        return f.read(4) == _ZSTD_MAGIC
+
+
 class TracingAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
     """Tracing affordance tests"""
 
@@ -109,7 +117,7 @@ class TracingAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
         await self.dut.tracing.stop()
 
         # Terminate the tracing session.
-        with tempfile.NamedTemporaryFile(suffix=".fxt") as trace_fxt:
+        with tempfile.NamedTemporaryFile(suffix=".fxt.zst") as trace_fxt:
             res = await self.dut.tracing.terminate_and_download(
                 directory=os.path.dirname(trace_fxt.name),
                 trace_file=os.path.basename(trace_fxt.name),
@@ -121,6 +129,7 @@ class TracingAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
             asserts.assert_true(
                 os.path.exists(trace_fxt.name), msg="trace failed"
             )
+            asserts.assert_true(_is_zstd(res), msg="trace not compressed")
 
             # Verify that the trace is valid and non-empty using trace_processing model
             model = trace_importing.create_model_from_trace_file_path(
@@ -155,7 +164,7 @@ class TracingAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
         """This test case tests the `tracing.trace_session()` context manager
         and asserts that the trace was downloaded successfully.
         """
-        with tempfile.NamedTemporaryFile(suffix=".fxt") as trace_fxt:
+        with tempfile.NamedTemporaryFile(suffix=".fxt.zst") as trace_fxt:
             async with self.dut.tracing.trace_session(
                 download=True,
                 directory=os.path.dirname(trace_fxt.name),
@@ -179,6 +188,9 @@ class TracingAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
             )
             asserts.assert_true(
                 os.path.exists(trace_fxt.name), msg="trace failed"
+            )
+            asserts.assert_true(
+                _is_zstd(trace_fxt.name), msg="trace not compressed"
             )
 
     async def test_multi_tracing_session(self) -> None:

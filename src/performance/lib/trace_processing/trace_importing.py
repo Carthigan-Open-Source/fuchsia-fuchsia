@@ -275,6 +275,28 @@ def time_convert_trace_file_to_json(
     )
 
 
+# TODO(https://fxbug.dev/587470364): Remove once the remaining callers stop
+# needing uncompressed traces, e.g. by moving off trace2json.
+def decompress_trace_file(
+    trace_path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
+) -> None:
+    """Decompresses a zstd-compressed trace file, e.g. a `.fxt.zst`.
+
+    Args:
+      trace_path: Path of the compressed trace file.
+      output_path: Path to write the decompressed trace to.
+
+    Raises:
+      subprocess.CalledProcessError: The zstd process returned an error.
+    """
+    with as_file(files(data).joinpath("zstd")) as zstd:
+        zstd.chmod(zstd.stat().st_mode | stat.S_IEXEC)
+        subprocess.check_call(
+            (zstd, "-d", "-q", "-f", trace_path, "-o", output_path)
+        )
+
+
 def convert_trace_file_to_json_rusage(
     trace_path: str | os.PathLike[str],
     trace2json_path: str | os.PathLike[str] | None = None,

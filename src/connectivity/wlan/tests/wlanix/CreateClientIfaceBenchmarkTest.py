@@ -36,7 +36,7 @@ class CreateClientIfaceBenchmarkTest(
     async def setup_test(self) -> None:
         await super().setup_test()
         await self.chip.destroy_all_sta_ifaces()
-        self.trace_file = "benchmark.fxt"
+        self.trace_file = "benchmark.fxt.zst"
         self.trace_path = os.path.join(self.log_path, self.trace_file)
 
     async def teardown_test(self) -> None:

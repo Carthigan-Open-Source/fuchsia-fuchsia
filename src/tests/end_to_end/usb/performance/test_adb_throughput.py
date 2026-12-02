@@ -105,7 +105,7 @@ class AdbThroughputTest(fuchsia_base_test.FuchsiaBaseTest):
         metric_suite: str,
     ) -> None:
         """Executes ADB transfer command with tracing, extracts metrics, and publishes results."""
-        trace_file = f"{metric_suite}_trace.fxt"
+        trace_file = f"{metric_suite}_trace.fxt.zst"
         trace_path = os.path.join(self.test_case_path, trace_file)
 
         output: str | None = None

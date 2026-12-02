@@ -124,7 +124,7 @@ async def stop_trace(
         await tracing.stop()
     return await tracing.terminate_and_download(
         directory=str(trace_output_dir),
-        trace_file="odpm_trace.fxt",
+        trace_file="odpm_trace.fxt.zst",
     )
 
 
@@ -228,7 +228,7 @@ async def stop_trace_and_save_metrics(
             rail=rail,
         )
     finally:
-        # The temporary "odpm_trace.fxt" file is created uniquely by stop_trace()
+        # The temporary "odpm_trace.fxt.zst" file is created uniquely by stop_trace()
         # specifically for ODPM power calculation. Delete it after metrics
         # processing to save disk space on infra test bots.
         if not save_raw_trace and os.path.exists(trace_path):

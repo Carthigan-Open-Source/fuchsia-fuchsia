@@ -5,6 +5,8 @@
 """Unit tests for trace_importing.py."""
 import os
 import pathlib
+import subprocess
+import tempfile
 import unittest
 from typing import Any
 
@@ -106,6 +108,41 @@ class TraceImportingTest(unittest.TestCase):
             trace_file, split=False
         )
         self.assertIn("Maximum resident set size (kbytes):", output)
+
+    def test_decompress_trace_file(self) -> None:
+        """Tests decompressing a zstd-compressed trace."""
+        trace_file = self._runtime_deps_path / "model.fxt"
+        temp_dir = pathlib.Path(
+            self.enterContext(tempfile.TemporaryDirectory())
+        )
+        zst_path = temp_dir / "trace.fxt.zst"
+        subprocess.run(
+            (
+                test_utils.runtime_dep_path("zstd"),
+                "-q",
+                "-o",
+                zst_path,
+                trace_file,
+            ),
+            check=True,
+        )
+        fxt_path = temp_dir / "trace.fxt"
+
+        trace_importing.decompress_trace_file(zst_path, fxt_path)
+
+        self.assertEqual(fxt_path.read_bytes(), trace_file.read_bytes())
+
+    def test_decompress_uncompressed_trace_file(self) -> None:
+        """Tests decompressing a trace that isn't zstd-compressed raises."""
+        trace_file = self._runtime_deps_path / "model.fxt"
+        temp_dir = pathlib.Path(
+            self.enterContext(tempfile.TemporaryDirectory())
+        )
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            trace_importing.decompress_trace_file(
+                trace_file, temp_dir / "trace.fxt"
+            )
 
     def test_dangling_begin_event(self) -> None:
         model: trace_model.Model = trace_importing.create_model_from_string(

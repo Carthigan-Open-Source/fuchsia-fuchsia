@@ -62,7 +62,7 @@ class TracingMicrobenchmarksTest(fuchsia_base_test.FuchsiaBaseTest):
                 )
             )
             model = trace_importing.create_model_from_trace_file_path(
-                os.path.join(self.test_case_path, "trace.fxt"),
+                os.path.join(self.test_case_path, "trace.fxt.zst"),
                 # DurationEnd records pair with DurationBegin records to create DurationBegin events
                 # so we need them too.
                 patterns=userspace_events | {"DurationEnd"} | syscall_events,
@@ -118,7 +118,7 @@ class TracingMicrobenchmarksTest(fuchsia_base_test.FuchsiaBaseTest):
                 )
             )
             model = trace_importing.create_model_from_trace_file_path(
-                os.path.join(self.test_case_path, "trace.fxt"),
+                os.path.join(self.test_case_path, "trace.fxt.zst"),
                 without_json_conversion=True,
             )
             # All the real tracing categories are disabled, so we should get no trace events.
@@ -151,7 +151,7 @@ class TracingMicrobenchmarksTest(fuchsia_base_test.FuchsiaBaseTest):
             buffer_size=1,
             download=True,
             directory=self.test_case_path,
-            trace_file="trace.fxt",
+            trace_file="trace.fxt.zst",
             verify_trace=False,
         ):
             results_file: str = run_test_component.once(
@@ -201,7 +201,7 @@ class TracingMicrobenchmarksTest(fuchsia_base_test.FuchsiaBaseTest):
             buffer_size=36,
             download=True,
             directory=self.test_case_path,
-            trace_file="trace.fxt",
+            trace_file="trace.fxt.zst",
             verify_trace=verify_trace,
         ):
             results_file: str = run_test_component.once(

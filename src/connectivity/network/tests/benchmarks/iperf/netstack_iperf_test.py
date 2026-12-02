@@ -257,13 +257,13 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
                 categories=["system_metrics"],
                 download=True,
                 directory=self.test_case_path,
-                trace_file="trace.fxt",
+                trace_file="trace.fxt.zst",
             ):
                 # Record a 1-second trace session to give the system metrics daemon a chance to
                 # emit CPU usage trace event(s), which it typically does every second.
                 await asyncio.sleep(1)
             cpu_results = self._get_cpu_results(
-                os.path.join(self.test_case_path, "trace.fxt")
+                os.path.join(self.test_case_path, "trace.fxt.zst")
             )
             if len(cpu_results) > 0:
                 return
@@ -318,11 +318,11 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
             categories=["system_metrics"],
             download=True,
             directory=str(dir),
-            trace_file="trace.fxt",
+            trace_file="trace.fxt.zst",
         ):
             result_files = await test(dir, message_size, flows)
 
-        cpu_results = self._get_cpu_results(dir / "trace.fxt")
+        cpu_results = self._get_cpu_results(dir / "trace.fxt.zst")
         asserts.assert_equal(len(cpu_results), 1)
         cpu_percentages = list(cpu_results[0].values)
         return self._iperf_results_to_fuchsiaperf(

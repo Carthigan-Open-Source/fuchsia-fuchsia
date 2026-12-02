@@ -57,7 +57,7 @@ class InputBenchmark(fuchsia_base_test.FuchsiaBaseTest):
             buffer_size=36,
             download=True,
             directory=self.log_path,
-            trace_file="trace.fxt",
+            trace_file="trace.fxt.zst",
         ):
             # Each tap will be 33.5ms apart, drifting 0.166ms against regular 60
             # fps vsync interval. 100 taps span the entire vsync interval 1 time at
@@ -68,7 +68,9 @@ class InputBenchmark(fuchsia_base_test.FuchsiaBaseTest):
                 duration_ms=3350,
             )
 
-        expected_trace_filename: str = os.path.join(self.log_path, "trace.fxt")
+        expected_trace_filename: str = os.path.join(
+            self.log_path, "trace.fxt.zst"
+        )
 
         processor = input_latency.InputLatencyMetricsProcessor(
             aggregates_only=False

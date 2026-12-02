@@ -62,11 +62,13 @@ class FlatlandBenchmark(fuchsia_base_test.FuchsiaBaseTest):
             buffer_size=36,
             download=True,
             directory=self.log_path,
-            trace_file="trace.fxt",
+            trace_file="trace.fxt.zst",
         ):
             await asyncio.sleep(BENCHMARK_DURATION_SEC)
 
-        expected_trace_filename: str = os.path.join(self.log_path, "trace.fxt")
+        expected_trace_filename: str = os.path.join(
+            self.log_path, "trace.fxt.zst"
+        )
 
         asserts.assert_true(
             os.path.exists(expected_trace_filename), msg="trace failed"

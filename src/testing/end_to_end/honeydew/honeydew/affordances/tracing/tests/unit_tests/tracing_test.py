@@ -374,10 +374,12 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
 
         await self.tracing_obj.stop(verify_trace=verify_trace)
 
-        self.assertIsNotNone(self.tracing_obj._temp_trace_file)
+        assert self.tracing_obj._temp_trace_file is not None
+        self.assertTrue(self.tracing_obj._temp_trace_file.endswith(".fxt.zst"))
         expected_cmd = [
             "trace",
             "stop",
+            "--compressed",
             "--output",
             self.tracing_obj._temp_trace_file,
         ]
@@ -396,7 +398,7 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
     @mock.patch.object(
         tempfile,
         "mkstemp",
-        return_value=(10, "/tmp/mock_trace.fxt"),
+        return_value=(10, "/tmp/mock_trace.fxt.zst"),
         autospec=True,
     )
     async def test_stop_error_ffx_command(
@@ -416,7 +418,7 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
     @mock.patch.object(
         tempfile,
         "mkstemp",
-        return_value=(10, "/tmp/mock_trace.fxt"),
+        return_value=(10, "/tmp/mock_trace.fxt.zst"),
         autospec=True,
     )
     async def test_stop_error_timeout(
@@ -465,7 +467,7 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
         # Perform setup based on parameters.
         if parameterized_dict.get("session_initialized"):
             self.tracing_obj.initialize()
-            fd, temp_file_path = tempfile.mkstemp(suffix=".fxt")
+            fd, temp_file_path = tempfile.mkstemp(suffix=".fxt.zst")
             os.close(fd)
             self.tracing_obj._temp_trace_file = temp_file_path
         if parameterized_dict.get("tracing_active"):
@@ -490,7 +492,7 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
             buffering_mode=f_tracing.BufferingMode.CIRCULAR,
         )
         await self.tracing_obj.start()
-        fd, temp_file_path = tempfile.mkstemp(suffix=".fxt")
+        fd, temp_file_path = tempfile.mkstemp(suffix=".fxt.zst")
         os.close(fd)
         self.tracing_obj._temp_trace_file = temp_file_path
         self.assertTrue(self.tracing_obj.is_session_initialized())
@@ -524,7 +526,7 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
             (
                 {
                     "label": "with_tracing_download_given_file_name",
-                    "trace_file": "trace.fxt",
+                    "trace_file": "trace.fxt.zst",
                     "return_value": "samp_trace_data",
                     "session_initialized": True,
                 },
@@ -532,7 +534,7 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
             (
                 {
                     "label": "when_already_stopped",
-                    "trace_file": "stopped_trace.fxt",
+                    "trace_file": "stopped_trace.fxt.zst",
                     "session_initialized": True,
                     "already_stopped": True,
                 },
@@ -569,9 +571,26 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
             if trace_file:
                 self.assertEqual(trace_path, f"{tmpdir}/{trace_file}")
             else:
-                self.assertRegex(trace_path, f"{tmpdir}/trace_.*.fxt")
+                self.assertRegex(trace_path, rf"{tmpdir}/trace_.*\.fxt\.zst$")
 
             self.assertTrue(os.path.exists(trace_path))
+
+    async def test_terminate_and_download_warns_without_zst_suffix(
+        self,
+    ) -> None:
+        """Test terminate_and_download warns when the trace file name doesn't
+        end with ".zst", and keeps that name."""
+        self.tracing_obj.initialize()
+        await self.tracing_obj.start()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertLogs(tracing._LOGGER, level="WARNING") as logs:
+                trace_path = await self.tracing_obj.terminate_and_download(
+                    tmpdir, "trace.fxt"
+                )
+
+            self.assertEqual(trace_path, f"{tmpdir}/trace.fxt")
+            self.assertIn("consider naming it *.fxt.zst", logs.output[0])
 
     async def test_terminate_and_download_relative_path_error(self) -> None:
         """Test terminate_and_download raises ValueError when directory is relative."""
@@ -604,7 +623,7 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "label": "with_tracing_download",
                     "download_trace": True,
-                    "trace_file": "trace.fxt",
+                    "trace_file": "trace.fxt.zst",
                     "session_initialized": False,
                 },
             ),
@@ -641,14 +660,14 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "label": "download_without_directory",
                     "directory": None,
-                    "trace_file": "trace.fxt",
+                    "trace_file": "trace.fxt.zst",
                 },
             ),
             (
                 {
                     "label": "download_with_relative_directory",
                     "directory": "relative/path",
-                    "trace_file": "trace.fxt",
+                    "trace_file": "trace.fxt.zst",
                 },
             ),
             (
@@ -687,7 +706,7 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
                 buffering_mode=f_tracing.BufferingMode.ONESHOT,
                 download=True,
                 directory=tmpdir,
-                trace_file="trace.fxt",
+                trace_file="trace.fxt.zst",
                 verify_trace=False,
             ):
                 self.assertTrue(self.tracing_obj.is_session_initialized())
@@ -717,12 +736,13 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
                 [
                     "trace",
                     "stop",
+                    "--compressed",
                     "--output",
                     mock.ANY,
                     "--no-verify-trace",
                 ]
             )
-            trace_path: str = os.path.join(tmpdir, "trace.fxt")
+            trace_path: str = os.path.join(tmpdir, "trace.fxt.zst")
             self.assertTrue(os.path.exists(trace_path))
 
     async def test_multi_tracing_session(self) -> None:

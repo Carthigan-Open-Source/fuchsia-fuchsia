@@ -49,7 +49,7 @@ class FidlReaderTest(fuchsia_base_test.FuchsiaBaseTest):
             buffer_size=72,
             download=True,
             directory=host_output_path,
-            trace_file="trace.fxt",
+            trace_file="trace.fxt.zst",
         ):
             progress.record_milestone("started tracing")
             ffx_test_args = [
@@ -69,18 +69,34 @@ class FidlReaderTest(fuchsia_base_test.FuchsiaBaseTest):
             progress.record_milestone("ran the test")
         progress.record_milestone("finished tracing")
 
-        # $ ffx trace symbolize --fxt trace.fxt --outfile trace.fxt
-        infile = os.path.join(host_output_path, "trace.fxt")
-        outfile = os.path.join(host_output_path, "trace.fxt")
-        self.dut.ffx.run(
-            ["trace", "symbolize", "--fxt", infile, "--outfile", outfile]
+        # `ffx trace symbolize` only reads uncompressed FXT.
+        # TODO(https://fxbug.dev/587470364): Read the compressed trace directly.
+        trace_path = os.path.join(host_output_path, "trace.fxt")
+        trace_importing.decompress_trace_file(
+            os.path.join(host_output_path, "trace.fxt.zst"), trace_path
         )
-        progress.record_milestone("symbolized the trace")
+        progress.record_milestone("decompressed the trace")
 
-        json_trace_file: str = trace_importing.convert_trace_file_to_json(
-            os.path.join(host_output_path, "trace.fxt")
-        )
-        progress.record_milestone("converted the trace")
+        try:
+            # $ ffx trace symbolize --fxt trace.fxt --outfile trace.fxt
+            self.dut.ffx.run(
+                [
+                    "trace",
+                    "symbolize",
+                    "--fxt",
+                    trace_path,
+                    "--outfile",
+                    trace_path,
+                ]
+            )
+            progress.record_milestone("symbolized the trace")
+
+            json_trace_file: str = trace_importing.convert_trace_file_to_json(
+                trace_path
+            )
+            progress.record_milestone("converted the trace")
+        finally:
+            os.remove(trace_path)
 
         model: trace_model.Model = trace_importing.create_model_from_file_path(
             json_trace_file

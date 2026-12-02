@@ -5,6 +5,7 @@
 import collections
 import os
 import struct
+import tempfile
 from collections.abc import Mapping, Sequence
 
 import fuchsia_base_test
@@ -93,7 +94,7 @@ class PerfTestTraceEventsTest(fuchsia_base_test.FuchsiaBaseTest):
             buffer_size=36,
             download=True,
             directory=self.log_path,
-            trace_file="trace.fxt",
+            trace_file="trace.fxt.zst",
         ):
             self.dut.ffx.run_test_component(
                 "fuchsia-pkg://fuchsia.com/fuchsia_microbenchmarks#meta/fuchsia_microbenchmarks.cm",
@@ -119,7 +120,7 @@ class PerfTestTraceEventsTest(fuchsia_base_test.FuchsiaBaseTest):
             "test_teardown",
         ]
         model = trace_importing.create_model_from_trace_file_path(
-            os.path.join(self.log_path, "trace.fxt"),
+            os.path.join(self.log_path, "trace.fxt.zst"),
             patterns=set(expected_event_names),
             without_json_conversion=True,
         )
@@ -141,7 +142,7 @@ class PerfTestTraceEventsTest(fuchsia_base_test.FuchsiaBaseTest):
         NULs, and that trace_processor_shell matches those names exactly
         (b/585382990).
         """
-        trace_file = "rename_trace.fxt"
+        trace_file = "rename_trace.fxt.zst"
         trace_path = os.path.join(self.log_path, trace_file)
         async with self.dut.tracing.trace_session(
             categories=[
@@ -161,7 +162,11 @@ class PerfTestTraceEventsTest(fuchsia_base_test.FuchsiaBaseTest):
         # an object's creation record and its rename record in either order
         # (b/586604601). Check every record directly instead of relying on
         # which name a reader ends up with.
-        names_by_object = _read_kernel_object_names(trace_path)
+        # TODO(https://fxbug.dev/587470364): Read the compressed trace directly.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fxt_path = os.path.join(temp_dir, "rename_trace.fxt")
+            trace_importing.decompress_trace_file(trace_path, fxt_path)
+            names_by_object = _read_kernel_object_names(fxt_path)
         for obj_type, name, expected_renamed in (
             (_ZX_OBJ_TYPE_PROCESS, _HELPER_PROCESS_NAME, 1),
             (_ZX_OBJ_TYPE_THREAD, _HELPER_THREAD_NAME, _HELPER_THREAD_COUNT),

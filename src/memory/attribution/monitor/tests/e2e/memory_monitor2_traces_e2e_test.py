@@ -56,7 +56,7 @@ class MemoryMonitor2EndToEndTest(fuchsia_base_test.FuchsiaBaseTest):
             "kmem_stats_compression_time",
             "memory_stall",
         }
-        trace_path = Path(self.test_case_path) / "trace.fxt"
+        trace_path = Path(self.test_case_path) / "trace.fxt.zst"
         async with self.dut.tracing.trace_session(
             categories=[CATEGORY],
             download=True,

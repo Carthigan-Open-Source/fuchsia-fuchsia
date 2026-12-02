@@ -80,7 +80,7 @@ class Tracing(affordance.Affordance):
         - `stopped`: `is_session_initialized()` is True, `is_active()` is False.
           Calling `start()` resumes/restarts tracing (`active`), calling `terminate()`
           discards trace data and resets to `uninitialized`, and calling
-          `terminate_and_download()` saves the `.fxt` trace file and resets to
+          `terminate_and_download()` saves the `.fxt.zst` trace file and resets to
           `uninitialized`.
     """
 
@@ -238,7 +238,9 @@ class Tracing(affordance.Affordance):
         self._session_started = True
 
     async def stop(self, verify_trace: bool = True) -> None:
-        """Stops the current trace via `ffx trace stop --output`.
+        """Stops the current trace via `ffx trace stop --compressed --output`.
+
+        The trace is kept zstd-compressed on the host.
 
         Args:
             verify_trace: If True, verifies that the trace file is valid and
@@ -256,10 +258,10 @@ class Tracing(affordance.Affordance):
 
         # FFX trace stop does both stopping and downloading.
         # We save it to a tempfile, so terminate_and_download can move it later.
-        fd, temp_file_path = tempfile.mkstemp(suffix=".fxt")
+        fd, temp_file_path = tempfile.mkstemp(suffix=".fxt.zst")
         os.close(fd)
 
-        cmd = ["trace", "stop", "--output", temp_file_path]
+        cmd = ["trace", "stop", "--compressed", "--output", temp_file_path]
         if not verify_trace:
             cmd.append("--no-verify-trace")
 
@@ -304,8 +306,9 @@ class Tracing(affordance.Affordance):
     async def terminate_and_download(
         self, directory: str, trace_file: str | None = None
     ) -> str:
-        """Terminates the trace session, moves the downloaded `.fxt` trace file
-        to the specified directory, and resets session state to `uninitialized`.
+        """Terminates the trace session, moves the downloaded `.fxt.zst` trace
+        file to the specified directory, and resets session state to
+        `uninitialized`.
 
         If tracing is still active (`is_active() == True`), automatically calls
         `stop()` before moving the trace file.
@@ -314,10 +317,10 @@ class Tracing(affordance.Affordance):
             directory: Absolute path on the host where the trace file will be
                 saved. Created if it does not exist.
             trace_file: Name of the output trace file. If not provided, defaults
-                to `"trace_{device_name}_{'%Y-%m-%d-%I-%M-%S-%p'}.fxt"`.
+                to `"trace_{device_name}_{'%Y-%m-%d-%I-%M-%S-%p'}.fxt.zst"`.
 
         Returns:
-            The path to the downloaded `.fxt` trace file.
+            The path to the downloaded `.fxt.zst` trace file.
 
         Raises:
             TracingStateError: When trace session is not initialized.
@@ -338,11 +341,14 @@ class Tracing(affordance.Affordance):
 
         if not trace_file:
             now = datetime.now()
-            trace_file = (
-                f"trace_{self._name}_{now.strftime('%Y-%m-%d-%I-%M-%S-%p')}.fxt"
-            )
+            trace_file = f"trace_{self._name}_{now.strftime('%Y-%m-%d-%I-%M-%S-%p')}.fxt.zst"
 
         dest_path = os.path.join(directory, trace_file)
+        if not trace_file.endswith(".zst"):
+            _LOGGER.warning(
+                "Trace %s is zstd-compressed; consider naming it *.fxt.zst",
+                dest_path,
+            )
 
         if self._session_started:
             await self.stop()
@@ -386,8 +392,9 @@ class Tracing(affordance.Affordance):
             directory: Absolute path on the host where the trace file will be
                 saved. Required and must be an absolute path if `download` is
                 True.
-            trace_file: Name of the output trace file. Required if `download` is
-                True.
+            trace_file: Name of the output trace file, which is
+                zstd-compressed, e.g. "trace.fxt.zst". Required if `download`
+                is True.
             buffering_mode: Tells tracing providers how to buffer data:
                 ONESHOT - When the buffer fills, the provider drops subsequent
                     records.

@@ -127,14 +127,14 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
     async def test_stop_trace(self) -> None:
         self.mock_tracing.is_active.return_value = True
         self.mock_tracing.terminate_and_download.return_value = (
-            "/tmp/odpm_trace.fxt"
+            "/tmp/odpm_trace.fxt.zst"
         )
         trace_path = await odpm_utils.stop_trace(self.mock_tracing, "/tmp")
-        self.assertEqual(trace_path, "/tmp/odpm_trace.fxt")
+        self.assertEqual(trace_path, "/tmp/odpm_trace.fxt.zst")
         self.mock_tracing.stop.assert_awaited_once()
         self.mock_tracing.terminate_and_download.assert_awaited_once_with(
             directory="/tmp",
-            trace_file="odpm_trace.fxt",
+            trace_file="odpm_trace.fxt.zst",
         )
 
     async def test_stop_trace_propagates_uninitialized_error(self) -> None:
