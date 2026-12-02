@@ -19,6 +19,7 @@
 #include <lib/zx/event.h>
 #include <lib/zx/time.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -121,6 +122,8 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   //   `config.display_reply_thread` is false);
   // - `next_wakeup` is non-null, runs on main, and returns `std::nullopt` when idle;
   //   the importer reads it only from its own posted main-loop tasks;
+  // - `inspect_node`'s backing `inspect::Inspector` invokes lazy callbacks on
+  //   `main_dispatcher` (the `live_state` callback reads main-thread-only `frame_metrics_`);
   // - `raw_policy` is recorded verbatim to Inspect; `config` is authoritative.
   static std::shared_ptr<ImageImporterImpl> New(
       Config config, async_dispatcher_t* main_dispatcher,
@@ -408,6 +411,50 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
     async_dispatcher_t* dispatcher FXL_GUARDED_BY(mutex);
   };
 
+  // Plain-memory exponential histogram matching `inspect::ExponentialUintHistogram`
+  // (`floor = 0`, `initial_step = 50 us`, `step_multiplier = 2`, `buckets = 16`).
+  // Main-thread-only so 120 Hz `OnFrameCommitted()` updates take zero Inspect locks
+  // and touch no VMO memory; materialized into an Inspect VMO only when snapshots are
+  // read via `CreateLazyValues()` (DESIGN.md#metrics).
+  class LocalFrameWaitHistogram {
+   public:
+    static constexpr uint64_t kFloorUs = 0;
+    static constexpr uint64_t kInitialStepUs = 50;
+    static constexpr uint64_t kStepMultiplier = 2;
+    static constexpr size_t kBuckets = 16;
+    // `kBuckets` finite buckets (`[0, 50)`, `[50, 100)`, ..., `[819200, 1638400)`)
+    // plus overflow (`[1638400, +inf)`); `kFloorUs == 0` with `uint64_t` has no
+    // underflow slot.
+    static constexpr size_t kTotalSlots = kBuckets + 1;
+
+    void Insert(uint64_t value_us);
+    void RecordInto(inspect::Inspector& inspector, std::string_view name) const;
+
+   private:
+    std::array<uint64_t, kTotalSlots> slots_{};
+  };
+
+  // Main-thread-only per-frame counters and wait histograms published atomically in
+  // `inspect_live_metrics_` instead of acquiring Inspect's global mutex via
+  // `Node::AtomicUpdate()` on every 120 Hz frame.
+  struct FrameMetrics {
+    uint64_t frames_direct = 0;
+    uint64_t frames_gpu_forced = 0;
+    uint64_t frames_fallback_too_many_layers = 0;
+    uint64_t frames_fallback_config_rejected = 0;
+    uint64_t frames_fallback_gpu_only_image = 0;
+    uint64_t frames_fallback_display_import_failed = 0;
+    uint64_t frames_skipped = 0;
+    uint64_t predictions_correct = 0;
+    uint64_t predictions_wrong = 0;
+    uint64_t predictions_from_present_hint = 0;
+    uint64_t predictions_from_present_hint_correct = 0;
+    LocalFrameWaitHistogram frame_blocked_total_us;
+    LocalFrameWaitHistogram frame_blocked_display_sent_us;
+    LocalFrameWaitHistogram frame_blocked_display_in_flight_us;
+    LocalFrameWaitHistogram frame_blocked_gpu_us;
+  };
+
   // Group 0: immutable configuration and main-thread-only state
   // (DESIGN.md#lock-order).
   const Config config_;
@@ -437,6 +484,7 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
       pending_registrations_;
   std::vector<WaitItem> waiters_scratch_;
   async::TaskClosure wakeup_retry_task_;
+  FrameMetrics frame_metrics_;
   uint64_t reply_channel_readable_calls_for_test_ = 0;
   std::function<void()> stop_drain_entered_hook_for_test_;
 
@@ -532,23 +580,8 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   inspect::UintProperty inspect_prepare_for_gpu_ns_;
   inspect::UintProperty inspect_wasted_display_imports_;
   inspect::UintProperty inspect_wasted_gpu_imports_;
-  inspect::UintProperty inspect_frames_direct_;
-  inspect::UintProperty inspect_frames_gpu_forced_;
-  inspect::UintProperty inspect_frames_fallback_too_many_layers_;
-  inspect::UintProperty inspect_frames_fallback_config_rejected_;
-  inspect::UintProperty inspect_frames_fallback_gpu_only_image_;
-  inspect::UintProperty inspect_frames_fallback_display_import_failed_;
-  inspect::UintProperty inspect_frames_skipped_;
-  inspect::UintProperty inspect_predictions_correct_;
-  inspect::UintProperty inspect_predictions_wrong_;
-  inspect::UintProperty inspect_predictions_from_present_hint_;
-  inspect::UintProperty inspect_predictions_from_present_hint_correct_;
   inspect::UintProperty inspect_worker_wakeups_;
   inspect::UintProperty inspect_worker_jobs_completed_;
-  inspect::ExponentialUintHistogram inspect_frame_blocked_total_us_;
-  inspect::ExponentialUintHistogram inspect_frame_blocked_display_sent_us_;
-  inspect::ExponentialUintHistogram inspect_frame_blocked_display_in_flight_us_;
-  inspect::ExponentialUintHistogram inspect_frame_blocked_gpu_us_;
   inspect::ExponentialUintHistogram inspect_image_wait_display_us_;
   inspect::ExponentialUintHistogram inspect_image_wait_gpu_us_;
   inspect::ExponentialUintHistogram inspect_display_reply_handling_delay_us_;

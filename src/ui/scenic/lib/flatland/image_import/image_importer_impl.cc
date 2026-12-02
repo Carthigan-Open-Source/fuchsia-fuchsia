@@ -51,12 +51,8 @@ constexpr uint64_t ImageFlowId(allocation::GlobalImageId id) {
   return kImageTraceFlowOffset ^ id.value();
 }
 
-constexpr uint64_t kHistFloorUs = 0;
-constexpr uint64_t kHistInitialStepUs = 50;
 // Reply-handling delays on main are tens of microseconds, finer than import durations.
 constexpr uint64_t kReplyDelayHistInitialStepUs = 10;
-constexpr uint64_t kHistStepMultiplier = 2;
-constexpr size_t kHistBuckets = 16;
 // Worker wakeups drain integer job counts starting at 1, capped well below 2^10 jobs per wakeup.
 constexpr uint64_t kJobsPerWakeupHistFloor = 0;
 constexpr uint64_t kJobsPerWakeupHistInitialStep = 1;
@@ -497,6 +493,40 @@ ImageImporterImpl::~ImageImporterImpl() {
   FX_CHECK(stopped_) << "ImageImporterImpl::StopOnMain() must run before destruction";
 }
 
+void ImageImporterImpl::LocalFrameWaitHistogram::Insert(uint64_t value_us) {
+  static_assert(kFloorUs == 0);
+  // Common unblocked 120 Hz fast path: `[0, kInitialStepUs)` lands in slot 0.
+  if (value_us < kInitialStepUs) {
+    ++slots_[0];
+    return;
+  }
+  uint64_t current_floor = kInitialStepUs * kStepMultiplier;
+  size_t slot = 1;
+  while (value_us >= current_floor && slot < kTotalSlots - 1) {
+    current_floor *= kStepMultiplier;
+    ++slot;
+  }
+  ++slots_[slot];
+}
+
+void ImageImporterImpl::LocalFrameWaitHistogram::RecordInto(inspect::Inspector& inspector,
+                                                            std::string_view name) const {
+  auto hist = inspector.GetRoot().CreateExponentialUintHistogram(name, kFloorUs, kInitialStepUs,
+                                                                 kStepMultiplier, kBuckets);
+  // Replay each non-zero slot using its exact lower-bound value so
+  // `inspect::ExponentialUintHistogram::Insert()` places the count in the identical bucket.
+  uint64_t rep_value = kFloorUs;
+  uint64_t step = kInitialStepUs;
+  for (size_t slot = 0; slot < kTotalSlots; ++slot) {
+    if (slots_[slot] > 0) {
+      hist.Insert(rep_value, slots_[slot]);
+    }
+    rep_value = kFloorUs + step;
+    step *= kStepMultiplier;
+  }
+  inspector.emplace(std::move(hist));
+}
+
 void ImageImporterImpl::InitInspect(std::string_view raw_policy) {
   inspect_config_node_ = inspect_node_.CreateChild("config");
   inspect_config_node_.RecordString("image_import_policy", std::string(raw_policy));
@@ -520,55 +550,35 @@ void ImageImporterImpl::InitInspect(std::string_view raw_policy) {
   inspect_prepare_for_gpu_ns_ = inspect_node_.CreateUint("prepare_for_gpu_composition_ns", 0);
   inspect_wasted_display_imports_ = inspect_node_.CreateUint("wasted_display_imports", 0);
   inspect_wasted_gpu_imports_ = inspect_node_.CreateUint("wasted_gpu_imports", 0);
-  inspect_frames_direct_ = inspect_node_.CreateUint("frames_direct", 0);
-  inspect_frames_gpu_forced_ = inspect_node_.CreateUint("frames_gpu_forced", 0);
-  inspect_frames_fallback_too_many_layers_ =
-      inspect_node_.CreateUint("frames_fallback_too_many_layers", 0);
-  inspect_frames_fallback_config_rejected_ =
-      inspect_node_.CreateUint("frames_fallback_config_rejected", 0);
-  inspect_frames_fallback_gpu_only_image_ =
-      inspect_node_.CreateUint("frames_fallback_gpu_only_image", 0);
-  inspect_frames_fallback_display_import_failed_ =
-      inspect_node_.CreateUint("frames_fallback_display_import_failed", 0);
-  inspect_frames_skipped_ = inspect_node_.CreateUint("frames_skipped", 0);
-  inspect_predictions_correct_ = inspect_node_.CreateUint("predictions_correct", 0);
-  inspect_predictions_wrong_ = inspect_node_.CreateUint("predictions_wrong", 0);
-  inspect_predictions_from_present_hint_ =
-      inspect_node_.CreateUint("predictions_from_present_hint", 0);
-  inspect_predictions_from_present_hint_correct_ =
-      inspect_node_.CreateUint("predictions_from_present_hint_correct", 0);
   inspect_worker_wakeups_ = inspect_node_.CreateUint("worker_wakeups", 0);
   inspect_worker_jobs_completed_ = inspect_node_.CreateUint("worker_jobs_completed", 0);
 
-  inspect_frame_blocked_total_us_ = inspect_node_.CreateExponentialUintHistogram(
-      "frame_blocked_total_us", kHistFloorUs, kHistInitialStepUs, kHistStepMultiplier,
-      kHistBuckets);
-  inspect_frame_blocked_display_sent_us_ = inspect_node_.CreateExponentialUintHistogram(
-      "frame_blocked_display_sent_us", kHistFloorUs, kHistInitialStepUs, kHistStepMultiplier,
-      kHistBuckets);
-  inspect_frame_blocked_display_in_flight_us_ = inspect_node_.CreateExponentialUintHistogram(
-      "frame_blocked_display_in_flight_us", kHistFloorUs, kHistInitialStepUs, kHistStepMultiplier,
-      kHistBuckets);
-  inspect_frame_blocked_gpu_us_ = inspect_node_.CreateExponentialUintHistogram(
-      "frame_blocked_gpu_us", kHistFloorUs, kHistInitialStepUs, kHistStepMultiplier, kHistBuckets);
   inspect_image_wait_display_us_ = inspect_node_.CreateExponentialUintHistogram(
-      "image_wait_display_us", kHistFloorUs, kHistInitialStepUs, kHistStepMultiplier, kHistBuckets);
+      "image_wait_display_us", LocalFrameWaitHistogram::kFloorUs,
+      LocalFrameWaitHistogram::kInitialStepUs, LocalFrameWaitHistogram::kStepMultiplier,
+      LocalFrameWaitHistogram::kBuckets);
   inspect_image_wait_gpu_us_ = inspect_node_.CreateExponentialUintHistogram(
-      "image_wait_gpu_us", kHistFloorUs, kHistInitialStepUs, kHistStepMultiplier, kHistBuckets);
+      "image_wait_gpu_us", LocalFrameWaitHistogram::kFloorUs,
+      LocalFrameWaitHistogram::kInitialStepUs, LocalFrameWaitHistogram::kStepMultiplier,
+      LocalFrameWaitHistogram::kBuckets);
   inspect_display_reply_handling_delay_us_ = inspect_node_.CreateExponentialUintHistogram(
-      "display_reply_handling_delay_us", kHistFloorUs, kReplyDelayHistInitialStepUs,
-      kHistStepMultiplier, kHistBuckets);
+      "display_reply_handling_delay_us", LocalFrameWaitHistogram::kFloorUs,
+      kReplyDelayHistInitialStepUs, LocalFrameWaitHistogram::kStepMultiplier,
+      LocalFrameWaitHistogram::kBuckets);
   inspect_present_delay_wait_for_imports_us_ = inspect_node_.CreateExponentialUintHistogram(
-      "present_delay_wait_for_imports_us", kHistFloorUs, kHistInitialStepUs, kHistStepMultiplier,
-      kHistBuckets);
+      "present_delay_wait_for_imports_us", LocalFrameWaitHistogram::kFloorUs,
+      LocalFrameWaitHistogram::kInitialStepUs, LocalFrameWaitHistogram::kStepMultiplier,
+      LocalFrameWaitHistogram::kBuckets);
   inspect_present_delay_optimistic_us_ = inspect_node_.CreateExponentialUintHistogram(
-      "present_delay_optimistic_us", kHistFloorUs, kHistInitialStepUs, kHistStepMultiplier,
-      kHistBuckets);
+      "present_delay_optimistic_us", LocalFrameWaitHistogram::kFloorUs,
+      LocalFrameWaitHistogram::kInitialStepUs, LocalFrameWaitHistogram::kStepMultiplier,
+      LocalFrameWaitHistogram::kBuckets);
   inspect_worker_jobs_per_wakeup_ = inspect_node_.CreateExponentialUintHistogram(
       "worker_jobs_per_wakeup", kJobsPerWakeupHistFloor, kJobsPerWakeupHistInitialStep,
-      kHistStepMultiplier, kJobsPerWakeupHistBuckets);
+      LocalFrameWaitHistogram::kStepMultiplier, kJobsPerWakeupHistBuckets);
 
   inspect_live_metrics_ = inspect_node_.CreateLazyValues("live_state", [this] {
+    FX_DCHECK(utils::IsOnMainThread());
     uint64_t live_count = 0;
     uint64_t total_bytes = 0;
     uint64_t queued_display = 0;
@@ -599,6 +609,29 @@ void ImageImporterImpl::InitInspect(std::string_view raw_policy) {
     root.RecordUint("in_flight_gpu_jobs", running_gpu);
     root.RecordUint("in_flight_display_imports",
                     display_imports_in_flight_.load(std::memory_order_relaxed));
+
+    root.RecordUint("frames_direct", frame_metrics_.frames_direct);
+    root.RecordUint("frames_gpu_forced", frame_metrics_.frames_gpu_forced);
+    root.RecordUint("frames_fallback_too_many_layers",
+                    frame_metrics_.frames_fallback_too_many_layers);
+    root.RecordUint("frames_fallback_config_rejected",
+                    frame_metrics_.frames_fallback_config_rejected);
+    root.RecordUint("frames_fallback_gpu_only_image",
+                    frame_metrics_.frames_fallback_gpu_only_image);
+    root.RecordUint("frames_fallback_display_import_failed",
+                    frame_metrics_.frames_fallback_display_import_failed);
+    root.RecordUint("frames_skipped", frame_metrics_.frames_skipped);
+    root.RecordUint("predictions_correct", frame_metrics_.predictions_correct);
+    root.RecordUint("predictions_wrong", frame_metrics_.predictions_wrong);
+    root.RecordUint("predictions_from_present_hint", frame_metrics_.predictions_from_present_hint);
+    root.RecordUint("predictions_from_present_hint_correct",
+                    frame_metrics_.predictions_from_present_hint_correct);
+    frame_metrics_.frame_blocked_total_us.RecordInto(inspector, "frame_blocked_total_us");
+    frame_metrics_.frame_blocked_display_sent_us.RecordInto(inspector,
+                                                            "frame_blocked_display_sent_us");
+    frame_metrics_.frame_blocked_display_in_flight_us.RecordInto(
+        inspector, "frame_blocked_display_in_flight_us");
+    frame_metrics_.frame_blocked_gpu_us.RecordInto(inspector, "frame_blocked_gpu_us");
     return fpromise::make_ok_promise(std::move(inspector));
   });
 }
@@ -2584,19 +2617,6 @@ void ImageImporterImpl::OnFrameCommitted(const FrameReport& report) {
   const uint64_t frame_num = frames_composed_.load(std::memory_order_relaxed) + 1;
   frames_composed_.store(frame_num, std::memory_order_relaxed);
 
-  struct InspectDeltas {
-    bool correct = false;
-    bool wrong = false;
-    bool from_present_hint = false;
-    bool from_present_hint_correct = false;
-    FrameOutcome outcome;
-    uint64_t total_blocked_us = 0;
-    uint64_t display_sent_us = 0;
-    uint64_t display_inflight_us = 0;
-    uint64_t gpu_us = 0;
-  } d;
-  d.outcome = report.outcome;
-
   // Read and reset `gpu_only_image_presented_` once so `predicted` and `used_present_hint`
   // cannot disagree if a session thread sets it concurrently. Guard the write with a relaxed
   // load so the common 120 Hz case (false) stays read-only and avoids dirtying the cache line;
@@ -2610,15 +2630,15 @@ void ImageImporterImpl::OnFrameCommitted(const FrameReport& report) {
     const JobKind actual =
         (report.outcome == FrameOutcome::kDirect) ? JobKind::kDisplay : JobKind::kGpu;
     if (predicted == actual) {
-      d.correct = true;
+      ++frame_metrics_.predictions_correct;
       if (used_present_hint) {
-        d.from_present_hint_correct = true;
+        ++frame_metrics_.predictions_from_present_hint_correct;
       }
     } else {
-      d.wrong = true;
+      ++frame_metrics_.predictions_wrong;
     }
     if (used_present_hint) {
-      d.from_present_hint = true;
+      ++frame_metrics_.predictions_from_present_hint;
     }
   }
 
@@ -2668,54 +2688,39 @@ void ImageImporterImpl::OnFrameCommitted(const FrameReport& report) {
 
   const zx::duration total_blocked = current_frame_display_sent_wait_ +
                                      current_frame_display_inflight_wait_ + current_frame_gpu_wait_;
-  d.total_blocked_us = ToMicrosClamped(total_blocked);
-  d.display_sent_us = ToMicrosClamped(current_frame_display_sent_wait_);
-  d.display_inflight_us = ToMicrosClamped(current_frame_display_inflight_wait_);
-  d.gpu_us = ToMicrosClamped(current_frame_gpu_wait_);
+  const uint64_t total_blocked_us = ToMicrosClamped(total_blocked);
+  const uint64_t display_sent_us = ToMicrosClamped(current_frame_display_sent_wait_);
+  const uint64_t display_inflight_us = ToMicrosClamped(current_frame_display_inflight_wait_);
+  const uint64_t gpu_us = ToMicrosClamped(current_frame_gpu_wait_);
 
-  inspect_node_.AtomicUpdate([this, &d](inspect::Node&) {
-    if (d.correct) {
-      inspect_predictions_correct_.Add(1);
-    }
-    if (d.wrong) {
-      inspect_predictions_wrong_.Add(1);
-    }
-    if (d.from_present_hint) {
-      inspect_predictions_from_present_hint_.Add(1);
-    }
-    if (d.from_present_hint_correct) {
-      inspect_predictions_from_present_hint_correct_.Add(1);
-    }
+  switch (report.outcome) {
+    case FrameOutcome::kDirect:
+      ++frame_metrics_.frames_direct;
+      break;
+    case FrameOutcome::kGpuForced:
+      ++frame_metrics_.frames_gpu_forced;
+      break;
+    case FrameOutcome::kTooManyLayers:
+      ++frame_metrics_.frames_fallback_too_many_layers;
+      break;
+    case FrameOutcome::kConfigRejected:
+      ++frame_metrics_.frames_fallback_config_rejected;
+      break;
+    case FrameOutcome::kGpuOnlyImage:
+      ++frame_metrics_.frames_fallback_gpu_only_image;
+      break;
+    case FrameOutcome::kDisplayImportFailed:
+      ++frame_metrics_.frames_fallback_display_import_failed;
+      break;
+  }
 
-    switch (d.outcome) {
-      case FrameOutcome::kDirect:
-        inspect_frames_direct_.Add(1);
-        break;
-      case FrameOutcome::kGpuForced:
-        inspect_frames_gpu_forced_.Add(1);
-        break;
-      case FrameOutcome::kTooManyLayers:
-        inspect_frames_fallback_too_many_layers_.Add(1);
-        break;
-      case FrameOutcome::kConfigRejected:
-        inspect_frames_fallback_config_rejected_.Add(1);
-        break;
-      case FrameOutcome::kGpuOnlyImage:
-        inspect_frames_fallback_gpu_only_image_.Add(1);
-        break;
-      case FrameOutcome::kDisplayImportFailed:
-        inspect_frames_fallback_display_import_failed_.Add(1);
-        break;
-    }
+  frame_metrics_.frame_blocked_total_us.Insert(total_blocked_us);
+  frame_metrics_.frame_blocked_display_sent_us.Insert(display_sent_us);
+  frame_metrics_.frame_blocked_display_in_flight_us.Insert(display_inflight_us);
+  frame_metrics_.frame_blocked_gpu_us.Insert(gpu_us);
 
-    inspect_frame_blocked_total_us_.Insert(d.total_blocked_us);
-    inspect_frame_blocked_display_sent_us_.Insert(d.display_sent_us);
-    inspect_frame_blocked_display_in_flight_us_.Insert(d.display_inflight_us);
-    inspect_frame_blocked_gpu_us_.Insert(d.gpu_us);
-  });
-
-  TRACE_COUNTER("gfx", "ImageImporter::FrameBlockedUs", 0, "display_sent_us", d.display_sent_us,
-                "display_in_flight_us", d.display_inflight_us, "gpu_us", d.gpu_us);
+  TRACE_COUNTER("gfx", "ImageImporter::FrameBlockedUs", 0, "display_sent_us", display_sent_us,
+                "display_in_flight_us", display_inflight_us, "gpu_us", gpu_us);
   frame_blocked_counter_nonzero_ = total_blocked > zx::duration{0};
   current_frame_display_sent_wait_ = zx::duration{0};
   current_frame_display_inflight_wait_ = zx::duration{0};
@@ -2725,7 +2730,7 @@ void ImageImporterImpl::OnFrameCommitted(const FrameReport& report) {
 void ImageImporterImpl::OnCpuWorkDone() {
   FX_DCHECK(utils::IsOnMainThread());
   if (!frame_composed_since_last_cpu_done_) {
-    inspect_frames_skipped_.Add(1);
+    ++frame_metrics_.frames_skipped;
     undisplayed_frame_deferral_.OnFrameSkipped();
   }
   frame_composed_since_last_cpu_done_ = false;

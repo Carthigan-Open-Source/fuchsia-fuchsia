@@ -261,15 +261,18 @@ images; a change that lets them grow with live images needs a different
 structure.
 
 Two exceptions walk every live image under `collections_mutex_` alone: the lazy
-`live_state` Inspect node, whose callback runs only when something reads
-Scenic's Inspect tree (rarely, and never on a frame or import path), and
-`StopOnMain()`, after the workers are joined. Each image costs two loads.
+`live_state` Inspect node, whose callback runs on the main thread only when
+something reads Scenic's Inspect tree (rarely, and never on a frame or import
+path), and `StopOnMain()`, after the workers are joined. Each image costs two
+loads.
 
 Main learns whether any work is queued from an atomic count of queued jobs,
 which the queue helpers update under `queue_mutex_`, and it reads and writes
 `idle_` without a lock (main is its only writer). It takes `queue_mutex_` only
-to act on queued jobs. Locks outside the importer that main takes per frame,
-such as Inspect's, are outside this rule.
+to act on queued jobs. Main accumulates per-frame Inspect counters and wait
+histograms in plain memory and publishes them lazily via `live_state`, so
+steady-state frames take no Inspect lock (frames that block on an import still
+update eager Inspect properties).
 
 ### Main-thread cleanup and teardown {#cleanup-on-main}
 

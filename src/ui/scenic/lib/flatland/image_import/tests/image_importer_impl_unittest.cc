@@ -5030,5 +5030,64 @@ TEST_F(ImageImporterImplTest, InlineGpuPathArmsDisplayDeferralTimeoutAndRefreshe
   }
 }
 
+TEST_F(ImageImporterImplTest, LazyFrameBlockedHistogramMatchesInspectExponentialHistogram) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = false;
+  CreateImporter(cfg);
+
+  // Reference `inspect::ExponentialUintHistogram` with the identical parameters (0, 50, 2, 16).
+  inspect::Inspector ref_inspector;
+  auto ref_hist = ref_inspector.GetRoot().CreateExponentialUintHistogram("ref_us", 0, 50, 2, 16);
+
+  // Exercise every bucket lower/upper boundary (`0`, `50 * 2^k - 1`, `50 * 2^k`) plus overflow.
+  std::vector<uint64_t> samples = {0, 0, 1, 49};
+  uint64_t step = 50;
+  for (size_t i = 0; i < 15; ++i) {
+    samples.push_back(step);
+    samples.push_back(step + 1);
+    samples.push_back(step * 2 - 1);
+    step *= 2;
+  }
+  samples.push_back(step);       // overflow boundary
+  samples.push_back(step * 10);  // well into overflow
+
+  for (const uint64_t us : samples) {
+    ref_hist.Insert(us);
+    ImageImporterImplTestPeer::SetCurrentFrameWaits(
+        *importer_, /*gpu=*/zx::usec(static_cast<int64_t>(us)),
+        /*display_sent=*/zx::duration{0}, /*display_inflight=*/zx::duration{0});
+    importer_->OnFrameCommitted(FrameReport{.outcome = FrameOutcome::kGpuForced});
+  }
+
+  const auto ref_res = fpromise::run_single_threaded(inspect::ReadFromInspector(ref_inspector));
+  ASSERT_TRUE(ref_res.is_ok());
+  const auto* ref_prop = ref_res.value().node().get_property<inspect::UintArrayValue>("ref_us");
+  ASSERT_NE(ref_prop, nullptr);
+
+  const auto root = ReadInspectRoot();
+  const auto* node = root.GetByPath({"image_import"});
+  ASSERT_NE(node, nullptr);
+  const auto* total_prop =
+      node->node().get_property<inspect::UintArrayValue>("frame_blocked_total_us");
+  const auto* gpu_prop = node->node().get_property<inspect::UintArrayValue>("frame_blocked_gpu_us");
+  ASSERT_NE(total_prop, nullptr);
+  ASSERT_NE(gpu_prop, nullptr);
+
+  const auto ref_buckets = ref_prop->GetBuckets();
+  const auto total_buckets = total_prop->GetBuckets();
+  const auto gpu_buckets = gpu_prop->GetBuckets();
+  ASSERT_EQ(total_buckets.size(), ref_buckets.size());
+  ASSERT_EQ(gpu_buckets.size(), ref_buckets.size());
+  for (size_t i = 0; i < ref_buckets.size(); ++i) {
+    SCOPED_TRACE(::testing::Message() << "bucket=" << i << " floor=" << ref_buckets[i].floor);
+    EXPECT_EQ(total_buckets[i].floor, ref_buckets[i].floor);
+    EXPECT_EQ(total_buckets[i].upper_limit, ref_buckets[i].upper_limit);
+    EXPECT_EQ(total_buckets[i].count, ref_buckets[i].count);
+    EXPECT_EQ(gpu_buckets[i].floor, ref_buckets[i].floor);
+    EXPECT_EQ(gpu_buckets[i].upper_limit, ref_buckets[i].upper_limit);
+    EXPECT_EQ(gpu_buckets[i].count, ref_buckets[i].count);
+  }
+}
+
 }  // namespace
 }  // namespace flatland
