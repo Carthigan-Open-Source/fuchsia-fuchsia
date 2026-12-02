@@ -22,15 +22,9 @@ group("all") {
   public_deps = [
     ":bluetooth",
     ":escher",
-    ":fidl",
     ":rust",
     "//src/ui/examples",
   ]
-}
-
-group("fidl") {
-  testonly = true
-  public_deps = [ "//examples/fidl" ]
 }
 
 group("bluetooth") {

@@ -12,7 +12,6 @@ group("examples") {
     "cowsay",
     "diagnostics",
     "drivers",
-    "fidl",
     "fuzzers",
     "hello_world",
     "intl",
@@ -30,7 +29,6 @@ group("tests") {
 
     # All other tests.
     "drivers/driver_test_realm:non_hermetic_tests",
-    "fidl:tests",
     "intl:tests",
   ]
 }
@@ -43,7 +41,6 @@ if (is_fuchsia) {
       "components:hermetic_tests",
       "diagnostics:hermetic_tests",
       "drivers:hermetic_tests",
-      "fidl:hermetic_tests",
       "fuzzers:hermetic_tests",
       "hello_world:hermetic_tests",
       "power:hermetic_tests",

@@ -8,7 +8,7 @@ The `test` directory contains tests to ensure that example code is kept up to
 date. To run tests:
 
 ```posix-terminal
-fx set core.x64 --with //examples/fidl:tests
+fx set core.x64 --with //examples:tests
 fx test -vo //examples/fidl
 ```
 

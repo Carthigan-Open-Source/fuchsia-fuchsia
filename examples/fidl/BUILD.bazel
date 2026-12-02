@@ -16,7 +16,6 @@ filegroup(
         "//examples/fidl/rust_next:all",
     ],
     visibility = [
-        "//bundles/packages/examples:__pkg__",
         "//examples:__subpackages__",
     ],
 )
