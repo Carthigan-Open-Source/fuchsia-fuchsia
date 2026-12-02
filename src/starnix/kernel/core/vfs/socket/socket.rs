@@ -748,7 +748,10 @@ pub struct AcceptQueue {
 
 impl AcceptQueue {
     pub fn new(backlog: usize) -> AcceptQueue {
-        AcceptQueue { sockets: VecDeque::with_capacity(backlog), backlog }
+        // Grow the queue on demand rather than reserving `backlog` slots up front: most listeners
+        // never have many pending connections, and `backlog` can be as large as the
+        // net.core.somaxconn sysctl, which userspace can set to an arbitrary value.
+        AcceptQueue { sockets: VecDeque::new(), backlog }
     }
 
     pub fn set_backlog(&mut self, backlog: usize) -> Result<(), Errno> {
@@ -767,6 +770,15 @@ mod tests {
     use crate::vfs::{UnixControlData, VecInputBuffer, VecOutputBuffer};
     use starnix_uapi::SO_PASSCRED;
     use starnix_uapi::user_address::{UserAddress, UserRef};
+
+    #[fuchsia::test]
+    fn test_accept_queue_does_not_preallocate_backlog() {
+        // A huge backlog must not translate into a huge allocation.
+        let queue = AcceptQueue::new(usize::MAX);
+        assert_eq!(queue.backlog, usize::MAX);
+        assert!(queue.sockets.is_empty());
+        assert_eq!(queue.sockets.capacity(), 0);
+    }
 
     #[fuchsia::test]
     async fn test_dgram_socket() {

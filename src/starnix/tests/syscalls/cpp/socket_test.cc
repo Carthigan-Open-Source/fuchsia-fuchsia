@@ -486,6 +486,33 @@ TEST(UnixSocket, ConnectZeroBacklog) {
   ASSERT_EQ(close(server), 0);
 }
 
+// listen() accepts any backlog value: values above net.core.somaxconn are clamped, and negative
+// values are treated as a large backlog.
+TEST(UnixSocket, ListenExtremeBacklog) {
+  for (int backlog : {std::numeric_limits<int>::max(), -1}) {
+    SCOPED_TRACE(backlog);
+    fbl::unique_fd server(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_TRUE(server.is_valid()) << strerror(errno);
+    // Autobind to an abstract address.
+    sa_family_t family = AF_UNIX;
+    ASSERT_THAT(bind(server.get(), reinterpret_cast<sockaddr*>(&family), sizeof(family)),
+                SyscallSucceeds());
+    ASSERT_THAT(listen(server.get(), backlog), SyscallSucceeds());
+
+    sockaddr_un addr = {};
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_THAT(getsockname(server.get(), reinterpret_cast<sockaddr*>(&addr), &addr_len),
+                SyscallSucceeds());
+
+    fbl::unique_fd client(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_TRUE(client.is_valid()) << strerror(errno);
+    ASSERT_THAT(connect(client.get(), reinterpret_cast<sockaddr*>(&addr), addr_len),
+                SyscallSucceeds());
+    fbl::unique_fd accepted(accept(server.get(), nullptr, nullptr));
+    ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+  }
+}
+
 TEST(UnixSocket, ConnectLargeSize) {
   struct sockaddr_un sun;
   sun.sun_family = AF_UNIX;
