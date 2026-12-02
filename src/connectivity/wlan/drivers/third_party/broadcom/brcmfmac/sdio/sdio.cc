@@ -2233,7 +2233,8 @@ static void brcmf_sdio_dpc(struct brcmf_sdio* bus) {
 
   /* Send queued frames (limit 1 if rx may still be pending) */
   if (bus->clkstate == CLK_AVAIL && !bus->fcstate.load() && txlimit > 0 && data_ok(bus)) {
-    brcmf_sdio_send_tx_queue(bus, txlimit);
+    const uint framecnt = bus->rxpending ? std::min(txlimit, bus->txminmax) : txlimit;
+    brcmf_sdio_send_tx_queue(bus, framecnt);
   }
 
   if ((bus->sdiodev->state != BRCMF_SDIOD_DATA) || (err != ZX_OK)) {
