@@ -23,7 +23,7 @@ use selinux::{
     FileSystemLabelingScheme, FileSystemPermission, ForClass, FsNodeClass, InitialSid, PolicyCap,
     SecurityId, SecurityServer, TaskAttrs,
 };
-use starnix_logging::{CATEGORY_STARNIX_SECURITY, log_debug, log_warn, track_stub};
+use starnix_logging::{log_debug, log_warn, track_stub};
 use starnix_uapi::arc_key::WeakKey;
 use starnix_uapi::auth::{CAP_FOWNER, Credentials};
 use starnix_uapi::device_id::DeviceId;
@@ -941,8 +941,6 @@ pub(in crate::security) fn has_dontaudit_access(
     current_task: &CurrentTask,
     fs_node: NonPrivateFsNode<'_>,
 ) -> bool {
-    fuchsia_trace::duration!(CATEGORY_STARNIX_SECURITY, "security.selinux.has_dontaudit_access");
-
     let FsNodeSidAndClass { sid, class } = fs_node_effective_sid_and_class(fs_node);
     let permission_check = build_permission_check(current_task, security_server);
     let access_vector = CommonFsNodePermission::AuditAccess.for_class(class).as_access_vector();

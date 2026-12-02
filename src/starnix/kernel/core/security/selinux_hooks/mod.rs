@@ -37,7 +37,7 @@ use selinux::{
     InitialSid, KernelPermission, KernelPermissionSet, PolicyCap, ProcessPermission, SecurityId,
     SecurityServer, TaskAttrs,
 };
-use starnix_logging::{BugRef, CATEGORY_STARNIX_SECURITY, bug_ref, track_stub};
+use starnix_logging::{BugRef, bug_ref, track_stub};
 use starnix_sync::{
     LockDepMutex, SeLinuxPeerSidLock, SeLinuxPendingEntriesLock, SeLinuxPendingFileSystemsLock,
 };
@@ -233,11 +233,6 @@ fn has_fs_node_permissions_dontaudit(
     fs_node: NonPrivateFsNode<'_>,
     permissions: impl ForClass<FsNodeClass, Output: Into<KernelPermissionSet>>,
 ) -> Result<(), Errno> {
-    fuchsia_trace::duration!(
-        CATEGORY_STARNIX_SECURITY,
-        "security.selinux.has_fs_node_permissions_dontaudit"
-    );
-
     let target = fs_node_effective_sid_and_class(fs_node);
     let permissions = permissions.for_class(target.class).into();
     if permissions.is_empty() {
@@ -260,8 +255,6 @@ fn has_fs_node_permissions(
     permissions: impl ForClass<FsNodeClass, Output: Into<KernelPermissionSet>>,
     audit_context: Auditable<'_>,
 ) -> Result<(), Errno> {
-    fuchsia_trace::duration!(CATEGORY_STARNIX_SECURITY, "security.selinux.has_fs_node_permissions");
-
     let target = fs_node_effective_sid_and_class(fs_node);
     let permissions = permissions.for_class(target.class).into();
     if permissions.is_empty() {
@@ -351,8 +344,6 @@ fn check_permissions(
     permissions: impl Into<KernelPermissionSet>,
     audit_context: Auditable<'_>,
 ) -> Result<(), Errno> {
-    fuchsia_trace::duration!(CATEGORY_STARNIX_SECURITY, "security.selinux.check_permissions");
-
     if is_internal_operation(current_task) {
         return Ok(());
     }
