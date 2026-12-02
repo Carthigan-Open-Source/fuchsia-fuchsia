@@ -5,12 +5,7 @@
 import("//build/components.gni")
 import("//build/test.gni")
 
-source_set("options") {
-  sources = [ "options.cc" ]
-  public = [ "options.h" ]
-  public_deps = [ "//sdk/lib/fit-promise" ]
-}
-
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/utils:guid migrate
 source_set("volume-descriptor") {
   sources = [ "volume_descriptor.cc" ]
   public = [ "volume_descriptor.h" ]
@@ -22,17 +17,7 @@ source_set("volume-descriptor") {
   ]
 }
 
-source_set("address-descriptor") {
-  sources = [ "address_descriptor.cc" ]
-  public = [ "address_descriptor.h" ]
-  public_deps = [
-    "//sdk/lib/fit-promise",
-    "//zircon/system/ulib/fbl",
-  ]
-
-  deps = [ "//third_party/rapidjson" ]
-}
-
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/utils:guid, //src/storage/volume_image/utils:io-interfaces migrate
 source_set("partition") {
   sources = [ "partition.cc" ]
   public = [ "partition.h" ]
@@ -45,6 +30,7 @@ source_set("partition") {
   deps = [ "//third_party/rapidjson" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/serialization:schema, //src/storage/volume_image/utils:guid, //src/storage/volume_image/utils:io-interfaces migrate
 source_set("volume-descriptor-test") {
   testonly = true
   sources = [
@@ -64,6 +50,7 @@ source_set("volume-descriptor-test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:tests, //src/storage/volume_image/fvm:fvm-test, //src/storage/volume_image/serialization:schema, //src/storage/volume_image/serialization:tests migrate
 test("storage-volume-image-test") {
   deps = [
     ":volume-descriptor-test",
@@ -79,6 +66,7 @@ test("storage-volume-image-test") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/adapter:adapter-tests migrate
 test("storage-volume-image-adapter-test") {
   deps = [
     "adapter:adapter-tests",
@@ -91,6 +79,7 @@ test("storage-volume-image-adapter-test") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/utils:tests migrate
 test("storage-volume-image-utils-test") {
   deps = [
     "utils:tests",
@@ -103,6 +92,7 @@ test("storage-volume-image-utils-test") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:integration-tests migrate
 test("storage-volume-image-integration-test") {
   deps = [
     "ftl:integration-tests",
@@ -125,6 +115,7 @@ resource("serialization-schemas") {
   outputs = [ "data/schema/{{source_file_part}}" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:tests, //src/storage/volume_image/fvm:fvm-test, //src/storage/volume_image/serialization:schema, //src/storage/volume_image/serialization:tests migrate
 fuchsia_unittest_component("storage-volume-image-test-component") {
   deps = [
     ":serialization-schemas",
@@ -132,10 +123,12 @@ fuchsia_unittest_component("storage-volume-image-test-component") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:integration-tests migrate
 fuchsia_unittest_component("storage-volume-image-integration-test-component") {
   deps = [ ":storage-volume-image-integration-test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/adapter:adapter-test-images, //src/storage/volume_image/adapter:adapter-tests migrate
 fuchsia_unittest_component("storage-volume-image-adapter-test-component") {
   deps = [
     ":storage-volume-image-adapter-test",
@@ -143,10 +136,12 @@ fuchsia_unittest_component("storage-volume-image-adapter-test-component") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/utils:tests migrate
 fuchsia_unittest_component("storage-volume-image-utils-test-component") {
   deps = [ ":storage-volume-image-utils-test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/adapter:adapter-test-images, //src/storage/volume_image/adapter:adapter-tests, //src/storage/volume_image/ftl:integration-tests, //src/storage/volume_image/ftl:tests migrate
 fuchsia_test_package("storage-volume-image-tests") {
   test_components = [
     ":storage-volume-image-test-component",
@@ -164,5 +159,50 @@ group("tests") {
     ":storage-volume-image-tests",
     "adapter:tests",
     "fvm:tests",
+  ]
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+source_set("options") {
+  sources = [ "options.cc" ]
+  public = [ "options.h" ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image/utils:*",
+  ]
+  public_deps = [ "//sdk/lib/fit-promise" ]
+}
+
+source_set("address-descriptor") {
+  sources = [ "address_descriptor.cc" ]
+  public = [ "address_descriptor.h" ]
+  deps = [ "//third_party/rapidjson" ]
+  public_deps = [
+    "//sdk/lib/fit-promise",
+    "//zircon/system/ulib/fbl",
   ]
 }
