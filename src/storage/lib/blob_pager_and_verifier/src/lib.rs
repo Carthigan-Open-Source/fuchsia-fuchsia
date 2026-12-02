@@ -100,11 +100,10 @@ struct InlineTailQueue {
     pending: VecDeque<delivery::ChildInlineTail>,
 }
 
-/// High bit of [`BlobState::Ready`]'s `retain_state`, set when a kernel
-/// `wait_async(ZX_VMO_ZERO_CHILDREN)` registration (or an in-flight packet from it) is active for
-/// `CachedBlob::vmo`. The low 63 bits hold the in-process retain count (`FileSession`s and
-/// in-flight `ChildInlineTail` reads).
-const WATCHING_ZERO_CHILDREN: u64 = 1 << 63;
+/// High bit of `retain_state`, set when a kernel `wait_async(ZX_VMO_ZERO_CHILDREN)` registration
+/// (or an in-flight packet from it) is active for `CachedBlob::vmo`. The low 31 bits hold the
+/// in-process retain count (`FileSession`s and in-flight `ChildInlineTail` reads).
+const WATCHING_ZERO_CHILDREN: u32 = 1 << 31;
 
 // Holds the state and resources for an open blob residing in the cache.
 //
@@ -198,29 +197,65 @@ impl Drop for CachedBlob {
     }
 }
 
+enum OpeningRegistration {
+    Pending,
+    Ready { verifier: ReadSizedMerkleVerifier, leaf_count: usize },
+    Failed(zx::Status),
+}
+
 struct OpeningState {
     root_hash: [u8; 32],
     event: Arc<event_listener::Event>,
-    verifier: Option<ReadSizedMerkleVerifier>,
+    registration: OpeningRegistration,
     evicted: bool,
+}
+
+struct FailedState {
+    blob: Arc<CachedBlob>,
+    retain_state: u32,
+    status: zx::Status,
 }
 
 enum BlobState {
     // The blob is actively opening: extents are being registered with Fxfs and the pager VMO is
-    // being created. Concurrent requests wait on `event`. Early Merkle leaves delivered by the
-    // driver are placed directly into `verifier`.
+    // being created. Concurrent requests wait on `event`. Early registration outcomes delivered by
+    // the driver are recorded in `OpeningState::registration`.
     Opening(Box<OpeningState>),
 
     // The blob's pager-backed VMO is created and cached. `retain_state` packs
-    // `WATCHING_ZERO_CHILDREN` (bit 63) with the in-process retain count (bits 0..63); while the
+    // `WATCHING_ZERO_CHILDREN` (bit 31) with the in-process retain count (bits 0..31); while the
     // retain count is non-zero, the blob cannot enter `unreferenced_lru` or be evicted.
-    Ready { blob: Arc<CachedBlob>, retain_state: u64 },
+    Ready { blob: Arc<CachedBlob>, retain_state: u32 },
+
+    // The blob's metadata registration failed with `status`. Kept in the cache while referenced so
+    // subsequent opens and page deliveries fail with `status`, then evicted immediately once all
+    // child VMOs and in-process retainers drop.
+    Failed(Box<FailedState>),
 }
 
-// `OpeningState` is boxed because `BlobState::Opening` is transient while nearly all entries in
-// `CacheState::blob_states_by_key` are steady-state `Ready` values; niche optimization keeps
-// `BlobState` to two pointer words so `retain_state` adds zero per-slot overhead.
+// `OpeningState` and `FailedState` are boxed because they are transient or rare failure states
+// while nearly all entries in `CacheState::blob_states_by_key` are steady-state `Ready` values;
+// keeping `retain_state` at 32 bits lets the enum discriminant share the struct padding so
+// `BlobState` stays two pointer words.
 const _: () = assert!(std::mem::size_of::<BlobState>() == 2 * std::mem::size_of::<usize>());
+
+impl BlobState {
+    fn blob_and_retain_state_mut(&mut self) -> Option<(&Arc<CachedBlob>, &mut u32)> {
+        match self {
+            Self::Opening(_) => None,
+            Self::Ready { blob, retain_state } => Some((blob, retain_state)),
+            Self::Failed(failed) => Some((&failed.blob, &mut failed.retain_state)),
+        }
+    }
+
+    fn into_cached_blob(self) -> Option<Arc<CachedBlob>> {
+        match self {
+            Self::Opening(_) => None,
+            Self::Ready { blob, .. } => Some(blob),
+            Self::Failed(failed) => Some(failed.blob),
+        }
+    }
+}
 
 pub(crate) struct ActiveRecording {
     // Blobs opened by external clients during the active recording window.
@@ -291,19 +326,79 @@ impl CacheState {
     // Increments the in-process retain count for the `Ready` blob registered under `key`, removing
     // it from `unreferenced_lru` if it was previously unreferenced so it cannot be evicted while
     // the returned `RetainedBlob` is alive.
-    fn retain_ready(&mut self, key: u64) -> Option<RetainedBlob> {
-        let Some(BlobState::Ready { blob, retain_state }) = self.blob_states_by_key.get_mut(&key)
-        else {
-            return None;
-        };
-        let blob = blob.clone();
-        debug_assert!(*retain_state & !WATCHING_ZERO_CHILDREN < !WATCHING_ZERO_CHILDREN);
-        let was_unreferenced = *retain_state == 0;
-        *retain_state += 1;
-        if was_unreferenced {
-            self.unreferenced_lru.remove(&key);
+    fn retain_ready(
+        &mut self,
+        key: u64,
+        pending_status: zx::Status,
+    ) -> Result<RetainedBlob, zx::Status> {
+        match self.blob_states_by_key.get_mut(&key) {
+            Some(BlobState::Ready { blob, retain_state }) => {
+                let blob = blob.clone();
+                debug_assert!(*retain_state & !WATCHING_ZERO_CHILDREN < !WATCHING_ZERO_CHILDREN);
+                let was_unreferenced = *retain_state == 0;
+                *retain_state += 1;
+                if was_unreferenced {
+                    self.unreferenced_lru.remove(&key);
+                }
+                Ok(RetainedBlob(blob))
+            }
+            Some(BlobState::Failed(failed)) => Err(failed.status),
+            Some(BlobState::Opening(opening)) => match opening.registration {
+                OpeningRegistration::Failed(status) => Err(status),
+                OpeningRegistration::Pending | OpeningRegistration::Ready { .. } => {
+                    Err(pending_status)
+                }
+            },
+            None => Err(pending_status),
         }
-        Some(RetainedBlob(blob))
+    }
+
+    fn remove_blob(&mut self, key: u64) -> Option<Arc<CachedBlob>> {
+        self.unreferenced_lru.remove(&key);
+        let cached = self.blob_states_by_key.remove(&key).and_then(BlobState::into_cached_blob)?;
+        if let hash_map::Entry::Occupied(entry) = self.keys_by_hash.entry(cached.root_hash) {
+            if *entry.get() == key {
+                entry.remove();
+            }
+        }
+        Some(cached)
+    }
+
+    // Transitions a `Ready` blob to `Failed(status)` (or updates an already-`Failed` entry), or
+    // evicts it immediately if it is currently unreferenced. Returns the `CachedBlob` so callers
+    // can report pager failures and drop the last `Arc` outside `self.state`.
+    fn fail_cached_blob(&mut self, key: u64, status: zx::Status) -> Option<Arc<CachedBlob>> {
+        let was_in_lru = self.unreferenced_lru.remove(&key).is_some();
+        let (blob, retain_state, existing_failed) = match self.blob_states_by_key.remove(&key) {
+            Some(BlobState::Ready { blob, retain_state }) => (blob, retain_state, None),
+            Some(BlobState::Failed(failed)) => {
+                (failed.blob.clone(), failed.retain_state, Some(failed))
+            }
+            other => {
+                if let Some(other) = other {
+                    self.blob_states_by_key.insert(key, other);
+                }
+                return None;
+            }
+        };
+        if was_in_lru || (retain_state & !WATCHING_ZERO_CHILDREN == 0 && !blob.has_children()) {
+            if let hash_map::Entry::Occupied(entry) = self.keys_by_hash.entry(blob.root_hash) {
+                if *entry.get() == key {
+                    entry.remove();
+                }
+            }
+            Some(blob)
+        } else {
+            let failed = match existing_failed {
+                Some(mut failed) => {
+                    failed.status = status;
+                    failed
+                }
+                None => Box::new(FailedState { blob: blob.clone(), retain_state, status }),
+            };
+            self.blob_states_by_key.insert(key, BlobState::Failed(failed));
+            Some(blob)
+        }
     }
 
     fn evict_excess_unreferenced(&mut self, capacity: usize) -> Vec<Arc<CachedBlob>> {
@@ -312,15 +407,7 @@ impl CacheState {
             let Some((evict_key, ())) = self.unreferenced_lru.pop_front() else {
                 break;
             };
-            if let Some(BlobState::Ready { blob: cached, .. }) =
-                self.blob_states_by_key.remove(&evict_key)
-            {
-                if let hash_map::Entry::Occupied(entry) = self.keys_by_hash.entry(cached.root_hash)
-                {
-                    if *entry.get() == evict_key {
-                        entry.remove();
-                    }
-                }
+            if let Some(cached) = self.remove_blob(evict_key) {
                 evicted.push(cached);
             }
         }
@@ -343,9 +430,11 @@ impl PendingEntry {
         self.key
     }
 
-    // Fulfills the pending entry by constructing the `CachedBlob`, atomically transitioning the
-    // cache entry from `Opening` to `Ready`, and notifying waiting tasks.
-    fn commit(self, vmo: zx::Vmo, size: u64) -> Arc<CachedBlob> {
+    // Validates any early registration received while opening, constructs the `CachedBlob`,
+    // atomically transitions the cache entry from `Opening` to `Ready`, and notifies waiting
+    // tasks. Returns an error (rolling back via `PendingEntry::drop`) if registration failed
+    // or its leaf count disagrees with `size`.
+    fn commit(self, vmo: zx::Vmo, size: u64) -> Result<Arc<CachedBlob>, Error> {
         let zero_children_receiver = ZeroChildrenReceiver { blob: OnceLock::new() };
         let zero_children_registration =
             fasync::EHandle::local().register_receiver(zero_children_receiver);
@@ -354,7 +443,31 @@ impl PendingEntry {
         let (cached, event) =
             {
                 let mut state = self.cache.state.lock();
-                let OpeningState { root_hash, event, verifier, evicted } =
+                if let Some(BlobState::Opening(opening)) = state.blob_states_by_key.get(&self.key) {
+                    match opening.registration {
+                        OpeningRegistration::Pending => {}
+                        OpeningRegistration::Ready { leaf_count, .. } => {
+                            let expected = expected_merkle_leaf_count(size);
+                            if leaf_count as u64 != expected {
+                                return Err(Error::from(zx::Status::IO_DATA_INTEGRITY).context(
+                                    format!(
+                                        "RegisterBlob leaf count {leaf_count} disagrees with blob \
+                                         size {size} (expected {expected}) for key {}",
+                                        self.key
+                                    ),
+                                ));
+                            }
+                        }
+                        OpeningRegistration::Failed(status) => {
+                            return Err(Error::from(status).context(format!(
+                                "Blob registration failed while opening key {}",
+                                self.key
+                            )));
+                        }
+                    }
+                }
+
+                let OpeningState { root_hash, event, registration, evicted } =
                     match state.blob_states_by_key.remove(&self.key) {
                         Some(BlobState::Opening(opening)) => *opening,
                         _ => {
@@ -366,8 +479,12 @@ impl PendingEntry {
                     };
 
                 let merkle_verifier = OnceLock::new();
-                if let Some(verifier) = verifier {
-                    let _ = merkle_verifier.set(verifier);
+                match registration {
+                    OpeningRegistration::Ready { verifier, .. } => {
+                        let _ = merkle_verifier.set(verifier);
+                    }
+                    OpeningRegistration::Pending => {}
+                    OpeningRegistration::Failed(_) => unreachable!("handled above"),
                 }
 
                 let cached = Arc::new(CachedBlob {
@@ -398,9 +515,8 @@ impl PendingEntry {
                 cached.wait_for_zero_children();
                 (cached, event)
             };
-
         event.notify(usize::MAX);
-        cached
+        Ok(cached)
     }
 }
 
@@ -410,7 +526,7 @@ impl Drop for PendingEntry {
             let mut state = self.cache.state.lock();
             match state.blob_states_by_key.get(&self.key) {
                 // If the blob committed successfully, there is nothing to roll back.
-                Some(BlobState::Ready { .. }) => return,
+                Some(BlobState::Ready { .. }) | Some(BlobState::Failed(_)) => return,
                 Some(BlobState::Opening(_)) => {
                     if let Some(BlobState::Opening(opening)) =
                         state.blob_states_by_key.remove(&self.key)
@@ -452,6 +568,11 @@ impl Drop for PendingEntry {
         // Wake up all suspended tasks concurrently waiting on this blob.
         event.notify(usize::MAX);
     }
+}
+
+enum DeliveryBlob {
+    Ready(Arc<CachedBlob>),
+    Failed(Arc<CachedBlob>, zx::Status),
 }
 
 // The outcome of looking up or reserving an entry in `Cache`.
@@ -518,36 +639,44 @@ impl Cache {
         &self.delivery_vmo
     }
 
+    #[cfg(test)]
     fn get_by_key(&self, key: u64) -> Option<Arc<CachedBlob>> {
         let state = self.state.lock();
         match state.blob_states_by_key.get(&key) {
             Some(BlobState::Ready { blob, .. }) => Some(blob.clone()),
-            _ => None,
+            Some(BlobState::Failed(failed)) => Some(failed.blob.clone()),
+            Some(BlobState::Opening(_)) | None => None,
         }
     }
 
-    // Looks up the `Ready` blob for `key`, returning `Ok(None)` if `key` was previously allocated
-    // and has since been closed or evicted, or `Err` if `key` is invalid (never allocated, still in
-    // `Opening`, or belongs to an active child VMO).
-    fn lookup_ready_blob(&self, key: u64) -> Result<Option<Arc<CachedBlob>>, Error> {
+    // Looks up the blob for `key` for page delivery, returning `Ok(None)` if `key` was previously
+    // allocated and has since been closed or evicted, or `Err` if `key` is invalid (never
+    // allocated, still in `Opening`, or belongs to an active child VMO).
+    fn lookup_blob_for_delivery(&self, key: u64) -> Result<Option<DeliveryBlob>, Error> {
         let state = self.state.lock();
-        if let Some(BlobState::Ready { blob, .. }) = state.blob_states_by_key.get(&key) {
-            return Ok(Some(blob.clone()));
+        match state.blob_states_by_key.get(&key) {
+            Some(BlobState::Ready { blob, .. }) => Ok(Some(DeliveryBlob::Ready(blob.clone()))),
+            Some(BlobState::Failed(failed)) => {
+                Ok(Some(DeliveryBlob::Failed(failed.blob.clone(), failed.status)))
+            }
+            Some(BlobState::Opening(_)) | None => {
+                if state.is_expired_key(key) {
+                    Ok(None)
+                } else {
+                    bail!("Unknown key {key}");
+                }
+            }
         }
-        if state.is_expired_key(key) {
-            return Ok(None);
-        }
-        bail!("Unknown key {key}");
     }
 
     fn retain_by_hash(&self, identifier: &[u8; 32]) -> Result<RetainedBlob, zx::Status> {
         let mut state = self.state.lock();
         let key = state.keys_by_hash.get(identifier).copied().ok_or(zx::Status::NOT_FOUND)?;
-        state.retain_ready(key).ok_or(zx::Status::NOT_FOUND)
+        state.retain_ready(key, zx::Status::NOT_FOUND)
     }
 
     fn retain_by_key(&self, key: u64) -> Result<RetainedBlob, zx::Status> {
-        self.state.lock().retain_ready(key).ok_or(zx::Status::BAD_STATE)
+        self.state.lock().retain_ready(key, zx::Status::BAD_STATE)
     }
 
     // Registers a pager-backed child VMO (`child_key`) with logical byte size `len` under the
@@ -777,9 +906,11 @@ impl Cache {
     fn is_merkle_initialized(&self, key: u64) -> bool {
         let state = self.state.lock();
         match state.blob_states_by_key.get(&key) {
-            Some(BlobState::Opening(opening)) => opening.verifier.is_some(),
+            Some(BlobState::Opening(opening)) => {
+                matches!(opening.registration, OpeningRegistration::Ready { .. })
+            }
             Some(BlobState::Ready { blob, .. }) => blob.merkle_verifier.get().is_some(),
-            None => false,
+            Some(BlobState::Failed(_)) | None => false,
         }
     }
 
@@ -817,43 +948,61 @@ impl Cache {
     /// - [`CacheLookup::Missing`]: The blob is absent. Atomically reserves the key and slot
     ///   by inserting `BlobState::Opening`, returning a [`PendingEntry`] for the caller to fulfill.
     fn lookup(self: &Arc<Self>, identifier: &[u8; 32]) -> Result<CacheLookup, Error> {
-        let mut state = self.state.lock();
-        if let Some(&key) = state.keys_by_hash.get(identifier) {
-            match state.blob_states_by_key.get_mut(&key) {
-                Some(BlobState::Ready { blob, retain_state }) => {
-                    let child = blob
-                        .create_child()
-                        .map_err(|s| anyhow!("Failed to create child VMO: {s}"))?;
-                    if *retain_state == 0 {
-                        // Arm `ZX_VMO_ZERO_CHILDREN` when transitioning out of the unreferenced
-                        // state; if the retain count is non-zero or a wait is already active, no
-                        // wait needs to be armed until `retain_state` returns to `0`.
-                        *retain_state = WATCHING_ZERO_CHILDREN;
-                        blob.wait_for_zero_children();
-                        state.unreferenced_lru.remove(&key);
+        let (evicted, pending) = {
+            let mut state = self.state.lock();
+            let mut evicted = None;
+            if let Some(&key) = state.keys_by_hash.get(identifier) {
+                match state.blob_states_by_key.get_mut(&key) {
+                    Some(BlobState::Ready { blob, retain_state }) => {
+                        let child = blob
+                            .create_child()
+                            .map_err(|s| anyhow!("Failed to create child VMO: {s}"))?;
+                        if *retain_state == 0 {
+                            // Arm `ZX_VMO_ZERO_CHILDREN` when transitioning out of the unreferenced
+                            // state; if the retain count is non-zero or a wait is already active,
+                            // no wait needs to be armed until `retain_state` returns to `0`.
+                            *retain_state = WATCHING_ZERO_CHILDREN;
+                            blob.wait_for_zero_children();
+                            state.unreferenced_lru.remove(&key);
+                        }
+                        return Ok(CacheLookup::Ready(child));
                     }
-                    return Ok(CacheLookup::Ready(child));
+                    Some(BlobState::Opening(opening)) => {
+                        return Ok(CacheLookup::Pending(opening.event.listen()));
+                    }
+                    Some(BlobState::Failed(failed)) => {
+                        if failed.retain_state & !WATCHING_ZERO_CHILDREN == 0
+                            && !failed.blob.has_children()
+                        {
+                            // `ZX_VMO_ZERO_CHILDREN` is delivered asynchronously via the executor
+                            // port, so evict an already-unreferenced failed blob immediately rather
+                            // than rejecting a reopen with a stale error.
+                            evicted = state.remove_blob(key);
+                        } else {
+                            return Err(Error::from(failed.status)
+                                .context(format!("Blob registration failed for key {key}")));
+                        }
+                    }
+                    None => unreachable!("keys_by_hash pointed to non-existent key {key}"),
                 }
-                Some(BlobState::Opening(opening)) => {
-                    return Ok(CacheLookup::Pending(opening.event.listen()));
-                }
-                None => unreachable!("keys_by_hash pointed to non-existent key {key}"),
             }
-        }
 
-        let event = Arc::new(event_listener::Event::new());
-        let key = state.generate_key();
-        state.keys_by_hash.insert(*identifier, key);
-        state.blob_states_by_key.insert(
-            key,
-            BlobState::Opening(Box::new(OpeningState {
-                root_hash: *identifier,
-                event,
-                verifier: None,
-                evicted: false,
-            })),
-        );
-        Ok(CacheLookup::Missing(PendingEntry { cache: self.clone(), key }))
+            let event = Arc::new(event_listener::Event::new());
+            let key = state.generate_key();
+            state.keys_by_hash.insert(*identifier, key);
+            state.blob_states_by_key.insert(
+                key,
+                BlobState::Opening(Box::new(OpeningState {
+                    root_hash: *identifier,
+                    event,
+                    registration: OpeningRegistration::Pending,
+                    evicted: false,
+                })),
+            );
+            (evicted, PendingEntry { cache: self.clone(), key })
+        };
+        drop(evicted);
+        Ok(CacheLookup::Missing(pending))
     }
 
     pub(crate) async fn open_vmo(
@@ -896,7 +1045,7 @@ impl Cache {
                 .create_child(zx::VmoChildOptions::REFERENCE | zx::VmoChildOptions::NO_WRITE, 0, 0)
                 .map_err(|s| anyhow!("Failed to create child VMO: {}", s))?;
 
-            entry.commit(vmo, size);
+            entry.commit(vmo, size)?;
 
             return Ok(first_child);
         }
@@ -904,33 +1053,36 @@ impl Cache {
 
     // Updates `retain_state` for `blob` under `self.state`. If `retain_state` reaches `0` (both
     // zero retain count and no active `ZX_VMO_ZERO_CHILDREN` wait), re-arms `ZX_VMO_ZERO_CHILDREN`
-    // if external child VMOs still exist, or moves `blob` into `unreferenced_lru` and evicts excess
-    // entries.
-    fn update_retain_state(&self, blob: &Arc<CachedBlob>, update: impl FnOnce(&mut u64)) {
+    // if external child VMOs still exist, immediately evicts `Failed` or explicitly evicted blobs,
+    // or moves healthy blobs into `unreferenced_lru` and evicts excess entries.
+    fn update_retain_state(&self, blob: &Arc<CachedBlob>, update: impl FnOnce(&mut u32)) {
         let evicted = {
             let mut state = self.state.lock();
-            let Some(BlobState::Ready { blob: cached, retain_state }) =
-                state.blob_states_by_key.get_mut(&blob.vmo_key)
-            else {
-                return;
-            };
-            if !Arc::ptr_eq(cached, blob) {
-                return;
-            }
-            update(retain_state);
-            if *retain_state != 0 {
-                return;
-            }
-            if blob.has_children() {
-                *retain_state = WATCHING_ZERO_CHILDREN;
-                blob.wait_for_zero_children();
-                return;
-            }
-            if blob.evicted.load(Ordering::Acquire) {
-                match state.blob_states_by_key.remove(&blob.vmo_key) {
-                    Some(BlobState::Ready { blob: cached, .. }) => vec![cached],
-                    _ => Vec::new(),
+            let is_failed = match state.blob_states_by_key.get_mut(&blob.vmo_key) {
+                Some(blob_state) => {
+                    let is_failed = matches!(blob_state, BlobState::Failed(_));
+                    let Some((cached, retain_state)) = blob_state.blob_and_retain_state_mut()
+                    else {
+                        return;
+                    };
+                    if !Arc::ptr_eq(cached, blob) {
+                        return;
+                    }
+                    update(retain_state);
+                    if *retain_state != 0 {
+                        return;
+                    }
+                    if blob.has_children() {
+                        *retain_state = WATCHING_ZERO_CHILDREN;
+                        blob.wait_for_zero_children();
+                        return;
+                    }
+                    is_failed
                 }
+                None => return,
+            };
+            if is_failed || blob.evicted.load(Ordering::Acquire) {
+                state.remove_blob(blob.vmo_key).into_iter().collect()
             } else {
                 state.unreferenced_lru.insert(blob.vmo_key, ());
                 state.evict_excess_unreferenced(self.cache_capacity)
@@ -979,9 +1131,8 @@ impl Cache {
         match MerkleVerifier::new(Hash::from(*root_hash), hashes) {
             Ok(verifier) => ReadSizedMerkleVerifier::new(verifier, verifier_read_size)
                 .map_err(|e| anyhow!("Failed to create ReadSizedMerkleVerifier: {e:?}")),
-            Err(e) => {
-                bail!("Failed to verify merkle leaves for key {vmo_key}: {e:?}");
-            }
+            Err(e) => Err(Error::from(e)
+                .context(format!("Failed to verify merkle leaves for key {vmo_key}: {e:?}"))),
         }
     }
 
@@ -1008,6 +1159,17 @@ impl Cache {
         if let Err(error) = self.pager.op_range(zx::PagerOp::Fail(pager_status), vmo, range) {
             log::error!(error:?; "Failed to report pager failure to kernel");
         }
+    }
+}
+
+// Returns the number of Merkle leaf hashes expected in `RegisterBlob` for a blob of
+// `uncompressed_size` bytes. Single-block blobs (`<= BLOCK_SIZE`) omit the single leaf hash since
+// it equals the root hash.
+fn expected_merkle_leaf_count(uncompressed_size: u64) -> u64 {
+    if uncompressed_size <= BLOCK_SIZE as u64 {
+        0
+    } else {
+        uncompressed_size.div_ceil(BLOCK_SIZE as u64)
     }
 }
 
@@ -1117,13 +1279,18 @@ impl<'a> ChildPagesDelivery<'a> {
         }
 
         let parent_key = self.child_vmo.parent_key;
-        let cached_blob = self
-            .cache
-            .get_by_key(parent_key)
-            .ok_or_else(|| anyhow!("Unknown or expired parent key {parent_key}"))?;
-        let verifier = cached_blob.merkle_verifier.get().ok_or_else(|| {
-            anyhow!("ChildData received for uninitialized parent blob {parent_key}")
-        })?;
+        let cached_blob = match self.cache.lookup_blob_for_delivery(parent_key)? {
+            Some(DeliveryBlob::Ready(blob)) => blob,
+            Some(DeliveryBlob::Failed(_, status)) => {
+                self.status = Some(status);
+                bail!("ChildData received for failed parent blob {parent_key}");
+            }
+            None => bail!("Unknown or expired parent key {parent_key}"),
+        };
+        let Some(verifier) = cached_blob.merkle_verifier.get() else {
+            self.status = Some(zx::Status::BAD_STATE);
+            bail!("ChildData received for uninitialized parent blob {parent_key}");
+        };
 
         while let Some((parent_offset, slice)) = self.data.next_chunk() {
             if let Err(err) = Cache::verify_blob_chunk(
@@ -1178,17 +1345,24 @@ impl delivery::DeliveryQueueProvider for Cache {
     fn deliver_pages(&self, mut unverified_pages: UnverifiedPages<'_>) -> Result<(), Error> {
         let key = unverified_pages.key();
         let target_offset = unverified_pages.target_offset();
-        let Some(cached_blob) = self.lookup_ready_blob(key)? else {
-            return Ok(());
+        let cached_blob = match self.lookup_blob_for_delivery(key)? {
+            None => return Ok(()),
+            Some(DeliveryBlob::Failed(blob, status)) => {
+                let page_aligned_size = page_size().align_up(blob.len).unwrap();
+                if page_aligned_size > 0 {
+                    self.report_pager_failure(&blob.vmo, 0..page_aligned_size, status);
+                }
+                bail!("Data received for failed blob {key}");
+            }
+            Some(DeliveryBlob::Ready(blob)) => blob,
         };
 
         let page_aligned_size = page_size().align_up(cached_blob.len).unwrap();
 
         let Some(verifier) = cached_blob.merkle_verifier.get() else {
-            // If data arrives before `RegisterBlob` (or if registration failed), the blob has no
-            // cryptographic metadata, so no pages can ever be verified or supplied. Fail the
-            // entire page-aligned range of the VMO with `BAD_STATE` to unblock any waiting client
-            // threads on this blob.
+            // If data arrives before `RegisterBlob`, the blob has no cryptographic metadata, so no
+            // pages can ever be verified or supplied. Fail the entire page-aligned range of the VMO
+            // with `BAD_STATE` to unblock any waiting client threads.
             self.report_pager_failure(
                 &cached_blob.vmo,
                 0..page_aligned_size,
@@ -1262,46 +1436,120 @@ impl delivery::DeliveryQueueProvider for Cache {
             })
             .collect();
 
-        let mut state = self.state.lock();
-        match state.blob_states_by_key.get_mut(&key) {
-            Some(BlobState::Opening(opening)) => {
-                if opening.verifier.is_some() {
+        let raw_leaf_count = hashes.len();
+        let (result, fail_blob) = {
+            let mut state = self.state.lock();
+            match state.blob_states_by_key.get_mut(&key) {
+                Some(BlobState::Opening(opening)) => {
+                    if matches!(opening.registration, OpeningRegistration::Ready { .. }) {
+                        log::warn!(key;
+                            "RegisterBlob received for blob but it is already initialized"
+                        );
+                        (Ok(()), None)
+                    } else {
+                        match Self::create_merkle_verifier(
+                            &opening.root_hash,
+                            key,
+                            hashes.into_boxed_slice(),
+                            read_alignment,
+                        ) {
+                            Ok(verifier) => {
+                                opening.registration = OpeningRegistration::Ready {
+                                    verifier,
+                                    leaf_count: raw_leaf_count,
+                                };
+                                (Ok(()), None)
+                            }
+                            Err(err) => {
+                                if status_from_error(&err) == zx::Status::IO_DATA_INTEGRITY {
+                                    opening.registration =
+                                        OpeningRegistration::Failed(zx::Status::IO_DATA_INTEGRITY);
+                                }
+                                (Err(err), None)
+                            }
+                        }
+                    }
+                }
+                Some(BlobState::Ready { blob, .. }) if blob.merkle_verifier.get().is_some() => {
                     log::warn!(key;
                         "RegisterBlob received for blob but it is already initialized"
                     );
-                    return Ok(());
+                    (Ok(()), None)
                 }
-                opening.verifier = Some(Self::create_merkle_verifier(
-                    &opening.root_hash,
-                    key,
-                    hashes.into_boxed_slice(),
-                    read_alignment,
-                )?);
-                Ok(())
+                Some(BlobState::Ready { .. } | BlobState::Failed(_)) => {
+                    let (cached, is_failed) = match state.blob_states_by_key.get(&key) {
+                        Some(BlobState::Ready { blob, .. }) => (blob.clone(), false),
+                        Some(BlobState::Failed(failed)) => (failed.blob.clone(), true),
+                        _ => unreachable!(),
+                    };
+                    let expected = expected_merkle_leaf_count(cached.len);
+                    if raw_leaf_count as u64 != expected {
+                        let fail_target =
+                            state.fail_cached_blob(key, zx::Status::IO_DATA_INTEGRITY);
+                        (
+                            Err(Error::from(zx::Status::IO_DATA_INTEGRITY).context(format!(
+                                "RegisterBlob leaf count {raw_leaf_count} disagrees with blob \
+                                 size {} (expected {expected}) for key {key}",
+                                cached.len
+                            ))),
+                            fail_target,
+                        )
+                    } else {
+                        match Self::create_merkle_verifier(
+                            &cached.root_hash,
+                            key,
+                            hashes.into_boxed_slice(),
+                            read_alignment,
+                        ) {
+                            Ok(verifier) => {
+                                let _ = cached.merkle_verifier.set(verifier);
+                                if is_failed {
+                                    if let Some(BlobState::Failed(failed)) =
+                                        state.blob_states_by_key.remove(&key)
+                                    {
+                                        state.blob_states_by_key.insert(
+                                            key,
+                                            BlobState::Ready {
+                                                blob: failed.blob,
+                                                retain_state: failed.retain_state,
+                                            },
+                                        );
+                                    }
+                                }
+                                (Ok(()), None)
+                            }
+                            Err(err) => {
+                                let fail_target =
+                                    if status_from_error(&err) == zx::Status::IO_DATA_INTEGRITY {
+                                        state.fail_cached_blob(key, zx::Status::IO_DATA_INTEGRITY)
+                                    } else {
+                                        None
+                                    };
+                                (Err(err), fail_target)
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if state.is_expired_key(key) {
+                        (Ok(()), None)
+                    } else {
+                        (Err(anyhow!("RegisterBlob received for unknown key {key}")), None)
+                    }
+                }
             }
-            Some(BlobState::Ready { blob: cached, .. }) => {
-                if cached.merkle_verifier.get().is_some() {
-                    log::warn!(key;
-                        "RegisterBlob received for blob but it is already initialized"
-                    );
-                    return Ok(());
-                }
-                let verifier = Self::create_merkle_verifier(
-                    &cached.root_hash,
-                    key,
-                    hashes.into_boxed_slice(),
-                    read_alignment,
-                )?;
-                let _ = cached.merkle_verifier.set(verifier);
-                Ok(())
-            }
-            None => {
-                if state.is_expired_key(key) {
-                    return Ok(());
-                }
-                bail!("RegisterBlob received for unknown key {key}");
+        };
+        if let Some(cached) = fail_blob {
+            let page_aligned_size = page_size().align_up(cached.len).unwrap();
+            if page_aligned_size > 0 {
+                self.report_pager_failure(
+                    &cached.vmo,
+                    0..page_aligned_size,
+                    zx::Status::IO_DATA_INTEGRITY,
+                );
             }
         }
+        result
     }
 
     // Verifies the incoming parent chunk and supplies the requested slice to the child VMO.
@@ -1504,12 +1752,18 @@ impl BlobPagerAndVerifier {
                     opening.evicted = true;
                     None
                 }
-                Some(BlobState::Ready { blob: cached, retain_state }) => {
+                Some(blob_state) => {
+                    let Some((cached, retain_state)) = blob_state.blob_and_retain_state_mut()
+                    else {
+                        unreachable!();
+                    };
                     let is_unreferenced = was_in_lru
                         || (*retain_state & !WATCHING_ZERO_CHILDREN == 0 && !cached.has_children());
                     if is_unreferenced {
-                        if let Some(BlobState::Ready { blob: cached, .. }) =
-                            state.blob_states_by_key.remove(&key)
+                        if let Some(cached) = state
+                            .blob_states_by_key
+                            .remove(&key)
+                            .and_then(BlobState::into_cached_blob)
                         {
                             cached.closed.store(true, Ordering::Release);
                             Some((key, cached))
@@ -1556,21 +1810,21 @@ impl BlobPagerAndVerifier {
                             None
                         }
                     }
+                    BlobState::Failed(failed) => {
+                        if failed.retain_state & !WATCHING_ZERO_CHILDREN == 0
+                            && !failed.blob.has_children()
+                        {
+                            Some(key)
+                        } else {
+                            None
+                        }
+                    }
                     BlobState::Opening(_) => None,
                 })
                 .collect();
             let mut evicted = Vec::with_capacity(unreferenced_keys.len());
             for key in unreferenced_keys {
-                if let Some(BlobState::Ready { blob: cached, .. }) =
-                    state.blob_states_by_key.remove(&key)
-                {
-                    if let hash_map::Entry::Occupied(entry) =
-                        state.keys_by_hash.entry(cached.root_hash)
-                    {
-                        if *entry.get() == key {
-                            entry.remove();
-                        }
-                    }
+                if let Some(cached) = state.remove_blob(key) {
                     evicted.push(cached);
                 }
             }
@@ -1915,8 +2169,10 @@ mod tests {
             let expected_hash: [u8; 32] = root.into();
 
             let mut flat_leaves = Vec::new();
-            for hash in &leaf_hashes {
-                flat_leaves.extend_from_slice(hash.as_bytes());
+            if leaf_hashes.len() > 1 {
+                for hash in &leaf_hashes {
+                    flat_leaves.extend_from_slice(hash.as_bytes());
+                }
             }
 
             let (mapping_proxy, mut mapping_stream) =
@@ -5927,5 +6183,331 @@ mod tests {
             drop(pager_and_verifier);
             let _ = mapping_task.abort().await;
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_register_blob_rejects_single_block_with_leaf() {
+        let page_size = zx::system_get_page_size() as usize;
+        let env = TestEnv::new(BLOCK_SIZE as u64).await;
+        let _vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+        let err = env
+            .pager_and_verifier
+            .cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&env.valid_root[..]), page_size)
+            .expect_err("single-block blob with 1 leaf should be rejected");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+        assert!(!env.pager_and_verifier.cache.is_merkle_initialized(TEST_VMO_KEY));
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_register_blob_rejects_multi_block_without_leaves() {
+        let page_size = zx::system_get_page_size() as usize;
+        let env = TestEnv::new((BLOCK_SIZE * 2) as u64).await;
+        let vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+        let err = env
+            .pager_and_verifier
+            .cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&[][..]), page_size)
+            .expect_err("multi-block blob with 0 leaves should be rejected");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+        assert!(!env.pager_and_verifier.cache.is_merkle_initialized(TEST_VMO_KEY));
+
+        let mut sender = SyncSender::<RawDeliveryCommand>::new(
+            env.delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate_handle failed"),
+            storage_units::page_size().into(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("SyncSender::new failed");
+        let reader = spawn_reader_expect_error(&vmo, 0, BLOCK_SIZE, zx::Status::IO_DATA_INTEGRITY);
+        env.wait_for_page_request(0..BLOCK_SIZE as u64);
+
+        let chunk = &env.blob_data[..BLOCK_SIZE];
+        let mut payload = sender.reserve_payload(chunk.len()).expect("reserve_payload failed");
+        payload.data().copy_from_slice(chunk);
+        let offset = payload.offset();
+        payload
+            .commit(
+                DeliveryCommand::Data {
+                    key: TEST_VMO_KEY,
+                    offset,
+                    length: chunk.len() as u32,
+                    target_offset: 0,
+                }
+                .into(),
+            )
+            .expect("commit failed");
+        reader.wait_and_verify().await;
+
+        drop(vmo);
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_register_blob_failure_unblocks_waiting_reader_without_data() {
+        let page_size = zx::system_get_page_size() as usize;
+        let env = TestEnv::new((BLOCK_SIZE * 2) as u64).await;
+        let vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+
+        let reader = spawn_reader_expect_error(&vmo, 0, BLOCK_SIZE, zx::Status::IO_DATA_INTEGRITY);
+        env.wait_for_page_request(0..BLOCK_SIZE as u64);
+
+        let err = env
+            .pager_and_verifier
+            .cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&[][..]), page_size)
+            .expect_err("multi-block blob with 0 leaves should be rejected");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+        reader.wait_and_verify().await;
+
+        drop(vmo);
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_register_blob_rejects_opening_leaf_count_mismatch() {
+        let page_size = zx::system_get_page_size() as usize;
+        let blob_data = vec![0xccu8; BLOCK_SIZE * 2];
+        let (root, leaf_hashes) =
+            fuchsia_merkle::MerkleRootBuilder::new(Vec::new()).complete(&blob_data);
+        let root_bytes: [u8; 32] = root.into();
+        let mut flat_leaves = Vec::new();
+        for h in &leaf_hashes {
+            flat_leaves.extend_from_slice(h.as_bytes());
+        }
+
+        let (mapping_proxy, mut mapping_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingProviderMarker>();
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+        let (open_reached_tx, open_reached_rx) = oneshot::channel::<()>();
+        let (open_release_tx, open_release_rx) = oneshot::channel::<()>();
+        let (close_tx, close_rx) = oneshot::channel::<u64>();
+
+        let mapping_task = fasync::Task::spawn(async move {
+            if let Some(fmapping::MappingProviderRequest::OpenSession { session, responder }) =
+                mapping_stream.try_next().await.expect("try_next failed")
+            {
+                let mapping_vmo = zx::Vmo::create(zx::system_get_page_size().into())
+                    .expect("zx::Vmo::create failed");
+                responder.send(Ok(mapping_vmo)).expect("send failed");
+                let mut session_stream = session.into_stream();
+                let mut open_reached_tx = Some(open_reached_tx);
+                let mut open_release_rx = Some(open_release_rx);
+                let mut close_tx = Some(close_tx);
+                while let Some(request) = session_stream.try_next().await.expect("try_next failed")
+                {
+                    match request {
+                        fmapping::MappingSessionRequest::Open { responder, .. } => {
+                            if let Some(tx) = open_reached_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = open_release_rx.take() {
+                                let _ = rx.await;
+                            }
+                            // Report a mismatched size (`BLOCK_SIZE * 3` expects 3 leaves,
+                            // while `flat_leaves` only has 2).
+                            responder.send(Ok((BLOCK_SIZE * 3) as u64)).expect("send failed");
+                        }
+                        fmapping::MappingSessionRequest::Close { key, responder } => {
+                            responder.send(Ok(())).expect("send failed");
+                            if let Some(tx) = close_tx.take() {
+                                let _ = tx.send(key);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mapper_task = fasync::Task::spawn(async move {
+            if let Some(fblock::MapperRequest::OpenSession {
+                session,
+                delivery_queue: _delivery_queue,
+                responder,
+                ..
+            }) = mapper_stream.try_next().await.expect("try_next failed")
+            {
+                responder.send(Ok(())).expect("send failed");
+                let mut session_stream = session.into_stream();
+                while let Ok(Some(_)) = session_stream.try_next().await {}
+            }
+        });
+
+        let pager_and_verifier = Arc::new(
+            BlobPagerAndVerifier::new(&mapping_proxy, &mapper_proxy)
+                .await
+                .expect("BlobPagerAndVerifier::new failed"),
+        );
+        let verifier_clone = pager_and_verifier.clone();
+        let open_task =
+            fasync::Task::spawn(async move { verifier_clone.create_vmo(&root_bytes).await });
+
+        open_reached_rx.await.expect("open_reached_rx failed");
+        pager_and_verifier
+            .cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&flat_leaves[..]), page_size)
+            .expect("early register_blob should succeed in Opening state");
+        open_release_tx.send(()).expect("open_release_tx failed");
+
+        let err = open_task
+            .await
+            .expect_err("commit should fail when early leaf count disagrees with size");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+        {
+            let state = pager_and_verifier.cache.state.lock();
+            assert!(state.blob_states_by_key.is_empty());
+            assert!(state.keys_by_hash.is_empty());
+        }
+        assert_eq!(close_rx.await.expect("close_rx failed"), TEST_VMO_KEY);
+
+        drop(pager_and_verifier);
+        drop(mapping_proxy);
+        drop(mapper_proxy);
+        mapping_task.await;
+        mapper_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_lookup_evicts_unreferenced_failed_blob_before_zero_children_packet() {
+        let blob_size = (BLOCK_SIZE * 2) as u64;
+        let page_size = zx::system_get_page_size() as usize;
+        let blob_data = vec![0x42u8; blob_size as usize];
+        let (root, _) = fuchsia_merkle::MerkleRootBuilder::new(Vec::new()).complete(&blob_data);
+        let root_bytes: [u8; 32] = root.into();
+
+        let (mapping_proxy, mut mapping_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingProviderMarker>();
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+        let (closed_tx, mut closed_rx) = mpsc::unbounded::<u64>();
+
+        let mapping_task = fasync::Task::spawn(async move {
+            if let Some(fmapping::MappingProviderRequest::OpenSession { session, responder }) =
+                mapping_stream.try_next().await.expect("try_next failed")
+            {
+                let mapping_vmo = zx::Vmo::create(zx::system_get_page_size().into())
+                    .expect("zx::Vmo::create failed");
+                responder.send(Ok(mapping_vmo)).expect("send failed");
+                let mut session_stream = session.into_stream();
+                while let Some(request) = session_stream.try_next().await.expect("try_next failed")
+                {
+                    match request {
+                        fmapping::MappingSessionRequest::Open { responder, .. } => {
+                            responder.send(Ok(blob_size)).expect("send failed");
+                        }
+                        fmapping::MappingSessionRequest::Close { key, responder } => {
+                            responder.send(Ok(())).expect("send failed");
+                            let _ = closed_tx.unbounded_send(key);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mapper_task = fasync::Task::spawn(async move {
+            if let Some(fblock::MapperRequest::OpenSession { session, responder, .. }) =
+                mapper_stream.try_next().await.expect("try_next failed")
+            {
+                responder.send(Ok(())).expect("send failed");
+                let mut session_stream = session.into_stream();
+                while let Ok(Some(_)) = session_stream.try_next().await {}
+            }
+        });
+
+        let pager_and_verifier = BlobPagerAndVerifier::new(&mapping_proxy, &mapper_proxy)
+            .await
+            .expect("BlobPagerAndVerifier::new failed");
+
+        // Open the blob and fail its registration with a leaf-count mismatch (`0` leaves for a
+        // 2-block blob).
+        let vmo1 = pager_and_verifier.create_vmo(&root_bytes).await.expect("create_vmo failed");
+        let err = pager_and_verifier
+            .cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&[][..]), page_size)
+            .expect_err("register_blob should fail on leaf count mismatch");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+
+        // While `vmo1` is still open, `lookup` rejects new opens with the failure status.
+        let err = pager_and_verifier
+            .cache
+            .lookup(&root_bytes)
+            .err()
+            .expect("lookup should fail while child VMO is open");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+
+        // Drop `vmo1` synchronously without yielding to the executor so the async
+        // `ZX_VMO_ZERO_CHILDREN` packet has not yet been processed.
+        drop(vmo1);
+        assert!(
+            matches!(
+                pager_and_verifier.cache.state.lock().blob_states_by_key.get(&TEST_VMO_KEY),
+                Some(BlobState::Failed(_))
+            ),
+            "failed blob should still be cached before on_zero_children runs"
+        );
+
+        // Immediately reopening via `create_vmo` must evict the unreferenced failed blob and open
+        // cleanly under a fresh key (`TEST_VMO_KEY + 1`).
+        let vmo2 = pager_and_verifier
+            .create_vmo(&root_bytes)
+            .await
+            .expect("create_vmo should evict unreferenced failed blob and reopen");
+        let key2 = TEST_VMO_KEY + 1;
+        assert_eq!(closed_rx.next().await, Some(TEST_VMO_KEY));
+        assert_eq!(
+            pager_and_verifier.cache.state.lock().keys_by_hash.get(&root_bytes).copied(),
+            Some(key2)
+        );
+
+        // Now verify that an active `RetainedBlob` prevents `lookup` from evicting a failed blob
+        // even after its child VMO is dropped.
+        let retained = pager_and_verifier.cache.retain_by_key(key2).expect("retain_by_key failed");
+        let _ = pager_and_verifier
+            .cache
+            .register_blob(key2, PtrByteSlice::from(&[][..]), page_size)
+            .expect_err("register_blob should fail on leaf count mismatch");
+        drop(vmo2);
+
+        let err = pager_and_verifier
+            .cache
+            .lookup(&root_bytes)
+            .err()
+            .expect("lookup must not evict failed blob while RetainedBlob is held");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+        assert!(
+            matches!(
+                pager_and_verifier.cache.state.lock().blob_states_by_key.get(&key2),
+                Some(BlobState::Failed(_))
+            ),
+            "retained failed blob should remain in cache"
+        );
+
+        // Dropping `retained` before `on_zero_children` runs still leaves `WATCHING_ZERO_CHILDREN`
+        // set, so an immediate `create_vmo` must evict `key2` and reopen cleanly under `key2 + 1`.
+        drop(retained);
+        let vmo3 = pager_and_verifier
+            .create_vmo(&root_bytes)
+            .await
+            .expect("create_vmo should evict failed blob once RetainedBlob drops");
+        assert_eq!(closed_rx.next().await, Some(key2));
+        assert_eq!(
+            pager_and_verifier.cache.state.lock().keys_by_hash.get(&root_bytes).copied(),
+            Some(key2 + 1)
+        );
+        drop(vmo3);
+
+        drop(pager_and_verifier);
+        drop(mapping_proxy);
+        drop(mapper_proxy);
+        mapping_task.await;
+        mapper_task.await;
     }
 }
