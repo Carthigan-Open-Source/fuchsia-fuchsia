@@ -85,6 +85,10 @@ impl<T, Class> KCell<T, Class> {
 
     /// Returns a const raw pointer to the guarded value.
     ///
+    /// The pointer is the one that `UnsafeCell::get` returns for the cell: no reference to the
+    /// value is created to obtain it, so it keeps the provenance of the `UnsafeCell` and, cast to
+    /// `*mut T`, may be written through by a caller that has exclusive access to the value.
+    ///
     /// # Safety
     ///
     /// The caller must guarantee that a lock instance guarding this `KCell` is held continuously
