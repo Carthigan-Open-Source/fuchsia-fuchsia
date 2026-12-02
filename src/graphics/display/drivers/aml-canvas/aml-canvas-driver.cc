@@ -126,7 +126,7 @@ zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> AmlCanvasD
   return zx::ok(std::move(controller_client));
 }
 
-zx::result<std::optional<std::vector<aml_canvas_metadata::CanvasConsumer>>>
+zx::result<std::optional<std::vector<aml_canvas_metadata::Service>>>
 AmlCanvasDriver::GetDmlConsumers(const fdf::Namespace& incoming) {
   zx::result<fidl::ClientEnd<fuchsia_hardware_platform_device::Device>> pdev_result =
       incoming.Connect<fuchsia_hardware_platform_device::Service::Device>();
@@ -143,17 +143,22 @@ AmlCanvasDriver::GetDmlConsumers(const fdf::Namespace& incoming) {
     return zx::ok(std::nullopt);
   }
 
-  std::optional parsed = aml_canvas_metadata::CanvasMetadata::Parse(metadata.value());
+  std::optional parsed = aml_canvas_metadata::Metadata::Parse(metadata.value());
   if (!parsed.has_value() || !parsed->consumers.has_value() || parsed->consumers->empty()) {
     fdf::error("Canvas metadata is malformed or has no consumers");
     return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  for (const aml_canvas_metadata::Service& consumer : *parsed->consumers) {
+    if (!consumer.id.has_value() || !consumer.name.has_value()) {
+      fdf::error("Canvas metadata consumer is missing id or name");
+      return zx::error(ZX_ERR_INVALID_ARGS);
+    }
   }
   return zx::ok(std::move(parsed->consumers));
 }
 
 zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>>
-AmlCanvasDriver::AddConsumerNodes(
-    const std::vector<aml_canvas_metadata::CanvasConsumer>& consumers) {
+AmlCanvasDriver::AddConsumerNodes(const std::vector<aml_canvas_metadata::Service>& consumers) {
   zx::result<fdf::OwnedChildNode> owned_child = AddOwnedChild(name());
   if (owned_child.is_error()) {
     fdf::error("Failed to add owned child node: {}", owned_child);
@@ -164,16 +169,16 @@ AmlCanvasDriver::AddConsumerNodes(
   offers.push_back(
       fdf::MakeOffer2<fuchsia_hardware_amlogiccanvas::Service>(component::kDefaultInstance));
 
-  for (const aml_canvas_metadata::CanvasConsumer& consumer : consumers) {
+  for (const aml_canvas_metadata::Service& consumer : consumers) {
     const std::vector<fuchsia_driver_framework::NodeProperty2> properties = {
         fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.amlogiccanvas.Service"),
-        fdf::MakeProperty2(bind_fuchsia::NAME, consumer.name),
-        fdf::MakeProperty2(bind_fuchsia::ID, consumer.id),
+        fdf::MakeProperty2(bind_fuchsia::NAME, *consumer.name),
+        fdf::MakeProperty2(bind_fuchsia::ID, *consumer.id),
     };
     zx::result child =
-        fdf::AddChild(owned_child->node_, logger(), consumer.name, properties, offers);
+        fdf::AddChild(owned_child->node_, logger(), *consumer.name, properties, offers);
     if (child.is_error()) {
-      fdf::error("Failed to add child node for canvas consumer {}: {}", consumer.name, child);
+      fdf::error("Failed to add child node for canvas consumer {}: {}", *consumer.name, child);
       return child.take_error();
     }
     consumer_controllers_.push_back(std::move(child).value());

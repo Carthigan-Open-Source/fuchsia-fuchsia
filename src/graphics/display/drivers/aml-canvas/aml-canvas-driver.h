@@ -61,8 +61,8 @@ class AmlCanvasDriver : public fdf::DriverBase2 {
 
   // Returns the canvas consumers from the metadata that DML boards generate, or std::nullopt if
   // the board doesn't provide it.
-  static zx::result<std::optional<std::vector<aml_canvas_metadata::CanvasConsumer>>>
-  GetDmlConsumers(const fdf::Namespace& incoming);
+  static zx::result<std::optional<std::vector<aml_canvas_metadata::Service>>> GetDmlConsumers(
+      const fdf::Namespace& incoming);
 
   // Adds a non-bindable node, named like the child node of `AddChildNode()`, with one child per
   // consumer. Each child offers the canvas service and carries the consumer's DML global ID as
@@ -71,7 +71,7 @@ class AmlCanvasDriver : public fdf::DriverBase2 {
   //
   // On success, returns a client handle to the NodeController of the non-bindable node.
   zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> AddConsumerNodes(
-      const std::vector<aml_canvas_metadata::CanvasConsumer>& consumers);
+      const std::vector<aml_canvas_metadata::Service>& consumers);
 
   compat::SyncInitializedDeviceServer compat_server_;
   fidl::WireSyncClient<fuchsia_driver_framework::NodeController> controller_;
