@@ -4,6 +4,7 @@
 
 """Bazel macros for sanitizer default and extra runtime options."""
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
 load(
     "@fuchsia_build_info//:args.bzl",
     "asan_default_options",
@@ -138,24 +139,33 @@ def _sanitizer_extra_options_impl(name, visibility, sanitizer, args, deps = [], 
         Label("//build/config/fuchsia:scudo_default_options") if sanitizer == "scudo" else Label("//build/config/sanitizers:%s" % output_name)
     )
 
-    if variant_tags:
-        srcs_select = {
-            Label("//build/bazel/config/variant_features/%s:true" % tag): [
-                Label("//build/config/sanitizers:sanitizer_default_options.c"),
-            ]
-            for tag in variant_tags
-        }
-        srcs_select["//conditions:default"] = []
-        srcs = select(srcs_select)
+    unique_variant_tags = {tag: True for tag in variant_tags}.keys()
+    if unique_variant_tags:
+        if len(unique_variant_tags) == 1:
+            match_condition = Label(
+                "//build/bazel/config/variant_features/%s:true" % unique_variant_tags[0],
+            )
+        else:
+            match_name = name + "_variant_match"
+            selects.config_setting_group(
+                name = match_name,
+                match_any = [
+                    str(Label("//build/bazel/config/variant_features/%s:true" % tag))
+                    for tag in unique_variant_tags
+                ],
+            )
+            match_condition = ":" + match_name
 
-        deps_select = {
-            Label("//build/bazel/config/variant_features/%s:true" % tag): [
-                default_options_target,
-            ]
-            for tag in variant_tags
-        }
-        deps_select["//conditions:default"] = []
-        deps = deps + select(deps_select)
+        srcs = select({
+            match_condition: [
+                Label("//build/config/sanitizers:sanitizer_default_options.c"),
+            ],
+            "//conditions:default": [],
+        })
+        deps = deps + select({
+            match_condition: [default_options_target],
+            "//conditions:default": [],
+        })
     else:
         srcs = [Label("//build/config/sanitizers:sanitizer_default_options.c")]
         deps = deps + [default_options_target]

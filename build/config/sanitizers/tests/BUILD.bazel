@@ -35,6 +35,10 @@ test_suite(
         ":lsan_tagged_options_in_hwasan_variant_test",
         ":lsan_tagged_options_in_ubsan_variant_test",
         ":lsan_tagged_options_without_variant_test",
+        ":multi_tagged_options_in_asan_variant_test",
+        ":multi_tagged_options_in_hwasan_variant_test",
+        ":multi_tagged_options_in_ubsan_variant_test",
+        ":multi_tagged_options_without_variant_test",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
@@ -130,6 +134,42 @@ no_variant_compile_test(
     name = "lsan_tagged_options_without_variant_test",
     expect_compile = False,
     target_under_test = ":test_lsan_tagged_options",
+)
+
+# Options gated on multiple overlapping variant tags (both "asan" and "lsan"
+# match simultaneously in an ASan variant).
+sanitizer_extra_options(
+    name = "test_multi_tagged_options",
+    args = ["detect_leaks=0"],
+    sanitizer = "lsan",
+    variant_tags = [
+        "asan",
+        "lsan",
+    ],
+)
+
+asan_variant_compile_test(
+    name = "multi_tagged_options_in_asan_variant_test",
+    target_under_test = ":test_multi_tagged_options",
+    unexpected_flags = _ASAN_VARIANT_COMPILE_FLAGS,
+)
+
+hwasan_variant_compile_test(
+    name = "multi_tagged_options_in_hwasan_variant_test",
+    target_under_test = ":test_multi_tagged_options",
+    unexpected_flags = _HWASAN_VARIANT_COMPILE_FLAGS,
+)
+
+ubsan_variant_compile_test(
+    name = "multi_tagged_options_in_ubsan_variant_test",
+    expect_compile = False,
+    target_under_test = ":test_multi_tagged_options",
+)
+
+no_variant_compile_test(
+    name = "multi_tagged_options_without_variant_test",
+    expect_compile = False,
+    target_under_test = ":test_multi_tagged_options",
 )
 
 # Baseline extra options
