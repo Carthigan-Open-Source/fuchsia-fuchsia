@@ -514,11 +514,20 @@ guide](docs/contribute/commit-message-style-guide.md).
     *   Wrap body lines at 72 characters.
 
 *   **Footer:**
-    *   **Bug:** Include a `Bug: <issue-id>` line to link to an issue. This
-        is recommended when applicable but not required. Use `Fixed:` or
-        `Fixes:` to automatically close the issue. Do not make up an
-        issue-id. If you do not know a relevant issue-id, ask the user for
-        one.
+    *   **Issues (`Fixed:` vs. `Bug:`):** Including an issue footer is
+        recommended when applicable, but not required. Do not make up an
+        issue ID; if you do not know a relevant ID, ask the user for one.
+        Choose the tag based on whether the CL resolves the issue:
+        *   **`Fixed: <issue-id>`** (canonical in Fuchsia; `Fixes: <issue-id>`
+            is also accepted): **automatically closes** the issue when the CL
+            lands. Use `Fixed:` for single-CL bug fixes and for the **final**
+            CL in a stack that resolves the issue. Do not use `Fix:` in
+            Fuchsia—use `Fixed:`.
+        *   **`Bug: <issue-id>`**: **links/comments only** and
+            **leaves the bug open**. Use `Bug:` only for intermediate/partial
+            CLs in a stack or parent tracking bugs that should remain open
+            after merge. Using `Bug:` on a CL that completely fixes an issue
+            leaves resolved bugs open unintentionally.
     *   **Test:** A `Test:` line is optional and only serves as an indicator
         to human reviewers; it has no effect on presubmit tests (use
         `Multiply: <test_name>` to trigger deflake runs for new or modified
@@ -530,7 +539,8 @@ guide](docs/contribute/commit-message-style-guide.md).
         Change-Id from the _earliest_ commit in the series is retained in
         the final commit message.
 
-**Example:**
+**Example** (use `Fixed:` for a closing fix; use `Bug:` only when the issue
+should remain open):
 ```
 Add commit message guidelines to AGENTS.md
 
@@ -538,6 +548,6 @@ This provides a summary of the commit message style
 guide for quick reference within the agent's primary
 context file.
 
-Bug: 12345
+Fixed: 12345
 Change-Id: Iabcdef1234567890abcdef1234567890abcdef12
 ```
