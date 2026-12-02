@@ -11,8 +11,8 @@ use crate::task::{CurrentTask, SimpleWaiter, Task, TaskFlags, WaitQueue};
 use crate::vfs::eventfd::EventFdFileObject;
 use crate::vfs::syscalls::IocbPtr;
 use crate::vfs::{
-    FdNumber, FileHandle, InputBuffer, UserBuffersInputBuffer, VecInputBuffer, VecOutputBuffer,
-    WeakFileHandle, checked_add_offset_and_length,
+    FdNumber, FileHandle, InputBuffer, UserBuffersInputBuffer, UserBuffersOutputBuffer,
+    VecInputBuffer, WeakFileHandle, checked_add_offset_and_length,
 };
 use smallvec::smallvec;
 use starnix_logging::track_stub;
@@ -137,6 +137,7 @@ impl WorkerCompletion {
         // dropped synchronously by the user task on `io_destroy`, `munmap`, or last-task exit
         // (`MemoryManager::exit_aio`). Guard against waiting on the current thread as defense in
         // depth to avoid self-deadlock if `AioContext::drop` ever executes on this worker thread.
+        debug_assert!(!self.is_current_thread());
         if !self.is_current_thread() {
             let _ = self.done.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE);
         }
@@ -317,7 +318,7 @@ impl TryFrom<u32> for OpType {
 }
 
 enum IoOperationType {
-    Read { file: WeakFileHandle, mm: Weak<MemoryManager>, buffers: UserBuffers },
+    Read { file: WeakFileHandle, mm: Arc<MemoryManager>, buffers: UserBuffers },
     Write { file: FileHandle, buffer: Result<VecInputBuffer, Errno> },
 }
 
@@ -368,10 +369,8 @@ impl IoOperation {
         };
 
         // Validate the user buffers and offset synchronously.
-        let buffer_length = UserBuffer::cap_buffers_to_max_rw_count(
-            current_task.maximum_valid_address().ok_or_else(|| errno!(EINVAL))?,
-            &mut buffers,
-        )?;
+        let max_addr = current_task.maximum_valid_address().ok_or_else(|| errno!(EINVAL))?;
+        let buffer_length = UserBuffer::cap_buffers_to_max_rw_count(max_addr, &mut buffers)?;
         checked_add_offset_and_length(offset, buffer_length)?;
 
         let eventfd = if flags & IOCB_FLAG_RESFD != 0 {
@@ -387,13 +386,11 @@ impl IoOperation {
 
         let mm = current_task.mm()?;
         let op = match op_type {
-            OpType::PRead | OpType::PReadV => IoOperationType::Read {
-                file: Arc::downgrade(&file),
-                mm: Arc::downgrade(&mm),
-                buffers,
-            },
+            OpType::PRead | OpType::PReadV => {
+                IoOperationType::Read { file: Arc::downgrade(&file), mm: Arc::clone(mm), buffers }
+            }
             OpType::PWrite | OpType::PWriteV => {
-                let buffer = UserBuffersInputBuffer::syscall_new(&mm, buffers)
+                let buffer = UserBuffersInputBuffer::syscall_new(mm, buffers)
                     .and_then(|mut source| source.read_all())
                     .map(VecInputBuffer::from);
                 IoOperationType::Write { file, buffer }
@@ -419,7 +416,8 @@ impl IoOperation {
                     // Ignore this operation when this happens.
                     return None;
                 };
-                Self::do_read(current_task, file, mm, buffers, offset).map(Into::into)
+                Self::do_read(current_task, file, mm, std::mem::take(buffers), offset)
+                    .map(Into::into)
             }
             IoOperationType::Write { file, buffer } => match buffer {
                 Ok(input_buffer) => {
@@ -443,35 +441,16 @@ impl IoOperation {
     fn do_read(
         current_task: &CurrentTask,
         file: FileHandle,
-        mm: &Weak<MemoryManager>,
-        buffers: &UserBuffers,
+        mm: &MemoryManager,
+        buffers: UserBuffers,
         offset: usize,
     ) -> Result<usize, Errno> {
-        let mut output_buffer = VecOutputBuffer::new(buffers.iter().map(|b| b.length).sum());
-
+        let mut output_buffer = UserBuffersOutputBuffer::syscall_new(mm, buffers)?;
         if file.ops().is_seekable() {
-            file.read_at(current_task, offset, &mut output_buffer)?;
+            file.read_at(current_task, offset, &mut output_buffer)
         } else {
-            file.read(current_task, &mut output_buffer)?;
+            file.read(current_task, &mut output_buffer)
         }
-        drop(file);
-
-        let mm = mm.upgrade().ok_or_else(|| errno!(EFAULT))?;
-        let mut bytes = output_buffer.data();
-        let mut bytes_written = 0;
-        for buffer in buffers {
-            if buffer.is_null() {
-                continue;
-            }
-            let bytes_len = std::cmp::min(bytes.len(), buffer.length);
-            let (to_write, remaining) = bytes.split_at(bytes_len);
-            bytes = remaining;
-            bytes_written += mm.syscall_write_memory(buffer.address, to_write)?;
-            if bytes_len < buffer.length {
-                break;
-            }
-        }
-        Ok(bytes_written)
     }
 
     fn do_write(
@@ -675,9 +654,9 @@ mod tests {
     use crate::testing::{map_memory, spawn_kernel_and_run};
     use crate::vfs::{
         Anon, FdFlags, FileObject, FileObjectState, FileOps, OutputBuffer, fileops_impl_dataless,
-        fileops_impl_noop_sync, fileops_impl_seekless,
+        fileops_impl_noop_sync, fileops_impl_seekless, with_iovec_segments,
     };
-    use starnix_sync::Mutex;
+    use starnix_sync::{Mutex, PipeLock};
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::user_address::{UserAddress, UserRef};
     use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, MADV_DONTFORK};
@@ -980,6 +959,75 @@ mod tests {
             assert!(
                 weak_file.upgrade().is_none(),
                 "tearing down AioContext must interrupt blocked read and release FileHandle"
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_process_exit_cancels_blocked_read_without_io_destroy() {
+        spawn_kernel_and_run(async |current_task| {
+            let child_task = current_task.clone_task_for_test(0, None);
+            let weak_child_mm = Arc::downgrade(child_task.mm().expect("child mm"));
+
+            let user_buf = map_memory(&child_task, UserAddress::default(), *PAGE_SIZE);
+            let iocb_addr = map_memory(&child_task, UserAddress::default(), *PAGE_SIZE);
+            let iocb_ref = IocbPtr::new(&child_task, iocb_addr);
+
+            let read_started = Arc::new(zx::Event::create());
+            let file_released = Arc::new(zx::Event::create());
+            let read_file = Anon::new_private_file(
+                &child_task,
+                Box::new(TestBlockedReadFile {
+                    read_started: Arc::clone(&read_started),
+                    file_released: Arc::clone(&file_released),
+                }),
+                OpenFlags::RDONLY,
+                "[test-exit-blocked-read]",
+            );
+            let weak_read_file = Arc::downgrade(&read_file);
+            let read_fd = child_task.add_file(read_file, FdFlags::empty()).expect("add file");
+
+            let cb = iocb {
+                aio_fildes: read_fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PREAD as u16,
+                aio_buf: user_buf.ptr() as u64,
+                aio_nbytes: 64,
+                aio_offset: 0,
+                aio_data: 0x5679,
+                ..Default::default()
+            };
+
+            let ctx_id = AioContext::create(&child_task, 16).expect("create aio context");
+            let aio_ctx = child_task
+                .mm()
+                .expect("child mm")
+                .get_aio_context(ctx_id.into())
+                .expect("get aio context");
+            aio_ctx.submit(&child_task, cb, iocb_ref).expect("submit read op");
+            std::mem::drop(aio_ctx);
+
+            // Wait until the read worker has entered the blocking `read()` call.
+            read_started
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("read started");
+
+            // Drop the child task without calling `destroy_aio_context` (matching process exit via
+            // `SIGKILL`). `SharedMemoryManager` tears down mapped `AioContext`s synchronously on
+            // last user exit, interrupting the blocked read worker and releasing `read_file` and
+            // the worker's `Arc<MemoryManager>`.
+            std::mem::drop(child_task);
+
+            assert!(
+                weak_child_mm.upgrade().is_none(),
+                "task exit must tear down AioContext and release the read worker's Arc<MemoryManager>"
+            );
+            file_released
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST)
+                .expect("read file released synchronously on task exit");
+            assert!(
+                weak_read_file.upgrade().is_none(),
+                "task exit must release FileHandle held by blocked AIO read"
             );
         })
         .await;
@@ -1392,6 +1440,499 @@ mod tests {
                 .destroy_aio_context(ctx_addr)
                 .expect("destroy parent aio context");
             std::mem::drop(aio_ctx);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_pread_and_preadv_on_remote_vmo_file() {
+        spawn_kernel_and_run(async |current_task| {
+            let vmo = zx::Vmo::create(4096).expect("create vmo");
+            let content = b"remote-vmo-aio-direct-read-payload";
+            vmo.write(content, 64).expect("write vmo");
+            vmo.set_content_size(&(64 + content.len() as u64)).expect("set_content_size");
+            let remote_file =
+                crate::fs::fuchsia::new_remote_file(current_task, vmo.into(), OpenFlags::RDONLY)
+                    .expect("new_remote_file");
+            let fd = current_task.add_file(remote_file, FdFlags::empty()).expect("add_file");
+
+            let user_buf = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let part1_buf = (user_buf + 128usize).expect("part1_buf");
+            let part2_buf = (user_buf + 256usize).expect("part2_buf");
+            let iovec_addr = (user_buf + 512usize).expect("iovec_addr");
+            let iovecs = [
+                UserBuffer { address: part1_buf, length: 11 },
+                UserBuffer { address: part2_buf, length: content.len() - 11 },
+            ];
+            current_task.write_objects(UserRef::new(iovec_addr), &iovecs).expect("write iovecs");
+
+            let iocb_addr1 = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let iocb_ref1 = IocbPtr::new(current_task, iocb_addr1);
+            let iocb_addr2 = (iocb_addr1 + std::mem::size_of::<iocb>()).expect("iocb2");
+            let iocb_ref2 = IocbPtr::new(current_task, iocb_addr2);
+
+            let cb_pread = iocb {
+                aio_fildes: fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PREAD as u16,
+                aio_buf: user_buf.ptr() as u64,
+                aio_nbytes: content.len() as u64,
+                aio_offset: 64,
+                aio_data: 0x7001,
+                ..Default::default()
+            };
+            let cb_preadv = iocb {
+                aio_fildes: fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PREADV as u16,
+                aio_buf: iovec_addr.ptr() as u64,
+                aio_nbytes: iovecs.len() as u64,
+                aio_offset: 64,
+                aio_data: 0x7002,
+                ..Default::default()
+            };
+
+            let ctx_id = AioContext::create(current_task, 16).expect("create aio context");
+            let aio_ctx = current_task
+                .mm()
+                .expect("mm")
+                .get_aio_context(ctx_id.into())
+                .expect("get aio context");
+
+            aio_ctx.submit(current_task, cb_pread, iocb_ref1).expect("submit pread");
+            aio_ctx.submit(current_task, cb_preadv, iocb_ref2).expect("submit preadv");
+
+            let events = aio_ctx
+                .get_events(current_task, 2, 2, zx::MonotonicInstant::INFINITE)
+                .expect("get_events");
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].data, 0x7001);
+            assert_eq!(events[0].res, content.len() as i64);
+            assert_eq!(events[1].data, 0x7002);
+            assert_eq!(events[1].res, content.len() as i64);
+
+            assert_eq!(
+                current_task.read_memory_to_vec(user_buf, content.len()).expect("read user_buf"),
+                content
+            );
+            assert_eq!(
+                current_task.read_memory_to_vec(part1_buf, 11).expect("read part1"),
+                &content[..11]
+            );
+            assert_eq!(
+                current_task.read_memory_to_vec(part2_buf, content.len() - 11).expect("read part2"),
+                &content[11..]
+            );
+        })
+        .await;
+    }
+
+    struct TestPipeLockRaceState {
+        pipe_lock: LockDepMutex<(), PipeLock>,
+        first_write_done: zx::Event,
+        resume_second_write: zx::Event,
+        read_closed: zx::Event,
+        write_started: zx::Event,
+    }
+
+    struct TestPipeLockRaceReadFile {
+        state: Arc<TestPipeLockRaceState>,
+    }
+
+    impl Drop for TestPipeLockRaceReadFile {
+        fn drop(&mut self) {
+            let _ = self.state.read_closed.signal(zx::Signals::NONE, zx::Signals::USER_0);
+        }
+    }
+
+    impl FileOps for TestPipeLockRaceReadFile {
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            let _guard = self.state.pipe_lock.lock();
+            let n1 = data.write(b"part1")?;
+            let _ = self.state.first_write_done.signal(zx::Signals::NONE, zx::Signals::USER_0);
+            self.state
+                .resume_second_write
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .map_err(|_| errno!(EINTR))?;
+            let n2 = data.write(b"part2")?;
+            Ok(n1 + n2)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            error!(EINVAL)
+        }
+    }
+
+    struct TestPipeLockRaceWriteFile {
+        state: Arc<TestPipeLockRaceState>,
+    }
+
+    impl FileOps for TestPipeLockRaceWriteFile {
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            error!(EINVAL)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            let _ = self.state.write_started.signal(zx::Signals::NONE, zx::Signals::USER_0);
+            self.state
+                .read_closed
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .map_err(|_| errno!(EINTR))?;
+            error!(EPIPE)
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_process_exit_during_write_memory_under_pipe_lock_with_active_write_worker() {
+        spawn_kernel_and_run(async |current_task| {
+            let child_builder = current_task.clone_task_builder_for_test(0, None);
+            let weak_child_mm = Arc::downgrade(&child_builder.task.mm().expect("child mm"));
+
+            let state = Arc::new(TestPipeLockRaceState {
+                pipe_lock: Default::default(),
+                first_write_done: zx::Event::create(),
+                resume_second_write: zx::Event::create(),
+                read_closed: zx::Event::create(),
+                write_started: zx::Event::create(),
+            });
+            let state_for_child = Arc::clone(&state);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            crate::execution::execute_task(
+                child_builder,
+                move |child_task| {
+                    let child_thread = fuchsia_runtime::with_thread_self(|thread| {
+                        thread.duplicate_handle(zx::Rights::WAIT)
+                    })
+                    .expect("duplicate child thread");
+
+                    let user_buf = map_memory(child_task, UserAddress::default(), *PAGE_SIZE);
+                    let part1_buf = user_buf;
+                    let part2_buf = (user_buf + 64usize).expect("part2_buf");
+                    let write_buf = (user_buf + 128usize).expect("write_buf");
+                    let iovec_addr = (user_buf + 256usize).expect("iovec_addr");
+                    child_task.write_memory(write_buf, b"w").expect("write_buf");
+                    let iovecs = [
+                        UserBuffer { address: part1_buf, length: 5 },
+                        UserBuffer { address: part2_buf, length: 5 },
+                    ];
+                    child_task
+                        .write_objects(UserRef::new(iovec_addr), &iovecs)
+                        .expect("write iovecs");
+
+                    let iocb_addr1 = map_memory(child_task, UserAddress::default(), *PAGE_SIZE);
+                    let iocb_ref1 = IocbPtr::new(child_task, iocb_addr1);
+                    let iocb_addr2 = (iocb_addr1 + std::mem::size_of::<iocb>()).expect("iocb2");
+                    let iocb_ref2 = IocbPtr::new(child_task, iocb_addr2);
+
+                    let read_file = Anon::new_private_file(
+                        child_task,
+                        Box::new(TestPipeLockRaceReadFile { state: Arc::clone(&state_for_child) }),
+                        OpenFlags::RDONLY,
+                        "[test-pipelock-read]",
+                    );
+                    let write_file = Anon::new_private_file(
+                        child_task,
+                        Box::new(TestPipeLockRaceWriteFile { state: Arc::clone(&state_for_child) }),
+                        OpenFlags::WRONLY,
+                        "[test-pipelock-write]",
+                    );
+                    let read_fd =
+                        child_task.add_file(read_file, FdFlags::empty()).expect("add read fd");
+                    let write_fd =
+                        child_task.add_file(write_file, FdFlags::empty()).expect("add write fd");
+
+                    let ctx_id = AioContext::create(child_task, 16).expect("create aio context");
+                    let aio_ctx = child_task
+                        .mm()
+                        .expect("child mm")
+                        .get_aio_context(ctx_id.into())
+                        .expect("get aio context");
+                    let read_worker_done = aio_ctx
+                        .inner
+                        .read_worker
+                        .done
+                        .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                        .expect("duplicate read_worker event");
+                    let write_worker_done = aio_ctx
+                        .inner
+                        .write_worker
+                        .done
+                        .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                        .expect("duplicate write_worker event");
+
+                    let cb_write = iocb {
+                        aio_fildes: write_fd.raw() as u32,
+                        aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                        aio_buf: write_buf.ptr() as u64,
+                        aio_nbytes: 1,
+                        aio_data: 0x8001,
+                        ..Default::default()
+                    };
+                    aio_ctx.submit(child_task, cb_write, iocb_ref1).expect("submit write");
+                    state_for_child
+                        .write_started
+                        .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                        .expect("write started");
+
+                    let cb_readv = iocb {
+                        aio_fildes: read_fd.raw() as u32,
+                        aio_lio_opcode: IOCB_CMD_PREADV as u16,
+                        aio_buf: iovec_addr.ptr() as u64,
+                        aio_nbytes: iovecs.len() as u64,
+                        aio_data: 0x8002,
+                        ..Default::default()
+                    };
+                    aio_ctx.submit(child_task, cb_readv, iocb_ref2).expect("submit readv");
+                    state_for_child
+                        .first_write_done
+                        .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                        .expect("first write done under PipeLock");
+
+                    // Exit the child process while the read worker holds `PipeLock`, `read_file`,
+                    // and `Arc<MemoryManager>`. `exit_aio()` on the exiting thread unmaps and
+                    // drops the `AioContext` at the `Unlocked` lock level without LockDep
+                    // inversions or read/write worker deadlocks.
+                    std::mem::drop(aio_ctx);
+                    tx.send((child_thread, read_worker_done, write_worker_done))
+                        .expect("send handles");
+                    child_task.write().set_exiting(crate::task::ExitStatus::Exit(0));
+                    error!(EHWPOISON)
+                },
+                |_| {},
+            )
+            .expect("execute_task");
+
+            let (child_thread, read_worker_done, write_worker_done) =
+                rx.recv().expect("recv handles");
+            assert!(
+                weak_child_mm.strong_count() >= 1,
+                "MemoryManager must remain alive while read_worker holds PipeLock"
+            );
+
+            state
+                .resume_second_write
+                .signal(zx::Signals::NONE, zx::Signals::USER_0)
+                .expect("resume second write");
+
+            state
+                .read_closed
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("read file released");
+            write_worker_done
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("write worker exited");
+            read_worker_done
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("read worker exited");
+            child_thread
+                .wait_one(zx::Signals::THREAD_TERMINATED, zx::MonotonicInstant::INFINITE)
+                .expect("child thread exited");
+            assert!(weak_child_mm.upgrade().is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_pread_and_preadv_null_iovec_handling() {
+        spawn_kernel_and_run(async |current_task| {
+            let payload = b"null-iovec-test-payload";
+
+            let vmo = zx::Vmo::create(4096).expect("create vmo");
+            vmo.write(payload, 0).expect("write vmo");
+            vmo.set_content_size(&(payload.len() as u64)).expect("set_content_size");
+            let vmo_file =
+                crate::fs::fuchsia::new_remote_file(current_task, vmo.into(), OpenFlags::RDONLY)
+                    .expect("new_remote_file");
+            let vmo_fd = current_task.add_file(vmo_file, FdFlags::empty()).expect("add vmo fd");
+
+            let unblock = Arc::new(zx::Event::create());
+            unblock.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("unblock");
+            let stream_file = Anon::new_private_file(
+                current_task,
+                Box::new(TestGatedReadFile {
+                    unblock: Arc::clone(&unblock),
+                    payload: payload.to_vec(),
+                }),
+                OpenFlags::RDONLY,
+                "[test-null-iovec-stream]",
+            );
+            let stream_fd =
+                current_task.add_file(stream_file, FdFlags::empty()).expect("add stream fd");
+
+            let user_buf = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let valid_buf1 = (user_buf + 64usize).expect("valid_buf1");
+            let valid_buf2 = (user_buf + 128usize).expect("valid_buf2");
+            let null_nonzero_iov_addr = (user_buf + 256usize).expect("null_nonzero_iov_addr");
+            let mixed_iov_addr1 = (user_buf + 512usize).expect("mixed_iov_addr1");
+            let mixed_iov_addr2 = (user_buf + 768usize).expect("mixed_iov_addr2");
+
+            let null_nonzero_iovs =
+                [UserBuffer { address: UserAddress::NULL, length: payload.len() }];
+            current_task
+                .write_objects(UserRef::new(null_nonzero_iov_addr), &null_nonzero_iovs)
+                .expect("write null_nonzero_iovs");
+
+            let mixed_iovs1 = [
+                UserBuffer { address: UserAddress::NULL, length: 0 },
+                UserBuffer { address: user_buf, length: 0 },
+                UserBuffer { address: valid_buf1, length: payload.len() },
+            ];
+            current_task
+                .write_objects(UserRef::new(mixed_iov_addr1), &mixed_iovs1)
+                .expect("write mixed_iovs1");
+
+            let mixed_iovs2 = [
+                UserBuffer { address: UserAddress::NULL, length: 0 },
+                UserBuffer { address: user_buf, length: 0 },
+                UserBuffer { address: valid_buf2, length: payload.len() },
+            ];
+            current_task
+                .write_objects(UserRef::new(mixed_iov_addr2), &mixed_iovs2)
+                .expect("write mixed_iovs2");
+
+            let iocb_base = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let make_iocb_ref = |idx: usize| {
+                IocbPtr::new(
+                    current_task,
+                    (iocb_base + idx * std::mem::size_of::<iocb>()).expect("iocb addr"),
+                )
+            };
+
+            let ctx_id = AioContext::create(current_task, 16).expect("create aio context");
+            let aio_ctx = current_task
+                .mm()
+                .expect("mm")
+                .get_aio_context(ctx_id.into())
+                .expect("get aio context");
+
+            let efault_res = errno!(EFAULT).return_value() as i64;
+            let ops = [
+                iocb {
+                    aio_fildes: stream_fd.raw() as u32,
+                    aio_lio_opcode: IOCB_CMD_PREAD as u16,
+                    aio_buf: 0,
+                    aio_nbytes: payload.len() as u64,
+                    aio_data: 0x9001,
+                    ..Default::default()
+                },
+                iocb {
+                    aio_fildes: stream_fd.raw() as u32,
+                    aio_lio_opcode: IOCB_CMD_PREADV as u16,
+                    aio_buf: null_nonzero_iov_addr.ptr() as u64,
+                    aio_nbytes: null_nonzero_iovs.len() as u64,
+                    aio_data: 0x9002,
+                    ..Default::default()
+                },
+                iocb {
+                    aio_fildes: stream_fd.raw() as u32,
+                    aio_lio_opcode: IOCB_CMD_PREADV as u16,
+                    aio_buf: mixed_iov_addr1.ptr() as u64,
+                    aio_nbytes: mixed_iovs1.len() as u64,
+                    aio_data: 0x9003,
+                    ..Default::default()
+                },
+                iocb {
+                    aio_fildes: vmo_fd.raw() as u32,
+                    aio_lio_opcode: IOCB_CMD_PREAD as u16,
+                    aio_buf: 0,
+                    aio_nbytes: payload.len() as u64,
+                    aio_data: 0x9004,
+                    ..Default::default()
+                },
+                iocb {
+                    aio_fildes: vmo_fd.raw() as u32,
+                    aio_lio_opcode: IOCB_CMD_PREADV as u16,
+                    aio_buf: null_nonzero_iov_addr.ptr() as u64,
+                    aio_nbytes: null_nonzero_iovs.len() as u64,
+                    aio_data: 0x9005,
+                    ..Default::default()
+                },
+                iocb {
+                    aio_fildes: vmo_fd.raw() as u32,
+                    aio_lio_opcode: IOCB_CMD_PREADV as u16,
+                    aio_buf: mixed_iov_addr2.ptr() as u64,
+                    aio_nbytes: mixed_iovs2.len() as u64,
+                    aio_data: 0x9006,
+                    ..Default::default()
+                },
+            ];
+            for (idx, cb) in ops.into_iter().enumerate() {
+                aio_ctx.submit(current_task, cb, make_iocb_ref(idx)).expect("submit");
+            }
+
+            let events = aio_ctx
+                .get_events(current_task, 6, 6, zx::MonotonicInstant::INFINITE)
+                .expect("get_events");
+            assert_eq!(events.len(), 6);
+            assert_eq!((events[0].data, events[0].res), (0x9001, efault_res));
+            assert_eq!((events[1].data, events[1].res), (0x9002, efault_res));
+            assert_eq!((events[2].data, events[2].res), (0x9003, payload.len() as i64));
+            assert_eq!((events[3].data, events[3].res), (0x9004, efault_res));
+            assert_eq!((events[4].data, events[4].res), (0x9005, efault_res));
+            assert_eq!((events[5].data, events[5].res), (0x9006, payload.len() as i64));
+
+            assert_eq!(
+                current_task.read_memory_to_vec(valid_buf1, payload.len()).expect("read valid1"),
+                payload
+            );
+            assert_eq!(
+                current_task.read_memory_to_vec(valid_buf2, payload.len()).expect("read valid2"),
+                payload
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_syscall_new_mm_disables_iovec_segments() {
+        spawn_kernel_and_run(async |current_task| {
+            let addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            let iovecs = smallvec![UserBuffer { address: addr, length: 16 }];
+            let mut output_buffer =
+                UserBuffersOutputBuffer::syscall_new(current_task.mm().expect("mm"), iovecs)
+                    .expect("UserBuffersOutputBuffer::syscall_new");
+            assert!(
+                with_iovec_segments(
+                    &mut output_buffer,
+                    |_: &mut [zx::sys::zx_iovec_t]| -> Result<(), Errno> {
+                        unreachable!("syscall_new must not expose unmapped user VAs as iovecs")
+                    },
+                )
+                .is_none()
+            );
+            assert_eq!(output_buffer.write_all(b"0123456789abcdef").expect("write_all"), 16);
+            assert_eq!(
+                current_task.read_memory_to_vec(addr, 16).expect("read_memory_to_vec"),
+                b"0123456789abcdef"
+            );
         })
         .await;
     }

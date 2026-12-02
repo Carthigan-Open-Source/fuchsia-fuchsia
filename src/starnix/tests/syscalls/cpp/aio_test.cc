@@ -445,4 +445,90 @@ TEST(AioTest, ContextNotInheritedAcrossFork) {
   EXPECT_THAT(io_getevents(ctx, 0, 1, &ev, nullptr), SyscallSucceedsWithValue(0));
 }
 
+TEST(AioTest, PReadNullBufferWithNonZeroLengthReturnsEfault) {
+  test_helper::ScopedTempFD temp_fd;
+  ASSERT_TRUE(temp_fd.is_valid());
+  constexpr std::string_view kPayload = "aio-pread-null-buffer-test";
+  ASSERT_THAT(write(temp_fd.fd(), kPayload.data(), kPayload.size()),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+
+  aio_context_t ctx = 0;
+  ASSERT_THAT(io_setup(4, &ctx), SyscallSucceeds());
+
+  struct iocb cb = {};
+  cb.aio_fildes = static_cast<uint32_t>(temp_fd.fd());
+  cb.aio_lio_opcode = IOCB_CMD_PREAD;
+  cb.aio_buf = 0;
+  cb.aio_nbytes = kPayload.size();
+  cb.aio_offset = 0;
+  cb.aio_data = 0x3001;
+  struct iocb* ptrs[1] = {&cb};
+
+  ASSERT_THAT(io_submit(ctx, 1, ptrs), SyscallSucceedsWithValue(1));
+
+  struct io_event ev = {};
+  ASSERT_THAT(io_getevents(ctx, 1, 1, &ev, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(ev.data, 0x3001u);
+  EXPECT_EQ(ev.res, -EFAULT);
+
+  EXPECT_THAT(io_destroy(ctx), SyscallSucceeds());
+}
+
+TEST(AioTest, PReadVNullIovecHandling) {
+  test_helper::ScopedTempFD temp_fd;
+  ASSERT_TRUE(temp_fd.is_valid());
+  constexpr std::string_view kPayload = "aio-preadv-null-iovec-payload";
+  ASSERT_THAT(write(temp_fd.fd(), kPayload.data(), kPayload.size()),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+
+  aio_context_t ctx = 0;
+  ASSERT_THAT(io_setup(4, &ctx), SyscallSucceeds());
+
+  // A NULL iovec with non-zero length completes with -EFAULT.
+  struct iovec bad_iov[1] = {
+      {.iov_base = nullptr, .iov_len = kPayload.size()},
+  };
+  struct iocb bad_cb = {};
+  bad_cb.aio_fildes = static_cast<uint32_t>(temp_fd.fd());
+  bad_cb.aio_lio_opcode = IOCB_CMD_PREADV;
+  bad_cb.aio_buf = ToAioBuf(bad_iov);
+  bad_cb.aio_nbytes = 1;
+  bad_cb.aio_offset = 0;
+  bad_cb.aio_data = 0x3002;
+  struct iocb* bad_ptrs[1] = {&bad_cb};
+
+  ASSERT_THAT(io_submit(ctx, 1, bad_ptrs), SyscallSucceedsWithValue(1));
+
+  struct io_event bad_ev = {};
+  ASSERT_THAT(io_getevents(ctx, 1, 1, &bad_ev, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(bad_ev.data, 0x3002u);
+  EXPECT_EQ(bad_ev.res, -EFAULT);
+
+  // Zero-length NULL and non-NULL iovecs followed by a valid destination buffer succeed.
+  char placeholder = 0;
+  std::string out(kPayload.size(), '\0');
+  struct iovec good_iov[3] = {
+      {.iov_base = nullptr, .iov_len = 0},
+      {.iov_base = &placeholder, .iov_len = 0},
+      {.iov_base = out.data(), .iov_len = out.size()},
+  };
+  struct iocb good_cb = {};
+  good_cb.aio_fildes = static_cast<uint32_t>(temp_fd.fd());
+  good_cb.aio_lio_opcode = IOCB_CMD_PREADV;
+  good_cb.aio_buf = ToAioBuf(good_iov);
+  good_cb.aio_nbytes = 3;
+  good_cb.aio_offset = 0;
+  good_cb.aio_data = 0x3003;
+  struct iocb* good_ptrs[1] = {&good_cb};
+
+  ASSERT_THAT(io_submit(ctx, 1, good_ptrs), SyscallSucceedsWithValue(1));
+
+  struct io_event good_ev = {};
+  ASSERT_THAT(io_getevents(ctx, 1, 1, &good_ev, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(good_ev.data, 0x3003u);
+  EXPECT_EQ(good_ev.res, static_cast<int64_t>(kPayload.size()));
+  EXPECT_EQ(out, kPayload);
+
+  EXPECT_THAT(io_destroy(ctx), SyscallSucceeds());
+}
 }  // namespace
