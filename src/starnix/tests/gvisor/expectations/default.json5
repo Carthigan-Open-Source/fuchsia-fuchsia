@@ -562,10 +562,6 @@
                 "MountTest.BindMountNamespaceFile",
                 "MountTest.BindMountNamespaceFileInTree",
 
-                // mremap_test
-                // TODO(https://fxbug.dev/586788473): Return EFAULT when MREMAP_FIXED with old_size 0 unmaps source.
-                "MremapTest.MustMove_CopyOntoSource",
-
                 // msgqueue_test
                 // TODO(https://fxbug.dev/529448634): Requires SysV message queues.
                 "MsgqueueTest.InterruptRecv",

@@ -4030,4 +4030,47 @@ TEST(MmapTest, MprotectOverflowLengthReturnsEnomem) {
               SyscallFailsWithErrno(ENOMEM));
 }
 
+TEST(Mremap, SharedZeroOldSizeFixedOverlapAndAdjacent) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  void* space =
+      mmap(nullptr, 3 * page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, /* fd = */ -1, 0);
+  ASSERT_NE(space, MAP_FAILED);
+  ASSERT_THAT(munmap(space, 3 * page_size), SyscallSucceeds());
+
+  char* page0 = static_cast<char*>(space);
+  char* src = page0 + page_size;
+  auto src_map = test_helper::ScopedMMap::MMap(src, 2 * page_size, PROT_READ | PROT_WRITE,
+                                               MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                                               /* fd = */ -1, /* offset = */ 0);
+  ASSERT_THAT(src_map, SyscallResultIsOk());
+  ASSERT_EQ(src_map->mapping(), src);
+  src[0] = 's';
+
+  // A destination range strictly straddling `src` (`page0 < src < page0 + 2 * page_size`) when
+  // `old_size == 0` must fail with EINVAL without unmapping `src`.
+  EXPECT_THAT(reinterpret_cast<intptr_t>(
+                  mremap(src, 0, 2 * page_size, MREMAP_MAYMOVE | MREMAP_FIXED, page0)),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_EQ(src[0], 's');
+
+  // Destination ending immediately below `src` (`page0 + page_size == src`) does not overlap.
+  ASSERT_EQ(mremap(src, 0, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, page0), page0);
+  auto unmap_page0 = fit::defer([&] { EXPECT_THAT(munmap(page0, page_size), SyscallSucceeds()); });
+  volatile char* vpage0 = page0;
+  volatile char* vsrc = static_cast<volatile char*>(src_map->mapping());
+  EXPECT_EQ(vpage0[0], 's');
+  vpage0[0] = 't';
+  EXPECT_EQ(vsrc[0], 't');
+
+  // When `dst == src` with `old_size == 0`, `[src, src + page_size)` is unmapped first and the
+  // remap then fails with EFAULT because `src` is no longer mapped.
+  EXPECT_THAT(
+      reinterpret_cast<intptr_t>(mremap(src, 0, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, src)),
+      SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(src, page_size, PROT_NONE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                                            /* fd = */ -1, /* offset = */ 0),
+              SyscallResultIsOk());
+}
+
 }  // namespace

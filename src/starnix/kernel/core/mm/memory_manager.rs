@@ -1766,13 +1766,18 @@ impl MemoryManagerState {
                 // The mapping is being moved to a specific address.
                 let dst_range =
                     dst_addr..(dst_addr.checked_add(dst_length).ok_or_else(|| errno!(EINVAL))?);
-                if !src_range.intersect(&dst_range).is_empty() {
+                // Compare endpoints directly rather than `RangeExt::intersect` so a destination
+                // strictly straddling an empty `src_range` (`src_length == 0`) is also rejected.
+                if src_range.end > dst_range.start && dst_range.end > src_range.start {
                     return error!(EINVAL);
                 }
 
                 // The destination range must be unmapped. This must be done now and visible to
                 // processes, even if a later failure causes the remap operation to fail.
                 self.unmap(mm, dst_addr, dst_length, released_mappings)?;
+                if self.mappings.get(src_addr).is_none() {
+                    return error!(EFAULT);
+                }
 
                 DesiredAddress::Fixed(dst_addr)
             }
