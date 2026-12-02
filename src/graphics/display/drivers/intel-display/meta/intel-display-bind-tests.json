@@ -54,7 +54,7 @@
                 "name": "Match",
                 "expected": "match",
                 "device": {
-                    "fuchsia.Service": "\"fuchsia.hardware.acpi.Service\""
+                    "fuchsia.BIND_PROTOCOL": "fuchsia.acpi.BIND_PROTOCOL.DEVICE"
                 }
             }
         ]

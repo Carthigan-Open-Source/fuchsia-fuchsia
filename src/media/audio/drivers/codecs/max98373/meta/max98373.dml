@@ -8,6 +8,10 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
     use: [
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+        },
         { service: "fuchsia.hardware.gpio.Service" },
         { service: "fuchsia.hardware.i2c.Service" },
         {
@@ -16,9 +20,9 @@
         },
         {
             name: "acpi",
-            service: "fuchsia.hardware.acpi.Service",
             primary: true,
             bind: {
+                banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                 acpi: {
                     bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C",
                     hid: "MX98373",

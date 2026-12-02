@@ -18,6 +18,7 @@ driver_bind_rules("framebuffer-intel-display-bind") {
 
   deps = [
     "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
   ]
 }

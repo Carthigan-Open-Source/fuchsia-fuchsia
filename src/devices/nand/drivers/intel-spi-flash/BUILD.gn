@@ -48,6 +48,7 @@ driver_bind_rules("intel_spi_flash_bind") {
   dml_label = ":intel-spi-flash-dml"
   deps = [
     "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.intel.platform.pci",
     "//src/devices/bind/fuchsia.pci",
   ]

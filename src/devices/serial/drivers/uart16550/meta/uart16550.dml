@@ -15,12 +15,17 @@
     use: [
         {
             name: "acpi",
-            service: "fuchsia.hardware.acpi.Service",
             primary: true,
             bind: {
-                acpi: { hid: "PNP0501" },
+                one_of: [
+                    {
+                        protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+                        acpi: { hid: "PNP0501" },
+                    },
+                ],
             },
         },
+        { service: "fuchsia.hardware.acpi.Service" },
         {
             name: "irq000",
             service: "fuchsia.hardware.interrupt.Service",

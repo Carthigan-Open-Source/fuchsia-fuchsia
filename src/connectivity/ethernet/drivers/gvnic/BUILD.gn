@@ -25,6 +25,7 @@ driver_bind_rules("gvnic_bind") {
   tests = "meta/bind-tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
   ]
 }

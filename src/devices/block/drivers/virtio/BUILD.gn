@@ -17,6 +17,7 @@ driver_bind_rules("virtio_block_bind") {
   tests = "meta/block_bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
   ]
 }
@@ -94,6 +95,7 @@ driver_bind_rules("virtio_scsi_bind") {
   tests = "meta/scsi_bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
   ]
 }

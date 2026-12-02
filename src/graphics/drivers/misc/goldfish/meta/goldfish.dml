@@ -14,11 +14,12 @@
         { service: "fuchsia.hardware.goldfish.pipe.Service" },
     ],
     use: [
+        { service: "fuchsia.hardware.acpi.Service" },
         {
             name: "acpi",
-            service: "fuchsia.hardware.acpi.Service",
             primary: true,
             bind: {
+                banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                 acpi: { hid: "GFSH0003" },
             },
         },

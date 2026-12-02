@@ -19,6 +19,7 @@ driver_bind_rules("ihda_controller_bind") {
   dml_label = ":intel-hda-dml"
   deps = [
     "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
   ]
   tests = "meta/bind_test.json"

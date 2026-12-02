@@ -13,6 +13,7 @@
     ],
     use: [
         { service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata" },
+        { service: "fuchsia.hardware.acpi.Service" },
         {
             name: "pci",
             service: "fuchsia.hardware.pci.Service",
@@ -34,8 +35,8 @@
         },
         {
             name: "acpi",
-            service: "fuchsia.hardware.acpi.Service",
             availability: "optional",
+            bind: { banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE" },
         },
     ],
     expose: [

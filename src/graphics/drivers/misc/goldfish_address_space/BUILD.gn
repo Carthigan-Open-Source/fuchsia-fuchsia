@@ -18,6 +18,7 @@ driver_bind_rules("goldfish_address_space-bind") {
   tests = "meta/tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
   ]
 }

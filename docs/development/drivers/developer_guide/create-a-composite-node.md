@@ -172,6 +172,7 @@ successful if the following conditions are met:
   ```none {:.devsite-disable-click-to-copy}
   composite virtio_input;
 
+  using fuchsia.acpi;
   using fuchsia.pci;
 
   primary parent "pci" {
@@ -181,7 +182,7 @@ successful if the following conditions are met:
   }
 
   optional parent "acpi" {
-      fuchsia.Service == "fuchsia.hardware.acpi.Service";
+      fuchsia.BIND_PROTOCOL == fuchsia.acpi.BIND_PROTOCOL.DEVICE;
   }
   ```
 
