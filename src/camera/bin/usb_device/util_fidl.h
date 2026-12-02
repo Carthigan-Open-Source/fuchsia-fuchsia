@@ -7,9 +7,7 @@
 
 #include <fuchsia/camera/cpp/fidl.h>
 #include <fuchsia/camera3/cpp/fidl.h>
-#include <lib/async/cpp/task.h>
 #include <lib/async/cpp/wait.h>
-#include <lib/async/default.h>
 #include <lib/fidl/cpp/binding.h>
 #include <lib/fidl/cpp/interface_ptr.h>
 #include <lib/fpromise/promise.h>
@@ -22,22 +20,6 @@
 #include "src/lib/fsl/handles/object_info.h"
 
 namespace camera {
-
-// Safely unbinds a client connection, doing so on the connection's thread if it differs from the
-// caller's thread.
-template <class T>
-inline void Unbind(fidl::InterfacePtr<T>& p) {
-  if (!p) {
-    return;
-  }
-
-  if (p.dispatcher() == async_get_default_dispatcher()) {
-    p.Unbind();
-    return;
-  }
-
-  async::PostTask(p.dispatcher(), [&]() { p.Unbind(); });
-}
 
 template <typename T, typename Enable = void>
 struct IsFidlChannelWrapper : std::false_type {};

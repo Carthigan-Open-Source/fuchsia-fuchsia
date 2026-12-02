@@ -8,6 +8,8 @@
 #include <fuchsia/camera3/cpp/fidl.h>
 #include <fuchsia/sysmem/cpp/fidl.h>
 #include <lib/async/cpp/executor.h>
+#include <lib/async/cpp/task.h>
+#include <lib/async/default.h>
 #include <lib/sys/cpp/component_context.h>
 #include <zircon/errors.h>
 
