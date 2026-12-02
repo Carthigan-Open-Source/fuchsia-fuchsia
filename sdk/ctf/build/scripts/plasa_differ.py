@@ -47,12 +47,10 @@ class PlasaDiffer:
 
     def _explain_report_item(self, report_item: Mapping[str, Any]) -> str:
         if not "after" in report_item:
-            return "Deleted: {}".format(report_item["before"])
+            return f"Deleted: {report_item['before']}"
         if not "before" in report_item:
-            return "Added: {}".format(report_item["after"])
-        return "Changed: {} => {}".format(
-            report_item["before"], report_item["after"]
-        )
+            return f"Added: {report_item['after']}"
+        return f"Changed: {report_item['before']} => {report_item['after']}"
 
 
 def main():
