@@ -77,11 +77,6 @@ rustc_library("fuchsia-bluetooth") {
   ]
   deps = []
   deps += [
-    "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
-    "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
-    "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust",
-    "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
-    "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fidl_table_validation",
     "//src/lib/fuchsia-sync",
@@ -97,6 +92,11 @@ rustc_library("fuchsia-bluetooth") {
   ]
   if (is_fuchsia) {
     deps += [
+      "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
+      "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
+      "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust",
+      "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
+      "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust",
       "//sdk/rust/zx",
       "//sdk/rust/zx-status-ext",
       "//src/lib/async-utils",
@@ -106,6 +106,14 @@ rustc_library("fuchsia-bluetooth") {
       "//src/lib/fuchsia-async",
       "//third_party/rust_crates:futures",
       "//third_party/rust_crates:slab",
+    ]
+  } else {
+    deps += [
+      "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust_common",
+      "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust_common",
+      "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust_common",
+      "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust_common",
+      "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust_common",
     ]
   }
 }
@@ -146,11 +154,6 @@ if (is_fuchsia) {
     edition = "2024"
     deps = []
     deps += [
-      "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
-      "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
-      "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust",
-      "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
-      "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust",
       "//src/lib/fidl/rust/fidl",
       "//src/lib/fidl_table_validation",
       "//src/lib/fuchsia-sync",
@@ -166,6 +169,11 @@ if (is_fuchsia) {
     ]
     if (is_fuchsia) {
       deps += [
+        "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
+        "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
+        "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust",
+        "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust",
         "//sdk/rust/zx",
         "//sdk/rust/zx-status-ext",
         "//src/lib/async-utils",
@@ -175,6 +183,14 @@ if (is_fuchsia) {
         "//src/lib/fuchsia-async",
         "//third_party/rust_crates:futures",
         "//third_party/rust_crates:slab",
+      ]
+    } else {
+      deps += [
+        "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust_common",
+        "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust_common",
+        "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust_common",
+        "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust_common",
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust_common",
       ]
     }
     deps += [

@@ -60,11 +60,6 @@ rustc_library(
     # TODO(armansito): Split out testing code into a separate library and move
     # test-specific dependencies out.
     deps = [
-        "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
-        "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
-        "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust",
-        "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
-        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fidl_table_validation",
         "//src/lib/fuchsia-sync",
@@ -79,6 +74,11 @@ rustc_library(
         "//third_party/rust_crates/vendor:uuid",
     ] + select({
         "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
+            "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
+            "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust",
+            "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
+            "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust",
             "//sdk/rust/zx",
             "//sdk/rust/zx-status-ext",
             "//src/lib/async-utils",
@@ -89,7 +89,13 @@ rustc_library(
             "//third_party/rust_crates/vendor:futures",
             "//third_party/rust_crates/vendor:slab",
         ],
-        "//conditions:default": [],
+        "//conditions:default": [
+            "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust_common",
+            "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust_common",
+            "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust_common",
+            "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust_common",
+            "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust_common",
+        ],
     }),
 )
 
