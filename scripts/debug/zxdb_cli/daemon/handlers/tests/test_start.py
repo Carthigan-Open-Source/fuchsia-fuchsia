@@ -37,19 +37,31 @@ class TestStartHandler(DaemonTestCase):
         # Select an unused port dynamically when starting a new session without
         # an explicit port.
         req1 = StartRequest(connect=False)
-        with patch.object(
-            daemon, "_check_already_running", return_value=None
-        ), patch.object(
-            daemon,
-            "_start_dap_server",
-            new_callable=AsyncMock,
-            return_value=None,
-        ), patch.object(
-            daemon, "_connect_to_dap", new_callable=AsyncMock, return_value=True
+        with (
+            patch.object(daemon, "_check_already_running", return_value=None),
+            patch.object(
+                daemon,
+                "_start_dap_server",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch.object(
+                daemon,
+                "_connect_to_dap",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
         ):
             resp1 = await start.handle(daemon, req1)
             self.assertTrue(resp1.success)
             self.assertEqual(daemon.port, 54321)
+            self.assertEqual(
+                resp1.body,
+                {
+                    "uds_path": str(daemon.socket_path),
+                    "session_id": daemon.session_id,
+                },
+            )
 
         # Fall back to DEFAULT_DAP_PORT when attaching without an explicit port.
         daemon2 = Daemon(port=None)
@@ -85,18 +97,20 @@ class TestStartHandler(DaemonTestCase):
         # Respect explicitly provided port configuration.
         daemon4 = Daemon(port=None)
         req4 = StartRequest(connect=False, port=9999)
-        with patch.object(
-            daemon4, "_check_already_running", return_value=None
-        ), patch.object(
-            daemon4,
-            "_start_dap_server",
-            new_callable=AsyncMock,
-            return_value=None,
-        ), patch.object(
-            daemon4,
-            "_connect_to_dap",
-            new_callable=AsyncMock,
-            return_value=True,
+        with (
+            patch.object(daemon4, "_check_already_running", return_value=None),
+            patch.object(
+                daemon4,
+                "_start_dap_server",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch.object(
+                daemon4,
+                "_connect_to_dap",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
         ):
             resp4 = await start.handle(daemon4, req4)
             self.assertTrue(resp4.success)
@@ -257,6 +271,52 @@ class TestStartHandler(DaemonTestCase):
             ok_resp = await start.handle(daemon, StartRequest(connect=True))
         self.assertTrue(ok_resp.success)
         self.assertEqual(daemon.port, 15678)
+
+    @mock.patch.object(
+        Daemon,
+        "_connect_to_dap",
+        autospec=True,
+        spec_set=True,
+        return_value=True,
+    )
+    @mock.patch.object(
+        Daemon,
+        "_start_dap_server",
+        autospec=True,
+        spec_set=True,
+        return_value=None,
+    )
+    @mock.patch.object(
+        Daemon,
+        "_check_already_running",
+        autospec=True,
+        spec_set=True,
+        return_value=None,
+    )
+    @mock.patch.object(start, "portpicker", autospec=True, spec_set=True)
+    async def test_start_handler_includes_normalized_session_id_and_uds_path(
+        self,
+        mock_portpicker: mock.Mock,
+        _mock_check: mock.Mock,
+        _mock_start_dap: mock.Mock,
+        _mock_connect: mock.Mock,
+    ) -> None:
+        mock_portpicker.pick_unused_port.return_value = 54322
+        daemon = Daemon(port=None, session_id="my/session")
+        req = StartRequest(connect=False)
+        resp = await start.handle(daemon, req)
+
+        self.assertTrue(resp.success)
+        self.assertEqual(daemon.port, 54322)
+        self.assertIsNotNone(daemon.session_id)
+        self.assertNotEqual(daemon.session_id, "my/session")
+        self.assertEqual(
+            resp.body,
+            {
+                "uds_path": str(daemon.socket_path),
+                "session_id": daemon.session_id,
+            },
+        )
 
 
 if __name__ == "__main__":

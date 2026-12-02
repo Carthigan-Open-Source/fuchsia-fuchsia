@@ -5,7 +5,7 @@
 from typing import TYPE_CHECKING, Any
 
 import portpicker
-from daemon.constants import DEFAULT_DAP_PORT, UDS_PATH
+from daemon.constants import DEFAULT_DAP_PORT
 from shared.protocol.base import Response
 from shared.protocol.start import (
     COMMAND_NAME,
@@ -49,7 +49,13 @@ async def handle(daemon: Daemon, req: StartRequest) -> Response[Any]:
             )
 
         startup_success = True
-        return Response(success=True, body={"uds_path": str(UDS_PATH)})
+        return Response(
+            success=True,
+            body={
+                "uds_path": str(daemon.socket_path),
+                "session_id": daemon.session_id,
+            },
+        )
     finally:
         if not startup_success and not daemon.stop_event.is_set():
             await daemon.cleanup_session_resources()

@@ -20,6 +20,7 @@ group("tests") {
     ":test_driver_list($host_toolchain)",
     ":test_evaluate_and_console($host_toolchain)",
     ":test_execution($host_toolchain)",
+    ":test_main($host_toolchain)",
     ":test_process_inspection($host_toolchain)",
     ":test_stack_trace($host_toolchain)",
     ":test_start($host_toolchain)",
@@ -133,6 +134,16 @@ if (is_host) {
           [ "//build/prebuilt/third_party/pydantic-core:test_data" ]
     }
   }
+
+  python_host_test("test_main") {
+    main_source = "tests/test_main.py"
+    libraries = [
+      ":daemon_lib",
+      ":main_lib",
+      ":test_helpers",
+    ]
+    test_data_deps = [ "//build/prebuilt/third_party/pydantic-core:test_data" ]
+  }
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -197,6 +208,7 @@ if (is_host) {
       "handlers/variables.py",
       "handlers/wait_for_event.py",
       "handlers/watch_req.py",
+      "socket_utils.py",
       "state.py",
       "target_repo.py",
     ]
@@ -208,6 +220,7 @@ if (is_host) {
     deps = [
       "//scripts/debug/zxdb_cli/shared:cleanup_lib",
       "//scripts/debug/zxdb_cli/shared:protocol_lib",
+      "//scripts/debug/zxdb_cli/shared:session_lib",
       "//scripts/lib/ffx_cmd",
       "//scripts/lib/package_server",
       "//src/lib/debug/dap/python:lib",
@@ -224,6 +237,15 @@ if (is_host) {
       "tests/__init__.py",
       "tests/helpers.py",
     ]
+    imports = [ ".." ]
+    deps = [ ":daemon_lib" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("main_lib") {
+    testonly = true
+    sources = [ "main.py" ]
     imports = [ ".." ]
     deps = [ ":daemon_lib" ]
     enable_mypy = true

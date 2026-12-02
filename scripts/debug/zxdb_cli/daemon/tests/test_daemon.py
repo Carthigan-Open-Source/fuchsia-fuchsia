@@ -3,31 +3,41 @@
 # found in the LICENSE file.
 
 import asyncio
+import concurrent.futures
 import contextlib
+import errno
+import fcntl
 import json
 import os
 import pathlib
 import shutil
 import signal
+import socket
+import stat
 import tempfile
+import threading
 import types
 import unittest
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import Any, Callable
 from unittest import mock
 from unittest.mock import AsyncMock, Mock, patch
 
 import build_dir
 import daemon.daemon as daemon_mod
+import daemon.socket_utils as socket_utils
 import daemon.target_repo as target_repo_mod
 from async_utils.command import AsyncCommand, AsyncCommandError, CommandOutput
+from daemon import constants
 from daemon.daemon import CommandHandlerRegistry, Daemon
 from daemon.state import Process, Thread
 from daemon.tests.helpers import DaemonTestCase
 from pydap.client import DapError
 from pydap.models import AttachRequestArguments, PauseArguments
 from pydap.models import Response as DapResponse
+from shared import session
 from shared.protocol import PROTOCOL_VERSION, BaseRequest, Response
+from shared.protocol import start as start_proto
 from shared.protocol.attach import AttachRequest
 from shared.protocol.continue_request import ContinueRequest
 from shared.protocol.start import StartRequest
@@ -521,48 +531,79 @@ class TestDaemonCore(DaemonTestCase):
             "Timed out waiting for thread 1 to stop", str(ctx.exception)
         )
 
-    @patch("daemon.daemon.UDS_PATH")
-    @patch("daemon.daemon.asyncio.start_unix_server")
-    @patch("daemon.daemon.ZxdbDapClient")
+    @contextlib.asynccontextmanager
+    async def _running_daemon(
+        self, daemon: Daemon
+    ) -> AsyncIterator[asyncio.Task[int]]:
+        ready_event = asyncio.Event()
+        with mock.patch.object(
+            daemon,
+            "_notify_ready_fd",
+            autospec=True,
+            side_effect=ready_event.set,
+        ):
+            run_task = asyncio.create_task(daemon.run())
+            try:
+                await asyncio.wait_for(ready_event.wait(), timeout=2.0)
+                yield run_task
+            finally:
+                if not run_task.done():
+                    daemon.stop_event.set()
+                    await asyncio.wait_for(run_task, timeout=2.0)
+
+    @mock.patch.object(session, "cleanup_session_dir", autospec=True)
+    @mock.patch.object(daemon_mod, "ZxdbDapClient", autospec=True)
     async def test_run_cleanup_detach_on_existing_session(
         self,
         mock_dap_client_class: Mock,
-        mock_start_unix_server: Mock,
-        mock_uds_path: Mock,
+        mock_cleanup_dir: Mock,
     ) -> None:
-        mock_uds_path.exists.return_value = False
         mock_dap_client = mock_dap_client_class.return_value
         mock_dap_client.zxdb_detach = AsyncMock()
         mock_dap_client.close = AsyncMock()
 
-        daemon = Daemon(port=15678)
+        daemon = Daemon(port=15678, session_id="detach-existing")
+        self.assertEqual(daemon.session_id, "detach-existing")
         daemon.connect_to_existing = True
         daemon.dap_ready_event.set()
         daemon.zxdb_writer = mock.create_autospec(
             asyncio.StreamWriter, instance=True, spec_set=True
         )  # Simulate active connection
 
-        # Mock the unix server
-        mock_server = AsyncMock()
-        mock_server.close = Mock()  # close is synchronous
-        mock_start_unix_server.return_value = mock_server
-
-        # Start run() in a task
-        run_task = asyncio.create_task(daemon.run())
-
-        # Let it run and reach the wait
-        await asyncio.sleep(0.05)
-
-        # Trigger stop
-        daemon.stop_event.set()
-
-        # Wait for run to complete
-        await run_task
+        async with self._running_daemon(daemon) as run_task:
+            daemon.stop_event.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
 
         # Verify zxdb_detach was called with all=True
         mock_dap_client.zxdb_detach.assert_called_once()
         args, _ = mock_dap_client.zxdb_detach.call_args
         self.assertTrue(args[0].detach_all)
+        self.assertFalse(daemon.socket_path.exists())
+        mock_cleanup_dir.assert_called_once_with(daemon.socket_path)
+
+    @mock.patch.object(session, "cleanup_session_dir", autospec=True)
+    async def test_run_cleanup_error_still_closes_server_and_sets_shutdown_complete(
+        self,
+        mock_cleanup_dir: Mock,
+    ) -> None:
+        _, mock_server, server_started = self._setup_run_server_mocks()
+        mock_cleanup_dir.side_effect = PermissionError("insecure")
+
+        daemon = Daemon(port=15678, session_id="session-cleanup-err")
+        with self.assertLogs(daemon_mod.logger, level="WARNING") as logs:
+            run_task = asyncio.create_task(daemon.run())
+            await asyncio.wait_for(server_started.wait(), timeout=1.0)
+            self.assertTrue(daemon.socket_path.exists())
+            daemon.stop_event.set()
+            exit_code = await asyncio.wait_for(run_task, timeout=1.0)
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("insecure", "\n".join(logs.output))
+        mock_cleanup_dir.assert_called_once_with(daemon.socket_path)
+        mock_server.close.assert_called_once_with()
+        self.assertTrue(daemon.shutdown_complete_event.is_set())
+        mock_server.wait_closed.assert_awaited_once_with()
+        self.assertFalse(daemon.socket_path.exists())
 
     @mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 10.0)
     async def test_teardown_resources_cancels_startup_handlers_immediately(
@@ -1414,25 +1455,25 @@ class TestDaemonCore(DaemonTestCase):
 
     def _setup_run_server_mocks(
         self,
-    ) -> tuple[mock.Mock, mock.Mock, asyncio.Event]:
-        mock_uds_path = self.enterContext(
-            mock.patch.object(
-                daemon_mod, "UDS_PATH", autospec=True, spec_set=True
-            )
-        )
-        mock_uds_path.exists.return_value = False
+    ) -> tuple[pathlib.Path, mock.Mock, asyncio.Event]:
+        tmp_dir = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        sock_path = pathlib.Path(tmp_dir) / "daemon.sock"
+        self.enterContext(mock.patch.object(constants, "UDS_PATH", sock_path))
         mock_server = mock.create_autospec(
             asyncio.Server, instance=True, spec_set=True
         )
         server_started = asyncio.Event()
 
-        async def fake_start_unix_server(*_args: Any, **_kwargs: Any) -> object:
+        async def fake_start_unix_server(*_args: Any, **kwargs: Any) -> object:
+            if isinstance(kwargs.get("sock"), socket.socket):
+                self.addCleanup(kwargs["sock"].close)
             server_started.set()
             return mock_server
 
         self.enterContext(
             mock.patch.object(
-                daemon_mod,
+                socket_utils,
                 "asyncio",
                 types.SimpleNamespace(
                     **(
@@ -1451,7 +1492,7 @@ class TestDaemonCore(DaemonTestCase):
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGUSR1):
             self.addCleanup(loop.remove_signal_handler, sig)
-        return mock_uds_path, mock_server, server_started
+        return sock_path, mock_server, server_started
 
     async def test_run_installs_persistent_sigusr1_handler(self) -> None:
         _, _, server_started = self._setup_run_server_mocks()
@@ -1585,20 +1626,26 @@ class TestDaemonCore(DaemonTestCase):
     ) -> None:
         events: list[str] = []
         (
-            mock_uds_path,
+            sock_path,
             mock_server,
             server_started,
         ) = self._setup_run_server_mocks()
 
         daemon = Daemon(port=15678)
+        real_cleanup_daemon_socket = socket_utils.cleanup_daemon_socket
 
-        def record_unlink(*, missing_ok: bool = False) -> None:
-            self.assertTrue(missing_ok)
+        def record_cleanup(
+            socket_path: pathlib.Path,
+            socket_id: tuple[int, int] | None,
+            session_id: str | None,
+        ) -> None:
+            self.assertEqual(socket_path, sock_path)
             self.assertFalse(daemon.shutdown_complete_event.is_set())
+            real_cleanup_daemon_socket(socket_path, socket_id, session_id)
+            self.assertFalse(sock_path.exists())
             if server_started.is_set():
                 events.append("unlink")
 
-        mock_uds_path.unlink.side_effect = record_unlink
         mock_server.close.side_effect = lambda: events.append("close")
 
         async def record_wait_closed() -> None:
@@ -1613,11 +1660,19 @@ class TestDaemonCore(DaemonTestCase):
             events.append("shutdown_complete")
             orig_set()
 
-        with mock.patch.object(
-            daemon.shutdown_complete_event,
-            "set",
-            autospec=True,
-            side_effect=record_shutdown_complete,
+        with (
+            mock.patch.object(
+                socket_utils,
+                "cleanup_daemon_socket",
+                autospec=True,
+                side_effect=record_cleanup,
+            ),
+            mock.patch.object(
+                daemon.shutdown_complete_event,
+                "set",
+                autospec=True,
+                side_effect=record_shutdown_complete,
+            ),
         ):
             run_task = asyncio.create_task(daemon.run())
             await asyncio.wait_for(server_started.wait(), timeout=1.0)
@@ -1781,18 +1836,27 @@ class TestDaemonCore(DaemonTestCase):
         self,
     ) -> None:
         (
-            mock_uds_path,
+            sock_path,
             mock_server,
             server_started,
         ) = self._setup_run_server_mocks()
         daemon = Daemon(port=15678)
 
-        with mock.patch.object(
-            daemon,
-            "cleanup_session_resources",
-            autospec=True,
-            side_effect=RuntimeError("final cleanup failed"),
-        ), self.assertLogs(daemon_mod.logger, level="WARNING") as logs:
+        with (
+            mock.patch.object(
+                daemon,
+                "cleanup_session_resources",
+                autospec=True,
+                side_effect=RuntimeError("final cleanup failed"),
+            ),
+            mock.patch.object(
+                socket_utils,
+                "cleanup_daemon_socket",
+                autospec=True,
+                wraps=socket_utils.cleanup_daemon_socket,
+            ) as mock_cleanup_socket,
+            self.assertLogs(daemon_mod.logger, level="WARNING") as logs,
+        ):
             run_task = asyncio.create_task(daemon.run())
             await asyncio.wait_for(server_started.wait(), timeout=1.0)
             daemon.stop_event.set()
@@ -1801,10 +1865,10 @@ class TestDaemonCore(DaemonTestCase):
         self.assertEqual(exit_code, 0)
         self.assertIn("final cleanup failed", "\n".join(logs.output))
         mock_server.close.assert_called_once_with()
-        mock_uds_path.unlink.assert_has_calls(
-            (mock.call(missing_ok=True), mock.call(missing_ok=True))
+        mock_cleanup_socket.assert_called_once_with(
+            sock_path, daemon._socket_id, None
         )
-        self.assertEqual(mock_uds_path.unlink.call_count, 2)
+        self.assertFalse(sock_path.exists())
         self.assertTrue(daemon.shutdown_complete_event.is_set())
         mock_server.wait_closed.assert_awaited_once_with()
 
@@ -1900,8 +1964,8 @@ class TestDaemonCore(DaemonTestCase):
         tmp_dir = tempfile.mkdtemp(dir="/tmp")
         self.addCleanup(shutil.rmtree, tmp_dir, True)
         sock_path = pathlib.Path(tmp_dir) / "daemon.sock"
-        daemon = Daemon(port=15678)
-        ready_event = asyncio.Event()
+        with mock.patch.object(constants, "UDS_PATH", sock_path):
+            daemon = Daemon(port=15678)
         reader_registered = asyncio.Event()
         original_handle_uds_client = daemon.handle_uds_client
 
@@ -1923,24 +1987,13 @@ class TestDaemonCore(DaemonTestCase):
             ):
                 await original_handle_uds_client(client_reader, client_writer)
 
-        with (
-            mock.patch.object(daemon_mod, "UDS_PATH", sock_path),
-            mock.patch.object(
-                daemon,
-                "_notify_ready_fd",
-                autospec=True,
-                side_effect=ready_event.set,
-            ),
-            mock.patch.object(
-                daemon,
-                "handle_uds_client",
-                autospec=True,
-                side_effect=track_idle_reader,
-            ),
+        with mock.patch.object(
+            daemon,
+            "handle_uds_client",
+            autospec=True,
+            side_effect=track_idle_reader,
         ):
-            run_task = asyncio.create_task(daemon.run())
-            try:
-                await asyncio.wait_for(ready_event.wait(), timeout=2.0)
+            async with self._running_daemon(daemon) as run_task:
                 reader, writer = await asyncio.open_unix_connection(
                     str(sock_path)
                 )
@@ -1963,10 +2016,41 @@ class TestDaemonCore(DaemonTestCase):
                     writer.close()
                     with contextlib.suppress(ConnectionError):
                         await writer.wait_closed()
-            finally:
-                if not run_task.done():
-                    daemon.stop_event.set()
-                    await asyncio.wait_for(run_task, timeout=2.0)
+
+    async def test_run_unlink_owned_socket_inode_check(self) -> None:
+        with self.subTest(case="preserves_replaced_inode"):
+            daemon = Daemon(port=15678, session_id="unlink-inode-preserve")
+            sock_path = daemon.socket_path
+            async with self._running_daemon(daemon) as run_task:
+                replacement = sock_path.with_name("replacement.sock")
+                replacement.touch()
+                os.replace(replacement, sock_path)
+                daemon.stop_event.set()
+                exit_code = await asyncio.wait_for(run_task, timeout=2.0)
+            self.assertEqual(exit_code, 0)
+            self.assertTrue(sock_path.exists())
+
+        with self.subTest(case="unlinks_matching_inode"):
+            daemon = Daemon(port=15678, session_id="unlink-inode-match")
+            sock_path = daemon.socket_path
+            async with self._running_daemon(daemon) as run_task:
+                daemon.stop_event.set()
+                exit_code = await asyncio.wait_for(run_task, timeout=2.0)
+            self.assertEqual(exit_code, 0)
+            self.assertFalse(sock_path.exists())
+
+        with self.subTest(case="skips_unlink_when_socket_id_is_none"):
+            daemon = Daemon(port=15678, session_id="unlink-none-id")
+            sock_path = daemon.socket_path
+            sock_path.parent.mkdir(parents=True, exist_ok=True)
+            sock_path.touch()
+            daemon._socket_id = None
+            with mock.patch.object(
+                session, "cleanup_session_dir", autospec=True
+            ) as mock_cleanup_dir:
+                daemon._cleanup_runtime_files()
+            self.assertTrue(sock_path.exists())
+            mock_cleanup_dir.assert_not_called()
 
     async def test_shutdown_teardown_aborts_clients_on_wait_closed_timeout(
         self,
@@ -1988,11 +2072,8 @@ class TestDaemonCore(DaemonTestCase):
 
             mock_server.wait_closed.side_effect = wait_closed_effect
 
-            with (
-                mock.patch.object(daemon_mod, "UDS_PATH", autospec=True),
-                mock.patch.object(
-                    daemon_mod, "_SERVER_WAIT_CLOSED_TIMEOUT_SECS", 0.01
-                ),
+            with mock.patch.object(
+                daemon_mod, "_SERVER_WAIT_CLOSED_TIMEOUT_SECS", 0.01
             ):
                 await asyncio.wait_for(
                     daemon._shutdown_teardown(mock_server), timeout=1.0
@@ -2019,11 +2100,8 @@ class TestDaemonCore(DaemonTestCase):
 
             fake_server = _FakeServerWithoutAbort()
             teardown_server: Any = fake_server
-            with (
-                mock.patch.object(daemon_mod, "UDS_PATH", autospec=True),
-                mock.patch.object(
-                    daemon_mod, "_SERVER_WAIT_CLOSED_TIMEOUT_SECS", 0.01
-                ),
+            with mock.patch.object(
+                daemon_mod, "_SERVER_WAIT_CLOSED_TIMEOUT_SECS", 0.01
             ):
                 await asyncio.wait_for(
                     daemon._shutdown_teardown(teardown_server), timeout=1.0
@@ -2031,6 +2109,601 @@ class TestDaemonCore(DaemonTestCase):
 
             self.assertTrue(fake_server.closed)
             self.assertTrue(daemon.shutdown_complete_event.is_set())
+
+    def test_daemon_init_default_and_normalized_session_id(self) -> None:
+        with self.subTest(case="uds_fallback"):
+            default_daemon = Daemon(port=15678)
+            self.assertIsNone(default_daemon.session_id)
+            self.assertEqual(default_daemon.socket_path, constants.UDS_PATH)
+
+        with self.subTest(case="normalized_session"):
+            norm_daemon = Daemon(port=15678, session_id="my/session")
+            self.assertEqual(
+                norm_daemon.session_id,
+                session.normalize_session_id("my/session"),
+            )
+            self.assertEqual(
+                norm_daemon.socket_path,
+                session.get_daemon_socket_path("my/session"),
+            )
+
+    def test_check_already_running_session(self) -> None:
+        for label, session_id, expected_sid in (
+            ("session_scoped", "active-sess", "active-sess"),
+            ("uds_fallback", None, None),
+        ):
+            with self.subTest(case=label):
+                daemon = Daemon(port=15678, session_id=session_id)
+                daemon.dap_ready_event.set()
+                daemon.connect_to_existing = True
+
+                match_resp = daemon._check_already_running(
+                    start_proto.StartRequest(connect=True)
+                )
+                self.assertIsNotNone(match_resp)
+                assert match_resp is not None
+                self.assertTrue(match_resp.success)
+                self.assertEqual(
+                    match_resp.body,
+                    {
+                        "uds_path": str(daemon.socket_path),
+                        "session_id": expected_sid,
+                    },
+                )
+
+                mismatch_resp = daemon._check_already_running(
+                    start_proto.StartRequest(connect=False)
+                )
+                self.assertIsNotNone(mismatch_resp)
+                assert mismatch_resp is not None
+                self.assertFalse(mismatch_resp.success)
+
+    async def test_run_binds_real_unix_server_and_cleans_up_session_dir(
+        self,
+    ) -> None:
+        sock_dir = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        read_fd, write_fd = os.pipe()
+
+        def close_fd_ignore_ebadf(fd: int) -> None:
+            try:
+                os.close(fd)
+            except OSError as err:
+                if err.errno != errno.EBADF:
+                    raise
+
+        self.addCleanup(close_fd_ignore_ebadf, read_fd)
+        self.addCleanup(close_fd_ignore_ebadf, write_fd)
+        os.set_blocking(read_fd, False)
+
+        loop = asyncio.get_running_loop()
+        ready_fut = loop.create_future()
+
+        def on_ready() -> None:
+            try:
+                data = os.read(read_fd, 1)
+            except BlockingIOError:
+                return
+            except BaseException as err:
+                if not ready_fut.done():
+                    ready_fut.set_exception(err)
+                loop.remove_reader(read_fd)
+                return
+            if not ready_fut.done():
+                ready_fut.set_result(data)
+            loop.remove_reader(read_fd)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ZXDB_CLI_RUNTIME_DIR": sock_dir,
+                "FUCHSIA_BUILD_DIR_FROM_FX": "/out/default",
+            },
+            clear=True,
+        ):
+            daemon = Daemon(
+                port=15678, ready_fd=write_fd, session_id="real-uds"
+            )
+            run_task = asyncio.create_task(daemon.run())
+            loop.add_reader(read_fd, on_ready)
+            try:
+                done, _ = await asyncio.wait(
+                    (ready_fut, run_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                    timeout=5.0,
+                )
+                if not done:
+                    self.fail("Timed out waiting for daemon startup")
+                if run_task.done() and not ready_fut.done():
+                    await run_task
+                    self.fail("Daemon exited before signaling readiness")
+                self.assertEqual(await ready_fut, b"1")
+                self.assertTrue(
+                    stat.S_ISSOCK(os.lstat(daemon.socket_path).st_mode)
+                )
+                self.assertIsNotNone(daemon._socket_id)
+            finally:
+                loop.remove_reader(read_fd)
+                if not ready_fut.done():
+                    ready_fut.cancel()
+                close_fd_ignore_ebadf(read_fd)
+                daemon.stop_event.set()
+                if not run_task.done():
+                    await asyncio.wait_for(run_task, timeout=5.0)
+
+            self.assertEqual(run_task.result(), 0)
+            self.assertFalse(daemon.socket_path.exists())
+            self.assertFalse(daemon.socket_path.parent.exists())
+
+    async def test_run_cleans_empty_session_dir_when_bind_raises(self) -> None:
+        captured_sockets: list[socket.socket] = []
+
+        def fail_start(*_args: Any, **kwargs: Any) -> Any:
+            if isinstance(kwargs.get("sock"), socket.socket):
+                captured_sockets.append(kwargs["sock"])
+            raise OSError("bind failed")
+
+        daemon = Daemon(port=15678, session_id="bind-raise")
+        with mock.patch.object(
+            socket_utils, "asyncio", wraps=asyncio
+        ) as mock_asyncio:
+            mock_asyncio.start_unix_server = mock.create_autospec(
+                asyncio.start_unix_server, side_effect=fail_start
+            )
+            with self.assertRaisesRegex(OSError, "bind failed"):
+                await daemon.run()
+        self.assertEqual(len(captured_sockets), 1)
+        self.assertEqual(captured_sockets[0].fileno(), -1)
+        self.assertIsNone(daemon._socket_id)
+        self.assertFalse(daemon.socket_path.parent.exists())
+
+    async def test_run_cancellation_during_start_serving_cleans_up_socket_and_dir(
+        self,
+    ) -> None:
+        daemon = Daemon(port=15678, session_id="cancel-start-serving")
+        real_start_unix_server = asyncio.start_unix_server
+        start_serving_entered = asyncio.Event()
+        real_server_ref: list[asyncio.AbstractServer] = []
+
+        async def wrapped_start_unix_server(
+            *args: Any, **kwargs: Any
+        ) -> asyncio.AbstractServer:
+            self.assertFalse(kwargs["start_serving"])
+            self.assertFalse(kwargs["cleanup_socket"])
+            server = await real_start_unix_server(*args, **kwargs)
+            real_server_ref.append(server)
+
+            async def blocking_start_serving() -> None:
+                start_serving_entered.set()
+                await asyncio.Future()
+
+            patcher = mock.patch.object(
+                server,
+                "start_serving",
+                autospec=True,
+                side_effect=blocking_start_serving,
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            return server
+
+        with mock.patch.object(
+            socket_utils, "asyncio", wraps=asyncio
+        ) as mock_asyncio:
+            mock_asyncio.start_unix_server = mock.create_autospec(
+                real_start_unix_server, side_effect=wrapped_start_unix_server
+            )
+            run_task = asyncio.create_task(daemon.run())
+            wait_task = asyncio.create_task(start_serving_entered.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    (wait_task, run_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                    timeout=5.0,
+                )
+                if not done:
+                    self.fail("Timed out waiting for start_serving")
+                if run_task.done() and not wait_task.done():
+                    await run_task
+                    self.fail("Daemon exited before start_serving")
+                await wait_task
+                self.assertTrue(daemon.socket_path.exists())
+                run_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await run_task
+            finally:
+                if not wait_task.done():
+                    wait_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await wait_task
+                if not run_task.done():
+                    run_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await run_task
+
+        self.assertIsNone(daemon._socket_id)
+        self.assertFalse(daemon.socket_path.exists())
+        self.assertFalse(daemon.socket_path.parent.exists())
+        self.assertEqual(len(real_server_ref), 1)
+        self.assertFalse(real_server_ref[0].is_serving())
+
+    @mock.patch.object(session, "cleanup_session_dir", autospec=True)
+    async def test_run_skips_cleanup_when_bind_fails_before_socket_id(
+        self, mock_cleanup_dir: Mock
+    ) -> None:
+        daemon = Daemon(port=15678, session_id="sess-bind-fail")
+        # Creating a directory at socket_path causes session.prepare_session_socket()
+        # to raise PermissionError before a socket inode is bound.
+        daemon.socket_path.mkdir(parents=True, exist_ok=True)
+        with self.assertRaises(PermissionError):
+            await daemon.run()
+
+        self.assertIsNone(daemon._socket_id)
+        mock_cleanup_dir.assert_not_called()
+        self.assertTrue(daemon.socket_path.is_dir())
+
+    def test_cleanup_runtime_files_holds_runtime_lock_before_session_dir_cleanup(
+        self,
+    ) -> None:
+        daemon = Daemon(port=15678, session_id="sess-lock-order")
+        with session.prepare_session_socket("sess-lock-order") as sock_path:
+            sock_path.touch()
+            st = os.lstat(sock_path)
+            daemon._socket_id = (st.st_dev, st.st_ino)
+
+        real_runtime_lock = session.runtime_lock
+        real_cleanup_session_dir = session.cleanup_session_dir
+        lock_depth = 0
+        socket_unlinked_under_lock = False
+        cleanup_saw_socket_missing = False
+
+        @contextlib.contextmanager
+        def tracking_lock(
+            build_runtime_dir: pathlib.Path,
+        ) -> Iterator[None]:
+            nonlocal lock_depth, socket_unlinked_under_lock
+            lock_depth += 1
+            try:
+                with real_runtime_lock(build_runtime_dir):
+                    existed_on_enter = daemon.socket_path.exists()
+                    yield
+                    if (
+                        existed_on_enter
+                        and not daemon.socket_path.exists()
+                        and lock_depth > 0
+                    ):
+                        socket_unlinked_under_lock = True
+            finally:
+                lock_depth -= 1
+
+        def tracking_cleanup(path: pathlib.Path) -> None:
+            nonlocal cleanup_saw_socket_missing
+            cleanup_saw_socket_missing = not daemon.socket_path.exists()
+            real_cleanup_session_dir(path)
+
+        with (
+            mock.patch.object(
+                session,
+                "runtime_lock",
+                autospec=True,
+                side_effect=tracking_lock,
+            ),
+            mock.patch.object(
+                session,
+                "cleanup_session_dir",
+                autospec=True,
+                side_effect=tracking_cleanup,
+            ),
+        ):
+            daemon._cleanup_runtime_files()
+
+        self.assertTrue(socket_unlinked_under_lock)
+        self.assertTrue(cleanup_saw_socket_missing)
+        self.assertFalse(daemon.socket_path.exists())
+        self.assertFalse(daemon.socket_path.parent.exists())
+
+    @mock.patch.object(session, "cleanup_session_dir", autospec=True)
+    def test_cleanup_runtime_files_waits_for_runtime_lock_and_preserves_replacement(
+        self, mock_cleanup_dir: Mock
+    ) -> None:
+        daemon = Daemon(port=15678, session_id="sess-lock-race")
+        with session.prepare_session_socket("sess-lock-race") as sock_path:
+            sock_path.touch()
+            st_old = os.lstat(sock_path)
+            daemon._socket_id = (st_old.st_dev, st_old.st_ino)
+
+        build_runtime_dir = session.get_build_dir_runtime_dir()
+        real_runtime_lock = session.runtime_lock
+        entering_lock = threading.Event()
+
+        @contextlib.contextmanager
+        def signaling_lock(
+            target_runtime_dir: pathlib.Path,
+        ) -> Iterator[None]:
+            entering_lock.set()
+            with real_runtime_lock(target_runtime_dir):
+                yield
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            with (
+                real_runtime_lock(build_runtime_dir),
+                mock.patch.object(
+                    session,
+                    "runtime_lock",
+                    autospec=True,
+                    side_effect=signaling_lock,
+                ),
+            ):
+                cleanup_future = pool.submit(daemon._cleanup_runtime_files)
+                self.assertTrue(entering_lock.wait(timeout=5.0))
+                self.assertTrue(daemon.socket_path.exists())
+
+                replacement = daemon.socket_path.parent / "replacement.tmp"
+                replacement.touch()
+                os.replace(replacement, daemon.socket_path)
+                st_new = os.lstat(daemon.socket_path)
+
+            cleanup_future.result(timeout=5.0)
+        self.assertTrue(daemon.socket_path.exists())
+        st_after = os.lstat(daemon.socket_path)
+        self.assertEqual(
+            (st_after.st_dev, st_after.st_ino),
+            (st_new.st_dev, st_new.st_ino),
+        )
+        mock_cleanup_dir.assert_not_called()
+
+    def test_cleanup_runtime_files_skips_lock_for_missing_runtime_dir(
+        self,
+    ) -> None:
+        with (
+            mock.patch.object(
+                session, "runtime_lock", autospec=True
+            ) as mock_lock,
+            mock.patch.object(
+                session, "cleanup_session_dir", autospec=True
+            ) as mock_cleanup_dir,
+        ):
+            session_daemon = Daemon(port=15678, session_id="sess-missing-rt")
+            session_daemon._socket_id = (1, 2)
+            session_daemon._cleanup_runtime_files()
+            mock_lock.assert_not_called()
+            mock_cleanup_dir.assert_called_once_with(session_daemon.socket_path)
+
+    def test_cleanup_runtime_files_propagates_unexpected_oserror(self) -> None:
+        daemon = Daemon(port=15678, session_id="sess-perm-err")
+        with session.prepare_session_socket("sess-perm-err") as sock_path:
+            sock_path.touch()
+            st = os.lstat(sock_path)
+            daemon._socket_id = (st.st_dev, st.st_ino)
+
+        with mock.patch.object(socket_utils, "os", wraps=os) as mock_os:
+            mock_os.lstat.side_effect = PermissionError("denied")
+            with self.assertRaises(PermissionError):
+                daemon._cleanup_runtime_files()
+
+    @mock.patch.object(session, "cleanup_session_dir", autospec=True)
+    def test_cleanup_runtime_files_ignores_symlinks_and_path_errors(
+        self, mock_cleanup_dir: Mock
+    ) -> None:
+        with self.subTest(case="symlink_parent"):
+            with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
+                real_dir = pathlib.Path(tmp_dir) / "real"
+                real_dir.mkdir()
+                victim = real_dir / "daemon.sock"
+                victim.touch()
+                build_runtime_dir = session.get_build_dir_runtime_dir()
+                build_runtime_dir.mkdir(parents=True, mode=0o700)
+                (build_runtime_dir / "sess-sym-parent").symlink_to(real_dir)
+
+                sym_daemon = Daemon(port=15678, session_id="sess-sym-parent")
+                st = os.lstat(victim)
+                sym_daemon._socket_id = (st.st_dev, st.st_ino)
+                sym_daemon._cleanup_runtime_files()
+                self.assertTrue(victim.exists())
+                mock_cleanup_dir.assert_not_called()
+
+        with self.subTest(case="symlink_build_runtime_dir_and_lock"):
+            with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
+                tmp_root = pathlib.Path(tmp_dir)
+                runtime_root = tmp_root / "runtime"
+                runtime_root.mkdir(mode=0o700)
+                target_dir = tmp_root / "real_runtime"
+                target_sock = target_dir / "sess-sym" / "daemon.sock"
+                target_sock.parent.mkdir(parents=True, mode=0o700)
+                target_sock.touch()
+                st = os.lstat(target_sock)
+
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "ZXDB_CLI_RUNTIME_DIR": str(runtime_root),
+                        "FUCHSIA_BUILD_DIR_FROM_FX": "/out/default",
+                    },
+                    clear=True,
+                ):
+                    build_runtime_dir = session.get_build_dir_runtime_dir()
+                    build_runtime_dir.symlink_to(target_dir)
+                    sym_daemon = Daemon(port=15678, session_id="sess-sym")
+                    sym_daemon._socket_id = (st.st_dev, st.st_ino)
+                    sym_daemon._cleanup_runtime_files()
+                    self.assertTrue(target_sock.exists())
+                    build_runtime_dir.unlink()
+
+                    build_runtime_dir.mkdir(mode=0o700)
+                    (build_runtime_dir / ".lock").symlink_to(
+                        tmp_root / "outside"
+                    )
+                    lock_daemon = Daemon(port=15678, session_id="sess-lock-sym")
+                    lock_daemon.socket_path.parent.mkdir(mode=0o700)
+                    lock_daemon.socket_path.touch()
+                    lock_st = os.lstat(lock_daemon.socket_path)
+                    lock_daemon._socket_id = (lock_st.st_dev, lock_st.st_ino)
+                    lock_daemon._cleanup_runtime_files()
+                    self.assertTrue(lock_daemon.socket_path.exists())
+                    mock_cleanup_dir.assert_not_called()
+
+        for err_no in (errno.ELOOP, errno.ENAMETOOLONG):
+            with self.subTest(errno=err_no):
+                daemon = Daemon(port=15678, session_id="sess-lstat-err")
+                with session.prepare_session_socket("sess-lstat-err") as sock:
+                    sock.touch()
+                    st = os.lstat(sock)
+                    daemon._socket_id = (st.st_dev, st.st_ino)
+                with mock.patch.object(socket_utils, "os", wraps=os) as mock_os:
+                    mock_os.lstat.side_effect = OSError(err_no, "path error")
+                    daemon._cleanup_runtime_files()
+                mock_cleanup_dir.assert_not_called()
+
+    async def test_bind_and_cleanup_daemon_socket_legacy_smoke(self) -> None:
+        tmp_dir = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        sock_path = pathlib.Path(tmp_dir) / "legacy.sock"
+
+        async def noop_cb(
+            _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            writer.close()
+            await writer.wait_closed()
+
+        (
+            server,
+            bound_path,
+            socket_id,
+        ) = await socket_utils.bind_daemon_unix_server(
+            noop_cb, sock_path, session_id=None
+        )
+        try:
+            self.assertEqual(bound_path, sock_path)
+            self.assertTrue(session.is_unix_socket_live(sock_path))
+            with self.assertRaises(FileExistsError) as ctx:
+                await socket_utils.bind_daemon_unix_server(
+                    noop_cb, sock_path, session_id=None
+                )
+            self.assertEqual(ctx.exception.errno, errno.EADDRINUSE)
+        finally:
+            server.close()
+            await server.wait_closed()
+            socket_utils.cleanup_daemon_socket(
+                bound_path, socket_id, session_id=None
+            )
+        self.assertFalse(sock_path.exists())
+
+    async def test_bind_daemon_unix_server_rollback_aborts_clients_and_bounds_wait_closed(
+        self,
+    ) -> None:
+        self.assertGreater(socket_utils._BIND_ROLLBACK_WAIT_CLOSED_TIMEOUT_S, 0)
+        sock_path = session.get_daemon_socket_path("rollback-wait-timeout")
+        real_start_unix_server = asyncio.start_unix_server
+        real_wait_for = asyncio.wait_for
+        allow_wait_closed = asyncio.Event()
+        real_servers: list[tuple[asyncio.AbstractServer, Any, Any]] = []
+        wait_for_timeouts: list[float | None] = []
+        abort_mock_ref: list[Mock] = []
+
+        async def noop_cb(
+            _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            writer.close()
+            await writer.wait_closed()
+
+        lock_file = session.get_build_dir_runtime_dir() / ".lock"
+
+        def assert_runtime_lock_released() -> None:
+            with open(lock_file, "r+b") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+        with contextlib.ExitStack() as stack:
+
+            async def failing_start_unix_server(
+                *args: Any, **kwargs: Any
+            ) -> asyncio.AbstractServer:
+                assert_runtime_lock_released()
+                self.assertTrue(session.is_unix_socket_live(sock_path))
+                server = await real_start_unix_server(*args, **kwargs)
+                real_close = server.close
+                real_wait_closed = server.wait_closed
+                real_abort = getattr(server, "abort_clients", None)
+                self.assertIsNotNone(real_abort)
+                assert real_abort is not None
+                real_servers.append((server, real_close, real_wait_closed))
+
+                async def fail_start_serving() -> None:
+                    assert_runtime_lock_released()
+                    self.assertTrue(session.is_unix_socket_live(sock_path))
+                    raise RuntimeError("serve boom")
+
+                async def stalled_wait_closed() -> None:
+                    await allow_wait_closed.wait()
+
+                stack.enter_context(
+                    mock.patch.object(
+                        server,
+                        "start_serving",
+                        autospec=True,
+                        side_effect=fail_start_serving,
+                    )
+                )
+                abort_mock_ref.append(
+                    stack.enter_context(
+                        mock.patch.object(
+                            server,
+                            "abort_clients",
+                            autospec=True,
+                            wraps=real_abort,
+                        )
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        server,
+                        "wait_closed",
+                        autospec=True,
+                        side_effect=stalled_wait_closed,
+                    )
+                )
+                return server
+
+            async def spy_wait_for(
+                fut: Any, timeout: float | None = None
+            ) -> Any:
+                assert_runtime_lock_released()
+                wait_for_timeouts.append(timeout)
+                return await real_wait_for(fut, timeout=timeout)
+
+            mock_asyncio = stack.enter_context(
+                mock.patch.object(socket_utils, "asyncio", wraps=asyncio)
+            )
+            mock_asyncio.start_unix_server = mock.create_autospec(
+                real_start_unix_server, side_effect=failing_start_unix_server
+            )
+            mock_asyncio.wait_for = mock.create_autospec(
+                real_wait_for, side_effect=spy_wait_for
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    socket_utils, "_BIND_ROLLBACK_WAIT_CLOSED_TIMEOUT_S", 0.0
+                )
+            )
+
+            try:
+                with self.assertRaisesRegex(RuntimeError, "serve boom"):
+                    await socket_utils.bind_daemon_unix_server(
+                        noop_cb, sock_path, session_id="rollback-wait-timeout"
+                    )
+            finally:
+                allow_wait_closed.set()
+                await asyncio.sleep(0)
+                for _server, real_close, real_wait_closed in real_servers:
+                    real_close()
+                    await real_wait_closed()
+
+        self.assertEqual(len(abort_mock_ref), 1)
+        abort_mock_ref[0].assert_called_once_with()
+        self.assertSequenceEqual(wait_for_timeouts, (0.0,))
+        self.assertFalse(sock_path.exists())
+        self.assertFalse(sock_path.parent.exists())
+        assert_runtime_lock_released()
 
 
 @contextlib.contextmanager

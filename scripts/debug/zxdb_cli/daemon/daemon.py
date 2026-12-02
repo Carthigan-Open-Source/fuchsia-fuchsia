@@ -7,12 +7,13 @@ import contextlib
 import functools
 import logging
 import os
+import pathlib
 import signal
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from typing import Any, Final, final
 
 from async_utils.command import AsyncCommand, CommandOutput
-from daemon.constants import UDS_PATH
+from daemon import constants, socket_utils
 from daemon.handlers import (
     aspace,
     async_backtrace,
@@ -48,7 +49,7 @@ from ffx_cmd.lib import FfxCmd
 from pydap.client import READER_STOPPED_EVENT
 from pydap.dap_types import Breakpoint
 from pydap.models import InitializeArguments, PauseArguments
-from shared import cleanup
+from shared import cleanup, session
 from shared.protocol import (
     BaseRequest,
     Response,
@@ -309,6 +310,7 @@ class Daemon:
         self,
         port: int | None,
         ready_fd: int | None = None,
+        session_id: str | None = None,
     ) -> None:
         self.registry = CommandHandlerRegistry()
         self.dap_client = ZxdbDapClient()
@@ -354,6 +356,16 @@ class Daemon:
         self._dap_wait_task: asyncio.Task[CommandOutput] | None = None
         self.target_repo = TargetRepoManager(self.stop_event)
         self.ready_fd = ready_fd
+        normalized_session_id = session.normalize_session_id(session_id)
+        self.session_id: str | None = normalized_session_id
+        self.socket_path: pathlib.Path
+        if normalized_session_id is not None:
+            self.socket_path = session.get_daemon_socket_path(
+                normalized_session_id
+            )
+        else:
+            self.socket_path = constants.UDS_PATH
+        self._socket_id: tuple[int, int] | None = None
 
         # Statically register handlers.
         handlers = [
@@ -466,7 +478,10 @@ class Daemon:
             )
         return Response(
             success=True,
-            body={"uds_path": str(UDS_PATH)},
+            body={
+                "uds_path": str(self.socket_path),
+                "session_id": self.session_id,
+            },
             message="Daemon already started",
         )
 
@@ -666,6 +681,23 @@ class Daemon:
                     stop_task=stop_task,
                 )
 
+    def _cleanup_runtime_files(self) -> None:
+        socket_utils.cleanup_daemon_socket(
+            self.socket_path, self._socket_id, self.session_id
+        )
+
+    async def _bind_unix_server(self) -> asyncio.AbstractServer:
+        (
+            server,
+            self.socket_path,
+            self._socket_id,
+        ) = await socket_utils.bind_daemon_unix_server(
+            self.handle_uds_client,
+            self.socket_path,
+            self.session_id,
+        )
+        return server
+
     def _notify_ready_fd(self) -> None:
         if self.ready_fd is None:
             return
@@ -734,9 +766,17 @@ class Daemon:
             return
 
         try:
-            UDS_PATH.unlink(missing_ok=True)
-        except OSError as e:
-            logger.warning("Failed to unlink %s: %s", UDS_PATH, e)
+            # Unlink the socket and clean up the empty session directory before
+            # closing the listener and setting shutdown_complete_event so a
+            # sequential `stop && start` observes the cleaned-up runtime directory
+            # without an ECONNREFUSED or inode-reuse window.
+            self._cleanup_runtime_files()
+        except (OSError, ValueError) as e:
+            logger.warning(
+                "Failed to clean up runtime files for %s: %s",
+                self.socket_path,
+                e,
+            )
 
         server.close()
         # Set shutdown_complete_event first to allow handle_uds_client to unblock
@@ -768,11 +808,8 @@ class Daemon:
         loop = asyncio.get_running_loop()
         registered_signals: list[signal.Signals] = []
         try:
-            UDS_PATH.unlink(missing_ok=True)
-            server = await asyncio.start_unix_server(
-                self.handle_uds_client, UDS_PATH
-            )
-            print(f"Daemon listening on {UDS_PATH}")
+            server = await self._bind_unix_server()
+            print(f"Daemon listening on {self.socket_path}")
             for sig, handler in (
                 (signal.SIGINT, self.stop_event.set),
                 (signal.SIGTERM, self.stop_event.set),

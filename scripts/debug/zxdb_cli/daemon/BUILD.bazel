@@ -51,6 +51,7 @@ py_library(
         "handlers/variables.py",
         "handlers/wait_for_event.py",
         "handlers/watch_req.py",
+        "socket_utils.py",
         "state.py",
         "target_repo.py",
     ],
@@ -60,6 +61,7 @@ py_library(
     deps = [
         "//scripts/debug/zxdb_cli/shared:cleanup_lib",
         "//scripts/debug/zxdb_cli/shared:protocol_lib",
+        "//scripts/debug/zxdb_cli/shared:session_lib",
         "//scripts/lib/ffx_cmd",
         "//scripts/lib/package_server",
         "//src/lib/debug/dap/python:lib",
@@ -78,6 +80,18 @@ py_library(
         "tests/__init__.py",
         "tests/helpers.py",
     ],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":daemon_lib"],
+)
+
+# Enable mypy for the dual-built GN target so GN host tests that run mypy
+# still receive type information for daemon.main.
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "main_lib",
+    testonly = True,
+    srcs = ["main.py"],
     imports = [".."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":daemon_lib"],
@@ -214,6 +228,18 @@ host_py_test(
     main = "handlers/tests/test_execution.py",
     deps = [
         ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_main",
+    testonly = True,
+    srcs = ["tests/test_main.py"],
+    main = "tests/test_main.py",
+    deps = [
+        ":daemon_lib",
+        ":main_lib",
         ":test_helpers",
     ],
 )
