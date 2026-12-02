@@ -32,6 +32,9 @@ async fn test_sink_and_source_debounce() {
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         source_attach_failure_count: 0u64,
+        disable_failure_count: 0u64,
+        enable_failure_count: 0u64,
+        reset_recovery_count: 0u64,
     });
 
     // 1. Start Sink attach held at debounce gate, then bounce to Open (`tPDDebounce` exit from
@@ -115,6 +118,9 @@ async fn test_sink_and_source_debounce() {
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         source_attach_failure_count: 0u64,
+        disable_failure_count: 0u64,
+        enable_failure_count: 0u64,
+        reset_recovery_count: 0u64,
     });
 
     // 5. Confirmed disconnect -> Unattached.

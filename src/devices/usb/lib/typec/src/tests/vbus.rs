@@ -399,7 +399,8 @@ fn test_attach_debounce_recovery_stops_after_one_retry() {
 }
 
 /// Verifies that committed `on_partner_attached` and `on_partner_detached` callbacks serialize
-/// concurrent actor commands, and that disabling suppresses post-detach `on_unattached()`.
+/// concurrent actor commands, that disabling suppresses post-detach `on_unattached()`, and that
+/// `set_enabled(false)` waits for an in-flight attach before detaching the partner.
 #[fuchsia::test]
 async fn test_committed_callback_serialization() {
     let scope = fasync::Scope::new();
@@ -479,6 +480,27 @@ async fn test_committed_callback_serialization() {
     assert!(!tcpc.drp_toggling.load(Ordering::SeqCst));
     assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before);
     assert_eq!(*tcpc.events.lock(), vec!["detached:lease=false"]);
+
+    // 4. `set_enabled(false)` while `on_partner_attached(PowerRole::Source)` is in flight queues
+    // behind the committed callback, then detaches the partner before reporting `Disabled`.
+    tcpc.port.state.lock().set_disabled(false);
+    tcpc.reset_to_disconnected();
+    tcpc.events.lock().clear();
+    let (attach_hold, attach_started_rx) = tcpc.attach.arm().await;
+    tcpc.set_vsafe0v(true);
+    tcpc.set_cc(src_cc1);
+    tcpc.handle_cc_status(None).await.unwrap();
+    attach_started_rx.await.unwrap();
+    let mut disable_fut = pin!(tcpc.set_enabled(false, None));
+    assert!(poll!(&mut disable_fut).is_pending());
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    drop(attach_hold);
+    disable_fut.await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::Disabled);
+    let events = tcpc.events.lock().clone();
+    let attached = events.iter().position(|e| e == "attached:Source:lease=false").unwrap();
+    let detached = events.iter().position(|e| e == "detached:lease=false").unwrap();
+    assert!(attached < detached, "{events:?}");
 }
 
 /// Verifies that holding `on_partner_detached` during a pin-swap detach (`Attached.SRC`

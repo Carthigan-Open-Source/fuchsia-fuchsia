@@ -29,6 +29,13 @@ pub(crate) const DEFAULT_T_SRC_DISCONNECT: zx::BootDuration = zx::BootDuration::
 /// Default `tRpValueChange` (15ms within the 10ms - 20ms window; R2.5 Table 4-34).
 pub(crate) const DEFAULT_T_RP_VALUE_CHANGE: zx::BootDuration = zx::BootDuration::from_millis(15);
 
+/// Minimum `tErrorRecovery` in USB Type-C R2.5 Table 4-34 (`25ms`).
+const T_ERROR_RECOVERY_MIN: zx::BootDuration = zx::BootDuration::from_millis(25);
+
+/// Default `tErrorRecovery` (`100ms`; `25ms` minimum in R2.5 Table 4-34): how long CC stays open
+/// after [`crate::TypecExt::set_enabled`]`(false)` so slower partners reliably observe a detach.
+pub(crate) const DEFAULT_T_ERROR_RECOVERY: zx::BootDuration = zx::BootDuration::from_millis(100);
+
 /// Default safety bound on a VBUS discharge that never reaches `vSafe0V`: 650ms, matching
 /// `tVBUSOFF` and `tVsafe0V` (R2.5 Table 4-32).
 pub(crate) const DEFAULT_DISCHARGE_TIMEOUT: zx::BootDuration = zx::BootDuration::from_millis(650);
@@ -66,6 +73,7 @@ pub enum TypecState {
     /// `Attached.SRC`: attached to a Sink (R2.5 §4.5.2.2.9).
     AttachedSrc,
     /// `Disabled`: CC terminations removed (`ROLE_CONTROL = FORCE_OPEN`).
+    /// [`crate::TypecExt::set_enabled`]`(true)` re-enables the port.
     Disabled,
 }
 
@@ -160,6 +168,8 @@ pub(crate) struct PortConfig {
     /// Post-`vSafe0V` debounce applied by [`crate::TypecExt::handle_vbus_change`] before
     /// re-verifying [`crate::PortController::is_vbus_safe0v`] and disarming VBUS discharge.
     pub(crate) vsafe0v_debounce: zx::BootDuration,
+    /// `tErrorRecovery`, the time CC stays open after a disable.
+    pub(crate) error_recovery: zx::BootDuration,
     /// Bound on a VBUS discharge that never reaches `vSafe0V` (`INFINITE` disables it).
     pub(crate) discharge_timeout: zx::BootDuration,
 }
@@ -191,6 +201,7 @@ impl fmt::Debug for TypecPort {
                 .field("vbus_discharge_armed", &state.runner.hw.vbus_discharge.is_enabled())
                 .field("vbus_seen_below_present", &state.runner.hw.vbus_seen_below_present)
                 .field("vbus_sink_enabled", &state.runner.hw.vbus_sink.is_enabled())
+                .field("role_control_synced", &state.runner.hw.role_control_synced)
                 .field("is_disabled", &state.machine.is_disabled())
                 .field("sink_debug_accessory_mode", &state.machine.sink_debug_accessory_mode);
             Some(state.machine.telemetry.last_updated_time)
@@ -204,6 +215,7 @@ impl fmt::Debug for TypecPort {
             .field("src_disconnect", &self.config.src_disconnect)
             .field("rp_value_change", &self.config.rp_value_change)
             .field("vsafe0v_debounce", &self.config.vsafe0v_debounce)
+            .field("error_recovery", &self.config.error_recovery)
             .field("discharge_timeout", &self.config.discharge_timeout);
         if let Some(last_updated_time) = last_updated_time {
             debug.field("last_updated_time", &last_updated_time);
@@ -214,8 +226,8 @@ impl fmt::Debug for TypecPort {
 
 impl TypecPort {
     /// Creates a new [`TypecPort`] with USB Type-C timing (`tCCDebounce` 170ms, `tPDDebounce`
-    /// 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms), a 650ms discharge bound, no `vSafe0V`
-    /// debounce, and `DebugAccessory.SNK` disabled.
+    /// 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms, `tErrorRecovery` 100ms), a 650ms
+    /// discharge bound, no `vSafe0V` debounce, and `DebugAccessory.SNK` disabled.
     ///
     /// Cancelling `scope` aborts in-flight runner tasks and timers without invoking detach
     /// callbacks (whereas closing `scope` blocks new actor spawns and timers while letting an
@@ -230,6 +242,7 @@ impl TypecPort {
                 src_disconnect: DEFAULT_T_SRC_DISCONNECT,
                 rp_value_change: DEFAULT_T_RP_VALUE_CHANGE,
                 vsafe0v_debounce: DEFAULT_VSAFE0V_DEBOUNCE,
+                error_recovery: DEFAULT_T_ERROR_RECOVERY,
                 discharge_timeout: DEFAULT_DISCHARGE_TIMEOUT,
             },
             state: Mutex::new(PortState::new()),
@@ -287,6 +300,22 @@ impl TypecPort {
     /// This is a noise filter for the `vSafe0V` comparator, not a Type-C timing parameter.
     pub const fn with_vsafe0v_debounce(mut self, vsafe0v_debounce: zx::BootDuration) -> Self {
         self.config.vsafe0v_debounce = vsafe0v_debounce;
+        self
+    }
+
+    /// Configures `tErrorRecovery`: how long CC stays open after
+    /// [`crate::TypecExt::set_enabled`]`(false)` so the partner observes a detach.
+    ///
+    /// Defaults to `100ms` (`25ms` minimum in USB Type-C R2.5 Table 4-34), and logs a warning below
+    /// `25ms`. Shorter durations (such as `0ms`) are accepted without clamping for deterministic unit
+    /// tests.
+    pub fn with_error_recovery(mut self, error_recovery: zx::BootDuration) -> Self {
+        if error_recovery < T_ERROR_RECOVERY_MIN {
+            log::warn!(
+                "Configuring tErrorRecovery ({error_recovery:?}) below USB Type-C R2.5 25ms minimum"
+            );
+        }
+        self.config.error_recovery = error_recovery;
         self
     }
 

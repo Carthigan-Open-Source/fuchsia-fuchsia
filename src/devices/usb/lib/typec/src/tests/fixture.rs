@@ -2,9 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Shared [`FakeTcpc`] test fixture, synchronization gates, and fake VBUS model.
+//! Shared [`FakeTcpc`] and [`MinimalTcpc`] test fixtures, synchronization gates, and fake VBUS
+//! model.
 
 use super::*;
+
+pub(in crate::tests) async fn poll_until_oneshot<F: Future>(
+    fut: Pin<&mut F>,
+    rx: oneshot::Receiver<()>,
+) {
+    match futures::future::select(fut, rx).await {
+        futures::future::Either::Right((Ok(()), _)) => {}
+        _ => panic!("expected oneshot to fire while future is still pending"),
+    }
+}
 
 /// Returns `true` once the peer handle of `observer` has closed.
 pub(in crate::tests) fn is_lease_closed(observer: &zx::EventPair) -> bool {
@@ -38,6 +49,7 @@ impl FakeTimeHarness {
             TypecPort::new(scope.to_handle())
                 .with_cc_debounce(zx::BootDuration::ZERO)
                 .with_pd_debounce(zx::BootDuration::ZERO)
+                .with_error_recovery(zx::BootDuration::ZERO)
                 .with_rp_value_change(zx::BootDuration::ZERO)
                 .with_vsafe0v_debounce(zx::BootDuration::ZERO)
                 .with_discharge_timeout(zx::BootDuration::INFINITE)
@@ -107,16 +119,6 @@ impl FakeTimeHarness {
         let scope = self.scope.take().expect("scope already cancelled");
         let mut fut = pin!(scope.cancel());
         assert_matches!(self.exec.run_until_stalled(&mut fut), Poll::Ready(()));
-    }
-}
-
-pub(in crate::tests) async fn poll_until_oneshot<F: Future>(
-    fut: Pin<&mut F>,
-    rx: oneshot::Receiver<()>,
-) {
-    match futures::future::select(fut, rx).await {
-        futures::future::Either::Right((Ok(()), _)) => {}
-        _ => panic!("expected oneshot to fire while future is still pending"),
     }
 }
 
@@ -236,6 +238,7 @@ pub(in crate::tests) struct FakeTcpc {
     pub(in crate::tests) fail_discharge_write: AtomicBool,
     pub(in crate::tests) fail_discharge_write_once: AtomicBool,
     pub(in crate::tests) discharge_stuck_on: AtomicBool,
+    pub(in crate::tests) fail_discharge_until_port_reset: AtomicBool,
     pub(in crate::tests) fail_sink_write: AtomicBool,
     pub(in crate::tests) fail_sink_write_once: AtomicBool,
     pub(in crate::tests) supports_vbus_sink: AtomicBool,
@@ -243,8 +246,13 @@ pub(in crate::tests) struct FakeTcpc {
     pub(in crate::tests) hw_discharge: Mutex<Option<bool>>,
     pub(in crate::tests) hw_discharge_bleeding: AtomicBool,
     pub(in crate::tests) hw_sink: Mutex<Option<bool>>,
+    pub(in crate::tests) hw_role: Mutex<Option<RoleControl>>,
     pub(in crate::tests) discharge_writes: Mutex<Vec<bool>>,
     pub(in crate::tests) sink_writes: Mutex<Vec<bool>>,
+    pub(in crate::tests) role_writes: Mutex<Vec<RoleControl>>,
+    pub(in crate::tests) reapply_drp_in_unattached: AtomicBool,
+    pub(in crate::tests) fail_role_write: AtomicBool,
+    pub(in crate::tests) fail_role_write_once: AtomicBool,
     pub(in crate::tests) cc_read: Gate,
     pub(in crate::tests) attach: Gate,
     pub(in crate::tests) detach: Gate,
@@ -271,6 +279,7 @@ impl FakeTcpc {
         *self.hw_discharge.lock() = None;
         self.hw_discharge_bleeding.store(false, Ordering::SeqCst);
         *self.hw_sink.lock() = None;
+        *self.hw_role.lock() = None;
     }
 
     pub(in crate::tests) fn new(scope: &fasync::Scope, initial_cc: CcStatus) -> Arc<Self> {
@@ -278,6 +287,7 @@ impl FakeTcpc {
             TypecPort::new(scope.to_handle())
                 .with_cc_debounce(zx::BootDuration::ZERO)
                 .with_pd_debounce(zx::BootDuration::ZERO)
+                .with_error_recovery(zx::BootDuration::ZERO)
                 .with_rp_value_change(zx::BootDuration::ZERO)
                 .with_vsafe0v_debounce(zx::BootDuration::ZERO)
                 .with_discharge_timeout(zx::BootDuration::INFINITE)
@@ -305,6 +315,7 @@ impl FakeTcpc {
             fail_discharge_write: AtomicBool::new(false),
             fail_discharge_write_once: AtomicBool::new(false),
             discharge_stuck_on: AtomicBool::new(false),
+            fail_discharge_until_port_reset: AtomicBool::new(false),
             fail_sink_write: AtomicBool::new(false),
             fail_sink_write_once: AtomicBool::new(false),
             supports_vbus_sink: AtomicBool::new(true),
@@ -312,8 +323,13 @@ impl FakeTcpc {
             hw_discharge: Mutex::new(None),
             hw_discharge_bleeding: AtomicBool::new(false),
             hw_sink: Mutex::new(None),
+            hw_role: Mutex::new(None),
             discharge_writes: Mutex::new(Vec::new()),
             sink_writes: Mutex::new(Vec::new()),
+            role_writes: Mutex::new(Vec::new()),
+            reapply_drp_in_unattached: AtomicBool::new(false),
+            fail_role_write: AtomicBool::new(false),
+            fail_role_write_once: AtomicBool::new(false),
             cc_read: Gate::new(),
             attach: Gate::new(),
             detach: Gate::new(),
@@ -394,12 +410,13 @@ impl FakeTcpc {
     }
 
     /// Asserts cross-register hardware-model invariants across `typec_state`, `vbus_sourced`,
-    /// `hw_discharge`, and `hw_sink`.
+    /// `hw_discharge`, `hw_sink`, `hw_role`, and `is_role_control_synced`.
     pub(in crate::tests) fn assert_tcpci_invariants(&self) {
         let state = self.typec_state();
         let hw_discharge = *self.hw_discharge.lock();
         let hw_sink = *self.hw_sink.lock();
         let expected_sink = |open| self.supports_vbus_sink.load(Ordering::SeqCst).then_some(open);
+        let hw_role = *self.hw_role.lock();
         if self.vbus_sourced.load(Ordering::SeqCst) {
             assert_eq!(state, TypecState::AttachedSrc);
             assert_eq!(hw_sink, expected_sink(false));
@@ -418,7 +435,29 @@ impl FakeTcpc {
                     PowerPathState::Enabled { confirmed: true }
                 );
             }
+            TypecState::Disabled => {
+                let cached_sink = self.port.state.lock().runner.hw.vbus_sink;
+                assert_ne!(cached_sink, PowerPathState::Enabled { confirmed: true });
+                match cached_sink {
+                    PowerPathState::Disabled => assert_eq!(hw_sink, expected_sink(false)),
+                    PowerPathState::Enabled { confirmed: false } => {
+                        assert_eq!(hw_sink, expected_sink(true))
+                    }
+                    PowerPathState::Unknown | PowerPathState::Enabled { confirmed: true } => {}
+                }
+                if self.is_role_control_synced()
+                    && let Some(role) = hw_role
+                {
+                    assert_eq!(role, RoleControl::FORCE_OPEN);
+                }
+            }
             _ => {}
+        }
+        if state != TypecState::Disabled
+            && self.is_role_control_synced()
+            && let Some(role) = hw_role
+        {
+            assert_ne!(role, RoleControl::FORCE_OPEN);
         }
         if !self.port.state.lock().machine.sink_debug_accessory_mode {
             assert_eq!(self.accessory(), None);
@@ -467,7 +506,8 @@ impl PortController for FakeTcpc {
     }
 
     async fn write_vbus_discharge(&self, armed: bool) -> Result<bool> {
-        if self.fail_discharge_write_once.swap(false, Ordering::SeqCst)
+        if self.fail_discharge_until_port_reset.load(Ordering::SeqCst)
+            || self.fail_discharge_write_once.swap(false, Ordering::SeqCst)
             || self.fail_discharge_write.load(Ordering::SeqCst)
         {
             return Err(anyhow::anyhow!("simulated POWER_CONTROL write failure"));
@@ -481,6 +521,17 @@ impl PortController for FakeTcpc {
             .store(active && self.current_vbus_level() != VbusLevel::Safe0V, Ordering::SeqCst);
         self.discharge_writes.lock().push(armed);
         Ok(active)
+    }
+
+    async fn write_role_control(&self, role: RoleControl) -> Result<()> {
+        if self.fail_role_write_once.swap(false, Ordering::SeqCst)
+            || self.fail_role_write.load(Ordering::SeqCst)
+        {
+            return Err(anyhow::anyhow!("simulated ROLE_CONTROL write failure"));
+        }
+        *self.hw_role.lock() = Some(role);
+        self.role_writes.lock().push(role);
+        Ok(())
     }
 
     async fn write_vbus_sink(&self, enable: bool) -> Result<bool> {
@@ -517,6 +568,9 @@ impl Typec for FakeTcpc {
         self.vbus_sourced.store(false, Ordering::SeqCst);
         self.drp_toggling.store(true, Ordering::SeqCst);
         self.unattached_count.fetch_add(1, Ordering::SeqCst);
+        if self.reapply_drp_in_unattached.load(Ordering::SeqCst) {
+            let _ = self.write_role_control(RoleControl::DRP_RD).await;
+        }
         if self.yield_in_callbacks.load(Ordering::SeqCst) {
             fasync::yield_now().await;
         }
@@ -574,4 +628,62 @@ impl Typec for FakeTcpc {
         let _guard = ActiveCallbackGuard::enter(&self.active_callbacks);
         self.events.lock().push(format!("vsafe0v:lease={}", wake_lease.is_some()));
     }
+
+    async fn on_port_disabled(&self, reason: DisableReason, wake_lease: Option<&zx::EventPair>) {
+        let _guard = ActiveCallbackGuard::enter(&self.active_callbacks);
+        let role = self.role_writes.lock().last().copied();
+        self.events
+            .lock()
+            .push(format!("port_disabled:{reason:?}:{role:?}:lease={}", wake_lease.is_some()));
+    }
+
+    async fn on_port_enabling(&self, wake_lease: Option<&zx::EventPair>) {
+        let _guard = ActiveCallbackGuard::enter(&self.active_callbacks);
+        self.events.lock().push(format!("port_enabling:lease={}", wake_lease.is_some()));
+    }
+
+    async fn on_port_reset(&self, wake_lease: Option<&zx::EventPair>) {
+        let _guard = ActiveCallbackGuard::enter(&self.active_callbacks);
+        self.fail_discharge_until_port_reset.store(false, Ordering::SeqCst);
+        *self.hw_discharge.lock() = None;
+        self.hw_discharge_bleeding.store(false, Ordering::SeqCst);
+        *self.hw_sink.lock() = None;
+        *self.hw_role.lock() = None;
+        let role_writes = self.role_writes.lock().len();
+        self.events
+            .lock()
+            .push(format!("port_reset:role_writes={role_writes}:lease={}", wake_lease.is_some()));
+    }
+}
+
+pub(in crate::tests) struct MinimalTcpc {
+    pub(in crate::tests) port: TypecPort,
+    pub(in crate::tests) cc: Mutex<CcStatus>,
+    pub(in crate::tests) vsafe0v: AtomicBool,
+}
+
+impl PortController for MinimalTcpc {
+    async fn read_cc_status(&self) -> Result<CcStatus> {
+        Ok(*self.cc.lock())
+    }
+    async fn is_vbus_safe0v(&self) -> Result<bool> {
+        Ok(self.vsafe0v.load(Ordering::SeqCst))
+    }
+    async fn is_vbus_present(&self) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+impl Typec for MinimalTcpc {
+    fn typec(&self) -> &TypecPort {
+        &self.port
+    }
+    async fn on_partner_attached(
+        &self,
+        _role: PowerRole,
+        _wake_lease: Option<&zx::EventPair>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn on_partner_detached(&self, _wake_lease: Option<&zx::EventPair>) {}
 }

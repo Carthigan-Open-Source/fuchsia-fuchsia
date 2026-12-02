@@ -55,12 +55,24 @@ impl<T: Typec> Deref for PortActor<'_, T> {
 }
 
 impl<'a, T: Typec> PortActor<'a, T> {
-    fn port(self) -> &'a TypecPort {
+    pub(crate) fn port(self) -> &'a TypecPort {
         self.driver.typec()
     }
 
     pub(crate) fn state(self) -> MutexGuard<'a, PortState> {
         self.driver.typec().state.lock()
+    }
+
+    /// Returns a sub-context carrying `wake_lease` (used when [`PortActor::recover_from_reset`]
+    /// rescues active timer leases).
+    pub(crate) const fn with_wake_lease<'b>(
+        self,
+        wake_lease: Option<&'b zx::EventPair>,
+    ) -> PortActor<'b, T>
+    where
+        'a: 'b,
+    {
+        PortActor { driver: self.driver, wake_lease }
     }
 
     /// Returns a sub-context without the turn's wake lease so helper-armed timers only retain
@@ -123,9 +135,17 @@ pub(crate) enum Action {
     CcStatus(CcSampleMode),
     /// Sample VBUS to qualify a pending attach, detect Sink VBUS loss, or debounce `vSafe0V`.
     VbusChange,
+    /// Enable (`true`) or disable (`false`) port CC terminations.
+    SetEnabled(bool),
+    /// Restore port state after a controller register reset.
+    RecoverFromReset,
 }
 
 /// Pending work item in [`RunnerState::queue`], executed in FIFO order on `port.scope`.
+///
+/// An inline [`Action::SetEnabled`]`(true)` `tErrorRecovery` hold runs on the sequential actor and
+/// therefore delays any queued commands behind it (including [`Command::TimerExpired`] for
+/// `DischargeTimeout` or `Vsafe0v`) until `ROLE_CONTROL` is restored.
 pub(crate) enum Command {
     Action { action: Action, wake_lease: Option<zx::EventPair>, reply: oneshot::Sender<Result<()>> },
     TimerExpired { kind: TimerKind, id: u64 },
@@ -250,7 +270,7 @@ impl TimerSlot {
         id
     }
 
-    fn retain_active(&mut self, wake_lease: Option<&zx::EventPair>) -> bool {
+    pub(crate) fn retain_active(&mut self, wake_lease: Option<&zx::EventPair>) -> bool {
         let Some(handle) = &mut self.active else {
             return false;
         };
@@ -299,6 +319,9 @@ async fn execute_command<T: Typec>(
             let res = match action {
                 Action::CcStatus(mode) => actor.handle_cc_status(mode).await,
                 Action::VbusChange => actor.handle_vbus_change().await,
+                Action::SetEnabled(true) => actor.enable_port().await,
+                Action::SetEnabled(false) => actor.disable_port().await,
+                Action::RecoverFromReset => actor.recover_from_reset().await,
             };
             Some((reply, res))
         }
@@ -383,10 +406,10 @@ fn enqueue_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> bool {
 }
 
 /// Runs a cleanup closure on drop unless [`Self::defuse`] is called.
-struct Defer<F: FnOnce()>(Option<F>);
+pub(crate) struct Defer<F: FnOnce()>(Option<F>);
 
 impl<F: FnOnce()> Defer<F> {
-    fn new(f: F) -> Self {
+    pub(crate) fn new(f: F) -> Self {
         Self(Some(f))
     }
 

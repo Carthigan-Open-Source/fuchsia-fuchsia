@@ -10,6 +10,12 @@ States are named as in USB Type-C R2.5 §4.5.2.2 (`TypecState`, and Inspect `typ
 
 ```text
                      +------------------------+
+                     |        Disabled        |<--- set_enabled(false)
+                     |      (FORCE_OPEN)      |
+                     +------------------------+
+                                 | set_enabled(true), after tErrorRecovery
+                                 v
+                     +------------------------+
                      |     Unattached.SNK     |
                      +------------------------+
                        |  ^              |  ^
@@ -33,6 +39,9 @@ States are named as in USB Type-C R2.5 §4.5.2.2 (`TypecState`, and Inspect `typ
                            Unattached.SNK
 ```
 
+`recover_from_reset()` tears down any non-`Disabled` state back to `Unattached.SNK` (or keeps
+`Disabled` with `FORCE_OPEN`).
+
 The state machine lives in `Machine::transition` (`src/state.rs`), matching on its private phase
 (`Unattached`, `AttachWait`, `AttachedSnk`, `AttachedSrc`) and incoming `Event`. Each transition
 returns a runner-level `Step` (`Absorbed`, or `Advanced(Option<Effect>)` with `EnterUnattached`,
@@ -48,7 +57,10 @@ queries or Inspect helpers.
 
 ```rust
 use anyhow::Result;
-use typec::{CcStatus, PortController, PowerRole, RpValue, Typec, TypecPort};
+use typec::{
+    CcStatus, DisableReason, PortController, PowerRole, RoleControl, RpValue, Typec, TypecExt,
+    TypecPort,
+};
 
 pub struct MyTcpc {
     typec: TypecPort,
@@ -75,6 +87,11 @@ impl PortController for MyTcpc {
         // Optional: returns whether hardware discharge is now armed (Ok(false) if unsupported;
         // if already armed on edge-triggered hardware, clear then set for a 0 -> 1 edge).
         self.hw.set_discharge(armed).await
+    }
+
+    async fn write_role_control(&self, role: RoleControl) -> Result<()> {
+        // Required for port disable (FORCE_OPEN); default only accepts STATIC_RD.
+        self.hw.set_terminations(role).await
     }
 
     async fn write_vbus_sink(&self, enable: bool) -> Result<bool> {
@@ -110,6 +127,14 @@ impl Typec for MyTcpc {
     async fn on_partner_detached(&self, _wake_lease: Option<&zx::EventPair>) {
         // Stop sourcing VBUS and tear down the USB data path.
     }
+
+    async fn on_port_disabled(&self, _reason: DisableReason, _wake_lease: Option<&zx::EventPair>) {
+        // Optional: quiesce charger detection and data switches while CC is forced open.
+    }
+
+    async fn on_port_reset(&self, _wake_lease: Option<&zx::EventPair>) {
+        // Optional: restore vendor state the reset cleared; TypecPort rewrites ROLE_CONTROL next.
+    }
 }
 ```
 
@@ -120,43 +145,65 @@ impl Typec for MyTcpc {
 | **CC change IRQ** (`ALERT.CCStatus`) | Clear the interrupt, then call `self.handle_cc_status(lease).await?`. Sink `Rp` level changes report `Typec::on_sink_rp_changed` after `tRpValueChange` (15ms default, R2.5 §4.5.2.3); `RpValue::typec_current_ua` returns the advertised current (R2.5 Table 4-20, Table B-2) |
 | **VBUS change IRQ** (`ALERT.ExtendedStatus` / `PowerStatus`) | Clear the interrupt, then call `self.handle_vbus_change(lease).await?` (qualifies Source `vSafe0V` and Sink VBUS-present attaches, detaches `Attached.SNK` / `DebugAccessory.SNK` on VBUS loss, and debounces `vSafe0V` to disarm discharge and call `Typec::on_vsafe0v` in `Unattached`) |
 | **Partner Attach** | `Typec::on_partner_attached(role, lease)`: returning `Err` holds the partner in `AttachWait` until its CC terminations change (including across VBUS power cycles while `Rp` stays asserted) without calling `on_partner_detached` |
-| **State Queries & Diagnostics** | `typec_state()`, `is_connected()`, `attached_power_role()`, `orientation()`, `accessory()`, `sink_rp_level()`, `cc_status()`, `is_vbus_discharge_armed()`, `is_disabled()`, `sample_attachable_role()`, `is_busy()`, `active_debounce_direction()`, and `record_typec_inspect(&node)`. `TypecState` is `#[non_exhaustive]`; use its query methods rather than matching variants |
-| **Unit Tests** | Drive timing boundaries with `fuchsia_async::TestExecutor::new_with_fake_time()`, or configure zero debounce durations and `zx::BootDuration::INFINITE` on `with_discharge_timeout` and synchronize via `wait_for_debounce()` |
+| **Port Disable / Enable** | `self.set_enabled(enabled, lease).await?` (cuts VBUS sink power when disabled; details below) |
+| **Register Reset** | `self.recover_from_reset(lease).await?` detaches any partner, runs `on_port_reset`, updates discharge, rewrites `ROLE_CONTROL` (retrying once; `is_role_control_synced()` stays `false` on `Err` so alerts refuse CC decode and self-heal on retry), and re-samples `CC_STATUS` unless disabled |
+| **State Queries & Diagnostics** | `typec_state()`, `is_connected()`, `attached_power_role()`, `orientation()`, `accessory()`, `sink_rp_level()`, `cc_status()`, `is_vbus_discharge_armed()`, `is_disabled()`, `is_role_control_synced()`, `sample_attachable_role()`, `is_busy()`, `active_debounce_direction()`, and `record_typec_inspect(&node)`. `TypecState` is `#[non_exhaustive]`; use its query methods rather than matching variants |
+| **Unit Tests** | Drive timing boundaries with `fuchsia_async::TestExecutor::new_with_fake_time()`, or configure zero debounce / `tErrorRecovery` durations and `zx::BootDuration::INFINITE` on `with_discharge_timeout` and synchronize via `wait_for_debounce()` |
 
-### Power Path and Discharge Details
+### Power Path, Discharge, and Recovery Details
 
 - **Sink VBUS:** `TypecPort` opens `write_vbus_sink(true)` before `on_partner_attached(Sink)` (TCPCI
-  Figure 4-24) and closes it on detach, `AttachWait.SRC`, and `Unattached`, requiring it closed
-  before `Attached.SRC`. Keep a hardware input-current ceiling `<= 500 mA` (Default USB Power, R2.5
-  Table 4-20) until `on_partner_attached` applies the committed `Rp` limit. Because
-  `DisableSinkVbus` also discharges VBUS (TCPCI Table 4-27), `TypecPort` skips closing across
-  `AttachWait.SNK`, held Sink attaches, and non-detach `Unattached` entries on live external VBUS,
-  closing a held Sink or `Unattached` sink path once VBUS drops.
+  Figure 4-24) and closes it on detach, `AttachWait.SRC`, disable, and `Unattached`, requiring it
+  closed before `Attached.SRC`. Keep a hardware input-current ceiling `<= 500 mA` (Default USB
+  Power, R2.5 Table 4-20) until `on_partner_attached` applies the committed `Rp` limit. Because
+  `DisableSinkVbus` also discharges VBUS on coupled controllers (TCPCI Table 4-27), `TypecPort`
+  skips closing across `AttachWait.SNK`, held Sink attaches, non-detach `Unattached` entries on
+  live external VBUS (closing a held Sink or `Unattached` sink path once VBUS drops), and enabled
+  reset recovery.
 - **VBUS discharge:**
   - **Arming:** `TypecPort` arms `write_vbus_discharge(true)` when residual VBUS is above `vSafe0V`
-    before `on_unattached` and on entering `AttachWait.SRC` (R2.5 §4.5.2.2.8.1; `on_unattached` can
-    inspect `is_vbus_discharge_armed()`). Non-detach `Unattached` entries on live external VBUS skip
-    arming unless discharge is already confirmed armed.
+    before `on_unattached`, on entering `AttachWait.SRC` (R2.5 §4.5.2.2.8.1), and on disabling or
+    reset-recovering from `Attached.SRC` (`on_unattached` can inspect `is_vbus_discharge_armed()`).
+    Non-detach `Unattached` entries on live external VBUS skip arming unless discharge is already
+    confirmed armed.
   - **Disarming:** Discharge stops on `AttachWait.SNK`, attach (blocking `Attached.SRC` if disarm
-    fails, while warning and continuing on `Attached.SNK` and retrying on later CC/VBUS alerts),
-    live external VBUS arriving in `Unattached` after VBUS was below `vVBUSPresent` (or after a
-    failed disarm), or debounced `vSafe0V`, calling informational `Typec::on_vsafe0v` when still in
-    `Unattached`.
+    fails, while warning and continuing on `Attached.SNK` and retrying on later CC/VBUS alerts or
+    port disable), register reset when VBUS may belong to a partner, live external VBUS arriving in
+    `Unattached` after VBUS was below `vVBUSPresent` (or after a failed disarm), or debounced
+    `vSafe0V`, calling informational `Typec::on_vsafe0v` when still in `Unattached` (including while
+    disabled).
   - **Timeout:** If `vSafe0V` does not arrive within 650ms (`with_discharge_timeout`, matching
     `tVBUSOFF` and `tVsafe0V` in R2.5 Table 4-32; `zx::BootDuration::INFINITE` disables it),
     discharge stops without calling `on_vsafe0v`. The timer holds a wake lease without keeping
     `is_busy()` / `wait_for_debounce()` active.
+- **Disable & re-enable:** `set_enabled(false, lease)` writes `RoleControl::FORCE_OPEN` first
+  (`> zOPEN` without driving VBUS or VCONN, R2.5 §4.5.2.2.1), then detaches any partner, arms
+  `write_vbus_discharge(true)` only when tearing down `Attached.SRC`, closes the sink path via
+  `write_vbus_sink(false)` (retrying once; on persistent `Err`, returns `Err` after finishing
+  `on_port_disabled` so a later `set_enabled(false)` or VBUS alert retries), and invokes
+  `on_port_disabled`. Because TCPCI `COMMAND.DisableSinkVbus` (`0x44`) also discharges VBUS
+  (Table 4-27), avoid disabling a port that powers a battery-less system. If `FORCE_OPEN` fails,
+  non-Source states stay unchanged, while an active Source session detaches and holds a steady Sink
+  in `AttachWait.SRC` (or resets an already-disconnecting Source session to `Unattached`) so `Rp`
+  still on CC cannot re-source VBUS until CC changes or disable succeeds.
+  `set_enabled(true, lease)` waits inline on the actor for `tErrorRecovery` (100ms default, 25ms
+  minimum in Table 4-34, delaying queued commands and timer expiries across the hold), calls
+  `on_port_enabling`, restores `RoleControl::STATIC_RD` (`on_port_disabled` on `Err`; DRP drivers
+  must re-apply `DRP_RD` in `on_unattached`), keeps any active residual VBUS discharge running, calls
+  `on_unattached`, and re-samples `CC_STATUS`.
 
 ### Wake Leases
 
 Every `TypecExt` command taking `wake_lease: Option<zx::EventPair>` (`handle_cc_status`,
-`handle_vbus_change`, `sync_initial_state`) holds that lease for the entire actor turn, passes it
-as `Option<&zx::EventPair>` to `Typec` callbacks run on that turn, and duplicates the handle into
+`handle_vbus_change`, `sync_initial_state`, `set_enabled`, `recover_from_reset`) holds that lease
+for the entire actor turn (including any inline `tErrorRecovery` hold in `set_enabled(true)`), passes
+it as `Option<&zx::EventPair>` to `Typec` callbacks run on that turn, and duplicates the handle into
 any debounce, `vSafe0V`, or initial `discharge_timeout` timer armed during the turn. When a timer
 expires, its actor turn runs under the timer's stored lease and releases it when the turn finishes
 (a single `discharge_timeout` disarm-retry window and `vSafe0V` bounce re-arms run without holding
 a new turn lease). Disarming VBUS discharge forwards any cancelled `vSafe0V` or
-`discharge_timeout` timer lease into `Typec::on_vsafe0v`.
+`discharge_timeout` timer lease into `Typec::on_vsafe0v`, and `recover_from_reset(None)` rescues any
+active `vSafe0V` or `discharge_timeout` timer lease across recovery.
 
 ### Inspect Properties
 
@@ -168,15 +215,19 @@ a new turn lease). Disarming VBUS discharge forwards any cancelled `vSafe0V` or
 | `typec_state` | string | Connection state as R2.5 names it (e.g. `AttachWait.SNK`) |
 | `active_debounce_direction` | string | `attach`, `disconnect`, or `none` (including during `rp_value_change`) |
 | `attach_count` | uint | Committed attaches |
-| `disconnect_count` | uint | Confirmed detaches from an attached state |
+| `disconnect_count` | uint | Confirmed detaches from an attached state (including disable and reset teardown) |
 | `debounce_cancelled_count` | uint | Attach or disconnect debounces cancelled or superseded before committing |
 | `sink_rp_level` | string | `Default`, `1.5A`, or `3.0A`, as the attached Source advertises; absent unless attached as a Sink |
 | `vbus_discharge_armed` | bool | VBUS discharge is armed, or a disarm/re-arm write through `PortController::write_vbus_discharge` failed while armed |
 | `vbus_sink_enabled` | bool | Controller-managed VBUS sink path is open, or closing through `PortController::write_vbus_sink` failed (`false` while `Unknown`, confirmed closed, or externally managed) |
-| `pending_timer` | string | Name of the sleeping timer (e.g. `cc_attach`, `snk_exit`, `disconnect`, `rp_value_change`, `vsafe0v`, `discharge_timeout`), or `none` |
+| `role_control_synced` | bool | True when `ROLE_CONTROL` matches `PortState` (`false` after a reset or failed `set_enabled(true)` `ROLE_CONTROL` write until retried) |
+| `pending_timer` | string | Name of the sleeping timer (e.g. `error_recovery`, `cc_attach`, `snk_exit`, `disconnect`, `rp_value_change`, `vsafe0v`, `discharge_timeout`), or `none` |
 | `rp_change_count` | uint | Sink `Rp` level changes reported through `Typec::on_sink_rp_changed` |
 | `sink_attach_failure_count` | uint | Sink attaches whose sink path or `on_partner_attached` failed, holding the partner; not counted in `attach_count` |
 | `source_attach_failure_count` | uint | Source attaches whose discharge disarm, sink path close, or `on_partner_attached` failed, holding the partner; not counted in `attach_count` |
+| `disable_failure_count` | uint | Failed `ROLE_CONTROL` `FORCE_OPEN` writes while disabling or recovering from reset |
+| `enable_failure_count` | uint | Failed active `ROLE_CONTROL` writes while enabling or recovering from reset |
+| `reset_recovery_count` | uint | Controller register resets recovered through `recover_from_reset` (failed `ROLE_CONTROL` rewrites count in `disable_failure_count` / `enable_failure_count`) |
 | `discharge_timeout_count` | uint | VBUS discharges stopped after the discharge timeout without reaching `vSafe0V` |
 
 ## Spec Notes
@@ -195,7 +246,12 @@ a new turn lease). Disarming VBUS discharge forwards any cancelled `vSafe0V` or
   ground-offset chatter and lower-level steps so debouncing adds at most `tRpValueChange` (15ms),
   leaving margin within the 60ms `tSinkAdj` budget (Table 4-32) provided `Typec` callbacks complete
   promptly.
-- **Not yet supported:** Source-only `Unattached.SRC`, VCONN (R2.5 §4.5.2.2.9.1), and
+- **Disable:** `set_enabled(false)` keeps CC open for at least `tErrorRecovery` (100ms default, 25ms
+  minimum in R2.5 Table 4-34) before a re-enable restores terminations. R2.5 §4.5.2.2.1 requires this
+  when leaving `Attached.SNK`, and the port applies it to every disable.
+- **Not yet supported:** `TypecPort`-managed DRP `ROLE_CONTROL` (`DRP_RD` / `Unattached.SRC`,
+  so enable and reset currently write `RoleControl::STATIC_RD` and DRP drivers must re-apply
+  `DRP_RD` in `on_unattached`), Source-only `Unattached.SRC`, VCONN (R2.5 §4.5.2.2.9.1), and
   `UnorientedDebugAccessory.SRC`; all tracked in TODO(https://fxbug.dev/575661321).
   `SRC.Ra/SRC.Ra` enters `AttachWait.SRC` and never attaches, as in R2.5.
 

@@ -92,6 +92,9 @@ async fn test_attach_debounce_cancellation_and_pin_swap() {
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         source_attach_failure_count: 0u64,
+        disable_failure_count: 0u64,
+        enable_failure_count: 0u64,
+        reset_recovery_count: 0u64,
     });
     tcpc.reset_to_disconnected();
 

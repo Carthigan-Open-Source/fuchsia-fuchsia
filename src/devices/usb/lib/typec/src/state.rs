@@ -122,10 +122,10 @@ impl Machine {
         self.disabled
     }
 
-    /// Returns `true` while a partner is held in `AttachWait` until its terminations change.
-    #[cfg(test)]
-    pub(crate) const fn is_partner_held(&self) -> bool {
-        matches!(self.phase, Phase::AttachWait { stage: AttachWaitStage::Held, .. })
+    /// Returns `true` when `phase` is an attached state (`Attached.SNK`, `DebugAccessory.SNK`, or
+    /// `Attached.SRC`).
+    pub(crate) const fn is_attached_phase(&self) -> bool {
+        matches!(self.phase, Phase::AttachedSnk { .. } | Phase::AttachedSrc { .. })
     }
 
     /// Returns `true` while a Sink partner is held in `AttachWait.SNK` until its terminations
@@ -247,6 +247,13 @@ impl Machine {
         false
     }
 
+    /// Holds a steady Source partner in `AttachWait.SRC` without re-attaching after a failed
+    /// `ROLE_CONTROL` `FORCE_OPEN` disable stopped Source VBUS while `Rp` remained on CC.
+    pub(crate) fn hold_detached_source(&mut self) {
+        debug_assert!(matches!(self.phase, Phase::AttachedSrc { disconnecting: false, .. }));
+        self.set_phase(Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held });
+    }
+
     /// Enters `Phase::Unattached`, clearing any pre-`Unattached` partner termination from
     /// [`Self::cc_status`] and reporting whether one was present (`resample_cc`).
     fn enter_unattached(&mut self, detached_from: Option<PowerRole>) -> Step {
@@ -286,7 +293,6 @@ impl Machine {
     }
 
     /// Updates disabled state, returning `true` when changed.
-    #[cfg(test)]
     pub(crate) fn set_disabled(&mut self, disabled: bool) -> bool {
         if self.disabled == disabled {
             return false;
@@ -659,14 +665,12 @@ impl Machine {
     }
 
     /// Returns `true` if the current phase permits disarming an armed VBUS discharge once
-    /// `vSafe0V` is debounced (`Unattached` or `AttachWait.SRC`, where residual VBUS from a prior
-    /// session may still be decaying toward `vSafe0V`).
+    /// `vSafe0V` is debounced (`Unattached`, including while `Disabled`, or `AttachWait.SRC`,
+    /// where residual VBUS from a prior session may still be decaying toward `vSafe0V`).
     pub(crate) const fn allows_vsafe0v_disarm(&self) -> bool {
-        !self.disabled
-            && matches!(
-                self.phase,
-                Phase::Unattached | Phase::AttachWait { role: PowerRole::Source, .. }
-            )
+        matches!(self.phase, Phase::Unattached)
+            || (!self.disabled
+                && matches!(self.phase, Phase::AttachWait { role: PowerRole::Source, .. }))
     }
 
     /// Returns `true` when the current phase must not keep VBUS discharge armed and is not
@@ -678,9 +682,9 @@ impl Machine {
     }
 
     /// Returns `true` if the current phase permits invoking [`crate::Typec::on_vsafe0v`]
-    /// (`Unattached` only).
+    /// (`Unattached`, including while `Disabled`).
     pub(crate) const fn allows_on_vsafe0v(&self) -> bool {
-        !self.disabled && matches!(self.phase, Phase::Unattached)
+        matches!(self.phase, Phase::Unattached)
     }
 }
 
@@ -803,6 +807,12 @@ pub(crate) struct Telemetry {
     /// Source attaches whose discharge disarm, sink path close, or `on_partner_attached` failed,
     /// holding the partner.
     pub(crate) source_attach_failure_count: u64,
+    /// Failed `ROLE_CONTROL` `FORCE_OPEN` writes while disabling or recovering from reset.
+    pub(crate) disable_failure_count: u64,
+    /// Failed active `ROLE_CONTROL` writes while enabling or recovering from reset.
+    pub(crate) enable_failure_count: u64,
+    /// Controller register resets recovered through `recover_from_reset`.
+    pub(crate) reset_recovery_count: u64,
     /// Times `vSafe0V` did not arrive within the discharge timeout.
     pub(crate) discharge_timeout_count: u64,
 }
@@ -817,8 +827,19 @@ impl Telemetry {
             rp_change_count: 0,
             sink_attach_failure_count: 0,
             source_attach_failure_count: 0,
+            disable_failure_count: 0,
+            enable_failure_count: 0,
+            reset_recovery_count: 0,
             discharge_timeout_count: 0,
         }
+    }
+}
+
+#[cfg(test)]
+impl Machine {
+    /// Returns `true` while a partner is held in `AttachWait` until its terminations change.
+    pub(crate) const fn is_partner_held(&self) -> bool {
+        matches!(self.phase, Phase::AttachWait { stage: AttachWaitStage::Held, .. })
     }
 }
 

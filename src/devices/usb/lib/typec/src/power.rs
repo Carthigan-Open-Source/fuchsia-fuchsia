@@ -55,6 +55,10 @@ pub(crate) struct HardwareState {
     /// armed, distinguishing external partner VBUS arrival in `Unattached` from our own decaying
     /// 5 V Source rail.
     pub(crate) vbus_seen_below_present: bool,
+    /// Whether `ROLE_CONTROL` has been confirmed synchronized since startup or the last
+    /// [`crate::TypecExt::recover_from_reset`]; `false` refuses `CC_STATUS` decoding and retries
+    /// rewriting `ROLE_CONTROL` on subsequent alerts or lifecycle calls.
+    pub(crate) role_control_synced: bool,
 }
 
 impl HardwareState {
@@ -63,14 +67,17 @@ impl HardwareState {
             vbus_discharge: PowerPathState::Unknown,
             vbus_sink: PowerPathState::Unknown,
             vbus_seen_below_present: false,
+            role_control_synced: true,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn reset(&mut self) {
-        self.vbus_sink = PowerPathState::Unknown;
+    /// Invalidates cached hardware power-path and termination assumptions after a controller
+    /// register reset.
+    pub(crate) fn invalidate_after_controller_reset(&mut self) {
         self.vbus_discharge = PowerPathState::Unknown;
+        self.vbus_sink = PowerPathState::Unknown;
         self.vbus_seen_below_present = false;
+        self.role_control_synced = false;
     }
 }
 
@@ -174,28 +181,52 @@ impl<T: Typec> PortActor<'_, T> {
         self.on_unattached().await;
     }
 
-    /// Arms residual VBUS discharge when VBUS is above `vSafe0V` and bounds it with
-    /// `discharge_timeout`. Returns whether discharge is now armed.
-    pub(crate) async fn arm_residual_vbus_discharge(self, context: &str) -> bool {
-        let safe0v = self.is_vbus_safe0v().await.unwrap_or_else(|e| {
-            log::warn!("Failed to read vSafe0V {context}; assuming VBUS is above vSafe0V: {e:?}");
-            false
-        });
-        if safe0v {
-            return false;
+    /// Spawns the `vSafe0V` debounce timer when VBUS discharge is armed in an eligible state and
+    /// VBUS is already at `vSafe0V`, or upgrades an already-running `vSafe0V` timer's wake lease
+    /// without resetting its countdown.
+    pub(crate) async fn maybe_start_vsafe0v_timer(self, context: &str) {
+        let should_check = {
+            let mut state = self.state();
+            if !state.can_disarm_vsafe0v() {
+                false
+            } else if state.runner.vsafe0v_timer.is_active() {
+                let _ = state.runner.vsafe0v_timer.retain_active(self.wake_lease);
+                false
+            } else {
+                true
+            }
+        };
+        if should_check {
+            match self.is_vbus_safe0v().await {
+                Ok(true) => self.arm_timer(TimerKind::Vsafe0v),
+                Ok(false) => {}
+                Err(e) => log::warn!("Failed to read vSafe0V {context}: {e:?}"),
+            }
         }
-        if let Err(e) = self.set_vbus_discharge(true).await {
-            log::warn!("Failed to arm VBUS discharge {context}: {e:?}");
-        }
-        if self.is_vbus_discharge_armed() {
-            self.arm_timer(TimerKind::DischargeTimeout { allow_retry: true });
-            return true;
-        }
-        false
     }
 
-    /// Disarms VBUS discharge at `vSafe0V` and, if still in `Unattached`, invokes
-    /// [`Typec::on_vsafe0v`] with any cancelled timer wake lease or the actor turn's lease.
+    /// Bleeds residual VBUS on our own rail toward `vSafe0V` (`was_sourcing`, `AttachWait.SRC`, or
+    /// an already-armed discharge across a controller reset), bounding armed discharge with
+    /// `DischargeTimeout`; returns `true` when VBUS was still above `vSafe0V`.
+    pub(crate) async fn arm_residual_vbus_discharge(self, context: &str) -> bool {
+        let safe0v = self.is_vbus_safe0v().await.unwrap_or_else(|e| {
+            log::warn!("Failed to read vSafe0V {context}; arming discharge: {e:?}");
+            false
+        });
+        if !safe0v {
+            if let Err(e) = self.set_vbus_discharge(true).await {
+                log::warn!("Failed to arm VBUS discharge {context}: {e:?}");
+            }
+            if self.is_vbus_discharge_armed() {
+                self.arm_timer(TimerKind::DischargeTimeout { allow_retry: true });
+            }
+        }
+        !safe0v
+    }
+
+    /// Disarms VBUS discharge at `vSafe0V` and, if still in `Unattached` (including while
+    /// disabled), invokes [`Typec::on_vsafe0v`] with any cancelled timer wake lease or the actor
+    /// turn's lease.
     pub(crate) async fn complete_vsafe0v_discharge(self) -> Result<()> {
         let timer_lease = self.disarm_vbus_discharge().await?;
         if self.state().machine.allows_on_vsafe0v() {
@@ -370,6 +401,14 @@ impl<T: Typec> PortActor<'_, T> {
         } else {
             PowerPathState::Disabled
         };
+        Ok(())
+    }
+
+    /// Writes `role` through [`crate::PortController::write_role_control`], marking
+    /// `hw.role_control_synced` on confirmation.
+    pub(crate) async fn set_role_control(self, role: crate::cc::RoleControl) -> Result<()> {
+        self.write_role_control(role).await?;
+        self.state().runner.hw.role_control_synced = true;
         Ok(())
     }
 }

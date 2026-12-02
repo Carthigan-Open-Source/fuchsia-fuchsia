@@ -82,6 +82,7 @@ if (is_fuchsia) {
                 "src/tests/cc.rs",
                 "src/tests/concurrency.rs",
                 "src/tests/disconnect.rs",
+                "src/tests/enable.rs",
                 "src/tests/fixture.rs",
                 "src/tests/inspect.rs",
                 "src/tests/mod.rs",

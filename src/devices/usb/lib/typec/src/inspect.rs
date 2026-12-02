@@ -18,10 +18,14 @@ const INSPECTOR_PROP_DEBOUNCE_CANCELLED_COUNT: &str = "debounce_cancelled_count"
 const INSPECTOR_PROP_SINK_RP_LEVEL: &str = "sink_rp_level";
 const INSPECTOR_PROP_VBUS_DISCHARGE_ARMED: &str = "vbus_discharge_armed";
 const INSPECTOR_PROP_VBUS_SINK_ENABLED: &str = "vbus_sink_enabled";
+const INSPECTOR_PROP_ROLE_CONTROL_SYNCED: &str = "role_control_synced";
 const INSPECTOR_PROP_PENDING_TIMER: &str = "pending_timer";
 const INSPECTOR_PROP_RP_CHANGE_COUNT: &str = "rp_change_count";
 const INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT: &str = "sink_attach_failure_count";
 const INSPECTOR_PROP_SOURCE_ATTACH_FAILURE_COUNT: &str = "source_attach_failure_count";
+const INSPECTOR_PROP_DISABLE_FAILURE_COUNT: &str = "disable_failure_count";
+const INSPECTOR_PROP_ENABLE_FAILURE_COUNT: &str = "enable_failure_count";
+const INSPECTOR_PROP_RESET_RECOVERY_COUNT: &str = "reset_recovery_count";
 const INSPECTOR_PROP_DISCHARGE_TIMEOUT_COUNT: &str = "discharge_timeout_count";
 
 /// Records `port`'s Type-C state and telemetry properties onto `node`.
@@ -48,6 +52,7 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         state.runner.hw.vbus_discharge.is_enabled(),
     );
     node.record_bool(INSPECTOR_PROP_VBUS_SINK_ENABLED, state.runner.hw.vbus_sink.is_enabled());
+    node.record_bool(INSPECTOR_PROP_ROLE_CONTROL_SYNCED, state.runner.hw.role_control_synced);
     node.record_string(INSPECTOR_PROP_PENDING_TIMER, state.pending_timer());
     let telemetry = &machine.telemetry;
     for (name, count) in [
@@ -57,6 +62,9 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         (INSPECTOR_PROP_RP_CHANGE_COUNT, telemetry.rp_change_count),
         (INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT, telemetry.sink_attach_failure_count),
         (INSPECTOR_PROP_SOURCE_ATTACH_FAILURE_COUNT, telemetry.source_attach_failure_count),
+        (INSPECTOR_PROP_DISABLE_FAILURE_COUNT, telemetry.disable_failure_count),
+        (INSPECTOR_PROP_ENABLE_FAILURE_COUNT, telemetry.enable_failure_count),
+        (INSPECTOR_PROP_RESET_RECOVERY_COUNT, telemetry.reset_recovery_count),
         (INSPECTOR_PROP_DISCHARGE_TIMEOUT_COUNT, telemetry.discharge_timeout_count),
     ] {
         node.record_uint(name, count);

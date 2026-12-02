@@ -8,10 +8,11 @@ const CONCURRENT_INTERLEAVED_TASKS: usize = 16;
 const RANDOM_CONFIG_COMBINATIONS: usize = 32;
 const RANDOM_STEPS_PER_CONFIG: usize = 32;
 const RANDOM_OVERLAP_WINDOW: usize = 4;
-const RANDOM_CHOICE_COUNT: u64 = 8;
+const RANDOM_CHOICE_COUNT: u64 = 10;
 const RANDOM_VBUS_CHOICE_COUNT: u64 = 5;
 const RANDOM_CC_ERR_PERIOD: u64 = 8;
 const RANDOM_FAIL_ATTACH_PERIOD: u64 = 11;
+const RANDOM_FAIL_ROLE_PERIOD: u64 = 9;
 const RANDOM_FAIL_POWER_WRITE_PERIOD: u64 = 13;
 const RANDOM_SEED: u64 = 0x5eed_cafe_d00d_beef;
 
@@ -454,7 +455,7 @@ async fn test_concurrent_interleaved_operations() {
 }
 
 /// Verifies that state machine invariants and non-overlapping callbacks hold across seeded
-/// randomized CC, `vSafe0V`, and error sequences.
+/// randomized CC, `vSafe0V`, error, disable/enable, and register-reset sequences.
 #[fuchsia::test(logging = false)]
 async fn test_randomized_state_machine_invariants() {
     let scope = fasync::Scope::new();
@@ -485,6 +486,7 @@ async fn test_randomized_state_machine_invariants() {
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_rp_value_change(zx::BootDuration::ZERO)
+            .with_error_recovery(zx::BootDuration::ZERO)
             .with_discharge_timeout(zx::BootDuration::INFINITE)
             .with_sink_debug_accessory_mode(cfg_idx & 1 != 0);
         let tcpc = FakeTcpc::new_with_port(port, CcStatus::LOOKING4CONNECTION);
@@ -509,6 +511,7 @@ async fn test_randomized_state_machine_invariants() {
                 _ => tcpc.set_vbus_present_err("simulated vbus_present read error"),
             }
             tcpc.fail_attach.store(next_u64() % RANDOM_FAIL_ATTACH_PERIOD == 0, Ordering::SeqCst);
+            tcpc.fail_role_write.store(next_u64() % RANDOM_FAIL_ROLE_PERIOD == 0, Ordering::SeqCst);
             tcpc.fail_sink_write
                 .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
             tcpc.fail_discharge_write
@@ -528,13 +531,29 @@ async fn test_randomized_state_machine_invariants() {
                         let _ = tcpc.handle_cc_status(None).await;
                     }
                 }
-                _ => {
+                7 => {
                     tcpc.wait_for_debounce().await;
                     let _ = tcpc.sync_initial_state(None).await;
+                }
+                8 => {
+                    let _ = tcpc.set_enabled(next_u64() & 1 == 0, None).await;
+                }
+                _ => {
+                    let _ = tcpc.recover_from_reset(None).await;
                 }
             }
 
             tcpc.assert_tcpci_invariants();
+            if tcpc.is_connected() {
+                assert!(tcpc.attached_power_role().is_some());
+                assert!(tcpc.orientation().is_some());
+            } else {
+                assert_eq!(tcpc.attached_power_role(), None);
+                if matches!(tcpc.typec_state(), TypecState::UnattachedSnk | TypecState::Disabled) {
+                    assert_eq!(tcpc.orientation(), None);
+                    assert_eq!(tcpc.accessory(), None);
+                }
+            }
 
             if step % RANDOM_OVERLAP_WINDOW == RANDOM_OVERLAP_WINDOW - 1
                 || step == RANDOM_STEPS_PER_CONFIG - 1

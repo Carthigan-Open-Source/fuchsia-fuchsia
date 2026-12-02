@@ -11,7 +11,7 @@
 //!   kept separate from [`Typec`] so drivers cannot override state-machine invariants.
 
 use crate::actor::{Action, CcSampleMode, run_command};
-use crate::cc::{Accessory, CcStatus, PowerRole, RpValue};
+use crate::cc::{Accessory, CcStatus, PowerRole, RoleControl, RpValue};
 use crate::port::{DebounceDirection, TypecPort, TypecState};
 use anyhow::Result;
 use fidl_next_fuchsia_hardware_usb_connector as fconnector;
@@ -44,16 +44,37 @@ pub trait PortController: Send + Sync + 'static {
     /// lacks a controllable discharge load, such as TCPCI `DEVICE_CAPABILITIES_1.ForceDischarge =
     /// 0`).
     ///
-    /// [`TypecPort`] arms discharge when entering `Unattached` or `AttachWait.SRC` (USB Type-C
-    /// R2.5 §4.5.2.2.8.1) with residual VBUS above `vSafe0V`, re-arms on a `vSafe0V` bounce, and
-    /// disarms on `AttachWait.SNK`, at attach, and once `vSafe0V` is debounced (or on
+    /// [`TypecPort`] arms discharge on entering `Unattached` or `AttachWait.SRC` (USB Type-C R2.5
+    /// §4.5.2.2.8.1) with residual VBUS above `vSafe0V` (and when disabling or reset-recovering
+    /// from an `Attached.SRC` session with residual VBUS), re-arms on a `vSafe0V` bounce, and
+    /// disarms on `AttachWait.SNK`, at attach, on [`TypecExt::recover_from_reset`] when VBUS may
+    /// belong to a partner, and once `vSafe0V` is debounced (or on
     /// [`TypecPort::with_discharge_timeout`]). On edge-triggered hardware like TCPCI
     /// `POWER_CONTROL.ForceDischarge` (TCPCI Rev 2.0 Ver 1.3 §4.4.5.4.3, §4.4.18.2),
     /// implementations must always produce a `0 -> 1` edge when `armed = true` (clearing the bit
-    /// first if already set). [`TypecPort`] caches the last confirmed state, so drivers must not
+    /// first if already set). [`TypecPort`] caches the last confirmed state (resynchronized through
+    /// [`TypecExt::recover_from_reset`] after a controller register reset), so drivers must not
     /// reset controller power-path registers directly.
     fn write_vbus_discharge(&self, _armed: bool) -> impl Future<Output = Result<bool>> + Send {
         async { Ok(false) }
+    }
+
+    /// Presents the CC terminations in `role` (TCPCI `ROLE_CONTROL`).
+    ///
+    /// [`TypecPort`] writes [`RoleControl::FORCE_OPEN`] while the port is disabled and restores
+    /// [`RoleControl::STATIC_RD`] on enable or enabled register reset before invoking
+    /// [`Typec::on_unattached`]. Supporting Sink-only ports directly leaves a brief `STATIC_RD`
+    /// window on DRP ports until [`Typec::on_unattached`] re-applies [`RoleControl::DRP_RD`].
+    /// Defaults to `Ok(())` only for [`RoleControl::STATIC_RD`] on fixed-`Rd` Sink hardware,
+    /// returning an error for [`RoleControl::FORCE_OPEN`] or other roles unless overridden.
+    fn write_role_control(&self, role: RoleControl) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            if role == RoleControl::STATIC_RD {
+                Ok(())
+            } else {
+                anyhow::bail!("PortController::write_role_control is not implemented for {role:?}")
+            }
+        }
     }
 
     /// Opens or closes the path from VBUS to the system load (TCPCI `COMMAND.SinkVbus` /
@@ -61,17 +82,35 @@ pub trait PortController: Send + Sync + 'static {
     /// (`Ok(false)` when closed or when VBUS sinking is managed externally).
     ///
     /// [`TypecPort`] opens the path before [`Typec::on_partner_attached`] on `Attached.SNK` and
-    /// closes it on detach, `AttachWait.SRC`, and `Unattached`. Controllers whose `SinkVbus` gates
-    /// power-path FETs must keep a hardware input-current ceiling `<= 500 mA` (Default USB Power,
-    /// USB Type-C R2.5 Table 4-20) until `on_partner_attached` configures the committed `Rp` limit.
-    /// Because `DisableSinkVbus` (`0x44`) may also discharge VBUS to `vSafe0V` (TCPCI Rev 2.0 Ver
-    /// 1.3 §4.4.8 Table 4-27), [`TypecPort`] skips closing across `AttachWait.SNK`, held Sink
-    /// attaches, and non-detach `Unattached` entries on live partner VBUS until VBUS drops.
-    /// [`TypecPort`] caches the last confirmed state; defaults to `Ok(false)` when managed
-    /// externally.
+    /// closes it on detach, `AttachWait.SRC`, `Unattached`, and unconditionally on
+    /// [`TypecExt::set_enabled`]`(false)` (or [`TypecExt::recover_from_reset`] while disabled) so a
+    /// disabled port stops drawing VBUS power. Controllers whose `SinkVbus` gates power-path FETs
+    /// must keep a hardware input-current ceiling `<= 500 mA` (Default USB Power, USB Type-C R2.5
+    /// Table 4-20) until `on_partner_attached` configures the committed `Rp` limit. Because
+    /// `DisableSinkVbus` (`0x44`) may also discharge VBUS to `vSafe0V` (TCPCI Rev 2.0 Ver 1.3
+    /// §4.4.8 Table 4-27), [`TypecPort`] skips closing across `AttachWait.SNK`, held Sink
+    /// attaches, non-detach `Unattached` entries on live partner VBUS (until VBUS drops), and
+    /// enabled reset recovery. [`TypecPort`] caches the last confirmed state (resynchronized
+    /// through [`TypecExt::recover_from_reset`] after a controller register reset); defaults to
+    /// `Ok(false)` when managed externally.
     fn write_vbus_sink(&self, _enable: bool) -> impl Future<Output = Result<bool>> + Send {
         async { Ok(false) }
     }
+}
+
+/// Why [`TypecPort`] disabled its CC terminations and invoked [`Typec::on_port_disabled`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DisableReason {
+    /// [`TypecExt::set_enabled`]`(false)` disabled the port.
+    #[non_exhaustive]
+    Requested {
+        /// Whether an attached partner was just torn down via [`Typec::on_partner_detached`].
+        detached_partner: bool,
+    },
+    /// [`TypecExt::set_enabled`]`(true)` failed to restore `ROLE_CONTROL` and left the port
+    /// disabled.
+    EnableFailed,
 }
 
 /// Board and product policy a driver implements to integrate [`TypecPort`]: the state container
@@ -82,9 +121,9 @@ pub trait PortController: Send + Sync + 'static {
 /// delayed. Sync [`TypecExt`] queries (which already reflect the candidate attachment during
 /// [`Self::on_partner_attached`], rolling back to `AttachWait` on `Err`) and
 /// [`TypecExt::sample_attachable_role`] are safe inside them; awaiting same-port actor commands
-/// (`handle_*`, `sync_initial_state`) or [`TypecExt::wait_for_debounce`] inside a callback
-/// (directly or via another task) deadlocks the actor; spawn an independent task if a follow-up
-/// command is needed.
+/// (`handle_*`, `sync_initial_state`, `set_enabled`, `recover_from_reset`) or
+/// [`TypecExt::wait_for_debounce`] inside a callback (directly or via another task) deadlocks the
+/// actor; spawn an independent task if a follow-up command is needed.
 pub trait Typec: PortController {
     /// Returns a reference to the driver's [`TypecPort`] state container.
     fn typec(&self) -> &TypecPort;
@@ -139,8 +178,8 @@ pub trait Typec: PortController {
         async {}
     }
 
-    /// Informational notification invoked in `Unattached` once an armed VBUS discharge disarms at
-    /// `vSafe0V` (after [`TypecPort::with_vsafe0v_debounce`], or when
+    /// Informational notification invoked in `Unattached` (including while disabled) once an armed
+    /// VBUS discharge disarms at `vSafe0V` (after [`TypecPort::with_vsafe0v_debounce`], or when
     /// [`TypecPort::with_discharge_timeout`] samples `vSafe0V`).
     ///
     /// Not invoked when `Unattached` is entered already at `vSafe0V`, when
@@ -148,6 +187,40 @@ pub trait Typec: PortController {
     /// discharge timeout stops discharge above `vSafe0V`, so do not gate connection detection solely
     /// on this hook.
     fn on_vsafe0v(&self, _wake_lease: Option<&zx::EventPair>) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Invoked once [`TypecPort`] disables its CC terminations: by
+    /// [`TypecExt::set_enabled`]`(false)` ([`DisableReason::Requested`]) and if
+    /// [`TypecExt::set_enabled`]`(true)` fails to restore `ROLE_CONTROL`
+    /// ([`DisableReason::EnableFailed`]), so the driver can quiesce the rest of the port (e.g.
+    /// charger detection and data switches).
+    fn on_port_disabled(
+        &self,
+        _reason: DisableReason,
+        _wake_lease: Option<&zx::EventPair>,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Invoked by [`TypecExt::set_enabled`]`(true)` before `ROLE_CONTROL` is restored, so the
+    /// driver can re-arm what it quiesced in [`Self::on_port_disabled`].
+    fn on_port_enabling(
+        &self,
+        _wake_lease: Option<&zx::EventPair>,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Invoked by [`TypecExt::recover_from_reset`] once any active partner teardown finishes via
+    /// [`Self::on_partner_detached`], **before** [`TypecPort`] updates VBUS discharge, closes a
+    /// disabled sink path, or rewrites `ROLE_CONTROL` (even while [`TypecExt::is_disabled`] is
+    /// `true`). Drivers should restore cleared controller configuration (fault clears, bus enables,
+    /// alert masks) without re-enabling peripherals that [`Self::on_port_disabled`] quiesced.
+    fn on_port_reset(
+        &self,
+        _wake_lease: Option<&zx::EventPair>,
+    ) -> impl Future<Output = ()> + Send {
         async {}
     }
 }
@@ -180,7 +253,15 @@ pub trait TypecExt: Typec {
         }
     }
 
-    /// Processes a hardware `CC_STATUS` alert interrupt.
+    /// Processes a hardware `CC_STATUS` alert interrupt. Returns `Ok(())` without queueing if the
+    /// port is currently `Disabled` and `ROLE_CONTROL` is synchronized (including while
+    /// [`Self::set_enabled`]`(true)` is queued or waiting in `tErrorRecovery`).
+    ///
+    /// Checking `is_disabled() && is_role_control_synced()` outside the actor lock is race-free:
+    /// actor commands run strictly sequentially, `enable_port` keeps `is_disabled() == true` across
+    /// its inline `tErrorRecovery` hold and re-samples `CC_STATUS` unconditionally once `STATIC_RD`
+    /// is restored before `set_enabled(true)` resolves, and when `!is_role_control_synced()` the
+    /// alert queues normally so the actor retries rewriting `ROLE_CONTROL` before reading CC.
     fn handle_cc_status(
         self: &Arc<Self>,
         wake_lease: Option<zx::EventPair>,
@@ -188,7 +269,17 @@ pub trait TypecExt: Typec {
     where
         Self: Sized,
     {
-        run_command(Arc::clone(self), wake_lease, Action::CcStatus(CcSampleMode::Alert))
+        let this = Arc::clone(self);
+        async move {
+            let skip = {
+                let state = this.typec().state.lock();
+                state.machine.is_disabled() && state.runner.hw.role_control_synced
+            };
+            if skip {
+                return Ok(());
+            }
+            run_command(this, wake_lease, Action::CcStatus(CcSampleMode::Alert)).await
+        }
     }
 
     /// Processes a hardware VBUS status change interrupt:
@@ -200,9 +291,11 @@ pub trait TypecExt: Typec {
     /// - In `Attached.SNK` / `DebugAccessory.SNK`: immediately detaches the port if VBUS falls
     ///   below `vSinkDisconnect` (returning any `CC_STATUS` read error after completing the
     ///   detach).
-    /// - In `Unattached`: closes an open sink path preserved on live VBUS once VBUS drops, disarms
-    ///   VBUS discharge if live external VBUS arrives after VBUS was already below `vVBUSPresent`
-    ///   (or after a failed disarm), and if residual VBUS discharge is armed at `vSafe0V`, starts a
+    /// - In `Unattached` or `Disabled`: closes an open `Unattached` sink path preserved on live
+    ///   VBUS once VBUS drops (or retries closing an unconfirmed `Disabled` sink path), disarms
+    ///   VBUS discharge if live external VBUS arrives in `Unattached` after VBUS was already below
+    ///   `vVBUSPresent` (or after a failed disarm), and if residual VBUS discharge is armed at
+    ///   `vSafe0V`, starts a
     ///   [`TypecPort::with_vsafe0v_debounce`] timer that re-verifies `vSafe0V`, stops VBUS
     ///   discharge, and invokes [`Typec::on_vsafe0v`].
     fn handle_vbus_change(
@@ -280,22 +373,101 @@ pub trait TypecExt: Typec {
         self.typec().state.lock().runner.hw.vbus_discharge.is_enabled()
     }
 
+    /// Disables (`false`) or re-enables (`true`) CC terminations; a no-op if already in that
+    /// state unless a prior reset or failed `set_enabled(true)` `ROLE_CONTROL` write left
+    /// [`Self::is_role_control_synced`] as `false`, which it retries.
+    ///
+    /// Controllers must override [`PortController::write_role_control`] to accept
+    /// [`RoleControl::FORCE_OPEN`]; its default rejects non-`STATIC_RD` writes, failing
+    /// `set_enabled(false)` and incrementing `disable_failure_count`.
+    ///
+    /// Disabling runs in order:
+    /// 1. Writes [`RoleControl::FORCE_OPEN`] first (USB Type-C R2.5 §4.5.2.2.1). On `Err`,
+    ///    non-Source states stay unchanged, while an active Source session detaches and holds a
+    ///    steady Sink in `AttachWait.SRC` (or resets an already-disconnecting Source session to
+    ///    `Unattached`) so `Rp` still on CC cannot re-source VBUS until CC changes or disable
+    ///    succeeds.
+    /// 2. Detaches any attached partner via [`Typec::on_partner_detached`].
+    /// 3. Arms `write_vbus_discharge(true)` only when tearing down an `Attached.SRC` session, then
+    ///    closes the sink path unconditionally via `write_vbus_sink(false)` (retrying once on a
+    ///    transient error; if both writes fail, `set_enabled(false)` still finishes
+    ///    `on_port_disabled` and returns `Err`, retried by a subsequent `set_enabled(false)` or
+    ///    VBUS alert). Because TCPCI `COMMAND.DisableSinkVbus` (`0x44`) also discharges VBUS
+    ///    (Table 4-27), do not disable a port that powers a battery-less system.
+    /// 4. Invokes [`Typec::on_port_disabled`].
+    ///
+    /// Enabling runs in order:
+    /// 1. Holds CC open inline on the actor for any remaining `tErrorRecovery` (100ms default,
+    ///    25ms minimum in Table 4-34, §4.5.2.2.1), delaying queued actor commands and timer expiries
+    ///    across the hold while [`Self::handle_cc_status`] drops immediately when synced.
+    /// 2. Invokes [`Typec::on_port_enabling`].
+    /// 3. Restores [`RoleControl::STATIC_RD`] (staying disabled via [`Typec::on_port_disabled`]
+    ///    and leaving [`Self::is_role_control_synced`] as `false` on `Err`; DRP drivers must
+    ///    re-apply `DRP_RD` inside [`Typec::on_unattached`]).
+    /// 4. Invokes [`Typec::on_unattached`] and re-samples `CC_STATUS`.
+    fn set_enabled(
+        self: &Arc<Self>,
+        enabled: bool,
+        wake_lease: Option<zx::EventPair>,
+    ) -> impl Future<Output = Result<()>> + Send + use<Self>
+    where
+        Self: Sized,
+    {
+        run_command(Arc::clone(self), wake_lease, Action::SetEnabled(enabled))
+    }
+
+    /// Recovers from a controller register reset (e.g. TCPCI
+    /// `FAULT_STATUS.AllRegistersResetToDefault`):
+    /// 1. Detaches any attached partner (including `Attached.SNK`, because the reset cleared
+    ///    power-path and CC register state and may have briefly exposed power-on terminations).
+    /// 2. Invokes [`Typec::on_port_reset`].
+    /// 3. Re-arms residual VBUS discharge if the port was sourcing or already discharging, or stops
+    ///    discharge so partner VBUS is not clamped.
+    /// 4. Rewrites `ROLE_CONTROL` (retrying once on a transient error). When disabled, this writes
+    ///    [`RoleControl::FORCE_OPEN`], refreshes the `tErrorRecovery` hold, and closes the sink
+    ///    path (also retrying once and returning `Err` if both writes fail). When enabled, this
+    ///    writes [`RoleControl::STATIC_RD`] directly (rather than forcing `FORCE_OPEN` +
+    ///    `tErrorRecovery`) so fixed-`Rd` controllers can still recover — callers wanting a
+    ///    `tErrorRecovery` detach can call `set_enabled(false)` then `set_enabled(true)` — and calls
+    ///    [`Typec::on_unattached`] (where DRP drivers must re-apply `DRP_RD`) before re-sampling
+    ///    `CC_STATUS`.
+    ///
+    /// On a `ROLE_CONTROL` write failure, [`Self::is_role_control_synced`] stays `false` so
+    /// [`Self::handle_cc_status`] and [`Self::sample_attachable_role`] refuse CC decoding until
+    /// an alert, `set_enabled`, or retried `recover_from_reset` re-synchronizes it.
+    fn recover_from_reset(
+        self: &Arc<Self>,
+        wake_lease: Option<zx::EventPair>,
+    ) -> impl Future<Output = Result<()>> + Send + use<Self>
+    where
+        Self: Sized,
+    {
+        run_command(Arc::clone(self), wake_lease, Action::RecoverFromReset)
+    }
+
     /// Returns `true` if the port's CC terminations are currently disabled.
     fn is_disabled(&self) -> bool {
         self.typec().state.lock().machine.is_disabled()
+    }
+
+    /// Returns `true` when `ROLE_CONTROL` matches the port's state (`false` after a
+    /// [`Self::recover_from_reset`] or [`Self::set_enabled`]`(true)` whose `ROLE_CONTROL` write
+    /// failed until retried).
+    fn is_role_control_synced(&self) -> bool {
+        self.typec().state.lock().runner.hw.role_control_synced
     }
 
     /// Read-only hardware query that samples `CC_STATUS` via [`PortController::read_cc_status`] and
     /// returns the instantaneous attachable [`PowerRole`] without mutating [`TypecPort`] state.
     fn sample_attachable_role(&self) -> impl Future<Output = Result<Option<PowerRole>>> + Send {
         async {
-            if self.is_disabled() {
+            if self.is_disabled() || !self.is_role_control_synced() {
                 return Ok(None);
             }
             let read_res = self.read_cc_status().await;
             let (cc_status, role) = {
                 let state = self.typec().state.lock();
-                if state.machine.is_disabled() {
+                if state.machine.is_disabled() || !state.runner.hw.role_control_synced {
                     return Ok(None);
                 }
                 let cc_status = read_res?;

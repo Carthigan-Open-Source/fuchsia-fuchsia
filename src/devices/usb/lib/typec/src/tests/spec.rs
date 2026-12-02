@@ -561,20 +561,22 @@ fn test_typec_current_per_table_4_20() {
 #[fuchsia::test]
 fn test_default_timing_constants_within_spec_bounds() {
     // Spec obligations: `typec:4.11.2:tccdebounce`, `typec:4.11.2:tpddebounce`,
-    // `typec:4.11.2:trpvaluechange`, `typec:4.11.2:table4-34-tsrcdisconnect`,
-    // `typec:4.11.2:table4-32-tvsafe0v`.
+    // `typec:4.11.2:trpvaluechange`, `typec:4.11.2:terrorrecovery`,
+    // `typec:4.11.2:table4-34-tsrcdisconnect`, `typec:4.11.2:table4-32-tvsafe0v`.
     const T_CC_DEBOUNCE_MIN: zx::BootDuration = zx::BootDuration::from_millis(100);
     const T_CC_DEBOUNCE_MAX: zx::BootDuration = zx::BootDuration::from_millis(200);
     const T_PD_DEBOUNCE_MIN: zx::BootDuration = zx::BootDuration::from_millis(10);
     const T_PD_DEBOUNCE_MAX: zx::BootDuration = zx::BootDuration::from_millis(20);
     const T_RP_CHANGE_MIN: zx::BootDuration = zx::BootDuration::from_millis(10);
     const T_RP_CHANGE_MAX: zx::BootDuration = zx::BootDuration::from_millis(20);
+    const T_ERROR_RECOVERY_MIN: zx::BootDuration = zx::BootDuration::from_millis(25);
     const T_SRC_DISCONNECT_MAX: zx::BootDuration = zx::BootDuration::from_millis(20);
     const T_VSAFE0V_MAX: zx::BootDuration = zx::BootDuration::from_millis(650);
 
     assert!((T_CC_DEBOUNCE_MIN..=T_CC_DEBOUNCE_MAX).contains(&DEFAULT_T_CC_DEBOUNCE));
     assert!((T_PD_DEBOUNCE_MIN..=T_PD_DEBOUNCE_MAX).contains(&DEFAULT_T_PD_DEBOUNCE));
     assert!((T_RP_CHANGE_MIN..=T_RP_CHANGE_MAX).contains(&DEFAULT_T_RP_VALUE_CHANGE));
+    assert!(DEFAULT_T_ERROR_RECOVERY >= T_ERROR_RECOVERY_MIN);
     assert!((zx::BootDuration::ZERO..=T_SRC_DISCONNECT_MAX).contains(&DEFAULT_T_SRC_DISCONNECT));
     assert_eq!(DEFAULT_DISCHARGE_TIMEOUT, T_VSAFE0V_MAX);
 }
@@ -713,4 +715,71 @@ async fn test_orientation_fixed_on_entry_to_attached_snk_and_src() {
     settle(&tcpc, src_rd_cc2_ra_cc1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Reverse));
+}
+
+/// Verifies that `Disabled` removes CC terminations (`FORCE_OPEN` Hi-Z) and VBUS/sink power, holds
+/// open for at least `tErrorRecovery` (`25 ms`), and exits to `Unattached.SNK`.
+#[fuchsia::test]
+fn test_disabled_state_spec_obligations_per_4_5_2_2_1() {
+    // Spec obligations: `typec:4.5.2.2.1:disabled-hold-terror`,
+    // `typec:4.5.2.2.1.1:disabled-hiz`, `typec:4.5.2.2.1.1:disabled-no-vbus`,
+    // `typec:4.5.2.2.1.2:disabled-exit`.
+    const ONE_NS: zx::BootDuration = zx::BootDuration::from_nanos(1);
+
+    let mut h = FakeTimeHarness::new(OPEN, |p| p.with_error_recovery(DEFAULT_T_ERROR_RECOVERY));
+    h.sync(None).unwrap();
+    h.tcpc.set_vbus_level(VbusLevel::Present);
+    h.cc_alert(SNK_CC1, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(*h.tcpc.hw_sink.lock(), Some(true));
+
+    let tcpc_disable = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc_disable.set_enabled(false, None).await }).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
+    assert_eq!(*h.tcpc.hw_role.lock(), Some(RoleControl::FORCE_OPEN));
+    assert_eq!(*h.tcpc.hw_sink.lock(), Some(false));
+    h.tcpc.assert_tcpci_invariants();
+
+    h.tcpc.set_cc(OPEN);
+    h.tcpc.set_vbus_level(VbusLevel::Safe0V);
+    let tcpc_enable = Arc::clone(&h.tcpc);
+    let mut enable = pin!(tcpc_enable.set_enabled(true, None));
+    assert!(h.exec.run_until_stalled(&mut enable).is_pending());
+    assert!(!h.advance(DEFAULT_T_ERROR_RECOVERY - ONE_NS));
+    assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
+    assert_eq!(*h.tcpc.hw_role.lock(), Some(RoleControl::FORCE_OPEN));
+
+    h.advance_to_expiry(ONE_NS);
+    assert_matches!(h.exec.run_until_stalled(&mut enable), Poll::Ready(Ok(())));
+    h.advance(zx::BootDuration::ZERO);
+    assert!(!h.tcpc.is_disabled());
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(*h.tcpc.hw_role.lock(), Some(RoleControl::STATIC_RD));
+
+    h.cc_alert(SRC_CC1, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+    assert!(h.tcpc.vbus_sourced.load(Ordering::SeqCst));
+
+    let tcpc_disable = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc_disable.set_enabled(false, None).await }).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
+    assert_eq!(*h.tcpc.hw_role.lock(), Some(RoleControl::FORCE_OPEN));
+    assert!(!h.tcpc.vbus_sourced.load(Ordering::SeqCst));
+    assert_eq!(*h.tcpc.hw_sink.lock(), Some(false));
+    h.tcpc.assert_tcpci_invariants();
+
+    let tcpc_enable = Arc::clone(&h.tcpc);
+    let mut enable = pin!(tcpc_enable.set_enabled(true, None));
+    assert!(h.exec.run_until_stalled(&mut enable).is_pending());
+    assert!(!h.advance(DEFAULT_T_ERROR_RECOVERY - ONE_NS));
+    assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
+    assert_eq!(*h.tcpc.hw_role.lock(), Some(RoleControl::FORCE_OPEN));
+
+    h.advance_to_expiry(ONE_NS);
+    assert_matches!(h.exec.run_until_stalled(&mut enable), Poll::Ready(Ok(())));
+    h.advance(zx::BootDuration::ZERO);
+    assert!(!h.tcpc.is_disabled());
+    assert_eq!(*h.tcpc.hw_role.lock(), Some(RoleControl::STATIC_RD));
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+    h.cancel_scope();
 }

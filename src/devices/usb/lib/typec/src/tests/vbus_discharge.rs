@@ -12,9 +12,10 @@ const SRC_CC2: CcStatus = CcStatus::new(CcPinState::Open, CcPinState::SrcRd);
 const RA_RA: CcStatus = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa);
 
 /// Verifies that `handle_vbus_change` debounces `vSafe0V` when residual discharge is armed in
-/// `Unattached` or `AttachWait.SRC`, holds the wake lease across the debounce, disarms VBUS
-/// discharge before `on_vsafe0v` (calling `on_vsafe0v` only in `Unattached`), cancels the timer
-/// when VBUS rises or on entering `AttachWait.SNK`, and starts none when discharge is disarmed.
+/// `Unattached` (including while `Disabled`) or `AttachWait.SRC`, holds the wake lease across the
+/// debounce, disarms VBUS discharge before `on_vsafe0v` (calling `on_vsafe0v` only in
+/// `Unattached`), cancels the timer when VBUS rises or on entering `AttachWait.SNK`, and starts
+/// none when discharge is disarmed.
 #[fuchsia::test(logging = false)]
 async fn test_handle_vbus_change_vsafe0v_debounce_and_cancellation() {
     let scope = fasync::Scope::new();
@@ -153,7 +154,8 @@ async fn test_handle_vbus_change_vsafe0v_debounce_and_cancellation() {
     assert!(!tcpc.is_busy());
     tcpc.handle_vbus_change(None).await.unwrap();
     assert!(!tcpc.is_busy());
-    tcpc.port.state.lock().set_disabled(true);
+    tcpc.set_enabled(false, None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     tcpc.handle_vbus_change(None).await.unwrap();
     assert!(!tcpc.is_busy());
     assert!(!tcpc.events.lock().iter().any(|e| e.starts_with("vsafe0v")));

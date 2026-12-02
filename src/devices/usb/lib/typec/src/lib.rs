@@ -23,7 +23,7 @@ mod typec;
 
 pub use cc::{Accessory, CcPinState, CcStatus, CcTermination, PowerRole, RoleControl, RpValue};
 pub use port::{DebounceDirection, TypecPort, TypecState};
-pub use typec::{PortController, Typec, TypecExt};
+pub use typec::{DisableReason, PortController, Typec, TypecExt};
 
 #[cfg(test)]
 mod tests;
