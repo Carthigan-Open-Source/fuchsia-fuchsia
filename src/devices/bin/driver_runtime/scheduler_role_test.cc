@@ -194,6 +194,7 @@ MultipleDispatchersThreadPoolTest::CreateTestDispatcher(
   auto dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
       fake_driver, options, "dispatcher", shutdown_handler, scheduler_role);
   if (dispatcher.is_error()) {
+    return dispatcher.take_error();
   }
 
   fdf::Unowned<fdf::SynchronizedDispatcher> unowned = dispatcher->borrow();

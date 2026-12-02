@@ -399,6 +399,7 @@ void DriverRunner::LogStackTrace(LogStackTraceRequestView request,
   if (node_token_koid == ZX_KOID_INVALID) {
     fdf_log::error("provided node token is not valid");
     completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
   }
 
   std::shared_ptr<const Node> node = nullptr;
