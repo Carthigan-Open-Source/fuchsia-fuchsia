@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Macro and rule for importing a Bazel-built `fx_cc_shared_library()` via `cc_import()`."""
+"""Macro and rule for importing a Bazel-built `fx_cc_shared_library_only()` via `cc_import()`."""
 
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
@@ -224,7 +224,7 @@ _augment_cc_import = rule(
             providers = [CcInfo],
         ),
         "shared_library": attr.label(
-            doc = "The `fx_cc_shared_library()` target producing the `.so` file.",
+            doc = "The `fx_cc_shared_library_only()` target producing the `.so` file.",
             allow_single_file = True,
             mandatory = True,
             providers = [CcSharedLibraryInfo],
@@ -280,7 +280,7 @@ def _built_cc_shared_library_import_impl(
     )
 
 built_cc_shared_library_import = macro(
-    doc = """Imports an `fx_cc_shared_library()` built in the current build via `cc_import()` and augments its providers for C++ and Rust dependents in the current build.
+    doc = """Imports an `fx_cc_shared_library_only()` built in the current build via `cc_import()` and augments its providers for C++ and Rust dependents in the current build.
 
     `name` is the primary library target label referenced by other in-tree
     targets depending on the library in `deps` (or `link_deps`).

@@ -46,8 +46,14 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
 
 * [`private/built_cc_shared_library_import.bzl`](./private/built_cc_shared_library_import.bzl):
   Defines `built_cc_shared_library_import()`, a macro that imports a
-  Bazel-built `fx_cc_shared_library()` via `cc_import()` and augments its
+  Bazel-built `fx_cc_shared_library_only()` via `cc_import()` and augments its
   `CcInfo` and `DefaultInfo` providers using the underlying `fx_cc_library()`.
+* [`private/fx_cc_shared_library_only.bzl`](./private/fx_cc_shared_library_only.bzl):
+  Defines `fx_cc_shared_library_only()`, Fuchsia's wrapper macro for
+  `@rules_cc`'s `cc_shared_library()`.
+* [`private/shared_library_name.bzl`](./private/shared_library_name.bzl):
+  Defines `get_shared_library_name_and_soname()`, a helper for computing output
+  `.so` filenames and `DT_SONAME` values.
 
 ## Adding a New Wrapper Macro or Rule
 

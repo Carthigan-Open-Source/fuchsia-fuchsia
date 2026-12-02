@@ -7,7 +7,6 @@
 load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load(
     "//build/bazel/rules/cc:shared_library.bzl",
     "generate_companion_files_for_shared_library",
@@ -19,6 +18,10 @@ load("//build/bazel/rules/cc:zx_library_utils.bzl", "apply_common_zx_library_mod
 load(
     "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
     "built_cc_shared_library_import",
+)
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
+    "fx_cc_shared_library_only",
 )
 load(
     ":cc_verification.bzl",
@@ -199,7 +202,7 @@ def _idk_cc_prebuilt_library_impl(
 
     if prebuilt_library_type == "shared":
         # In-tree code should depend on the `built_cc_shared_library_import()`
-        # target, which exposes the exported `fx_cc_shared_library()`, rather
+        # target, which exposes the exported `fx_cc_shared_library_only()`, rather
         # than the `fx_cc_library()`, which will not be a shared library.
         # Give the `fx_cc_library()` a different name to make the base name
         # available for the imported library. `.inner_impl` is chosen to avoid
@@ -258,7 +261,7 @@ def _idk_cc_prebuilt_library_impl(
             user_link_flags.append("-Wl,--version-script=$(location %s)" % version_script)
             additional_linker_inputs.append(version_script)
 
-        fx_cc_shared_library(
+        fx_cc_shared_library_only(
             name = exported_target_name,
             shared_lib_name = shared_lib_name,
             deps = [":%s" % fx_cc_library_name],
@@ -271,7 +274,7 @@ def _idk_cc_prebuilt_library_impl(
             visibility = ["//build/bazel/bazel_idk/tests:__subpackages__"],
         )
 
-        # The `fx_cc_shared_library()` target and its `.so` file cannot be
+        # The `fx_cc_shared_library_only()` target and its `.so` file cannot be
         # referenced from targets that require a `CcInfo` provider and thus
         # cannot be used by in-tree targets. To support in-tree targets, import
         # the built shared library via `built_cc_shared_library_import()` using

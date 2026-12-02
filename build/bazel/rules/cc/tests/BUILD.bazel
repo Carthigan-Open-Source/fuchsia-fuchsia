@@ -7,11 +7,14 @@
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
 load(
     "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
     "built_cc_shared_library_import",
+)
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
+    "fx_cc_shared_library_only",
 )
 load(
     ":built_cc_shared_library_import_test.bzl",
@@ -21,12 +24,12 @@ load(":shared_library_test.bzl", "cc_link_stub_from_ifs_file_name_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "test_empty_shared_library",
     shared_lib_name = "libtest_empty_shared.so",
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "test_empty_deps_shared_library",
     shared_lib_name = "libtest_empty_deps_shared.so",
     deps = [],
@@ -160,7 +163,7 @@ fx_cc_library(
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "test_raw_cc_import_dep_shlib_export",
     testonly = True,
     shared_lib_name = "libtest_raw_cc_import_dep_shlib.so",

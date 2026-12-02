@@ -17,13 +17,13 @@ load(
 load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_binary_for_inherit_attrs = "cc_binary")
 load("@rules_cc//cc:defs.bzl", "cc_binary")
 load(
-    "//build/bazel/rules/cc:fx_cc_shared_library.bzl",
-    "get_shared_library_name_and_soname",
-)
-load(
     "//build/bazel/rules/cc:instrumentation.bzl",
     "CC_INSTRUMENTATION_ATTRS",
     "get_cc_instrumentation_features",
+)
+load(
+    "//build/bazel/rules/cc/private:shared_library_name.bzl",
+    "get_shared_library_name_and_soname",
 )
 
 def _fx_cc_binary_impl(

@@ -5,7 +5,10 @@
 """Implementation shared by `cc_driver()` and the deprecated legacy C++ driver macro."""
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
+    "fx_cc_shared_library_only",
+)
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load(":driver_binary.bzl", "driver_binary", "driver_binary_name")
 
@@ -50,7 +53,7 @@ def _cc_driver_common_impl(
         **kwargs
     )
 
-    fx_cc_shared_library(
+    fx_cc_shared_library_only(
         name = shlib_name,
         deps = [":" + impl_name],
         shared_lib_name = binary_name,
@@ -93,7 +96,7 @@ cc_driver_common = macro(
 
     Defines:
       * `{name}.impl`: an `alwayslink` `fx_cc_library()` with the driver sources and deps.
-      * `{name}.shlib`: the `fx_cc_shared_library()` linked with the driver
+      * `{name}.shlib`: the `fx_cc_shared_library_only()` linked with the driver
         version script, named `{output_name}.so`.
       * `{name}.packaged`: an `fx_packaged_binary()` that installs it in
         `driver/` along with its runtime shared libraries.

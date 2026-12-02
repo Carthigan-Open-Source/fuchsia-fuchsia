@@ -8,8 +8,11 @@ load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_
 load("//build/bazel/rules/build_flags/tests:verify_labels.bzl", "verify_build_flags_labels_test")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
+    "fx_cc_shared_library_only",
+)
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load(
     ":host_tests.bzl",
@@ -203,7 +206,7 @@ fx_cc_binary(
     transitive_features = ["pic"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "fx_cc_shared_library_default_soname_for_test",
     build_flags = [":flags_invalid_ldflags"],
     disable_build_flags = [
@@ -213,7 +216,7 @@ fx_cc_shared_library(
     deps = [":fx_cc_library_for_test"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "fx_cc_shared_library_for_test",
     build_flags = [
         ":flags_custom_soname",
@@ -226,7 +229,7 @@ fx_cc_shared_library(
     deps = [":fx_cc_library_for_test"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "fx_cc_shared_library_shared_lib_name_for_test",
     shared_lib_name = "libfx_cc_shared_library_custom_shared_lib_name.so",
     deps = [":fx_cc_library_for_test"],
@@ -614,7 +617,7 @@ extra_linker_flags(
     ],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "fx_cc_shared_library_with_link_deps",
     build_flags = [":flags_shlib_link_deps"],
     deps = [":shlib_link_deps_caller"],
@@ -651,7 +654,7 @@ extra_linker_flags(
     link_deps = [":shlib_unreferenced_alwayslink_dep"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "fx_cc_shared_library_with_duplicate_alwayslink_link_dep",
     build_flags = [":flags_shlib_duplicate_alwayslink"],
     deps = [
@@ -691,7 +694,7 @@ fx_cc_library(
     alwayslink = True,
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "shlib_dyn_base",
     deps = [
         ":shlib_dyn_base_backing_holder",
@@ -710,7 +713,7 @@ extra_linker_flags(
     link_deps = [":shlib_dyn_exported_dep"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "fx_cc_shared_library_with_direct_dyn_dedup",
     build_flags = [":flags_shlib_dyn_exported_link_deps"],
     dynamic_deps = [":shlib_dyn_base"],
@@ -729,7 +732,7 @@ fx_cc_library(
     local_defines = ["SHLIB_ROLE_DYN_MID"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "shlib_dyn_mid",
     dynamic_deps = [":shlib_dyn_base"],
     deps = [":shlib_dyn_mid_dep"],
@@ -741,7 +744,7 @@ fx_cc_library(
     local_defines = ["SHLIB_ROLE_DYN_TRANSITIVE_CALLER"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "fx_cc_shared_library_with_transitive_dyn_dedup",
     build_flags = [":flags_shlib_dyn_exported_link_deps"],
     dynamic_deps = [":shlib_dyn_mid"],
@@ -771,7 +774,7 @@ fx_cc_library(
     deps = [":shlib_hidden_runtime_dep"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "shlib_dyn_base_with_hidden_runtime",
     deps = [":shlib_hidden_runtime_user"],
 )
@@ -787,7 +790,7 @@ extra_linker_flags(
     link_deps = [":shlib_hidden_runtime_dep"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "fx_cc_shared_library_with_per_dso_hidden_runtime",
     build_flags = [":flags_shlib_hidden_runtime_link_deps"],
     dynamic_deps = [":shlib_dyn_base_with_hidden_runtime"],
@@ -809,7 +812,7 @@ fx_cc_library(
     local_defines = ["SHLIB_ROLE_EXEC_ISOLATION"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "fx_cc_shared_library_ignores_executable_link_deps",
     build_flags = [
         ":flags_shlib_link_deps",

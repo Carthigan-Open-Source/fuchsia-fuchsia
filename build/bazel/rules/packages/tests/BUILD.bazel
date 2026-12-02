@@ -11,8 +11,11 @@ load("@fuchsia_rules_common//packages:resources.bzl", "resource")
 load("@rules_cc//cc:defs.bzl", "cc_import")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
+    "fx_cc_shared_library_only",
+)
 load(
     "//build/bazel/rules/components:cml_shard.bzl",
     "cml_shard",
@@ -863,7 +866,7 @@ fx_cc_library(
     tags = ["manual"],
 )
 
-fx_cc_shared_library(
+fx_cc_shared_library_only(
     name = "example_rust_shared_lib_dep",
     tags = ["manual"],
     deps = [":example_rust_shared_lib_dep_impl"],

@@ -9,7 +9,10 @@ load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
+    "fx_cc_shared_library_only",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")
 
@@ -91,7 +94,7 @@ def staticlib_shared_link_deps_test_suite(name):
         deps = [":staticlib_with_shared_dep"],
     )
 
-    fx_cc_shared_library(
+    fx_cc_shared_library_only(
         name = "shlib_with_rust_staticlib",
         user_link_flags = ["-Wl,-z,defs"],
         deps = [":staticlib_cc_caller"],
