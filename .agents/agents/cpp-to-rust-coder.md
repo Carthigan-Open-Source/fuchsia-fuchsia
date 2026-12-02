@@ -79,6 +79,10 @@ When tasked with implementing or updating a port:
        std/Reference layout guarantees rather than size/align alone, covering all fields, `Drop`,
        and `Default` on `Send`/`Sync`, proving external `LazyInit::init` serialization, and backing
        safe validation helpers with release checks or `/// # Safety-usable invariant`).
+     - When retiring C++ FFI shims, convert two-step `&mut Self` initializers (and throwaway
+       `Self::new()` callers) and FFI-only `#[repr(C)]`/slice shims into idiomatic Rust
+       constructors returning `Result<Self, Status>` or `Option<Self>` by value (or `PinInit` /
+       `kalloc::Box` when `!Unpin` or stack-constrained).
      - Preserve write provenance on mutable raw pointers (`*mut T`) by deriving them from `&mut T`,
        `UnsafeCell::get()`, `addr_of_mut!`, or existing `*mut T` pointers rather than casting from
        shared references (`&T as *const T as *mut T`).

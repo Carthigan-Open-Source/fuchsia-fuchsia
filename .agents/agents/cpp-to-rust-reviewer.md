@@ -87,6 +87,9 @@ When tasked with reviewing a port:
      that safe validation helpers relied on for soundness document `/// # Safety-usable invariant`,
      and that all `unsafe` functions document complete `# Safety` contracts (including padding
      bytes on `&[u8]` views) with updated `// SAFETY:` proofs at every call site across the tree.
+   - When C++ FFI shims are retired, verify that two-step `&mut Self` initializers (and throwaway
+     `Self::new()` callers) and FFI-only `#[repr(C)]`/slice shims are converted to idiomatic Rust
+     constructors (or `PinInit` / `kalloc::Box` when `!Unpin` or stack-constrained).
 
 5. **Evaluate Against the Rubric**:
    - Verify every requirement in the **Zircon C++ to Rust Porting Rubric** below (Core Principles,
@@ -609,6 +612,16 @@ pin_init!(Self {
   construct an object, the C++ function should include `<kernel/ffi.h>` and take
   `ffi::Uninitialized<T>*` instead of raw `T*`. Initialize the object in C++ via
   `handle_out->Initialize(...)`.
+- **Retiring Transitional FFI Shims & Layouts**: When removing C++ FFI shims
+  (`rust_*` / `cpp_*`) once callers move to Rust, also retire FFI holdovers in
+  the Rust API and representation: convert two-step initializers (`let mut x =
+  T::new(); T::initialize(&mut x, ...)?`) and `&mut T` out-parameters into
+  constructors returning `Result<Self, Status>` or `Option<Self>` by value (or
+  `PinInit` / `kalloc::Box` constructors when `Self` is `!Unpin` or too large
+  for the kernel stack, removing throwaway `new()` / `Default` states unless
+  independently needed), and replace obsolete `#[repr(C)]` annotations, FFI
+  span/slice shims, raw backing pointers, and layout `zr::static_assert!` checks
+  with idiomatic owned Rust types.
 
 ### 3.14. RAII Deferred Cleanup (`zr::defer`)
 - **Translating `fit::defer`**: Translate C++ `fit::defer` /
@@ -908,10 +921,13 @@ Reviewers and Coders must audit code against this checklist:
 47.  [ ] **Copied and Narrating Comments**: No comment copied from a neighboring
      block onto different code, no "ported from" notes, and no comment that
      describes or compares against C++ deleted by the same change.
-48.  [ ] **C-Style Out-Parameters on Rust Methods**: Rust methods do not retain
-     C-style `&mut T` out-parameters paired with `bool` or `Status` returns when
-     returning `Option<T>` or `Result<T, Status>` by value is possible (any
-     out-pointer adaptation belongs only in `rust_*` FFI trampolines).
+48.  [ ] **C-Style Out-Parameters or Unretired FFI Holdovers**: Rust methods
+     return `Option<T>` or `Result<T, Status>` by value rather than taking `&mut
+     T` out-parameters (adapting out-pointers only in `rust_*` FFI trampolines),
+     and CLs retiring C++ FFI shims also convert two-step `&mut Self`
+     initializers (and throwaway `Self::new()` callers) and FFI-only
+     `#[repr(C)]`/slice shims to idiomatic Rust constructors (or `PinInit` /
+     `kalloc::Box` when `!Unpin` or stack-constrained).
 49.  [ ] **Unnecessary Control-Flow Divergence or Ad-Hoc Caller Checks**: Ported
      functions and syscalls preserve the C++ control flow (including translating
      `Guard::CallUnlocked` directly to `guard.as_mut().call_unlocked(...)`
