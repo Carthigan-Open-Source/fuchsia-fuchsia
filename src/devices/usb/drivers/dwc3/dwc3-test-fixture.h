@@ -207,6 +207,7 @@ class Dwc3TestHelper {
     }
   }
   static bool GetPowerOn(Dwc3& drv) { return drv.power_on_; }
+  static bool HasUncertainDma(const Dwc3& drv) { return drv.HasUncertainDma(); }
   static void HandleIrq(Dwc3& drv) { drv.HandleIrq(nullptr, nullptr, ZX_OK, nullptr); }
   static bool IsActive(Dwc3& drv) { return drv.is_active(); }
   static zx_status_t EpSetStall(Dwc3& drv, Dwc3::Endpoint& ep, bool stall) {
@@ -803,6 +804,7 @@ class Environment : public fdf_testing::Environment {
   const fdf_fake::FakeClock& clock_utmi() const { return clock_utmi_; }
   const fdf_fake::FakeClock& clock_bus_aggr() const { return clock_bus_aggr_; }
   fdf_fake::FakeReset& reset() { return reset_; }
+  fdf_fake::FakeVreg& vreg() { return vreg_; }
   const fdf_fake::FakeVreg& vreg() const { return vreg_; }
 
   void set_serve_platform_mocks(bool serve) { serve_platform_mocks_ = serve; }

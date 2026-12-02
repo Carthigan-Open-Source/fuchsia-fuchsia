@@ -820,7 +820,7 @@ void Dwc3::ReleaseResources() {
       // IOMMU, deliberately terminating the process will ensure that our
       // pinned pages are quarantined instead of being returned to the page
       // pool.
-      if (has_pinned_memory_) {
+      if (has_pinned_memory_ || HasUncertainDma()) {
         fdf::error(
             "Failed to place HW into reset during shutdown ({}), self-terminating in order "
             "to ensure quarantine",
@@ -828,6 +828,12 @@ void Dwc3::ReleaseResources() {
         ZX_ASSERT(false);
       }
     }
+  }
+  if (HasUncertainDma()) {
+    fdf::error(
+        "Endpoint DMA quiescence remains uncertain during shutdown, self-terminating in order "
+        "to ensure quarantine");
+    ZX_ASSERT(false);
   }
 
   // Now go ahead and release any buffers we may have pinned.
@@ -917,6 +923,17 @@ zx_status_t Dwc3::ResetHw() {
   while (DCTL::Get().ReadFrom(mmio).CSFTRST()) {
     if ((zx::clock::get_monotonic() - start) >= kHwResetTimeout) {
       metrics_.RecordEvent("Error: Hardware reset timed out!");
+      for (const UserEndpoint& uep : user_endpoints_) {
+        if (uep.server.has_value() && uep.server->HasDeferredUnpinVmos()) {
+          fdf::warn(
+              "Dwc3::ResetHw ep {}: hardware reset timed out; keeping {} bytes of deferred VMOs "
+              "pinned (bounded by {} bytes/ep) to prevent DMA use-after-unpin until the next "
+              "successful ResetHw() or PowerDownCore() (or BTI quarantine on "
+              "Stop()/ReleaseResources())",
+              uep.ep.ep_num, uep.server->GetTotalPinnedBytes(),
+              usb::EndpointServer::kMaxTotalPinnedBytes);
+        }
+      }
       return ZX_ERR_TIMED_OUT;
     }
   }
@@ -941,6 +958,10 @@ zx_status_t Dwc3::ResetHw() {
   for (UserEndpoint& uep : user_endpoints_) {
     uep.ep.stale_starts_to_end = 0;
     uep.ep.stale_cancels_to_ignore = 0;
+    uep.ep.dma_quiesce_uncertain = false;
+    if (uep.server.has_value()) {
+      uep.server->OnEndpointIdle();
+    }
   }
   CancelAllEndpointIdleCallbacks();
 
@@ -1258,7 +1279,8 @@ void Dwc3::Stop(fdf::StopCompleter completer) {
   // dropped, after which the PHY may remove clocks and power.
   if (mmio_.has_value() && power_on_) {
     QuiesceCore();
-    if (zx_status_t status = ResetHw(); status != ZX_OK && has_pinned_memory_) {
+    if (zx_status_t status = ResetHw();
+        status != ZX_OK && (has_pinned_memory_ || HasUncertainDma())) {
       fdf::error(
           "Failed to place HW into reset during stop ({}), self-terminating in order to ensure "
           "quarantine",
@@ -1271,6 +1293,12 @@ void Dwc3::Stop(fdf::StopCompleter completer) {
     platform_extension_->Stop();
   }
   PowerDownCore();
+  if (HasUncertainDma()) {
+    fdf::error(
+        "Endpoint DMA quiescence remains uncertain during stop, self-terminating in order to "
+        "ensure quarantine");
+    ZX_ASSERT(false);
+  }
 
   dwc3_root_ = {};
   phy_ = {};
@@ -1280,6 +1308,11 @@ void Dwc3::Stop(fdf::StopCompleter completer) {
   dci_bindings_.RemoveAll();
   policy_bindings_.RemoveAll();
   completer(zx::ok());
+}
+
+bool Dwc3::HasUncertainDma() const {
+  return std::ranges::any_of(user_endpoints_,
+                             [](const UserEndpoint& uep) { return uep.ep.dma_quiesce_uncertain; });
 }
 
 void Dwc3::QuiesceCore() {
@@ -1321,14 +1354,44 @@ void Dwc3::PowerDownCore() {
     connection_lease_.reset();
     return;
   }
+  bool core_powered_down = false;
+  bool suspend_failed = false;
   if (platform_extension_) {
     if (zx::result result = platform_extension_->Suspend(); result.is_error()) {
       fdf::error("platform_extension_->Suspend() failed: {}", result.status_string());
       metrics_.RecordPlatformExtensionError();
+      suspend_failed = true;
+    } else if (platform_extension_->PowersDownCoreOnDisconnect()) {
+      core_powered_down = true;
     }
   }
   power_on_ = false;
   peripheral_started_ = false;
+  // Clear dma_quiesce_uncertain only when platform_extension_->Suspend() succeeded and
+  // PowersDownCoreOnDisconnect() guarantees hardware power removal. If Suspend() failed or the
+  // core stays powered, retain deferred pinned VMOs (bounded by
+  // usb::EndpointServer::kMaxTotalPinnedBytes per endpoint) to prevent DMA use-after-unpin until
+  // the next successful ResetHw() or PowerDownCore() (or BTI quarantine on
+  // Stop()/ReleaseResources()).
+  for (UserEndpoint& uep : user_endpoints_) {
+    uep.ep.stale_starts_to_end = 0;
+    uep.ep.stale_cancels_to_ignore = 0;
+    if (core_powered_down) {
+      uep.ep.dma_quiesce_uncertain = false;
+    }
+    if (uep.server.has_value()) {
+      uep.server->OnEndpointIdle();
+      if (suspend_failed && uep.ep.dma_quiesce_uncertain && uep.server->HasDeferredUnpinVmos()) {
+        fdf::warn(
+            "Dwc3::PowerDownCore ep {}: platform_extension_->Suspend() failed; keeping {} bytes "
+            "of deferred VMOs pinned (bounded by {} bytes/ep) to prevent DMA use-after-unpin until "
+            "the next successful ResetHw() or PowerDownCore() (or BTI quarantine on "
+            "Stop()/ReleaseResources())",
+            uep.ep.ep_num, uep.server->GetTotalPinnedBytes(),
+            usb::EndpointServer::kMaxTotalPinnedBytes);
+      }
+    }
+  }
   metrics_.RecordEvent("Power Off / Suspend (PHY Suspended)");
   metrics_.RecordCorePowerDown();
   connection_lease_.reset();
@@ -1852,8 +1915,9 @@ void Dwc3::Ep0Reset() {
 }
 
 bool Dwc3::IsEndpointIdle(const UserEndpoint& uep) const {
-  return !is_active() || (uep.ep.transfer_state == Endpoint::TransferState::kIdle &&
-                          uep.ep.stale_starts_to_end == 0);
+  return !power_on_ || !controller_started_ ||
+         (uep.ep.transfer_state == Endpoint::TransferState::kIdle &&
+          uep.ep.stale_starts_to_end == 0);
 }
 
 void Dwc3::WaitForEndpointIdle(UserEndpoint& uep, fit::callback<void(bool)> callback) {
@@ -1890,12 +1954,17 @@ void Dwc3::WaitForAllUserEndpointsIdle(fit::callback<void(bool)> callback) {
 }
 
 void Dwc3::NotifyEndpointIdle(UserEndpoint& uep) {
-  if (!IsEndpointIdle(uep) || uep.on_idle_callbacks.empty()) {
+  if (!IsEndpointIdle(uep)) {
     return;
   }
-  auto callbacks = std::move(uep.on_idle_callbacks);
-  for (auto& cb : callbacks) {
-    cb(true);
+  if (uep.server.has_value()) {
+    uep.server->OnEndpointIdle();
+  }
+  if (!uep.on_idle_callbacks.empty()) {
+    auto callbacks = std::move(uep.on_idle_callbacks);
+    for (auto& cb : callbacks) {
+      cb(true);
+    }
   }
 }
 

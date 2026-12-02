@@ -197,6 +197,24 @@ class Dwc3 : public fdf::DriverBase2,
     std::optional<zx_status_t> pending_cancel_reason;
     std::vector<CancelAllCompleter::Async> cancel_completers;
     void FlushCancelCompleters(zx_status_t status);
+    bool CanUnpinDeferredVmos() const {
+      const bool no_active_dma =
+          dwc3_->IsEndpointIdle(*uep_) ||
+          (uep_->ep.transfer_state == Endpoint::TransferState::kActiveOngoing &&
+           uep_->ep.stale_starts_to_end == 0);
+      return no_active_dma && active_reqs.empty() && !uep_->ep.dma_quiesce_uncertain &&
+             uep_->ep.stale_cancels_to_ignore == 0;
+    }
+    void OnEndpointIdle() {
+      if (CanUnpinDeferredVmos()) {
+        UnpinDeferredVmos();
+      }
+    }
+
+   protected:
+    bool HasPendingRequests() const override {
+      return !CanUnpinDeferredVmos() || !queued_reqs.empty();
+    }
 
    private:
     // EndpointServer overrides
@@ -273,6 +291,16 @@ class Dwc3 : public fdf::DriverBase2,
     uint64_t command_failures{0};
     uint32_t stale_starts_to_end{0};
     uint32_t stale_cancels_to_ignore{0};
+    // Latched when hardware DMA quiescence on this endpoint cannot be confirmed (for example,
+    // CmdEpEndTransfer timed out, or StopEvents discarded unconsumed stale start/cancel
+    // completions before a core reset or power-down). While true, deferred VMO unpinning is
+    // withheld to prevent DMA use-after-unpin while hardware may still access those buffers.
+    // Retained buffers are bounded by usb::EndpointServer::kMaxTotalPinnedBytes (4 MiB per
+    // endpoint) and are released automatically on the next successful ResetHw() or
+    // PowerDownCore() that powers down the core (or via BTI quarantine on driver teardown).
+    // Intentionally excluded from IsEndpointIdle() so DisableEndpoint cannot deadlock during
+    // disconnect.
+    bool dma_quiesce_uncertain{false};
     size_t queued_trbs{0};
     uint8_t usb_endpoint_address{0};
 
@@ -553,8 +581,8 @@ class Dwc3 : public fdf::DriverBase2,
   // Returns false if the command was not issued, timed out or was rejected by the controller.
   bool CmdEpUpdateTransfer(const Endpoint& ep);
   // These methods are safe to call with the core powered down.
-  bool CmdEpEndTransfer(const Endpoint& ep, bool cmd_ioc = true);
-  bool CmdEpEndTransfer(const Endpoint& ep, uint32_t rsrc_id, bool cmd_ioc);
+  bool CmdEpEndTransfer(Endpoint& ep, bool cmd_ioc = true);
+  bool CmdEpEndTransfer(Endpoint& ep, uint32_t rsrc_id, bool cmd_ioc);
   void CmdEpSetStall(const Endpoint& ep);
   void CmdEpClearStall(const Endpoint& ep);
 
@@ -562,6 +590,7 @@ class Dwc3 : public fdf::DriverBase2,
   void StartPeripheralMode();
   void ResetConfiguration();
 
+  bool HasUncertainDma() const;
   void QuiesceCore();
   void PowerDownCore();
   // Reports the core state to the PHY over fuchsia.hardware.usb.phy/UsbPhy.ConnectStatusChanged.

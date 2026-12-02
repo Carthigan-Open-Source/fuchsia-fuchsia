@@ -444,11 +444,15 @@ void Dwc3::StopEvents() {
   }
   for (UserEndpoint& uep : user_endpoints_) {
     const bool had_stale = uep.ep.stale_starts_to_end > 0 || uep.ep.stale_cancels_to_ignore > 0;
+    if (had_stale) {
+      uep.ep.dma_quiesce_uncertain = true;
+    }
     uep.ep.stale_starts_to_end = 0;
     uep.ep.stale_cancels_to_ignore = 0;
     if (had_stale && !uep.ep.enabled) {
       EpEnable(uep.ep, false);
     }
+    NotifyEndpointIdle(uep);
   }
 }
 

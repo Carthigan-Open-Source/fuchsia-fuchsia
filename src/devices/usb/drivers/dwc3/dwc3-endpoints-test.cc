@@ -37,28 +37,44 @@ void AssertZlpChainedControlBits(const std::vector<dwc3_trb_t>& trbs, bool enque
 }  // namespace
 
 // Non-parameterized base fixture for DWC3 endpoint tests.
-class Dwc3EndpointsTestBase : public TestFixture<true> {
+template <typename Base>
+class Dwc3EndpointsTestFixture : public Base {
  public:
+  using Endpoint = typename Base::Endpoint;
+  using TransferState = typename Base::TransferState;
+  using UserEndpoint = typename Base::UserEndpoint;
+  using Base::dut_;
+  using Base::GetBti;
+  using Base::GetPlatformExtension;
+  using Base::GetUserEndpoint;
+  using Base::TriggerConnectionPlugIn;
+  using Base::TriggerEpTransferComplete;
+  using Base::TriggerEpTransferEnded;
+  using Base::TriggerEpTransferInProgress;
+  using Base::TriggerEpTransferNotReady;
+  using Base::TriggerEpTransferStarted;
+  using Base::UsbAddressToEpNum;
+  using Base::WaitForPhy;
+
   static constexpr uint32_t kResourceId = 12;
 
   void SetUp() override {
-    TestFixture::SetUp();
+    Base::SetUp();
     dut_.RunInEnvironmentTypeContext([&](Environment& env) {
       // Mock GHWPARAMS0 to return MDWIDTH = 2 (128-bit = 16 bytes).
       auto& ghwparams0 = env.reg_region()[GHWPARAMS0::Get().addr()];
-      ghwparams0.SetReadCallback([]() -> uint32_t {
+      ghwparams0.SetReadCallback([] -> uint32_t {
         return GHWPARAMS0::Get().FromValue(0).set_DWC_USB31_MDWIDTH(2).reg_value();
       });
       // Mock GRXFIFOSIZ for FIFO 0 to have depth 64 (1024 bytes).
       auto& grxfifosiz0 = env.reg_region()[GRXFIFOSIZ::Get(0).addr()];
       grxfifosiz0.SetReadCallback(
-          []() -> uint32_t { return GRXFIFOSIZ::Get(0).FromValue(0).set_RXFDEP(64).reg_value(); });
+          [] -> uint32_t { return GRXFIFOSIZ::Get(0).FromValue(0).set_RXFDEP(64).reg_value(); });
       // Mock GTXFIFOSIZ for FIFOs to have depth 64 (1024 bytes).
       for (unsigned i = 0; i < 16; i++) {
         auto& gtxfifosiz = env.reg_region()[GTXFIFOSIZ::Get(i).addr()];
-        gtxfifosiz.SetReadCallback([i]() -> uint32_t {
-          return GTXFIFOSIZ::Get(i).FromValue(0).set_TXFDEP(64).reg_value();
-        });
+        gtxfifosiz.SetReadCallback(
+            [i] -> uint32_t { return GTXFIFOSIZ::Get(i).FromValue(0).set_TXFDEP(64).reg_value(); });
       }
     });
 
@@ -70,7 +86,7 @@ class Dwc3EndpointsTestBase : public TestFixture<true> {
     ep_client_ = {};
     dci_ = {};
     client_loop_.Shutdown();
-    TestFixture::TearDown();
+    Base::TearDown();
   }
 
  protected:
@@ -78,7 +94,7 @@ class Dwc3EndpointsTestBase : public TestFixture<true> {
                          fdescriptor::UsbSpeed speed = fdescriptor::UsbSpeed::kSuper) {
     TriggerConnectionPlugIn(speed);
 
-    auto dci_service = dut_.Connect<fdci::UsbDciService::Device>();
+    auto dci_service = dut_.template Connect<fdci::UsbDciService::Device>();
     ASSERT_TRUE(dci_service.is_ok())
         << "Failed to connect to UsbDciService: " << dci_service.status_string();
     dci_.Bind(std::move(*dci_service));
@@ -188,24 +204,24 @@ class Dwc3EndpointsTestBase : public TestFixture<true> {
   }
 
   void WaitForState(uint8_t ep_num, TransferState expected_state) {
-    dut_.runtime().RunUntil([&]() {
-      return dut_.RunInDriverContext<bool>([&](Dwc3& drv) {
+    dut_.runtime().RunUntil([&] {
+      return dut_.template RunInDriverContext<bool>([&](Dwc3& drv) {
         return GetUserEndpoint(drv, ep_num).ep.transfer_state == expected_state;
       });
     });
   }
 
   void WaitForQueuedCount(uint8_t ep_num, size_t count) {
-    dut_.runtime().RunUntil([&]() {
-      return dut_.RunInDriverContext<bool>([&](Dwc3& drv) {
+    dut_.runtime().RunUntil([&] {
+      return dut_.template RunInDriverContext<bool>([&](Dwc3& drv) {
         return GetUserEndpoint(drv, ep_num).server->queued_reqs.size() == count;
       });
     });
   }
 
   void WaitForActiveCount(uint8_t ep_num, size_t count) {
-    dut_.runtime().RunUntil([&]() {
-      return dut_.RunInDriverContext<bool>([&](Dwc3& drv) {
+    dut_.runtime().RunUntil([&] {
+      return dut_.template RunInDriverContext<bool>([&](Dwc3& drv) {
         return GetUserEndpoint(drv, ep_num).server->active_reqs.size() == count;
       });
     });
@@ -214,8 +230,8 @@ class Dwc3EndpointsTestBase : public TestFixture<true> {
   // Waits for EpServer::OnUnbound() to have moved the endpoint into `expected_state` and released
   // the endpoint server's registered VMO table.
   void WaitForUnbound(uint8_t ep_num, TransferState expected_state) {
-    dut_.runtime().RunUntil([&]() {
-      return dut_.RunInDriverContext<bool>([&](Dwc3& drv) {
+    dut_.runtime().RunUntil([&] {
+      return dut_.template RunInDriverContext<bool>([&](Dwc3& drv) {
         auto& uep = GetUserEndpoint(drv, ep_num);
         return uep.ep.transfer_state == expected_state &&
                uep.server->GetRegisteredVmosInfo().empty();
@@ -239,7 +255,7 @@ class Dwc3EndpointsTestBase : public TestFixture<true> {
   static uint64_t UniqueVmoSize() { return 3ul * zx_system_get_page_size(); }
 
   bool IsVmoSizePinned(uint64_t size) {
-    return dut_.RunInDriverContext<bool>([&](Dwc3& drv) {
+    return dut_.template RunInDriverContext<bool>([&](Dwc3& drv) {
       zx::result pinned = fake_bti::GetPinnedVmo(GetBti(drv).borrow());
       ZX_ASSERT(pinned.is_ok());
       return std::ranges::any_of(
@@ -256,7 +272,7 @@ class Dwc3EndpointsTestBase : public TestFixture<true> {
     RegisterVmo(1, 4096);
     dut_.RunInDriverContext([&](Dwc3& drv) { Dwc3TestHelper::SetConnectionSpeed(drv, speed); });
 
-    auto dci_async_service = dut_.Connect<fdci::UsbDciService::Device>();
+    auto dci_async_service = dut_.template Connect<fdci::UsbDciService::Device>();
     ASSERT_OK(dci_async_service);
     out_async_dci.Bind(std::move(*dci_async_service), client_loop_.dispatcher());
   }
@@ -430,6 +446,8 @@ class Dwc3EndpointsTestBase : public TestFixture<true> {
   EventHandler event_handler_;
   fidl::SharedClient<fendpoint::Endpoint> ep_client_;
 };
+
+using Dwc3EndpointsTestBase = Dwc3EndpointsTestFixture<TestFixture<true>>;
 
 TEST_F(Dwc3EndpointsTestBase, UserEndpointGetInfoReportsBulkScatterGatherBeforeConfigure) {
   auto dci_service = dut_.Connect<fdci::UsbDciService::Device>();
@@ -4980,7 +4998,7 @@ TEST_P(Dwc3EndpointsTest, ConfigureEndpointWhileCancelingWaitsForTransferEnded) 
       .b_length = sizeof(fdescriptor::wire::UsbEndpointDescriptor),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = ep_address,
-      .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
+      .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
       .w_max_packet_size = 512,
       .b_interval = 0,
   };
@@ -7252,7 +7270,539 @@ TEST_F(Dwc3EndpointsTestBase, PendingStallAndCancelCallbacksAbortOnDisableOrBusR
 }
 
 namespace {
+
+TEST_P(Dwc3EndpointsTest, OnUnboundWhileCancelingDefersVmoUnpinUntilTransferEnded) {
+  const bool enqueue_many = GetParam();
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  const uint64_t vmo_size = UniqueVmoSize();
+  RegisterVmo(1, vmo_size);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+
+  // Close the client channel while a transfer is active. OnUnbound must initiate cancellation
+  // (kCanceling) and defer unpinning the registered VMO until DEPEVT_CMD_CMPLT arrives.
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kCanceling);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_EQ(uep.server->GetTotalPinnedBytes(), vmo_size);
+    EXPECT_TRUE(uep.server->GetRegisteredVmosInfo().empty());
+  });
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // An intervening USB bus reset while still kCanceling must NOT prematurely unpin the VMO.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::HandleResetEvent(drv);
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_EQ(uep.server->GetTotalPinnedBytes(), vmo_size);
+  });
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Delivering DEPEVT_CMD_CMPLT completes the cancellation and unpins the VMO.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerEpTransferEnded(drv, ep_num);
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_EQ(uep.server->GetTotalPinnedBytes(), 0u);
+    EXPECT_TRUE(uep.server->GetRegisteredVmosInfo().empty());
+  });
+  EXPECT_FALSE(IsVmoSizePinned(vmo_size));
+}
+
+TEST_P(Dwc3EndpointsTest, EndpointVmoQuotaValidationAndUnregisterWhileActiveDefersUnpin) {
+  const bool enqueue_many = GetParam();
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+
+  // Oversized VMO (> 4 MiB) is rejected without crashing.
+  {
+    fidl::Arena arena;
+    fendpoint::wire::VmoInfo oversized =
+        fendpoint::wire::VmoInfo::Builder(arena)
+            .id(1)
+            .size(usb::EndpointServer::kMaxRegisteredVmoSize + 4096)
+            .Build();
+    fidl::WireResult res = ep_client_.wire_sync()->RegisterVmos(
+        fidl::VectorView<fendpoint::wire::VmoInfo>::FromExternal(&oversized, 1));
+    ASSERT_OK(res.status());
+    EXPECT_TRUE(res->vmos.empty());
+  }
+
+  // RegisterVmos up to kMaxRegisteredVmos succeeds, and a subsequent 65th VMO is rejected.
+  {
+    fidl::Arena arena;
+    std::vector<fendpoint::wire::VmoInfo> infos;
+    infos.reserve(usb::EndpointServer::kMaxRegisteredVmos);
+    for (size_t i = 1; i <= usb::EndpointServer::kMaxRegisteredVmos; ++i) {
+      infos.push_back(fendpoint::wire::VmoInfo::Builder(arena).id(i).size(4096).Build());
+    }
+    fidl::WireResult res = ep_client_.wire_sync()->RegisterVmos(
+        fidl::VectorView<fendpoint::wire::VmoInfo>::FromExternal(infos.data(), infos.size()));
+    ASSERT_OK(res.status());
+    EXPECT_EQ(res->vmos.size(), usb::EndpointServer::kMaxRegisteredVmos);
+
+    fendpoint::wire::VmoInfo extra = fendpoint::wire::VmoInfo::Builder(arena)
+                                         .id(usb::EndpointServer::kMaxRegisteredVmos + 1)
+                                         .size(4096)
+                                         .Build();
+    fidl::WireResult extra_res = ep_client_.wire_sync()->RegisterVmos(
+        fidl::VectorView<fendpoint::wire::VmoInfo>::FromExternal(&extra, 1));
+    ASSERT_OK(extra_res.status());
+    EXPECT_TRUE(extra_res->vmos.empty());
+  }
+
+  // Start a transfer on VMO 1 and verify UnregisterVmos succeeds while deferring the BTI unpin
+  // until the endpoint returns to idle.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+
+  {
+    uint64_t id = 1;
+    fidl::WireResult unreg_res =
+        ep_client_.wire_sync()->UnregisterVmos(fidl::VectorView<uint64_t>::FromExternal(&id, 1));
+    ASSERT_OK(unreg_res.status());
+    EXPECT_TRUE(unreg_res->failed_vmo_ids.empty());
+    EXPECT_TRUE(unreg_res->errors.empty());
+  }
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_EQ(uep.server->GetTotalPinnedBytes(), usb::EndpointServer::kMaxRegisteredVmos * 4096u);
+    EXPECT_EQ(uep.server->GetRegisteredVmosInfo().size(),
+              usb::EndpointServer::kMaxRegisteredVmos - 1);
+  });
+
+  // Once the transfer completes and no active DMA remains (returning to kIdle for single-TRB mode
+  // or staying in kActiveOngoing with empty active_reqs for ongoing bulk mode), the deferred VMO is
+  // unpinned immediately.
+  if (enqueue_many) {
+    dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+    WaitForActiveCount(ep_num, 0);
+  } else {
+    dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferComplete(drv, ep_num); });
+    WaitForState(ep_num, TransferState::kIdle);
+  }
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state,
+              enqueue_many ? TransferState::kActiveOngoing : TransferState::kIdle);
+    EXPECT_TRUE(uep.server->active_reqs.empty());
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_EQ(uep.server->GetTotalPinnedBytes(),
+              (usb::EndpointServer::kMaxRegisteredVmos - 1) * 4096u);
+  });
+
+  // Unregistering another VMO while ongoing bulk mode has no active requests unpins immediately
+  // without deferring into quarantine.
+  {
+    uint64_t id = 2;
+    fidl::WireResult unreg_res =
+        ep_client_.wire_sync()->UnregisterVmos(fidl::VectorView<uint64_t>::FromExternal(&id, 1));
+    ASSERT_OK(unreg_res.status());
+    EXPECT_TRUE(unreg_res->failed_vmo_ids.empty());
+    EXPECT_TRUE(unreg_res->errors.empty());
+  }
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_EQ(uep.server->GetTotalPinnedBytes(),
+              (usb::EndpointServer::kMaxRegisteredVmos - 2) * 4096u);
+  });
+
+  {
+    uint64_t id = 1;
+    fidl::WireResult unreg_res =
+        ep_client_.wire_sync()->UnregisterVmos(fidl::VectorView<uint64_t>::FromExternal(&id, 1));
+    ASSERT_OK(unreg_res.status());
+    ASSERT_EQ(unreg_res->failed_vmo_ids.size(), 1u);
+    ASSERT_EQ(unreg_res->errors.size(), 1u);
+    EXPECT_EQ(unreg_res->failed_vmo_ids[0], 1u);
+    EXPECT_EQ(unreg_res->errors[0], ZX_ERR_NOT_FOUND);
+  }
+}
+
+class Dwc3DisconnectDeferredUnpinTest : public Dwc3EndpointsTestFixture<UnmanagedTestFixture> {
+ public:
+  void TearDown() override {
+    UnbindHarness();
+    Dwc3EndpointsTestFixture<UnmanagedTestFixture>::TearDown();
+  }
+
+ protected:
+  struct DisconnectHarness {
+    FakeUsbDciInterface fake_dci;
+    libsync::Completion set_connected_false_received;
+    std::optional<fidl::ServerBindingRef<fdci::UsbDciInterface>> binding;
+  };
+
+  void UnbindHarness() {
+    if (driver_started_ && harness_.binding.has_value()) {
+      dut_.RunInDriverContext([this](Dwc3&) { harness_.binding->Unbind(); });
+      dut_.runtime().RunUntilIdle();
+      harness_.binding.reset();
+    }
+  }
+
+  void StartDriver(bool bypass_platform_extension) {
+    zx::result start = dut_.StartDriverWithCustomStartArgs(
+        [bypass_platform_extension](fdf::DriverStartArgs& args) {
+          dwc3_config::Config cfg;
+          cfg.enable_suspend() = false;
+          cfg.bypass_platform_extension() = bypass_platform_extension;
+          args.config(cfg.ToVmo());
+        });
+    ASSERT_OK(start);
+    driver_started_ = true;
+    dut_.runtime().RunUntilIdle();
+    WaitForPhy();
+
+    dut_.RunInDriverContext([this, bypass_platform_extension](Dwc3& drv) {
+      PlatformExtension* ext = this->GetPlatformExtension(drv);
+      if (bypass_platform_extension) {
+        EXPECT_EQ(ext, nullptr);
+      } else {
+        ASSERT_NE(ext, nullptr);
+        EXPECT_TRUE(ext->PowersDownCoreOnDisconnect());
+      }
+    });
+  }
+
+  void StopDriver() {
+    UnbindHarness();
+    dci_ = {};
+    EXPECT_OK(dut_.StopDriver().status_value());
+    driver_started_ = false;
+  }
+
+  void SetupDeferredDisconnect(uint8_t ep_address, uint64_t vmo_size, bool start_active_transfer) {
+    harness_.fake_dci.SetDeferSetConnectedFalse(true);
+    harness_.fake_dci.SetSetConnectedCallback([this](bool connected) {
+      if (!connected) {
+        harness_.set_connected_false_received.Signal();
+      }
+    });
+    harness_.binding = BindDciInterface(&harness_.fake_dci);
+
+    auto dci_service = dut_.Connect<fdci::UsbDciService::Device>();
+    ASSERT_OK(dci_service.status_value());
+    dci_.Bind(std::move(*dci_service));
+    ASSERT_OK(dci_->StartController().status());
+
+    TriggerPhyConnection(true);
+    ASSERT_NO_FATAL_FAILURE(SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512));
+    ASSERT_NO_FATAL_FAILURE(RegisterVmo(1, vmo_size));
+    ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+    const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+    dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+    dut_.runtime().RunUntilIdle();
+    QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+    WaitForState(ep_num, TransferState::kStartingOngoing);
+    if (start_active_transfer) {
+      dut_.RunInDriverContext(
+          [&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+      WaitForState(ep_num, TransferState::kActiveOngoing);
+    }
+  }
+
+  void TriggerPhyConnection(bool connected) {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) { env.usb_phy().completion()->Reset(); });
+    dut_.RunInEnvironmentTypeContext(
+        [connected](Environment& env) { env.usb_phy().TriggerConnection(connected); });
+    if (connected) {
+      dut_.runtime().RunUntil([&] {
+        return dut_.RunInDriverContext<bool>(
+            [](Dwc3& drv) { return Dwc3TestHelper::GetPowerOn(drv); });
+      });
+      WaitForPhy();
+    }
+  }
+
+  void TriggerDisconnectAndWaitForDci() {
+    TriggerPhyConnection(false);
+    dut_.runtime().RunUntil([this] { return harness_.set_connected_false_received.signaled(); });
+    dut_.runtime().RunUntilIdle();
+    ASSERT_TRUE(harness_.fake_dci.has_deferred_set_connected());
+  }
+
+  void CompleteDeferredDisconnect() {
+    dut_.RunInDriverContext(
+        [this](Dwc3& drv) { harness_.fake_dci.CompleteDeferredSetConnected(ZX_OK); });
+    dut_.runtime().RunUntil([&] {
+      return dut_.RunInDriverContext<bool>(
+          [](Dwc3& drv) { return !Dwc3TestHelper::GetPowerOn(drv); });
+    });
+    WaitForPhy();
+  }
+
+  DisconnectHarness harness_;
+  bool driver_started_ = false;
+};
+
+TEST_F(Dwc3DisconnectDeferredUnpinTest,
+       QualcommDisconnectInterruptingCancelingKeepsVmoPinnedUntilPowerDownCore) {
+  StartDriver(/*bypass_platform_extension=*/false);
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  const uint64_t vmo_size = UniqueVmoSize();
+
+  ASSERT_NO_FATAL_FAILURE(
+      SetupDeferredDisconnect(ep_address, vmo_size, /*start_active_transfer=*/true));
+
+  // Close the client channel so the endpoint enters kCanceling with the VMO deferred.
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kCanceling);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Trigger physical disconnect while kCanceling is still waiting for DEPEVT_CMD_CMPLT.
+  ASSERT_NO_FATAL_FAILURE(TriggerDisconnectAndWaitForDci());
+
+  // Across SetConnected(false), the core stays powered and dma_quiesce_uncertain keeps the VMO
+  // pinned without blocking DisableEndpoint.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(Dwc3TestHelper::GetPowerOn(drv));
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
+    EXPECT_TRUE(uep.server->active_reqs.empty());
+    EXPECT_TRUE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  fidl::WireResult disable_res = dci_->DisableEndpoint(ep_address);
+  ASSERT_OK(disable_res.status());
+  EXPECT_TRUE(disable_res->is_ok());
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Completing SetConnected(false) runs PowerDownCore(), which powers off the core and unpins the
+  // deferred VMO.
+  CompleteDeferredDisconnect();
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_FALSE(IsVmoSizePinned(vmo_size));
+
+  StopDriver();
+}
+
+TEST_F(Dwc3DisconnectDeferredUnpinTest,
+       QualcommDisconnectInterruptingStartingKeepsVmoPinnedUntilPowerDownCore) {
+  StartDriver(/*bypass_platform_extension=*/false);
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  const uint64_t vmo_size = UniqueVmoSize();
+
+  ASSERT_NO_FATAL_FAILURE(
+      SetupDeferredDisconnect(ep_address, vmo_size, /*start_active_transfer=*/false));
+
+  // Unregister the VMO while DEPSTRTXFER is still in flight so the endpoint stays in
+  // kStartingOngoing with the VMO queued in deferred_unpin_vmos_.
+  {
+    uint64_t id = 1;
+    fidl::WireResult unreg_res =
+        ep_client_.wire_sync()->UnregisterVmos(fidl::VectorView<uint64_t>::FromExternal(&id, 1));
+    ASSERT_OK(unreg_res.status());
+    EXPECT_TRUE(unreg_res->failed_vmo_ids.empty());
+  }
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kStartingOngoing);
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+  });
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Trigger physical disconnect while kStartingOngoing has not yet reported DEPEVT_XFER_STARTED.
+  ASSERT_NO_FATAL_FAILURE(TriggerDisconnectAndWaitForDci());
+
+  // Across SetConnected(false), StopEvents() latched dma_quiesce_uncertain so the VMO remains
+  // pinned even if the client unbinds and calls DisableEndpoint.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(Dwc3TestHelper::GetPowerOn(drv));
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
+    EXPECT_TRUE(uep.server->active_reqs.empty());
+    EXPECT_TRUE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  ep_client_ = {};
+  fidl::WireResult disable_res = dci_->DisableEndpoint(ep_address);
+  ASSERT_OK(disable_res.status());
+  EXPECT_TRUE(disable_res->is_ok());
+  dut_.runtime().RunUntilIdle();
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Completing SetConnected(false) runs PowerDownCore() and unpins the deferred VMO.
+  CompleteDeferredDisconnect();
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_FALSE(IsVmoSizePinned(vmo_size));
+
+  StopDriver();
+}
+
+TEST_F(Dwc3DisconnectDeferredUnpinTest, QualcommDisconnectWithFailedSuspendKeepsVmoPinned) {
+  StartDriver(/*bypass_platform_extension=*/false);
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  const uint64_t vmo_size = UniqueVmoSize();
+
+  ASSERT_NO_FATAL_FAILURE(
+      SetupDeferredDisconnect(ep_address, vmo_size, /*start_active_transfer=*/true));
+
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kCanceling);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Fail regulator disable so platform_extension_->Suspend() fails inside PowerDownCore().
+  dut_.RunInEnvironmentTypeContext(
+      [](Environment& env) { env.vreg().set_disable_result(zx::error(ZX_ERR_IO)); });
+
+  ASSERT_NO_FATAL_FAILURE(TriggerDisconnectAndWaitForDci());
+  CompleteDeferredDisconnect();
+
+  // Because Suspend() failed, core power removal is unconfirmed and the deferred VMO must stay
+  // pinned with uncertain DMA latched.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_TRUE(Dwc3TestHelper::HasUncertainDma(drv));
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Recovering power on a subsequent connection allows Stop() to reset hardware, clear uncertain
+  // DMA, and unpin the deferred VMO cleanly.
+  dut_.RunInEnvironmentTypeContext(
+      [](Environment& env) { env.vreg().set_disable_result(zx::ok()); });
+  TriggerPhyConnection(true);
+  StopDriver();
+}
+
+TEST_F(Dwc3DisconnectDeferredUnpinTest, NonQualcommDisconnectUnpinsInResetHw) {
+  StartDriver(/*bypass_platform_extension=*/true);
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  const uint64_t vmo_size = UniqueVmoSize();
+
+  ASSERT_NO_FATAL_FAILURE(
+      SetupDeferredDisconnect(ep_address, vmo_size, /*start_active_transfer=*/true));
+
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kCanceling);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Trigger physical disconnect without a platform extension that powers down the core.
+  ASSERT_NO_FATAL_FAILURE(TriggerDisconnectAndWaitForDci());
+
+  // ResetHw() already ran synchronously before SetConnected(false) and before PowerDownCore(),
+  // clearing dma_quiesce_uncertain and unpinning the deferred VMO while power_on() is still true.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(Dwc3TestHelper::GetPowerOn(drv));
+    EXPECT_FALSE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_FALSE(Dwc3TestHelper::HasUncertainDma(drv));
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_FALSE(IsVmoSizePinned(vmo_size));
+
+  CompleteDeferredDisconnect();
+  StopDriver();
+}
+
+TEST_F(Dwc3DisconnectDeferredUnpinTest,
+       NonQualcommDisconnectResetTimeoutKeepsVmoPinnedUntilNextReset) {
+  StartDriver(/*bypass_platform_extension=*/true);
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  const uint64_t vmo_size = UniqueVmoSize();
+
+  ASSERT_NO_FATAL_FAILURE(
+      SetupDeferredDisconnect(ep_address, vmo_size, /*start_active_transfer=*/true));
+
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kCanceling);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Hold DCTL.CSFTRST set so ResetHw() times out during disconnect.
+  auto stall_csftrst = std::make_shared<std::atomic<bool>>(true);
+  dut_.RunInEnvironmentTypeContext([stall_csftrst](Environment& env) {
+    auto& dctl = env.reg_region()[DCTL::Get().addr()];
+    dctl.SetReadCallback([stall_csftrst] -> uint32_t {
+      return stall_csftrst->load(std::memory_order_acquire)
+                 ? DCTL::Get().FromValue(0).set_CSFTRST(1).reg_value()
+                 : 0u;
+    });
+  });
+
+  ASSERT_NO_FATAL_FAILURE(TriggerDisconnectAndWaitForDci());
+  CompleteDeferredDisconnect();
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_TRUE(Dwc3TestHelper::HasUncertainDma(drv));
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Once CSFTRST clears, the next connect runs ResetHw(), clearing uncertain DMA and unpinning.
+  stall_csftrst->store(false, std::memory_order_release);
+  TriggerPhyConnection(true);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_FALSE(Dwc3TestHelper::HasUncertainDma(drv));
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_FALSE(IsVmoSizePinned(vmo_size));
+
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    env.reg_region()[DCTL::Get().addr()].SetReadCallback([] -> uint32_t { return 0; });
+  });
+  StopDriver();
+}
+
 INSTANTIATE_TEST_SUITE_P(Dwc3EndpointsTestCases, Dwc3EndpointsTest, testing::Bool());
+
 }  // namespace
 
 }  // namespace dwc3

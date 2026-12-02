@@ -260,11 +260,11 @@ bool Dwc3::CmdEpUpdateTransfer(const Endpoint& ep) {
   return true;
 }
 
-bool Dwc3::CmdEpEndTransfer(const Endpoint& ep, bool cmd_ioc) {
+bool Dwc3::CmdEpEndTransfer(Endpoint& ep, bool cmd_ioc) {
   return CmdEpEndTransfer(ep, ep.rsrc_id, cmd_ioc);
 }
 
-bool Dwc3::CmdEpEndTransfer(const Endpoint& ep, uint32_t rsrc_id, bool cmd_ioc) {
+bool Dwc3::CmdEpEndTransfer(Endpoint& ep, uint32_t rsrc_id, bool cmd_ioc) {
   TRACE_DURATION("dwc3", "Dwc3::CmdEpEndTransfer", "ep_num", ep.ep_num);
   if (!power_on_) {
     return false;
@@ -296,6 +296,14 @@ bool Dwc3::CmdEpEndTransfer(const Endpoint& ep, uint32_t rsrc_id, bool cmd_ioc) 
       .WriteTo(mmio);
 
   const bool ok = WaitForCmdAct(__func__, ep_num);
+  if (!ok && !is_ep0_num(ep_num)) {
+    ep.dma_quiesce_uncertain = true;
+    fdf::warn(
+        "Dwc3::CmdEpEndTransfer ep {}: command timed out; retaining deferred pinned VMOs "
+        "(bounded by {} bytes/ep) to prevent DMA use-after-unpin until the next successful "
+        "ResetHw() or PowerDownCore() (or BTI quarantine on Stop()/ReleaseResources())",
+        ep_num, usb::EndpointServer::kMaxTotalPinnedBytes);
+  }
   if (!cmd_ioc) {
     // When CMDIOC is not set, no CommandComplete event will be generated; give the hardware time to
     // finish halting any in-flight DMA burst before software disables DALEPENA or unmaps memory.

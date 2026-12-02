@@ -546,6 +546,9 @@ void Dwc3::HandleEpTransferInProgressEvent(uint8_t ep_num) {
   UserEndpoint* const uep = get_user_endpoint(ep_num);
   ZX_ASSERT(uep != nullptr);
   UserEpCompleteTransfers(*uep);
+  if (uep->server.has_value()) {
+    uep->server->OnEndpointIdle();
+  }
   UserEpQueueNext(*uep);
 }
 
@@ -695,15 +698,18 @@ void Dwc3::HandleEpTransferStartedEvent(uint8_t ep_num, uint32_t rsrc_id) {
     case Endpoint::TransferState::kPendingCancel:
       // We've been requested to end the transfer.
       uep->ep.transfer_state = Endpoint::TransferState::kCanceling;
-      if (!CmdEpEndTransfer(uep->ep) && uep->server.has_value()) {
-        fdf::error(
-            "Dwc3::HandleEpTransferStartedEvent ep {}: CmdEpEndTransfer failed; returning {} active and {} queued requests",
-            ep_num, uep->server->active_reqs.size(), uep->server->queued_reqs.size());
-        // As in CancelAll(): the failed command owes no completion, so do not record a stale
-        // cancel for it.
+      if (!CmdEpEndTransfer(uep->ep)) {
+        if (uep->server.has_value()) {
+          fdf::error(
+              "Dwc3::HandleEpTransferStartedEvent ep {}: CmdEpEndTransfer failed; returning {} active and {} queued requests",
+              ep_num, uep->server->active_reqs.size(), uep->server->queued_reqs.size());
+          // As in CancelAll(): the failed command owes no completion, so do not record a stale
+          // cancel for it.
+          uep->ep.transfer_state = Endpoint::TransferState::kIdle;
+          uep->server->RemoveRequests(uep->server->pending_cancel_reason.value_or(ZX_ERR_CANCELED));
+          return;
+        }
         uep->ep.transfer_state = Endpoint::TransferState::kIdle;
-        uep->server->RemoveRequests(uep->server->pending_cancel_reason.value_or(ZX_ERR_CANCELED));
-        return;
       }
       break;
   }
@@ -725,8 +731,11 @@ void Dwc3::HandleEpTransferEndedEvent(uint8_t ep_num) {
     fdf::info(
         "Dwc3::HandleEpTransferEndedEvent ep {} ignoring expected stale cancel event (remaining={})",
         ep_num, uep->ep.stale_cancels_to_ignore);
-    if (uep->ep.stale_cancels_to_ignore == 0 && !uep->ep.enabled) {
-      EpEnable(uep->ep, false);
+    if (uep->ep.stale_cancels_to_ignore == 0) {
+      if (!uep->ep.enabled) {
+        EpEnable(uep->ep, false);
+      }
+      NotifyEndpointIdle(*uep);
     }
     return;
   }
