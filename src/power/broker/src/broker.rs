@@ -1109,22 +1109,18 @@ impl Broker {
         })
     }
 
-    /// Prepares to add a dependency by acquiring a provisional lease if needed.
-    /// Returns the Lease if a provisional lease was acquired.
+    /// Prepares to add a dependency by validating the candidate edge and acquiring a provisional
+    /// lease if needed. Returns the Lease if a provisional lease was acquired.
     pub fn prepare_add_dependency(
         &mut self,
         element_id: ElementID,
         dependency: &fpb::LevelDependency,
     ) -> Result<Option<Lease>, ModifyDependencyError> {
-        let (requires_element_id, requires_level) = self.lookup_dependency_requires(dependency)?;
+        let dep = self.resolve_dependency(element_id, dependency)?;
+        let dependent = self.catalog.topology.check_valid_dependency(&dep)?;
 
         let current_required = self.get_required_level(&element_id);
-        let dependent_level =
-            dependency.dependent_level.as_ref().ok_or(ModifyDependencyError::Invalid)?;
-        let dep_level_idx = self.get_level_index(element_id, dependent_level);
-
-        let need_provisional_lease =
-            dep_level_idx.map(|dep| current_required.satisfies(dep.clone())).unwrap_or(false);
+        let need_provisional_lease = current_required.satisfies(dependent.level);
 
         let provisional_lease = if need_provisional_lease {
             let lease_token = zx::Event::create();
@@ -1133,8 +1129,8 @@ impl Broker {
                 format!("{}_provisional_lease", self.lookup_name(element_id));
             let lease = self
                 .acquire_lease(
-                    requires_element_id.clone(),
-                    requires_level,
+                    dep.requires.element_id,
+                    dep.requires.level,
                     lease_koid,
                     &provisional_lease_name,
                 )
@@ -7917,12 +7913,11 @@ mod tests {
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
     }
 
-    // With A@ON ==> C@1 ==> B@ON ==> C@2 ==> D@ON and all elements at 0/OFF,
-    // acquire a lease on A@ON (so D is required at ON and C is at 0).
-    // When C@1 ==> B@ON is removed, A@ON ==> C@1 unblocks and C transitions to 1.
-    // The deactivating claim C@2 ==> D@ON should be dropped immediately because
-    // C's current level (0) and target level (1) are both below C@2, rather than being
-    // kept alive by C being in_transition.
+    // With A@ON ==> C@1 and A@ON ==> B@ON ==> C@2 ==> {D@ON, E@ON} and all elements at 0/OFF,
+    // acquire a lease on A@ON (so C transitions 0 -> 1 while C@2 stays blocked on E@ON and
+    // D is required at ON). When B@ON ==> C@2 is removed, the deactivating claim C@2 ==> D@ON
+    // should be dropped immediately because C's current level (0) and target level (1) are both
+    // below C@2, rather than being kept alive by C being in_transition.
     #[fuchsia::test]
     fn test_remove_dependency_drops_deactivating_claim_when_dependent_transition_below_level() {
         let inspect = fuchsia_inspect::Inspector::default();
@@ -7934,38 +7929,256 @@ mod tests {
             broker.add_element("C", 0, vec![0, 1, 2], vec![]).expect("add_element failed");
         let token_c = register_token(&mut broker, element_c);
         let (element_d, token_d) = add_binary_element(&mut broker, "D");
+        let (element_e, token_e) = add_binary_element(&mut broker, "E");
 
         // A@ON ==> C@1
         add_level_dependency(&mut broker, element_a, ON.level, &token_c, 1);
-        // C@1 ==> B@ON
-        add_level_dependency(&mut broker, element_c, 1, &token_b, ON.level);
+        // A@ON ==> B@ON
+        add_level_dependency(&mut broker, element_a, ON.level, &token_b, ON.level);
         // B@ON ==> C@2
         add_level_dependency(&mut broker, element_b, ON.level, &token_c, 2);
         // C@2 ==> D@ON
         add_level_dependency(&mut broker, element_c, 2, &token_d, ON.level);
+        // C@2 ==> E@ON (E stays OFF so B@ON ==> C@2 remains pending while C transitions 0 -> 1)
+        add_level_dependency(&mut broker, element_c, 2, &token_e, ON.level);
 
-        // Acquire lease on A@ON. All elements at 0/OFF.
-        // C@2 ==> D@ON activates, so D is required at ON and C is at 0.
+        // Acquire lease on A@ON. All elements start at 0/OFF.
+        // A@ON ==> C@1, C@2 ==> D@ON, and C@2 ==> E@ON activate, so C transitions 0 -> 1 and D/E
+        // are required at ON while B@ON ==> C@2 remains pending on E@ON.
         let lease = broker
             .acquire_lease(element_a, ON, zx::Koid::from_raw(1), "A_lease")
             .expect("acquire failed");
         broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_d), Some(ON));
-        assert_eq!(broker.get_required_level(&element_c), Some(ZERO));
+        assert_eq!(broker.get_required_level(&element_e), Some(ON));
+        assert_eq!(broker.get_required_level(&element_c), Some(ONE));
 
-        // Power up D to ON so D is satisfied and no longer in transition.
+        // Power up D to ON so D is satisfied and no longer in transition while C is still 0 -> 1.
         broker.update_current_level(element_d, ON);
+        broker.catalog.assert_claims_consistent();
+        assert_eq!(broker.in_transition.get(&element_c), Some(&ONE));
+        assert_eq!(broker.get_current_level(&element_c), Some(ZERO));
+        assert_eq!(broker.get_required_level(&element_b), Some(OFF));
 
-        // Remove C@1 ==> B@ON.
-        // A@ON ==> C@1 unblocks and activates, transitioning C from 0 to 1.
-        // C@2 ==> D@ON becomes deactivating. Because C is only transitioning to 1 (< 2),
-        // C@2 ==> D@ON must be dropped immediately, D drops to OFF, and deactivating is empty.
-        remove_level_dependency(&mut broker, element_c, 1, &token_b, ON.level)
+        // Remove B@ON ==> C@2 while C is in_transition (current 0, target 1).
+        // C@2 ==> D@ON and C@2 ==> E@ON become deactivating. Because C is only transitioning to
+        // 1 (< 2), both claims must be dropped immediately, deactivating is empty, D drops to OFF
+        // immediately, and E (still in_transition to ON) lowers to OFF once it reports ON.
+        remove_level_dependency(&mut broker, element_b, ON.level, &token_c, 2)
             .expect("remove_dependency failed");
         broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_c), Some(ONE));
         assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
         assert_eq!(broker.get_required_level(&element_d), Some(OFF));
+        assert_eq!(broker.get_required_level(&element_e), Some(ON));
+        broker.update_current_level(element_e, ON);
+        broker.catalog.assert_claims_consistent();
+        assert_eq!(broker.get_required_level(&element_e), Some(OFF));
+    }
+
+    #[fuchsia::test]
+    fn test_prepare_and_add_dependency_reject_cycles() {
+        let inspect = fuchsia_inspect::Inspector::default();
+        let mut broker = Broker::new(inspect.root().create_child("test"));
+
+        let element_a =
+            broker.add_element("A", 0, vec![0, 1, 2], vec![]).expect("add_element A failed");
+        let token_a = register_token(&mut broker, element_a);
+        let element_b =
+            broker.add_element("B", 0, vec![0, 1, 2], vec![]).expect("add_element B failed");
+        let token_b = register_token(&mut broker, element_b);
+        let element_c =
+            broker.add_element("C", 0, vec![0, 1, 2], vec![]).expect("add_element C failed");
+        let token_c = register_token(&mut broker, element_c);
+
+        // A@2 ==> B@2 ==> C@2 (`A@1` has no direct or inherited outgoing dependencies).
+        add_level_dependency(&mut broker, element_a, 2, &token_b, 2);
+        add_level_dependency(&mut broker, element_b, 2, &token_c, 2);
+
+        // Lease A@2 while all elements remain at 0. C's required level is 2 (which satisfies both
+        // level 1 and level 2) while A is at 0, so `need_provisional_lease` would be true for both
+        // `dependent_level == 1` and `dependent_level == 2` if validation did not run first.
+        let lease_a = broker
+            .acquire_lease(element_a, TWO, zx::Koid::from_raw(1), "lease_a")
+            .expect("acquire lease_a failed");
+        broker.catalog.assert_claims_consistent();
+        assert_eq!(broker.get_required_level(&element_c), Some(TWO));
+        assert_eq!(broker.catalog.leases.len(), 1);
+
+        let assert_rejected_without_provisional_lease =
+            |broker: &mut Broker,
+             dependent: ElementID,
+             dependent_level: u8,
+             requires: &fpb::DependencyToken,
+             requires_level: u8| {
+                let invalid = level_dependency(dependent_level, requires, requires_level);
+                assert!(matches!(
+                    broker.prepare_add_dependency(dependent, &invalid),
+                    Err(ModifyDependencyError::Invalid)
+                ));
+                assert_eq!(broker.catalog.leases.len(), 1);
+                assert!(matches!(
+                    broker.add_dependency(dependent, invalid, &mut EagerInspectWriter),
+                    Err(ModifyDependencyError::Invalid)
+                ));
+                broker.catalog.assert_claims_consistent();
+            };
+
+        // A self-loop on C (required at 2 while at 0) and closing the 3-element cycle C ==> A
+        // (both level cycle `C@2 ==> A@2` and non-level element cycle `C@1 ==> A@1`) must fail in
+        // `prepare_add_dependency` without creating a provisional lease, and in `add_dependency`.
+        assert_rejected_without_provisional_lease(&mut broker, element_c, 2, &token_c, 1);
+        assert_rejected_without_provisional_lease(&mut broker, element_c, 2, &token_a, 2);
+        assert_rejected_without_provisional_lease(&mut broker, element_c, 1, &token_a, 1);
+
+        // Advance C to 2 so B's required level becomes 2 (`need_provisional_lease == true` on B@1
+        // and B@2).
+        broker.update_current_level(element_c, TWO);
+        broker.catalog.assert_claims_consistent();
+        assert_eq!(broker.get_required_level(&element_b), Some(TWO));
+
+        // Closing the 2-element cycle B ==> A must also fail without creating a provisional lease,
+        // both for a level cycle (`B@2 ==> A@2`) and for a non-level element cycle (`B@1 ==> A@1`).
+        assert_rejected_without_provisional_lease(&mut broker, element_b, 2, &token_a, 2);
+        assert_rejected_without_provisional_lease(&mut broker, element_b, 1, &token_a, 1);
+
+        // Existing lease still powers up and tears down cleanly.
+        broker.update_current_level(element_b, TWO);
+        broker.update_current_level(element_a, TWO);
+        broker.catalog.assert_claims_consistent();
+        assert_eq!(broker.get_lease_status(lease_a.id), Some(LeaseStatus::Satisfied));
+
+        broker.drop_lease(lease_a.id).expect("drop_lease failed");
+        broker.update_current_level(element_a, ZERO);
+        broker.update_current_level(element_b, ZERO);
+        broker.update_current_level(element_c, ZERO);
+        broker.catalog.assert_claims_consistent();
+        assert_lease_cleaned_up(&broker.catalog, lease_a.id);
+    }
+
+    #[fuchsia::test]
+    fn test_prepare_and_add_dependency_accept_reversed_edge_after_removal() {
+        let inspect = fuchsia_inspect::Inspector::default();
+        let mut broker = Broker::new(inspect.root().create_child("test"));
+
+        let (element_a, token_a) = add_binary_element(&mut broker, "A");
+        let (element_b, token_b) = add_binary_element(&mut broker, "B");
+
+        add_level_dependency(&mut broker, element_a, ON.level, &token_b, ON.level);
+
+        let b_to_a = level_dependency(ON.level, &token_a, ON.level);
+        assert!(matches!(
+            broker.prepare_add_dependency(element_b, &b_to_a),
+            Err(ModifyDependencyError::Invalid)
+        ));
+
+        // Removing `A@ON ==> B@ON` breaks the `A ==> B` path so `B@ON ==> A@ON` becomes valid.
+        remove_level_dependency(&mut broker, element_a, ON.level, &token_b, ON.level)
+            .expect("remove A@ON ==> B@ON failed");
+        broker.catalog.assert_claims_consistent();
+        assert_eq!(broker.prepare_add_dependency(element_b, &b_to_a).expect("prepare B->A"), None);
+        broker
+            .add_dependency(element_b, b_to_a, &mut EagerInspectWriter)
+            .expect("add_dependency B@ON ==> A@ON after removal failed");
+        broker.catalog.assert_claims_consistent();
+
+        let lease_b = broker
+            .acquire_lease(element_b, ON, zx::Koid::from_raw(1), "lease_b")
+            .expect("acquire lease_b failed");
+        broker.catalog.assert_claims_consistent();
+        broker.update_current_level(element_a, ON);
+        broker.update_current_level(element_b, ON);
+        broker.catalog.assert_claims_consistent();
+        assert_eq!(broker.get_lease_status(lease_b.id), Some(LeaseStatus::Satisfied));
+
+        broker.drop_lease(lease_b.id).expect("drop_lease lease_b failed");
+        broker.update_current_level(element_b, OFF);
+        broker.update_current_level(element_a, OFF);
+        broker.catalog.assert_claims_consistent();
+        assert_lease_cleaned_up(&broker.catalog, lease_b.id);
+    }
+
+    #[fuchsia::test]
+    fn test_concurrent_prepare_and_add_dependency_cycle_race_rejects_second_edge() {
+        let inspect = fuchsia_inspect::Inspector::default();
+        let mut broker = Broker::new(inspect.root().create_child("test"));
+
+        let (element_a, token_a) = add_binary_element(&mut broker, "A");
+        let (element_b, token_b) = add_binary_element(&mut broker, "B");
+
+        // Lease both A and B at ON while both stay at current level OFF, so two concurrent
+        // `AddDependency` requests (`A@ON ==> B@ON` and `B@ON ==> A@ON`) both pass
+        // `prepare_add_dependency` and acquire provisional leases before either commits an edge.
+        let lease_a = broker
+            .acquire_lease(element_a, ON, zx::Koid::from_raw(1), "lease_a")
+            .expect("acquire lease_a failed");
+        let lease_b = broker
+            .acquire_lease(element_b, ON, zx::Koid::from_raw(2), "lease_b")
+            .expect("acquire lease_b failed");
+        broker.catalog.assert_claims_consistent();
+
+        let a_to_b = level_dependency(ON.level, &token_b, ON.level);
+        let b_to_a = level_dependency(ON.level, &token_a, ON.level);
+
+        let provisional_a = broker
+            .prepare_add_dependency(element_a, &a_to_b)
+            .expect("prepare A->B failed")
+            .expect("expected provisional lease on B@ON");
+        let provisional_b = broker
+            .prepare_add_dependency(element_b, &b_to_a)
+            .expect("prepare B->A failed")
+            .expect("expected provisional lease on A@ON");
+        broker.catalog.assert_claims_consistent();
+        assert_eq!(broker.catalog.leases.len(), 4);
+
+        // Satisfy B first so A's provisional lease completes and commits `A@ON ==> B@ON`.
+        broker.update_current_level(element_b, ON);
+        broker.catalog.assert_claims_consistent();
+        assert_eq!(broker.get_lease_status(provisional_a.id), Some(LeaseStatus::Satisfied));
+        broker
+            .add_dependency(element_a, a_to_b, &mut EagerInspectWriter)
+            .expect("add_dependency A@ON ==> B@ON failed");
+        broker.catalog.assert_claims_consistent();
+        broker.drop_lease(provisional_a.id).expect("drop provisional_a failed");
+        broker.catalog.assert_claims_consistent();
+        assert_lease_cleaned_up(&broker.catalog, provisional_a.id);
+
+        // Satisfy A; when B's `AddDependency` resumes and calls `add_dependency`, re-validation
+        // must reject `B@ON ==> A@ON` with `Invalid`.
+        broker.update_current_level(element_a, ON);
+        broker.catalog.assert_claims_consistent();
+        assert_eq!(broker.get_lease_status(provisional_b.id), Some(LeaseStatus::Satisfied));
+        assert!(matches!(
+            broker.add_dependency(element_b, b_to_a, &mut EagerInspectWriter),
+            Err(ModifyDependencyError::Invalid)
+        ));
+        let a_on = ElementLevel { element_id: element_a, level: ON };
+        let b_on = ElementLevel { element_id: element_b, level: ON };
+        assert!(broker.catalog.topology.contains_dependency(&Dependency {
+            dependent: Some(a_on.clone()),
+            requires: b_on.clone(),
+        }));
+        assert!(
+            !broker
+                .catalog
+                .topology
+                .contains_dependency(&Dependency { dependent: Some(b_on), requires: a_on })
+        );
+        broker.catalog.assert_claims_consistent();
+        broker.drop_lease(provisional_b.id).expect("drop provisional_b failed");
+        broker.catalog.assert_claims_consistent();
+        assert_lease_cleaned_up(&broker.catalog, provisional_b.id);
+
+        assert_eq!(broker.get_lease_status(lease_a.id), Some(LeaseStatus::Satisfied));
+        assert_eq!(broker.get_lease_status(lease_b.id), Some(LeaseStatus::Satisfied));
+
+        broker.drop_lease(lease_a.id).expect("drop lease_a failed");
+        broker.drop_lease(lease_b.id).expect("drop lease_b failed");
+        broker.update_current_level(element_a, OFF);
+        broker.update_current_level(element_b, OFF);
+        broker.catalog.assert_claims_consistent();
+        assert_lease_cleaned_up(&broker.catalog, lease_a.id);
+        assert_lease_cleaned_up(&broker.catalog, lease_b.id);
     }
 
     // In update_leases_for_added_dependency, ensure filter_out_redundant_dependencies evaluates

@@ -529,9 +529,50 @@ impl Topology {
         self.dependencies.retain(|key, _| key.element_id != removed_element_id);
     }
 
-    /// Checks that a dependency is valid. Returns the dependency's `dependent` level, or
-    /// ModifyDependencyError if the dependency is not valid.
-    fn check_valid_dependency<'a>(
+    /// Returns true if `target` is reachable from `start` along existing element dependencies
+    /// (`start ==> ... ==> target`). Assumes the existing element dependency graph is acyclic.
+    fn has_element_path(&self, start: ElementID, target: ElementID) -> bool {
+        if start == target {
+            return true;
+        }
+        // A non-trivial path `start ==> ... ==> target` requires `target` to have at least one
+        // incoming dependency and `start` to have at least one outgoing dependency.
+        if !self.deps_by_required_element.get(&target).is_some_and(|deps| !deps.is_empty())
+            || !self.deps_by_dependent_element.get(&start).is_some_and(|deps| !deps.is_empty())
+        {
+            return false;
+        }
+        // Because the existing element graph is acyclic, if `target ==> start` already exists at
+        // any level, `start` cannot reach `target`.
+        if self
+            .deps_by_dependent_element
+            .get(&target)
+            .is_some_and(|deps| deps.iter().any(|dep| dep.requires.element_id == start))
+        {
+            return false;
+        }
+
+        let mut visited = FxHashSet::default();
+        visited.insert(start);
+        let mut to_visit = vec![start];
+        while let Some(current) = to_visit.pop() {
+            for dep in self.dependencies_for_dependent_element(current) {
+                let next = dep.requires.element_id;
+                if next == target {
+                    return true;
+                }
+                if visited.insert(next) {
+                    to_visit.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    /// Checks that `dep` references existing elements and valid levels, does not originate from
+    /// the unsatisfiable element, and does not introduce a self-loop or multi-element cycle in the
+    /// element dependency graph. Returns the dependency's `dependent` level on success.
+    pub(crate) fn check_valid_dependency<'a>(
         &self,
         dep: &'a Dependency,
     ) -> Result<&'a ElementLevel, ModifyDependencyError> {
@@ -554,6 +595,14 @@ impl Topology {
             return Err(ModifyDependencyError::Invalid);
         }
         if self.unsatisfiable_element_id == dependent.element_id {
+            return Err(ModifyDependencyError::Invalid);
+        }
+        if self.has_element_path(dep.requires.element_id, dependent.element_id) {
+            log::debug!(
+                "check_valid_dependency: {} is already reachable from {}; rejecting cycle",
+                dependent.element_id,
+                dep.requires.element_id,
+            );
             return Err(ModifyDependencyError::Invalid);
         }
         Ok(dependent)
@@ -1704,5 +1753,105 @@ mod tests {
             sorted_deps(t.all_dependencies_for_required_element(a, &root_deps_by_required_element)),
             [root_a1]
         );
+    }
+
+    #[fuchsia::test]
+    fn test_add_dependency_rejects_cycles() {
+        let inspect = fuchsia_inspect::Inspector::default();
+        let mut t = Topology::new(inspect.root(), 0);
+
+        let z = t.add_element_with_inspect("Z", vec![0, 1, 2], 0, 0).expect("add_element Z failed");
+        let a = t.add_element_with_inspect("A", vec![0, 1, 2], 0, 0).expect("add_element A failed");
+        let b = t.add_element_with_inspect("B", vec![0, 1, 2], 0, 0).expect("add_element B failed");
+        let c = t.add_element_with_inspect("C", vec![0, 1, 2], 0, 0).expect("add_element C failed");
+        let d = t.add_element_with_inspect("D", vec![0, 1, 2], 0, 0).expect("add_element D failed");
+        let e = t.add_element_with_inspect("E", vec![0, 1, 2], 0, 0).expect("add_element E failed");
+
+        let edge =
+            |dependent_element, dependent_level, required_element, required_level| Dependency {
+                dependent: Some(ElementLevel {
+                    element_id: dependent_element,
+                    level: dependent_level,
+                }),
+                requires: ElementLevel { element_id: required_element, level: required_level },
+            };
+
+        // Multiple same-direction edges and diamond DAGs (Z -> A -> B -> {C, E} -> D) are valid.
+        // Adding Z -> A and B -> {C, E} -> D before A@1 -> B@1 ensures A@1 -> B@1 traverses B's
+        // multi-level diamond and returns false at the end of the DFS, while A@2 -> B@2 then
+        // adds a second edge between an already-connected pair without shortcutting path lengths.
+        let z1_a1 = edge(z, ONE, a, ONE);
+        let b1_c1 = edge(b, ONE, c, ONE);
+        let b2_c2 = edge(b, TWO, c, TWO);
+        let b1_e1 = edge(b, ONE, e, ONE);
+        let c1_d1 = edge(c, ONE, d, ONE);
+        let c2_d2 = edge(c, TWO, d, TWO);
+        let e1_d1 = edge(e, ONE, d, ONE);
+        let a1_b1 = edge(a, ONE, b, ONE);
+        let a2_b2 = edge(a, TWO, b, TWO);
+        let z2_a2 = edge(z, TWO, a, TWO);
+        for (label, valid) in [
+            ("Z@1 -> A@1", &z1_a1),
+            ("B@1 -> C@1", &b1_c1),
+            ("B@2 -> C@2", &b2_c2),
+            ("B@1 -> E@1", &b1_e1),
+            ("C@1 -> D@1", &c1_d1),
+            ("C@2 -> D@2", &c2_d2),
+            ("E@1 -> D@1", &e1_d1),
+            ("A@1 -> B@1", &a1_b1),
+            ("A@2 -> B@2", &a2_b2),
+            ("Z@2 -> A@2", &z2_a2),
+        ] {
+            t.add_dependency(
+                valid,
+                OnRequiredElementRemoval::MakeUnsatisfiable,
+                &mut EagerInspectWriter,
+            )
+            .unwrap_or_else(|err| panic!("valid DAG dependency {label} failed: {err:?}"));
+        }
+
+        // 2-, 3-, 4-, and 5-element cycles (1, 2, 3, and 4 hops, same or distinct levels) must be
+        // rejected.
+        for (label, cycle) in [
+            ("B@1 -> A@1", edge(b, ONE, a, ONE)),
+            ("B@2 -> A@1", edge(b, TWO, a, ONE)),
+            ("C@1 -> A@1", edge(c, ONE, a, ONE)),
+            ("C@2 -> A@1", edge(c, TWO, a, ONE)),
+            ("D@1 -> A@1", edge(d, ONE, a, ONE)),
+            ("D@1 -> Z@1", edge(d, ONE, z, ONE)),
+        ] {
+            let res = t.add_dependency(
+                &cycle,
+                OnRequiredElementRemoval::MakeUnsatisfiable,
+                &mut EagerInspectWriter,
+            );
+            assert!(
+                matches!(res, Err(ModifyDependencyError::Invalid)),
+                "expected cycle {label} to fail with Invalid, got {res:?}",
+            );
+            assert!(!t.contains_dependency(&cycle), "cycle {label} must not be stored");
+        }
+
+        // Removing A@1 -> B@1 still leaves A@2 -> B@2, so B -> A remains a cycle.
+        t.remove_dependency(&a1_b1).expect("remove a1_b1 failed");
+        assert!(matches!(
+            t.add_dependency(
+                &edge(b, ONE, a, ONE),
+                OnRequiredElementRemoval::MakeUnsatisfiable,
+                &mut EagerInspectWriter,
+            ),
+            Err(ModifyDependencyError::Invalid)
+        ));
+
+        // Once the remaining A -> B edge is removed, B -> A no longer forms a cycle and succeeds.
+        t.remove_dependency(&a2_b2).expect("remove a2_b2 failed");
+        let b1_a1 = edge(b, ONE, a, ONE);
+        t.add_dependency(
+            &b1_a1,
+            OnRequiredElementRemoval::MakeUnsatisfiable,
+            &mut EagerInspectWriter,
+        )
+        .expect("b1_a1 should succeed once A no longer depends on B");
+        assert!(t.contains_dependency(&b1_a1));
     }
 }
