@@ -3,114 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/rust/rustc_binary.gni")
-import("//build/rust/rustc_test.gni")
 import("//src/power/power-manager/node_config/node_config.gni")
-
-power_manager_deps = [
-  ":power-manager-config-lib",
-  ":power_manager_metrics_rustlib",
-  "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
-  "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
-  "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_rust",
-  "//sdk/fidl/fuchsia.hardware.trippoint:fuchsia.hardware.trippoint_rust",
-  "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
-  "//sdk/fidl/fuchsia.power.clientlevel:fuchsia.power.clientlevel_rust",
-  "//sdk/fidl/fuchsia.power.manager.debug:fuchsia.power.manager.debug_rust",
-  "//sdk/fidl/fuchsia.power.powercap:fuchsia.power.powercap_rust",
-  "//sdk/fidl/fuchsia.power.profile:fuchsia.power.profile_rust",
-  "//sdk/fidl/fuchsia.power.systemmode:fuchsia.power.systemmode_rust",
-  "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_rust",
-  "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
-  "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_rust",
-  "//sdk/fidl/fuchsia.ui.activity:fuchsia.ui.activity_rust",
-  "//sdk/lib/power/state_recorder/rust",
-  "//sdk/rust/zx",
-  "//src/lib/async-utils",
-  "//src/lib/cobalt/rust/builders",
-  "//src/lib/diagnostics/inspect/contrib/rust",
-  "//src/lib/diagnostics/inspect/runtime/rust",
-  "//src/lib/diagnostics/inspect/rust",
-  "//src/lib/fake-clock/named-timer",
-  "//src/lib/fidl/rust/fidl",
-  "//src/lib/fidl/rust/fidl-contrib",
-  "//src/lib/fuchsia",
-  "//src/lib/fuchsia-async",
-  "//src/lib/fuchsia-component",
-  "//src/lib/fuchsia-fs",
-  "//src/lib/fuchsia-runtime",
-  "//src/lib/fuchsia-sync",
-  "//src/lib/trace/rust:trace",
-  "//src/lib/trace/rust:trace-provider",
-  "//src/power/power-manager/system_power_mode_config/parser",
-  "//src/power/power-manager/thermal_config/parser",
-  "//third_party/rust_crates:anyhow",
-  "//third_party/rust_crates:async-lock",
-  "//third_party/rust_crates:async-trait",
-  "//third_party/rust_crates:futures",
-  "//third_party/rust_crates:libm",
-  "//third_party/rust_crates:log",
-  "//third_party/rust_crates:num-traits",
-  "//third_party/rust_crates:serde",
-  "//third_party/rust_crates:serde_derive",
-  "//third_party/rust_crates:serde_json",
-  "//third_party/rust_crates:serde_json5",
-  "//third_party/rust_crates:thiserror",
-]
-
-power_manager_sources = [
-  "//src/power/common/lib/common_utils.rs",
-  "//src/power/common/lib/types.rs",
-  "src/activity_handler.rs",
-  "src/crash_report_handler.rs",
-  "src/debug_service.rs",
-  "src/error.rs",
-  "src/input_settings_handler.rs",
-  "src/main.rs",
-  "src/message.rs",
-  "src/node.rs",
-  "src/platform_metrics.rs",
-  "src/power_manager.rs",
-  "src/powercap_controller.rs",
-  "src/system_power_mode_handler.rs",
-  "src/system_profile_handler.rs",
-  "src/system_shutdown_handler.rs",
-  "src/temperature_handler.rs",
-  "src/test/mock_node.rs",
-  "src/test/mod.rs",
-  "src/thermal_load_driver.rs",
-  "src/thermal_policy.rs",
-  "src/thermal_sensor_manager.rs",
-  "src/thermal_shutdown.rs",
-  "src/thermal_state_handler.rs",
-  "src/timer.rs",
-  "src/utils.rs",
-]
-
-# Kept in GN because it packages with node_config data resources.
-rustc_test("bin_test") {
-  edition = "2024"
-  output_name = "power_manager_bin_test"
-  source_root = "src/main.rs"
-  configs += [ "//build/config/rust:bootfs" ]
-  deps = power_manager_deps + [
-           "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
-           "//third_party/rust_crates:assert_matches",
-         ]
-  sources = power_manager_sources
-}
-
-# Kept in GN because it depends on //src/lib/fake-clock/lib which is not yet in
-# Bazel.
-rustc_binary("bin_with_fake_time") {
-  testonly = true
-  name = "power_manager_fake_time"
-  edition = "2024"
-  configs += [ "//build/config/rust:bootfs" ]
-  deps = power_manager_deps
-  sources = power_manager_sources
-  non_rust_deps = [ "//src/lib/fake-clock/lib" ]
-}
 
 group("power-manager") {
   testonly = true
@@ -165,6 +58,7 @@ node_config("vim3_devicetree") {
   output = "vim3_devicetree_node_config.json5"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/power/power-manager:astro, //src/power/power-manager:base, //src/power/power-manager:nelson, //src/power/power-manager:sherlock migrate
 fuchsia_unittest_package("power-manager-tests") {
   manifest = "meta/power_manager_bin_test.cml"
   test_specs = {
@@ -309,4 +203,186 @@ rustc_binary("bin") {
 fuchsia_component("component") {
   cm_label = ":manifest"
   deps = [ ":bin" ]
+}
+if (is_fuchsia) {
+  rustc_test("bin_test") {
+    sources = [
+      "//src/power/common/lib/common_utils.rs",
+      "//src/power/common/lib/types.rs",
+      "src/activity_handler.rs",
+      "src/crash_report_handler.rs",
+      "src/debug_service.rs",
+      "src/error.rs",
+      "src/input_settings_handler.rs",
+      "src/main.rs",
+      "src/message.rs",
+      "src/node.rs",
+      "src/platform_metrics.rs",
+      "src/power_manager.rs",
+      "src/powercap_controller.rs",
+      "src/system_power_mode_handler.rs",
+      "src/system_profile_handler.rs",
+      "src/system_shutdown_handler.rs",
+      "src/temperature_handler.rs",
+      "src/test/mock_node.rs",
+      "src/test/mod.rs",
+      "src/thermal_load_driver.rs",
+      "src/thermal_policy.rs",
+      "src/thermal_sensor_manager.rs",
+      "src/thermal_shutdown.rs",
+      "src/thermal_state_handler.rs",
+      "src/timer.rs",
+      "src/utils.rs",
+    ]
+    configs += [ "//build/config/rust:bootfs" ]
+    output_name = "power_manager_bin_test"
+    source_root = "src/main.rs"
+    edition = "2024"
+    proc_macro_deps = [
+      "//third_party/rust_crates:async-trait",
+      "//third_party/rust_crates:serde_derive",
+    ]
+    deps = [
+      ":power-manager-config-lib",
+      ":power_manager_metrics_rustlib",
+      "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+      "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+      "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_rust",
+      "//sdk/fidl/fuchsia.hardware.trippoint:fuchsia.hardware.trippoint_rust",
+      "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+      "//sdk/fidl/fuchsia.power.clientlevel:fuchsia.power.clientlevel_rust",
+      "//sdk/fidl/fuchsia.power.manager.debug:fuchsia.power.manager.debug_rust",
+      "//sdk/fidl/fuchsia.power.powercap:fuchsia.power.powercap_rust",
+      "//sdk/fidl/fuchsia.power.profile:fuchsia.power.profile_rust",
+      "//sdk/fidl/fuchsia.power.systemmode:fuchsia.power.systemmode_rust",
+      "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_rust",
+      "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+      "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_rust",
+      "//sdk/fidl/fuchsia.ui.activity:fuchsia.ui.activity_rust",
+      "//sdk/lib/power/state_recorder/rust",
+      "//sdk/rust/zx",
+      "//src/lib/async-utils",
+      "//src/lib/cobalt/rust/builders",
+      "//src/lib/diagnostics/inspect/contrib/rust",
+      "//src/lib/diagnostics/inspect/runtime/rust",
+      "//src/lib/diagnostics/inspect/rust",
+      "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+      "//src/lib/fake-clock/named-timer",
+      "//src/lib/fidl/rust/fidl",
+      "//src/lib/fidl/rust/fidl-contrib",
+      "//src/lib/fuchsia",
+      "//src/lib/fuchsia-async",
+      "//src/lib/fuchsia-component",
+      "//src/lib/fuchsia-fs",
+      "//src/lib/fuchsia-runtime",
+      "//src/lib/fuchsia-sync",
+      "//src/lib/trace/rust:trace",
+      "//src/lib/trace/rust:trace-provider",
+      "//src/power/power-manager/system_power_mode_config/parser",
+      "//src/power/power-manager/thermal_config/parser",
+      "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:assert_matches",
+      "//third_party/rust_crates:async-lock",
+      "//third_party/rust_crates:futures",
+      "//third_party/rust_crates:libm",
+      "//third_party/rust_crates:log",
+      "//third_party/rust_crates:num-traits",
+      "//third_party/rust_crates:serde",
+      "//third_party/rust_crates:serde_json",
+      "//third_party/rust_crates:serde_json5",
+      "//third_party/rust_crates:thiserror",
+    ]
+  }
+}
+
+rustc_binary("bin_with_fake_time") {
+  testonly = true
+  sources = [
+    "//src/power/common/lib/common_utils.rs",
+    "//src/power/common/lib/types.rs",
+    "src/activity_handler.rs",
+    "src/crash_report_handler.rs",
+    "src/debug_service.rs",
+    "src/error.rs",
+    "src/input_settings_handler.rs",
+    "src/main.rs",
+    "src/message.rs",
+    "src/node.rs",
+    "src/platform_metrics.rs",
+    "src/power_manager.rs",
+    "src/powercap_controller.rs",
+    "src/system_power_mode_handler.rs",
+    "src/system_profile_handler.rs",
+    "src/system_shutdown_handler.rs",
+    "src/temperature_handler.rs",
+    "src/test/mock_node.rs",
+    "src/test/mod.rs",
+    "src/thermal_load_driver.rs",
+    "src/thermal_policy.rs",
+    "src/thermal_sensor_manager.rs",
+    "src/thermal_shutdown.rs",
+    "src/thermal_state_handler.rs",
+    "src/timer.rs",
+    "src/utils.rs",
+  ]
+  output_name = "power_manager_fake_time"
+  configs += [ "//build/config/rust:bootfs" ]
+  non_rust_deps = [ "//src/lib/fake-clock/lib" ]
+  edition = "2024"
+  proc_macro_deps = [
+    "//third_party/rust_crates:async-trait",
+    "//third_party/rust_crates:serde_derive",
+  ]
+  visibility = [
+    ":*",
+    "//src/power/power-manager/integration/lib:*",
+  ]
+  deps = [
+    ":power-manager-config-lib",
+    ":power_manager_metrics_rustlib",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+    "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+    "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_rust",
+    "//sdk/fidl/fuchsia.hardware.trippoint:fuchsia.hardware.trippoint_rust",
+    "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+    "//sdk/fidl/fuchsia.power.clientlevel:fuchsia.power.clientlevel_rust",
+    "//sdk/fidl/fuchsia.power.manager.debug:fuchsia.power.manager.debug_rust",
+    "//sdk/fidl/fuchsia.power.powercap:fuchsia.power.powercap_rust",
+    "//sdk/fidl/fuchsia.power.profile:fuchsia.power.profile_rust",
+    "//sdk/fidl/fuchsia.power.systemmode:fuchsia.power.systemmode_rust",
+    "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_rust",
+    "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+    "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_rust",
+    "//sdk/fidl/fuchsia.ui.activity:fuchsia.ui.activity_rust",
+    "//sdk/lib/power/state_recorder/rust",
+    "//sdk/rust/zx",
+    "//src/lib/async-utils",
+    "//src/lib/cobalt/rust/builders",
+    "//src/lib/diagnostics/inspect/contrib/rust",
+    "//src/lib/diagnostics/inspect/runtime/rust",
+    "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/fake-clock/named-timer",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fidl/rust/fidl-contrib",
+    "//src/lib/fuchsia",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-fs",
+    "//src/lib/fuchsia-runtime",
+    "//src/lib/fuchsia-sync",
+    "//src/lib/trace/rust:trace",
+    "//src/lib/trace/rust:trace-provider",
+    "//src/power/power-manager/system_power_mode_config/parser",
+    "//src/power/power-manager/thermal_config/parser",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:async-lock",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:libm",
+    "//third_party/rust_crates:log",
+    "//third_party/rust_crates:num-traits",
+    "//third_party/rust_crates:serde",
+    "//third_party/rust_crates:serde_json",
+    "//third_party/rust_crates:serde_json5",
+    "//third_party/rust_crates:thiserror",
+  ]
 }
