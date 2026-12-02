@@ -4940,14 +4940,6 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.media/UsageGainReporter.RegisterListener",
-        "strictness": "strict",
-        "ordinal": "8534611296111437487",
-        "direction": "one_way",
-        "request": "fuchsia.media/UsageGainReporterRegisterListenerRequest"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.media/UsageGainReporter.RegisterListener2",
         "strictness": "flexible",
         "ordinal": "8505767098636788380",
@@ -4984,37 +4976,6 @@
         "resourceness": "resource"
     },
     {
-        "kind": "struct/member",
-        "name": "fuchsia.media/UsageGainReporterRegisterListenerRequest.device_unique_id",
-        "ordinal": "1",
-        "type": "string:36"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/UsageGainReporterRegisterListenerRequest.usage",
-        "ordinal": "2",
-        "type": "fuchsia.media/Usage"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/UsageGainReporterRegisterListenerRequest.usage_gain_listener",
-        "ordinal": "3",
-        "type": "client_end:fuchsia.media/UsageGainListener"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/UsageGainReporterRegisterListenerRequest",
-        "resourceness": "resource"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.media/UsageReporter.Watch",
-        "strictness": "strict",
-        "ordinal": "8547391950682442073",
-        "direction": "one_way",
-        "request": "fuchsia.media/UsageReporterWatchRequest"
-    },
-    {
         "kind": "protocol/member",
         "name": "fuchsia.media/UsageReporter.Watch2",
         "strictness": "flexible",
@@ -5043,23 +5004,6 @@
     {
         "kind": "struct",
         "name": "fuchsia.media/UsageReporterWatch2Request",
-        "resourceness": "resource"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/UsageReporterWatchRequest.usage",
-        "ordinal": "1",
-        "type": "fuchsia.media/Usage"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/UsageReporterWatchRequest.usage_watcher",
-        "ordinal": "2",
-        "type": "client_end:fuchsia.media/UsageWatcher"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/UsageReporterWatchRequest",
         "resourceness": "resource"
     },
     {
@@ -5099,20 +5043,6 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.media/UsageWatcher.OnStateChanged",
-        "strictness": "strict",
-        "ordinal": "6599282359473567173",
-        "direction": "two_way",
-        "request": "fuchsia.media/UsageWatcherOnStateChangedRequest"
-    },
-    {
-        "kind": "protocol",
-        "name": "fuchsia.media/UsageWatcher",
-        "openness": "closed",
-        "transport": "channel"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.media/UsageWatcher2.OnStateChanged",
         "strictness": "strict",
         "ordinal": "910600734293304532",
@@ -5140,22 +5070,6 @@
     {
         "kind": "struct",
         "name": "fuchsia.media/UsageWatcher2OnStateChangedRequest"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/UsageWatcherOnStateChangedRequest.state",
-        "ordinal": "2",
-        "type": "fuchsia.media/UsageState"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/UsageWatcherOnStateChangedRequest.usage",
-        "ordinal": "1",
-        "type": "fuchsia.media/Usage"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/UsageWatcherOnStateChangedRequest"
     },
     {
         "kind": "const",
