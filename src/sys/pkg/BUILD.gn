@@ -42,11 +42,6 @@ bazel_test_suite("bazel_tests") {
 
     # Host tests, run by :bazel_host_tests instead.
     "//src/sys/pkg/lib/fuchsia-repo/...",
-
-    # TODO(https://fxbug.dev/585649932): No test suite ran these before
-    # tests were found from patterns. Run them, or tag them "manual"
-    # if they can't run.
-    "//src/sys/pkg/testing/fake-omaha-client/...",
   ]
 }
 

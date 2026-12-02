@@ -368,11 +368,6 @@ bazel_test_suite("bazel_hermetic_tests") {
     "//src/sys/component_manager/tests/security_policy/create_raw_processes/...",
     "//src/sys/component_manager/tests/security_policy/main_process_critical/...",
     "//src/sys/component_manager/tests/structured_config/capabilities/same_cml/...",
-
-    # TODO(https://fxbug.dev/585649932): No test suite ran these before
-    # tests were found from patterns. Run them, or tag them "manual"
-    # if they can't run.
-    "//src/sys/component_manager/tests/introspector:use-introspector-disallowed-test",
   ]
 }
 
