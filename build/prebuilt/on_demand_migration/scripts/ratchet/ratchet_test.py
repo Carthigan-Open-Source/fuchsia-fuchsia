@@ -98,23 +98,67 @@ class RatchetTest(unittest.TestCase):
                 messages_by_path["src/foo/BUILD.gn"],
             )
             self.assertIn(
+                "vendor repository",
+                messages_by_path["src/foo/BUILD.gn"],
+            )
+            self.assertIn(
+                "//build/prebuilt/docs/users/build_targets.md",
+                messages_by_path["src/foo/BUILD.gn"],
+            )
+            self.assertIn(
                 "cipd_prebuilt_file()",
                 messages_by_path["src/foo/BUILD.bazel"],
+            )
+            self.assertIn(
+                "//build/bazel/rules:cipd_prebuilt.bzl",
+                messages_by_path["src/foo/BUILD.bazel"],
+            )
+            self.assertIn(
+                "//build/prebuilt/docs/users/build_targets.md",
+                messages_by_path["src/foo/BUILD.bazel"],
+            )
+            self.assertIn(
+                "fx_script_host_tool",
+                messages_by_path["tools/devshell/foo"],
             )
             self.assertIn(
                 "#### PREBUILTS=",
                 messages_by_path["tools/devshell/foo"],
             )
             self.assertIn(
-                "devshell scripts",
+                "get_prebuilts_from_metadata",
+                messages_by_path["tools/devshell/foo"],
+            )
+            self.assertIn(
+                "//build/prebuilt/docs/users/scripts_and_tools.md",
+                messages_by_path["tools/devshell/foo"],
+            )
+            self.assertIn(
+                "fx_script_host_tool",
                 messages_by_path["scripts/helper.sh"],
             )
             self.assertIn(
-                "build/tool arguments",
+                "//build/prebuilt/docs/users/scripts_and_tools.md",
+                messages_by_path["scripts/helper.sh"],
+            )
+            self.assertIn(
+                "CLI arguments",
+                messages_by_path["scripts/foo.py"],
+            )
+            self.assertIn(
+                "//build/prebuilt/docs/users/scripts_and_tools.md",
                 messages_by_path["scripts/foo.py"],
             )
             self.assertIn(
                 "include_dirs",
+                messages_by_path["src/foo/driver.cc"],
+            )
+            self.assertIn(
+                "rustc_env",
+                messages_by_path["src/foo/driver.cc"],
+            )
+            self.assertIn(
+                "//build/prebuilt/docs/users/build_targets.md",
                 messages_by_path["src/foo/driver.cc"],
             )
 

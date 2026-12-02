@@ -248,7 +248,11 @@ LANGUAGE_FAMILIES: Sequence[LanguageFamily] = (
         matches_path=lambda path: path.endswith(".gn") or path.endswith(".gni"),
         find_matches=_find_gn_prebuilts,
         remediation_suffix=(
-            "Use `cipd_prebuilt()` from //build/prebuilt/cipd_prebuilt.gni instead."
+            "Depend on a centralized `cipd_prebuilt()` target under "
+            "//build/prebuilt/ (or the corresponding vendor repository for "
+            "private prebuilts; from //build/prebuilt/cipd_prebuilt.gni) and "
+            "consume `${cipd_prebuilt_root}/prebuilt/...` instead. See "
+            "//build/prebuilt/docs/users/build_targets.md."
         ),
     ),
     LanguageFamily(
@@ -258,8 +262,11 @@ LANGUAGE_FAMILIES: Sequence[LanguageFamily] = (
         ),
         find_matches=_find_bazel_prebuilts,
         remediation_suffix=(
-            "Use `cipd_prebuilt_file()` or `cipd_prebuilt_directory()` "
-            "from //build/bazel/rules/cipd_prebuilt.bzl instead."
+            "Depend on a centralized `cipd_prebuilt_file()` or "
+            "`cipd_prebuilt_directory()` target under //build/prebuilt/ (or "
+            "the corresponding vendor repository for private prebuilts; from "
+            "//build/bazel/rules:cipd_prebuilt.bzl) instead. See "
+            "//build/prebuilt/docs/users/build_targets.md."
         ),
     ),
     LanguageFamily(
@@ -267,7 +274,15 @@ LANGUAGE_FAMILIES: Sequence[LanguageFamily] = (
         matches_path=_is_devshell_path,
         find_matches=_find_shell_prebuilts,
         remediation_suffix=(
-            "Declare `#### PREBUILTS=` or `#### EXECUTABLE=` metadata headers instead."
+            "For new fx commands, package with `fx_script_host_tool` / "
+            "`fx_host_tool` and declare `runtime_tools` from "
+            "//build/prebuilt/ (or the corresponding vendor repository for "
+            "private prebuilts); for existing legacy devshell scripts, migrate "
+            "to `fx_script_host_tool` or declare `#### PREBUILTS=` and resolve "
+            "paths via `get_prebuilts_from_metadata` without `${PREBUILT_*}` "
+            "or `prebuilt/...` references in the body (`#### EXECUTABLE=` "
+            "applies only to legacy `.fx` metadata wrappers). See "
+            "//build/prebuilt/docs/users/scripts_and_tools.md."
         ),
     ),
     LanguageFamily(
@@ -275,8 +290,10 @@ LANGUAGE_FAMILIES: Sequence[LanguageFamily] = (
         matches_path=_is_shell_path,
         find_matches=_find_shell_prebuilts,
         remediation_suffix=(
-            "Pass prebuilt paths via build/tool arguments or declare `#### PREBUILTS=` "
-            "metadata headers in devshell scripts instead."
+            "Pass prebuilt paths via CLI arguments from GN/Bazel, or package "
+            "fx scripts with `fx_script_host_tool(runtime_tools = [...])` (or "
+            "`#### PREBUILTS=` headers for existing legacy devshell scripts) "
+            "instead. See //build/prebuilt/docs/users/scripts_and_tools.md."
         ),
     ),
     LanguageFamily(
@@ -284,8 +301,11 @@ LANGUAGE_FAMILIES: Sequence[LanguageFamily] = (
         matches_path=_is_hash_comment_path,
         find_matches=_find_hash_comment_prebuilts,
         remediation_suffix=(
-            "Declare the dependency via `cipd_prebuilt*()` in GN/Bazel and pass prebuilt "
-            "paths via build/tool arguments instead."
+            "Depend on a centralized `cipd_prebuilt*()` target under "
+            "//build/prebuilt/ (or the corresponding vendor repository for "
+            "private prebuilts) and pass prebuilt paths via CLI arguments or "
+            "`fx_script_host_tool(runtime_tools = [...])` instead. See "
+            "//build/prebuilt/docs/users/scripts_and_tools.md."
         ),
     ),
     LanguageFamily(
@@ -293,8 +313,12 @@ LANGUAGE_FAMILIES: Sequence[LanguageFamily] = (
         matches_path=_is_c_family_path,
         find_matches=_find_c_family_prebuilts,
         remediation_suffix=(
-            "Declare the dependency via `cipd_prebuilt*()` in GN/Bazel and pass staged "
-            "paths via `include_dirs`, `rustenv`, or CLI flags instead."
+            "Depend on a centralized `cipd_prebuilt*()` target under "
+            "//build/prebuilt/ (or the corresponding vendor repository for "
+            "private prebuilts) and pass staged paths via GN "
+            "`include_dirs`/`rustenv`, Bazel `hdrs`/`includes` or "
+            "`rustc_env` with `compile_data`/`data`, or CLI flags instead. "
+            "See //build/prebuilt/docs/users/build_targets.md."
         ),
     ),
 )
