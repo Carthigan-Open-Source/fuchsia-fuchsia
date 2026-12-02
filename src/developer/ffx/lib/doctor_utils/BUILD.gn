@@ -60,6 +60,7 @@ if (is_host) {
     ]
     deps = [
       "//third_party/rust_crates:chrono",
+      "//third_party/rust_crates:libc",
       "//third_party/rust_crates:log",
       "//third_party/rust_crates:schemars",
       "//third_party/rust_crates:serde",
@@ -79,6 +80,7 @@ if (is_host) {
     edition = "2024"
     deps = [
              "//third_party/rust_crates:chrono",
+             "//third_party/rust_crates:libc",
              "//third_party/rust_crates:log",
              "//third_party/rust_crates:schemars",
              "//third_party/rust_crates:serde",

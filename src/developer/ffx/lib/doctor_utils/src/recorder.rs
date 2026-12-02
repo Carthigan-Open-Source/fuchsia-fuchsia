@@ -4,8 +4,10 @@
 
 use chrono::prelude::*;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Seek, SeekFrom, Write, copy};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write, copy};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions as FileOptions, ZipWriter};
@@ -35,18 +37,26 @@ impl DoctorRecorder {
         source: &PathBuf,
         zip: &mut ZipWriter<File>,
     ) -> Result<(), crate::DoctorUtilsError> {
-        let mut f = File::open(source)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // Paths may have been swapped since they were collected: never follow
+        // a symlink, and only archive regular files.
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW);
+        let mut f = options.open(source)?;
+        let meta = f.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file").into());
+        }
         let source_name = source.file_name().unwrap().to_string_lossy();
         zip.start_file(
             source_name,
             FileOptions::default().compression_method(CompressionMethod::Stored),
         )?;
 
-        if let Ok(meta) = f.metadata() {
-            if meta.len() > FILE_MAX_BYTES as u64 {
-                f.seek(SeekFrom::End(-FILE_MAX_BYTES))?;
-                zip.write(b"<doctor: truncated for size>")?;
-            }
+        if meta.len() > FILE_MAX_BYTES as u64 {
+            f.seek(SeekFrom::End(-FILE_MAX_BYTES))?;
+            zip.write(b"<doctor: truncated for size>")?;
         }
 
         copy(&mut f, zip).map(|_| {})?;
@@ -107,7 +117,10 @@ mod test {
     use super::*;
     use anyhow::Result;
     use std::collections::HashSet;
+    use std::fs;
     use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use tempfile::tempdir;
     use zip::read::ZipArchive;
 
@@ -158,6 +171,53 @@ mod test {
         output.read_to_string(&mut buf)?;
         assert_eq!(buf, FAKE_OUTPUT.to_string());
 
+        Ok(())
+    }
+
+    /// Archives `sources` and returns the entry names in the resulting zip.
+    #[cfg(unix)]
+    fn generate_entry_names(root: PathBuf, sources: Vec<PathBuf>) -> Result<HashSet<String>> {
+        let mut rec = DoctorRecorder::new();
+        rec.add_sources(sources);
+        let zip = ZipArchive::new(File::open(rec.generate(root)?)?)?;
+        Ok(zip.file_names().map(|name| name.map(|n| n.into_owned())).collect::<Result<_, _>>()?)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_generate_skips_symlinks() -> Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().to_path_buf();
+
+        let regular = root.join(FILE_NAME);
+        fs::write(&regular, FILE_CONTENTS)?;
+        let secret = root.join("secret.txt");
+        fs::write(&secret, b"secret")?;
+        let link = root.join("link.log");
+        symlink(&secret, &link)?;
+
+        let names = generate_entry_names(root, vec![regular, link])?;
+        assert_eq!(names, [FILE_NAME.to_string()].into());
+        Ok(())
+    }
+
+    // The test keeps the FIFO open O_RDWR so the read-only open in `copy_file`
+    // returns immediately; the `is_file` check is what must reject it.
+    #[cfg(unix)]
+    #[test]
+    fn test_generate_skips_fifos() -> Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().to_path_buf();
+
+        let regular = root.join(FILE_NAME);
+        fs::write(&regular, FILE_CONTENTS)?;
+        let fifo = root.join("fifo.log");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(status.success(), "mkfifo failed");
+        let _writer = OpenOptions::new().read(true).write(true).open(&fifo)?;
+
+        let names = generate_entry_names(root, vec![regular, fifo])?;
+        assert_eq!(names, [FILE_NAME.to_string()].into());
         Ok(())
     }
 }

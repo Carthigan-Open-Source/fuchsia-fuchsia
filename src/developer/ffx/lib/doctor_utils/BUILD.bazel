@@ -24,6 +24,7 @@ rustc_library(
     ],
     deps = [
         "//third_party/rust_crates/vendor:chrono",
+        "//third_party/rust_crates/vendor:libc",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:schemars",
         "//third_party/rust_crates/vendor:serde",
