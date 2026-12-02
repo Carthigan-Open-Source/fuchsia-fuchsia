@@ -291,17 +291,6 @@ fn stringify_pbus_node(
 ) {
     let name = node.name.as_deref().unwrap_or("unnamed");
     let _ = writeln!(out, "  \"{name}\" {{");
-    let vid = node.vid.unwrap_or(0);
-    let pid = node.pid.unwrap_or(0);
-    if let Some(v) = node.vid {
-        let _ = writeln!(out, "    vid = {}", stringify_vid(v));
-    }
-    if let Some(p) = node.pid.filter(|&p| p != 0) {
-        let _ = writeln!(out, "    pid = {}", stringify_pid(vid, p));
-    }
-    if let Some(d) = node.did {
-        let _ = writeln!(out, "    did = {}", stringify_did(vid, pid, d));
-    }
     if let Some(instance_id) = node.instance_id {
         let _ = writeln!(out, "    instance_id = {instance_id}");
     }

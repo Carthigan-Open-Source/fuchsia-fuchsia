@@ -1337,9 +1337,6 @@ mod tests {
         let (name0, spec0_opt, node0_opt) = &prepared[0];
         assert_eq!(name0, "gpio-controller");
         let node0 = node0_opt.as_ref().expect("should have node");
-        assert_eq!(node0.vid, None);
-        assert_eq!(node0.pid, None);
-        assert_eq!(node0.did, None);
         assert_eq!(node0.bus_type, Some(fdf_framework::BusType::DeviceTree));
         assert_eq!(node0.instance_id, Some(compute_instance_id("gpio-controller")));
         assert_eq!(node0.interrupt_controller_id, Some(290));

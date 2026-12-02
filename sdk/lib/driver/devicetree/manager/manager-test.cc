@@ -517,9 +517,6 @@ TEST_F(ManagerTest, TestPbusCompositeSpec) {
 
   const auto& pbus_node = publisher()->GetPbusNodes()[0];
   EXPECT_EQ(pbus_node.bus_type(), fuchsia_driver_framework::BusType::kDeviceTree);
-  EXPECT_FALSE(pbus_node.vid().has_value());
-  EXPECT_FALSE(pbus_node.pid().has_value());
-  EXPECT_FALSE(pbus_node.did().has_value());
   ASSERT_TRUE(pbus_node.instance_id().has_value());
 
   auto mgr_request = publisher()->GetCompositeNodeSpecs()[1];

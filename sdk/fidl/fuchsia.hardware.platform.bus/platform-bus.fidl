@@ -145,12 +145,6 @@ type BootloaderInfo = table {
 type Node = table {
     /// Name of the node.
     1: name string:fuchsia.driver.framework.MAX_NODE_NAME_LENGTH;
-    /// `BIND_PLATFORM_DEV_VID`
-    2: vid uint32;
-    /// `BIND_PLATFORM_DEV_PID`
-    3: pid uint32;
-    /// `BIND_PLATFORM_DEV_DID`
-    4: did uint32;
     /// Instance ID. Contributes to device-name if non-zero.
     /// `BIND_PLATFORM_DEV_INSTANCE_ID`
     5: instance_id uint32;
@@ -167,7 +161,7 @@ type Node = table {
     /// Boot metadata (from ZBI items)
     11: boot_metadata vector<BootMetadata>:MAX;
 
-    /// Other node properties beyond BIND_PLATFORM_DEV_VID, BIND_PLATFORM_DEV_PID, and BIND_PLATFORM_DEV_DID.
+    /// Node properties.
     12: properties
             vector<fuchsia.driver.framework.NodeProperty2>:fuchsia.driver.framework.MAX_PROPERTY_COUNT;
     13: power_config
@@ -180,8 +174,7 @@ type Node = table {
     15: interrupt_controller_id InterruptControllerId;
 
     /// Bus type reported in the created node's `BusInfo`. When omitted, defaults to
-    /// `BusType.PLATFORM` (or `BusType.DEVICE_TREE` for legacy `PDEV_DID_DEVICETREE_NODE` nodes
-    /// during transition).
+    /// `BusType.PLATFORM`.
     16: bus_type fuchsia.driver.framework.BusType;
 };
 

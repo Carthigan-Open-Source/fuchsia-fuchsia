@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.power/cpp/fidl.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/fit/function.h>
 #include <lib/inspect/component/cpp/component.h>
@@ -318,9 +317,7 @@ PlatformDevice::BoardInfo PlatformDevice::GetBoardInfo() const {
 }
 
 zx::result<> PlatformDevice::CreateNode() {
-  const fdf::BusType bus_type = node_.bus_type().value_or(
-      node_.did().value_or(0) == PDEV_DID_DEVICETREE_NODE ? fdf::BusType::kDeviceTree
-                                                          : fdf::BusType::kPlatform);
+  const fdf::BusType bus_type = node_.bus_type().value_or(fdf::BusType::kPlatform);
 
   auto bus_info = fdf::BusInfo{{
       .bus = bus_type,

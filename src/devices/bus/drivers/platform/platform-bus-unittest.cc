@@ -799,16 +799,10 @@ TEST_F(PlatformBusTest, BoardInfoRevision) {
 }
 
 TEST_F(PlatformBusTest, AddCompositeNodeSpecForwardsProperties) {
-  constexpr uint32_t kVid = PDEV_VID_TEST;
-  constexpr uint32_t kPid = PDEV_PID_PBUS_TEST;
-  constexpr uint32_t kDid = PDEV_DID_TEST_COMPOSITE;
   constexpr uint32_t kInstanceId = 1;
 
   const fuchsia_hardware_platform_bus::Node kNode{{
       .name = "test-composite-pdev",
-      .vid = kVid,
-      .pid = kPid,
-      .did = kDid,
       .instance_id = kInstanceId,
       .properties =
           std::vector<fuchsia_driver_framework::NodeProperty2>{
@@ -950,9 +944,6 @@ TEST_F(PlatformBusTest, InterruptFragmentDefaultProperties) {
   }};
   const fuchsia_hardware_platform_bus::Node kNode{{
       .name{kDeviceName},
-      .vid = PDEV_VID_TEST,
-      .pid = PDEV_PID_PBUS_TEST,
-      .did = PDEV_DID_TEST_COMPOSITE,
       .instance_id = kInstanceId,
       .irq = std::vector<fuchsia_hardware_platform_bus::Irq>{{
           {
@@ -1118,22 +1109,16 @@ TEST(PlatformBusBusTypeTest, BusTypeSelection) {
 
   fdf::Arena arena{'PBUS'};
 
-  const std::array<fuchsia_hardware_platform_bus::Node, 4> kNodes = {{
+  const std::array<fuchsia_hardware_platform_bus::Node, 3> kNodes = {{
       fuchsia_hardware_platform_bus::Node{{
           .name = "platform-default",
       }},
       fuchsia_hardware_platform_bus::Node{{
           .name = "explicit-devicetree",
-          .did = 0,
           .bus_type = fuchsia_driver_framework::BusType::kDeviceTree,
       }},
       fuchsia_hardware_platform_bus::Node{{
-          .name = "legacy-devicetree",
-          .did = static_cast<uint32_t>(PDEV_DID_DEVICETREE_NODE),
-      }},
-      fuchsia_hardware_platform_bus::Node{{
-          .name = "explicit-platform-overrides-did",
-          .did = static_cast<uint32_t>(PDEV_DID_DEVICETREE_NODE),
+          .name = "explicit-platform",
           .bus_type = fuchsia_driver_framework::BusType::kPlatform,
       }},
   }};
@@ -1162,8 +1147,7 @@ TEST(PlatformBusBusTypeTest, BusTypeSelection) {
 
     check("platform-default", fuchsia_driver_framework::BusType::kPlatform);
     check("explicit-devicetree", fuchsia_driver_framework::BusType::kDeviceTree);
-    check("legacy-devicetree", fuchsia_driver_framework::BusType::kDeviceTree);
-    check("explicit-platform-overrides-did", fuchsia_driver_framework::BusType::kPlatform);
+    check("explicit-platform", fuchsia_driver_framework::BusType::kPlatform);
   });
 
   ASSERT_OK(driver_test.StopDriver());

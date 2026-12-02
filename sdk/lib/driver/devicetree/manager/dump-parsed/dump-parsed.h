@@ -426,17 +426,6 @@ inline void StringifyPbusNode(const fuchsia_hardware_platform_bus::Node& node,
                               std::ostream& os) {
   std::string name = node.name() ? *node.name() : "unnamed";
   os << "  \"" << name << "\" {\n";
-  if (node.vid()) {
-    os << "    vid = " << fdf_devicetree::StringifyVid(*node.vid()) << "\n";
-  }
-  if (node.pid()) {
-    os << "    pid = " << fdf_devicetree::StringifyPid(node.vid().value_or(0), *node.pid()) << "\n";
-  }
-  if (node.did()) {
-    os << "    did = "
-       << fdf_devicetree::StringifyDid(node.vid().value_or(0), node.pid().value_or(0), *node.did())
-       << "\n";
-  }
   if (node.instance_id()) {
     os << "    instance_id = " << *node.instance_id() << "\n";
   }
