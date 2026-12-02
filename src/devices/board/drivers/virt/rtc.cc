@@ -12,13 +12,6 @@
 
 #include <bind/fuchsia/cpp/bind.h>
 
-#ifdef __aarch64__
-#include <bind/fuchsia/platform/cpp/bind.h>
-#endif
-#ifdef __riscv
-#include <bind/fuchsia/google/platform/cpp/bind.h>
-#endif
-
 #include "virt.h"
 
 namespace fpbus = fuchsia_hardware_platform_bus;
@@ -29,18 +22,12 @@ zx::result<> Virt::RtcInit() {
   // From QEMU hw/arm/virt.c memmap[VIRT_RTC].
   constexpr const char* kRtcName = "pl031";
   constexpr const char* kRtcCompatible = "arm,pl031";
-  constexpr uint32_t kRtcVid = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC;
-  constexpr uint32_t kRtcPid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC;
-  constexpr uint32_t kRtcDid = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RTC_PL031;
   constexpr zx_paddr_t kRtcMmioBase = 0x0901'0000;
   constexpr size_t kRtcMmioSize = 0x1000;
 #elifdef __riscv
   // From QEMU hw/riscv/virt.c memmap[VIRT_RTC].
   constexpr const char* kRtcName = "goldfish-rtc";
   constexpr const char* kRtcCompatible = "google,goldfish-rtc";
-  constexpr uint32_t kRtcVid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE;
-  constexpr uint32_t kRtcPid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_GOLDFISH;
-  constexpr uint32_t kRtcDid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_DID_GOLDFISH_RTC;
   constexpr zx_paddr_t kRtcMmioBase = 0x0010'1000;
   constexpr size_t kRtcMmioSize = 0x1000;
 #else
@@ -53,9 +40,6 @@ zx::result<> Virt::RtcInit() {
 
   fpbus::Node rtc_dev;
   rtc_dev.name() = kRtcName;
-  rtc_dev.vid() = kRtcVid;
-  rtc_dev.pid() = kRtcPid;
-  rtc_dev.did() = kRtcDid;
   rtc_dev.mmio() = {{rtc_mmio}};
   rtc_dev.properties() = {{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, kRtcCompatible)}};
 
