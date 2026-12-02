@@ -126,7 +126,7 @@ as an example on how to use the registers driver.
       ```c++ {:.devsite-disable-click-to-copy}
       static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
           {
-              .name = bind_fuchsia_amlogic_platform::NAME_REGISTER_USB_PHY_V2_RESET,
+              .name = aml_registers::REGISTER_USB_PHY_V2_RESET,
               .mmio_id = kResetMmio,
               .masks =
                   {

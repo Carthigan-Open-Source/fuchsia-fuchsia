@@ -106,8 +106,7 @@ zx_status_t Astro::MaliInit() {
             {
                 fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
                                         "fuchsia.hardware.registers.Service"),
-                fdf::MakeAcceptBindRule(bind_fuchsia::NAME,
-                                        bind_fuchsia_amlogic_platform::NAME_REGISTER_MALI_RESET),
+                fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_MALI_RESET),
             },
         .properties =
             {

@@ -1177,7 +1177,7 @@ mod tests {
                             { match_name: true },
                             {
                                 rules: {
-                                    "fuchsia.amlogic.platform.PWM_ID": "fuchsia.amlogic.platform.PWM_ID.AO_D",
+                                    "fuchsia.test.PWM_ID": "fuchsia.test.PWM_ID.AO_D",
                                 },
                             },
                         ],
@@ -1207,7 +1207,7 @@ mod tests {
         compile_driver(&args, "2026").unwrap();
 
         let bind_content = std::fs::read_to_string(&bind_path).unwrap();
-        assert!(bind_content.contains("if fuchsia.NAME == \"pwm-big-cluster\" {\n      true;\n  } else {\n      fuchsia.amlogic.platform.PWM_ID == fuchsia.amlogic.platform.PWM_ID.AO_D;\n  }"));
+        assert!(bind_content.contains("if fuchsia.NAME == \"pwm-big-cluster\" {\n      true;\n  } else {\n      fuchsia.test.PWM_ID == fuchsia.test.PWM_ID.AO_D;\n  }"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

@@ -140,8 +140,7 @@ zx_status_t AddUsbPhyComposite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
 
   const std::vector<fuchsia_driver_framework::BindRule2> kResetRegisterRules = std::vector{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::NAME,
-                              bind_fuchsia_amlogic_platform::NAME_REGISTER_USB_PHY_V2_RESET),
+      fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_USB_PHY_V2_RESET),
   };
 
   const std::vector<fuchsia_driver_framework::NodeProperty2> kResetRegisterProperties = std::vector{

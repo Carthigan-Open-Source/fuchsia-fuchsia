@@ -48,14 +48,6 @@
             name: "pwm-big-cluster",
             service: "fuchsia.hardware.pwm.Service",
             availability: "optional",
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    {
-                        rules: { "fuchsia.amlogic.platform.PWM_ID": "fuchsia.amlogic.platform.PWM_ID.AO_D" },
-                    },
-                ],
-            },
         },
         {
             name: "vreg-pwm-little",

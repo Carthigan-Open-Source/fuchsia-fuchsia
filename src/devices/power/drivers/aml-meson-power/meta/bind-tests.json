@@ -19,14 +19,6 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pwm.Service\"",
-                    "fuchsia.amlogic.platform.PWM_ID": "fuchsia.amlogic.platform.PWM_ID.AO_D"
-                }
-            },
-            {
-                "name": "Match PWM NAME",
-                "expected": "match",
-                "device": {
-                    "fuchsia.Service": "\"fuchsia.hardware.pwm.Service\"",
                     "fuchsia.NAME": "\"pwm-big-cluster\""
                 }
             }

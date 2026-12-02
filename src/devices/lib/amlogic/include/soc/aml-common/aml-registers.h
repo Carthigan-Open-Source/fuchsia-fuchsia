@@ -5,7 +5,18 @@
 #ifndef SRC_DEVICES_LIB_AMLOGIC_INCLUDE_SOC_AML_COMMON_AML_REGISTERS_H_
 #define SRC_DEVICES_LIB_AMLOGIC_INCLUDE_SOC_AML_COMMON_AML_REGISTERS_H_
 
+#include <cstdint>
+
 namespace aml_registers {
+
+// Register device names (used with fuchsia.NAME).
+inline constexpr char REGISTER_USB_PHY_V2_RESET[] = "usb_phy_v2_reset";
+inline constexpr char REGISTER_NNA_RESET_LEVEL2[] = "nna_reset_level2";
+inline constexpr char REGISTER_MALI_RESET[] = "mali_reset";
+inline constexpr char REGISTER_ISP_RESET[] = "isp_reset";
+inline constexpr char REGISTER_SPICC0_RESET[] = "spicc0_reset";
+inline constexpr char REGISTER_SPICC1_RESET[] = "spicc1_reset";
+inline constexpr char REGISTER_USB_PHY_FACTORY[] = "usb_phy_factory";
 
 // REGISTER_USB_PHY_V2_RESET constants
 constexpr uint32_t USB_RESET1_REGISTER_UNKNOWN_1_MASK = 0x4;

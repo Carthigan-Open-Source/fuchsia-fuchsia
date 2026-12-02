@@ -73,8 +73,7 @@ const std::vector kGpioSpiProperties = {
 
 const std::vector kResetRegisterRules = {
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
-    fdf::MakeAcceptBindRule(bind_fuchsia::NAME,
-                            bind_fuchsia_amlogic_platform::NAME_REGISTER_SPICC0_RESET),
+    fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_SPICC0_RESET),
 };
 
 const std::vector kResetRegisterProperties = {
