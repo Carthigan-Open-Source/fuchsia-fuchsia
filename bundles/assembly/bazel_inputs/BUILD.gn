@@ -1324,20 +1324,11 @@ group("location_emergency") {
 
 group("intel_hda") {
   deps = [
-    ":intel_hda.bootfs_files_package.bazel_input",
     "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/codecs/hdmi:package",
     "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/codecs/qemu:package",
     "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/codecs/realtek:package",
     "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/controller:package",
   ]
-}
-
-fuchsia_package("intel_hda.bootfs_files_package") {
-  deps = [ "//src/media/audio/bin/ihda:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel("intel_hda.bootfs_files_package.bazel_input") {
-  package = ":intel_hda.bootfs_files_package"
 }
 
 group("audio_development_support") {
