@@ -7,8 +7,6 @@
         colocate: "true",
         compat: "driver/dai-test-driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            rules: { "fuchsia.test.TEST_CHILD": "\"dai\"" },
-        },
+        bind: { compat: "fuchsia,audio-test-dai" },
     },
 }

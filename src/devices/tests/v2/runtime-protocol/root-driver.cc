@@ -17,7 +17,6 @@
 #include <lib/fdf/dispatcher.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/cpp/bind.h>
 
 #include "src/storage/lib/vfs/cpp/pseudo_dir.h"
 #include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
@@ -81,8 +80,7 @@ class RootDriver : public fdf::DriverBase2,
     auto offer = fdf::MakeOffer2<ft::Service>(kChildName);
 
     // Set the properties of the node that a driver will bind to.
-    auto property =
-        fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_DEVICE);
+    auto property = fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-leaf");
     auto args = fdf::NodeAddArgs{{
         .name = std::string(kChildName),
         .offers2 = std::vector{std::move(offer)},

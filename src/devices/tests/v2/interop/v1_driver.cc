@@ -7,7 +7,9 @@
 #include <lib/ddk/device.h>
 #include <lib/ddk/driver.h>
 
-#include <bind/fuchsia/test/cpp/bind.h>
+#include <iterator>
+
+#include <bind/fuchsia/cpp/bind.h>
 
 namespace {
 
@@ -24,9 +26,16 @@ zx_status_t v1_bind(void* ctx, zx_device_t* dev) {
     return status;
   }
 
+  zx_device_str_prop_t str_props[] = {
+      zx_device_str_prop_t{
+          .key = bind_fuchsia::COMPATIBLE,
+          .property_value = str_prop_str_val("fuchsia,interop-leaf"),
+      },
+  };
   device_add_args_t args{
       .name = "leaf",
-      .proto_id = bind_fuchsia_test::BIND_PROTOCOL_DEVICE,
+      .str_props = str_props,
+      .str_prop_count = std::size(str_props),
   };
   zx_device_t* out = nullptr;
   return device_add(dev, &args, &out);

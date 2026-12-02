@@ -1,16 +1,16 @@
 [
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.unknown.BIND_PROTOCOL.COMPAT_CHILD"
+            "fuchsia.COMPATIBLE": "\"fuchsia,unknown\""
         },
         "expected": "abort",
-        "name": "Mismatched protocol"
+        "name": "Mismatched compatible"
     },
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.test.BIND_PROTOCOL.COMPAT_CHILD"
+            "fuchsia.COMPATIBLE": "\"fuchsia,compat-runtime-v1\""
         },
         "expected": "match",
-        "name": "Matched protocol"
+        "name": "Matched compatible"
     }
 ]

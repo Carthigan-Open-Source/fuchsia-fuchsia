@@ -109,7 +109,6 @@ fuchsia_cc_driver("test-board-driver") {
     "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
     "//sdk/lib/driver/component/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_cpp",
     "//src/devices/lib/amlogic",
     "//src/devices/lib/driver",
     "//src/devices/lib/driver:driver_runtime",
@@ -262,10 +261,7 @@ driver_bind_rules("test-composite-node-spec-bind") {
   testonly = true
   bind_output = "test-composite-node-spec.bindbc"
   dml_label = ":test-composite-node-spec-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.test",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("test-composite-node-spec-driver") {

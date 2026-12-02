@@ -49,7 +49,6 @@ fuchsia_cc_driver("root-driver") {
     "//sdk/lib/driver/runtime:driver_runtime",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/storage/lib/vfs/cpp",
   ]
@@ -70,7 +69,7 @@ driver_bind_rules("runtime-protocol-leaf-bind") {
   dml_label = ":leaf-dml"
   bind_output = "leaf.bindbc"
   tests = "meta/leaf.bind-tests.json"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("leaf-driver") {

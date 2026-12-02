@@ -14,7 +14,6 @@
 #include <lib/driver/outgoing/cpp/outgoing_directory.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/cpp/bind.h>
 
 namespace fdf {
 using namespace fuchsia_driver_framework;
@@ -71,8 +70,7 @@ class RootDriver : public fdf::DriverBase2, public fdf::Server<ft::Root> {
     auto offer = fdf::MakeOffer2<ft::Service>(kChildName);
 
     // Set the properties of the node that a driver will bind to.
-    auto property =
-        fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD);
+    auto property = fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,compat-runtime-v1");
 
     auto args = fdf::NodeAddArgs{{
         .name = std::string(kChildName),

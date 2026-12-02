@@ -7,7 +7,7 @@
         binary: "driver/runtime-dispatcher-leaf.so",
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
+        bind: { compat: "fuchsia,test-leaf" },
     },
     use: [
         { protocol: "fuchsia.runtime.test.Waiter" },

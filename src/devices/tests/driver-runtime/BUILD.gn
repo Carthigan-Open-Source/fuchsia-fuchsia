@@ -60,6 +60,7 @@ fuchsia_cc_driver("parent-driver") {
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//sdk/lib/fdio",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",
@@ -81,7 +82,7 @@ fuchsia_driver_dml("child-dml") {
 
 driver_bind_rules("child-driver-bind") {
   dml_label = ":child-dml"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("child-driver") {

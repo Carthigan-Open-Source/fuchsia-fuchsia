@@ -57,7 +57,6 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
     deps = [
         ":multibind.test_cpp",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
-        "//src/devices/bind/fuchsia.test:fuchsia.test_cpp",
         "//src/devices/lib/driver",
         "//src/lib/ddktl",
     ],

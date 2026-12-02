@@ -9,7 +9,6 @@
 #include <lib/fdf/cpp/channel.h>
 #include <lib/fdf/cpp/dispatcher.h>
 
-#include <bind/fuchsia/test/cpp/bind.h>
 #include <ddktl/device.h>
 
 namespace ft = fuchsia_compat_runtime_test;

@@ -44,7 +44,6 @@ fuchsia_cc_driver("driver") {
     "//sdk/lib/driver/devicetree/visitors/drivers/pci",
     "//sdk/lib/driver/metadata/cpp",
     "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/pci/lib/pci",
     "//zircon/system/ulib/fbl",

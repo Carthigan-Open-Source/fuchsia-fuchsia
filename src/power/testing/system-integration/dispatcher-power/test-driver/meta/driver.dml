@@ -8,9 +8,7 @@
         "driver_component/power_managed_dispatchers.shard.cml",
     ],
     program: {
-        bind: {
-            rules: { "fuchsia.test.TEST_CHILD": "\"dispatcher-power-test-driver\"" },
-        },
+        bind: { compat: "dispatcher-power-test-driver" },
     },
     use: [
         {

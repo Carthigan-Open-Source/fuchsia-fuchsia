@@ -7,7 +7,7 @@
         colocate: "true",
         compat: "driver/child-drv.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
+        bind: { compat: "fuchsia,driver-transport-test" },
     },
     use: [
         { service: "fuchsia.driver.transport.test.Service" },

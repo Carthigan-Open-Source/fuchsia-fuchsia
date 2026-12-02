@@ -10,7 +10,6 @@
 
 #include <bind/composite/test/lib/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/cpp/bind.h>
 
 namespace bind_test = bind_composite_test_lib;
 
@@ -42,7 +41,6 @@ zx_status_t RootDriver::Bind(void* ctx, zx_device_t* dev) {
   };
   status = fragment_dev_a->DdkAdd(ddk::DeviceAddArgs("composite_fragment_a")
                                       .set_str_props(str_fragment_props)
-                                      .set_proto_id(bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD)
                                       .set_runtime_service_offers(offers)
                                       .set_outgoing_dir(client_end->TakeChannel()));
 
@@ -53,13 +51,11 @@ zx_status_t RootDriver::Bind(void* ctx, zx_device_t* dev) {
 
   // Add the leaf device.
   zx_device_str_prop_t leaf_props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_DEVICE),
+      ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "fuchsia,runtime-composite-leaf"),
   };
 
   auto leaf_dev = std::make_unique<RootDriver>(dev);
-  status = leaf_dev->DdkAdd(ddk::DeviceAddArgs("leaf")
-                                .set_str_props(leaf_props)
-                                .set_proto_id(bind_fuchsia_test::BIND_PROTOCOL_DEVICE));
+  status = leaf_dev->DdkAdd(ddk::DeviceAddArgs("leaf").set_str_props(leaf_props));
   if (status != ZX_OK) {
     return status;
   }
@@ -71,9 +67,8 @@ zx_status_t RootDriver::Bind(void* ctx, zx_device_t* dev) {
   };
 
   auto fragment_dev_b = std::make_unique<RootDriver>(dev);
-  status = fragment_dev_b->DdkAdd(ddk::DeviceAddArgs("composite_fragment_b")
-                                      .set_str_props(str_fragment_props_2)
-                                      .set_proto_id(bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD));
+  status = fragment_dev_b->DdkAdd(
+      ddk::DeviceAddArgs("composite_fragment_b").set_str_props(str_fragment_props_2));
   if (status != ZX_OK) {
     return status;
   }

@@ -11,7 +11,6 @@
 #include <lib/driver/logging/cpp/logger.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/cpp/bind.h>
 
 namespace fdf {
 using namespace fuchsia_driver_framework;
@@ -45,7 +44,7 @@ class RootDriver : public fdf::DriverBase2 {
 
     // Set the properties of the node that a driver will bind to.
     fdf::NodeProperty2 property =
-        fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD);
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,interop-v1");
 
     auto offers = child_.CreateOffers2();
 

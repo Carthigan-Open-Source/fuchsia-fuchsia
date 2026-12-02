@@ -11,7 +11,6 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/cpp/bind.h>
 
 #include "test.h"
 
@@ -31,7 +30,7 @@ zx_status_t TestBoard::CompositeNodeSpecInit() {
   };
 
   auto properties = std::vector{
-      fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_DEVICE),
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-composite-node-spec-parent"),
   };
 
   auto parents = std::vector{

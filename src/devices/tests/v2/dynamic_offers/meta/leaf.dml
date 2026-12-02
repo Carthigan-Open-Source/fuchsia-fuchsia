@@ -5,7 +5,7 @@
     name: "leaf",
     program: {
         binary: "driver/dynamic_offers_leaf.so",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
+        bind: { compat: "fuchsia,test-leaf" },
     },
     use: [
         { protocol: "fuchsia.offers.test.Waiter" },

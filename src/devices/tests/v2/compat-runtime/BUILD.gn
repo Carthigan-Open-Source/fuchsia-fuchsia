@@ -52,7 +52,6 @@ fuchsia_cc_driver("root-driver") {
     "//sdk/lib/driver/compat/cpp:symbols",
     "//sdk/lib/driver/component/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",
   ]
@@ -73,7 +72,7 @@ driver_bind_rules("compat-runtime-v1-bind") {
   dml_label = ":v1-dml"
   bind_output = "v1.bindbc"
   tests = "meta/v1.bind-tests.json"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("v1-driver") {
@@ -85,7 +84,6 @@ fuchsia_cc_driver("v1-driver") {
     ":compat-runtime-v1-bind",
     ":fuchsia.compat.runtime.test_cpp",
     "//sdk/lib/driver/component/cpp",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_cpp",
     "//src/devices/lib/driver",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",

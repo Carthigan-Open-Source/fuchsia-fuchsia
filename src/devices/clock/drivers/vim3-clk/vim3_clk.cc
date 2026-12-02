@@ -19,7 +19,6 @@
 #include <limits>
 #include <memory>
 
-#include <bind/fuchsia/test/cpp/bind.h>
 #include <soc/aml-meson/aml-clk-common.h>
 #include <soc/aml-meson/g12b-clk.h>
 

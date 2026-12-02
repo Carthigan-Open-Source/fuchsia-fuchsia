@@ -7,6 +7,6 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         compat: "driver/runtime-composite-leaf-driver.so",
         colocate: "true",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
+        bind: { compat: "fuchsia,runtime-composite-leaf" },
     },
 }

@@ -27,7 +27,6 @@ group("drivers") {
 bind_library("metadata_server_test_bind_library") {
   testonly = true
   source = "metadata.server.test.bind"
-  public_deps = [ "//src/devices/bind/fuchsia.test" ]
 }
 
 test("ddk_metadata_server_test_bin") {

@@ -112,7 +112,6 @@ driver_bind_rules("child-driver-bind") {
   deps = [
     ":bindlib.codegen.testlib",
     ":bindlibparent.codegen.testlib",
-    "//src/devices/bind/fuchsia.test",
   ]
 }
 

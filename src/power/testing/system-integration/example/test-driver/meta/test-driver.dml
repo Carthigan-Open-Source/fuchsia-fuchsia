@@ -6,9 +6,7 @@
     include: [ "driver_component/driver.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            rules: { "fuchsia.test.TEST_CHILD": "\"power-system-integration-example-test-driver\"" },
-        },
+        bind: { compat: "power-system-integration-example-test-driver" },
     },
     use: [
         {

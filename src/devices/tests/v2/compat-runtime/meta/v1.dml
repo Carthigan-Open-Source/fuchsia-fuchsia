@@ -6,7 +6,7 @@
     program: {
         compat: "driver/compat-runtime-v1.so",
         colocate: "true",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.COMPAT_CHILD" },
+        bind: { compat: "fuchsia,compat-runtime-v1" },
     },
     use: [
         { service: "fuchsia.compat.runtime.test.Service" },

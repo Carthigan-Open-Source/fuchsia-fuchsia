@@ -42,7 +42,6 @@ fuchsia_cc_driver("root_driver") {
     "//sdk/lib/driver/compat/cpp:symbols",
     "//sdk/lib/driver/component/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",
   ]
@@ -67,7 +66,7 @@ driver_bind_rules("interop_v1_bind") {
   dml_label = ":v1-dml"
   bind_output = "v1.bindbc"
   tests = "meta/v1.bind_tests.json"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("v1_driver") {
@@ -77,7 +76,7 @@ fuchsia_cc_driver("v1_driver") {
   sources = [ "v1_driver.cc" ]
   deps = [
     ":interop_v1_bind",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_cpp",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver",
     "//src/lib/ddk",
   ]
@@ -101,7 +100,7 @@ driver_bind_rules("interop_leaf_bind") {
   dml_label = ":leaf-dml"
   bind_output = "leaf.bindbc"
   tests = "meta/leaf.bind_tests.json"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("leaf_driver") {

@@ -74,7 +74,6 @@ fuchsia_cc_driver("root-driver") {
   deps = [
     ":multibind.test_cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_cpp",
     "//src/devices/lib/driver",
     "//src/lib/ddktl",
   ]

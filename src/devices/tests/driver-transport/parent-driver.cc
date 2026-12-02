@@ -18,6 +18,7 @@
 #include <lib/fidl/cpp/wire/vector_view.h>
 #include <zircon/errors.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <ddktl/device.h>
 #include <ddktl/fidl.h>
 #include <ddktl/protocol/empty-protocol.h>
@@ -99,9 +100,14 @@ zx_status_t Device::Bind(void* ctx, zx_device_t* device) {
       fdtt::Service::Name,
   };
 
-  zx_status_t status =
-      dev->DdkAdd(ddk::DeviceAddArgs("parent").set_runtime_service_offers(offers).set_outgoing_dir(
-          endpoints->client.TakeChannel()));
+  zx_device_str_prop_t str_props[] = {
+      ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "fuchsia,driver-transport-test"),
+  };
+
+  zx_status_t status = dev->DdkAdd(ddk::DeviceAddArgs("parent")
+                                       .set_str_props(str_props)
+                                       .set_runtime_service_offers(offers)
+                                       .set_outgoing_dir(endpoints->client.TakeChannel()));
   if (status == ZX_OK) {
     // devmgr is now in charge of the memory for dev
     [[maybe_unused]] auto ptr = dev.release();

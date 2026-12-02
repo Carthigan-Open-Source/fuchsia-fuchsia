@@ -36,7 +36,7 @@ class RebootHangTest(fuchsia_base_test.FuchsiaBaseTest):
                 "test-node",
                 "add",
                 "hang_parent",
-                "fuchsia.test.TEST_CHILD=hang_parent",
+                "fuchsia.COMPATIBLE=fuchsia,hang-on-stop",
             ]
         )
 

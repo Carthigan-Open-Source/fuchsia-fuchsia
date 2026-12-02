@@ -5,7 +5,7 @@
     name: "leaf",
     program: {
         binary: "driver/interop_leaf.so",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
+        bind: { compat: "fuchsia,interop-leaf" },
     },
     use: [
         { protocol: "fuchsia.interop.test.Waiter" },

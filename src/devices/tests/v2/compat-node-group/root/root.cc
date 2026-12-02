@@ -13,7 +13,6 @@
 #include <lib/ddk/driver.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/cpp/bind.h>
 
 #include "src/devices/tests/v2/compat-node-group/root/root.h"
 
@@ -58,9 +57,7 @@ zx_status_t Root::Bind(void* ctx, zx_device_t* dev) {
   // Add a child that matches the first node group node.
   zx_device_str_prop_t node_props_1[] = {ddk::MakeStrProperty("peep", 10u)};
   auto node_dev_1 = std::make_unique<Root>(dev);
-  status = node_dev_1->DdkAdd(ddk::DeviceAddArgs("parent_a")
-                                  .set_str_props(node_props_1)
-                                  .set_proto_id(bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD));
+  status = node_dev_1->DdkAdd(ddk::DeviceAddArgs("parent_a").set_str_props(node_props_1));
   if (status != ZX_OK) {
     return status;
   }
@@ -71,9 +68,7 @@ zx_status_t Root::Bind(void* ctx, zx_device_t* dev) {
       ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_VID, 88u),
   };
   auto node_dev_2 = std::make_unique<Root>(dev);
-  status = node_dev_2->DdkAdd(ddk::DeviceAddArgs("parent_b")
-                                  .set_str_props(node_props_2)
-                                  .set_proto_id(bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD));
+  status = node_dev_2->DdkAdd(ddk::DeviceAddArgs("parent_b").set_str_props(node_props_2));
   if (status != ZX_OK) {
     return status;
   }

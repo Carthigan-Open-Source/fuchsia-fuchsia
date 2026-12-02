@@ -9,11 +9,6 @@
         colocate: "true",
 
         // This driver should not bind so we make it impossible here.
-        bind: {
-            protocol: "fuchsia.test.BIND_PROTOCOL.PARENT",
-            one_of: [
-                { protocol: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
-            ],
-        },
+        bind: { compat: "fuchsia,fake-driver-unmatchable" },
     },
 }

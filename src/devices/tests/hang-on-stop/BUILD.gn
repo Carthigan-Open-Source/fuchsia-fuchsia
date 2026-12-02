@@ -15,7 +15,7 @@ driver_bind_rules("hang_on_stop_bind") {
   testonly = true
   dml_label = ":hang-on-stop-dml"
   bind_output = "hang_on_stop.bindbc"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_rust_driver("hang_on_stop_driver") {

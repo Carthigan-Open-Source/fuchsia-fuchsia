@@ -6,7 +6,7 @@
     program: {
         binary: "driver/runtime-protocol-leaf.so",
         colocate: "true",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
+        bind: { compat: "fuchsia,test-leaf" },
     },
     use: [
         { protocol: "fuchsia.runtime.test.Waiter" },

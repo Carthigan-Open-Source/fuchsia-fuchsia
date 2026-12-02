@@ -4,9 +4,7 @@
 {
     name: "hang_on_stop",
     program: {
-        bind: {
-            rules: { "fuchsia.test.TEST_CHILD": "hang_parent" },
-        },
+        bind: { compat: "fuchsia,hang-on-stop" },
     },
     include_inspect: false,
 }

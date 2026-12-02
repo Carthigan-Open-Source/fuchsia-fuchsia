@@ -15,7 +15,6 @@ group("tests") {
 bind_library("fuchsia_driver_metadata_test_bind_library") {
   testonly = true
   source = "fuchsia.driver.metadata.test.bind"
-  public_deps = [ "//src/devices/bind/fuchsia.test" ]
 }
 
 test("metadata_integration_test_bin") {

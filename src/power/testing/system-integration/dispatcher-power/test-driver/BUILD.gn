@@ -11,7 +11,7 @@ fuchsia_driver_dml("driver_dml") {
 
 driver_bind_rules("bind") {
   dml_label = ":driver_dml"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
   bind_output = "dispatcher-power-test-driver.bindbc"
 }
 

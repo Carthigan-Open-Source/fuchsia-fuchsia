@@ -23,7 +23,7 @@
         },
         {
             name: "test",
-            bind: { banjo: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
+            bind: { compat: "fuchsia,test-composite-node-spec-parent" },
         },
     ],
 }

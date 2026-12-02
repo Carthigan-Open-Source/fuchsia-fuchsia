@@ -9,7 +9,6 @@
 #include <lib/ddk/driver.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/cpp/bind.h>
 #include <bind/multibind/test/cpp/bind.h>
 
 namespace root_driver {
@@ -18,7 +17,7 @@ namespace {
 
 // Node a bind rules and properties.
 const ddk::BindRule kNodeARules[] = {
-    ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD),
+    ddk::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,multibind-child"),
     ddk::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(1)),
 };
 
@@ -28,7 +27,7 @@ const device_bind_prop_t kNodeAProperties[] = {
 
 // Node b bind rules and properties.
 const ddk::BindRule kNodeBRules[] = {
-    ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD),
+    ddk::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,multibind-child"),
     ddk::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(2)),
 };
 
@@ -38,7 +37,7 @@ const device_bind_prop_t kNodeBProperties[] = {
 
 // Node c bind rules and properties.
 const ddk::BindRule kNodeCRules[] = {
-    ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD),
+    ddk::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,multibind-child"),
     ddk::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(3)),
 };
 
@@ -48,7 +47,7 @@ const device_bind_prop_t kNodeCProperties[] = {
 
 // Node d bind rules and properties.
 const ddk::BindRule kNodeDRules[] = {
-    ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD),
+    ddk::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,multibind-child"),
     ddk::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(4)),
 };
 
@@ -69,14 +68,13 @@ zx_status_t RootDriver::Bind(void* ctx, zx_device_t* dev) {
   uint32_t node_id = 1;
   for (auto& node : kNodes) {
     zx_device_str_prop_t node_props[] = {
-        ddk::MakeStrProperty(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD),
+        ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "fuchsia,multibind-child"),
         ddk::MakeStrProperty(bind_fuchsia::ID, node_id++),
     };
 
     auto node_dev = std::make_unique<RootDriver>(dev);
     status = node_dev->DdkAdd(ddk::DeviceAddArgs(node.c_str())
                                   .set_str_props(node_props)
-                                  .set_proto_id(bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD)
                                   .set_flags(DEVICE_ADD_ALLOW_MULTI_COMPOSITE));
     if (status != ZX_OK) {
       return status;

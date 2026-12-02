@@ -30,7 +30,7 @@ class ExamplePowerSystemIntegrationTest : public system_integration_utils::TestL
             {
                 {
                     fuchsia_driver_framework::NodeProperty2{
-                        "fuchsia.test.TEST_CHILD",
+                        "fuchsia.COMPATIBLE",
                         fuchsia_driver_framework::NodePropertyValue::WithStringValue(
                             "power-system-integration-example-test-driver")},
                 },

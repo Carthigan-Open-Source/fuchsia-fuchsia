@@ -7,6 +7,6 @@
         colocate: "true",
         compat: "driver/interop_v1.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.COMPAT_CHILD" },
+        bind: { compat: "fuchsia,interop-v1" },
     },
 }

@@ -11,7 +11,6 @@
 #include <lib/driver/logging/cpp/logger.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/cpp/bind.h>
 
 namespace fdf {
 using namespace fuchsia_driver_framework;
@@ -45,8 +44,7 @@ class RootDriver : public fdf::DriverBase2, public fidl::WireServer<ft::Handshak
     auto offer = fdf::MakeOffer2<ft::Service>();
 
     // Set the properties of the node that a driver will bind to.
-    auto property =
-        fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_DEVICE);
+    auto property = fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-leaf");
 
     auto args = fdf::NodeAddArgs{{
         .name = "leaf",

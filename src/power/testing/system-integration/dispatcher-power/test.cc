@@ -102,7 +102,7 @@ class DispatcherPowerSystemIntegrationTest : public system_integration_utils::Te
             {
                 {
                     fuchsia_driver_framework::NodeProperty2{
-                        "fuchsia.test.TEST_CHILD",
+                        "fuchsia.COMPATIBLE",
                         fuchsia_driver_framework::NodePropertyValue::WithStringValue(
                             test_child_name_)},
                 },
