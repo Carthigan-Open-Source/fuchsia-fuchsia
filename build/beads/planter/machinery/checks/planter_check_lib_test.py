@@ -1900,6 +1900,109 @@ rustc_library(
             )
             self.assertEqual(cq_findings_of("unexported_bazel_test"), [])
 
+    def test_build_only_scope_rustfmt_clone_reflow(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        scope_sh = os.path.join(checks_dir, "build_only_scope.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", tmpdir, *args],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            def write(rel: str, content: str) -> None:
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(textwrap.dedent(content))
+
+            git("init", "-q")
+            git("config", "user.email", "test-user")
+            git("config", "user.name", "Test")
+            write("src/demo/BUILD.gn", 'rustc_library("demo") {\n}\n')
+            write(
+                "src/demo/src/lib.rs",
+                """
+                #[cfg(test)]
+                mod tests {
+                    fn t(v: String) {
+                        check(
+                            v.clone(),
+                        );
+                    }
+                }
+                """,
+            )
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+
+            write(
+                "src/demo/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
+                rustc_test(
+                    name = "demo_test",
+                    srcs = ["src/lib.rs"],
+                    lint_config = "//build/config/rust/lints:clippy_warn_all",
+                )
+                """,
+            )
+            write(
+                "src/demo/src/lib.rs",
+                """
+                #[cfg(test)]
+                mod tests {
+                    fn t(v: String) {
+                        check(v);
+                    }
+                }
+                """,
+            )
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/demo"
+            env["PLANTER_CHANGE_BASE"] = "HEAD"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            out = json.loads(
+                subprocess.check_output([scope_sh], env=env, text=True)
+            )
+            self.assertEqual(
+                [f for f in out if f.get("severity") == "error"],
+                [],
+                out,
+            )
+
+            # Adding an unrelated token edit alongside .clone() removal must fail.
+            write(
+                "src/demo/src/lib.rs",
+                """
+                #[cfg(test)]
+                mod tests {
+                    fn t(v: String) {
+                        other(v);
+                    }
+                }
+                """,
+            )
+            out_bad = json.loads(
+                subprocess.check_output([scope_sh], env=env, text=True)
+            )
+            errs_bad = [
+                f
+                for f in out_bad
+                if f.get("category") == "non_build_file_modified"
+            ]
+            self.assertEqual(len(errs_bad), 1, out_bad)
+
     def test_stacked_parent_commit_format_and_active_prereq_rebase_guard(self):
         checks_dir = os.path.dirname(os.path.abspath(__file__))
         cm_sh = os.path.join(checks_dir, "commit_message_format.sh")

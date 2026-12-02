@@ -345,7 +345,28 @@ relocated_new_to_old, relocated_old_to_new = find_relocated_component_manifests(
 # Bazel Rust test target.
 IFTTT_COMMENT_RE = re.compile(r"^\s*(?://|#)\s*LINT\.(?:IfChange|ThenChange)\b")
 COMMENT_CONT_RE = re.compile(r"^\s*(?://|#)")
-CLIPPY_ALLOW_LINE_RE = re.compile(r"^\s*#!?\[\s*(?:allow|expect)\s*\(\s*clippy::")
+CLIPPY_ALLOW_LINE_RE = re.compile(
+    r"^\s*#!?\[\s*(?:allow|expect)\s*\(\s*clippy::[^\n\]]*\)\s*\]\s*(?://.*)?$"
+)
+RUST_TOKEN_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+    r"|(?:b|c)?r(#*)\"[\s\S]*?\"\1"
+    r"|(?:b|c)?\"(?:\\[\s\S]|[^\"\\])*\""
+    r"|b?'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\\n])'"
+    r"|'[A-Za-z_][A-Za-z0-9_]*"
+    r"|r#[A-Za-z_][A-Za-z0-9_]*"
+    r"|[A-Za-z_][A-Za-z0-9_]*"
+    r"|[0-9][0-9A-Za-z_]*"
+    r"|::|->|=>|\.\.=|\.\.|&&|\|\||==|!=|<=|>=|<<=|>>=|<<|>>"
+    r"|[+\-*/%&|^]="
+    r"|\s+"
+    r"|[^\s]"
+)
+CLONE_CALL_TOKS = (".", "clone", "(", ")")
+TRAILING_COMMA_CLOSERS = (")", "]", "}", ">")
+MAX_CLIPPY_WARN_ALL_EDITS = 4
+MAX_CLIPPY_HUNK_TOKENS = 400
 
 
 # Strip single-line and multi-line LINT.IfChange / LINT.ThenChange comment blocks.
@@ -364,6 +385,97 @@ def strip_ifttt_comment_lines(lines):
             continue
         rem.append(line)
     return rem
+
+
+# Split a `git diff -U0` patch into per-hunk `(removed_lines, added_lines)` lists.
+def _split_diff_hunks(diff_text: str):
+    hunks = []
+    cur_rem = None
+    cur_add = None
+    for raw in diff_text.splitlines():
+        if raw.startswith("@@ "):
+            if cur_rem is not None:
+                hunks.append((cur_rem, cur_add))
+            cur_rem = []
+            cur_add = []
+            continue
+        if cur_rem is None:
+            continue
+        if raw.startswith("-"):
+            cur_rem.append(raw[1:])
+        elif raw.startswith("+"):
+            cur_add.append(raw[1:])
+    if cur_rem is not None:
+        hunks.append((cur_rem, cur_add))
+    return hunks
+
+
+# Tokenize Rust lines while keeping strings/chars/comments atomic and ignoring whitespace.
+def _tokenize_rust_snippet(lines):
+    text = "\n".join(lines)
+    toks = []
+    for m in RUST_TOKEN_RE.finditer(text):
+        tok = m.group(0)
+        if tok.isspace():
+            continue
+        if tok.startswith("//"):
+            tok = tok.rstrip()
+        toks.append(tok)
+    return toks
+
+
+# Return the number of removed `.clone()` calls in a diff hunk when the hunk's
+# added tokens match its removed tokens up to deleting `.clone()` calls and
+# rustfmt line-wrapping/trailing-comma reflows, or None if any other token changed.
+def _count_removed_clone_calls(rem_lines, add_lines):
+    old_toks = _tokenize_rust_snippet(rem_lines)
+    new_toks = _tokenize_rust_snippet(add_lines)
+    m, n = len(old_toks), len(new_toks)
+    if m == 0 and n == 0:
+        return 0
+    if m > MAX_CLIPPY_HUNK_TOKENS or n > MAX_CLIPPY_HUNK_TOKENS:
+        return None
+    dp = [[None] * (n + 1) for _ in range(m + 1)]
+    dp[m][n] = 0
+    for i in range(m, -1, -1):
+        for j in range(n, -1, -1):
+            if i == m and j == n:
+                continue
+            best = None
+            if i < m and j < n and old_toks[i] == new_toks[j]:
+                cand = dp[i + 1][j + 1]
+                if cand is not None:
+                    best = cand
+            if (
+                i + 4 <= m
+                and tuple(old_toks[i : i + 4]) == CLONE_CALL_TOKS
+                and dp[i + 4][j] is not None
+            ):
+                cand = dp[i + 4][j] + 1
+                if best is None or cand < best:
+                    best = cand
+            if (
+                i < m
+                and old_toks[i] == ","
+                and i + 1 < m
+                and old_toks[i + 1] in TRAILING_COMMA_CLOSERS
+                and dp[i + 1][j] is not None
+            ):
+                cand = dp[i + 1][j]
+                if best is None or cand < best:
+                    best = cand
+            if (
+                j < n
+                and new_toks[j] == ","
+                and j + 1 < n
+                and new_toks[j + 1] in TRAILING_COMMA_CLOSERS
+                and dp[i][j + 1] is not None
+            ):
+                cand = dp[i][j + 1]
+                if best is None or cand < best:
+                    best = cand
+            dp[i][j] = best
+    return dp[0][0]
 
 
 def check_allowed_ifttt_or_clippy_warn_all_test_edit(path: str):
@@ -387,51 +499,66 @@ def check_allowed_ifttt_or_clippy_warn_all_test_edit(path: str):
             )
         )
     )
-    diff_lines = git_lines(["diff", "-U0", change_base, "--", path])
-    removed = []
-    added_lines = []
-    for raw in diff_lines:
-        if raw.startswith(("diff ", "index ", "--- ", "+++ ", "@@ ")):
-            continue
-        if raw.startswith("-"):
-            if raw[1:].strip():
-                removed.append(raw[1:].strip())
-        elif raw.startswith("+"):
-            if raw[1:].strip():
-                added_lines.append(raw[1:].strip())
-    if not removed and not added_lines:
+    try:
+        diff_text = subprocess.check_output(
+            ["git", "-C", workdir, "diff", "-U0", change_base, "--", path],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except Exception:
         return None
-    rem_non_ifttt = strip_ifttt_comment_lines(removed)
-    add_non_ifttt = strip_ifttt_comment_lines(added_lines)
-    has_ifttt = len(rem_non_ifttt) < len(removed) or len(add_non_ifttt) < len(added_lines)
-    if not rem_non_ifttt and not add_non_ifttt:
-        if "LINT.IfChange" in bzl_text or "LINT.ThenChange" in bzl_text:
+    hunks = _split_diff_hunks(diff_text)
+    if not hunks:
+        return None
+    has_ifttt = False
+    clippy_allow_count = 0
+    clone_removal_count = 0
+    for raw_rem, raw_add in hunks:
+        rem_non_blank = [l for l in raw_rem if l.strip()]
+        add_non_blank = [l for l in raw_add if l.strip()]
+        if not rem_non_blank and not add_non_blank:
+            return None
+        rem_non_ifttt = strip_ifttt_comment_lines(rem_non_blank)
+        add_non_ifttt = strip_ifttt_comment_lines(add_non_blank)
+        if (
+            len(rem_non_ifttt) < len(rem_non_blank)
+            or len(add_non_ifttt) < len(add_non_blank)
+        ):
+            has_ifttt = True
+        if not rem_non_ifttt and not add_non_ifttt:
+            continue
+        if not has_warn_all_test:
+            return None
+        add_clippy_attrs = [l for l in add_non_ifttt if CLIPPY_ALLOW_LINE_RE.match(l)]
+        add_code = [l for l in add_non_ifttt if not CLIPPY_ALLOW_LINE_RE.match(l)]
+        clippy_allow_count += len(add_clippy_attrs)
+        if not rem_non_ifttt and not add_code:
+            continue
+        removed_clones = _count_removed_clone_calls(rem_non_ifttt, add_code)
+        if not removed_clones:
+            return None
+        clone_removal_count += removed_clones
+    if clippy_allow_count == 0 and clone_removal_count == 0:
+        if has_ifttt and ("LINT.IfChange" in bzl_text or "LINT.ThenChange" in bzl_text):
             return (
                 f"Allowed LINT.IfChange/LINT.ThenChange path-sync comment update in '{path}' "
                 f"paired with '//{pkg}/BUILD.bazel'."
             )
         return None
-    if not has_warn_all_test:
+    if clippy_allow_count + clone_removal_count > MAX_CLIPPY_WARN_ALL_EDITS:
         return None
-    add_code = [l for l in add_non_ifttt if not CLIPPY_ALLOW_LINE_RE.match(l)]
-    if not rem_non_ifttt and not add_code and len(add_non_ifttt) <= 4:
+    suffix = " (with LINT.IfChange/LINT.ThenChange comments)." if has_ifttt else "."
+    if clone_removal_count == 0:
         return (
             f"Allowed clippy_warn_all test lint attribute in '{path}' for '//{pkg}'"
-            + (" (with LINT.IfChange/LINT.ThenChange comments)." if has_ifttt else ".")
+            + suffix
         )
-    if (
-        len(rem_non_ifttt) == len(add_code)
-        and 0 < len(rem_non_ifttt) <= 4
-        and all(
-            r.replace(".clone()", "") == a
-            for r, a in zip(rem_non_ifttt, add_code)
-        )
-    ):
+    if clippy_allow_count == 0:
         return (
             f"Allowed clippy_warn_all redundant_clone test lint fix in '{path}' for '//{pkg}'"
-            + (" (with LINT.IfChange/LINT.ThenChange comments)." if has_ifttt else ".")
+            + suffix
         )
-    return None
+    return f"Allowed clippy_warn_all test lint fix in '{path}' for '//{pkg}'" + suffix
 
 
 # Mask Rust comments and string/char literals with spaces while preserving line numbers
