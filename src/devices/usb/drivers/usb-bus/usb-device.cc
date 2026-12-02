@@ -14,6 +14,10 @@
 #include <lib/fit/defer.h>
 #include <lib/zx/time.h>
 #include <stdio.h>
+#include <zircon/status.h>
+
+#include <algorithm>
+#include <atomic>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/usb/cpp/bind.h>
@@ -37,6 +41,14 @@ namespace {
 // and High-Speed hub Transaction Translators a brief recovery window between back-to-back EP0
 // control transfers when an initial request transiently STALLs or returns incomplete data.
 constexpr zx::duration kInitRetryDelay = zx::msec(10);
+
+// Initial interval, maximum backoff interval, and attempt cap when cancelling a timed-out EP0
+// transfer via `hci_.CancelAll(device_id_, 0)` on `ZX_ERR_IO` (e.g. xHCI Stop Endpoint
+// `ContextStateError`). Once `CancelAll(0)` returns `ZX_OK`, `CancelControlTransfer()` waits once
+// for `kCancelRetryInitialInterval` before abandoning instead of re-issuing `CancelAll(0)`.
+constexpr zx::duration kCancelRetryInitialInterval = zx::msec(10);
+constexpr zx::duration kCancelRetryMaxInterval = zx::msec(250);
+constexpr size_t kMaxCancelAttempts = 10;
 
 uint8_t IndexToEndpointAddress(uint8_t index) {
   if (index == 0) {
@@ -143,10 +155,24 @@ void UsbDevice::StopCallbackDispatcher() {
       fbl::AutoLock lock(&eps_[i].lock);
       has_pending = eps_[i].pending_reqs.size() > 0;
     }
+    if (i == 0 && has_abandoned_control_.exchange(false, std::memory_order_acq_rel)) {
+      has_pending = true;
+    }
 
     // Avoid holding lock here.
     if (has_pending) {
-      hci_.CancelAll(device_id_, IndexToEndpointAddress(i));
+      const uint8_t ep_addr = IndexToEndpointAddress(i);
+      const zx_status_t status =
+          ep_addr == 0 ? CancelEp0InHci() : hci_.CancelAll(device_id_, ep_addr);
+      if (status != ZX_OK) {
+        if (status == ZX_ERR_IO_NOT_PRESENT) {
+          fdf::debug("CancelAll(device_id={}, ep={:#x}) during stop returned {}", device_id_,
+                     ep_addr, zx_status_get_string(status));
+        } else {
+          fdf::warn("CancelAll(device_id={}, ep={:#x}) during stop failed: {}", device_id_, ep_addr,
+                    zx_status_get_string(status));
+        }
+      }
     }
   }
 
@@ -462,8 +488,99 @@ void UsbDevice::OnControllerClosed(async_dispatcher_t* dispatcher, async::WaitBa
   }
 }
 
+// Completion state of one EP0 transfer, shared with the HCI completion callback so `Control()`
+// can abandon an unreturned transfer without leaving the HCI pointing into its stack frame.
+struct UsbDevice::ControlCompletion : public fbl::RefCounted<ControlCompletion> {
+  enum class State : uint8_t {
+    kPending,
+    // The HCI has returned the request.
+    kCompleted,
+    // `Control()` stopped waiting; the completion callback frees the request if it ever runs.
+    kAbandoned,
+  };
+
+  explicit ControlCompletion(size_t parent_req_size) : parent_req_size(parent_req_size) {}
+
+  // Moves a pending transfer to `kAbandoned`; returns true if this call performed the transition.
+  bool TryAbandon() {
+    State expected = State::kPending;
+    return state.compare_exchange_strong(expected, State::kAbandoned, std::memory_order_acq_rel,
+                                         std::memory_order_acquire);
+  }
+
+  // Signaled when `ControlComplete()` transitions `state` to `kCompleted`.
+  sync_completion_t completion;
+  std::atomic<State> state = State::kPending;
+  const size_t parent_req_size;
+};
+
+zx_status_t UsbDevice::CancelEp0InHci() {
+  fbl::AutoLock cancel_op_lock(&ep0_cancel_lock_);
+  return hci_.CancelAll(device_id_, 0);
+}
+
+zx_status_t UsbDevice::CancelControlTransfer(ControlCompletion& control) {
+  zx_status_t last_cancel_status = ZX_ERR_CANCELED;
+  zx::duration retry_interval = kCancelRetryInitialInterval;
+  zx_status_t last_warn_status = ZX_OK;
+  size_t attempts = 0;
+  for (; attempts < kMaxCancelAttempts; ++attempts) {
+    std::optional<zx_status_t> status;
+    {
+      fbl::AutoLock cancel_op_lock(&ep0_cancel_lock_);
+      if (control.state.load(std::memory_order_acquire) == ControlCompletion::State::kPending) {
+        status = hci_.CancelAll(device_id_, 0);
+      }
+    }
+    if (!status.has_value()) {
+      break;
+    }
+    last_cancel_status = *status;
+    if (*status == ZX_OK) {
+      // The HCI accepted the cancel; give an asynchronous completion one brief window to arrive
+      // before abandoning, rather than re-issuing `CancelAll(0)` onto unrelated transfers.
+      // `control.TryAbandon()` below atomically determines whether completion won the race.
+      [[maybe_unused]] const zx_status_t drain_status =
+          waiter_->Wait(&control.completion, kCancelRetryInitialInterval.get());
+      ++attempts;
+      break;
+    }
+    if (*status != ZX_ERR_IO_NOT_PRESENT && *status != last_warn_status) {
+      last_warn_status = *status;
+      fdf::warn("CancelAll(device_id={}, ep=0) during timeout recovery failed: {}", device_id_,
+                zx_status_get_string(*status));
+    }
+    if (*status != ZX_ERR_IO) {
+      break;
+    }
+    if (waiter_->Wait(&control.completion, retry_interval.get()) != ZX_ERR_TIMED_OUT) {
+      break;
+    }
+    retry_interval = std::min(retry_interval * 2, kCancelRetryMaxInterval);
+  }
+  if (control.TryAbandon() && (last_cancel_status == ZX_OK || attempts == kMaxCancelAttempts)) {
+    fdf::warn(
+        "EP0 transfer for device_id={} still in flight after {} cancel attempt(s) during "
+        "timeout recovery (last={}); abandoning it",
+        device_id_, attempts, zx_status_get_string(last_cancel_status));
+  }
+  return last_cancel_status;
+}
+
 void UsbDevice::ControlComplete(void* ctx, usb_request_t* req) {
-  sync_completion_signal(static_cast<sync_completion_t*>(ctx));
+  // Adopt the reference to the completion state that `Control()` handed to the HCI.
+  fbl::RefPtr<ControlCompletion> control =
+      fbl::ImportFromRawPtr(static_cast<ControlCompletion*>(ctx));
+  ControlCompletion::State expected = ControlCompletion::State::kPending;
+  if (!control->state.compare_exchange_strong(expected, ControlCompletion::State::kCompleted,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+    // `Control()` abandoned the transfer and never touches the request again (`kAbandoned` is
+    // terminal); free it now that the HCI is done with it.
+    Request abandoned(req, control->parent_req_size);
+    return;
+  }
+  sync_completion_signal(&control->completion);
 }
 
 zx_status_t UsbDevice::Control(uint8_t request_type, uint8_t request, uint16_t value,
@@ -549,28 +666,64 @@ zx_status_t UsbDevice::Control(uint8_t request_type, uint8_t request, uint16_t v
     }
   }
 
-  sync_completion_t completion;
+  fbl::AllocChecker ac;
+  auto control = fbl::MakeRefCountedChecked<ControlCompletion>(&ac, parent_req_size_);
+  if (!ac.check()) {
+    return ZX_ERR_NO_MEMORY;
+  }
 
   req_ref.request()->header.device_id = device_id_;
   req_ref.request()->header.length = length;
   // We call this directly instead of via hci_queue, as it's safe to call our
-  // own completion callback, and prevents clients getting into odd deadlocks.
+  // own completion callback, and prevents clients getting into odd deadlocks. `ControlComplete()`
+  // adopts the reference exported via `fbl::ExportToRawPtr`.
+  fbl::RefPtr<ControlCompletion> completion_ref = control;
   usb_request_complete_callback_t complete = {
       .callback = ControlComplete,
-      .ctx = &completion,
+      .ctx = fbl::ExportToRawPtr(&completion_ref),
   };
   // Use request() instead of take() since we keep referring to the request below.
   hci_.RequestQueue(req_ref.request(), &complete);
-  auto status = waiter_->Wait(&completion, timeout);
+  auto status = waiter_->Wait(&control->completion, timeout);
+
+  zx_status_t cancel_status = ZX_ERR_CANCELED;
+  if (status == ZX_ERR_TIMED_OUT) {
+    cancel_status = CancelControlTransfer(*control);
+  }
+
+  const ControlCompletion::State final_state = control->state.load(std::memory_order_acquire);
+  if (final_state == ControlCompletion::State::kAbandoned) {
+    has_abandoned_control_.store(true, std::memory_order_release);
+    // The HCI still owns the request; `ControlComplete()` frees it if the HCI ever returns it.
+    [[maybe_unused]] usb_request_t* abandoned = req_ref.take();
+    cleanup.cancel();
+    return cancel_status == ZX_OK ? ZX_ERR_TIMED_OUT : cancel_status;
+  }
+  ZX_ASSERT(final_state == ControlCompletion::State::kCompleted);
 
   if (status == ZX_OK) {
     status = req_ref.request()->response.status;
   } else if (status == ZX_ERR_TIMED_OUT) {
-    // cancel transactions and wait for request to be completed
-    status = hci_.CancelAll(device_id_, 0);
-    if (status == ZX_OK) {
-      waiter_->Wait(&completion, ZX_TIME_INFINITE);
-      status = ZX_ERR_TIMED_OUT;
+    const zx_status_t req_status = req_ref.request()->response.status;
+    // Preserve hardware status when the transfer completed before `CancelAll()`
+    // ran (`cancel_status` stays `ZX_ERR_CANCELED`), succeeded (`ZX_OK`, keeping
+    // `current_config_index_` in sync), or STALLed (`ZX_ERR_IO_REFUSED`,
+    // clearing xHCI `ring.stalled()`). Otherwise:
+    // - disconnect (`ZX_ERR_IO_NOT_PRESENT`) from either side takes precedence;
+    // - if `CancelAll()` succeeded (`ZX_OK`), report `ZX_ERR_TIMED_OUT` with no
+    //   EP0 reset (xHCI `StopEndpoint` completes active TRBs with `ZX_ERR_IO_INVALID`);
+    // - if `CancelAll()` failed and the transfer returned `ZX_ERR_CANCELED`,
+    //   surface `cancel_status` (preserving non-cancel errors like
+    //   `ZX_ERR_IO_INVALID` so EP0 reset runs).
+    status = req_status;
+    if (req_status != ZX_OK && req_status != ZX_ERR_IO_REFUSED) {
+      if (req_status == ZX_ERR_IO_NOT_PRESENT || cancel_status == ZX_ERR_IO_NOT_PRESENT) {
+        status = ZX_ERR_IO_NOT_PRESENT;
+      } else if (cancel_status == ZX_OK) {
+        status = ZX_ERR_TIMED_OUT;
+      } else if (req_status == ZX_ERR_CANCELED) {
+        status = cancel_status;
+      }
     }
   }
 
@@ -659,8 +812,9 @@ void UsbDevice::UsbRequestQueue(usb_request_t* req,
   // Queue to HCI driver with our own completion callback so we can call client's completion
   // on our own thread, to avoid drivers from deadlocking the HCI driver's interrupt thread.
   usb_request_complete_callback_t complete = {
-      .callback = [](void* ctx,
-                     usb_request_t* req) { static_cast<UsbDevice*>(ctx)->RequestComplete(req); },
+      .callback = [](void* ctx, usb_request_t* req) {
+        static_cast<UsbDevice*>(ctx)->RequestComplete(req);
+      },
       .ctx = this,
   };
 
@@ -687,10 +841,15 @@ void UsbDevice::UsbRequestQueue(usb_request_t* req,
 
 usb_speed_t UsbDevice::UsbGetSpeed() { return speed_; }
 
-zx_status_t UsbDevice::UsbSetInterface(uint8_t interface_number, uint8_t alt_setting) {
+zx_status_t UsbDevice::SetInterface(uint8_t interface_number, uint8_t alt_setting,
+                                    zx_duration_t timeout) {
   return Control(kStandardInterfaceOut,
                  fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), alt_setting,
-                 interface_number, ZX_TIME_INFINITE, nullptr, 0, nullptr, 0, nullptr);
+                 interface_number, timeout, nullptr, 0, nullptr, 0, nullptr);
+}
+
+zx_status_t UsbDevice::UsbSetInterface(uint8_t interface_number, uint8_t alt_setting) {
+  return SetInterface(interface_number, alt_setting, ZX_TIME_INFINITE);
 }
 
 uint8_t UsbDevice::UsbGetConfiguration() {
@@ -700,18 +859,18 @@ uint8_t UsbDevice::UsbGetConfiguration() {
   return descriptor->b_configuration_value;
 }
 
-zx_status_t UsbDevice::UsbSetConfiguration(uint8_t configuration) {
+zx_status_t UsbDevice::SetConfiguration(uint8_t configuration, zx_duration_t timeout) {
   uint8_t index = 0;
   for (auto& desc_array : config_descs_) {
     auto* descriptor = reinterpret_cast<usb_configuration_descriptor_t*>(desc_array.data());
     if (descriptor->b_configuration_value == configuration) {
-      fbl::AutoLock lock(&state_lock_);
+      fbl::AutoLock config_lock(&set_config_lock_);
 
-      zx_status_t status;
-      status = Control(kStandardDeviceOut,
-                       fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
-                       configuration, 0, ZX_TIME_INFINITE, nullptr, 0, nullptr, 0, nullptr);
+      zx_status_t status = Control(
+          kStandardDeviceOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+          configuration, 0, timeout, nullptr, 0, nullptr, 0, nullptr);
       if (status == ZX_OK) {
+        fbl::AutoLock state_lock(&state_lock_);
         current_config_index_ = index;
       }
       return status;
@@ -719,6 +878,10 @@ zx_status_t UsbDevice::UsbSetConfiguration(uint8_t configuration) {
     index++;
   }
   return ZX_ERR_INVALID_ARGS;
+}
+
+zx_status_t UsbDevice::UsbSetConfiguration(uint8_t configuration) {
+  return SetConfiguration(configuration, ZX_TIME_INFINITE);
 }
 
 zx_status_t UsbDevice::UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_desc,
@@ -729,8 +892,8 @@ zx_status_t UsbDevice::UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_des
 
 zx_status_t UsbDevice::UsbResetEndpoint(uint8_t ep_address) {
   if (ep_address == 0) {
-    // Serialize EP0 resets under `ep0_reset_lock_` (see invariant in `usb-device.h`).
-    fbl::AutoLock reset_op_lock(&ep0_reset_lock_);
+    // Serialize EP0 resets under `ep0_cancel_lock_` (see invariant in `usb-device.h`).
+    fbl::AutoLock reset_op_lock(&ep0_cancel_lock_);
     return hci_.ResetEndpoint(device_id_, ep_address);
   }
   return hci_.ResetEndpoint(device_id_, ep_address);
@@ -818,66 +981,72 @@ zx_status_t UsbDevice::UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id,
   if (buflen > 0 && buf == nullptr) {
     return ZX_ERR_INVALID_ARGS;
   }
-  fbl::AutoLock lock(&state_lock_);
-  //  If we have never attempted to load our language ID table, do so now.
-  if (!lang_ids_.has_value()) {
-    usb_langid_desc_t id_desc = {};
-    size_t actual = 0;
-    auto result = GetDescriptor(fdescriptor::DescriptorType::kString, 0, 0, &id_desc,
-                                sizeof(id_desc), &actual);
-    if (result == ZX_ERR_IO_REFUSED) {
-      fdf::warn(
-          "Failed to get string descriptor language list due to error {}; assuming US English.",
-          zx_status_get_string(result));
-      // `Control()` already attempted endpoint-0 reset after the STALL; some devices do not
-      // support fetching the language list, in which case assume US English (0x0409).
-      id_desc.b_length = 4;
-      id_desc.w_lang_ids[0] = htole16(0x0409);
-      actual = 4;
-    } else if (result != ZX_OK) {
-      return result;
-    } else if ((actual < 4) || (actual > sizeof(id_desc)) || (actual != id_desc.b_length) ||
-               (actual & 0x1)) {
-      return ZX_ERR_INTERNAL;
-    }
+  usb_langid_desc_t lang_ids;
+  {
+    fbl::AutoLock lock(&lang_ids_lock_);
+    // If we have never attempted to load our language ID table, do so now.
+    if (!lang_ids_.has_value()) {
+      usb_langid_desc_t id_desc = {};
+      size_t actual = 0;
+      auto result = GetDescriptor(fdescriptor::DescriptorType::kString, 0, 0, &id_desc,
+                                  sizeof(id_desc), &actual);
+      if (result == ZX_ERR_IO_REFUSED) {
+        fdf::warn(
+            "Failed to get string descriptor language list due to error {}; assuming US English.",
+            zx_status_get_string(result));
+        // `Control()` already attempted endpoint-0 reset after the STALL; some devices do not
+        // support fetching the language list, in which case assume US English (0x0409).
+        id_desc.b_length = 4;
+        id_desc.w_lang_ids[0] = htole16(0x0409);
+        actual = 4;
+      } else if (result != ZX_OK) {
+        return result;
+      } else if ((actual < 4) || (actual > sizeof(id_desc)) || (actual != id_desc.b_length) ||
+                 (actual & 0x1)) {
+        return ZX_ERR_INTERNAL;
+      }
 
-    // So, if we have managed to fetch/synthesize a language ID table,
-    // go ahead and perform a bit of fixup.  Redefine b_length to be the
-    // valid number of entries in the table, and fixup the endianness of
-    // all the entries in the table.  Then, attempt to swap in the new
-    // language ID table.
-    id_desc.b_length = static_cast<uint8_t>((id_desc.b_length - 2) >> 1);
+      // So, if we have managed to fetch/synthesize a language ID table,
+      // go ahead and perform a bit of fixup.  Redefine b_length to be the
+      // valid number of entries in the table, and fixup the endianness of
+      // all the entries in the table.  Then, attempt to swap in the new
+      // language ID table.
+      id_desc.b_length = static_cast<uint8_t>((id_desc.b_length - 2) >> 1);
 #if BYTE_ORDER != LITTLE_ENDIAN
-    for (uint8_t i = 0; i < id_desc.b_length; ++i) {
-      id_desc.w_lang_ids[i] = letoh16(id_desc.w_lang_ids[i]);
-    }
+      for (uint8_t i = 0; i < id_desc.b_length; ++i) {
+        id_desc.w_lang_ids[i] = letoh16(id_desc.w_lang_ids[i]);
+      }
 #endif
-    lang_ids_ = id_desc;
+      lang_ids_ = id_desc;
+      lang_ids = id_desc;
+    } else {
+      lang_ids = *lang_ids_;
+    }
   }
 
   // Handle the special case that the user asked for the language ID table.
   if (desc_id == 0) {
-    size_t table_sz = (lang_ids_->b_length << 1);
+    size_t table_sz = (lang_ids.b_length << 1);
     buflen &= ~1;
     size_t actual = (table_sz < buflen ? table_sz : buflen);
     if (actual > 0) {
-      memcpy(buf, lang_ids_->w_lang_ids, actual);
+      memcpy(buf, lang_ids.w_lang_ids, actual);
     }
     *out_actual = actual;
     return ZX_OK;
   }
   // Search for the requested language ID.
   uint32_t lang_ndx;
-  for (lang_ndx = 0; lang_ndx < lang_ids_->b_length; ++lang_ndx) {
-    if (lang_id == lang_ids_->w_lang_ids[lang_ndx]) {
+  for (lang_ndx = 0; lang_ndx < lang_ids.b_length; ++lang_ndx) {
+    if (lang_id == lang_ids.w_lang_ids[lang_ndx]) {
       break;
     }
   }
 
   // If we didn't find it, default to the first entry in the table.
-  if (lang_ndx >= lang_ids_->b_length) {
-    ZX_DEBUG_ASSERT(lang_ids_->b_length >= 1);
-    lang_id = lang_ids_->w_lang_ids[0];
+  if (lang_ndx >= lang_ids.b_length) {
+    ZX_DEBUG_ASSERT(lang_ids.b_length >= 1);
+    lang_id = lang_ids.w_lang_ids[0];
   }
 
   usb_string_desc_t string_desc = {};
@@ -933,7 +1102,7 @@ zx_status_t UsbDevice::UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id,
 }
 
 zx_status_t UsbDevice::UsbCancelAll(uint8_t ep_address) {
-  zx_status_t status = hci_.CancelAll(device_id_, ep_address);
+  zx_status_t status = ep_address == 0 ? CancelEp0InHci() : hci_.CancelAll(device_id_, ep_address);
   if (status != ZX_OK) {
     return status;
   }
@@ -1236,7 +1405,7 @@ void UsbDevice::UsbProtocolServer::ControlTransfer(ControlTransferRequest& reque
       completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
       return;
     }
-    zx_status_t status = owner_->UsbSetConfiguration(static_cast<uint8_t>(setup.w_value()));
+    zx_status_t status = owner_->SetConfiguration(static_cast<uint8_t>(setup.w_value()), timeout);
     if (status != ZX_OK) {
       completer.Reply(fit::as_error(status));
       return;
@@ -1251,8 +1420,8 @@ void UsbDevice::UsbProtocolServer::ControlTransfer(ControlTransferRequest& reque
       completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
       return;
     }
-    zx_status_t status = owner_->UsbSetInterface(static_cast<uint8_t>(setup.w_index()),
-                                                 static_cast<uint8_t>(setup.w_value()));
+    zx_status_t status = owner_->SetInterface(static_cast<uint8_t>(setup.w_index()),
+                                              static_cast<uint8_t>(setup.w_value()), timeout);
     if (status != ZX_OK) {
       completer.Reply(fit::as_error(status));
       return;
@@ -1354,8 +1523,6 @@ zx_status_t UsbDevice::Init() {
     return ZX_ERR_NO_MEMORY;
   }
 
-  fbl::AutoLock lock(&state_lock_);
-
   for (uint8_t config = 0; config < num_configurations; config++) {
     // read configuration descriptor header to determine size
     usb_configuration_descriptor_t config_desc_header;
@@ -1431,17 +1598,22 @@ zx_status_t UsbDevice::Init() {
         configuration, num_configurations);
     return ZX_ERR_INTERNAL;
   }
-  current_config_index_ = static_cast<uint8_t>(configuration - 1);
+  uint8_t config_value = 0;
+  {
+    fbl::AutoLock lock(&state_lock_);
+    current_config_index_ = static_cast<uint8_t>(configuration - 1);
+    auto* config_desc = reinterpret_cast<usb_configuration_descriptor_t*>(
+        config_descs_[current_config_index_].data());
+    config_value = config_desc->b_configuration_value;
+  }
 
   // set configuration
-  auto* config_desc = reinterpret_cast<usb_configuration_descriptor_t*>(
-      config_descs_[current_config_index_].data());
   // Unlike the descriptor reads above, SET_CONFIGURATION is not retried. By this point the device
   // has answered several EP0 requests, so a STALL here is the device rejecting the configuration
   // value rather than a transient post-reset failure.
   status = UsbControlOut(kStandardDeviceOut,
                          fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
-                         config_desc->b_configuration_value, 0, ZX_TIME_INFINITE, nullptr, 0);
+                         config_value, 0, ZX_TIME_INFINITE, nullptr, 0);
   if (status != ZX_OK) {
     fdf::error("{}: kSetConfiguration failed", __func__);
     return status;
@@ -1456,22 +1628,37 @@ zx_status_t UsbDevice::Init() {
 }
 
 zx_status_t UsbDevice::Reinitialize() {
-  fbl::AutoLock lock(&state_lock_);
-
-  if (!resetting_) {
-    fdf::error("{}: resetting_ not set", __func__);
-    return ZX_ERR_BAD_STATE;
+  fbl::AutoLock config_lock(&set_config_lock_);
+  uint8_t config_value = 0;
+  {
+    fbl::AutoLock state_lock(&state_lock_);
+    if (!resetting_) {
+      fdf::error("{}: resetting_ not set", __func__);
+      return ZX_ERR_BAD_STATE;
+    }
+    auto* descriptor = reinterpret_cast<usb_configuration_descriptor_t*>(
+        config_descs_[current_config_index_].data());
+    config_value = descriptor->b_configuration_value;
   }
-  resetting_ = false;
+  // Keep `resetting_ = true` across the SET_CONFIGURATION EP0 transfer so a concurrent
+  // `UsbResetDevice()` cannot start another reset while configuration restoration is in flight,
+  // while leaving `state_lock_` unlocked for fast `GetConfiguration()` queries.
+  auto clear_resetting = fit::defer([this] {
+    fbl::AutoLock state_lock(&state_lock_);
+    resetting_ = false;
+  });
 
-  auto* descriptor = reinterpret_cast<usb_configuration_descriptor_t*>(
-      config_descs_[current_config_index_].data());
   auto status = UsbControlOut(kStandardDeviceOut,
                               fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
-                              descriptor->b_configuration_value, 0, ZX_TIME_INFINITE, nullptr, 0);
+                              config_value, 0, ZX_TIME_INFINITE, nullptr, 0);
   if (status != ZX_OK) {
-    fdf::error("could not restore configuration to {}, got err: {}",
-               descriptor->b_configuration_value, status);
+    if (status == ZX_ERR_IO_NOT_PRESENT) {
+      fdf::debug("could not restore configuration to {}: {}", config_value,
+                 zx_status_get_string(status));
+    } else {
+      fdf::error("could not restore configuration to {}, got err: {}", config_value,
+                 zx_status_get_string(status));
+    }
     return status;
   }
 

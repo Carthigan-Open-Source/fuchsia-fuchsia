@@ -951,4 +951,49 @@ TEST(UsbRequestTest, TraceRecord) {
   EXPECT_EQ(events, 4);
 }
 
+TEST(UsbRequestTest, TraceRecordCallbackFreesRequest) {
+  std::optional<Request> opt_req;
+  ASSERT_OK(Request::Alloc(&opt_req, 0, 0, kParentReqSize));
+  ASSERT_TRUE(opt_req.has_value());
+  if (!opt_req.has_value()) {
+    return;
+  }
+
+  std::vector<std::string> categories{"USB Request"};
+  BEGIN_TRACE_TEST_WITH_CATEGORIES(categories);
+  fixture_initialize_and_start_tracing();
+
+  usb_request_trace_flow(opt_req->request());
+  ASSERT_TRUE(opt_req->request()->flow_trace.started);
+  usb_request_t* raw_req = opt_req->take();
+
+  bool callback_called = false;
+  const usb_request_complete_callback_t free_cb = {
+      .callback = [](void* ctx, usb_request_t* req) {
+        *static_cast<bool*>(ctx) = true;
+        // Trace flow must already be ended before ownership transfers back to the callback.
+        EXPECT_FALSE(req->flow_trace.started);
+        Request freed(req, kParentReqSize);
+      },
+      .ctx = &callback_called,
+  };
+  usb_request_complete_base(raw_req, ZX_OK, 0, 0, &free_cb);
+  fixture_stop_and_terminate_tracing();
+
+  EXPECT_TRUE(callback_called);
+  fbl::Vector<trace::Record> records;
+  EXPECT_TRUE(fixture_read_records(&records));
+  int events = 0;
+  std::array<std::string, 4> names{"USB Trace", "Trace Begin", "USB Trace", "Trace End"};
+  for (auto& rec : records) {
+    if (rec.type() == trace::RecordType::kEvent) {
+      ASSERT_LT(events, static_cast<int>(names.size()));
+      EXPECT_STREQ(rec.GetEvent().category.c_str(), "USB Request");
+      EXPECT_STREQ(rec.GetEvent().name.c_str(), names[events].c_str());
+      ++events;
+    }
+  }
+  EXPECT_EQ(events, 4);
+}
+
 }  // namespace

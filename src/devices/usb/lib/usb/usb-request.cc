@@ -400,11 +400,13 @@ __EXPORT void usb_request_complete_base(usb_request_t* req, zx_status_t status, 
   req->response.actual = actual;
   req->response.silent_completions_count = silent_completions_count;
 
-  if (complete_cb) {
-    complete_cb->callback(complete_cb->ctx, req);
-  }
+  // End the trace flow before invoking `complete_cb`, which transfers ownership of `req` back to
+  // the caller (who may synchronously free or re-queue it).
   if (TRACE_ENABLED()) {
     usb_request_trace_flow_end(req, status);
+  }
+  if (complete_cb) {
+    complete_cb->callback(complete_cb->ctx, req);
   }
 }
 

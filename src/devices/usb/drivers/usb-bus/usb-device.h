@@ -24,6 +24,7 @@
 #include <lib/fit/function.h>
 #include <lib/sync/completion.h>
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -127,7 +128,7 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
       uint32_t hub_id, usb_speed_t speed, async_dispatcher_t* dispatcher);
 
   // Reads the device's descriptors, selects its configuration and creates the callback dispatcher.
-  zx_status_t Init();
+  zx_status_t Init() __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
 
   // Serves this device's protocols in |outgoing| and adds a child node for it to |parent|.
   // |on_removed| is called once the node has been removed.
@@ -141,32 +142,41 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
 
   // USB protocol implementation.
   zx_status_t UsbControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                            int64_t timeout, const uint8_t* write_buffer, size_t write_size);
+                            int64_t timeout, const uint8_t* write_buffer, size_t write_size)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
   zx_status_t UsbControlIn(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
                            int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
-                           size_t* out_read_actual);
+                           size_t* out_read_actual)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
   void UsbRequestQueue(usb_request_t* usb_request,
-                       const usb_request_complete_callback_t* complete_cb);
+                       const usb_request_complete_callback_t* complete_cb)
+      __TA_EXCLUDES(callback_lock_);
   usb_speed_t UsbGetSpeed();
-  zx_status_t UsbSetInterface(uint8_t interface_number, uint8_t alt_setting);
-  uint8_t UsbGetConfiguration();
-  zx_status_t UsbSetConfiguration(uint8_t configuration);
+  zx_status_t UsbSetInterface(uint8_t interface_number, uint8_t alt_setting)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
+  uint8_t UsbGetConfiguration() __TA_EXCLUDES(state_lock_);
+  zx_status_t UsbSetConfiguration(uint8_t configuration)
+      __TA_EXCLUDES(set_config_lock_, state_lock_, callback_lock_, ep0_cancel_lock_);
   zx_status_t UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_desc,
                                 const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable);
-  zx_status_t UsbResetEndpoint(uint8_t ep_address) __TA_EXCLUDES(ep0_reset_lock_);
-  zx_status_t UsbResetDevice();
+  zx_status_t UsbResetEndpoint(uint8_t ep_address)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
+  zx_status_t UsbResetDevice() __TA_EXCLUDES(state_lock_);
   size_t UsbGetMaxTransferSize(uint8_t ep_address);
   uint32_t UsbGetDeviceId();
   void UsbGetDeviceDescriptor(usb_device_descriptor_t* out_desc);
   zx_status_t UsbGetConfigurationDescriptorLength(uint8_t configuration, size_t* out_length);
   zx_status_t UsbGetConfigurationDescriptor(uint8_t configuration, uint8_t* out_desc_buffer,
                                             size_t desc_size, size_t* out_desc_actual);
-  size_t UsbGetDescriptorsLength();
-  void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size, size_t* out_descs_actual);
+  size_t UsbGetDescriptorsLength() __TA_EXCLUDES(state_lock_);
+  void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size, size_t* out_descs_actual)
+      __TA_EXCLUDES(state_lock_);
   zx_status_t UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id, uint16_t* out_lang_id,
                                      uint8_t* out_string_buffer, size_t string_size,
-                                     size_t* out_string_actual);
-  zx_status_t UsbCancelAll(uint8_t ep_address) __TA_EXCLUDES(ep0_reset_lock_);
+                                     size_t* out_string_actual)
+      __TA_EXCLUDES(lang_ids_lock_, state_lock_, callback_lock_, ep0_cancel_lock_);
+  zx_status_t UsbCancelAll(uint8_t ep_address)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
   uint64_t UsbGetCurrentFrame();
   size_t UsbGetRequestSize();
 
@@ -190,29 +200,36 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   void GetConfigurationDescriptor(GetConfigurationDescriptorRequestView request,
                                   GetConfigurationDescriptorCompleter::Sync& completer) override;
   void GetStringDescriptor(GetStringDescriptorRequestView request,
-                           GetStringDescriptorCompleter::Sync& completer) override;
+                           GetStringDescriptorCompleter::Sync& completer) override
+      __TA_EXCLUDES(lang_ids_lock_, state_lock_, callback_lock_, ep0_cancel_lock_);
   void SetInterface(SetInterfaceRequestView request,
-                    SetInterfaceCompleter::Sync& completer) override;
+                    SetInterfaceCompleter::Sync& completer) override
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
   void GetDeviceId(GetDeviceIdCompleter::Sync& completer) override;
   void GetHubDeviceId(GetHubDeviceIdCompleter::Sync& completer) override;
-  void GetConfiguration(GetConfigurationCompleter::Sync& completer) override;
+  void GetConfiguration(GetConfigurationCompleter::Sync& completer) override
+      __TA_EXCLUDES(state_lock_);
   void SetConfiguration(SetConfigurationRequestView request,
-                        SetConfigurationCompleter::Sync& completer) override;
+                        SetConfigurationCompleter::Sync& completer) override
+      __TA_EXCLUDES(set_config_lock_, state_lock_, callback_lock_, ep0_cancel_lock_);
 
   // Hub support.
   void SetHubInterface(const usb_hub_interface_protocol_t* hub_intf);
   zx_status_t HubResetPort(uint32_t port);
 
   zx_status_t GetDescriptor(uint16_t type, uint8_t index, uint16_t language, void* data,
-                            size_t length, size_t* out_actual);
+                            size_t length, size_t* out_actual)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
   zx_status_t GetDescriptor(fuchsia_hardware_usb_descriptor::DescriptorType desc_type,
                             uint8_t index, uint16_t language, void* data, size_t length,
-                            size_t* out_actual) {
+                            size_t* out_actual)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_) {
     return GetDescriptor(static_cast<uint16_t>(fidl::ToUnderlying(desc_type)), index, language,
                          data, length, out_actual);
   }
   zx_status_t ClearFeature(uint8_t request_type, uint16_t feature, uint16_t index,
-                           zx_duration_t timeout) {
+                           zx_duration_t timeout)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_) {
     return UsbControlOut(
         request_type,
         fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::StandardRequest::kClearFeature),
@@ -220,12 +237,14 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   }
   zx_status_t ClearFeature(uint8_t request_type,
                            fuchsia_hardware_usb_descriptor::FeatureSelector feature, uint16_t index,
-                           zx_duration_t timeout) {
+                           zx_duration_t timeout)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_) {
     return ClearFeature(request_type, static_cast<uint16_t>(fidl::ToUnderlying(feature)), index,
                         timeout);
   }
   zx_status_t SetFeature(uint8_t request_type, uint16_t feature, uint16_t index,
-                         zx_duration_t timeout) {
+                         zx_duration_t timeout)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_) {
     return UsbControlOut(
         request_type,
         fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::StandardRequest::kSetFeature), feature,
@@ -233,11 +252,13 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   }
   zx_status_t SetFeature(uint8_t request_type,
                          fuchsia_hardware_usb_descriptor::FeatureSelector feature, uint16_t index,
-                         zx_duration_t timeout) {
+                         zx_duration_t timeout)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_) {
     return SetFeature(request_type, static_cast<uint16_t>(fidl::ToUnderlying(feature)), index,
                       timeout);
   }
-  zx_status_t Reinitialize();
+  zx_status_t Reinitialize()
+      __TA_EXCLUDES(set_config_lock_, state_lock_, callback_lock_, ep0_cancel_lock_);
 
   inline uint32_t GetHubId() const { return hub_id_; }
   inline usb_speed_t GetSpeed() const { return speed_; }
@@ -275,11 +296,17 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
     fbl::Mutex lock;
   };
 
+  struct ControlCompletion;
+
+  zx_status_t CancelEp0InHci() __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
+  zx_status_t CancelControlTransfer(ControlCompletion& control)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
+
   zx_status_t StartCallbackDispatcher();
-  void StopCallbackDispatcher();
+  void StopCallbackDispatcher() __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
 
   // Calls the client's completion callback for every request in |completed_reqs_|.
-  void CompleteQueuedRequests() __TA_EXCLUDES(callback_lock_, ep0_reset_lock_);
+  void CompleteQueuedRequests() __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
 
   Endpoint* GetEndpoint(uint8_t ep_address);
 
@@ -290,8 +317,8 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   // Returns true if a callback is required.
   bool UpdateEndpoint(Endpoint* ep, usb_request_t* completed_req);
 
-  void RequestComplete(usb_request_t* req);
-  void QueueCallback(usb_request_t* req);
+  void RequestComplete(usb_request_t* req) __TA_EXCLUDES(callback_lock_);
+  void QueueCallback(usb_request_t* req) __TA_EXCLUDES(callback_lock_);
   static void ControlComplete(void* ctx, usb_request_t* req);
   // Issues a synchronous control transfer on endpoint 0. On `ZX_ERR_IO_REFUSED` or
   // `ZX_ERR_IO_INVALID`, resets EP0 via `UsbResetEndpoint(0)`: `ZX_OK`, `ZX_ERR_INVALID_ARGS`
@@ -299,10 +326,21 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   // `ZX_ERR_IO_NOT_PRESENT` and other reset errors overwrite it so STALL-probing callers (e.g.
   // `UsbDevice::Init()`, `usb-mass-storage` `GetMaxLun`, and `UsbGetStringDescriptor()`) observe
   // unrecovered EP0 resets rather than treating them as a device STALL.
+  //
+  // On timeout, cancels EP0 (retrying `ZX_ERR_IO` with bounded backoff) and abandons unreturned
+  // transfers: always preserves a concurrent `ZX_OK` completion or `ZX_ERR_IO_REFUSED` STALL;
+  // otherwise reports `ZX_ERR_IO_NOT_PRESENT` on disconnect, `ZX_ERR_TIMED_OUT` when cancel
+  // succeeds, the failing `CancelAll` status if abandoned or completed with `ZX_ERR_CANCELED`, or
+  // the non-`ZX_ERR_CANCELED` hardware status (including EP0 reset on `ZX_ERR_IO_INVALID`) when
+  // cancel did not succeed.
   zx_status_t Control(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
                       zx_duration_t timeout, const void* write_buffer, size_t write_size,
                       void* out_read_buffer, size_t read_size, size_t* out_read_actual)
-      __TA_EXCLUDES(ep0_reset_lock_);
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
+  zx_status_t SetInterface(uint8_t interface_number, uint8_t alt_setting, zx_duration_t timeout)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
+  zx_status_t SetConfiguration(uint8_t configuration, zx_duration_t timeout)
+      __TA_EXCLUDES(set_config_lock_, state_lock_, callback_lock_, ep0_cancel_lock_);
   const usb_configuration_descriptor_t* GetConfigDesc(uint8_t config);
 
   // Serves the fuchsia.hardware.usb.device/Device protocol to a devfs client.
@@ -335,17 +373,30 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   fbl::Array<fbl::Array<uint8_t>> config_descs_;
   uint8_t current_config_index_ __TA_GUARDED(state_lock_);
 
-  std::optional<usb_langid_desc_t> lang_ids_ __TA_GUARDED(state_lock_);
+  std::optional<usb_langid_desc_t> lang_ids_ __TA_GUARDED(lang_ids_lock_);
+
+  // Lock ordering:
+  //   set_config_lock_ -> state_lock_
+  //   set_config_lock_ / lang_ids_lock_ -> ep0_cancel_lock_
+  //   ep0_cancel_lock_ -> eps_[i].lock / callback_lock_ (via HCI completions)
+  //   Leaf locks: state_lock_, callback_lock_, eps_[i].lock.
+
+  // Serializes SET_CONFIGURATION / Reinitialize EP0 transfers so fast
+  // GetConfiguration() queries never stall behind EP0 I/O.
+  fbl::Mutex set_config_lock_;
+  // Serializes `lang_ids_` discovery without holding `state_lock_` across EP0.
+  fbl::Mutex lang_ids_lock_;
 
   bool resetting_ __TA_GUARDED(state_lock_) = false;
-
-  // mutex that protects the resetting state member
-  fbl::Mutex state_lock_;
-  // Serializes `usb-bus` EP0 resets (`UsbResetEndpoint(0)`). Assumes `hci_.ResetEndpoint(0)`
-  // does not synchronously re-enter `UsbResetEndpoint(0)`, `Control()`, or `state_lock_`;
-  // holding across `CompleteQueuedRequests()` reset completions on `callback_dispatcher_` can
-  // briefly delay other completions.
-  fbl::Mutex ep0_reset_lock_ __TA_ACQUIRED_AFTER(state_lock_);
+  // Protects current_config_index_ and resetting_.
+  fbl::Mutex state_lock_ __TA_ACQUIRED_AFTER(set_config_lock_);
+  // Serializes EP0 reset and cancel (`UsbResetEndpoint(0)`, `CancelEp0InHci()`,
+  // `CancelControlTransfer()`). HCI reset/cancel may complete requests before
+  // returning (or wait on an interrupter thread that acquires `eps_[i].lock`
+  // / `callback_lock_`), but must not re-enter anything that acquires
+  // `ep0_cancel_lock_` (and `ep0_cancel_lock_` must never be acquired under
+  // `eps_[i].lock` or `callback_lock_`).
+  fbl::Mutex ep0_cancel_lock_ __TA_ACQUIRED_AFTER(set_config_lock_, lang_ids_lock_);
 
   Endpoint eps_[USB_MAX_EPS];
 
@@ -366,10 +417,14 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   UnownedRequestQueue completed_reqs_ __TA_GUARDED(callback_lock_);
 
   // mutex that protects the callback_* members above
-  fbl::Mutex callback_lock_;
+  fbl::Mutex callback_lock_ __TA_ACQUIRED_AFTER(ep0_cancel_lock_);
 
   // Pool of requests USB control requests with zero data.
   usb::RequestPool<void> free_reqs_;
+
+  // Set when `Control()` abandons an unreturned EP0 transfer so teardown cancels EP0 even if
+  // `eps_[0].pending_reqs` is empty.
+  std::atomic<bool> has_abandoned_control_{false};
 
   size_t parent_req_size_;
 
