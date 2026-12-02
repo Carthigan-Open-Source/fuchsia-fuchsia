@@ -30,6 +30,7 @@ class VsyncSource : public fidl::Server<fuchsia_ui_display_singleton::VsyncSourc
   // `fuchsia_ui_display_singleton::VsyncSource`
   void SetVsyncEnabled(SetVsyncEnabledRequest& request,
                        SetVsyncEnabledCompleter::Sync& completer) override;
+  void GetLastVsync(GetLastVsyncCompleter::Sync& completer) override;
 
   // Registered as a callback with the default display.
   void OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp,

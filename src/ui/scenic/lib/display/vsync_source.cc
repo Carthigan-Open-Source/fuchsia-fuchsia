@@ -25,6 +25,25 @@ void VsyncSource::SetVsyncEnabled(SetVsyncEnabledRequest& request,
   UpdateVsyncCallbackRegistration(request.enabled());
 }
 
+void VsyncSource::GetLastVsync(GetLastVsyncCompleter::Sync& completer) {
+  auto* display = display_manager_.default_display();
+  if (!display) {
+    completer.Reply(fit::error(ZX_ERR_UNAVAILABLE));
+    return;
+  }
+
+  const auto vsync_timing = display->vsync_timing();
+  const zx::time timestamp = vsync_timing->last_vsync_time();
+  const zx::duration vsync_period = vsync_timing->vsync_interval();
+  if (timestamp <= zx::time(0) || vsync_period <= zx::duration(0)) {
+    completer.Reply(fit::error(ZX_ERR_UNAVAILABLE));
+    return;
+  }
+
+  completer.Reply(fit::ok(fuchsia_ui_display_singleton::VsyncSourceGetLastVsyncResponse(
+      zx::time_monotonic(timestamp.get()), vsync_period.get())));
+}
+
 void VsyncSource::OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
                           display::WireConfigStamp displayed_config_stamp) {
   TRACE_DURATION("gfx", "VsyncSource::OnVsync");

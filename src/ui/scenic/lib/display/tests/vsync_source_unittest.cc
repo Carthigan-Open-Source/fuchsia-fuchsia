@@ -179,4 +179,57 @@ TEST_F(VsyncSourceTest, ClientDisconnects) {
   RunLoopUntilIdle();
 }
 
+TEST_F(VsyncSourceTest, GetLastVsync) {
+  auto [client_end, server_end] =
+      fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  vsync_listener_manager()->CreateBinding(std::move(server_end));
+  fidl::Client client(std::move(client_end), dispatcher());
+
+  // Before any vsync has been observed, GetLastVsync returns ZX_ERR_UNAVAILABLE.
+  bool got_reply = false;
+  client->GetLastVsync().ThenExactlyOnce([&](auto& result) {
+    got_reply = true;
+    ASSERT_TRUE(result.is_error());
+    ASSERT_TRUE(result.error_value().is_domain_error());
+    EXPECT_EQ(result.error_value().domain_error(), ZX_ERR_UNAVAILABLE);
+  });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(got_reply);
+
+  // Trigger vsyncs without enabling OnVsync notifications.
+  constexpr zx_time_t kVsyncTime1 = 100'000'000;
+  constexpr zx_duration_t kPeriod = 8'333'333;
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(kVsyncTime1), {});
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(kVsyncTime1 + kPeriod), {});
+
+  got_reply = false;
+  client->GetLastVsync().ThenExactlyOnce([&](auto& result) {
+    got_reply = true;
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+    EXPECT_EQ(result->timestamp(), zx::time_monotonic(kVsyncTime1 + kPeriod));
+    EXPECT_GT(result->vsync_period(), 0);
+  });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(got_reply);
+}
+
+TEST_F(VsyncSourceTest, GetLastVsyncWithoutDisplayReturnsUnavailable) {
+  display_manager()->SetDefaultDisplayForTests(nullptr);
+
+  auto [client_end, server_end] =
+      fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  vsync_listener_manager()->CreateBinding(std::move(server_end));
+  fidl::Client client(std::move(client_end), dispatcher());
+
+  bool got_reply = false;
+  client->GetLastVsync().ThenExactlyOnce([&](auto& result) {
+    got_reply = true;
+    ASSERT_TRUE(result.is_error());
+    ASSERT_TRUE(result.error_value().is_domain_error());
+    EXPECT_EQ(result.error_value().domain_error(), ZX_ERR_UNAVAILABLE);
+  });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(got_reply);
+}
+
 }  // namespace display::test

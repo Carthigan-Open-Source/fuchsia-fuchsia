@@ -24,6 +24,7 @@ class VsyncTiming {
   VsyncTiming();
 
   // Obtain the time of the last Vsync, in nanoseconds.
+  // Returns `zx::time(0)` if no VSync has been observed yet.
   zx::time last_vsync_time() const {
     return zx::time(last_vsync_time_ns_.load(std::memory_order_relaxed));
   }
@@ -33,6 +34,8 @@ class VsyncTiming {
   }
 
   // Obtain the current VSync interval, in nanoseconds.
+  // Always returns a positive duration; defaults to `kNsecsFor60fps` (16.666667ms) before
+  // `set_vsync_interval()` or `AddVsyncInterval()` is called.
   zx::duration vsync_interval() const {
     return zx::duration(vsync_interval_ns_.load(std::memory_order_relaxed));
   }

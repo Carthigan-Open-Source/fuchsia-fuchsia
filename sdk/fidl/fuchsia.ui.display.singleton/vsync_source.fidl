@@ -26,4 +26,23 @@ closed protocol VsyncSource {
         /// The accuracy of this timestamp depends on the display hardware.
         timestamp zx.Time;
     });
+
+    /// Returns the most recently known VSync timestamp and estimated VSync
+    /// period, regardless of whether `OnVsync` notifications are currently
+    /// enabled.
+    ///
+    /// Returns `ZX_ERR_UNAVAILABLE` if no display is attached or no VSync has
+    /// been observed yet.
+    strict GetLastVsync() -> (struct {
+        /// The monotonic time when the most recent VSync occurred.
+        ///
+        /// Guaranteed to be non-negative (`>= 0`).
+        timestamp zx.InstantMono;
+        /// The display's current estimated VSync period, initialized from the
+        /// display's configured refresh rate and smoothed over a sliding
+        /// window of recent observed VSync intervals.
+        ///
+        /// Guaranteed to be strictly positive (`> 0`).
+        vsync_period zx.DurationMono;
+    }) error zx.Status;
 };
