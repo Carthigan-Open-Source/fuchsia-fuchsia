@@ -97,7 +97,6 @@ test("aml-uart-test-bin") {
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/power/cpp/testing",
     "//sdk/lib/driver/testing/cpp",
-    "//src/devices/bind/fuchsia.broadcom.platform:fuchsia.broadcom.platform_cpp",
     "//src/devices/testing/fake-mmio-reg",
     "//src/lib/ddk",  # needed for metadata.h
     "//src/lib/fxl/test:gtest_main",

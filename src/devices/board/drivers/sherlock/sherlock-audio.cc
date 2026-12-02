@@ -13,7 +13,6 @@
 #include <string.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/ti/platform/cpp/bind.h>
 #include <soc/aml-common/aml-audio.h>
 #include <soc/aml-meson/g12b-clk.h>
 #include <soc/aml-t931/t931-gpio.h>
@@ -175,10 +174,7 @@ zx_status_t Sherlock::AudioInit() {
   for (size_t i = 0; i < 3; i++) {
     auto codec_rules = std::vector{
         fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.audio.CodecService"),
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                                bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_VID_TI),
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID,
-                                bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_DID_TAS5720),
+        fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "TAS5720"),
         fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(i + 1)),
     };
     auto codec_props = std::vector{

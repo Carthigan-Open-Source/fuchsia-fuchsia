@@ -39,7 +39,6 @@ source_set("common") {
   deps = [
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
-    "//src/devices/bind/fuchsia.verisilicon.platform:fuchsia.verisilicon.platform_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//zircon/system/ulib/ddk-platform-defs",
   ]

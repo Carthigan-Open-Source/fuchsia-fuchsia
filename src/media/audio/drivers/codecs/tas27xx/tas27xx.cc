@@ -7,7 +7,6 @@
 #include <lib/async/cpp/task.h>
 #include <lib/ddk/binding_driver.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/fit/defer.h>
 #include <time.h>
 
@@ -295,10 +294,7 @@ zx::result<DriverIds> Tas27xx::Initialize() {
   // before this object is destroyed.
   async::PostDelayedTask(dispatcher(), [this]() { PeriodicStateCheck(); }, zx::sec(20));
 
-  return zx::ok(DriverIds{
-      .vendor_id = PDEV_VID_TI,
-      .device_id = PDEV_DID_TI_TAS2770,
-  });
+  return zx::ok(DriverIds{});
 }
 
 zx_status_t Tas27xx::Reinitialize() {

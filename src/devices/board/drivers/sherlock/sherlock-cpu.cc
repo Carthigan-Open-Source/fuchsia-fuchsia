@@ -9,7 +9,6 @@
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
-#include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <soc/aml-common/aml-cpu-metadata.h>
 #include <soc/aml-t931/t931-hw.h>
@@ -71,15 +70,12 @@ zx_status_t Sherlock::CpuInit() {
           {
               fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
                                       fuchsia_hardware_thermal::Service::Name),
-              fdf::MakeAcceptBindRule(
-                  bind_fuchsia::PLATFORM_DEV_DID,
-                  bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_THERMAL_PLL),
+              fdf::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "amlogic,thermal-pll"),
           },
       .properties =
           {
               fdf::MakeProperty2(bind_fuchsia::SERVICE, fuchsia_hardware_thermal::Service::Name),
-              fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                                 bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_THERMAL_PLL),
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,thermal-pll"),
           },
   }};
 

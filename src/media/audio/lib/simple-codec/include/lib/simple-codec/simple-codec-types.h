@@ -13,12 +13,8 @@
 namespace audio {
 
 struct DriverIds {
-  // Driver vendor id, for instance PDEV_VID_TI.
-  uint32_t vendor_id;
-  // Driver device id, for instance PDEV_DID_TI_TAS2770.
-  uint32_t device_id;
   // If there is more than one of the same codec in the system set to count starting from 1.
-  uint32_t instance_count;
+  uint32_t instance_count = 0;
 };
 
 // The types below have the same meaning as those described via FIDL in
@@ -32,6 +28,8 @@ using CodecFormatInfo = ::fuchsia::hardware::audio::CodecFormatInfo;
 struct Info {
   std::optional<std::array<uint8_t, ::fuchsia::hardware::audio::UNIQUE_ID_SIZE>> unique_id;
   std::string manufacturer;
+  // Also published as the codec node's bind_fuchsia::NAME property. Board composite node specs
+  // match on this exact string, so changing it breaks binding on those boards.
   std::string product_name;
 };
 

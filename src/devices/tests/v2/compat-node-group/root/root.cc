@@ -38,8 +38,8 @@ zx_status_t Root::Bind(void* ctx, zx_device_t* dev) {
 
   const uint32_t node_2_props_values_1[] = {88, 99};
   const ddk::BindRule node_2_bind_rules[] = {
-      ddk::MakeAcceptBindRuleList(bind_fuchsia::PLATFORM_DEV_VID, node_2_props_values_1),
-      ddk::MakeRejectBindRule(bind_fuchsia::PLATFORM_DEV_DID, 10u),
+      ddk::MakeAcceptBindRuleList(bind_fuchsia::ID, node_2_props_values_1),
+      ddk::MakeRejectBindRule("curlew", 10u),
   };
 
   const device_bind_prop_t node_2_properties[] = {
@@ -65,7 +65,7 @@ zx_status_t Root::Bind(void* ctx, zx_device_t* dev) {
 
   // Add a child that matches the other node group node.
   zx_device_str_prop_t node_props_2[] = {
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_VID, 88u),
+      ddk::MakeStrProperty(bind_fuchsia::ID, 88u),
   };
   auto node_dev_2 = std::make_unique<Root>(dev);
   status = node_dev_2->DdkAdd(ddk::DeviceAddArgs("parent_b").set_str_props(node_props_2));

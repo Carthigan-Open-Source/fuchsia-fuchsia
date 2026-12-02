@@ -17,8 +17,6 @@
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/goldfish/platform/cpp/bind.h>
-#include <bind/fuchsia/google/platform/cpp/bind.h>
 
 #include "src/graphics/drivers/misc/goldfish/pipe_device.h"
 
@@ -78,12 +76,7 @@ zx::result<> PipeDriver::Start(fdf::DriverContext context) {
   const std::vector<fuchsia_driver_framework::Offer> kServiceOffers = {
       fdf::MakeOffer2<fuchsia_hardware_goldfish_pipe::Service>(component::kDefaultInstance)};
   const std::vector<fuchsia_driver_framework::NodeProperty2> kControlProperties = {
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                         bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                         bind_fuchsia_goldfish_platform::BIND_PLATFORM_DEV_PID_GOLDFISH),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                         bind_fuchsia_goldfish_platform::BIND_PLATFORM_DEV_DID_PIPE_CONTROL),
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "google,goldfish-pipe-control"),
   };
   zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> add_control_child_result =
       AddChild("goldfish-pipe-control", kControlProperties, kServiceOffers);

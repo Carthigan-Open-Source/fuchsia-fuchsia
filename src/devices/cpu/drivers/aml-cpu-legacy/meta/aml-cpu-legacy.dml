@@ -19,7 +19,7 @@
             name: "thermal",
             service: "fuchsia.hardware.thermal.Service",
             primary: true,
-            bind: { did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.THERMAL_PLL" },
+            bind: { compat: "amlogic,thermal-pll" },
         },
         {
             name: "pdev",

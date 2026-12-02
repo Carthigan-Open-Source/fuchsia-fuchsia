@@ -5,10 +5,8 @@
 #include <lib/ddk/binding.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
-#include <lib/ddk/platform-defs.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/google/platform/cpp/bind.h>
 
 #include "src/devices/board/drivers/x86/x86.h"
 
@@ -16,24 +14,12 @@ namespace x86 {
 
 const ddk::BindRule kGoldfishPipeRules[] = {
     ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.goldfish.pipe.Service"),
-    ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                            bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE),
-    ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_PID,
-                            bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_GOLDFISH),
-    ddk::MakeAcceptBindRule(
-        bind_fuchsia::PLATFORM_DEV_DID,
-        bind_fuchsia_google_platform::BIND_PLATFORM_DEV_DID_GOLDFISH_PIPE_CONTROL),
-
+    ddk::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "google,goldfish-pipe-control"),
 };
 
 const device_bind_prop_t kGoldfishPipeProperties[] = {
     ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.hardware.goldfish.pipe.Service"),
-    ddk::MakeProperty(bind_fuchsia::PLATFORM_DEV_VID,
-                      bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE),
-    ddk::MakeProperty(bind_fuchsia::PLATFORM_DEV_PID,
-                      bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_GOLDFISH),
-    ddk::MakeProperty(bind_fuchsia::PLATFORM_DEV_DID,
-                      bind_fuchsia_google_platform::BIND_PLATFORM_DEV_DID_GOLDFISH_PIPE_CONTROL),
+    ddk::MakeProperty(bind_fuchsia::COMPATIBLE, "google,goldfish-pipe-control"),
 };
 
 const ddk::BindRule kGoldfishAddressSpaceRules[] = {

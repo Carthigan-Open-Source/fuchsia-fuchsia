@@ -7,7 +7,6 @@
 #include <lib/ddk/binding_driver.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/fpromise/result.h>
 #include <lib/memory_barriers/memory_barriers.h>
 #include <lib/zx/clock.h>
@@ -19,8 +18,6 @@
 #include <optional>
 #include <utility>
 
-#include <bind/fuchsia/amlogic/platform/cpp/bind.h>
-#include <bind/fuchsia/cpp/bind.h>
 #include <fbl/algorithm.h>
 
 namespace audio::aml_g12 {
@@ -486,20 +483,8 @@ static zx_status_t dai_bind(void* ctx, zx_device_t* device) {
     return status;
   }
 
-  const char* name = "aml-g12-tdm-dai-out";
-  uint32_t device_did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_DAI_OUT;
-  if (metadata.is_input) {
-    device_did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_DAI_IN;
-    name = "aml-g12-tdm-dai-in";
-  }
-
-  zx_device_str_prop_t props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_VID,
-                           bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_VID_AMLOGIC),
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_DID, device_did),
-  };
-
-  status = dai->DdkAdd(ddk::DeviceAddArgs(name).set_str_props(props));
+  const char* name = metadata.is_input ? "aml-g12-tdm-dai-in" : "aml-g12-tdm-dai-out";
+  status = dai->DdkAdd(ddk::DeviceAddArgs(name));
   if (status != ZX_OK) {
     zxlogf(ERROR, "Could not add DAI driver to the DDK");
     return status;

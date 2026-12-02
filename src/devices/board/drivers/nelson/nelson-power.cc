@@ -186,12 +186,10 @@ zx_status_t Nelson::BrownoutProtectionInit() {
       ddk::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(GPIO_ALERT_PWR_L)),
   };
 
+  const char* kTas58xxNames[] = {"TAS5805m", "TAS5825m"};
   const ddk::BindRule kCodecRules[] = {
       ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.audio.CodecService"),
-      ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                              bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_VID_TI),
-      ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID,
-                              bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_DID_TAS58XX),
+      ddk::MakeAcceptBindRuleList(bind_fuchsia::NAME, kTas58xxNames),
   };
 
   const ddk::BindRule kPowerSensorRules[] = {

@@ -19,11 +19,7 @@
             name: "goldfish-pipe",
             service: "fuchsia.hardware.goldfish.pipe.Service",
             primary: true,
-            bind: {
-                vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-                pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.GOLDFISH",
-                did: "fuchsia.google.platform.BIND_PLATFORM_DEV_DID.GOLDFISH_PIPE_CONTROL",
-            },
+            bind: { compat: "google,goldfish-pipe-control" },
         },
         {
             name: "goldfish-sync",

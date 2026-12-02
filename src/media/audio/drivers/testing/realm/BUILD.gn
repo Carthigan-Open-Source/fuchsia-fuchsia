@@ -106,7 +106,6 @@ fuchsia_cc_driver("dai-test-driver") {
     ":dai_test-bind",
     "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver",
     "//src/lib/ddk",
     "//src/lib/ddktl",

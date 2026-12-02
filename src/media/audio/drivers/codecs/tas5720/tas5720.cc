@@ -7,7 +7,6 @@
 #include <lib/async/cpp/task.h>
 #include <lib/ddk/binding_driver.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/zx/time.h>
 
 #include <algorithm>
@@ -209,8 +208,6 @@ zx::result<DriverIds> Tas5720::Initialize() {
   codec_initialized_ = true;
   ScheduleFaultPolling();
   return zx::ok(DriverIds{
-      .vendor_id = PDEV_VID_TI,
-      .device_id = PDEV_DID_TI_TAS5720,
       .instance_count = instance_count_,
   });
 }

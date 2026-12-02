@@ -5,7 +5,6 @@
 #include "max98373.h"
 
 #include <lib/ddk/binding_driver.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/simple-codec/simple-codec-helper.h>
 
 #include <algorithm>
@@ -133,11 +132,6 @@ zx_status_t Max98373::Reset() {
 }
 
 zx::result<DriverIds> Max98373::Initialize() {
-  auto ids = DriverIds{
-      .vendor_id = PDEV_VID_MAXIM,
-      .device_id = PDEV_DID_MAXIM_MAX98373,
-  };
-
   zx_status_t status = HardwareReset();
   if (status != ZX_OK && status != ZX_ERR_NOT_SUPPORTED) {  // Ok if not supported.
     return zx::error(status);
@@ -147,7 +141,7 @@ zx::result<DriverIds> Max98373::Initialize() {
     return zx::error(status);
   }
 
-  return zx::ok(ids);
+  return zx::ok(DriverIds{});
 }
 
 zx_status_t Max98373::Shutdown() { return ZX_OK; }

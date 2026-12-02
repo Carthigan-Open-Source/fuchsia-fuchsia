@@ -18,12 +18,7 @@ class Test : public SimpleCodecServer {
 
  protected:
   // Implementation for SimpleCodecServer.
-  zx::result<DriverIds> Initialize() override {
-    return zx::ok(DriverIds{
-        .vendor_id = 1,
-        .device_id = 2,
-    });
-  }
+  zx::result<DriverIds> Initialize() override { return zx::ok(DriverIds{}); }
   zx_status_t Reset() override { return ZX_OK; }
   Info GetInfo() override {
     return {.unique_id = {{0x0A, 0x0B, 0x0C}}, .manufacturer = "def", .product_name = "ghi"};

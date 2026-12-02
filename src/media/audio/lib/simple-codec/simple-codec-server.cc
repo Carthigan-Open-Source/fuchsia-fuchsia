@@ -4,7 +4,6 @@
 
 #include <lib/async/cpp/task.h>
 #include <lib/ddk/debug.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/simple-codec/simple-codec-server.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
@@ -84,28 +83,16 @@ zx_status_t SimpleCodecServer::CreateAndAddToDdkInternal() {
   }
   std::array offers = {fuchsia_hardware_audio::CodecService::Name};
 
+  std::vector<zx_device_str_prop_t> props = {
+      ddk::MakeStrProperty(bind_fuchsia::NAME, info.product_name.c_str()),
+  };
   if (driver_ids_.instance_count != 0) {
     if (!info.unique_id) {
       simple_codec_.CreateString("unique_id", std::to_string(driver_ids_.instance_count),
                                  &inspect_);
     }
-    zx_device_str_prop_t props[] = {
-        ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_VID, driver_ids_.vendor_id),
-        ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_DID, driver_ids_.device_id),
-        ddk::MakeStrProperty(bind_fuchsia::ID, driver_ids_.instance_count),
-    };
-    return DdkAdd(ddk::DeviceAddArgs(info.product_name.c_str())
-                      .set_str_props(props)
-                      .set_proto_id(ZX_PROTOCOL_CODEC)
-                      .set_fidl_service_offers(offers)
-                      .set_outgoing_dir(endpoints->client.TakeChannel())
-                      .set_inspect_vmo(inspect_.DuplicateVmo())
-                      .set_flags(DEVICE_ADD_ALLOW_MULTI_COMPOSITE));
+    props.push_back(ddk::MakeStrProperty(bind_fuchsia::ID, driver_ids_.instance_count));
   }
-  zx_device_str_prop_t props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_VID, driver_ids_.vendor_id),
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_DID, driver_ids_.device_id),
-  };
   return DdkAdd(ddk::DeviceAddArgs(info.product_name.c_str())
                     .set_str_props(props)
                     .set_proto_id(ZX_PROTOCOL_CODEC)

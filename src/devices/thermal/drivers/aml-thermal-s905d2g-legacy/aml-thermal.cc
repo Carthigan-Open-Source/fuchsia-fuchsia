@@ -20,7 +20,6 @@
 #include <array>
 #include <utility>
 
-#include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <fbl/algorithm.h>
 #include <fbl/alloc_checker.h>
@@ -254,8 +253,7 @@ zx_status_t AmlThermal::Create(void* ctx, zx_device_t* device) {
 
   std::array offers = {fuchsia_hardware_thermal::Service::Name};
   zx_device_str_prop_t props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_DID,
-                           bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_THERMAL_PLL)};
+      ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "amlogic,thermal-pll")};
   status = thermal_device->DdkAdd(ddk::DeviceAddArgs("thermal")
                                       .set_str_props(props)
                                       .set_proto_id(ZX_PROTOCOL_THERMAL)

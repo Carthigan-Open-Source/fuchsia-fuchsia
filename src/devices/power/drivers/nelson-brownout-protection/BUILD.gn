@@ -47,10 +47,7 @@ fuchsia_driver_dml("nelson-brownout-protection-dml") {
 
 driver_bind_rules("nelson-brownout-protection-bind") {
   dml_label = ":nelson-brownout-protection-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.ti.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("nelson-brownout-protection-driver") {

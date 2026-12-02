@@ -61,12 +61,11 @@ const std::vector<fuchsia_driver_framework::NodeProperty2> kAudioEnableGpioProps
     fdf::MakeProperty2(bind_fuchsia::NAME, "gpio-enable"),
 };
 
+constexpr std::string_view kTas58xxNames[] = {"TAS5805m", "TAS5825m"};
+
 const std::vector<fuchsia_driver_framework::BindRule2> kOutCodecRules = std::vector{
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.audio.CodecService"),
-    fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                            bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_VID_TI),
-    fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID,
-                            bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_DID_TAS58XX),
+    fdf::MakeAcceptBindRule(bind_fuchsia::NAME, cpp20::span<const std::string_view>(kTas58xxNames)),
 };
 const std::vector<fuchsia_driver_framework::NodeProperty2> kOutCodecProps = std::vector{
     fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.audio.CodecService"),

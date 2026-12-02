@@ -7,7 +7,6 @@
 #include <fidl/fuchsia.hardware.ti.metadata/cpp/fidl.h>
 #include <lib/ddk/binding_driver.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/simple-codec/simple-codec-helper.h>
 #include <lib/zx/time.h>
 
@@ -75,8 +74,6 @@ zx::result<DriverIds> Tas5707::Initialize() {
   instance_count_ = metadata.value().instance_count();
 
   return zx::ok(DriverIds{
-      .vendor_id = PDEV_VID_TI,
-      .device_id = PDEV_DID_TI_TAS5707,
       .instance_count = instance_count_,
   });
 }

@@ -88,10 +88,7 @@ const std::vector<fuchsia_driver_framework::NodeProperty2> kAudioEnableGpioProps
 
 const std::vector<fuchsia_driver_framework::BindRule2> kCodecRules{
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.audio.CodecService"),
-    fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                            bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_VID_TI),
-    fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID,
-                            bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_DID_TAS2770),
+    fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "TAS2770"),
 };
 const std::vector<fuchsia_driver_framework::NodeProperty2> kCodecProps{
     fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.audio.CodecService"),

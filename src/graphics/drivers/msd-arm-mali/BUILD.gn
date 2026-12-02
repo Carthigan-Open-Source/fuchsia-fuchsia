@@ -25,11 +25,7 @@ driver_bind_rules("msd_arm_bind") {
   dml_label = ":msd-arm-mali-dml"
   bind_output = "msd_arm.bindbc"
   tests = "tests/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.arm.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 entry_deps = [

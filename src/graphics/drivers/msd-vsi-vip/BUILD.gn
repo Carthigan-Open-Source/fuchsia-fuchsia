@@ -73,8 +73,8 @@ driver_bind_rules("msd_vsi_bind") {
   bind_output = "msd_vsi.bindbc"
   tests = "tests/bind_tests.json"
   deps = [
+    "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.verisilicon.platform",
   ]
 }
 

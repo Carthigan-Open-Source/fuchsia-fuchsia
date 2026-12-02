@@ -40,9 +40,7 @@ class FakeCodec final : public audio::SimpleCodecServer, public signal_fidl::Sig
   bool agl_enabled() { return agl_enabled_; }
 
  private:
-  zx::result<audio::DriverIds> Initialize() override {
-    return zx::ok(audio::DriverIds{.vendor_id = 0, .device_id = 0});
-  }
+  zx::result<audio::DriverIds> Initialize() override { return zx::ok(audio::DriverIds{}); }
   zx_status_t Reset() override { return ZX_ERR_NOT_SUPPORTED; }
   audio::Info GetInfo() override {
     return {

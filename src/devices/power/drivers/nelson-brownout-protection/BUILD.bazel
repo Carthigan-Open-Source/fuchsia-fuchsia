@@ -27,7 +27,6 @@ driver_bind_bytecode(
     dml = ":nelson-brownout-protection-dml",
     deps = [
         "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.ti.platform",
     ],
 )
 

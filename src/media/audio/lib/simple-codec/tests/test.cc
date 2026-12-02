@@ -58,7 +58,7 @@ class TestCodec : public SimpleCodecServer {
   }
   zx_status_t Shutdown() override { return ZX_OK; }
   zx::result<DriverIds> Initialize() override {
-    return zx::ok(DriverIds{.vendor_id = 0, .device_id = 0, .instance_count = kTestInstanceCount});
+    return zx::ok(DriverIds{.instance_count = kTestInstanceCount});
   }
   zx_status_t Reset() override { return ZX_ERR_NOT_SUPPORTED; }
   Info GetInfo() override {
@@ -103,7 +103,7 @@ class TestCodecWithSignalProcessing final : public SimpleCodecServer,
 
   zx_status_t Shutdown() override { return ZX_OK; }
   zx::result<DriverIds> Initialize() override {
-    return zx::ok(DriverIds{.vendor_id = 0, .device_id = 0, .instance_count = kTestInstanceCount});
+    return zx::ok(DriverIds{.instance_count = kTestInstanceCount});
   }
   zx_status_t Reset() override { return ZX_ERR_NOT_SUPPORTED; }
   Info GetInfo() override {
@@ -692,8 +692,7 @@ TEST_F(SimpleCodecTest, InspectNoUniqueId) {
   struct TestCodecNoUniqueId : public TestCodec {
     explicit TestCodecNoUniqueId(zx_device_t* parent) : TestCodec(parent) {}
     zx::result<DriverIds> Initialize() override {
-      return zx::ok(
-          DriverIds{.vendor_id = 0, .device_id = 0, .instance_count = kTestInstanceCount});
+      return zx::ok(DriverIds{.instance_count = kTestInstanceCount});
     }
     Info GetInfo() override { return {}; }
   };

@@ -5,7 +5,6 @@
 #include "da7219-dfv1.h"
 
 #include <lib/ddk/binding_driver.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/zx/clock.h>
 
 #include <bind/fuchsia/cpp/bind.h>
@@ -86,9 +85,6 @@ zx_status_t Driver::Bind(void* ctx, zx_device_t* parent) {
 
   auto output_driver = std::make_unique<Driver>(parent, core, false);
   zx_device_str_prop_t output_props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_VID, static_cast<uint32_t>(PDEV_VID_DIALOG)),
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_DID,
-                           static_cast<uint32_t>(PDEV_DID_DIALOG_DA7219)),
       ddk::MakeStrProperty(bind_fuchsia::ID, 1u),
   };
   status = output_driver->DdkAdd(ddk::DeviceAddArgs("DA7219-output").set_str_props(output_props));
@@ -100,9 +96,6 @@ zx_status_t Driver::Bind(void* ctx, zx_device_t* parent) {
 
   auto input_driver = std::make_unique<Driver>(parent, core, true);
   zx_device_str_prop_t input_props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_VID, static_cast<uint32_t>(PDEV_VID_DIALOG)),
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_DID,
-                           static_cast<uint32_t>(PDEV_DID_DIALOG_DA7219)),
       ddk::MakeStrProperty(bind_fuchsia::ID, 2u),
   };
   status = input_driver->DdkAdd(ddk::DeviceAddArgs("DA7219-input").set_str_props(input_props));

@@ -7,7 +7,6 @@
 #include <lib/async/cpp/task.h>
 #include <lib/ddk/binding_driver.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/ddk/trace/event.h>
 #include <lib/fit/defer.h>
 #include <lib/simple-codec/simple-codec-helper.h>
@@ -264,8 +263,6 @@ void Tas58xx::PeriodicPollFaults() {
 zx::result<DriverIds> Tas58xx::Initialize() {
   ScheduleFaultPolling();
   return zx::ok(DriverIds{
-      .vendor_id = PDEV_VID_TI,
-      .device_id = PDEV_DID_TI_TAS58xx,
       .instance_count = metadata_.instance_count(),
   });
 }

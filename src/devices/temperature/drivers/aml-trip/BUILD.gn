@@ -51,11 +51,7 @@ fuchsia_driver_dml_cpp_parser("aml-trip-metadata") {
 driver_bind_rules("aml-trip-bind") {
   bind_output = "aml-trip.bindbc"
   dml_label = ":aml-trip-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

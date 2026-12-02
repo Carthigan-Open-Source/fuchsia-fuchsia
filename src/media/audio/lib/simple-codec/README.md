@@ -14,21 +14,24 @@ should intantiate a SimpleCodecClient class and use it to query the codec capabi
 it by calling the appropiate methods.
 
 In the board configuration file, instantiate a composite codec device with binding rules for the
-codec protocol, and vendor and device ids, for instance:
+codec service and the `product_name` the driver returns from `GetInfo()`, which the library
+publishes as `bind_fuchsia::NAME`, for instance:
 
-zx_bind_inst_t codec_match[] = {
-  BI_ABORT_IF(NE, BIND_PROTOCOL, ZX_PROTOCOL_CODEC),
-  BI_ABORT_IF(NE, BIND_PLATFORM_DEV_VID, PDEV_VID_TI),
-  BI_MATCH_IF(EQ, BIND_PLATFORM_DEV_DID, PDEV_DID_TI_TAS2770),
+```cpp
+const std::vector<fuchsia_driver_framework::BindRule2> kCodecRules = {
+    fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.audio.CodecService"),
+    fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "TAS2770"),
 };
+```
 
 If there are more than one instance of the same codec in the system, also specify a non-zero
-BIND_ID value also returned by the each instance of the driver in
-DriverIds.instance_count, for instance:
+`bind_fuchsia::ID` value returned by each instance of the driver in `DriverIds.instance_count`,
+for instance:
 
-zx_bind_inst_t codec_woofer_match[] = {
-  BI_ABORT_IF(NE, BIND_PROTOCOL, ZX_PROTOCOL_CODEC),
-  BI_ABORT_IF(NE, BIND_PLATFORM_DEV_VID, PDEV_VID_TI),
-  BI_ABORT_IF(NE, BIND_PLATFORM_DEV_DID, PDEV_DID_TI_TAS5720),
-  BI_MATCH_IF(EQ, BIND_ID, 1),
+```cpp
+const std::vector<fuchsia_driver_framework::BindRule2> kCodecWooferRules = {
+    fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.audio.CodecService"),
+    fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "TAS5720"),
+    fdf::MakeAcceptBindRule(bind_fuchsia::ID, 1u),
 };
+```

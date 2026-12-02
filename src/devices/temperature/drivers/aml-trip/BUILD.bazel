@@ -27,11 +27,7 @@ driver_bind_bytecode(
     name = "aml-trip-bind",
     bind_output = "aml-trip.bindbc",
     dml = ":aml-trip-dml",
-    deps = [
-        "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.amlogic.platform",
-        "//src/devices/bind/fuchsia.platform",
-    ],
+    deps = ["//src/devices/bind/fuchsia"],
 )
 
 driver_bind_bytecode_test(

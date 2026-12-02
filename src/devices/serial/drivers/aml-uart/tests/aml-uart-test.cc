@@ -15,13 +15,15 @@
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/syslog/cpp/macros.h>
 
-#include <bind/fuchsia/broadcom/platform/cpp/bind.h>
 #include <gtest/gtest.h>
 
 #include "src/devices/serial/drivers/aml-uart/aml-uart-dfv2.h"
 #include "src/devices/serial/drivers/aml-uart/tests/device_state.h"
 
 namespace {
+
+constexpr uint32_t kTestSerialVid = 1;
+constexpr uint32_t kTestSerialPid = 2;
 
 using fuchsia_power_system::LeaseToken;
 
@@ -147,8 +149,8 @@ class Environment : public fdf_testing::Environment {
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     static const fuchsia_hardware_serial::SerialPortInfo kSerialPortInfo{{
         .serial_class = fuchsia_hardware_serial::Class::kBluetoothHci,
-        .serial_vid = bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_VID_BROADCOM,
-        .serial_pid = bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_PID_BCM43458,
+        .serial_vid = kTestSerialVid,
+        .serial_pid = kTestSerialPid,
     }};
 
     // Configure pdev.
@@ -301,8 +303,8 @@ TEST_F(AmlUartHarness, SerialImplAsyncGetInfo) {
 
   const auto& info = result->value()->info;
   ASSERT_EQ(info.serial_class, fuchsia_hardware_serial::Class::kBluetoothHci);
-  ASSERT_EQ(info.serial_pid, bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_PID_BCM43458);
-  ASSERT_EQ(info.serial_vid, bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_VID_BROADCOM);
+  ASSERT_EQ(info.serial_pid, kTestSerialPid);
+  ASSERT_EQ(info.serial_vid, kTestSerialVid);
 }
 
 TEST_F(AmlUartHarness, SerialImplAsyncGetInfoFromDriverService) {
@@ -320,10 +322,8 @@ TEST_F(AmlUartHarness, SerialImplAsyncGetInfoFromDriverService) {
 
         auto res = result.value().value();
         ASSERT_EQ(res->info.serial_class, fuchsia_hardware_serial::Class::kBluetoothHci);
-        ASSERT_EQ(res->info.serial_pid,
-                  bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_PID_BCM43458);
-        ASSERT_EQ(res->info.serial_vid,
-                  bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_VID_BROADCOM);
+        ASSERT_EQ(res->info.serial_pid, kTestSerialPid);
+        ASSERT_EQ(res->info.serial_vid, kTestSerialVid);
         quit();
       });
   driver_test().runtime().Run();

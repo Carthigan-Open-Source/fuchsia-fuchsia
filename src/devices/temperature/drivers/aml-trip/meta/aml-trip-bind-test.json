@@ -10,11 +10,10 @@
                 }
             },
             {
-                "name": "No DID",
+                "name": "Wrong compatible",
                 "expected": "abort",
                 "device": {
-                    "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                    "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC"
+                    "fuchsia.COMPATIBLE": "\"amlogic,other-thermal\""
                 }
             }
         ]
