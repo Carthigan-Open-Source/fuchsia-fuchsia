@@ -307,6 +307,11 @@ dtb(
 )
 
 dtb(
+    name = "smmu_generic",
+    srcs = ["synthetic/smmu_generic.dts"],
+)
+
+dtb(
     name = "smmu_multi",
     srcs = ["synthetic/smmu_multi.dts"],
 )
@@ -407,6 +412,7 @@ host_test_data_files(
         ":smmu_bad_irq",
         ":smmu_bad_reg",
         ":smmu_defaults",
+        ":smmu_generic",
         ":smmu_multi",
         ":smmu_overflow",
         ":smmu_power",
@@ -499,6 +505,7 @@ resource(
         ":smmu_bad_irq",
         ":smmu_bad_reg",
         ":smmu_defaults",
+        ":smmu_generic",
         ":smmu_multi",
         ":smmu_overflow",
         ":smmu_power",

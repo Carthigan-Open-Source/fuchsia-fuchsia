@@ -100,6 +100,7 @@ if (is_host) {
     "synthetic/smmu_bad_irq.dts",
     "synthetic/smmu_bad_reg.dts",
     "synthetic/smmu_defaults.dts",
+    "synthetic/smmu_generic.dts",
     "synthetic/smmu_multi.dts",
     "synthetic/smmu_overflow.dts",
     "synthetic/smmu_power.dts",
@@ -386,6 +387,10 @@ dtb("smmu_defaults") {
   sources = [ "synthetic/smmu_defaults.dts" ]
 }
 
+dtb("smmu_generic") {
+  sources = [ "synthetic/smmu_generic.dts" ]
+}
+
 dtb("smmu_multi") {
   sources = [ "synthetic/smmu_multi.dts" ]
 }
@@ -483,6 +488,7 @@ if (is_fuchsia) {
       "$target_out_dir/smmu_bad_irq.dtb",
       "$target_out_dir/smmu_bad_reg.dtb",
       "$target_out_dir/smmu_defaults.dtb",
+      "$target_out_dir/smmu_generic.dtb",
       "$target_out_dir/smmu_multi.dtb",
       "$target_out_dir/smmu_overflow.dtb",
       "$target_out_dir/smmu_power.dtb",
@@ -558,6 +564,7 @@ if (is_fuchsia) {
       ":smmu_bad_irq",
       ":smmu_bad_reg",
       ":smmu_defaults",
+      ":smmu_generic",
       ":smmu_multi",
       ":smmu_overflow",
       ":smmu_power",
