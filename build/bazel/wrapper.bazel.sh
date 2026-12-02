@@ -261,18 +261,21 @@ if [[ -f "${_BAZEL_BIN}-real" && -d "${_bazel_install_base}" ]]; then
   # mtime is not already in the future, and invoke `bazel-real` directly.
   # See //build/bootstrap_scripts/bazel/bazel_wrapper_script.bash.
   #
-  # TODO(b/567975215): Remove this bypass once the prebuilt Bazel CIPD
-  # package includes the updated bazel_wrapper_script.bash.
+  # TODO(b/575555859): Remove this bypass once the prebuilt Bazel CIPD
+  # package includes the `touch -c` update from
+  # https://fuchsia-review.googlesource.com/c/infra/3pp/+/2025421
+  # (b/567975215 rolled without `-c` in 8.9.0.9).
   #
-  # The timestamps and cutoffs must match bazel_wrapper_script.bash.
+  # The timestamps, cutoffs and `touch -c` (see there for why) must match
+  # bazel_wrapper_script.bash.
   case "$OSTYPE" in
     linux*)
       find "${_bazel_install_base}" ! -newermt "2042-07-28" \
-        -exec touch -d "2042-07-29 00:00:00" {} +
+        -exec touch -c -d "2042-07-29 00:00:00" {} +
       ;;
     darwin*|*bsd)
       find "${_bazel_install_base}" ! -newermt "2040-02-04" \
-        -exec touch -t 204002050000 {} +
+        -exec touch -c -t 204002050000 {} +
       ;;
   esac
   _bazel_exec="${_BAZEL_BIN}-real"

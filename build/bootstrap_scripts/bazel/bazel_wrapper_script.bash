@@ -81,6 +81,13 @@ readonly BAZEL_INSTALL_BASE="${BAZEL_INSTALL_DIR}"/install_base
 # STALE_BEFORE must stay just below FUTURE_TIMESTAMP (update them together)
 # so that bumping FUTURE_TIMESTAMP also retouches files that were set to
 # the previous value.
+#
+# Use `touch -c`: without it, GNU touch opens each file for writing before
+# setting its timestamps. On filesystems that fetch file content lazily
+# (e.g. a freshly created checkout backed by a remote content store), that
+# open forces a fetch of every install_base file, one at a time, although
+# Bazel only ever reads a small fraction of them. `find` only lists existing
+# paths, so -c (do not create) changes nothing else.
 case "$OSTYPE" in
   linux*)
     # A future timestamp in a format supported by GNU touch, which does
@@ -88,7 +95,7 @@ case "$OSTYPE" in
     FUTURE_TIMESTAMP="2042-07-29 00:00:00"
     STALE_BEFORE="2042-07-28"
     find "${BAZEL_INSTALL_BASE}" ! -newermt "${STALE_BEFORE}" \
-      -exec touch -d "${FUTURE_TIMESTAMP}" {} +
+      -exec touch -c -d "${FUTURE_TIMESTAMP}" {} +
     ;;
   darwin*|*bsd)
     # A future timestamp that is supported by MacOS filesystems.
@@ -96,7 +103,7 @@ case "$OSTYPE" in
     FUTURE_TIMESTAMP=204002050000
     STALE_BEFORE="2040-02-04"
     find "${BAZEL_INSTALL_BASE}" ! -newermt "${STALE_BEFORE}" \
-      -exec touch -t "${FUTURE_TIMESTAMP}" {} +
+      -exec touch -c -t "${FUTURE_TIMESTAMP}" {} +
     ;;
   *)
     echo >&2 "ERROR: Unsupported system: $OSTYPE"
