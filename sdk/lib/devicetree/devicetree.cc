@@ -229,7 +229,8 @@ std::optional<RangesProperty> RangesProperty::Create(uint32_t num_address_cells,
       (sizeof(uint32_t) * (num_address_cells + num_size_cells + num_parent_address_cells))) {
     return std::nullopt;
   }
-  return RangesProperty(bytes, num_address_cells, num_size_cells, num_parent_address_cells);
+  // Each element is laid out as (child bus address, parent bus address, length).
+  return RangesProperty(bytes, num_address_cells, num_parent_address_cells, num_size_cells);
 }
 
 std::optional<RangesProperty> RangesProperty::Create(const PropertyDecoder& decoder,

@@ -1043,39 +1043,33 @@ TEST(RangesPropertyTest, Accessors) {
 
   std::array<Range, 4> data = {
       Range{
-          .child =
-              {
-                  byte_swap(2),
-                  byte_swap(1),
-              },
-          .parent =
-              {
-                  byte_swap(4),
-              },
+          .child = {
+              byte_swap(2),
+              byte_swap(1),
+          },
+          .parent = {
+              byte_swap(4),
+          },
           .length = {byte_swap(6)},
       },
       Range{
-          .child =
-              {
-                  byte_swap(8),
-                  byte_swap(7),
-              },
-          .parent =
-              {
-                  byte_swap(10),
-              },
+          .child = {
+              byte_swap(8),
+              byte_swap(7),
+          },
+          .parent = {
+              byte_swap(10),
+          },
           .length = {byte_swap(12)},
       },
       Range{
-          .child =
-              {
-                  byte_swap(14),
-                  byte_swap(13),
-              },
-          .parent =
-              {
-                  byte_swap(16),
-              },
+          .child = {
+              byte_swap(14),
+              byte_swap(13),
+          },
+          .parent = {
+              byte_swap(16),
+          },
           .length = {byte_swap(18)},
       },
   };
@@ -1151,6 +1145,166 @@ TEST(RangesPropertyTest, EmptyRanges) {
   EXPECT_EQ(ranges.TranslateChildAddress(2100), 2100);
 }
 
+TEST(RangesPropertyTest, ParentAddressCellsWiderThanSizeCells) {
+  struct Range {
+    std::array<uint32_t, 1> child;
+    std::array<uint32_t, 2> parent;
+    std::array<uint32_t, 1> length;
+  };
+  static_assert(std::has_unique_object_representations_v<Range>);
+  static_assert(sizeof(Range) == 16);
+
+  const std::array<Range, 2> data = {
+      Range{
+          .child = {byte_swap(0x0001'0000u)},
+          .parent = {byte_swap(0x0000'0001u), byte_swap(0x4800'0000u)},
+          .length = {byte_swap(0x0010'0000u)},
+      },
+      Range{
+          .child = {byte_swap(0x0020'0000u)},
+          .parent = {byte_swap(0x0000'0002u), byte_swap(0x5000'0000u)},
+          .length = {byte_swap(0x0008'0000u)},
+      },
+  };
+
+  devicetree::ByteView view(reinterpret_cast<const uint8_t*>(data.data()),
+                            data.size() * sizeof(Range));
+  auto ranges_property = devicetree::RangesProperty::Create(1, 1, 2, view);
+  ASSERT_TRUE(ranges_property);
+  const auto& ranges = *ranges_property;
+  ASSERT_EQ(ranges.size(), 2u);
+
+  auto range_0 = ranges[0];
+  EXPECT_EQ(range_0.child_bus_address(), uint64_t{0x0001'0000});
+  EXPECT_EQ(range_0.parent_bus_address(), uint64_t{0x0000'0001'4800'0000});
+  EXPECT_EQ(range_0.length(), uint64_t{0x0010'0000});
+
+  auto range_1 = ranges[1];
+  EXPECT_EQ(range_1.child_bus_address(), uint64_t{0x0020'0000});
+  EXPECT_EQ(range_1.parent_bus_address(), uint64_t{0x0000'0002'5000'0000});
+  EXPECT_EQ(range_1.length(), uint64_t{0x0008'0000});
+
+  EXPECT_FALSE(ranges.TranslateChildAddress(0x0000'ffff));
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0001'0000), uint64_t{0x0000'0001'4800'0000});
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0005'1234), uint64_t{0x0000'0001'4804'1234});
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0010'ffff), uint64_t{0x0000'0001'480f'ffff});
+  EXPECT_FALSE(ranges.TranslateChildAddress(0x0011'0000));
+  EXPECT_FALSE(ranges.TranslateChildAddress(0x001f'ffff));
+
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0020'0000), uint64_t{0x0000'0002'5000'0000});
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0024'0000), uint64_t{0x0000'0002'5004'0000});
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0027'ffff), uint64_t{0x0000'0002'5007'ffff});
+  EXPECT_FALSE(ranges.TranslateChildAddress(0x0028'0000));
+}
+
+TEST(RangesPropertyTest, SizeCellsWiderThanParentAddressCells) {
+  struct Range {
+    std::array<uint32_t, 2> child;
+    std::array<uint32_t, 1> parent;
+    std::array<uint32_t, 2> length;
+  };
+  static_assert(std::has_unique_object_representations_v<Range>);
+  static_assert(sizeof(Range) == 20);
+
+  const std::array<Range, 2> data = {
+      Range{
+          .child = {byte_swap(0x0000'0001u), byte_swap(0x0000'0000u)},
+          .parent = {byte_swap(0x1000'0000u)},
+          .length = {byte_swap(0x0000'0001u), byte_swap(0x2000'0000u)},
+      },
+      Range{
+          .child = {byte_swap(0x0000'0004u), byte_swap(0x0000'0000u)},
+          .parent = {byte_swap(0x8000'0000u)},
+          .length = {byte_swap(0x0000'0002u), byte_swap(0x0000'0000u)},
+      },
+  };
+
+  devicetree::ByteView view(reinterpret_cast<const uint8_t*>(data.data()),
+                            data.size() * sizeof(Range));
+  auto ranges_property = devicetree::RangesProperty::Create(2, 2, 1, view);
+  ASSERT_TRUE(ranges_property);
+  const auto& ranges = *ranges_property;
+  ASSERT_EQ(ranges.size(), 2u);
+
+  auto range_0 = ranges[0];
+  EXPECT_EQ(range_0.child_bus_address(), uint64_t{0x0000'0001'0000'0000});
+  EXPECT_EQ(range_0.parent_bus_address(), uint64_t{0x1000'0000});
+  EXPECT_EQ(range_0.length(), uint64_t{0x0000'0001'2000'0000});
+
+  auto range_1 = ranges[1];
+  EXPECT_EQ(range_1.child_bus_address(), uint64_t{0x0000'0004'0000'0000});
+  EXPECT_EQ(range_1.parent_bus_address(), uint64_t{0x8000'0000});
+  EXPECT_EQ(range_1.length(), uint64_t{0x0000'0002'0000'0000});
+
+  EXPECT_FALSE(ranges.TranslateChildAddress(0x0000'0000'ffff'ffff));
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0000'0001'0000'0000), uint64_t{0x1000'0000});
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0000'0001'0000'1234), uint64_t{0x1000'1234});
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0000'0002'1000'0000), uint64_t{0x0000'0001'2000'0000});
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0000'0002'1fff'ffff), uint64_t{0x0000'0001'2fff'ffff});
+  EXPECT_FALSE(ranges.TranslateChildAddress(0x0000'0002'2000'0000));
+  EXPECT_FALSE(ranges.TranslateChildAddress(0x0000'0003'ffff'ffff));
+
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0000'0004'0000'0000), uint64_t{0x8000'0000});
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0000'0005'0000'1000), uint64_t{0x0000'0001'8000'1000});
+  EXPECT_EQ(ranges.TranslateChildAddress(0x0000'0005'ffff'ffff), uint64_t{0x0000'0002'7fff'ffff});
+  EXPECT_FALSE(ranges.TranslateChildAddress(0x0000'0006'0000'0000));
+}
+
+TEST(RangesPropertyTest, CreateRejectsBytesNotAMultipleOfElementSize) {
+  constexpr std::array<uint8_t, 28> kBuffer = {};
+  const devicetree::ByteView view(kBuffer);
+
+  // For (1, 1, 2), each element is 4 cells (16 bytes).
+  EXPECT_FALSE(devicetree::RangesProperty::Create(1, 1, 2, view.subspan(0, 3 * sizeof(uint32_t))));
+  EXPECT_FALSE(devicetree::RangesProperty::Create(1, 1, 2, view.subspan(0, 7 * sizeof(uint32_t))));
+  EXPECT_FALSE(devicetree::RangesProperty::Create(1, 1, 2, view.subspan(0, 15)));
+
+  // For (2, 2, 1), each element is 5 cells (20 bytes).
+  EXPECT_FALSE(devicetree::RangesProperty::Create(2, 2, 1, view.subspan(0, 4 * sizeof(uint32_t))));
+}
+
+TEST(RangesPropertyTest, CreateFromDecoderUsesParentAddressCells) {
+  PropertyBuilder root_builder;
+  root_builder.Add("#address-cells", 2);
+  root_builder.Add("#size-cells", 2);
+  devicetree::PropertyDecoder root_decoder(root_builder.Build());
+
+  const std::array<uint32_t, 4> ranges_cells = {
+      byte_swap(0x0000'0000u),
+      byte_swap(0x0000'0000u),
+      byte_swap(0x4800'0000u),
+      byte_swap(0x0010'0000u),
+  };
+  devicetree::ByteView ranges_view(reinterpret_cast<const uint8_t*>(ranges_cells.data()),
+                                   ranges_cells.size() * sizeof(uint32_t));
+
+  PropertyBuilder bus_builder;
+  bus_builder.Add("#address-cells", 1);
+  bus_builder.Add("#size-cells", 1);
+  bus_builder.Add("ranges", ranges_view);
+  devicetree::PropertyDecoder bus_decoder(&root_decoder, bus_builder.Build());
+
+  auto ranges_prop = bus_decoder.FindProperty("ranges");
+  ASSERT_TRUE(ranges_prop);
+
+  auto ranges = ranges_prop->AsRanges(bus_decoder);
+  ASSERT_TRUE(ranges);
+  ASSERT_EQ(ranges->size(), 1u);
+
+  auto range = (*ranges)[0];
+  EXPECT_EQ(range.child_bus_address(), uint64_t{0x0});
+  EXPECT_EQ(range.parent_bus_address(), uint64_t{0x4800'0000});
+  EXPECT_EQ(range.length(), uint64_t{0x0010'0000});
+
+  EXPECT_EQ(ranges->TranslateChildAddress(0x40000), uint64_t{0x4804'0000});
+  EXPECT_EQ(ranges->TranslateChildAddress(0xfffff), uint64_t{0x480f'ffff});
+  EXPECT_FALSE(ranges->TranslateChildAddress(0x100000));
+
+  devicetree::PropertyDecoder child_decoder(&bus_decoder, {});
+  EXPECT_EQ(child_decoder.TranslateAddress(0x40000), uint64_t{0x4804'0000});
+  EXPECT_FALSE(child_decoder.TranslateAddress(0x100000));
+}
+
 TEST(PropertyValueTest, AsRegisterBlockWithBadSizeIsNullopt) {
   RegisterBlockPropertyBuilder register_block{.address_cells = 1, .size_cells = 1};
   register_block.Add(0xACED, 0xD1CE);
@@ -1178,56 +1332,48 @@ TEST(PropertyEncodedArrayTest, DecodeFields) {
   std::array<Triplet, 4> raw_data = {
       Triplet{
           // 12  | 32 << 32
-          .field_1 =
-              {
-                  byte_swap(12),
-                  byte_swap(32),
-              },
+          .field_1 = {
+              byte_swap(12),
+              byte_swap(32),
+          },
           .field_2 = byte_swap(16),
-          .field_3 =
-              {
-                  byte_swap(0),
-                  byte_swap(1),
-              },
+          .field_3 = {
+              byte_swap(0),
+              byte_swap(1),
+          },
       },
       Triplet{
-          .field_1 =
-              {
-                  byte_swap(45),
-                  byte_swap(3),
-              },
+          .field_1 = {
+              byte_swap(45),
+              byte_swap(3),
+          },
           .field_2 = byte_swap(17),
-          .field_3 =
-              {
-                  byte_swap(1),
-                  byte_swap(21),
-              },
+          .field_3 = {
+              byte_swap(1),
+              byte_swap(21),
+          },
       },
       Triplet{
-          .field_1 =
-              {
-                  byte_swap(451),
-                  byte_swap(31),
-              },
+          .field_1 = {
+              byte_swap(451),
+              byte_swap(31),
+          },
           .field_2 = byte_swap(18),
-          .field_3 =
-              {
-                  byte_swap(15),
-                  byte_swap(22),
-              },
+          .field_3 = {
+              byte_swap(15),
+              byte_swap(22),
+          },
       },
       Triplet{
-          .field_1 =
-              {
-                  byte_swap(454),
-                  byte_swap(34),
-              },
+          .field_1 = {
+              byte_swap(454),
+              byte_swap(34),
+          },
           .field_2 = byte_swap(155),
-          .field_3 =
-              {
-                  byte_swap(150),
-                  byte_swap(220),
-              },
+          .field_3 = {
+              byte_swap(150),
+              byte_swap(220),
+          },
       },
   };
   devicetree::ByteView data(reinterpret_cast<uint8_t*>(raw_data.data()),
