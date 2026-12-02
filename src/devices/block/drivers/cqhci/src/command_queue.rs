@@ -1514,6 +1514,11 @@ impl CommandQueue {
         Ok((this, partitions))
     }
 
+    /// Returns whether the command queue controller supports inline encryption.
+    pub fn supports_inline_crypto(&self) -> bool {
+        self.capabilities.crypto_support()
+    }
+
     /// Shuts down the CQE and any associated background tasks.
     ///
     /// The command queue will reject any future requests.

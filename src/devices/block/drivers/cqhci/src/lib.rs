@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -13,20 +14,27 @@ use block_server::callback_interface::SessionManager;
 use block_server::{BlockServer, RequestId};
 use cqhci_config::Config;
 use fdf_component::{Driver, DriverContext, DriverError, Node, ServiceInstance, driver_register};
+use fdf_fidl::DriverChannel;
 use fdf_power::{Suspendable, SuspendableDriver};
+use fidl::endpoints::{ServiceMarker as _, ServiceRequest as _};
 use fidl_fuchsia_driver_token as ftoken;
 use fidl_fuchsia_hardware_block_volume as fvolume;
 use fidl_fuchsia_hardware_inlineencryption as finlineencryption;
+use fidl_fuchsia_io as fio;
 use fidl_fuchsia_power_system as fpower;
 use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_block::BlockInfo;
+use fidl_next::DiscoverableService as _;
 use fidl_next_fuchsia_hardware_cqhci::{self as cqhci, EmmcPartitionId};
+use fidl_next_fuchsia_hardware_inlineencryption as finlineencryption_next;
 use fidl_next_fuchsia_hardware_rpmb as rpmb;
 use fuchsia_async as fasync;
-use fuchsia_async::Scope;
-use fuchsia_component::server::ServiceFs;
+use fuchsia_async::scope::ScopeActiveGuard;
+use fuchsia_async::{Scope, ScopeHandle};
+use fuchsia_component::directory::Directory as _;
+use fuchsia_component::server::{FidlServiceMember, ServiceFs};
 use fuchsia_sync::Mutex;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use log::{debug, error, info, warn};
 
 mod command_queue;
@@ -60,33 +68,197 @@ async fn handle_token_requests(
     Ok(())
 }
 
-async fn handle_inline_encryption_requests(
-    client: fidl_next::Client<fidl_next_fuchsia_hardware_inlineencryption::DriverDevice>,
+/// Probes upstream `inline_crypto` service member presence without opening a persistent
+/// `DriverDevice` channel when unsupported or unused.
+async fn probe_inline_encryption_support(incoming: &fdf_component::Incoming) -> bool {
+    let path = format!(
+        "/svc/{}/{}/inline_crypto",
+        cqhci::Service::SERVICE_NAME,
+        fuchsia_component::DEFAULT_SERVICE_INSTANCE,
+    );
+    let (client_end, server_end) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+    if incoming.open(&path, fio::Flags::PROTOCOL_NODE, server_end.into_channel()).is_err() {
+        return false;
+    }
+    client_end.into_proxy().query().await.is_ok()
+}
+
+/// Returns false if further `evict_key_slot` calls on `client` would be futile
+/// (e.g. upstream returned `ZX_ERR_NOT_SUPPORTED` or closed the channel).
+async fn evict_slot_best_effort(
+    client: &fidl_next::Client<finlineencryption_next::DriverDevice, DriverChannel>,
+    slot: u8,
+) -> bool {
+    match client.evict_key_slot(slot).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(status)) => {
+            if status == zx::Status::NOT_SUPPORTED {
+                return false;
+            }
+            warn!("Failed to evict key slot {slot}: {status}");
+            true
+        }
+        Err(err) => {
+            if !matches!(
+                err,
+                fidl_next::Error::Protocol(
+                    fidl_next::ProtocolError::PeerClosed
+                        | fidl_next::ProtocolError::PeerClosedWithEpitaph(_)
+                )
+            ) {
+                warn!(err:?; "Transport error when evicting key slot {slot}");
+            }
+            false
+        }
+    }
+}
+
+/// Manages per-client `fuchsia.hardware.inlineencryption.Device` connections.
+///
+/// Uses a dedicated sibling [`Scope`] (separate from `CqhciDriver::scope`) with
+/// [`ScopeActiveGuard`] cooperative cancellation so driver teardown drains `CqhciDriver::scope` and
+/// active block I/O before evicting hardware key slots and waiting for `EvictKeySlot` to finish.
+struct InlineEncryptionManager {
+    service: ServiceInstance<cqhci::Service>,
     partition_server: Arc<PartitionServer>,
-    mut stream: finlineencryption::DeviceRequestStream,
-) -> Result<(), anyhow::Error> {
-    while let Some(request) = stream.next().await {
-        match request? {
-            finlineencryption::DeviceRequest::ProgramKey {
-                wrapped_key,
-                data_unit_size,
-                responder,
-            } => match client.program_key_slot(wrapped_key, data_unit_size).await? {
-                Ok(response) => match partition_server.server.register_key_slot(response.slot) {
-                    Ok(key_token) => responder.send(Ok(key_token))?,
-                    Err(status) => responder.send(Err(status.into_raw()))?,
+    scope: ScopeHandle,
+}
+
+impl InlineEncryptionManager {
+    fn new(
+        service: ServiceInstance<cqhci::Service>,
+        partition_server: Arc<PartitionServer>,
+    ) -> (Self, Scope) {
+        let scope = Scope::new_with_name("inline_encryption");
+        let handle = scope.to_handle();
+        (Self { service, partition_server, scope: handle }, scope)
+    }
+
+    fn spawn_connection_handler(self: &Arc<Self>, stream: finlineencryption::DeviceRequestStream) {
+        let Some(guard) = self.scope.active_guard() else {
+            return;
+        };
+        let this = Arc::clone(self);
+        self.scope.spawn(async move {
+            this.run_connection(guard, stream).await;
+        });
+    }
+
+    async fn run_connection(
+        self: Arc<Self>,
+        guard: ScopeActiveGuard,
+        stream: finlineencryption::DeviceRequestStream,
+    ) {
+        // Avoid opening an upstream DriverDevice channel if shutdown cancelled the scope before
+        // this task was first polled.
+        if guard.is_cancelled() {
+            return;
+        }
+        let (client_end, server_end) = fdf_fidl::create_channel();
+        if let Err(error) = self.service.inline_crypto(server_end) {
+            error!(error:?; "Failed to connect to InlineCrypto protocol");
+            return;
+        }
+        let (client, join_handle) = client_end.spawn_full();
+        let mut programmed_slots = Vec::new();
+        if let Err(error) =
+            self.serve_requests(&guard, &client, &mut programmed_slots, stream).await
+            && !error.is_closed()
+        {
+            warn!(error:?; "Inline encryption FIDL error");
+        }
+        // `stream` has been dropped, so the downstream `Device` channel is now closed.
+        if !programmed_slots.is_empty() {
+            // If driver shutdown cancels the scope, `CommandQueue` and `PartitionServer` have
+            // already drained, so we can skip `Epoch::global()` (which is shared across the driver
+            // host) and evict slots immediately.
+            futures::future::select(
+                pin!(self.partition_server.server.revoke_key_slots(&programmed_slots)),
+                pin!(guard.on_cancel()),
+            )
+            .await;
+            for slot in programmed_slots {
+                if !evict_slot_best_effort(&client, slot).await {
+                    break;
+                }
+            }
+        }
+        drop(client);
+        let _ = join_handle.await;
+        drop(guard);
+    }
+
+    async fn serve_requests(
+        &self,
+        guard: &ScopeActiveGuard,
+        client: &fidl_next::Client<finlineencryption_next::DriverDevice, DriverChannel>,
+        programmed_slots: &mut Vec<u8>,
+        mut stream: finlineencryption::DeviceRequestStream,
+    ) -> Result<(), fidl::Error> {
+        let mut cancelled = pin!(guard.on_cancel().fuse());
+        loop {
+            let request = futures::select_biased! {
+                () = cancelled => return Ok(()),
+                req = stream.next().fuse() => match req {
+                    Some(req) => req?,
+                    None => return Ok(()),
                 },
-                Err(status) => responder.send(Err(status.into_raw()))?,
-            },
-            finlineencryption::DeviceRequest::DeriveRawSecret { wrapped_key, responder } => {
-                match client.derive_raw_secret(wrapped_key).await? {
-                    Ok(response) => responder.send(Ok(&response.secret))?,
-                    Err(status) => responder.send(Err(status.into_raw()))?,
+            };
+            match request {
+                finlineencryption::DeviceRequest::ProgramKey {
+                    wrapped_key,
+                    data_unit_size,
+                    responder,
+                } => match client.program_key_slot(wrapped_key, data_unit_size).await {
+                    Ok(Ok(response)) => {
+                        let slot = response.slot;
+                        match self.partition_server.server.register_key_slot(slot) {
+                            Ok(key_token) => {
+                                if !programmed_slots.contains(&slot) {
+                                    programmed_slots.push(slot);
+                                }
+                                responder.send(Ok(key_token))?;
+                            }
+                            Err(status) => {
+                                error!(status:?; "Failed to register key slot {slot}");
+                                if !programmed_slots.contains(&slot) {
+                                    evict_slot_best_effort(client, slot).await;
+                                }
+                                responder.send(Err(status.into_raw()))?;
+                            }
+                        }
+                    }
+                    Ok(Err(status)) => {
+                        if status == zx::Status::NO_RESOURCES {
+                            debug!("ProgramKeySlot exhausted hardware slots");
+                        } else {
+                            warn!("ProgramKeySlot failed: {status}");
+                        }
+                        responder.send(Err(status.into_raw()))?;
+                    }
+                    Err(error) => {
+                        error!(error:?; "Transport error when sending ProgramKeySlot");
+                        let _ = responder.send(Err(zx::Status::INTERNAL.into_raw()));
+                        return Ok(());
+                    }
+                },
+                finlineencryption::DeviceRequest::DeriveRawSecret { wrapped_key, responder } => {
+                    match client.derive_raw_secret(wrapped_key).await {
+                        Ok(Ok(response)) => responder.send(Ok(&response.secret))?,
+                        Ok(Err(status)) => {
+                            warn!("DeriveRawSecret failed: {status}");
+                            responder.send(Err(status.into_raw()))?;
+                        }
+                        Err(error) => {
+                            error!(error:?; "Transport error when sending DeriveRawSecret");
+                            let _ = responder.send(Err(zx::Status::INTERNAL.into_raw()));
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
     }
-    Ok(())
 }
 
 struct PartitionServer {
@@ -128,6 +300,7 @@ struct CqhciDriver {
     scope: Scope,
     partitions: Arc<Mutex<BTreeMap<String, Arc<PartitionServer>>>>,
     command_queue: Arc<CommandQueue>,
+    inline_encryption_scope: Option<Scope>,
     resume_handle: Cell<Option<ResumeHandle>>,
     suspend_enabled: bool,
 }
@@ -222,7 +395,7 @@ impl Driver for CqhciDriver {
         })?;
         info!(config:?; "cqhci driver starting");
         let suspend_enabled = config.suspend_enabled;
-        let (cqhci, rpmb, inline_crypto) = {
+        let (cqhci_service, cqhci, rpmb) = {
             let service: ServiceInstance<cqhci::Service> =
                 context.incoming.service().connect_next().inspect_err(|status| {
                     error!(status:?; "Failed to connect to Cqhci service");
@@ -233,18 +406,8 @@ impl Driver for CqhciDriver {
                 zx::Status::INVALID_ARGS
             })?;
             let rpmb = rpmb_client_end.spawn();
-
-            let inline_crypto = {
-                let (client_end, server_end) = fdf_fidl::create_channel();
-                if let Err(error) = service.inline_crypto(server_end) {
-                    warn!(error:?; "Failed to connect to InlineCrypto protocol");
-                    None
-                } else {
-                    Some(client_end.spawn())
-                }
-            };
-
-            (get_cqhci_client(&service)?, rpmb, inline_crypto)
+            let cqhci = get_cqhci_client(&service)?;
+            (service, cqhci, rpmb)
         };
 
         let host_info = cqhci.info().await.inspect_err(|status| {
@@ -288,12 +451,45 @@ impl Driver for CqhciDriver {
             error!(error:?; "Failed to initialize command queueing");
         })?;
 
+        let supports_inline_encryption = if command_queue.supports_inline_crypto() {
+            let available = probe_inline_encryption_support(&context.incoming).await;
+            if !available {
+                warn!(
+                    "Controller supports inline encryption, \
+                     but parent InlineCrypto service is unavailable"
+                );
+            }
+            available
+        } else {
+            false
+        };
+        let (inline_encryption, inline_encryption_scope) = supports_inline_encryption
+            .then(|| partitions_by_id.get(&EmmcPartitionId::UserDataPartition).cloned())
+            .flatten()
+            .map(|user_partition| {
+                let (manager, scope) = InlineEncryptionManager::new(cqhci_service, user_partition);
+                (Arc::new(manager), scope)
+            })
+            .unzip();
+
         let mut partitions = BTreeMap::new();
-        for (id, partition) in partitions_by_id {
-            let name = partition_name(id);
-            fs.dir("svc")
-                .add_fidl_service_instance(name, move |request| (request, name.to_string()));
-            partitions.insert(name.to_string(), partition);
+        {
+            let mut svc_dir = fs.dir("svc");
+            let mut volume_service_dir = svc_dir.dir(fvolume::ServiceMarker::SERVICE_NAME);
+            for (id, partition) in partitions_by_id {
+                let name = partition_name(id);
+                let mut instance_dir = volume_service_dir.dir(name);
+                let register = move |request| (request, name.to_string());
+                let expose_inline_encryption =
+                    id == EmmcPartitionId::UserDataPartition && inline_encryption.is_some();
+                for &member in fvolume::ServiceRequest::member_names() {
+                    if member != "inline_encryption" || expose_inline_encryption {
+                        instance_dir
+                            .add_service_at(member, FidlServiceMember::new(register, member));
+                    }
+                }
+                partitions.insert(name.to_string(), partition);
+            }
         }
         let partitions = Arc::new(Mutex::new(partitions));
         let partitions_clone = partitions.clone();
@@ -307,12 +503,12 @@ impl Driver for CqhciDriver {
 
         let node = context.take_node()?;
         let node_token = context.take_node_token().map(Rc::new);
-        let inline_crypto_clone = inline_crypto.clone();
         let driver = CqhciDriver {
             _node: node,
             scope,
             partitions,
             command_queue,
+            inline_encryption_scope,
             resume_handle: Cell::default(),
             suspend_enabled,
         };
@@ -320,7 +516,7 @@ impl Driver for CqhciDriver {
             fs.for_each_concurrent(None, move |(request, partition_name)| {
                 let partitions_clone = partitions_clone.clone();
                 let node_token = node_token.clone();
-                let inline_crypto_clone = inline_crypto_clone.clone();
+                let inline_encryption = inline_encryption.clone();
                 async move {
                     match request {
                         fvolume::ServiceRequest::Volume(requests) => {
@@ -355,25 +551,10 @@ impl Driver for CqhciDriver {
                             }
                         }
                         fvolume::ServiceRequest::InlineEncryption(requests) => {
-                            let partition = partitions_clone.lock().get(&partition_name).cloned();
-                            if let (Some(inline_crypto), Some(partition_server)) =
-                                (inline_crypto_clone.clone(), partition)
-                            {
-                                if let Err(error) = handle_inline_encryption_requests(
-                                    inline_crypto,
-                                    partition_server,
-                                    requests,
-                                )
-                                .await
-                                {
-                                    error!(
-                                        error:?;
-                                        "Failed to handle inline encryption requests \
-                                         for part {partition_name}"
-                                    );
-                                }
+                            if let Some(manager) = &inline_encryption {
+                                manager.spawn_connection_handler(requests);
                             } else {
-                                error!("Inline encryption not supported by underlying device.");
+                                error!("Inline encryption not supported by part {partition_name}");
                             }
                         }
                         fvolume::ServiceRequest::Token(stream) => {
@@ -404,8 +585,15 @@ impl Driver for CqhciDriver {
         #[cfg(test)]
         SHUTTING_DOWN_FLAG.store(true, std::sync::atomic::Ordering::SeqCst);
 
-        let Self { _node, scope, partitions, command_queue, resume_handle, suspend_enabled: _ } =
-            self;
+        let Self {
+            _node,
+            scope,
+            partitions,
+            command_queue,
+            inline_encryption_scope,
+            resume_handle,
+            suspend_enabled: _,
+        } = self;
         // This will resume if currently suspended.
         let resume_handle = resume_handle.take();
         if let Some(resume_handle) = resume_handle {
@@ -413,6 +601,11 @@ impl Driver for CqhciDriver {
         }
         command_queue.shutdown().await;
         debug!("cqhci shut down");
+
+        // Cancel FIDL request handling before terminating sessions so new OpenSession calls cannot
+        // race SessionManager::terminate().
+        scope.cancel().await;
+        debug!("scope cancelled");
 
         {
             let partitions = std::mem::take(&mut *partitions.lock());
@@ -424,8 +617,10 @@ impl Driver for CqhciDriver {
             }
         }
         debug!("sessions closed");
-        scope.cancel().await;
-        debug!("scope cancelled");
+
+        if let Some(inline_encryption_scope) = inline_encryption_scope {
+            inline_encryption_scope.cancel().await;
+        }
         debug_assert!(Arc::strong_count(&command_queue) == 1);
         command_queue.unpin_buffers();
         info!("cqhci driver stopped");

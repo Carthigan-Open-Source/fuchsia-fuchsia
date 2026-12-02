@@ -14,6 +14,7 @@ use block_client::{
 use block_server::callback_interface::SessionManager;
 use fdf_component::testing::harness::DriverUnderTest;
 use fdf_power::SuspendableDriver;
+use fidl::endpoints::Proxy as _;
 use fidl_fuchsia_hardware_block_volume::{self as fvolume};
 use fidl_fuchsia_storage_block as fblock;
 use fidl_next_fuchsia_hardware_cqhci::EmmcPartitionId;
@@ -24,13 +25,14 @@ use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
 use futures::{FutureExt as _, StreamExt as _};
 use sdmmc_spec::{CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT, SdhciInterruptStatusRegister};
+use std::collections::HashSet;
 use std::pin::pin;
 use std::sync::{Arc, Weak};
 use storage_units::BlockSize;
 use test_case::test_case;
 use zx;
 
-use fake_cqhci::{Blocker, FakeCqhci};
+use fake_cqhci::{Blocker, FakeCqhci, FakeCqhciOptions};
 
 // With the fake, there are a limited number of reads that can be performed before pinning will
 // start failing.  This is related to the number of addresses we provide to our fake BTI
@@ -1529,4 +1531,324 @@ async fn test_into_block_service_fallback() {
     let dest_buffer = block_service.allocate_buffer(4096).unwrap();
     // The fallback DefaultCallbackBlockService allocates unpinned buffers.
     assert!(dest_buffer.paddrs().is_none());
+}
+
+async fn read_encrypted(
+    client: &RemoteBlockClient,
+    slot: u8,
+    dun: u64,
+    buf: &mut [u8],
+) -> Result<(), zx::Status> {
+    let opts = ReadOptions { inline_crypto: InlineCryptoOptions::enabled(slot, dun) };
+    client.read_at_with_opts(MutableBufferSlice::from(buf), 0, opts).await
+}
+
+async fn write_encrypted(
+    client: &RemoteBlockClient,
+    slot: u8,
+    dun: u64,
+    buf: &[u8],
+) -> Result<(), zx::Status> {
+    let opts = WriteOptions {
+        inline_crypto: InlineCryptoOptions::enabled(slot, dun),
+        ..Default::default()
+    };
+    client.write_at_with_opts(BufferSlice::from(buf), 0, opts).await
+}
+
+#[fuchsia::test]
+async fn test_inline_crypto_isolated_to_user_partition() {
+    let (_fixture, mut harness) = FakeCqhci::new(None);
+    let started_driver = harness.start_driver().await.expect("failed to start driver");
+
+    for partition in ["boot1", "boot2"] {
+        let proxy = connect_inline_encryption_proxy(&started_driver, partition);
+        assert!(matches!(
+            proxy.program_key(b"my-wrapped-key", 4096).await,
+            Err(fidl::Error::ClientChannelClosed { epitaph, .. }) if epitaph == zx::Status::NOT_FOUND
+        ));
+    }
+
+    let user_crypto = connect_inline_encryption_proxy(&started_driver, "user");
+    let key_token = user_crypto
+        .program_key(b"user-key", 4096)
+        .await
+        .expect("FIDL error")
+        .expect("program_key failed");
+    let boot1_token = key_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+    let boot2_token = key_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+
+    let boot1_client = connect_block_client(&started_driver, "boot1").await;
+    let boot2_client = connect_block_client(&started_driver, "boot2").await;
+    assert_eq!(boot1_client.register_key(boot1_token).await, Err(zx::Status::ACCESS_DENIED));
+    assert_eq!(boot2_client.register_key(boot2_token).await, Err(zx::Status::ACCESS_DENIED));
+
+    started_driver.stop_driver().await;
+}
+
+#[test_case(
+    FakeCqhciOptions {
+        supports_inline_crypto: false,
+        expose_inline_crypto: true,
+        ..Default::default()
+    };
+    "no_hardware_support"
+)]
+#[test_case(
+    FakeCqhciOptions {
+        supports_inline_crypto: true,
+        expose_inline_crypto: false,
+        ..Default::default()
+    };
+    "no_parent_service"
+)]
+#[fuchsia::test]
+async fn test_inline_crypto_not_exposed_without_support(options: FakeCqhciOptions) {
+    let (fixture, mut harness) = FakeCqhci::new_with_options(None, options);
+    let started_driver = harness.start_driver().await.expect("failed to start driver");
+
+    let _block_client = connect_block_client(&started_driver, "user").await;
+    let proxy = connect_inline_encryption_proxy(&started_driver, "user");
+    assert!(matches!(
+        proxy.program_key(b"my-wrapped-key", 4096).await,
+        Err(fidl::Error::ClientChannelClosed { epitaph, .. }) if epitaph == zx::Status::NOT_FOUND
+    ));
+    assert_eq!(fixture.inline_crypto_connections(), 0);
+
+    started_driver.stop_driver().await;
+}
+
+#[fuchsia::test]
+async fn test_inline_crypto_reclaims_slots_on_close_without_evict_support() {
+    let options = FakeCqhciOptions {
+        max_crypto_slots: 1,
+        evict_key_slot_supported: false,
+        ..Default::default()
+    };
+    let (fixture, mut harness) = FakeCqhci::new_with_options(None, options);
+    let started_driver = harness.start_driver().await.expect("failed to start driver");
+
+    let client1 = connect_inline_encryption_proxy(&started_driver, "user");
+    let token1 =
+        client1.program_key(b"key1", 4096).await.expect("FIDL error").expect("program_key failed");
+    assert_eq!(fixture.inline_crypto_connections(), 1);
+    assert_eq!(fixture.valid_crypto_slots(), HashSet::from([0]));
+
+    let client2 = connect_inline_encryption_proxy(&started_driver, "user");
+    let err = client2
+        .program_key(b"key2", 4096)
+        .await
+        .expect("FIDL error")
+        .expect_err("expected NO_RESOURCES");
+    assert_eq!(zx::Status::err_from_raw(err), zx::Status::NO_RESOURCES);
+    assert_eq!(fixture.inline_crypto_connections(), 2);
+
+    // Dropping client1 must close its dedicated upstream DriverDevice channel and reclaim slot 0.
+    drop(token1);
+    drop(client1);
+    fixture.wait_for_closed_inline_crypto_connections(1).await;
+    assert!(fixture.valid_crypto_slots().is_empty());
+    assert!(fixture.evicted_crypto_slots().is_empty());
+
+    let token2 =
+        client2.program_key(b"key2", 4096).await.expect("FIDL error").expect("reclaim failed");
+    assert!(!token2.is_invalid());
+    assert_eq!(fixture.valid_crypto_slots(), HashSet::from([0]));
+
+    started_driver.stop_driver().await;
+}
+
+#[fuchsia::test]
+async fn test_inline_crypto_evicts_slots_on_close_and_isolates_clients() {
+    let options = FakeCqhciOptions {
+        max_crypto_slots: 2,
+        evict_key_slot_supported: true,
+        ..Default::default()
+    };
+    let (fixture, mut harness) = FakeCqhci::new_with_options(None, options);
+    let started_driver = harness.start_driver().await.expect("failed to start driver");
+
+    let block_client = connect_block_client(&started_driver, "user").await;
+    let client1 = connect_inline_encryption_proxy(&started_driver, "user");
+    let client2 = connect_inline_encryption_proxy(&started_driver, "user");
+
+    let token1 =
+        client1.program_key(b"key1", 4096).await.expect("FIDL error").expect("program_key 1");
+    let token2 =
+        client2.program_key(b"key2", 4096).await.expect("FIDL error").expect("program_key 2");
+    assert_eq!(fixture.valid_crypto_slots(), HashSet::from([0, 1]));
+
+    let _slot1 = block_client.register_key(token1).await.expect("register_key 1");
+    let slot2 = block_client.register_key(token2).await.expect("register_key 2");
+
+    let write_buf = [0x5Au8; 512];
+    write_encrypted(&block_client, slot2, 100, &write_buf).await.expect("write failed");
+
+    // Closing client1 must explicitly evict slot 0 while leaving client2's slot 1 intact.
+    drop(client1);
+    fixture.wait_for_closed_inline_crypto_connections(1).await;
+    assert_eq!(fixture.evicted_crypto_slots(), vec![0]);
+    assert_eq!(fixture.valid_crypto_slots(), HashSet::from([1]));
+
+    let mut read_buf = [0u8; 512];
+    read_encrypted(&block_client, slot2, 100, &mut read_buf)
+        .await
+        .expect("read after sibling close failed");
+    assert_eq!(read_buf, write_buf);
+
+    started_driver.stop_driver().await;
+}
+
+#[fuchsia::test]
+async fn test_inline_crypto_close_during_active_io_revokes_session_and_defers_eviction() {
+    let mut blocker = Blocker::default();
+    let options = FakeCqhciOptions {
+        max_crypto_slots: 1,
+        evict_key_slot_supported: true,
+        ..Default::default()
+    };
+    let (fixture, mut harness) = FakeCqhci::new_with_options(Some(blocker.hook()), options);
+    let started_driver = harness.start_driver().await.expect("failed to start driver");
+
+    let block_client1 = connect_block_client(&started_driver, "user").await;
+    let block_client2 = connect_block_client(&started_driver, "user").await;
+    let ice_client1 = connect_inline_encryption_proxy(&started_driver, "user");
+
+    let key_token1 = ice_client1
+        .program_key(b"key1", 4096)
+        .await
+        .expect("FIDL error")
+        .expect("program_key failed");
+    let key_token1_dup = key_token1.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+    let registered_slot1 = block_client1.register_key(key_token1).await.expect("register_key 1");
+
+    blocker.block(!(1 << CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT));
+
+    let io_task = fixture.scope.compute(async move {
+        let res = read_encrypted(&block_client1, registered_slot1, 0, &mut [0u8; 512]).await;
+        (res, block_client1)
+    });
+
+    let unblock = blocker.next().await;
+
+    // Close ice_client1 while an encrypted read is blocked in hardware.
+    drop(ice_client1);
+
+    // Token revocation is immediate even while the read is paused in flight.
+    fasync::OnSignals::new(&key_token1_dup, zx::Signals::EVENTPAIR_PEER_CLOSED)
+        .await
+        .expect("OnSignals failed");
+    assert_eq!(block_client2.register_key(key_token1_dup).await, Err(zx::Status::ACCESS_DENIED));
+
+    // Hardware keyslot eviction and upstream close must wait until the active read finishes.
+    assert_eq!(fixture.valid_crypto_slots(), HashSet::from([0]));
+    assert!(fixture.evicted_crypto_slots().is_empty());
+    assert_eq!(fixture.closed_inline_crypto_connections(), 0);
+
+    blocker.block(0);
+    drop(unblock);
+    let (io_res, block_client1) = io_task.await;
+    assert_eq!(io_res, Ok(()));
+
+    // The open first session must already be unauthorized before another key is programmed.
+    assert_eq!(
+        read_encrypted(&block_client1, registered_slot1, 0, &mut [0u8; 512]).await,
+        Err(zx::Status::ACCESS_DENIED)
+    );
+
+    fixture.wait_for_closed_inline_crypto_connections(1).await;
+    assert!(fixture.valid_crypto_slots().is_empty());
+    assert_eq!(fixture.evicted_crypto_slots(), vec![0]);
+
+    // Another client can now reclaim hardware slot 0 while block_client1 remains unauthorized.
+    let ice_client2 = connect_inline_encryption_proxy(&started_driver, "user");
+    let key_token2 = ice_client2
+        .program_key(b"key2", 4096)
+        .await
+        .expect("FIDL error")
+        .expect("program_key 2 failed");
+    assert!(!key_token2.is_invalid());
+    assert_eq!(fixture.valid_crypto_slots(), HashSet::from([0]));
+    assert_eq!(
+        read_encrypted(&block_client1, registered_slot1, 0, &mut [0u8; 512]).await,
+        Err(zx::Status::ACCESS_DENIED)
+    );
+
+    started_driver.stop_driver().await;
+}
+
+#[fuchsia::test]
+async fn test_inline_crypto_stop_during_active_io_defers_eviction() {
+    let mut blocker = Blocker::default();
+    let options = FakeCqhciOptions {
+        max_crypto_slots: 2,
+        evict_key_slot_supported: true,
+        ..Default::default()
+    };
+    let (fixture, mut harness) = FakeCqhci::new_with_options(Some(blocker.hook()), options);
+    let started_driver = harness.start_driver().await.expect("failed to start driver");
+
+    let block_client = connect_block_client(&started_driver, "user").await;
+    let ice_client1 = connect_inline_encryption_proxy(&started_driver, "user");
+    let ice_client2 = connect_inline_encryption_proxy(&started_driver, "user");
+
+    let key_token1 =
+        ice_client1.program_key(b"key1", 4096).await.expect("FIDL error").expect("program_key 1");
+    let slot1 = block_client.register_key(key_token1).await.expect("register_key 1");
+
+    let key_token2 =
+        ice_client2.program_key(b"key2", 4096).await.expect("FIDL error").expect("program_key 2");
+    let key_token2_dup = key_token2.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+    let _slot2 = block_client.register_key(key_token2).await.expect("register_key 2");
+
+    blocker.block(!(1 << CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT));
+
+    let io_task = fixture.scope.compute(async move {
+        let res = read_encrypted(&block_client, slot1, 0, &mut [0u8; 512]).await;
+        (res, block_client)
+    });
+
+    let unblock = blocker.next().await;
+
+    // Close ice_client2 so a pending revocation/eviction is already queued behind the active I/O.
+    drop(ice_client2);
+    fasync::OnSignals::new(&key_token2_dup, zx::Signals::EVENTPAIR_PEER_CLOSED)
+        .await
+        .expect("OnSignals failed");
+    assert_eq!(fixture.valid_crypto_slots(), HashSet::from([0, 1]));
+    assert!(fixture.evicted_crypto_slots().is_empty());
+    assert_eq!(fixture.closed_inline_crypto_connections(), 0);
+
+    // Driver stop must reach hardware halt and stay blocked without evicting hardware keyslots
+    // while encrypted I/O is in flight.
+    let mut stop_fut = pin!(started_driver.stop_driver().fuse());
+    let mut halt_fut = pin!(fixture.wait_for_halt_requested().fuse());
+    futures::select! {
+        () = stop_fut => panic!("stop_driver finished while encrypted I/O was still active"),
+        () = halt_fut => {}
+    }
+
+    assert_eq!(fixture.valid_crypto_slots(), HashSet::from([0, 1]));
+    assert!(fixture.evicted_crypto_slots().is_empty());
+    assert_eq!(fixture.closed_inline_crypto_connections(), 0);
+    let completed_before = fixture.completed_tasks();
+
+    // Hold an unrelated Epoch::global() guard (as another driver in the same driver host might)
+    // to verify CqhciDriver::stop still completes and evicts slots via ScopeActiveGuard::on_cancel.
+    let unrelated_epoch_guard = fasync::epoch::Epoch::global().guard();
+    blocker.block(0);
+    drop(unblock);
+    let ((res, _block_client), ()) = futures::join!(io_task, stop_fut);
+    drop(unrelated_epoch_guard);
+    // Once hardware finishes the transfer and CQE halts, `CommandQueueExcl::shutdown` races the
+    // IRQ thread to harvest the TDL slot with `CANCELED` vs `Ok(())`.
+    assert!(matches!(res, Ok(()) | Err(zx::Status::CANCELED)), "unexpected read result: {res:?}");
+    assert_eq!(fixture.completed_tasks(), completed_before + 1);
+
+    ice_client1.on_closed().await.expect("on_closed failed");
+    fixture.wait_for_closed_inline_crypto_connections(2).await;
+    assert!(fixture.valid_crypto_slots().is_empty());
+    assert_eq!(fixture.closed_inline_crypto_connections(), 2);
+    let evicted: HashSet<u8> = fixture.evicted_crypto_slots().into_iter().collect();
+    assert_eq!(evicted, HashSet::from([0, 1]));
 }

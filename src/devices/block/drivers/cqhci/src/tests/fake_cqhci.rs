@@ -11,6 +11,7 @@ use fdf_component::ServiceOffer;
 use fdf_component::testing::harness::TestHarness;
 use fdf_fidl::{DriverChannel, FidlExecutor};
 use fidl_fuchsia_power_system as fpower;
+use fidl_next::DiscoverableService as _;
 use fidl_next_fuchsia_hardware_cqhci::{self as cqhci, CqhciHostInfo, EmmcPartitionId};
 use fidl_next_fuchsia_hardware_inlineencryption as finlineencryption;
 use fidl_next_fuchsia_hardware_rpmb as rpmb;
@@ -38,6 +39,25 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
+#[derive(Clone, Copy, Debug)]
+pub struct FakeCqhciOptions {
+    pub supports_inline_crypto: bool,
+    pub expose_inline_crypto: bool,
+    pub max_crypto_slots: usize,
+    pub evict_key_slot_supported: bool,
+}
+
+impl Default for FakeCqhciOptions {
+    fn default() -> Self {
+        Self {
+            supports_inline_crypto: true,
+            expose_inline_crypto: true,
+            max_crypto_slots: 256,
+            evict_key_slot_supported: false,
+        }
+    }
+}
+
 /// Fakes the hardware side of the Command Queue interface.
 pub struct FakeCqhci {
     host: Arc<FakeCqhciHost>,
@@ -48,6 +68,13 @@ pub struct FakeCqhci {
 impl FakeCqhci {
     pub fn new(
         hook: Option<Box<dyn Fn(u8) -> BoxFuture<'static, ()> + Send + Sync>>,
+    ) -> (Self, TestHarness<CqhciDriver>) {
+        Self::new_with_options(hook, FakeCqhciOptions::default())
+    }
+
+    pub fn new_with_options(
+        hook: Option<Box<dyn Fn(u8) -> BoxFuture<'static, ()> + Send + Sync>>,
+        options: FakeCqhciOptions,
     ) -> (Self, TestHarness<CqhciDriver>) {
         let (non_cq_interrupt_sink, non_cq_interrupt_receiver) = mpsc::unbounded();
         let (rpmb_request_sender, rpmb_request_receiver) = mpsc::unbounded();
@@ -73,7 +100,7 @@ impl FakeCqhci {
         let paddrs: Vec<_> =
             (0x100_000..).step_by(2 * zx::system_get_page_size() as usize).take(4096).collect();
         bti.set_paddrs(&paddrs);
-        let task_handler = FakeTaskHandler::new(bti, hook);
+        let task_handler = FakeTaskHandler::new(bti, hook, &options);
 
         let host = Arc::new(FakeCqhciHost {
             task_handler,
@@ -89,20 +116,38 @@ impl FakeCqhci {
             execution_state_dependency_receiver,
         };
 
-        let offers = [ServiceOffer::<cqhci::Service>::new_next()
-            .add_named_next(
-                &mut service_fs,
-                "default",
-                Service {
-                    dispatcher: FidlExecutor::from(harness.dispatcher()),
-                    rpmb_request_sender,
-                    state: host.task_handler.state.clone(),
-                },
-            )
-            .build_driver_offer()];
-        for offer in offers {
-            harness = harness.add_offer(offer);
-        }
+        let service = Service {
+            dispatcher: FidlExecutor::from(harness.dispatcher()),
+            rpmb_request_sender,
+            state: host.task_handler.state.clone(),
+        };
+        let offer = if options.expose_inline_crypto {
+            ServiceOffer::<cqhci::Service>::new_next()
+                .add_named_next(&mut service_fs, "default", service)
+                .build_driver_offer()
+        } else {
+            let adapter = Arc::new(
+                fidl_next::ServiceHandlerAdapter::<cqhci::Service, _>::from_untyped(service),
+            );
+            let mut svc_dir = service_fs.dir("svc");
+            let mut cqhci_service_dir = svc_dir.dir(cqhci::Service::SERVICE_NAME);
+            let mut instance_dir = cqhci_service_dir.dir("default");
+            for member_name in ["cqhci", "rpmb"] {
+                let adapter = adapter.clone();
+                instance_dir.add_service_at(member_name, move |channel: zx::Channel| {
+                    fidl_next::protocol::ServiceHandler::on_connection(
+                        &*adapter,
+                        member_name,
+                        channel,
+                    );
+                    None
+                });
+            }
+            ServiceOffer::<cqhci::Service>::new_next()
+                .named_instance("default")
+                .build_driver_offer()
+        };
+        harness = harness.add_offer(offer);
         harness = harness.set_driver_incoming(service_fs);
 
         (Self { host, scope, handles }, harness)
@@ -143,6 +188,48 @@ impl FakeCqhci {
     /// Returns the number of times CLEAR_ALL_TASKS was issued.
     pub fn cleared_tasks_count(&self) -> u32 {
         self.host.task_handler.state.lock().cleared_tasks_count
+    }
+
+    pub fn valid_crypto_slots(&self) -> std::collections::HashSet<u8> {
+        self.host.task_handler.state.lock().valid_crypto_slots.clone()
+    }
+
+    pub fn evicted_crypto_slots(&self) -> Vec<u8> {
+        self.host.task_handler.state.lock().evicted_crypto_slots.clone()
+    }
+
+    pub fn inline_crypto_connections(&self) -> usize {
+        self.host.task_handler.state.lock().inline_crypto_connections
+    }
+
+    pub fn closed_inline_crypto_connections(&self) -> usize {
+        self.host.task_handler.state.lock().closed_inline_crypto_connections
+    }
+
+    pub async fn wait_for_closed_inline_crypto_connections(&self, count: usize) {
+        loop {
+            let listener = {
+                let state = self.host.task_handler.state.lock();
+                if state.closed_inline_crypto_connections >= count {
+                    return;
+                }
+                state.crypto_connection_closed_event.listen()
+            };
+            listener.await;
+        }
+    }
+
+    pub async fn wait_for_halt_requested(&self) {
+        loop {
+            let listener = {
+                let state = self.host.task_handler.state.lock();
+                if state.halt {
+                    return;
+                }
+                state.wake_event.listen()
+            };
+            listener.await;
+        }
     }
 }
 
@@ -188,11 +275,23 @@ impl rpmb::DriverRpmbServerHandler for MockRpmbServer {
 
 struct MockInlineEncryptionServer {
     state: Arc<Mutex<FakeHardwareState>>,
+    connection_slots: std::collections::HashSet<u8>,
 }
 
 impl MockInlineEncryptionServer {
     fn new(state: Arc<Mutex<FakeHardwareState>>) -> Self {
-        Self { state }
+        Self { state, connection_slots: std::collections::HashSet::new() }
+    }
+}
+
+impl Drop for MockInlineEncryptionServer {
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        for slot in self.connection_slots.drain() {
+            state.valid_crypto_slots.remove(&slot);
+        }
+        state.closed_inline_crypto_connections += 1;
+        state.crypto_connection_closed_event.notify(usize::MAX);
     }
 }
 
@@ -220,12 +319,23 @@ impl finlineencryption::DriverDeviceServerHandler for MockInlineEncryptionServer
     ) {
         let slot = {
             let mut state = self.state.lock();
-            let slot =
-                (0..=255).find(|i| !state.valid_crypto_slots.contains(i)).expect("no free slots");
-            state.valid_crypto_slots.insert(slot);
+            let slot = (0..=u8::MAX)
+                .take(state.max_crypto_slots)
+                .find(|slot| !state.valid_crypto_slots.contains(slot));
+            if let Some(slot) = slot {
+                state.valid_crypto_slots.insert(slot);
+                self.connection_slots.insert(slot);
+            }
             slot
         };
-        responder.respond(slot).await.ok();
+        match slot {
+            Some(slot) => {
+                responder.respond(slot).await.ok();
+            }
+            None => {
+                responder.respond_err(zx::Status::NO_RESOURCES).await.ok();
+            }
+        }
     }
 
     async fn derive_raw_secret(
@@ -244,13 +354,29 @@ impl finlineencryption::DriverDeviceServerHandler for MockInlineEncryptionServer
 
     async fn evict_key_slot(
         &mut self,
-        _request: fidl_next::Request<finlineencryption::driver_device::EvictKeySlot, DriverChannel>,
+        request: fidl_next::Request<finlineencryption::driver_device::EvictKeySlot, DriverChannel>,
         responder: fidl_next::Responder<
             finlineencryption::driver_device::EvictKeySlot,
             DriverChannel,
         >,
     ) {
-        responder.respond_err(zx::Status::NOT_SUPPORTED).await.ok();
+        let slot = request.payload().slot;
+        let result = {
+            let mut state = self.state.lock();
+            if !state.evict_key_slot_supported {
+                Err(zx::Status::NOT_SUPPORTED)
+            } else if !self.connection_slots.remove(&slot) {
+                Err(zx::Status::INVALID_ARGS)
+            } else {
+                state.valid_crypto_slots.remove(&slot);
+                state.evicted_crypto_slots.push(slot);
+                Ok(())
+            }
+        };
+        match result {
+            Ok(()) => responder.respond(()).await.ok(),
+            Err(status) => responder.respond_err(status).await.ok(),
+        };
     }
 
     async fn restore_keys(
@@ -342,6 +468,11 @@ impl CommandQueueHost for TestCommandQueueHost {
                     block_count: 1024,
                     block_size: 512,
                 },
+                cqhci::EmmcPartition {
+                    id: EmmcPartitionId::BootPartition2,
+                    block_count: 1024,
+                    block_size: 512,
+                },
             ],
             rca: 1,
             ext_csd,
@@ -425,6 +556,7 @@ impl cqhci::ServiceHandler for Service {
     }
 
     fn inline_crypto(&self, server_end: fidl_next::ServerEnd<finlineencryption::DriverDevice>) {
+        self.state.lock().inline_crypto_connections += 1;
         server_end.spawn_on(MockInlineEncryptionServer::new(self.state.clone()), &self.dispatcher);
     }
 }
@@ -478,6 +610,12 @@ struct FakeHardwareState {
     tasks_in_progress: u32,
     active_partition: u32,
     valid_crypto_slots: std::collections::HashSet<u8>,
+    max_crypto_slots: usize,
+    evict_key_slot_supported: bool,
+    evicted_crypto_slots: Vec<u8>,
+    inline_crypto_connections: usize,
+    closed_inline_crypto_connections: usize,
+    crypto_connection_closed_event: event_listener::Event,
     /// Set to true when the driver acknowledges an error interrupt, and cleared when the driver
     /// resets the hardware (by disabling CQE). While true, the driver must not attempt to submit
     /// new tasks.
@@ -735,6 +873,7 @@ impl FakeTaskHandler {
     fn new(
         bti: FakeBti,
         on_task_started: Option<Box<dyn Fn(u8) -> BoxFuture<'static, ()> + Send + Sync>>,
+        options: &FakeCqhciOptions,
     ) -> Arc<Self> {
         let mut partition_vmos = std::collections::HashMap::new();
         partition_vmos.insert(
@@ -754,7 +893,7 @@ impl FakeTaskHandler {
                 cq_data: {
                     let mut v = vec![0; 0x400];
                     let mut caps = CqhciCqCapsRegister(0);
-                    caps.set_crypto_support(true);
+                    caps.set_crypto_support(options.supports_inline_crypto);
                     v[CQHCI_CQ_CAP_OFFSET / 4] = caps.0;
                     v
                 },
@@ -769,6 +908,12 @@ impl FakeTaskHandler {
                 tasks_in_progress: 0,
                 active_partition: EmmcPartitionId::UserDataPartition as u32,
                 valid_crypto_slots: std::collections::HashSet::new(),
+                max_crypto_slots: options.max_crypto_slots,
+                evict_key_slot_supported: options.evict_key_slot_supported,
+                evicted_crypto_slots: Vec::new(),
+                inline_crypto_connections: 0,
+                closed_inline_crypto_connections: 0,
+                crypto_connection_closed_event: event_listener::Event::new(),
                 driver_in_recovery: false,
                 cleared_tasks_count: 0,
             })),
