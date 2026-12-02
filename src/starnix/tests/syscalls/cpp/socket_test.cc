@@ -12,6 +12,7 @@
 #include <netinet/ip_icmp.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
@@ -25,10 +26,13 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <limits>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -1526,6 +1530,614 @@ TEST(UnixSocket, DatagramBlockingSendmsgRetainsCredentials) {
   EXPECT_EQ(cred->pid, getpid());
   EXPECT_EQ(cred->uid, getuid());
   EXPECT_EQ(cred->gid, getgid());
+}
+
+socklen_t MakeAbstractUnixAddr(const std::string& name, struct sockaddr_un* addr) {
+  memset(addr, 0, sizeof(*addr));
+  addr->sun_family = AF_UNIX;
+  addr->sun_path[0] = '\0';
+  EXPECT_LT(name.size(), sizeof(addr->sun_path));
+  size_t copy_len = std::min(name.size(), sizeof(addr->sun_path) - 1);
+  memcpy(addr->sun_path + 1, name.data(), copy_len);
+  return static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + copy_len);
+}
+
+size_t FillUnixDgramQueue(int fd, const struct sockaddr_un* addr, socklen_t addr_len) {
+  std::vector<char> filler(1024, 'f');
+  size_t count = 0;
+  while (true) {
+    ssize_t res = addr ? sendto(fd, filler.data(), filler.size(), MSG_DONTWAIT,
+                                reinterpret_cast<const struct sockaddr*>(addr), addr_len)
+                       : send(fd, filler.data(), filler.size(), MSG_DONTWAIT);
+    if (res == -1) {
+      EXPECT_EQ(errno, EAGAIN) << strerror(errno);
+      break;
+    }
+    EXPECT_EQ(res, static_cast<ssize_t>(filler.size()));
+    count++;
+  }
+  return count;
+}
+
+void WaitForThreadToSleep(const std::atomic<pid_t>& tid) {
+  pid_t target_tid = 0;
+  while ((target_tid = tid.load()) == 0) {
+    sched_yield();
+  }
+  EXPECT_TRUE(test_helper::WaitForTaskState(getpid(), target_tid,
+                                            [](std::string_view s) { return s == "S"; }));
+}
+
+fbl::unique_fd BindAbstractUnixDgramServer(const std::string& name, int buf_size,
+                                           struct sockaddr_un* addr, socklen_t* addr_len) {
+  fbl::unique_fd server(socket(AF_UNIX, SOCK_DGRAM, 0));
+  EXPECT_TRUE(server) << strerror(errno);
+  if (!server) {
+    return {};
+  }
+  int res = setsockopt(server.get(), SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
+  EXPECT_THAT(res, SyscallSucceeds());
+  if (res != 0) {
+    return {};
+  }
+  *addr_len = MakeAbstractUnixAddr(name, addr);
+  res = bind(server.get(), reinterpret_cast<struct sockaddr*>(addr), *addr_len);
+  EXPECT_THAT(res, SyscallSucceeds());
+  if (res != 0) {
+    return {};
+  }
+  return server;
+}
+
+TEST(UnixSocket, DatagramConnectedBlockingSendWakesOnDrain) {
+  int buf_size = 4096;
+  struct sockaddr_un addr = {};
+  socklen_t addr_len = 0;
+  fbl::unique_fd server = BindAbstractUnixDgramServer(
+      fxl::StringPrintf("dgram_connected_send_drain_%d", getpid()), buf_size, &addr, &addr_len);
+  ASSERT_TRUE(server);
+
+  fbl::unique_fd client1(socket(AF_UNIX, SOCK_DGRAM, 0));
+  fbl::unique_fd client2(socket(AF_UNIX, SOCK_DGRAM, 0));
+  ASSERT_TRUE(client1) << strerror(errno);
+  ASSERT_TRUE(client2) << strerror(errno);
+  ASSERT_THAT(connect(client1.get(), reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(connect(client2.get(), reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(client1.get(), SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(client2.get(), SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size)),
+              SyscallSucceeds());
+
+  size_t filler_count =
+      FillUnixDgramQueue(client1.get(), nullptr, 0) + FillUnixDgramQueue(client2.get(), nullptr, 0);
+  ASSERT_GT(filler_count, 0u);
+
+  std::atomic<pid_t> sender1_tid{0};
+  std::atomic<pid_t> sender2_tid{0};
+  std::thread sender1([&] {
+    sender1_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    char payload = '1';
+    EXPECT_THAT(write(client1.get(), &payload, 1), SyscallSucceedsWithValue(1));
+  });
+  std::thread sender2([&] {
+    sender2_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    char payload = '2';
+    EXPECT_THAT(send(client2.get(), &payload, 1, 0), SyscallSucceedsWithValue(1));
+  });
+  auto cleanup = fit::defer([&] {
+    server.reset();
+    if (sender1.joinable()) {
+      sender1.join();
+    }
+    if (sender2.joinable()) {
+      sender2.join();
+    }
+  });
+
+  WaitForThreadToSleep(sender1_tid);
+  WaitForThreadToSleep(sender2_tid);
+  std::vector<char> drain_buf(1024);
+  for (size_t i = 0; i < filler_count; ++i) {
+    ASSERT_THAT(recv(server.get(), drain_buf.data(), drain_buf.size(), 0),
+                SyscallSucceedsWithValue(1024));
+  }
+  sender1.join();
+  sender2.join();
+
+  char r1 = 0;
+  char r2 = 0;
+  ASSERT_THAT(recv(server.get(), &r1, 1, 0), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(recv(server.get(), &r2, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_TRUE((r1 == '1' && r2 == '2') || (r1 == '2' && r2 == '1'));
+}
+
+TEST(UnixSocket, DatagramConnectedPollAndEpollPolloutWakeOnDrain) {
+  int buf_size = 4096;
+  struct sockaddr_un addr = {};
+  socklen_t addr_len = 0;
+  fbl::unique_fd server = BindAbstractUnixDgramServer(
+      fxl::StringPrintf("dgram_connected_pollout_drain_%d", getpid()), buf_size, &addr, &addr_len);
+  ASSERT_TRUE(server);
+
+  fbl::unique_fd client(socket(AF_UNIX, SOCK_DGRAM, 0));
+  ASSERT_TRUE(client) << strerror(errno);
+  ASSERT_THAT(connect(client.get(), reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(client.get(), SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size)),
+              SyscallSucceeds());
+
+  fbl::unique_fd epfd_lt(epoll_create1(0));
+  fbl::unique_fd epfd_et(epoll_create1(0));
+  ASSERT_TRUE(epfd_lt) << strerror(errno);
+  ASSERT_TRUE(epfd_et) << strerror(errno);
+
+  struct epoll_event ev_lt = {.events = EPOLLOUT, .data = {.u64 = 1}};
+  struct epoll_event ev_et = {.events = EPOLLOUT | EPOLLET, .data = {.u64 = 2}};
+  ASSERT_THAT(epoll_ctl(epfd_lt.get(), EPOLL_CTL_ADD, client.get(), &ev_lt), SyscallSucceeds());
+  ASSERT_THAT(epoll_ctl(epfd_et.get(), EPOLL_CTL_ADD, client.get(), &ev_et), SyscallSucceeds());
+
+  struct epoll_event out = {};
+  ASSERT_THAT(epoll_wait(epfd_lt.get(), &out, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(out.events, EPOLLOUT);
+  ASSERT_THAT(epoll_wait(epfd_et.get(), &out, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(out.events, EPOLLOUT);
+
+  size_t filler_count = FillUnixDgramQueue(client.get(), nullptr, 0);
+  ASSERT_GT(filler_count, 0u);
+
+  struct pollfd pfd = {.fd = client.get(), .events = POLLOUT, .revents = 0};
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(epoll_wait(epfd_lt.get(), &out, 1, 0), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(epoll_wait(epfd_et.get(), &out, 1, 0), SyscallSucceedsWithValue(0));
+
+  std::atomic<pid_t> poller_tid{0};
+  std::thread drainer([&] {
+    WaitForThreadToSleep(poller_tid);
+    std::vector<char> drain_buf(1024);
+    for (size_t i = 0; i < filler_count; ++i) {
+      EXPECT_THAT(recv(server.get(), drain_buf.data(), drain_buf.size(), 0),
+                  SyscallSucceedsWithValue(1024));
+    }
+  });
+  auto cleanup = fit::defer([&] {
+    if (drainer.joinable()) {
+      drainer.join();
+    }
+  });
+
+  poller_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+  ASSERT_THAT(poll(&pfd, 1, 5000), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLOUT);
+
+  out = {};
+  ASSERT_THAT(epoll_wait(epfd_lt.get(), &out, 1, 5000), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(out.events, EPOLLOUT);
+  EXPECT_EQ(1ul, fbl::UnalignedLoad<uint64_t>(&out.data.u64));
+
+  out = {};
+  ASSERT_THAT(epoll_wait(epfd_et.get(), &out, 1, 5000), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(out.events, EPOLLOUT);
+  EXPECT_EQ(2ul, fbl::UnalignedLoad<uint64_t>(&out.data.u64));
+
+  drainer.join();
+}
+
+TEST(UnixSocket, DatagramUnconnectedBlockingSendtoWakesOnDrain) {
+  int buf_size = 4096;
+  struct sockaddr_un addr = {};
+  socklen_t addr_len = 0;
+  fbl::unique_fd server = BindAbstractUnixDgramServer(
+      fxl::StringPrintf("dgram_unconnected_sendto_drain_%d", getpid()), buf_size, &addr, &addr_len);
+  ASSERT_TRUE(server);
+
+  fbl::unique_fd client(socket(AF_UNIX, SOCK_DGRAM, 0));
+  ASSERT_TRUE(client) << strerror(errno);
+  ASSERT_THAT(setsockopt(client.get(), SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size)),
+              SyscallSucceeds());
+
+  size_t filler_count = FillUnixDgramQueue(client.get(), &addr, addr_len);
+  ASSERT_GT(filler_count, 0u);
+
+  std::atomic<pid_t> sender_tid{0};
+  std::thread sender([&] {
+    sender_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    char payload = 'u';
+    EXPECT_THAT(
+        sendto(client.get(), &payload, 1, 0, reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+        SyscallSucceedsWithValue(1));
+  });
+  auto cleanup = fit::defer([&] {
+    server.reset();
+    if (sender.joinable()) {
+      sender.join();
+    }
+  });
+
+  WaitForThreadToSleep(sender_tid);
+  std::vector<char> drain_buf(1024);
+  for (size_t i = 0; i < filler_count; ++i) {
+    ASSERT_THAT(recv(server.get(), drain_buf.data(), drain_buf.size(), 0),
+                SyscallSucceedsWithValue(1024));
+  }
+  sender.join();
+
+  char received = 0;
+  ASSERT_THAT(recv(server.get(), &received, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(received, 'u');
+}
+
+TEST(UnixSocket, DatagramReceiverCloseWakesBlockedAndPollingSenders) {
+  int buf_size = 4096;
+  struct sockaddr_un addr = {};
+  socklen_t addr_len = 0;
+  fbl::unique_fd server = BindAbstractUnixDgramServer(
+      fxl::StringPrintf("dgram_receiver_close_wake_%d", getpid()), buf_size, &addr, &addr_len);
+  ASSERT_TRUE(server);
+
+  fbl::unique_fd polling_client(socket(AF_UNIX, SOCK_DGRAM, 0));
+  fbl::unique_fd connected_client(socket(AF_UNIX, SOCK_DGRAM, 0));
+  fbl::unique_fd unconnected_client(socket(AF_UNIX, SOCK_DGRAM, 0));
+  ASSERT_TRUE(polling_client) << strerror(errno);
+  ASSERT_TRUE(connected_client) << strerror(errno);
+  ASSERT_TRUE(unconnected_client) << strerror(errno);
+
+  ASSERT_THAT(connect(polling_client.get(), reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(connect(connected_client.get(), reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(polling_client.get(), SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      setsockopt(connected_client.get(), SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size)),
+      SyscallSucceeds());
+  ASSERT_THAT(
+      setsockopt(unconnected_client.get(), SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size)),
+      SyscallSucceeds());
+
+  FillUnixDgramQueue(polling_client.get(), nullptr, 0);
+  FillUnixDgramQueue(connected_client.get(), nullptr, 0);
+  FillUnixDgramQueue(unconnected_client.get(), &addr, addr_len);
+
+  struct pollfd check_pfd = {.fd = polling_client.get(), .events = POLLIN | POLLOUT, .revents = 0};
+  ASSERT_THAT(poll(&check_pfd, 1, 0), SyscallSucceedsWithValue(0));
+
+  std::atomic<pid_t> poller_tid{0};
+  std::atomic<pid_t> connected_sender_tid{0};
+  std::atomic<pid_t> unconnected_sender_tid{0};
+  std::thread poller([&] {
+    poller_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    struct pollfd pfd = {.fd = polling_client.get(), .events = POLLIN | POLLOUT, .revents = 0};
+    EXPECT_THAT(poll(&pfd, 1, 5000), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(pfd.revents, POLLOUT);
+  });
+  std::thread connected_sender([&] {
+    connected_sender_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    char payload = 'x';
+    EXPECT_THAT(send(connected_client.get(), &payload, 1, 0), SyscallFailsWithErrno(ECONNREFUSED));
+  });
+  std::thread unconnected_sender([&] {
+    unconnected_sender_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    char payload = 'y';
+    EXPECT_THAT(sendto(unconnected_client.get(), &payload, 1, 0,
+                       reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+                SyscallFailsWithErrno(ECONNREFUSED));
+  });
+  auto cleanup = fit::defer([&] {
+    server.reset();
+    if (poller.joinable()) {
+      poller.join();
+    }
+    if (connected_sender.joinable()) {
+      connected_sender.join();
+    }
+    if (unconnected_sender.joinable()) {
+      unconnected_sender.join();
+    }
+  });
+
+  WaitForThreadToSleep(poller_tid);
+  WaitForThreadToSleep(connected_sender_tid);
+  WaitForThreadToSleep(unconnected_sender_tid);
+  server.reset();
+
+  poller.join();
+  connected_sender.join();
+  unconnected_sender.join();
+
+  // After ECONNREFUSED disconnects the connected datagram client, subsequent send returns ENOTCONN.
+  char payload = 'x';
+  EXPECT_THAT(send(connected_client.get(), &payload, 1, 0), SyscallFailsWithErrno(ENOTCONN));
+}
+
+TEST(UnixSocket, DatagramSocketpairDrainAndCloseWakeups) {
+  test_helper::ScopedSocketPair sv(SOCK_DGRAM);
+  ASSERT_TRUE(sv);
+
+  int buf_size = 4096;
+  ASSERT_THAT(setsockopt(sv.server_fd(), SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(sv.client_fd(), SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size)),
+              SyscallSucceeds());
+
+  size_t filler_count = FillUnixDgramQueue(sv.client_fd(), nullptr, 0);
+  ASSERT_GT(filler_count, 0u);
+
+  struct pollfd check_pfd = {
+      .fd = sv.client_fd(),
+      .events = POLLIN | POLLOUT | POLLRDHUP,
+      .revents = 0,
+  };
+  ASSERT_THAT(poll(&check_pfd, 1, 0), SyscallSucceedsWithValue(0));
+
+  std::atomic<pid_t> poller_tid{0};
+  std::atomic<pid_t> sender_tid{0};
+  std::thread poller([&] {
+    poller_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    struct pollfd pfd = {.fd = sv.client_fd(), .events = POLLOUT, .revents = 0};
+    EXPECT_THAT(poll(&pfd, 1, 5000), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(pfd.revents, POLLOUT);
+  });
+  std::thread sender([&] {
+    sender_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    char payload = 'p';
+    EXPECT_THAT(send(sv.client_fd(), &payload, 1, 0), SyscallSucceedsWithValue(1));
+  });
+  auto cleanup = fit::defer([&] {
+    sv[1].reset();
+    if (poller.joinable()) {
+      poller.join();
+    }
+    if (sender.joinable()) {
+      sender.join();
+    }
+  });
+
+  WaitForThreadToSleep(poller_tid);
+  WaitForThreadToSleep(sender_tid);
+  std::vector<char> drain_buf(1024);
+  for (size_t i = 0; i < filler_count; ++i) {
+    ASSERT_THAT(recv(sv.server_fd(), drain_buf.data(), drain_buf.size(), 0),
+                SyscallSucceedsWithValue(1024));
+  }
+  poller.join();
+  sender.join();
+
+  char received = 0;
+  ASSERT_THAT(recv(sv.server_fd(), &received, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(received, 'p');
+
+  // Refill and close the peer end of the SOCK_DGRAM socketpair: poll must wake with POLLOUT only
+  // (no POLLIN/POLLRDHUP/POLLHUP) and blocked send must wake with ECONNREFUSED.
+  ASSERT_GT(FillUnixDgramQueue(sv.client_fd(), nullptr, 0), 0u);
+  check_pfd.revents = 0;
+  ASSERT_THAT(poll(&check_pfd, 1, 0), SyscallSucceedsWithValue(0));
+
+  std::atomic<pid_t> close_poller_tid{0};
+  std::atomic<pid_t> close_sender_tid{0};
+  std::thread close_poller([&] {
+    close_poller_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    struct pollfd pfd = {
+        .fd = sv.client_fd(),
+        .events = POLLIN | POLLOUT | POLLRDHUP,
+        .revents = 0,
+    };
+    EXPECT_THAT(poll(&pfd, 1, 5000), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(pfd.revents, POLLOUT);
+  });
+  std::thread close_sender([&] {
+    close_sender_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    char payload = 'z';
+    EXPECT_THAT(send(sv.client_fd(), &payload, 1, 0), SyscallFailsWithErrno(ECONNREFUSED));
+  });
+  auto close_cleanup = fit::defer([&] {
+    sv[1].reset();
+    if (close_poller.joinable()) {
+      close_poller.join();
+    }
+    if (close_sender.joinable()) {
+      close_sender.join();
+    }
+  });
+
+  WaitForThreadToSleep(close_poller_tid);
+  WaitForThreadToSleep(close_sender_tid);
+  sv[1].reset();
+
+  close_poller.join();
+  close_sender.join();
+
+  char payload = 'z';
+  EXPECT_THAT(send(sv.client_fd(), &payload, 1, 0), SyscallFailsWithErrno(ENOTCONN));
+}
+
+size_t FillUnixDgramReceiverQueue(const struct sockaddr_un* addr, socklen_t addr_len) {
+  std::vector<char> filler_buf(64, 'q');
+  size_t total = 0;
+  while (true) {
+    fbl::unique_fd filler(socket(AF_UNIX, SOCK_DGRAM, 0));
+    EXPECT_TRUE(filler) << strerror(errno);
+    if (!filler) {
+      break;
+    }
+    size_t sent = 0;
+    while (true) {
+      ssize_t res = sendto(filler.get(), filler_buf.data(), filler_buf.size(), MSG_DONTWAIT,
+                           reinterpret_cast<const struct sockaddr*>(addr), addr_len);
+      if (res == -1) {
+        EXPECT_EQ(errno, EAGAIN) << strerror(errno);
+        break;
+      }
+      EXPECT_EQ(res, static_cast<ssize_t>(filler_buf.size()));
+      sent++;
+      total++;
+    }
+    if (sent == 0) {
+      break;
+    }
+  }
+  return total;
+}
+
+TEST(UnixSocket, DatagramCrossTargetSendtoDoesNotSpuriouslyWakePollOrEpoll) {
+  int buf_size = 4096;
+  struct sockaddr_un addr1 = {};
+  struct sockaddr_un addr2 = {};
+  socklen_t addr1_len = 0;
+  socklen_t addr2_len = 0;
+  fbl::unique_fd server1 = BindAbstractUnixDgramServer(
+      fxl::StringPrintf("dgram_cross_s1_%d", getpid()), buf_size, &addr1, &addr1_len);
+  fbl::unique_fd server2 = BindAbstractUnixDgramServer(
+      fxl::StringPrintf("dgram_cross_s2_%d", getpid()), buf_size, &addr2, &addr2_len);
+  ASSERT_TRUE(server1);
+  ASSERT_TRUE(server2);
+
+  size_t s1_count = FillUnixDgramReceiverQueue(&addr1, addr1_len);
+  size_t s2_count = FillUnixDgramReceiverQueue(&addr2, addr2_len);
+  ASSERT_GT(s1_count, 0u);
+  ASSERT_GT(s2_count, 0u);
+
+  // Case 1: Connected client polling POLLOUT / EPOLLET on full server1 sends cross-target to full
+  // server2 (MSG_DONTWAIT, timed-out SO_SNDTIMEO, and blocking sendto). Draining server2 must wake
+  // the blocking cross-target sendto without waking poll() or triggering EPOLLET on client.
+  fbl::unique_fd client(socket(AF_UNIX, SOCK_DGRAM, 0));
+  ASSERT_TRUE(client) << strerror(errno);
+  ASSERT_THAT(connect(client.get(), reinterpret_cast<struct sockaddr*>(&addr1), addr1_len),
+              SyscallSucceeds());
+
+  fbl::unique_fd epfd(epoll_create1(0));
+  ASSERT_TRUE(epfd) << strerror(errno);
+  struct epoll_event ev = {.events = EPOLLOUT | EPOLLET, .data = {.u64 = 1}};
+  ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, client.get(), &ev), SyscallSucceeds());
+
+  struct pollfd pfd = {.fd = client.get(), .events = POLLOUT, .revents = 0};
+  struct epoll_event out = {};
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(epoll_wait(epfd.get(), &out, 1, 0), SyscallSucceedsWithValue(0));
+
+  std::atomic<pid_t> poller_tid{0};
+  std::atomic<bool> poller_done{false};
+  std::thread poller([&] {
+    poller_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    struct pollfd thread_pfd = {.fd = client.get(), .events = POLLOUT, .revents = 0};
+    EXPECT_THAT(poll(&thread_pfd, 1, 5000), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(thread_pfd.revents, POLLOUT);
+    poller_done.store(true);
+  });
+  std::atomic<pid_t> cross_sender_tid{0};
+  std::thread cross_sender;
+  auto cleanup = fit::defer([&] {
+    server1.reset();
+    server2.reset();
+    if (cross_sender.joinable()) {
+      cross_sender.join();
+    }
+    if (poller.joinable()) {
+      poller.join();
+    }
+  });
+
+  WaitForThreadToSleep(poller_tid);
+
+  char payload = 'c';
+  ASSERT_THAT(sendto(client.get(), &payload, 1, MSG_DONTWAIT,
+                     reinterpret_cast<struct sockaddr*>(&addr2), addr2_len),
+              SyscallFailsWithErrno(EAGAIN));
+
+  struct timeval short_timeout = {.tv_sec = 0, .tv_usec = 10000};
+  ASSERT_THAT(
+      setsockopt(client.get(), SOL_SOCKET, SO_SNDTIMEO, &short_timeout, sizeof(short_timeout)),
+      SyscallSucceeds());
+  ASSERT_THAT(
+      sendto(client.get(), &payload, 1, 0, reinterpret_cast<struct sockaddr*>(&addr2), addr2_len),
+      SyscallFailsWithErrno(EAGAIN));
+  struct timeval no_timeout = {.tv_sec = 0, .tv_usec = 0};
+  ASSERT_THAT(setsockopt(client.get(), SOL_SOCKET, SO_SNDTIMEO, &no_timeout, sizeof(no_timeout)),
+              SyscallSucceeds());
+
+  cross_sender = std::thread([&] {
+    cross_sender_tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+    char msg = 'k';
+    EXPECT_THAT(
+        sendto(client.get(), &msg, 1, 0, reinterpret_cast<struct sockaddr*>(&addr2), addr2_len),
+        SyscallSucceedsWithValue(1));
+  });
+  WaitForThreadToSleep(cross_sender_tid);
+
+  std::vector<char> drain_buf(64);
+  for (size_t i = 0; i < s2_count; ++i) {
+    ASSERT_THAT(recv(server2.get(), drain_buf.data(), drain_buf.size(), 0),
+                SyscallSucceedsWithValue(64));
+  }
+  cross_sender.join();
+  char got = 0;
+  ASSERT_THAT(recv(server2.get(), &got, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(got, 'k');
+
+  // server1 is still full, so neither poll() nor EPOLLET should have woken.
+  EXPECT_FALSE(poller_done.load());
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(epoll_wait(epfd.get(), &out, 1, 0), SyscallSucceedsWithValue(0));
+
+  for (size_t i = 0; i < s1_count; ++i) {
+    ASSERT_THAT(recv(server1.get(), drain_buf.data(), drain_buf.size(), 0),
+                SyscallSucceedsWithValue(64));
+  }
+  poller.join();
+  EXPECT_TRUE(poller_done.load());
+  ASSERT_THAT(epoll_wait(epfd.get(), &out, 1, 5000), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(out.events, EPOLLOUT);
+
+  // Case 2: Unconnected client with active POLLIN hits EAGAIN on sendto(server1) (MSG_DONTWAIT
+  // and timed-out SO_SNDTIMEO), then connects to full server2 and waits on POLLOUT / EPOLLET.
+  // Draining server1 must not spuriously wake client2 while server2 is still full.
+  s1_count = FillUnixDgramReceiverQueue(&addr1, addr1_len);
+  s2_count = FillUnixDgramReceiverQueue(&addr2, addr2_len);
+  ASSERT_GT(s1_count, 0u);
+  ASSERT_GT(s2_count, 0u);
+
+  fbl::unique_fd client2(socket(AF_UNIX, SOCK_DGRAM, 0));
+  ASSERT_TRUE(client2) << strerror(errno);
+  fbl::unique_fd epfd2(epoll_create1(0));
+  ASSERT_TRUE(epfd2) << strerror(errno);
+  struct epoll_event ev_in = {.events = EPOLLIN, .data = {.u64 = 2}};
+  ASSERT_THAT(epoll_ctl(epfd2.get(), EPOLL_CTL_ADD, client2.get(), &ev_in), SyscallSucceeds());
+
+  ASSERT_THAT(sendto(client2.get(), &payload, 1, MSG_DONTWAIT,
+                     reinterpret_cast<struct sockaddr*>(&addr1), addr1_len),
+              SyscallFailsWithErrno(EAGAIN));
+  ASSERT_THAT(
+      setsockopt(client2.get(), SOL_SOCKET, SO_SNDTIMEO, &short_timeout, sizeof(short_timeout)),
+      SyscallSucceeds());
+  ASSERT_THAT(
+      sendto(client2.get(), &payload, 1, 0, reinterpret_cast<struct sockaddr*>(&addr1), addr1_len),
+      SyscallFailsWithErrno(EAGAIN));
+
+  ASSERT_THAT(connect(client2.get(), reinterpret_cast<struct sockaddr*>(&addr2), addr2_len),
+              SyscallSucceeds());
+  struct epoll_event ev_out = {.events = EPOLLOUT | EPOLLET, .data = {.u64 = 2}};
+  ASSERT_THAT(epoll_ctl(epfd2.get(), EPOLL_CTL_MOD, client2.get(), &ev_out), SyscallSucceeds());
+
+  struct pollfd pfd2 = {.fd = client2.get(), .events = POLLOUT, .revents = 0};
+  ASSERT_THAT(poll(&pfd2, 1, 0), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(epoll_wait(epfd2.get(), &out, 1, 0), SyscallSucceedsWithValue(0));
+
+  for (size_t i = 0; i < s1_count; ++i) {
+    ASSERT_THAT(recv(server1.get(), drain_buf.data(), drain_buf.size(), 0),
+                SyscallSucceedsWithValue(64));
+  }
+  ASSERT_THAT(poll(&pfd2, 1, 0), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(epoll_wait(epfd2.get(), &out, 1, 0), SyscallSucceedsWithValue(0));
+
+  for (size_t i = 0; i < s2_count; ++i) {
+    ASSERT_THAT(recv(server2.get(), drain_buf.data(), drain_buf.size(), 0),
+                SyscallSucceedsWithValue(64));
+  }
+  ASSERT_THAT(poll(&pfd2, 1, 5000), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd2.revents, POLLOUT);
+  ASSERT_THAT(epoll_wait(epfd2.get(), &out, 1, 5000), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(out.events, EPOLLOUT);
 }
 
 // This test verifies that we can concurrently attempt to create the same type of socket from

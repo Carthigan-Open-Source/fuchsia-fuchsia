@@ -6,7 +6,7 @@ use crate::bpf::context::EbpfRunContextImpl;
 use crate::bpf::fs::get_bpf_object;
 use crate::mm::MemoryAccessorExt;
 use crate::security;
-use crate::task::{CurrentTask, EventHandler, WaitCanceler, WaitQueue, Waiter};
+use crate::task::{CurrentTask, EventHandler, WaitCanceler, WaitQueue, Waiter, WeakWaitQueue};
 use crate::vfs::buffers::{
     AncillaryData, InputBuffer, MessageQueue, MessageReadInfo, OutputBuffer, PasscredMode,
     UnixControlData,
@@ -17,8 +17,8 @@ use crate::vfs::socket::{
     SocketProtocol, SocketShutdownFlags, SocketType,
 };
 use crate::vfs::{
-    AccessCheck, FdNumber, FileHandle, FileObject, FsNodeHandle, FsStr, LookupContext, Message,
-    UcredPtr,
+    AccessCheck, BlockingOpWaiter, FdNumber, FileHandle, FileObject, FsNodeHandle, FsStr,
+    LookupContext, Message, UcredPtr,
 };
 use ebpf::{
     BpfProgramContext, BpfValue, CbpfConfig, DataWidth, EbpfProgram, Packet, ProgramArgument, Type,
@@ -27,10 +27,11 @@ use ebpf_api::{
     LoadBytesBase, PacketWithLoadBytes, PinnedMap, ProgramType, SOCKET_FILTER_CBPF_CONFIG,
     SOCKET_FILTER_SK_BUF_TYPE, SocketFilterProgramContext, SocketRef,
 };
+use rustc_hash::FxHashSet;
 use starnix_logging::track_stub;
-use starnix_sync::{LockDepGuard, LockDepMutex, UnixSocketInnerLock, allow_subclass};
+use starnix_sync::{LockDepGuard, LockDepMutex, UnixSocketInnerLock, allow_subclass, ordered_lock};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
-use starnix_uapi::errors::{EACCES, ECONNREFUSED, EINTR, EPERM, Errno};
+use starnix_uapi::errors::{EACCES, EAGAIN, ECONNREFUSED, EINTR, EPERM, Errno};
 use starnix_uapi::file_mode::Access;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserAddress, UserRef};
@@ -68,6 +69,20 @@ const SOCKET_MAX_SIZE: usize = 4 << 20;
 pub struct UnixSocket {
     inner: LockDepMutex<UnixSocketInner, UnixSocketInnerLock>,
     waiters: WaitQueue,
+    /// Wait queue for blocking datagram writers (`send`/`sendto`/`sendmsg`/`write`) waiting for
+    /// space in this socket's `MessageQueue` or socket close, analogous to Linux's `peer_wait`.
+    /// Kept separate from `waiters` (and `inner.write_waiters`) so unrelated `sendto()` targets
+    /// never spuriously wake `poll`/`epoll` waiters on the sending socket, and `Waiter::drop`
+    /// cleans up timed-out or interrupted senders automatically.
+    ///
+    /// Only allocated for non-connection-oriented sockets (`SOCK_DGRAM` / `SOCK_RAW`).
+    peer_write_waiters: Option<WaitQueue>,
+}
+
+/// Targets to notify when write space becomes available (or a datagram receiver closes).
+enum WriteSpaceTargets {
+    ConnectedPeer(SocketHandle),
+    DatagramWaiters(FxHashSet<WeakWaitQueue>),
 }
 
 fn downcast_socket_to_unix(socket: &Socket) -> &UnixSocket {
@@ -95,6 +110,14 @@ enum UnixSocketState {
 struct UnixSocketInner {
     /// The `MessageQueue` that contains messages sent to this socket.
     messages: MessageQueue,
+
+    /// Wait queues of connected datagram senders polling for write space in `messages` (or socket
+    /// close).
+    ///
+    /// Bound `SOCK_DGRAM` sockets stay `Disconnected` even when senders `connect()` to them, so
+    /// `inner.peer()` is `None` (or points elsewhere). Tracking connected senders here lets
+    /// `read_and_append()`, `set_receive_capacity()`, and `close()` wake them on `POLLOUT`.
+    write_waiters: FxHashSet<WeakWaitQueue>,
 
     /// The address that this socket has been bound to, if it has been bound.
     address: Option<SocketAddress>,
@@ -154,11 +177,48 @@ struct UnixSocketInner {
     state: UnixSocketState,
 }
 
+/// Guards locking a pair of `UnixSocket`s in a consistent order without deadlocking on
+/// self-connected sockets.
+enum LockedUnixSocketPair<'a> {
+    Same(LockDepGuard<'a, UnixSocketInner>),
+    Distinct(LockDepGuard<'a, UnixSocketInner>, LockDepGuard<'a, UnixSocketInner>),
+}
+
+impl<'a> LockedUnixSocketPair<'a> {
+    fn lock(first: &'a UnixSocket, second: &'a UnixSocket) -> Self {
+        if std::ptr::eq(first, second) {
+            Self::Same(first.lock())
+        } else {
+            let (first_guard, second_guard) = ordered_lock(&first.inner, &second.inner);
+            Self::Distinct(first_guard, second_guard)
+        }
+    }
+
+    fn first(&self) -> &UnixSocketInner {
+        match self {
+            Self::Same(guard) | Self::Distinct(guard, _) => guard,
+        }
+    }
+
+    fn first_mut(&mut self) -> &mut UnixSocketInner {
+        match self {
+            Self::Same(guard) | Self::Distinct(guard, _) => guard,
+        }
+    }
+
+    fn second_mut(&mut self) -> &mut UnixSocketInner {
+        match self {
+            Self::Same(guard) | Self::Distinct(_, guard) => guard,
+        }
+    }
+}
+
 impl UnixSocket {
-    pub fn new(_socket_type: SocketType) -> UnixSocket {
+    pub fn new(socket_type: SocketType) -> UnixSocket {
         UnixSocket {
             inner: UnixSocketInner {
                 messages: MessageQueue::new(SOCKET_DEFAULT_SIZE),
+                write_waiters: FxHashSet::default(),
                 address: None,
                 fs_node: None,
                 is_read_shutdown: false,
@@ -178,6 +238,7 @@ impl UnixSocket {
             }
             .into(),
             waiters: WaitQueue::default(),
+            peer_write_waiters: (!socket_type.is_connection_oriented()).then(WaitQueue::default),
         }
     }
 
@@ -318,8 +379,30 @@ impl UnixSocket {
             self.check_type_for_connect(socket, peer, &peer_inner.address)?;
         }
         security::unix_may_send(current_task, socket, peer)?;
-        let unix_socket = socket.downcast_socket::<UnixSocket>().unwrap();
-        unix_socket.lock().state = UnixSocketState::Connected(peer.clone());
+        let (old_peer, notify_pollout) = {
+            let mut locked = self.lock_with(downcast_socket_to_unix(peer));
+            let old_peer = match std::mem::replace(
+                &mut locked.first_mut().state,
+                UnixSocketState::Connected(peer.clone()),
+            ) {
+                UnixSocketState::Connected(old_peer) if !Arc::ptr_eq(&old_peer, peer) => {
+                    Some(old_peer)
+                }
+                _ => None,
+            };
+            let notify_pollout = Self::update_peer_write_waiter(
+                &self.waiters,
+                locked.second_mut(),
+                old_peer.is_some(),
+            );
+            (old_peer, notify_pollout)
+        };
+        if let Some(old_peer) = old_peer {
+            self.unregister_write_waiter_if_not_peer(&old_peer);
+        }
+        if notify_pollout {
+            self.waiters.notify_fd_events(FdEvents::POLLOUT);
+        }
         Ok(())
     }
 
@@ -347,6 +430,11 @@ impl UnixSocket {
         self.inner.lock()
     }
 
+    /// Locks `self` and `peer` in a consistent order, handling self-connected sockets.
+    fn lock_with<'a>(&'a self, peer: &'a UnixSocket) -> LockedUnixSocketPair<'a> {
+        LockedUnixSocketPair::lock(self, peer)
+    }
+
     fn is_listening(&self, _socket: &Socket) -> bool {
         matches!(self.lock().state, UnixSocketState::Listening(_))
     }
@@ -355,8 +443,18 @@ impl UnixSocket {
         self.lock().messages.capacity()
     }
 
-    fn set_receive_capacity(&self, requested_capacity: usize) {
-        self.lock().set_capacity(requested_capacity);
+    fn set_receive_capacity(&self, socket_type: SocketType, requested_capacity: usize) {
+        let targets = {
+            let mut inner = self.lock();
+            let available_before = inner.messages.available_capacity();
+            inner.set_capacity(requested_capacity);
+            (inner.messages.available_capacity() > available_before)
+                .then(|| inner.take_write_space_targets(socket_type))
+                .flatten()
+        };
+        if let Some(targets) = targets {
+            self.notify_write_space(targets);
+        }
     }
 
     fn get_send_capacity(&self) -> usize {
@@ -381,7 +479,7 @@ impl UnixSocket {
             }
         };
         let unix_socket = downcast_socket_to_unix(&peer);
-        unix_socket.lock().set_capacity(requested_capacity);
+        unix_socket.set_receive_capacity(peer.socket_type, requested_capacity);
     }
 
     fn get_linger(&self) -> uapi::linger {
@@ -490,6 +588,58 @@ impl UnixSocket {
     fn notify_shutdown(&self) {
         self.waiters.notify_fd_events(FdEvents::POLLIN | FdEvents::POLLOUT | FdEvents::POLLHUP);
     }
+
+    fn notify_write_space(&self, targets: WriteSpaceTargets) {
+        match targets {
+            WriteSpaceTargets::ConnectedPeer(peer) => {
+                if let Some(peer_socket) = peer.downcast_socket::<UnixSocket>() {
+                    peer_socket.waiters.notify_fd_events(FdEvents::POLLOUT);
+                }
+            }
+            WriteSpaceTargets::DatagramWaiters(write_waiters) => {
+                if let Some(peer_write_waiters) = self.peer_write_waiters.as_ref() {
+                    peer_write_waiters.notify_fd_events(FdEvents::POLLOUT);
+                }
+                for waiter_queue in write_waiters {
+                    if let Some(waiters) = waiter_queue.upgrade() {
+                        waiters.notify_fd_events(FdEvents::POLLOUT);
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_peer_write_waiter(
+        waiters: &WaitQueue,
+        peer_inner: &mut UnixSocketInner,
+        changed_from_peer: bool,
+    ) -> bool {
+        if waiters.is_empty() {
+            return false;
+        }
+        let writable = matches!(peer_inner.state, UnixSocketState::Closed)
+            || peer_inner.messages.query_events().contains(FdEvents::POLLOUT);
+        if changed_from_peer && writable {
+            true
+        } else {
+            peer_inner.register_write_waiter(waiters);
+            false
+        }
+    }
+
+    fn register_write_waiter_if_peer(&self, peer: &SocketHandle) {
+        let mut locked = self.lock_with(downcast_socket_to_unix(peer));
+        if locked.first().peer().is_some_and(|p| Arc::ptr_eq(p, peer)) {
+            locked.second_mut().register_write_waiter(&self.waiters);
+        }
+    }
+
+    fn unregister_write_waiter_if_not_peer(&self, old_peer: &SocketHandle) {
+        let mut locked = self.lock_with(downcast_socket_to_unix(old_peer));
+        if !locked.first().peer().is_some_and(|p| Arc::ptr_eq(p, old_peer)) {
+            locked.second_mut().unregister_write_waiter(&self.waiters);
+        }
+    }
 }
 
 impl SocketOps for UnixSocket {
@@ -503,8 +653,17 @@ impl SocketOps for UnixSocket {
             SocketPeer::Handle(handle) => handle,
             SocketPeer::Address(SocketAddress::Unspecified) => {
                 if socket.socket_type == SocketType::Datagram {
-                    let unix_socket = socket.downcast_socket::<UnixSocket>().unwrap();
-                    unix_socket.lock().state = UnixSocketState::Disconnected;
+                    let old_peer = {
+                        let mut inner = self.lock();
+                        match std::mem::replace(&mut inner.state, UnixSocketState::Disconnected) {
+                            UnixSocketState::Connected(old_peer) => Some(old_peer),
+                            _ => None,
+                        }
+                    };
+                    if let Some(old_peer) = old_peer {
+                        self.unregister_write_waiter_if_not_peer(&old_peer);
+                        self.waiters.notify_fd_events(FdEvents::POLLOUT);
+                    }
                     return Ok(());
                 }
                 return error!(EINVAL);
@@ -589,14 +748,19 @@ impl SocketOps for UnixSocket {
         data: &mut dyn OutputBuffer,
         flags: SocketMessageFlags,
     ) -> Result<bool, Errno> {
-        let bytes_read_before = read_info.bytes_read;
-        let (can_coalesce, peer) = {
+        let (result, targets) = {
             let mut inner = self.lock();
-            let can_coalesce = inner.read_and_append(read_info, data, socket.socket_type, flags)?;
-            let peer =
-                (read_info.bytes_read > bytes_read_before).then(|| inner.peer().cloned()).flatten();
-            (can_coalesce, peer)
+            let available_before = inner.messages.available_capacity();
+            let result = inner.read_and_append(read_info, data, socket.socket_type, flags);
+            let targets = (inner.messages.available_capacity() > available_before)
+                .then(|| inner.take_write_space_targets(socket.socket_type))
+                .flatten();
+            (result, targets)
         };
+        if let Some(targets) = targets {
+            self.notify_write_space(targets);
+        }
+        let can_coalesce = result?;
         if let Some(security_token) = read_info.security_state.take() {
             if let Some(context) =
                 security::security_token_to_context_with_nul(current_task, security_token)
@@ -604,11 +768,6 @@ impl SocketOps for UnixSocket {
                 read_info
                     .ancillary_data
                     .push(AncillaryData::Unix(UnixControlData::Security(context.into())));
-            }
-        }
-        if let Some(socket) = peer {
-            if let Some(socket) = socket.downcast_socket::<UnixSocket>() {
-                socket.waiters.notify_fd_events(FdEvents::POLLOUT);
             }
         }
         Ok(can_coalesce)
@@ -621,6 +780,18 @@ impl SocketOps for UnixSocket {
         data: &mut dyn InputBuffer,
         dest_address: &mut Option<SocketAddress>,
         ancillary_data: &mut Vec<AncillaryData>,
+    ) -> Result<usize, Errno> {
+        self.write_with_waiter(socket, current_task, data, dest_address, ancillary_data, None)
+    }
+
+    fn write_with_waiter(
+        &self,
+        socket: &Socket,
+        current_task: &CurrentTask,
+        data: &mut dyn InputBuffer,
+        dest_address: &mut Option<SocketAddress>,
+        ancillary_data: &mut Vec<AncillaryData>,
+        waiter: Option<BlockingOpWaiter<'_>>,
     ) -> Result<usize, Errno> {
         let (connected_peer, local_address, local_passcred, is_write_shutdown) = {
             let inner = self.lock();
@@ -661,12 +832,13 @@ impl SocketOps for UnixSocket {
 
         let peer_unaccepted = peer.fs_node().is_none();
         let unix_socket = downcast_socket_to_unix(&peer);
+        let mut new_wait_canceler = None;
         let write_result = {
             let mut peer = unix_socket.lock();
             let default_creds =
                 (local_passcred.is_enabled() || peer.passcred.is_enabled() || peer_unaccepted)
                     .then(|| current_task.current_ucred());
-            peer.write(
+            let result = peer.write(
                 current_task,
                 data,
                 local_address,
@@ -674,17 +846,38 @@ impl SocketOps for UnixSocket {
                 dgram_security,
                 ancillary_data,
                 socket,
-            )
+            );
+            if matches!(&result, Err(err) if err.code == EAGAIN) {
+                if let (Some(peer_write_waiters), Some(waiter)) =
+                    (unix_socket.peer_write_waiters.as_ref(), waiter.as_ref())
+                {
+                    new_wait_canceler = Some(peer_write_waiters.wait_async_fd_events(
+                        waiter.waiter(),
+                        FdEvents::POLLOUT,
+                        EventHandler::None,
+                    ));
+                }
+            }
+            result
         };
+        if let (Some(canceler), Some(mut waiter)) = (new_wait_canceler, waiter) {
+            waiter.add_canceler(canceler);
+        }
 
         if let Err(ref err) = write_result {
             if err.code == ECONNREFUSED && socket.socket_type == SocketType::Datagram {
-                let mut inner = self.lock();
-                if let UnixSocketState::Connected(ref connected_peer) = inner.state {
-                    if Arc::ptr_eq(connected_peer, &peer) {
+                let disconnected = {
+                    let mut inner = self.lock();
+                    if inner.peer().is_some_and(|connected_peer| Arc::ptr_eq(connected_peer, &peer))
+                    {
                         inner.state = UnixSocketState::Disconnected;
-                        self.waiters.notify_fd_events(FdEvents::POLLOUT | FdEvents::POLLHUP);
+                        true
+                    } else {
+                        false
                     }
+                };
+                if disconnected {
+                    self.waiters.notify_fd_events(FdEvents::POLLOUT);
                 }
             }
         }
@@ -698,13 +891,22 @@ impl SocketOps for UnixSocket {
 
     fn wait_async(
         &self,
-        _socket: &Socket,
+        socket: &Socket,
         _current_task: &CurrentTask,
         waiter: &Waiter,
         events: FdEvents,
         handler: EventHandler,
     ) -> WaitCanceler {
-        self.waiters.wait_async_fd_events(waiter, events, handler)
+        let canceler = self.waiters.wait_async_fd_events(waiter, events, handler);
+        if !socket.socket_type.is_connection_oriented()
+            && events.intersects(FdEvents::POLLOUT.add_equivalent_fd_events())
+        {
+            let peer = self.lock().peer().cloned();
+            if let Some(peer) = peer {
+                self.register_write_waiter_if_peer(&peer);
+            }
+        }
+        canceler
     }
 
     fn query_events(
@@ -763,12 +965,16 @@ impl SocketOps for UnixSocket {
             let unix_socket = downcast_socket_to_unix(&peer);
             let peer_inner = unix_socket.lock();
 
-            if peer_inner.is_read_shutdown {
-                write_dead = true;
-            }
-            if matches!(peer_inner.state, UnixSocketState::Closed) {
-                read_dead = true;
-                write_dead = true;
+            if connection_oriented {
+                if peer_inner.is_read_shutdown {
+                    write_dead = true;
+                }
+                if matches!(peer_inner.state, UnixSocketState::Closed) {
+                    read_dead = true;
+                    write_dead = true;
+                    force_pollout = true;
+                }
+            } else if matches!(peer_inner.state, UnixSocketState::Closed) {
                 force_pollout = true;
             }
 
@@ -851,12 +1057,17 @@ impl SocketOps for UnixSocket {
     /// in the connected and bound states.
     fn close(&self, _current_task: &CurrentTask, socket: &Socket) {
         // Keep `_maybe_fs_node` in the tuple so that it is dropped outside of `self.lock()`.
-        let (maybe_peer, has_unread, _maybe_fs_node) = {
+        let (maybe_peer, has_unread, write_waiters, _maybe_fs_node) = {
             let mut inner = self.lock();
             let maybe_peer = inner.peer().map(Arc::clone);
             inner.is_read_shutdown = true;
             inner.state = UnixSocketState::Closed;
-            (maybe_peer, !inner.messages.is_empty(), inner.fs_node.take())
+            (
+                maybe_peer,
+                !inner.messages.is_empty(),
+                inner.take_write_waiters(),
+                inner.fs_node.take(),
+            )
         };
         self.notify_shutdown();
         // If this is a connected socket type, also shut down the connected peer.
@@ -872,6 +1083,11 @@ impl SocketOps for UnixSocket {
                     peer_inner.is_read_shutdown = true;
                 }
                 unix_socket.notify_shutdown();
+            }
+        } else {
+            self.notify_write_space(WriteSpaceTargets::DatagramWaiters(write_waiters));
+            if let Some(peer) = maybe_peer {
+                self.unregister_write_waiter_if_not_peer(&peer);
             }
         }
     }
@@ -899,7 +1115,7 @@ impl SocketOps for UnixSocket {
 
     fn setsockopt(
         &self,
-        _socket: &Socket,
+        socket: &Socket,
         current_task: &CurrentTask,
         level: u32,
         optname: u32,
@@ -914,7 +1130,7 @@ impl SocketOps for UnixSocket {
                 }
                 SO_RCVBUF => {
                     let requested_capacity: socklen_t = optval.read(current_task)?;
-                    self.set_receive_capacity(requested_capacity as usize);
+                    self.set_receive_capacity(socket.socket_type, requested_capacity as usize);
                 }
                 SO_LINGER => {
                     let mut linger: uapi::linger = optval.read(current_task)?;
@@ -1078,6 +1294,37 @@ impl UnixSocketInner {
         let capacity = std::cmp::max(capacity, self.messages.len());
         // We have validated capacity sufficiently that set_capacity should always succeed.
         self.messages.set_capacity(capacity).unwrap();
+    }
+
+    fn register_write_waiter(&mut self, waiters: &WaitQueue) {
+        if matches!(self.state, UnixSocketState::Closed) {
+            return;
+        }
+        if self.write_waiters.contains(&waiters.key()) {
+            return;
+        }
+        if !self.write_waiters.is_empty()
+            && self.write_waiters.len() >= self.write_waiters.capacity()
+        {
+            self.write_waiters.retain(WeakWaitQueue::is_alive);
+        }
+        self.write_waiters.insert(waiters.downgrade());
+    }
+
+    fn unregister_write_waiter(&mut self, waiters: &WaitQueue) {
+        self.write_waiters.remove(&waiters.key());
+    }
+
+    fn take_write_waiters(&mut self) -> FxHashSet<WeakWaitQueue> {
+        std::mem::take(&mut self.write_waiters)
+    }
+
+    fn take_write_space_targets(&mut self, socket_type: SocketType) -> Option<WriteSpaceTargets> {
+        if socket_type.is_connection_oriented() {
+            self.peer().cloned().map(WriteSpaceTargets::ConnectedPeer)
+        } else {
+            Some(WriteSpaceTargets::DatagramWaiters(self.take_write_waiters()))
+        }
     }
 
     /// Returns the socket that is connected to this socket, if such a peer exists. Returns
@@ -1311,7 +1558,9 @@ mod tests {
     use super::*;
     use crate::mm::MemoryAccessor;
     use crate::testing::{map_memory, spawn_kernel_and_run, spawn_kernel_with_selinux_and_run};
-    use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
+    use crate::vfs::buffers::{
+        Buffer, OutputBufferCallback, PeekBufferSegmentsCallback, VecInputBuffer, VecOutputBuffer,
+    };
     use crate::vfs::{DirectoryMode, FsString, UnlinkKind};
     use starnix_types::user_buffer::UserBuffer;
     use starnix_uapi::file_mode::mode;
@@ -1533,6 +1782,988 @@ mod tests {
                 read_info.ancillary_data,
                 vec![AncillaryData::Unix(UnixControlData::Security(expected_context))]
             );
+        })
+        .await;
+    }
+
+    fn create_dgram_socket(current_task: &CurrentTask) -> SocketHandle {
+        Socket::new(
+            current_task,
+            SocketDomain::Unix,
+            SocketType::Datagram,
+            SocketProtocol::default(),
+            /* kernel_private = */ false,
+        )
+        .expect("create datagram socket")
+    }
+
+    fn create_dgram_socket_with_capacity(
+        current_task: &CurrentTask,
+        capacity: usize,
+    ) -> SocketHandle {
+        let socket = create_dgram_socket(current_task);
+        downcast_socket_to_unix(&socket).set_receive_capacity(SocketType::Datagram, capacity);
+        socket
+    }
+
+    #[::fuchsia::test]
+    async fn test_datagram_many_to_one_pollout_wakeup_on_drain() {
+        spawn_kernel_and_run(async |current_task| {
+            let server = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            server
+                .bind(current_task, SocketAddress::Unix(b"\0dgram_drain_srv".into()))
+                .expect("bind server");
+
+            let client1 = create_dgram_socket(current_task);
+            client1
+                .ops
+                .connect(&client1, current_task, SocketPeer::Handle(server.clone()))
+                .expect("connect client1");
+
+            let client2 = create_dgram_socket(current_task);
+            client2
+                .ops
+                .connect(&client2, current_task, SocketPeer::Handle(server.clone()))
+                .expect("connect client2");
+
+            // Fill server's message queue completely using 1024-byte datagrams.
+            let chunk = vec![b'a'; 1024];
+            let mut written_count = 0;
+            loop {
+                let mut input = VecInputBuffer::new(&chunk);
+                match client1.write(current_task, &mut input, &mut None, &mut Vec::new()) {
+                    Ok(n) => {
+                        assert_eq!(n, chunk.len());
+                        written_count += 1;
+                    }
+                    Err(e) if e == EAGAIN => break,
+                    Err(e) => panic!("unexpected write error: {e:?}"),
+                }
+            }
+            assert_eq!(written_count, SOCKET_MIN_SIZE / chunk.len());
+
+            // Neither connected client should report POLLOUT while server's queue is full.
+            assert!(!client1.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+            assert!(!client2.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            let waiter1 = Waiter::new();
+            let waiter2 = Waiter::new();
+            client1.wait_async(current_task, &waiter1, FdEvents::POLLOUT, EventHandler::None);
+            client2.wait_async(current_task, &waiter2, FdEvents::POLLWRNORM, EventHandler::None);
+
+            // MSG_PEEK does not free queue space and must not spuriously wake POLLOUT waiters.
+            let mut peek_buf = VecOutputBuffer::new(chunk.len());
+            let peek_info = server
+                .read(current_task, &mut peek_buf, SocketMessageFlags::PEEK)
+                .expect("peek read");
+            assert_eq!(peek_info.bytes_read, chunk.len());
+            assert_eq!(
+                waiter1.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+            assert_eq!(
+                waiter2.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+
+            // Draining a datagram (even with a 0-byte output buffer) frees queue space and wakes
+            // both connected senders (including POLLWRNORM-only waiters).
+            let mut empty_out = VecOutputBuffer::new(0);
+            let read_info = server
+                .read(current_task, &mut empty_out, SocketMessageFlags::empty())
+                .expect("consuming read");
+            assert_eq!(read_info.message_length, chunk.len());
+
+            assert_eq!(waiter1.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert_eq!(waiter2.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert!(client1.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+            assert!(client2.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_datagram_many_to_one_pollout_wakeup_on_close() {
+        spawn_kernel_and_run(async |current_task| {
+            let server = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            server
+                .bind(current_task, SocketAddress::Unix(b"\0dgram_close_srv".into()))
+                .expect("bind server");
+
+            let client = create_dgram_socket(current_task);
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Handle(server.clone()))
+                .expect("connect client");
+
+            let chunk = vec![b'b'; SOCKET_MIN_SIZE];
+            let mut input = VecInputBuffer::new(&chunk);
+            assert_eq!(
+                client.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
+                SOCKET_MIN_SIZE
+            );
+            assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            let pollout_waiter = Waiter::new();
+            let pollin_hup_waiter = Waiter::new();
+            client.wait_async(current_task, &pollout_waiter, FdEvents::POLLOUT, EventHandler::None);
+            client.wait_async(
+                current_task,
+                &pollin_hup_waiter,
+                FdEvents::POLLIN | FdEvents::POLLHUP,
+                EventHandler::None,
+            );
+
+            server.close(current_task);
+
+            assert_eq!(pollout_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert_eq!(
+                pollin_hup_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+            assert_eq!(client.query_events(current_task).unwrap(), FdEvents::POLLOUT);
+
+            // First write reports ECONNREFUSED and disconnects; second write reports ENOTCONN.
+            let mut input = VecInputBuffer::new(b"x");
+            assert_eq!(
+                client.write(current_task, &mut input, &mut None, &mut Vec::new()),
+                error!(ECONNREFUSED)
+            );
+            let mut input = VecInputBuffer::new(b"x");
+            assert_eq!(
+                client.write(current_task, &mut input, &mut None, &mut Vec::new()),
+                error!(ENOTCONN)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_datagram_unconnected_sendto_wakeup_and_waiter_cleanup() {
+        spawn_kernel_and_run(async |current_task| {
+            let server = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let addr_name: FsString = b"\0dgram_unconnected_srv".into();
+            current_task
+                .running_state()
+                .abstract_socket_namespace
+                .bind(current_task, addr_name.clone(), &server)
+                .expect("bind abstract server");
+            let dest_addr = SocketAddress::Unix(addr_name);
+
+            let client = create_dgram_socket(current_task);
+
+            // Fill server's queue via unconnected sendto.
+            let chunk = vec![b'c'; SOCKET_MIN_SIZE];
+            let mut input = VecInputBuffer::new(&chunk);
+            assert_eq!(
+                client
+                    .write(current_task, &mut input, &mut Some(dest_addr.clone()), &mut Vec::new())
+                    .unwrap(),
+                SOCKET_MIN_SIZE
+            );
+
+            // Unconnected datagram socket still reports POLLOUT for poll().
+            assert_eq!(client.query_events(current_task).unwrap(), FdEvents::POLLOUT);
+
+            // Non-blocking sendto (waiter = None, e.g. MSG_DONTWAIT/O_NONBLOCK) must not register
+            // any waiter on server even when client has an active waiter on self.waiters.
+            let poll_waiter = Waiter::new();
+            client.wait_async(current_task, &poll_waiter, FdEvents::POLLIN, EventHandler::None);
+            let mut input = VecInputBuffer::new(b"nb");
+            assert_eq!(
+                client.write(
+                    current_task,
+                    &mut input,
+                    &mut Some(dest_addr.clone()),
+                    &mut Vec::new(),
+                ),
+                error!(EAGAIN)
+            );
+            assert!(downcast_socket_to_unix(&server).lock().write_waiters.is_empty());
+            assert!(
+                downcast_socket_to_unix(&server).peer_write_waiters.as_ref().unwrap().is_empty()
+            );
+
+            // Blocking sendto passes Some(BlockingOpWaiter) and registers on
+            // server.peer_write_waiters rather than sharing client.waiters / server.write_waiters.
+            let sendto_waiter = Waiter::new();
+            let mut sendto_canceler = None;
+            let mut input = VecInputBuffer::new(b"hi");
+            assert_eq!(
+                client.ops.write_with_waiter(
+                    &client,
+                    current_task,
+                    &mut input,
+                    &mut Some(dest_addr.clone()),
+                    &mut Vec::new(),
+                    Some(BlockingOpWaiter::new(&sendto_waiter, &mut sendto_canceler)),
+                ),
+                error!(EAGAIN)
+            );
+            assert!(sendto_canceler.is_some());
+            assert!(downcast_socket_to_unix(&server).lock().write_waiters.is_empty());
+            assert!(
+                !downcast_socket_to_unix(&server).peer_write_waiters.as_ref().unwrap().is_empty()
+            );
+            assert_eq!(
+                sendto_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+
+            // Draining server wakes the blocked sendto waiter so it can retry.
+            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            server.read(current_task, &mut out, SocketMessageFlags::empty()).expect("read");
+            assert_eq!(sendto_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            sendto_canceler.take().unwrap().cancel();
+            let mut input = VecInputBuffer::new(b"hi");
+            assert_eq!(
+                client
+                    .write(current_task, &mut input, &mut Some(dest_addr.clone()), &mut Vec::new())
+                    .unwrap(),
+                2
+            );
+
+            // Refill server and verify Waiter::drop cleans up timed-out or interrupted sendto
+            // waiters from server.peer_write_waiters automatically.
+            let mut out = VecOutputBuffer::new(2);
+            server.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain");
+            let mut input = VecInputBuffer::new(&chunk);
+            assert_eq!(
+                client
+                    .write(current_task, &mut input, &mut Some(dest_addr.clone()), &mut Vec::new())
+                    .unwrap(),
+                SOCKET_MIN_SIZE
+            );
+            {
+                let dropped_waiter = Waiter::new();
+                let mut dropped_canceler = None;
+                let mut inp = VecInputBuffer::new(b"t");
+                assert_eq!(
+                    client.ops.write_with_waiter(
+                        &client,
+                        current_task,
+                        &mut inp,
+                        &mut Some(dest_addr.clone()),
+                        &mut Vec::new(),
+                        Some(BlockingOpWaiter::new(&dropped_waiter, &mut dropped_canceler)),
+                    ),
+                    error!(EAGAIN)
+                );
+                assert!(dropped_canceler.is_some());
+                assert!(
+                    !downcast_socket_to_unix(&server)
+                        .peer_write_waiters
+                        .as_ref()
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            assert!(
+                downcast_socket_to_unix(&server).peer_write_waiters.as_ref().unwrap().is_empty()
+            );
+
+            // Closing a connected client removes its write_waiters entry from server.
+            let connected = create_dgram_socket(current_task);
+            connected
+                .ops
+                .connect(&connected, current_task, SocketPeer::Handle(server.clone()))
+                .expect("connect");
+            let connected_waiter = Waiter::new();
+            connected.wait_async(
+                current_task,
+                &connected_waiter,
+                FdEvents::POLLOUT,
+                EventHandler::None,
+            );
+            assert_eq!(downcast_socket_to_unix(&server).lock().write_waiters.len(), 1);
+            connected.close(current_task);
+            assert!(downcast_socket_to_unix(&server).lock().write_waiters.is_empty());
+
+            // Dead weak entries in write_waiters from dropped connected sockets are pruned before
+            // capacity growth.
+            for _ in 0..64 {
+                let ephemeral = create_dgram_socket(current_task);
+                ephemeral
+                    .ops
+                    .connect(&ephemeral, current_task, SocketPeer::Handle(server.clone()))
+                    .expect("connect ephemeral");
+                let w = Waiter::new();
+                ephemeral.wait_async(current_task, &w, FdEvents::POLLOUT, EventHandler::None);
+            }
+            assert!(
+                downcast_socket_to_unix(&server).lock().write_waiters.len() <= 8,
+                "dead write_waiters should be pruned instead of growing unboundedly"
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_datagram_cross_target_sendto_does_not_wake_pollout() {
+        spawn_kernel_and_run(async |current_task| {
+            let server1 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server2 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let addr1_name: FsString = b"\0dgram_cross_srv1".into();
+            let addr2_name: FsString = b"\0dgram_cross_srv2".into();
+            current_task
+                .running_state()
+                .abstract_socket_namespace
+                .bind(current_task, addr1_name.clone(), &server1)
+                .expect("bind server1");
+            current_task
+                .running_state()
+                .abstract_socket_namespace
+                .bind(current_task, addr2_name.clone(), &server2)
+                .expect("bind server2");
+            let addr1 = SocketAddress::Unix(addr1_name);
+            let addr2 = SocketAddress::Unix(addr2_name);
+
+            let fill_server = |addr: &SocketAddress| {
+                let filler = create_dgram_socket(current_task);
+                let chunk = vec![b'x'; SOCKET_MIN_SIZE];
+                let mut input = VecInputBuffer::new(&chunk);
+                assert_eq!(
+                    filler
+                        .write(current_task, &mut input, &mut Some(addr.clone()), &mut Vec::new())
+                        .unwrap(),
+                    SOCKET_MIN_SIZE
+                );
+            };
+            fill_server(&addr1);
+            fill_server(&addr2);
+
+            // Case 1: Connected client polling POLLOUT on full server1 performs cross-target
+            // sendto(server2) (both non-blocking and blocking). Draining server2 must wake only the
+            // blocking sendto waiter, never client's POLLOUT waiter while server1 is still full.
+            let client = create_dgram_socket(current_task);
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Handle(server1.clone()))
+                .expect("connect server1");
+            let pollout_waiter = Waiter::new();
+            client.wait_async(current_task, &pollout_waiter, FdEvents::POLLOUT, EventHandler::None);
+
+            // Non-blocking cross-target sendto to full server2.
+            let mut inp = VecInputBuffer::new(b"1");
+            assert_eq!(
+                client.write(current_task, &mut inp, &mut Some(addr2.clone()), &mut Vec::new()),
+                error!(EAGAIN)
+            );
+            // Blocking cross-target sendto to full server2.
+            let sendto_waiter = Waiter::new();
+            let mut sendto_canceler = None;
+            let mut inp = VecInputBuffer::new(b"2");
+            assert_eq!(
+                client.ops.write_with_waiter(
+                    &client,
+                    current_task,
+                    &mut inp,
+                    &mut Some(addr2.clone()),
+                    &mut Vec::new(),
+                    Some(BlockingOpWaiter::new(&sendto_waiter, &mut sendto_canceler)),
+                ),
+                error!(EAGAIN)
+            );
+            assert!(sendto_canceler.is_some());
+
+            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            server2.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain s2");
+            assert_eq!(sendto_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            sendto_canceler.take().unwrap().cancel();
+            assert_eq!(
+                pollout_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+            assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            server1.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain s1");
+            assert_eq!(pollout_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+
+            // Case 2: Unconnected client with an active POLLIN waiter hits EAGAIN on sendto(server1)
+            // (both non-blocking and a timed-out/interrupted blocking waiter), then connects to full
+            // server2 and waits on POLLOUT. Draining server1 must not wake client's POLLOUT waiter.
+            fill_server(&addr1);
+            fill_server(&addr2);
+            let client2 = create_dgram_socket(current_task);
+            let pollin_waiter = Waiter::new();
+            client2.wait_async(current_task, &pollin_waiter, FdEvents::POLLIN, EventHandler::None);
+            let mut inp = VecInputBuffer::new(b"3");
+            assert_eq!(
+                client2.write(current_task, &mut inp, &mut Some(addr1.clone()), &mut Vec::new()),
+                error!(EAGAIN)
+            );
+            {
+                let aborted_waiter = Waiter::new();
+                let mut aborted_canceler = None;
+                let mut inp = VecInputBuffer::new(b"4");
+                assert_eq!(
+                    client2.ops.write_with_waiter(
+                        &client2,
+                        current_task,
+                        &mut inp,
+                        &mut Some(addr1.clone()),
+                        &mut Vec::new(),
+                        Some(BlockingOpWaiter::new(&aborted_waiter, &mut aborted_canceler)),
+                    ),
+                    error!(EAGAIN)
+                );
+                assert!(aborted_canceler.is_some());
+            }
+
+            client2
+                .ops
+                .connect(&client2, current_task, SocketPeer::Handle(server2.clone()))
+                .expect("connect server2");
+            let pollout_waiter2 = Waiter::new();
+            client2.wait_async(
+                current_task,
+                &pollout_waiter2,
+                FdEvents::POLLOUT,
+                EventHandler::None,
+            );
+
+            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            server1.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain s1");
+            assert_eq!(
+                pollout_waiter2.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+            assert!(!client2.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            server2.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain s2");
+            assert_eq!(
+                pollout_waiter2.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Ok(())
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_datagram_reconnect_and_disconnect_pollout() {
+        spawn_kernel_and_run(async |current_task| {
+            let fill_server = |s: &SocketHandle| {
+                let filler = create_dgram_socket(current_task);
+                filler
+                    .ops
+                    .connect(&filler, current_task, SocketPeer::Handle(s.clone()))
+                    .expect("connect filler");
+                let chunk = vec![b'd'; SOCKET_MIN_SIZE];
+                let mut input = VecInputBuffer::new(&chunk);
+                assert_eq!(
+                    filler.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
+                    SOCKET_MIN_SIZE
+                );
+            };
+
+            let server1 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server2 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server3 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            fill_server(&server1);
+            fill_server(&server3);
+
+            let client = create_dgram_socket(current_task);
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Handle(server1.clone()))
+                .expect("connect server1");
+
+            // Wait on full server1, then reconnect to full server3: should move registration
+            // without a spurious wakeup, then wake when server3 drains.
+            let waiter = Waiter::new();
+            client.wait_async(current_task, &waiter, FdEvents::POLLOUT, EventHandler::None);
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Handle(server3.clone()))
+                .expect("reconnect server3");
+            assert!(downcast_socket_to_unix(&server1).lock().write_waiters.is_empty());
+            assert_eq!(downcast_socket_to_unix(&server3).lock().write_waiters.len(), 1);
+            assert_eq!(
+                waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+
+            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            server3
+                .read(current_task, &mut out, SocketMessageFlags::empty())
+                .expect("read server3");
+            assert_eq!(waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+
+            // Re-fill server3, wait on POLLOUT, then reconnect to non-full server2 -> wakes.
+            fill_server(&server3);
+            let waiter2 = Waiter::new();
+            client.wait_async(current_task, &waiter2, FdEvents::POLLOUT, EventHandler::None);
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Handle(server2.clone()))
+                .expect("reconnect server2");
+            assert!(downcast_socket_to_unix(&server3).lock().write_waiters.is_empty());
+            assert_eq!(waiter2.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+
+            // Reconnect to full server3, wait on POLLOUT, then disconnect with AF_UNSPEC -> wakes.
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Handle(server3.clone()))
+                .expect("reconnect server3");
+            let waiter3 = Waiter::new();
+            client.wait_async(current_task, &waiter3, FdEvents::POLLOUT, EventHandler::None);
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Address(SocketAddress::Unspecified))
+                .expect("disconnect");
+            assert!(downcast_socket_to_unix(&server3).lock().write_waiters.is_empty());
+            assert_eq!(waiter3.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+
+            // Calling AF_UNSPEC while already disconnected must not fire a spurious POLLOUT edge.
+            let disconnected_waiter = Waiter::new();
+            client.wait_async(
+                current_task,
+                &disconnected_waiter,
+                FdEvents::POLLOUT,
+                EventHandler::None,
+            );
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Address(SocketAddress::Unspecified))
+                .expect("disconnect while already disconnected");
+            assert_eq!(
+                disconnected_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+
+            // Connecting a disconnected datagram socket to an already-writable peer must not fire
+            // a spurious POLLOUT edge, yet must register so a subsequent fill-then-drain wakes.
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Handle(server2.clone()))
+                .expect("connect disconnected client to writable server2");
+            assert_eq!(
+                disconnected_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+            assert_eq!(downcast_socket_to_unix(&server2).lock().write_waiters.len(), 1);
+            fill_server(&server2);
+            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            server2
+                .read(current_task, &mut out, SocketMessageFlags::empty())
+                .expect("drain server2");
+            assert_eq!(
+                disconnected_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Ok(())
+            );
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Address(SocketAddress::Unspecified))
+                .expect("disconnect from server2");
+
+            // Self-connected datagram socket must not deadlock ordered_lock across connect,
+            // wait_async, drain, reconnect, and disconnect.
+            downcast_socket_to_unix(&client)
+                .set_receive_capacity(SocketType::Datagram, SOCKET_MIN_SIZE);
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Handle(client.clone()))
+                .expect("self connect");
+            let chunk = vec![b's'; SOCKET_MIN_SIZE];
+            let mut input = VecInputBuffer::new(&chunk);
+            assert_eq!(
+                client.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
+                SOCKET_MIN_SIZE
+            );
+            assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+            let self_waiter = Waiter::new();
+            client.wait_async(current_task, &self_waiter, FdEvents::POLLOUT, EventHandler::None);
+            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            client.read(current_task, &mut out, SocketMessageFlags::empty()).expect("self read");
+            assert_eq!(self_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Address(SocketAddress::Unspecified))
+                .expect("self disconnect");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_datagram_set_capacity_pollout_wakeup() {
+        spawn_kernel_and_run(async |current_task| {
+            let server = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let client = create_dgram_socket(current_task);
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Handle(server.clone()))
+                .expect("connect client");
+
+            let chunk = vec![b'c'; SOCKET_MIN_SIZE];
+            let mut input = VecInputBuffer::new(&chunk);
+            assert_eq!(
+                client.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
+                SOCKET_MIN_SIZE
+            );
+            assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            let waiter = Waiter::new();
+            client.wait_async(current_task, &waiter, FdEvents::POLLOUT, EventHandler::None);
+
+            // Setting SO_RCVBUF or SO_SNDBUF without increasing available capacity must not
+            // spuriously wake POLLOUT waiters.
+            let same_rcvbuf = (SOCKET_MIN_SIZE as socklen_t).to_ne_bytes().to_vec();
+            server
+                .setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, same_rcvbuf.into())
+                .expect("setsockopt SO_RCVBUF same");
+            let smaller_rcvbuf = ((SOCKET_MIN_SIZE / 2) as socklen_t).to_ne_bytes().to_vec();
+            server
+                .setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, smaller_rcvbuf.into())
+                .expect("setsockopt SO_RCVBUF smaller");
+            // SO_SNDBUF doubles the requested size, so SOCKET_MIN_SIZE / 2 requests SOCKET_MIN_SIZE.
+            let same_sndbuf = ((SOCKET_MIN_SIZE / 2) as socklen_t).to_ne_bytes().to_vec();
+            client
+                .setsockopt(current_task, SOL_SOCKET, SO_SNDBUF, same_sndbuf.into())
+                .expect("setsockopt SO_SNDBUF same");
+            assert_eq!(
+                waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+            assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            // Growing receiver capacity via SO_RCVBUF wakes blocked datagram POLLOUT waiters.
+            let grown_rcvbuf = ((SOCKET_MIN_SIZE * 2) as socklen_t).to_ne_bytes().to_vec();
+            server
+                .setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, grown_rcvbuf.into())
+                .expect("setsockopt SO_RCVBUF grow");
+            assert_eq!(waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert!(client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            // Refill to the new capacity, then verify growing via SO_SNDBUF also wakes POLLOUT.
+            let mut input = VecInputBuffer::new(&chunk);
+            assert_eq!(
+                client.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
+                SOCKET_MIN_SIZE
+            );
+            assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            let waiter2 = Waiter::new();
+            client.wait_async(current_task, &waiter2, FdEvents::POLLOUT, EventHandler::None);
+            // SO_SNDBUF doubles the requested size (2 * SOCKET_MIN_SIZE -> 4 * SOCKET_MIN_SIZE).
+            let grown_sndbuf = ((SOCKET_MIN_SIZE * 2) as socklen_t).to_ne_bytes().to_vec();
+            client
+                .setsockopt(current_task, SOL_SOCKET, SO_SNDBUF, grown_sndbuf.into())
+                .expect("setsockopt SO_SNDBUF grow");
+            assert_eq!(waiter2.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert!(client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_datagram_read_efault_wakes_pollout() {
+        #[derive(Debug)]
+        struct FaultingOutputBuffer {
+            available: usize,
+        }
+
+        impl Buffer for FaultingOutputBuffer {
+            fn segments_count(&self) -> Result<usize, Errno> {
+                error!(ENOTSUP)
+            }
+
+            fn peek_each_segment(
+                &mut self,
+                _callback: &mut PeekBufferSegmentsCallback<'_>,
+            ) -> Result<(), Errno> {
+                error!(ENOTSUP)
+            }
+        }
+
+        impl OutputBuffer for FaultingOutputBuffer {
+            fn write_each(
+                &mut self,
+                _callback: &mut OutputBufferCallback<'_>,
+            ) -> Result<usize, Errno> {
+                error!(EFAULT)
+            }
+
+            fn available(&self) -> usize {
+                self.available
+            }
+
+            fn bytes_written(&self) -> usize {
+                0
+            }
+
+            fn zero(&mut self) -> Result<usize, Errno> {
+                error!(EFAULT)
+            }
+
+            unsafe fn advance(&mut self, _length: usize) -> Result<(), Errno> {
+                error!(EFAULT)
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let server = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let client = create_dgram_socket(current_task);
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Handle(server.clone()))
+                .expect("connect client");
+
+            let chunk = vec![b'f'; SOCKET_MIN_SIZE];
+            let mut input = VecInputBuffer::new(&chunk);
+            assert_eq!(
+                client.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
+                SOCKET_MIN_SIZE
+            );
+            assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            let waiter = Waiter::new();
+            client.wait_async(current_task, &waiter, FdEvents::POLLOUT, EventHandler::None);
+
+            // MSG_PEEK with a faulting output buffer leaves the datagram queued and must not wake.
+            let mut faulting_out = FaultingOutputBuffer { available: SOCKET_MIN_SIZE };
+            assert_eq!(
+                server.read(current_task, &mut faulting_out, SocketMessageFlags::PEEK).map(|_| ()),
+                error!(EFAULT)
+            );
+            assert_eq!(
+                waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+
+            // A consuming datagram read pops the message before copy_to_user() faults, so it frees
+            // queue capacity and must wake blocked POLLOUT waiters before returning EFAULT.
+            assert_eq!(
+                server
+                    .read(current_task, &mut faulting_out, SocketMessageFlags::empty())
+                    .map(|_| ()),
+                error!(EFAULT)
+            );
+            assert_eq!(waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert!(client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_datagram_asymmetric_peer_no_spurious_pollout_wakeup() {
+        spawn_kernel_and_run(async |current_task| {
+            // Directed datagram chain a -> b -> c: a.peer() == b, while b.peer() == c.
+            let a = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let b = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let c = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let filler_for_a = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+
+            a.ops.connect(&a, current_task, SocketPeer::Handle(b.clone())).expect("connect a -> b");
+            b.ops.connect(&b, current_task, SocketPeer::Handle(c.clone())).expect("connect b -> c");
+            filler_for_a
+                .ops
+                .connect(&filler_for_a, current_task, SocketPeer::Handle(a.clone()))
+                .expect("connect filler -> a");
+
+            // Fill both c (so b is blocked on POLLOUT) and a (so a can be drained).
+            let chunk = vec![b'a'; SOCKET_MIN_SIZE];
+            let mut input_c = VecInputBuffer::new(&chunk);
+            assert_eq!(
+                b.write(current_task, &mut input_c, &mut None, &mut Vec::new()).unwrap(),
+                SOCKET_MIN_SIZE
+            );
+            let mut input_a = VecInputBuffer::new(&chunk);
+            assert_eq!(
+                filler_for_a.write(current_task, &mut input_a, &mut None, &mut Vec::new()).unwrap(),
+                SOCKET_MIN_SIZE
+            );
+            assert!(!b.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            let waiter_b = Waiter::new();
+            b.wait_async(current_task, &waiter_b, FdEvents::POLLOUT, EventHandler::None);
+
+            // Draining a must not notify a.peer() (b), because b is waiting on c, not a.
+            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            a.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain a");
+            assert_eq!(
+                waiter_b.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+            assert!(!b.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            // Growing a's SO_RCVBUF must also not spuriously wake b.
+            let grown_rcvbuf = ((SOCKET_MIN_SIZE * 2) as socklen_t).to_ne_bytes().to_vec();
+            a.setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, grown_rcvbuf.into())
+                .expect("grow a SO_RCVBUF");
+            assert_eq!(
+                waiter_b.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+
+            // Draining c wakes b as expected.
+            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            c.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain c");
+            assert_eq!(waiter_b.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert!(b.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_datagram_cross_target_sendto_retry_cancels_waiters() {
+        spawn_kernel_and_run(async |current_task| {
+            // Connection-oriented Unix sockets do not allocate peer_write_waiters.
+            for socket_type in [SocketType::Stream, SocketType::SeqPacket] {
+                let sock = Socket::new(
+                    current_task,
+                    SocketDomain::Unix,
+                    socket_type,
+                    SocketProtocol::default(),
+                    /* kernel_private = */ false,
+                )
+                .expect("create connection-oriented socket");
+                assert!(downcast_socket_to_unix(&sock).peer_write_waiters.is_none());
+            }
+
+            let server1 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server2 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let addr1_name: FsString = b"\0dgram_retry_srv1".into();
+            let addr2_name: FsString = b"\0dgram_retry_srv2".into();
+            current_task
+                .running_state()
+                .abstract_socket_namespace
+                .bind(current_task, addr1_name.clone(), &server1)
+                .expect("bind server1");
+            current_task
+                .running_state()
+                .abstract_socket_namespace
+                .bind(current_task, addr2_name.clone(), &server2)
+                .expect("bind server2");
+            let addr1 = SocketAddress::Unix(addr1_name);
+            let addr2 = SocketAddress::Unix(addr2_name);
+
+            let fill_server = |addr: &SocketAddress| {
+                let filler = create_dgram_socket(current_task);
+                let chunk = vec![b'r'; SOCKET_MIN_SIZE];
+                let mut input = VecInputBuffer::new(&chunk);
+                assert_eq!(
+                    filler
+                        .write(current_task, &mut input, &mut Some(addr.clone()), &mut Vec::new())
+                        .unwrap(),
+                    SOCKET_MIN_SIZE
+                );
+            };
+            fill_server(&addr1);
+            fill_server(&addr2);
+
+            let client_file = SocketFile::new_socket(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::Datagram,
+                OpenFlags::RDWR,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("create client file");
+            let client = SocketFile::get_from_file(&client_file).unwrap().socket().clone();
+            client
+                .ops
+                .connect(&client, current_task, SocketPeer::Handle(server1.clone()))
+                .expect("connect client to server1");
+
+            let server2_peer_waiters =
+                downcast_socket_to_unix(&server2).peer_write_waiters.as_ref().unwrap();
+            let client_waiters = &downcast_socket_to_unix(&client).waiters;
+
+            // Repeatedly wake the blocking_op_with_waiter loop via connected server1 draining
+            // while cross-target server2 remains full. Each retry must cancel the previous
+            // iteration's wait on server2.peer_write_waiters so entries never accumulate.
+            let mut attempt = 0usize;
+            let result = client_file.blocking_op_with_waiter(
+                current_task,
+                FdEvents::POLLOUT | FdEvents::POLLHUP,
+                None,
+                |mut waiter| {
+                    attempt += 1;
+                    if let Some(w) = waiter.as_ref() {
+                        assert_eq!(server2_peer_waiters.len(), 0);
+                        assert_eq!(w.waiter().wait_queues_len(), 1);
+                        assert_eq!(w.waiter().callbacks_len(), 1);
+                    }
+
+                    let mut inp = VecInputBuffer::new(b"ok");
+                    let mut dest = Some(addr2.clone());
+                    let res = client.ops.write_with_waiter(
+                        &client,
+                        current_task,
+                        &mut inp,
+                        &mut dest,
+                        &mut Vec::new(),
+                        waiter.as_mut().map(BlockingOpWaiter::reborrow),
+                    );
+
+                    if attempt == 1 {
+                        assert_eq!(res, error!(EAGAIN));
+                        return res;
+                    }
+
+                    let Some(w) = waiter else {
+                        panic!("expected waiter on blocking retry {attempt}");
+                    };
+                    if attempt <= 6 {
+                        assert_eq!(res, error!(EAGAIN));
+                        assert!(w.has_canceler());
+                        assert_eq!(server2_peer_waiters.len(), 1);
+                        assert_eq!(w.waiter().wait_queues_len(), 2);
+                        assert_eq!(w.waiter().callbacks_len(), 2);
+
+                        let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+                        if attempt <= 5 {
+                            // Connected peer server1 drains (waking client.waiters) and refills
+                            // while cross-target server2 stays full.
+                            server1
+                                .read(current_task, &mut out, SocketMessageFlags::empty())
+                                .expect("drain server1");
+                            fill_server(&addr1);
+                        } else {
+                            // Finally drain cross-target server2 to wake server2.peer_write_waiters.
+                            server2
+                                .read(current_task, &mut out, SocketMessageFlags::empty())
+                                .expect("drain server2");
+                        }
+                    } else {
+                        assert_eq!(res, Ok(2));
+                        assert!(!w.has_canceler());
+                    }
+                    res
+                },
+            );
+            assert_eq!(result, Ok(2));
+            assert_eq!(attempt, 7);
+            assert!(server2_peer_waiters.is_empty());
+            assert!(client_waiters.is_empty());
+
+            // Verify timeout loop exit also cancels both op_canceler and file_canceler cleanly.
+            let mut out = VecOutputBuffer::new(2);
+            server2.read(current_task, &mut out, SocketMessageFlags::empty()).expect("read ok");
+            fill_server(&addr2);
+            let timeout_res = client_file.blocking_op_with_waiter(
+                current_task,
+                FdEvents::POLLOUT | FdEvents::POLLHUP,
+                Some(zx::MonotonicInstant::ZERO),
+                |waiter| {
+                    let mut inp = VecInputBuffer::new(b"to");
+                    let mut dest = Some(addr2.clone());
+                    client.ops.write_with_waiter(
+                        &client,
+                        current_task,
+                        &mut inp,
+                        &mut dest,
+                        &mut Vec::new(),
+                        waiter,
+                    )
+                },
+            );
+            assert_eq!(timeout_res, error!(EAGAIN));
+            assert!(server2_peer_waiters.is_empty());
+            assert!(client_waiters.is_empty());
         })
         .await;
     }
