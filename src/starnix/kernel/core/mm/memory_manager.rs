@@ -3081,7 +3081,7 @@ impl MemoryManagerState {
     /// - If the very first byte faults or is unreadable, returns `Err(EFAULT)`.
     fn get_mappings_for_vmsplice(
         &self,
-        mm: &Arc<MemoryManager>,
+        mm: &MemoryManager,
         buffers: &UserBuffers,
         max_bytes: usize,
     ) -> Result<Vec<Arc<VmsplicePayload>>, Errno> {
@@ -3150,8 +3150,10 @@ impl MemoryManagerState {
                             should_snapshot_on_unmap: true,
                         },
                     };
-                    vmsplice_mappings
-                        .push(VmsplicePayload::new(Arc::downgrade(mm), vmsplice_payload));
+                    vmsplice_mappings.push(VmsplicePayload::new(
+                        &mm.inflight_vmspliced_payloads,
+                        vmsplice_payload,
+                    ));
 
                     address = next_address;
                     seg_len -= chunk_len;
@@ -4276,7 +4278,7 @@ impl MemoryManager {
     /// Returns page-bounded [`VmsplicePayload`] segments for up to `max_bytes` across `buffers`,
     /// stopping at the first unmapped or unreadable page.
     pub fn get_mappings_for_vmsplice(
-        self: &Arc<MemoryManager>,
+        &self,
         buffers: &UserBuffers,
         max_bytes: usize,
     ) -> Result<Vec<Arc<VmsplicePayload>>, Errno> {
@@ -4912,12 +4914,16 @@ pub struct MemoryManager {
     /// In-flight payloads enqueued to a pipe as a consequence of a `vmsplice(2)`
     /// operation.
     ///
+    /// Stored in its own `Arc` so payloads can reference only this tracker rather
+    /// than holding a `Weak<MemoryManager>`, preventing pipe operations under
+    /// `PipeLock` from ever dropping the final `MemoryManager`.
+    ///
     /// For details on why we need to keep track of in-flight vmspliced payloads,
     /// see [`VmsplicePayload`].
     ///
     /// For details on why this isn't under the `LockDepRwLock` protected `MemoryManagerState`,
     /// See [`InflightVmsplicedPayloads::payloads`].
-    pub inflight_vmspliced_payloads: InflightVmsplicedPayloads,
+    pub inflight_vmspliced_payloads: Arc<InflightVmsplicedPayloads>,
 
     /// A mechanism to be notified when this `MemoryManager` is destroyed.
     pub drop_notifier: DropNotifier,

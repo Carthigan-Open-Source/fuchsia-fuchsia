@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::mm::PAGE_SIZE;
 use crate::mm::memory::MemoryObject;
-use crate::mm::{MemoryManager, PAGE_SIZE};
 use crate::vfs::buffers::{InputBuffer, MessageData, OutputBuffer};
 use crate::vfs::with_iovec_segments;
 
@@ -88,27 +88,40 @@ impl VmsplicePayloadSegment {
 /// segments have been snapshotted by `handle_unmapping`.
 #[derive(Debug, Default)]
 pub struct VmsplicePayload {
-    mapping: Weak<MemoryManager>,
+    /// Weak reference to the owning address space's tracker. Kept separate from
+    /// `MemoryManager` so upgrading under `PipeLock` cannot drop a `MemoryManager`
+    /// (whose teardown can acquire locks or block on AIO workers).
+    inflight_payloads: Weak<InflightVmsplicedPayloads>,
     segments: LockDepMutex<SmallVec<[VmsplicePayloadSegment; 1]>, VmspliceSegmentsLock>,
 }
 
 impl VmsplicePayload {
-    /// Creates a `VmsplicePayload` from `segment`, registering it in `mapping`'s
-    /// [`InflightVmsplicedPayloads`] when `segment.should_snapshot_on_unmap` is set.
-    pub fn new(mapping: Weak<MemoryManager>, segment: VmsplicePayloadSegment) -> Arc<Self> {
-        let mm = segment.should_snapshot_on_unmap.then(|| mapping.upgrade()).flatten();
-        let mut payloads = mm.as_ref().map(|mm| mm.inflight_vmspliced_payloads.payloads.lock());
-        Self::new_with_locked_payloads(mapping, SmallVec::from([segment]), payloads.as_deref_mut())
+    /// Creates a `VmsplicePayload` from `segment`, registering it in `inflight_payloads`
+    /// when `segment.should_snapshot_on_unmap` is set.
+    pub fn new(
+        inflight_payloads: &Arc<InflightVmsplicedPayloads>,
+        segment: VmsplicePayloadSegment,
+    ) -> Arc<Self> {
+        if segment.should_snapshot_on_unmap {
+            let mut payloads = inflight_payloads.payloads.lock();
+            Self::new_with_locked_payloads(
+                Arc::downgrade(inflight_payloads),
+                SmallVec::from([segment]),
+                Some(&mut payloads),
+            )
+        } else {
+            Self::new_with_locked_payloads(Weak::new(), SmallVec::from([segment]), None)
+        }
     }
 
     fn new_with_locked_payloads(
-        mapping: Weak<MemoryManager>,
+        inflight_payloads: Weak<InflightVmsplicedPayloads>,
         segments: SmallVec<[VmsplicePayloadSegment; 1]>,
         payloads: Option<&mut Vec<Weak<Self>>>,
     ) -> Arc<Self> {
         let payloads = payloads.filter(|_| segments.iter().any(|s| s.should_snapshot_on_unmap));
         let payload = Arc::new(Self {
-            mapping: if payloads.is_some() { mapping } else { Weak::new() },
+            inflight_payloads: if payloads.is_some() { inflight_payloads } else { Weak::new() },
             segments: segments.into(),
         });
         if let Some(payloads) = payloads {
@@ -152,15 +165,15 @@ impl MessageData for Arc<VmsplicePayload> {
 
     fn split_off(&mut self, mut limit: usize) -> Option<Self> {
         // Full-payload pipe reads and splices pass `limit >= self.len()`; return early before
-        // upgrading `mapping` or acquiring `InflightVmsplicedPayloadsLock`.
+        // upgrading `inflight_payloads` or acquiring `InflightVmsplicedPayloadsLock`.
         if limit >= self.len() {
             return None;
         }
-        let mm = self.mapping.upgrade();
+        let inflight = self.inflight_payloads.upgrade();
         // Acquire `InflightVmsplicedPayloadsLock` before `VmspliceSegmentsLock` (which is a
         // terminal lock) and register the split-off payload before releasing either lock so a
         // concurrent `handle_unmapping` cannot miss the moved segments.
-        let mut payloads = mm.as_ref().map(|mm| mm.inflight_vmspliced_payloads.payloads.lock());
+        let mut payloads = inflight.as_ref().map(|inflight| inflight.payloads.lock());
         let new_segments = {
             let mut segments = self.segments.lock();
 
@@ -189,7 +202,7 @@ impl MessageData for Arc<VmsplicePayload> {
             None
         } else {
             Some(VmsplicePayload::new_with_locked_payloads(
-                self.mapping.clone(),
+                self.inflight_payloads.clone(),
                 new_segments,
                 payloads.as_deref_mut(),
             ))
@@ -214,11 +227,11 @@ impl MessageData for Arc<VmsplicePayload> {
     }
 
     fn clone_at_most(&self, mut limit: usize) -> Self {
-        let mm = self.mapping.upgrade();
+        let inflight = self.inflight_payloads.upgrade();
         // Acquire `InflightVmsplicedPayloadsLock` before `VmspliceSegmentsLock` (which is a
         // terminal lock) and register the cloned payload before releasing either lock so a
         // concurrent `handle_unmapping` cannot miss the cloned segments.
-        let mut payloads = mm.as_ref().map(|mm| mm.inflight_vmspliced_payloads.payloads.lock());
+        let mut payloads = inflight.as_ref().map(|inflight| inflight.payloads.lock());
         let new_segments = {
             let segments = self.segments.lock();
             let mut new_segments = SmallVec::<[VmsplicePayloadSegment; 1]>::new();
@@ -236,7 +249,7 @@ impl MessageData for Arc<VmsplicePayload> {
             new_segments
         };
         VmsplicePayload::new_with_locked_payloads(
-            self.mapping.clone(),
+            self.inflight_payloads.clone(),
             new_segments,
             payloads.as_deref_mut(),
         )
@@ -437,7 +450,7 @@ mod tests {
             memory.write(&bytes, 0).unwrap();
 
             let payload = VmsplicePayload::new(
-                Arc::downgrade(&mm),
+                &mm.inflight_vmspliced_payloads,
                 VmsplicePayloadSegment {
                     addr_offset: UserAddress::NULL,
                     length: (page_size * NUM_PAGES) as usize,
@@ -492,7 +505,7 @@ mod tests {
             memory.write(b"0123456789abcdef", 0).unwrap();
 
             let payload = VmsplicePayload::new(
-                Arc::downgrade(&mm),
+                &mm.inflight_vmspliced_payloads,
                 VmsplicePayloadSegment {
                     addr_offset: UserAddress::NULL,
                     length: 16,
@@ -524,7 +537,7 @@ mod tests {
             memory.write(&expected, 0).unwrap();
 
             let payload = VmsplicePayload::new(
-                Arc::downgrade(&mm),
+                &mm.inflight_vmspliced_payloads,
                 VmsplicePayloadSegment {
                     addr_offset: UserAddress::NULL,
                     length: memory_size as usize,
@@ -583,9 +596,9 @@ mod tests {
             let memory = Arc::new(MemoryObject::from(zx::Vmo::create(2 * *PAGE_SIZE).unwrap()));
 
             // Shared/file segments with `should_snapshot_on_unmap: false` are not registered and
-            // drop their address-space reference, including across splits and clones.
+            // drop their tracker reference, including across splits and clones.
             let mut shared_payload = VmsplicePayload::new(
-                Arc::downgrade(&mm),
+                &mm.inflight_vmspliced_payloads,
                 VmsplicePayloadSegment {
                     addr_offset: UserAddress::NULL,
                     length: 16,
@@ -595,18 +608,18 @@ mod tests {
                 },
             );
             assert!(mm.inflight_vmspliced_payloads.payloads.lock().is_empty());
-            assert!(shared_payload.mapping.upgrade().is_none());
+            assert!(shared_payload.inflight_payloads.upgrade().is_none());
             let shared_tail = shared_payload.split_off(8).expect("split shared");
             let shared_clone = shared_payload.clone_at_most(4);
-            assert!(shared_tail.mapping.upgrade().is_none());
-            assert!(shared_clone.mapping.upgrade().is_none());
+            assert!(shared_tail.inflight_payloads.upgrade().is_none());
+            assert!(shared_clone.inflight_payloads.upgrade().is_none());
             assert!(mm.inflight_vmspliced_payloads.payloads.lock().is_empty());
 
             // Unmapping page 1 of a 2-page private payload leaves `[snapshotted, mapped]`.
             // `clone_at_most` must stop at `page_size` so the clone contains only the already-
-            // snapshotted first page and neither registers nor retains `mapping`.
+            // snapshotted first page and neither registers nor retains `inflight_payloads`.
             let mut private_payload = VmsplicePayload::new(
-                Arc::downgrade(&mm),
+                &mm.inflight_vmspliced_payloads,
                 VmsplicePayloadSegment {
                     addr_offset: UserAddress::NULL,
                     length: 2 * page_size,
@@ -624,13 +637,14 @@ mod tests {
                 .unwrap();
             let snapshotted_prefix = private_payload.clone_at_most(page_size);
             assert_eq!(snapshotted_prefix.segments.lock().len(), 1);
-            assert!(snapshotted_prefix.mapping.upgrade().is_none());
+            assert!(snapshotted_prefix.inflight_payloads.upgrade().is_none());
             assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
 
             // Splitting off the still-mapped second page registers the tail; once page 2 is
-            // unmapped and pruned, further splits and clones skip registration and drop `mapping`.
+            // unmapped and pruned, further splits and clones skip registration and drop
+            // `inflight_payloads`.
             let mut unsnapshotted_tail = private_payload.split_off(page_size).expect("split tail");
-            assert!(unsnapshotted_tail.mapping.upgrade().is_some());
+            assert!(unsnapshotted_tail.inflight_payloads.upgrade().is_some());
             assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 2);
 
             mm.inflight_vmspliced_payloads
@@ -640,8 +654,8 @@ mod tests {
 
             let split_after_snapshot = unsnapshotted_tail.split_off(5).expect("split snapshotted");
             let clone_after_snapshot = unsnapshotted_tail.clone_at_most(3);
-            assert!(split_after_snapshot.mapping.upgrade().is_none());
-            assert!(clone_after_snapshot.mapping.upgrade().is_none());
+            assert!(split_after_snapshot.inflight_payloads.upgrade().is_none());
+            assert!(clone_after_snapshot.inflight_payloads.upgrade().is_none());
             assert!(mm.inflight_vmspliced_payloads.payloads.lock().is_empty());
         })
         .await;

@@ -1785,7 +1785,7 @@ mod tests {
             let memory = Arc::new(MemoryObject::from(zx::Vmo::create(page_size as u64).unwrap()));
             memory.write(b"VMSPLICED_DATA", 0).unwrap();
             let payload = VmsplicePayload::new(
-                Arc::downgrade(&mm),
+                &mm.inflight_vmspliced_payloads,
                 VmsplicePayloadSegment {
                     addr_offset: UserAddress::NULL,
                     length: 14,
