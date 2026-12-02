@@ -259,6 +259,24 @@ def function_symbols(symbols: list[JsonData]) -> dict[Address, set[str]]:
     return functions
 
 
+def undefined_function_symbols(data: JsonData) -> set[str]:
+    """
+    Returns the names of the functions that the file imports, which are
+    the undefined symbols in the dynamic symbol table. A symbol of unknown
+    type counts as a function. Data symbols are excluded.
+    """
+    names = set()
+    for entry in data.get("DynamicSymbols", []):
+        symbol = entry.get("Symbol", {})
+        if (
+            symbol.get("Type", {}).get("Name") not in ("Object", "TLS")
+            and symbol.get("Section", {}).get("Value") == 0
+            and symbol.get("Name", {}).get("Name")
+        ):
+            names.add(symbol["Name"]["Name"])
+    return names
+
+
 def get_dynamic_function_symbols(data: JsonData) -> set[Address]:
     """
     Returns the addresses of the defined function symbols in the dynamic

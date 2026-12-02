@@ -54,32 +54,44 @@ build:
     "entry_points": ["CODE_*"],
     "limits": {"zx_channel_call": 256},
     "leaves": ["zx_ticks_get"],
-    "exclude_functions": ["__zx_panic"]
+    "exclude_functions": ["__zx_panic"],
+    "external_functions": ["_zx_*", "zx_*"],
+    "external_stack_usage": 512
   }
 
-max_stack_usage is the budget for every entry point. entry_points are
-fnmatch patterns over the symbol table that add entry points. limits and
-leaves express intent for particular entry points, named by any of their
-symbol names: a tighter (or looser) budget than max_stack_usage, and that
-the function must call nothing at all. Naming a function that is not an
-entry point is an error. exclude_functions are functions asserted to be
-unreachable in this file, such as a panic path that never returns, which
-the estimate leaves out along with the calls to them, in the form of the
-estimator's own configuration: names or objects with an address. Every
-key is optional, and so is the policy.
+Every key is optional, and so is the policy.
 
-With a budget (max_stack_usage or a limit), every entry point must have
-call graph information, and its estimate must not be a lower bound: it
-is an error if the entry point reaches recursion, a function without a
-stack size entry, an indirect call whose targets are unknown, or a call
-to a function without call graph information. Without one, nothing is
-enforced: the report just states what is known.
+  max_stack_usage       The budget, in bytes, for every entry point.
+  entry_points          fnmatch patterns over the symbol table. Matching
+                        functions are entry points too.
+  limits                A budget for one entry point, by any of its names.
+  leaves                Entry points that must not call anything.
+  exclude_functions     Functions treated as unreachable, such as a panic
+                        path. Names, or objects with an address.
+  external_functions    fnmatch patterns. Every function the file imports
+                        must match one. An import of unknown type counts
+                        as a function.
+  external_stack_usage  Stack usage, in bytes, for calls into external
+                        library functions, including the return address
+                        the call pushes. If this is not set, the estimate
+                        is a lower bound.
+
+Naming a function in limits or leaves that is not an entry point is an
+error.
+
+A budget is enforced only when the estimate is exact. Recursion, a
+function without a stack size entry, an indirect call with unknown
+targets, or a call to a function without call graph information makes
+the estimate a lower bound, and that is an error under a budget. If
+there is no budget, nothing is enforced. The report just states what is
+known.
 
 The report written with --output is JSON:
 
   {
     "elf_file": "...",
     "max_stack_usage": 512,
+    "external_stack_usage": 512,
     "call_frame_overhead": 8,
     "entry_functions": [
       {
@@ -97,11 +109,12 @@ The report written with --output is JSON:
     "error_report": "..."
   }
 
-max_stack_usage and limit are present when there is a budget. The stack
-of each frame of max_stack_path excludes the call_frame_overhead, which
-max_stack_usage counts once per frame, and is null when it is unknown.
-Without --output, the script prints the report as text to stdout, for
-use by hand.
+max_stack_usage and limit appear only when there is a budget.
+external_stack_usage appears only when the policy sets it. Each frame in
+max_stack_path gives the function's own frame size, without
+call_frame_overhead, or null if it is unknown. A call out of the file is
+the last frame, named <external>. If --output is not given, the report
+is printed as text instead.
 
 A violation fails the script, and the report then has an error_report:
 the text that the script prints, which lists every violation. For an
@@ -124,6 +137,8 @@ _POLICY_SHAPE: dict[str, Any] = {
     "limits": {},
     "leaves": [str],
     "exclude_functions": list,
+    "external_functions": [str],
+    "external_stack_usage": int,
 }
 
 
@@ -136,6 +151,8 @@ class Policy:
     limits: dict[str, int] = field(default_factory=dict)
     leaves: set[str] = field(default_factory=set)
     exclude_functions: list[Any] = field(default_factory=list)
+    external_function_patterns: list[str] | None = None
+    external_stack_usage: int | None = None
 
     @classmethod
     def from_config(cls, config: Any) -> "Policy":
@@ -150,12 +167,21 @@ class Policy:
             limits=dict(limits),
             leaves=set(config.get("leaves", [])),
             exclude_functions=list(config.get("exclude_functions", [])),
+            external_function_patterns=config.get("external_functions"),
+            external_stack_usage=config.get("external_stack_usage"),
         )
 
     def is_entry_point(self, name: str) -> bool:
         return any(
             fnmatch.fnmatchcase(name, pattern)
             for pattern in self.entry_point_patterns
+        )
+
+    def is_external_function(self, name: str) -> bool:
+        """Whether the policy allows the file to import the function."""
+        return self.external_function_patterns is None or any(
+            fnmatch.fnmatchcase(name, pattern)
+            for pattern in self.external_function_patterns
         )
 
 
@@ -269,6 +295,8 @@ def _format_frame(frame: Json) -> str:
     name, and its address as symbolizer markup.
     """
     stack = "unknown" if frame["stack"] is None else frame["stack"]
+    if frame["address"] == 0:
+        return f"{stack!s:>6} {frame['name']}"
     return f"{stack!s:>6} {frame['name']} " + call_graph.markup_pc(
         frame["address"]
     )
@@ -305,6 +333,11 @@ def check_stack_sizes(data: Json, policy: Policy) -> tuple[list[str], Json]:
     for name in sorted(set(policy.limits) | policy.leaves):
         if name not in by_name:
             errors.append(f"{name} is not an entry point")
+    for name in sorted(call_graph.undefined_function_symbols(data)):
+        if not policy.is_external_function(name):
+            errors.append(
+                f"{name} is imported, which the policy does not allow"
+            )
     excluded = call_graph.function_set(policy.exclude_functions)
     for address in sorted(roots):
         if excluded.contains(address, roots[address]):
@@ -321,6 +354,7 @@ def check_stack_sizes(data: Json, policy: Policy) -> tuple[list[str], Json]:
                 for address in sorted(roots)
             ],
             "exclude_functions": policy.exclude_functions,
+            "external_stack_usage": policy.external_stack_usage,
         },
         data,
     )
@@ -542,6 +576,8 @@ def main() -> int:
         output: Json = {"elf_file": str(elf_file)}
         if policy.max_stack_usage is not None:
             output["max_stack_usage"] = policy.max_stack_usage
+        if policy.external_stack_usage is not None:
+            output["external_stack_usage"] = policy.external_stack_usage
         output.update(report)
         if error_report is not None:
             output["error_report"] = error_report

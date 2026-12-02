@@ -65,6 +65,21 @@ import("//build/zircon/c_utils.gni")
 #     - Type: list(string or scope)
 #     - Default: []
 #
+#   * external_functions
+#     - Optional: fnmatch patterns that every function the file imports must
+#       match (an import of unknown type counts as a function), so that the
+#       file is known to call out only to the library whose stack usage
+#       $external_stack_usage states.
+#     - Type: list(string)
+#     - Default: any import is allowed
+#
+#   * external_stack_usage
+#     - Optional: Stack usage, in bytes, for calls into external library
+#       functions, including the return address the call pushes. If this is
+#       not set, the estimate is a lower bound.
+#     - Type: integer
+#     - Default: none
+#
 #   * testonly, visibility
 #     - Optional: Usual GN meanings.
 #
@@ -112,6 +127,8 @@ template("verify_stack_sizes") {
                                  "limits",
                                  "leaves",
                                  "exclude_functions",
+                                 "external_functions",
+                                 "external_stack_usage",
                                ])
       }
     }

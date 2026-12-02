@@ -334,6 +334,8 @@ class TestCheckStackSizes(unittest.TestCase):
                 "limits": {"zx_time": 64},
                 "leaves": ["zx_leaf"],
                 "exclude_functions": ["panic", {"address": 0x2000}],
+                "external_functions": ["_zx_*", "zx_*"],
+                "external_stack_usage": 256,
             }
         )
         self.assertEqual(policy.max_stack_usage, 512)
@@ -343,6 +345,12 @@ class TestCheckStackSizes(unittest.TestCase):
         self.assertEqual(
             policy.exclude_functions, ["panic", {"address": 0x2000}]
         )
+        self.assertEqual(policy.external_function_patterns, ["_zx_*", "zx_*"])
+        self.assertEqual(policy.external_stack_usage, 256)
+        self.assertTrue(policy.is_external_function("zx_vmo_read"))
+        self.assertFalse(policy.is_external_function("malloc"))
+        # Without patterns, any import is allowed.
+        self.assertTrue(Policy().is_external_function("malloc"))
         self.assertEqual(Policy.from_config({"max_stack_usage": 8}), Policy(8))
         # Everything is optional: an empty policy enforces nothing.
         self.assertEqual(Policy.from_config({}), Policy())
@@ -364,6 +372,14 @@ class TestCheckStackSizes(unittest.TestCase):
             (
                 {"max_stack_usage": 8, "exclude_functions": "panic"},
                 "policy.exclude_functions: expected list",
+            ),
+            (
+                {"external_functions": "zx_*"},
+                "policy.external_functions: expected a list",
+            ),
+            (
+                {"external_stack_usage": "512"},
+                "policy.external_stack_usage: expected int",
             ),
             ([], "policy: expected an object"),
         ):
@@ -466,7 +482,7 @@ class TestCheckStackSizes(unittest.TestCase):
         # Like the startup dynamic linker: no exported functions, entered
         # through the ELF header entry point (_start), calling external
         # vDSO functions (callee address 0).
-        data = {
+        data: dict[str, Any] = {
             "FileSummary": {"File": "libld-startup.so", "Arch": "x86_64"},
             "ElfHeader": {"Entry": 0x7000},
             "DynamicSymbols": [_symbol("zx_vmo_read", 0, section=0)],
@@ -512,6 +528,57 @@ class TestCheckStackSizes(unittest.TestCase):
                 "<external> has no call graph information (called by StartLd)"
             ],
         )
+        # Setting external_stack_usage makes the estimate exact. The path then
+        # ends in an <external> frame of 512 bytes at address 0.
+        errors, report = verify_stack_sizes.check_stack_sizes(
+            data, Policy(external_stack_usage=512)
+        )
+        self.assertEqual(errors, [])
+        [entry] = report["entry_functions"]
+        self.assertEqual(entry["max_stack_usage"], 24 + 8 + 600 + 8 + 512)
+        self.assertEqual(entry["stack_usage_expression"], "1152")
+        self.assertFalse(entry["is_lower_bound"])
+        self.assertEqual(entry["lower_bound_reasons"], [])
+        self.assertEqual(
+            entry["max_stack_path"][-1],
+            {"name": "<external>", "address": 0, "stack": 512},
+        )
+        errors, _ = verify_stack_sizes.check_stack_sizes(
+            data, Policy(1024, external_stack_usage=512)
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("_start: max stack usage 1152 exceeds 1024", errors[0])
+        self.assertTrue(errors[0].endswith("\n       512 <external>"))
+        # The imports must match the policy's patterns, if it has any.
+        errors, _ = verify_stack_sizes.check_stack_sizes(
+            data, Policy(external_function_patterns=["_zx_*", "zx_*"])
+        )
+        self.assertEqual(errors, [])
+        errors, _ = verify_stack_sizes.check_stack_sizes(
+            data, Policy(external_function_patterns=["_zx_*"])
+        )
+        self.assertEqual(
+            errors, ["zx_vmo_read is imported, which the policy does not allow"]
+        )
+        # Every import that can be a function is vetted, whatever its symbol
+        # type says, since a call to any of them is a call to address 0; a
+        # data import is not.
+        data_with_imports = dict(
+            data,
+            DynamicSymbols=data["DynamicSymbols"]
+            + [
+                _symbol("zx_ifunc", 0, sym_type="GNU_IFunc", section=0),
+                _symbol("untyped", 0, sym_type="None", section=0),
+                _symbol("_zx_data", 0, sym_type="Object", section=0),
+            ],
+        )
+        errors, _ = verify_stack_sizes.check_stack_sizes(
+            data_with_imports, Policy(external_function_patterns=["zx_*"])
+        )
+        self.assertEqual(
+            errors, ["untyped is imported, which the policy does not allow"]
+        )
+
         # The entry point is named by its address if it has no symbol.
         data = dict(data, Symbols=[])
         errors, report = verify_stack_sizes.check_stack_sizes(data, Policy())
