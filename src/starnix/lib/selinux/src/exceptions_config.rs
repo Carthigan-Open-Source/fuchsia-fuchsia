@@ -255,62 +255,62 @@ mod tests {
 
         let config = ExceptionsConfig::new(&test_data.policy, TEST_CONFIG)
             .expect("Config with unresolved types is valid");
+        let file_policy_class = test_data.expect_policy_class("file");
+        let non_kernel_class = test_data.expect_policy_class(NON_KERNEL_CLASS);
 
-        // Matching source, target & kernel class will resolve to the corresponding bug Id.
-        assert_eq!(
-            config.lookup(
-                test_data.defined_source,
-                test_data.defined_target,
-                KernelClass::File.into()
-            ),
-            Some(NonZeroU32::new(1).unwrap())
-        );
+        crate::assert_no_alloc(|| {
+            // Matching source, target & kernel class will resolve to the corresponding bug Id.
+            assert_eq!(
+                config.lookup(
+                    test_data.defined_source,
+                    test_data.defined_target,
+                    KernelClass::File.into()
+                ),
+                Some(NonZeroU32::new(1).unwrap())
+            );
 
-        // Matching source, target and kernel class identified via policy-defined Id will resolve to
-        // the same bug Id as if looked up via the kernel enum.
-        assert_eq!(
-            config.lookup(
-                test_data.defined_source,
-                test_data.defined_target,
-                test_data.expect_policy_class("file")
-            ),
-            Some(NonZeroU32::new(1).unwrap())
-        );
+            // Matching source, target and kernel class identified via policy-defined Id will
+            // resolve to the same bug Id as if looked up via the kernel enum.
+            assert_eq!(
+                config.lookup(
+                    test_data.defined_source,
+                    test_data.defined_target,
+                    file_policy_class
+                ),
+                Some(NonZeroU32::new(1).unwrap())
+            );
 
-        // Matching source, target and non-kernel class will resolve.
-        assert_eq!(
-            config.lookup(
-                test_data.defined_source,
-                test_data.defined_target,
-                test_data.expect_policy_class(NON_KERNEL_CLASS),
-            ),
-            Some(NonZeroU32::new(4).unwrap())
-        );
+            // Matching source, target and non-kernel class will resolve.
+            assert_eq!(
+                config.lookup(test_data.defined_source, test_data.defined_target, non_kernel_class),
+                Some(NonZeroU32::new(4).unwrap())
+            );
 
-        // Mismatched class, source or target returns no Id.
-        assert_eq!(
-            config.lookup(
-                test_data.defined_source,
-                test_data.defined_target,
-                KernelClass::Dir.into()
-            ),
-            None
-        );
-        assert_eq!(
-            config.lookup(
-                test_data.unmatched_type,
-                test_data.defined_target,
-                KernelClass::File.into()
-            ),
-            None
-        );
-        assert_eq!(
-            config.lookup(
-                test_data.defined_source,
-                test_data.unmatched_type,
-                KernelClass::File.into()
-            ),
-            None
-        );
+            // Mismatched class, source or target returns no Id.
+            assert_eq!(
+                config.lookup(
+                    test_data.defined_source,
+                    test_data.defined_target,
+                    KernelClass::Dir.into()
+                ),
+                None
+            );
+            assert_eq!(
+                config.lookup(
+                    test_data.unmatched_type,
+                    test_data.defined_target,
+                    KernelClass::File.into()
+                ),
+                None
+            );
+            assert_eq!(
+                config.lookup(
+                    test_data.defined_source,
+                    test_data.unmatched_type,
+                    KernelClass::File.into()
+                ),
+                None
+            );
+        });
     }
 }

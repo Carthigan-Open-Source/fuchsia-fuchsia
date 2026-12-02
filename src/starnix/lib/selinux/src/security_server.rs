@@ -1720,6 +1720,10 @@ pub(crate) mod tests {
 
     #[test]
     fn auditallow_and_dontaudit_permission_sets() {
+        // Pre-register with RCU so `RcuReadScope` takes the lock-free fast path instead of
+        // allocating in `fuchsia_rseq` (`free_list` growth on unregister in any build, or lock-cycle
+        // edge tracking while `insert_miss` holds the cache reset lock).
+        let _rcu_registration = fuchsia_rcu::register_thread();
         let security_server = security_server_with_tests_policy();
         security_server.set_enforcing(true);
         assert!(security_server.is_enforcing());
@@ -1733,11 +1737,13 @@ pub(crate) mod tests {
 
         // Self-fork (audit-allow) and self-setsched (dont-audit) are granted, and only the
         // audit-allow permission is audited.
-        let result = permission_check.has_permissions(
-            audit_sid,
-            audit_sid,
-            ProcessPermission::Fork | ProcessPermission::SetSched,
-        );
+        let result = crate::assert_no_alloc(|| {
+            permission_check.has_permissions(
+                audit_sid,
+                audit_sid,
+                ProcessPermission::Fork | ProcessPermission::SetSched,
+            )
+        });
         assert_eq!(
             result,
             PermissionCheckResult {
@@ -1750,11 +1756,13 @@ pub(crate) mod tests {
         assert!(result.permit());
 
         // Self-getpgid is denied, so the set is denied, and only the denied permission is audited.
-        let result = permission_check.has_permissions(
-            audit_sid,
-            audit_sid,
-            ProcessPermission::Fork | ProcessPermission::GetPgid,
-        );
+        let result = crate::assert_no_alloc(|| {
+            permission_check.has_permissions(
+                audit_sid,
+                audit_sid,
+                ProcessPermission::Fork | ProcessPermission::GetPgid,
+            )
+        });
         assert_eq!(
             result,
             PermissionCheckResult {
@@ -1768,11 +1776,13 @@ pub(crate) mod tests {
 
         // Self-getsched and self-getpgid are both denied, but only the latter is audited, since
         // self-getsched is dont-audit.
-        let result = permission_check.has_permissions(
-            audit_sid,
-            audit_sid,
-            ProcessPermission::GetSched | ProcessPermission::GetPgid,
-        );
+        let result = crate::assert_no_alloc(|| {
+            permission_check.has_permissions(
+                audit_sid,
+                audit_sid,
+                ProcessPermission::GetSched | ProcessPermission::GetPgid,
+            )
+        });
         assert_eq!(
             result,
             PermissionCheckResult {
@@ -1785,11 +1795,13 @@ pub(crate) mod tests {
         assert!(!result.permit());
 
         // Self-getsched is denied, but dont-audit, so the denial of the set is not audited.
-        let result = permission_check.has_permissions(
-            audit_sid,
-            audit_sid,
-            ProcessPermission::SetSched | ProcessPermission::GetSched,
-        );
+        let result = crate::assert_no_alloc(|| {
+            permission_check.has_permissions(
+                audit_sid,
+                audit_sid,
+                ProcessPermission::SetSched | ProcessPermission::GetSched,
+            )
+        });
         assert_eq!(
             result,
             PermissionCheckResult {
@@ -1804,6 +1816,10 @@ pub(crate) mod tests {
 
     #[test]
     fn access_checks_with_exceptions_config() {
+        // Pre-register with RCU so `RcuReadScope` takes the lock-free fast path instead of
+        // allocating in `fuchsia_rseq` (`free_list` growth on unregister in any build, or lock-cycle
+        // edge tracking while `insert_miss` holds the cache reset lock).
+        let _rcu_registration = fuchsia_rcu::register_thread();
         const EXCEPTIONS_CONFIG: &[&str] = &[
             // These statement should all be resolved.
             "todo_deny b/001 test_exception_source_t test_exception_target_t file",
@@ -1853,8 +1869,9 @@ pub(crate) mod tests {
         let permission_check = security_server.as_permission_check(&local_cache);
 
         // Source SID has no "process" permissions to target SID, and no exceptions.
-        let result =
-            permission_check.has_permission(source_sid, target_sid, ProcessPermission::GetPgid);
+        let result = crate::assert_no_alloc(|| {
+            permission_check.has_permission(source_sid, target_sid, ProcessPermission::GetPgid)
+        });
         assert_eq!(
             result,
             PermissionCheckResult {
@@ -1867,8 +1884,9 @@ pub(crate) mod tests {
         assert!(!result.permit());
 
         // Source SID has no "file:entrypoint" permission to target SID, but there is an exception defined.
-        let result =
-            permission_check.has_permission(source_sid, target_sid, FilePermission::Entrypoint);
+        let result = crate::assert_no_alloc(|| {
+            permission_check.has_permission(source_sid, target_sid, FilePermission::Entrypoint)
+        });
         assert_eq!(
             result,
             PermissionCheckResult {
@@ -1881,8 +1899,9 @@ pub(crate) mod tests {
         assert!(result.permit());
 
         // Source SID has "file:execute_no_trans" permission to target SID.
-        let result =
-            permission_check.has_permission(source_sid, target_sid, FilePermission::ExecuteNoTrans);
+        let result = crate::assert_no_alloc(|| {
+            permission_check.has_permission(source_sid, target_sid, FilePermission::ExecuteNoTrans)
+        });
         assert_eq!(
             result,
             PermissionCheckResult {

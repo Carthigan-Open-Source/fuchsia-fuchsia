@@ -777,7 +777,11 @@ mod tests {
             false, // l1 == l2
         ];
         for (i, constraint) in constraints.iter().enumerate() {
-            assert_eq!(constraint.evaluate(&source, &target), expected[i], "constraint {i}");
+            assert_eq!(
+                crate::assert_no_alloc(|| constraint.evaluate(&source, &target)),
+                expected[i],
+                "constraint {i}"
+            );
         }
     }
 }

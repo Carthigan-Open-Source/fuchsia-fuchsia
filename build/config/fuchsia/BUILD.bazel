@@ -27,6 +27,14 @@ build_flags(
 )
 # LINT.ThenChange(BUILD.gn:dynamic_rust_standard_library)
 
+# LINT.IfChange(static_rust_standard_library)
+build_flags(
+    name = "static_rust_standard_library",
+    rustflags = ["-Cprefer-dynamic=no"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:static_rust_standard_library)
+
 # LINT.IfChange(large_rust_stack)
 # Configure a larger (2MB) stack size for Rust binaries.
 #

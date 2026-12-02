@@ -398,16 +398,25 @@ mod tests {
             .id();
 
         assert_eq!(
-            transitions.compute_filename_transition(
-                source_type,
-                target_type,
-                class,
-                b"special_file",
-            ),
+            crate::assert_no_alloc(|| {
+                transitions.compute_filename_transition(
+                    source_type,
+                    target_type,
+                    class,
+                    b"special_file",
+                )
+            }),
             Some(special_transition),
         );
         assert_eq!(
-            transitions.compute_filename_transition(source_type, target_type, class, b"other_file"),
+            crate::assert_no_alloc(|| {
+                transitions.compute_filename_transition(
+                    source_type,
+                    target_type,
+                    class,
+                    b"other_file",
+                )
+            }),
             None,
         );
     }

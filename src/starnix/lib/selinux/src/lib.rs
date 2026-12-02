@@ -135,6 +135,84 @@ pub trait SeLinuxStatusPublisher: Send + Sync {
 }
 
 #[cfg(test)]
+pub(crate) use no_alloc::assert_no_alloc;
+
+#[cfg(test)]
+mod no_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    const _: () = assert!(
+        cfg!(panic = "abort"),
+        "fail-on-alloc requires panic=abort so GlobalAlloc never unwinds",
+    );
+
+    thread_local! {
+        static FORBID_ALLOC: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[inline]
+    fn check_alloc_allowed(size: usize, align: usize) {
+        let _ = FORBID_ALLOC.try_with(|forbid| {
+            if forbid.get() && !std::thread::panicking() {
+                // Re-enable allocations before panicking so the panic handler can format the
+                // message and backtrace without re-entering this check.
+                forbid.set(false);
+                panic!("unexpected heap allocation (size={size}, align={align})");
+            }
+        });
+    }
+
+    struct NoAllocGuardAllocator;
+
+    // SAFETY: Delegates directly to `System`; `check_alloc_allowed` only panics under
+    // `panic = "abort"`, so `GlobalAlloc` methods never unwind.
+    unsafe impl GlobalAlloc for NoAllocGuardAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            check_alloc_allowed(layout.size(), layout.align());
+            // SAFETY: Caller upholds `GlobalAlloc::alloc` preconditions.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            check_alloc_allowed(layout.size(), layout.align());
+            // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` preconditions.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: Caller upholds `GlobalAlloc::dealloc` preconditions.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            check_alloc_allowed(new_size, layout.align());
+            // SAFETY: Caller upholds `GlobalAlloc::realloc` preconditions.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: NoAllocGuardAllocator = NoAllocGuardAllocator;
+
+    /// Runs `f` and panics at the allocation site if the calling thread attempts a heap allocation.
+    ///
+    /// Callers exercising RCU or locked fallback paths inside `f` must ensure thread-local runtime
+    /// state is initialized beforehand:
+    /// - Threads entering `RcuReadScope::new()` need `fuchsia_rcu::register_thread()` first;
+    ///   otherwise unregistered slow-path enter/exit can allocate in `fuchsia_rseq`.
+    /// - Threads acquiring `starnix_sync` / `fuchsia_sync` locks need an initial lock acquisition
+    ///   outside the guard in lockdep / `detect_lock_cycles` builds to initialize thread-local
+    ///   held-lock stacks.
+    pub(crate) fn assert_no_alloc<R>(f: impl FnOnce() -> R) -> R {
+        let prev = FORBID_ALLOC.replace(true);
+        let result = f();
+        FORBID_ALLOC.set(prev);
+        result
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -149,5 +227,61 @@ mod tests {
             assert_eq!(unterminated, context);
             assert_eq!(unterminated.as_bytes(), context.as_bytes());
         }
+    }
+
+    #[test]
+    fn assert_no_alloc_allows_non_allocating_work() {
+        assert_eq!(assert_no_alloc(|| std::hint::black_box(2u64) + 2), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected heap allocation")]
+    fn assert_no_alloc_catches_box_allocation() {
+        let _ = assert_no_alloc(|| std::hint::black_box(Box::new(42u64)));
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected heap allocation")]
+    fn assert_no_alloc_catches_vec_allocation() {
+        let _ = assert_no_alloc(|| {
+            let mut v = Vec::new();
+            v.push(std::hint::black_box(1u8));
+            std::hint::black_box(v)
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected heap allocation")]
+    fn assert_no_alloc_catches_format_allocation() {
+        let _ =
+            assert_no_alloc(|| std::hint::black_box(format!("{}", std::hint::black_box(42u64))));
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected heap allocation")]
+    fn assert_no_alloc_catches_zeroed_allocation() {
+        let _ = assert_no_alloc(|| std::hint::black_box(vec![0u8; std::hint::black_box(64)]));
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected heap allocation")]
+    fn assert_no_alloc_catches_realloc_allocation() {
+        let mut v = Vec::with_capacity(1);
+        v.push(1u8);
+        let _ = assert_no_alloc(|| {
+            v.push(std::hint::black_box(2u8));
+            std::hint::black_box(v)
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected heap allocation")]
+    fn assert_no_alloc_nested_restores_outer_guard() {
+        let _ = assert_no_alloc(|| {
+            assert_no_alloc(|| {
+                let _ = std::hint::black_box(2u64) + 2;
+            });
+            std::hint::black_box(Box::new(42u64))
+        });
     }
 }

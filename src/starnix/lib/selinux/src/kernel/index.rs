@@ -327,6 +327,7 @@ impl Deref for PolicyIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assert_no_alloc;
 
     fn parse_and_index(policy_bytes: &[u8]) -> PolicyIndex {
         let policy = Policy::parse(policy_bytes).expect("parse policy");
@@ -348,11 +349,17 @@ mod tests {
             .expect("valid target security context");
 
         assert_ne!(
-            index.compute_access_decision(&source, &target, KernelClass::Process).allow,
+            assert_no_alloc(|| index.compute_access_decision(
+                &source,
+                &target,
+                KernelClass::Process
+            ))
+            .allow,
             AccessVector::NONE
         );
         assert_ne!(
-            index.compute_access_decision(&source, &target, process_class.id()).allow,
+            assert_no_alloc(|| index.compute_access_decision(&source, &target, process_class.id()))
+                .allow,
             AccessVector::NONE
         );
     }
@@ -371,11 +378,17 @@ mod tests {
             .expect("valid target security context");
 
         assert_eq!(
-            index.compute_access_decision(&source, &target, KernelClass::Process).allow,
+            assert_no_alloc(|| index.compute_access_decision(
+                &source,
+                &target,
+                KernelClass::Process
+            ))
+            .allow,
             AccessVector::NONE
         );
         assert_eq!(
-            index.compute_access_decision(&source, &target, process_class.id()).allow,
+            assert_no_alloc(|| index.compute_access_decision(&source, &target, process_class.id()))
+                .allow,
             AccessVector::NONE
         );
     }
@@ -399,14 +412,17 @@ mod tests {
         // Known class ("dir") with both known and unknown permissions: auditallow and auditdeny
         // are cleared, and `access_decision_to_kernel_access_decision` suppresses auditing for
         // both known and unknown permissions.
-        let dir_decision = index.compute_access_decision(&context, &context, FileClass::Dir);
+        let dir_decision =
+            assert_no_alloc(|| index.compute_access_decision(&context, &context, FileClass::Dir));
         assert_eq!(dir_decision.auditallow, AccessVector::NONE);
         assert_eq!(dir_decision.auditdeny, AccessVector::NONE);
-        let kernel_dir_decision = index.access_decision_to_kernel_access_decision(
-            &context,
-            FileClass::Dir.into(),
-            dir_decision,
-        );
+        let kernel_dir_decision = assert_no_alloc(|| {
+            index.access_decision_to_kernel_access_decision(
+                &context,
+                FileClass::Dir.into(),
+                dir_decision,
+            )
+        });
         assert_eq!(kernel_dir_decision.audit, AccessVector::NONE);
 
         // If a non-`neveraudit` decision has `auditdeny == AccessVector::NONE` (e.g. from

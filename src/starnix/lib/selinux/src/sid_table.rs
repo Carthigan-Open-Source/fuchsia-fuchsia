@@ -386,8 +386,16 @@ mod tests {
         assert_eq!(portable_sids.entries.len(), 40);
 
         for (context, sid) in &expected {
-            assert_eq!(sid_table.sid_to_security_context(&scope, *sid), context);
-            assert_eq!(sid_table.security_context_to_existing_sid(&scope, context), Some(*sid));
+            assert_eq!(
+                crate::assert_no_alloc(|| sid_table.sid_to_security_context(&scope, *sid)),
+                context
+            );
+            assert_eq!(
+                crate::assert_no_alloc(
+                    || sid_table.security_context_to_existing_sid(&scope, context)
+                ),
+                Some(*sid)
+            );
         }
     }
 
@@ -473,8 +481,9 @@ mod tests {
         }
         .unwrap();
 
-        let (resolved_source, resolved_target) =
-            sid_table.sids_to_security_contexts(&scope, source_sid, target_sid);
+        let (resolved_source, resolved_target) = crate::assert_no_alloc(|| {
+            sid_table.sids_to_security_contexts(&scope, source_sid, target_sid)
+        });
         assert_eq!(resolved_source, &source_context);
         assert_eq!(resolved_target, &target_context);
 

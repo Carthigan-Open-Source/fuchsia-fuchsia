@@ -350,7 +350,7 @@ mod tests {
     use crate::security_server::tests::security_server_with_tests_policy;
     use crate::{
         CommonFsNodePermission, FdPermissionSet, FileClass, ForClass, KernelClass,
-        ProcessPermission,
+        ProcessPermission, assert_no_alloc,
     };
 
     use std::num::NonZeroU32;
@@ -485,14 +485,16 @@ mod tests {
         for permission in permissions {
             let local_cache1 = PerThreadCache::default();
             // DenyAllPermissions denies.
-            let result = has_permissions(
-                &local_cache1,
-                &deny_all,
-                PolicySeqNo::INITIAL,
-                *A_TEST_SID,
-                *A_TEST_SID,
-                permission.into(),
-            );
+            let result = assert_no_alloc(|| {
+                has_permissions(
+                    &local_cache1,
+                    &deny_all,
+                    PolicySeqNo::INITIAL,
+                    *A_TEST_SID,
+                    *A_TEST_SID,
+                    permission.into(),
+                )
+            });
             assert_eq!(
                 result,
                 PermissionCheckResult {
@@ -506,14 +508,16 @@ mod tests {
 
             let local_cache2 = PerThreadCache::default();
             // AllowAllPermissions allows.
-            let result = has_permissions(
-                &local_cache2,
-                &allow_all,
-                PolicySeqNo::INITIAL,
-                *A_TEST_SID,
-                *A_TEST_SID,
-                permission.into(),
-            );
+            let result = assert_no_alloc(|| {
+                has_permissions(
+                    &local_cache2,
+                    &allow_all,
+                    PolicySeqNo::INITIAL,
+                    *A_TEST_SID,
+                    *A_TEST_SID,
+                    permission.into(),
+                )
+            });
             assert_eq!(
                 result,
                 PermissionCheckResult {
@@ -728,6 +732,10 @@ mod tests {
 
     #[test]
     fn has_ioctl_permission_not_enforcing() {
+        // Pre-register with RCU so `RcuReadScope` takes the lock-free fast path instead of
+        // allocating in `fuchsia_rseq` (`free_list` growth on unregister in any build, or lock-cycle
+        // edge tracking while `insert_miss` holds the cache reset lock).
+        let _rcu_registration = fuchsia_rcu::register_thread();
         let security_server = security_server_with_tests_policy();
         let enforcing_values = [true, false];
         for enforcing in enforcing_values {
@@ -743,13 +751,15 @@ mod tests {
             // The test policy does not grant the permission, but when the security server
             // is not in enforcing mode the permission will still be granted.
             // Because the permission was not granted by policy, the check will be audit logged.
-            let result = permission_check.has_extended_permission(
-                XpermsKind::Ioctl,
-                sid,
-                sid,
-                permission,
-                0xabcd,
-            );
+            let result = assert_no_alloc(|| {
+                permission_check.has_extended_permission(
+                    XpermsKind::Ioctl,
+                    sid,
+                    sid,
+                    permission,
+                    0xabcd,
+                )
+            });
             assert_eq!(
                 result,
                 PermissionCheckResult {

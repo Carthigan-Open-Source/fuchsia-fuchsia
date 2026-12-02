@@ -717,21 +717,23 @@ mod tests {
         types.validate(&policy).unwrap();
         policy.types = types;
 
-        // Direct (single-hop) bounds.
-        assert!(policy.is_bounded_by(b_id, a_id));
-        assert!(policy.is_bounded_by(c_id, b_id));
+        crate::assert_no_alloc(|| {
+            // Direct (single-hop) bounds.
+            assert!(policy.is_bounded_by(b_id, a_id));
+            assert!(policy.is_bounded_by(c_id, b_id));
 
-        // Transitive (multi-hop) bounds: C -> B -> A.
-        assert!(policy.is_bounded_by(c_id, a_id));
+            // Transitive (multi-hop) bounds: C -> B -> A.
+            assert!(policy.is_bounded_by(c_id, a_id));
 
-        // Reflexive, reverse, and unrelated pairs are not bounded.
-        assert!(!policy.is_bounded_by(a_id, a_id));
-        assert!(!policy.is_bounded_by(b_id, b_id));
-        assert!(!policy.is_bounded_by(a_id, b_id));
-        assert!(!policy.is_bounded_by(a_id, c_id));
-        assert!(!policy.is_bounded_by(b_id, c_id));
-        assert!(!policy.is_bounded_by(c_id, d_id));
-        assert!(!policy.is_bounded_by(d_id, a_id));
+            // Reflexive, reverse, and unrelated pairs are not bounded.
+            assert!(!policy.is_bounded_by(a_id, a_id));
+            assert!(!policy.is_bounded_by(b_id, b_id));
+            assert!(!policy.is_bounded_by(a_id, b_id));
+            assert!(!policy.is_bounded_by(a_id, c_id));
+            assert!(!policy.is_bounded_by(b_id, c_id));
+            assert!(!policy.is_bounded_by(c_id, d_id));
+            assert!(!policy.is_bounded_by(d_id, a_id));
+        });
     }
 
     #[test]

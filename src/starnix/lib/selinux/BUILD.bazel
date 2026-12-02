@@ -152,6 +152,9 @@ rustc_library(
 
 rustc_test(
     name = "selinux_lib_test",
+    # Link `libstd` statically so the test-only `#[global_allocator]` guard
+    # intercepts allocations routed through `libstd`/`liballoc` helpers.
+    build_flags = ["//build/config/fuchsia:static_rust_standard_library"],
     crate = ":selinux",
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     target_compatible_with = ["@platforms//os:fuchsia"],

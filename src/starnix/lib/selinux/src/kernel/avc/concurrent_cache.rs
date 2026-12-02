@@ -831,13 +831,14 @@ mod tests {
     fn test_basic_insertion_query() {
         let cache = ZeroHashCache::new(0); // 1 bucket, 1 way cluster (4 ways total)
 
+        // First miss initializes thread-local `starnix_sync` lockdep tracking if enabled.
         let val = cache.get_or_insert(&1, || 100);
         assert_eq!(val, 100);
 
-        let val = cache.get_or_insert(&1, || 200); // Should be a hit
+        let val = crate::assert_no_alloc(|| cache.get_or_insert(&1, || 200)); // Should be a hit
         assert_eq!(val, 100); // Still 100
 
-        let val = cache.get_or_insert(&2, || 200);
+        let val = crate::assert_no_alloc(|| cache.get_or_insert(&2, || 200));
         assert_eq!(val, 200);
     }
 

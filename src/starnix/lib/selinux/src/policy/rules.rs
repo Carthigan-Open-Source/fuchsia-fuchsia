@@ -1534,37 +1534,43 @@ mod tests {
         let mut policy = Policy::parse_and_validate(&v34_bytes);
 
         let file_class = policy.classes().get_by_name(b"file").expect("file class");
-        let decision = policy.compute_xperms_access_decision(
-            crate::policy::XpermsKind::Ioctl,
-            &source,
-            &target,
-            file_class,
-            /* prefix = */ 0x12,
-        );
+        let decision = crate::assert_no_alloc(|| {
+            policy.compute_xperms_access_decision(
+                crate::policy::XpermsKind::Ioctl,
+                &source,
+                &target,
+                file_class,
+                /* prefix = */ 0x12,
+            )
+        });
         assert!(decision.allow.contains(0x00));
         assert!(!decision.allow.contains(0x01));
         assert!(decision.auditallow.contains(0x00));
         assert!(decision.auditdeny.contains(0x02));
 
         // The active conditional `allowxperm` on prefix 0x12 also restricts other ioctl prefixes.
-        let other_prefix = policy.compute_xperms_access_decision(
-            crate::policy::XpermsKind::Ioctl,
-            &source,
-            &target,
-            file_class,
-            /* prefix = */ 0x13,
-        );
+        let other_prefix = crate::assert_no_alloc(|| {
+            policy.compute_xperms_access_decision(
+                crate::policy::XpermsKind::Ioctl,
+                &source,
+                &target,
+                file_class,
+                /* prefix = */ 0x13,
+            )
+        });
         assert_eq!(other_prefix.allow, XpermsBitmap::NONE);
 
         policy.update_conditional_booleans([(b"test_cond_first".as_slice(), false)]);
         let file_class = policy.classes().get_by_name(b"file").expect("file class");
-        let decision = policy.compute_xperms_access_decision(
-            crate::policy::XpermsKind::Ioctl,
-            &source,
-            &target,
-            file_class,
-            /* prefix = */ 0x12,
-        );
+        let decision = crate::assert_no_alloc(|| {
+            policy.compute_xperms_access_decision(
+                crate::policy::XpermsKind::Ioctl,
+                &source,
+                &target,
+                file_class,
+                /* prefix = */ 0x12,
+            )
+        });
         assert!(!decision.allow.contains(0x00));
         assert!(decision.allow.contains(0x01));
         assert_eq!(decision.auditallow, XpermsBitmap::NONE);

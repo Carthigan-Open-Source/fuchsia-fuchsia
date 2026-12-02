@@ -220,7 +220,7 @@ impl Default for AccessVectorCache {
 mod tests {
     use super::*;
     use crate::policy::{AccessVector, XpermsBitmap};
-    use crate::{KernelClass, ProcessPermission};
+    use crate::{KernelClass, ProcessPermission, assert_no_alloc};
 
     use std::num::NonZeroU32;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -294,8 +294,13 @@ mod tests {
         assert_eq!(1, delegate.query_count());
         assert_eq!(
             AccessVector::ALL,
-            avc.compute_access_decision(&delegate, A_TEST_SID, A_TEST_SID, KernelClass::Process)
-                .allow
+            assert_no_alloc(|| avc.compute_access_decision(
+                &delegate,
+                A_TEST_SID,
+                A_TEST_SID,
+                KernelClass::Process
+            ))
+            .allow
         );
         assert_eq!(1, delegate.query_count());
         assert_eq!(false, avc.access_cache_is_full());
@@ -343,14 +348,14 @@ mod tests {
         // The second request for the same key is a cache hit.
         assert_eq!(
             XpermsBitmap::ALL,
-            avc.compute_xperms_access_decision(
+            assert_no_alloc(|| avc.compute_xperms_access_decision(
                 &delegate,
                 XpermsKind::Ioctl,
                 A_TEST_SID,
                 A_TEST_SID,
                 ProcessPermission::Fork.into(),
                 0x0,
-            )
+            ))
             .allow
         );
         assert_eq!(1, delegate.query_count());
@@ -377,14 +382,14 @@ mod tests {
         // The second request for the same key is a cache hit.
         assert_eq!(
             XpermsBitmap::ALL,
-            avc.compute_xperms_access_decision(
+            assert_no_alloc(|| avc.compute_xperms_access_decision(
                 &delegate,
                 XpermsKind::Nlmsg,
                 A_TEST_SID,
                 A_TEST_SID,
                 ProcessPermission::Fork.into(),
                 0x0,
-            )
+            ))
             .allow
         );
         assert_eq!(1, delegate.query_count());

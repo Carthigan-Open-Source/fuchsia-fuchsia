@@ -363,7 +363,7 @@ impl PerThreadCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FilePermission;
+    use crate::{FilePermission, assert_no_alloc};
 
     #[test]
     fn test_lru_state() {
@@ -406,28 +406,32 @@ mod tests {
 
         // First lookup: miss, calls compute.
         let mut compute_called = false;
-        let result = cache.lookup_fd_use(PolicySeqNo::INITIAL, sid1, sid2, || {
-            compute_called = true;
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None,
-            }
+        let result = assert_no_alloc(|| {
+            cache.lookup_fd_use(PolicySeqNo::INITIAL, sid1, sid2, || {
+                compute_called = true;
+                PermissionCheckResult {
+                    granted: true,
+                    audit: AccessVector::NONE,
+                    permissive: false,
+                    todo_bug: None,
+                }
+            })
         });
         assert!(compute_called);
         assert!(result.granted);
 
         // Second lookup: hit, does not call compute.
         compute_called = false;
-        let result2 = cache.lookup_fd_use(PolicySeqNo::INITIAL, sid1, sid2, || {
-            compute_called = true;
-            PermissionCheckResult {
-                granted: false,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None,
-            }
+        let result2 = assert_no_alloc(|| {
+            cache.lookup_fd_use(PolicySeqNo::INITIAL, sid1, sid2, || {
+                compute_called = true;
+                PermissionCheckResult {
+                    granted: false,
+                    audit: AccessVector::NONE,
+                    permissive: false,
+                    todo_bug: None,
+                }
+            })
         });
         assert!(!compute_called);
         assert!(result2.granted);
@@ -470,27 +474,31 @@ mod tests {
         let class = KernelClass::File;
 
         let mut compute_called = false;
-        let result = cache.lookup_access_decision(PolicySeqNo::INITIAL, sid1, sid2, class, || {
-            compute_called = true;
-            KernelAccessDecision {
-                allow: AccessVector::from(1),
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: None,
-            }
+        let result = assert_no_alloc(|| {
+            cache.lookup_access_decision(PolicySeqNo::INITIAL, sid1, sid2, class, || {
+                compute_called = true;
+                KernelAccessDecision {
+                    allow: AccessVector::from(1),
+                    audit: AccessVector::NONE,
+                    flags: 0,
+                    todo_bug: None,
+                }
+            })
         });
         assert!(compute_called);
         assert_eq!(result.allow, AccessVector::from(1));
 
         compute_called = false;
-        let result2 = cache.lookup_access_decision(PolicySeqNo::INITIAL, sid1, sid2, class, || {
-            compute_called = true;
-            KernelAccessDecision {
-                allow: AccessVector::NONE,
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: None,
-            }
+        let result2 = assert_no_alloc(|| {
+            cache.lookup_access_decision(PolicySeqNo::INITIAL, sid1, sid2, class, || {
+                compute_called = true;
+                KernelAccessDecision {
+                    allow: AccessVector::NONE,
+                    audit: AccessVector::NONE,
+                    flags: 0,
+                    todo_bug: None,
+                }
+            })
         });
         assert!(!compute_called);
         assert_eq!(result2.allow, AccessVector::from(1));
@@ -562,44 +570,48 @@ mod tests {
         let permission: KernelPermission = FilePermission::Ioctl.into();
 
         let mut compute_called = false;
-        let result = cache.check_xperm(
-            PolicySeqNo::INITIAL,
-            XpermsKind::Ioctl,
-            sid1,
-            sid2,
-            permission.clone(),
-            1,
-            || {
-                compute_called = true;
-                PermissionCheckResult {
-                    granted: true,
-                    audit: AccessVector::NONE,
-                    permissive: false,
-                    todo_bug: None,
-                }
-            },
-        );
+        let result = assert_no_alloc(|| {
+            cache.check_xperm(
+                PolicySeqNo::INITIAL,
+                XpermsKind::Ioctl,
+                sid1,
+                sid2,
+                permission.clone(),
+                1,
+                || {
+                    compute_called = true;
+                    PermissionCheckResult {
+                        granted: true,
+                        audit: AccessVector::NONE,
+                        permissive: false,
+                        todo_bug: None,
+                    }
+                },
+            )
+        });
         assert!(compute_called);
         assert!(result.granted);
 
         compute_called = false;
-        let result2 = cache.check_xperm(
-            PolicySeqNo::INITIAL,
-            XpermsKind::Ioctl,
-            sid1,
-            sid2,
-            permission,
-            1,
-            || {
-                compute_called = true;
-                PermissionCheckResult {
-                    granted: false,
-                    audit: AccessVector::NONE,
-                    permissive: false,
-                    todo_bug: None,
-                }
-            },
-        );
+        let result2 = assert_no_alloc(|| {
+            cache.check_xperm(
+                PolicySeqNo::INITIAL,
+                XpermsKind::Ioctl,
+                sid1,
+                sid2,
+                permission,
+                1,
+                || {
+                    compute_called = true;
+                    PermissionCheckResult {
+                        granted: false,
+                        audit: AccessVector::NONE,
+                        permissive: false,
+                        todo_bug: None,
+                    }
+                },
+            )
+        });
         assert!(!compute_called);
         assert!(result2.granted);
     }

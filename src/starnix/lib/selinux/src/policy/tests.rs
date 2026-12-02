@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::kernel::PolicyIndex;
-use crate::{FileClass, InitialSid};
+use crate::{FileClass, InitialSid, assert_no_alloc};
 use anyhow::Context as _;
 use serde::Deserialize;
 
@@ -34,7 +34,8 @@ fn is_explicitly_allowed(
     let permission_id =
         policy.find_permission_id_by_name(class, permission).expect("permission not found");
     let permission_bit = AccessVector::from(permission_id);
-    let access_decision = policy.compute_explicitly_allowed(source_type, target_type, class);
+    let access_decision =
+        assert_no_alloc(|| policy.compute_explicitly_allowed(source_type, target_type, class));
     permission_bit == access_decision.allow & permission_bit
 }
 
@@ -219,7 +220,8 @@ fn compute_explicitly_allowed_multiple_attributes() {
 
     let classes = policy.classes();
     let class = classes.get_by_name(b"class0").expect("class not found");
-    let raw_access_vector = policy.compute_explicitly_allowed(a_t, a_t, class).allow.value();
+    let raw_access_vector =
+        assert_no_alloc(|| policy.compute_explicitly_allowed(a_t, a_t, class)).allow.value();
 
     // Two separate attributes are each allowed one permission on `[attr] self:class0`. Both
     // attributes are associated with "a_t". No other `allow` statements appear in the policy
@@ -240,8 +242,9 @@ fn compute_access_decision_with_constraints() {
         .expect("create source security context");
 
     let target_context_satisfied: SecurityContext = source_context.clone();
-    let decision_satisfied =
-        policy.compute_access_decision(&source_context, &target_context_satisfied, file_class);
+    let decision_satisfied = assert_no_alloc(|| {
+        policy.compute_access_decision(&source_context, &target_context_satisfied, file_class)
+    });
     // The class `file` has 4 permissions, 3 of which are explicitly
     // allowed for this target context. All of those permissions satisfy all
     // matching constraints.
@@ -250,8 +253,9 @@ fn compute_access_decision_with_constraints() {
     let target_context_unsatisfied: SecurityContext = policy
         .parse_security_context(b"user1:object_r:type0:s0:c0-s0:c0".into())
         .expect("create target security context failing some constraints");
-    let decision_unsatisfied =
-        policy.compute_access_decision(&source_context, &target_context_unsatisfied, file_class);
+    let decision_unsatisfied = assert_no_alloc(|| {
+        policy.compute_access_decision(&source_context, &target_context_unsatisfied, file_class)
+    });
     // Two of the explicitly-allowed permissions fail to satisfy a matching
     // constraint. Only 1 is allowed in the final access decision.
     assert_eq!(decision_unsatisfied.allow, AccessVector::from(4));
@@ -285,13 +289,15 @@ fn compute_ioctl_access_decision_explicitly_allowed() {
     // dontauditxperm type0 self:file ioctl { 0xabcd };
     // dontauditxperm type0 self:file ioctl { 0xabef };
     // dontauditxperm type0 self:file ioctl { 0x1000 - 0x10ff };
-    let decision_single = policy.compute_xperms_access_decision(
-        XpermsKind::Ioctl,
-        &source_context,
-        &target_context_matched,
-        file_class,
-        0xab,
-    );
+    let decision_single = assert_no_alloc(|| {
+        policy.compute_xperms_access_decision(
+            XpermsKind::Ioctl,
+            &source_context,
+            &target_context_matched,
+            file_class,
+            0xab,
+        )
+    });
 
     let mut expected_auditdeny =
         xperms_bitmap_from_elements((0x0..=0xff).collect::<Vec<_>>().as_slice());
@@ -304,13 +310,15 @@ fn compute_ioctl_access_decision_explicitly_allowed() {
     };
     assert_eq!(decision_single, expected_decision_single);
 
-    let decision_range = policy.compute_xperms_access_decision(
-        XpermsKind::Ioctl,
-        &source_context,
-        &target_context_matched,
-        file_class,
-        0x10,
-    );
+    let decision_range = assert_no_alloc(|| {
+        policy.compute_xperms_access_decision(
+            XpermsKind::Ioctl,
+            &source_context,
+            &target_context_matched,
+            file_class,
+            0x10,
+        )
+    });
     let expected_decision_range = XpermsAccessDecision {
         allow: XpermsBitmap::ALL,
         auditallow: XpermsBitmap::ALL,
@@ -840,13 +848,15 @@ fn compute_nlmsg_access_decision_explicitly_allowed() {
     // dontauditxperm type0 self:netlink_route_socket nlmsg { 0xabcd };
     // dontauditxperm type0 self:netlink_route_socket nlmsg { 0xabef };
     // dontauditxperm type0 self:netlink_route_socket nlmsg { 0x1000 - 0x10ff };
-    let decision_single = policy.compute_xperms_access_decision(
-        XpermsKind::Nlmsg,
-        &source_context,
-        &target_context_matched,
-        netlink_class,
-        0xab,
-    );
+    let decision_single = assert_no_alloc(|| {
+        policy.compute_xperms_access_decision(
+            XpermsKind::Nlmsg,
+            &source_context,
+            &target_context_matched,
+            netlink_class,
+            0xab,
+        )
+    });
 
     let mut expected_auditdeny =
         xperms_bitmap_from_elements((0x0..=0xff).collect::<Vec<_>>().as_slice());
@@ -859,13 +869,15 @@ fn compute_nlmsg_access_decision_explicitly_allowed() {
     };
     assert_eq!(decision_single, expected_decision_single);
 
-    let decision_range = policy.compute_xperms_access_decision(
-        XpermsKind::Nlmsg,
-        &source_context,
-        &target_context_matched,
-        netlink_class,
-        0x10,
-    );
+    let decision_range = assert_no_alloc(|| {
+        policy.compute_xperms_access_decision(
+            XpermsKind::Nlmsg,
+            &source_context,
+            &target_context_matched,
+            netlink_class,
+            0x10,
+        )
+    });
     let expected_decision_range = XpermsAccessDecision {
         allow: XpermsBitmap::ALL,
         auditallow: XpermsBitmap::ALL,
@@ -1337,9 +1349,14 @@ fn policy_genfscon_wildcard() {
     // Confirm a compiled root rule (suffixed with trailing `*` by `checkpolicy` when
     // `genfs_seclabel_wildcard` is set) matches both `/` and unmatched descendant paths.
     for path in ["/", "/unmatched"] {
-        let context = policy
-            .genfscon_label_for_fs_and_path("fs_wc".into(), path.into(), /* class_id = */ None)
-            .unwrap();
+        let context = assert_no_alloc(|| {
+            policy.genfscon_label_for_fs_and_path(
+                "fs_wc".into(),
+                path.into(),
+                /* class_id = */ None,
+            )
+        })
+        .unwrap();
         assert_eq!(
             policy.serialize_security_context(context),
             b"system_u:object_r:fs_wc_root_t:s0",
@@ -1355,24 +1372,26 @@ fn policy_genfscon_wildcard() {
     ]);
 
     let index = PolicyIndex::new(policy).expect("build policy index");
-    let dir_ctx = index
-        .genfscon_label_for_fs_and_path(
+    let dir_ctx = assert_no_alloc(|| {
+        index.genfscon_label_for_fs_and_path(
             "fs_wc".into(),
             "/typed/mynode".into(),
             Some(FileClass::Dir.into()),
         )
-        .unwrap();
+    })
+    .unwrap();
     assert_eq!(
         index.serialize_security_context(dir_ctx),
         b"system_u:object_r:fs_wc_typed_dir_t:s0"
     );
-    let file_ctx = index
-        .genfscon_label_for_fs_and_path(
+    let file_ctx = assert_no_alloc(|| {
+        index.genfscon_label_for_fs_and_path(
             "fs_wc".into(),
             "/typed/mynode/leaf".into(),
             Some(FileClass::File.into()),
         )
-        .unwrap();
+    })
+    .unwrap();
     assert_eq!(
         index.serialize_security_context(file_ctx),
         b"system_u:object_r:fs_wc_typed_file_t:s0"
