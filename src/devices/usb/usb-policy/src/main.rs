@@ -21,12 +21,12 @@ use fidl_fuchsia_time_alarms as ftalarms;
 use fidl_fuchsia_usb_policy as usb_policy;
 use fuchsia_component::client::Service;
 
-use fidl::endpoints::Proxy as _;
+use fidl::endpoints::{ControlHandle as _, Proxy as _, RequestStream as _};
 use fidl_fuchsia_hardware_usb_policy::DeviceState;
 use fuchsia_async::TimeoutExt as _;
 
 use futures::channel::mpsc as fmpsc;
-use futures::future::{Fuse, FusedFuture as _};
+use futures::future::{Fuse, FusedFuture};
 use futures::{FutureExt, StreamExt};
 
 use log::{info, warn};
@@ -751,11 +751,35 @@ async fn wait_for_state_change(
     }
 }
 
+/// Awaits `fut` until it completes or `on_closed` resolves (the FIDL peer closes).
+///
+/// Returns `None` if `on_closed` has already resolved or resolves before `fut` completes, so
+/// parked hanging-get server tasks exit promptly instead of waiting for the next controller event.
+async fn await_or_closed<F, C>(fut: F, mut on_closed: &mut C) -> Option<F::Output>
+where
+    F: Future,
+    C: FusedFuture + Unpin,
+{
+    if on_closed.is_terminated() {
+        return None;
+    }
+    futures::select_biased! {
+        _ = on_closed => None,
+        res = fut.fuse() => Some(res),
+    }
+}
+
 async fn run_provider_server(
     mut stream: usb_policy::PolicyProviderRequestStream,
     shared_state: Arc<UsbPolicySharedState>,
 ) {
-    let (mut current_state, mut rx) = shared_state.subscribe_to_controller().await;
+    let control_handle = stream.control_handle();
+    let mut on_closed = std::pin::pin!(control_handle.on_closed().fuse());
+    let Some((mut current_state, mut rx)) =
+        await_or_closed(shared_state.subscribe_to_controller(), &mut on_closed).await
+    else {
+        return;
+    };
     // We haven't sent anything to the client yet, so the first WatchDeviceState
     // should get `current_state`.
     let mut is_first_call = true;
@@ -765,8 +789,14 @@ async fn run_provider_server(
             Ok(request) => match request {
                 usb_policy::PolicyProviderRequest::WatchDeviceState { responder } => {
                     if !is_first_call {
-                        let (new_state, new_rx) =
-                            wait_for_state_change(current_state, rx, &shared_state).await;
+                        let Some((new_state, new_rx)) = await_or_closed(
+                            wait_for_state_change(current_state, rx, &shared_state),
+                            &mut on_closed,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
                         current_state = new_state;
                         rx = new_rx;
                     }
@@ -3633,6 +3663,196 @@ mod tests {
         ));
         assert!(!imm_err_outcome.deferred);
         assert!(imm_err_outcome.result.is_err());
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_await_or_closed_prefers_closed_and_handles_terminated() -> Result<(), anyhow::Error> {
+        let mut exec = fasync::TestExecutor::new();
+        let mut on_closed = futures::future::ready(()).fuse();
+        assert_eq!(
+            run_stalled_ready(
+                &mut exec,
+                await_or_closed(futures::future::ready(42), &mut on_closed)
+            )?,
+            None
+        );
+        assert!(on_closed.is_terminated());
+        assert_eq!(
+            run_stalled_ready(
+                &mut exec,
+                await_or_closed(futures::future::ready(42), &mut on_closed)
+            )?,
+            None
+        );
+        assert_eq!(
+            run_stalled_ready(
+                &mut exec,
+                await_or_closed(futures::future::pending::<()>(), &mut on_closed),
+            )?,
+            None
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_provider_server_exits_on_peer_closed_while_subscribing() {
+        let mut exec = fasync::TestExecutor::new();
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        let (provider_proxy, stream) =
+            create_proxy_and_stream::<usb_policy::PolicyProviderMarker>();
+        let mut server_task =
+            fasync::Task::spawn(run_provider_server(stream, shared_state.clone()));
+
+        assert!(exec.run_until_stalled(&mut server_task).is_pending());
+        assert_eq!(shared_state.waiter_count(), 1);
+
+        drop(provider_proxy);
+        assert!(
+            exec.run_until_stalled(&mut server_task).is_ready(),
+            "run_provider_server stayed parked after client PEER_CLOSED during initial subscribe"
+        );
+    }
+
+    struct ActiveProviderTestHarness {
+        shared_state: Arc<UsbPolicySharedState>,
+        controller_state: Arc<controller::ControllerState>,
+        // Kept alive so the fake controller channel does not report PEER_CLOSED.
+        _controller_stream: fpolicy::ControllerRequestStream,
+        provider_proxy: usb_policy::PolicyProviderProxy,
+        server_task: fasync::Task<()>,
+    }
+
+    impl ActiveProviderTestHarness {
+        fn start(
+            exec: &mut fasync::TestExecutor,
+            initial_state: DeviceState,
+            address: u8,
+        ) -> Result<Self, anyhow::Error> {
+            let shared_state = Arc::new(UsbPolicySharedState::new());
+            let (controller_proxy, controller_stream) =
+                create_proxy_and_stream::<fpolicy::ControllerMarker>();
+            let controller_state = Arc::new(controller::ControllerState::new(
+                controller_proxy,
+                initial_state,
+                address,
+                fuchsia_inspect::Inspector::default().root().create_child("test"),
+            ));
+            shared_state.set_controller(controller_state.clone());
+
+            let (provider_proxy, stream) =
+                create_proxy_and_stream::<usb_policy::PolicyProviderMarker>();
+            let mut server_task =
+                fasync::Task::spawn(run_provider_server(stream, shared_state.clone()));
+
+            let initial_watch = provider_proxy.watch_device_state();
+            assert!(exec.run_until_stalled(&mut server_task).is_pending());
+            let initial_update = run_stalled_ready(exec, initial_watch)??
+                .map_err(|e| format_err!("watch failed: {e:?}"))?;
+            assert_eq!(initial_update.state, Some(initial_state));
+            assert_eq!(initial_update.address, Some(address));
+
+            Ok(Self {
+                shared_state,
+                controller_state,
+                _controller_stream: controller_stream,
+                provider_proxy,
+                server_task,
+            })
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_provider_server_exits_on_peer_closed_while_waiting_for_state_change()
+    -> Result<(), anyhow::Error> {
+        let mut exec = fasync::TestExecutor::new();
+        let mut harness = ActiveProviderTestHarness::start(&mut exec, DeviceState::Configured, 5)?;
+
+        let mut second_watch = harness.provider_proxy.watch_device_state();
+        assert!(exec.run_until_stalled(&mut second_watch).is_pending());
+        assert!(exec.run_until_stalled(&mut harness.server_task).is_pending());
+        assert_eq!(harness.controller_state.watcher_count(), 1);
+
+        drop(second_watch);
+        drop(harness.provider_proxy);
+        assert!(
+            exec.run_until_stalled(&mut harness.server_task).is_ready(),
+            "run_provider_server stayed parked after client PEER_CLOSED in rx.next()"
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_provider_server_exits_on_peer_closed_after_completed_watch_cycle()
+    -> Result<(), anyhow::Error> {
+        let mut exec = fasync::TestExecutor::new();
+        let mut harness = ActiveProviderTestHarness::start(&mut exec, DeviceState::Configured, 5)?;
+
+        let mut second_watch = harness.provider_proxy.watch_device_state();
+        assert!(exec.run_until_stalled(&mut second_watch).is_pending());
+        assert!(exec.run_until_stalled(&mut harness.server_task).is_pending());
+
+        // Clearing a Configured controller closes it and delivers a NotAttached update through
+        // `await_or_closed`, completing one watch cycle while keeping `on_closed` alive.
+        harness.shared_state.clear_controller_if_current(&harness.controller_state);
+        drop(harness.controller_state);
+        assert!(exec.run_until_stalled(&mut harness.server_task).is_pending());
+        let second_update = run_stalled_ready(&mut exec, second_watch)??
+            .map_err(|e| format_err!("watch failed: {e:?}"))?;
+        assert_eq!(second_update.state, Some(DeviceState::NotAttached));
+        assert_eq!(second_update.address, Some(0));
+
+        // Install a replacement controller in NotAttached so the next watch subscribes and parks
+        // in `rx.next()`, exercising `await_or_closed` on a subsequent active watch cycle.
+        let (controller_proxy_2, _controller_stream_2) =
+            create_proxy_and_stream::<fpolicy::ControllerMarker>();
+        let controller_state_2 = Arc::new(controller::ControllerState::new(
+            controller_proxy_2,
+            DeviceState::NotAttached,
+            0,
+            fuchsia_inspect::Inspector::default().root().create_child("test"),
+        ));
+        harness.shared_state.set_controller(controller_state_2.clone());
+
+        let mut third_watch = harness.provider_proxy.watch_device_state();
+        assert!(exec.run_until_stalled(&mut harness.server_task).is_pending());
+        assert!(exec.run_until_stalled(&mut third_watch).is_pending());
+        assert_eq!(controller_state_2.watcher_count(), 1);
+
+        drop(third_watch);
+        drop(harness.provider_proxy);
+        assert!(
+            exec.run_until_stalled(&mut harness.server_task).is_ready(),
+            "run_provider_server stayed parked after client PEER_CLOSED on subsequent watch cycle"
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_provider_server_exits_on_peer_closed_while_waiting_for_replacement_controller()
+    -> Result<(), anyhow::Error> {
+        let mut exec = fasync::TestExecutor::new();
+        let mut harness = ActiveProviderTestHarness::start(&mut exec, DeviceState::NotAttached, 0)?;
+
+        let mut second_watch = harness.provider_proxy.watch_device_state();
+        assert!(exec.run_until_stalled(&mut second_watch).is_pending());
+        assert!(exec.run_until_stalled(&mut harness.server_task).is_pending());
+        assert_eq!(harness.shared_state.waiter_count(), 0);
+
+        // Clear the NotAttached controller so `rx.next()` yields `None` and `wait_for_state_change`
+        // enters `subscribe_to_controller()` waiting for a replacement controller.
+        harness.shared_state.clear_controller_if_current(&harness.controller_state);
+        drop(harness.controller_state);
+        assert!(exec.run_until_stalled(&mut harness.server_task).is_pending());
+        assert!(exec.run_until_stalled(&mut second_watch).is_pending());
+        assert_eq!(harness.shared_state.waiter_count(), 1);
+
+        drop(second_watch);
+        drop(harness.provider_proxy);
+        assert!(
+            exec.run_until_stalled(&mut harness.server_task).is_ready(),
+            "run_provider_server stayed parked after client PEER_CLOSED during replacement wait"
+        );
         Ok(())
     }
 }
