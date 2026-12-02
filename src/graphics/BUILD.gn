@@ -22,24 +22,13 @@ group("tests") {
     "magma:tests",
     "tests",
   ]
-
-  # Kept separate from `:bazel_tests` because `goldfish_benchmark` fails under
-  # KASan.
-  if (select_variant + [ "kasan" ] - [ "kasan" ] == select_variant) {
-    deps += [ ":non_kasan_bazel_tests" ]
-  }
 }
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/graphics/..." ]
-  exclude_tests = [
-    # Run by :non_kasan_bazel_tests, which KASan builds skip.
-    "//src/graphics/tests/...",
-  ]
-}
 
-if (select_variant + [ "kasan" ] - [ "kasan" ] == select_variant) {
-  bazel_test_suite("non_kasan_bazel_tests") {
-    tests = [ "//src/graphics/tests/goldfish_benchmark/..." ]
+  # goldfish_benchmark fails under KASan.
+  if (select_variant + [ "kasan" ] - [ "kasan" ] != select_variant) {
+    exclude_tests = [ "//src/graphics/tests/goldfish_benchmark/..." ]
   }
 }
