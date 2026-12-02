@@ -3085,6 +3085,85 @@ bind_library(
 	}
 }
 
+func TestDmlConstantsLibraryConversion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		bazel  string
+		wantGN string
+	}{
+		{
+			name: "basic dml_constants_library",
+			bazel: `load("//build/bazel/rules/drivers:dml_constants_library.bzl", "dml_constants_library")
+
+dml_constants_library(
+    name = "pci_constants",
+    src = "pci.constants.dml",
+    visibility = ["//:__subpackages__"],
+)
+`,
+			wantGN: `dml_constants_library("pci_constants") {
+	source = "pci.constants.dml"
+	visibility = [
+		"//*",
+	]
+}`,
+		},
+		{
+			name: "dml_constants_library with all options and omitted includes",
+			bazel: `load("//build/bazel/rules/drivers:dml_constants_library.bzl", "dml_constants_library")
+
+dml_constants_library(
+    name = "foo",
+    testonly = True,
+    src = ":meta/foo.constants.dml",
+    crate_name = "my_crate",
+    header_path = "dml/custom.h",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+    namespace = "my_ns",
+    visibility = ["//src/devices:__subpackages__"],
+)
+`,
+			wantGN: `dml_constants_library("foo") {
+	testonly = true
+	source = "meta/foo.constants.dml"
+	crate_name = "my_crate"
+	header_path = "dml/custom.h"
+	namespace = "my_ns"
+	visibility = [
+		":*",
+		"//src/devices/*",
+	]
+}`,
+		},
+		{
+			name: "dml_constants_library with cross-package src and empty namespace",
+			bazel: `load("//build/bazel/rules/drivers:dml_constants_library.bzl", "dml_constants_library")
+
+dml_constants_library(
+    name = "shared_pci",
+    src = "//sdk/lib/driver/dml:pci.constants.dml",
+    namespace = "",
+)
+`,
+			wantGN: `dml_constants_library("shared_pci") {
+	source = "//sdk/lib/driver/dml/pci.constants.dml"
+	namespace = ""
+}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := toSyntaxFile(t, tc.bazel)
+			gotGN, err := bazelToGN(f)
+			if err != nil {
+				t.Fatalf("Unexpected failure converting Bazel build targets: %v", err)
+			}
+			if diff := cmp.Diff(gotGN, tc.wantGN); diff != "" {
+				t.Errorf("Diff found after GN conversion (-got +want):\n%s\nBazel source:\n%s", diff, tc.bazel)
+			}
+		})
+	}
+}
+
 func TestFostrFidlConversion(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

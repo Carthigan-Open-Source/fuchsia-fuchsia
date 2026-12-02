@@ -450,6 +450,10 @@ Fuchsia driver and bind rules (from `//build/bazel/rules/bind:*` and
     `fuchsia_structured_config_rust_lib()`. `dml_parser_cc_library()`
     and `dml_parser_rust_library()` sync to `fuchsia_driver_dml_cpp_parser()`
     and `fuchsia_driver_dml_rust_parser()`, mapping `dml` to `dml_label`.
+*   `dml_constants_library()` syncs to `dml_constants_library()`, mapping `src`
+    to `source`, omitting Bazel-only `includes` (GN discovers transitive `.dml`
+    includes via depfiles), and passing `header_path`, `namespace`, and
+    `crate_name` through.
 
 #### Devicetree rules
 

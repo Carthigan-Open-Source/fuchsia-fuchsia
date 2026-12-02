@@ -138,6 +138,7 @@ var bazelRuleToGNTemplate = map[string]string{
 	"deprecated_do_not_use_legacy_dfv1_cc_driver":        "fuchsia_cc_driver",
 	"deprecated_do_not_use_legacy_dfv1_driver_component": "fuchsia_driver_component",
 	"cc_driver":               "fuchsia_cc_driver",
+	"dml_constants_library":   "dml_constants_library",
 	"dml_outputs":             "fuchsia_driver_dml",
 	"dml_parsed":              "dml_parsed",
 	"dml_parser_cc_library":   "fuchsia_driver_dml_cpp_parser",
@@ -375,6 +376,10 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// `board_dml_outputs()` lists extra `.cml` shards in `includes` for the
 	// Bazel action sandbox; GN discovers includes via depfiles instead.
 	"board_dml_outputs": {"includes": true},
+	// `dml_constants_library()` lists transitively included `.dml` shards in
+	// `includes` for the Bazel action sandbox; GN discovers transitive `.dml`
+	// includes via depfiles instead.
+	"dml_constants_library": {"includes": true},
 	// AIDL GN templates automatically read `<base>/.hash` when `version` is
 	// defined and do not accept `hash_files`, whereas Bazel requires explicit
 	// input file declarations.
@@ -765,6 +770,10 @@ var driverComponentAttrMap = map[string]string{
 	"dml": "dml_label",
 }
 
+var dmlConstantsLibraryAttrMap = map[string]string{
+	"src": "source",
+}
+
 var dmlParserAttrMap = map[string]string{
 	"dml": "dml_label",
 }
@@ -867,6 +876,7 @@ var attrMapsByRules = map[string]map[string]string{
 
 	// Drivers
 	"bind_library":            bindLibraryAttrMap,
+	"dml_constants_library":   dmlConstantsLibraryAttrMap,
 	"driver_bind_bytecode":    driverBindBytecodeAttrMap,
 	"dml_parsed":              dmlParsedAttrMap,
 	"dml_parser_cc_library":   mustMergeMaps(fxCcLibAttrMap, dmlParserAttrMap),
