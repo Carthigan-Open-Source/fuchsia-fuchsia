@@ -199,6 +199,43 @@ _dylib_boundary_clippy_forwarding_test = analysistest.make(
     },
 )
 
+def _dylib_cargo_pkg_name_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+
+    rustc_actions = [a for a in target.actions if a.mnemonic == "Rustc"]
+    asserts.equals(env, 1, len(rustc_actions), "Expected 1 Rustc action.")
+    if rustc_actions:
+        action_env = rustc_actions[0].env
+        asserts.equals(
+            env,
+            ctx.attr.expected_pkg_name,
+            action_env.get("CARGO_PKG_NAME"),
+            "Expected CARGO_PKG_NAME={}, got {}.".format(
+                ctx.attr.expected_pkg_name,
+                action_env.get("CARGO_PKG_NAME"),
+            ),
+        )
+        for key, value in ctx.attr.expected_extra_env.items():
+            asserts.equals(
+                env,
+                value,
+                action_env.get(key),
+                "Expected {}={}, got {}.".format(key, value, action_env.get(key)),
+            )
+
+    if env.failures:
+        fail("\n".join(env.failures))
+    return analysistest.end(env)
+
+_dylib_cargo_pkg_name_test = analysistest.make(
+    _dylib_cargo_pkg_name_test_impl,
+    attrs = {
+        "expected_extra_env": attr.string_dict(default = {}),
+        "expected_pkg_name": attr.string(mandatory = True),
+    },
+)
+
 def dylib_link_boundary_test_suite(name):
     """Defines fixtures and analysis tests for rustc_dylib link-boundary behavior.
 
@@ -287,6 +324,80 @@ def dylib_link_boundary_test_suite(name):
         target_under_test = ":dylib_disabled",
     )
 
+    rustc_dylib(
+        name = "boundary_dylib_custom_pkg_name",
+        srcs = ["lib.rs"],
+        edition = "2024",
+        rustc_env = {"CARGO_PKG_NAME": "custom_dylib_pkg"},
+        rustc_flags = ["-Aunused-crate-dependencies"],
+        visibility = ["//visibility:private"],
+    )
+
+    rustc_dylib(
+        name = "boundary_dylib_select_override_pkg_name",
+        srcs = ["lib.rs"],
+        edition = "2024",
+        rustc_env = select({
+            "@platforms//os:fuchsia": {
+                "CARGO_PKG_NAME": "selected_dylib_pkg_fuchsia",
+                "EXTRA_SELECT_ENV": "override_fuchsia",
+            },
+            "//conditions:default": {
+                "CARGO_PKG_NAME": "selected_dylib_pkg",
+                "EXTRA_SELECT_ENV": "override",
+            },
+        }),
+        rustc_flags = ["-Aunused-crate-dependencies"],
+        visibility = ["//visibility:private"],
+    )
+
+    rustc_dylib(
+        name = "boundary_dylib_select_default_pkg_name",
+        srcs = ["lib.rs"],
+        edition = "2024",
+        rustc_env = select({
+            "@platforms//os:fuchsia": {"EXTRA_SELECT_ENV": "preserved_fuchsia"},
+            "//conditions:default": {"EXTRA_SELECT_ENV": "preserved"},
+        }),
+        rustc_flags = ["-Aunused-crate-dependencies"],
+        visibility = ["//visibility:private"],
+    )
+
+    _dylib_cargo_pkg_name_test(
+        name = "dylib_default_cargo_pkg_name_test",
+        expected_pkg_name = "boundary_dylib",
+        target_under_test = ":boundary_dylib.dylib",
+    )
+
+    _dylib_cargo_pkg_name_test(
+        name = "dylib_override_cargo_pkg_name_test",
+        expected_pkg_name = "custom_dylib_pkg",
+        target_under_test = ":boundary_dylib_custom_pkg_name.dylib",
+    )
+
+    _dylib_cargo_pkg_name_test(
+        name = "dylib_select_override_cargo_pkg_name_test",
+        expected_extra_env = select({
+            "@platforms//os:fuchsia": {"EXTRA_SELECT_ENV": "override_fuchsia"},
+            "//conditions:default": {"EXTRA_SELECT_ENV": "override"},
+        }),
+        expected_pkg_name = select({
+            "@platforms//os:fuchsia": "selected_dylib_pkg_fuchsia",
+            "//conditions:default": "selected_dylib_pkg",
+        }),
+        target_under_test = ":boundary_dylib_select_override_pkg_name.dylib",
+    )
+
+    _dylib_cargo_pkg_name_test(
+        name = "dylib_select_default_cargo_pkg_name_test",
+        expected_extra_env = select({
+            "@platforms//os:fuchsia": {"EXTRA_SELECT_ENV": "preserved_fuchsia"},
+            "//conditions:default": {"EXTRA_SELECT_ENV": "preserved"},
+        }),
+        expected_pkg_name = "boundary_dylib_select_default_pkg_name",
+        target_under_test = ":boundary_dylib_select_default_pkg_name.dylib",
+    )
+
     native.test_suite(
         name = name,
         visibility = ["//visibility:private"],
@@ -294,6 +405,10 @@ def dylib_link_boundary_test_suite(name):
             ":dylib_boundary_clippy_disabled_test",
             ":dylib_boundary_clippy_enabled_test",
             ":dylib_boundary_providers_test",
+            ":dylib_default_cargo_pkg_name_test",
             ":dylib_dependent_binary_link_args_test",
+            ":dylib_override_cargo_pkg_name_test",
+            ":dylib_select_default_cargo_pkg_name_test",
+            ":dylib_select_override_cargo_pkg_name_test",
         ],
     )

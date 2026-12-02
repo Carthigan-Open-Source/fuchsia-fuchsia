@@ -145,6 +145,13 @@ def _rustc_dylib_impl(
     dylib_name = "{}.dylib".format(name)
     if not library_kwargs.get("crate_name"):
         library_kwargs["crate_name"] = name.replace("-", "_")
+
+    # Preserve `CARGO_PKG_NAME` as the public target `name` rather than
+    # `<name>.dylib`, while still allowing callers to override it.
+    existing_rustc_env = library_kwargs.get("rustc_env")
+    library_kwargs["rustc_env"] = (
+        {"CARGO_PKG_NAME": name} if existing_rustc_env == None else {"CARGO_PKG_NAME": name} | existing_rustc_env
+    )
     rust_dylib_library(
         name = dylib_name,
         lint_config = lint_config,
