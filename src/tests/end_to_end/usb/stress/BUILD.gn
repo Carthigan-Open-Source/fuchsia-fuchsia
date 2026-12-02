@@ -449,6 +449,7 @@ if (is_host) {
     }
     environments = [ iris_env ]
     timeout_secs = 1200
+    honeydew_config = _honeydew_config
   }
 
   python_mobly_test("adbd_restart_stress_test") {
@@ -463,6 +464,7 @@ if (is_host) {
     }
     environments = [ iris_env ]
     timeout_secs = 700
+    honeydew_config = _honeydew_config
   }
 
   template("_usb_soak_test") {

@@ -13,6 +13,19 @@ _honeydew_config = {
   }
 }
 
+_zero_function_honeydew_config = {
+  affordances = {
+    tracing = {
+      implementation = "ffx"
+    }
+  }
+  transports = {
+    adb = {
+      attempts = 1
+    }
+  }
+}
+
 python_perf_test("adb_throughput_test") {
   main_source = "test_adb_throughput.py"
   honeydew_config = _honeydew_config
@@ -63,7 +76,7 @@ python_perf_test("adb_throughput_large_test") {
 
 _zero_function_throughput_common = {
   main_source = "test_zero_function_throughput.py"
-  honeydew_config = _honeydew_config
+  honeydew_config = _zero_function_honeydew_config
   expected_metric_names_filepaths = [
     "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.usb.zero.bidirectional.txt",
     "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.usb.zero.bulk_in.txt",
