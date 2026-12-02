@@ -179,7 +179,10 @@ class Dwc2Test : public testing::Test {
                     .is_ok());
   }
 
-  void TearDown() override { EXPECT_TRUE(dut_.StopDriver().is_ok()); }
+  void TearDown() override {
+    ep_clients_.clear();
+    EXPECT_TRUE(dut_.StopDriver().is_ok());
+  }
 
  protected:
   Dwc2::Endpoint* GetEndpoint(Dwc2& driver, uint8_t ep_num) {
@@ -272,6 +275,31 @@ class Dwc2Test : public testing::Test {
     ASSERT_TRUE(config_result.is_ok()) << config_result.error_value().FormatDescription();
   }
 
+  // Connects to |ep_addr|, registers a single VMO, and retains the client in |ep_clients_|.
+  // Must be called at most once per |ep_addr| per test; subsequent calls fail with
+  // ZX_ERR_ALREADY_BOUND while the prior client remains bound.
+  void RegisterEndpointVmo(uint8_t ep_addr, uint64_t vmo_id, uint64_t size) {
+    zx::result dci_client_end = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
+    ASSERT_TRUE(dci_client_end.is_ok()) << dci_client_end.status_string();
+    fidl::SyncClient dci_client(std::move(*dci_client_end));
+
+    auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+    ASSERT_TRUE(endpoints.is_ok()) << endpoints.status_string();
+    auto connect_result = dci_client->ConnectToEndpoint({ep_addr, std::move(endpoints->server)});
+    ASSERT_TRUE(connect_result.is_ok()) << connect_result.error_value().FormatDescription();
+
+    fidl::SyncClient ep_client(std::move(endpoints->client));
+    std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_infos;
+    vmo_infos.emplace_back(
+        std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(vmo_id).size(size)));
+    auto reg_res = ep_client->RegisterVmos({std::move(vmo_infos)});
+    ASSERT_TRUE(reg_res.is_ok()) << reg_res.error_value().FormatDescription();
+    ASSERT_EQ(reg_res->vmos().size(), 1u);
+
+    ep_clients_.push_back(std::move(ep_client));
+  }
+
+  std::vector<fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint>> ep_clients_;
   fdf_testing::BackgroundDriverTest<Config> dut_;
 };
 
@@ -349,6 +377,8 @@ TEST_F(Dwc2Test, ReadTransferred) {
 }
 
 TEST_F(Dwc2Test, PendingZlp_SetOnInShortTransfer) {
+  ASSERT_NO_FATAL_FAILURE(RegisterEndpointVmo(0x81, 1, 64));
+
   dut_.RunInDriverContext([this](Dwc2& driver) {
     uint8_t ep_num = DWC_ADDR_TO_INDEX(0x81);  // EP 1 IN
     auto* ep = GetEndpoint(driver, ep_num);
@@ -361,7 +391,7 @@ TEST_F(Dwc2Test, PendingZlp_SetOnInShortTransfer) {
 
     usb::FidlRequest fidl_req(usb::EndpointType::BULK);
     fidl_req->short_(true);
-    fidl_req.add_data(std::vector<uint8_t>(64, 0), 64, 0);
+    fidl_req.add_vmo_id(1, 64, 0);
 
     ep->queued_reqs.push(std::move(fidl_req));
 
@@ -371,6 +401,8 @@ TEST_F(Dwc2Test, PendingZlp_SetOnInShortTransfer) {
 }
 
 TEST_F(Dwc2Test, PendingZlp_NotSetWithoutShortFlag) {
+  ASSERT_NO_FATAL_FAILURE(RegisterEndpointVmo(0x81, 1, 64));
+
   dut_.RunInDriverContext([this](Dwc2& driver) {
     uint8_t ep_num = DWC_ADDR_TO_INDEX(0x81);  // EP 1 IN
     auto* ep = GetEndpoint(driver, ep_num);
@@ -383,7 +415,7 @@ TEST_F(Dwc2Test, PendingZlp_NotSetWithoutShortFlag) {
 
     usb::FidlRequest fidl_req(usb::EndpointType::BULK);
     fidl_req->short_(false);
-    fidl_req.add_data(std::vector<uint8_t>(64, 0), 64, 0);
+    fidl_req.add_vmo_id(1, 64, 0);
 
     ep->queued_reqs.push(std::move(fidl_req));
 
@@ -393,6 +425,8 @@ TEST_F(Dwc2Test, PendingZlp_NotSetWithoutShortFlag) {
 }
 
 TEST_F(Dwc2Test, PendingZlp_NotSetIfLengthNotMultiple) {
+  ASSERT_NO_FATAL_FAILURE(RegisterEndpointVmo(0x81, 1, 64));
+
   dut_.RunInDriverContext([this](Dwc2& driver) {
     uint8_t ep_num = DWC_ADDR_TO_INDEX(0x81);  // EP 1 IN
     auto* ep = GetEndpoint(driver, ep_num);
@@ -405,7 +439,7 @@ TEST_F(Dwc2Test, PendingZlp_NotSetIfLengthNotMultiple) {
 
     usb::FidlRequest fidl_req(usb::EndpointType::BULK);
     fidl_req->short_(true);
-    fidl_req.add_data(std::vector<uint8_t>(50, 0), 50, 0);
+    fidl_req.add_vmo_id(1, 50, 0);
 
     ep->queued_reqs.push(std::move(fidl_req));
 
@@ -415,6 +449,8 @@ TEST_F(Dwc2Test, PendingZlp_NotSetIfLengthNotMultiple) {
 }
 
 TEST_F(Dwc2Test, PendingZlp_ClearedOnCancelAll) {
+  ASSERT_NO_FATAL_FAILURE(RegisterEndpointVmo(0x81, 1, 64));
+
   dut_.RunInDriverContext([this](Dwc2& driver) {
     uint8_t ep_num = DWC_ADDR_TO_INDEX(0x81);  // EP 1 IN
     auto* ep = GetEndpoint(driver, ep_num);
@@ -428,7 +464,7 @@ TEST_F(Dwc2Test, PendingZlp_ClearedOnCancelAll) {
 
       usb::FidlRequest fidl_req(usb::EndpointType::BULK);
       fidl_req->short_(true);
-      fidl_req.add_data(std::vector<uint8_t>(64, 0), 64, 0);
+      fidl_req.add_vmo_id(1, 64, 0);
 
       ep->queued_reqs.push(std::move(fidl_req));
 
@@ -500,6 +536,8 @@ TEST_F(Dwc2Test, Ep0TimeoutRecovery_DoesNotDeadlockWithCancelAll) {
   auto set_intf_result = dci_client->SetInterface({std::move(endpoints->client)});
   ASSERT_TRUE(set_intf_result.is_ok()) << set_intf_result.error_value().FormatDescription();
 
+  ASSERT_NO_FATAL_FAILURE(RegisterEndpointVmo(0x81, 1, 64));
+
   dut_.RunInDriverContext([&](Dwc2& driver) {
     uint8_t ep_num = DWC_ADDR_TO_INDEX(0x81);  // EP 1 IN
     auto* ep = GetEndpoint(driver, ep_num);
@@ -512,7 +550,7 @@ TEST_F(Dwc2Test, Ep0TimeoutRecovery_DoesNotDeadlockWithCancelAll) {
 
       usb::FidlRequest fidl_req(usb::EndpointType::BULK);
       fidl_req->short_(true);
-      fidl_req.add_data(std::vector<uint8_t>(64, 0), 64, 0);
+      fidl_req.add_vmo_id(1, 64, 0);
 
       ep->queued_reqs.push(std::move(fidl_req));
       QueueNextRequest(driver, ep);
@@ -990,12 +1028,12 @@ TEST_F(Dwc2Test, DisableEndpointMasksInterruptAndCompletesPendingRequests) {
 
       usb::FidlRequest active_req(usb::EndpointType::BULK);
       active_req->defer_completion(false);
-      active_req.add_data(std::vector<uint8_t>(64, 0), 64, 0);
+      active_req.add_vmo_id(1, 64, 0);
       ep->current_req.emplace(std::move(active_req));
 
       usb::FidlRequest queued_req(usb::EndpointType::BULK);
       queued_req->defer_completion(false);
-      queued_req.add_data(std::vector<uint8_t>(128, 0), 128, 0);
+      queued_req.add_vmo_id(2, 128, 0);
       ep->queued_reqs.push(std::move(queued_req));
     });
 
@@ -1100,12 +1138,12 @@ TEST_F(Dwc2Test, CancelAllHaltsActiveEndpointWithoutDeactivating) {
 
       usb::FidlRequest active_req(usb::EndpointType::BULK);
       active_req->defer_completion(false);
-      active_req.add_data(std::vector<uint8_t>(64, 0), 64, 0);
+      active_req.add_vmo_id(1, 64, 0);
       ep->current_req.emplace(std::move(active_req));
 
       usb::FidlRequest queued_req(usb::EndpointType::BULK);
       queued_req->defer_completion(false);
-      queued_req.add_data(std::vector<uint8_t>(128, 0), 128, 0);
+      queued_req.add_vmo_id(2, 128, 0);
       ep->queued_reqs.push(std::move(queued_req));
     });
 
@@ -1331,8 +1369,24 @@ TEST_F(Dwc2Test, HaltTimeoutQuarantinesInFlightRequestUntilResetCore) {
 
         ASSERT_NO_FATAL_FAILURE(ConfigureBulkEndpoint(dci_client, ep_addr));
 
+        dut_.RunInDriverContext([&](Dwc2& driver) { base_pmo_count = GetBtiPmoCount(driver); });
+
+        libsync::Completion reg_done;
+        bool reg_ok = false;
+        std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_infos;
+        vmo_infos.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(1).size(64)));
+        ep_client->RegisterVmos({std::move(vmo_infos)}).ThenExactlyOnce([&](auto& res) {
+          EXPECT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+          if (res.is_ok()) {
+            EXPECT_EQ(res->vmos().size(), 1u);
+            reg_ok = res->vmos().size() == 1u;
+          }
+          reg_done.Signal();
+        });
+        reg_done.Wait();
+        ASSERT_TRUE(reg_ok);
+
         dut_.RunInDriverContext([&](Dwc2& driver) {
-          base_pmo_count = GetBtiPmoCount(driver);
           EXPECT_EQ(GetQuarantinedRequestCount(driver), 0u);
           SetConfiguredState(driver, true);
         });
@@ -1340,11 +1394,13 @@ TEST_F(Dwc2Test, HaltTimeoutQuarantinesInFlightRequestUntilResetCore) {
         {
           usb::FidlRequest active_req(usb::EndpointType::BULK);
           active_req->defer_completion(false);
-          active_req.add_data(std::vector<uint8_t>(64, 0xAB), 64, 0);
+          active_req.add_vmo_id(1, 64, 0);
 
           usb::FidlRequest queued_req(usb::EndpointType::BULK);
           queued_req->defer_completion(false);
-          queued_req.add_data(std::vector<uint8_t>(128, 0xCD), 128, 0);
+          // Intentionally unregistered: never reaches get_iter while active_req holds current_req,
+          // keeping the BTI PMO count at base_pmo_count + 1.
+          queued_req.add_vmo_id(2, 128, 0);
 
           std::vector<fuchsia_hardware_usb_request::Request> reqs;
           reqs.push_back(active_req.take_request());
@@ -1370,6 +1426,25 @@ TEST_F(Dwc2Test, HaltTimeoutQuarantinesInFlightRequestUntilResetCore) {
           EXPECT_NE(expected_depdma, 0u);
           EXPECT_EQ(DEPCTL::Get(ep_num).FromValue(hw.depctl.load()).epena(), 1u);
         });
+
+        // Unregister VMO 1 so only the in-flight request's shared_context keeps the BTI PMO pinned
+        // until quarantine releases it during ResetCore().
+        libsync::Completion unreg_done;
+        bool unreg_ok = false;
+        ep_client->UnregisterVmos(std::vector<uint64_t>{1}).ThenExactlyOnce([&](auto& res) {
+          EXPECT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+          if (res.is_ok()) {
+            EXPECT_TRUE(res->failed_vmo_ids().empty());
+            EXPECT_TRUE(res->errors().empty());
+            unreg_ok = res->failed_vmo_ids().empty() && res->errors().empty();
+          }
+          unreg_done.Signal();
+        });
+        unreg_done.Wait();
+        ASSERT_TRUE(unreg_ok);
+
+        dut_.RunInDriverContext(
+            [&](Dwc2& driver) { EXPECT_EQ(GetBtiPmoCount(driver), base_pmo_count + 1); });
 
         if (use_disable) {
           auto res = dci_client->DisableEndpoint({ep_addr});
