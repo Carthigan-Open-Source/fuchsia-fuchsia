@@ -9,30 +9,36 @@
 #include <lib/async/cpp/task.h>
 #include <lib/component/incoming/cpp/service_member_watcher.h>
 #include <lib/fdio/directory.h>
-#include <lib/sys/cpp/component_context.h>
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
 #include <zircon/status.h>
 
 #include <filesystem>
+#include <optional>
+#include <utility>
 
 namespace camera {
 
-DebugClient::DebugClient(async::Loop& loop)
-    : loop_(loop), context_(sys::ComponentContext::Create()) {}
+DebugClient::DebugClient(async::Loop& loop, fidl::ClientEnd<fuchsia_io::Directory> svc_root)
+    : loop_(loop), svc_root_(std::move(svc_root)) {}
 
 void DebugClient::Start(uint32_t mode) {
-  ConnectToServer();
+  if (!ConnectToServer()) {
+    return;
+  }
   SendCommand(mode);
 }
 
 bool DebugClient::ConnectToServer() {
-  fuchsia::hardware::camera::DeviceHandle device_handle;
-  component::SyncServiceMemberWatcher<fuchsia_hardware_camera::Service::Device> watcher;
+  std::optional<component::SyncServiceMemberWatcher<fuchsia_hardware_camera::Service::Device>>
+      watcher_storage;
+  auto& watcher = svc_root_.is_valid() ? watcher_storage.emplace(svc_root_.borrow())
+                                       : watcher_storage.emplace();
   auto result = watcher.GetNextInstance(/*stop_at_idle=*/true);
   if (result.is_error()) {
     FX_PLOGS(ERROR, result.status_value()) << "Failed to connect to controller device";
     Quit();
+    return false;
   }
 
   fuchsia::hardware::camera::DeviceSyncPtr device_sync_ptr;
@@ -43,6 +49,7 @@ bool DebugClient::ConnectToServer() {
       status != ZX_OK) {
     FX_PLOGS(ERROR, status) << "Failed to access Debug API";
     Quit();
+    return false;
   }
 
   debug_ptr_.set_error_handler([this](zx_status_t status) {

@@ -5,11 +5,11 @@
 #ifndef SRC_CAMERA_BIN_SENSOR_CLI_DEBUG_CLIENT_H_
 #define SRC_CAMERA_BIN_SENSOR_CLI_DEBUG_CLIENT_H_
 
+#include <fidl/fuchsia.io/cpp/wire.h>
 #include <fuchsia/camera2/debug/cpp/fidl.h>
 #include <fuchsia/camera2/hal/cpp/fidl.h>
 #include <fuchsia/hardware/camera/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
-#include <lib/sys/cpp/component_context.h>
 
 namespace camera {
 
@@ -22,7 +22,7 @@ struct Service {
 // controller). The arguments are passed as-is. Range checks must be done by the service side.
 class DebugClient {
  public:
-  explicit DebugClient(async::Loop& loop);
+  explicit DebugClient(async::Loop& loop, fidl::ClientEnd<fuchsia_io::Directory> svc_root = {});
 
   void Start(uint32_t mode);
 
@@ -36,8 +36,7 @@ class DebugClient {
   void Quit();
 
   async::Loop& loop_;
-  std::unique_ptr<sys::ComponentContext> context_;
-  fuchsia::hardware::camera::DeviceSyncPtr device_sync_ptr_;
+  fidl::ClientEnd<fuchsia_io::Directory> svc_root_;
   fuchsia::camera2::debug::DebugPtr debug_ptr_;
 };
 
