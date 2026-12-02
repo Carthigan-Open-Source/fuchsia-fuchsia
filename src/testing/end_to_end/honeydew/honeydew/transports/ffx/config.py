@@ -22,6 +22,46 @@ class FfxConfigError(errors.HoneydewError):
     """Raised by FfxConfig class."""
 
 
+def set_nested_config(d: dict[str, Any], key_path: str, value: Any) -> None:
+    """Sets a dotted key path in a nested FFX configuration dictionary.
+
+    If `value` is a dict, its entries are recursively merged into `d` without
+    aliasing caller-owned dicts.
+
+    Args:
+        d: Target nested configuration dictionary to update in place.
+        key_path: Non-empty dotted key path (e.g., `"ssh.controlmaster.mode"`).
+        value: JSON-serializable configuration value.
+
+    Raises:
+        ValueError: If `key_path` is empty, contains empty segments, or
+            conflicts with an existing non-dict value along the path.
+    """
+    keys = key_path.split(".")
+    if any(not k for k in keys):
+        raise ValueError(f"Invalid FFX config key path: {key_path!r}")
+
+    cur = d
+    for k in keys[:-1]:
+        if k not in cur:
+            cur[k] = {}
+        elif not isinstance(cur[k], dict):
+            raise ValueError(
+                f"Conflicting FFX config path {key_path!r}: "
+                f"{k!r} is already set to a non-dict value"
+            )
+        cur = cur[k]
+
+    last_key = keys[-1]
+    if isinstance(value, dict):
+        if not isinstance(cur.get(last_key), dict):
+            cur[last_key] = {}
+        for sub_k, sub_v in value.items():
+            set_nested_config(cur[last_key], sub_k, sub_v)
+    else:
+        cur[last_key] = value
+
+
 @dataclass(frozen=True)
 class FfxConfigData:
     """Dataclass that holds FFX config information.
@@ -92,14 +132,6 @@ class FfxConfigData:
             and `fuchsia_controller.Context`.
         """
 
-        def set_nested(d: dict[str, Any], key_path: str, value: Any) -> None:
-            keys = key_path.split(".")
-            for k in keys[:-1]:
-                if k not in d:
-                    d[k] = {}
-                d = d[k]
-            d[keys[-1]] = value
-
         config_dict: dict[str, Any] = {}
 
         # Map of hierarchical ffx config key to value.
@@ -126,7 +158,7 @@ class FfxConfigData:
 
         for key_path, value in configs_to_set.items():
             if value is not None:
-                set_nested(config_dict, key_path, value)
+                set_nested_config(config_dict, key_path, value)
 
         return config_dict
 

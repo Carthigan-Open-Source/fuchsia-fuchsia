@@ -658,7 +658,7 @@ class FfxImpl(ffx_interface.FFX):
         include_target: bool = True,
         machine: MachineFormat = MachineFormat.JSON,
         log_status_on_failure: bool = True,
-        disable_controlmaster: bool = False,
+        disable_controlmaster: bool = True,
         config_overrides: dict[str, Any] | None = None,
     ) -> str:
         """Runs an FFX command.
@@ -680,8 +680,16 @@ class FfxImpl(ffx_interface.FFX):
                 to "json")
             log_status_on_failure: Whether to run diagnostic triage ('ffx target status')
                 if the command fails or times out. Defaults to True.
-            disable_controlmaster: boolean value of controlmaster.
-            config_overrides: FFX configuration overrides.
+            disable_controlmaster: When True (default), sets
+                `ssh.controlmaster.mode` to `"none"` so `ffx --strict` does not
+                spawn or reuse persistent ffx-managed ControlMaster sockets
+                (untracked by Honeydew). When False, omits that setting so
+                `ffx`'s default or `config_overrides` applies. Ignored if
+                `config_overrides` sets `ssh.controlmaster.mode`.
+            config_overrides: Per-command FFX configuration overrides keyed by
+                dotted config paths (e.g., `{"ssh.controlmaster.mode": "explicit"}`)
+                or nested dicts. Takes precedence over both base config and
+                `disable_controlmaster`.
 
         Returns:
             Output of FFX command when capture_output is set to True, otherwise
@@ -767,9 +775,15 @@ class FfxImpl(ffx_interface.FFX):
         proc.communicate(timeout=...)
         ```
 
+        Sets `ssh.controlmaster.mode` to `"none"` by default (matching `run()`
+        and `generate_ffx_cmd()`); pass `config_overrides` to override it.
+
         Args:
             cmd: FFX command to run.
-            config_overrides: FFX configuration overrides.
+            config_overrides: Per-command FFX configuration overrides keyed by
+                dotted config paths (e.g., `{"ssh.controlmaster.mode": "explicit"}`)
+                or nested dicts. Takes precedence over both base config and the
+                default `ssh.controlmaster.mode="none"`.
             kwargs: Forwarded as-is to subprocess.Popen.
 
         Returns:
@@ -999,7 +1013,7 @@ class FfxImpl(ffx_interface.FFX):
         cmd: list[str],
         include_target: bool = True,
         machine: MachineFormat = MachineFormat.JSON,
-        disable_controlmaster: bool = False,
+        disable_controlmaster: bool = True,
         config_overrides: dict[str, Any] | None = None,
     ) -> list[str]:
         """Generates the FFX command that need to be run.
@@ -1009,8 +1023,16 @@ class FfxImpl(ffx_interface.FFX):
             include_target: True to include "-t <target>", False otherwise.
             machine: Specifies the machine format used for the ffx command (defaults
                 to "json")
-            disable_controlmaster: boolean value of controlmaster.
-            config_overrides: FFX configuration overrides.
+            disable_controlmaster: When True (default), sets
+                `ssh.controlmaster.mode` to `"none"` so `ffx --strict` does not
+                spawn or reuse persistent ffx-managed ControlMaster sockets
+                (untracked by Honeydew). When False, omits that setting so
+                `ffx`'s default or `config_overrides` applies. Ignored if
+                `config_overrides` sets `ssh.controlmaster.mode`.
+            config_overrides: Per-command FFX configuration overrides keyed by
+                dotted config paths (e.g., `{"ssh.controlmaster.mode": "explicit"}`)
+                or nested dicts. Takes precedence over both base config and
+                `disable_controlmaster`.
 
         Returns:
             FFX command to be run as list of string.
@@ -1029,21 +1051,26 @@ class FfxImpl(ffx_interface.FFX):
         if "--machine" not in cmd:
             ffx_args.extend(["--machine", str(machine)])
 
-        if disable_controlmaster:
-            ffx_args.extend(["-c", "ssh.controlmaster.mode=none"])
-
-        if config_overrides:
-            for k, v in config_overrides.items():
-                ffx_args.extend(["-c", f"{k}={v}"])
-
         # Add log file path
         ffx_args.extend(["-o", str(Path(self.config.logs_dir) / "ffx.log")])
 
         # To run FFX in direct mode
         ffx_args.extend(["--direct"])
 
-        # Inject configuration via command line arguments
+        # Inject base configuration before per-command overrides so later `-c`
+        # flags take precedence.
         ffx_args.extend(self.config.get_config_args())
+
+        overrides_dict: dict[str, Any] = {}
+        if disable_controlmaster:
+            ffx_config.set_nested_config(
+                overrides_dict, "ssh.controlmaster.mode", "none"
+            )
+        if config_overrides:
+            for k, v in config_overrides.items():
+                ffx_config.set_nested_config(overrides_dict, k, v)
+        if overrides_dict:
+            ffx_args.extend(["-c", json.dumps(overrides_dict)])
 
         return [self.config.binary_path] + ffx_args + cmd
 

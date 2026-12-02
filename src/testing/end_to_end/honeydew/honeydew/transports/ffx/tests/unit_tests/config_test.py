@@ -417,3 +417,48 @@ class FfxConfigTests(unittest.TestCase):
         )
         config = ffx_config_obj.get_config()
         self.assertEqual(config.shared_data, _LOGS_DIR)
+
+    def test_set_nested_config(self) -> None:
+        """Test case for set_nested_config() dotted keys, merging, and types."""
+        cfg: dict[str, Any] = {}
+        ffx_config.set_nested_config(cfg, "ssh.controlmaster.mode", "none")
+        ffx_config.set_nested_config(cfg, "ssh.connect_timeout", 2)
+        ffx_config.set_nested_config(cfg, "connectivity.enable_usb", False)
+        ffx_config.set_nested_config(cfg, "ssh.priv", ["/a", "/b"])
+        ffx_config.set_nested_config(cfg, "ssh.auth-sock", None)
+        ffx_config.set_nested_config(cfg, "custom.val", "a=b,c=d")
+
+        # Override leaf via nested dict without aliasing caller-owned dict.
+        caller_nested = {"controlmaster": {"mode": "explicit"}}
+        ffx_config.set_nested_config(cfg, "ssh", caller_nested)
+        caller_nested["controlmaster"]["mode"] = "mutated"
+
+        self.assertEqual(
+            cfg,
+            {
+                "ssh": {
+                    "controlmaster": {"mode": "explicit"},
+                    "connect_timeout": 2,
+                    "priv": ["/a", "/b"],
+                    "auth-sock": None,
+                },
+                "connectivity": {"enable_usb": False},
+                "custom": {"val": "a=b,c=d"},
+            },
+        )
+
+    def test_set_nested_config_invalid_paths(self) -> None:
+        """Test case for set_nested_config() rejecting empty and conflicting paths."""
+        for bad_path in ("", ".ssh", "ssh.", "ssh..mode"):
+            with self.assertRaises(ValueError):
+                ffx_config.set_nested_config({}, bad_path, "none")
+
+        cfg: dict[str, Any] = {"ssh": "scalar"}
+        with self.assertRaises(ValueError):
+            ffx_config.set_nested_config(cfg, "ssh.controlmaster.mode", "none")
+
+        cfg_none: dict[str, Any] = {"ssh": None}
+        with self.assertRaises(ValueError):
+            ffx_config.set_nested_config(
+                cfg_none, "ssh.controlmaster.mode", "none"
+            )

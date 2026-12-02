@@ -241,7 +241,7 @@ class FFX(transport.Transport):
         include_target: bool = True,
         machine: MachineFormat = MachineFormat.JSON,
         log_status_on_failure: bool = True,
-        disable_controlmaster: bool = False,
+        disable_controlmaster: bool = True,
         config_overrides: dict[str, Any] | None = None,
     ) -> str:
         """Runs an FFX command.
@@ -263,8 +263,16 @@ class FFX(transport.Transport):
                 to "json")
             log_status_on_failure: Whether to run diagnostic triage ('ffx target status')
                 if the command fails or times out. Defaults to True.
-            disable_controlmaster: boolean value of controlmaster.
-            config_overrides: FFX configuration overrides.
+            disable_controlmaster: When True (default), sets
+                `ssh.controlmaster.mode` to `"none"` so `ffx --strict` does not
+                spawn or reuse persistent ffx-managed ControlMaster sockets
+                (untracked by Honeydew). When False, omits that setting so
+                `ffx`'s default or `config_overrides` applies. Ignored if
+                `config_overrides` sets `ssh.controlmaster.mode`.
+            config_overrides: Per-command FFX configuration overrides keyed by
+                dotted config paths (e.g., `{"ssh.controlmaster.mode": "explicit"}`)
+                or nested dicts. Takes precedence over both base config and
+                `disable_controlmaster`.
 
         Returns:
             Output of FFX command when capture_output is set to True, otherwise
@@ -300,9 +308,15 @@ class FFX(transport.Transport):
         proc.communicate(timeout=...)
         ```
 
+        Sets `ssh.controlmaster.mode` to `"none"` by default (matching `run()`
+        and `generate_ffx_cmd()`); pass `config_overrides` to override it.
+
         Args:
             cmd: FFX command to run.
-            config_overrides: FFX configuration overrides.
+            config_overrides: Per-command FFX configuration overrides keyed by
+                dotted config paths (e.g., `{"ssh.controlmaster.mode": "explicit"}`)
+                or nested dicts. Takes precedence over both base config and the
+                default `ssh.controlmaster.mode="none"`.
             kwargs: Forwarded as-is to subprocess.Popen.
 
         Returns:
@@ -417,7 +431,7 @@ class FFX(transport.Transport):
         cmd: list[str],
         include_target: bool = True,
         machine: MachineFormat = MachineFormat.JSON,
-        disable_controlmaster: bool = False,
+        disable_controlmaster: bool = True,
         config_overrides: dict[str, Any] | None = None,
     ) -> list[str]:
         """Generates the FFX command that need to be run.
@@ -427,8 +441,16 @@ class FFX(transport.Transport):
             include_target: True to include "-t <target>", False otherwise.
             machine: Specifies the machine format used for the ffx command (defaults
                 to "json")
-            disable_controlmaster: boolean value of controlmaster.
-            config_overrides: FFX configuration overrides.
+            disable_controlmaster: When True (default), sets
+                `ssh.controlmaster.mode` to `"none"` so `ffx --strict` does not
+                spawn or reuse persistent ffx-managed ControlMaster sockets
+                (untracked by Honeydew). When False, omits that setting so
+                `ffx`'s default or `config_overrides` applies. Ignored if
+                `config_overrides` sets `ssh.controlmaster.mode`.
+            config_overrides: Per-command FFX configuration overrides keyed by
+                dotted config paths (e.g., `{"ssh.controlmaster.mode": "explicit"}`)
+                or nested dicts. Takes precedence over both base config and
+                `disable_controlmaster`.
 
         Returns:
             FFX command to be run as list of string.

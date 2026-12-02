@@ -801,6 +801,8 @@ class FfxTests(unittest.TestCase):
                 "--direct",
                 "-c",
                 json.dumps(expected_config),
+                "-c",
+                json.dumps({"ssh": {"controlmaster": {"mode": "none"}}}),
             ]
             + ffx_impl._FFX_CMDS["TARGET_SHOW"],
             capture_output=True,
@@ -848,6 +850,8 @@ class FfxTests(unittest.TestCase):
                 "--direct",
                 "-c",
                 json.dumps(expected_config),
+                "-c",
+                json.dumps({"ssh": {"controlmaster": {"mode": "none"}}}),
             ]
             + ffx_impl._FFX_CMDS["TARGET_WAIT"],
             capture_output=True,
@@ -927,6 +931,8 @@ class FfxTests(unittest.TestCase):
                 "--direct",
                 "-c",
                 json.dumps(expected_config),
+                "-c",
+                json.dumps({"ssh": {"controlmaster": {"mode": "none"}}}),
             ]
             + ffx_impl._FFX_CMDS["TARGET_SHOW"],
             capture_output=True,
@@ -1079,6 +1085,8 @@ class FfxTests(unittest.TestCase):
                 "--direct",
                 "-c",
                 json.dumps(expected_config),
+                "-c",
+                json.dumps({"ssh": {"controlmaster": {"mode": "none"}}}),
             ]
             + ["a", "b", "c"],
             stdout="abc",
@@ -1262,6 +1270,8 @@ class FfxTests(unittest.TestCase):
                 "--direct",
                 "-c",
                 json.dumps(expected_config),
+                "-c",
+                json.dumps({"ssh": {"controlmaster": {"mode": "none"}}}),
                 "target",
                 "status",
             ],
@@ -1934,3 +1944,99 @@ class FfxTests(unittest.TestCase):
                 retail_demo=False,
                 device_id=device_id,
             )
+
+    def test_generate_ffx_cmd_controlmaster_defaults_and_overrides(
+        self,
+    ) -> None:
+        """Verify generate_ffx_cmd() disables ControlMaster by default and orders overrides."""
+
+        def extract_config_args(cmd: list[str]) -> list[str]:
+            return [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-c"]
+
+        base_config = self.ffx_obj_with_ip.config.get_config_args()[1]
+
+        default_cmd = self.ffx_obj_with_ip.generate_ffx_cmd(
+            cmd=["target", "show"]
+        )
+        self.assertEqual(
+            extract_config_args(default_cmd),
+            [
+                base_config,
+                json.dumps({"ssh": {"controlmaster": {"mode": "none"}}}),
+            ],
+        )
+
+        enabled_cmd = self.ffx_obj_with_ip.generate_ffx_cmd(
+            cmd=["target", "show"],
+            disable_controlmaster=False,
+        )
+        self.assertEqual(extract_config_args(enabled_cmd), [base_config])
+
+        override_cmd = self.ffx_obj_with_ip.generate_ffx_cmd(
+            cmd=["target", "show"],
+            config_overrides={"ssh.controlmaster.mode": "explicit"},
+        )
+        self.assertEqual(
+            extract_config_args(override_cmd),
+            [
+                base_config,
+                json.dumps({"ssh": {"controlmaster": {"mode": "explicit"}}}),
+            ],
+        )
+
+        nested_override: dict[str, Any] = {
+            "ssh": {"controlmaster": {"mode": "managed"}}
+        }
+        nested_override_cmd = self.ffx_obj_with_ip.generate_ffx_cmd(
+            cmd=["target", "show"],
+            config_overrides=nested_override,
+        )
+        self.assertEqual(
+            extract_config_args(nested_override_cmd),
+            [
+                base_config,
+                json.dumps({"ssh": {"controlmaster": {"mode": "managed"}}}),
+            ],
+        )
+
+        typed_override_cmd = self.ffx_obj_with_ip.generate_ffx_cmd(
+            cmd=["target", "show"],
+            config_overrides={
+                "connectivity.enable_usb": False,
+                "ssh.priv": ["/a", "/b"],
+                "ssh.auth-sock": None,
+                "ssh.connect_timeout": 2,
+                "custom.val": "a=b,c=d",
+            },
+        )
+        self.assertEqual(
+            extract_config_args(typed_override_cmd),
+            [
+                base_config,
+                json.dumps(
+                    {
+                        "ssh": {
+                            "controlmaster": {"mode": "none"},
+                            "priv": ["/a", "/b"],
+                            "auth-sock": None,
+                            "connect_timeout": 2,
+                        },
+                        "connectivity": {"enable_usb": False},
+                        "custom": {"val": "a=b,c=d"},
+                    }
+                ),
+            ],
+        )
+
+        override_without_disable_cmd = self.ffx_obj_with_ip.generate_ffx_cmd(
+            cmd=["target", "show"],
+            disable_controlmaster=False,
+            config_overrides={"ssh.connect_timeout": 2},
+        )
+        self.assertEqual(
+            extract_config_args(override_without_disable_cmd),
+            [
+                base_config,
+                json.dumps({"ssh": {"connect_timeout": 2}}),
+            ],
+        )
