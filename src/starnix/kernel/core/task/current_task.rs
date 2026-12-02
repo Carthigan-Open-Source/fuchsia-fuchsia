@@ -15,11 +15,11 @@ use crate::task::loader::{
     ResolvedProgram, load_executable, resolve_elf_interpreter, resolve_executable,
 };
 use crate::task::{
-    CurrentTaskCredentialsWriteGuard, EventHandler, ExitStatus, PageFaultExceptionReport,
-    RobustListHeadPtr, RunState, SeccompFilter, SeccompFilterContainer, SeccompState,
-    SeccompStateValue, SignalHandler, SignalHandlerInner, Task, TaskFlags, TaskRunningState,
-    ThreadState, Waiter, confirm_fs_syscall_trace_if,
+    EventHandler, ExitStatus, PageFaultExceptionReport, RobustListHeadPtr, RunState, SeccompFilter,
+    SeccompFilterContainer, SeccompState, SeccompStateValue, SignalHandler, SignalHandlerInner,
+    Task, TaskFlags, TaskRunningState, ThreadState, Waiter, confirm_fs_syscall_trace_if,
 };
+use crate::vfs::rw_queue::RwQueueWriteGuard;
 use crate::vfs::{
     AccessCheck, CreationStatus, DirEntry, DirectoryMode, FdFlags, FdNumber, FdTable, FileHandle,
     FileMapping, FileWriteGuardMode, FsContext, FsStr, LookupContext, LookupVec,
@@ -42,7 +42,7 @@ use starnix_uapi::auth::{
     PtraceAccessMode,
 };
 use starnix_uapi::device_id::DeviceId;
-use starnix_uapi::errors::Errno;
+use starnix_uapi::errors::{Errno, ErrnoResultExt};
 use starnix_uapi::file_mode::{Access, FileMode};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::signals::{
@@ -449,16 +449,46 @@ impl CurrentTask {
     }
 
     /// Locks the `CurrentTask`'s credentials for writing, allowing readers to coordinate by using
-    /// `Task::lock_creds()` where necessary.  e.g. This is used to avoid ptrace attachment racing
-    /// with critical security checks affecting the task's `Credentials` during `exec()`.
-    pub fn write_creds(&self) -> CurrentTaskCredentialsWriteGuard {
+    /// [`Task::lock_creds`] where necessary. This is used to avoid ptrace attachment racing with
+    /// critical security checks affecting the task's `Credentials` during `exec()`.
+    pub fn write_creds(&self) -> Result<RwQueueWriteGuard<'_>, Errno> {
         assert!(!self.has_overridden_creds());
-        self.persistent_info.write_current_task_creds()
+        self.task.write_current_task_creds(self)
+    }
+
+    /// Publishes `creds` as both the task's objective (`real_creds`) and subjective
+    /// (`current_creds`) credentials.
+    fn publish_creds(&self, creds: Arc<Credentials>) {
+        assert!(!self.has_overridden_creds());
+        self.persistent_info.creds.update(creds.clone());
+        *self.current_creds.borrow_mut() = CurrentCreds::Cached(creds);
+    }
+
+    /// Updates the `/proc/<pid>` directory ownership to match the task's current `euid` and `egid`.
+    fn update_proc_pid_directory_ownership(&self) {
+        // The /proc/pid directory's ownership is updated when the task's euid
+        // or egid changes. See proc(5).
+        //
+        // procfs also refreshes the owner of /proc/pid nodes when they are stat'ed, but some
+        // ownership checks read the node's owner directly without refreshing it first, such as
+        // the O_NOATIME check on open(). Updating the cached node here keeps those checks
+        // correct for /proc/self after a task changes its own credentials.
+        let maybe_node = self.running_state().proc_pid_directory_cache.lock().clone();
+        if let Some(node) = maybe_node {
+            let fscred = self.real_creds().euid_as_fscred();
+            // SAFETY: The /proc/pid directory held by `proc_pid_directory_cache` represents the
+            // current task. Its owner and group are supposed to track the current task's euid and
+            // egid.
+            unsafe {
+                node.force_chown(fscred);
+            }
+        }
     }
 
     /// Change the current and real creds of the task. This is invalid to call while temporary
     /// credentials are present.
     pub fn set_creds(&self, creds: Credentials) {
+        assert!(!self.has_overridden_creds());
         let prev = self.current_creds();
         let effective_or_fs_ugid_changed = creds.euid != prev.euid
             || creds.egid != prev.egid
@@ -494,8 +524,8 @@ impl CurrentTask {
             }
         }
 
-        let creds = Arc::new(creds);
-        self.write_creds().update(self, creds);
+        self.publish_creds(Arc::new(creds));
+        self.update_proc_pid_directory_ownership();
     }
 
     #[inline(always)]
@@ -1233,7 +1263,9 @@ impl CurrentTask {
         // if `finish_exec` returns an error before committing credentials.
         let mut old_mappings = None;
         // Serialize against ptrace_attach by holding the credentials write lock.
-        let writable_creds = self.write_creds();
+        let task = Arc::clone(&self.task);
+        let writable_creds =
+            task.write_current_task_creds(self).map_eintr(|| errno!(ERESTARTNOINTR))?;
 
         // Evaluate LSM access checks and domain transitions (`bprm_creds_for_exec`) against the
         // initial executable before resolving `#!` scripts, so that script execution transitions
@@ -1274,7 +1306,7 @@ impl CurrentTask {
     fn finish_exec(
         &mut self,
         resolved_program: ResolvedProgram,
-        writable_creds: CurrentTaskCredentialsWriteGuard,
+        writable_creds: RwQueueWriteGuard<'_>,
         old_mappings: &mut Option<ExecOldMappings>,
     ) -> Result<(), Errno> {
         let elf_arch_width = resolved_program.arch_width().ok_or_else(|| errno!(EINVAL))?;
@@ -1350,7 +1382,9 @@ impl CurrentTask {
         security::bprm_committing_creds(self, &resolved_program)?;
 
         let new_creds = Arc::new(resolved_program.creds.clone());
-        writable_creds.update(self, new_creds);
+        self.publish_creds(new_creds);
+        self.update_proc_pid_directory_ownership();
+        drop(writable_creds);
 
         // Flush any closed `O_CLOEXEC` or inaccessible descriptors before dropping the previous
         // address space's mappings (and joining any AIO workers) at `Unlocked`.
@@ -2288,7 +2322,12 @@ impl CurrentTask {
         self.clone_task_builder_for_test(flags, exit_signal).into()
     }
 
-    // See "Ptrace access mode checking" in https://man7.org/linux/man-pages/man2/ptrace.2.html
+    /// Checks whether the current task is permitted to inspect or attach to `target` with `mode`.
+    ///
+    /// Callers that need to prevent concurrent credential transitions (such as `ptrace_attach`)
+    /// must hold [`Task::lock_creds`] across the check.
+    ///
+    /// See "Ptrace access mode checking" in <https://man7.org/linux/man-pages/man2/ptrace.2.html>.
     pub fn check_ptrace_access_mode(
         &self,
         mode: PtraceAccessMode,
@@ -2331,19 +2370,13 @@ impl CurrentTask {
         //      -  The caller has the CAP_SYS_PTRACE capability in the user
         //         namespace of the target.
         let creds_match = {
-            let check = |target_creds: &Credentials| {
-                target_creds.uid == uid
-                    && target_creds.euid == uid
-                    && target_creds.saved_uid == uid
-                    && target_creds.gid == gid
-                    && target_creds.egid == gid
-                    && target_creds.saved_gid == gid
-            };
-            if mode.contains(PtraceAccessMode::ATTACH) {
-                check(&target.persistent_info.lock_creds())
-            } else {
-                check(&target.real_creds())
-            }
+            let target_creds = target.real_creds();
+            target_creds.uid == uid
+                && target_creds.euid == uid
+                && target_creds.saved_uid == uid
+                && target_creds.gid == gid
+                && target_creds.egid == gid
+                && target_creds.saved_gid == gid
         };
         if !creds_match {
             security::check_task_ptrace_capable(self, mode)?;

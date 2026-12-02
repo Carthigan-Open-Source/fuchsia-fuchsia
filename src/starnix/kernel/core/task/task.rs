@@ -12,21 +12,19 @@ use crate::task::memory_attribution::MemoryAttributionLifecycleEvent;
 use crate::task::run_state::RunState;
 use crate::task::tracing::ZirconIdentity;
 use crate::task::{
-    AbstractUnixSocketNamespace, AbstractVsockSocketNamespace, CurrentCreds, CurrentTask,
-    EventHandler, ExitStatus, Kernel, NormalPriority, Pid, SchedulerState, SeccompFilterContainer,
-    SeccompState, SeccompStateValue, TaskRunningState, ThreadGroup, ThreadState,
-    UtsNamespaceHandle, WaitCanceler, Waiter, ZombieProcess, ZombieState,
+    AbstractUnixSocketNamespace, AbstractVsockSocketNamespace, CurrentTask, EventHandler,
+    ExitStatus, Kernel, NormalPriority, Pid, SchedulerState, SeccompFilterContainer, SeccompState,
+    SeccompStateValue, TaskRunningState, ThreadGroup, ThreadState, UtsNamespaceHandle,
+    WaitCanceler, Waiter, ZombieProcess, ZombieState,
 };
+use crate::vfs::rw_queue::{RwQueueReadGuard, RwQueueWriteGuard};
 use crate::vfs::{FdTable, FsContext, FsString, SharedFdTable, SharedFsContext};
 use atomic_bitflags::atomic_bitflags;
 use fuchsia_rcu::{RcuArc, RcuDroppable, RcuDroppableArc, RcuReadGuard, RcuReadScope};
 use macro_rules_attribute::apply;
 use starnix_logging::{log_debug, log_warn, set_zx_name};
 use starnix_registers::HeapRegs;
-use starnix_sync::{
-    LockDepGuard, LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockGuarded,
-    TaskCommandLevel, TaskCredsLock,
-};
+use starnix_sync::{LockDepGuard, LockDepMutex, LockGuarded, TaskCommandLevel};
 use starnix_task_command::TaskCommand;
 use starnix_types::arch::ArchWidth;
 use starnix_types::stats::TaskTimeStats;
@@ -42,7 +40,6 @@ use starnix_uapi::{
 };
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
-use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::{cmp, fmt};
@@ -886,9 +883,6 @@ impl TaskStateCode {
     }
 }
 
-#[derive(Debug, RcuDroppable, Default)]
-struct TaskCredsLockState;
-
 /// The information of the task that needs to be available to the `ThreadGroup` while computing
 /// which process a wait can target. It is necessary to shared this data with the `ThreadGroup` so
 /// that it is available while the task is being dropped and so is not accessible from a weak
@@ -904,25 +898,7 @@ pub struct TaskPersistentInfoState {
 
     /// The security credentials for this task. These are only set when the task is the CurrentTask,
     /// or on task creation.
-    creds: LockGuarded<RcuDroppableArc<Credentials>, TaskCredsLockState>,
-
-    // A lock for the security credentials. Writers must take the lock, readers that need to ensure
-    // that the task state does not change may take the lock.
-    creds_lock: LockDepRwLock<TaskCredsLockState, TaskCredsLock>,
-}
-
-/// Guard for reading locked credentials.
-pub struct CredentialsReadGuard<'a> {
-    _lock: LockDepReadGuard<'a, TaskCredsLockState>,
-    creds: RcuReadGuard<Credentials>,
-}
-
-impl<'a> Deref for CredentialsReadGuard<'a> {
-    type Target = Credentials;
-
-    fn deref(&self) -> &Self::Target {
-        self.creds.deref()
-    }
+    pub(in crate::task) creds: RcuDroppableArc<Credentials>,
 }
 
 impl TaskPersistentInfoState {
@@ -932,13 +908,7 @@ impl TaskPersistentInfoState {
         command: TaskCommand,
         creds: Arc<Credentials>,
     ) -> TaskPersistentInfo {
-        Arc::new(Self {
-            tid,
-            pid,
-            command: command.into(),
-            creds: LockGuarded::new(RcuDroppableArc::new(creds)),
-            creds_lock: Default::default(),
-        })
+        Arc::new(Self { tid, pid, command: command.into(), creds: RcuDroppableArc::new(creds) })
     }
 
     pub fn command_guard(&self) -> LockDepGuard<'_, TaskCommand> {
@@ -954,30 +924,6 @@ impl TaskPersistentInfoState {
     /// credentials somewhere.
     pub fn clone_creds(&self) -> Arc<Credentials> {
         self.creds.to_arc()
-    }
-
-    /// Returns a read lock on the credentials. This is appropriate if you need to guarantee that
-    ///  the Task's credentials will not change during a security-sensitive operation.
-    pub fn lock_creds(&self) -> CredentialsReadGuard<'_> {
-        let lock = self.creds_lock.read();
-        CredentialsReadGuard { _lock: lock, creds: self.creds.read() }
-    }
-
-    /// Locks the credentials for writing, returning a guard that the `CurrentTask` can use to
-    /// update both the objective `Task` credentials, and its own subjective cached copy.
-    pub(in crate::task) fn write_current_task_creds(
-        self: &Arc<Self>,
-    ) -> CurrentTaskCredentialsWriteGuard {
-        let persistent_info = self.clone();
-        // SAFETY: `creds_lock` remains live via the `persistent_info` reference to `Self`.
-        let lock = unsafe {
-            let raw_lock = self.creds_lock.write();
-            std::mem::transmute::<
-                LockDepWriteGuard<'_, TaskCredsLockState>,
-                LockDepWriteGuard<'static, TaskCredsLockState>,
-            >(raw_lock)
-        };
-        CurrentTaskCredentialsWriteGuard { lock, persistent_info }
     }
 }
 
@@ -1014,39 +960,6 @@ impl std::hash::Hash for TaskPersistentInfoState {
 }
 
 pub type TaskPersistentInfo = Arc<TaskPersistentInfoState>;
-
-pub struct CurrentTaskCredentialsWriteGuard {
-    // Drop order is critical: the lock must be dropped BEFORE the persistent_info Arc.
-    // Rust drops fields in declaration order (top-to-bottom).
-    // So lock is dropped first, then persistent_info.
-    lock: LockDepWriteGuard<'static, TaskCredsLockState>,
-    persistent_info: TaskPersistentInfo,
-}
-
-impl CurrentTaskCredentialsWriteGuard {
-    pub fn update(self, current_task: &CurrentTask, creds: Arc<Credentials>) {
-        let fscred = creds.euid_as_fscred();
-        self.persistent_info.creds.write(&self.lock).update(creds.clone());
-        *current_task.current_creds.borrow_mut() = CurrentCreds::Cached(creds);
-
-        // The /proc/pid directory's ownership is updated when the task's euid
-        // or egid changes. See proc(5).
-        //
-        // procfs also refreshes the owner of /proc/pid nodes when they are stat'ed, but some
-        // ownership checks read the node's owner directly without refreshing it first, such as
-        // the O_NOATIME check on open(). Updating the cached node here keeps those checks
-        // correct for /proc/self after a task changes its own credentials.
-        let maybe_node = current_task.running_state().proc_pid_directory_cache.lock().clone();
-        if let Some(node) = maybe_node {
-            // SAFETY: The /proc/pid directory held by `proc_pid_directory_cache` represents the
-            // current task. Its owner and group are supposed to track the current task's euid and
-            // egid.
-            unsafe {
-                node.force_chown(fscred);
-            }
-        }
-    }
-}
 
 /// A unit of execution.
 ///
@@ -1357,7 +1270,6 @@ impl Task {
             #[cfg(any(test, debug_assertions))]
             {
                 // Note that `Kernel::pids` is already locked by the caller of `Task::new()`.
-                let _l1 = task.persistent_info.lock_creds();
                 let _l2 = task.scheduler_state.lock();
                 let _l3 = task.read();
                 let _l4 = task.persistent_info.command_guard();
@@ -1382,6 +1294,27 @@ impl Task {
     /// credentials.
     pub fn clone_creds(&self) -> Arc<Credentials> {
         self.persistent_info.clone_creds()
+    }
+
+    /// Returns a read lock on the thread group's credentials lock. This is appropriate if you need
+    /// to guarantee that the task's credentials will not transition during a security-sensitive
+    /// operation.
+    pub fn lock_creds(&self, current_task: &CurrentTask) -> Result<RwQueueReadGuard<'_>, Errno> {
+        self.thread_group.creds_lock.read(current_task)
+    }
+
+    /// Locks the thread group's credentials lock for writing.
+    ///
+    /// This is defined on `Task` (tying the guard's lifetime `'a` to `&'a Task` rather than
+    /// `&CurrentTask`) so that callers such as [`CurrentTask::exec`] can clone `Arc<Task>` and
+    /// hold the write guard across `&mut CurrentTask` methods like `finish_exec`.
+    pub(in crate::task) fn write_current_task_creds<'a>(
+        &'a self,
+        current_task: &CurrentTask,
+    ) -> Result<RwQueueWriteGuard<'a>, Errno> {
+        assert_eq!(self, current_task.task.as_ref());
+        assert!(!current_task.has_overridden_creds());
+        self.thread_group.creds_lock.write(current_task)
     }
 
     pub fn ptracer_task(&self) -> Option<Arc<Task>> {

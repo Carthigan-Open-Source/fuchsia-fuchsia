@@ -21,7 +21,7 @@ use starnix_syscalls::decls::SyscallDecl;
 use starnix_types::ownership::{OwnedRef, Releasable};
 use starnix_uapi::auth::PTRACE_MODE_ATTACH_REALCREDS;
 use starnix_uapi::elf::ElfNoteType;
-use starnix_uapi::errors::Errno;
+use starnix_uapi::errors::{Errno, ErrnoResultExt};
 use starnix_uapi::signals::{SIGKILL, SIGSTOP, SIGTRAP, SigSet, Signal, UncheckedSignal};
 #[allow(unused_imports)]
 use starnix_uapi::user_address::ArchSpecific;
@@ -1164,7 +1164,10 @@ pub fn ptrace_attach(
     if tracee.thread_group == current_task.thread_group || tracee.mm().is_err() {
         return error!(EPERM);
     }
-    current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee)?;
+    {
+        let _creds_guard = tracee.lock_creds(current_task).map_eintr(|| errno!(ERESTARTNOINTR))?;
+        current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee)?;
+    }
     let tracer_task = Arc::downgrade(&current_task.task);
     do_attach(current_task.thread_group(), tracer_task, &tracee, attach_type, options)?;
     if attach_type == PtraceAttachType::Attach {

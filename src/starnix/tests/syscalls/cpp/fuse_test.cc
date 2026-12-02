@@ -2385,6 +2385,38 @@ TEST_F(FuseServerTest, ExecAccessDenied) {
   });
 }
 
+// Verifies that resolving a `#!` script interpreter on a FUSE mount during
+// `execve` performs a blocking FUSE lookup cleanly without lock-ordering issues.
+TEST_F(FuseServerTest, ExecScriptWithMissingFuseInterpreterReturnsEnoent) {
+  auto server = std::make_shared<CountingFuseServer>(0, 0);
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  test_helper::ScopedTempDir script_dir;
+  ASSERT_FALSE(script_dir.path().empty());
+  std::string script_path = script_dir.path() + "/script";
+  std::string script_content = "#!" + GetMountDir() + "/missing_interpreter\n";
+  {
+    fbl::unique_fd fd(open(script_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0755));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    ASSERT_THAT(fchmod(fd.get(), 0755), SyscallSucceeds());
+    ASSERT_THAT(HANDLE_EINTR(write(fd.get(), script_content.data(), script_content.size())),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(script_content.size())));
+  }
+
+  ASSERT_EQ(server->LookupCount(), 0u);
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    char* const argv[] = {script_path.data(), nullptr};
+    char* const envp[] = {nullptr};
+    EXPECT_THAT(execve(script_path.c_str(), argv, envp), SyscallFailsWithErrno(ENOENT));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  EXPECT_GT(server->LookupCount(), 0u);
+}
+
 struct MkPermissionCheckTestCase {
   uint32_t want_init_flags;
   uint32_t perms;

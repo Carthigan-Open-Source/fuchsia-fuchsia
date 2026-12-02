@@ -20,6 +20,7 @@ use crate::task::{
     TaskPersistentInfo, TaskWriteGuard, TypedWaitQueue, WaitResult, ZombieProcess, ZombieState,
 };
 use crate::time::{IntervalTimerHandle, TimerTable};
+use crate::vfs::rw_queue::RwQueue;
 use fuchsia_rcu::subtle::RcuPtr;
 use fuchsia_rcu::{RcuBox, RcuDroppable, RcuDroppableArc, RcuReadGuard, RcuReadScope};
 use fuchsia_rcu_collections::rcu_intrusive_list::{Link, RcuListAdapter, rcu_list_adapter};
@@ -28,8 +29,9 @@ use macro_rules_attribute::apply;
 use starnix_lifecycle::{AtomicCounter, DropNotifier};
 use starnix_logging::{SyscallLogFilter, log_debug, log_info, log_warn, track_stub};
 use starnix_sync::{
-    LockDepMutex, LockDepRwLock, LockGuarded, ThreadGroupLimits, ThreadGroupMutableStateLock,
-    ThreadGroupPendingSignalsLock, ThreadGroupPtraceesLock, allow_subclass,
+    LockDepMutex, LockDepRwLock, LockGuarded, TaskCredsLock, ThreadGroupLimits,
+    ThreadGroupMutableStateLock, ThreadGroupPendingSignalsLock, ThreadGroupPtraceesLock,
+    allow_subclass,
 };
 use starnix_task_command::TaskCommand;
 use starnix_types::ownership::{OwnedRef, Releasable};
@@ -338,6 +340,10 @@ pub struct ThreadGroup {
 
     /// Tasks ptraced by this process
     pub ptracees: LockDepMutex<HashSet<TaskPersistentInfo>, ThreadGroupPtraceesLock>,
+
+    /// Serializes credential transitions that depend on whether the process is ptraced (such as
+    /// `execve`) against `ptrace_attach`.
+    pub(in crate::task) creds_lock: RwQueue,
 
     /// The signals that are currently pending for this thread group.
     pub pending_signals: LockDepMutex<QueuedSignals, ThreadGroupPendingSignalsLock>,
@@ -666,6 +672,7 @@ impl ThreadGroup {
                 ),
                 next_seccomp_filter_id: Default::default(),
                 ptracees: Default::default(),
+                creds_lock: RwQueue::new::<TaskCredsLock>(),
                 lifecycle_state: LockGuarded::new(RcuBox::new(ThreadGroupLifecycleState::Running)),
                 stop_state: LockGuarded::new(AtomicStopState::new(StopState::Awake)),
                 pending_signals: Default::default(),
