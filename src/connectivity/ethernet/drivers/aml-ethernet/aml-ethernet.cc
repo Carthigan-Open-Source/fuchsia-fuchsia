@@ -222,7 +222,7 @@ zx::result<std::optional<uint32_t>> AmlEthernet::GetGlobalId(fdf::PDev& pdev) {
     return zx::ok(std::nullopt);
   }
 
-  std::optional parsed = aml_ethernet_metadata::EthBoardMetadata::Parse(metadata.value());
+  std::optional parsed = aml_ethernet_metadata::Metadata::Parse(metadata.value());
   if (!parsed.has_value() || !parsed->consumers.has_value() || parsed->consumers->empty()) {
     zxlogf(ERROR, "Ethernet board metadata is malformed or has no consumers");
     return zx::error(ZX_ERR_INVALID_ARGS);
