@@ -7,14 +7,14 @@ use crate::mm::MemoryManager;
 use crate::security;
 use crate::signals::SignalActions;
 use crate::task::{
-    CurrentTask, Kernel, Pid, PidTableGuard, RobustListHeadPtr, SeccompFilterContainer,
-    SeccompState, Task, TaskBuilder, ThreadGroup, ThreadGroupParent, ThreadGroupWriteGuard,
+    CurrentTask, Kernel, Pid, PidTableGuard, ReservedPid, RobustListHeadPtr,
+    SeccompFilterContainer, SeccompState, Task, TaskBuilder, ThreadGroup, ThreadGroupParent,
+    ThreadGroupWriteGuard, UnpublishedTask,
 };
 use crate::vfs::{FsContext, Namespace, SharedFdTable};
 use starnix_sync::allow_subclass;
 use starnix_task_command::TaskCommand;
 use starnix_types::arch::ArchWidth;
-use starnix_types::release_on_error;
 use starnix_uapi::auth::Credentials;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::resource_limits::Resource;
@@ -231,15 +231,15 @@ pub fn create_init_child_process(
 /// the pid for the process.
 pub fn create_init_process(
     kernel: &Arc<Kernel>,
-    pid: Pid,
+    pid: ReservedPid<'_>,
     initial_name: TaskCommand,
     fs: Arc<FsContext>,
     rlimits: &[(Resource, u64)],
 ) -> Result<TaskBuilder, Errno> {
     assert_eq!(pid.id, 1);
+    let pids = kernel.pids.lock();
     let builder = create_task_with_pid(
         kernel,
-        kernel.pids.lock(),
         pid,
         initial_name.clone(),
         fs,
@@ -257,6 +257,7 @@ pub fn create_init_process(
         Credentials::root(),
         rlimits,
         None,
+        pids,
     )?;
     let _ = kernel.init_task.set(Arc::downgrade(&builder.task));
     Ok(builder)
@@ -325,11 +326,13 @@ fn create_task_internal<F>(
 where
     F: FnOnce(Pid) -> Result<TaskInfo, Errno>,
 {
-    let mut guard = kernel.pids.lock();
-    let pid = guard.allocate_pid()?;
+    // Declare `pid` before `pids` so `pids` drops first on unwind or early return, before
+    // `ReservedPid::drop` re-acquires the PID table lock.
+    let pid;
+    let mut pids = kernel.pids.lock();
+    pid = pids.allocate_pid()?;
     create_task_with_pid(
         kernel,
-        guard,
         pid,
         initial_name,
         root_fs,
@@ -337,19 +340,21 @@ where
         creds,
         &[],
         kernel_thread,
+        pids,
     )
 }
 
 fn create_task_with_pid<F>(
     kernel: &Kernel,
-    mut pids: PidTableGuard<'_>,
-    pid: Pid,
+    pid: ReservedPid<'_>,
     initial_name: TaskCommand,
     root_fs: Arc<FsContext>,
     task_info_factory: F,
     creds: Arc<Credentials>,
     rlimits: &[(Resource, u64)],
     kernel_thread: Option<zx::Thread>,
+    // Keep `pids` last so it drops before `root_fs` and `pid` on early return or panic.
+    pids: PidTableGuard<'_>,
 ) -> Result<TaskBuilder, Errno>
 where
     F: FnOnce(Pid) -> Result<TaskInfo, Errno>,
@@ -357,15 +362,20 @@ where
     debug_assert!(pid.get_task().is_err());
 
     let TaskInfo { thread_group, memory_manager } = task_info_factory(pid.clone())?;
+    for (resource, limit) in rlimits {
+        thread_group.limits.lock().set(*resource, rlimit { rlim_cur: *limit, rlim_max: *limit });
+    }
 
     // > The timer slack values of init (PID 1), the ancestor of all processes, are 50,000
     // > nanoseconds (50 microseconds).  The timer slack value is inherited by a child created
     // > via fork(2), and is preserved across execve(2).
     // https://man7.org/linux/man-pages/man2/prctl.2.html
     let default_timerslack = 50_000;
-    let builder = TaskBuilder {
-        task: Task::new(
-            pid,
+    let task_pid = pid.clone();
+    pids.publish_task(
+        pid,
+        UnpublishedTask::new(Task::new(
+            task_pid,
             initial_name,
             thread_group,
             SharedFdTable::default(),
@@ -385,27 +395,8 @@ where
             RobustListHeadPtr::null(&ArchWidth::Arch64),
             default_timerslack,
             kernel_thread,
-        ),
-        thread_state: Default::default(),
-        security_state: Default::default(),
-    };
-    release_on_error!(builder, {
-        builder.thread_group().add(Arc::clone(&builder.task))?;
-        for (resource, limit) in rlimits {
-            builder
-                .thread_group()
-                .limits
-                .lock()
-                .set(*resource, rlimit { rlim_cur: *limit, rlim_max: *limit });
-        }
-
-        let sid = builder.thread_group().read().session.clone();
-        pids.add_task(Arc::clone(&builder.task));
-        pids.attach_pgid(&builder.thread_group().pgid(), builder.thread_group());
-        pids.attach_sid(&sid, builder.thread_group());
-        Ok(())
-    });
-    Ok(builder)
+        )),
+    )
 }
 
 /// Create a kernel task in the same ThreadGroup as the given `system_task`.
@@ -418,8 +409,6 @@ pub fn create_kernel_thread(
     initial_name: TaskCommand,
 ) -> Result<CurrentTask, Errno> {
     let kernel_thread = duplicate_calling_thread_for_inspect()?;
-    let mut pids = system_task.kernel().pids.lock();
-    let pid = pids.allocate_pid()?;
 
     let scheduler_state = system_task.scheduler_state.lock().fork();
     let uts_ns;
@@ -442,8 +431,9 @@ pub fn create_kernel_thread(
         abstract_vsock_namespace = running_state.abstract_vsock_namespace.clone();
     }
 
-    let current_task: CurrentTask = TaskBuilder::new(Task::new(
-        pid,
+    let pid = system_task.kernel().pids.lock().allocate_pid()?;
+    let builder = UnpublishedTask::new(Task::new(
+        pid.clone(),
         initial_name,
         system_task.thread_group().clone(),
         SharedFdTable::default(),
@@ -463,21 +453,17 @@ pub fn create_kernel_thread(
         RobustListHeadPtr::null(&ArchWidth::Arch64),
         default_timerslack_ns,
         Some(kernel_thread),
-    ))
-    .into();
-    release_on_error!(current_task, {
-        current_task.thread_group().add(Arc::clone(&current_task.task))?;
-        pids.add_task(Arc::clone(&current_task.task));
-        Ok(())
-    });
-    Ok(current_task)
+    ));
+    Ok(system_task.kernel().pids.lock().publish_task(pid, builder)?.into())
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::task::{ExitStatus, register_delayed_call};
     use crate::testing::*;
     use fuchsia_rcu::RcuReadScope;
+    use std::sync::OnceLock;
 
     #[::fuchsia::test]
     async fn test_create_task_failure_does_not_add_process_group() {
@@ -497,6 +483,136 @@ mod test {
             assert!(result.is_err());
             let kept_pid = kept_pid_receiver.recv().unwrap();
             assert!(!kept_pid.is_process_group(&RcuReadScope::new()));
+            assert!(kernel.pids.get(kept_pid.id).is_err());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_create_task_add_failure_removes_process_from_pid_table() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let (tx, rx) = std::sync::mpsc::channel();
+            kernel.pids.set_thread_group_notifier(tx);
+            let initial_tasks = kernel.pids.num_tasks();
+            let initial_last_pid = kernel.pids.last_pid();
+            let mut kept_pid = None;
+            let result = super::create_task(
+                kernel,
+                TaskCommand::new(b"failed_task"),
+                current_task.fs(),
+                |pid| {
+                    kept_pid = Some(pid.clone());
+                    let thread_group = ThreadGroup::for_system(Arc::clone(kernel), pid);
+                    // Exit the thread group first so the leader fails to join.
+                    thread_group.kill(ExitStatus::Exit(0), None);
+                    Ok(TaskInfo { thread_group, memory_manager: None })
+                },
+                Credentials::root(),
+            );
+            assert_eq!(result.err(), Some(errno!(EINVAL)));
+
+            // Neither the task nor its process entry should be left in the PID table.
+            let kept_pid = kept_pid.unwrap();
+            assert!(kept_pid.get_task().is_err());
+            assert!(kept_pid.get_process().is_none());
+            assert!(kernel.pids.get(kept_pid.id).is_err());
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks);
+            assert_eq!(kernel.pids.last_pid(), initial_last_pid);
+            assert!(rx.try_recv().is_err());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_create_task_publishes_leader_metadata_and_notifier() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let (tx, rx) = std::sync::mpsc::channel();
+            kernel.pids.set_thread_group_notifier(tx);
+
+            let builder = super::create_init_child_process(
+                kernel,
+                TaskCommand::new(b"published_task"),
+                Credentials::with_ids(0, 0),
+                None,
+            )
+            .expect("create_init_child_process should publish leader");
+
+            assert_eq!(kernel.pids.last_pid(), builder.tid.id);
+            assert!(builder.thread_group().read().notifier.is_some());
+            assert!(builder.pid.is_process_group(&RcuReadScope::new()));
+            assert!(builder.pid.is_session(&RcuReadScope::new()));
+            assert!(builder.pid.get_process().is_some());
+            assert!(builder.tid.get_task().is_ok());
+            assert!(rx.try_recv().is_ok());
+
+            builder.release(());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_create_kernel_thread_publishes_non_leader_task() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let (tx, rx) = std::sync::mpsc::channel();
+            kernel.pids.set_thread_group_notifier(tx);
+            let initial_tasks = kernel.pids.num_tasks();
+            let initial_last_pid = kernel.pids.last_pid();
+
+            let system_task = kernel.kthreads.system_thread_group().leader.get_task().unwrap();
+            let kthread =
+                super::create_kernel_thread(&system_task, TaskCommand::new(b"test_kthread"))
+                    .expect("create_kernel_thread should publish non-leader");
+
+            let tid = kthread.tid.clone();
+            assert!(!kthread.is_leader());
+            assert!(tid.get_task().is_ok());
+            assert!(tid.get_process().is_none());
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks + 1);
+            assert_eq!(kernel.pids.last_pid(), initial_last_pid);
+            assert!(rx.try_recv().is_err());
+
+            kthread.release(());
+            assert!(tid.get_task().is_err());
+            assert!(kernel.pids.get(tid.id).is_err());
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_create_kernel_thread_add_failure_removes_task_from_pid_table() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let initial_tasks = kernel.pids.num_tasks();
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks + 1);
+
+            // Exit `child`'s thread group so `create_kernel_thread` fails to join it.
+            child.thread_group().kill(ExitStatus::Exit(0), None);
+
+            let kept_pid = Arc::new(OnceLock::new());
+            let kept_pid_clone = Arc::clone(&kept_pid);
+            register_delayed_call(move |dropped_task| {
+                let _ = kept_pid_clone.set(dropped_task.tid.clone());
+            });
+
+            let result =
+                super::create_kernel_thread(&child.task, TaskCommand::new(b"failed_kthread"));
+            assert_eq!(result.err(), Some(errno!(EINVAL)));
+
+            let kept_pid = kept_pid
+                .get()
+                .expect("failed kernel thread teardown should drain delayed releasers");
+            assert!(kept_pid.get_task().is_err());
+            assert!(kernel.pids.get(kept_pid.id).is_err());
+            assert!(child.pid.get_process().is_some());
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks + 1);
+
+            std::mem::drop(child);
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks);
         })
         .await;
     }

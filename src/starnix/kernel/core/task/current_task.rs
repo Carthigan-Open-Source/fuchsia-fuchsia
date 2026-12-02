@@ -30,7 +30,7 @@ use futures::FutureExt;
 use linux_uapi::CLONE_PIDFD;
 use starnix_logging::{CATEGORY_STARNIX, log_error, log_warn, track_file_not_found, track_stub};
 use starnix_registers::{HeapRegs, RegisterStorageEnum};
-use starnix_sync::{EventWaitGuard, UninterruptibleLock, WakeReason, assert_lock_level};
+use starnix_sync::{EventWaitGuard, UninterruptibleLock, Unlocked, WakeReason, assert_lock_level};
 use starnix_syscalls::SyscallResult;
 use starnix_syscalls::decls::Syscall;
 use starnix_task_command::TaskCommand;
@@ -88,6 +88,60 @@ impl TaskBuilder {
     #[inline(always)]
     pub fn release(self, _context: ()) {
         Releasable::release(self, ());
+    }
+}
+
+/// A newly constructed [`TaskBuilder`] that has not yet been published to the PID table or added
+/// to its thread group.
+///
+/// Consuming it via [`super::PidTableGuard::publish_task()`] turns it into a published
+/// [`TaskBuilder`]. Dropping it before publication automatically tears down its running state
+/// without going through [`CurrentTask::exit()`]. Do not drop an `UnpublishedTask` while holding
+/// any kernel locks or after linking its thread group into a parent's children set.
+#[must_use]
+pub struct UnpublishedTask(Option<TaskBuilder>);
+
+impl fmt::Debug for UnpublishedTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("UnpublishedTask")
+            .field(&self.0.as_ref().map(|builder| &builder.task))
+            .finish()
+    }
+}
+
+impl UnpublishedTask {
+    pub fn new(task: Arc<Task>) -> Self {
+        Self(Some(TaskBuilder::new(task)))
+    }
+
+    pub(super) fn into_builder(mut self) -> TaskBuilder {
+        self.0.take().expect("UnpublishedTask already published")
+    }
+}
+
+impl std::ops::Deref for UnpublishedTask {
+    type Target = TaskBuilder;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("UnpublishedTask already published")
+    }
+}
+
+impl std::ops::DerefMut for UnpublishedTask {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("UnpublishedTask already published")
+    }
+}
+
+impl Drop for UnpublishedTask {
+    fn drop(&mut self) {
+        if let Some(builder) = self.0.take() {
+            assert_lock_level::<Unlocked>();
+            let mut current_task = CurrentTask::from(builder);
+            current_task.release_running_state();
+            current_task.write().clear_running_state();
+            current_task.trigger_delayed_releaser();
+        }
     }
 }
 
@@ -226,6 +280,21 @@ impl CurrentTask {
         }
     }
 
+    /// Releases resources owned by `running_state` (`files`, `mm`, `fs`, and
+    /// `proc_pid_directory_cache`) on the current thread before clearing `Task::running_state`.
+    fn release_running_state(&mut self) {
+        if let Some(ref running_state) = self.running_state {
+            *running_state.files.lock() = None;
+            *self.files.borrow_mut() = None;
+            running_state.mm.update_for_exit(self);
+            running_state.fs.update(self, None);
+            *running_state.proc_pid_directory_cache.lock() = None;
+        }
+        self.running_state = None;
+
+        self.mm = None;
+    }
+
     /// Exit the task by dropping its running state.
     pub fn exit(mut self) {
         // When this method returns, the following invariants must be met:
@@ -271,16 +340,7 @@ impl CurrentTask {
         // so both must happen here on the exiting thread before the pre-detach
         // `trigger_delayed_releaser()`.
 
-        if let Some(ref running_state) = self.running_state {
-            *running_state.files.lock() = None;
-            *self.files.borrow_mut() = None;
-            running_state.mm.update_for_exit(&self);
-            running_state.fs.update(&self, None);
-            *running_state.proc_pid_directory_cache.lock() = None;
-        }
-        self.running_state = None;
-
-        self.mm = None;
+        self.release_running_state();
         self.write().set_exited();
 
         self.trigger_delayed_releaser();
@@ -1826,6 +1886,9 @@ impl CurrentTask {
 
         let kernel = self.kernel();
 
+        // Declare `pid` before `pids` so if an error occurs while `pids` is locked, `pids` drops
+        // first before `ReservedPid::drop` re-acquires the PID table lock to release it.
+        let pid;
         let mut pids = kernel.pids.lock();
 
         // Lock the cgroup process hierarchy so that the parent process cannot move to a different
@@ -1838,7 +1901,6 @@ impl CurrentTask {
             .into_iter()
             .collect::<VecDeque<_>>();
 
-        let pid;
         let command;
         let creds;
         let scheduler_state;
@@ -1968,7 +2030,7 @@ impl CurrentTask {
         let sid_pid = thread_group.read().session.clone();
 
         let mut child = TaskBuilder::new(Task::new(
-            pid,
+            pid.clone(),
             command,
             thread_group,
             files,
@@ -1997,7 +2059,7 @@ impl CurrentTask {
             // Drop the pids lock as soon as possible after creating the child. Destroying the child
             // and removing it from the pids table itself requires the pids lock, so an early exit
             // would cause a self deadlock.
-            pids.add_task(Arc::clone(&child.task));
+            pids.add_task(pid, Arc::clone(&child.task));
 
             // Child lock must be taken before this lock. Drop the lock on the task, take a writable
             // lock on the child and take the current state back.
@@ -2667,6 +2729,44 @@ mod tests {
             assert_eq!(res, error!(EPERM));
 
             assert_eq!(current_task.check_ptrace_access_mode(mode, &exited_task_ref), Ok(()));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_clone_task_early_failure_releases_reserved_pid() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let initial_tasks = kernel.pids.num_tasks();
+            let probe_next_pid = || {
+                let mut pids = kernel.pids.lock();
+                let pid = pids.allocate_pid().unwrap();
+                let id = pid.id;
+                pids.release_pid(pid);
+                id
+            };
+            let before_pid = probe_next_pid();
+
+            // Calling `clone_task` with `CLONE_NEWUTS` from an unprivileged task fails the
+            // capability check after `allocate_pid()` while the PID table lock is held.
+            let unpriv_creds = Arc::new(Credentials::with_ids(1000, 1000));
+            let result = current_task.override_creds(unpriv_creds, || {
+                current_task.clone_task(
+                    CLONE_NEWUTS as u64,
+                    Some(SIGCHLD),
+                    UserRef::default(),
+                    UserRef::default(),
+                    UserRef::default(),
+                )
+            });
+            assert_eq!(result.err(), Some(errno!(EPERM)));
+
+            let after_pid = probe_next_pid();
+            assert!(after_pid > before_pid + 1);
+            for pid in (before_pid + 1)..after_pid {
+                assert!(kernel.pids.get(pid).is_err());
+            }
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks);
         })
         .await;
     }

@@ -7,11 +7,13 @@ use crate::ptrace::StopState;
 use crate::signals::SignalInfo;
 use crate::task::idr::{Idr, IdrGuard};
 use crate::task::memory_attribution::MemoryAttributionLifecycleEvent;
-use crate::task::{Task, ThreadGroup, ThreadGroupLinkAdapter, ThreadGroupLinkNode};
+use crate::task::{
+    Task, TaskBuilder, ThreadGroup, ThreadGroupLinkAdapter, ThreadGroupLinkNode, UnpublishedTask,
+};
 use fuchsia_rcu::subtle::{RcuPtr, RcuPtrRef};
 use fuchsia_rcu::{RcuDroppable, RcuOptionBox, RcuReadScope, RcuWeak, rcu_drop};
 use fuchsia_rcu_collections::rcu_intrusive_list::RcuIntrusiveList;
-use starnix_sync::{LockGuarded, PidTableLock, WriteProof};
+use starnix_sync::{LockGuarded, PidTableLock, Unlocked, WriteProof, assert_lock_level};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::Signal;
 use starnix_uapi::{errno, error, pid_t};
@@ -494,16 +496,134 @@ impl<'a> std::ops::Deref for PidTableGuard<'a> {
     }
 }
 
+/// A newly allocated PID that has not yet been published into a [`PidTable`].
+///
+/// Consuming it via [`PidTableGuard::publish_task()`] publishes the task, or
+/// [`PidTableGuard::release_pid()`] releases it under an already-held guard. Dropping a
+/// `ReservedPid` without consuming it acquires the PID table lock to release the PID; do not drop
+/// it while holding a [`PidTableGuard`] for the same table or any lock not ordered before
+/// `PidTableLock`.
+#[must_use]
+#[derive(Debug)]
+pub struct ReservedPid<'a> {
+    table: &'a PidTable,
+    pid: Option<Pid>,
+}
+
+impl ReservedPid<'_> {
+    fn into_pid(mut self) -> Pid {
+        self.pid.take().expect("ReservedPid already consumed")
+    }
+}
+
+impl std::ops::Deref for ReservedPid<'_> {
+    type Target = Pid;
+
+    fn deref(&self) -> &Self::Target {
+        self.pid.as_ref().expect("ReservedPid already consumed")
+    }
+}
+
+impl Drop for ReservedPid<'_> {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            self.table.lock().release_unused_pid(&pid);
+        }
+    }
+}
+
 impl<'a> PidTableGuard<'a> {
     /// Allocates a new PID, returning an error if the PID table is full.
-    pub fn allocate_pid(&mut self) -> Result<Pid, Errno> {
+    pub fn allocate_pid(&mut self) -> Result<ReservedPid<'a>, Errno> {
         self.idr
             .alloc(|id| Arc::new(PidEntry::new(id as pid_t)))
-            .map(|(_, pid)| pid)
+            .map(|(_, pid)| ReservedPid { table: self.table, pid: Some(pid) })
             .ok_or_else(|| errno!(EAGAIN))
     }
 
-    pub fn add_task(&mut self, task: Arc<Task>) {
+    /// Releases an unused [`ReservedPid`] under this held guard without re-acquiring the lock.
+    pub fn release_pid(&mut self, pid: ReservedPid<'_>) {
+        assert!(std::ptr::eq(pid.table, self.table));
+        self.release_unused_pid(&pid.into_pid());
+    }
+
+    fn release_unused_pid(&mut self, pid: &Pid) {
+        let scope = RcuReadScope::new();
+        debug_assert_eq!(self.idr.lookup(pid.id as u32, &scope).as_ref(), Some(pid));
+        assert!(pid.is_empty(&scope));
+        self.idr.remove(pid.id as u32);
+    }
+
+    /// Atomically adds `task` to its thread group and publishes it in the PID table, consuming
+    /// both guards and returning the published [`TaskBuilder`].
+    ///
+    /// If the task's thread group is no longer running, releases `pid`, drops the PID table lock,
+    /// and returns `EINVAL`, letting `task` tear down unlocked on drop. Callers must not hold any
+    /// kernel locks other than this guard.
+    pub fn publish_task(
+        self,
+        pid: ReservedPid<'_>,
+        task: UnpublishedTask,
+    ) -> Result<TaskBuilder, Errno> {
+        // Rebind `self` as a local after the parameters so it drops first on unwind, before
+        // `ReservedPid::drop` or `UnpublishedTask::drop` runs.
+        let mut pids = self;
+        assert!(std::ptr::eq(pid.table, pids.table));
+        assert_eq!(*pid, task.tid);
+
+        let mut tg_state = task.thread_group().write();
+        if let Err(err) = tg_state.add_task(&task.task) {
+            std::mem::drop(tg_state);
+            pids.release_pid(pid);
+            // Drop the PID table lock before `task` drops so `UnpublishedTask::drop` runs unlocked.
+            std::mem::drop(pids);
+            return Err(err);
+        }
+
+        let scope = RcuReadScope::new();
+        let entry = pid.into_pid();
+        debug_assert_eq!(pids.idr.lookup(entry.id as u32, &scope).as_ref(), Some(&entry));
+        assert_eq!(entry.task.strong_count(&scope), 0);
+
+        let is_leader = task.is_leader();
+        if is_leader {
+            assert!(entry.process.is_none(&scope));
+            pids.table.last_pid.write(&pids).store(task.tid.id, Ordering::Relaxed);
+            // Attach to the session before the process group so lock-free RCU readers in
+            // `PidEntry::is_process_group_in_session()` never see a populated process group
+            // whose member isn't in its session yet. Do both before publishing leader entries.
+            pids.attach_sid(&tg_state.session, task.thread_group());
+            pids.attach_pgid(&task.thread_group().pgid(), task.thread_group());
+            // Publish process before task so lock-free RCU readers that look up a task
+            // first (e.g. /proc/<pid> lookups) always observe its process entry populated
+            // for a leader. Readers that check process first and fall back to task (such as
+            // new_pidfd) rely on task.is_leader() to handle concurrent initialization/reaping.
+            entry
+                .process
+                .update(Some(ProcessEntry::ThreadGroup(Arc::downgrade(task.thread_group()))));
+        }
+        entry.task.update(Arc::downgrade(&task.task));
+        pids.table.num_tasks.write(&pids).fetch_add(1, Ordering::Relaxed);
+
+        if is_leader {
+            if let Some(notifier) = pids.table.thread_group_notifier.as_ref(&scope) {
+                let _ = notifier.send(MemoryAttributionLifecycleEvent::creation(task.tid.id));
+                tg_state.notifier = Some(notifier.clone());
+            }
+        }
+
+        std::mem::drop(scope);
+        std::mem::drop(tg_state);
+        let builder = task.into_builder();
+        std::mem::drop(pids);
+        assert_lock_level::<Unlocked>();
+        Ok(builder)
+    }
+
+    pub fn add_task(&mut self, pid: ReservedPid<'_>, task: Arc<Task>) {
+        assert!(std::ptr::eq(pid.table, self.table));
+        let pid = pid.into_pid();
+        assert_eq!(pid, task.tid);
         let scope = RcuReadScope::new();
         let entry =
             self.idr.lookup(task.tid.id as u32, &scope).expect("task.tid should be in pid table");
@@ -703,6 +823,24 @@ mod tests {
         assert!(table.get(0).is_err());
         assert!(table.get(-1).is_err());
         assert!(table.get(3).is_err());
+
+        // Dropping a ReservedPid releases the unused PID from the table.
+        drop(pid1);
+        assert!(table.get(1).is_err());
+        assert_eq!(table.get(2).unwrap().id, 2);
+
+        drop(pid2);
+        assert!(table.get(2).is_err());
+
+        // Releasing a ReservedPid under a held PidTableGuard removes it without relocking.
+        {
+            let mut guard = table.lock();
+            let pid3 = guard.allocate_pid().unwrap();
+            let id3 = pid3.id;
+            assert!(table.get(id3).is_ok());
+            guard.release_pid(pid3);
+            assert!(table.get(id3).is_err());
+        }
     }
 
     #[test]
@@ -714,7 +852,7 @@ mod tests {
             assert_eq!(pid.id, 1);
             pid
         };
-        assert_eq!(table.get(1).unwrap(), pid1);
+        assert_eq!(table.get(1).unwrap(), *pid1);
     }
 
     #[test]
@@ -735,7 +873,7 @@ mod tests {
         // Allocate up to the max value (1..=max).
         let max = table.max();
         for expected in 1..=max {
-            let pid = table.lock().allocate_pid().unwrap();
+            let pid = table.lock().allocate_pid().unwrap().into_pid();
             assert_eq!(pid.id, expected);
         }
 
@@ -748,7 +886,7 @@ mod tests {
 
         // Next allocation wraps to RESERVED_PIDS (300) and allocates slot 302.
         // Slot 2 is skipped because wrapping only allocates IDs >= RESERVED_PIDS.
-        let pid = table.lock().allocate_pid().unwrap();
+        let pid = table.lock().allocate_pid().unwrap().into_pid();
         assert_eq!(pid.id, 302);
 
         // Now all slots >= RESERVED_PIDS are occupied, so allocation fails even though slot 2 is free.
@@ -756,14 +894,14 @@ mod tests {
 
         // Free PID 300. Allocation should reuse it.
         table.idr.lock().remove(300);
-        let pid = table.lock().allocate_pid().unwrap();
+        let pid = table.lock().allocate_pid().unwrap().into_pid();
         assert_eq!(pid.id, 300);
 
         // Increase max and verify new PIDs can be allocated.
         let new_max = max + 10;
         table.set_max(new_max);
         assert_eq!(table.max(), new_max);
-        let pid = table.lock().allocate_pid().unwrap();
+        let pid = table.lock().allocate_pid().unwrap().into_pid();
         assert_eq!(pid.id, max + 1);
     }
 
@@ -822,7 +960,7 @@ mod tests {
     async fn test_pid_entry_intrusive_lists() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let pid_entry = kernel.pids.lock().allocate_pid().unwrap();
+            let pid_entry = kernel.pids.lock().allocate_pid().unwrap().into_pid();
             let current_pid = kernel.pids.get(current_task.get_pid()).unwrap();
             let scope = RcuReadScope::new();
 
@@ -861,7 +999,7 @@ mod tests {
     async fn test_pid_entry_empty_traversal() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let pid_entry = kernel.pids.lock().allocate_pid().unwrap();
+            let pid_entry = kernel.pids.lock().allocate_pid().unwrap().into_pid();
             let scope = RcuReadScope::new();
 
             // Verify empty traversals report no membership and return empty iterators.
@@ -877,7 +1015,7 @@ mod tests {
     async fn test_pid_entry_multiple_tasks_ordered_and_reverse_detach() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let pid_entry = kernel.pids.lock().allocate_pid().unwrap();
+            let pid_entry = kernel.pids.lock().allocate_pid().unwrap().into_pid();
             let scope = RcuReadScope::new();
 
             let child1 = current_task.clone_task_for_test(0, Some(SIGCHLD));
@@ -928,7 +1066,7 @@ mod tests {
     async fn test_pid_entry_head_detach() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let pid_entry = kernel.pids.lock().allocate_pid().unwrap();
+            let pid_entry = kernel.pids.lock().allocate_pid().unwrap().into_pid();
             let scope = RcuReadScope::new();
 
             let child1 = current_task.clone_task_for_test(0, Some(SIGCHLD));
@@ -975,7 +1113,7 @@ mod tests {
     async fn test_pid_entry_middle_detach() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let pid_entry = kernel.pids.lock().allocate_pid().unwrap();
+            let pid_entry = kernel.pids.lock().allocate_pid().unwrap().into_pid();
             let scope = RcuReadScope::new();
 
             let child1 = current_task.clone_task_for_test(0, Some(SIGCHLD));
@@ -1061,7 +1199,7 @@ mod tests {
     async fn test_pid_entry_reattach_after_detach() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let pid_entry = kernel.pids.lock().allocate_pid().unwrap();
+            let pid_entry = kernel.pids.lock().allocate_pid().unwrap().into_pid();
             let scope = RcuReadScope::new();
 
             let child1 = current_task.clone_task_for_test(0, Some(SIGCHLD));
@@ -1109,7 +1247,7 @@ mod tests {
             let kernel = current_task.kernel();
             let (pid_entry1, pid_entry2) = {
                 let mut guard = kernel.pids.lock();
-                (guard.allocate_pid().unwrap(), guard.allocate_pid().unwrap())
+                (guard.allocate_pid().unwrap().into_pid(), guard.allocate_pid().unwrap().into_pid())
             };
 
             let child1 = current_task.clone_task_for_test(0, Some(SIGCHLD));
@@ -1154,7 +1292,7 @@ mod tests {
     async fn test_pid_entry_singleton_reattach_and_detach() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let pid_entry = kernel.pids.lock().allocate_pid().unwrap();
+            let pid_entry = kernel.pids.lock().allocate_pid().unwrap().into_pid();
             let scope = RcuReadScope::new();
 
             let child1 = current_task.clone_task_for_test(0, Some(SIGCHLD));
@@ -1195,7 +1333,7 @@ mod tests {
             let kernel = current_task.kernel();
             let (pid_entry1, pid_entry2) = {
                 let mut guard = kernel.pids.lock();
-                (guard.allocate_pid().unwrap(), guard.allocate_pid().unwrap())
+                (guard.allocate_pid().unwrap().into_pid(), guard.allocate_pid().unwrap().into_pid())
             };
             let scope = RcuReadScope::new();
 
@@ -1251,7 +1389,7 @@ mod tests {
     async fn test_pid_entry_signal_delivery_under_pid_table_lock() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let pid_entry = kernel.pids.lock().allocate_pid().unwrap();
+            let pid_entry = kernel.pids.lock().allocate_pid().unwrap().into_pid();
 
             let child1 = current_task.clone_task_for_test(0, Some(SIGCHLD));
             let child2 = current_task.clone_task_for_test(0, Some(SIGCHLD));
@@ -1287,7 +1425,7 @@ mod tests {
     async fn test_pid_entry_concurrent_rcu_traversal_under_mutation() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let pid_entry = kernel.pids.lock().allocate_pid().unwrap();
+            let pid_entry = kernel.pids.lock().allocate_pid().unwrap().into_pid();
 
             let child1 = current_task.clone_task_for_test(0, Some(SIGCHLD));
             let child2 = current_task.clone_task_for_test(0, Some(SIGCHLD));

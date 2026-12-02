@@ -853,21 +853,7 @@ impl ThreadGroup {
     }
 
     pub fn add(&self, task: Arc<Task>) -> Result<(), Errno> {
-        let mut state = self.write();
-        if !self.is_running() {
-            if state.tasks_count() == 0 {
-                log_warn!(
-                    "Task {} with leader {} not running while adding its first task, \
-                not sending creation notification",
-                    task.tid,
-                    self.leader
-                );
-            }
-            return error!(EINVAL);
-        }
-        state.tasks.insert(task.persistent_info.clone());
-
-        Ok(())
+        self.write().add_task(&task)
     }
 
     /// Remove the task from the children of this ThreadGroup.
@@ -2222,6 +2208,21 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
 
     pub fn tasks_count(&self) -> usize {
         self.tasks.len()
+    }
+
+    pub(super) fn add_task(&mut self, task: &Task) -> Result<(), Errno> {
+        if !self.base.is_running() {
+            if self.tasks_count() == 0 {
+                log_warn!(
+                    "Task {} with leader {} not running while adding its first task",
+                    task.tid,
+                    self.base.leader
+                );
+            }
+            return error!(EINVAL);
+        }
+        self.tasks.insert(task.persistent_info.clone());
+        Ok(())
     }
 
     pub fn get_ppid(&self) -> pid_t {

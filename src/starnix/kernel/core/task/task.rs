@@ -453,15 +453,20 @@ impl TaskMutableState<Base = Task> {
         }
     }
 
+    /// Clears `running_state` after `files`, `mm`, and `fs` have been released.
+    pub(super) fn clear_running_state(&mut self) {
+        debug_assert!(
+            self.base.running_state.upgrade().is_none_or(|state| state.is_released()),
+            "files, mm and fs must be released before clear_running_state()",
+        );
+        self.base.running_state.write(self).update(None);
+    }
+
     /// Transitions the task to [`TaskLifecycleState::Exited`], marking the task as exited.
     ///
     /// Must only be called from [`CurrentTask::exit`] after the task's `files`, `mm`, and `fs`
     /// have been released.
     pub(super) fn set_exited(&mut self) {
-        debug_assert!(
-            self.base.running_state.upgrade().is_none_or(|state| state.is_released()),
-            "files, mm and fs must be released before set_exited()",
-        );
         let exit_status = {
             // Use nested RCU read locks for reading both the thread group and task lifecycle
             // states.
@@ -483,7 +488,7 @@ impl TaskMutableState<Base = Task> {
         // after clearing `running_state` so a reader that observes it also observes the cleared
         // `running_state`. As in `set_exiting()`, publish `EXITED` last (if not already set) so a
         // reader that observes it also observes a lifecycle state with an exit status.
-        self.base.running_state.write(self).update(None);
+        self.clear_running_state();
         self.base
             .lifecycle_state
             .write(self)
