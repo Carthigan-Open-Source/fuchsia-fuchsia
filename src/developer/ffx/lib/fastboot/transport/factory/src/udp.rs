@@ -125,6 +125,10 @@ impl InterfaceFactoryBase<UdpNetworkInterface> for UdpFactory {
         .or_else_analytics(|e| PointOfFailure::FactoryRediscoveryError("udp".into(), e).into())
         .await
     }
+
+    fn resets_session_on_reconnect(&self) -> bool {
+        true
+    }
 }
 
 impl InterfaceFactory<UdpNetworkInterface> for UdpFactory {}

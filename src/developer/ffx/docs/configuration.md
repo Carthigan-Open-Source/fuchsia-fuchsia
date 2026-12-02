@@ -142,6 +142,12 @@ ffx config env get
     | `fastboot.devices_file.path`            | Path to the fastboot devices file. |
     |                                         | Defaults to                        |
     |                                         | `${HOME}/.fastboot/devices`        |
+    | `fastboot.flash.gbl_async`              | Enables or disables GBL async      |
+    |                                         | background storage tasks during    |
+    |                                         | fastboot flashing (`true` or       |
+    |                                         | `false`). Defaults to enabled on   |
+    |                                         | TCP and USB transports, disabled   |
+    |                                         | on UDP.                            |
     | `fastboot.flash.min_timeout_secs`       | The minimum flash timeout (in      |
     |                                         | seconds) for flashing to a target  |
     |                                         | device. Defaults to `60` seconds   |

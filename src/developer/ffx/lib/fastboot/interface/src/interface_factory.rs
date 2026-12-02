@@ -35,9 +35,19 @@ pub trait InterfaceFactoryBase<T: AsyncRead + AsyncWrite + Unpin + Send> {
     fn rediscover(&mut self) -> impl Future<Output = Result<(), InterfaceFactoryError>> + Send;
 
     /// Returns whether automatic GBL background storage tasks (`oem gbl-enable-async-task`) are
-    /// supported over this transport. Enabled only on TCP transports; USB targets may run firmware
-    /// whose `BlockIo2` / USB gadget drivers stall under concurrent cross-partition async writes.
+    /// supported over this transport (enabled by default on TCP and USB transports; disabled on
+    /// UDP). Can be overridden via `fastboot.flash.gbl_async` in `ffx_config`.
     fn supports_gbl_async_tasks(&self) -> bool {
+        false
+    }
+
+    /// Returns whether dropping and reopening this transport via `reconnect()` resets the target's
+    /// fastboot session back to a clean command state, making mid-stream retry safe.
+    ///
+    /// True for session-oriented network transports (TCP, UDP). False for USB, where closing the
+    /// host `usbfs` handle does not reset the target's `DATA` receive state and `rediscover()`'s
+    /// `getvar:version` probe would inject command bytes into an active `DATA` stream.
+    fn resets_session_on_reconnect(&self) -> bool {
         false
     }
 }

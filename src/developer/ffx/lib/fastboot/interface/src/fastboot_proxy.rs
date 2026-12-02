@@ -33,6 +33,7 @@ pub struct FastbootProxy<T: AsyncRead + AsyncWrite + Unpin + Send, F: InterfaceF
     interface: Option<T>,
     interface_factory: F,
     ctx: FastbootContext,
+    gbl_async_tasks_override: Option<bool>,
 }
 
 fn handle_timeout_as_okay(
@@ -141,7 +142,18 @@ where
     F: InterfaceFactory<T>,
 {
     pub fn new(_target_id: String, interface: T, interface_factory: F) -> Self {
-        Self { interface: Some(interface), interface_factory, ctx: FastbootContext::new() }
+        Self {
+            interface: Some(interface),
+            interface_factory,
+            ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_gbl_async_tasks_override(mut self, enabled: Option<bool>) -> Self {
+        self.gbl_async_tasks_override = enabled;
+        self
     }
 
     async fn reconnect(&mut self) -> Result<(), crate::interface_factory::InterfaceFactoryError> {
@@ -330,7 +342,8 @@ where
     F: InterfaceFactory<T>,
 {
     fn supports_gbl_async_tasks(&self) -> bool {
-        self.interface_factory.supports_gbl_async_tasks()
+        self.gbl_async_tasks_override
+            .unwrap_or_else(|| self.interface_factory.supports_gbl_async_tasks())
     }
 
     fn get_var<'a>(&'a mut self, name: &'a str) -> BoxFuture<'a, Result<String, FastbootError>> {
@@ -789,7 +802,11 @@ where
                         let interface = self.interface().await?;
                         match handle_command(&ctx, &finishing_cmd, interface, timeout).await {
                             Ok(()) => break,
-                            Err(err) if attempt == 0 && is_proxy_transport_error(&err) => {
+                            Err(err)
+                                if attempt == 0
+                                    && self.interface_factory.resets_session_on_reconnect()
+                                    && is_proxy_transport_error(&err) =>
+                            {
                                 log::warn!(
                                     "Transient transport error during stream-fill ({err}); \
                                      reconnecting and retrying once"
@@ -827,7 +844,11 @@ where
                         .await;
                         match attempt_res {
                             Ok(()) => break,
-                            Err(err) if attempt == 0 && is_proxy_transport_error(&err) => {
+                            Err(err)
+                                if attempt == 0
+                                    && self.interface_factory.resets_session_on_reconnect()
+                                    && is_proxy_transport_error(&err) =>
+                            {
                                 log::warn!(
                                     "Transient transport error during stream-flash ({err}); \
                                      reconnecting and retrying once"
@@ -905,6 +926,7 @@ mod test {
                 interface: Some(test_transport),
                 interface_factory: TestTransportFactory {},
                 ctx: FastbootContext::new(),
+                gbl_async_tasks_override: None,
             };
 
             assert_eq!(fastboot_client.get_var(&"version").await?, "0.4");
@@ -916,6 +938,7 @@ mod test {
                 interface: Some(test_transport),
                 interface_factory: TestTransportFactory {},
                 ctx: FastbootContext::new(),
+                gbl_async_tasks_override: None,
             };
 
             assert!(fastboot_client.get_var("version").await.is_err())
@@ -927,6 +950,7 @@ mod test {
                 interface: Some(test_transport),
                 interface_factory: TestTransportFactory {},
                 ctx: FastbootContext::new(),
+                gbl_async_tasks_override: None,
             };
 
             assert!(fastboot_client.get_var("version").await.is_err())
@@ -952,6 +976,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         let _ = fastboot_client.get_all_vars(var_client).await?;
@@ -982,6 +1007,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
         assert!(fastboot_client.get_all_vars(var_client).await.is_err());
         assert_eq!(
@@ -1005,6 +1031,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.oem("version").await.is_ok());
@@ -1018,6 +1045,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.oem("version").await.is_err());
@@ -1032,6 +1060,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.oem("version").await.is_err());
@@ -1051,6 +1080,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         fastboot_client.erase("slotA").await?;
@@ -1065,6 +1095,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.erase("slotB").await.is_err());
@@ -1079,6 +1110,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.erase("slotC").await.is_err());
@@ -1098,6 +1130,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         fastboot_client.boot().await?;
@@ -1112,6 +1145,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.boot().await.is_err());
@@ -1127,6 +1161,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.boot().await.is_err());
@@ -1146,6 +1181,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         fastboot_client.reboot().await?;
@@ -1160,6 +1196,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.reboot().await.is_err());
@@ -1174,6 +1211,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.reboot().await.is_err());
@@ -1193,6 +1231,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         let (var_client, mut var_server): (Sender<RebootEvent>, Receiver<RebootEvent>) =
@@ -1212,6 +1251,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         let (var_client, mut var_server): (Sender<RebootEvent>, Receiver<RebootEvent>) =
@@ -1230,6 +1270,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         let (var_client, mut var_server): (Sender<RebootEvent>, Receiver<RebootEvent>) =
@@ -1253,6 +1294,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         fastboot_client.continue_boot().await?;
@@ -1267,6 +1309,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.continue_boot().await.is_err());
@@ -1281,6 +1324,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.continue_boot().await.is_err());
@@ -1300,6 +1344,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         fastboot_client.set_active("slotA").await?;
@@ -1314,6 +1359,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.set_active("slotB").await.is_err());
@@ -1328,6 +1374,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.set_active("slotC").await.is_err());
@@ -1357,6 +1404,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         fastboot_client.get_staged(temp_path.to_str().unwrap()).await?;
@@ -1376,6 +1424,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.get_staged("slotB").await.is_err());
@@ -1408,6 +1457,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         let (var_client, mut var_server): (Sender<UploadProgress>, Receiver<UploadProgress>) =
@@ -1447,6 +1497,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         let (var_client, mut var_server): (Sender<UploadProgress>, Receiver<UploadProgress>) =
@@ -1487,6 +1538,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         let (var_client, mut var_server): (Sender<UploadProgress>, Receiver<UploadProgress>) =
@@ -1527,6 +1579,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         let (var_client, mut var_server): (Sender<UploadProgress>, Receiver<UploadProgress>) =
@@ -1557,6 +1610,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         let (progress_tx, mut progress_rx) = mpsc::channel(4);
@@ -1593,6 +1647,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: ctx.clone(),
+            gbl_async_tasks_override: None,
         };
 
         let guard = ctx.lock_transfer().await;
@@ -1616,26 +1671,45 @@ mod test {
     }
 
     #[derive(Debug)]
-    struct QueueTransportFactory {
-        transports: std::collections::VecDeque<TestTransport>,
+    struct QueueTransportFactory<T = TestTransport> {
+        transports: std::collections::VecDeque<T>,
         rediscover_count: usize,
         open_count: usize,
+        resets_session_on_reconnect: bool,
+        supports_gbl_async_tasks: bool,
     }
 
-    impl QueueTransportFactory {
-        fn new(transports: impl IntoIterator<Item = TestTransport>) -> Self {
+    impl<T> QueueTransportFactory<T> {
+        fn new(transports: impl IntoIterator<Item = T>) -> Self {
             Self {
                 transports: transports.into_iter().collect(),
                 rediscover_count: 0,
                 open_count: 0,
+                resets_session_on_reconnect: true,
+                supports_gbl_async_tasks: false,
             }
+        }
+
+        fn with_resets_session_on_reconnect(mut self, resets: bool) -> Self {
+            self.resets_session_on_reconnect = resets;
+            self
+        }
+
+        fn with_supports_gbl_async_tasks(mut self, supported: bool) -> Self {
+            self.supports_gbl_async_tasks = supported;
+            self
         }
     }
 
-    impl InterfaceFactoryBase<TestTransport> for QueueTransportFactory {
-        async fn open(&mut self) -> Result<TestTransport, InterfaceFactoryError> {
+    impl<T> InterfaceFactoryBase<T> for QueueTransportFactory<T>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + Sync,
+    {
+        async fn open(&mut self) -> Result<T, InterfaceFactoryError> {
             self.open_count += 1;
-            Ok(self.transports.pop_front().unwrap_or_else(TestTransport::new))
+            self.transports
+                .pop_front()
+                .ok_or_else(|| InterfaceFactoryError::InterfaceOpenError(anyhow!("empty queue")))
         }
 
         async fn close(&self) {}
@@ -1644,9 +1718,20 @@ mod test {
             self.rediscover_count += 1;
             Ok(())
         }
+
+        fn supports_gbl_async_tasks(&self) -> bool {
+            self.supports_gbl_async_tasks
+        }
+
+        fn resets_session_on_reconnect(&self) -> bool {
+            self.resets_session_on_reconnect
+        }
     }
 
-    impl InterfaceFactory<TestTransport> for QueueTransportFactory {}
+    impl<T> InterfaceFactory<T> for QueueTransportFactory<T> where
+        T: AsyncRead + AsyncWrite + Unpin + Debug + Send + Sync
+    {
+    }
 
     #[fuchsia::test]
     async fn test_stream_reconnects_and_retries_once_on_transport_error() -> Result<()> {
@@ -1671,6 +1756,7 @@ mod test {
             interface: Some(broken),
             interface_factory: QueueTransportFactory::new([recovered_flash, recovered_fill]),
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         let (progress_tx, mut progress_rx) = mpsc::channel(8);
@@ -1716,6 +1802,7 @@ mod test {
             interface: Some(broken),
             interface_factory: QueueTransportFactory::new([fresh]),
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         assert!(fastboot_client.get_var("version").await.is_err());
@@ -1737,6 +1824,7 @@ mod test {
             interface: Some(test_transport),
             interface_factory: TestTransportFactory {},
             ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
         };
 
         fastboot_client.oem_with_timeout("gbl-sync-tasks", Duration::seconds(120)).await?;
@@ -1745,5 +1833,133 @@ mod test {
             Err(FastbootError::OemCommandFailed { .. })
         ));
         Ok(())
+    }
+
+    #[derive(Debug, Default)]
+    struct WriteTimeoutTransport {
+        replies: std::collections::VecDeque<Vec<u8>>,
+        writes_before_timeout: usize,
+    }
+
+    impl AsyncRead for WriteTimeoutTransport {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if let Some(reply) = self.replies.pop_front() {
+                let n = reply.len().min(buf.len());
+                buf[..n].copy_from_slice(&reply[..n]);
+                std::task::Poll::Ready(Ok(n))
+            } else {
+                std::task::Poll::Ready(Ok(0))
+            }
+        }
+    }
+
+    impl AsyncWrite for WriteTimeoutTransport {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.writes_before_timeout > 0 {
+                self.writes_before_timeout -= 1;
+                std::task::Poll::Ready(Ok(buf.len()))
+            } else {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "bulk write timed out",
+                )))
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_stream_does_not_reconnect_when_transport_does_not_reset_session() -> Result<()> {
+        // 1. StreamOp::Flash hits a bulk write timeout mid-DATA (USB behavior).
+        let write_timeout_transport = WriteTimeoutTransport {
+            replies: std::collections::VecDeque::from([b"DATA00000008".to_vec()]),
+            writes_before_timeout: 1,
+        };
+        let mut flash_client = FastbootProxy::new(
+            "usb-serial".to_string(),
+            write_timeout_transport,
+            QueueTransportFactory::<WriteTimeoutTransport>::new([])
+                .with_resets_session_on_reconnect(false),
+        );
+
+        let (progress_tx, mut progress_rx) = mpsc::channel(4);
+        let flash_cmd = StreamCommand {
+            offset_bytes: 0,
+            op: StreamOp::Flash {
+                data: bytes::Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]),
+                crc32: 0x9999,
+            },
+        };
+        let err = flash_client
+            .stream("fvm", flash_cmd, &progress_tx, Duration::seconds(1))
+            .await
+            .expect_err("mid-DATA USB write timeout must fail without reconnecting");
+        assert!(matches!(
+            err,
+            FastbootError::Fastboot(fastboot::FastbootError::Upload(CouldNotWriteToInterface(
+                ref io_err
+            ))) if io_err.kind() == std::io::ErrorKind::TimedOut
+        ));
+        assert_eq!(flash_client.interface_factory.rediscover_count, 0);
+        assert_eq!(flash_client.interface_factory.open_count, 0);
+        assert!(flash_client.interface.is_none());
+        assert!(matches!(progress_rx.recv().await, Some(UploadProgress::OnError { .. })));
+
+        // 2. StreamOp::Fill hits transport EOF when `resets_session_on_reconnect` is false.
+        let mut fill_client = FastbootProxy::new(
+            "usb-serial".to_string(),
+            TestTransport::new(),
+            QueueTransportFactory::new([]).with_resets_session_on_reconnect(false),
+        );
+        let fill_cmd =
+            StreamCommand { offset_bytes: 0, op: StreamOp::Fill { val: 0, length_bytes: 4096 } };
+        assert!(
+            fill_client.stream("fvm", fill_cmd, &progress_tx, Duration::seconds(1)).await.is_err()
+        );
+        assert_eq!(fill_client.interface_factory.rediscover_count, 0);
+        assert_eq!(fill_client.interface_factory.open_count, 0);
+        assert!(fill_client.interface.is_none());
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_gbl_async_tasks_override() {
+        for factory_default in [false, true] {
+            let proxy = FastbootProxy::new(
+                "target".to_string(),
+                TestTransport::new(),
+                QueueTransportFactory::new([]).with_supports_gbl_async_tasks(factory_default),
+            );
+            assert_eq!(proxy.supports_gbl_async_tasks(), factory_default);
+            assert!(!proxy.with_gbl_async_tasks_override(Some(false)).supports_gbl_async_tasks());
+
+            let proxy = FastbootProxy::new(
+                "target".to_string(),
+                TestTransport::new(),
+                QueueTransportFactory::new([]).with_supports_gbl_async_tasks(factory_default),
+            );
+            assert!(proxy.with_gbl_async_tasks_override(Some(true)).supports_gbl_async_tasks());
+        }
     }
 }

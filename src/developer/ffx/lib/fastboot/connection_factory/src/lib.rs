@@ -16,6 +16,7 @@ use netext::MultithreadedTokioAsyncWrapper;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::net::TcpStream;
 use usb_fastboot_discovery::Interface as AsyncInterface;
@@ -81,6 +82,38 @@ impl ConnectionFactory {
         self.retry_limit = retry_limit;
         self
     }
+
+    fn gbl_async_override_config(&self) -> Result<Option<bool>, ffx_config::api::ConfigError> {
+        match self.context.get::<bool, _>(FASTBOOT_FLASH_GBL_ASYNC_KEY) {
+            Ok(enabled) => Ok(Some(enabled)),
+            Err(
+                ffx_config::api::ConfigError::NoValueSet(_)
+                | ffx_config::api::ConfigError::KeyNotFound,
+            ) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn gbl_async_override(&self) -> Option<bool> {
+        match self.gbl_async_override_config() {
+            Ok(val) => val,
+            Err(err) => {
+                log::warn!(
+                    "Ignoring invalid config value for {FASTBOOT_FLASH_GBL_ASYNC_KEY}: {err}; \
+                     using transport default"
+                );
+                None
+            }
+        }
+    }
+
+    fn usb_write_timeout(&self) -> Option<Duration> {
+        self.context
+            .get_optional::<Option<u64>, _>(FASTBOOT_FLASH_MIN_TIMEOUT_SECS_KEY)
+            .ok()
+            .flatten()
+            .map(|secs| Duration::from_secs(secs).max(MIN_USB_BULK_WRITE_TIMEOUT))
+    }
 }
 
 impl FastbootConnectionFactory for ConnectionFactory {
@@ -88,10 +121,13 @@ impl FastbootConnectionFactory for ConnectionFactory {
         &self,
         connection: FastbootConnectionKind,
     ) -> Result<Box<dyn FastbootInterface>, ConnectionFactoryError> {
+        let gbl_async_override = self.gbl_async_override();
         match connection {
-            FastbootConnectionKind::Usb(serial_number) => {
-                Ok(Box::new(CachingFastboot::new(usb_proxy(serial_number).await?)))
-            }
+            FastbootConnectionKind::Usb(serial_number) => Ok(Box::new(CachingFastboot::new(
+                usb_proxy(serial_number, self.usb_write_timeout())
+                    .await?
+                    .with_gbl_async_tasks_override(gbl_async_override),
+            ))),
             FastbootConnectionKind::Tcp(target_name, addr) => {
                 let config = match self.retry_limit {
                     RetryLimit::Default => FastbootNetworkConnectionConfig::new_tcp(&self.context),
@@ -106,7 +142,8 @@ impl FastbootConnectionFactory for ConnectionFactory {
                     self.context.get(ffx_config::keys::FASTBOOT_FILE_PATH).ok();
                 Ok(Box::new(CachingFastboot::new(
                     tcp_proxy(&self.context, target_name, fastboot_device_file_path, &addr, config)
-                        .await?,
+                        .await?
+                        .with_gbl_async_tasks_override(gbl_async_override),
                 )))
             }
             FastbootConnectionKind::Udp(target_name, addr) => {
@@ -123,12 +160,17 @@ impl FastbootConnectionFactory for ConnectionFactory {
                     self.context.get(ffx_config::keys::FASTBOOT_FILE_PATH).ok();
                 Ok(Box::new(CachingFastboot::new(
                     udp_proxy(&self.context, target_name, fastboot_device_file_path, &addr, config)
-                        .await?,
+                        .await?
+                        .with_gbl_async_tasks_override(gbl_async_override),
                 )))
             }
         }
     }
 }
+
+pub const FASTBOOT_FLASH_GBL_ASYNC_KEY: &str = "fastboot.flash.gbl_async";
+const FASTBOOT_FLASH_MIN_TIMEOUT_SECS_KEY: &str = "fastboot.flash.min_timeout_secs";
+const MIN_USB_BULK_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const UDP_RETRY_COUNT: &str = "fastboot.network.udp.retry_count";
 const UDP_RETRY_COUNT_DEFAULT: u64 = 3;
@@ -193,8 +235,12 @@ impl FastbootNetworkConnectionConfig {
 /// Creates a FastbootProxy over USB for a device with the given serial number
 async fn usb_proxy(
     serial_number: String,
+    write_timeout: Option<Duration>,
 ) -> Result<FastbootProxy<AsyncInterface, UsbFactory>, ConnectionFactoryError> {
     let mut interface_factory = UsbFactory::new(serial_number.clone());
+    if let Some(write_timeout) = write_timeout {
+        interface_factory = interface_factory.with_write_timeout(write_timeout);
+    }
     let interface = interface_factory.open().await.map_err(|e| {
         ConnectionFactoryError::UsbInterfaceCreation { serial: serial_number.clone(), source: e }
     })?;
@@ -539,5 +585,86 @@ mod tests {
             .get(ffx_config::keys::FASTBOOT_FILE_PATH)
             .expect("custom fastboot.devices_file.path");
         assert_eq!(devices_file_path, PathBuf::from("/custom/fastboot/devices"));
+    }
+
+    #[fuchsia::test]
+    fn test_gbl_async_override_config() {
+        let env_unset = ffx_config::test_env().build().expect("test env");
+        let factory_unset = ConnectionFactory::new(&env_unset.context);
+        assert_eq!(factory_unset.gbl_async_override_config().expect("unset"), None);
+        assert_eq!(factory_unset.gbl_async_override(), None);
+
+        let env_true = ffx_config::test_env()
+            .runtime_config(FASTBOOT_FLASH_GBL_ASYNC_KEY, true)
+            .build()
+            .expect("test env");
+        let factory_true = ConnectionFactory::new(&env_true.context);
+        assert_eq!(factory_true.gbl_async_override_config().expect("bool true"), Some(true));
+        assert_eq!(factory_true.gbl_async_override(), Some(true));
+
+        let env_false_str = ffx_config::test_env()
+            .runtime_config(FASTBOOT_FLASH_GBL_ASYNC_KEY, "false")
+            .build()
+            .expect("test env");
+        let factory_false = ConnectionFactory::new(&env_false_str.context);
+        assert_eq!(factory_false.gbl_async_override_config().expect("string false"), Some(false));
+        assert_eq!(factory_false.gbl_async_override(), Some(false));
+
+        let env_invalid = ffx_config::test_env()
+            .runtime_config(FASTBOOT_FLASH_GBL_ASYNC_KEY, "not-a-bool")
+            .build()
+            .expect("test env");
+        let factory_invalid = ConnectionFactory::new(&env_invalid.context);
+        assert!(matches!(
+            factory_invalid.gbl_async_override_config(),
+            Err(ffx_config::api::ConfigError::ConversionFailed { .. })
+        ));
+        assert_eq!(factory_invalid.gbl_async_override(), None);
+
+        let strict_ctx = EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            ffx_config::ConfigMap::new(),
+        )
+        .expect("strict context");
+        let factory_strict = ConnectionFactory::new(&strict_ctx);
+        assert_eq!(factory_strict.gbl_async_override_config().expect("strict unset"), None);
+        assert_eq!(factory_strict.gbl_async_override(), None);
+    }
+
+    #[fuchsia::test]
+    fn test_usb_write_timeout_config() {
+        let env_default = ffx_config::test_env().build().expect("test env");
+        assert_eq!(
+            ConnectionFactory::new(&env_default.context).usb_write_timeout(),
+            Some(Duration::from_secs(60))
+        );
+
+        let env_high = ffx_config::test_env()
+            .runtime_config(FASTBOOT_FLASH_MIN_TIMEOUT_SECS_KEY, "600")
+            .build()
+            .expect("test env");
+        assert_eq!(
+            ConnectionFactory::new(&env_high.context).usb_write_timeout(),
+            Some(Duration::from_secs(600))
+        );
+
+        let env_low = ffx_config::test_env()
+            .runtime_config(FASTBOOT_FLASH_MIN_TIMEOUT_SECS_KEY, 10)
+            .build()
+            .expect("test env");
+        assert_eq!(
+            ConnectionFactory::new(&env_low.context).usb_write_timeout(),
+            Some(MIN_USB_BULK_WRITE_TIMEOUT)
+        );
+
+        let strict_ctx = EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            ffx_config::ConfigMap::new(),
+        )
+        .expect("strict context");
+        assert_eq!(
+            ConnectionFactory::new(&strict_ctx).usb_write_timeout(),
+            Some(Duration::from_secs(60))
+        );
     }
 }

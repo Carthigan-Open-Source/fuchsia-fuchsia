@@ -27,6 +27,7 @@ use usb_fastboot_discovery::{
 #[derive(Default, Debug, Clone)]
 pub struct UsbFactory {
     serial: String,
+    write_timeout: Option<Duration>,
 }
 
 /// Interval between polling passes while waiting for the target to disconnect from USB.
@@ -62,7 +63,12 @@ impl Default for RediscoveryConfig {
 
 impl UsbFactory {
     pub fn new(serial: String) -> Self {
-        Self { serial }
+        Self { serial, write_timeout: None }
+    }
+
+    pub fn with_write_timeout(mut self, write_timeout: Duration) -> Self {
+        self.write_timeout = Some(write_timeout);
+        self
     }
 
     pub(crate) async fn rediscover_impl<W, O, T>(
@@ -234,10 +240,13 @@ impl FastbootUsbLiveTester for StrictGetVarFastbootUsbLiveTester {
 
 impl InterfaceFactoryBase<AsyncInterface> for UsbFactory {
     async fn open(&mut self) -> Result<AsyncInterface, InterfaceFactoryError> {
-        let interface = open_interface_with_serial(&self.serial)
+        let mut interface = open_interface_with_serial(&self.serial)
             .map_err(InterfaceFactoryError::Usb)
             .or_else_analytics(|e| PointOfFailure::FactoryOpenError("usb".to_owned(), e).into())
             .await?;
+        if let Some(write_timeout) = self.write_timeout {
+            interface.set_write_timeout(write_timeout);
+        }
         log::debug!("serial now in use: {}", self.serial);
         Ok(interface)
     }
@@ -256,6 +265,16 @@ impl InterfaceFactoryBase<AsyncInterface> for UsbFactory {
             RediscoveryConfig::default(),
         )
         .await
+    }
+
+    fn supports_gbl_async_tasks(&self) -> bool {
+        true
+    }
+
+    fn resets_session_on_reconnect(&self) -> bool {
+        // Closing a Linux `usbfs` handle does not reset the target's active `DATA` phase, so
+        // `rediscover()`'s `getvar:version` probe would inject bytes into an in-flight payload.
+        false
     }
 }
 
@@ -441,5 +460,16 @@ mod test {
     async fn test_strict_live_tester_serial_mismatch() {
         let mut tester = StrictGetVarFastbootUsbLiveTester { serial: "correct_serial".to_string() };
         assert!(!tester.is_fastboot_usb_live("wrong_serial").await);
+    }
+
+    #[fuchsia::test]
+    fn test_usb_factory_supports_gbl_async_tasks() {
+        let factory = UsbFactory::new("serial123".to_string());
+        assert!(factory.supports_gbl_async_tasks());
+        assert!(!factory.resets_session_on_reconnect());
+        assert_eq!(factory.write_timeout, None);
+
+        let factory = factory.with_write_timeout(Duration::from_secs(120));
+        assert_eq!(factory.write_timeout, Some(Duration::from_secs(120)));
     }
 }

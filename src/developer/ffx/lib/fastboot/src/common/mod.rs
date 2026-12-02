@@ -784,12 +784,12 @@ async fn is_gbl_fastboot(fastboot_interface: &mut impl FastbootInterface) -> Res
     }
 }
 
-/// Enables GBL background storage tasks when flashing a target over a supported transport (TCP)
-/// that exposes `version-gbl`.
+/// Enables GBL background storage tasks when flashing a target over a supported transport (TCP or
+/// USB, overridable via `fastboot.flash.gbl_async`) that exposes `version-gbl`.
 ///
 /// Returns `Ok(true)` if async tasks were enabled and must be synced on completion, or `Ok(false)`
-/// when the transport does not use automatic GBL async tasks, the target is not GBL, or the target
-/// rejects `oem gbl-enable-async-task`.
+/// when automatic GBL async tasks are disabled, the target is not GBL, or the target rejects
+/// `oem gbl-enable-async-task`.
 async fn try_enable_gbl_async_tasks<T: FastbootInterface>(
     fastboot_interface: &mut T,
 ) -> Result<bool> {
@@ -817,6 +817,11 @@ async fn try_enable_gbl_async_tasks<T: FastbootInterface>(
 
 /// Returns whether the fastboot transport remains connected and synchronized after `err`, making
 /// it safe to drain any in-flight GBL background tasks via `oem gbl-sync-tasks`.
+///
+/// Deliberately returns `false` on timeout and transport-level errors (`FlashError::TimeoutError`,
+/// `FastbootError::Fastboot`) so cleanup never reopens a dead handle or injects an `oem` command
+/// into a desynchronized USB `DATA` stream; recovery in that case requires a fresh session or
+/// device reset.
 fn can_sync_gbl_tasks_after_error(err: &FfxFastbootError) -> bool {
     match err {
         FfxFastbootError::Interface(fb_err) => matches!(
@@ -3054,8 +3059,8 @@ mod test {
 
     #[fuchsia::test]
     async fn test_flash_non_tcp_transport_skips_gbl_async_tasks() -> Result<()> {
-        // Factory with default `supports_gbl_async_tasks() == false` (matching `UsbFactory` /
-        // `UdpFactory`) must not query `version-gbl` or send `oem gbl-enable-async-task`.
+        // Factory with default `supports_gbl_async_tasks() == false` (matching `UdpFactory`)
+        // must not query `version-gbl` or send `oem gbl-enable-async-task`.
         #[derive(Default, Debug, Clone)]
         struct NonTcpTransportFactory;
         impl InterfaceFactoryBase<TestTransport> for NonTcpTransportFactory {

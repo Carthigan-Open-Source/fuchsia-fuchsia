@@ -152,6 +152,10 @@ impl InterfaceFactoryBase<TcpNetworkInterface<netext::MultithreadedTokioAsyncWra
     fn supports_gbl_async_tasks(&self) -> bool {
         true
     }
+
+    fn resets_session_on_reconnect(&self) -> bool {
+        true
+    }
 }
 
 impl InterfaceFactory<TcpNetworkInterface<netext::MultithreadedTokioAsyncWrapper<TcpStream>>>
