@@ -2360,6 +2360,11 @@ def is_allowed_scope(path: str) -> bool:
     # Allow //docs/ includecode repoints that follow a BUILD.gn region moved to BUILD.bazel.
     if pcl.is_includecode_repoint_edit(workdir, change_base, norm):
         return True
+    # Allow strictly removal-only cleanup of stale in-scope shac bazel_lint allowlist entries.
+    if pcl.is_allowed_shac_bazel_lint_allowlist_removal(
+        workdir, change_base, norm, changed, target_dirs
+    ):
+        return True
     if norm.startswith("build/"):
         if norm.startswith("build/beads/"):
             return True

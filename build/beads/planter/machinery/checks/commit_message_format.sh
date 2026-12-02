@@ -3938,7 +3938,12 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     r"(?:^|/)(?:BUILD\.gn|BUILD\.bazel|BUILD|MODULE\.bazel|[^/]+\.(?:gni|bzl))$"
                 )
                 non_build = [
-                    f for f in sorted(changed_files) if not build_pat.search(f)
+                    f
+                    for f in sorted(changed_files)
+                    if not build_pat.search(f)
+                    and not pcl.is_allowed_shac_bazel_lint_allowlist_removal(
+                        workdir, base_rev, f, changed_files, dirs
+                    )
                 ]
                 if non_build:
                     reasons.append(

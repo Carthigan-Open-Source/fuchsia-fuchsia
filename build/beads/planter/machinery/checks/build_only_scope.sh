@@ -1210,6 +1210,20 @@ for path in sorted(changed):
         or pcl.is_includecode_repoint_edit(workdir, change_base, path)
     ):
         continue
+    if pcl.is_allowed_shac_bazel_lint_allowlist_removal(
+        workdir, change_base, path, changed, target_dirs
+    ):
+        findings.append({
+            "source": "build_only_scope",
+            "category": "allowed_shac_bazel_lint_allowlist_cleanup",
+            "severity": "INFO",
+            "file": path,
+            "line": 0,
+            "message": (
+                f"Allowed removal-only cleanup of stale in-scope allowlist entry in '{path}'."
+            ),
+        })
+        continue
     gn_bridge_test_note = check_allowed_gn_bridge_cutover_test_edit(path)
     if gn_bridge_test_note is not None:
         findings.append({

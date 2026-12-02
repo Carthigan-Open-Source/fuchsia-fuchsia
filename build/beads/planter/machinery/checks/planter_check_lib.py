@@ -2696,6 +2696,119 @@ def expand_gn_foreach_or_var_dep_items(
     return expanded, did_expand
 
 
+_SHAC_BAZEL_LINT_ALLOWLIST_RE = re.compile(
+    r"^scripts/shac/bazel_lint/allowlists/[^/]+\.json$"
+)
+
+
+def is_allowed_shac_bazel_lint_allowlist_removal(
+    workdir: str,
+    change_base: str,
+    path: str,
+    changed_files: list[str] | set[str] | None = None,
+    target_dirs: list[str] | set[str] | None = None,
+) -> bool:
+    """True if `path` is a shac bazel_lint allowlist JSON removing only stale in-scope entries."""
+    norm = path.strip("/")
+    if not _SHAC_BAZEL_LINT_ALLOWLIST_RE.fullmatch(norm):
+        return False
+    cur_text = _read_worktree_text(workdir, norm)
+    if cur_text is None or not change_base:
+        return False
+    base_text = _git_out(workdir, ["show", f"{change_base}:{norm}"])
+    if not base_text:
+        return False
+    try:
+        base_data = json.loads(base_text)
+        cur_data = json.loads(cur_text)
+    except ValueError:
+        return False
+    if not isinstance(base_data, dict) or not isinstance(cur_data, dict):
+        return False
+    if set(base_data.keys()) != set(cur_data.keys()):
+        return False
+    if any(base_data[k] != cur_data[k] for k in base_data if k != "entries"):
+        return False
+    base_entries = base_data.get("entries")
+    cur_entries = cur_data.get("entries")
+    if not isinstance(base_entries, list) or not isinstance(cur_entries, list):
+        return False
+    if not all(isinstance(e, dict) for e in base_entries + cur_entries):
+        return False
+    if base_entries == cur_entries:
+        return False
+
+    changed_set = {f.strip("/") for f in (changed_files or []) if f.strip("/")}
+    in_scope_pkgs = {
+        td.strip("/") for td in (target_dirs or []) if td.strip("/")
+    }
+    for f in changed_set:
+        bname = os.path.basename(f)
+        if bname in ("BUILD.bazel", "BUILD.gn", "BUILD") or f.endswith(
+            (".bzl", ".gni")
+        ):
+            in_scope_pkgs.add(os.path.dirname(f).strip("/"))
+
+    def _entry_is_in_scope(entry: dict) -> bool:
+        ep = entry.get("path")
+        if not isinstance(ep, str) or not ep.strip("/"):
+            return False
+        ep_norm = ep.strip("/")
+        if ep_norm in changed_set:
+            return True
+        return os.path.dirname(ep_norm).strip("/") in in_scope_pkgs
+
+    def _entry_shrunk_in_place(old_e: dict, new_e: dict) -> tuple[bool, bool]:
+        if old_e == new_e:
+            return True, False
+        if set(old_e.keys()) != set(new_e.keys()) or "targets" not in old_e:
+            return False, False
+        if any(old_e[k] != new_e[k] for k in old_e if k != "targets"):
+            return False, False
+        old_t = old_e.get("targets")
+        new_t = new_e.get("targets")
+        if not (
+            isinstance(old_t, list)
+            and isinstance(new_t, list)
+            and all(isinstance(x, str) for x in old_t + new_t)
+        ):
+            return False, False
+        if not new_t or len(new_t) >= len(old_t):
+            return False, False
+        it = iter(old_t)
+        if not all(any(t == x for x in it) for t in new_t):
+            return False, False
+        return _entry_is_in_scope(old_e), True
+
+    # Match cur_entries monotonically against base_entries so only strict removals
+    # of whole entries or target names belonging to in-scope packages are allowed.
+    bi = 0
+    n_base = len(base_entries)
+    saw_removal = False
+    for cur_e in cur_entries:
+        matched = False
+        while bi < n_base:
+            base_e = base_entries[bi]
+            bi += 1
+            ok, shrunk = _entry_shrunk_in_place(base_e, cur_e)
+            if ok:
+                if shrunk:
+                    saw_removal = True
+                matched = True
+                break
+            if not _entry_is_in_scope(base_e):
+                return False
+            saw_removal = True
+        if not matched:
+            return False
+    while bi < n_base:
+        if not _entry_is_in_scope(base_entries[bi]):
+            return False
+        saw_removal = True
+        bi += 1
+    return saw_removal
+
+
 def has_bazel2gn_skip_comment(src_lines, call_lineno):
     """Returns True if the rule call at 1-based `call_lineno` is preceded by `# @bazel2gn:skip`."""
     idx = call_lineno - 2

@@ -5843,6 +5843,93 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             self.assertIn("`other.txt`", findings[0]["message"])
             self.assertNotIn("`item.txt`", findings[0]["message"])
 
+    def test_shac_bazel_lint_allowlist_removal_allowed_in_scope(self):
+        allow_rel = "scripts/shac/bazel_lint/allowlists/bazel_package_default_visibility.json"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    allow_rel: json.dumps(
+                        {
+                            "entries": [
+                                {
+                                    "path": "src/other/BUILD.bazel",
+                                    "bug": "https://fxbug.dev/570203009",
+                                },
+                                {
+                                    "path": "src/demo/BUILD.bazel",
+                                    "bug": "https://fxbug.dev/570203009",
+                                },
+                            ]
+                        },
+                        indent=4,
+                    )
+                    + "\n",
+                    "src/demo/BUILD.bazel": (
+                        HEADER
+                        + 'package(default_visibility = ["//:__subpackages__"])\n'
+                    ),
+                },
+            )
+            allow_abs = os.path.join(tmpdir, allow_rel)
+            with open(allow_abs, "w", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "entries": [
+                                {
+                                    "path": "src/other/BUILD.bazel",
+                                    "bug": "https://fxbug.dev/570203009",
+                                },
+                            ]
+                        },
+                        indent=4,
+                    )
+                    + "\n"
+                )
+            with open(
+                os.path.join(tmpdir, "src/demo/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    HEADER
+                    + 'package(default_applicable_licenses = ["//:license"])\n'
+                )
+
+            findings_ok = _run_minimality(
+                tmpdir,
+                base,
+                "src/demo",
+                [allow_rel, "src/demo/BUILD.bazel"],
+            )
+            self.assertEqual(
+                [
+                    h
+                    for h in findings_ok
+                    if h["category"] == "out_of_scope_package_modified"
+                ],
+                [],
+                findings_ok,
+            )
+
+            # Removing the out-of-scope entry must still trigger out_of_scope_package_modified.
+            with open(allow_abs, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"entries": []}, indent=4) + "\n")
+            findings_bad = _run_minimality(
+                tmpdir,
+                base,
+                "src/demo",
+                [allow_rel, "src/demo/BUILD.bazel"],
+            )
+            self.assertTrue(
+                any(
+                    h["category"] == "out_of_scope_package_modified"
+                    for h in findings_bad
+                ),
+                findings_bad,
+            )
+
     def test_rustc_staticlib_raw_public_annotation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             base = _init_repo(

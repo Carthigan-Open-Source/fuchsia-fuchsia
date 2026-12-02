@@ -633,6 +633,158 @@ rustc_library(
             )
             self.assertEqual(json.loads(va_out_clean), [])
 
+    def test_shac_bazel_lint_allowlist_entry_removal(self) -> None:
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        scope_sh = os.path.join(checks_dir, "build_only_scope.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", tmpdir, *args],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            def write(rel: str, content: str) -> None:
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git("init", "-q")
+            git("config", "user.email", "test-user")
+            git("config", "user.name", "Test")
+            allow_rel = "scripts/shac/bazel_lint/allowlists/bazel_target_visibility.json"
+            write(
+                allow_rel,
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": "src/other/BUILD.bazel",
+                                "bug": "https://fxbug.dev/570203009",
+                            },
+                            {
+                                "path": "src/demo/BUILD.bazel",
+                                "targets": ["keep_me", "drop_me"],
+                                "bug": "https://fxbug.dev/570203009",
+                            },
+                        ]
+                    },
+                    indent=4,
+                )
+                + "\n",
+            )
+            write("src/demo/BUILD.bazel", 'fx_cc_library(name = "keep_me")\n')
+            write("src/demo/BUILD.gn", 'source_set("keep_me") {}\n')
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+
+            # Removing a single target (or whole entry) for an in-scope package passes.
+            write(
+                allow_rel,
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": "src/other/BUILD.bazel",
+                                "bug": "https://fxbug.dev/570203009",
+                            },
+                            {
+                                "path": "src/demo/BUILD.bazel",
+                                "targets": ["keep_me"],
+                                "bug": "https://fxbug.dev/570203009",
+                            },
+                        ]
+                    },
+                    indent=4,
+                )
+                + "\n",
+            )
+            write(
+                "src/demo/BUILD.bazel",
+                'fx_cc_library(name = "keep_me", visibility = ["//src/demo:__pkg__"])\n',
+            )
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/demo"
+            env["PLANTER_CHANGE_BASE"] = "HEAD"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            out_ok = json.loads(
+                subprocess.check_output([scope_sh], env=env, text=True)
+            )
+            self.assertEqual(
+                [f for f in out_ok if f.get("severity") == "error"],
+                [],
+                out_ok,
+            )
+
+            # Removing an out-of-scope entry must still fail build_only_scope.
+            write(
+                allow_rel,
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": "src/demo/BUILD.bazel",
+                                "targets": ["keep_me"],
+                                "bug": "https://fxbug.dev/570203009",
+                            },
+                        ]
+                    },
+                    indent=4,
+                )
+                + "\n",
+            )
+            out_bad = json.loads(
+                subprocess.check_output([scope_sh], env=env, text=True)
+            )
+            self.assertTrue(
+                any(
+                    f.get("category") == "non_build_file_modified"
+                    for f in out_bad
+                ),
+                out_bad,
+            )
+
+            # Adding an entry must also be rejected.
+            write(
+                allow_rel,
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": "src/other/BUILD.bazel",
+                                "bug": "https://fxbug.dev/570203009",
+                            },
+                            {
+                                "path": "src/demo/BUILD.bazel",
+                                "targets": ["keep_me", "drop_me", "new_tgt"],
+                                "bug": "https://fxbug.dev/570203009",
+                            },
+                        ]
+                    },
+                    indent=4,
+                )
+                + "\n",
+            )
+            out_add = json.loads(
+                subprocess.check_output([scope_sh], env=env, text=True)
+            )
+            self.assertTrue(
+                any(
+                    f.get("category") == "non_build_file_modified"
+                    for f in out_add
+                ),
+                out_add,
+            )
+
     def test_manifest_and_findings_parsing(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             mpath = os.path.join(tmpdir, "manifest.json")
