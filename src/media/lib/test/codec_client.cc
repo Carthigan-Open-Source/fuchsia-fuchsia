@@ -81,10 +81,7 @@ CodecClient::CodecClient(async::Loop* loop, thrd_t loop_thread,
         FX_PLOGS(FATAL, status) << "codec_ failed - !in_lax_mode_";
       } else {
         FX_PLOGS(WARNING, status) << "codec_ failed - in_lax_mode_";
-        connection_lost_ = true;
-        output_pending_condition_.notify_all();
-        is_sync_complete_condition_.notify_all();
-        input_free_packet_list_not_empty_.notify_all();
+        MarkConnectionLost();
       }
     });
 
@@ -147,13 +144,15 @@ void CodecClient::Start() {
   // but it'll still be sent to the client on the Codec channel in any case.
   {  // scope lock
     std::unique_lock<std::mutex> lock(lock_);
-    // In this example we're not paying attention to channel failure here
-    // because channel failure calls exit().
-    while (!input_constraints_) {
+    while (!input_constraints_ && !connection_lost_) {
       input_constraints_exist_condition_.wait(lock);
     }
   }  // ~lock
-  ZX_ASSERT(input_constraints_);
+  if (connection_lost_) {
+    // The connection was lost (in lax mode) before or just as
+    // OnInputConstraints() arrived.
+    return;
+  }
   FX_LOGS(DEBUG) << "Got OnInputConstraints() from the Codec server.";
 
   // We know input_constraints_ won't change outside the lock because we prevent
@@ -190,7 +189,10 @@ void CodecClient::Start() {
   if (!ConfigurePortBufferCollection(false, kInputBufferLifetimeOrdinal,
                                      input_constraints_->buffer_constraints_version_ordinal(),
                                      dynamic_buffer_count, &input_packet_count,
-                                     &input_buffer_collection_, &buffer_collection_info)) {
+                                     &buffer_collection_info)) {
+    if (connection_lost_) {
+      return;
+    }
     FX_LOGS(FATAL) << "ConfigurePortBufferCollection failed (input)";
   }
 
@@ -317,19 +319,22 @@ bool CodecClient::WaitForSysmemBuffersAllocated(
   // codec knows that sysmem is done allocating though - the server will
   // verify that sysmem is done by communicating with sysmem directly as
   // needed.
+  //
+  // The caller decides whether failure is fatal, which it isn't in lax mode, so
+  // log details below at WARNING rather than ERROR.
   fuchsia::sysmem2::BufferCollection_WaitForAllBuffersAllocated_Result wait_result;
   zx_status_t call_status = buffer_collection->WaitForAllBuffersAllocated(&wait_result);
   if (call_status != ZX_OK) {
-    FX_PLOGS(ERROR, call_status) << "WaitForBuffersAllocated returned failure";
+    FX_PLOGS(WARNING, call_status) << "WaitForBuffersAllocated returned failure";
     return false;
   }
   if (wait_result.is_framework_err()) {
-    FX_PLOGS(ERROR, fidl::ToUnderlying(wait_result.framework_err()))
+    FX_PLOGS(WARNING, fidl::ToUnderlying(wait_result.framework_err()))
         << "WaitForBuffersAllocated allocation failed (framework_err)";
     return false;
   }
   if (wait_result.is_err()) {
-    FX_PLOGS(ERROR, static_cast<uint32_t>(wait_result.err()))
+    FX_PLOGS(WARNING, static_cast<uint32_t>(wait_result.err()))
         << "WaitForBuffersAllocated allocation failed (err)";
     return false;
   }
@@ -399,21 +404,24 @@ void CodecClient::PostToFidlThread(fit::closure to_run, bool enforce_no_re_posti
 
 void CodecClient::CallSyncAndWaitForResponse() {
   // |is_sync_complete_condition_| may also be signaled on connection lost, so it
-  // needs to be an instance variable.
-  bool is_sync_complete = false;
-  // Capturing stuff with just "&" is sometimes frowned upon, but in this case
-  // there's no chance of any lambda outliving anything, so it's fine.  The
-  // outer lambda is because ProxyController isn't thread-safe and the present
-  // method is called from the main thread not the FIDL thread, so we have to
-  // switch threads to send a FIDL message.  The inner lambda is the completion
-  // callback.
+  // needs to be an instance variable. Keep |is_sync_complete| heap-allocated so
+  // the posted FIDL task and Sync callback remain safe if this method returns
+  // early due to |connection_lost_|.
+  auto is_sync_complete = std::make_shared<bool>(false);
+  // The outer lambda is because ProxyController isn't thread-safe and the
+  // present method is called from the main thread not the FIDL thread, so we
+  // have to switch threads to send a FIDL message. The inner lambda is the
+  // completion callback.
   FX_LOGS(DEBUG) << "before calling Sync() (main thread)...";
-  async::PostTask(dispatcher_, [&] {
+  async::PostTask(dispatcher_, [this, is_sync_complete] {
     FX_LOGS(DEBUG) << "before calling Sync() (fidl thread)...";
-    codec_->Sync([&]() {
+    if (!codec_) {
+      return;
+    }
+    codec_->Sync([this, is_sync_complete] {
       {  // scope lock
         std::unique_lock<std::mutex> lock(is_sync_complete_lock_);
-        is_sync_complete = true;
+        *is_sync_complete = true;
       }  // ~lock
       is_sync_complete_condition_.notify_all();
     });
@@ -421,14 +429,29 @@ void CodecClient::CallSyncAndWaitForResponse() {
   FX_LOGS(DEBUG) << "after calling Sync() - waiting...\n";
   {  // scope lock
     std::unique_lock<std::mutex> lock(is_sync_complete_lock_);
-    // We rely on the channel error handler to be doing an exit() for this loop
-    // to be reasonable without checking for channel failure here.
-    while (!is_sync_complete && !connection_lost_) {
+    while (!*is_sync_complete && !connection_lost_) {
       is_sync_complete_condition_.wait(lock);
     }
+    ZX_ASSERT(*is_sync_complete || connection_lost_);
   }
   FX_LOGS(DEBUG) << "after calling Sync() - done waiting\n";
-  ZX_ASSERT(is_sync_complete || connection_lost_);
+}
+
+void CodecClient::MarkConnectionLost() {
+  ZX_DEBUG_ASSERT(in_lax_mode_);
+  connection_lost_.store(true);
+  // Acquire and release each wait mutex sequentially so no waiting thread
+  // misses the state change before entering wait().
+  {
+    std::unique_lock<std::mutex> lock(lock_);
+  }
+  {
+    std::unique_lock<std::mutex> lock(is_sync_complete_lock_);
+  }
+  output_pending_condition_.notify_all();
+  is_sync_complete_condition_.notify_all();
+  input_free_packet_list_not_empty_.notify_all();
+  input_constraints_exist_condition_.notify_all();
 }
 
 void CodecClient::TrackOutputStreamLifetimeOrdinal(uint64_t output_stream_lifetime_ordinal) {
@@ -498,9 +521,7 @@ std::unique_ptr<fuchsia::media::Packet> CodecClient::BlockingGetFreeInputPacket(
   uint32_t free_packet_index;
   {  // scope lock
     std::unique_lock<std::mutex> lock(lock_);
-    while (input_free_packet_list_.empty()) {
-      if (connection_lost_)
-        return nullptr;
+    while (input_free_packet_list_.empty() && !connection_lost_) {
       auto wait_until_result = input_free_packet_list_not_empty_.wait_until(lock, wait_until_time);
       if (wait_until_result == std::cv_status::timeout) {
         ZX_PANIC(
@@ -511,6 +532,11 @@ std::unique_ptr<fuchsia::media::Packet> CodecClient::BlockingGetFreeInputPacket(
         return nullptr;
       }
       ZX_DEBUG_ASSERT(wait_until_result == std::cv_status::no_timeout);
+    }
+    // Give up once the connection is lost, even if input packets are free,
+    // since codec_ may still be bound if sysmem reported the loss first.
+    if (connection_lost_) {
+      return nullptr;
     }
     free_packet_index = input_free_packet_list_.back();
     input_free_packet_list_.pop_back();
@@ -552,7 +578,10 @@ const CodecBuffer& CodecClient::GetOutputBufferByIndex(uint32_t packet_index) {
 void CodecClient::QueueInputFormatDetails(uint64_t stream_lifetime_ordinal,
                                           fuchsia::media::FormatDetails input_format_details) {
   async::PostTask(dispatcher_, [this, stream_lifetime_ordinal,
-                                input_format_details = std::move(input_format_details)]() mutable {
+                                input_format_details = std::move(input_format_details)] mutable {
+    if (!codec_) {
+      return;
+    }
     codec_->QueueInputFormatDetails(stream_lifetime_ordinal, std::move(input_format_details));
   });
 }
@@ -575,7 +604,10 @@ void CodecClient::QueueInputPacket(std::unique_ptr<fuchsia::media::Packet> packe
     input_free_packet_bits_[packet->header().packet_index()] = false;
     // From here it's as if this packet is already in flight with the server.
   }  // ~lock
-  async::PostTask(dispatcher_, [this, packet = std::move(packet)]() mutable {
+  async::PostTask(dispatcher_, [this, packet = std::move(packet)] mutable {
+    if (!codec_) {
+      return;
+    }
     codec_->QueueInputPacket(std::move(*packet));
     // ~packet
   });
@@ -583,12 +615,18 @@ void CodecClient::QueueInputPacket(std::unique_ptr<fuchsia::media::Packet> packe
 
 void CodecClient::QueueInputEndOfStream(uint64_t stream_lifetime_ordinal) {
   async::PostTask(dispatcher_, [this, stream_lifetime_ordinal] {
+    if (!codec_) {
+      return;
+    }
     codec_->QueueInputEndOfStream(stream_lifetime_ordinal);
   });
 }
 
 void CodecClient::FlushEndOfStreamAndCloseStream(uint64_t stream_lifetime_ordinal) {
   async::PostTask(dispatcher_, [this, stream_lifetime_ordinal] {
+    if (!codec_) {
+      return;
+    }
     codec_->FlushEndOfStreamAndCloseStream(stream_lifetime_ordinal);
   });
 }
@@ -630,6 +668,12 @@ std::unique_ptr<CodecOutput> CodecClient::BlockingGetEmittedOutput() {
     // in the same order as above.
     if (packet) {
       return packet;
+    }
+
+    // Output may have been pending, so that the wait above did not check, when
+    // the connection was lost. Don't try to reconfigure output buffers then.
+    if (connection_lost_) {
+      return nullptr;
     }
 
     // We have an output config change to deal with here. It's either "required"
@@ -739,7 +783,10 @@ std::unique_ptr<CodecOutput> CodecClient::BlockingGetEmittedOutput() {
     if (!ConfigurePortBufferCollection(true, new_output_buffer_lifetime_ordinal,
                                        buffer_constraints.buffer_constraints_version_ordinal(),
                                        dynamic_buffer_count, &packet_count,
-                                       &output_buffer_collection_, &buffer_collection_info)) {
+                                       &buffer_collection_info)) {
+      if (connection_lost_) {
+        return nullptr;
+      }
       FX_LOGS(FATAL) << "ConfigurePortBufferCollection failed (output)";
     }
 
@@ -886,7 +933,7 @@ void CodecClient::PostAddBuffer(fuchsia::media::Port port,
 bool CodecClient::ConfigurePortBufferCollection(
     bool is_output, uint64_t new_buffer_lifetime_ordinal,
     uint64_t buffer_constraints_version_ordinal, std::optional<uint32_t> dynamic_buffer_count,
-    uint32_t* out_packet_count, fuchsia::sysmem2::BufferCollectionPtr* out_buffer_collection,
+    uint32_t* out_packet_count,
     fuchsia::sysmem2::BufferCollectionInfo* out_buffer_collection_info) {
   fuchsia::sysmem2::BufferCollectionSyncPtr buffer_collection;
   fidl::InterfaceHandle<fuchsia::sysmem2::BufferCollectionToken> codec_sysmem_token;
@@ -1014,6 +1061,15 @@ bool CodecClient::ConfigurePortBufferCollection(
   // This borrows buffer_collection during
   // the call.
   if (!WaitForSysmemBuffersAllocated(is_output, &buffer_collection, &buffer_collection_info)) {
+    if (in_lax_mode_) {
+      // Losing the connection can fail the allocation, if the codec's token
+      // closes without Release(), and sysmem can report that failure before
+      // the codec_ error handler sets connection_lost_. Either way, the codec
+      // can't continue without these buffers.
+      FX_LOGS(WARNING) << "WaitForSysmemBuffersAllocated failed - in_lax_mode_";
+      MarkConnectionLost();
+      return false;
+    }
     FX_LOGS(FATAL) << "WaitForSysmemBuffersAllocated failed";
     return false;
   }
@@ -1025,28 +1081,39 @@ bool CodecClient::ConfigurePortBufferCollection(
               min_output_buffer_count_ > kMaxExpectedBufferCount);
   }
 
-  fuchsia::sysmem2::BufferCollectionPtr buffer_collection_ptr;
-
-  // For the Bind() we probably don't strictly need to be on FIDL thread, so do
-  // the Bind() here.  This does mean we need to set the error handler before
-  // the Bind() however.
-  buffer_collection_ptr.set_error_handler([is_output](zx_status_t status) {
-    FX_PLOGS(FATAL, status) << "BufferCollection failed is_output: " << is_output;
-  });
-
-  // This implicitly converts buffer_collection from
-  // fidl::SynchronousInterfacePtr<> to fidl::InterfaceHandle<>, which is what
-  // we want; we're moving handling of the BufferCollection from this thread to
-  // the FIDL thread.
-  zx_status_t bind_status = buffer_collection_ptr.Bind(std::move(buffer_collection), dispatcher_);
-  if (bind_status != ZX_OK) {
-    FX_PLOGS(FATAL, bind_status) << "buffer_collection_ptr.Bind() failed is_output: " << is_output;
-    return false;
-  }
-
   *out_packet_count = static_cast<uint32_t>(buffer_collection_info.buffers().size());
-  *out_buffer_collection = std::move(buffer_collection_ptr);
   *out_buffer_collection_info = std::move(buffer_collection_info);
+
+  // Bind the BufferCollection, and replace any previous one, on the FIDL
+  // thread, since fidl::InterfacePtr isn't thread-safe and the FIDL thread may
+  // be running the previous one's error handler. This also moves handling of
+  // the BufferCollection from this thread to the FIDL thread.
+  PostToFidlThread([this, is_output, buffer_collection = buffer_collection.Unbind()] mutable {
+    fuchsia::sysmem2::BufferCollectionPtr buffer_collection_ptr;
+    buffer_collection_ptr.set_error_handler([this, is_output](zx_status_t status) {
+      // Losing the connection can also fail the collection after allocation,
+      // if the codec's BufferCollection closes without Release(), and sysmem
+      // can report that failure before the codec_ error handler sets
+      // connection_lost_.
+      if (in_lax_mode_) {
+        FX_PLOGS(WARNING, status) << "BufferCollection failed - in_lax_mode_ is_output: "
+                                  << is_output;
+        MarkConnectionLost();
+        return;
+      }
+      FX_PLOGS(FATAL, status) << "BufferCollection failed is_output: " << is_output;
+    });
+    zx_status_t bind_status = buffer_collection_ptr.Bind(std::move(buffer_collection), dispatcher_);
+    if (bind_status != ZX_OK) {
+      FX_PLOGS(FATAL, bind_status)
+          << "buffer_collection_ptr.Bind() failed is_output: " << is_output;
+    }
+    if (is_output) {
+      output_buffer_collection_ = std::move(buffer_collection_ptr);
+    } else {
+      input_buffer_collection_ = std::move(buffer_collection_ptr);
+    }
+  });
   return true;
 }
 
@@ -1057,7 +1124,10 @@ void CodecClient::RecycleOutputPacket(fuchsia::media::PacketHeader free_packet) 
     size_t erased_count = output_used_packet_indexes_.erase(free_packet.packet_index());
     ZX_ASSERT(erased_count == 1);
   }  // ~lock
-  async::PostTask(dispatcher_, [this, free_packet = std::move(free_packet)]() mutable {
+  async::PostTask(dispatcher_, [this, free_packet = std::move(free_packet)] mutable {
+    if (!codec_) {
+      return;
+    }
     codec_->RecycleOutputPacket(std::move(free_packet));
   });
 }

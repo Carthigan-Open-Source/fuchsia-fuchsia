@@ -10,6 +10,7 @@
 #include <lib/async-loop/default.h>
 #include <lib/fidl/cpp/binding.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <list>
 #include <memory>
@@ -146,6 +147,10 @@ class CodecClient {
 
   void CallSyncAndWaitForResponse();
 
+  // Sets connection_lost_ and wakes any thread waiting on the codec, so that it
+  // gives up instead of waiting forever. Only for lax mode.
+  void MarkConnectionLost();
+
   void TrackOutputStreamLifetimeOrdinal(uint64_t output_stream_lifetime_ordinal);
 
   bool CreateAndSyncBufferCollection(
@@ -160,7 +165,7 @@ class CodecClient {
   bool ConfigurePortBufferCollection(
       bool is_output, uint64_t new_buffer_lifetime_ordinal,
       uint64_t buffer_constraints_version_ordinal, std::optional<uint32_t> dynamic_buffer_count,
-      uint32_t* out_packet_count, fuchsia::sysmem2::BufferCollectionPtr* out_buffer_collection,
+      uint32_t* out_packet_count,
       fuchsia::sysmem2::BufferCollectionInfo* out_buffer_collection_info);
 
   void PostAddBuffer(fuchsia::media::Port port, uint64_t buffer_constraints_version_ordinal,
@@ -350,7 +355,7 @@ class CodecClient {
   }
   bool output_pending_ = false;
   std::condition_variable output_pending_condition_;
-  bool connection_lost_ = false;
+  std::atomic<bool> connection_lost_ = false;
   std::mutex is_sync_complete_lock_;
   std::condition_variable is_sync_complete_condition_;
 
