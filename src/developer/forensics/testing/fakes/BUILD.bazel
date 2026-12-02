@@ -1,0 +1,117 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# COMPONENTS
+###############################################################################
+fx_component_manifest(
+    name = "fake_data_provider_manifest",
+    component_name = "fake_data_provider",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/fake_data_provider.cml",
+)
+
+fx_component(
+    name = "fake_data_provider",
+    compiled_manifest = ":fake_data_provider_manifest",
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [":fake_data_provider_exe_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "fake_crash_introspect_manifest",
+    testonly = True,
+    component_name = "fake_crash_introspect",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/fake_crash_introspect.cml",
+)
+
+fx_component(
+    name = "fake_crash_introspect",
+    testonly = True,
+    compiled_manifest = ":fake_crash_introspect_manifest",
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [":fake_crash_introspect_exe_packaged_bin"],
+)
+
+fx_cc_binary(
+    name = "fake_data_provider_exe",
+    srcs = [
+        "data_provider.cc",
+        "data_provider.h",
+        "data_provider_main.cc",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:archive",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fake_data_provider_exe_packaged_bin",
+    binary = ":fake_data_provider_exe",
+    binary_name = "fake_data_provider_exe",
+)
+
+fx_cc_binary(
+    name = "fake_crash_introspect_exe",
+    srcs = [
+        "crash_introspect.cc",
+        "crash_introspect.h",
+        "crash_introspect_main.cc",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.crash:fuchsia.driver.crash_cpp",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fake_crash_introspect_exe_packaged_bin",
+    binary = ":fake_crash_introspect_exe",
+    binary_name = "fake_crash_introspect_exe",
+)
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "privacy_settings",
+    testonly = True,
+    srcs = ["privacy_settings.cc"],
+    hdrs = ["privacy_settings.h"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_cpp_testing",
+        "//src/developer/forensics/testing/stubs:fidl_server",
+    ],
+    alwayslink = True,
+)
