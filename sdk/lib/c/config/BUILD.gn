@@ -193,6 +193,7 @@ config_categories = [
 moot_categories = [
   "baremetal",
   "codegen",  # Affects compiler switches, not defines.
+  "locale",  # Not used from llvm-libc yet.
   "math",  # Not much used yet.
   "setjmp",  # Not used from llvm-libc.
   "pthread",  # Not used from llvm-libc.
