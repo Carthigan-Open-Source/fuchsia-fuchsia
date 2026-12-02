@@ -8,6 +8,7 @@
 #include <fuchsia/hardware/usb/c/banjo.h>
 #include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <fuchsia/hardware/usb/descriptor/c/banjo.h>
+#include <lib/async/cpp/task.h>
 #include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/component/cpp/driver_export.h>
 #include <lib/sync/completion.h>
@@ -19,9 +20,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include <fbl/auto_lock.h>
 #include <pretty/hexdump.h>
@@ -170,6 +173,7 @@ void UsbHidbus::StopHidbus() {
   // callback
   if (set_report_completer_.has_value()) {
     set_report_completer_->ReplyError(ZX_ERR_IO_NOT_PRESENT);
+    set_report_completer_.reset();
   }
 }
 
@@ -246,20 +250,28 @@ void UsbHidbus::GetReport(fhidbus::wire::HidbusGetReportRequest* request,
 
 void UsbHidbus::SetReportComplete(std::vector<fendpoint::Completion> completions) {
   for (auto& completion : completions) {
-    ep_out_->PutRequest(usb::FidlRequest(std::move(*completion.request())));
-
-    if (!set_report_completer_.has_value()) {
-      // Shutting down. Probably has already replied.
-      continue;
+    if (completion.request().has_value()) {
+      ep_out_->PutRequest(usb::FidlRequest(std::move(*completion.request())));
     }
 
-    auto completer = std::move(*set_report_completer_);
-    set_report_completer_.reset();
-    if (*completion.status() == ZX_OK) {
-      completer.ReplySuccess();
-      continue;
+    const zx_status_t status = *completion.status();
+    const zx_status_t post_status = async::PostTask(dispatcher(), [this, status]() {
+      if (!set_report_completer_.has_value()) {
+        // Shutting down. Probably has already replied.
+        return;
+      }
+
+      auto completer = std::move(*set_report_completer_);
+      set_report_completer_.reset();
+      if (status == ZX_OK) {
+        completer.ReplySuccess();
+        return;
+      }
+      completer.ReplyError(status);
+    });
+    if (post_status != ZX_OK && post_status != ZX_ERR_BAD_STATE) {
+      fdf::error("Failed to post SetReport completion task: {}", zx_status_get_string(post_status));
     }
-    completer.ReplyError(*completion.status());
   }
 }
 
@@ -276,25 +288,40 @@ void UsbHidbus::SetReport(fhidbus::wire::HidbusSetReportRequest* request,
       completer.ReplyError(ZX_ERR_SHOULD_WAIT);
       return;
     }
-    auto actual = req->CopyTo(0, request->data.data(), request->data.size(), ep_out_->GetMapped());
-    ZX_ASSERT(actual.size() == 1);
-    if (request->data.size() != actual[0]) {
+    req->clear_buffers();
+    zx::result<std::vector<size_t>> actual =
+        req->CachedCopyTo(0, request->data.data(), request->data.size(), ep_out_->GetMapped());
+    if (actual.is_error()) {
+      ep_out_->PutRequest(std::move(*req));
+      completer.ReplyError(actual.status_value());
+      return;
+    }
+    ZX_ASSERT(actual->size() == 1);
+    if (request->data.size() != (*actual)[0]) {
+      ep_out_->PutRequest(std::move(*req));
       completer.ReplyError(ZX_ERR_BUFFER_TOO_SMALL);
       return;
     }
-    (*req)->data()->at(0).size(actual[0]);
-    auto status = req->CacheFlush(ep_out_->GetMappedLocked());
-    if (status != ZX_OK) {
-      fdf::error("Failed to flush cache: {}", zx_status_get_string(status));
+    (*req)->data()->at(0).size((*actual)[0]);
+    const auto& buffer = (*req)->data()->at(0).buffer();
+    std::optional<uint64_t> vmo_id;
+    if (buffer.has_value() && buffer->vmo_id().has_value()) {
+      vmo_id = buffer->vmo_id().value();
     }
     std::vector<fuchsia_hardware_usb_request::Request> requests;
     requests.push_back(req->take_request());
-    set_report_completer_ = completer.ToAsync();
     auto result = (*ep_out_)->QueueRequests(std::move(requests));
     if (result.is_error()) {
       fdf::error("Failed to queue requests: {}", result.error_value().FormatDescription());
-      set_report_completer_->ReplyError(result.error_value().status());
+      if (vmo_id.has_value()) {
+        usb::FidlRequest recycle(usb::EndpointType::INTERRUPT);
+        recycle.add_vmo_id(*vmo_id);
+        ep_out_->PutRequest(std::move(recycle));
+      }
+      completer.ReplyError(result.error_value().status());
+      return;
     }
+    set_report_completer_ = completer.ToAsync();
     return;
   }
   auto status = UsbHidControlOut(
@@ -566,7 +593,7 @@ zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
       return zx::error(status);
     }
     auto actual = ep_out_->AddRequests(1, usb_ep_max_packet(endptout),
-                                       fuchsia_hardware_usb_request::Buffer::Tag::kData);
+                                       fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
     if (actual == 0) {
       fdf::error("Could not add any requests!");
       return zx::error(ZX_ERR_INTERNAL);
@@ -597,18 +624,16 @@ zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
   }
 
   auto result = outgoing()->AddService<fhidbus::Service>(fhidbus::Service::InstanceHandler({
-      .device =
-          [this](fidl::ServerEnd<fhidbus::Hidbus> server_end) {
-            if (binding_) {
-              server_end.Close(ZX_ERR_ALREADY_BOUND);
-              return;
-            }
-            binding_.emplace(dispatcher(), std::move(server_end), this,
-                             [this](fidl::UnbindInfo info) {
-                               StopHidbus();
-                               binding_.reset();
-                             });
-          },
+      .device = [this](fidl::ServerEnd<fhidbus::Hidbus> server_end) {
+        if (binding_) {
+          server_end.Close(ZX_ERR_ALREADY_BOUND);
+          return;
+        }
+        binding_.emplace(dispatcher(), std::move(server_end), this, [this](fidl::UnbindInfo info) {
+          StopHidbus();
+          binding_.reset();
+        });
+      },
   }));
   if (result.is_error()) {
     fdf::error("Failed to add Hidbus protocol: {}", result);
