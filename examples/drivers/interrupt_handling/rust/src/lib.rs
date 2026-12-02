@@ -74,7 +74,7 @@ impl Driver for InterruptHandlingDriver {
 
         let interrupt = Self::get_interrupt(&context).await.map_err(|e| {
             error!("Failed to request GPIO interrupt: {:?}", e);
-            DriverError::Anyhow(e)
+            DriverError::from(e)
         })?;
 
         let interrupt_handler = Self::create_interrupt_handler(interrupt);
