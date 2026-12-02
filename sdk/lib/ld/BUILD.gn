@@ -10,9 +10,11 @@ import("//build/toolchain/generated_ifs_file.gni")
 import("//build/toolchain/hermetic_source_set.gni")
 import("//build/toolchain/ifs_extract.gni")
 import("//build/toolchain/ifs_shared_library.gni")
+import("//build/toolchain/stack_usage_check/verify_stack_sizes.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//build/toolchain/zircon/user_basic_redirect.gni")
 import("//src/zircon/lib/zircon/libzircon.gni")
+import("//zircon/kernel/lib/userabi/vdso/vdso_max_stack_usage.gni")
 import("distribution_manifest_prefix.gni")
 import("testing/test_elf_object.gni")
 
@@ -528,6 +530,30 @@ shared_library("ld-startup") {
       },
     ]
   }
+
+  if (is_fuchsia) {
+    # Check the stack usage of the startup path on every link. A violation
+    # fails the build.
+    validations = [ ":verify-stack-sizes" ]
+  }
+}
+
+# The startup dynamic linker runs on the initial thread stack from the
+# program loader, which is the bootstrap message plus 3072 bytes, rounded
+# up to a page. The message takes 288 bytes of header, a 128-byte buffer
+# and 64 handles, so the code must fit in 4096 bytes.
+#
+# TODO(https://fxbug.dev/479521328): Enforce 4096. Sanitizer builds use
+# 6400 today, so the budget is 8192 until the code fits.
+verify_stack_sizes("verify-stack-sizes") {
+  visibility = [ ":*" ]
+  deps = [ ":ld-startup" ]
+  max_stack_usage = 8192
+  external_functions = [
+    "_zx_*",
+    "zx_*",
+  ]
+  external_stack_usage = vdso_max_stack_usage
 }
 
 source_set("startup-diagnostics.headers") {
