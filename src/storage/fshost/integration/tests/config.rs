@@ -7,8 +7,8 @@
 //! lives here and is recompiled into each separate test.
 
 use fshost_test_fixture::disk_builder::{
-    DEFAULT_DATA_VOLUME_SIZE, DEFAULT_DISK_SIZE, DataSpec, FVM_F2FS_SLICE_SIZE, FVM_SLICE_SIZE,
-    VolumesSpec,
+    DEFAULT_DATA_VOLUME_SIZE, DEFAULT_DISK_SIZE, DEFAULT_F2FS_DISK_SIZE, DEFAULT_F2FS_MIN_BYTES,
+    DataSpec, FVM_F2FS_SLICE_SIZE, FVM_SLICE_SIZE, VolumesSpec,
 };
 use fshost_test_fixture::{
     TestFixtureBuilder, VFS_TYPE_BLOBFS, VFS_TYPE_F2FS, VFS_TYPE_FXFS, VFS_TYPE_MINFS,
@@ -49,7 +49,12 @@ pub fn data_fs_zxcrypt() -> bool {
 }
 
 pub fn volumes_spec() -> VolumesSpec {
-    VolumesSpec { fxfs_blob: DATA_FILESYSTEM_VARIANT == "fxblob", create_data_partition: true }
+    VolumesSpec {
+        fxfs_blob: DATA_FILESYSTEM_VARIANT == "fxblob",
+        create_data_partition: true,
+        fvm_slice_size: fvm_slice_size(),
+        min_disk_size: (data_fs_name() == "f2fs").then_some(DEFAULT_F2FS_DISK_SIZE),
+    }
 }
 
 pub fn data_fs_spec() -> DataSpec {
@@ -61,9 +66,11 @@ pub fn fvm_slice_size() -> u64 {
 }
 
 pub fn data_max_bytes() -> u64 {
-    DEFAULT_DATA_VOLUME_SIZE - (DEFAULT_DATA_VOLUME_SIZE % fvm_slice_size())
+    let size =
+        if data_fs_name() == "f2fs" { DEFAULT_F2FS_MIN_BYTES } else { DEFAULT_DATA_VOLUME_SIZE };
+    size - (size % fvm_slice_size())
 }
 
 pub fn disk_size_bytes() -> u64 {
-    DEFAULT_DISK_SIZE
+    if data_fs_name() == "f2fs" { DEFAULT_F2FS_DISK_SIZE } else { DEFAULT_DISK_SIZE }
 }

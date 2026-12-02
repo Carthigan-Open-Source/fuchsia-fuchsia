@@ -12,7 +12,7 @@ pub mod config;
 use config::{new_builder, volumes_spec};
 
 #[fuchsia::test]
-#[cfg_attr(not(any(feature = "f2fs", feature = "minfs-no-zxcrypt")), ignore)]
+#[cfg_attr(not(any(feature = "f2fs-no-zxcrypt", feature = "minfs-no-zxcrypt")), ignore)]
 async fn shred_data_volume_not_supported() {
     let mut builder = new_builder();
     builder.with_disk().format_volumes(volumes_spec());
@@ -35,7 +35,7 @@ async fn shred_data_volume_not_supported() {
 }
 
 #[fuchsia::test]
-#[cfg_attr(any(feature = "f2fs", feature = "minfs-no-zxcrypt"), ignore)]
+#[cfg_attr(any(feature = "f2fs-no-zxcrypt", feature = "minfs-no-zxcrypt"), ignore)]
 async fn shred_data_volume_when_mounted() {
     let mut builder = new_builder();
     builder.with_disk().format_volumes(volumes_spec());
@@ -82,7 +82,7 @@ async fn shred_data_volume_when_mounted() {
 }
 
 #[fuchsia::test]
-#[cfg_attr(any(feature = "f2fs", feature = "minfs-no-zxcrypt"), ignore)]
+#[cfg_attr(any(feature = "f2fs-no-zxcrypt", feature = "minfs-no-zxcrypt"), ignore)]
 async fn shred_data_volume_from_recovery() {
     let mut builder = new_builder();
     builder.with_disk().with_gpt().format_volumes(volumes_spec());

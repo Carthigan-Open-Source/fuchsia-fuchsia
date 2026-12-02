@@ -225,7 +225,11 @@ async fn run_fxfs_provisioner(
                 let mut disk_builder = DiskBuilder::new();
                 disk_builder.with_keymint_instance(keymint.clone());
                 disk_builder
-                    .format_volumes(VolumesSpec { fxfs_blob: true, create_data_partition: true })
+                    .format_volumes(VolumesSpec {
+                        fxfs_blob: true,
+                        create_data_partition: true,
+                        ..Default::default()
+                    })
                     .format_data(DataSpec { format: Some("fxfs"), ..Default::default() });
                 disk_builder.build_fxfs_as_volume_manager(connector).await;
 

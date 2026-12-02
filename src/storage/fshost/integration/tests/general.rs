@@ -41,7 +41,7 @@ async fn blobfs_and_data_mounted() {
 }
 
 #[fuchsia::test]
-#[cfg_attr(feature = "minfs-no-zxcrypt", ignore)]
+#[cfg_attr(any(feature = "f2fs-no-zxcrypt", feature = "minfs-no-zxcrypt"), ignore)]
 async fn data_formatted_and_remounted_with_tee() {
     let mut builder = new_builder().with_crypt_policy(crypt_policy::Policy::TeeRequired);
     builder.with_disk().format_volumes(volumes_spec());

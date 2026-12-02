@@ -51,6 +51,7 @@ rustc_library("fshost_test_fixture") {
     "//src/storage/blobfs/bin:blobfs-component",
     "//src/storage/crypt/policy",
     "//src/storage/crypt/zxcrypt",
+    "//src/storage/f2fs/bin:f2fs-component",
     "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_rust",
     "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
     "//src/storage/fshost:fuchsia.fshost.fxfsprovisioner_rust",
@@ -702,6 +703,25 @@ fshost_integration_test_package("fshost_integration_tests_fxfs") {
       [ "//src/sys/pkg/fidl/fuchsia.update.verify:fuchsia.update.verify_rust" ]
 }
 
+fshost_integration_test_package("fshost_integration_tests_fvm_f2fs") {
+  options = {
+    data_filesystem_format = "f2fs"
+    fxfs_blob = false
+  }
+  extra_deps = [ "//src/storage/fvm:fvm-component" ]
+}
+
+fshost_integration_test_package(
+    "fshost_integration_tests_fvm_f2fs_no_zxcrypt") {
+  data_filesystem_variant = "f2fs-no-zxcrypt"
+  options = {
+    data_filesystem_format = "f2fs"
+    fxfs_blob = false
+    no_zxcrypt = true
+  }
+  extra_deps = [ "//src/storage/fvm:fvm-component" ]
+}
+
 fshost_integration_test_package("fshost_integration_tests_fvm_minfs") {
   enable_volume_death_tests = true
   options = {
@@ -725,6 +745,8 @@ fshost_integration_test_package(
 group("tests") {
   testonly = true
   deps = [
+    ":fshost_integration_tests_fvm_f2fs",
+    ":fshost_integration_tests_fvm_f2fs_no_zxcrypt",
     ":fshost_integration_tests_fvm_minfs",
     ":fshost_integration_tests_fvm_minfs_no_zxcrypt",
     ":fshost_integration_tests_fxfs",

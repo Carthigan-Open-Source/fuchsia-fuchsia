@@ -199,7 +199,7 @@ impl RecoveryOps {
                 zx::Status::INTERNAL
             })?;
             log::info!("Deleted fxfs-data keybag");
-        } else if self.config.data_filesystem_format == "minfs" {
+        } else if matches!(self.config.data_filesystem_format.as_str(), "minfs" | "f2fs") {
             if format != DiskFormat::Fvm {
                 log::warn!(
                     format:?, expected_format:? = DiskFormat::Fvm;

@@ -39,9 +39,10 @@ pub const TEST_DISK_BLOCK_SIZE: u32 = 512;
 pub const FVM_SLICE_SIZE: u64 = 32 * 1024;
 pub const FVM_F2FS_SLICE_SIZE: u64 = 2 * 1024 * 1024;
 
-// The default disk size is about 24MiB, with 8MiB dedicated to the data volume. When formatting
-// f2fs, DiskBuilder::format_data increases the data volume size to DEFAULT_F2FS_MIN_BYTES (50MiB),
-// which has a relatively large minimum size requirement to be formatted.
+// The default disk size is about 24MiB, with 8MiB dedicated to the data volume. For f2fs, which
+// has a larger minimum size requirement (~44MiB) and uses 2MiB FVM slices, tests use a larger disk
+// (DEFAULT_F2FS_DISK_SIZE) and 50MiB data volume so blobfs (5 slices = 10MiB), data (up to 25
+// slices = 50MiB), extra volumes, zxcrypt, and FVM/GPT metadata all fit.
 //
 // Only the data volume is actually created with a specific size, the other volumes aren't passed
 // any sizes. Blobfs can resize itself on the fvm, and the other two potential volumes are only
@@ -53,6 +54,9 @@ pub const BLOBFS_MAX_BYTES: u64 = 8765432;
 // For migration tests, we make sure that the default disk size is twice the data volume size to
 // allow a second full data partition.
 pub const DEFAULT_DISK_SIZE: u64 = DEFAULT_DATA_VOLUME_SIZE * 2 + BLOBFS_MAX_BYTES;
+// 50MiB for f2fs data + 10MiB (5 slices) for blobfs + 8MiB (4 slices) headroom for zxcrypt, extra
+// test volumes, and FVM/GPT metadata.
+pub const DEFAULT_F2FS_DISK_SIZE: u64 = DEFAULT_F2FS_MIN_BYTES + 9 * FVM_F2FS_SLICE_SIZE;
 
 // We use a static key-bag so that the crypt instance can be shared across test executions safely.
 // These keys match the DATA_KEY and METADATA_KEY respectively, when wrapped with the "zxcrypt"
@@ -293,6 +297,19 @@ impl Default for DataSpec {
 pub struct VolumesSpec {
     pub fxfs_blob: bool,
     pub create_data_partition: bool,
+    pub fvm_slice_size: u64,
+    pub min_disk_size: Option<u64>,
+}
+
+impl Default for VolumesSpec {
+    fn default() -> Self {
+        Self {
+            fxfs_blob: false,
+            create_data_partition: true,
+            fvm_slice_size: FVM_SLICE_SIZE,
+            min_disk_size: None,
+        }
+    }
 }
 
 enum FxfsType {
@@ -306,7 +323,6 @@ pub struct DiskBuilder {
     uninitialized: bool,
     blob_hash: Option<Hash>,
     data_volume_size: u64,
-    fvm_slice_size: u64,
     data_spec: DataSpec,
     volumes_spec: VolumesSpec,
     // Only used if `format` is Some.
@@ -338,7 +354,6 @@ impl std::fmt::Debug for DiskBuilder {
             .field("uninitialized", &self.uninitialized)
             .field("blob_hash", &self.blob_hash)
             .field("data_volume_size", &self.data_volume_size)
-            .field("fvm_slice_size", &self.fvm_slice_size)
             .field("data_spec", &self.data_spec)
             .field("volumes_spec", &self.volumes_spec)
             .field("corrupt_data", &self.corrupt_data)
@@ -364,9 +379,8 @@ impl DiskBuilder {
             uninitialized: false,
             blob_hash: None,
             data_volume_size: DEFAULT_DATA_VOLUME_SIZE,
-            fvm_slice_size: FVM_SLICE_SIZE,
             data_spec: DataSpec::default(),
-            volumes_spec: VolumesSpec { fxfs_blob: false, create_data_partition: true },
+            volumes_spec: VolumesSpec::default(),
             corrupt_data: false,
             corrupt_fxfs_unencrypted: false,
             gpt: false,
@@ -410,12 +424,18 @@ impl DiskBuilder {
         self.data_volume_size = data_volume_size;
         // Increase the size of the disk if required. NB: We don't decrease the size of the disk
         // because some tests set a lower initial size and expect to be able to resize to a larger
-        // one.
-        self.size = self.size.max(self.data_volume_size + BLOBFS_MAX_BYTES);
+        // one. Reserve enough space beyond `data_volume_size` for blobfs (at least 5 slices or
+        // BLOBFS_MAX_BYTES), extra test volumes, zxcrypt, and FVM/GPT metadata.
+        let fvm_slice_size = self.volumes_spec.fvm_slice_size;
+        let min_overhead = BLOBFS_MAX_BYTES.max(5 * fvm_slice_size) + 4 * fvm_slice_size;
+        self.size = self.size.max(self.data_volume_size + min_overhead);
         self
     }
 
     pub fn format_volumes(&mut self, volumes_spec: VolumesSpec) -> &mut Self {
+        if let Some(min_disk_size) = volumes_spec.min_disk_size {
+            self.size = self.size.max(min_disk_size);
+        }
         self.volumes_spec = volumes_spec;
         self
     }
@@ -430,7 +450,7 @@ impl DiskBuilder {
             }
         }
         if data_spec.format == Some("f2fs") {
-            self.fvm_slice_size = FVM_F2FS_SLICE_SIZE;
+            self.volumes_spec.fvm_slice_size = FVM_F2FS_SLICE_SIZE;
             self.data_volume_size(self.data_volume_size.max(DEFAULT_F2FS_MIN_BYTES));
         }
         self.data_spec = data_spec;
@@ -490,11 +510,11 @@ impl DiskBuilder {
     pub async fn build(mut self) -> (zx::Vmo, Option<[u8; 16]>) {
         log::info!("building disk: {:?}", self);
         assert_eq!(
-            self.data_volume_size % self.fvm_slice_size,
+            self.data_volume_size % self.volumes_spec.fvm_slice_size,
             0,
             "data_volume_size {} needs to be a multiple of fvm slice size {}",
             self.data_volume_size,
-            self.fvm_slice_size
+            self.volumes_spec.fvm_slice_size
         );
         if self.data_spec.format == Some("f2fs") {
             assert!(self.data_volume_size >= DEFAULT_F2FS_MIN_BYTES);
@@ -629,7 +649,7 @@ impl DiskBuilder {
     }
 
     async fn build_fvm_as_volume_manager(&mut self, connector: Box<dyn BlockConnector>) {
-        let fvm_slice_size = self.fvm_slice_size;
+        let fvm_slice_size = self.volumes_spec.fvm_slice_size;
         let mut fvm_fs = Filesystem::from_boxed_config(
             connector,
             Box::new(Fvm { slice_size: fvm_slice_size, ..Fvm::dynamic_child() }),
