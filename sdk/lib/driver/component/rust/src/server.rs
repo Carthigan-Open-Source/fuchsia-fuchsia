@@ -22,15 +22,59 @@ use fdf::{
     DriverHandle, fdf_handle_t,
 };
 use fdf_fidl::DriverChannel;
-use fidl_next::{Request, Responder, Server, ServerDispatcher, ServerEnd};
+use fidl_next::{FromWire, Request, Responder, Server, ServerDispatcher, ServerEnd};
+use fidl_next_fuchsia_component_runner as fcr_next;
 use fidl_next_fuchsia_driver_framework::{
-    Driver as DriverProtocol, DriverLocalServerHandler, DriverStartArgs, HealthCheckError, driver,
+    self as df_next, Driver as DriverProtocol, DriverLocalServerHandler, HealthCheckError, driver,
 };
 
+use crate::context::StartArgs;
 use crate::health::{HealthAlertReporter, run_health_check};
 use crate::{Driver, DriverContext, DriverError};
 use fdf_sys::fdf_dispatcher_get_current_dispatcher;
 use fuchsia_async::LocalExecutorBuilder;
+
+/// Extracts only the fields of `fuchsia.driver.framework/DriverStartArgs` consumed by
+/// [`DriverContext`] directly from the decoded wire table, avoiding natural-type conversion of
+/// unused fields (`symbols`, `url`, `program`, `node_offers`, `log_sink`, and
+/// `PowerElementArgs.control_client`). Dropping the remaining wire tables closes any untaken
+/// handles.
+fn extract_start_args(
+    mut wire: df_next::wire::DriverStartArgs<'_>,
+) -> (Option<Vec<fcr_next::ComponentNamespaceEntry>>, StartArgs) {
+    let node = wire.take_node().map(FromWire::from_wire);
+    let incoming = wire.take_incoming().map(FromWire::from_wire);
+    let outgoing_dir = wire.take_outgoing_dir().map(FromWire::from_wire);
+    let config = wire.take_config().map(FromWire::from_wire);
+    let node_name = wire.take_node_name().map(FromWire::from_wire);
+    let node_token = wire.take_node_token().map(FromWire::from_wire);
+    let node_properties_2 = wire.take_node_properties_2().map(FromWire::from_wire);
+    let vmar = wire.take_vmar().map(FromWire::from_wire);
+    let (has_power_element_args, power_element_runner, power_element_token) =
+        match wire.take_power_element_args() {
+            Some(mut args) => (
+                true,
+                args.take_runner_server().map(FromWire::from_wire),
+                args.take_token().map(FromWire::from_wire),
+            ),
+            None => (false, None, None),
+        };
+    (
+        incoming,
+        StartArgs {
+            node,
+            outgoing_dir,
+            config,
+            node_name,
+            node_token,
+            node_properties_2,
+            vmar,
+            has_power_element_args,
+            power_element_token,
+            power_element_runner,
+        },
+    )
+}
 
 /// The driver transport the lifecycle server reads on. Reads are registered against the root
 /// dispatcher's always-on interface so that requests (notably `Resume`) keep being delivered
@@ -248,11 +292,13 @@ impl<T: Driver> DriverServer<T> {
     /// a constructed [`DriverContext`].
     async fn handle_start(
         &self,
-        start_args: DriverStartArgs,
+        incoming: Option<Vec<fcr_next::ComponentNamespaceEntry>>,
+        start_args: StartArgs,
         health_alert_reporter: HealthAlertReporter,
     ) -> Result<T, Status> {
         let context = DriverContext::new(
             AsyncDispatcher::new(&self.root_dispatcher),
+            incoming,
             start_args,
             health_alert_reporter,
         )?;
@@ -381,21 +427,23 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
         // through `handle_start`, whose failure closes the channel below.
         if self.driver.borrow().is_some() {
             error!("Driver received start message twice");
+            // Drop the decoded request before replying so its handles are closed before the
+            // client observes `BAD_STATE`.
+            drop(request);
             log_reply("Start", responder.respond_err(Status::BAD_STATE).await);
             return;
         }
+        let (incoming, start_args) =
+            request.wire_payload().take_with(|wire| extract_start_args(wire.start_args));
         let res = server
-            .handle_start(request.payload().start_args, self.health_alert_reporter.clone())
+            .handle_start(incoming, start_args, self.health_alert_reporter.clone())
             .await
             .map(|driver| {
                 let driver = Rc::new(driver);
                 server.driver_for_testing.store(Rc::as_ptr(&driver).cast_mut(), Ordering::Release);
                 *self.driver.borrow_mut() = Some(driver);
             });
-        let reply = match res {
-            Ok(()) => responder.respond(()).await,
-            Err(status) => responder.respond_err(status).await,
-        };
+        let reply = responder.respond_with(res).await;
         if let Err(e) = reply {
             error!("Failed to reply to Start: {e}, exiting main loop.");
             self.finish().await;
@@ -435,11 +483,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
             Some(driver) => driver.system_suspend().await.map_err(DriverError::log_to_status),
             None => Err(Status::BAD_STATE),
         };
-        let reply = match res {
-            Ok(()) => responder.respond(()).await,
-            Err(status) => responder.respond_err(status).await,
-        };
-        log_reply("Suspend", reply);
+        log_reply("Suspend", responder.respond_with(res).await);
     }
 
     async fn resume(
@@ -456,11 +500,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
             Some(driver) => driver.system_resume(lease).await.map_err(DriverError::log_to_status),
             None => Err(Status::BAD_STATE),
         };
-        let reply = match res {
-            Ok(()) => responder.respond(()).await,
-            Err(status) => responder.respond_err(status).await,
-        };
-        log_reply("Resume", reply);
+        log_reply("Resume", responder.respond_with(res).await);
     }
 
     async fn health_check(
@@ -486,11 +526,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
             // check reply can legitimately arrive after the host has given up and closed the
             // channel (the server's deadline is deliberately later than the host's), so a failed
             // reply is not a bug and must not panic.
-            let reply = match result {
-                Ok(response) => responder.respond(response).await,
-                Err(e) => responder.respond_err(e).await,
-            };
-            if let Err(e) = reply {
+            if let Err(e) = responder.respond_with(result).await {
                 debug!("Failed to reply to HealthCheck: {e}");
             }
         });
@@ -508,14 +544,18 @@ mod tests {
 
     use fdf::{CurrentDispatcher, OnDispatcher};
     use fdf_env::test::spawn_in_driver;
-    use fidl_next_fuchsia_driver_framework::DriverClientHandler;
+    use fidl_next_fuchsia_component_decl as decl_next;
+    use fidl_next_fuchsia_data as fdata_next;
+    use fidl_next_fuchsia_driver_framework::{DriverClientHandler, DriverStartArgs};
+    use fidl_next_fuchsia_power_broker::ElementRunner;
+    use fuchsia_component::directory::Directory as _;
     use fuchsia_sync::Mutex;
     use futures::StreamExt;
     use futures::channel::{mpsc, oneshot};
     use zx::Status;
 
     use fdf::Channel;
-    use fidl_next::{ClientDispatcher, ClientEnd};
+    use fidl_next::{ClientDispatcher, ClientEnd, ServerEnd};
 
     #[derive(Default)]
     struct TestDriver {
@@ -526,9 +566,8 @@ mod tests {
         const NAME: &str = "test_driver";
 
         async fn start(context: DriverContext) -> Result<Self, DriverError> {
-            let DriverContext { root_dispatcher, start_args, .. } = context;
+            let DriverContext { root_dispatcher, .. } = context;
             println!("created new test driver on dispatcher: {root_dispatcher:?}");
-            println!("driver start message: {start_args:?}");
             Ok(Self::default())
         }
         async fn stop(self) {
@@ -1117,6 +1156,311 @@ mod tests {
                     panic!("expected recovery SelfFault");
                 };
                 assert!(recovered.conditions.is_none());
+
+                client.stop().await.unwrap();
+            },
+        );
+    }
+
+    struct RawConfig(Vec<u8>);
+
+    impl fuchsia_component_config::Config for RawConfig {
+        fn from_bytes(bytes: &[u8]) -> Result<Self, fuchsia_component_config::Error> {
+            Ok(Self(bytes.to_vec()))
+        }
+
+        fn to_bytes(&self) -> Result<Vec<u8>, fuchsia_component_config::Error> {
+            Ok(self.0.clone())
+        }
+
+        fn record_inspect(&self, _inspector_node: &fuchsia_inspect::Node) {}
+    }
+
+    struct RecordedStartArgs {
+        node: Option<crate::Node>,
+        config_bytes: Option<Vec<u8>>,
+        outgoing_served: bool,
+        incoming_open_ok: bool,
+        node_name: Option<String>,
+        node_token_koid: Option<zx::Koid>,
+        properties: Vec<(String, String, crate::PropertyValue)>,
+        vmar_koid: zx::Koid,
+        has_power_element_args: bool,
+        power_element_token_koid: Option<zx::Koid>,
+        power_element_runner: Option<ServerEnd<ElementRunner, zx::Channel>>,
+    }
+
+    static RECORDED_START_ARGS: Mutex<Option<RecordedStartArgs>> = Mutex::new(None);
+    static RECORDED_EMPTY_POWER_ARGS: Mutex<Option<RecordedStartArgs>> = Mutex::new(None);
+
+    fn record_start_args(mut context: DriverContext) -> RecordedStartArgs {
+        let node = context.take_node().ok();
+        let config_bytes = context.take_config::<RawConfig>().ok().map(|c| c.0);
+        let mut outgoing = fuchsia_component::server::ServiceFs::<
+            fuchsia_component::server::ServiceObjLocal<'_, ()>,
+        >::new_local();
+        let outgoing_served = context.serve_outgoing(&mut outgoing).is_ok();
+        let (_incoming_client, incoming_server) = zx::Channel::create();
+        let incoming_open_ok =
+            context.incoming.open("test", fidl_fuchsia_io::Flags::empty(), incoming_server).is_ok();
+        let node_name = context.node_name().map(str::to_string);
+        let node_token_koid = context.take_node_token().map(|e| e.koid().unwrap());
+        let properties = context
+            .node_properties()
+            .map(|p| (p.parent.to_string(), p.key.to_string(), p.value))
+            .collect();
+        let vmar_koid = context.vmar().koid().unwrap();
+        let has_power_element_args = context.has_power_element_args();
+        let power_element_token_koid =
+            context.take_power_element_token().map(|e| e.koid().unwrap());
+        let power_element_runner = context.take_power_element_runner();
+        RecordedStartArgs {
+            node,
+            config_bytes,
+            outgoing_served,
+            incoming_open_ok,
+            node_name,
+            node_token_koid,
+            properties,
+            vmar_koid,
+            has_power_element_args,
+            power_element_token_koid,
+            power_element_runner,
+        }
+    }
+
+    struct FullStartArgsDriver;
+
+    impl Driver for FullStartArgsDriver {
+        const NAME: &str = "full_start_args_driver";
+
+        async fn start(context: DriverContext) -> Result<Self, DriverError> {
+            *RECORDED_START_ARGS.lock() = Some(record_start_args(context));
+            Ok(Self)
+        }
+
+        async fn stop(self) {}
+    }
+
+    struct EmptyPowerArgsDriver;
+
+    impl Driver for EmptyPowerArgsDriver {
+        const NAME: &str = "empty_power_args_driver";
+
+        async fn start(context: DriverContext) -> Result<Self, DriverError> {
+            *RECORDED_EMPTY_POWER_ARGS.lock() = Some(record_start_args(context));
+            Ok(Self)
+        }
+
+        async fn stop(self) {}
+    }
+
+    fn is_peer_closed(channel: &zx::Channel) -> bool {
+        channel
+            .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+            .to_result()
+            == Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+    }
+
+    fn assert_peer_closed(channel: &zx::Channel, label: &str) {
+        assert!(is_peer_closed(channel), "{label} peer should be closed");
+    }
+
+    #[test]
+    fn test_start_args_wire_extraction_and_handle_drops() {
+        with_driver_server::<FullStartArgsDriver, _, _>(
+            "start args wire extraction and handle drops",
+            |client, _alerts| async move {
+                let (node_client, node_server) = zx::Channel::create();
+                let (incoming_client, _incoming_server) = zx::Channel::create();
+                let (_outgoing_client, outgoing_server) = zx::Channel::create();
+                let config_vmo = zx::Vmo::create(64).unwrap();
+                config_vmo.write(b"hello-config", 0).unwrap();
+                config_vmo.set_content_size(&12).unwrap();
+                let node_token = zx::Event::create();
+                let node_token_koid = node_token.koid().unwrap();
+                let vmar = fuchsia_runtime::vmar_root_self()
+                    .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                    .unwrap();
+                let vmar_koid = vmar.koid().unwrap();
+
+                let (ctrl_client, ctrl_server) = zx::Channel::create();
+                let (_runner_client, runner_server) = zx::Channel::create();
+                let runner_koid = runner_server.koid().unwrap();
+                let power_token = zx::Event::create();
+                let power_token_koid = power_token.koid().unwrap();
+                let (log_sink_client, log_sink_server) = zx::Channel::create();
+
+                let full_args = DriverStartArgs {
+                    node: Some(ClientEnd::from_untyped(node_client)),
+                    symbols: Some(vec![df_next::NodeSymbol {
+                        name: Some("sym".to_string()),
+                        address: Some(0x1234),
+                        module_name: Some("mod".to_string()),
+                    }]),
+                    url: Some("fuchsia-pkg://fuchsia.com/test#meta/driver.cm".to_string()),
+                    program: Some(fdata_next::Dictionary {
+                        entries: Some(vec![fdata_next::DictionaryEntry {
+                            key: "binary".to_string(),
+                            value: Some(Box::new(fdata_next::DictionaryValue::Str(
+                                "driver/test.so".to_string(),
+                            ))),
+                        }]),
+                    }),
+                    incoming: Some(vec![fcr_next::ComponentNamespaceEntry {
+                        path: Some("/test".to_string()),
+                        directory: Some(ClientEnd::from_untyped(incoming_client)),
+                    }]),
+                    outgoing_dir: Some(ServerEnd::from_untyped(outgoing_server)),
+                    config: Some(config_vmo),
+                    node_name: Some("full-node".to_string()),
+                    node_offers: Some(vec![df_next::Offer::ZirconTransport(
+                        decl_next::Offer::Protocol(decl_next::OfferProtocol {
+                            source_name: Some("fuchsia.example.Protocol".to_string()),
+                            target_name: Some("fuchsia.example.Protocol".to_string()),
+                            ..Default::default()
+                        }),
+                    )]),
+                    node_token: Some(node_token),
+                    node_properties_2: Some(vec![df_next::NodePropertyEntry2 {
+                        name: "default".to_string(),
+                        properties: vec![df_next::NodeProperty2 {
+                            key: "prop".to_string(),
+                            value: df_next::NodePropertyValue::IntValue(42),
+                        }],
+                    }]),
+                    vmar: Some(vmar),
+                    power_element_args: Some(df_next::PowerElementArgs {
+                        control_client: Some(ClientEnd::from_untyped(ctrl_client)),
+                        runner_server: Some(ServerEnd::from_untyped(runner_server)),
+                        token: Some(power_token),
+                    }),
+                    log_sink: Some(ClientEnd::from_untyped(log_sink_client)),
+                };
+
+                client.start(full_args).await.unwrap().unwrap();
+
+                // Untaken handles must be closed when the wire table is dropped.
+                assert_peer_closed(&log_sink_server, "log_sink");
+                assert_peer_closed(&ctrl_server, "power_element_args.control_client");
+
+                // All kept fields must arrive intact.
+                let mut recorded = RECORDED_START_ARGS.lock().take().expect("start recorded");
+                assert!(!is_peer_closed(&node_server), "node peer should be open while held");
+                assert!(recorded.node.take().is_some());
+                assert_peer_closed(&node_server, "node after drop");
+                assert_eq!(recorded.config_bytes.as_deref(), Some(b"hello-config".as_slice()));
+                assert!(recorded.outgoing_served);
+                assert!(recorded.incoming_open_ok);
+                assert_eq!(recorded.node_name.as_deref(), Some("full-node"));
+                assert_eq!(recorded.node_token_koid, Some(node_token_koid));
+                assert_eq!(recorded.properties.len(), 1);
+                assert_eq!(recorded.properties[0].0, "default");
+                assert_eq!(recorded.properties[0].1, "prop");
+                assert_eq!(recorded.properties[0].2.as_int(), Some(42));
+                assert_eq!(recorded.vmar_koid, vmar_koid);
+                assert!(recorded.has_power_element_args);
+                assert_eq!(recorded.power_element_token_koid, Some(power_token_koid));
+                assert_eq!(
+                    recorded.power_element_runner.as_ref().map(|s| s
+                        .as_ref()
+                        .into_untyped()
+                        .koid()
+                        .unwrap()),
+                    Some(runner_koid)
+                );
+
+                // A duplicate Start exercises `Drop` on every ordinal of the wire tables without
+                // extracting fields: every handle must be closed before `BAD_STATE` is observed.
+                let (dup_node_client, dup_node_server) = zx::Channel::create();
+                let (dup_incoming_client, dup_incoming_server) = zx::Channel::create();
+                let (dup_outgoing_client, dup_outgoing_server) = zx::Channel::create();
+                let dup_config = zx::Vmo::create(64).unwrap();
+                let dup_vmar = fuchsia_runtime::vmar_root_self()
+                    .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                    .unwrap();
+                let (dup_ctrl_client, dup_ctrl_server) = zx::Channel::create();
+                let (dup_runner_client, dup_runner_server) = zx::Channel::create();
+                let (dup_log_client, dup_log_server) = zx::Channel::create();
+
+                let dup_args = DriverStartArgs {
+                    node: Some(ClientEnd::from_untyped(dup_node_client)),
+                    symbols: Some(vec![df_next::NodeSymbol {
+                        name: Some("dup_sym".to_string()),
+                        address: Some(0x5678),
+                        module_name: Some("dup_mod".to_string()),
+                    }]),
+                    url: Some("fuchsia-pkg://fuchsia.com/test#meta/dup.cm".to_string()),
+                    program: Some(fdata_next::Dictionary {
+                        entries: Some(vec![fdata_next::DictionaryEntry {
+                            key: "binary".to_string(),
+                            value: Some(Box::new(fdata_next::DictionaryValue::Str(
+                                "driver/dup.so".to_string(),
+                            ))),
+                        }]),
+                    }),
+                    incoming: Some(vec![fcr_next::ComponentNamespaceEntry {
+                        path: Some("/dup".to_string()),
+                        directory: Some(ClientEnd::from_untyped(dup_incoming_client)),
+                    }]),
+                    outgoing_dir: Some(ServerEnd::from_untyped(dup_outgoing_server)),
+                    config: Some(dup_config),
+                    node_name: Some("dup-node".to_string()),
+                    node_offers: Some(vec![df_next::Offer::ZirconTransport(
+                        decl_next::Offer::Protocol(decl_next::OfferProtocol {
+                            source_name: Some("fuchsia.example.Dup".to_string()),
+                            target_name: Some("fuchsia.example.Dup".to_string()),
+                            ..Default::default()
+                        }),
+                    )]),
+                    node_token: Some(zx::Event::create()),
+                    node_properties_2: Some(vec![df_next::NodePropertyEntry2 {
+                        name: "default".to_string(),
+                        properties: vec![df_next::NodeProperty2 {
+                            key: "dup_prop".to_string(),
+                            value: df_next::NodePropertyValue::BoolValue(true),
+                        }],
+                    }]),
+                    vmar: Some(dup_vmar),
+                    power_element_args: Some(df_next::PowerElementArgs {
+                        control_client: Some(ClientEnd::from_untyped(dup_ctrl_client)),
+                        runner_server: Some(ServerEnd::from_untyped(dup_runner_server)),
+                        token: Some(zx::Event::create()),
+                    }),
+                    log_sink: Some(ClientEnd::from_untyped(dup_log_client)),
+                };
+                assert_eq!(client.start(dup_args).await.unwrap(), Err(Status::BAD_STATE));
+                assert_peer_closed(&dup_node_server, "dup node");
+                assert_peer_closed(&dup_incoming_server, "dup incoming");
+                assert_peer_closed(&dup_outgoing_client, "dup outgoing_dir");
+                assert_peer_closed(&dup_ctrl_server, "dup control_client");
+                assert_peer_closed(&dup_runner_client, "dup runner_server");
+                assert_peer_closed(&dup_log_server, "dup log_sink");
+
+                client.stop().await.unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn test_start_args_empty_power_element_args() {
+        with_driver_server::<EmptyPowerArgsDriver, _, _>(
+            "start args empty power element args",
+            |client, _alerts| async move {
+                // Present-but-empty `power_element_args` plus an unused non-handle field (`url`)
+                // with zero handles in the entire message.
+                let args = DriverStartArgs {
+                    url: Some("fuchsia-pkg://fuchsia.com/test#meta/driver.cm".to_string()),
+                    power_element_args: Some(df_next::PowerElementArgs::default()),
+                    ..DriverStartArgs::default()
+                };
+                client.start(args).await.unwrap().unwrap();
+
+                let recorded = RECORDED_EMPTY_POWER_ARGS.lock().take().expect("start recorded");
+                assert!(!recorded.outgoing_served);
+                assert!(recorded.has_power_element_args);
+                assert!(recorded.power_element_token_koid.is_none());
+                assert!(recorded.power_element_runner.is_none());
 
                 client.stop().await.unwrap();
             },

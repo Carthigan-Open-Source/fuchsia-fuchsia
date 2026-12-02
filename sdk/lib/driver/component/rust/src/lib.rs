@@ -52,8 +52,7 @@ pub trait Driver: Sized + 'static {
     /// manage dispatchers.
     ///
     /// In order for the driver to be properly considered started, it must return `Ok`
-    /// and bind the client end for the [`DriverStartArgs::node`] given in
-    /// [`DriverContext::start_args`].
+    /// and bind the node client end obtained from [`DriverContext::take_node`].
     fn start(context: DriverContext) -> impl Future<Output = Result<Self, DriverError>>;
 
     /// This will be called when the driver has been asked to stop, and should do any

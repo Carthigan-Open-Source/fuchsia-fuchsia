@@ -644,6 +644,7 @@ mod tests {
 
     /// Records what the `DriverContext` start-argument accessors returned.
     struct StartArgsDriver {
+        outgoing_dir: Option<NextServerEnd<fidl_next_fuchsia_io::Directory, zx::Channel>>,
         node_name: Option<String>,
         node_token_ref_koid: Option<zx::Koid>,
         node_token: Option<zx::Event>,
@@ -667,6 +668,7 @@ mod tests {
             let node_token_ref_koid = context.node_token().map(koid);
             let power_element_token_ref_koid = context.power_element_token().map(koid);
             let driver = Self {
+                outgoing_dir: context.take_outgoing_dir(),
                 node_name: context.node_name().map(str::to_string),
                 node_token_ref_koid,
                 node_token: context.take_node_token(),
@@ -677,6 +679,7 @@ mod tests {
                 properties,
             };
             // Taking is one-shot; `has_power_element_args` remains unchanged.
+            assert!(context.take_outgoing_dir().is_none());
             assert!(context.node_token().is_none());
             assert!(context.take_node_token().is_none());
             assert_eq!(context.has_power_element_args(), has_power_element_args);
@@ -724,6 +727,7 @@ mod tests {
         let power_token_koid = koid(&power_token);
         started_driver
             .run_on_driver(async move |driver| {
+                assert!(driver.outgoing_dir.is_some());
                 assert_eq!(driver.node_name.as_deref(), Some("my-node"));
                 assert_eq!(driver.node_token_ref_koid, Some(node_token_koid));
                 assert_eq!(driver.node_token.as_ref().map(koid), Some(node_token_koid));
@@ -846,6 +850,7 @@ mod tests {
         let started_driver = harness.start_driver().await.expect("driver starts");
         started_driver
             .run_on_driver(async |driver| {
+                assert!(driver.outgoing_dir.is_some());
                 assert!(driver.node_name.is_none());
                 assert!(driver.node_token_ref_koid.is_none());
                 assert!(driver.node_token.is_none());

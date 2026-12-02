@@ -13,20 +13,34 @@ use namespace::Namespace;
 use zx::Status;
 
 use fdf::AsyncDispatcher;
-use fidl_next_fuchsia_driver_framework::{DriverStartArgs, HealthAlert};
+use fidl_next_fuchsia_component_runner::ComponentNamespaceEntry;
+use fidl_next_fuchsia_driver_framework::{HealthAlert, Node as FidlNode, NodePropertyEntry2};
+use fidl_next_fuchsia_io as fio_next;
+use fidl_next_fuchsia_power_broker::ElementRunner;
 
 pub use fuchsia_inspect_contrib::content_publisher as inspect_publisher;
+
+/// The subset of `fuchsia.driver.framework/DriverStartArgs` fields retained by [`DriverContext`].
+pub(crate) struct StartArgs {
+    pub(crate) node: Option<fidl_next::ClientEnd<FidlNode, zx::Channel>>,
+    pub(crate) outgoing_dir: Option<fidl_next::ServerEnd<fio_next::Directory, zx::Channel>>,
+    pub(crate) config: Option<zx::Vmo>,
+    pub(crate) node_name: Option<String>,
+    pub(crate) node_token: Option<zx::Event>,
+    pub(crate) node_properties_2: Option<Vec<NodePropertyEntry2>>,
+    pub(crate) vmar: Option<zx::Vmar>,
+    pub(crate) has_power_element_args: bool,
+    pub(crate) power_element_token: Option<zx::Event>,
+    pub(crate) power_element_runner: Option<fidl_next::ServerEnd<ElementRunner, zx::Channel>>,
+}
 
 /// The context arguments passed to the driver in its start arguments.
 #[non_exhaustive]
 pub struct DriverContext {
     /// A reference to the root [`fdf::Dispatcher`] for this driver.
     pub root_dispatcher: AsyncDispatcher,
-    /// The original [`DriverStartArgs`] passed in as start arguments, minus any parts that were
-    /// used to construct other elements of [`Self`].
-    pub start_args: DriverStartArgs,
-    /// The incoming namespace constructed from [`DriverStartArgs::incoming`]. Since producing this
-    /// consumes the incoming namespace from [`Self::start_args`], that will always be [`None`].
+    start_args: StartArgs,
+    /// The incoming namespace provided in the driver's start arguments.
     pub incoming: Incoming,
     health_alert_reporter: HealthAlertReporter,
     // Lazily initialized and type-erased so drivers that do not call `health_alert_latch()` do not
@@ -70,12 +84,12 @@ impl DriverContext {
         self.health_alert_reporter.report_health_alert(alert);
     }
 
-    /// Binds the node proxy client end from the start args into a [`NodeProxy`] that can be used
+    /// Binds the node proxy client end from the start args into a [`Node`] that can be used
     /// to add child nodes. Dropping this proxy will result in the node being removed and the
     /// driver starting shutdown, so it should be bound and stored in your driver object in its
     /// [`crate::Driver::start`] method.
     ///
-    /// After calling this, [`DriverStartArgs::node`] in [`Self::start_args`] will be `None`.
+    /// This can only be called once; subsequent calls return [`Status::INVALID_ARGS`].
     ///
     /// Returns [`Status::INVALID_ARGS`] if the node client end is not present in the start
     /// arguments.
@@ -90,7 +104,7 @@ impl DriverContext {
 
     /// Returns the component config.
     ///
-    /// After calling this, [`DriverStartArgs::config`] in [`Self::start_args`] will be `None`.
+    /// This can only be called once; subsequent calls return [`Status::INVALID_ARGS`].
     ///
     /// Returns [`Status::INVALID_ARGS`] if the config is not present in the start arguments.
     pub fn take_config<C: Config>(&mut self) -> Result<C, Status> {
@@ -98,8 +112,22 @@ impl DriverContext {
         Ok(Config::from_vmo(&vmo).expect("Config VMO handle must be valid."))
     }
 
+    /// Takes the outgoing directory server end from the start arguments, if the driver host
+    /// provided one.
+    ///
+    /// Prefer [`Self::serve_outgoing`] when serving a [`ServiceFs`]. Use this method when serving
+    /// the outgoing directory with a custom VFS or FIDL server.
+    ///
+    /// After calling this, subsequent calls to [`Self::take_outgoing_dir`] return `None` and
+    /// [`Self::serve_outgoing`] returns [`Status::INVALID_ARGS`].
+    pub fn take_outgoing_dir(
+        &mut self,
+    ) -> Option<fidl_next::ServerEnd<fio_next::Directory, zx::Channel>> {
+        self.start_args.outgoing_dir.take()
+    }
+
     /// Serves the given [`ServiceFs`] on the node's outgoing directory. This can only be called
-    /// once, and after this the [`DriverStartArgs::outgoing_dir`] member will be [`None`].
+    /// once; subsequent calls return [`Status::INVALID_ARGS`].
     ///
     /// Logs an error and returns [`Status::INVALID_ARGS`] if the outgoing directory server end is
     /// not present in the start arguments, or [`Status::INTERNAL`] if serving the connection
@@ -108,7 +136,7 @@ impl DriverContext {
         &mut self,
         outgoing_fs: &mut ServiceFs<O>,
     ) -> Result<(), Status> {
-        let Some(outgoing_dir) = self.start_args.outgoing_dir.take() else {
+        let Some(outgoing_dir) = self.take_outgoing_dir() else {
             error!("Tried to serve on outgoing directory but it wasn't available");
             return Err(Status::INVALID_ARGS);
         };
@@ -172,7 +200,8 @@ impl DriverContext {
     /// Takes the node token from the start arguments, if the driver host provided one. The token
     /// identifies the driver's node to other framework services, such as the power framework.
     ///
-    /// After calling this, [`DriverStartArgs::node_token`] in [`Self::start_args`] will be `None`.
+    /// After calling this, subsequent calls to [`Self::node_token`] and [`Self::take_node_token`]
+    /// return `None`.
     pub fn take_node_token(&mut self) -> Option<zx::Event> {
         self.start_args.node_token.take()
     }
@@ -182,34 +211,32 @@ impl DriverContext {
     /// The driver host provides power element arguments on platforms where system suspend is
     /// enabled and the driver's manifest opts in.
     pub fn has_power_element_args(&self) -> bool {
-        self.start_args.power_element_args.is_some()
+        self.start_args.has_power_element_args
     }
 
     /// Returns a reference to the power element dependency token from the start arguments, if the
     /// driver host provided one.
     pub fn power_element_token(&self) -> Option<&zx::Event> {
-        self.start_args.power_element_args.as_ref()?.token.as_ref()
+        self.start_args.power_element_token.as_ref()
     }
 
     /// Takes the power element dependency token from the start arguments. The driver host
     /// provides it when the driver's manifest opts in to a framework-managed power element.
     ///
-    /// After calling this, the `token` of [`DriverStartArgs::power_element_args`] in
-    /// [`Self::start_args`] will be `None`.
+    /// After calling this, subsequent calls to [`Self::power_element_token`] and
+    /// [`Self::take_power_element_token`] return `None`.
     pub fn take_power_element_token(&mut self) -> Option<zx::Event> {
-        self.start_args.power_element_args.as_mut()?.token.take()
+        self.start_args.power_element_token.take()
     }
 
     /// Takes the power element runner server end from the start arguments, if the driver host
     /// provided one.
     ///
-    /// After calling this, the `runner_server` of [`DriverStartArgs::power_element_args`] in
-    /// [`Self::start_args`] will be `None`.
+    /// After calling this, subsequent calls return `None`.
     pub fn take_power_element_runner(
         &mut self,
-    ) -> Option<fidl_next::ServerEnd<fidl_next_fuchsia_power_broker::ElementRunner, zx::Channel>>
-    {
-        self.start_args.power_element_args.as_mut()?.runner_server.take()
+    ) -> Option<fidl_next::ServerEnd<ElementRunner, zx::Channel>> {
+        self.start_args.power_element_runner.take()
     }
 
     /// Returns the properties of the driver's parent node(s) from the start arguments, in the
@@ -241,11 +268,12 @@ impl DriverContext {
 
     pub(crate) fn new(
         root_dispatcher: AsyncDispatcher,
-        mut start_args: DriverStartArgs,
+        incoming: Option<Vec<ComponentNamespaceEntry>>,
+        start_args: StartArgs,
         health_alert_reporter: HealthAlertReporter,
     ) -> Result<Self, Status> {
         let mut incoming_namespace = Namespace::new();
-        for entry in start_args.incoming.take().unwrap_or_default() {
+        for entry in incoming.unwrap_or_default() {
             let path = entry
                 .path
                 .ok_or(Status::INVALID_ARGS)?

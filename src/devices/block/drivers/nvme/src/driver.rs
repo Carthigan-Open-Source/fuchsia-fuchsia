@@ -182,7 +182,7 @@ impl Driver for NvmeDriver {
             warn!("Failed to publish InspectSink, continuing without remote inspect: {status}");
         }
 
-        let Some(outgoing_dir) = context.start_args.outgoing_dir.take() else {
+        let Some(outgoing_dir) = context.take_outgoing_dir() else {
             error!("Tried to serve on outgoing directory but it wasn't available");
             controller.teardown().await;
             return Err(Status::INVALID_ARGS.into());
