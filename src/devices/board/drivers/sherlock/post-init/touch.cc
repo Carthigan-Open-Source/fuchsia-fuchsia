@@ -10,7 +10,6 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
 #include <soc/aml-t931/t931-gpio.h>
 
 #include "src/devices/board/drivers/sherlock/post-init/post-init.h"
@@ -53,7 +52,6 @@ const std::vector kGpioInitRules = std::vector{
 };
 
 const std::vector kGpioInitProperties = std::vector{
-    fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
     fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 

@@ -35,7 +35,6 @@ source_set("common") {
   deps = [
     ":clock-metadata",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.clock:fuchsia.clock_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk:ddk_metadata_only",
     "//zircon/system/ulib/fbl",

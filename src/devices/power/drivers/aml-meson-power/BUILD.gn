@@ -24,7 +24,6 @@ driver_bind_rules("aml-meson-power-bind") {
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.amlogic.platform.a311d",
     "//src/devices/bind/fuchsia.google.platform",
-    "//src/devices/bind/fuchsia.pwm",
   ]
 }
 

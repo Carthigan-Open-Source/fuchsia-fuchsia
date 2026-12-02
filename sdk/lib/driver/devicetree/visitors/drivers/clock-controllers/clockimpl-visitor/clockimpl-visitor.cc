@@ -17,7 +17,6 @@
 #include <set>
 #include <utility>
 
-#include <bind/fuchsia/clock/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 
 namespace clock_impl_dt {
@@ -182,7 +181,6 @@ zx::result<> ClockImplVisitor::AddInitChildNodeSpec(fdf_devicetree::Node& child)
       .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.clock.Init")},
       .properties =
           {
-              fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_clock::BIND_INIT_STEP_CLOCK),
               fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
           },
   }};

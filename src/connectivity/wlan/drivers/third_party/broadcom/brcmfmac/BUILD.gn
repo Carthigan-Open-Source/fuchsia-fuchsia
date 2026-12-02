@@ -224,7 +224,6 @@ driver_bind_rules("brcmfmac_sdio_bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.broadcom.platform",
-    "//src/devices/bind/fuchsia.gpio",
     "//src/devices/bind/fuchsia.platform",
   ]
 }

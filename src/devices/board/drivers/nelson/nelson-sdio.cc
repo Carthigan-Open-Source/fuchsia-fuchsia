@@ -19,9 +19,7 @@
 #include <bind/fuchsia/broadcom/platform/cpp/bind.h>
 #include <bind/fuchsia/broadcom/platform/sdio/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>
-#include <bind/fuchsia/pwm/cpp/bind.h>
 #include <bind/fuchsia/sdio/cpp/bind.h>
 #include <fbl/algorithm.h>
 #include <hwreg/bitfields.h>
@@ -84,7 +82,6 @@ const std::vector<fuchsia_driver_framework::BindRule2> kPwmRules = std::vector{
 };
 
 const std::vector<fuchsia_driver_framework::NodeProperty2> kPwmProperties = std::vector{
-    fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM),
     fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.pwm.Init"),
 };
 
@@ -103,7 +100,6 @@ const std::vector<fuchsia_driver_framework::BindRule2> kGpioInitRules = std::vec
 };
 
 const std::vector<fuchsia_driver_framework::NodeProperty2> kGpioInitProperties = std::vector{
-    fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
     fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 

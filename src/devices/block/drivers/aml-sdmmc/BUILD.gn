@@ -22,11 +22,7 @@ driver_bind_rules("aml-sdmmc-bind") {
   dml_label = ":aml-sdmmc-dml"
   bind_output = "aml-sdmmc.bindbc"
   tests = "meta/aml-sdmmc-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.gpio",
-    "//src/devices/bind/fuchsia.pwm",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("aml-sdmmc-driver-source") {

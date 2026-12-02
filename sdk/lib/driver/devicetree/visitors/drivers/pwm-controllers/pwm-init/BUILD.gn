@@ -25,10 +25,7 @@ devicetree_visitor("pwm-init-visitor") {
     "//src/devices/bind/fuchsia",
   ]
   public_deps = [ "//sdk/lib/driver/devicetree/manager:node" ]
-  non_sdk_deps = [
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.pwm:fuchsia.pwm_cpp",
-  ]
+  non_sdk_deps = [ "//src/devices/bind/fuchsia:fuchsia_cpp" ]
 }
 
 test("pwm-init-visitor-test-bin") {
@@ -39,7 +36,6 @@ test("pwm-init-visitor-test-bin") {
     "//sdk/lib/driver/devicetree/visitors:registry",
     "//sdk/lib/driver/devicetree/visitors/default/bind-property",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.pwm:fuchsia.pwm_cpp",
     "//src/lib/fxl/test:gtest_main",
   ]
 }

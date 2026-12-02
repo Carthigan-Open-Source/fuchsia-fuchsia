@@ -8,10 +8,7 @@ import("config.gni")
 driver_bind_rules("ot_radio_bind") {
   rules = "meta/ot-radio.bind"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.gpio",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 group("tests") {

@@ -16,7 +16,6 @@
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
 #include <soc/aml-t931/t931-gpio.h>
 #include <soc/aml-t931/t931-hw.h>
 
@@ -161,7 +160,6 @@ zx_status_t AddI2cBus(const I2cBus& bus,
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
   const std::vector<fuchsia_driver_framework::NodeProperty2> kGpioInitProps = std::vector{
-      fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
   const std::vector<fuchsia_driver_framework::ParentSpec2> kI2cParents = std::vector{

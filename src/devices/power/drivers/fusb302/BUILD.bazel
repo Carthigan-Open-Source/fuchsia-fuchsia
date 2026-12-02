@@ -37,7 +37,6 @@ driver_bind_bytecode(
     dml = ":fusb302-dml",
     deps = [
         "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.gpio",
     ],
 )
 

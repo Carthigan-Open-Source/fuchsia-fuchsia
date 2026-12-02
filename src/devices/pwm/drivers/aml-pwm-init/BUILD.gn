@@ -59,10 +59,7 @@ fuchsia_driver_dml("aml-pwm-init-dml") {
 driver_bind_rules("aml-pwm-init-bind") {
   bind_output = "aml-pwm-init.bindbc"
   dml_label = ":aml-pwm-init-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.gpio",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("aml-pwm-init-driver") {
@@ -84,7 +81,6 @@ fuchsia_cc_driver("aml-pwm-init-driver") {
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.pwm:fuchsia.pwm_cpp",
     "//src/devices/lib/amlogic",
     "//src/devices/lib/driver:driver_runtime",
     "//zircon/system/ulib/fbl",
@@ -120,7 +116,6 @@ cc_test_executable("aml-pwm-init-test-bin") {
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.pwm:fuchsia.pwm_cpp",
     "//src/devices/gpio/testing/fake-gpio",
     "//src/devices/lib/amlogic",
     "//zircon/system/ulib/fbl",

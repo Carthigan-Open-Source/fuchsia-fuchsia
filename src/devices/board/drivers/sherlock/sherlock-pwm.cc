@@ -13,7 +13,6 @@
 
 #include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
 #include <sdk/lib/driver/component/cpp/composite_node_spec.h>
 #include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-t931/t931-pwm.h>
@@ -74,7 +73,6 @@ const ddk::BindRule kGpioInitRules[] = {
 };
 
 const device_bind_prop_t kGpioInitProperties[] = {
-    ddk::MakeProperty(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
     ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 

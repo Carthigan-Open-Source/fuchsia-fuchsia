@@ -37,7 +37,6 @@ driver_bind_bytecode(
     dml = ":aml-pwm-init-dml",
     deps = [
         "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.gpio",
     ],
 )
 
@@ -67,7 +66,6 @@ cc_driver(
         "//sdk/lib/driver/logging/cpp",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
-        "//src/devices/bind/fuchsia.pwm:fuchsia.pwm_cpp",
         "//src/devices/lib/amlogic",
         "//src/devices/lib/driver:driver_runtime",
         "//zircon/system/ulib/fbl",
@@ -117,7 +115,6 @@ fx_cc_test_binary(
         "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/testing/cpp",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
-        "//src/devices/bind/fuchsia.pwm:fuchsia.pwm_cpp",
         "//src/devices/gpio/testing/fake-gpio",
         "//src/devices/lib/amlogic",
         "//zircon/system/ulib/fbl",

@@ -13,8 +13,6 @@
 #include <unistd.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
-#include <bind/fuchsia/pwm/cpp/bind.h>
 #include <sdk/lib/driver/component/cpp/composite_node_spec.h>
 #include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-t931/t931-gpio.h>
@@ -68,7 +66,6 @@ zx_status_t Sherlock::BluetoothInit() {
   };
 
   fuchsia_driver_framework::wire::NodeProperty2 kPwmProperties[] = {
-      fdf::MakeProperty2(arena, bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM),
       fdf::MakeProperty2(arena, bind_fuchsia::SERVICE, "fuchsia.pwm.Init"),
   };
 
@@ -77,7 +74,6 @@ zx_status_t Sherlock::BluetoothInit() {
   };
 
   fuchsia_driver_framework::wire::NodeProperty2 kGpioProperties[] = {
-      fdf::MakeProperty2(arena, bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
       fdf::MakeProperty2(arena, bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
 

@@ -25,7 +25,6 @@ devicetree_visitor("gpioimpl-visitor") {
     "//sdk/lib/driver/devicetree/visitors:registration",
     "//sdk/lib/driver/logging/cpp",
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.gpio",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
@@ -38,7 +37,6 @@ devicetree_visitor("gpioimpl-visitor") {
     "//sdk/lib/driver/devicetree/visitors:registration",
     "//sdk/lib/driver/logging/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.gpio:fuchsia.gpio_cpp",
     "//src/lib/ddk",
     "//src/lib/ddk:ddk-metadata-headers",
   ]
@@ -55,7 +53,6 @@ test("gpioimpl-visitor-test-bin") {
     "//sdk/lib/driver/devicetree/visitors/default/bind-property",
     "//sdk/lib/driver/devicetree/visitors/default/mmio",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.gpio:fuchsia.gpio_cpp",
     "//src/lib/fxl/test:gtest_main",
   ]
 }

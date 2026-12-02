@@ -18,7 +18,6 @@ driver_bind_rules("tcs3400_light_bind") {
   tests = "meta/bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.gpio",
     "//src/devices/bind/fuchsia.platform",
   ]
 }

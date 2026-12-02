@@ -17,7 +17,6 @@
 #include <string.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
 #include <fbl/algorithm.h>
 #include <fbl/alloc_checker.h>
 #include <soc/aml-s905d2/s905d2-gpio.h>
@@ -241,7 +240,6 @@ zx_status_t Astro::AddPostInitDevice() {
       ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
   const device_bind_prop_t gpio_init_properties[] = {
-      ddk::MakeProperty(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
       ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
   spec.AddParentSpec(gpio_init_rules, gpio_init_properties);

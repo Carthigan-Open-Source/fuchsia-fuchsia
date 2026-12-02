@@ -26,11 +26,7 @@ driver_bind_rules("aml-g12-tdm-bind") {
   dml_label = ":aml-g12-tdm-dml"
   bind_output = "aml-g12-tdm.bindbc"
   tests = "meta/tests-stream.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.clock",
-    "//src/devices/bind/fuchsia.gpio",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("aml-tdm-config-device") {
@@ -111,8 +107,6 @@ driver_bind_rules("aml-g12-tdm-dai-bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.clock",
-    "//src/devices/bind/fuchsia.gpio",
     "//src/devices/bind/fuchsia.platform",
   ]
 }
@@ -206,8 +200,6 @@ driver_bind_rules("aml-g12-composite-bind") {
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.amlogic.platform",
     "//src/devices/bind/fuchsia.amlogic.platform.a311d",
-    "//src/devices/bind/fuchsia.clock",
-    "//src/devices/bind/fuchsia.gpio",
     "//src/devices/bind/fuchsia.platform",
   ]
 }

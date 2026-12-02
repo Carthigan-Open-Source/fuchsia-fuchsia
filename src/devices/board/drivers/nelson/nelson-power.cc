@@ -14,7 +14,6 @@
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/google/platform/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>
 #include <bind/fuchsia/ti/platform/cpp/bind.h>
 #include <ddktl/device.h>
@@ -227,7 +226,6 @@ zx_status_t Nelson::BrownoutProtectionInit() {
   };
 
   const device_bind_prop_t kGpioInitProperties[] = {
-      ddk::MakeProperty(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
       ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
 

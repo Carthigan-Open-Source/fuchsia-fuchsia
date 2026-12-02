@@ -11,7 +11,6 @@
 #include <lib/driver/devicetree/visitors/registry.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/pwm/cpp/bind.h>
 #include <gtest/gtest.h>
 
 namespace pwm_init_visitor_dt {
@@ -47,7 +46,6 @@ TEST(PwmInitVisitorTest, TestMetadataAndBindProperty) {
       (*mgr_request.parents2())[1].bind_rules(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {{
-          fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM),
           fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.pwm.Init"),
       }},
       (*mgr_request.parents2())[1].properties(), false));

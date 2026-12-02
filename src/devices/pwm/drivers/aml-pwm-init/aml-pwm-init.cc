@@ -13,7 +13,6 @@
 #include <cstring>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/pwm/cpp/bind.h>
 #include <fbl/alloc_checker.h>
 
 namespace pwm_init {
@@ -64,7 +63,6 @@ zx::result<> PwmInitDriver::Start(fdf::DriverContext context) {
   }
 
   auto properties = std::vector{
-      fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.pwm.Init"),
   };
 

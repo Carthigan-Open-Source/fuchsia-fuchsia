@@ -32,10 +32,7 @@ driver_bind_rules("goodix_gt92xx_bind") {
   dml_label = ":goodix-gt92xx-cpp-dml"
   bind_output = "goodix-gt92xx.bindbc"
   tests = "meta/goodix-gt92xx-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.gpio",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 astro_firmware_path =

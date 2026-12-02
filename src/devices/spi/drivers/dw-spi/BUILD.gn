@@ -20,8 +20,6 @@ driver_bind_rules("bind_rules") {
   bind_output = "dw-spi.bindbc"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.clock",
-    "//src/devices/bind/fuchsia.gpio",
     "//src/devices/bind/fuchsia.platform",
   ]
 }

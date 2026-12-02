@@ -155,7 +155,7 @@ The `use` section serves a dual purpose:
 | :--- | :--- | :--- |
 | `service` | string | FIDL service name (e.g. `"fuchsia.hardware.gpio.Service"`). Emits `fuchsia.Service == "<service>";` in parent bind rules. |
 | `protocol` | string | FIDL protocol name. |
-| `banjo` | string | Banjo protocol identifier (e.g. `"fuchsia.gpio.BIND_PROTOCOL.DEVICE"`). Emits `fuchsia.BIND_PROTOCOL == <banjo>;` in bind rules and is excluded from CML. |
+| `banjo` | string | Banjo protocol identifier (e.g. `"fuchsia.acpi.BIND_PROTOCOL.DEVICE"`). Emits `fuchsia.BIND_PROTOCOL == <banjo>;` in bind rules and is excluded from CML. |
 | `name` / `instance_name` | string | Name of the parent node in the composite device specification. |
 | `primary` | boolean | Set to `true` on exactly one `use` entry to designate it as the primary parent node. |
 | `availability` | string | `"required"` (default) or `"optional"`. Generates `optional parent "<name>"` in bind rules. |
@@ -167,7 +167,7 @@ The `use` section serves a dual purpose:
 
 Services representing platform init steps (such as `fuchsia.gpio.Init` and `fuchsia.pwm.Init`) are automatically detected:
 
-* They generate the appropriate bind rule (e.g. `fuchsia.BIND_INIT_STEP == fuchsia.gpio.BIND_INIT_STEP.GPIO;`).
+* They generate the standard service bind rule (e.g. `fuchsia.Service == "fuchsia.gpio.Init";`).
 * They are automatically filtered out of runtime CML `use` entries because init steps are transient bind milestones rather than connectable runtime FIDL services.
 
 ---
@@ -729,7 +729,7 @@ Generated bind rules:
 
 ```bind
 parent "gpio-init" {
-  fuchsia.BIND_INIT_STEP == fuchsia.gpio.BIND_INIT_STEP.GPIO;
+  fuchsia.Service == "fuchsia.gpio.Init";
   fuchsia.Service == "fuchsia.hardware.gpio.Service";
 }
 ```
@@ -991,14 +991,13 @@ fuchsia.BIND_USB_PROTOCOL == fuchsia.usb.massstorage.BIND_USB_PROTOCOL.BULK_ONLY
 composite buttons;
 
 using fuchsia;
-using fuchsia.gpio;
 
 primary parent "pdev" {
   fuchsia.COMPATIBLE == "fuchsia,gpio-buttons";
 }
 
 optional parent "gpio-init" {
-  fuchsia.BIND_INIT_STEP == fuchsia.gpio.BIND_INIT_STEP.GPIO;
+  fuchsia.Service == "fuchsia.gpio.Init";
 }
 
 optional parent "volume-up" {
@@ -1050,7 +1049,7 @@ optional parent "volume-up" {
 Notice that:
 
 * `pdev` is explicitly the primary parent.
-* `fuchsia.gpio.Init` is converted into an init step bind rule and automatically filtered out of the generated CML.
+* `fuchsia.gpio.Init` generates a `fuchsia.Service == "fuchsia.gpio.Init";` bind rule and is automatically filtered out of the generated CML.
 * `volume-up` with `match_name: true` automatically matches `fuchsia.NAME == "volume-up"`.
 
 ---

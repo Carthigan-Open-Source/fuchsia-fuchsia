@@ -13,7 +13,6 @@
 #include <lib/zx/result.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
 #include <soc/aml-s905d3/s905d3-gpio.h>
 
 #include "post-init.h"
@@ -80,7 +79,6 @@ const std::vector kGpioInitRules = {
 };
 
 const std::vector kGpioInitProperties = {
-    fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
     fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 }  // namespace

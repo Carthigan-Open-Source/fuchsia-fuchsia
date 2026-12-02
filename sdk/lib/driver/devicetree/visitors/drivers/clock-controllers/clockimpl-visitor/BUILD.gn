@@ -30,7 +30,6 @@ devicetree_visitor("clockimpl-visitor") {
   ]
   non_sdk_deps = [
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.clock:fuchsia.clock_cpp",
     "//src/lib/ddk",
   ]
 }
@@ -44,7 +43,6 @@ test("clockimpl-visitor-test-bin") {
     "//sdk/lib/driver/devicetree/visitors/default/bind-property",
     "//sdk/lib/driver/devicetree/visitors/default/mmio",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.clock:fuchsia.clock_cpp",
     "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
     "//src/lib/fxl/test:gtest_main",
   ]

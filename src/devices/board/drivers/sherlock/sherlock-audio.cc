@@ -14,9 +14,7 @@
 #include <string.h>
 
 #include <bind/fuchsia/amlogic/platform/cpp/bind.h>
-#include <bind/fuchsia/clock/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
 #include <bind/fuchsia/ti/platform/cpp/bind.h>
 #include <soc/aml-common/aml-audio.h>
 #include <soc/aml-meson/g12b-clk.h>
@@ -61,7 +59,6 @@ zx_status_t AddTas5720Device(fdf::WireSyncClient<fuchsia_hardware_platform_bus::
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
   const auto gpio_init_props = std::vector{
-      fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
 
@@ -148,7 +145,6 @@ zx_status_t Sherlock::AudioInit() {
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
   const auto gpio_init_props = std::vector{
-      fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
 
@@ -156,7 +152,6 @@ zx_status_t Sherlock::AudioInit() {
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
   };
   const auto clock_init_props = std::vector{
-      fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_clock::BIND_INIT_STEP_CLOCK),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
   };
 

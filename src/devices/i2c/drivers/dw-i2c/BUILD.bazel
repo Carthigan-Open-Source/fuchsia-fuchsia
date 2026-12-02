@@ -28,7 +28,6 @@ fuchsia_driver_bind_bytecode(
     rules = ":dw-i2c-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
-        "@fuchsia_sdk//bind/fuchsia.gpio",
     ],
 )
 

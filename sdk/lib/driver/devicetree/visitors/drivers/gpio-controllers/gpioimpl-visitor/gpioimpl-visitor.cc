@@ -23,7 +23,6 @@
 #include <string_view>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
 
 namespace gpio_impl_dt {
 
@@ -316,7 +315,6 @@ zx::result<> GpioImplVisitor::AddInitNodeSpec(fdf_devicetree::Node& child, uint3
           },
       .properties =
           {
-              fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
               fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
               fdf::MakeProperty2(bind_fuchsia::ID, controller_index),
               fdf::MakeProperty2(bind_fuchsia::NAME, std::format("gpio-init-{}", controller_index)),

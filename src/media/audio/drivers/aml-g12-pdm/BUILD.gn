@@ -16,11 +16,7 @@ driver_bind_rules("aml_g12_pdm_bind") {
   dml_label = ":aml-g12-pdm-dml"
   bind_output = "aml-g12-pdm.bindbc"
   tests = "meta/tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.clock",
-    "//src/devices/bind/fuchsia.gpio",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("aml-g12-pdm-driver") {

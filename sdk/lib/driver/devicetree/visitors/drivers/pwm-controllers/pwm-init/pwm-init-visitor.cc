@@ -10,7 +10,6 @@
 #include <lib/driver/logging/cpp/logger.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/pwm/cpp/bind.h>
 
 namespace pwm_init_visitor_dt {
 
@@ -18,7 +17,6 @@ zx::result<> PwmInitVisitor::AddChildNodeSpec(fdf_devicetree::Node& child) {
   std::vector bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.pwm.Init")};
 
   std::vector bind_properties = {
-      fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.pwm.Init"),
   };
 

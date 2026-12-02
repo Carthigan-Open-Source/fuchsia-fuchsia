@@ -140,7 +140,7 @@ For example, these bind rules are from a composite driver:
 ```none {:.devsite-disable-click-to-copy}
 composite focaltech_touch;
 
-using fuchsia.gpio;
+using fuchsia;
 using fuchsia.i2c;
 
 primary parent "i2c" {
@@ -149,8 +149,8 @@ primary parent "i2c" {
 }
 
 parent "gpio-int" {
-  fuchsia.BIND_PROTOCOL == fuchsia.gpio.BIND_PROTOCOL.DEVICE;
-  fuchsia.gpio.FUNCTION == fuchsia.gpio.FUNCTION.TOUCH_INTERRUPT;
+  fuchsia.Service == "fuchsia.hardware.gpio.Service";
+  fuchsia.NAME == "gpio-int";
 }
 ```
 
@@ -527,8 +527,8 @@ i2c parent specification properties {
 }
 
 gpio-interrupt parent specification properties {
-     fuchsia.BIND_PROTOCOL: fuchsia.gpio.BIND_PROTOCOL_DEVICE,
-     fuchsia.gpio.FUNCTION: fuchsia.gpio.FUNCTION.TOUCH_INTERRUPT,
+     fuchsia.Service: "fuchsia.hardware.gpio.Service",
+     fuchsia.NAME: "gpio-int",
 }
 ```
 
@@ -539,7 +539,7 @@ specifications:
 ```cpp {:.devsite-disable-click-to-copy}
 composite focaltech_touch;
 
-using fuchsia.gpio;
+using fuchsia;
 using fuchsia.i2c;
 
 primary parent "i2c" {
@@ -548,8 +548,8 @@ primary parent "i2c" {
 }
 
 parent "gpio-int" {
-  fuchsia.BIND_PROTOCOL == fuchsia.gpio.BIND_PROTOCOL.DEVICE;
-  fuchsia.gpio.FUNCTION == fuchsia.gpio.FUNCTION.TOUCH_INTERRUPT;
+  fuchsia.Service == "fuchsia.hardware.gpio.Service";
+  fuchsia.NAME == "gpio-int";
 }
 ```
 
@@ -588,11 +588,11 @@ Node 0    : "i2c" (Primary)
   [ 2/ 2] : Key "fuchsia.BIND_I2C_ADDRESS"     Value 0x000038
 Node 1    : "gpio-int"
   2 Bind Rules
-  [ 1/ 2] : Accept "fuchsia.BIND_PROTOCOL" { 0x000014 }
-  [ 2/ 2] : Accept "fuchsia.BIND_GPIO_PIN" { 0x000004 }
+  [ 1/ 2] : Accept "fuchsia.Service" { "fuchsia.hardware.gpio.Service" }
+  [ 2/ 2] : Accept "fuchsia.ID" { 0x000004 }
   2 Properties
-  [ 1/ 2] : Key "fuchsia.BIND_PROTOCOL"        Value 0x000014
-  [ 2/ 2] : Key "fuchsia.gpio.FUNCTION"        Value "fuchsia.gpio.FUNCTION.TOUCH_INTERRUPT"
+  [ 1/ 2] : Key "fuchsia.Service"              Value "fuchsia.hardware.gpio.Service"
+  [ 2/ 2] : Key "fuchsia.NAME"                 Value "gpio-int"
 ```
 
 If there is no matching composite driver for the composite node specification,
@@ -612,11 +612,11 @@ Node 0    : None
   [ 2/ 2] : Key "fuchsia.BIND_I2C_ADDRESS"     Value 0x000038
 Node 1    : None
   2 Bind Rules
-  [ 1/ 2] : Accept "fuchsia.BIND_PROTOCOL" { 0x000014 }
-  [ 2/ 2] : Accept "fuchsia.BIND_GPIO_PIN" { 0x000004 }
+  [ 1/ 2] : Accept "fuchsia.Service" { "fuchsia.hardware.gpio.Service" }
+  [ 2/ 2] : Accept "fuchsia.ID" { 0x000004 }
   2 Properties
-  [ 1/ 2] : Key "fuchsia.BIND_PROTOCOL"        Value 0x000014
-  [ 2/ 2] : Key "fuchsia.gpio.FUNCTION"        Value "fuchsia.gpio.FUNCTION.TOUCH_INTERRUPT
+  [ 1/ 2] : Key "fuchsia.Service"              Value "fuchsia.hardware.gpio.Service"
+  [ 2/ 2] : Key "fuchsia.NAME"                 Value "gpio-int"
 ```
 
 For more information on the `ffx driver` command, see

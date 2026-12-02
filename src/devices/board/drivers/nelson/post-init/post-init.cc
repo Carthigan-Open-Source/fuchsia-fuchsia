@@ -14,7 +14,6 @@
 #include <cinttypes>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
 #include <soc/aml-s905d3/s905d3-gpio.h>
 
 #include "sdk/lib/driver/component/cpp/composite_node_spec.h"

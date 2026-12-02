@@ -42,10 +42,7 @@ fuchsia_driver_dml("post-init-dml") {
 
 driver_bind_rules("astro-post-init-bind") {
   dml_label = ":post-init-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.gpio",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("post-init-driver") {
@@ -70,7 +67,6 @@ fuchsia_cc_driver("post-init-driver") {
     "//sdk/lib/stdcompat",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/bind/fuchsia.amlogic.platform:fuchsia.amlogic.platform_cpp",
-    "//src/devices/bind/fuchsia.gpio:fuchsia.gpio_cpp",
     "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
     "//src/devices/bind/fuchsia.ti.platform:fuchsia.ti.platform_cpp",
     "//src/devices/lib/amlogic",

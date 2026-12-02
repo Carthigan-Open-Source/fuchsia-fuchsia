@@ -14,7 +14,6 @@
 #include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/arm/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/gpio/cpp/bind.h>
 #include <bind/fuchsia/sony/platform/cpp/bind.h>
 #include <soc/aml-common/aml-registers.h>
 #include <soc/aml-meson/g12b-clk.h>
@@ -344,7 +343,6 @@ zx_status_t Sherlock::CameraInit() {
           },
       .properties =
           {
-              fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
               fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
           },
   }};

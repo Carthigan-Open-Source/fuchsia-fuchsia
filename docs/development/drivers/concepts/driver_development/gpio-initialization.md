@@ -80,17 +80,17 @@ accomplished by adding an additional fragment to the SDMMC device in its board
 driver bind file:
 
 ```none
-using fuchsia.gpio;
+using fuchsia;
 
 // Other nodes go here.
 
 node "gpio-init" {
-  fuchsia.BIND_INIT_STEP == fuchsia.gpio.BIND_INIT_STEP.GPIO;
-  fuchsia.BIND_GPIO_CONTROLLER = 1;
+  fuchsia.Service == "fuchsia.gpio.Init";
+  fuchsia.ID == 1;
 }
 ```
 
-The `fuchsia.gpio.BIND_INIT_STEP.GPIO` device is added by the GPIO driver after
+The `fuchsia.Service == "fuchsia.gpio.Init"` device is added by the GPIO driver after
 it has finished processing the initialization steps. Any number of children can
 bind to this device to ensure that their GPIOs have been configured before
 starting.

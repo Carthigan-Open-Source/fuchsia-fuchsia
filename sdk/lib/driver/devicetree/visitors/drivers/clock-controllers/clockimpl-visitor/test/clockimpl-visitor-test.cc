@@ -14,7 +14,6 @@
 
 #include <cstdint>
 
-#include <bind/fuchsia/clock/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>
 #include <gtest/gtest.h>
@@ -182,7 +181,6 @@ TEST(ClockImplVisitorTest, TestClocksProperty) {
   for (size_t i = 2; i < 4; i++) {
     EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
         {{
-            fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_clock::BIND_INIT_STEP_CLOCK),
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
         }},
         (*mgr_request_audio.parents2())[i].properties(), false));
