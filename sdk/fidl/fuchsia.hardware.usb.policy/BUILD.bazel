@@ -11,12 +11,14 @@ fidl_library(
     srcs = [
         "controller.fidl",
         "overview.fidl",
+        "role.fidl",
     ],
     api_area = "Drivers",
     category = "partner",
     stable = False,
     visibility = ["//visibility:public"],
     deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.connector",
         "//zircon/vdso/zx",
     ],
 )

@@ -6,8 +6,8 @@
 /// In this context, the USB policy manager is the client and the
 /// USB driver components - such as the dwc3 driver - are the servers.
 ///
-/// The first supported driver component is for the USB controller hardware,
-/// whether used as USB Host or a USB Device. Any data which does not apply
-/// to the current mode of the controller should be left undefined.
+/// Supported driver components include USB controller drivers (such as dwc3, serving `Controller`
+/// via `Service`) and USB PHY or role-reporting drivers (serving `RoleWatcher` via `RoleService`).
+/// Any data which does not apply to the current mode of the hardware should be left undefined.
 @available(added=HEAD)
 library fuchsia.hardware.usb.policy;

@@ -591,6 +591,7 @@
                 "fuchsia.hardware.spmi.DebugService",
                 "fuchsia.hardware.trippoint.DebugService",
                 "fuchsia.hardware.ufs.Service",
+                "fuchsia.hardware.usb.policy.RoleService",
                 "fuchsia.hardware.vsock.Service",
                 "fuchsia.storage.ftl.Service",
                 "fuchsia.sysinfo.Service",
