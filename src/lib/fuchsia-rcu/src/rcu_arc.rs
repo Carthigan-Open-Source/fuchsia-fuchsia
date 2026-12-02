@@ -45,10 +45,10 @@ impl<T: Send + Sync + 'static> RcuArc<T> {
             if ptr.is_null() {
                 return None;
             }
-            // We could be racing with a call to [Self::update] here. If we get a non null pointer,
-            // but fail to upgrade the weak pointer, we simply retry. Because the writer updates
-            // `self.ptr` before dropping the old Arc, re-reading `self.ptr` will observe the new
-            // pointer (or null).
+            // We could be racing with a call to [Self::update] or [Self::swap] here. If we get a
+            // non null pointer, but fail to upgrade the weak pointer, we simply retry. Because the
+            // writer updates `self.ptr` before dropping the old Arc, re-reading `self.ptr` will
+            // observe the new pointer (or null).
 
             // SAFETY: `ptr` was created from an Arc::into_raw() or is null.
             if let Some(arc) = unsafe { rcu_ptr_upgrade(ptr) } {
@@ -62,9 +62,17 @@ impl<T: Send + Sync + 'static> RcuArc<T> {
     /// The old `Arc<T>` (if any) is dropped on the caller's thread, running `T::drop()`
     /// synchronously if it was the last strong reference.
     pub fn update(&self, data: impl Into<Option<Arc<T>>>) {
+        drop(self.swap(data));
+    }
+
+    /// Atomically replace the contents of the RcuArc with `data`, returning the previous value.
+    ///
+    /// Ownership of the displaced `Arc<T>` (if any) transfers to the caller while a `Weak<T>`
+    /// keeps the allocation alive across the RCU grace period for concurrent readers.
+    pub fn swap(&self, data: impl Into<Option<Arc<T>>>) -> Option<Arc<T>> {
         let ptr = Self::into_ptr(data.into());
         // SAFETY: We pass a pointer obtained from `Self::into_ptr`.
-        unsafe { self.replace(ptr) };
+        unsafe { self.replace(ptr) }
     }
 
     /// Returns `true` if the RCU wrapper currently contains a value.
@@ -93,28 +101,29 @@ impl<T: Send + Sync + 'static> RcuArc<T> {
         }
     }
 
-    /// Replace the pointer in the `RcuArc` with a new pointer.
+    /// Replace the pointer in the `RcuArc` with a new pointer, returning the displaced `Arc<T>`.
     ///
     /// # Safety
     ///
     /// The caller must have obtained the pointer from `Self::into_ptr` or from `std::ptr::null_mut`.
-    unsafe fn replace(&self, ptr: *mut T) {
+    unsafe fn replace(&self, ptr: *mut T) -> Option<Arc<T>> {
         let old_ptr = self.ptr.replace(ptr);
-        if !old_ptr.is_null() {
-            // SAFETY: The caller ensures the pointer is obtained from Self::into_ptr or
-            // std::ptr::null_mut.
-            let old_arc = unsafe { Arc::from_raw(old_ptr) };
-            let weak = Arc::downgrade(&old_arc);
-            drop(old_arc);
-            rcu_drop(weak);
+        if old_ptr.is_null() {
+            return None;
         }
+        // SAFETY: The caller ensures the pointer is obtained from Self::into_ptr or
+        // std::ptr::null_mut.
+        let old_arc = unsafe { Arc::from_raw(old_ptr) };
+        let weak = Arc::downgrade(&old_arc);
+        rcu_drop(weak);
+        Some(old_arc)
     }
 }
 
 impl<T: Send + Sync + 'static> Drop for RcuArc<T> {
     fn drop(&mut self) {
         // SAFETY: We can pass `std::ptr::null_mut`.
-        unsafe { self.replace(std::ptr::null_mut()) };
+        let _ = unsafe { self.replace(std::ptr::null_mut()) };
     }
 }
 
@@ -146,7 +155,7 @@ impl<T: Send + Sync + 'static> Default for RcuArc<T> {
 mod tests {
     use super::*;
     use crate::state_machine::rcu_run_callbacks;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     // A struct that intentionally does NOT implement RcuDroppable
     struct DropCounter {
@@ -210,5 +219,125 @@ mod tests {
 
         drop(arc2);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_arc_swap() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let arc = RcuArc::<DropCounter>::default();
+
+        assert!(arc.swap(Some(DropCounter::new(10, drops.clone()))).is_none());
+        assert_eq!(arc.upgrade().unwrap().value, 10);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        let prev = arc.swap(Some(DropCounter::new(20, drops.clone()))).expect("previous value");
+        assert_eq!(prev.value, 10);
+        assert_eq!(arc.upgrade().unwrap().value, 20);
+        // Ownership transferred to `prev`, so `Drop` has not run yet.
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        drop(prev);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        let prev = arc.swap(None).expect("previous value");
+        assert_eq!(prev.value, 20);
+        assert!(arc.is_none());
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        drop(prev);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+
+        rcu_run_callbacks();
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_upgrade_fails_after_old_arc_dropped() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let rcu = RcuArc::new(Some(DropCounter::new(10, drops.clone())));
+        let scope = RcuReadScope::new();
+        let old_ptr = rcu.ptr.read(&scope);
+        assert!(!old_ptr.is_null());
+
+        // Displace the pointer while the reader holds `old_ptr` inside `scope`.
+        let old_arc = rcu.swap(Some(DropCounter::new(20, drops.clone()))).expect("previous value");
+
+        // Still upgradeable while the caller holds `old_arc`.
+        assert_eq!(unsafe { rcu_ptr_upgrade(old_ptr) }.unwrap().value, 10);
+
+        // Dropping `old_arc` runs `Drop` synchronously, while the RCU-deferred `Weak`
+        // keeps the `ArcInner` allocation valid until `scope` exits.
+        drop(old_arc);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        // Deterministically fails to upgrade `old_ptr` without UAF.
+        assert!(unsafe { rcu_ptr_upgrade(old_ptr) }.is_none());
+
+        // Re-reading observes the new pointer.
+        let new_ptr = rcu.ptr.read(&scope);
+        assert_eq!(unsafe { rcu_ptr_upgrade(new_ptr) }.unwrap().value, 20);
+
+        drop(scope);
+        rcu_run_callbacks();
+    }
+
+    #[test]
+    fn test_arc_swap_concurrent_conservation() {
+        const WRITERS: usize = 4;
+        const ITERS: usize = 200;
+        const TOTAL: usize = WRITERS * ITERS;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let rcu = Arc::new(RcuArc::<DropCounter>::default());
+        let seen = Arc::new((0..TOTAL).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let done = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|s| {
+            let reader_rcu = Arc::clone(&rcu);
+            let reader_done = Arc::clone(&done);
+            let reader = s.spawn(move || {
+                while !reader_done.load(Ordering::Relaxed) {
+                    if let Some(v) = reader_rcu.upgrade() {
+                        assert!(v.value < TOTAL);
+                    }
+                }
+            });
+
+            let mut writers = Vec::with_capacity(WRITERS);
+            for w in 0..WRITERS {
+                let writer_rcu = Arc::clone(&rcu);
+                let writer_drops = Arc::clone(&drops);
+                let writer_seen = Arc::clone(&seen);
+                writers.push(s.spawn(move || {
+                    for i in 0..ITERS {
+                        let id = w * ITERS + i;
+                        if let Some(prev) =
+                            writer_rcu.swap(Some(DropCounter::new(id, writer_drops.clone())))
+                        {
+                            writer_seen[prev.value].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }));
+            }
+
+            for writer in writers {
+                writer.join().expect("writer thread");
+            }
+            done.store(true, Ordering::Relaxed);
+            reader.join().expect("reader thread");
+        });
+
+        if let Some(last) = rcu.swap(None) {
+            seen[last.value].fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Every inserted value must be returned by `swap` exactly once.
+        for (id, count) in seen.iter().enumerate() {
+            assert_eq!(count.load(Ordering::Relaxed), 1, "id {id} observed wrong number of times");
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), TOTAL);
+
+        rcu_run_callbacks();
+        assert_eq!(drops.load(Ordering::Relaxed), TOTAL);
     }
 }

@@ -134,13 +134,9 @@ impl WorkerCompletion {
 
     fn wait(&self) {
         // `AioContext` is owned by `MemoryManager` (via `MappingName::AioContext`) and is normally
-        // dropped by the user task on `io_destroy`, `munmap`, or task exit (`CurrentTask::exit`).
-        // However, because Starnix uses a single `Arc<MemoryManager>` reference count (rather than
-        // separate `mm_users` / `mm_count` with an explicit `exit_aio` step on last user exit), a
-        // worker transiently upgrading `Weak<MemoryManager>` to write into user memory in
-        // `IoOperation::do_read` can race with `CurrentTask::exit` and end up dropping the last
-        // `Arc<MemoryManager>` (and thus `AioContext`) on the worker thread itself. Skip waiting if
-        // `stop()` is running on this worker thread to avoid self-deadlock.
+        // dropped synchronously by the user task on `io_destroy`, `munmap`, or last-task exit
+        // (`MemoryManager::exit_aio`). Guard against waiting on the current thread as defense in
+        // depth to avoid self-deadlock if `AioContext::drop` ever executes on this worker thread.
         if !self.is_current_thread() {
             let _ = self.done.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE);
         }
@@ -672,17 +668,19 @@ impl ResultQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::{MemoryAccessor, PAGE_SIZE};
+    use crate::mm::{
+        DesiredAddress, MappingName, MappingOptions, MemoryAccessor, PAGE_SIZE, ProtectionFlags,
+    };
     use crate::task::Waiter;
     use crate::testing::{map_memory, spawn_kernel_and_run};
     use crate::vfs::{
-        Anon, FdFlags, FileObject, FileOps, OutputBuffer, fileops_impl_noop_sync,
-        fileops_impl_seekless,
+        Anon, FdFlags, FileObject, FileObjectState, FileOps, OutputBuffer, fileops_impl_dataless,
+        fileops_impl_noop_sync, fileops_impl_seekless,
     };
     use starnix_sync::Mutex;
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::user_address::{UserAddress, UserRef};
-    use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM};
+    use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, MADV_DONTFORK};
 
     struct TestSinkFile {
         written: Arc<Mutex<Vec<u8>>>,
@@ -788,6 +786,106 @@ mod tests {
         }
     }
 
+    struct TestCloseSignalFile {
+        closed: Arc<zx::Event>,
+    }
+
+    impl FileOps for TestCloseSignalFile {
+        fileops_impl_dataless!();
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn close(self: Box<Self>, _file: &FileObjectState, _current_task: &CurrentTask) {
+            let _ = self.closed.signal(zx::Signals::NONE, zx::Signals::USER_0);
+        }
+    }
+
+    struct TestBlockedWriteFile {
+        write_started: Arc<zx::Event>,
+        unblock: Arc<zx::Event>,
+    }
+
+    impl FileOps for TestBlockedWriteFile {
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            error!(EINVAL)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            let _ = self.write_started.signal(zx::Signals::NONE, zx::Signals::USER_0);
+            self.unblock
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .map_err(|_| errno!(EINTR))?;
+            Ok(data.read_all()?.len())
+        }
+    }
+
+    struct BlockedReadAio {
+        ctx_id: aio_context_t,
+        weak_file: WeakFileHandle,
+        file_released: Arc<zx::Event>,
+    }
+
+    fn submit_blocked_read(current_task: &CurrentTask) -> BlockedReadAio {
+        let user_buf = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        let iocb_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        let iocb_ref = IocbPtr::new(current_task, iocb_addr);
+
+        let read_started = Arc::new(zx::Event::create());
+        let file_released = Arc::new(zx::Event::create());
+        let read_file = Anon::new_private_file(
+            current_task,
+            Box::new(TestBlockedReadFile {
+                read_started: Arc::clone(&read_started),
+                file_released: Arc::clone(&file_released),
+            }),
+            OpenFlags::RDONLY,
+            "[test-blocked-read]",
+        );
+        let weak_file = Arc::downgrade(&read_file);
+        let read_fd = current_task.add_file(read_file, FdFlags::empty()).expect("add file");
+
+        let cb = iocb {
+            aio_fildes: read_fd.raw() as u32,
+            aio_lio_opcode: IOCB_CMD_PREAD as u16,
+            aio_buf: user_buf.ptr() as u64,
+            aio_nbytes: 64,
+            aio_offset: 0,
+            aio_data: 0x5678,
+            ..Default::default()
+        };
+
+        let ctx_id = AioContext::create(current_task, 16).expect("create aio context");
+        let aio_ctx =
+            current_task.mm().expect("mm").get_aio_context(ctx_id.into()).expect("get aio context");
+        aio_ctx.submit(current_task, cb, iocb_ref).expect("submit read op");
+        std::mem::drop(aio_ctx);
+
+        // Wait until the read worker has upgraded its `WeakFileHandle` and entered `read()`.
+        read_started
+            .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+            .expect("read started");
+
+        current_task.files().close(read_fd).expect("close read fd");
+        current_task.trigger_delayed_releaser();
+
+        BlockedReadAio { ctx_id, weak_file, file_released }
+    }
+
     #[::fuchsia::test]
     async fn test_pwrite_completes_after_fd_closed_and_buffer_unmapped() {
         spawn_kernel_and_run(async |current_task| {
@@ -861,52 +959,10 @@ mod tests {
     #[::fuchsia::test]
     async fn test_drop_cancels_blocked_read_and_releases_file() {
         spawn_kernel_and_run(async |current_task| {
-            let user_buf = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
-            let iocb_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
-            let iocb_ref = IocbPtr::new(current_task, iocb_addr);
-
-            let read_started = Arc::new(zx::Event::create());
-            let file_released = Arc::new(zx::Event::create());
-            let read_file = Anon::new_private_file(
-                current_task,
-                Box::new(TestBlockedReadFile {
-                    read_started: Arc::clone(&read_started),
-                    file_released: Arc::clone(&file_released),
-                }),
-                OpenFlags::RDONLY,
-                "[test-blocked-read]",
-            );
-            let weak_read_file = Arc::downgrade(&read_file);
-            let read_fd = current_task.add_file(read_file, FdFlags::empty()).expect("add file");
-
-            let cb = iocb {
-                aio_fildes: read_fd.raw() as u32,
-                aio_lio_opcode: IOCB_CMD_PREAD as u16,
-                aio_buf: user_buf.ptr() as u64,
-                aio_nbytes: 64,
-                aio_offset: 0,
-                aio_data: 0x5678,
-                ..Default::default()
-            };
-
-            let ctx_id = AioContext::create(current_task, 16).expect("create aio context");
-            let aio_ctx = current_task
-                .mm()
-                .expect("mm")
-                .get_aio_context(ctx_id.into())
-                .expect("get aio context");
-            aio_ctx.submit(current_task, cb, iocb_ref).expect("submit read op");
-            std::mem::drop(aio_ctx);
-
-            // Wait until the read worker has upgraded its `WeakFileHandle` and entered `read()`.
-            read_started
-                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
-                .expect("read started");
-
-            current_task.files().close(read_fd).expect("close read fd");
-            current_task.trigger_delayed_releaser();
+            let BlockedReadAio { ctx_id, weak_file, file_released } =
+                submit_blocked_read(current_task);
             assert!(
-                weak_read_file.upgrade().is_some(),
+                weak_file.upgrade().is_some(),
                 "blocked read worker should hold strong FileHandle before context teardown"
             );
 
@@ -922,7 +978,7 @@ mod tests {
                 .expect("read file released synchronously before context drop returns");
 
             assert!(
-                weak_read_file.upgrade().is_none(),
+                weak_file.upgrade().is_none(),
                 "tearing down AioContext must interrupt blocked read and release FileHandle"
             );
         })
@@ -1069,6 +1125,273 @@ mod tests {
             let read_part2 =
                 current_task.read_memory_to_vec(part2_buf, part2.len()).expect("read part2_buf");
             assert_eq!(read_part2.as_slice(), part2);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exit_aio_runs_on_last_user_exit_with_external_mm_ref() {
+        spawn_kernel_and_run(async |current_task| {
+            let child_task = current_task.clone_task_for_test(0, None);
+            let external_mm_ref = Arc::clone(child_task.mm().expect("child mm"));
+            let weak_mm = Arc::downgrade(&external_mm_ref);
+            let BlockedReadAio { ctx_id, weak_file, file_released } =
+                submit_blocked_read(&child_task);
+
+            // Exit the child while `external_mm_ref` keeps `MemoryManager` alive. `exit_aio()`
+            // must still unmap and drop the `AioContext`, interrupting the blocked read worker.
+            std::mem::drop(child_task);
+
+            file_released
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST)
+                .expect("exit_aio should cancel blocked read synchronously on last user exit");
+            assert!(
+                weak_file.upgrade().is_none(),
+                "exit_aio should release blocked read FileHandle"
+            );
+            assert!(
+                external_mm_ref.get_aio_context(ctx_id.into()).is_none(),
+                "exit_aio should unmap AioContext from MemoryManager"
+            );
+            assert_eq!(weak_mm.strong_count(), 1);
+            std::mem::drop(external_mm_ref);
+            assert!(weak_mm.upgrade().is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exit_aio_flushes_dropped_fds_before_waiting_for_blocked_write() {
+        spawn_kernel_and_run(async |current_task| {
+            let child_task = current_task.clone_task_for_test(0, None);
+            let external_mm_ref = Arc::clone(child_task.mm().expect("child mm"));
+
+            let payload = b"blocked-aio-write";
+            let user_buf = map_memory(&child_task, UserAddress::default(), *PAGE_SIZE);
+            external_mm_ref.write_memory(user_buf, payload).expect("write payload");
+            let iocb_addr = map_memory(&child_task, UserAddress::default(), *PAGE_SIZE);
+            let iocb_ref = IocbPtr::new(&child_task, iocb_addr);
+
+            let write_started = Arc::new(zx::Event::create());
+            let peer_closed = Arc::new(zx::Event::create());
+
+            // Keep the companion FD open in `child_task`'s FdTable so it is only released once
+            // `CurrentTask::exit` drops `files` and flushes the delayed releaser.
+            let peer_file = Anon::new_private_file(
+                &child_task,
+                Box::new(TestCloseSignalFile { closed: Arc::clone(&peer_closed) }),
+                OpenFlags::RDONLY,
+                "[test-close-signal]",
+            );
+            let weak_peer_file = Arc::downgrade(&peer_file);
+            let _peer_fd = child_task.add_file(peer_file, FdFlags::empty()).expect("add peer file");
+
+            let write_file = Anon::new_private_file(
+                &child_task,
+                Box::new(TestBlockedWriteFile {
+                    write_started: Arc::clone(&write_started),
+                    unblock: Arc::clone(&peer_closed),
+                }),
+                OpenFlags::WRONLY,
+                "[test-blocked-write]",
+            );
+            let write_fd =
+                child_task.add_file(write_file, FdFlags::empty()).expect("add write file");
+
+            let cb = iocb {
+                aio_fildes: write_fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: user_buf.ptr() as u64,
+                aio_nbytes: payload.len() as u64,
+                aio_offset: 0,
+                aio_data: 0x2468,
+                ..Default::default()
+            };
+
+            let ctx_id = AioContext::create(&child_task, 16).expect("create aio context");
+            let aio_ctx = external_mm_ref.get_aio_context(ctx_id.into()).expect("get aio context");
+            aio_ctx.submit(&child_task, cb, iocb_ref).expect("submit write op");
+            std::mem::drop(aio_ctx);
+
+            // Wait until the write worker is blocked inside `write()`, waiting for `peer_closed`.
+            write_started
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("write started");
+            assert_eq!(
+                peer_closed
+                    .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST)
+                    .to_result(),
+                Err(zx::Status::TIMED_OUT),
+                "peer FD must remain open until child exits"
+            );
+            assert!(
+                weak_peer_file.upgrade().is_some(),
+                "peer FileHandle should stay alive in child FdTable until exit"
+            );
+
+            // Exit the child while `external_mm_ref` keeps `MemoryManager` alive.
+            // `update_for_exit` must flush the delayed releaser (running
+            // `TestCloseSignalFile::close`) before `exit_aio()` waits on the write worker.
+            std::mem::drop(child_task);
+
+            peer_closed
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST)
+                .expect("peer FD should be closed before exit_aio waits on blocked write");
+            assert!(
+                weak_peer_file.upgrade().is_none(),
+                "peer FileHandle should be released before exit_aio returns"
+            );
+            assert!(
+                external_mm_ref.get_aio_context(ctx_id.into()).is_none(),
+                "exit_aio should unmap AioContext from MemoryManager"
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_clone_vm_propagates_aio_context_teardown_on_exit_with_external_mm_ref() {
+        spawn_kernel_and_run(async |current_task| {
+            let BlockedReadAio { ctx_id, weak_file, file_released } =
+                submit_blocked_read(current_task);
+
+            let child_task = current_task.clone_task_for_test(CLONE_VM as u64, None);
+            let child_external_mm_ref = Arc::clone(child_task.mm().expect("child mm"));
+            let weak_child_mm = Arc::downgrade(&child_external_mm_ref);
+            assert!(
+                !Arc::ptr_eq(&child_external_mm_ref, current_task.mm().expect("parent mm")),
+                "CLONE_VM without CLONE_THREAD should snapshot into a distinct MemoryManager"
+            );
+            assert!(
+                child_external_mm_ref.get_aio_context(ctx_id.into()).is_some(),
+                "CLONE_VM child should inherit parent AioContext mapping"
+            );
+
+            // Destroy the parent's mapping so only the CLONE_VM child references the AioContext.
+            let parent_aio_ctx = current_task
+                .mm()
+                .expect("parent mm")
+                .destroy_aio_context(ctx_id.into())
+                .expect("destroy parent aio context");
+            std::mem::drop(parent_aio_ctx);
+            assert!(
+                weak_file.upgrade().is_some(),
+                "AioContext should remain active while CLONE_VM child still maps it"
+            );
+
+            // Exit the child while `child_external_mm_ref` keeps its `MemoryManager` alive.
+            // `exit_aio()` must still run synchronously on child exit and tear down the inherited
+            // AioContext.
+            std::mem::drop(child_task);
+
+            file_released
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST)
+                .expect("CLONE_VM child exit_aio should cancel blocked read synchronously");
+            assert!(
+                weak_file.upgrade().is_none(),
+                "CLONE_VM child exit_aio should release blocked read FileHandle"
+            );
+            assert!(
+                child_external_mm_ref.get_aio_context(ctx_id.into()).is_none(),
+                "CLONE_VM child exit_aio should unmap inherited AioContext"
+            );
+            assert_eq!(weak_child_mm.strong_count(), 1);
+            std::mem::drop(child_external_mm_ref);
+            assert!(weak_child_mm.upgrade().is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exit_aio_preserves_context_until_last_thread_exits() {
+        spawn_kernel_and_run(async |current_task| {
+            let child_task = current_task.clone_task_for_test(0, None);
+            let external_mm_ref = Arc::clone(child_task.mm().expect("child mm"));
+            let ctx_id = AioContext::create(&child_task, 8).expect("create aio context");
+
+            let sibling_thread = child_task
+                .clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+            assert!(Arc::ptr_eq(sibling_thread.mm().expect("sibling mm"), &external_mm_ref));
+
+            // Exiting one thread of a multi-threaded process must preserve mapped AIO contexts.
+            std::mem::drop(sibling_thread);
+            assert!(
+                external_mm_ref.get_aio_context(ctx_id.into()).is_some(),
+                "AioContext must remain mapped while another thread shares MemoryManager"
+            );
+
+            // Exiting the final thread must unmap and tear down the AIO context.
+            std::mem::drop(child_task);
+            assert!(
+                external_mm_ref.get_aio_context(ctx_id.into()).is_none(),
+                "AioContext must be torn down once the last thread exits"
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fork_does_not_inherit_aio_context() {
+        spawn_kernel_and_run(async |current_task| {
+            let ctx_id = AioContext::create(current_task, 8).expect("create aio context");
+            let ctx_addr = UserAddress::from(ctx_id);
+            let sentinel = b"aio-ring-sentinel";
+            let sentinel_addr = (ctx_addr + 64usize).expect("sentinel addr");
+            current_task.write_memory(sentinel_addr, sentinel).expect("write sentinel");
+
+            let forked_child = current_task.clone_task_for_test(0, None);
+            let forked_child_mm = forked_child.mm().expect("child mm");
+            assert!(
+                forked_child_mm.get_aio_context(ctx_addr).is_none(),
+                "forked child must not inherit parent AioContext ownership"
+            );
+            let child_bytes = forked_child_mm
+                .read_memory_to_vec(sentinel_addr, sentinel.len())
+                .expect("ring VMA should remain mapped as a regular mapping in forked child");
+            assert_eq!(child_bytes.as_slice(), sentinel);
+            std::mem::drop(forked_child);
+
+            // Setting `MADV_DONTFORK` omits the mapping in the child and zeroes its
+            // `PrivateAnonymous` backing pages so remapping the same address yields zeroes.
+            current_task
+                .mm()
+                .expect("parent mm")
+                .madvise(current_task, ctx_addr, *PAGE_SIZE as usize, MADV_DONTFORK)
+                .expect("madvise MADV_DONTFORK on AIO ring");
+            let dontfork_child = current_task.clone_task_for_test(0, None);
+            let dontfork_child_mm = dontfork_child.mm().expect("child mm");
+            assert!(dontfork_child_mm.get_aio_context(ctx_addr).is_none());
+            assert_eq!(
+                dontfork_child_mm.read_memory_to_vec(sentinel_addr, sentinel.len()),
+                error!(EFAULT),
+                "MADV_DONTFORK AIO ring must not be mapped in child"
+            );
+            let remapped = dontfork_child_mm
+                .map_anonymous(
+                    DesiredAddress::Fixed(ctx_addr),
+                    *PAGE_SIZE as usize,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .expect("remap MADV_DONTFORK AIO ring address in child");
+            assert_eq!(remapped, ctx_addr);
+            let zeroed = dontfork_child_mm
+                .read_memory_to_vec(sentinel_addr, sentinel.len())
+                .expect("read remapped page");
+            assert!(zeroed.iter().all(|&b| b == 0), "remapped DONTFORK page must be zeroed");
+            std::mem::drop(dontfork_child);
+
+            assert!(
+                current_task.mm().expect("parent mm").get_aio_context(ctx_addr).is_some(),
+                "parent AioContext must remain mapped after forked children exit"
+            );
+            let aio_ctx = current_task
+                .mm()
+                .expect("parent mm")
+                .destroy_aio_context(ctx_addr)
+                .expect("destroy parent aio context");
+            std::mem::drop(aio_ctx);
         })
         .await;
     }

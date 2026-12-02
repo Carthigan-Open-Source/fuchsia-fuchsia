@@ -24,6 +24,7 @@ use anyhow::{Error, anyhow};
 use bitflags::bitflags;
 use crossbeam::atomic::AtomicCell;
 use flyweights::FlyByteStr;
+use fuchsia_rcu::RcuArc;
 use linux_uapi::BUS_ADRERR;
 use memory_pinning::PinnedMapping;
 use range_map::RangeMap;
@@ -32,7 +33,7 @@ use starnix_lifecycle::DropNotifier;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_error, log_warn, track_stub};
 use starnix_sync::{
     LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockGuarded,
-    MemoryManagerCachedStatsLock, MemoryManagerStateLock, assert_lock_level,
+    MemoryManagerCachedStatsLock, MemoryManagerStateLock, Unlocked, assert_lock_level,
 };
 use starnix_types::arch::ArchWidth;
 use starnix_types::futex_address::FutexAddress;
@@ -60,7 +61,7 @@ use starnix_uapi::{
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::ops::{ControlFlow, Deref, DerefMut, Range};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use zerocopy::IntoBytes;
 
@@ -4943,6 +4944,109 @@ pub struct MemoryManager {
     /// mapping from scratch or demotes an `Eager` mapping to `Lazy` after publication, so an
     /// address space created without lazy mappings never gains one.
     has_lazy_mappings: bool,
+
+    /// Number of running tasks currently attached to this address space.
+    ///
+    /// Tracked separately from `Arc::strong_count` so transient `Arc<MemoryManager>` references
+    /// do not delay AIO context teardown when the last user task exits.
+    active_users: AtomicUsize,
+
+    /// Fast-path flag set whenever an [`AioContext`] is mapped into this address space so non-AIO
+    /// processes skip acquiring `state.write()` during exit.
+    has_aio_contexts: LockGuarded<AtomicBool, MemoryManagerState>,
+}
+
+/// Holds the previous address space's mappings and [`MemoryManager`] across `exec` so the caller
+/// can drop them at the `Unlocked` lock level after releasing credential locks.
+pub struct ExecOldMappings {
+    // Field order is significant: `_old_mappings` drops before `_old_mm` so any `AioContext::drop`
+    // joins its workers while `_old_mm` keeps the old `MemoryManager` alive.
+    _old_mappings: Mappings,
+    _old_mm: Arc<MemoryManager>,
+}
+
+impl Drop for ExecOldMappings {
+    fn drop(&mut self) {
+        assert_lock_level::<Unlocked>();
+    }
+}
+
+/// Controls whether [`MemoryManager::snapshot_of`] carries mapped [`AioContext`] ownership into
+/// the snapshotted address space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AioContextInheritance {
+    /// Retain mapped [`AioContext`] ownership in the child address space.
+    Inherit,
+    /// Retain mapped [`AioContext`] regions as regular anonymous mappings without [`AioContext`]
+    /// ownership.
+    Skip,
+}
+
+/// Wrapper around [`RcuArc<MemoryManager>`] that maintains [`MemoryManager::active_users`] and
+/// tears down any mapped [`AioContext`]s synchronously when the last user task detaches.
+pub struct SharedMemoryManager(RcuArc<MemoryManager>);
+
+impl SharedMemoryManager {
+    /// Creates a [`SharedMemoryManager`] holding `mm` and increments `active_users` if present.
+    pub fn new(mm: Option<Arc<MemoryManager>>) -> Self {
+        if let Some(ref mm) = mm {
+            mm.active_users.fetch_add(1, Ordering::Relaxed);
+        }
+        Self(RcuArc::new(mm))
+    }
+
+    /// Returns a strong reference to the underlying [`MemoryManager`], or `None` if cleared.
+    pub fn upgrade(&self) -> Option<Arc<MemoryManager>> {
+        self.0.upgrade()
+    }
+
+    /// Returns `true` if no [`MemoryManager`] is currently attached.
+    pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Replaces the held [`MemoryManager`] with `mm`, updating `active_users` for both the old
+    /// and new address spaces and tearing down AIO contexts if the old address space has no
+    /// remaining user tasks.
+    pub fn update(&self, mm: Arc<MemoryManager>) {
+        self.set(None, Some(mm));
+    }
+
+    /// Detaches the [`MemoryManager`] during [`CurrentTask::exit`], flushing any already-dropped
+    /// file descriptors via `current_task.trigger_delayed_releaser()` before tearing down AIO
+    /// contexts when this task is the last active user of an address space with AIO contexts.
+    pub fn update_for_exit(&self, current_task: &CurrentTask) {
+        debug_assert!(std::ptr::eq(&current_task.running_state().mm, self));
+        self.set(Some(current_task), None);
+    }
+
+    fn set(&self, current_task: Option<&CurrentTask>, mm: Option<Arc<MemoryManager>>) {
+        if let Some(ref mm) = mm {
+            mm.active_users.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(old_mm) = self.0.swap(mm) {
+            let previous = old_mm.active_users.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(previous >= 1);
+            if previous == 1 && old_mm.has_aio_contexts.load(Ordering::Acquire) {
+                if let Some(current_task) = current_task {
+                    current_task.trigger_delayed_releaser();
+                }
+                old_mm.exit_aio();
+            }
+        }
+    }
+}
+
+impl Drop for SharedMemoryManager {
+    fn drop(&mut self) {
+        // Skip `exit_aio()` here because `TaskRunningState` can be dropped on an arbitrary thread
+        // or while holding locks (for example, on a failed `clone_task` path). Normal task
+        // teardown detaches via `update_for_exit()`.
+        if let Some(old_mm) = self.0.swap(None) {
+            let previous = old_mm.active_users.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(previous >= 1);
+        }
+    }
 }
 
 impl ArchSpecific for MemoryManager {
@@ -5133,6 +5237,8 @@ impl MemoryManager {
             membarrier_registrations: Default::default(),
             cached_stats_invalidations: LockGuarded::new(AtomicU64::new(0)),
             has_lazy_mappings,
+            active_users: AtomicUsize::new(0),
+            has_aio_contexts: LockGuarded::new(AtomicBool::new(false)),
         }))
     }
 
@@ -5143,12 +5249,14 @@ impl MemoryManager {
             Some(mm) => (mm.executable_node(), mm.arch_width),
             None => (None, ArchWidth::Arch64),
         };
+        let mut _old_mappings = None;
         let mm = Self::exec_internal(
             current_task.thread_group().root_vmar.unowned(),
             old_mm,
             exe_node,
             arch_width,
             true,
+            &mut _old_mappings,
         )
         .expect("create MemoryManager with lazy mappings enabled");
         current_task.set_mm_for_test(Arc::clone(&mm));
@@ -5331,6 +5439,7 @@ impl MemoryManager {
         source_mm: &Arc<MemoryManager>,
         root_vmar: zx::Unowned<'_, zx::Vmar>,
         arch_width: ArchWidth,
+        aio_contexts: AioContextInheritance,
     ) -> Result<Arc<Self>, Errno> {
         fuchsia_trace::duration!(CATEGORY_STARNIX_MM, "snapshot_of");
         let (user_vmar, user_vmar_info) = Self::create_user_vmar(root_vmar, arch_width)?;
@@ -5338,20 +5447,37 @@ impl MemoryManager {
 
         // Hold the lock throughout the operation to uphold memory manager's invariants.
         // See mm/README.md.
-        let (private_anonymous, target_state, dumpable, has_lazy_mappings) = {
+        let (private_anonymous, target_state, dumpable, has_lazy_mappings, has_aio_contexts) = {
             let state = source_mm.state.write();
             debug_assert_eq!(source_mm.mapping_context.user_vmar_info, user_vmar_info);
 
             let mut target_mappings = Mappings::new(true);
             let mut wipe_on_fork = Vec::new();
+            let mut has_aio_contexts = false;
 
             // The target's memory for the source's private memory, by koid of the source's memory.
             let mut clone_cache = HashMap::<zx::Koid, ForkedMemory>::with_capacity(64);
 
             for (range, mapping) in state.mappings.iter() {
                 if mapping.flags().contains(MappingFlags::DONTFORK) {
+                    if matches!(
+                        state.get_mapping_backing(mapping),
+                        MappingBacking::PrivateAnonymous
+                    ) {
+                        wipe_on_fork.push(range.clone());
+                    }
                     continue;
                 }
+                let target_mapping_name = match (mapping.name(), aio_contexts) {
+                    (MappingNameRef::AioContext(_), AioContextInheritance::Skip) => {
+                        MappingName::None
+                    }
+                    (MappingNameRef::AioContext(_), AioContextInheritance::Inherit) => {
+                        has_aio_contexts = true;
+                        mapping.name().to_owned()
+                    }
+                    (name, _) => name.to_owned(),
+                };
                 // Locking and UFFD registrations are not inherited when forking.
                 let target_mapping_flags = mapping.flags().difference(
                     MappingFlags::LOCKED | MappingFlags::UFFD | MappingFlags::UFFD_MISSING,
@@ -5394,7 +5520,7 @@ impl MemoryManager {
                         let mapping = Mapping::with_name(
                             MappingBacking::Memory(target_backing),
                             target_mapping_flags,
-                            mapping.name().to_owned(),
+                            target_mapping_name,
                             MappingMode::Lazy,
                         );
                         assert!(target_mappings.append_non_overlapping(range.clone(), mapping));
@@ -5410,7 +5536,7 @@ impl MemoryManager {
 
                         let mapping = Mapping::new_private_anonymous(
                             target_mapping_flags,
-                            mapping.name().to_owned(),
+                            target_mapping_name,
                             MappingMode::Lazy,
                         );
                         assert!(target_mappings.append_non_overlapping(range.clone(), mapping));
@@ -5445,7 +5571,7 @@ impl MemoryManager {
                 forkable_state: state.forkable_state.clone(),
             };
             let dumpable = source_mm.dumpable.load();
-            (private_anonymous, target_state, dumpable, has_lazy_mappings)
+            (private_anonymous, target_state, dumpable, has_lazy_mappings, has_aio_contexts)
         };
 
         let target = Arc::new(MemoryManager {
@@ -5464,6 +5590,8 @@ impl MemoryManager {
             membarrier_registrations: Default::default(),
             cached_stats_invalidations: LockGuarded::new(AtomicU64::new(0)),
             has_lazy_mappings,
+            active_users: AtomicUsize::new(0),
+            has_aio_contexts: LockGuarded::new(AtomicBool::new(has_aio_contexts)),
         });
         target.membarrier_registrations.inherit_from(&source_mm.membarrier_registrations);
 
@@ -5478,13 +5606,17 @@ impl MemoryManager {
     /// The caller is responsible for having ensured that this is the only `Task` in the
     /// `ThreadGroup`, and thereby the `zx::process`, such that it is safe to tear-down the Zircon
     /// userspace VMAR for the current address-space.
+    ///
+    /// Any removed mappings from `old_mm` are stored in `old_mappings_out` so the caller can drop
+    /// them at `Unlocked` (for example, after releasing credential locks).
     pub fn exec(
         root_vmar: zx::Unowned<'_, zx::Vmar>,
         old_mm: Option<Arc<Self>>,
         exe_node: NamespaceNode,
         arch_width: ArchWidth,
+        old_mappings_out: &mut Option<ExecOldMappings>,
     ) -> Result<Arc<Self>, Errno> {
-        Self::exec_internal(root_vmar, old_mm, Some(exe_node), arch_width, false)
+        Self::exec_internal(root_vmar, old_mm, Some(exe_node), arch_width, false, old_mappings_out)
     }
 
     fn exec_internal(
@@ -5493,16 +5625,18 @@ impl MemoryManager {
         exe_node: Option<NamespaceNode>,
         arch_width: ArchWidth,
         has_lazy_mappings: bool,
+        old_mappings_out: &mut Option<ExecOldMappings>,
     ) -> Result<Arc<Self>, Errno> {
+        debug_assert!(old_mappings_out.is_none());
         // To safeguard against concurrent accesses by other tasks through this `MemoryManager`, the
         // following steps are performed while holding the write lock on the old MM, if any:
         //
         // 1. All `mappings` are removed, so that remote `MemoryAccessor` calls will fail.
         // 2. The `user_vmar` is `destroy()`ed to free-up the user address-space.
         //
-        // Once these steps are complete it is safe for the old mappings to be dropped.
+        // Once these steps are complete the caller can drop `old_mappings_out` at `Unlocked`.
         if let Some(old_mm) = old_mm {
-            let _old_mappings = {
+            let mappings = {
                 let mut state = old_mm.state.write();
 
                 // SAFETY: This operation is safe because this is the only `Task` active in the address-
@@ -5515,8 +5649,10 @@ impl MemoryManager {
                         .map_err(|status| from_status_like_fdio!(status))?
                 }
 
+                old_mm.has_aio_contexts.write(&state).store(false, Ordering::Release);
                 std::mem::replace(&mut state.mappings, Default::default())
             };
+            *old_mappings_out = Some(ExecOldMappings { _old_mappings: mappings, _old_mm: old_mm });
         }
 
         Self::new_internal(root_vmar, arch_width, exe_node, has_lazy_mappings)
@@ -5644,6 +5780,7 @@ impl MemoryManager {
         options: MappingOptions,
         name: MappingName,
     ) -> Result<UserAddress, Errno> {
+        let is_aio_context = matches!(name, MappingName::AioContext(_));
         let mut released_mappings = ReleasedMappings::default();
         // Hold the lock throughout the operation to uphold memory manager's invariants.
         // See mm/README.md.
@@ -5657,6 +5794,10 @@ impl MemoryManager {
             name,
             &mut released_mappings,
         );
+
+        if is_aio_context && result.is_ok() {
+            self.has_aio_contexts.write(&state).store(true, Ordering::Release);
+        }
 
         // `MAP_POPULATE` only commits or faults in pages when the mapping is accessible
         // (`!prot_flags.is_empty()`); `PROT_NONE` mappings leave resident stats unchanged.
@@ -6378,6 +6519,36 @@ impl MemoryManager {
         result.map(|_| aio_context)
     }
 
+    /// Unmaps and drops all [`AioContext`] mappings from this address space.
+    ///
+    /// Invoked when the last running task detaches from this `MemoryManager`, while the caller
+    /// still holds a strong `Arc<MemoryManager>`, so `AioContext::drop` runs synchronously at the
+    /// `Unlocked` lock level independently of `MemoryManager::drop`.
+    fn exit_aio(self: &Arc<Self>) {
+        assert_lock_level::<Unlocked>();
+        let mut released_mappings = ReleasedMappings::default();
+        let mut state = self.state.write();
+        let aio_ranges: SmallVec<[Range<UserAddress>; 2]> = state
+            .mappings
+            .iter()
+            .filter_map(|(range, mapping)| {
+                matches!(mapping.name(), MappingNameRef::AioContext(_)).then_some(range.clone())
+            })
+            .collect();
+        let mut all_unmapped = true;
+        for range in aio_ranges {
+            let length = range.end - range.start;
+            if let Err(err) = state.unmap(self, range.start, length, &mut released_mappings) {
+                log_warn!("Failed to unmap AIO context at {range:?} during exit: {err:?}");
+                all_unmapped = false;
+            }
+        }
+        if all_unmapped {
+            self.has_aio_contexts.write(&state).store(false, Ordering::Release);
+        }
+        released_mappings.finalize(state);
+    }
+
     #[cfg(test)]
     pub fn get_mapping_name(
         &self,
@@ -7079,11 +7250,13 @@ mod tests {
             // Calling `exec` on the forked task replaces its address space with a fresh
             // `MemoryManager` where `has_lazy_mappings` is reset to `false`.
             let exe_node = child_task.lookup_path_from_root("/".into()).unwrap();
+            let mut _old_mappings = None;
             let exec_mm = MemoryManager::exec(
                 child_task.thread_group().root_vmar.unowned(),
                 child_task.running_state().mm.upgrade(),
                 exe_node,
                 ArchWidth::Arch64,
+                &mut _old_mappings,
             )
             .expect("exec child memory manager");
             assert!(!exec_mm.has_lazy_mappings);
@@ -7215,11 +7388,13 @@ mod tests {
             assert!(has(mapped_addr));
 
             let node = current_task.lookup_path_from_root("/".into()).unwrap();
+            let mut _old_mappings = None;
             let new_mm = MemoryManager::exec(
                 current_task.thread_group().root_vmar.unowned(),
                 current_task.running_state().mm.upgrade(),
                 node,
                 ArchWidth::Arch64,
+                &mut _old_mappings,
             )
             .expect("failed to exec memory manager");
             current_task.set_mm_for_test(new_mm);
@@ -10724,11 +10899,13 @@ mod tests {
 
             // `MemoryManager::exec()` resets `vdso_base` in the new address space.
             let node = current_task.lookup_path_from_root("/".into()).unwrap();
+            let mut _old_mappings = None;
             let new_mm = MemoryManager::exec(
                 current_task.thread_group().root_vmar.unowned(),
                 current_task.running_state().mm.upgrade(),
                 node,
                 ArchWidth::Arch64,
+                &mut _old_mappings,
             )
             .expect("failed to exec memory manager");
             assert_eq!(new_mm.vdso_base(), UserAddress::default());

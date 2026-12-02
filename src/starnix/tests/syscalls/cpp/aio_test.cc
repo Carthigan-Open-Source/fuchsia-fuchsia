@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -415,6 +416,32 @@ TEST(AioTest, InteriorContextOffsetReturnsEinval) {
   EXPECT_THAT(io_destroy(interior_ctx), SyscallFailsWithErrno(EINVAL));
 
   // Verify `ctx` itself was not destroyed or invalidated.
+  EXPECT_THAT(io_getevents(ctx, 0, 1, &ev, nullptr), SyscallSucceedsWithValue(0));
+}
+
+TEST(AioTest, ContextNotInheritedAcrossFork) {
+  aio_context_t ctx = 0;
+  ASSERT_THAT(io_setup(4, &ctx), SyscallSucceeds());
+  ASSERT_NE(ctx, aio_context_t{0});
+  auto destroy_ctx = fit::defer([&] { EXPECT_THAT(io_destroy(ctx), SyscallSucceeds()); });
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  pid_t child_pid = helper.RunInForkedProcess([ctx] {
+    struct iocb cb = {};
+    struct iocb* ptrs[1] = {&cb};
+    struct io_event ev = {};
+
+    EXPECT_THAT(io_submit(ctx, 1, ptrs), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(io_getevents(ctx, 0, 1, &ev, nullptr), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(io_cancel(ctx, &cb, &ev), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(io_destroy(ctx), SyscallFailsWithErrno(EINVAL));
+  });
+  ASSERT_GT(child_pid, 0);
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // The parent's context remains intact after the child exits.
+  struct io_event ev = {};
   EXPECT_THAT(io_getevents(ctx, 0, 1, &ev, nullptr), SyscallSucceedsWithValue(0));
 }
 

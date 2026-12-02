@@ -2,10 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::mm::MemoryManager;
+use crate::mm::{MemoryManager, SharedMemoryManager};
 use crate::task::{AbstractUnixSocketNamespace, AbstractVsockSocketNamespace, CurrentTask};
 use crate::vfs::{FdTable, FsContext, FsNodeHandle, SharedFdTable, SharedFsContext};
-use fuchsia_rcu::RcuArc;
 use starnix_sync::{LockDepMutex, ProcPidDirectoryCacheLock, TaskFilesLock};
 use starnix_uapi::errno;
 use starnix_uapi::errors::Errno;
@@ -41,7 +40,7 @@ pub struct TaskRunningState {
     pub files: LockDepMutex<Option<SharedFdTable>, TaskFilesLock>,
 
     /// The memory manager for this task.  This is `None` only for system tasks.
-    pub mm: RcuArc<MemoryManager>,
+    pub(crate) mm: SharedMemoryManager,
 
     /// The file system context for this task.
     ///

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::mm::{MemoryAccessor, MemoryAccessorExt, MemoryManager};
+use crate::mm::{MemoryAccessor, MemoryAccessorExt, MemoryManager, SharedMemoryManager};
 use crate::mutable_state::{state_accessor, state_implementation};
 use crate::ptrace::{AtomicStopState, PtraceEventData, PtraceState, PtraceStatus, StopState};
 use crate::signals::{
@@ -1316,7 +1316,7 @@ impl Task {
                     thread: Default::default(),
                     kernel_thread,
                     files: Some(files).into(),
-                    mm: RcuArc::new(mm),
+                    mm: SharedMemoryManager::new(mm),
                     fs: SharedFsContext::new(fs),
                     abstract_socket_namespace,
                     abstract_vsock_namespace,

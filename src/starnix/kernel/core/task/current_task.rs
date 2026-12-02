@@ -5,8 +5,8 @@
 use crate::arch::task::handle_hardware_exception;
 use crate::execution::{CreateDuringShutdown, TaskInfo, create_zircon_process};
 use crate::mm::{
-    CompareExchangeResult, DumpPolicy, MappingAccess, MemoryAccessor, MemoryAccessorExt,
-    MemoryManager, TaskMemoryAccessor,
+    AioContextInheritance, CompareExchangeResult, DumpPolicy, ExecOldMappings, MappingAccess,
+    MemoryAccessor, MemoryAccessorExt, MemoryManager, TaskMemoryAccessor,
 };
 use crate::ptrace::{PtraceEvent, PtraceEventData, PtraceOptions, StopState};
 use crate::security;
@@ -273,13 +273,13 @@ impl CurrentTask {
 
         if let Some(ref running_state) = self.running_state {
             *running_state.files.lock() = None;
-            running_state.mm.update(None);
+            *self.files.borrow_mut() = None;
+            running_state.mm.update_for_exit(&self);
             running_state.fs.update(&self, None);
             *running_state.proc_pid_directory_cache.lock() = None;
         }
         self.running_state = None;
 
-        *self.files.borrow_mut() = None;
         self.mm = None;
         self.write().set_exited();
 
@@ -356,7 +356,7 @@ impl CurrentTask {
     }
 
     pub fn set_mm_for_test(&mut self, mm: Arc<MemoryManager>) {
-        self.running_state().mm.update(Some(mm.clone()));
+        self.running_state().mm.update(mm.clone());
         self.mm = Some(mm);
     }
 
@@ -1229,6 +1229,9 @@ impl CurrentTask {
         argv: Vec<CString>,
         environ: Vec<CString>,
     ) -> Result<(), Errno> {
+        // Declared before `writable_creds` so old address space mappings drop at `Unlocked` even
+        // if `finish_exec` returns an error before committing credentials.
+        let mut old_mappings = None;
         // Serialize against ptrace_attach by holding the credentials write lock.
         let writable_creds = self.write_creds();
 
@@ -1249,7 +1252,8 @@ impl CurrentTask {
         }
 
         // Commit the exec. Failures after this point are unrecoverable.
-        if let Err(err) = self.finish_exec(resolved_program, writable_creds) {
+        if let Err(err) = self.finish_exec(resolved_program, writable_creds, &mut old_mappings) {
+            drop(old_mappings);
             log_warn!("unrecoverable error in exec: {err:?}");
 
             send_standard_signal(self, SignalInfo::forced(SIGSEGV));
@@ -1271,6 +1275,7 @@ impl CurrentTask {
         &mut self,
         resolved_program: ResolvedProgram,
         writable_creds: CurrentTaskCredentialsWriteGuard,
+        old_mappings: &mut Option<ExecOldMappings>,
     ) -> Result<(), Errno> {
         let elf_arch_width = resolved_program.arch_width().ok_or_else(|| errno!(EINVAL))?;
 
@@ -1285,6 +1290,7 @@ impl CurrentTask {
             self.mm().ok().cloned(),
             resolved_program.file.name().to_passive(),
             elf_arch_width,
+            old_mappings,
         )?;
 
         // From <https://man7.org/linux/man-pages/man2/execve.2.html>:
@@ -1302,7 +1308,7 @@ impl CurrentTask {
         };
         new_mm.dumpable.store(dumpable);
 
-        self.running_state().mm.update(Some(new_mm.clone()));
+        self.running_state().mm.update(new_mm.clone());
         self.mm = Some(new_mm);
 
         // From <https://man7.org/linux/man-pages/man2/execve.2.html>:
@@ -1345,6 +1351,11 @@ impl CurrentTask {
 
         let new_creds = Arc::new(resolved_program.creds.clone());
         writable_creds.update(self, new_creds);
+
+        // Flush any closed `O_CLOEXEC` or inaccessible descriptors before dropping the previous
+        // address space's mappings (and joining any AIO workers) at `Unlocked`.
+        self.trigger_delayed_releaser();
+        old_mappings.take();
 
         // From <https://man7.org/linux/man-pages/man2/execve.2.html>:
         //
@@ -2015,8 +2026,9 @@ impl CurrentTask {
                     self.mm()?,
                     child.thread_group.root_vmar.unowned(),
                     self.thread_state.arch_width(),
+                    AioContextInheritance::Skip,
                 )?;
-                child.running_state()?.mm.update(Some(child_mm));
+                child.running_state()?.mm.update(child_mm);
             }
 
             if clone_parent_settid {
@@ -2040,13 +2052,21 @@ impl CurrentTask {
             // TODO(https://fxbug.dev/42066087): We do not support running different processes with
             // the same MemoryManager. Instead, we implement a rough approximation of that behavior
             // by making a copy-on-write clone of the memory from the original process.
+            //
+            // With `AioContextInheritance::Inherit`, both address spaces reference the same
+            // `Arc<AioContext>`, while in-flight read operations retain a reference to the
+            // submitting `MemoryManager`. If the parent exits first, its `exit_aio()` unmaps only
+            // its own copy, so an in-flight worker can still drop the final reference to the
+            // parent `MemoryManager` on the kthread, and parent `io_destroy()` does not unmap the
+            // child's copy.
             if clone_vm && !clone_thread {
                 let child_mm = MemoryManager::snapshot_of(
                     self.mm()?,
                     child.thread_group.root_vmar.unowned(),
                     self.thread_state.arch_width(),
+                    AioContextInheritance::Inherit,
                 )?;
-                child.running_state()?.mm.update(Some(child_mm));
+                child.running_state()?.mm.update(child_mm);
             }
 
             child.thread_state = self.thread_state.snapshot::<HeapRegs>();

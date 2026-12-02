@@ -1567,7 +1567,7 @@ mod tests {
             // Simulate an execve in target_task: swap target_task's MemoryManager to mm2.
             let other_task = create_task(current_task.kernel(), "other");
             let mm2 = other_task.mm().unwrap();
-            target_task.running_state().mm.update(Some(mm2.clone()));
+            target_task.running_state().mm.update(mm2.clone());
 
             // Write through the pre-constructed output_buffer.
             let mut input_buffer =
@@ -1608,7 +1608,7 @@ mod tests {
             // Simulate an execve in target_task: swap target_task's MemoryManager to mm2.
             let other_task = create_task(current_task.kernel(), "other");
             let mm2 = other_task.mm().unwrap();
-            target_task.running_state().mm.update(Some(mm2.clone()));
+            target_task.running_state().mm.update(mm2.clone());
 
             // Reading through the pre-constructed input_buffer reads from mm1, NOT mm2.
             let mut output_buffer =
