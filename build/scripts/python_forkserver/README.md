@@ -21,7 +21,8 @@ Design doc: [go/fuchsia-python-forkserver](http://go/fuchsia-python-forkserver).
   with the same rule as `python_forkserver.gni`. `fx build` uses it to decide
   whether to start a server.
 * `python_forkserver.gni`: reads the `//.fx/config/python_forkserver` opt-in
-  for GN.
+  for GN and exposes the `enable_python_forkserver` GN argument (defaulting to
+  that setting, overridable per build directory).
 * `example/`: a toy build action, and how to run it on a server by hand.
 
 Linux only.
@@ -46,6 +47,12 @@ build, and stops the server afterwards. The server's log and stats land under
 the build's log directory as `python_forkserver.log` and
 `python_forkserver.stats.json` (and are included in ResultStore post-build
 uploads and `main_build.py`'s `--output-metadata-json` when enabled).
+
+Individual build directories (including infra builds via fint `gn_args`) can
+also override the checkout setting directly with
+`enable_python_forkserver = true` (or `false`) in `args.gn`, which writes the
+value into `args.json` so both GN (`client.py` in Ninja commands) and
+`main_build.py` stay in sync.
 
 To turn it off, run `fx build-forkserver disable`, which empties the file.
 `fx build-forkserver status` shows the setting. Only builds with it on have `client.py` in their commands, so toggling

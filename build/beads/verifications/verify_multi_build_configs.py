@@ -122,6 +122,7 @@ _IGNORED_GN_ARG_VARS: frozenset[str] = frozenset(
         "e2e_test_labels",
         "enable_bazel_remote_services",
         "enable_jobserver",
+        "enable_python_forkserver",
         "exported_package_labels",
         "extra_kernel_test_images",
         "fidl_api_coverage",

@@ -649,6 +649,7 @@ gn_args: "additional_bazel_sdk_labels = [ \\"//sdk:extra\\" ]"
 gn_args: "additional_tefmocheck_labels = [ \\"//vendor/google/tools/testing/tefmocheck:private_checks\\" ]"
 gn_args: "clippy_cause_failure = true"
 gn_args: "enable_jobserver = true"
+gn_args: "enable_python_forkserver = true"
 gn_args: "exported_package_labels = [ \\"//src:pkg\\" ]"
 gn_args: "include_clippy = true"
 gn_args: "include_rustdoc = true"
@@ -679,6 +680,7 @@ target_arch: RISCV64
             "additional_tefmocheck_labels",
             "clippy_cause_failure",
             "enable_jobserver",
+            "enable_python_forkserver",
             "exported_package_labels",
             "include_clippy",
             "include_rustdoc",

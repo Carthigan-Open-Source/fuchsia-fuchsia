@@ -204,8 +204,8 @@ class FuchsiaBuildConfig(object):
     Fields:
       rbe: if True, build uses RBE
       rbe_casfs: if True, virtualize RBE outputs on casfs instead of downloading them
-      python_forkserver: if True, run Python build actions through a
-        per-build forkserver (//.fx/config/python_forkserver)
+      python_forkserver: if True/False, explicitly enable/disable the
+        per-build Python forkserver; if None, infer from build config
       resultstore: "all", "none", "ninja", or "bazel"
       profile: if True, collect system profile during build
       tui: if True, enable terminal UI for monitoring build
@@ -247,7 +247,7 @@ class FuchsiaBuildConfig(object):
     timeout: str | None = None
     timeout_grace_period: str | None = None
     rbe_casfs: bool = False
-    python_forkserver: bool = False
+    python_forkserver: bool | None = None
     summarize_failures: bool = False
 
     @staticmethod
@@ -255,7 +255,6 @@ class FuchsiaBuildConfig(object):
         args: argparse.Namespace,
         default_resultstore: str | None = None,
         default_rbe_casfs: bool = False,
-        python_forkserver: bool = False,
     ) -> "FuchsiaBuildConfig":
         resultstore_val = args.resultstore or default_resultstore or "none"
         rbe_casfs_val = (
@@ -270,7 +269,7 @@ class FuchsiaBuildConfig(object):
         return FuchsiaBuildConfig(
             rbe=args.rbe,
             rbe_casfs=rbe_casfs_val,
-            python_forkserver=python_forkserver,
+            python_forkserver=args.python_forkserver,
             resultstore=resultstore_val,
             profile=args.profile,
             tui=args.tui,
@@ -1129,7 +1128,6 @@ class FuchsiaBuildContext(object):
                 args,
                 default_resultstore=resultstore_pref,
                 default_rbe_casfs=rbe_casfs_pref,
-                python_forkserver=forkserver_setting.load(source_dir),
             ),
         )
 
@@ -1296,12 +1294,30 @@ class FuchsiaBuildContext(object):
         return self.build_dir / "args.json"
 
     @functools.cached_property
+    def args_json_data(self) -> dict[str, Any]:
+        """Returns the parsed JSON object from args.json, or {} if missing."""
+        if not exists(self.args_json):
+            return {}
+        data = read_json(self.args_json)
+        return data if isinstance(data, dict) else {}
+
+    @functools.cached_property
     def enable_jobserver(self) -> bool:
         """Returns True if enable_jobserver is enabled in args.json."""
-        if not exists(self.args_json):
-            return False
-        data = read_json(self.args_json)
-        return isinstance(data, dict) and data.get("enable_jobserver") is True
+        return self.args_json_data.get("enable_jobserver") is True
+
+    @functools.cached_property
+    def python_forkserver_enabled(self) -> bool:
+        """Returns True if the per-build Python forkserver should be enabled."""
+        if self.config.python_forkserver is not None:
+            return self.config.python_forkserver
+        try:
+            args_val = self.args_json_data.get("enable_python_forkserver")
+        except BuildConfigurationError:
+            args_val = None
+        if isinstance(args_val, bool):
+            return args_val
+        return forkserver_setting.load(self.source_dir)
 
     @property
     def gn_trace_path(self) -> pathlib.Path:
@@ -1721,7 +1737,7 @@ class BuildInvocation(object):
             use_machine_credentials=use_machine_credentials,
             collect_system_profile=context.config.profile,
             needs_reproxy_rbe=context.rbe_enabled,
-            python_forkserver=context.config.python_forkserver,
+            python_forkserver=context.python_forkserver_enabled,
             reproxy_cfgs=reproxy_cfgs,
             enable_resultstore=context.config.resultstore in ("all", "ninja"),
             pre_build_uploads=pre_build_uploads,
@@ -2448,6 +2464,9 @@ def _main_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--no-tui", action="store_false", dest="tui")
 
+    # Boolean toggle flags using --flag / --no-flag (rather than nargs="?") so
+    # passing a bare --flag immediately before the subcommand is not misparsed
+    # as the flag's argument.
     parser.add_argument(
         "--summarize-failures",
         action="store_true",
@@ -2463,6 +2482,23 @@ def _main_arg_parser() -> argparse.ArgumentParser:
         action="store_false",
         dest="summarize_failures",
         help="Disable failure summarization.",
+    )
+
+    parser.add_argument(
+        "--python-forkserver",
+        action="store_true",
+        default=None,
+        help=(
+            "Run Python build actions through a per-build forkserver. "
+            "Follows the build directory's args.json or "
+            "//.fx/config/python_forkserver setting by default."
+        ),
+    )
+    parser.add_argument(
+        "--no-python-forkserver",
+        action="store_false",
+        dest="python_forkserver",
+        help="Disable the per-build Python forkserver.",
     )
 
     parser.add_argument(
@@ -2586,10 +2622,11 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
 
     env_dict = dict(env)
     _check_rbe_env_vars(env_dict)
-    context = FuchsiaBuildContext.from_args(args, env_dict)
 
+    context: FuchsiaBuildContext | None = None
     invocation = None
     try:
+        context = FuchsiaBuildContext.from_args(args, env_dict)
         exec_info = args.func(context, unknown)
         invocation = exec_info.invocation
         return typing.cast(int, exec_info.run().return_code)
@@ -2612,7 +2649,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     finally:
         if args.output_metadata_json:
             active_invocation = invocation
-            if not active_invocation:
+            if not active_invocation and context is not None:
                 try:
                     active_invocation = BuildInvocation(context)
                 except Exception:

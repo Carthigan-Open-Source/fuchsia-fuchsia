@@ -24,7 +24,7 @@ import signal
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Generator
+from collections.abc import Generator, Mapping, Sequence
 from typing import Any
 from unittest import mock
 
@@ -201,6 +201,7 @@ class MainBuildTestBase(unittest.TestCase):
         """Helper to create a FuchsiaBuildContext with specific config."""
         config_vals: dict[str, Any] = {
             "rbe": False,
+            "python_forkserver": False,
             "resultstore": "none",
             "profile": False,
             "tui": False,
@@ -732,8 +733,100 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                 ctx = main_build.FuchsiaBuildContext.from_args(
                     parsed_args, environ
                 )
+                mock_load.assert_not_called()
+                self.assertEqual(ctx.python_forkserver_enabled, setting)
             mock_load.assert_called_once_with(ctx.source_dir)
-            self.assertEqual(ctx.config.python_forkserver, setting)
+
+    def test_python_forkserver_precedence(self) -> None:
+        environ = {"FUCHSIA_DIR": "/tmp/fuchsia"}
+        cases: Sequence[
+            tuple[Sequence[str], Mapping[str, bool], bool, bool]
+        ] = (
+            # (cli_args, args_json_data, config_val, expected)
+            ((), {}, False, False),
+            ((), {}, True, True),
+            ((), {"enable_python_forkserver": True}, False, True),
+            ((), {"enable_python_forkserver": False}, True, False),
+            (("--python-forkserver",), {}, False, True),
+            (
+                ("--python-forkserver",),
+                {"enable_python_forkserver": False},
+                False,
+                True,
+            ),
+            (
+                ("--no-python-forkserver",),
+                {"enable_python_forkserver": True},
+                True,
+                False,
+            ),
+        )
+        for cli_args, args_json_data, config_val, expected in cases:
+            with self.subTest(
+                cli_args=cli_args,
+                args_json_data=args_json_data,
+                config_val=config_val,
+            ):
+                parsed_args = main_build._MAIN_ARG_PARSER.parse_args(
+                    ["--build-dir", "out/default", *cli_args, "ninja"]
+                )
+                self.mock_read_json.reset_mock()
+                self.mock_read_json.return_value = args_json_data
+                with (
+                    mock.patch.object(main_build, "exists", return_value=True),
+                    mock.patch.object(
+                        forkserver_setting, "load", return_value=config_val
+                    ) as mock_load,
+                ):
+                    ctx = main_build.FuchsiaBuildContext.from_args(
+                        parsed_args, environ
+                    )
+                    self.assertEqual(ctx.python_forkserver_enabled, expected)
+                if cli_args:
+                    self.mock_read_json.assert_not_called()
+                    mock_load.assert_not_called()
+
+    def test_python_forkserver_corrupt_args_json_falls_back(self) -> None:
+        environ = {"FUCHSIA_DIR": "/tmp/fuchsia"}
+        parsed_args = main_build._MAIN_ARG_PARSER.parse_args(
+            ["--build-dir", "out/default", "ninja"]
+        )
+        self.mock_read_json.side_effect = main_build.BuildConfigurationError(
+            "Failed to parse args.json"
+        )
+        for config_val in (False, True):
+            with (
+                mock.patch.object(main_build, "exists", return_value=True),
+                mock.patch.object(
+                    forkserver_setting, "load", return_value=config_val
+                ) as mock_load,
+            ):
+                ctx = main_build.FuchsiaBuildContext.from_args(
+                    parsed_args, environ
+                )
+                self.assertEqual(ctx.python_forkserver_enabled, config_val)
+                # Failure to read args.json must not be cached as empty dict
+                # for stricter consumers such as enable_jobserver.
+                with self.assertRaises(main_build.BuildConfigurationError):
+                    _ = ctx.enable_jobserver
+            mock_load.assert_called_once_with(ctx.source_dir)
+
+    def test_args_json_data_cached_across_properties(self) -> None:
+        environ = {"FUCHSIA_DIR": "/tmp/fuchsia"}
+        parsed_args = main_build._MAIN_ARG_PARSER.parse_args(
+            ["--build-dir", "out/default", "ninja"]
+        )
+        self.mock_read_json.reset_mock()
+        self.mock_read_json.return_value = {
+            "enable_python_forkserver": True,
+            "enable_jobserver": True,
+        }
+        with mock.patch.object(main_build, "exists", return_value=True):
+            ctx = main_build.FuchsiaBuildContext.from_args(parsed_args, environ)
+            self.mock_read_json.assert_not_called()
+            self.assertTrue(ctx.python_forkserver_enabled)
+            self.assertTrue(ctx.enable_jobserver)
+        self.mock_read_json.assert_called_once_with(ctx.args_json)
 
     def test_log_dir_argument_parsing(self) -> None:
         environ = {"FUCHSIA_DIR": "/tmp/fuchsia"}
@@ -2611,6 +2704,33 @@ class TopBuildCommandPrefixTest(MainBuildTestBase):
             args_local_enabled
         )
         self.assertTrue(config_local_enabled.summarize_failures)
+
+    def test_python_forkserver_defaults(self) -> None:
+        parser = main_build._main_arg_parser()
+
+        # 1. Unspecified on CLI: None (inferred lazily by FuchsiaBuildContext)
+        args = parser.parse_args(["--build-dir", "/tmp/build", "ninja"])
+        self.assertIsNone(
+            main_build.FuchsiaBuildConfig.from_args(args).python_forkserver
+        )
+
+        # 2. Explicit CLI overrides
+        args_enabled = parser.parse_args(
+            ["--build-dir", "/tmp/build", "--python-forkserver", "ninja"]
+        )
+        self.assertTrue(
+            main_build.FuchsiaBuildConfig.from_args(
+                args_enabled
+            ).python_forkserver
+        )
+        args_disabled = parser.parse_args(
+            ["--build-dir", "/tmp/build", "--no-python-forkserver", "ninja"]
+        )
+        self.assertFalse(
+            main_build.FuchsiaBuildConfig.from_args(
+                args_disabled
+            ).python_forkserver
+        )
 
     def test_use_machine_credentials_omitted_when_resultstore_is_none(
         self,

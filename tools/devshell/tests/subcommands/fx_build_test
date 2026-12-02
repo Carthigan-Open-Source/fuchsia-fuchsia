@@ -182,6 +182,22 @@ EOF
   btf::make_pass_through_mock "build/tui/build-tui-wrap.sh"
   btf::make_pass_through_mock "${MOCK_BUILDMINDER_WRAP}"
 
+  # Stub out the Python forkserver backend so forkserver_wrap.py can run without
+  # pulling in server.py's dependencies and RBE wrapper preloads.
+  cat > "${BT_TEMP_DIR}/build/scripts/python_forkserver/server.py" <<'EOF'
+import argparse, os, signal, sys
+parser = argparse.ArgumentParser()
+parser.add_argument("--ready-fd", type=int, default=-1)
+args, _ = parser.parse_known_args()
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+if args.ready_fd >= 0:
+    os.write(args.ready_fd, b"R")
+    os.close(args.ready_fd)
+while True:
+    signal.pause()
+EOF
+
   # Ensure RBE appears enabled to test that orchestration works.
   cat > "${TEST_BUILD_DIR}/rbe_settings.json" <<EOF
 {
@@ -488,6 +504,17 @@ TEST_fx-build-with-gn-label-and-enable_jobserver() {
     export FX_BUILD_DRY_RUN=1
     BT_EXPECT "${fx}" build //src:foo ">" stdout.txt
     BT_EXPECT grep -q -e "--jobserver-pool" stdout.txt
+    BT_EXPECT grep -q "obj/src/foo" stdout.txt
+}
+
+TEST_fx-build-with-gn-label-and-enable_python_forkserver() {
+    setup_build_test
+    # Verify that enable_python_forkserver=true in args.json enables forkserver_wrap.py.
+    echo "{ \"enable_python_forkserver\": true }" > "${TEST_BUILD_DIR}/args.json"
+    setup_build_api_results "//src:foo" "obj/src/foo"
+    export FX_BUILD_DRY_RUN=1
+    BT_EXPECT "${fx}" build //src:foo ">" stdout.txt
+    BT_EXPECT grep -q "forkserver_wrap.py" stdout.txt
     BT_EXPECT grep -q "obj/src/foo" stdout.txt
 }
 
