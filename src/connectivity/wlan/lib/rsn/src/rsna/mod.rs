@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::integrity::{self, integrity_algorithm};
-use crate::key::exchange::Key;
+use crate::key::exchange::{self, Key};
 use crate::keywrap::{self, keywrap_algorithm};
 
 use crate::{Error, ProtectionInfo, rsn_ensure};
@@ -489,6 +489,35 @@ pub fn derive_key_descriptor_version(
         3..=6 => 3,
         _ => 0,
     }
+}
+
+/// Builds a KCK-signed EAPOL-Key Michael MIC Failure Report (IEEE 802.11-2020 12.7.2, 12.5.2.4).
+pub(crate) fn create_michael_mic_failure_report(
+    protection: &NegotiatedProtection,
+    kck: &[u8],
+    key_type: eapol::KeyType,
+    replay_counter: u64,
+) -> Result<eapol::KeyFrameBuf, Error> {
+    let descriptor = match protection.protection_type {
+        ProtectionType::LegacyWpa1 => eapol::KeyDescriptor::LEGACY_WPA1,
+        ProtectionType::Rsne => eapol::KeyDescriptor::IEEE802DOT11,
+    };
+    let key_info = eapol::KeyInformation::default()
+        .with_key_descriptor_version(protection.key_descriptor_version())
+        .with_key_type(key_type)
+        .with_key_mic(true)
+        .with_secure(true)
+        .with_error(true)
+        .with_request(true);
+    let frame = eapol::KeyFrameTx::new(
+        eapol::ProtocolVersion::IEEE802DOT1X2001,
+        eapol::KeyFrameFields::new(descriptor, key_info, 0, replay_counter, [0; 32], [0; 16], 0),
+        vec![],
+        usize::from(protection.mic_size),
+    )
+    .serialize();
+    let mic = exchange::compute_mic_from_buf(kck, protection, frame.unfinalized_buf())?;
+    frame.finalize_with_mic(&mic[..]).map_err(Into::into)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -11,11 +11,14 @@ use crate::key::pmk::Pmk;
 use crate::key::ptk::Ptk;
 use crate::rsna::{
     Dot11VerifiedKeyFrame, NegotiatedProtection, Role, SecAssocStatus, SecAssocUpdate, UpdateSink,
+    create_michael_mic_failure_report,
 };
 use crate::{Error, ProtectionInfo};
 use fidl_fuchsia_wlan_mlme::EapolResultCode;
-use log::{error, info};
+use log::{error, info, warn};
+use std::cmp::max;
 use std::collections::HashSet;
+use wlan_common::ie::rsn::cipher;
 use wlan_statemachine::StateMachine;
 
 use zerocopy::SplitByteSlice;
@@ -176,6 +179,9 @@ pub(crate) struct EssSa {
     // The last valid key replay counter. Messages with a key replay counter lower than this counter
     // value will be dropped.
     key_replay_counter: u64,
+    // Replay counter of the last EAPOL-Key request frame sent by the Supplicant (e.g., a Michael
+    // MIC Failure Report).
+    request_replay_counter: u64,
     // A retry counter and key frame to resend if a timeout is received while waiting for a response.
     last_key_frame_buf: Option<(u32, eapol::KeyFrameBuf)>,
     // Updates to send after we receive an eapol send confirmation. This will contain an empty update
@@ -204,6 +210,7 @@ impl EssSa {
             role,
             negotiated_protection,
             key_replay_counter: 0,
+            request_replay_counter: 0,
             last_key_frame_buf: None,
             updates_awaiting_confirm: None,
             pmksa: StateMachine::new(Pmksa::Initialized { pmk }),
@@ -240,6 +247,7 @@ impl EssSa {
     pub fn reset_replay_counter(&mut self) {
         info!("resetting ESSSA replay counter");
         self.key_replay_counter = 0;
+        self.request_replay_counter = 0;
     }
 
     pub fn reset_security_associations(&mut self) {
@@ -437,6 +445,49 @@ impl EssSa {
                 Ok(())
             }
         }
+    }
+
+    pub fn on_michael_mic_failure(
+        &mut self,
+        update_sink: &mut UpdateSink,
+        key_type: eapol::KeyType,
+    ) -> Result<(), Error> {
+        // IEEE 802.11-2020 12.5.2.4, 12.7.2: send a KCK-signed EAPOL-Key Michael MIC Failure
+        // Report when the failed key uses TKIP and a PTKSA is established.
+        let Ptksa::Established { ptk, .. } = self.ptksa.as_ref() else {
+            return Ok(());
+        };
+        let selected_cipher = match key_type {
+            eapol::KeyType::PAIRWISE => &self.negotiated_protection.pairwise,
+            eapol::KeyType::GROUP_SMK => &self.negotiated_protection.group_data,
+        };
+        if !selected_cipher.has_known_usage() || selected_cipher.suite_type != cipher::TKIP {
+            warn!(
+                "Ignoring Michael MIC failure for {:?} key with non-TKIP cipher {:?}",
+                key_type, selected_cipher
+            );
+            return Ok(());
+        }
+
+        // Request frames must use a replay counter strictly larger than both the AP's last
+        // key_replay_counter and our own previous request_replay_counter.
+        let next = max(self.key_replay_counter, self.request_replay_counter)
+            .checked_add(1)
+            .ok_or(Error::KeyReplayCounterExhausted)?;
+        let frame = create_michael_mic_failure_report(
+            &self.negotiated_protection,
+            ptk.kck(),
+            key_type,
+            next,
+        )?;
+        self.request_replay_counter = next;
+        // Route through push_updates so the report is serialized behind any in-flight EAPOL
+        // confirm and released when on_eapol_conf arrives.
+        self.push_updates(
+            update_sink,
+            vec![SecAssocUpdate::TxEapolKeyFrame { frame, expect_response: false }],
+        );
+        Ok(())
     }
 
     pub fn on_rsna_retransmission_timeout(
@@ -637,14 +688,18 @@ mod tests {
     use super::*;
     use crate::key::exchange::compute_mic;
     use crate::rsna::test_util::expect_eapol_resp;
-    use crate::rsna::{AuthStatus, test_util};
+    use crate::rsna::{AuthStatus, UnverifiedKeyData, test_util};
     use crate::{Authenticator, Supplicant};
     use assert_matches::assert_matches;
-    use wlan_common::ie::get_rsn_ie_bytes;
-    use wlan_common::ie::rsn::fake_wpa2_s_rsne;
+    use test_case::test_case;
+    use wlan_common::ie::rsn::rsne::Rsne;
+    use wlan_common::ie::rsn::{akm, fake_wpa2_s_rsne};
+    use wlan_common::ie::{fake_wpa_ie, get_rsn_ie_bytes};
+    use wlan_common::organization::Oui;
     use zerocopy::byteorder::big_endian::U64;
 
     const ANONCE: [u8; 32] = [0x1A; 32];
+    const SNONCE: [u8; 32] = [0x2B; 32];
     const GTK: [u8; 16] = [0x1B; 16];
     const GTK_REKEY: [u8; 16] = [0x1F; 16];
     const GTK_REKEY_2: [u8; 16] = [0x2F; 16];
@@ -1868,5 +1923,189 @@ mod tests {
             "Expected no key update for reinstalled IGTK with different IPN, got: {:?}",
             updates
         );
+    }
+
+    fn rsne_protection(pairwise: cipher::Cipher, group_data: cipher::Cipher) -> ProtectionInfo {
+        ProtectionInfo::from_rsne(Rsne {
+            group_data_cipher_suite: Some(group_data),
+            pairwise_cipher_suites: vec![pairwise],
+            akm_suites: vec![akm::AKM_PSK],
+            ..Default::default()
+        })
+    }
+
+    #[track_caller]
+    fn verify_mic_failure_report(
+        report: &eapol::KeyFrameBuf,
+        ptk: &Ptk,
+        protection: &NegotiatedProtection,
+        descriptor: eapol::KeyDescriptor,
+        version: u16,
+        key_type: eapol::KeyType,
+        replay_counter: u64,
+    ) {
+        let rx = report.keyframe();
+        assert_eq!({ rx.eapol_fields.version }, eapol::ProtocolVersion::IEEE802DOT1X2001);
+        assert_eq!({ rx.eapol_fields.packet_type }, eapol::PacketType::KEY);
+        assert_eq!({ rx.key_frame_fields.descriptor_type }, descriptor);
+        let expected_key_info = eapol::KeyInformation::default()
+            .with_key_descriptor_version(version)
+            .with_key_type(key_type)
+            .with_key_mic(true)
+            .with_secure(true)
+            .with_error(true)
+            .with_request(true);
+        assert_eq!(rx.key_frame_fields.key_info(), expected_key_info);
+        assert_eq!(rx.key_frame_fields.key_len.get(), 0);
+        assert_eq!(rx.key_frame_fields.key_replay_counter.get(), replay_counter);
+        assert!(test_util::is_zero(&rx.key_frame_fields.key_nonce[..]));
+        assert!(test_util::is_zero(&rx.key_frame_fields.key_iv[..]));
+        assert_eq!(rx.key_frame_fields.key_rsc.get(), 0);
+        assert!(rx.key_data.is_empty());
+
+        let verified =
+            Dot11VerifiedKeyFrame::from_frame(rx, &Role::Authenticator, protection, replay_counter)
+                .expect("Authenticator Dot11VerifiedKeyFrame validation failed");
+        let unverified_mic = assert_matches!(
+            verified,
+            Dot11VerifiedKeyFrame::WithUnverifiedMic(unverified) => unverified
+        );
+        let key_data = unverified_mic
+            .verify_mic(ptk.kck(), protection)
+            .expect("Michael MIC failure report KCK MIC verification failed");
+        assert!(matches!(key_data, UnverifiedKeyData::NotEncrypted(_)));
+    }
+
+    #[test_case(ProtectionInfo::LegacyWpa(fake_wpa_ie()), eapol::KeyType::PAIRWISE, Some((eapol::KeyDescriptor::LEGACY_WPA1, 1)); "wpa1_tkip_pairwise")]
+    #[test_case(ProtectionInfo::LegacyWpa(fake_wpa_ie()), eapol::KeyType::GROUP_SMK, Some((eapol::KeyDescriptor::LEGACY_WPA1, 1)); "wpa1_tkip_group")]
+    #[test_case(rsne_protection(cipher::CIPHER_TKIP, cipher::CIPHER_TKIP), eapol::KeyType::PAIRWISE, Some((eapol::KeyDescriptor::IEEE802DOT11, 1)); "wpa2_tkip_pairwise")]
+    #[test_case(rsne_protection(cipher::CIPHER_TKIP, cipher::CIPHER_TKIP), eapol::KeyType::GROUP_SMK, Some((eapol::KeyDescriptor::IEEE802DOT11, 1)); "wpa2_tkip_group")]
+    #[test_case(rsne_protection(cipher::CIPHER_CCMP_128, cipher::CIPHER_TKIP), eapol::KeyType::GROUP_SMK, Some((eapol::KeyDescriptor::IEEE802DOT11, 2)); "wpa2_mixed_tkip_group")]
+    #[test_case(rsne_protection(cipher::CIPHER_CCMP_128, cipher::CIPHER_TKIP), eapol::KeyType::PAIRWISE, None; "wpa2_mixed_ccmp_pairwise")]
+    #[test_case(ProtectionInfo::from_rsne(fake_wpa2_s_rsne()), eapol::KeyType::PAIRWISE, None; "wpa2_ccmp_pairwise")]
+    #[test_case(ProtectionInfo::from_rsne(fake_wpa2_s_rsne()), eapol::KeyType::GROUP_SMK, None; "wpa2_ccmp_group")]
+    #[test_case(rsne_protection(cipher::CIPHER_CCMP_128, cipher::Cipher { oui: Oui::WFA, suite_type: cipher::TKIP }), eapol::KeyType::GROUP_SMK, None; "unknown_oui_tkip_group")]
+    fn test_michael_mic_failure_report(
+        protection_info: ProtectionInfo,
+        key_type: eapol::KeyType,
+        expected: Option<(eapol::KeyDescriptor, u16)>,
+    ) {
+        let mut supplicant =
+            test_util::get_psk_supplicant(protection_info.clone(), protection_info);
+        let mut updates = UpdateSink::default();
+        supplicant.start(&mut updates).expect("failed starting Supplicant");
+        let protection = supplicant.esssa.negotiated_protection.clone();
+        let ptk = test_util::get_ptk_for_protection(&protection, &ANONCE[..], &SNONCE[..]);
+        supplicant
+            .esssa
+            .on_key_confirmed(&mut updates, Key::Ptk(ptk.clone()))
+            .expect("failed confirming PTK");
+        updates.clear();
+        supplicant
+            .on_michael_mic_failure(&mut updates, key_type.clone())
+            .expect("on_michael_mic_failure failed");
+        match expected {
+            Some((descriptor, version)) => {
+                let report = test_util::expect_eapol_resp(&updates[..]);
+                verify_mic_failure_report(
+                    &report,
+                    &ptk,
+                    &protection,
+                    descriptor,
+                    version,
+                    key_type,
+                    1,
+                );
+            }
+            None => assert!(updates.is_empty()),
+        }
+    }
+
+    #[test]
+    fn test_michael_mic_failure_without_ptk() {
+        let protection_info = rsne_protection(cipher::CIPHER_TKIP, cipher::CIPHER_TKIP);
+        let mut supplicant =
+            test_util::get_psk_supplicant(protection_info.clone(), protection_info);
+        let mut updates = UpdateSink::default();
+        assert_eq!(
+            supplicant.on_michael_mic_failure(&mut updates, eapol::KeyType::PAIRWISE),
+            Ok(())
+        );
+        assert!(updates.is_empty());
+    }
+
+    #[test_case(5, 0, Ok(6); "follows_key_replay_counter")]
+    #[test_case(5, 6, Ok(7); "increments_request_replay_counter")]
+    #[test_case(u64::MAX, 21, Err(Error::KeyReplayCounterExhausted); "key_replay_counter_exhausted")]
+    #[test_case(5, u64::MAX, Err(Error::KeyReplayCounterExhausted); "request_replay_counter_exhausted")]
+    fn test_michael_mic_failure_replay_counter(
+        key_replay_counter: u64,
+        request_replay_counter: u64,
+        expected: Result<u64, Error>,
+    ) {
+        let protection_info = rsne_protection(cipher::CIPHER_TKIP, cipher::CIPHER_TKIP);
+        let mut supplicant =
+            test_util::get_psk_supplicant(protection_info.clone(), protection_info);
+        let mut updates = UpdateSink::default();
+        supplicant.start(&mut updates).expect("failed starting Supplicant");
+        let ptk = test_util::get_ptk_for_protection(
+            &supplicant.esssa.negotiated_protection,
+            &ANONCE[..],
+            &SNONCE[..],
+        );
+        supplicant
+            .esssa
+            .on_key_confirmed(&mut updates, Key::Ptk(ptk))
+            .expect("failed confirming PTK");
+        updates.clear();
+        supplicant.esssa.key_replay_counter = key_replay_counter;
+        supplicant.esssa.request_replay_counter = request_replay_counter;
+
+        let result = supplicant.on_michael_mic_failure(&mut updates, eapol::KeyType::PAIRWISE);
+        match expected {
+            Ok(expected_counter) => {
+                assert_eq!(result, Ok(()));
+                let report = test_util::expect_eapol_resp(&updates[..]);
+                assert_eq!(
+                    report.keyframe().key_frame_fields.key_replay_counter.get(),
+                    expected_counter
+                );
+                assert_eq!(supplicant.esssa.key_replay_counter, key_replay_counter);
+                assert_eq!(supplicant.esssa.request_replay_counter, expected_counter);
+            }
+            Err(expected_err) => {
+                assert_eq!(result, Err(expected_err));
+                assert!(updates.is_empty());
+                assert_eq!(supplicant.esssa.request_replay_counter, request_replay_counter);
+            }
+        }
+    }
+
+    #[test]
+    fn test_michael_mic_failure_replay_counter_reset() {
+        let protection_info = rsne_protection(cipher::CIPHER_TKIP, cipher::CIPHER_TKIP);
+        let mut supplicant =
+            test_util::get_psk_supplicant(protection_info.clone(), protection_info);
+        let mut updates = UpdateSink::default();
+        supplicant.esssa.key_replay_counter = 5;
+        supplicant.esssa.request_replay_counter = 21;
+
+        supplicant.reset();
+        assert_eq!(supplicant.esssa.request_replay_counter, 0);
+
+        supplicant.start(&mut updates).expect("failed starting Supplicant");
+        let ptk = test_util::get_ptk_for_protection(
+            &supplicant.esssa.negotiated_protection,
+            &ANONCE[..],
+            &SNONCE[..],
+        );
+        supplicant
+            .esssa
+            .on_key_confirmed(&mut updates, Key::Ptk(ptk))
+            .expect("failed confirming PTK");
+        updates.clear();
+        supplicant.on_michael_mic_failure(&mut updates, eapol::KeyType::PAIRWISE).unwrap();
+        let after_reset = test_util::expect_eapol_resp(&updates[..]);
+        assert_eq!(after_reset.keyframe().key_frame_fields.key_replay_counter.get(), 1);
     }
 }

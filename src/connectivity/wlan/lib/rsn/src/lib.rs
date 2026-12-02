@@ -139,6 +139,14 @@ impl Supplicant {
         self.esssa.on_eapol_conf(update_sink, result)
     }
 
+    pub fn on_michael_mic_failure(
+        &mut self,
+        update_sink: &mut UpdateSink,
+        key_type: eapol::KeyType,
+    ) -> Result<(), Error> {
+        self.esssa.on_michael_mic_failure(update_sink, key_type)
+    }
+
     pub fn on_rsna_retransmission_timeout(
         &mut self,
         update_sink: &mut UpdateSink,
@@ -511,6 +519,8 @@ pub enum Error {
     UnexpectedEncryptedKeyData,
     #[error("invalid key replay counter {:?}; expected counter to be > {:?}", _0, _1)]
     InvalidKeyReplayCounter(u64, u64),
+    #[error("EAPOL-Key replay counter exhausted")]
+    KeyReplayCounterExhausted,
     #[error("invalid nonce; nonce must match nonce from 1st message")]
     ErrorNonceDoesntMatch,
     #[error("invalid IV; EAPOL protocol version: {:?}; message: {:?}", _0, _1)]

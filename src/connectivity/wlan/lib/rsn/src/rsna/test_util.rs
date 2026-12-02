@@ -42,7 +42,10 @@ pub fn get_rsne_protection() -> NegotiatedProtection {
         .expect("error creating RSNE NegotiatedProtection")
 }
 
-pub fn get_wpa2_supplicant() -> Supplicant {
+pub fn get_psk_supplicant(
+    s_protection: ProtectionInfo,
+    a_protection: ProtectionInfo,
+) -> Supplicant {
     let nonce_rdr = NonceReader::new(&S_ADDR).expect("error creating Reader");
     let psk = psk::compute("ThisIsAPassword".as_bytes(), &Ssid::try_from("ThisIsASSID").unwrap())
         .expect("error computing PSK");
@@ -50,12 +53,19 @@ pub fn get_wpa2_supplicant() -> Supplicant {
         nonce_rdr,
         auth::Config::ComputedPsk(psk),
         *S_ADDR,
-        ProtectionInfo::from_rsne(fake_wpa2_s_rsne()),
+        s_protection,
         *A_ADDR,
-        ProtectionInfo::from_rsne(fake_wpa2_a_rsne()),
+        a_protection,
         false,
     )
     .expect("could not create Supplicant")
+}
+
+pub fn get_wpa2_supplicant() -> Supplicant {
+    get_psk_supplicant(
+        ProtectionInfo::from_rsne(fake_wpa2_s_rsne()),
+        ProtectionInfo::from_rsne(fake_wpa2_a_rsne()),
+    )
 }
 
 pub fn get_wpa2_authenticator() -> Authenticator {
@@ -199,6 +209,23 @@ pub fn get_wpa1_ptk(anonce: &[u8], snonce: &[u8]) -> Ptk {
     let cipher = wpa.unicast_cipher_list.get(0).expect("WPA1 IE holds no unicast cipher");
     Ptk::new(&PMK[..], &A_ADDR, &S_ADDR, anonce, snonce, &akm, cipher.clone())
         .expect("error deriving PTK")
+}
+
+pub fn get_ptk_for_protection(
+    protection: &NegotiatedProtection,
+    anonce: &[u8],
+    snonce: &[u8],
+) -> Ptk {
+    Ptk::new(
+        &PMK[..],
+        &A_ADDR,
+        &S_ADDR,
+        anonce,
+        snonce,
+        &protection.akm,
+        protection.pairwise.clone(),
+    )
+    .expect("error deriving PTK")
 }
 
 pub fn get_wpa1_4whs_msg1(anonce: &[u8]) -> eapol::KeyFrameBuf {
