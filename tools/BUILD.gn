@@ -95,7 +95,6 @@ group("tests_no_e2e") {
     "//tools/debug:tests($host_toolchain)",
     "//tools/devshell:tests($host_toolchain)",
     "//tools/docsgen:tests",
-    "//tools/driver-lab:tests($host_toolchain)",
     "//tools/fidl:tests",
     "//tools/fidlcat:fidlcat_host_tests($host_toolchain)",
     "//tools/fidlcat/tests",
