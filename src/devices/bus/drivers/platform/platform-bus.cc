@@ -799,7 +799,7 @@ zx::result<> PlatformBus::Start(fdf::DriverContext context) {
 #if __x86_64__
     // For x64, we might not find the ZBI_TYPE_PLATFORM_ID, old bootloaders
     // won't support this, for example. If this is the case, cons up the VID/PID
-    // here to allow the acpi board driver to load and bind.
+    // here for GetBoardInfo() callers.
     board_info_.vid() = PDEV_VID_INTEL;
     board_info_.pid() = PDEV_PID_X86;
 #else
@@ -824,10 +824,7 @@ zx::result<> PlatformBus::Start(fdf::DriverContext context) {
   }
   platform_node_ = std::move(platform_node.value());
 
-  std::vector<fuchsia_driver_framework::NodeProperty2> passthrough_props = {
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID, board_info_.vid()),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID, board_info_.pid()),
-  };
+  std::vector<fuchsia_driver_framework::NodeProperty2> passthrough_props;
   if (std::optional<std::string> board_compat =
           BoardCompatibleString(board_info_.vid(), board_info_.board_name());
       board_compat.has_value()) {
