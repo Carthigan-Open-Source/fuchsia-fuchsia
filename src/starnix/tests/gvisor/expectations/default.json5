@@ -989,8 +989,9 @@
                 "AllFamilies/SocketMultiProtocolInetLoopbackIsolatedTest.DualStackV6AnyBindAgain/TCP",
 
                 // socket_inet_loopback_nogotsan_test
-                "AllFamilies/SocketMultiProtocolInetLoopbackTest.UDPBindMayBindOtherBoundPortsReuseAddr/UDP",
-                "AllFamilies/SocketMultiProtocolInetLoopbackTest.TCPBindAvoidsOtherBoundPortsReuseAddr/TCP",
+                // TODO(https://fxbug.dev/582346617): Support /proc/sys/net/ipv4/ip_local_port_range.
+                "AllFamilies/SocketMultiProtocolInetLoopbackTest.BindAvoidsOtherBoundPortsReuseAddr/TCP",
+                "AllFamilies/SocketMultiProtocolInetLoopbackTest.BindAvoidsOtherBoundPortsReusePort/TCP",
 
                 // TODO(https://fxbug.dev/327486994): Connecting to port 0 returns ECONNREFUSED instead of EADDRNOTAVAIL.
                 "All/DualStackAfMismatchTest.V4ListenerV6Connect/TCP",
@@ -1170,6 +1171,13 @@
                 // TODO(https://fxbug.dev/591764655): TCP send stalls after
                 // SO_RCVBUF/SO_SNDBUF shrink with unread data.
                 "AllInetTests/TcpSocketTest.SendProgressesAfterRcvBufShrinkWithUnreadData/*",
+
+                // TODO(https://fxbug.dev/582347521): Support SO_LINGER on stream sockets.
+                "AllInetTests/TcpSocketTest.NoLingerOnProcessExit/*",
+
+                // socket_ip_tcp_generic_loopback_test
+                // TODO(https://fxbug.dev/582347521): Support SO_LINGER on stream sockets.
+                "AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/*",
 
                 // socket_ip_tcp_loopback_test
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0",
