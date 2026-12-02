@@ -37,7 +37,7 @@ fn check_no_legacy_pci_fields(val: &Value) -> Result<(), anyhow::Error> {
 
 /// Returns true if `s` names a synthetic init-step service (e.g. `fuchsia.gpio.Init`)
 /// that is used only for bind ordering and must be excluded from runtime `.cml` `use:` entries.
-fn is_init_step_service(s: &str) -> bool {
+pub(crate) fn is_init_step_service(s: &str) -> bool {
     s.strip_suffix(".Init").is_some_and(|ns| !ns.is_empty() && !ns.ends_with('.'))
 }
 
