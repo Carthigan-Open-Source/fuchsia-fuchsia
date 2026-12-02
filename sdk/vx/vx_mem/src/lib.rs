@@ -3,12 +3,12 @@
 // found in the LICENSE file.
 
 //! Verified `#![no_std]` Layer-0 memory intrinsics (`memset`, `memcpy`,
-//! `memmove`, `memcmp`) for standalone Fuchsia AArch64 (`use_ldso = False`)
-//! binaries.
+//! `memmove`, `memcmp`, `bcmp`) for standalone `PT_INTERP`-free Fuchsia
+//! AArch64 binaries.
 //!
-//! Exports the four C-ABI symbols LLVM lowers aggregate copies, zero-inits,
-//! `.fill(0)`, and slice comparisons to, compiled with zero stack frames,
-//! zero `x18` touches, zero traps, and zero external calls.
+//! Exports the five C-ABI symbols LLVM lowers aggregate copies, zero-inits,
+//! `.fill(0)`, and slice/byte equality & ordering comparisons to, compiled with
+//! zero stack frames, zero `x18` touches, zero traps, and zero external calls.
 #![no_std]
 #![allow(suspicious_runtime_symbol_definitions)]
 
@@ -118,6 +118,33 @@ pub unsafe fn memcmp(a: *const u8, b: *const u8, len: usize) -> i32 {
         let bb = unsafe { read_volatile(b.add(i)) };
         if ba != bb {
             return (ba as i32) - (bb as i32);
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Compare `len` bytes of `a` and `b` for equality.
+///
+/// Returns `0` if all `len` bytes are equal (including when `len == 0`), or
+/// `1` (non-zero) if any byte differs.
+///
+/// # Safety
+///
+/// `a` and `b` must each be valid for reads of `len` initialized bytes when
+/// `len > 0`.
+#[curry::verified(c)]
+pub unsafe fn bcmp(a: *const u8, b: *const u8, len: usize) -> i32 {
+    let mut i: usize = 0;
+    while i < len {
+        // Volatile reads prevent LLVM from lowering this loop into a recursive `bcmp`/`memcmp` call.
+        // SAFETY: `i < len`, and the caller guarantees `a` and `b` are valid for reads of `len`
+        // initialized bytes.
+        let ba = unsafe { read_volatile(a.add(i)) };
+        // SAFETY: Same precondition as `a.add(i)` above.
+        let bb = unsafe { read_volatile(b.add(i)) };
+        if ba != bb {
+            return 1;
         }
         i += 1;
     }

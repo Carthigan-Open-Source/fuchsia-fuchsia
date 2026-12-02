@@ -7,16 +7,19 @@
 //!
 //! Matches `docs/reference/fidl/language/wire-format/README.md`,
 //! RFC-0059 (32-bit vector counts), RFC-0113 (inline envelopes),
-//! `zircon/system/public/zircon/fidl.h`, and the trusted Lean specifications
-//! `//fuchsia/fidl/wire/trusted/{Wire,Schema}.lean`.
+//! `zircon/system/public/zircon/fidl.h`, and the FIDL wire specifications in
+//! `//sdk/vx/specs/fidl/wire/`.
 //!
 //! Provides:
 //! - Canonical FIDL v2 wire constants (including flexible header word 0 and
 //!   padded handle presence markers).
 //! - Safe, idiomatic Rust slice/option validators (`#[curry::verified]`)
-//!   for SDK crates (`vx_fidl`, `vx_fidl_cursor`, `vx_vfs`) and
+//!   for SDK crates (`vx_fidl`, `vx_fidl_walk`, `vx_vfs`) and
 //!   `//tools/fidl/fidlgen_curry`-generated codecs.
 #![no_std]
+
+pub use vx_core::slice::all_zero;
+pub use vx_core::str::is_valid_utf8;
 
 // ============================================================================
 // Wire-Format Constants & Result Classifications
@@ -92,13 +95,6 @@ pub const FIDL_ENVELOPE_FLAGS_INLINING: u32 = 0x0001;
 /// `zx_obj_type_t` wildcard (`ZX_OBJ_TYPE_NONE`): any object type is accepted.
 pub const ZX_OBJ_TYPE_NONE: u32 = 0;
 
-/// Optional-string header classification: invalid encoding.
-pub const OPT_STRING_INVALID: u32 = 0;
-/// Optional-string header classification: valid absent (`None`) string.
-pub const OPT_STRING_ABSENT: u32 = 1;
-/// Optional-string header classification: valid present (`Some`) string header.
-pub const OPT_STRING_PRESENT: u32 = 2;
-
 /// Envelope classification: invalid encoding.
 pub const ENVELOPE_INVALID: u32 = 0;
 /// Envelope classification: zero (absent) envelope (all 8 bytes zero).
@@ -109,18 +105,18 @@ pub const ENVELOPE_INLINE: u32 = 2;
 pub const ENVELOPE_OUT_OF_LINE: u32 = 3;
 
 /// Vector header classification: invalid encoding.
-pub const VECTOR_INVALID: u32 = 0;
+const VECTOR_INVALID: u32 = 0;
 /// Vector header classification: absent (`null`) optional vector.
-pub const VECTOR_ABSENT: u32 = 1;
+const VECTOR_ABSENT: u32 = 1;
 /// Vector header classification: present vector.
-pub const VECTOR_PRESENT: u32 = 2;
+const VECTOR_PRESENT: u32 = 2;
 
 /// Table header classification: invalid encoding.
-pub const TABLE_INVALID: u32 = 0;
+const TABLE_INVALID: u32 = 0;
 /// Table header classification: empty table (`max_ordinal == 0`).
-pub const TABLE_EMPTY: u32 = 1;
+const TABLE_EMPTY: u32 = 1;
 /// Table header classification: non-empty table (`max_ordinal > 0`).
-pub const TABLE_NON_EMPTY: u32 = 2;
+const TABLE_NON_EMPTY: u32 = 2;
 
 /// Union header classification: invalid encoding.
 pub const UNION_INVALID: u32 = 0;
@@ -132,11 +128,11 @@ pub const UNION_KNOWN: u32 = 2;
 pub const UNION_UNKNOWN: u32 = 3;
 
 /// Handle presence classification: invalid encoding.
-pub const HANDLE_INVALID: u32 = 0;
+const HANDLE_INVALID: u32 = 0;
 /// Handle presence classification: absent optional handle.
-pub const HANDLE_ABSENT: u32 = 1;
+const HANDLE_ABSENT: u32 = 1;
 /// Handle presence classification: present handle.
-pub const HANDLE_PRESENT: u32 = 2;
+const HANDLE_PRESENT: u32 = 2;
 
 // ============================================================================
 // Idiomatic Rust Classification Types
@@ -144,7 +140,7 @@ pub const HANDLE_PRESENT: u32 = 2;
 
 /// Kind of a valid FIDL v2 envelope.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum EnvelopeKind {
     /// Zero (absent) envelope (`0x0000_0000_0000_0000`).
     Zero = 1,
@@ -155,7 +151,7 @@ pub enum EnvelopeKind {
 }
 
 /// Decoded valid FIDL v2 envelope header.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Envelope {
     Zero,
     Inline { value: u32, num_handles: u16 },
@@ -175,7 +171,7 @@ impl Envelope {
 }
 
 /// Decoded valid FIDL v2 union header.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum UnionHeader {
     Absent,
     Known { ordinal: u64, env_kind: EnvelopeKind },
@@ -230,145 +226,6 @@ fn classify_envelope(word: u64) -> u32 {
 // ============================================================================
 // Private Inline Implementation Kernels (0-byte stack frame, zero duplication)
 // ============================================================================
-
-/// Validate RFC-3629 UTF-8 over `[ptr, ptr + len)`.
-///
-/// # Safety
-///
-/// `ptr` must be valid for reading `len` initialized bytes.
-#[inline(always)]
-unsafe fn is_valid_utf8_impl(ptr: *const u8, len: u32) -> bool {
-    let mut i: u32 = 0;
-    while i < len {
-        // SAFETY: `i < len` and caller guarantees `[ptr, ptr + len)` is readable.
-        let b0 = unsafe { *ptr.add(i as usize) };
-        if b0 <= 0x7F {
-            i += 1;
-        } else if (0xC2..=0xDF).contains(&b0) {
-            if len - i < 2 {
-                return false;
-            }
-            // SAFETY: `len - i >= 2`, so `i + 1 < len`.
-            let b1 = unsafe { *ptr.add((i + 1) as usize) };
-            if !(0x80..=0xBF).contains(&b1) {
-                return false;
-            }
-            i += 2;
-        } else if b0 == 0xE0 {
-            if len - i < 3 {
-                return false;
-            }
-            // SAFETY: `len - i >= 3`, so `i + 1 < len` and `i + 2 < len`.
-            let (b1, b2) = unsafe { (*ptr.add((i + 1) as usize), *ptr.add((i + 2) as usize)) };
-            if !(0xA0..=0xBF).contains(&b1) || !(0x80..=0xBF).contains(&b2) {
-                return false;
-            }
-            i += 3;
-        } else if (0xE1..=0xEC).contains(&b0) || (0xEE..=0xEF).contains(&b0) {
-            if len - i < 3 {
-                return false;
-            }
-            // SAFETY: `len - i >= 3`, so `i + 1 < len` and `i + 2 < len`.
-            let (b1, b2) = unsafe { (*ptr.add((i + 1) as usize), *ptr.add((i + 2) as usize)) };
-            if !(0x80..=0xBF).contains(&b1) || !(0x80..=0xBF).contains(&b2) {
-                return false;
-            }
-            i += 3;
-        } else if b0 == 0xED {
-            if len - i < 3 {
-                return false;
-            }
-            // SAFETY: `len - i >= 3`, so `i + 1 < len` and `i + 2 < len`.
-            let (b1, b2) = unsafe { (*ptr.add((i + 1) as usize), *ptr.add((i + 2) as usize)) };
-            if !(0x80..=0x9F).contains(&b1) || !(0x80..=0xBF).contains(&b2) {
-                return false;
-            }
-            i += 3;
-        } else if b0 == 0xF0 {
-            if len - i < 4 {
-                return false;
-            }
-            // SAFETY: `len - i >= 4`, so `i + 1`, `i + 2`, `i + 3` are all `< len`.
-            let (b1, b2, b3) = unsafe {
-                (*ptr.add((i + 1) as usize), *ptr.add((i + 2) as usize), *ptr.add((i + 3) as usize))
-            };
-            if !(0x90..=0xBF).contains(&b1)
-                || !(0x80..=0xBF).contains(&b2)
-                || !(0x80..=0xBF).contains(&b3)
-            {
-                return false;
-            }
-            i += 4;
-        } else if (0xF1..=0xF3).contains(&b0) {
-            if len - i < 4 {
-                return false;
-            }
-            // SAFETY: `len - i >= 4`, so `i + 1`, `i + 2`, `i + 3` are all `< len`.
-            let (b1, b2, b3) = unsafe {
-                (*ptr.add((i + 1) as usize), *ptr.add((i + 2) as usize), *ptr.add((i + 3) as usize))
-            };
-            if !(0x80..=0xBF).contains(&b1)
-                || !(0x80..=0xBF).contains(&b2)
-                || !(0x80..=0xBF).contains(&b3)
-            {
-                return false;
-            }
-            i += 4;
-        } else if b0 == 0xF4 {
-            if len - i < 4 {
-                return false;
-            }
-            // SAFETY: `len - i >= 4`, so `i + 1`, `i + 2`, `i + 3` are all `< len`.
-            let (b1, b2, b3) = unsafe {
-                (*ptr.add((i + 1) as usize), *ptr.add((i + 2) as usize), *ptr.add((i + 3) as usize))
-            };
-            if !(0x80..=0x8F).contains(&b1)
-                || !(0x80..=0xBF).contains(&b2)
-                || !(0x80..=0xBF).contains(&b3)
-            {
-                return false;
-            }
-            i += 4;
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
-/// Validate a 16-byte optional string header at `body`.
-///
-/// # Safety
-///
-/// When `nbytes >= 16`, `body` must be 8-byte aligned and valid for reading two `u64` words.
-#[inline(always)]
-unsafe fn validate_opt_string_header_impl(
-    body: *const u64,
-    nbytes: u32,
-    max_len: u32,
-) -> (u32, usize) {
-    if nbytes < 16 {
-        return (OPT_STRING_INVALID, 0);
-    }
-    // SAFETY: `nbytes >= 16`, and caller guarantees `body` is 8-byte aligned and readable for 16 bytes.
-    let (count, presence) = unsafe { (u64::from_le(*body), u64::from_le(*body.add(1))) };
-    let ool_len = (nbytes - 16) as u64;
-    if presence == FIDL_ALLOC_ABSENT {
-        if count == 0 && ool_len == 0 { (OPT_STRING_ABSENT, 0) } else { (OPT_STRING_INVALID, 0) }
-    } else if presence == FIDL_ALLOC_PRESENT {
-        if count > (max_len as u64) {
-            return (OPT_STRING_INVALID, 0);
-        }
-        let aligned = (count + 7) & !7u64;
-        if ool_len == aligned {
-            (OPT_STRING_PRESENT, count as usize)
-        } else {
-            (OPT_STRING_INVALID, 0)
-        }
-    } else {
-        (OPT_STRING_INVALID, 0)
-    }
-}
 
 /// Validate a 16-byte FIDL vector header at `ptr`.
 ///
@@ -454,33 +311,6 @@ unsafe fn validate_handle_presence_impl(ptr: *const u8, len: usize, nullable: bo
 // Idiomatic Safe Rust Slice Validators & Header Helpers
 // ============================================================================
 
-/// Return `true` iff every byte in `bytes` is `0x00`.
-#[curry::verified]
-pub fn all_zero(bytes: &[u8]) -> bool {
-    let ptr = bytes.as_ptr();
-    let len = bytes.len();
-    let mut i: usize = 0;
-    while i < len {
-        // SAFETY: `i < bytes.len()`, so `ptr.add(i)` is in-bounds of `bytes`.
-        if unsafe { *ptr.add(i) } != 0 {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Strict RFC-3629 UTF-8 validator over `bytes`, matching
-/// `Fuchsia.Fidl.Wire.isValidUtf8`.
-#[curry::verified]
-pub fn is_valid_utf8(bytes: &[u8]) -> bool {
-    let Ok(len) = u32::try_from(bytes.len()) else {
-        return false;
-    };
-    // SAFETY: `bytes.as_ptr()` is valid for reading `len == bytes.len()` initialized bytes.
-    unsafe { is_valid_utf8_impl(bytes.as_ptr(), len) }
-}
-
 /// Validate a 16-byte FIDL v2 strict transactional header at 8-byte-aligned
 /// `buf` against `expected_ordinal` and `require_nonzero_txid`.
 ///
@@ -555,31 +385,6 @@ pub fn write_header(buf: &mut [u8], txid: u32, ordinal: u64, flexible: bool) -> 
         *p.add(1) = ordinal.to_le();
     }
     true
-}
-
-/// Validate the 16-byte inline header and total byte length of an optional
-/// bounded FIDL v2 string (`string:<max_len, optional>`) in 8-byte-aligned `body`.
-///
-/// Returns:
-/// - `None` if invalid or unaligned,
-/// - `Some(None)` if valid absent (`None`),
-/// - `Some(Some(byte_len))` if valid present (`Some`) string header.
-#[curry::verified]
-pub fn validate_opt_string_header(body: &[u8], max_len: u32) -> Option<Option<usize>> {
-    if body.len() < FIDL_VECTOR_HEADER_SIZE || ((body.as_ptr() as usize) & 7) != 0 {
-        return None;
-    }
-    let Ok(nbytes) = u32::try_from(body.len()) else {
-        return None;
-    };
-    // SAFETY: Checked above that `body` is 8-byte aligned and at least 16 bytes long.
-    let (kind, count) =
-        unsafe { validate_opt_string_header_impl(body.as_ptr() as *const u64, nbytes, max_len) };
-    match kind {
-        OPT_STRING_ABSENT => Some(None),
-        OPT_STRING_PRESENT => Some(Some(count)),
-        _ => None,
-    }
 }
 
 /// Validate an 8-byte FIDL v2 envelope at 8-byte-aligned `buf`.

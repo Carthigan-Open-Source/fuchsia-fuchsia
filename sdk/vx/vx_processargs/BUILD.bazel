@@ -2,9 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [],  # Include all tests in the package.
+    visibility = ["//sdk/vx:__pkg__"],
+)
 
 vx_rust_library(
     name = "vx_processargs",
@@ -21,4 +28,12 @@ vx_rust_library(
     crate_root = "src/names.rs",
     proc_macro_deps = ["//sdk/vx/curry"],
     visibility = ["//sdk/vx:__subpackages__"],
+)
+
+host_rustc_test(
+    name = "vx_processargs_test",
+    srcs = ["tests/vx_processargs_test.rs"],
+    crate_root = "tests/vx_processargs_test.rs",
+    edition = "2024",
+    deps = [":vx_processargs"],
 )

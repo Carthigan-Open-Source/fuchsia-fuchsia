@@ -1,0 +1,23 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "vx_host_tests",
+    tests = [
+        "//sdk/vx/vx_alloc:host_tests",
+        "//sdk/vx/vx_async:host_tests",
+        "//sdk/vx/vx_config:host_tests",
+        "//sdk/vx/vx_core:host_tests",
+        "//sdk/vx/vx_fidl:host_tests",
+        "//sdk/vx/vx_fidl_wire:host_tests",
+        "//sdk/vx/vx_json:host_tests",
+        "//sdk/vx/vx_processargs:host_tests",
+        "//sdk/vx/vx_runtime:host_tests",
+        "//sdk/vx/vx_std:host_tests",
+        "//sdk/vx/vx_zx:host_tests",
+    ],
+    visibility = ["//sdk/vx:__subpackages__"],
+)

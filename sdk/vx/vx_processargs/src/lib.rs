@@ -6,7 +6,7 @@
 //! packing (`PA_HND`), and wire header validation library.
 //!
 //! Mirrors `zircon/system/public/zircon/processargs.h`. Verified in Lean 4
-//! (`//sdk/rust/vx_processargs/proofs`) directly over compiled AArch64 machine
+//! (`//sdk/vx/vx_processargs/proofs`) directly over compiled AArch64 machine
 //! code for arbitrary linker placements.
 #![no_std]
 
