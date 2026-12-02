@@ -1,0 +1,41 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.blobfs.internal",
+    srcs = ["compression/decompressor_sandbox/decompressor.fidl"],
+    visibility = [
+        "//src/storage/blobfs/test:__pkg__",
+    ],
+    deps = ["//zircon/vdso/zx"],
+)
+
+fx_cc_library(
+    name = "delivery_blob",
+    srcs = ["delivery_blob.cc"],
+    hdrs = [
+        "delivery_blob.h",
+        "delivery_blob_private.h",
+    ],
+    implementation_deps = [
+        "//zircon/third_party/ulib/cksum",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    visibility = [
+        "//src/storage/blobfs/test:__subpackages__",
+        "//src/storage/tools/blobfs-compression:__subpackages__",
+    ],
+    deps = [
+        "//src/lib/chunked-compression",
+        "//src/lib/digest",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
