@@ -223,6 +223,8 @@ class MsdVsiDevice : public msd::Device,
   magma::Status ProcessInterrupt(registers::IrqAck irq_status);
   magma::Status ProcessDumpStatusToLog();
   void ProcessRequestBacklog();
+  bool HasInflightEvents() const;
+  magma_status_t ProcessQuerySram(zx::vmo* out_sram);
 
   // Power management
   bool IsSuspendSupported() const;
@@ -332,7 +334,7 @@ class MsdVsiDevice : public msd::Device,
   std::unique_ptr<Sequencer> sequencer_;
   std::unique_ptr<GpuProgress> progress_;
 
-  enum RequestType : uint8_t { kBatchRequest, kDumpRequest, kResetRequest };
+  enum RequestType : uint8_t { kBatchRequest, kDumpRequest, kQuerySramRequest, kResetRequest };
 
   class BatchRequest : public DeviceRequest {
    public:
@@ -365,6 +367,22 @@ class MsdVsiDevice : public msd::Device,
     }
   };
 
+  class QuerySramRequest : public DeviceRequest {
+   public:
+    explicit QuerySramRequest(std::shared_ptr<zx::vmo> out_sram) : out_sram_(std::move(out_sram)) {}
+
+    static constexpr uint8_t kRequestType = kQuerySramRequest;
+    uint8_t RequestType() override { return kRequestType; }
+
+   protected:
+    magma::Status Process(MsdVsiDevice* device) override {
+      return device->ProcessQuerySram(out_sram_.get());
+    }
+
+   private:
+    std::shared_ptr<zx::vmo> out_sram_;
+  };
+
   class ResetRequest : public DeviceRequest {
    public:
     ResetRequest() = default;
@@ -380,6 +398,9 @@ class MsdVsiDevice : public msd::Device,
   std::unique_ptr<magma::PlatformSemaphore> device_request_semaphore_;
   std::mutex device_request_mutex_;
   std::list<std::unique_ptr<DeviceRequest>> device_request_list_;
+  // Tracks whether DeviceThreadLoop has exited (distinct from "not yet started", since unit tests
+  // may enqueue requests before calling StartDeviceThread).
+  bool device_thread_exited_ = false;
 
   struct DeferredRequest {
     std::unique_ptr<MappedBatch> batch;
@@ -424,6 +445,8 @@ class MsdVsiDevice : public msd::Device,
   friend class TestExec_ReleaseMappingOnConnectionTeardown_Test;
   friend class TestEvents;
   friend class TestEvents_AllocAndFree_Test;
+  friend class TestEvents_QuerySramFailsWhileBatchInflight_Test;
+  friend class TestEvents_QuerySramUnblocksOnShutdown_Test;
   friend class TestEvents_StaleInterruptAfterReset_Test;
   friend class TestEvents_Submit_Test;
   friend class TestEvents_WriteSameEvent_Test;

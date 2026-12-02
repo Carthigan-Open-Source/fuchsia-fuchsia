@@ -257,3 +257,89 @@ TEST_F(TestEvents, StaleInterruptAfterReset) {
 
   StopRingbuffer();
 }
+
+// Verifies that QuerySram is serialized on the device thread, rejected while hardware events are
+// in flight, and succeeds once in-flight work finishes.
+TEST_F(TestEvents, QuerySramFailsWhileBatchInflight) {
+  if (!device_->HasAxiSram()) {
+    GTEST_SKIP();
+  }
+
+  constexpr uint32_t kWaitLinkDwords = 4;
+
+  ASSERT_TRUE(device_->LoadInitialAddressSpace(context_, kAddressSpaceIndex));
+  ASSERT_TRUE(device_->StartRingbuffer(context_));
+
+  auto* ringbuffer = device_->ringbuffer_.get();
+  uint64_t rb_gpu_addr;
+  ASSERT_TRUE(context_->exec_address_space()->GetRingbufferGpuAddress(&rb_gpu_addr));
+
+  // Allocate and write an event without linking it yet so it stays in flight while QuerySram runs.
+  uint32_t event_id;
+  ASSERT_TRUE(device_->AllocInterruptEvent(true /* free_on_complete */, &event_id));
+
+  uint32_t prev_wait_link = ringbuffer->SubtractOffset(kWaitLinkDwords * sizeof(uint32_t));
+  uint32_t rb_link_addr = to_uint32(rb_gpu_addr) + ringbuffer->tail();
+
+  auto semaphore = magma::PlatformSemaphore::Create();
+  ASSERT_NE(semaphore, nullptr);
+  std::vector<std::shared_ptr<magma::PlatformSemaphore>> wait_semaphores;
+  std::vector<std::shared_ptr<magma::PlatformSemaphore>> signal_semaphores;
+  signal_semaphores.emplace_back(semaphore->Clone());
+  auto mapped_batch = std::make_unique<EventBatch>(context_, wait_semaphores, signal_semaphores);
+  uint32_t seq_num = device_->sequencer_->next_sequence_number();
+  mapped_batch->SetSequenceNumber(seq_num);
+  device_->progress_->Submitted(seq_num, std::chrono::steady_clock::now());
+  ASSERT_TRUE(device_->WriteInterruptEvent(event_id, std::move(mapped_batch), address_space_));
+  ASSERT_TRUE(device_->AddRingbufferWaitLink());
+
+  // Start the device thread so QuerySram dispatches QuerySramRequest onto device_thread_.
+  device_->StartDeviceThread();
+
+  zx::vmo sram;
+  EXPECT_EQ(MAGMA_STATUS_ACCESS_DENIED, device_->QuerySram(&sram));
+  EXPECT_FALSE(sram.is_valid());
+
+  // Link the ringbuffer so hardware executes the event and device_thread_ frees it on interrupt.
+  constexpr uint32_t kNumNewInstructions = 1 + 2;  // EVENT + WAIT-LINK.
+  device_->LinkRingbuffer(prev_wait_link, rb_link_addr, kNumNewInstructions /* prefetch */);
+
+  constexpr uint64_t kTimeoutMs = 1000;
+  ASSERT_EQ(MAGMA_STATUS_OK, semaphore->Wait(kTimeoutMs).get());
+
+  // Once the in-flight event completes, QuerySram should succeed.
+  EXPECT_EQ(MAGMA_STATUS_OK, device_->QuerySram(&sram));
+  EXPECT_TRUE(sram.is_valid());
+
+  // A second QuerySram while the first VMO is still held should fail, and succeed after release.
+  zx::vmo sram2;
+  EXPECT_EQ(MAGMA_STATUS_ACCESS_DENIED, device_->QuerySram(&sram2));
+
+  sram.reset();
+  EXPECT_EQ(MAGMA_STATUS_OK, device_->QuerySram(&sram2));
+  EXPECT_TRUE(sram2.is_valid());
+
+  ASSERT_TRUE(device_->Shutdown());
+}
+
+// Verifies that pending and late QuerySram requests fail cleanly when DeviceThreadLoop exits.
+TEST_F(TestEvents, QuerySramUnblocksOnShutdown) {
+  // Prevent DeviceThreadLoop from processing requests so the queued request is unblocked by the
+  // exit handler.
+  device_->stop_device_thread_ = true;
+
+  auto sram = std::make_shared<zx::vmo>();
+  auto request = std::make_unique<MsdVsiDevice::QuerySramRequest>(sram);
+  auto reply = request->GetReply();
+  device_->EnqueueDeviceRequest(std::move(request));
+
+  device_->StartDeviceThread();
+  EXPECT_EQ(MAGMA_STATUS_INTERNAL_ERROR, reply->Wait().get());
+  EXPECT_FALSE(sram->is_valid());
+
+  // A subsequent QuerySram enqueued after DeviceThreadLoop has exited (while device_thread_ is
+  // still joinable) must fail immediately rather than blocking.
+  zx::vmo late_sram;
+  EXPECT_EQ(MAGMA_STATUS_INTERNAL_ERROR, device_->QuerySram(&late_sram));
+  EXPECT_FALSE(late_sram.is_valid());
+}

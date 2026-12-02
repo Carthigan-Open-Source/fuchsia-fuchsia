@@ -330,10 +330,26 @@ void MsdVsiDevice::HangCheckTimeout() {
 
 void MsdVsiDevice::StartDeviceThread() {
   DASSERT(!device_thread_.joinable());
+  {
+    std::lock_guard<std::mutex> guard(device_request_mutex_);
+    device_thread_exited_ = false;
+  }
   device_thread_ = std::thread([this] { this->DeviceThreadLoop(); });
 }
 
 int MsdVsiDevice::DeviceThreadLoop() {
+  // Unblock any callers waiting on synchronous requests on all exit paths, including early return.
+  auto unblock_requests = fit::defer([this]() {
+    std::lock_guard<std::mutex> guard(device_request_mutex_);
+    device_thread_exited_ = true;
+    for (auto& request : device_request_list_) {
+      if (request->RequestType() == QuerySramRequest::kRequestType) {
+        request->GetReply()->Signal(MAGMA_STATUS_INTERNAL_ERROR);
+      }
+    }
+    device_request_list_.clear();
+  });
+
   magma::PlatformThreadHelper::SetCurrentThreadName("DeviceThread");
 
   device_thread_id_ = std::make_unique<magma::PlatformThreadId>();
@@ -454,6 +470,12 @@ void MsdVsiDevice::ProcessDeviceRequests() {
 
 void MsdVsiDevice::EnqueueDeviceRequest(std::unique_ptr<DeviceRequest> request) {
   std::unique_lock<std::mutex> lock(device_request_mutex_);
+  if (device_thread_exited_) {
+    if (request->RequestType() == QuerySramRequest::kRequestType) {
+      request->GetReply()->Signal(MAGMA_STATUS_INTERNAL_ERROR);
+    }
+    return;
+  }
   device_request_list_.emplace_back(std::move(request));
   device_request_semaphore_->Signal();
 }
@@ -1431,10 +1453,25 @@ magma_status_t MsdVsiDevice::ChipOption(magma_vsi_vip_chip_option* out_option) {
   return MAGMA_STATUS_OK;
 }
 
-magma_status_t MsdVsiDevice::QuerySram(zx::vmo* out_sram) {
+bool MsdVsiDevice::HasInflightEvents() const {
+  for (uint32_t i = 0; i < kNumEvents; i++) {
+    if (events_[i].allocated) {
+      return true;
+    }
+  }
+  return false;
+}
+
+magma_status_t MsdVsiDevice::ProcessQuerySram(zx::vmo* out_sram) {
+  CHECK_THREAD_IS_CURRENT(device_thread_id_);
   if (!external_sram_) {
     MAGMA_LOG(ERROR, "Device has no external SRAM");
     return MAGMA_STATUS_INTERNAL_ERROR;
+  }
+
+  if (HasInflightEvents()) {
+    MAGMA_LOG(ERROR, "Cannot query external SRAM while batches are in flight");
+    return MAGMA_STATUS_ACCESS_DENIED;
   }
 
   // TODO(https://fxbug.dev/42149674): this may fail due to delays in handling client VMO release
@@ -1469,9 +1506,27 @@ magma_status_t MsdVsiDevice::QuerySram(zx::vmo* out_sram) {
     return MAGMA_STATUS_INTERNAL_ERROR;
   }
 
-  *out_sram = zx::vmo(handle);
+  zx::vmo sram(handle);
+  if (out_sram) {
+    *out_sram = std::move(sram);
+  }
 
   return MAGMA_STATUS_OK;
+}
+
+magma_status_t MsdVsiDevice::QuerySram(zx::vmo* out_sram) {
+  if (!device_thread_.joinable()) {
+    return ProcessQuerySram(out_sram);
+  }
+  auto sram = std::make_shared<zx::vmo>();
+  auto request = std::make_unique<QuerySramRequest>(sram);
+  auto reply = request->GetReply();
+  EnqueueDeviceRequest(std::move(request));
+  magma_status_t status = reply->Wait().get();
+  if (status == MAGMA_STATUS_OK && out_sram) {
+    *out_sram = std::move(*sram);
+  }
+  return status;
 }
 
 magma_status_t MsdVsiDevice::DataToBuffer(const char* name, void* data, uint64_t size,
