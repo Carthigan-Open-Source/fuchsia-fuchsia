@@ -18,7 +18,7 @@ use fs_management::filesystem::{
     BlockConnector as _, DirBasedBlockConnector, Filesystem as FsManagementFilesystem,
 };
 use fs_management::{Fvm, Fxfs};
-use fuchsia_async as fasync;
+use fuchsia_async::{self as fasync, TimeoutExt as _};
 use fuchsia_component::client::{
     Service, connect_to_protocol, connect_to_protocol_at_dir_root, connect_to_protocol_at_dir_svc,
 };
@@ -27,6 +27,7 @@ use fuchsia_runtime::vmar_root_self;
 use std::hint::black_box;
 use std::slice::from_raw_parts;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use storage_profile::{BlobMessage, Message as _};
 use test_vmo_backed_block_server::{
     InitialContents, VmoBackedServer, VmoBackedServerConnector, VmoBackedServerOptions,
@@ -706,15 +707,34 @@ async fn test_profile_record_and_replay() -> Result<(), Error> {
     // Open `blob_a` and `blob_c` as a client during run 2 without reading them, so only
     // background replay's `ZX_VMO_OP_PREFETCH` faults their pages through the driver. Leave
     // `blob_b` unopened during run 2 so it is filtered out of the new `.boot` recording.
-    let _vmo_a = blob_pager_2.create_vmo(&blob_a.hash.into()).await?;
-    let _vmo_c = blob_pager_2.create_vmo(&blob_c.hash.into()).await?;
+    let vmo_a = blob_pager_2.create_vmo(&blob_a.hash.into()).await?;
+    let vmo_c = blob_pager_2.create_vmo(&blob_c.hash.into()).await?;
 
-    // Stopping `recording_2` waits for replay threads to finish prefetching all replayed blobs,
-    // stops driver recording, filters out unopened `blob_b`, and commits the new `.boot` profile
-    // containing only `blob_a` and `blob_c`.
+    // Wait for background replay to prefetch all pages of `blob_a`, `blob_b`, and `blob_c` before
+    // stopping `recording_2`, since `stop()` cancels any remaining pending replay work.
+    let page_size = zx::system_get_page_size() as u64;
+    let expected_pages = [blob_a.data.len(), blob_b.data.len(), blob_c.data.len()]
+        .into_iter()
+        .map(|len| (len as u64).div_ceil(page_size))
+        .sum::<u64>();
+    async {
+        loop {
+            if blob_pager_2.page_fault_counter().read_faults(Ordering::Relaxed) >= expected_pages {
+                return Ok::<(), Error>(());
+            }
+            fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    .on_timeout(std::time::Duration::from_secs(30), || {
+        Err(anyhow!("Timed out waiting for profile replay to prefetch blob_a, blob_b, and blob_c"))
+    })
+    .await?;
+
+    // Stopping `recording_2` stops replay and driver recording, filters out unopened `blob_b`, and
+    // commits the new `.boot` profile containing only `blob_a` and `blob_c`.
     recording_2.stop().await.context("Failed to stop profile recording (run 2)")?;
-    drop(_vmo_a);
-    drop(_vmo_c);
+    drop(vmo_a);
+    drop(vmo_c);
     drop(blob_pager_2);
 
     // 3. Call `MappingSession.GetProfile(".boot")` to verify that the persisted `.boot` profile
