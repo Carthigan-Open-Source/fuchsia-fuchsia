@@ -23,6 +23,5 @@ bind_library(
     ],
     deps = [
         "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.power",
     ],
 )

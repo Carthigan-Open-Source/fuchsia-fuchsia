@@ -15,7 +15,7 @@
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/google/platform/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
-#include <bind/fuchsia/power/cpp/bind.h>
+#include <soc/aml-common/aml-power-domain.h>
 #include <soc/aml-meson/g12a-clk.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
 
@@ -39,14 +39,12 @@ const std::vector<fpbus::Mmio> cpu_mmios{
 
 const std::vector<fuchsia_driver_framework::BindRule2> kPowerRules = std::vector{
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.power.Service"),
-    fdf::MakeAcceptBindRule(bind_fuchsia_power::POWER_DOMAIN,
-                            bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG),
+    fdf::MakeAcceptBindRule(bind_fuchsia::ID, aml_power_domain::kArmCoreBig),
 };
 
 const std::vector<fuchsia_driver_framework::NodeProperty2> kPowerProperties = std::vector{
     fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.power.Service"),
-    fdf::MakeProperty2(bind_fuchsia_power::POWER_DOMAIN,
-                       bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG),
+    fdf::MakeProperty2(bind_fuchsia::NAME, "power-01"),
 };
 
 const std::vector<fuchsia_driver_framework::BindRule2> kGpioInitRules = std::vector{

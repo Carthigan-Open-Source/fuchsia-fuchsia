@@ -22,9 +22,7 @@
             bind: {
                 one_of: [
                     { match_name: true },
-                    {
-                        rules: { "fuchsia.power.POWER_DOMAIN": "fuchsia.amlogic.platform.POWER_DOMAIN.ARM_CORE_BIG" },
-                    },
+                    { id: 0 },
                 ],
             },
         },
@@ -47,9 +45,7 @@
             bind: {
                 one_of: [
                     { match_name: true },
-                    {
-                        rules: { "fuchsia.power.POWER_DOMAIN": "fuchsia.amlogic.platform.POWER_DOMAIN.ARM_CORE_LITTLE" },
-                    },
+                    { id: 1 },
                 ],
             },
         },

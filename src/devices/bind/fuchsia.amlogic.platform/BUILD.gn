@@ -42,8 +42,5 @@ bind_library("fuchsia.amlogic.platform") {
     "//src/ui/*",
     "//vendor/*",
   ]
-  public_deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.power",
-  ]
+  public_deps = [ "//src/devices/bind/fuchsia" ]
 }

@@ -7,6 +7,15 @@
 
 #include <zircon/syscalls/smc.h>
 
+#include <cstdint>
+
+namespace aml_power_domain {
+
+inline constexpr uint32_t kArmCoreBig = 0;
+inline constexpr uint32_t kArmCoreLittle = 1;
+
+}  // namespace aml_power_domain
+
 constexpr uint32_t kPowerOff = 0;
 constexpr uint32_t kPowerOn = 1;
 

@@ -12,7 +12,6 @@
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/power/cpp/bind.h>
 
 namespace power_domain_visitor_dt {
 
@@ -80,19 +79,16 @@ zx::result<> PowerDomainVisitor::AddChildNodeSpec(fdf_devicetree::Node& child, u
   if (is_full_power) {
     bind_rules.push_back(
         fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.power.Service"));
-    bind_rules.push_back(fdf::MakeAcceptBindRule(bind_fuchsia_power::POWER_DOMAIN, domain_id));
+    bind_rules.push_back(fdf::MakeAcceptBindRule(bind_fuchsia::ID, domain_id));
     properties.push_back(
         fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.power.Service"));
-    properties.push_back(fdf::MakeProperty2(bind_fuchsia_power::POWER_DOMAIN, domain_id));
+    properties.push_back(fdf::MakeProperty2(bind_fuchsia::ID, domain_id));
   } else {
     bind_rules.push_back(
         fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.powerdomain.Service"));
-    bind_rules.push_back(fdf::MakeAcceptBindRule(bind_fuchsia_power::POWER_DOMAIN, domain_id));
-    bind_rules.push_back(
-        fdf::MakeAcceptBindRule(bind_fuchsia_power::POWER_DOMAIN_NODE_ID, node_id));
+    bind_rules.push_back(fdf::MakeAcceptBindRule(bind_fuchsia::ID, node_id));
     properties.push_back(
         fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.powerdomain.Service"));
-    properties.push_back(fdf::MakeProperty2(bind_fuchsia_power::POWER_DOMAIN, domain_id));
   }
 
   if (name) {

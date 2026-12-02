@@ -26,6 +26,7 @@ devicetree_visitor("power-domain-visitor") {
   deps = [
     "//sdk/lib/driver/devicetree/visitors:registration",
     "//sdk/lib/driver/logging/cpp",
+    "//src/devices/bind/fuchsia",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
@@ -33,10 +34,7 @@ devicetree_visitor("power-domain-visitor") {
     "//sdk/lib/driver/devicetree/manager:node",
     "//sdk/lib/driver/devicetree/visitors:property-parser",
   ]
-  non_sdk_deps = [
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.power:fuchsia.power_cpp",
-  ]
+  non_sdk_deps = [ "//src/devices/bind/fuchsia:fuchsia_cpp" ]
 }
 
 test("power-domain-visitor-test-bin") {
@@ -47,7 +45,6 @@ test("power-domain-visitor-test-bin") {
     "//sdk/lib/driver/devicetree/visitors:registry",
     "//sdk/lib/driver/devicetree/visitors/default/bind-property",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.power:fuchsia.power_cpp",
     "//src/lib/fxl/test:gtest_main",
   ]
 }

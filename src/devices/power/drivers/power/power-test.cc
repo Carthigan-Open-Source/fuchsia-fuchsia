@@ -11,7 +11,6 @@
 #include <memory>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/power/cpp/bind.h>
 #include <zxtest/zxtest.h>
 
 #include "src/devices/testing/mock-ddk/mock-device.h"
@@ -383,12 +382,10 @@ TEST_F(GenericPowerTest, CreatePublishesDomainId) {
   MockDevice* child = fake_parent_->GetLatestChild();
   ASSERT_NOT_NULL(child);
   cpp20::span<const zx_device_str_prop_t> props = child->GetStringProperties();
-  ASSERT_EQ(props.size(), 3u);
-  EXPECT_STREQ(props[0].key, bind_fuchsia_power::POWER_DOMAIN);
-  EXPECT_EQ(props[0].property_value.data.int_val, 1u);
-  EXPECT_STREQ(props[1].key, bind_fuchsia::SERVICE);
-  EXPECT_STREQ(props[2].key, bind_fuchsia::ID);
-  EXPECT_EQ(props[2].property_value.data.int_val, 1u);
+  ASSERT_EQ(props.size(), 2u);
+  EXPECT_STREQ(props[0].key, bind_fuchsia::SERVICE);
+  EXPECT_STREQ(props[1].key, bind_fuchsia::ID);
+  EXPECT_EQ(props[1].property_value.data.int_val, 1u);
 }
 
 // The DML global ID replaces the domain ID as the child's `fuchsia.ID`.
@@ -401,14 +398,12 @@ TEST_F(GenericPowerTest, CreatePublishesGlobalId) {
   MockDevice* child = fake_parent_->GetLatestChild();
   ASSERT_NOT_NULL(child);
   cpp20::span<const zx_device_str_prop_t> props = child->GetStringProperties();
-  ASSERT_EQ(props.size(), 4u);
-  EXPECT_STREQ(props[0].key, bind_fuchsia_power::POWER_DOMAIN);
-  EXPECT_EQ(props[0].property_value.data.int_val, 1u);
-  EXPECT_STREQ(props[1].key, bind_fuchsia::SERVICE);
-  EXPECT_STREQ(props[2].key, bind_fuchsia::ID);
-  EXPECT_EQ(props[2].property_value.data.int_val, 0x12345678u);
-  EXPECT_STREQ(props[3].key, bind_fuchsia::NAME);
-  EXPECT_STREQ(props[3].property_value.data.str_val, "power-01");
+  ASSERT_EQ(props.size(), 3u);
+  EXPECT_STREQ(props[0].key, bind_fuchsia::SERVICE);
+  EXPECT_STREQ(props[1].key, bind_fuchsia::ID);
+  EXPECT_EQ(props[1].property_value.data.int_val, 0x12345678u);
+  EXPECT_STREQ(props[2].key, bind_fuchsia::NAME);
+  EXPECT_STREQ(props[2].property_value.data.str_val, "power-01");
 }
 
 }  // namespace power

@@ -14,7 +14,7 @@
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/google/platform/cpp/bind.h>
-#include <bind/fuchsia/power/cpp/bind.h>
+#include <soc/aml-common/aml-power-domain.h>
 #include <soc/aml-s905d2/s905d2-pwm.h>
 
 #include "astro-gpios.h"
@@ -42,7 +42,7 @@ zx_status_t AddPowerImpl(fdf::WireSyncClient<fuchsia_hardware_platform_bus::Plat
        .voltage_pwm_period = zx::nsec(1250).get()});
 
   static const fuchsia_hardware_power::DomainMetadata kDomainMetadata(
-      {.domains = {{{{.id = {bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG}}}}}});
+      {.domains = {{{{.id = {aml_power_domain::kArmCoreBig}}}}}});
 
   fit::result persisted_amlogic_metadata = fidl::Persist(kAmlogicMetadata);
   if (!persisted_amlogic_metadata.is_ok()) {

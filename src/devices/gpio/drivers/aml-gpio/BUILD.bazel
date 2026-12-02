@@ -32,7 +32,6 @@ fuchsia_driver_bind_bytecode(
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.amlogic.platform",
         "@fuchsia_sdk//bind/fuchsia.platform",
-        "@fuchsia_sdk//bind/fuchsia.power",
     ],
 )
 

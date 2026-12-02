@@ -6,7 +6,7 @@
                 "name": "Match",
                 "expected": "match",
                 "device": {
-                    "fuchsia.power.POWER_DOMAIN": "fuchsia.amlogic.platform.POWER_DOMAIN.ARM_CORE_BIG",
+                    "fuchsia.ID": "0",
                     "fuchsia.Service": "\"fuchsia.hardware.power.Service\""
                 }
             }
@@ -70,7 +70,7 @@
                 "name": "Match",
                 "expected": "match",
                 "device": {
-                    "fuchsia.power.POWER_DOMAIN": "fuchsia.amlogic.platform.POWER_DOMAIN.ARM_CORE_LITTLE",
+                    "fuchsia.ID": "1",
                     "fuchsia.Service": "\"fuchsia.hardware.power.Service\""
                 }
             }

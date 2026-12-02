@@ -15,7 +15,6 @@ bind_library://bind/fuchsia.khadas.platform
 bind_library://bind/fuchsia.nxp.platform
 bind_library://bind/fuchsia.pci
 bind_library://bind/fuchsia.platform
-bind_library://bind/fuchsia.power
 bind_library://bind/fuchsia.pwm
 bind_library://bind/fuchsia.realtek.platform
 bind_library://bind/fuchsia.reset

@@ -16,8 +16,8 @@
 #include <optional>
 #include <utility>
 
-#include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <gtest/gtest.h>
+#include <soc/aml-common/aml-power-domain.h>
 #include <soc/aml-common/aml-pwm-regs.h>
 
 #include "src/lib/testing/predicates/status.h"
@@ -411,13 +411,12 @@ TEST_F(AmlPowerTest, SetVoltage) {
   PrimaryClusterPwmExpectSetConfig(cfg);
 
   uint32_t actual;
-  st = driver().PowerImplRequestVoltage(bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG,
-                                        kTestVoltageInitial, &actual);
+  st =
+      driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreBig, kTestVoltageInitial, &actual);
   EXPECT_EQ(kTestVoltageInitial, actual);
   EXPECT_OK(st);
 
-  st = driver().PowerImplRequestVoltage(bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG,
-                                        kTestVoltageFinal, &actual);
+  st = driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreBig, kTestVoltageFinal, &actual);
   EXPECT_EQ(kTestVoltageFinal, actual);
   EXPECT_OK(st);
 }
@@ -428,8 +427,8 @@ TEST_F(AmlPowerTest, ClusterIndexOutOfRange) {
   StartDriverAstro();
 
   uint32_t actual;
-  zx_status_t st = driver().PowerImplRequestVoltage(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE, kTestVoltage, &actual);
+  zx_status_t st =
+      driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreLittle, kTestVoltage, &actual);
   EXPECT_NE(st, ZX_OK);
 }
 
@@ -438,8 +437,7 @@ TEST_F(AmlPowerTest, GetVoltageUnset) {
   StartDriverAstro();
 
   uint32_t voltage;
-  zx_status_t st = driver().PowerImplGetCurrentVoltage(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE, &voltage);
+  zx_status_t st = driver().PowerImplGetCurrentVoltage(aml_power_domain::kArmCoreLittle, &voltage);
   EXPECT_NE(st, ZX_OK);
 }
 
@@ -458,13 +456,12 @@ TEST_F(AmlPowerTest, GetVoltage) {
   PrimaryClusterPwmExpectSetConfig(cfg);
 
   uint32_t requested_voltage, actual_voltage;
-  st = driver().PowerImplRequestVoltage(bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG,
-                                        kTestVoltage, &requested_voltage);
+  st = driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreBig, kTestVoltage,
+                                        &requested_voltage);
   EXPECT_OK(st);
   EXPECT_EQ(requested_voltage, kTestVoltage);
 
-  st = driver().PowerImplGetCurrentVoltage(bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG,
-                                           &actual_voltage);
+  st = driver().PowerImplGetCurrentVoltage(aml_power_domain::kArmCoreBig, &actual_voltage);
   EXPECT_OK(st);
   EXPECT_EQ(requested_voltage, actual_voltage);
 }
@@ -473,8 +470,7 @@ TEST_F(AmlPowerTest, GetVoltageOutOfRange) {
   StartDriverAstro();
 
   uint32_t voltage;
-  zx_status_t st = driver().PowerImplGetCurrentVoltage(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG, &voltage);
+  zx_status_t st = driver().PowerImplGetCurrentVoltage(aml_power_domain::kArmCoreBig, &voltage);
   EXPECT_NE(st, ZX_OK);
 }
 
@@ -523,13 +519,13 @@ TEST_F(AmlPowerTest, SetVoltageRoundDown) {
   uint32_t actual;
   zx_status_t st;
 
-  st = driver().PowerImplRequestVoltage(bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG,
-                                        kTestVoltageInitial, &actual);
+  st =
+      driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreBig, kTestVoltageInitial, &actual);
   EXPECT_OK(st);
   EXPECT_EQ(actual, kTestVoltageInitial);
 
-  st = driver().PowerImplRequestVoltage(bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG,
-                                        kTestVoltageFinalRequest, &actual);
+  st = driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreBig, kTestVoltageFinalRequest,
+                                        &actual);
   EXPECT_OK(st);
   EXPECT_EQ(actual, kTestVoltageFinalActual);
 }
@@ -594,13 +590,12 @@ TEST_F(AmlPowerTest, SetVoltageLittleCluster) {
   uint32_t actual;
   zx_status_t st;
 
-  st = driver().PowerImplRequestVoltage(bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG,
-                                        kTestVoltageInitial, &actual);
+  st =
+      driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreBig, kTestVoltageInitial, &actual);
   EXPECT_OK(st);
   EXPECT_EQ(actual, kTestVoltageInitial);
 
-  st = driver().PowerImplRequestVoltage(bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG,
-                                        kTestVoltageFinal, &actual);
+  st = driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreBig, kTestVoltageFinal, &actual);
   EXPECT_OK(st);
   EXPECT_EQ(actual, kTestVoltageFinal);
 }
@@ -609,24 +604,16 @@ TEST_F(AmlPowerTest, DomainEnableDisable) {
   StartDriverVim3();
 
   // Enable.
-  EXPECT_OK(driver().PowerImplEnablePowerDomain(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE));
-  EXPECT_OK(driver().PowerImplEnablePowerDomain(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG));
+  EXPECT_OK(driver().PowerImplEnablePowerDomain(aml_power_domain::kArmCoreLittle));
+  EXPECT_OK(driver().PowerImplEnablePowerDomain(aml_power_domain::kArmCoreBig));
 
   // Disable.
-  EXPECT_OK(driver().PowerImplDisablePowerDomain(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE));
-  EXPECT_OK(driver().PowerImplDisablePowerDomain(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG));
+  EXPECT_OK(driver().PowerImplDisablePowerDomain(aml_power_domain::kArmCoreLittle));
+  EXPECT_OK(driver().PowerImplDisablePowerDomain(aml_power_domain::kArmCoreBig));
 
   // Out of bounds.
-  EXPECT_NE(driver().PowerImplDisablePowerDomain(
-                bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE + 1),
-            ZX_OK);
-  EXPECT_NE(driver().PowerImplEnablePowerDomain(
-                bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE + 1),
-            ZX_OK);
+  EXPECT_NE(driver().PowerImplDisablePowerDomain(aml_power_domain::kArmCoreLittle + 1), ZX_OK);
+  EXPECT_NE(driver().PowerImplEnablePowerDomain(aml_power_domain::kArmCoreLittle + 1), ZX_OK);
 }
 
 TEST_F(AmlPowerTest, GetDomainStatus) {
@@ -634,13 +621,11 @@ TEST_F(AmlPowerTest, GetDomainStatus) {
 
   // Happy case.
   power_domain_status_t result;
-  EXPECT_OK(driver().PowerImplGetPowerDomainStatus(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG, &result));
+  EXPECT_OK(driver().PowerImplGetPowerDomainStatus(aml_power_domain::kArmCoreBig, &result));
   EXPECT_EQ(result, POWER_DOMAIN_STATUS_ENABLED);
 
   // Out of bounds.
-  EXPECT_NE(driver().PowerImplGetPowerDomainStatus(
-                bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE, &result),
+  EXPECT_NE(driver().PowerImplGetPowerDomainStatus(aml_power_domain::kArmCoreLittle, &result),
             ZX_OK);
 }
 
@@ -651,30 +636,24 @@ TEST_F(AmlPowerTest, Vim3SetBigCluster) {
       [](fdf_fake::FakeVreg& cluster_vreg) { cluster_vreg.SetRegulatorParams(100, 10, 10); });
   const uint32_t kTestVoltage = 155;
   uint32_t actual;
-  EXPECT_OK(driver().PowerImplRequestVoltage(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG, kTestVoltage, &actual));
+  EXPECT_OK(driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreBig, kTestVoltage, &actual));
   EXPECT_EQ(actual, 150u);
   uint32_t voltage_step = WithBigClusterVregContext<uint32_t>(
       [](fdf_fake::FakeVreg& cluster_vreg) { return cluster_vreg.voltage_step(); });
   EXPECT_EQ(voltage_step, 5u);
 
   // Voltage is too low.
-  EXPECT_NE(driver().PowerImplRequestVoltage(
-                bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG, 99, &actual),
-            ZX_OK);
+  EXPECT_NE(driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreBig, 99, &actual), ZX_OK);
 
   // Set voltage to the threshold.
-  EXPECT_OK(driver().PowerImplRequestVoltage(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG, 200, &actual));
+  EXPECT_OK(driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreBig, 200, &actual));
   EXPECT_EQ(actual, 200u);
   voltage_step = WithBigClusterVregContext<uint32_t>(
       [](fdf_fake::FakeVreg& cluster_vreg) { return cluster_vreg.voltage_step(); });
   EXPECT_EQ(voltage_step, 10u);
 
   // Set voltage beyond the threshold.
-  EXPECT_NE(driver().PowerImplRequestVoltage(
-                bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG, 300, &actual),
-            ZX_OK);
+  EXPECT_NE(driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreBig, 300, &actual), ZX_OK);
 }
 
 TEST_F(AmlPowerTest, Vim3SetLittleCluster) {
@@ -684,29 +663,25 @@ TEST_F(AmlPowerTest, Vim3SetLittleCluster) {
       [](fdf_fake::FakeVreg& cluster_vreg) { cluster_vreg.SetRegulatorParams(100, 10, 10); });
   const uint32_t kTestVoltage = 155;
   uint32_t actual;
-  EXPECT_OK(driver().PowerImplRequestVoltage(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE, kTestVoltage, &actual));
+  EXPECT_OK(
+      driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreLittle, kTestVoltage, &actual));
   EXPECT_EQ(actual, 150u);
   uint32_t voltage_step = WithLittleClusterVregContext<uint32_t>(
       [](fdf_fake::FakeVreg& cluster_vreg) { return cluster_vreg.voltage_step(); });
   EXPECT_EQ(voltage_step, 5u);
 
   // Voltage is too low.
-  EXPECT_NE(driver().PowerImplRequestVoltage(
-                bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE, 99, &actual),
-            ZX_OK);
+  EXPECT_NE(driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreLittle, 99, &actual), ZX_OK);
 
   // Set voltage to the threshold.
-  EXPECT_OK(driver().PowerImplRequestVoltage(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE, 200, &actual));
+  EXPECT_OK(driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreLittle, 200, &actual));
   EXPECT_EQ(actual, 200u);
   voltage_step = WithLittleClusterVregContext<uint32_t>(
       [](fdf_fake::FakeVreg& cluster_vreg) { return cluster_vreg.voltage_step(); });
   EXPECT_EQ(voltage_step, 10u);
 
   // Set voltage beyond the threshold.
-  EXPECT_NE(driver().PowerImplRequestVoltage(
-                bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE, 300, &actual),
+  EXPECT_NE(driver().PowerImplRequestVoltage(aml_power_domain::kArmCoreLittle, 300, &actual),
             ZX_OK);
 }
 
@@ -717,16 +692,15 @@ TEST_F(AmlPowerTest, Vim3GetSupportedVoltageRange) {
       [](fdf_fake::FakeVreg& cluster_vreg) { cluster_vreg.SetRegulatorParams(100, 10, 10); });
 
   uint32_t max, min;
-  EXPECT_OK(driver().PowerImplGetSupportedVoltageRange(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_BIG, &min, &max));
+  EXPECT_OK(driver().PowerImplGetSupportedVoltageRange(aml_power_domain::kArmCoreBig, &min, &max));
   EXPECT_EQ(max, 200u);
   EXPECT_EQ(min, 100u);
 
   WithLittleClusterVregContext<void>(
       [](fdf_fake::FakeVreg& cluster_vreg) { cluster_vreg.SetRegulatorParams(100, 20, 5); });
 
-  EXPECT_OK(driver().PowerImplGetSupportedVoltageRange(
-      bind_fuchsia_amlogic_platform::POWER_DOMAIN_ARM_CORE_LITTLE, &min, &max));
+  EXPECT_OK(
+      driver().PowerImplGetSupportedVoltageRange(aml_power_domain::kArmCoreLittle, &min, &max));
   EXPECT_EQ(max, 200u);
   EXPECT_EQ(min, 100u);
 }
