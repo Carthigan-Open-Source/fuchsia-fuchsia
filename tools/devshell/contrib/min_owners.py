@@ -852,6 +852,7 @@ def run(args: argparse.Namespace) -> None:
         ) as pool:
             results = list(
                 pool.map(
+                    # pyrefly: ignore[implicit-any-lambda]
                     lambda p: fetch_owners(
                         get, project, branch, p, account_ids
                     ),

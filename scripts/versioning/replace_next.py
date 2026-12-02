@@ -167,6 +167,7 @@ def main() -> None:
         # Use `list` to drain the iterator.
         list(
             exe.map(
+                # pyrefly: ignore[implicit-any-lambda]
                 lambda path: do_subsitituion(path, args.new_api_level),
                 get_git_files_for_substitution(args.fuchsia_dir),
             )

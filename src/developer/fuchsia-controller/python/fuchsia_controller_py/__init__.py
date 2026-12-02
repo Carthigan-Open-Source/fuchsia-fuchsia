@@ -764,4 +764,4 @@ class Event(BaseHandle):
         return fuchsia_controller_internal.event_take(self._event)
 
     def close(self) -> None:
-        self._handle = None
+        self._event = None

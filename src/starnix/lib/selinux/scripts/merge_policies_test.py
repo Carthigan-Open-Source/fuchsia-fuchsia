@@ -12,7 +12,7 @@ import merge_policies
 
 
 class FastbootTests(unittest.TestCase):
-    TESTDATA_DIR = None
+    TESTDATA_DIR: pathlib.Path | None = None
 
     def test_merge_success(self) -> None:
         initial_sids_path = f"{FastbootTests.TESTDATA_DIR}/initial_sids"

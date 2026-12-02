@@ -8,7 +8,7 @@ import json
 import os
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +25,9 @@ def _map_fuchsia_cpu(cpu: str) -> str | None:
 # These regex patterns are a tuple of compiled regex's to lambdas that will be
 # invoked with the match object if there is on. These regexes are usually used
 # to transform a bazel path to one that is in GN.
-_REGEX_PATH_PATTERNS = [
+_REGEX_PATH_PATTERNS: list[
+    tuple[re.Pattern[str], Callable[[re.Match[str]], str]]
+] = [
     # Fidl libraries defined in GN in the SDK
     (
         re.compile(

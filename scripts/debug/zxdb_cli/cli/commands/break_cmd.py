@@ -134,8 +134,8 @@ class Command(BaseCommand):
                     file=sys.stderr,
                 )
                 return 1
-            args.file = None
-            args.line = None
+            args.file: str | None = None
+            args.line: int | None = None
             delattr(args, "file_line")
             return None
 

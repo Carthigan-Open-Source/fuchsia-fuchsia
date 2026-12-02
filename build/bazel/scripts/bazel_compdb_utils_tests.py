@@ -267,6 +267,7 @@ class BazelCompdbUtilsTests(unittest.TestCase):
 
         mock_rewrite_file.return_value = "rewritten_file"
         mock_maybe_rewrite_path.side_effect = (
+            # pyrefly: ignore[implicit-any-lambda]
             lambda arg, act: f"rewritten_{arg}"
             if arg in ["arg1", "arg2"]
             else arg

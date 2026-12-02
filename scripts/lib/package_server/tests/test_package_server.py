@@ -46,6 +46,15 @@ def _make_process_mock(
     return process_mock
 
 
+def _command_line_with_prefix(
+    prefix: str,
+) -> Callable[..., tuple[str, ...]]:
+    def _command_line(*args: str) -> tuple[str, ...]:
+        return (prefix,) + args
+
+    return _command_line
+
+
 class TestPackageServer(unittest.IsolatedAsyncioTestCase):
     @mock.patch("package_server.lib.FxCmd")
     async def test_is_running_true(self, mock_fx_cmd: mock.Mock) -> None:
@@ -346,10 +355,10 @@ class TestPackageServer(unittest.IsolatedAsyncioTestCase):
         )
         mock_default_runner.return_value = runner
         mock_ffx_cmd.return_value.command_line.side_effect = (
-            lambda *args: ("ffx",) + args
+            _command_line_with_prefix("ffx")
         )
         mock_fx_cmd.return_value.command_line.side_effect = (
-            lambda *args: ("fx",) + args
+            _command_line_with_prefix("fx")
         )
         server_process_mock = mock.Mock()
         mock_asyncio.CancelledError = asyncio.CancelledError
@@ -1565,13 +1574,13 @@ class TestStartCleanup(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(package_server.lib, "FfxCmd", autospec=True)
         )
         self.mock_ffx_cmd.return_value.command_line.side_effect = (
-            lambda *args: ("ffx",) + args
+            _command_line_with_prefix("ffx")
         )
         self.mock_fx_cmd = self.enterContext(
             mock.patch.object(package_server.lib, "FxCmd", autospec=True)
         )
         self.mock_fx_cmd.return_value.command_line.side_effect = (
-            lambda *args: ("fx",) + args
+            _command_line_with_prefix("fx")
         )
         self.process_mock = _make_process_mock()
         self.mock_asyncio = self.enterContext(

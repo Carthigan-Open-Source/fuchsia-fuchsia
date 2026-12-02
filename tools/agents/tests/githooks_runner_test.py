@@ -362,12 +362,14 @@ class RunnerTest(GitWorkspaceTestCase):
 
         mock_reporter = self.make_mock_reporter(ConsoleReporter)
         orig_which = shutil.which
+
+        def _fake_which(cmd: str) -> str | None:
+            return "/bin/fx" if cmd == "fx" else orig_which(cmd)
+
         with (
             mock.patch(
                 "shutil.which",
-                side_effect=lambda cmd: "/bin/fx"
-                if cmd == "fx"
-                else orig_which(cmd),
+                side_effect=_fake_which,
             ),
             mock.patch("agents.lib.githooks.adapters.run_cmd") as mock_cmd,
         ):

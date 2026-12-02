@@ -151,9 +151,12 @@ class TestCases:
                     finally:
                         await tc_instance.teardown_test()
 
+                def _name_func(*_a: Any, name: str = attr_name) -> str:
+                    return name
+
                 mobly_test.generate_tests(
                     test_logic=wrapper,
-                    name_func=lambda *a, name=attr_name: name,
+                    name_func=_name_func,
                     arg_sets=[()],
                 )
 

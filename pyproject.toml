@@ -112,10 +112,8 @@ python-platform = "linux"
 type-ignore-unknown-tag-behavior = "no-effect"
 
 [tool.pyrefly.errors]
-implicit-any-type-argument = "error"
+implicit-any = "error"
 unused-ignore = "error"
 unused-type-ignore = "error"
 redundant-cast = "error"
 incompatible-comparison = "error"
-implicit-any-empty-container = "error"
-implicit-any-parameter = "error"

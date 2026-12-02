@@ -133,6 +133,7 @@ def register_subparsers(
         "out_dir",
         help="The directory to save the downloaded CAS contents into.",
     )
+    # pyrefly: ignore[implicit-any-lambda]
     subparser.set_defaults(func=lambda args: download_metrics(args, out_fh))
 
     subparser = subparsers.add_parser(
@@ -159,6 +160,7 @@ def register_subparsers(
         default=_DEFAULT_STATE_FILE,
         help="Path to the sample builds state file.",
     )
+    # pyrefly: ignore[implicit-any-lambda]
     subparser.set_defaults(func=lambda args: download_baseline(args, out_fh))
 
     subparser = subparsers.add_parser(
@@ -175,6 +177,7 @@ def register_subparsers(
         default=None,
         help="Optional destination directory to save downloaded datasets into (default: temporary directory).",
     )
+    # pyrefly: ignore[implicit-any-lambda]
     subparser.set_defaults(func=lambda args: compare_builds(args, out_fh))
 
     subparser = subparsers.add_parser(
@@ -229,6 +232,7 @@ def register_subparsers(
         action="store_true",
         help="Print the 'bb add' command but do not run it.",
     )
+    # pyrefly: ignore[implicit-any-lambda]
     subparser.set_defaults(func=lambda args: perfcompare_cl(args, out_fh))
 
     subparser = subparsers.add_parser(
@@ -249,6 +253,7 @@ def register_subparsers(
         "--out_file",
         help="A path to save the resulting CSV.",
     )
+    # pyrefly: ignore[implicit-any-lambda]
     subparser.set_defaults(func=lambda args: extract_metrics(args, out_fh))
 
 

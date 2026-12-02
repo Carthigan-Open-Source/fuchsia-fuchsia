@@ -170,6 +170,7 @@ def merge_irs(
         merged["declarations"][name] = kind
     # sort declarations within kind arrays
     for kind in KINDS:
+        # pyrefly: ignore[implicit-any-lambda]
         merged[f"{kind}_declarations"].sort(key=lambda d: d["name"])
 
     # put back available and experiments if they were seen

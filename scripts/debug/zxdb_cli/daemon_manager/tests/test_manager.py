@@ -14,7 +14,7 @@ import tempfile
 import threading
 import types
 import unittest
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -85,6 +85,13 @@ class _FakeClock:
 
     def sleep(self, seconds: float) -> None:
         self.now += seconds
+
+
+def _advance_clock(clock: _FakeClock, seconds: float) -> Callable[..., None]:
+    def _effect(*_args: object, **_kwargs: object) -> None:
+        clock.advance(seconds)
+
+    return _effect
 
 
 def _make_asyncio_overlay(**overrides: Any) -> types.SimpleNamespace:
@@ -870,7 +877,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
                 raise ProcessLookupError()
 
         mock_os.killpg.side_effect = killpg_effect
-        mock_proc.wait.side_effect = lambda **_kwargs: clock.advance(0.5)
+        mock_proc.wait.side_effect = _advance_clock(clock, 0.5)
         fallback = Mock()
 
         exited = _send_signal_and_wait(
@@ -1738,9 +1745,7 @@ class TestDaemonManagerStopSync(unittest.TestCase):
 
     def test_stop_sync_enforces_remaining_monotonic_deadline(self) -> None:
         """Tests that stop_sync shares one monotonic deadline across IPC, wait, and SIGTERM."""
-        self.mock_socket.connect.side_effect = lambda _addr: self.clock.advance(
-            2.5
-        )
+        self.mock_socket.connect.side_effect = _advance_clock(self.clock, 2.5)
         recv_chunks = iter((b'{"success": true}', b""))
 
         def recv_with_delay(_size: int) -> bytes:
@@ -1750,7 +1755,7 @@ class TestDaemonManagerStopSync(unittest.TestCase):
 
         self.mock_socket.recv.side_effect = recv_with_delay
         mock_proc = _make_mock_popen()
-        mock_proc.wait.side_effect = lambda **_kwargs: self.clock.advance(2.0)
+        mock_proc.wait.side_effect = _advance_clock(self.clock, 2.0)
         self.manager._proc = mock_proc
 
         self.manager.stop_sync(timeout=10.0)
@@ -1770,9 +1775,7 @@ class TestDaemonManagerStopSync(unittest.TestCase):
         self,
     ) -> None:
         """Tests that stop_sync aborts UDS drain and guarantees bounded SIGTERM fallback grace on expiry."""
-        self.mock_socket.connect.side_effect = lambda _addr: self.clock.advance(
-            2.0
-        )
+        self.mock_socket.connect.side_effect = _advance_clock(self.clock, 2.0)
 
         def recv_expiring_budget(_size: int) -> bytes:
             self.clock.advance(3.0)
@@ -1965,9 +1968,7 @@ class TestDaemonManagerStopSync(unittest.TestCase):
         self,
     ) -> None:
         """Tests that stop_sync() raises TimeoutError if EOF drain exceeds deadline without _proc."""
-        self.mock_socket.connect.side_effect = lambda _addr: self.clock.advance(
-            1.0
-        )
+        self.mock_socket.connect.side_effect = _advance_clock(self.clock, 1.0)
 
         def recv_expiring_budget(_size: int) -> bytes:
             self.clock.advance(1.5)

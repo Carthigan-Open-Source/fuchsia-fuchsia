@@ -4,6 +4,7 @@
 
 import asyncio
 import unittest
+from collections.abc import Sequence
 from unittest.mock import AsyncMock, patch
 
 from daemon.daemon import Daemon
@@ -28,6 +29,7 @@ from zxdb_dap import (
     ZxdbThreadsResponse,
     ZxdbThreadsResponseBody,
     ZxdbTracepointInfo,
+    ZxdbTracepointSpec,
 )
 
 
@@ -44,6 +46,15 @@ class TestTracepointHandler(DaemonTestCase):
             command="zxdb.SetTracepoints",
             body=ZxdbSetTracepointsResponseBody(tracepoints=tracepoints),
         )
+
+    def _set_tracepoints_side_effect(
+        self, specs: Sequence[ZxdbTracepointSpec]
+    ) -> ZxdbSetTracepointsResponse:
+        tracepoints: list[ZxdbTracepointInfo] = []
+        for s in specs:
+            assert s.id is not None
+            tracepoints.append(ZxdbTracepointInfo(id=s.id, verified=True))
+        return self._make_set_tracepoints_resp(tracepoints)
 
     async def test_tracepoint_list_empty(self) -> None:
         daemon = Daemon(port=15678)
@@ -528,10 +539,8 @@ class TestTracepointHandler(DaemonTestCase):
 
     def _mock_watch_dap(self, data_ids: list[str]) -> AsyncMock:
         mock_dap = AsyncMock()
-        mock_dap.zxdb_set_tracepoints.side_effect = lambda specs: (
-            self._make_set_tracepoints_resp(
-                [ZxdbTracepointInfo(id=s.id, verified=True) for s in specs]
-            )
+        mock_dap.zxdb_set_tracepoints.side_effect = (
+            self._set_tracepoints_side_effect
         )
         mock_dap.data_breakpoint_info.side_effect = [
             DataBreakpointInfoResponse(
@@ -589,10 +598,8 @@ class TestTracepointHandler(DaemonTestCase):
         daemon = Daemon(port=15678)
         daemon.zxdb_writer = AsyncMock()
         mock_dap = AsyncMock()
-        mock_dap.zxdb_set_tracepoints.side_effect = lambda specs: (
-            self._make_set_tracepoints_resp(
-                [ZxdbTracepointInfo(id=s.id, verified=True) for s in specs]
-            )
+        mock_dap.zxdb_set_tracepoints.side_effect = (
+            self._set_tracepoints_side_effect
         )
         daemon.dap_client = mock_dap
         daemon.tracepoints[1] = TracepointInfo(

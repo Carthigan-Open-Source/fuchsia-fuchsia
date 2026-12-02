@@ -142,6 +142,8 @@ class Stats(object):
         self.sample_size = len(values)
         mean, stddev = MeanAndStddev(values)
         self._mean = mean
+        self._offset: float | None
+        self.interval: tuple[float, float] | None
         if stddev is None:
             self._offset = None
             self.interval = None
@@ -580,6 +582,7 @@ def Main(
     )
     subparser.add_argument("results_dir", nargs="+")
     subparser.set_defaults(
+        # pyrefly: ignore[implicit-any-lambda]
         func=lambda args: ComparePerf(
             args.results_dir,
             out_fh,
@@ -631,6 +634,7 @@ def Main(
         required=True,
         help="Destination directory for writing the multi-boot dataset",
     )
+    # pyrefly: ignore[implicit-any-lambda]
     subparser.set_defaults(func=lambda args: RunLocal(args, out_fh, run_cmd))
 
     local_workflow.register_subparsers(subparsers, out_fh)

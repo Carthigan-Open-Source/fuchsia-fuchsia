@@ -787,16 +787,12 @@ class MainTest(unittest.TestCase):
         )
 
         observed_stacks: list[str | None] = []
-        mock_start.side_effect = (
-            lambda *_args, **_kwargs: observed_stacks.append(
-                os.environ.get("FUCHSIA_METRICS_CALL_STACK")
-            )
-        )
-        mock_finish.side_effect = (
-            lambda *_args, **_kwargs: observed_stacks.append(
-                os.environ.get("FUCHSIA_METRICS_CALL_STACK")
-            )
-        )
+
+        def _record_stack(*_args: object, **_kwargs: object) -> None:
+            observed_stacks.append(os.environ.get("FUCHSIA_METRICS_CALL_STACK"))
+
+        mock_start.side_effect = _record_stack
+        mock_finish.side_effect = _record_stack
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()

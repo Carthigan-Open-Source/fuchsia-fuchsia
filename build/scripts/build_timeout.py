@@ -469,7 +469,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if result.timed_out or result.interrupted_signal is not None:
         exclude_set = set(args.exclude_process_from_summary)
         filter_fn = (
-            (lambda n: n.comm not in exclude_set) if exclude_set else None
+            # pyrefly: ignore[implicit-any-lambda]
+            (lambda n: n.comm not in exclude_set)
+            if exclude_set
+            else None
         )
         present_timeout_diagnostics(
             args.log_dir,

@@ -97,7 +97,11 @@ class TestBreakpointCommands(CLITestCase):
     @patch("os.path.isfile")
     @patch.dict("os.environ", {"FUCHSIA_DIR": "/workspace/fuchsia"})
     def test_resolve_path_fuchsia_dir(self, mock_isfile: Mock) -> None:
-        mock_isfile.side_effect = lambda p: p == "/workspace/fuchsia/src/foo.rs"
+        mock_isfile.side_effect = (
+            # pyrefly: ignore[implicit-any-lambda]
+            lambda p: p
+            == "/workspace/fuchsia/src/foo.rs"
+        )
         res = resolve_path("src/foo.rs")
         self.assertEqual(res, "/workspace/fuchsia/src/foo.rs")
 

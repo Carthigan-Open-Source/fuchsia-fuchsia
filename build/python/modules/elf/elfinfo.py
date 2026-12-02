@@ -234,12 +234,15 @@ def gen_elf():
         def make_accessor(type: Any, decoder: struct.Struct):
             return elf_accessor(
                 size=decoder.size,
+                # pyrefly: ignore[implicit-any-lambda]
                 read=lambda buffer, offset=0: type._make(
                     decoder.unpack_from(buffer, offset)
                 ),
+                # pyrefly: ignore[implicit-any-lambda]
                 write=lambda buffer, offset, x: decoder.pack_into(
                     buffer, offset, *x
                 ),
+                # pyrefly: ignore[implicit-any-lambda]
                 pack=lambda x: decoder.pack(*x),
             )
 

@@ -137,6 +137,7 @@ class Tracer:
         # Load the traces for each of the subbuild dirs in parallel
         with futures.ThreadPoolExecutor() as pool:
             subbuilds_traces: Iterable[list[JsonTrace]] = pool.map(
+                # pyrefly: ignore[implicit-any-lambda]
                 lambda subbuild_dir:
                 # Subbuilds don't need extra targets (as of this writing).
                 load_compressed_trace(

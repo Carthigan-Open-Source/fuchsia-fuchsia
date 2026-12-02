@@ -22,6 +22,7 @@ class AptTest(unittest.TestCase):
 
     @mock.patch.object(shutil, "which")
     def test_is_available_when_apt_exists(self, mock_which: mock.Mock) -> None:
+        # pyrefly: ignore[implicit-any-lambda]
         mock_which.side_effect = lambda cmd: f"/usr/bin/{cmd}"
         self.assertTrue(apt.is_available())
 
@@ -29,7 +30,10 @@ class AptTest(unittest.TestCase):
     def test_is_available_when_apt_missing(self, mock_which: mock.Mock) -> None:
         # Simulate 'apt-cache' being missing from the host
         mock_which.side_effect = (
-            lambda cmd: None if cmd == "apt-cache" else f"/usr/bin/{cmd}"
+            # pyrefly: ignore[implicit-any-lambda]
+            lambda cmd: None
+            if cmd == "apt-cache"
+            else f"/usr/bin/{cmd}"
         )
         self.assertFalse(apt.is_available())
 

@@ -281,8 +281,10 @@ class TestStackTraceHandler(DaemonTestCase):
         mock_dap_client._send_request = AsyncMock(
             return_value={"invalid": "response_structure"}
         )
+
         # Real zxdb_stack_trace calls _send_request and model_validate
         mock_dap_client.zxdb_stack_trace = (
+            # pyrefly: ignore[implicit-any-lambda]
             lambda args: ZxdbDapClient.zxdb_stack_trace(mock_dap_client, args)
         )
 

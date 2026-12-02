@@ -419,8 +419,8 @@ class Command(BaseCommand):
         for attr in ("target", "file_flag", "line_flag"):
             if hasattr(args, attr):
                 delattr(args, attr)
-        args.file = None
-        args.line = None
+        args.file: str | None = None
+        args.line: int | None = None
 
         if (
             (args.delete or args.enabled is not None)

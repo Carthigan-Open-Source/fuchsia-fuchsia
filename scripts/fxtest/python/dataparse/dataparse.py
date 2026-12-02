@@ -84,7 +84,11 @@ def dataparse(cls: T) -> T:
     class_fields = dataclasses.fields(cls)
 
     if not hasattr(cls, "dataparse_renames"):
-        setattr(cls, "dataparse_renames", classmethod(lambda self: dict()))
+
+        def _default_renames(_cls: type[T]) -> dict[str, str]:
+            return {}
+
+        setattr(cls, "dataparse_renames", classmethod(_default_renames))
     renames: dict[str, str] = getattr(cls, "dataparse_renames")()
 
     def to_dict(self: T) -> dict[str, typing.Any]:

@@ -103,9 +103,13 @@ class TestSearchLocations(PreserveEnvAndCaptureOutputTestCase):
         mock_pool: mock.MagicMock,
     ) -> None:
         mock_check_output.return_value = b"fake-build-id-123\n"
-        mock_run.side_effect = lambda *args, **kwargs: mock.MagicMock(
-            spec=subprocess.CompletedProcess, returncode=0
-        )
+
+        def _fake_run(*_args: object, **_kwargs: object) -> mock.MagicMock:
+            return mock.MagicMock(
+                spec=subprocess.CompletedProcess, returncode=0
+            )
+
+        mock_run.side_effect = _fake_run
         mock_pool.return_value.__enter__.return_value.map.return_value = [
             "/fake/path/1",
             "/fake/path/2",
@@ -227,95 +231,94 @@ class TestTestsFileMatcher(unittest.TestCase):
             self.assertEqual(matches[0].matched_name, "my-component")
 
 
-TEST_PACKAGE = (
-    lambda x: f"""
+def TEST_PACKAGE(x: str) -> str:
+    return f"""
 fuchsia_test_package("{x}") {{
 
 }}
 """
-)
 
-TEST_PACKAGE_CUSTOM_NAME = (
-    lambda name, x: f"""
+
+def TEST_PACKAGE_CUSTOM_NAME(name: str, x: str) -> str:
+    return f"""
 {name}("{x}") {{
 
 }}
 """
-)
 
-TEST_COMPONENT = (
-    lambda x: f"""
+
+def TEST_COMPONENT(x: str) -> str:
+    return f"""
 fuchsia_test_component("{x}") {{
 
 }}
 """
-)
 
-TEST_COMPONENT_WITH_COMPONENT_NAME = (
-    lambda x, name: f"""
+
+def TEST_COMPONENT_WITH_COMPONENT_NAME(x: str, name: str) -> str:
+    return f"""
 fuchsia_test_component("{x}") {{
     component_name = "{name}"
 }}
 """
-)
 
-TEST_PACKAGE_WITH_PACKAGE_NAME = (
-    lambda x, name: f"""
+
+def TEST_PACKAGE_WITH_PACKAGE_NAME(x: str, name: str) -> str:
+    return f"""
 fuchsia_test_package("{x}") {{
     package_name = "{name}"
 }}
 """
-)
 
-TEST_PACKAGE_WITH_COMPONENT_NAME = (
-    lambda x, name: f"""
+
+def TEST_PACKAGE_WITH_COMPONENT_NAME(x: str, name: str) -> str:
+    return f"""
 fuchsia_test_package("{x}") {{
     component_name = "{name}"
 }}
 """
-)
 
-TEST_PACKAGE_WITH_TEST_COMPONENTS = (
-    lambda x, components: f"""
+
+def TEST_PACKAGE_WITH_TEST_COMPONENTS(x: str, components: list[str]) -> str:
+    return f"""
 fuchsia_test_package("{x}") {{
     test_components = [
         {",".join([f'"{name}"' for name in components])}
     ]
 }}
 """
-)
 
-PYTHON_HOST_TEST = (
-    lambda name: f"""
+
+def PYTHON_HOST_TEST(name: str) -> str:
+    return f"""
 python_host_test("{name}") {{
 
 }}
 """
-)
 
-HOST_TEST = (
-    lambda name: f"""
+
+def HOST_TEST(name: str) -> str:
+    return f"""
 host_test("{name}") {{
 
 }}
 """
-)
 
-PYTHON_MOBLY_TEST = (
-    lambda name: f"""
+
+def PYTHON_MOBLY_TEST(name: str) -> str:
+    return f"""
 python_mobly_test("{name}") {{
 
 }}
 """
-)
 
-PYTHON_PERF_TEST = (
-    lambda name: f"""
+
+def PYTHON_PERF_TEST(name: str) -> str:
+    return f"""
 python_perf_test("{name}") {{
 
 }}
 """
-)
 
 
 class TestBuildFileMatcher(unittest.TestCase):
