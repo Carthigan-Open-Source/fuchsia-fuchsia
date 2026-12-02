@@ -161,6 +161,7 @@ config_categories = [
     name = "string"
     set = [
       "LIBC_CONF_FIND_FIRST_CHARACTER_IMPL=element",
+      "LIBC_CONF_STRCMP_IMPL=element",
       "LIBC_CONF_STRING_LENGTH_IMPL=element",
       "LIBC_CONF_MEMCPY_X86_USE_NTA_STORES",
     ]
