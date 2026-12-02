@@ -2019,18 +2019,20 @@ impl DynamicFileSource for StatusFile {
 
         // Snapshot everything needed from the task state up front so `task.read()` is acquired
         // only once and nothing is formatted while holding it.
-        let (sigblk, sigpnd, no_new_privs, state_code, tracer_tg) = {
+        let (sigblk, sigpnd, no_new_privs, state_code, tracer_task) = {
             let task_state = task.read();
             (
                 task_state.signal_mask().0,
                 task_state.task_specific_pending_signals().0,
                 task_state.no_new_privs() as u8,
                 task_state.unrefined_state_code(),
-                task_state.ptrace.as_ref().and_then(|p| p.core_state.thread_group.upgrade()),
+                task_state.ptrace.as_ref().and_then(|p| p.core_state.task.upgrade()),
             )
         };
-        // The tracer's `Arc<ThreadGroup>` is dropped here, outside of the task lock.
-        let tracer_pid = tracer_tg.map_or(0, |tg| tg.leader.id);
+        // The tracer's `Arc<Task>` is dropped here, outside of the task lock. A tracer task can
+        // exit before it detaches this task, and is then no longer reported.
+        let tracer_pid =
+            tracer_task.filter(|tracer| tracer.is_running()).map_or(0, |tracer| tracer.get_tid());
         let state_code = task.refine_state_code(state_code);
 
         let thread_group = task.thread_group();

@@ -2855,6 +2855,55 @@ TEST(PtraceTest, WaitidReportsPerThreadTraceeRealUid) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+// Expects /proc/<pid>/status to report `tracer_pid` as the TracerPid of `pid`.
+void ExpectTracerPid(pid_t pid, pid_t tracer_pid) {
+  std::string status;
+  ASSERT_TRUE(files::ReadFileToString(fxl::StringPrintf("/proc/%d/status", pid), &status));
+  EXPECT_NE(status.find(fxl::StringPrintf("\nTracerPid:\t%d\n", tracer_pid)), std::string::npos)
+      << status;
+}
+
+TEST(PtraceTest, TracerPidIsTracerThreadId) {
+  test_helper::ScopedPipe exit_pipe;
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t child_pid = helper.RunInForkedProcess([&exit_pipe] {
+    exit_pipe.WriteSide().reset();
+    char c = 0;
+    ASSERT_THAT(HANDLE_EINTR(read(exit_pipe.ReadSide().get(), &c, 1)), SyscallSucceedsWithValue(0));
+  });
+  exit_pipe.ReadSide().reset();
+
+  ASSERT_NO_FATAL_FAILURE(ExpectTracerPid(child_pid, 0));
+
+  // Attach from a thread other than the main thread, so that the tracer's TID differs from its PID.
+  std::thread tracer([child_pid] {
+    pid_t tracer_tid = static_cast<pid_t>(SAFE_SYSCALL(syscall(SYS_gettid)));
+    ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, nullptr, nullptr), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(ExpectTracerPid(child_pid, tracer_tid));
+
+    // Detach the tracee before this thread exits, rather than relying on the exit to detach it.
+    ASSERT_THAT(ptrace(PTRACE_INTERRUPT, child_pid, nullptr, nullptr), SyscallSucceeds());
+    int status = 0;
+    ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+    ASSERT_TRUE(WIFSTOPPED(status)) << "status " << status;
+    ASSERT_EQ(status >> 8, SIGTRAP | (PTRACE_EVENT_STOP << 8)) << "status " << status;
+    ASSERT_THAT(ptrace(PTRACE_DETACH, child_pid, nullptr, nullptr), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(ExpectTracerPid(child_pid, 0));
+  });
+  tracer.join();
+  // If the tracer thread failed before detaching, the tracee may still be stopped. Let
+  // `KillChildrenOnDestroy()` kill it instead of waiting for it to exit.
+  if (HasFatalFailure()) {
+    return;
+  }
+
+  exit_pipe.WriteSide().reset();
+  EXPECT_TRUE(helper.WaitForChild(child_pid).determined_result);
+}
+
 TEST(PtraceTest, CommandsOnUntracedTask) {
   test_helper::ScopedPipe exit_pipe;
 
