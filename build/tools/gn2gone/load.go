@@ -41,9 +41,8 @@ type Stats struct {
 // It skips the same directories as bazel2gn's sentinel discovery
 // (bazel2gn.SkipDiscovery) and doesn't follow symlinks.
 //
-// That includes prebuilt/. GN does load a few BUILD.gn files there (e.g.
-// //prebuilt/third_party/protobuf-py3), but they come from CIPD packages,
-// and none references a synced target. The only references to sentinel
+// That includes prebuilt/. Any BUILD.gn files under prebuilt/ come from CIPD
+// packages, and none references a synced target. The only references to sentinel
 // directories under prebuilt/ are in the Go toolchain's copy of Fuchsia
 // BUILD.gn files, which GN never loads; scanning them only added false
 // blockers.

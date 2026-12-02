@@ -320,7 +320,7 @@
             "paths": [
                 "prebuilt/third_party/protobuf-py3-wheel"
             ],
-            "description": "The infra/python/wheel/protobuf-py3 CIPD package installs to a single \nPython wheel file, a zip archive which is extracted by a Jiri hook into \nprebuilt/third_party/protobuf-py3, which has all licensing information."
+            "description": "The infra/python/wheels/protobuf-py3 CIPD package installs a single \nPython wheel file (a binary zip archive) consumed directly via Python zipimport \n(BSD-3-Clause; license tracked in //third_party/protobuf/src/LICENSE)."
         },
         {
             "paths": [

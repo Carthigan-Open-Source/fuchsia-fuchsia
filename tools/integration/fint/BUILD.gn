@@ -4,6 +4,7 @@
 
 import("//build/bazel/bazel_host_tool.gni")
 import("//build/go/golden_go_proto.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/python/golden_python_proto.gni")
 import("//build/python/python_library.gni")
 import("//build/testing/python_build_time_tests.gni")
@@ -57,7 +58,12 @@ if (is_host) {
 
   python_build_time_tests("fint_build_test") {
     tests = [ "fint_build_test.py" ]
-    deps = [ ":fint_build_lib" ]
+    deps = [
+      ":fint_build_lib",
+      "//build/prebuilt/third_party/protobuf-py3:protobuf-py3-wheel",
+    ]
+    python_wheel_dirs =
+        [ "${cipd_prebuilt_root}/prebuilt/third_party/protobuf-py3-wheel" ]
   }
 
   bazel_host_tool("fint") {

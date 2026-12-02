@@ -23,7 +23,6 @@ declare fx
 
 declare -ra _PLATFORM_HOOKS=(
   "scripts/devshell/lib/add_symlink_to_bin.sh"
-  "tools/build/scripts/extract_protobuf_py3_wheel.sh"
 )
 
 _create_stub_platform_hooks() {
@@ -166,9 +165,8 @@ EOF
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/git_calls.txt" "git update-ref JIRI_HEAD HEAD"
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/hook_calls.txt" "scripts/devshell/lib/add_symlink_to_bin.sh"
 
-  # Hook failure: exits with the hook's status, stops running subsequent hooks,
-  # reports its output, and does not record the new manifest state so the next
-  # invocation retries.
+  # Hook failure: exits with the hook's status, reports its output, and does
+  # not record the new manifest state so the next invocation retries.
   rm -f "${BT_TEMP_DIR}/hook_calls.txt"
   out="${BT_TEMP_DIR}/sync_hook_fail.out"
   local rc=0
@@ -178,7 +176,6 @@ EOF
   BT_EXPECT_EQ "${rc}" 42
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "Hook scripts/devshell/lib/add_symlink_to_bin.sh failed (exit code 42):"
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "simulated failure in scripts/devshell/lib/add_symlink_to_bin.sh"
-  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/hook_calls.txt" "extract_protobuf_py3_wheel.sh"
   BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" "manifests_tree_3"
 
   # Next invocation without hook failure retries and records the new state.

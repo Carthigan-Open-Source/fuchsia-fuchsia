@@ -29,6 +29,10 @@ import("//build/python/python_validator.gni")
 #   deps, data_deps: Usual GN meaning. python_library() targets in `deps`
 #      will have their transitive sources tracked automatically.
 #
+#   python_wheel_dirs: Optional list of directories, each containing a single
+#      pure-Python `.whl` archive (for example from `cipd_prebuilt()`), to add
+#      to `PYTHONPATH` via Python `zipimport` and record in the action depfile.
+#
 #   enable_mypy: Set to False to disable MyPy type checking on the tests.
 #      Default: true
 #
@@ -38,6 +42,8 @@ template("python_build_time_tests") {
 
   _enable_mypy = !defined(invoker.enable_mypy) || invoker.enable_mypy
   _has_deps = defined(invoker.deps) && invoker.deps != []
+  _has_wheel_dirs =
+      defined(invoker.python_wheel_dirs) && invoker.python_wheel_dirs != []
   _need_library_infos = _has_deps || _enable_mypy
 
   if (_need_library_infos) {
@@ -101,16 +107,30 @@ template("python_build_time_tests") {
       data_deps = invoker.data_deps
     }
 
-    if (_has_deps) {
-      inputs += [ _library_infos_json ]
-      deps += [ ":${_library_infos_target}" ]
+    if (_has_deps || _has_wheel_dirs) {
       depfile = "${target_out_dir}/${target_name}.d"
       args += [
-        "--library-infos",
-        rebase_path(_library_infos_json, root_build_dir),
         "--depfile",
         rebase_path(depfile, root_build_dir),
       ]
+    }
+
+    if (_has_deps) {
+      inputs += [ _library_infos_json ]
+      deps += [ ":${_library_infos_target}" ]
+      args += [
+        "--library-infos",
+        rebase_path(_library_infos_json, root_build_dir),
+      ]
+    }
+
+    if (_has_wheel_dirs) {
+      foreach(_wheel_dir, invoker.python_wheel_dirs) {
+        args += [
+          "--wheel-dir",
+          rebase_path(_wheel_dir, root_build_dir),
+        ]
+      }
     }
 
     if (_enable_mypy) {

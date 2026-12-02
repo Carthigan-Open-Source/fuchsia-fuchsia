@@ -35,8 +35,9 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/integration/fint:__pkg__"],
     deps = [
-        # GN uses the extracted //prebuilt/third_party/protobuf-py3 wheel, while
-        # Bazel uses the in-tree @com_google_protobuf//:protobuf_python runtime.
-        "@com_google_protobuf//:protobuf_python",  # @bazel2gn:path_overwrite://prebuilt/third_party/protobuf-py3
+        # GN uses the prebuilt protobuf wheel (loaded via zipimport in
+        # fint_build_test) to avoid compiling unused C++ protobuf sources,
+        # while Bazel uses @com_google_protobuf//:protobuf_python.
+        "@com_google_protobuf//:protobuf_python",  # @bazel2gn:path_overwrite://build/prebuilt/third_party/protobuf-py3:protobuf-py3-wheel
     ],
 )

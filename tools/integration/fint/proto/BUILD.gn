@@ -41,7 +41,7 @@ if (is_host) {
       ":*",
       "//tools/integration/fint:*",
     ]
-    deps = [ "//prebuilt/third_party/protobuf-py3" ]
+    deps = [ "//build/prebuilt/third_party/protobuf-py3:protobuf-py3-wheel" ]
     enable_mypy = false
   }
 }

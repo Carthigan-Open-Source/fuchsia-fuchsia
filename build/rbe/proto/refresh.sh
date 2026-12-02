@@ -12,7 +12,7 @@ project_root="$(readlink -f "$script_dir"/../../..)"
 # relative to $project_root:
 readonly PROTOBUF_SRC=third_party/protobuf/src/src
 # This is where the prebuilt protobuf python wheel is installed.
-readonly PROTOBUF_WHEEL=prebuilt/third_party/protobuf-py3
+readonly PROTOBUF_WHEEL_DIR=prebuilt/third_party/protobuf-py3-wheel
 
 function usage() {
   cat <<EOF
@@ -108,10 +108,18 @@ tmpdir="$(mktemp -d -t rbe_proto_refresh.XXXX)"
 # can assume the same root-relative paths.
 cd "$project_root"
 
-# The protobuf python wheel should be in prebuilt already.
-readonly any_protobuf_wheel_file=google/protobuf/descriptor_pb2.py
-[[ -f "$PROTOBUF_WHEEL/$any_protobuf_wheel_file" ]] || {
-  echo "Expected a $any_protobuf_wheel_file from prebuilt, but is missing."
+# The protobuf python wheel should be in prebuilt already, or fetched on demand.
+shopt -s nullglob
+protobuf_wheels=("$PROTOBUF_WHEEL_DIR"/protobuf-*.whl)
+shopt -u nullglob
+if [[ "${#protobuf_wheels[@]}" -eq 0 && -x "$project_root/.jiri_root/bin/jiri" ]]; then
+  "$project_root/.jiri_root/bin/jiri" fetch-package "$PROTOBUF_WHEEL_DIR" >&2 || exit $?
+  shopt -s nullglob
+  protobuf_wheels=("$PROTOBUF_WHEEL_DIR"/protobuf-*.whl)
+  shopt -u nullglob
+fi
+[[ "${#protobuf_wheels[@]}" -eq 1 ]] || {
+  echo "Expected a single protobuf-*.whl in $PROTOBUF_WHEEL_DIR, found ${#protobuf_wheels[@]}."
   exit 1
 }
 

@@ -31,10 +31,26 @@ EOF
   exit 1
 }
 
-readonly PROTOBUF_WHEEL="prebuilt/third_party/protobuf-py3"
+readonly PROTOBUF_WHEEL_DIR="prebuilt/third_party/protobuf-py3-wheel"
+shopt -s nullglob
+protobuf_wheels=("$project_root/$PROTOBUF_WHEEL_DIR"/protobuf-*.whl)
+shopt -u nullglob
+if [[ "${#protobuf_wheels[@]}" -eq 0 && -x "$project_root/.jiri_root/bin/jiri" ]]; then
+  (cd "$project_root" && "$project_root/.jiri_root/bin/jiri" fetch-package "$PROTOBUF_WHEEL_DIR" >&2) || exit $?
+  shopt -s nullglob
+  protobuf_wheels=("$project_root/$PROTOBUF_WHEEL_DIR"/protobuf-*.whl)
+  shopt -u nullglob
+fi
+if [[ "${#protobuf_wheels[@]}" -ne 1 ]]; then
+  cat >&2 <<EOF
+Expected a single protobuf-*.whl in $project_root/$PROTOBUF_WHEEL_DIR, found ${#protobuf_wheels[@]}.
+EOF
+  exit 1
+fi
+readonly PROTOBUF_WHEEL="${protobuf_wheels[0]}"
 
 env \
-  PYTHONPATH="$project_root":"$script_dir_abs":"$script_dir_abs"/proto:"$project_root/$PROTOBUF_WHEEL" \
+  PYTHONPATH="$project_root":"$script_dir_abs":"$script_dir_abs"/proto:"$PROTOBUF_WHEEL" \
   "$python" \
   -S \
   "$script_dir"/"$stem".py \

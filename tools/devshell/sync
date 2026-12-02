@@ -246,7 +246,6 @@ fi
 # LINT.IfChange(platform_hooks)
 declare -ra platform_hooks=(
   "scripts/devshell/lib/add_symlink_to_bin.sh"
-  "tools/build/scripts/extract_protobuf_py3_wheel.sh"
 )
 # LINT.ThenChange(//manifests/platform:platform_hooks)
 for hook in "${platform_hooks[@]}"; do

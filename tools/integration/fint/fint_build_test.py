@@ -5,29 +5,14 @@
 
 """Unit tests for fint_build.py."""
 
-import pathlib
-import sys
-
-# Find the fuchsia root containing prebuilt/third_party/protobuf-py3.
-# This search is necessary because in hermetic test sandboxes (like fx_build_test),
-# the directory structure is flattened to 3 levels deep instead of the usual 4,
-# so a fixed relative path lookup (parent.parent.parent.parent) would fail.
-fint_dir = pathlib.Path(__file__).resolve().parent
-fuchsia_root = fint_dir
-for _ in range(5):
-    if (fuchsia_root / "prebuilt" / "third_party" / "protobuf-py3").exists():
-        break
-    fuchsia_root = fuchsia_root.parent
-
-protobuf_wheel = fuchsia_root / "prebuilt" / "third_party" / "protobuf-py3"
-if protobuf_wheel.exists() and str(protobuf_wheel) not in sys.path:
-    sys.path.insert(0, str(protobuf_wheel))
-
 import contextlib
+import importlib
 import io
 import json
 import os
+import pathlib
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -36,9 +21,15 @@ from unittest import mock
 from unittest.mock import MagicMock
 
 from build.scripts import signal_utils
-from google.protobuf import json_format, text_format
 from tools.integration.fint import fint_build
-from tools.integration.fint.proto import (
+
+# Ensure google.protobuf is importable before importing protobuf modules below.
+# Importing fint_build above already handles standalone zipimport bootstrapping
+# when not invoked via python_build_time_tests.
+importlib.import_module("google.protobuf")
+
+from google.protobuf import json_format, text_format  # noqa: E402
+from tools.integration.fint.proto import (  # noqa: E402
     build_artifacts_pb2,
     context_pb2,
     static_pb2,
@@ -2560,6 +2551,82 @@ class BuildDirResolutionTest(unittest.TestCase):
 
             ret = fint_build.ingest_build_metadata(context_path, metadata_path)
             self.assertEqual(ret, 1)
+
+
+class ProtobufWheelDiscoveryTest(unittest.TestCase):
+    """Tests discovery of the prebuilt protobuf wheel archive."""
+
+    def test_find_protobuf_wheel_single(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            wheel_dir = pathlib.Path(tmp_dir)
+            wheel = wheel_dir / "protobuf-7.35.1-py3-none-any.whl"
+            wheel.touch()
+            self.assertEqual(fint_build._find_protobuf_wheel(wheel_dir), wheel)
+
+    def test_find_protobuf_wheel_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            wheel_dir = pathlib.Path(tmp_dir)
+            self.assertIsNone(fint_build._find_protobuf_wheel(wheel_dir))
+
+    def test_find_protobuf_wheel_multiple_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            wheel_dir = pathlib.Path(tmp_dir)
+            (wheel_dir / "protobuf-6.33.0-py3-none-any.whl").touch()
+            (wheel_dir / "protobuf-7.35.1-py3-none-any.whl").touch()
+            with self.assertRaises(RuntimeError):
+                fint_build._find_protobuf_wheel(wheel_dir)
+
+    @mock.patch.object(fint_build, "subprocess", autospec=True, spec_set=True)
+    def test_ensure_protobuf_wheel_existing_skips_fetch(
+        self, mock_subprocess: mock.Mock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            wheel_dir = root / fint_build.PREBUILT_PROTOBUF_WHEEL_DIR
+            wheel_dir.mkdir(parents=True)
+            wheel = wheel_dir / "protobuf-7.35.1-py3-none-any.whl"
+            wheel.touch()
+            self.assertEqual(fint_build._ensure_protobuf_wheel(root), wheel)
+            mock_subprocess.run.assert_not_called()
+
+    @mock.patch.object(fint_build, "subprocess", autospec=True, spec_set=True)
+    def test_ensure_protobuf_wheel_fetches_on_demand(
+        self, mock_subprocess: mock.Mock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            jiri_bin = root / ".jiri_root" / "bin" / "jiri"
+            jiri_bin.parent.mkdir(parents=True)
+            jiri_bin.touch()
+            jiri_bin.chmod(0o755)
+            wheel_dir = root / fint_build.PREBUILT_PROTOBUF_WHEEL_DIR
+            wheel = wheel_dir / "protobuf-7.35.1-py3-none-any.whl"
+
+            def fake_run(
+                cmd: list[str], **_kwargs: Any
+            ) -> subprocess.CompletedProcess[bytes]:
+                wheel_dir.mkdir(parents=True, exist_ok=True)
+                wheel.touch()
+                return subprocess.CompletedProcess(cmd, 0)
+
+            mock_subprocess.run.side_effect = fake_run
+            self.assertEqual(fint_build._ensure_protobuf_wheel(root), wheel)
+            mock_subprocess.run.assert_called_once_with(
+                [
+                    str(jiri_bin),
+                    "fetch-package",
+                    str(fint_build.PREBUILT_PROTOBUF_WHEEL_DIR),
+                ],
+                cwd=root,
+                stdout=sys.stderr,
+                check=True,
+            )
+
+    def test_ensure_protobuf_wheel_missing_without_jiri_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            with self.assertRaises(FileNotFoundError):
+                fint_build._ensure_protobuf_wheel(root)
 
 
 if __name__ == "__main__":

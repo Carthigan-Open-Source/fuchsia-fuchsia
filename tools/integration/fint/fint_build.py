@@ -5,41 +5,17 @@
 
 """Python implementation of 'fint build' as a command wrapper."""
 
-import pathlib
-import shlex
-import sys
-
-# Find the fuchsia root containing prebuilt/third_party/protobuf-py3.
-# This search is necessary because in hermetic test sandboxes (like fx_build_test),
-# the directory structure is flattened to 3 levels deep instead of the usual 4,
-# so a fixed relative path lookup (parent.parent.parent.parent) would fail.
-PREBUILT_PROTOBUF_DIR = pathlib.Path("prebuilt/third_party/protobuf-py3")
-
-fint_dir = pathlib.Path(__file__).resolve().parent
-fuchsia_root = fint_dir
-found_root = False
-for _ in range(5):
-    if (fuchsia_root / PREBUILT_PROTOBUF_DIR).exists():
-        found_root = True
-        break
-    fuchsia_root = fuchsia_root.parent
-
-if not found_root:
-    raise FileNotFoundError(
-        f"Could not find valid Fuchsia root containing {PREBUILT_PROTOBUF_DIR}"
-    )
-
-protobuf_wheel = fuchsia_root / PREBUILT_PROTOBUF_DIR
-if protobuf_wheel.exists() and str(protobuf_wheel) not in sys.path:
-    sys.path.insert(0, str(protobuf_wheel))
-
 import argparse
 import functools
+import importlib
 import json
 import os
+import pathlib
 import platform
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Generator, Iterable
@@ -48,8 +24,80 @@ from dataclasses import dataclass, field
 from typing import Any, Self, TextIO
 
 from build.scripts import build_timeout, signal_utils
-from google.protobuf import json_format, text_format
-from tools.integration.fint.proto import (
+
+# Find the fuchsia root containing prebuilt/third_party/protobuf-py3-wheel.
+# The parent walk is necessary because in hermetic test sandboxes (like
+# fx_build_test), the directory structure can be flattened relative to the
+# normal //tools/integration/fint layout.
+PREBUILT_PROTOBUF_WHEEL_DIR = pathlib.Path(
+    "prebuilt/third_party/protobuf-py3-wheel"
+)
+
+
+def _find_fuchsia_root(start_dir: pathlib.Path) -> pathlib.Path:
+    if start_dir.parts[-3:] == ("tools", "integration", "fint"):
+        return start_dir.parent.parent.parent
+    candidate = start_dir
+    for _ in range(5):
+        if (
+            (candidate / PREBUILT_PROTOBUF_WHEEL_DIR).is_dir()
+            or (candidate / ".jiri_manifest").is_file()
+            or (candidate / ".fx-root").is_file()
+        ):
+            return candidate
+        candidate = candidate.parent
+    raise FileNotFoundError(
+        f"Could not find valid Fuchsia root containing {PREBUILT_PROTOBUF_WHEEL_DIR}"
+    )
+
+
+def _find_protobuf_wheel(wheel_dir: pathlib.Path) -> pathlib.Path | None:
+    wheels = sorted(wheel_dir.glob("protobuf-*.whl"))
+    if len(wheels) == 1:
+        return wheels[0]
+    if len(wheels) > 1:
+        raise RuntimeError(
+            f"Expected a single protobuf-*.whl in {wheel_dir}, found: {wheels}"
+        )
+    return None
+
+
+def _ensure_protobuf_wheel(root: pathlib.Path) -> pathlib.Path:
+    wheel_dir = root / PREBUILT_PROTOBUF_WHEEL_DIR
+    protobuf_wheel = _find_protobuf_wheel(wheel_dir)
+    if protobuf_wheel is None:
+        jiri_bin = root / ".jiri_root" / "bin" / "jiri"
+        if jiri_bin.is_file() and os.access(jiri_bin, os.X_OK):
+            subprocess.run(
+                [
+                    str(jiri_bin),
+                    "fetch-package",
+                    str(PREBUILT_PROTOBUF_WHEEL_DIR),
+                ],
+                cwd=root,
+                stdout=sys.stderr,
+                check=True,
+            )
+            protobuf_wheel = _find_protobuf_wheel(wheel_dir)
+    if protobuf_wheel is None:
+        raise FileNotFoundError(
+            f"Could not find protobuf-*.whl under {wheel_dir}"
+        )
+    return protobuf_wheel
+
+
+fint_dir = pathlib.Path(__file__).resolve().parent
+fuchsia_root = _find_fuchsia_root(fint_dir)
+
+try:
+    importlib.import_module("google.protobuf")
+except ImportError:
+    protobuf_wheel = _ensure_protobuf_wheel(fuchsia_root)
+    if str(protobuf_wheel) not in sys.path:
+        sys.path.insert(0, str(protobuf_wheel))
+
+from google.protobuf import json_format, text_format  # noqa: E402
+from tools.integration.fint.proto import (  # noqa: E402
     build_artifacts_pb2,
     context_pb2,
     static_pb2,
