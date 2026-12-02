@@ -66,12 +66,12 @@
     },
     {
         "package": "fuchsia/infra/artifacts/linux-amd64",
-        "version": "git_revision:bbc413d93a51228144134ea0fe3af2d3313a13c3",
-        "instance_id": "G2Nv5d2NvqiKFY0yQFTqELXqQ51y2-KVs1I7ABYwi8wC"
+        "version": "git_revision:50f73eddb656ed70a991665d2971475b5e2c1b89",
+        "instance_id": "RGuqQQyLFh-mBtrbxUxgRjh9AXxP8cWo9X81XHLiwzQC"
     },
     {
         "package": "fuchsia/infra/artifacts/linux-arm64",
-        "version": "git_revision:bbc413d93a51228144134ea0fe3af2d3313a13c3",
+        "version": "git_revision:50f73eddb656ed70a991665d2971475b5e2c1b89",
         "instance_id": "R-s35ux_ZYpuJ5SHHwCjNrSCjRJpOoQElOp8yP1HXHkC"
     },
     {
@@ -86,12 +86,12 @@
     },
     {
         "package": "fuchsia/infra/lkg/linux-amd64",
-        "version": "git_revision:bbc413d93a51228144134ea0fe3af2d3313a13c3",
-        "instance_id": "1xl3w86hrCtr9QZUmoeOv8g2iJXIM4kHh787WT1bkbYC"
+        "version": "git_revision:50f73eddb656ed70a991665d2971475b5e2c1b89",
+        "instance_id": "y7vYrmwWFbRrSKrzyQn9lHBE2KWWbxDXnuwFn3igR7sC"
     },
     {
         "package": "fuchsia/infra/lkg/linux-arm64",
-        "version": "git_revision:bbc413d93a51228144134ea0fe3af2d3313a13c3",
+        "version": "git_revision:50f73eddb656ed70a991665d2971475b5e2c1b89",
         "instance_id": "2SGMITbPO49rbUq5pv4dCggqLR7oQl3UEqRTtUhR68MC"
     },
     {
