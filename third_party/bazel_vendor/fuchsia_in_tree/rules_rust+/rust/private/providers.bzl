@@ -18,6 +18,12 @@ CrateInfo = provider(
     doc = "A provider containing general Crate information.",
     fields = {
         "aliases": "Dict[Target, String]: Renamed and aliased crates",
+        "build_flags_default_rustc_env": "Dict[String, String]: Default toolchain environment variables supplied via `rustc_build_flags_target` when toolchain default env is disabled.",
+        "build_flags_default_rustc_flags_cfgs": "List[str]: --cfg specs contributed by `rustc_build_flags_target`'s default flags.",
+        "build_flags_default_rustc_flags_files": "List[File]: Default toolchain response files contributed by `rustc_build_flags_target`.",
+        "build_flags_rustc_env": "Dict[String, String]: Target-specific environment variables supplied via `rustc_build_flags_target` (overridden by target `rustc_env`).",
+        "build_flags_rustc_flags_cfgs": "List[str]: --cfg specs contributed by `rustc_build_flags_target`'s target flags.",
+        "build_flags_rustc_flags_files": "List[File]: Target-specific response files contributed by `rustc_build_flags_target`.",
         "cfgs": (
             "List[str]: The set of enabled cfgs for this crate. Note that this field is populated only " +
             "when @rules_rust//rust/settings:collect_cfgs is set."
@@ -28,7 +34,7 @@ CrateInfo = provider(
         "default_rustc_flags_cfgs": "List[str]: --cfg specs (without --cfg=) from default_rustc_flags_files, populated when @rules_rust//rust/settings:collect_cfgs is set.",
         "default_rustc_flags_files": "List[File]: Response files containing default toolchain flags to pass to rustc before lint_config.",
         "deps": "depset[DepVariantInfo]: This crate's direct (rust or cc) dependencies' providers.",
-        "disable_extra_rustc_flags": "bool: Whether toolchain extra flags and environment variables are disabled for this crate.",
+        "disable_extra_rustc_flags": "bool: Whether toolchain default flags and environment variables are disabled for this crate.",
         "edition": "str: The edition of this crate.",
         "extra_named_deps": "depset[AliasableDepInfo]: Extra named dependencies.",
         "is_test": "bool: If the crate is being compiled in a test context",
@@ -37,6 +43,7 @@ CrateInfo = provider(
                                         "usable for pipelined compilation.",
         "name": "str: The name of this crate.",
         "output": "File: The output File that will be produced, depends on crate type.",
+        "own_rustc_env": "Dict[String, String], optional: Expanded crate-owned `rustc_env` (excluding toolchain and `rustc_build_flags_target` env) for clean inheritance by `rust_test(crate = ...)`.",
         "owner": "Label: The label of the target that produced this CrateInfo",
         "proc_macro_deps": "depset[DepVariantInfo]: This crate's rust proc_macro dependencies' providers.",
         "root": "File: The source File entrypoint to this crate, eg. lib.rs",
@@ -53,6 +60,8 @@ CrateInfo = provider(
             "str: The type of this crate " +
             "(see [rustc --crate-type](https://doc.rust-lang.org/rustc/command-line-arguments.html#--crate-type-a-list-of-types-of-crates-for-the-compiler-to-emit))."
         ),
+        "user_default_rustc_flags_cfgs": "List[str]: --cfg specs contributed by user-authored `default_rustc_flags_files` (excluding `rustc_build_flags_target`).",
+        "user_rustc_flags_cfgs": "List[str]: --cfg specs contributed by user-authored `rustc_flags_files` (excluding `rustc_build_flags_target`).",
         "wrapped_crate_type": (
             "str, optional: The original crate type for targets generated using a previously defined " +
             "crate (typically tests using the `rust_test::crate` attribute)"
@@ -168,6 +177,8 @@ ClippyOutputDiagnosticsInfo = provider(
 ClippyInfo = provider(
     doc = "Provides information on a clippy run.",
     fields = {
+        "checks": "Optional[Depset[File]]: Clippy check output files (`clippy_checks` output group).",
+        "diagnostics": "Optional[Depset[File]]: Clippy JSON diagnostics files (`clippy_output` output group).",
         "output": "File with the clippy output.",
     },
 )
@@ -197,6 +208,8 @@ RustAnalyzerInfo = provider(
         "env": "Dict[String: String]: Environment variables, used for the `env!` macro",
         "proc_macro_dylib": "File: if this is a proc-macro target, the shared library output",
         "proc_macro_dylibs": "Depset[File]: transitive closure of proc-macro shared library files",
+        "source_srcs": "List[File]: Original workspace source files from the crate's `srcs` attribute.",
+        "target": "String: Target triple or target JSON path resolved in the crate's configuration.",
     },
 )
 

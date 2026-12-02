@@ -20,6 +20,7 @@ load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("@rules_cc//cc/common:cc_shared_library_info.bzl", "CcSharedLibraryInfo")
 load(
     ":providers.bzl",
+    "BUILD_FLAGS_FEATURE_NAME",
     "BuildFlagsInfo",
     "BuildFlagsListInfo",
 )
@@ -460,11 +461,11 @@ def _cc_response_file(target_name, action_kind, final_build_flags, testonly):
 #####    wrap_cc_macro_args_with_build_flags()
 #####
 
-# The name of a feature() that the C++ toolchain will use to add all flags
-# corresponding to the default build_flags() list. The feature will be disabled
-# explicitly by wrap_cc_macro_args_with_build_flags() to make 'without_build_flags'
-# work properly when it references a default build_flags() label.
-BUILD_FLAGS_FEATURE_NAME = "fuchsia_default_build_flags"
+# The BUILD_FLAGS_FEATURE_NAME feature (defined in providers.bzl) is used by the
+# C++ toolchain to add all flags corresponding to the default build_flags() list.
+# It is disabled explicitly by wrap_cc_macro_args_with_build_flags() to make
+# 'disable_build_flags' work properly when it references a default build_flags()
+# label.
 
 def wrap_cc_macro_args_with_build_flags(
         *,

@@ -128,7 +128,13 @@ def rust_clippy_action(ctx, clippy_executable, process_wrapper, crate_info, conf
         None
     """
     toolchain = find_toolchain(ctx)
-    cc_toolchain, feature_configuration = find_cc_toolchain(ctx)
+    extra_flags_feature = getattr(toolchain, "extra_rustc_flags_feature", "")
+    extra_disabled_features = (
+        [extra_flags_feature]
+        if extra_flags_feature and getattr(crate_info, "disable_extra_rustc_flags", False)
+        else []
+    )
+    cc_toolchain, feature_configuration = find_cc_toolchain(ctx, extra_disabled_features)
 
     dep_info, build_info, _ = collect_deps(
         deps = crate_info.deps.to_list(),
@@ -252,11 +258,50 @@ def _clippy_aspect_impl(target, ctx):
     # can be useful for rules which always want to inhibit clippy.
     if OutputGroupInfo in target:
         if hasattr(target[OutputGroupInfo], "clippy_checks"):
-            return []
+            clippy_checks = target[OutputGroupInfo].clippy_checks
+            capture_output = ctx.attr._capture_output[CaptureClippyOutputInfo].capture_output
+            return [
+                ClippyInfo(
+                    output = clippy_checks if capture_output else depset([]),
+                    checks = clippy_checks,
+                    diagnostics = getattr(target[OutputGroupInfo], "clippy_output", None),
+                ),
+            ]
+
+    # Ignore external targets and targets tagged with no_clippy/no_lint.
+    if target.label.workspace_root.startswith("external"):
+        return [ClippyInfo(output = depset([]), checks = None, diagnostics = None)]
+    ignore_tags = ["no_clippy", "no_lint", "nolint", "noclippy"]
+    for tag in ctx.rule.attr.tags:
+        if tag.replace("-", "_").lower() in ignore_tags:
+            return [ClippyInfo(output = depset([]), checks = None, diagnostics = None)]
+
+    # Forwarding wrappers (such as configuration transitions, _cdylib_with_hdrs,
+    # or _rustc_dylib_link_boundary) have no `srcs` attribute of their own;
+    # forward the inner target's clippy providers analyzed in the inner
+    # configuration instead of spawning a duplicate clippy action under the
+    # outer configuration.
+    if not hasattr(ctx.rule.attr, "srcs"):
+        for inner_attr in ("actual", "shared_library", "crate"):
+            inner = getattr(ctx.rule.attr, inner_attr, None)
+            # Only forward 1:1 transitions; multi-target 1:N splits are not unwrapped.
+            if type(inner) == "list":
+                inner = inner[0] if len(inner) == 1 else None
+            if inner and ClippyInfo in inner:
+                inner_ci = inner[ClippyInfo]
+                output_group_info = {}
+                if getattr(inner_ci, "checks", None) != None:
+                    output_group_info["clippy_checks"] = inner_ci.checks
+                if getattr(inner_ci, "diagnostics", None) != None:
+                    output_group_info["clippy_output"] = inner_ci.diagnostics
+                providers = [inner_ci]
+                if output_group_info:
+                    providers.append(OutputGroupInfo(**output_group_info))
+                return providers
 
     crate_info = get_clippy_ready_crate_info(target, ctx)
     if not crate_info:
-        return [ClippyInfo(output = depset([]))]
+        return [ClippyInfo(output = depset([]), checks = None, diagnostics = None)]
 
     toolchain = find_toolchain(ctx)
 
@@ -302,13 +347,19 @@ def _clippy_aspect_impl(target, ctx):
     )
 
     clippy_checks = [file for file in [clippy_out, clippy_success_marker] if file != None]
-    output_group_info = {"clippy_checks": depset(clippy_checks)}
-    if clippy_diagnostics:
-        output_group_info["clippy_output"] = depset([clippy_diagnostics])
+    clippy_checks_depset = depset(clippy_checks)
+    clippy_diagnostics_depset = depset([clippy_diagnostics]) if clippy_diagnostics else None
+    output_group_info = {"clippy_checks": clippy_checks_depset}
+    if clippy_diagnostics_depset != None:
+        output_group_info["clippy_output"] = clippy_diagnostics_depset
 
     return [
         OutputGroupInfo(**output_group_info),
-        ClippyInfo(output = depset([clippy_out])),
+        ClippyInfo(
+            output = depset([clippy_out]),
+            checks = clippy_checks_depset,
+            diagnostics = clippy_diagnostics_depset,
+        ),
     ]
 
 # Example: Run the clippy checker on all targets in the codebase.
@@ -316,6 +367,7 @@ def _clippy_aspect_impl(target, ctx):
 #               --output_groups=clippy_checks \
 #               //...
 rust_clippy_aspect = aspect(
+    attr_aspects = ["actual", "shared_library", "crate"],
     fragments = ["cpp"],
     attrs = {
         "_capture_output": attr.label(
@@ -369,6 +421,7 @@ rust_clippy_aspect = aspect(
     required_providers = [
         [rust_common.crate_info],
         [rust_common.test_crate_info],
+        [rust_common.crate_group_info],
     ],
     exec_groups = {
         "rust_clippy": exec_group(
@@ -427,6 +480,7 @@ rust_clippy = rule(
             providers = [
                 [rust_common.crate_info],
                 [rust_common.test_crate_info],
+                [rust_common.crate_group_info],
             ],
             aspects = [rust_clippy_aspect],
         ),
@@ -494,7 +548,7 @@ def _rust_clippy_test_impl(ctx):
 
 _rust_clippy_test_aspect = aspect(
     implementation = _rust_clippy_test_aspect_impl,
-    attr_aspects = ["deps", "proc_macro_deps", "crate"],
+    attr_aspects = ["deps", "proc_macro_deps", "crate", "actual", "shared_library"],
     requires = [rust_clippy_aspect],
     provides = [RustClippyTestInfo],
     doc = "Walks `deps`/`proc_macro_deps`/`crate` and rolls up the markers produced by `rust_clippy_aspect` into a transitive `RustClippyTestInfo`.",
@@ -508,6 +562,7 @@ rust_clippy_test = rule(
             providers = [
                 [rust_common.crate_info],
                 [rust_common.test_crate_info],
+                [rust_common.crate_group_info],
             ],
             aspects = [_rust_clippy_test_aspect],
             cfg = platform_transition,

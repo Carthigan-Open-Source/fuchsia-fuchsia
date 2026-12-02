@@ -58,6 +58,8 @@ def write_rust_analyzer_spec_file(ctx, attrs, owner, base_info):
         build_info_out_dirs = depset(transitive = [base_info.build_info_out_dirs]),
         proc_macro_dylib = base_info.proc_macro_dylib,
         build_info = base_info.build_info,
+        source_srcs = getattr(base_info, "source_srcs", []),
+        target = getattr(base_info, "target", None),
     )
 
     ctx.actions.write(
@@ -77,11 +79,18 @@ def write_rust_analyzer_spec_file(ctx, attrs, owner, base_info):
 def _accumulate_rust_analyzer_info(dep_infos_to_accumulate, label_index_to_accumulate, dep):
     if dep == None:
         return
+    if type(dep) == "list":
+        for d in dep:
+            _accumulate_rust_analyzer_info(dep_infos_to_accumulate, label_index_to_accumulate, d)
+        return
     if RustAnalyzerInfo in dep:
         label_index_to_accumulate[dep.label] = dep[RustAnalyzerInfo]
         dep_infos_to_accumulate.append(dep[RustAnalyzerInfo])
     if RustAnalyzerGroupInfo in dep:
-        for expanded_dep in dep[RustAnalyzerGroupInfo].deps:
+        group_deps = dep[RustAnalyzerGroupInfo].deps
+        if len(group_deps) == 1:
+            label_index_to_accumulate[dep.label] = group_deps[0]
+        for expanded_dep in group_deps:
             label_index_to_accumulate[expanded_dep.crate.owner] = expanded_dep
             dep_infos_to_accumulate.append(expanded_dep)
 
@@ -98,6 +107,59 @@ def _rust_analyzer_aspect_impl(target, ctx):
     if RustAnalyzerInfo in target or RustAnalyzerGroupInfo in target:
         return []
 
+    # Forwarding wrappers (such as configuration transitions, _cdylib_with_hdrs,
+    # or _rustc_dylib_link_boundary) have no `srcs` attribute of their own.
+    # Reuse the inner target's analyzed RustAnalyzerInfo (with its transitioned
+    # cfgs, env, deps, aliases, and proc-macro metadata) while re-emitting the
+    # crate spec under the outer wrapper's label so IDE diagnostics/runnables
+    # resolve to the user-facing target instead of `.actual`.
+    if not hasattr(ctx.rule.attr, "srcs"):
+        for inner_attr in ("actual", "shared_library", "crate"):
+            inner = getattr(ctx.rule.attr, inner_attr, None)
+            # Only forward 1:1 transitions; multi-target 1:N splits are not unwrapped.
+            if type(inner) == "list":
+                inner = inner[0] if len(inner) == 1 else None
+            inner_rai = None
+            if inner and RustAnalyzerInfo in inner:
+                inner_rai = inner[RustAnalyzerInfo]
+            elif inner and RustAnalyzerGroupInfo in inner and len(inner[RustAnalyzerGroupInfo].deps) == 1:
+                inner_rai = inner[RustAnalyzerGroupInfo].deps[0]
+            if inner_rai != None:
+                rust_analyzer_info = write_rust_analyzer_spec_file(
+                    ctx,
+                    ctx.rule.attr,
+                    ctx.label,
+                    RustAnalyzerInfo(
+                        aliases = inner_rai.aliases,
+                        crate = inner_rai.crate,
+                        cfgs = inner_rai.cfgs,
+                        env = inner_rai.env,
+                        deps = inner_rai.deps,
+                        crate_specs = depset(transitive = [dep.crate_specs for dep in inner_rai.deps]),
+                        proc_macro_dylibs = inner_rai.proc_macro_dylibs,
+                        build_info_out_dirs = inner_rai.build_info_out_dirs,
+                        proc_macro_dylib = inner_rai.proc_macro_dylib,
+                        build_info = inner_rai.build_info,
+                        source_srcs = getattr(inner_rai, "source_srcs", []),
+                        target = getattr(inner_rai, "target", None),
+                    ),
+                )
+                rust_generated_srcs = []
+                if OutputGroupInfo in inner and hasattr(inner[OutputGroupInfo], "rust_generated_srcs"):
+                    rust_generated_srcs.append(inner[OutputGroupInfo].rust_generated_srcs)
+                primary_provider = (
+                    RustAnalyzerGroupInfo(deps = [rust_analyzer_info]) if rust_common.crate_group_info in target else rust_analyzer_info
+                )
+                return [
+                    primary_provider,
+                    OutputGroupInfo(
+                        rust_analyzer_crate_spec = rust_analyzer_info.crate_specs,
+                        rust_analyzer_proc_macro_dylib = rust_analyzer_info.proc_macro_dylibs,
+                        rust_analyzer_src = rust_analyzer_info.build_info_out_dirs,
+                        rust_generated_srcs = depset(transitive = rust_generated_srcs),
+                    ),
+                ]
+
     toolchain = find_toolchain(ctx)
 
     # Always add `test` & `debug_assertions`. See rust-analyzer source code:
@@ -107,6 +169,19 @@ def _rust_analyzer_aspect_impl(target, ctx):
         cfgs += ['feature="{}"'.format(f) for f in ctx.rule.attr.crate_features]
     if hasattr(ctx.rule.attr, "rustc_flags"):
         cfgs += [f[6:] for f in ctx.rule.attr.rustc_flags if f.startswith("--cfg ") or f.startswith("--cfg=")]
+    bf_target = getattr(ctx.rule.attr, "rustc_build_flags_target", None)
+    if bf_target and platform_common.TemplateVariableInfo in bf_target:
+        bf_tv = bf_target[platform_common.TemplateVariableInfo].variables
+        for key in ("RUSTC_DEFAULT_FLAGS_CFGS", "RUSTC_TARGET_FLAGS_CFGS"):
+            for cfg in bf_tv.get(key, "").splitlines():
+                if cfg and cfg not in cfgs:
+                    cfgs.append(cfg)
+    for attr_name in ("default_rustc_flags_files", "rustc_flags_files"):
+        for flags_target in getattr(ctx.rule.attr, attr_name, []):
+            if platform_common.TemplateVariableInfo in flags_target:
+                for cfg in flags_target[platform_common.TemplateVariableInfo].variables.get("RUSTC_FLAGS_FILE_CFGS", "").splitlines():
+                    if cfg and cfg not in cfgs:
+                        cfgs.append(cfg)
 
     build_info = None
     dep_infos = []
@@ -153,6 +228,20 @@ def _rust_analyzer_aspect_impl(target, ctx):
             if OutputGroupInfo in dep and hasattr(dep[OutputGroupInfo], "rust_generated_srcs"):
                 rust_generated_srcs.append(dep[OutputGroupInfo].rust_generated_srcs)
 
+    source_srcs = [src for src in getattr(ctx.rule.files, "srcs", []) if src.is_source]
+    crate_dep = getattr(ctx.rule.attr, "crate", None)
+    if crate_dep and RustAnalyzerInfo in crate_dep:
+        for src in getattr(crate_dep[RustAnalyzerInfo], "source_srcs", []):
+            if src not in source_srcs:
+                source_srcs.append(src)
+    elif crate_dep and RustAnalyzerGroupInfo in crate_dep:
+        for expanded_dep in crate_dep[RustAnalyzerGroupInfo].deps:
+            for src in getattr(expanded_dep, "source_srcs", []):
+                if src not in source_srcs:
+                    source_srcs.append(src)
+
+    resolved_target = (_EXEC_ROOT_TEMPLATE + toolchain.target_json.path) if toolchain.target_json else toolchain.target_flag_value
+
     rust_analyzer_info = write_rust_analyzer_spec_file(ctx, ctx.rule.attr, ctx.label, RustAnalyzerInfo(
         aliases = aliases,
         crate = crate_info,
@@ -164,6 +253,8 @@ def _rust_analyzer_aspect_impl(target, ctx):
         build_info_out_dirs = depset(direct = build_info_out_dirs, transitive = [dep.build_info_out_dirs for dep in dep_infos]),
         proc_macro_dylib = proc_macro_dylib,
         build_info = build_info,
+        source_srcs = source_srcs,
+        target = resolved_target,
     ))
 
     return [
@@ -205,7 +296,7 @@ def find_proc_macro_dylib(toolchain, target):
     return None
 
 rust_analyzer_aspect = aspect(
-    attr_aspects = ["srcs", "deps", "proc_macro_deps", "crate", "actual", "proto"],
+    attr_aspects = ["srcs", "deps", "proc_macro_deps", "crate", "actual", "shared_library", "proto"],
     implementation = _rust_analyzer_aspect_impl,
     toolchains = [str(Label("//rust:toolchain_type"))],
     doc = "Annotates rust rules with RustAnalyzerInfo later used to build a rust-project.json",
@@ -264,9 +355,21 @@ def _create_single_crate(ctx, attrs, info):
     crate["root_module"] = path_prefix + info.crate.root.path
     crate["source"] = {"exclude_dirs": [], "include_dirs": []}
 
+    remapped_to_workspace = False
+    if is_generated:
+        srcs = getattr(info, "source_srcs", []) or getattr(ctx.rule.files, "srcs", [])
+        src_map = {src.short_path: src for src in srcs if src.is_source}
+        if info.crate.root.short_path in src_map:
+            remapped_to_workspace = True
+            crate["root_module"] = _WORKSPACE_TEMPLATE + src_map[info.crate.root.short_path].path
+            crate["source"]["include_dirs"].extend([
+                _WORKSPACE_TEMPLATE + src_map[info.crate.root.short_path].dirname,
+                path_prefix + info.crate.root.dirname,
+            ])
+
     # We're only interested in the build info for local crates as these are the
     # only ones for which we want build file watching and code lens runnables support.
-    if not is_external and not is_generated:
+    if not is_external and (not is_generated or remapped_to_workspace):
         crate["build"] = {
             "build_file": _WORKSPACE_TEMPLATE + ctx.build_file_path,
             # Emit canonical `//pkg:name` form. Bazel's BEP reports action
@@ -276,16 +379,6 @@ def _create_single_crate(ctx, attrs, info):
             # fails and the wrapper emits no diagnostics for the crate.
             "label": "//" + ctx.label.package + ":" + ctx.label.name,
         }
-
-    if is_generated:
-        srcs = getattr(ctx.rule.files, "srcs", [])
-        src_map = {src.short_path: src for src in srcs if src.is_source}
-        if info.crate.root.short_path in src_map:
-            crate["root_module"] = _WORKSPACE_TEMPLATE + src_map[info.crate.root.short_path].path
-            crate["source"]["include_dirs"].extend([
-                _WORKSPACE_TEMPLATE + src_map[info.crate.root.short_path].dirname,
-                path_prefix + info.crate.root.dirname,
-            ])
 
     if info.build_info != None and info.build_info.out_dir != None:
         out_dir_path = info.build_info.out_dir.path
@@ -316,8 +409,11 @@ def _create_single_crate(ctx, attrs, info):
     crate["deps"] = [_crate_id(dep.crate) for dep in info.deps if _crate_id(dep.crate) != crate_id]
     crate["aliases"] = {_crate_id(alias_target.crate): alias_name for alias_target, alias_name in info.aliases.items()}
     crate["cfg"] = info.cfgs
-    toolchain = find_toolchain(ctx)
-    crate["target"] = (_EXEC_ROOT_TEMPLATE + toolchain.target_json.path) if toolchain.target_json else toolchain.target_flag_value
+    if getattr(info, "target", None) != None:
+        crate["target"] = info.target
+    else:
+        toolchain = find_toolchain(ctx)
+        crate["target"] = (_EXEC_ROOT_TEMPLATE + toolchain.target_json.path) if toolchain.target_json else toolchain.target_flag_value
     if info.proc_macro_dylib != None:
         crate["proc_macro_dylib_path"] = _EXEC_ROOT_TEMPLATE + info.proc_macro_dylib.path
     return crate

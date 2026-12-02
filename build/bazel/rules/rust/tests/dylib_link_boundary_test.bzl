@@ -10,7 +10,7 @@ load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
-load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect")
+load("@rules_rust//rust:defs.bzl", "rust_clippy", "rust_clippy_aspect", "rust_clippy_test")
 load("@rules_rust//rust:rust_common.bzl", "rust_common")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_dylib.bzl", "rustc_dylib")
@@ -236,6 +236,32 @@ _dylib_cargo_pkg_name_test = analysistest.make(
     },
 )
 
+def _dylib_boundary_rust_clippy_rule_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+
+    files = target[DefaultInfo].files.to_list()
+    asserts.equals(
+        env,
+        1,
+        len(files),
+        "Expected rust_clippy on CrateGroupInfo target to expose 1 clippy output file, got {}.".format(files),
+    )
+    if files:
+        asserts.true(
+            env,
+            files[0].basename.endswith(".clippy.ok"),
+            "Expected clippy check marker file ending in '.clippy.ok', got {}.".format(files[0].basename),
+        )
+
+    if env.failures:
+        fail("\n".join(env.failures))
+    return analysistest.end(env)
+
+_dylib_boundary_rust_clippy_rule_test = analysistest.make(
+    _dylib_boundary_rust_clippy_rule_test_impl,
+)
+
 def dylib_link_boundary_test_suite(name):
     """Defines fixtures and analysis tests for rustc_dylib link-boundary behavior.
 
@@ -398,6 +424,23 @@ def dylib_link_boundary_test_suite(name):
         target_under_test = ":boundary_dylib_select_default_pkg_name.dylib",
     )
 
+    rust_clippy(
+        name = "dylib_boundary_rust_clippy",
+        visibility = ["//visibility:private"],
+        deps = [":dylib_default"],
+    )
+
+    _dylib_boundary_rust_clippy_rule_test(
+        name = "dylib_boundary_rust_clippy_rule_test",
+        target_under_test = ":dylib_boundary_rust_clippy",
+        visibility = ["//visibility:private"],
+    )
+
+    rust_clippy_test(
+        name = "dylib_boundary_rust_clippy_test",
+        targets = [":dylib_default"],
+        visibility = ["//visibility:private"],
+    )
     native.test_suite(
         name = name,
         visibility = ["//visibility:private"],
@@ -405,6 +448,8 @@ def dylib_link_boundary_test_suite(name):
             ":dylib_boundary_clippy_disabled_test",
             ":dylib_boundary_clippy_enabled_test",
             ":dylib_boundary_providers_test",
+            ":dylib_boundary_rust_clippy_rule_test",
+            ":dylib_boundary_rust_clippy_test",
             ":dylib_default_cargo_pkg_name_test",
             ":dylib_dependent_binary_link_args_test",
             ":dylib_override_cargo_pkg_name_test",

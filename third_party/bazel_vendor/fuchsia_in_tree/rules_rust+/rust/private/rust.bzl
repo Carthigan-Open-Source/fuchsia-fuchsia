@@ -306,6 +306,16 @@ def _rust_library_common(ctx, crate_type):
     proc_macro_deps = transform_deps(ctx.attr.proc_macro_deps)
 
     disable_extra_rustc_flags = is_extra_rustc_flags_disabled(ctx, toolchain)
+    bf_default_files, bf_target_files, bf_default_cfgs, bf_target_cfgs, bf_default_env, bf_target_env, _ = _extract_build_flags_target(
+        ctx,
+        getattr(ctx.attr, "rustc_build_flags_target", None),
+    )
+    user_default_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files)
+    user_target_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files)
+    default_rustc_flags_files = _merge_dedup_keep_last(bf_default_files, ctx.files.default_rustc_flags_files)
+    default_rustc_flags_cfgs = _merge_dedup_keep_last(bf_default_cfgs, user_default_cfgs)
+    rustc_flags_files = _merge_dedup_keep_last(bf_target_files, ctx.files.rustc_flags_files)
+    rustc_flags_cfgs = _merge_dedup_keep_last(bf_target_cfgs, user_target_cfgs)
 
     return rustc_compile_action(
         ctx = ctx,
@@ -329,17 +339,33 @@ def _rust_library_common(ctx, crate_type):
             edition = get_edition(ctx.attr, toolchain, ctx.label),
             rustc_env = ctx.attr.rustc_env,
             rustc_env_files = ctx.files.rustc_env_files,
-            default_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files),
-            default_rustc_flags_files = ctx.files.default_rustc_flags_files,
-            rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files),
-            rustc_flags_files = ctx.files.rustc_flags_files,
+            build_flags_default_rustc_env = bf_default_env,
+            build_flags_default_rustc_flags_cfgs = bf_default_cfgs,
+            build_flags_default_rustc_flags_files = bf_default_files,
+            build_flags_rustc_env = bf_target_env,
+            build_flags_rustc_flags_cfgs = bf_target_cfgs,
+            build_flags_rustc_flags_files = bf_target_files,
+            default_rustc_flags_cfgs = default_rustc_flags_cfgs,
+            default_rustc_flags_files = default_rustc_flags_files,
+            rustc_flags_cfgs = rustc_flags_cfgs,
+            rustc_flags_files = rustc_flags_files,
+            user_default_rustc_flags_cfgs = user_default_cfgs,
+            user_rustc_flags_cfgs = user_target_cfgs,
             disable_extra_rustc_flags = disable_extra_rustc_flags,
             is_test = False,
             data = depset(ctx.files.data),
             compile_data = depset(compile_data),
             compile_data_targets = depset(ctx.attr.compile_data),
             owner = ctx.label,
-            cfgs = _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test = False, disable_extra_rustc_flags = disable_extra_rustc_flags),
+            cfgs = _collect_cfgs(
+                ctx,
+                toolchain,
+                crate_root,
+                crate_type,
+                crate_is_test = False,
+                disable_extra_rustc_flags = disable_extra_rustc_flags,
+                extra_cfgs = bf_default_cfgs + bf_target_cfgs,
+            ),
         ),
     )
 
@@ -383,6 +409,16 @@ def _rust_binary_impl(ctx):
         rustc_rmeta_output = generate_output_diagnostics(ctx, rust_metadata)
 
     disable_extra_rustc_flags = is_extra_rustc_flags_disabled(ctx, toolchain)
+    bf_default_files, bf_target_files, bf_default_cfgs, bf_target_cfgs, bf_default_env, bf_target_env, _ = _extract_build_flags_target(
+        ctx,
+        getattr(ctx.attr, "rustc_build_flags_target", None),
+    )
+    user_default_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files)
+    user_target_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files)
+    default_rustc_flags_files = _merge_dedup_keep_last(bf_default_files, ctx.files.default_rustc_flags_files)
+    default_rustc_flags_cfgs = _merge_dedup_keep_last(bf_default_cfgs, user_default_cfgs)
+    rustc_flags_files = _merge_dedup_keep_last(bf_target_files, ctx.files.rustc_flags_files)
+    rustc_flags_cfgs = _merge_dedup_keep_last(bf_target_cfgs, user_target_cfgs)
 
     providers = rustc_compile_action(
         ctx = ctx,
@@ -404,17 +440,33 @@ def _rust_binary_impl(ctx):
             edition = get_edition(ctx.attr, toolchain, ctx.label),
             rustc_env = ctx.attr.rustc_env,
             rustc_env_files = ctx.files.rustc_env_files,
-            default_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files),
-            default_rustc_flags_files = ctx.files.default_rustc_flags_files,
-            rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files),
-            rustc_flags_files = ctx.files.rustc_flags_files,
+            build_flags_default_rustc_env = bf_default_env,
+            build_flags_default_rustc_flags_cfgs = bf_default_cfgs,
+            build_flags_default_rustc_flags_files = bf_default_files,
+            build_flags_rustc_env = bf_target_env,
+            build_flags_rustc_flags_cfgs = bf_target_cfgs,
+            build_flags_rustc_flags_files = bf_target_files,
+            default_rustc_flags_cfgs = default_rustc_flags_cfgs,
+            default_rustc_flags_files = default_rustc_flags_files,
+            rustc_flags_cfgs = rustc_flags_cfgs,
+            rustc_flags_files = rustc_flags_files,
+            user_default_rustc_flags_cfgs = user_default_cfgs,
+            user_rustc_flags_cfgs = user_target_cfgs,
             disable_extra_rustc_flags = disable_extra_rustc_flags,
             is_test = False,
             data = depset(ctx.files.data),
             compile_data = depset(compile_data),
             compile_data_targets = depset(ctx.attr.compile_data),
             owner = ctx.label,
-            cfgs = _collect_cfgs(ctx, toolchain, crate_root, ctx.attr.crate_type, crate_is_test = False, disable_extra_rustc_flags = disable_extra_rustc_flags),
+            cfgs = _collect_cfgs(
+                ctx,
+                toolchain,
+                crate_root,
+                ctx.attr.crate_type,
+                crate_is_test = False,
+                disable_extra_rustc_flags = disable_extra_rustc_flags,
+                extra_cfgs = bf_default_cfgs + bf_target_cfgs,
+            ),
         ),
     )
 
@@ -508,8 +560,32 @@ def _rust_test_impl(ctx):
         crate_default_rustc_flags_files = getattr(crate, "default_rustc_flags_files", [])
         crate_rustc_flags_cfgs = getattr(crate, "rustc_flags_cfgs", [])
         crate_rustc_flags_files = getattr(crate, "rustc_flags_files", [])
+        crate_bf_default_files = getattr(crate, "build_flags_default_rustc_flags_files", [])
+        crate_bf_target_files = getattr(crate, "build_flags_rustc_flags_files", [])
+        crate_bf_default_cfgs = getattr(crate, "build_flags_default_rustc_flags_cfgs", [])
+        crate_bf_target_cfgs = getattr(crate, "build_flags_rustc_flags_cfgs", [])
+        crate_bf_default_env = getattr(crate, "build_flags_default_rustc_env", {})
+        crate_bf_target_env = getattr(crate, "build_flags_rustc_env", {})
+        crate_user_default_cfgs_field = getattr(crate, "user_default_rustc_flags_cfgs", None)
+        crate_user_target_cfgs_field = getattr(crate, "user_rustc_flags_cfgs", None)
+        crate_user_default_cfgs = (
+            list(crate_user_default_cfgs_field)
+            if crate_user_default_cfgs_field != None
+            else [c for c in crate_default_rustc_flags_cfgs if c not in crate_bf_default_cfgs]
+        )
+        crate_user_target_cfgs = (
+            list(crate_user_target_cfgs_field)
+            if crate_user_target_cfgs_field != None
+            else [c for c in crate_rustc_flags_cfgs if c not in crate_bf_target_cfgs]
+        )
         crate_rustc_env_files = getattr(crate, "rustc_env_files", [])
         crate_disable_extra_rustc_flags = getattr(crate, "disable_extra_rustc_flags", False)
+
+        bf_target = getattr(ctx.attr, "rustc_build_flags_target", None)
+        bf_default_files, bf_target_files, bf_default_cfgs, bf_target_cfgs, bf_default_env, bf_target_env, has_bf_defaults = _extract_build_flags_target(
+            ctx,
+            bf_target,
+        )
 
         self_disable_extra_rustc_flags = is_extra_rustc_flags_disabled(ctx, toolchain)
         extra_flags_feature = getattr(toolchain, "extra_rustc_flags_feature", "")
@@ -517,37 +593,126 @@ def _rust_test_impl(ctx):
         replace_crate_rustc_flags_files = getattr(ctx.attr, "replace_crate_rustc_flags_files", False)
         replace_default_rustc_flags_files = replace_crate_rustc_flags_files or (
             self_disable_extra_rustc_flags and (
-                bool(ctx.files.default_rustc_flags_files) or target_explicitly_disables_extra_flags
+                bool(ctx.files.default_rustc_flags_files) or has_bf_defaults or target_explicitly_disables_extra_flags
             )
         )
         own_default_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files)
         own_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files)
         if replace_crate_rustc_flags_files:
-            default_rustc_flags_files = ctx.files.default_rustc_flags_files
-            default_rustc_flags_cfgs = own_default_rustc_flags_cfgs
-            rustc_flags_files = ctx.files.rustc_flags_files
-            rustc_flags_cfgs = own_rustc_flags_cfgs
-            inherited_cfgs = []
+            default_rustc_flags_files = _merge_dedup_keep_last(bf_default_files, ctx.files.default_rustc_flags_files)
+            default_rustc_flags_cfgs = _merge_dedup_keep_last(bf_default_cfgs, own_default_rustc_flags_cfgs)
+            rustc_flags_files = _merge_dedup_keep_last(bf_target_files, ctx.files.rustc_flags_files)
+            rustc_flags_cfgs = _merge_dedup_keep_last(bf_target_cfgs, own_rustc_flags_cfgs)
+            inherited_cfgs = _merge_dedup_keep_last(bf_default_cfgs, bf_target_cfgs)
             rustc_env_files = ctx.files.rustc_env_files
+            eff_bf_default_files = bf_default_files
+            eff_bf_target_files = bf_target_files
+            eff_bf_default_cfgs = bf_default_cfgs
+            eff_bf_target_cfgs = bf_target_cfgs
+            eff_bf_default_env = bf_default_env
+            eff_bf_target_env = bf_target_env
+            eff_user_default_cfgs = own_default_rustc_flags_cfgs
+            eff_user_target_cfgs = own_rustc_flags_cfgs
+        elif bf_target != None:
+            # `rustc_build_flags_target` supplies the resolved target-level
+            # `build_flags` for this test (wrapper macros such as `rustc_test`
+            # pre-merge the wrapped crate's target `build_flags` with the
+            # test's own `build_flags` and `disable_build_flags`). Replace the
+            # wrapped crate's `build_flags` target files/cfgs/env rather than
+            # appending them (which would duplicate flags or re-inject opted-out
+            # flags), while natively preserving any user-authored
+            # `*_rustc_flags_files` and `rustc_env_files` from the wrapped
+            # crate. When this test's `rustc_build_flags_target` is target-only
+            # (no default overrides) and defaults are not being replaced,
+            # preserve the wrapped crate's replacement default files/cfgs/env so
+            # opting out on the crate is not lost.
+            crate_user_default_files = [f for f in crate_default_rustc_flags_files if f not in crate_bf_default_files]
+            crate_user_target_files = [f for f in crate_rustc_flags_files if f not in crate_bf_target_files]
+
+            if replace_default_rustc_flags_files or has_bf_defaults:
+                eff_bf_default_files = bf_default_files
+                eff_bf_default_cfgs = bf_default_cfgs
+                eff_bf_default_env = bf_default_env
+            else:
+                eff_bf_default_files = crate_bf_default_files
+                eff_bf_default_cfgs = crate_bf_default_cfgs
+                eff_bf_default_env = crate_bf_default_env
+
+            kept_crate_default_files = [] if replace_default_rustc_flags_files else crate_user_default_files
+            kept_crate_default_cfgs = [] if replace_default_rustc_flags_files else crate_user_default_cfgs
+
+            default_rustc_flags_files = _merge_dedup_keep_last(
+                _merge_dedup_keep_last(eff_bf_default_files, kept_crate_default_files),
+                ctx.files.default_rustc_flags_files,
+            )
+            default_rustc_flags_cfgs = _merge_dedup_keep_last(
+                _merge_dedup_keep_last(eff_bf_default_cfgs, kept_crate_default_cfgs),
+                own_default_rustc_flags_cfgs,
+            )
+            rustc_flags_files = _merge_dedup_keep_last(
+                _merge_dedup_keep_last(bf_target_files, crate_user_target_files),
+                ctx.files.rustc_flags_files,
+            )
+            rustc_flags_cfgs = _merge_dedup_keep_last(
+                _merge_dedup_keep_last(bf_target_cfgs, crate_user_target_cfgs),
+                own_rustc_flags_cfgs,
+            )
+            inherited_cfgs = _merge_dedup_keep_last(
+                _merge_dedup_keep_last(eff_bf_default_cfgs, bf_target_cfgs),
+                _merge_dedup_keep_last(kept_crate_default_cfgs, crate_user_target_cfgs),
+            )
+            rustc_env_files = _merge_dedup_keep_last(crate_rustc_env_files, ctx.files.rustc_env_files)
+            eff_bf_target_files = bf_target_files
+            eff_bf_target_cfgs = bf_target_cfgs
+            eff_bf_target_env = bf_target_env
+            eff_user_default_cfgs = _merge_dedup_keep_last(kept_crate_default_cfgs, own_default_rustc_flags_cfgs)
+            eff_user_target_cfgs = _merge_dedup_keep_last(crate_user_target_cfgs, own_rustc_flags_cfgs)
         else:
             if replace_default_rustc_flags_files:
                 default_rustc_flags_files = ctx.files.default_rustc_flags_files
                 default_rustc_flags_cfgs = own_default_rustc_flags_cfgs
                 inherited_cfgs = crate_rustc_flags_cfgs
+                eff_bf_default_files = []
+                eff_bf_default_cfgs = []
+                eff_bf_default_env = {}
+                eff_user_default_cfgs = own_default_rustc_flags_cfgs
             else:
-                default_rustc_flags_files = [f for f in crate_default_rustc_flags_files if f not in ctx.files.default_rustc_flags_files] + ctx.files.default_rustc_flags_files
-                default_rustc_flags_cfgs = [c for c in crate_default_rustc_flags_cfgs if c not in own_default_rustc_flags_cfgs] + own_default_rustc_flags_cfgs
-                inherited_cfgs = crate_default_rustc_flags_cfgs + [c for c in crate_rustc_flags_cfgs if c not in crate_default_rustc_flags_cfgs]
-            rustc_flags_files = [f for f in crate_rustc_flags_files if f not in ctx.files.rustc_flags_files] + ctx.files.rustc_flags_files
-            rustc_flags_cfgs = [c for c in crate_rustc_flags_cfgs if c not in own_rustc_flags_cfgs] + own_rustc_flags_cfgs
+                default_rustc_flags_files = _merge_dedup_keep_last(crate_default_rustc_flags_files, ctx.files.default_rustc_flags_files)
+                default_rustc_flags_cfgs = _merge_dedup_keep_last(crate_default_rustc_flags_cfgs, own_default_rustc_flags_cfgs)
+                inherited_cfgs = _merge_dedup_keep_last(crate_default_rustc_flags_cfgs, crate_rustc_flags_cfgs)
+                eff_bf_default_files = crate_bf_default_files
+                eff_bf_default_cfgs = crate_bf_default_cfgs
+                eff_bf_default_env = crate_bf_default_env
+                eff_user_default_cfgs = _merge_dedup_keep_last(crate_user_default_cfgs, own_default_rustc_flags_cfgs)
+            rustc_flags_files = _merge_dedup_keep_last(crate_rustc_flags_files, ctx.files.rustc_flags_files)
+            rustc_flags_cfgs = _merge_dedup_keep_last(crate_rustc_flags_cfgs, own_rustc_flags_cfgs)
+            eff_bf_target_files = crate_bf_target_files
+            eff_bf_target_cfgs = crate_bf_target_cfgs
+            eff_bf_target_env = crate_bf_target_env
+            eff_user_target_cfgs = _merge_dedup_keep_last(crate_user_target_cfgs, own_rustc_flags_cfgs)
 
             # Append test env files after crate env files so test values override
             # in process_wrapper's sequential env_from_files lookup, matching rustc_env.
-            rustc_env_files = [f for f in crate_rustc_env_files if f not in ctx.files.rustc_env_files] + ctx.files.rustc_env_files
-        disable_extra_rustc_flags = self_disable_extra_rustc_flags or crate_disable_extra_rustc_flags
+            rustc_env_files = _merge_dedup_keep_last(crate_rustc_env_files, ctx.files.rustc_env_files)
+        disable_extra_rustc_flags = (
+            self_disable_extra_rustc_flags
+            if replace_crate_rustc_flags_files
+            else (self_disable_extra_rustc_flags or crate_disable_extra_rustc_flags)
+        )
 
-        # crate.rustc_env is already expanded upstream in rust_library rule implementation
-        rustc_env = dict(crate.rustc_env)
+        # Prefer `crate.own_rustc_env` (which excludes toolchain and build_flags
+        # env) so construct_arguments() re-evaluates toolchain defaults and
+        # `rustc_build_flags_target` env cleanly without dropping target-authored
+        # entries that happened to match a toolchain default value.
+        crate_own_rustc_env = getattr(crate, "own_rustc_env", None)
+        if crate_own_rustc_env != None:
+            rustc_env = dict(crate_own_rustc_env)
+        else:
+            rustc_env = dict(crate.rustc_env)
+            if not crate_disable_extra_rustc_flags:
+                for env_key, env_val in getattr(toolchain, "default_rustc_env", {}).items():
+                    if rustc_env.get(env_key) == env_val:
+                        rustc_env.pop(env_key, None)
         if ctx.attr.rustc_env:
             rustc_env.update(expand_dict_value_locations(
                 ctx,
@@ -575,10 +740,18 @@ def _rust_test_impl(ctx):
             edition = crate.edition,
             rustc_env = rustc_env,
             rustc_env_files = rustc_env_files,
+            build_flags_default_rustc_env = eff_bf_default_env,
+            build_flags_default_rustc_flags_cfgs = eff_bf_default_cfgs,
+            build_flags_default_rustc_flags_files = eff_bf_default_files,
+            build_flags_rustc_env = eff_bf_target_env,
+            build_flags_rustc_flags_cfgs = eff_bf_target_cfgs,
+            build_flags_rustc_flags_files = eff_bf_target_files,
             default_rustc_flags_cfgs = default_rustc_flags_cfgs,
             default_rustc_flags_files = default_rustc_flags_files,
             rustc_flags_cfgs = rustc_flags_cfgs,
             rustc_flags_files = rustc_flags_files,
+            user_default_rustc_flags_cfgs = eff_user_default_cfgs,
+            user_rustc_flags_cfgs = eff_user_target_cfgs,
             disable_extra_rustc_flags = disable_extra_rustc_flags,
             is_test = True,
             compile_data = depset(compile_data),
@@ -630,6 +803,16 @@ def _rust_test_impl(ctx):
             rustc_env = {}
 
         disable_extra_rustc_flags = is_extra_rustc_flags_disabled(ctx, toolchain)
+        bf_default_files, bf_target_files, bf_default_cfgs, bf_target_cfgs, bf_default_env, bf_target_env, _ = _extract_build_flags_target(
+            ctx,
+            getattr(ctx.attr, "rustc_build_flags_target", None),
+        )
+        user_default_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files)
+        user_target_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files)
+        default_rustc_flags_files = _merge_dedup_keep_last(bf_default_files, ctx.files.default_rustc_flags_files)
+        default_rustc_flags_cfgs = _merge_dedup_keep_last(bf_default_cfgs, user_default_cfgs)
+        rustc_flags_files = _merge_dedup_keep_last(bf_target_files, ctx.files.rustc_flags_files)
+        rustc_flags_cfgs = _merge_dedup_keep_last(bf_target_cfgs, user_target_cfgs)
 
         # Target is a standalone crate. Build the test binary as its own crate.
         crate_info_dict = dict(
@@ -648,16 +831,32 @@ def _rust_test_impl(ctx):
             edition = get_edition(ctx.attr, toolchain, ctx.label),
             rustc_env = rustc_env,
             rustc_env_files = ctx.files.rustc_env_files,
-            default_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files),
-            default_rustc_flags_files = ctx.files.default_rustc_flags_files,
-            rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files),
-            rustc_flags_files = ctx.files.rustc_flags_files,
+            build_flags_default_rustc_env = bf_default_env,
+            build_flags_default_rustc_flags_cfgs = bf_default_cfgs,
+            build_flags_default_rustc_flags_files = bf_default_files,
+            build_flags_rustc_env = bf_target_env,
+            build_flags_rustc_flags_cfgs = bf_target_cfgs,
+            build_flags_rustc_flags_files = bf_target_files,
+            default_rustc_flags_cfgs = default_rustc_flags_cfgs,
+            default_rustc_flags_files = default_rustc_flags_files,
+            rustc_flags_cfgs = rustc_flags_cfgs,
+            rustc_flags_files = rustc_flags_files,
+            user_default_rustc_flags_cfgs = user_default_cfgs,
+            user_rustc_flags_cfgs = user_target_cfgs,
             disable_extra_rustc_flags = disable_extra_rustc_flags,
             is_test = True,
             compile_data = depset(compile_data),
             compile_data_targets = depset(ctx.attr.compile_data),
             owner = ctx.label,
-            cfgs = _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test = True, disable_extra_rustc_flags = disable_extra_rustc_flags),
+            cfgs = _collect_cfgs(
+                ctx,
+                toolchain,
+                crate_root,
+                crate_type,
+                crate_is_test = True,
+                disable_extra_rustc_flags = disable_extra_rustc_flags,
+                extra_cfgs = bf_default_cfgs + bf_target_cfgs,
+            ),
         )
 
     providers = rustc_compile_action(
@@ -974,6 +1173,22 @@ _COMMON_ATTRS = {
             `@rules_rust//rust/settings:collect_cfgs` is enabled.
         """),
         allow_files = True,
+    ),
+    "rustc_build_flags_target": attr.label(
+        doc = dedent("""\
+            Optional single build-flags target supplying default/target response files
+            (via `OutputGroupInfo.rust_default_compile` and `OutputGroupInfo.rust_compile`),
+            `--cfg` metadata (`RUSTC_DEFAULT_FLAGS_CFGS` / `RUSTC_TARGET_FLAGS_CFGS`), and
+            JSON-encoded environment dicts (`RUSTC_DEFAULT_ENV_JSON` / `RUSTC_TARGET_ENV_JSON`)
+            via `platform_common.TemplateVariableInfo`.
+
+            On `rust_test(crate = ...)`, this target is expected to provide the resolved
+            target-level build flags (already merged with and filtered against `crate`),
+            replacing `crate`'s build-flags target outputs while preserving user-authored
+            `rustc_flags_files` / `rustc_env_files` (and `crate`'s default-override outputs
+            when this target is target-only).
+        """),
+        default = None,
     ),
     "rustc_flags_files": attr.label_list(
         doc = dedent("""\
@@ -1983,6 +2198,44 @@ def _replace_illlegal_chars(name):
         name = name.replace(illegal_char, "_")
     return name
 
+def _merge_dedup_keep_last(earlier, later):
+    """Concatenate `earlier` and `later`, keeping only the last occurrence of duplicates."""
+    return [item for item in earlier if item not in later] + list(later)
+
+def _extract_build_flags_target(ctx, target):
+    """Extract response files, cfgs, rustenv dicts, and default-override presence from `rustc_build_flags_target`."""
+    if not target:
+        return [], [], [], [], {}, {}, False
+    default_files = []
+    target_files = []
+    if OutputGroupInfo in target:
+        og = target[OutputGroupInfo]
+        if hasattr(og, "rust_default_compile"):
+            default_files = og.rust_default_compile.to_list()
+        if hasattr(og, "rust_compile"):
+            target_files = og.rust_compile.to_list()
+    default_cfgs = []
+    target_cfgs = []
+    raw_default_cfgs = []
+    default_env = {}
+    target_env = {}
+    if platform_common.TemplateVariableInfo in target:
+        tv = target[platform_common.TemplateVariableInfo].variables
+        raw_default_cfgs = [c for c in tv.get("RUSTC_DEFAULT_FLAGS_CFGS", "").splitlines() if c]
+        raw_target_cfgs = [c for c in tv.get("RUSTC_TARGET_FLAGS_CFGS", "").splitlines() if c]
+        collect_cfgs = hasattr(ctx.attr, "_collect_cfgs") and ctx.attr._collect_cfgs[BuildSettingInfo].value
+        if collect_cfgs:
+            default_cfgs = raw_default_cfgs
+            target_cfgs = raw_target_cfgs
+        raw_default_env = tv.get("RUSTC_DEFAULT_ENV_JSON", "")
+        if raw_default_env:
+            default_env = json.decode(raw_default_env)
+        raw_target_env = tv.get("RUSTC_TARGET_ENV_JSON", "")
+        if raw_target_env:
+            target_env = json.decode(raw_target_env)
+    has_default_overrides = bool(default_files) or bool(raw_default_cfgs) or bool(default_env)
+    return default_files, target_files, default_cfgs, target_cfgs, default_env, target_env, has_default_overrides
+
 def _collect_flags_files_cfgs(ctx, targets):
     """Extract `--cfg` specs from `TemplateVariableInfo["RUSTC_FLAGS_FILE_CFGS"]` on `targets` when `collect_cfgs` is enabled."""
     if not (hasattr(ctx.attr, "_collect_cfgs") and ctx.attr._collect_cfgs[BuildSettingInfo].value):
@@ -2009,7 +2262,7 @@ def _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test, disable
         crate_root (File): The root file of the crate.
         crate_type (str): The crate type.
         crate_is_test (bool): Whether the crate is a test target or not.
-        disable_extra_rustc_flags (bool): Whether toolchain extra flags are disabled.
+        disable_extra_rustc_flags (bool): Whether toolchain default flags are disabled.
         extra_cfgs (List[str]): Additional cfg values inherited from a wrapped crate.
 
     Returns:

@@ -91,9 +91,12 @@ def lint_test_aspect_impl(target, ctx, info_provider, output_group_names):
         for dep in getattr(ctx.rule.attr, attr_name, []):
             if info_provider in dep:
                 transitive.append(dep[info_provider].checks)
-    crate_dep = getattr(ctx.rule.attr, "crate", None)
-    if crate_dep and info_provider in crate_dep:
-        transitive.append(crate_dep[info_provider].checks)
+    for attr_name in ("crate", "actual", "shared_library"):
+        dep_val = getattr(ctx.rule.attr, attr_name, None)
+        dep_list = dep_val if type(dep_val) == "list" else ([dep_val] if dep_val else [])
+        for dep in dep_list:
+            if info_provider in dep:
+                transitive.append(dep[info_provider].checks)
 
     return [info_provider(
         direct = direct,

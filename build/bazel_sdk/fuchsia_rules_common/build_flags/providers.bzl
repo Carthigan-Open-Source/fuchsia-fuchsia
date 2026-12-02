@@ -4,6 +4,18 @@
 
 """Providers for the build_flags() feature."""
 
+# Feature name disabled on custom-flag targets so toolchain-level default flags
+# are omitted cleanly and replaced by response files.
+#
+# C++ and Rust toolchains intentionally share this feature name: @rules_rust
+# links Rust binaries, tests, shared libraries, and proc-macros via cc_toolchain
+# and forwards ctx.disabled_features to cc_common.configure_features(). Sharing
+# the feature ensures disabling it on a linking Rust target also disables
+# cc_toolchain's default cxx_* link flags so disable_build_flags can remove
+# default linker flags instead of having cc_toolchain re-inject them, while
+# rust_default_compile supplies the remaining active Rust linker flags.
+BUILD_FLAGS_FEATURE_NAME = "fuchsia_default_build_flags"
+
 #############################################################################
 #############################################################################
 #####

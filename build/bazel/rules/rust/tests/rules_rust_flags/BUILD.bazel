@@ -4,6 +4,7 @@
 
 """Tests for Fuchsia's patched `@rules_rust` toolchain, Clippy, rust_test, and rustdoc flags."""
 
+load("@fuchsia_rules_common//build_flags:providers.bzl", "BUILD_FLAGS_FEATURE_NAME")
 load(
     "@rules_rust//rust:defs.bzl",
     "rust_clippy_test",
@@ -95,7 +96,23 @@ rust_toolchain(
     binary_ext = "",
     clippy_driver = ":mock_clippy_bin",
     default_edition = "2024",
+    default_exec_rustc_flags_for_crate_types = {
+        "bin": ["--cfg=from_default_exec_rustc_flags"],
+        "proc-macro": ["--cfg=from_default_exec_pm_flags"],
+    },
+    default_rustc_env = {
+        "DEFAULT_TOOLCHAIN_ENV": "from_default",
+        "ENV_TIER_1_2": "from_default_tc",
+    },
+    default_rustc_flags_for_crate_types = {
+        "bin": ["--cfg=from_default_rustc_flags"],
+        "rlib": ["--cfg=from_default_rlib_flags"],
+    },
     dylib_ext = ".so",
+    env = {
+        "ENV_TIER_1_2": "from_unconditional",
+        "UNCONDITIONAL_TOOLCHAIN_ENV": "from_extra",
+    },
     exec_triple = "x86_64-unknown-linux-gnu",
     extra_exec_rustc_flags = ["--cfg=from_extra_exec_rustc_flags"],
     extra_exec_rustc_flags_for_crate_types = {
@@ -143,6 +160,56 @@ rust_toolchain(
 toolchain(
     name = "mock_rust_nightly_toolchain",
     toolchain = ":mock_rust_nightly_toolchain_impl",
+    toolchain_type = "@rules_rust//rust:toolchain_type",
+)
+
+# Synthetic Rust toolchain whose `extra_rustc_flags_feature` matches the real
+# C++ toolchain default build-flags feature, used by analysistest targets to
+# verify `find_cc_toolchain()` feature suppression on wrapped `rust_test` and
+# `rust_doc` actions.
+rust_toolchain(
+    name = "mock_cc_feature_rust_toolchain_impl",
+    binary_ext = "",
+    clippy_driver = ":mock_clippy_bin",
+    default_edition = "2024",
+    dylib_ext = ".so",
+    exec_triple = "x86_64-unknown-linux-gnu",
+    extra_rustc_flags_feature = BUILD_FLAGS_FEATURE_NAME,
+    rust_doc = ":mock_rustdoc_bin",
+    rust_std = ":mock_rust_std",
+    rustc = ":mock_rustc_bin",
+    staticlib_ext = ".a",
+    stdlib_linkflags = [],
+    target_triple = "x86_64-unknown-linux-gnu",
+)
+
+toolchain(
+    name = "mock_cc_feature_rust_toolchain",
+    toolchain = ":mock_cc_feature_rust_toolchain_impl",
+    toolchain_type = "@rules_rust//rust:toolchain_type",
+)
+
+# Synthetic Rust toolchain with a distinct target triple, used to verify that
+# `rust_analyzer_aspect` preserves the inner transitioned target triple when
+# forwarding through a configuration-transition wrapper.
+rust_toolchain(
+    name = "mock_alt_target_rust_toolchain_impl",
+    binary_ext = "",
+    clippy_driver = ":mock_clippy_bin",
+    default_edition = "2024",
+    dylib_ext = ".so",
+    exec_triple = "x86_64-unknown-linux-gnu",
+    rust_doc = ":mock_rustdoc_bin",
+    rust_std = ":mock_rust_std",
+    rustc = ":mock_rustc_bin",
+    staticlib_ext = ".a",
+    stdlib_linkflags = [],
+    target_triple = "aarch64-unknown-fuchsia",
+)
+
+toolchain(
+    name = "mock_alt_target_rust_toolchain",
+    toolchain = ":mock_alt_target_rust_toolchain_impl",
     toolchain_type = "@rules_rust//rust:toolchain_type",
 )
 

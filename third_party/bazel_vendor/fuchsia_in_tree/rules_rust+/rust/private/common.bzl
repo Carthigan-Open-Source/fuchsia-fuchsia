@@ -61,6 +61,18 @@ def _create_crate_info(**kwargs):
         kwargs.update({"extra_named_deps": depset([])})
     if not "rustc_env_files" in kwargs:
         kwargs.update({"rustc_env_files": []})
+    if not "build_flags_default_rustc_env" in kwargs:
+        kwargs.update({"build_flags_default_rustc_env": {}})
+    if not "build_flags_default_rustc_flags_cfgs" in kwargs:
+        kwargs.update({"build_flags_default_rustc_flags_cfgs": []})
+    if not "build_flags_default_rustc_flags_files" in kwargs:
+        kwargs.update({"build_flags_default_rustc_flags_files": []})
+    if not "build_flags_rustc_env" in kwargs:
+        kwargs.update({"build_flags_rustc_env": {}})
+    if not "build_flags_rustc_flags_cfgs" in kwargs:
+        kwargs.update({"build_flags_rustc_flags_cfgs": []})
+    if not "build_flags_rustc_flags_files" in kwargs:
+        kwargs.update({"build_flags_rustc_flags_files": []})
     if not "default_rustc_flags_cfgs" in kwargs:
         kwargs.update({"default_rustc_flags_cfgs": []})
     if not "default_rustc_flags_files" in kwargs:
@@ -69,12 +81,18 @@ def _create_crate_info(**kwargs):
         kwargs.update({"rustc_flags_cfgs": []})
     if not "rustc_flags_files" in kwargs:
         kwargs.update({"rustc_flags_files": []})
+    if not "user_default_rustc_flags_cfgs" in kwargs:
+        kwargs.update({"user_default_rustc_flags_cfgs": None})
+    if not "user_rustc_flags_cfgs" in kwargs:
+        kwargs.update({"user_rustc_flags_cfgs": None})
     if not "disable_extra_rustc_flags" in kwargs:
         kwargs.update({"disable_extra_rustc_flags": False})
     if not "data" in kwargs:
         kwargs.update({"data": depset([])})
     if not "root_path" in kwargs:
         kwargs.update({"root_path": ""})
+    if not "own_rustc_env" in kwargs:
+        kwargs.update({"own_rustc_env": None})
     if not "owner" in kwargs:
         kwargs.update({"owner": None})
     return CrateInfo(**kwargs)

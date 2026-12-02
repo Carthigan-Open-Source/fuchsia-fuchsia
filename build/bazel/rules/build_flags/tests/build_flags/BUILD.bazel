@@ -478,6 +478,9 @@ resolve_default_rust_build_flags_test(
 
 mock_rust_toolchain_provider(
     name = "mock_base_rust_toolchain",
+    default_exec_rustc_flags_for_crate_types = {"proc-macro": ["--base-default-exec-pm-flag"]},
+    default_rustc_env = {"BASE_DEFAULT_VAR": "2"},
+    default_rustc_flags_for_crate_types = {"bin": ["--base-default-bin-flag"]},
     env = {"BASE_VAR": "1"},
     extra_exec_rustc_flags = ["--base-exec-extra"],
     extra_exec_rustc_flags_for_crate_types = {"proc-macro": ["--base-exec-pm-flag"]},

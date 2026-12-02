@@ -5,7 +5,7 @@
 """Helper rules for verifying `BuildFlagsInfo` providers in host tests."""
 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
-load("@fuchsia_rules_common//build_flags:providers.bzl", "BuildFlagsInfo", "BuildFlagsListInfo", "DefaultBuildFlagsSetInfo")
+load("@fuchsia_rules_common//build_flags:providers.bzl", "BUILD_FLAGS_FEATURE_NAME", "BuildFlagsInfo", "BuildFlagsListInfo", "DefaultBuildFlagsSetInfo")
 load(
     "@fuchsia_rules_common//build_flags:rust.bzl",
     "final_rust_build_flags",
@@ -580,6 +580,9 @@ def _mock_rust_toolchain_provider_impl(ctx):
             extra_exec_rustc_flags = list(ctx.attr.extra_exec_rustc_flags),
             extra_rustc_flags_for_crate_types = dict(ctx.attr.extra_rustc_flags_for_crate_types),
             extra_exec_rustc_flags_for_crate_types = dict(ctx.attr.extra_exec_rustc_flags_for_crate_types),
+            default_rustc_flags_for_crate_types = dict(ctx.attr.default_rustc_flags_for_crate_types),
+            default_exec_rustc_flags_for_crate_types = dict(ctx.attr.default_exec_rustc_flags_for_crate_types),
+            default_rustc_env = dict(ctx.attr.default_rustc_env),
             env = dict(ctx.attr.env),
         ),
     ]
@@ -603,6 +606,18 @@ mock_rust_toolchain_provider = rule(
         ),
         "extra_exec_rustc_flags_for_crate_types": attr.string_list_dict(
             doc = "Base per-crate-type exec rustc flags exposed by the mock toolchain.",
+            default = {},
+        ),
+        "default_rustc_flags_for_crate_types": attr.string_list_dict(
+            doc = "Base per-crate-type gated default target rustc flags exposed by the mock toolchain.",
+            default = {},
+        ),
+        "default_exec_rustc_flags_for_crate_types": attr.string_list_dict(
+            doc = "Base per-crate-type gated default exec rustc flags exposed by the mock toolchain.",
+            default = {},
+        ),
+        "default_rustc_env": attr.string_dict(
+            doc = "Base gated default environment variables exposed by the mock toolchain.",
             default = {},
         ),
         "env": attr.string_dict(
@@ -629,34 +644,51 @@ def _verify_rust_toolchain_with_build_flags_bin_impl(ctx):
         tc_info.extra_exec_rustc_flags,
     )
 
-    if tc_info.extra_rustc_flags_for_crate_types.get("bin", [])[-1:] != ["--base-bin-flag"]:
-        failures.append("Expected bin flags to end with --base-bin-flag, got {}".format(
+    if tc_info.extra_rustc_flags_for_crate_types.get("bin", []) != ["--base-bin-flag"]:
+        failures.append("Expected extra bin flags to preserve --base-bin-flag, got {}".format(
             tc_info.extra_rustc_flags_for_crate_types.get("bin", []),
         ))
-    if tc_info.extra_exec_rustc_flags_for_crate_types.get("proc-macro", [])[-1:] != ["--base-exec-pm-flag"]:
-        failures.append("Expected exec proc-macro flags to end with --base-exec-pm-flag, got {}".format(
+    if tc_info.extra_exec_rustc_flags_for_crate_types.get("proc-macro", []) != ["--base-exec-pm-flag"]:
+        failures.append("Expected extra exec proc-macro flags to preserve --base-exec-pm-flag, got {}".format(
             tc_info.extra_exec_rustc_flags_for_crate_types.get("proc-macro", []),
         ))
+    if tc_info.default_rustc_flags_for_crate_types.get("bin", [])[-1:] != ["--base-default-bin-flag"]:
+        failures.append("Expected default bin flags to preserve --base-default-bin-flag, got {}".format(
+            tc_info.default_rustc_flags_for_crate_types.get("bin", []),
+        ))
     for crate_type in ("rlib", "proc-macro", "bin", "cdylib", "dylib"):
-        exec_flags = tc_info.extra_exec_rustc_flags_for_crate_types.get(crate_type, [])
+        exec_flags = tc_info.default_exec_rustc_flags_for_crate_types.get(crate_type, [])
         if "-Zremap-cwd-prefix=." not in exec_flags:
-            failures.append("Expected -Zremap-cwd-prefix=. retained in exec {}, got {}".format(
+            failures.append("Expected -Zremap-cwd-prefix=. retained in default exec {}, got {}".format(
                 crate_type,
                 exec_flags,
             ))
         if "--remap-path-prefix==../.." in exec_flags:
-            failures.append("Expected --remap-path-prefix==../.. excluded from exec {}, got {}".format(
+            failures.append("Expected --remap-path-prefix==../.. excluded from default exec {}, got {}".format(
                 crate_type,
                 exec_flags,
             ))
+    if tc_info.default_exec_rustc_flags_for_crate_types.get("proc-macro", [])[-1:] != ["--base-default-exec-pm-flag"]:
+        failures.append("Expected default exec proc-macro flags to preserve --base-default-exec-pm-flag, got {}".format(
+            tc_info.default_exec_rustc_flags_for_crate_types.get("proc-macro", []),
+        ))
 
-    if "--remap-path-prefix==../.." not in tc_info.extra_rustc_flags_for_crate_types.get("rlib", []):
-        failures.append("Expected --remap-path-prefix==../.. in target rlib flags, got {}".format(
-            tc_info.extra_rustc_flags_for_crate_types.get("rlib", []),
+    if "--remap-path-prefix==../.." not in tc_info.default_rustc_flags_for_crate_types.get("rlib", []):
+        failures.append("Expected --remap-path-prefix==../.. in default target rlib flags, got {}".format(
+            tc_info.default_rustc_flags_for_crate_types.get("rlib", []),
         ))
 
     if tc_info.env.get("BASE_VAR") != "1":
-        failures.append("Expected BASE_VAR=1 in merged env, got {}".format(tc_info.env))
+        failures.append("Expected BASE_VAR=1 in base env, got {}".format(tc_info.env))
+    if tc_info.default_rustc_env.get("BASE_DEFAULT_VAR") != "2":
+        failures.append("Expected BASE_DEFAULT_VAR=2 preserved in default_rustc_env, got {}".format(
+            tc_info.default_rustc_env,
+        ))
+    if tc_info.extra_rustc_flags_feature != BUILD_FLAGS_FEATURE_NAME:
+        failures.append("Expected extra_rustc_flags_feature={}, got {}".format(
+            BUILD_FLAGS_FEATURE_NAME,
+            repr(tc_info.extra_rustc_flags_feature),
+        ))
 
     if failures:
         fail("rust_toolchain_with_build_flags mismatch:\n  {}".format("\n  ".join(failures)))

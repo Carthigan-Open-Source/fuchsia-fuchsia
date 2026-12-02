@@ -8,6 +8,7 @@ load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load(":build_flags.bzl", "compute_final_build_flags_from")
 load(
     ":providers.bzl",
+    "BUILD_FLAGS_FEATURE_NAME",
     "BuildFlagsInfo",
     "DefaultBuildFlagsSetInfo",
 )
@@ -80,7 +81,8 @@ def apply_rust_non_lto_optimize_swap(build_flags_infos, default_flags, *, disabl
     disable the canonical optimize target (e.g. `default_optimize`) via
     `disable_build_flags`. Running this swap *after* `compute_final_build_flags_from()`
     removes LTO in-place without re-introducing optimization flags on opt-out.
-    See `//build/config/lto/README.md` ("Disabling LTO for Host, Proc-Macro, and
+    See `//build/bazel_sdk/fuchsia_rules_common/build_flags/README.md` and
+    `//build/config/lto/README.md` ("Disabling LTO for Host, Proc-Macro, and
     Exec Targets").
 
     Args:
@@ -305,7 +307,7 @@ def _rust_toolchain_with_build_flags_impl(ctx):
         exec_common_rustc_env = _infos_to_rust_env(exec_common_infos)
         if exec_common_rustc_env != default_rustc_env:
             fail(
-                "rust_proc_macro_build_flags rustenv ({}) must match rust_common_build_flags rustenv ({}) because rust_toolchain.env cannot be scoped to exec or proc-macro targets.".format(
+                "rust_proc_macro_build_flags rustenv ({}) must match rust_common_build_flags rustenv ({}) because rust_toolchain.default_rustc_env cannot be scoped to exec or proc-macro targets.".format(
                     exec_common_rustc_env,
                     default_rustc_env,
                 ),
@@ -317,24 +319,19 @@ def _rust_toolchain_with_build_flags_impl(ctx):
             continue
         fields[k] = getattr(base_info, k)
 
-    base_extra_rustc_flags = list(ctx.attr.extra_rustc_flags) + list(getattr(base_info, "extra_rustc_flags", []))
-    base_extra_exec_rustc_flags = [
+    fields["extra_rustc_flags"] = list(ctx.attr.extra_rustc_flags) + list(getattr(base_info, "extra_rustc_flags", []))
+    fields["extra_exec_rustc_flags"] = [
         flag
         for flag in ctx.attr.extra_rustc_flags
         if flag not in excluded_exec_flags
     ] + list(getattr(base_info, "extra_exec_rustc_flags", []))
-    base_extra_rustc_flags_for_crate_types = {
-        k: list(v)
-        for k, v in getattr(base_info, "extra_rustc_flags_for_crate_types", {}).items()
-    }
-    base_extra_exec_rustc_flags_for_crate_types = {
-        k: list(v)
-        for k, v in getattr(base_info, "extra_exec_rustc_flags_for_crate_types", {}).items()
-    }
-    base_env = dict(getattr(base_info, "env", {}))
 
-    crate_type_flags = {}
-    exec_crate_type_flags = {}
+    fields["extra_rustc_flags_feature"] = getattr(base_info, "extra_rustc_flags_feature", "") or ctx.attr.extra_rustc_flags_feature
+
+    base_default_crate_type_flags = getattr(base_info, "default_rustc_flags_for_crate_types", {}) or {}
+    base_default_exec_crate_type_flags = getattr(base_info, "default_exec_rustc_flags_for_crate_types", {}) or {}
+    default_crate_type_flags = {k: list(v) for k, v in base_default_crate_type_flags.items() if v}
+    default_exec_crate_type_flags = {k: list(v) for k, v in base_default_exec_crate_type_flags.items() if v}
     for crate_type in _ALL_RUST_CRATE_TYPES:
         if crate_type == "proc-macro":
             flags = list(default_proc_macro_flags)
@@ -348,21 +345,18 @@ def _rust_toolchain_with_build_flags_impl(ctx):
         else:
             flags = list(default_common_flags)
             exec_flags = list(default_exec_common_flags)
-        flags.extend(base_extra_rustc_flags_for_crate_types.get(crate_type, []))
-        if flags:
-            crate_type_flags[crate_type] = flags
-        exec_flags.extend(base_extra_exec_rustc_flags_for_crate_types.get(crate_type, []))
-        if exec_flags:
-            exec_crate_type_flags[crate_type] = exec_flags
-    fields["extra_rustc_flags_for_crate_types"] = crate_type_flags
-    fields["extra_exec_rustc_flags_for_crate_types"] = exec_crate_type_flags
+        merged_flags = flags + default_crate_type_flags.get(crate_type, [])
+        if merged_flags:
+            default_crate_type_flags[crate_type] = merged_flags
+        merged_exec_flags = exec_flags + default_exec_crate_type_flags.get(crate_type, [])
+        if merged_exec_flags:
+            default_exec_crate_type_flags[crate_type] = merged_exec_flags
+    fields["default_rustc_flags_for_crate_types"] = default_crate_type_flags
+    fields["default_exec_rustc_flags_for_crate_types"] = default_exec_crate_type_flags
 
-    fields["extra_rustc_flags"] = base_extra_rustc_flags
-    fields["extra_exec_rustc_flags"] = base_extra_exec_rustc_flags
-
-    merged_env = dict(base_env)
-    merged_env.update(default_rustc_env)
-    fields["env"] = merged_env
+    merged_default_env = dict(getattr(base_info, "default_rustc_env", {}) or {})
+    merged_default_env.update(default_rustc_env)
+    fields["default_rustc_env"] = merged_default_env
 
     providers = [platform_common.ToolchainInfo(**fields)]
     if platform_common.TemplateVariableInfo in ctx.attr.toolchain:
@@ -382,6 +376,15 @@ rust_toolchain_with_build_flags = rule(
         "extra_rustc_flags": attr.string_list(
             doc = "Extra flags to append after default build flags.",
             default = [],
+        ),
+        "extra_rustc_flags_feature": attr.string(
+            doc = (
+                "Feature name used to disable toolchain default flags on custom-flag targets. " +
+                "Intentionally defaults to BUILD_FLAGS_FEATURE_NAME (shared with cc_toolchain) " +
+                "so linking Rust targets that opt out do not receive default cxx_* link flags " +
+                "from cc_toolchain."
+            ),
+            default = BUILD_FLAGS_FEATURE_NAME,
         ),
         "_use_default_build_flags": attr.label(
             default = "@fuchsia_rules_common//build_flags:use_default_build_flags",

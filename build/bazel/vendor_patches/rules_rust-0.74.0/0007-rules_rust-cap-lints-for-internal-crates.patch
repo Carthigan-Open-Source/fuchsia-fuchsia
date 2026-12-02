@@ -12,9 +12,10 @@ whose `workspace_root` starts with `"external/rules_rust"` so internal
 exec-configured targets keep enforcing them.
 ---
 diff --git a/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl b/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
+index c64549f..12552f8 100644
 --- a/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
 +++ b/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
-@@ -1695,6 +1695,14 @@ def collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type, disable_ex
+@@ -1719,6 +1719,14 @@ def collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type, disable_ex
      if hasattr(ctx.attr, "_extra_exec_rustc_flag") and is_exec:
          flags.extend(ctx.attr._extra_exec_rustc_flag[ExtraExecRustcFlagsInfo].extra_exec_rustc_flags)
  

@@ -634,6 +634,9 @@ def _rust_toolchain_impl(ctx):
         extra_rustc_flags_for_crate_types = ctx.attr.extra_rustc_flags_for_crate_types,
         extra_exec_rustc_flags = expanded_extra_exec_rustc_flags,
         extra_exec_rustc_flags_for_crate_types = ctx.attr.extra_exec_rustc_flags_for_crate_types,
+        default_rustc_flags_for_crate_types = ctx.attr.default_rustc_flags_for_crate_types,
+        default_exec_rustc_flags_for_crate_types = ctx.attr.default_exec_rustc_flags_for_crate_types,
+        default_rustc_env = ctx.attr.default_rustc_env,
         per_crate_rustc_flags = ctx.attr.per_crate_rustc_flags,
         sysroot = sysroot_path,
         sysroot_anchor = sysroot.sysroot_anchor,
@@ -753,11 +756,20 @@ rust_toolchain = rule(
         "extra_exec_rustc_flags_for_crate_types": attr.string_list_dict(
             doc = "Extra flags to pass to rustc in exec configuration based on crate type",
         ),
+        "default_exec_rustc_flags_for_crate_types": attr.string_list_dict(
+            doc = "Default flags from build_flags() to pass to rustc in exec configuration based on crate type (gated by `extra_rustc_flags_feature`).",
+        ),
+        "default_rustc_env": attr.string_dict(
+            doc = "Default environment variables from build_flags() to set in actions (gated by `extra_rustc_flags_feature`).",
+        ),
+        "default_rustc_flags_for_crate_types": attr.string_list_dict(
+            doc = "Default flags from build_flags() to pass to rustc in non-exec configuration based on crate type (gated by `extra_rustc_flags_feature`).",
+        ),
         "extra_rustc_flags": attr.string_list(
             doc = "Extra flags to pass to rustc in non-exec configuration. Subject to location expansion with respect to the srcs of the `rust_std` attribute. Subject to Make variable expansion with respect to RUST_SYSROOT, RUST_SYSROOT_SHORT, RUSTC, etc.",
         ),
         "extra_rustc_flags_feature": attr.string(
-            doc = "Optional feature name that, when disabled on a target (e.g. `features = [\"-<name>\"]`), omits toolchain `extra_rustc_flags`, `extra_exec_rustc_flags`, `extra_rustc_flags_for_crate_types`, `extra_exec_rustc_flags_for_crate_types`, and `env`.",
+            doc = "Optional feature name that, when disabled on a target (e.g. `features = [\"-<name>\"]`), omits toolchain `default_rustc_flags_for_crate_types`, `default_exec_rustc_flags_for_crate_types`, and `default_rustc_env`, leaving unconditional `extra_*` and `env` active.",
         ),
         "extra_rustc_flags_for_crate_types": attr.string_list_dict(
             doc = "Extra flags to pass to rustc based on crate type",

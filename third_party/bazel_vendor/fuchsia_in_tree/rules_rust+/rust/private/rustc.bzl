@@ -1079,6 +1079,7 @@ def construct_arguments(
     linker_script = getattr(file, "linker_script", None)
 
     env = _get_rustc_env(attr, toolchain, crate_info.name)
+    own_env = dict(env)
 
     # Wrapper args first
     process_wrapper_flags = ctx.actions.args()
@@ -1121,6 +1122,7 @@ def construct_arguments(
         # and either can be empty strings. Avoid trailing/double slashes in the path.
         components = "${{pwd}}/{}/{}".format(ctx.label.workspace_root, ctx.label.package).split("/")
         env["CARGO_MANIFEST_DIR"] = "/".join([c for c in components if c])
+        own_env["CARGO_MANIFEST_DIR"] = env["CARGO_MANIFEST_DIR"]
     else:
         # transform_sources stages source inputs and compile_data under the binary
         # output tree whenever the crate has a generated input. Keep the manifest
@@ -1137,6 +1139,7 @@ def construct_arguments(
             expand_directories = False,
         )
         env["CARGO_MANIFEST_DIR"] = "${pwd}/${cargo_manifest_dir}"
+        own_env["CARGO_MANIFEST_DIR"] = env["CARGO_MANIFEST_DIR"]
 
     if out_dir != None:
         # Hand `OUT_DIR` to `process_wrapper` as an explicit
@@ -1452,21 +1455,40 @@ def construct_arguments(
                 # Trying to make CARGO_BIN_EXE_{} canonical across platform by strip out extension if exists
                 env_basename = dep_crate_info.output.basename[:-(1 + len(dep_crate_info.output.extension))] if len(dep_crate_info.output.extension) > 0 else dep_crate_info.output.basename
                 env["CARGO_BIN_EXE_" + env_basename] = dep_crate_info.output.short_path
+                own_env["CARGO_BIN_EXE_" + env_basename] = dep_crate_info.output.short_path
 
-    # Add environment variables from the Rust toolchain.
+    # Add environment variables from the Rust toolchain and build_flags target.
+    # Precedence (lowest to highest):
+    #   1. toolchain.env
+    #   2. toolchain.default_rustc_env (or crate_info.build_flags_default_rustc_env when disabled)
+    #   3. crate_info.build_flags_rustc_env
+    #   4. target-authored crate_info.rustc_env
+    #   5. CLI extra_rustc_env / extra_exec_rustc_env
     if _use_toolchain_extra_flags(ctx, toolchain, getattr(crate_info, "disable_extra_rustc_flags", False)):
-        env.update(toolchain.env)
+        default_env = getattr(toolchain, "default_rustc_env", {})
+    else:
+        default_env = getattr(crate_info, "build_flags_default_rustc_env", {})
+    target_bf_env = getattr(crate_info, "build_flags_rustc_env", {})
+    for env_layer in (toolchain.env, default_env, target_bf_env):
+        env.update(env_layer)
+        # Drop baseline keys (e.g. CARGO_* defaults seeded into `own_env` via
+        # `_get_rustc_env`) whenever layers 1-3 override them, so wrapped
+        # `rust_test(crate = ...)` does not revert them via layer 4 `own_env`.
+        for k in env_layer:
+            own_env.pop(k, None)
 
     # Update environment with user provided variables.
     if skip_expanding_rustc_env:
-        env.update(crate_info.rustc_env)
+        expanded_rustc_env = crate_info.rustc_env
     else:
-        env.update(expand_dict_value_locations(
+        expanded_rustc_env = expand_dict_value_locations(
             ctx,
             crate_info.rustc_env,
             data_paths,
             {},
-        ))
+        )
+    env.update(expanded_rustc_env)
+    own_env.update(expanded_rustc_env)
 
     # Ensure the sysroot is set for the target platform. Compute the dirname
     # from the underlying `sysroot_anchor` `File` via `map_each` so Bazel's
@@ -1633,6 +1655,7 @@ def construct_arguments(
         rustc_path = rustc_path,
         rustc_flags = rustc_flags,
         extra_rustc_flags = rust_flags_args,
+        own_rustc_env = own_env,
         supports_path_mapping = not target_has_location_expansion,
         all = all_args,
     )
@@ -1640,12 +1663,12 @@ def construct_arguments(
     return args, env
 
 def is_extra_rustc_flags_disabled(ctx, toolchain):
-    """Returns True if toolchain-level extra flags and `env` are disabled via `ctx.disabled_features`.
+    """Returns True if toolchain default flags and `default_rustc_env` are disabled via `ctx.disabled_features`.
 
-    Note: This only gates `toolchain.extra_rustc_flags`, `toolchain.extra_exec_rustc_flags`,
-    `toolchain.extra_rustc_flags_for_crate_types`,
-    `toolchain.extra_exec_rustc_flags_for_crate_types`, and `toolchain.env`, not
-    command-line `//rust/settings:extra_rustc_flags` build settings.
+    Note: This only gates `toolchain.default_rustc_flags_for_crate_types`,
+    `toolchain.default_exec_rustc_flags_for_crate_types`, and
+    `toolchain.default_rustc_env`, leaving unconditional `toolchain.extra_*`,
+    `toolchain.env`, and CLI `//rust/settings:extra_rustc_flags` active.
     """
     feature = getattr(toolchain, "extra_rustc_flags_feature", "")
     return bool(feature) and feature in ctx.disabled_features
@@ -1661,7 +1684,7 @@ def collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type, disable_ex
         toolchain (rust_toolchain): The current Rust toolchain.
         crate_root (File): The root file of the crate.
         crate_type (str): The crate type.
-        disable_extra_rustc_flags (bool): Whether toolchain extra flags are disabled.
+        disable_extra_rustc_flags (bool): Whether toolchain default flags are disabled.
 
     Returns:
         List[str]: Extra rustc flags.
@@ -1670,14 +1693,21 @@ def collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type, disable_ex
 
     is_exec = is_exec_configuration(ctx)
     if _use_toolchain_extra_flags(ctx, toolchain, disable_extra_rustc_flags):
-        crate_type_flags_map = (
-            getattr(toolchain, "extra_exec_rustc_flags_for_crate_types", {})
-            if is_exec
-            else toolchain.extra_rustc_flags_for_crate_types
+        default_crate_type_flags_map = getattr(
+            toolchain,
+            "default_exec_rustc_flags_for_crate_types" if is_exec else "default_rustc_flags_for_crate_types",
+            {},
         )
-        if crate_type in crate_type_flags_map:
-            flags.extend(crate_type_flags_map[crate_type])
-        flags.extend(toolchain.extra_exec_rustc_flags if is_exec else toolchain.extra_rustc_flags)
+        if crate_type in default_crate_type_flags_map:
+            flags.extend(default_crate_type_flags_map[crate_type])
+    crate_type_flags_map = (
+        getattr(toolchain, "extra_exec_rustc_flags_for_crate_types", {})
+        if is_exec
+        else toolchain.extra_rustc_flags_for_crate_types
+    )
+    if crate_type in crate_type_flags_map:
+        flags.extend(crate_type_flags_map[crate_type])
+    flags.extend(toolchain.extra_exec_rustc_flags if is_exec else toolchain.extra_rustc_flags)
 
     if hasattr(ctx.attr, "_extra_rustc_flags") and not is_exec:
         flags.extend(ctx.attr._extra_rustc_flags[ExtraRustcFlagsInfo].extra_rustc_flags)
@@ -1822,6 +1852,9 @@ def rustc_compile_action(
     if crate_info.type in ["bin", "cdylib"] and dep_info.transitive_noncrates.to_list():
         # One or more of the transitive deps is a cc_library / cc_import
         extra_disabled_features = []
+    extra_flags_feature = getattr(toolchain, "extra_rustc_flags_feature", "")
+    if extra_flags_feature and getattr(crate_info, "disable_extra_rustc_flags", False):
+        extra_disabled_features = extra_disabled_features + [extra_flags_feature]
     cc_toolchain, feature_configuration = find_cc_toolchain(ctx, extra_disabled_features)
     if not cc_toolchain or not _are_linkstamps_supported(feature_configuration = feature_configuration):
         linkstamps = depset([])
@@ -2287,6 +2320,7 @@ def rustc_compile_action(
         # CrateInfo -- it would otherwise clobber cc_toolchain link_env in
         # downstream rust_test(crate = ...) (see bazelbuild/rules_rust#3989).
         crate_info_dict.update({
+            "own_rustc_env": args.own_rustc_env,
             "rustc_env": env_from_args,
         })
         crate_info = rust_common.create_crate_info(
