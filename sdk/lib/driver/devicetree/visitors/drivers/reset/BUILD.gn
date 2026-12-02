@@ -23,13 +23,11 @@ devicetree_visitor("reset-visitor") {
     "//sdk/lib/driver/devicetree/visitors:multivisitor",
     "//sdk/lib/driver/devicetree/visitors:registration",
     "//sdk/lib/driver/logging/cpp",
+    "//src/devices/bind/fuchsia",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp",
     "//sdk/lib/driver/devicetree/visitors:driver-visitor",
   ]
-  non_sdk_deps = [
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.reset:fuchsia.reset_cpp",
-  ]
+  non_sdk_deps = [ "//src/devices/bind/fuchsia:fuchsia_cpp" ]
 }

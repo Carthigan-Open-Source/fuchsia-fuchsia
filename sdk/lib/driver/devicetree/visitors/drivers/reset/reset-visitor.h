@@ -9,7 +9,9 @@
 #include <lib/driver/devicetree/visitors/driver-visitor.h>
 #include <lib/driver/devicetree/visitors/property-parser.h>
 
+#include <map>
 #include <memory>
+#include <utility>
 
 #include "lib/driver/devicetree/manager/node.h"
 
@@ -31,8 +33,8 @@ class ResetVisitor : public fdf_devicetree::Visitor {
     fuchsia_hardware_reset::Metadata metadata;
   };
 
-  zx::result<> AddChildNodeSpec(fdf_devicetree::Node& child, uint32_t controller_id,
-                                uint32_t reset_id, const std::string& reset_name);
+  zx::result<> AddChildNodeSpec(fdf_devicetree::Node& child, uint32_t global_id,
+                                const std::string& reset_name);
   zx::result<> ParseReferenceChild(fdf_devicetree::Node& child,
                                    fdf_devicetree::ReferenceNode& parent,
                                    fdf_devicetree::PropertyCells specifiers,
@@ -46,6 +48,8 @@ class ResetVisitor : public fdf_devicetree::Visitor {
   }
 
   std::map<uint32_t, ResetController> reset_controllers_;
+  std::map<std::pair<uint32_t, uint32_t>, uint32_t> global_ids_;
+  uint32_t next_global_id_ = 0;
   std::unique_ptr<fdf_devicetree::PropertyParser> reset_parser_;
 };
 

@@ -20,7 +20,6 @@
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/reset/cpp/bind.h>
 
 namespace reset_dt {
 
@@ -112,23 +111,26 @@ zx::result<> ResetVisitor::ParseReferenceChild(fdf_devicetree::Node& child,
   const uint32_t controller_id = parent.id();
   controller.metadata.controller_id() = controller_id;
 
-  if (!controller.metadata.resets().has_value()) {
-    controller.metadata.resets() = std::vector<fuchsia_hardware_reset::ResetDescriptor>();
+  auto [it, inserted] = global_ids_.try_emplace({controller_id, reset_id}, next_global_id_);
+  if (inserted) {
+    next_global_id_++;
+    if (!controller.metadata.resets().has_value()) {
+      controller.metadata.resets() = std::vector<fuchsia_hardware_reset::ResetDescriptor>();
+    }
+    fuchsia_hardware_reset::ResetDescriptor desc;
+    desc.reset_id() = reset_id;
+    desc.id() = it->second;
+    controller.metadata.resets()->push_back(std::move(desc));
   }
-  fuchsia_hardware_reset::ResetDescriptor desc;
-  desc.reset_id() = reset_id;
-  desc.id() = reset_id;
-  controller.metadata.resets()->push_back(std::move(desc));
 
-  return AddChildNodeSpec(child, controller_id, reset_id, reset_name);
+  return AddChildNodeSpec(child, it->second, reset_name);
 }
 
-zx::result<> ResetVisitor::AddChildNodeSpec(fdf_devicetree::Node& child, uint32_t controller_id,
-                                            uint32_t reset_id, const std::string& reset_name) {
+zx::result<> ResetVisitor::AddChildNodeSpec(fdf_devicetree::Node& child, uint32_t global_id,
+                                            const std::string& reset_name) {
   std::vector bind_rules = {{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.reset.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia_reset::CONTROLLER_ID, controller_id),
-      fdf::MakeAcceptBindRule(bind_fuchsia_reset::RESET_ID, reset_id),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, global_id),
   }};
 
   std::vector bind_properties = {{

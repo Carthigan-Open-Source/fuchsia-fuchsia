@@ -11,7 +11,6 @@
 #include <lib/driver/devicetree/visitors/registry.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/reset/cpp/bind.h>
 #include <gtest/gtest.h>
 
 #include "dts/resets.h"
@@ -41,18 +40,16 @@ TEST(ResetVisitorTest, TestResetProperty) {
   const auto& parents = mgr_request.parents2();
   ASSERT_EQ(parents->size(), 4u);
 
-  std::optional<unsigned int> reset_controller1_id;
-  std::optional<unsigned int> reset_controller2_id;
+  std::optional<uint32_t> reset0_global_id;
+  std::optional<uint32_t> reset1_global_id;
+  std::optional<uint32_t> reset2_global_id;
 
   std::vector<fuchsia_hardware_platform_bus::Node> pbus_nodes =
       reset_tester->GetPbusNodes("reset-controller");
   for (const auto& node : pbus_nodes) {
-    std::optional<unsigned int>* active_controller_id = nullptr;
-    if (node.name()->find("first-reset-controller") != std::string::npos) {
-      active_controller_id = &reset_controller1_id;
-    } else if (node.name()->find("second-reset-controller") != std::string::npos) {
-      active_controller_id = &reset_controller2_id;
-    } else {
+    bool is_first = node.name()->find("first-reset-controller") != std::string::npos;
+    bool is_second = node.name()->find("second-reset-controller") != std::string::npos;
+    if (!is_first && !is_second) {
       continue;
     }
     auto metadata = node.metadata();
@@ -64,21 +61,41 @@ TEST(ResetVisitorTest, TestResetProperty) {
     fit::result decoded =
         fidl::Unpersist<fuchsia_hardware_reset::Metadata>(cpp20::span(metadata_blob));
     ASSERT_TRUE(decoded.is_ok());
-    ASSERT_TRUE((*decoded).controller_id());
-    *active_controller_id = decoded->controller_id();
+    ASSERT_TRUE(decoded->controller_id());
+    ASSERT_TRUE(decoded->resets());
+    if (is_first) {
+      ASSERT_EQ(1lu, decoded->resets()->size());
+      ASSERT_TRUE((*decoded->resets())[0].reset_id());
+      EXPECT_EQ(0u, *(*decoded->resets())[0].reset_id());
+      ASSERT_TRUE((*decoded->resets())[0].id());
+      reset0_global_id = *(*decoded->resets())[0].id();
+    } else {
+      ASSERT_EQ(2lu, decoded->resets()->size());
+      ASSERT_TRUE((*decoded->resets())[0].reset_id());
+      EXPECT_EQ(static_cast<uint32_t>(RESET_ID_1), *(*decoded->resets())[0].reset_id());
+      ASSERT_TRUE((*decoded->resets())[0].id());
+      reset1_global_id = *(*decoded->resets())[0].id();
+      ASSERT_TRUE((*decoded->resets())[1].reset_id());
+      EXPECT_EQ(static_cast<uint32_t>(RESET_ID_2), *(*decoded->resets())[1].reset_id());
+      ASSERT_TRUE((*decoded->resets())[1].id());
+      reset2_global_id = *(*decoded->resets())[1].id();
+    }
   }
 
-  // Make sure we found and parsed both controllers.
-  ASSERT_TRUE(reset_controller1_id);
-  ASSERT_TRUE(reset_controller2_id);
+  // Make sure we found and parsed both controllers and got distinct global IDs.
+  ASSERT_TRUE(reset0_global_id);
+  ASSERT_TRUE(reset1_global_id);
+  ASSERT_TRUE(reset2_global_id);
+  EXPECT_NE(*reset0_global_id, *reset1_global_id);
+  EXPECT_NE(*reset0_global_id, *reset2_global_id);
+  EXPECT_NE(*reset1_global_id, *reset2_global_id);
 
   // Parent 0 - pdev, ignore
   // Parent 1 - Reset with only one reset-cell, RESET_ID defaults to 0
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.reset.Service"),
-          fdf::MakeAcceptBindRule(bind_fuchsia_reset::CONTROLLER_ID, reset_controller1_id.value()),
-          fdf::MakeAcceptBindRule(bind_fuchsia_reset::RESET_ID, static_cast<unsigned int>(0)),
+          fdf::MakeAcceptBindRule(bind_fuchsia::ID, *reset0_global_id),
       }},
       (*parents)[1].bind_rules(), false));
 
@@ -93,9 +110,7 @@ TEST(ResetVisitorTest, TestResetProperty) {
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.reset.Service"),
-          fdf::MakeAcceptBindRule(bind_fuchsia_reset::CONTROLLER_ID, reset_controller2_id.value()),
-          fdf::MakeAcceptBindRule(bind_fuchsia_reset::RESET_ID,
-                                  static_cast<unsigned int>(RESET_ID_1)),
+          fdf::MakeAcceptBindRule(bind_fuchsia::ID, *reset1_global_id),
       }},
       (*parents)[2].bind_rules(), false));
 
@@ -110,9 +125,7 @@ TEST(ResetVisitorTest, TestResetProperty) {
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.reset.Service"),
-          fdf::MakeAcceptBindRule(bind_fuchsia_reset::CONTROLLER_ID, reset_controller2_id.value()),
-          fdf::MakeAcceptBindRule(bind_fuchsia_reset::RESET_ID,
-                                  static_cast<unsigned int>(RESET_ID_2)),
+          fdf::MakeAcceptBindRule(bind_fuchsia::ID, *reset2_global_id),
       }},
       (*parents)[3].bind_rules(), false));
 

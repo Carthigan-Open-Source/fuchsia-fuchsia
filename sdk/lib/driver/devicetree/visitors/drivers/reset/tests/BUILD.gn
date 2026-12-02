@@ -44,7 +44,6 @@ test("reset-visitor-test-bin") {
     "//sdk/lib/driver/devicetree/visitors/default/bind-property",
     "//sdk/lib/driver/devicetree/visitors/drivers/reset:reset-visitor.static",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.reset:fuchsia.reset_cpp",
     "//src/lib/fxl/test:gtest_main",
   ]
 }
