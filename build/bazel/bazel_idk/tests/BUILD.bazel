@@ -364,11 +364,14 @@ verify_atom_info(
 verify_file_path(
     name = "verify_test_shared_library_file_path",
     testonly = True,
-    # The actual `cc_library` target is not a shared object.
-    expected_file_path = "build/bazel/bazel_idk/tests/libtest-shared-library.inner_impl.a",
-    # ":test-shared-library" is the `cc_import()`, which exposes `CcInfo` but
-    # not `files` in `DefaultInfo`, so we must use the "...inner_impl" target instead.
-    target = ":test-shared-library.inner_impl",
+    # `built_cc_shared_library_import()` exposes `cc_import()`'s `_solib_`
+    # symlink in `DefaultInfo.files` to match `default_runfiles`.
+    expected_file_path = select({
+        "@platforms//cpu:arm64": "_solib_fuchsia_aarch64/_U_S_Sbuild_Sbazel_Sbazel_Uidk_Stests_Ctest-shared-library.cc_Uimport___Ubuild_Sbazel_Sbazel_Uidk_Stests/libmy_test_shared_library.so",
+        "@platforms//cpu:riscv64": "_solib_fuchsia_riscv64/_U_S_Sbuild_Sbazel_Sbazel_Uidk_Stests_Ctest-shared-library.cc_Uimport___Ubuild_Sbazel_Sbazel_Uidk_Stests/libmy_test_shared_library.so",
+        "@platforms//cpu:x86_64": "_solib_fuchsia_x86_64/_U_S_Sbuild_Sbazel_Sbazel_Uidk_Stests_Ctest-shared-library.cc_Uimport___Ubuild_Sbazel_Sbazel_Uidk_Stests/libmy_test_shared_library.so",
+    }),
+    target = ":test-shared-library",
 )
 
 verify_file_path(
@@ -1100,8 +1103,6 @@ filegroup(
         ":test_static_library_zx",
         # The shared library targets fail to link without symbols from their
         # Fuchsia-only dependencies.
-        # Note: The `cc_import()` targets only build the shared libraries when
-        # building from GN via `bazel_build_action()`.
         "//build/bazel/rules/fidl/tests:targets_to_build_in_host_configurations",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,

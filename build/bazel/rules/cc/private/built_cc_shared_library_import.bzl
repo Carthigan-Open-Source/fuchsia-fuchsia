@@ -135,8 +135,23 @@ def _augment_cc_import_impl(ctx):
         ],
     )
 
+    # Extract `cc_import()`'s `_solib_` symlink to `shared_library` (owned by
+    # `:<name>.cc_import`). `DefaultInfo.files` must expose this exact `File`
+    # rather than `ctx.file.shared_library` (owned by `ctx.attr.shared_library`)
+    # so `DefaultInfo.files` and `default_runfiles` contain the same `File`
+    # object and `File.owner`; otherwise passing this target in `data` of a C++
+    # or Rust target packaged via `fx_package()` prevents `_solib_`
+    # deduplication in `get_runfiles_shared_lib_binary_info()` and fails
+    # packaging with duplicate `lib/<name>.so` entries.
+    cc_import_dynamic_lib = (
+        cc_import_info.linking_context.linker_inputs.to_list()[0]
+            .libraries[0]
+            .dynamic_library
+    )
+
     return [
         DefaultInfo(
+            files = depset([cc_import_dynamic_lib]),
             runfiles = runfiles,
         ),
         CcInfo(
@@ -176,9 +191,10 @@ _augment_cc_import = rule(
     doc = """Augments a `cc_import()` target with provider metadata from the `cc_library` underlying `shared_library`.
 
     Specifically, it adds `cc_library`'s compilation context (headers,
-    `defines`, and `includes`), filtered dynamic-only public `deps` in
-    `linking_context`, and runtime shared-library runfiles (both
-    `shared_library` itself and transitive dependencies) in `DefaultInfo`.
+    `defines`, and `includes`), forwards filtered dynamic-only public `deps` in
+    `linking_context`, merges runtime shared-library runfiles (both
+    `shared_library` itself and transitive dependencies) in `DefaultInfo`, and
+    exposes `shared_library` in `DefaultInfo.files`.
 
     `cc_import()` is designed for external precompiled libraries and treats
     `shared_library` as an opaque file, so it neither inherits compilation or
@@ -287,6 +303,17 @@ built_cc_shared_library_import = macro(
       ignores transitive runtime libraries of a built `shared_library`) by
       merging `cc_library[DefaultInfo].default_runfiles` and `deps` runfiles
       across arbitrary chains of shared libraries.
+    - Exposes `shared_library` (via `cc_import()`'s `_solib_` symlink) in
+      `DefaultInfo.files` (unlike `cc_import()`, which leaves `DefaultInfo.files`
+      empty), so building this target directly (for example,
+      `fx bazel build //path/to:lib`) builds the `.so` file instead of being a
+      no-op, and targets and attributes that consume the `.so` file directly
+      (such as `fx_packaged_binary()`, `filegroup()`, `copy_file()`,
+      `$(location ...)`, and `cc_import()`'s `interface_library`) can reference
+      this target without needing a separate subtarget. Using `cc_import()`'s
+      symlink keeps `DefaultInfo.files` aligned with `default_runfiles` so
+      passing this target in `data` (e.g., for `dlopen()`) deduplicates cleanly
+      during `fx_package()` packaging.
 
     Note on `deps` vs. `implementation_deps` and `DT_NEEDED`:
     Fuchsia's C++ toolchain does not pass `--as-needed` by default, so any

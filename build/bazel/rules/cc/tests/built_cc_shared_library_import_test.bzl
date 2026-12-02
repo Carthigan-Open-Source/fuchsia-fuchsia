@@ -32,16 +32,18 @@ def _built_cc_shared_library_import_info_test_impl(ctx):
     env = analysistest.begin(ctx)
     target = analysistest.target_under_test(env)
 
-    default_files = [f.basename for f in target[DefaultInfo].files.to_list()]
+    default_files = target[DefaultInfo].files.to_list()
+    default_files_basenames = [f.basename for f in default_files]
     asserts.equals(
         env,
         ctx.attr.expected_default_files_basenames,
-        default_files,
+        default_files_basenames,
     )
 
+    default_runfiles = target[DefaultInfo].default_runfiles.files.to_list()
     runfiles_so_basenames = sorted(set([
         f.basename
-        for f in target[DefaultInfo].default_runfiles.files.to_list()
+        for f in default_runfiles
         if f.basename.endswith(".so")
     ]))
     asserts.equals(
@@ -49,6 +51,20 @@ def _built_cc_shared_library_import_info_test_impl(ctx):
         sorted(ctx.attr.expected_runfile_shared_libs),
         runfiles_so_basenames,
     )
+
+    # Every file exposed in `DefaultInfo.files` must be the exact same `File`
+    # object (and thus share `File.owner`) as in `default_runfiles` so passing
+    # the target in `data` deduplicates cleanly during `fx_package()` packaging.
+    default_runfiles_set = set(default_runfiles)
+    for f in default_files:
+        asserts.true(
+            env,
+            f in default_runfiles_set,
+            "Expected DefaultInfo.files entry `%s` (owner `%s`) to be in default_runfiles" % (
+                f.short_path,
+                f.owner,
+            ),
+        )
 
     asserts.true(env, InstrumentedFilesInfo in target)
     asserts.true(env, CcSharedLibraryHintInfo in target)

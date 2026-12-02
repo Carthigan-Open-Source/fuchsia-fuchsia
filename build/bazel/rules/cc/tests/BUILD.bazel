@@ -104,7 +104,7 @@ cc_link_stub_from_ifs_file_name_test(
 built_cc_shared_library_import_info_test(
     name = "top_shlib_info_test",
     expected_aspect_hints = ["//build/bazel/rules/cc/tests/src/top_shlib:test_aspect_hint"],
-    expected_default_files_basenames = [],
+    expected_default_files_basenames = ["libtop_shlib.so"],
     expected_defines = [
         "STATIC_LIB_DEFINE=1",
         "TOP_SHLIB_DEFINE=1",
@@ -180,7 +180,7 @@ built_cc_shared_library_import(
 
 built_cc_shared_library_import_info_test(
     name = "raw_cc_import_dep_shlib_info_test",
-    expected_default_files_basenames = [],
+    expected_default_files_basenames = ["libtest_raw_cc_import_dep_shlib.so"],
     expected_linked_shared_libs_in_topological_order = [
         "libtest_raw_cc_import_dep_shlib.so",
     ],
@@ -215,6 +215,7 @@ filegroup(
         ":test_stub_with_stub_name.link_stub",
         ":test_stub_without_lib_prefix.link_stub",
         "//build/bazel/rules/cc/tests/src/shlib_consumer",
+        "//build/bazel/rules/cc/tests/src/top_shlib",
         "//build/bazel/rules/cc/tests/src/zx_lib:build_only_tests",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],

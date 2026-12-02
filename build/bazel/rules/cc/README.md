@@ -47,7 +47,7 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
 * [`private/built_cc_shared_library_import.bzl`](./private/built_cc_shared_library_import.bzl):
   Defines `built_cc_shared_library_import()`, a macro that imports a
   Bazel-built `fx_cc_shared_library()` via `cc_import()` and augments its
-  `CcInfo` and `DefaultInfo` runfiles using the underlying `fx_cc_library()`.
+  `CcInfo` and `DefaultInfo` providers using the underlying `fx_cc_library()`.
 
 ## Adding a New Wrapper Macro or Rule
 

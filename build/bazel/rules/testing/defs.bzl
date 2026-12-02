@@ -120,6 +120,10 @@ verify_fx_test_realms = rule(
 def _verify_fx_test_unstripped_binaries_impl(ctx):
     test_info = ctx.attr.test[FuchsiaTestInfo]
     unstripped_files = test_info.unstripped_binaries.to_list()
+
+    # Do not deduplicate `actual` or `packaged_dest_basenames` (e.g., via
+    # `set()`): callers rely on exact list comparison to catch duplicate
+    # binaries or shared libraries with the same basename.
     actual = sorted([f.basename for f in unstripped_files])
     expected = sorted(ctx.attr.expected_basenames)
     if actual != expected:
