@@ -362,6 +362,7 @@ mod tests {
     };
     use linux_uapi::{EACCES, EINVAL};
     use std::collections::BTreeSet;
+    use std::sync::LazyLock;
     use test_util::{assert_geq, assert_leq};
 
     #[test]
@@ -2946,5 +2947,656 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn test_subsumes_alpha_bijection_and_soundness() {
+        let mut vc = make_verification_context();
+        let make_mem = |id: MemoryId| Type::PtrToMemory {
+            id,
+            offset: 0.into(),
+            buffer_size: 8,
+            origin: PointerOrigin::KernelReadOnly,
+        };
+
+        let v1 = vc.next_id();
+        let v2 = vc.next_id();
+        let v3 = vc.next_id();
+        let v4 = vc.next_id();
+
+        // 1. Different Verification IDs with matching aliasing across registers and stack subsume
+        //    each other and collapse in TerminatingContexts.
+        let mut broad = ComputationContext::default();
+        broad.registers[6] = make_mem(v1.clone());
+        broad.registers[7] = make_mem(v2.clone());
+        broad.stack.set(0, make_mem(v1.clone()));
+
+        let mut narrow = ComputationContext::default();
+        narrow.registers[6] = make_mem(v3.clone());
+        narrow.registers[7] = make_mem(v4.clone());
+        narrow.stack.set(0, make_mem(v3.clone()));
+
+        assert!(broad.subsumes_alpha(&narrow));
+        assert!(narrow.subsumes_alpha(&broad));
+
+        let mut tc = TerminatingContexts::default();
+        tc.insert(broad.clone(), DataDependencies::default());
+        assert!(tc.find_greater_or_equal(&narrow).is_some());
+        tc.insert(narrow.clone(), DataDependencies::default());
+        assert_eq!(tc.iter().count(), 1);
+
+        // 2. Dead pointers in `narrow` vs `UNINITIALIZED` (default) in `broad` do not pollute the
+        //    alpha-renaming bijection.
+        let mut broad_pruned = ComputationContext::default();
+        broad_pruned.registers[7] = make_mem(v1.clone());
+        assert!(broad_pruned.subsumes_alpha(&narrow));
+        assert!(!narrow.subsumes_alpha(&broad_pruned));
+
+        // 3. Strict non-empty subset loop in `Stack::subsumes_alpha` (`self.mask != 0 &&
+        //    self.mask != other.mask`) and stack-mask fast-reject guard.
+        let mut broad_sub_stack = ComputationContext::default();
+        broad_sub_stack.registers[6] = make_mem(v1.clone());
+        broad_sub_stack.stack.set(1, make_mem(v1.clone()));
+
+        let mut narrow_sup_stack = ComputationContext::default();
+        narrow_sup_stack.registers[6] = make_mem(v3.clone());
+        narrow_sup_stack.stack.set(0, make_mem(v2.clone()));
+        narrow_sup_stack.stack.set(1, make_mem(v3.clone()));
+        assert!(broad_sub_stack.subsumes_alpha(&narrow_sup_stack));
+        assert!(!narrow_sup_stack.subsumes_alpha(&broad_sub_stack));
+
+        // Aliasing mismatch inside the strict subset stack slot must be rejected.
+        let mut narrow_sup_mismatch = ComputationContext::default();
+        narrow_sup_mismatch.registers[6] = make_mem(v3.clone());
+        narrow_sup_mismatch.stack.set(0, make_mem(v3.clone()));
+        narrow_sup_mismatch.stack.set(1, make_mem(v4.clone()));
+        assert!(!broad_sub_stack.subsumes_alpha(&narrow_sup_mismatch));
+
+        // Fast-reject when `broad.stack.mask` has a bit absent from `narrow.stack.mask`.
+        let mut broad_disjoint_stack = ComputationContext::default();
+        broad_disjoint_stack.registers[6] = make_mem(v1.clone());
+        broad_disjoint_stack.stack.set(2, make_mem(v1.clone()));
+        assert!(!broad_disjoint_stack.subsumes_alpha(&narrow_sup_stack));
+
+        // 4. Aliasing mismatches MUST NOT subsume in either direction.
+        let mut aliased = ComputationContext::default();
+        aliased.registers[6] = make_mem(v1.clone());
+        aliased.registers[7] = make_mem(v1.clone());
+        let mut distinct = ComputationContext::default();
+        distinct.registers[6] = make_mem(v2.clone());
+        distinct.registers[7] = make_mem(v3.clone());
+        assert!(!aliased.subsumes_alpha(&distinct), "cannot split aliased IDs");
+        assert!(!distinct.subsumes_alpha(&aliased), "cannot collapse distinct IDs");
+
+        // 5. Hardcoded and Generated IDs are never alpha-renamed; namespaces must match.
+        let mut hc1 = ComputationContext::default();
+        hc1.registers[6] = make_mem(MemoryId::from_raw(1));
+        let mut hc2 = ComputationContext::default();
+        hc2.registers[6] = make_mem(MemoryId::from_raw(2));
+        let mut gen1 = ComputationContext::default();
+        gen1.registers[6] = make_mem(MemoryId::from_generated(1));
+        let mut gen2 = ComputationContext::default();
+        gen2.registers[6] = make_mem(MemoryId::from_generated(2));
+        let mut ver1 = ComputationContext::default();
+        ver1.registers[6] = make_mem(v1.clone());
+        assert!(!hc1.subsumes_alpha(&hc2));
+        assert!(!gen1.subsumes_alpha(&gen2));
+        assert!(!ver1.subsumes_alpha(&hc1));
+        assert!(!hc1.subsumes_alpha(&ver1));
+
+        // 6. NullOr + Releasable + resources must rename consistently and enforce exact resource
+        //    bijection.
+        let r1 = vc.next_id();
+        let m1 = vc.next_id();
+        let n1 = vc.next_id();
+        let p1 = vc.next_id();
+        let r2 = vc.next_id();
+        let m2 = vc.next_id();
+        let n2 = vc.next_id();
+        let p2 = vc.next_id();
+
+        let mut rel_broad = ComputationContext::default();
+        rel_broad.registers[6] =
+            Type::Releasable { id: r1.clone(), inner: Box::new(make_mem(m1.clone())) };
+        rel_broad.registers[7] =
+            Type::NullOr { id: n1.clone(), inner: Box::new(make_mem(p1.clone())) };
+        rel_broad.resources.insert(r1.clone());
+
+        let mut rel_narrow = ComputationContext::default();
+        rel_narrow.registers[6] =
+            Type::Releasable { id: r2.clone(), inner: Box::new(make_mem(m2.clone())) };
+        rel_narrow.registers[7] =
+            Type::NullOr { id: n2.clone(), inner: Box::new(make_mem(p2.clone())) };
+        rel_narrow.resources.insert(r2.clone());
+
+        assert!(rel_broad.subsumes_alpha(&rel_narrow));
+
+        let mut rel_wrong_res = rel_narrow.clone();
+        rel_wrong_res.resources = IdSet::default();
+        rel_wrong_res.resources.insert(vc.next_id());
+        assert!(!rel_broad.subsumes_alpha(&rel_wrong_res));
+
+        let mut rel_empty_res = rel_narrow.clone();
+        rel_empty_res.resources = IdSet::default();
+        assert!(!rel_broad.subsumes_alpha(&rel_empty_res));
+
+        // 7. Parent-chained Verification IDs in PtrToArray / PtrToEndArray and array_bounds
+        //    (including fast-reject when `broad.array_bounds.len() > narrow.array_bounds.len()`).
+        let parent_a = vc.next_id();
+        let parent_b = vc.next_id();
+        let arr_a = MemoryId::from_raw(7).prepended(parent_a);
+        let arr_b = MemoryId::from_raw(7).prepended(parent_b);
+
+        let mut arr_broad = ComputationContext::default();
+        arr_broad.registers[6] = Type::PtrToArray { id: arr_a.clone(), offset: 0.into() };
+        arr_broad.registers[7] = Type::PtrToEndArray { id: arr_a.clone() };
+        arr_broad.array_bounds.insert(arr_a.clone(), 8);
+
+        let mut arr_narrow_ok = ComputationContext::default();
+        arr_narrow_ok.registers[6] = Type::PtrToArray { id: arr_b.clone(), offset: 0.into() };
+        arr_narrow_ok.registers[7] = Type::PtrToEndArray { id: arr_b.clone() };
+        arr_narrow_ok.array_bounds.insert(arr_b.clone(), 16);
+        assert!(arr_broad.subsumes_alpha(&arr_narrow_ok));
+
+        let mut arr_narrow_too_small = ComputationContext::default();
+        arr_narrow_too_small.registers[6] =
+            Type::PtrToArray { id: arr_b.clone(), offset: 0.into() };
+        arr_narrow_too_small.registers[7] = Type::PtrToEndArray { id: arr_b.clone() };
+        arr_narrow_too_small.array_bounds.insert(arr_b.clone(), 4);
+        assert!(!arr_broad.subsumes_alpha(&arr_narrow_too_small));
+
+        let mut arr_narrow_missing = ComputationContext::default();
+        arr_narrow_missing.registers[6] = Type::PtrToArray { id: arr_b.clone(), offset: 0.into() };
+        arr_narrow_missing.registers[7] = Type::PtrToEndArray { id: arr_b.clone() };
+        assert!(!arr_broad.subsumes_alpha(&arr_narrow_missing));
+
+        // Parent-chain depth mismatch (`(None, Some(_))` and `(Some(_), None)` in
+        // `MemoryId::match_alpha`): a context pointer without a Verification parent must neither
+        // subsume nor be subsumed by a helper-returned pointer with a Verification parent.
+        let mut no_parent_ctx = ComputationContext::default();
+        no_parent_ctx.registers[6] =
+            Type::PtrToArray { id: MemoryId::from_raw(7), offset: 0.into() };
+        let mut with_parent_ctx = ComputationContext::default();
+        with_parent_ctx.registers[6] = Type::PtrToArray { id: arr_a.clone(), offset: 0.into() };
+        assert!(!no_parent_ctx.subsumes_alpha(&with_parent_ctx));
+        assert!(!with_parent_ctx.subsumes_alpha(&no_parent_ctx));
+
+        // `Type::PtrToStruct` in `Type::eq_alpha` with parent-chained Verification IDs: matching
+        // descriptors subsume symmetrically, while mismatched descriptors or offsets are rejected.
+        let desc_a = Box::new(StructDescriptor {
+            fields: vec![
+                FieldDescriptor { offset: 0, field_type: FieldType::Scalar { size: 4 } },
+                FieldDescriptor { offset: 4, field_type: FieldType::MutableScalar { size: 4 } },
+            ],
+        });
+        let desc_b = Box::new(StructDescriptor {
+            fields: vec![FieldDescriptor { offset: 0, field_type: FieldType::Scalar { size: 4 } }],
+        });
+
+        let mut struct_broad = ComputationContext::default();
+        struct_broad.registers[6] =
+            Type::PtrToStruct { id: arr_a.clone(), offset: 0.into(), descriptor: desc_a.clone() };
+        let mut struct_narrow_ok = ComputationContext::default();
+        struct_narrow_ok.registers[6] =
+            Type::PtrToStruct { id: arr_b.clone(), offset: 0.into(), descriptor: desc_a.clone() };
+        assert!(struct_broad.subsumes_alpha(&struct_narrow_ok));
+        assert!(struct_narrow_ok.subsumes_alpha(&struct_broad));
+
+        let mut struct_narrow_diff_desc = ComputationContext::default();
+        struct_narrow_diff_desc.registers[6] =
+            Type::PtrToStruct { id: arr_b.clone(), offset: 0.into(), descriptor: desc_b };
+        assert!(!struct_broad.subsumes_alpha(&struct_narrow_diff_desc));
+
+        let mut struct_narrow_diff_offset = ComputationContext::default();
+        struct_narrow_diff_offset.registers[6] =
+            Type::PtrToStruct { id: arr_b.clone(), offset: 8.into(), descriptor: desc_a };
+        assert!(!struct_broad.subsumes_alpha(&struct_narrow_diff_offset));
+
+        // `self.pc != other.pc` fast-reject in `ComputationContext::subsumes_alpha`.
+        let mut pc_diff = ComputationContext::default();
+        pc_diff.pc = 1;
+        assert!(!ComputationContext::default().subsumes_alpha(&pc_diff));
+        assert!(!pc_diff.subsumes_alpha(&ComputationContext::default()));
+
+        // 8. Reflexivity when resources / array_bounds hold an unreferenced Verification ID, and
+        //    image-collision rejection in `AlphaMap::lookup_or_bind_identity`: if `broad` binds
+        //    `v2 -> v1` in a register and holds an unreferenced `v1` in `resources` or
+        //    `array_bounds`, identity-binding `v1 -> v1` would collapse `v2` and `v1` onto `v1`
+        //    and MUST return `false`.
+        let unref_res = vc.next_id();
+        let unref_arr = vc.next_id();
+        let mut unref_ctx = ComputationContext::default();
+        unref_ctx.resources.insert(unref_res);
+        unref_ctx.array_bounds.insert(unref_arr, 12);
+        assert!(unref_ctx.subsumes_alpha(&unref_ctx));
+
+        let mut img_coll_res_broad = ComputationContext::default();
+        img_coll_res_broad.registers[6] = make_mem(v2.clone());
+        img_coll_res_broad.resources.insert(v1.clone());
+        let mut img_coll_res_narrow = ComputationContext::default();
+        img_coll_res_narrow.registers[6] = make_mem(v1.clone());
+        img_coll_res_narrow.resources.insert(v1.clone());
+        assert!(
+            !img_coll_res_broad.subsumes_alpha(&img_coll_res_narrow),
+            "lookup_or_bind_identity must reject image collision in resources"
+        );
+
+        let mut img_coll_bnd_broad = ComputationContext::default();
+        img_coll_bnd_broad.registers[6] = make_mem(v2.clone());
+        img_coll_bnd_broad.array_bounds.insert(v1.clone(), 8);
+        let mut img_coll_bnd_narrow = ComputationContext::default();
+        img_coll_bnd_narrow.registers[6] = make_mem(v1.clone());
+        img_coll_bnd_narrow.array_bounds.insert(v1.clone(), 16);
+        assert!(
+            !img_coll_bnd_broad.subsumes_alpha(&img_coll_bnd_narrow),
+            "lookup_or_bind_identity must reject image collision in array_bounds"
+        );
+
+        // Positive permutation/cycle case: `v1` appears in the map's image (`v2 -> v1` from `r6`)
+        // before its own domain entry (`v1 -> v2` from `r7`), guarding the deferred `if in_image`
+        // check in `AlphaMap::lookup_or_bind_identity` when `resources` / `array_bounds` look up
+        // `v1`.
+        let mut perm_broad = ComputationContext::default();
+        perm_broad.registers[6] = make_mem(v2.clone());
+        perm_broad.registers[7] =
+            Type::Releasable { id: v1.clone(), inner: Box::new(make_mem(v1.clone())) };
+        perm_broad.resources.insert(v1.clone());
+        perm_broad.array_bounds.insert(v1.clone(), 8);
+
+        let mut perm_narrow = ComputationContext::default();
+        perm_narrow.registers[6] = make_mem(v1.clone());
+        perm_narrow.registers[7] =
+            Type::Releasable { id: v2.clone(), inner: Box::new(make_mem(v2.clone())) };
+        perm_narrow.resources.insert(v2.clone());
+        perm_narrow.array_bounds.insert(v2.clone(), 8);
+
+        assert!(
+            perm_broad.subsumes_alpha(&perm_narrow),
+            "valid 2-cycle permutation (v2 -> v1, v1 -> v2) must subsume"
+        );
+        assert!(
+            perm_narrow.subsumes_alpha(&perm_broad),
+            "valid 2-cycle permutation must be symmetric"
+        );
+
+        // Hardcoded IDs in `resources` and `array_bounds` exercise the `!has_verification_id()`
+        // fast path and are never alpha-renamed.
+        let mut hc_res_broad = ComputationContext::default();
+        hc_res_broad.resources.insert(MemoryId::from_raw(42));
+        hc_res_broad.array_bounds.insert(MemoryId::from_raw(43), 8);
+
+        let mut hc_res_narrow_ok = ComputationContext::default();
+        hc_res_narrow_ok.resources.insert(MemoryId::from_raw(42));
+        hc_res_narrow_ok.array_bounds.insert(MemoryId::from_raw(43), 16);
+        assert!(hc_res_broad.subsumes_alpha(&hc_res_narrow_ok));
+
+        let mut hc_res_narrow_wrong_res = ComputationContext::default();
+        hc_res_narrow_wrong_res.resources.insert(MemoryId::from_raw(44));
+        hc_res_narrow_wrong_res.array_bounds.insert(MemoryId::from_raw(43), 16);
+        assert!(!hc_res_broad.subsumes_alpha(&hc_res_narrow_wrong_res));
+
+        let mut hc_res_narrow_small_bnd = ComputationContext::default();
+        hc_res_narrow_small_bnd.resources.insert(MemoryId::from_raw(42));
+        hc_res_narrow_small_bnd.array_bounds.insert(MemoryId::from_raw(43), 4);
+        assert!(!hc_res_broad.subsumes_alpha(&hc_res_narrow_small_bnd));
+
+        // 9. Eviction paths in `TerminatingContexts::insert` / `compare_terminating_entry`:
+        //    (a) `KnownScalars::partial_cmp == Some(Ordering::Less)` (narrow known scalar evicted
+        //        by strictly broader alpha-equivalent unknown scalar).
+        let mut deps_narrow = DataDependencies::default();
+        deps_narrow.registers = 0b0001;
+        let mut deps_broad = DataDependencies::default();
+        deps_broad.registers = 0b0011;
+
+        let mut tc_evict_less = TerminatingContexts::default();
+        let mut ctx_known = ComputationContext::default();
+        ctx_known.registers[0] = Type::from(42);
+        ctx_known.registers[6] = make_mem(v1.clone());
+        let mut ctx_unknown = ComputationContext::default();
+        ctx_unknown.registers[0] = Type::UNKNOWN_SCALAR;
+        ctx_unknown.registers[6] = make_mem(v2.clone());
+
+        tc_evict_less.insert(ctx_known.clone(), deps_narrow);
+        tc_evict_less.insert(ctx_unknown.clone(), deps_broad);
+        assert_eq!(tc_evict_less.iter().count(), 1);
+        assert_eq!(
+            tc_evict_less.find_greater_or_equal(&ctx_known).unwrap().dependencies,
+            deps_broad
+        );
+        // Re-inserting `ctx_known` hits `Some(Ordering::Greater)` and must not replace `ctx_unknown`.
+        tc_evict_less.insert(ctx_known.clone(), deps_narrow);
+        assert_eq!(tc_evict_less.iter().count(), 1);
+        assert_eq!(
+            tc_evict_less.find_greater_or_equal(&ctx_known).unwrap().dependencies,
+            deps_broad
+        );
+
+        //    (b) `KnownScalars::partial_cmp == Some(Ordering::Equal)` (`else if` branch where the
+        //        existing entry is a narrower range and the new entry is a wider alpha-equivalent
+        //        range, both having empty `KnownScalars`).
+        let mut tc_evict_eq = TerminatingContexts::default();
+        let mut ctx_narrow_range = ComputationContext::default();
+        ctx_narrow_range.registers[0] =
+            Type::ScalarValue(ScalarValueData::new(0, 0x3, 0, U64Range::new(0, 3)));
+        ctx_narrow_range.registers[6] = make_mem(v3.clone());
+        let mut ctx_wide_range = ComputationContext::default();
+        ctx_wide_range.registers[0] = Type::UNKNOWN_SCALAR;
+        ctx_wide_range.registers[6] = make_mem(v4.clone());
+
+        tc_evict_eq.insert(ctx_narrow_range.clone(), deps_narrow);
+        tc_evict_eq.insert(ctx_wide_range.clone(), deps_broad);
+        assert_eq!(tc_evict_eq.iter().count(), 1);
+        assert_eq!(
+            tc_evict_eq.find_greater_or_equal(&ctx_narrow_range).unwrap().dependencies,
+            deps_broad
+        );
+    }
+
+    #[test]
+    fn test_alpha_pruning_across_branches_with_verification_ids() {
+        struct CountingLogger {
+            lines: usize,
+        }
+        impl VerifierLogger for CountingLogger {
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn log(&mut self, _line: &[u8]) {
+                self.lines += 1;
+            }
+        }
+
+        static ALLOC_NULLABLE_HELPER: LazyLock<HelperDefinition> =
+            LazyLock::new(|| HelperDefinition {
+                index: 1,
+                name: "alloc_nullable",
+                signature: FunctionSignatureBuilder {
+                    args: vec![],
+                    return_value: Type::NullOrParameter(Box::new(Type::PtrToMemory {
+                        id: MemoryId::from_raw(10),
+                        offset: 0.into(),
+                        buffer_size: 8,
+                        origin: PointerOrigin::KernelReadOnly,
+                    })),
+                    invalidate_array_bounds: false,
+                }
+                .build(),
+            });
+
+        static ACQUIRE_RELEASABLE_HELPER: LazyLock<HelperDefinition> = LazyLock::new(|| {
+            let res_id = MemoryId::from_raw(99);
+            HelperDefinition {
+                index: 2,
+                name: "acquire_releasable",
+                signature: FunctionSignatureBuilder {
+                    args: vec![],
+                    return_value: Type::NullOrParameter(Box::new(Type::ReleasableParameter {
+                        id: res_id.clone(),
+                        inner: Box::new(Type::PtrToMemory {
+                            id: res_id,
+                            offset: 0.into(),
+                            buffer_size: 8,
+                            origin: PointerOrigin::KernelReadOnly,
+                        }),
+                    })),
+                    invalidate_array_bounds: false,
+                }
+                .build(),
+            }
+        });
+
+        static RELEASE_HELPER: LazyLock<HelperDefinition> = LazyLock::new(|| HelperDefinition {
+            index: 3,
+            name: "release_releasable",
+            signature: FunctionSignatureBuilder {
+                args: vec![Type::ReleaseParameter { id: MemoryId::from_raw(99) }],
+                return_value: Type::from(0),
+                invalidate_array_bounds: false,
+            }
+            .build(),
+        });
+
+        let make_ctx = || {
+            let mut ctx = CallingContext { args: vec![Type::UNKNOWN_SCALAR], ..Default::default() };
+            ctx.helpers.insert(1, &*ALLOC_NULLABLE_HELPER);
+            ctx.helpers.insert(2, &*ACQUIRE_RELEASABLE_HELPER);
+            ctx.helpers.insert(3, &*RELEASE_HELPER);
+            ctx.register_map(MapSchema {
+                map_type: BPF_MAP_TYPE_ARRAY,
+                key_size: 4,
+                value_size: 8,
+                max_entries: 1,
+                flags: MapFlags::empty(),
+            });
+            ctx
+        };
+
+        // Case 1: 20 sequential independent bit-test diamonds keeping a live `NullOr` pointer in
+        // `r6` and aliased on the stack at `[r10-8]` across all diamonds. Testing `r8 & (1 << k)`
+        // in scratch `r9` leaves `r8` unconstrained so all 2^20 paths are feasible. The fallthrough
+        // arm reads and dereferences the old aliased `r6`/`[r10-8]` (after allocating a fresh live
+        // `NullOr` in `r0`) before replacing `r6` and `[r10-8]`, keeping both the old ID live at
+        // fallthrough entry and the new ID live across the inner null check. Without alpha-renaming
+        // this hits ComplexityLimitExceeded, while `subsumes_alpha` prunes linearly.
+        let mut nullable_diamonds = vec![
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 1, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
+            EbpfInstruction::new(BPF_STX | BPF_MEM | BPF_DW, 10, 6, -8, 0),
+        ];
+        for k in 0..20u32 {
+            nullable_diamonds.extend([
+                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 9, 8, 0, 0),
+                EbpfInstruction::new(BPF_ALU64 | BPF_AND | BPF_K, 9, 0, 0, 1i32 << k),
+                EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 9, 0, 7, 0),
+                // Fallthrough: dead allocation + fresh live allocation in r0, then null-check and
+                // dereference old aliased r6/[r10-8], then replace r6 & [r10-8] with r0.
+                EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+                EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+                EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 10, -8, 0),
+                EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 1, 0),
+                EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 1, 7, 0, 0),
+                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
+                EbpfInstruction::new(BPF_STX | BPF_MEM | BPF_DW, 10, 6, -8, 0),
+            ]);
+        }
+        // Post-loop use: reload aliased NullOr pointer, null-check r6, dereference r7.
+        nullable_diamonds.extend([
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 10, -8, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 1, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 7, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ]);
+
+        let mut logger = CountingLogger { lines: 0 };
+        verify_program(nullable_diamonds, make_ctx(), &mut logger)
+            .expect("20 independent NullOr helper diamonds must prune and verify");
+        assert!(
+            logger.lines < 5_000,
+            "expected linear pruning on 20 NullOr diamonds, got {} logged lines",
+            logger.lines
+        );
+
+        // Case 2: 20 sequential independent bit-test diamonds keeping a live `MapValuePtr`
+        // (`LDDW`) in `r6` across all diamonds. The fallthrough arm dereferences the old `r6`
+        // before reallocating it, keeping `r6` live on both arms of every diamond.
+        let mut lddw_diamonds = vec![
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 1, 0, 0),
+            EbpfInstruction::new(BPF_LDDW, 6, BPF_PSEUDO_MAP_IDX_VALUE, 0, 0),
+            EbpfInstruction::new(0, 0, 0, 0, 0),
+        ];
+        for k in 0..20u32 {
+            lddw_diamonds.extend([
+                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 9, 8, 0, 0),
+                EbpfInstruction::new(BPF_ALU64 | BPF_AND | BPF_K, 9, 0, 0, 1i32 << k),
+                EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 9, 0, 5, 0),
+                // Fallthrough: read old r6, then dead LDDW + fresh live LDDW replacing r6
+                EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 0, 0),
+                EbpfInstruction::new(BPF_LDDW, 0, BPF_PSEUDO_MAP_IDX_VALUE, 0, 0),
+                EbpfInstruction::new(0, 0, 0, 0, 0),
+                EbpfInstruction::new(BPF_LDDW, 6, BPF_PSEUDO_MAP_IDX_VALUE, 0, 0),
+                EbpfInstruction::new(0, 0, 0, 0, 0),
+            ]);
+        }
+        lddw_diamonds.extend([
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ]);
+
+        let mut lddw_logger = CountingLogger { lines: 0 };
+        verify_program(lddw_diamonds, make_ctx(), &mut lddw_logger)
+            .expect("20 independent LDDW map value diamonds must prune and verify");
+        assert!(
+            lddw_logger.lines < 5_000,
+            "expected linear pruning on 20 LDDW diamonds, got {} logged lines",
+            lddw_logger.lines
+        );
+
+        // Case 3: 20 sequential independent bit-test diamonds keeping a live `Releasable` resource
+        // in `r6` (and `ctx.resources`), conditionally replacing and releasing the old resource on
+        // one arm of each diamond, and dereferencing + releasing `r6` after the loop.
+        let mut releasable_diamonds = vec![
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 1, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 2),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            // Null-check initial acquisition; jump to exit (offset patched below) if null.
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 0, 0),
+        ];
+        let null_check_pc = releasable_diamonds.len() - 1;
+        for k in 0..20u32 {
+            releasable_diamonds.extend([
+                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 9, 8, 0, 0),
+                EbpfInstruction::new(BPF_ALU64 | BPF_AND | BPF_K, 9, 0, 0, 1i32 << k),
+                EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 9, 0, 7, 0),
+                // Fallthrough: dead allocation + attempt to re-acquire and replace live r6.
+                EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+                EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 2),
+                EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 4, 0),
+                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 7, 0, 0, 0),
+                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 1, 6, 0, 0),
+                EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 3),
+                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 7, 0, 0),
+            ]);
+        }
+        releasable_diamonds.extend([
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 1, 6, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 3),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+        ]);
+        let exit_pc = releasable_diamonds.len();
+        releasable_diamonds.push(EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+        releasable_diamonds[null_check_pc] = EbpfInstruction::new(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            6,
+            0,
+            (exit_pc - null_check_pc - 1) as i16,
+            0,
+        );
+
+        let mut rel_logger = CountingLogger { lines: 0 };
+        verify_program(releasable_diamonds, make_ctx(), &mut rel_logger)
+            .expect("20 independent diamonds with live Releasable resource must prune and verify");
+        assert!(
+            rel_logger.lines < 5_000,
+            "expected linear pruning on 20 Releasable diamonds, got {} logged lines",
+            rel_logger.lines
+        );
+
+        // Case 4: Soundness - aliased vs distinct `Verification` IDs across branches MUST NOT be
+        // merged in either direction (testing both functionality and injectivity of `AlphaMap`
+        // end-to-end after the first arm populates `TerminatingContexts` at the join).
+        let both_aliased_ok = vec![
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 4, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 7, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JA, 0, 0, 3, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 7, 0, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 1, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 7, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert!(
+            verify_program(both_aliased_ok, make_ctx(), &mut NullVerifierLogger).is_ok(),
+            "both arms aliased must verify"
+        );
+
+        // Functionality check (`entry.0 == from && entry.1 != to => false`): fallthrough runs
+        // first (LIFO worklist), verifies with aliased r6/r7, and caches the aliased state at
+        // the join. Taken arrives with distinct r6/r7 and must not prune against it.
+        let aliased_then_distinct = vec![
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 4, 0),
+            // Fallthrough: r6 and r7 share the same NullOr Verification ID
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 7, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JA, 0, 0, 4, 0),
+            // Taken: r6 and r7 have distinct NullOr Verification IDs
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 7, 0, 0, 0),
+            // Join: null-checks r6 only, then dereferences r7
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 1, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 7, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let err = verify_program(aliased_then_distinct, make_ctx(), &mut NullVerifierLogger)
+            .expect_err("distinct NullOr pointers must not prune against aliased NullOr pointers");
+        assert_eq!(err.kind, VerifierErrorKind::LoadFromNonPointer);
+
+        // Injectivity check (`entry.1 == to => false`): fallthrough runs first (LIFO worklist),
+        // acquires two distinct `Releasable` resources in r6 and r7 (with r8 dead), releases both
+        // at the join, and caches the distinct state (`resources.len() == 2`). Taken acquires two
+        // resources in r6 and r8 and aliases r7 = r6; at the join `resources.len() == 2` and `r8`
+        // is dead in the cached state, so only `AlphaMap::bind`'s injectivity check prevents
+        // unsound pruning and lets the join catch `DoubleRelease`.
+        let distinct_then_aliased_double_release = vec![
+            // PC 0: branch to taken arm (PC 8)
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 7, 0),
+            // Fallthrough arm (PC 1..7): acquire distinct resources in r6 & r7
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 2),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 19, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 2),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 7, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, 14, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JA, 0, 0, 7, 0),
+            // Taken arm (PC 8..14): acquire resources in r6 & r8, then alias r7 = r6
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 2),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 12, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 2),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 8, 0, 7, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 7, 6, 0, 0),
+            // Join (PC 15..20): release r6, release r7, exit 0
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 1, 6, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 3),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 1, 7, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 3),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            // Cleanup (PC 21..22): release r6 if second acquisition returned null
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 1, 6, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 3),
+            // Exit 0 (PC 23..24)
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let err = verify_program(
+            distinct_then_aliased_double_release,
+            make_ctx(),
+            &mut NullVerifierLogger,
+        )
+        .expect_err("aliased Releasable pointers must not prune against cached distinct resources");
+        assert_eq!(err.kind, VerifierErrorKind::DoubleRelease);
     }
 }

@@ -457,6 +457,115 @@ impl MemoryId {
             (Some(p1), Some(p2)) => (**p1).cmp_id(&**p2),
         }
     }
+
+    /// Returns `true` if any node in `self`'s parent chain belongs to `Namespace::Verification`.
+    fn has_verification_id(&self) -> bool {
+        if self.namespace == Namespace::Verification {
+            return true;
+        }
+        match &self.parent {
+            None => false,
+            Some(p) => (**p).has_verification_id(),
+        }
+    }
+
+    /// Checks whether `self` and `other` match structurally modulo `map` on
+    /// `Namespace::Verification` nodes, extending `map` with any new bindings.
+    fn match_alpha(&self, other: &Self, map: &mut AlphaMap) -> bool {
+        if self.namespace != other.namespace {
+            return false;
+        }
+        match self.namespace {
+            Namespace::Verification => {
+                if !map.bind(self.id, other.id) {
+                    return false;
+                }
+            }
+            Namespace::Hardcoded | Namespace::Generated => {
+                if self.id != other.id {
+                    return false;
+                }
+            }
+        }
+        match (&self.parent, &other.parent) {
+            (None, None) => true,
+            (Some(p1), Some(p2)) => (**p1).match_alpha(&**p2, map),
+            _ => false,
+        }
+    }
+
+    /// Rewrites `Namespace::Verification` nodes in `self` using `map`, binding any
+    /// previously unseen `Verification` ID to itself when that preserves injectivity.
+    fn remap_alpha(&self, map: &mut AlphaMap) -> Option<Self> {
+        let new_id = match self.namespace {
+            Namespace::Verification => match map.lookup_or_bind_identity(self.id) {
+                Some(v) => v,
+                None => return None,
+            },
+            Namespace::Hardcoded | Namespace::Generated => self.id,
+        };
+        let new_parent = match &self.parent {
+            None => None,
+            Some(p) => match (**p).remap_alpha(map) {
+                Some(mp) => Some(Box::new(mp)),
+                None => return None,
+            },
+        };
+        Some(MemoryId { namespace: self.namespace, id: new_id, parent: new_parent })
+    }
+}
+
+/// Partial bijection mapping `Namespace::Verification` IDs from a broader
+/// (stored terminating) `ComputationContext` to a narrower (candidate)
+/// `ComputationContext` during alpha-renaming subsumption checks at prune points.
+struct AlphaMap {
+    entries: Vec<(u64, u64)>,
+}
+
+impl AlphaMap {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    /// Records the correspondence `from -> to` if consistent with existing
+    /// bindings (both functional and injective).
+    fn bind(&mut self, from: u64, to: u64) -> bool {
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let entry = self.entries[i];
+            if entry.0 == from {
+                return entry.1 == to;
+            }
+            if entry.1 == to {
+                return false;
+            }
+            i += 1;
+        }
+        self.entries.push((from, to));
+        true
+    }
+
+    /// Returns the image of `from` if already bound, or binds `from -> from`
+    /// if `from` is not yet in the image of the mapping.
+    fn lookup_or_bind_identity(&mut self, from: u64) -> Option<u64> {
+        let mut in_image = false;
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let entry = self.entries[i];
+            if entry.0 == from {
+                return Some(entry.1);
+            }
+            if entry.1 == from {
+                in_image = true;
+            }
+            i += 1;
+        }
+        if in_image {
+            return None;
+        }
+        self.entries.push((from, from));
+        Some(from)
+    }
 }
 
 /// The type of a field in a struct pointed by `Type::PtrToStruct`.
@@ -1380,6 +1489,57 @@ impl PartialOrd for Type {
 impl From<ScalarValueData> for Type {
     fn from(value: ScalarValueData) -> Self {
         Self::ScalarValue(value)
+    }
+}
+
+impl Type {
+    /// Checks structural equality of `self` and `other` modulo `map` on
+    /// `Namespace::Verification` IDs, extending `map` with any new bindings.
+    fn eq_alpha(&self, other: &Self, map: &mut AlphaMap) -> bool {
+        match (self, other) {
+            (Self::ScalarValue(a), Self::ScalarValue(b)) => *a == *b,
+            (
+                Self::ConstPtrToMap { id: id1, schema: s1 },
+                Self::ConstPtrToMap { id: id2, schema: s2 },
+            ) => *id1 == *id2 && *s1 == *s2,
+            (Self::PtrToStack { offset: o1 }, Self::PtrToStack { offset: o2 }) => *o1 == *o2,
+            (
+                Self::PtrToMemory { id: id1, offset: o1, buffer_size: b1, origin: org1 },
+                Self::PtrToMemory { id: id2, offset: o2, buffer_size: b2, origin: org2 },
+            ) => *o1 == *o2 && *b1 == *b2 && *org1 == *org2 && id1.match_alpha(id2, map),
+            (
+                Self::PtrToStruct { id: id1, offset: o1, descriptor: d1 },
+                Self::PtrToStruct { id: id2, offset: o2, descriptor: d2 },
+            ) => *o1 == *o2 && (**d1).eq(&**d2) && id1.match_alpha(id2, map),
+            (
+                Self::PtrToArray { id: id1, offset: o1 },
+                Self::PtrToArray { id: id2, offset: o2 },
+            ) => *o1 == *o2 && id1.match_alpha(id2, map),
+            (Self::PtrToEndArray { id: id1 }, Self::PtrToEndArray { id: id2 }) => {
+                id1.match_alpha(id2, map)
+            }
+            (Self::NullOr { id: id1, inner: i1 }, Self::NullOr { id: id2, inner: i2 }) => {
+                id1.match_alpha(id2, map) && (**i1).eq_alpha(&**i2, map)
+            }
+            (Self::Releasable { id: id1, inner: i1 }, Self::Releasable { id: id2, inner: i2 }) => {
+                id1.match_alpha(id2, map) && (**i1).eq_alpha(&**i2, map)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `self` is at least as broad as `other` (`self >= other`)
+    /// modulo `map` on `Namespace::Verification` IDs, extending `map` with any
+    /// newly matched ID pairs.
+    fn subsumes_alpha(&self, other: &Self, map: &mut AlphaMap) -> bool {
+        match (self, other) {
+            (Self::ScalarValue(data1), Self::ScalarValue(data2)) => {
+                matches!(data1.partial_cmp(data2), Some(Ordering::Greater | Ordering::Equal))
+            }
+            (Self::ScalarValue(data), _) => *data == ScalarValueData::UNINITIALIZED,
+            (_, Self::ScalarValue(_)) => false,
+            _ => self.eq_alpha(other, map),
+        }
     }
 }
 
@@ -3545,6 +3705,51 @@ impl PartialOrd for Stack {
     }
 }
 
+impl Stack {
+    /// Returns `true` if `self` is at least as broad as `other` (`self >= other`)
+    /// modulo `map` on `Namespace::Verification` IDs.
+    fn subsumes_alpha(&self, other: &Self, map: &mut AlphaMap) -> bool {
+        if (self.mask & !other.mask) != 0 {
+            return false;
+        }
+        if self.mask == 0 {
+            return true;
+        }
+        if self.mask == other.mask {
+            if self.data.len() != other.data.len() {
+                return false;
+            }
+            let mut i = 0usize;
+            while i < self.data.len() {
+                if !self.data[i].subsumes_alpha(&other.data[i], map) {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
+        let mut pos_self = 0usize;
+        let mut pos_other = 0usize;
+        let mut index = 0usize;
+        while index < 64 {
+            let b = Self::bit(index);
+            let in_self = (self.mask & b) != 0;
+            let in_other = (other.mask & b) != 0;
+            if in_self {
+                if !self.data[pos_self].subsumes_alpha(&other.data[pos_other], map) {
+                    return false;
+                }
+                pos_self += 1;
+            }
+            if in_other {
+                pos_other += 1;
+            }
+            index += 1;
+        }
+        true
+    }
+}
+
 fn clone_registers(
     regs: &[Type; GENERAL_REGISTER_COUNT as usize],
 ) -> [Type; GENERAL_REGISTER_COUNT as usize] {
@@ -4736,6 +4941,109 @@ impl PartialOrd for ComputationContext {
     }
 }
 
+fn registers_subsumes_alpha(
+    r1: &[Type; GENERAL_REGISTER_COUNT as usize],
+    r2: &[Type; GENERAL_REGISTER_COUNT as usize],
+    map: &mut AlphaMap,
+) -> bool {
+    let mut reg = 0usize;
+    while reg < (GENERAL_REGISTER_COUNT as usize) {
+        if !r1[reg].subsumes_alpha(&r2[reg], map) {
+            return false;
+        }
+        reg += 1;
+    }
+    true
+}
+
+fn resource_matches_alpha(res: &MemoryId, other: &IdSet, map: &mut AlphaMap) -> bool {
+    if !res.has_verification_id() {
+        other.contains(res)
+    } else {
+        match res.remap_alpha(map) {
+            Some(mapped_res) => other.contains(&mapped_res),
+            None => false,
+        }
+    }
+}
+
+fn resources_subsumes_alpha(r1: &IdSet, r2: &IdSet, map: &mut AlphaMap) -> bool {
+    let mut i = 0usize;
+    while i < r1.entries.len() {
+        if !resource_matches_alpha(&r1.entries[i], r2, map) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn bound_matches_alpha(key: &MemoryId, bound: u64, other: &BoundsMap, map: &mut AlphaMap) -> bool {
+    if !key.has_verification_id() {
+        match other.get(key) {
+            Some(other_bound) => *other_bound >= bound,
+            None => false,
+        }
+    } else {
+        match key.remap_alpha(map) {
+            Some(mapped_key) => match other.get(&mapped_key) {
+                Some(other_bound) => *other_bound >= bound,
+                None => false,
+            },
+            None => false,
+        }
+    }
+}
+
+fn array_bounds_subsumes_alpha(b1: &BoundsMap, b2: &BoundsMap, map: &mut AlphaMap) -> bool {
+    let mut i = 0usize;
+    while i < b1.entries.len() {
+        if !bound_matches_alpha(&b1.entries[i].0, b1.entries[i].1, b2, map) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl ComputationContext {
+    /// Returns `true` if `self` is at least as broad as `other` (`self >= other`)
+    /// modulo an injective renaming of `Namespace::Verification` `MemoryId`s.
+    ///
+    /// A safety/termination proof for `self` applies to `other` under any bijective
+    /// renaming of verifier-internal `Verification` IDs, so states reaching a prune
+    /// point with matching abstract structure after allocating pointers along
+    /// different DFS branches can prune one another regardless of global ID order.
+    ///
+    /// `Verification` ID bindings are discovered only while comparing live registers
+    /// and stack slots; any unreferenced `Verification` IDs still present in
+    /// `self.resources` or `self.array_bounds` fall back to identity via
+    /// `AlphaMap::lookup_or_bind_identity`. Because `terminate_context_chain` clears
+    /// dead registers and stack slots without pruning dead `array_bounds` entries,
+    /// an orphaned `Verification`-parented `PtrToArray` bound in `self.array_bounds`
+    /// makes `subsumes_alpha` intentionally sound-but-incomplete and non-transitive.
+    pub fn subsumes_alpha(&self, other: &Self) -> bool {
+        if self.pc != other.pc
+            || self.resources.len() != other.resources.len()
+            || (self.stack.mask & !other.stack.mask) != 0
+            || self.array_bounds.len() > other.array_bounds.len()
+        {
+            return false;
+        }
+        let mut map = AlphaMap::new();
+        if !registers_subsumes_alpha(&self.registers, &other.registers, &mut map) {
+            return false;
+        }
+        if !self.stack.subsumes_alpha(&other.stack, &mut map) {
+            return false;
+        }
+        if !resources_subsumes_alpha(&self.resources, &other.resources, &mut map) {
+            return false;
+        }
+        array_bounds_subsumes_alpha(&self.array_bounds, &other.array_bounds, &mut map)
+    }
+}
+
 /// Represents the read data dependencies of an eBPF program branch.
 ///
 /// This struct tracks which registers and stack positions are *read* by the
@@ -5676,14 +5984,30 @@ fn compare_terminating_entry(
     context: &ComputationContext,
     known_scalars: &KnownScalars,
 ) -> (bool, bool) {
-    if c.known_scalars.partial_cmp(known_scalars).is_none() {
-        (true, false)
-    } else {
-        match c.computation_context.partial_cmp(context) {
-            Some(Ordering::Less) => (false, false),
-            Some(Ordering::Equal) => (true, true),
-            Some(Ordering::Greater) => (true, true),
-            None => (true, false),
+    match c.known_scalars.partial_cmp(known_scalars) {
+        None => (true, false),
+        Some(Ordering::Greater) => {
+            if c.computation_context.subsumes_alpha(context) {
+                (true, true)
+            } else {
+                (true, false)
+            }
+        }
+        Some(Ordering::Less) => {
+            if context.subsumes_alpha(&c.computation_context) {
+                (false, false)
+            } else {
+                (true, false)
+            }
+        }
+        Some(Ordering::Equal) => {
+            if c.computation_context.subsumes_alpha(context) {
+                (true, true)
+            } else if context.subsumes_alpha(&c.computation_context) {
+                (false, false)
+            } else {
+                (true, false)
+            }
         }
     }
 }
@@ -5700,7 +6024,8 @@ impl TerminatingContexts {
         if slot >= self.contexts.len() { slot - self.contexts.len() } else { slot }
     }
 
-    /// Returns the most recently inserted context that is greater than or equal to `context`.
+    /// Returns the most recently inserted context that is greater than or equal to `context`
+    /// modulo an injective renaming of `Namespace::Verification` `MemoryId`s.
     pub fn find_greater_or_equal(
         &self,
         context: &ComputationContext,
@@ -5713,7 +6038,7 @@ impl TerminatingContexts {
         while offset > 0 {
             offset -= 1;
             let c = &self.contexts[self.slot(offset)];
-            if c.known_scalars >= known_scalars && c.computation_context >= *context {
+            if c.known_scalars >= known_scalars && c.computation_context.subsumes_alpha(context) {
                 return Some(c);
             }
         }
@@ -5732,9 +6057,15 @@ impl TerminatingContexts {
     pub fn insert(&mut self, context: ComputationContext, dependencies: DataDependencies) {
         let known_scalars = KnownScalars::new(&context);
         // Drop the live entries smaller than `context` and move the others down over them,
-        // keeping their order. The entries are pairwise incomparable, so with a transitive
-        // `partial_cmp`, an entry that dominates `context` is found before any entry is dropped.
-        // Otherwise the dropped entries stay dropped, which only loses cached contexts.
+        // keeping their order. When `subsumes_alpha` is transitive on the cached entries, an
+        // entry that dominates `context` is found before any entry is dropped. Note that
+        // `subsumes_alpha` discovers `Verification` ID bindings only from live registers and
+        // stack slots (falling back to identity via `lookup_or_bind_identity` for unreferenced
+        // IDs in `resources` or `array_bounds`), so orphaned `Verification`-parented entries in
+        // `array_bounds` left behind after `terminate_context_chain` make `subsumes_alpha`
+        // intentionally sound-but-incomplete and non-transitive; if an entry was already dropped
+        // before a dominating entry is found, the dropped entries stay dropped, which only
+        // loses cached contexts.
         let mut kept = 0;
         let mut offset = 0;
         let mut dominated = false;
@@ -5802,8 +6133,9 @@ impl TerminatingContexts {
 /// Tracks which general registers of a `ComputationContext` are constrained to a single known
 /// constant scalar.
 ///
-/// Used as a fast pre-filter before `ComputationContext::partial_cmp`: if `c1` has a known
-/// constant `v` in register `i`, then `c1 >= c2` requires `c2` to also have `v` in register `i`.
+/// Used as a fast pre-filter before `ComputationContext::subsumes_alpha`: if `c1` has a known
+/// constant `v` in register `i`, then `c1.subsumes_alpha(&c2)` requires `c2` to also have `v`
+/// in register `i`.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct KnownScalars {
