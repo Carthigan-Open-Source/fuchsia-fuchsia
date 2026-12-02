@@ -82,6 +82,10 @@ type stringInLogCheck struct {
 	// set, the synthetic test case will be added to the specified test instead
 	// of every failed test.
 	emitSyntheticTestCase bool
+	// If true, emit a synthetic top-level test (testing_failure_mode/...) and
+	// record this check in FailureModeSummary when it matches. Defaults to false
+	// so checks only extend failure reasons unless explicitly enabled.
+	emitTopLevelTest bool
 
 	regex          *regexp.Regexp
 	swarmingResult *SwarmingRpcsTaskResult
@@ -129,6 +133,7 @@ type stringInLogCheckConfig struct {
 	Category              runtests.FailureCategory `yaml:"category"`
 	InfraDomain           runtests.InfraDomain     `yaml:"infra_domain"`
 	EmitSyntheticTestCase bool                     `yaml:"emit_synthetic_test_case"`
+	EmitTopLevelTest      bool                     `yaml:"emit_top_level_test"`
 }
 
 // toChecks converts a stringInLogCheckConfig to a slice of FailureModeCheck.
@@ -210,6 +215,7 @@ func (c *stringInLogCheckConfig) toChecks() ([]FailureModeCheck, error) {
 			FailureCategory:       c.Category,
 			Domain:                c.InfraDomain,
 			emitSyntheticTestCase: c.EmitSyntheticTestCase,
+			emitTopLevelTest:      c.EmitTopLevelTest,
 			regex:                 re,
 		}
 		ret = append(ret, check)
@@ -650,6 +656,10 @@ func (c *stringInLogCheck) FailureReason() string {
 
 func (c *stringInLogCheck) EmitSyntheticTestCase() bool {
 	return c.emitSyntheticTestCase
+}
+
+func (c *stringInLogCheck) EmitTopLevelTest() bool {
+	return c.emitTopLevelTest
 }
 
 func (c *stringInLogCheck) TestName() string {

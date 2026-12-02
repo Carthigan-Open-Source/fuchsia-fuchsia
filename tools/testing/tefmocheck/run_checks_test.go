@@ -658,6 +658,8 @@ type mockCheck struct {
 	testName              string
 	failureReason         string
 	emitSyntheticTestCase bool
+	skipTopLevelTest      bool
+	isFlake               bool
 }
 
 func (c mockCheck) Name() string {
@@ -670,6 +672,8 @@ func (c mockCheck) Name() string {
 func (c mockCheck) TestName() string                   { return c.testName }
 func (c mockCheck) FailureReason() string              { return c.failureReason }
 func (c mockCheck) EmitSyntheticTestCase() bool        { return c.emitSyntheticTestCase }
+func (c mockCheck) EmitTopLevelTest() bool             { return !c.skipTopLevelTest }
+func (c mockCheck) IsFlake() bool                      { return c.isFlake }
 func (c mockCheck) Category() runtests.FailureCategory { return "" }
 
 func TestRunChecks_TargetedEnrichment(t *testing.T) {
@@ -1222,4 +1226,230 @@ func TestAllRegisteredChecksHaveValidCategory(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunChecks_NoTopLevelTest(t *testing.T) {
+	newSummary := func() runtests.TestSummary {
+		return runtests.TestSummary{
+			Tests: []runtests.TestDetails{
+				{
+					Name:   "failing_test_1",
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						FailureReason: runtests.FailureReasonFromMessage("pre-existing error 1"),
+						Cases: []runtests.TestCaseResult{
+							{
+								CaseName:      "failed_case",
+								Status:        runtests.TestFailure,
+								FailureReason: runtests.FailureReasonFromMessage("pre-existing case error"),
+							},
+							{CaseName: "passed_case", Status: runtests.TestSuccess},
+						},
+					},
+				},
+				{
+					Name:   "failing_test_2",
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						FailureReason: runtests.FailureReasonFromMessage("pre-existing error 2"),
+					},
+				},
+				{
+					Name:   "failing_test_no_reason",
+					Status: runtests.TestFailure,
+				},
+				{
+					Name:   "passing_test",
+					Status: runtests.TestSuccess,
+				},
+			},
+		}
+	}
+
+	t.Run("only_enriches_failure_reasons", func(t *testing.T) {
+		outputsDir := t.TempDir()
+		summary := newSummary()
+		globalCheck := mockCheck{
+			name:             "global_no_top_level",
+			failureReason:    "global extra context",
+			skipTopLevelTest: true,
+		}
+		targetedCheck := mockCheck{
+			name:             "targeted_no_top_level",
+			testName:         "failing_test_1",
+			failureReason:    "targeted extra context",
+			skipTopLevelTest: true,
+		}
+
+		got, gotFailureMode, err := RunChecks([]FailureModeCheck{globalCheck, targetedCheck}, &TestingOutputs{TestSummary: &summary}, outputsDir)
+		if err != nil {
+			t.Fatalf("RunChecks() failed: %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("RunChecks() returned %d top-level tests (%+v), want 0", len(got), got)
+		}
+		wantFailureMode := &runtests.FailureModeSummary{
+			Result:   runtests.FailureModePass,
+			Failures: []runtests.CheckFailure{},
+		}
+		if diff := cmp.Diff(wantFailureMode, gotFailureMode); diff != "" {
+			t.Errorf("RunChecks() returned unexpected failureMode (-want +got):\n%s", diff)
+		}
+		for _, c := range []FailureModeCheck{globalCheck, targetedCheck} {
+			if _, err := os.Stat(filepath.Join(outputsDir, debugPathForCheck(c))); !os.IsNotExist(err) {
+				t.Errorf("expected no debug file for %s, got stat err: %v", c.Name(), err)
+			}
+		}
+
+		wantT0Errors := []*runtests.FailureReasonError{
+			{Message: "pre-existing error 1"},
+			{Message: globalCheck.FailureReason()},
+			{Message: targetedCheck.FailureReason()},
+		}
+		if diff := cmp.Diff(wantT0Errors, summary.Tests[0].FailureReason.Errors); diff != "" {
+			t.Errorf("failing_test_1 FailureReason.Errors diff (-want +got):\n%s", diff)
+		}
+		wantCaseErrors := []*runtests.FailureReasonError{
+			{Message: "pre-existing case error"},
+			{Message: globalCheck.FailureReason()},
+			{Message: targetedCheck.FailureReason()},
+		}
+		if diff := cmp.Diff(wantCaseErrors, summary.Tests[0].Cases[0].FailureReason.Errors); diff != "" {
+			t.Errorf("failing_test_1 failed_case FailureReason.Errors diff (-want +got):\n%s", diff)
+		}
+		if summary.Tests[0].Cases[1].FailureReason != nil {
+			t.Errorf("passed_case FailureReason = %+v, want nil", summary.Tests[0].Cases[1].FailureReason)
+		}
+
+		wantT1Errors := []*runtests.FailureReasonError{
+			{Message: "pre-existing error 2"},
+			{Message: globalCheck.FailureReason()},
+		}
+		if diff := cmp.Diff(wantT1Errors, summary.Tests[1].FailureReason.Errors); diff != "" {
+			t.Errorf("failing_test_2 FailureReason.Errors diff (-want +got):\n%s", diff)
+		}
+		if summary.Tests[2].FailureReason != nil {
+			t.Errorf("failing_test_no_reason FailureReason = %+v, want nil", summary.Tests[2].FailureReason)
+		}
+		if summary.Tests[3].FailureReason != nil {
+			t.Errorf("passing_test FailureReason = %+v, want nil", summary.Tests[3].FailureReason)
+		}
+	})
+
+	t.Run("does_not_block_subsequent_top_level_check", func(t *testing.T) {
+		outputsDir := t.TempDir()
+		summary := newSummary()
+		noTopLevel := mockCheck{
+			name:             "no_top_level",
+			failureReason:    "context only",
+			skipTopLevelTest: true,
+		}
+		firstTopLevel := mockCheck{
+			name:          "first_top_level",
+			failureReason: "primary top-level failure",
+		}
+		secondTopLevel := mockCheck{
+			name:          "second_top_level",
+			failureReason: "secondary top-level failure",
+		}
+
+		got, gotFailureMode, err := RunChecks(
+			[]FailureModeCheck{noTopLevel, firstTopLevel, secondTopLevel},
+			&TestingOutputs{TestSummary: &summary},
+			outputsDir,
+		)
+		if err != nil {
+			t.Fatalf("RunChecks() failed: %v", err)
+		}
+		if len(got) != 1 || got[0].Name != checkTestNamePrefix+firstTopLevel.Name() {
+			t.Fatalf("RunChecks() returned top-level tests %+v, want only %q", got, checkTestNamePrefix+firstTopLevel.Name())
+		}
+		wantFailureMode := &runtests.FailureModeSummary{
+			Name:   firstTopLevel.Name(),
+			Result: runtests.FailureModeFail,
+			Failures: []runtests.CheckFailure{
+				{
+					Name:           firstTopLevel.Name(),
+					Result:         runtests.FailureModeFail,
+					FailureMessage: firstTopLevel.FailureReason(),
+					OutputFiles:    []string{debugPathForCheck(firstTopLevel)},
+				},
+			},
+		}
+		if diff := cmp.Diff(wantFailureMode, gotFailureMode); diff != "" {
+			t.Errorf("RunChecks() returned unexpected failureMode (-want +got):\n%s", diff)
+		}
+		if _, err := os.Stat(filepath.Join(outputsDir, debugPathForCheck(noTopLevel))); !os.IsNotExist(err) {
+			t.Errorf("expected no debug file for %s, got stat err: %v", noTopLevel.Name(), err)
+		}
+		if _, err := os.Stat(filepath.Join(outputsDir, debugPathForCheck(firstTopLevel))); err != nil {
+			t.Errorf("expected debug file for %s, got stat err: %v", firstTopLevel.Name(), err)
+		}
+
+		wantErrors := []*runtests.FailureReasonError{
+			{Message: "pre-existing error 1"},
+			{Message: noTopLevel.FailureReason()},
+			{Message: firstTopLevel.FailureReason()},
+			{Message: secondTopLevel.FailureReason()},
+		}
+		if diff := cmp.Diff(wantErrors, summary.Tests[0].FailureReason.Errors); diff != "" {
+			t.Errorf("failing_test_1 FailureReason.Errors diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("flake_without_top_level_test", func(t *testing.T) {
+		outputsDir := t.TempDir()
+		summary := newSummary()
+		flakeNoTopLevel := mockCheck{
+			name:             "flake_no_top_level",
+			failureReason:    "flaky context",
+			skipTopLevelTest: true,
+			isFlake:          true,
+		}
+
+		got, gotFailureMode, err := RunChecks([]FailureModeCheck{flakeNoTopLevel}, &TestingOutputs{TestSummary: &summary}, outputsDir)
+		if err != nil {
+			t.Fatalf("RunChecks() failed: %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("RunChecks() returned %d top-level tests, want 0", len(got))
+		}
+		wantFailureMode := &runtests.FailureModeSummary{
+			Result:   runtests.FailureModePass,
+			Failures: []runtests.CheckFailure{},
+		}
+		if diff := cmp.Diff(wantFailureMode, gotFailureMode); diff != "" {
+			t.Errorf("RunChecks() returned unexpected failureMode (-want +got):\n%s", diff)
+		}
+		if gotErrors := summary.Tests[0].FailureReason.Errors; len(gotErrors) != 2 || gotErrors[1].Message != flakeNoTopLevel.FailureReason() {
+			t.Errorf("failing_test_1 FailureReason.Errors = %+v, want enriched with %q", gotErrors, flakeNoTopLevel.FailureReason())
+		}
+	})
+
+	t.Run("synthetic_test_case_without_top_level_test", func(t *testing.T) {
+		outputsDir := t.TempDir()
+		summary := newSummary()
+		synthNoTopLevel := mockCheck{
+			name:                  "synth_no_top_level",
+			testName:              "failing_test_1",
+			failureReason:         "synthetic case context",
+			emitSyntheticTestCase: true,
+			skipTopLevelTest:      true,
+		}
+		topLevelCheck := mockCheck{
+			name:          "top_level_check",
+			failureReason: "top-level reason",
+		}
+
+		got, _, err := RunChecks([]FailureModeCheck{synthNoTopLevel, topLevelCheck}, &TestingOutputs{TestSummary: &summary}, outputsDir)
+		if err != nil {
+			t.Fatalf("RunChecks() failed: %v", err)
+		}
+		if len(got) != 1 || got[0].Name != checkTestNamePrefix+topLevelCheck.Name() {
+			t.Errorf("RunChecks() returned top-level tests %+v, want only %q", got, checkTestNamePrefix+topLevelCheck.Name())
+		}
+		if gotCases := len(summary.Tests[0].Cases); gotCases != 3 {
+			t.Errorf("len(failing_test_1.Cases) = %d, want 3 (2 existing + 1 synthetic)", gotCases)
+		}
+	})
 }

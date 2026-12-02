@@ -126,6 +126,12 @@ type FailureModeCheck interface {
 	// test case to every failed test. If testName is set, the synthetic test case
 	// will be added to the specified test instead of every failed test.
 	EmitSyntheticTestCase() bool
+	// EmitTopLevelTest is true if the check should emit a synthetic top-level
+	// test (testing_failure_mode/...) and record itself in FailureModeSummary.
+	// When false, matching checks still enrich FailureReason.Errors on matching
+	// failing tests and test cases without failing the shard or blocking
+	// subsequent checks from emitting a top-level test.
+	EmitTopLevelTest() bool
 	// TestName returns the name of the test this check is attributed to,
 	// or an empty string if the check is global (not attributed to a specific test).
 	// When combined with EmitSyntheticTestCase(), it'll cause the synthetic test case
@@ -176,6 +182,10 @@ func (c baseCheck) FailureReason() string {
 
 func (c baseCheck) EmitSyntheticTestCase() bool {
 	return false
+}
+
+func (c baseCheck) EmitTopLevelTest() bool {
+	return true
 }
 
 func (c baseCheck) TestName() string {

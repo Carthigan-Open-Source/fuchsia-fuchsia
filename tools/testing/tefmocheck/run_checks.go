@@ -75,13 +75,16 @@ func appendFailureReason(primary *runtests.FailureReason, extra *runtests.Failur
 
 // RunChecks runs the given checks on the given TestingOutputs and returns both
 // legacy synthetic TestDetails entries and a structured FailureModeSummary
-// (with Result=FailureModePass when no non-exoneration check matched).
+// (with Result=FailureModePass when no non-exoneration check with
+// EmitTopLevelTest() matched).
 // A failed test means the Check() returned true. All matching checks are
 // incorporated into FailureReason.Errors on matching failing tests and test
-// cases, but after the first non-flake failed check, no further synthetic test
-// cases, top-level tests, or FailureModeSummary.Failures entries will be
-// emitted. Entries will not be returned for skipped, passed, or exoneration
-// checks.
+// cases, but checks with EmitTopLevelTest() == false do not emit top-level
+// tests or FailureModeSummary.Failures entries (and do not prevent subsequent
+// checks from doing so). After the first non-flake failed check with
+// EmitTopLevelTest() == true, no further synthetic test cases, top-level tests,
+// or FailureModeSummary.Failures entries will be emitted. Entries will not be
+// returned for skipped, passed, or exoneration checks.
 // Rationale: In order for the bugs associated with top-level check tests to be
 // useful, we want a failure to be associated only with the most specific,
 // helpful failure modes, which then get routed to specific bugs. Hence only a
@@ -215,6 +218,10 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 			if attributedTestName != "" && !foundMatch {
 				log.Printf("Warning: targeted check %s attributed to test %q but test not found in summary", check.Name(), attributedTestName)
 			}
+		}
+
+		if !check.EmitTopLevelTest() {
+			continue
 		}
 
 		testDetails := runtests.TestDetails{

@@ -44,6 +44,7 @@ failure_mode_checks:
     ignore_flakes: true
     attribute_to_test: true
     add_tag: true
+    emit_top_level_test: true
   - kind: "string_in_log"
     string: "DEVICE SUSPEND TIMED OUT"
     category: "system_or_test"
@@ -115,15 +116,16 @@ failure_mode_checks:
 			Type:            swarmingOutputType,
 		},
 		&stringInLogCheck{
-			String:          "cas: failed to call UploadIfMissing",
-			Type:            swarmingOutputType,
-			FailureCategory: runtests.CategoryInfra,
-			Domain:          runtests.InfraDomainTools,
-			OnlyOnStates:    []string{"BOT_DIED"},
-			SkipPassedTest:  true,
-			IgnoreFlakes:    true,
-			AttributeToTest: true,
-			AddTag:          true,
+			String:           "cas: failed to call UploadIfMissing",
+			Type:             swarmingOutputType,
+			FailureCategory:  runtests.CategoryInfra,
+			Domain:           runtests.InfraDomainTools,
+			OnlyOnStates:     []string{"BOT_DIED"},
+			SkipPassedTest:   true,
+			IgnoreFlakes:     true,
+			AttributeToTest:  true,
+			AddTag:           true,
+			emitTopLevelTest: true,
 		},
 		&stringInLogCheck{
 			String:          "DEVICE SUSPEND TIMED OUT",
@@ -310,6 +312,121 @@ failure_mode_checks:
 	if got, want := checks[1].Name(), "string_in_log/syslog.txt/default_string_message"; got != want {
 		t.Errorf("checks[1].Name() = %q, want %q", got, want)
 	}
+}
+
+func TestStringInLogCheck_EmitTopLevelTest(t *testing.T) {
+	yamlData := `
+failure_mode_checks:
+  - kind: "string_in_log"
+    string: "default check error"
+    category: "system_or_test"
+    log_types:
+      - syslogType
+  - kind: "string_in_log"
+    string: "top level check error"
+    category: "system_or_test"
+    log_types:
+      - syslogType
+    emit_top_level_test: true
+`
+	checks, err := LoadChecksFromYAML([]byte(yamlData))
+	if err != nil {
+		t.Fatalf("LoadChecksFromYAML failed: %v", err)
+	}
+	if len(checks) != 2 {
+		t.Fatalf("got %d checks, want 2", len(checks))
+	}
+	if checks[0].EmitTopLevelTest() {
+		t.Errorf("checks[0].EmitTopLevelTest() = true, want false by default")
+	}
+	if !checks[1].EmitTopLevelTest() {
+		t.Errorf("checks[1].EmitTopLevelTest() = false, want true when emit_top_level_test is set")
+	}
+
+	t.Run("default_omits_top_level_test_and_extends_failure_reasons", func(t *testing.T) {
+		summary := runtests.TestSummary{
+			Tests: []runtests.TestDetails{
+				{
+					Name:   "failing_test",
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						FailureReason: runtests.FailureReasonFromMessage("original failure"),
+					},
+				},
+			},
+		}
+		to := TestingOutputs{
+			TestSummary: &summary,
+			Syslogs:     [][]byte{[]byte("line before\nERROR: default check error happened\nline after\n")},
+			SwarmingSummary: &SwarmingTaskSummary{
+				Results: &SwarmingRpcsTaskResult{
+					TaskId:  "task-123",
+					State:   "COMPLETED",
+					Failure: true,
+				},
+			},
+		}
+		got, fm, err := RunChecks(checks[:1], &to, "")
+		if err != nil {
+			t.Fatalf("RunChecks failed: %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("RunChecks() returned %d top-level tests (%+v), want 0", len(got), got)
+		}
+		if fm.Result != runtests.FailureModePass || len(fm.Failures) != 0 {
+			t.Errorf("failure_mode = %+v, want PASS with 0 failures", fm)
+		}
+		wantErrors := []*runtests.FailureReasonError{
+			{Message: "original failure"},
+			{Message: "ERROR: default check error happened"},
+		}
+		if diff := cmp.Diff(wantErrors, summary.Tests[0].FailureReason.Errors); diff != "" {
+			t.Errorf("failing_test FailureReason.Errors diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("opt_in_emits_top_level_test_and_extends_failure_reasons", func(t *testing.T) {
+		summary := runtests.TestSummary{
+			Tests: []runtests.TestDetails{
+				{
+					Name:   "failing_test",
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						FailureReason: runtests.FailureReasonFromMessage("original failure"),
+					},
+				},
+			},
+		}
+		to := TestingOutputs{
+			TestSummary: &summary,
+			Syslogs:     [][]byte{[]byte("ERROR: top level check error happened\n")},
+			SwarmingSummary: &SwarmingTaskSummary{
+				Results: &SwarmingRpcsTaskResult{
+					TaskId:  "task-123",
+					State:   "COMPLETED",
+					Failure: true,
+				},
+			},
+		}
+		got, fm, err := RunChecks(checks[1:], &to, "")
+		if err != nil {
+			t.Fatalf("RunChecks failed: %v", err)
+		}
+		wantName := "testing_failure_mode/string_in_log/syslog.txt/top_level_check_error"
+		if len(got) != 1 || got[0].Name != wantName {
+			t.Fatalf("RunChecks() returned %+v, want single check %q", got, wantName)
+		}
+		if fm.Result != runtests.FailureModeFail || fm.Name != "string_in_log/syslog.txt/top_level_check_error" {
+			t.Errorf("failure_mode = %+v, want FAIL for top_level_check_error", fm)
+		}
+		wantErrors := []*runtests.FailureReasonError{
+			{Message: "original failure"},
+			{Message: "ERROR: top level check error happened"},
+		}
+		if diff := cmp.Diff(wantErrors, summary.Tests[0].FailureReason.Errors); diff != "" {
+			t.Errorf("failing_test FailureReason.Errors diff (-want +got):\n%s", diff)
+		}
+	})
 }
 
 func TestFastbootAndHealthCheckOrdering(t *testing.T) {

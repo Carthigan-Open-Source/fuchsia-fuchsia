@@ -17,6 +17,7 @@ failure_mode_checks:
   string: "error: blob size changed while uploading"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # Failure modes for CAS uploads from Swarming tasks during task cleanup
 # (outside the scope of the command run during the task). These logs
@@ -28,6 +29,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   only_on_states: ["BOT_DIED"]
+  emit_top_level_test: true
 
 # Error for CAS upload failures.
 - kind: "string_in_log"
@@ -35,6 +37,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   only_on_states: ["BOT_DIED"]
+  emit_top_level_test: true
 
 # Error for CAS download failures.
 - kind: "string_in_log"
@@ -42,6 +45,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   only_on_states: ["BOT_DIED"]
+  emit_top_level_test: true
 
 # For https://fxbug.dev/519274961.
 - kind: "string_in_log"
@@ -50,6 +54,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "system_or_test"
   only_on_states: ["BOT_DIED"]
+  emit_top_level_test: true
 
 # For https://fxbug.dev/519274961.
 - kind: "string_in_log"
@@ -59,6 +64,7 @@ failure_mode_checks:
   category: "infra"
   infra_domain: "environment"
   only_on_states: ["BOT_DIED"]
+  emit_top_level_test: true
 
 # For https://fxbug.dev/519274961.
 - kind: "string_in_log"
@@ -70,6 +76,7 @@ failure_mode_checks:
   category: "infra"
   infra_domain: "environment"
   only_on_states: ["BOT_DIED"]
+  emit_top_level_test: true
 
 # ==============================================================================
 # CATEGORY 2: Fuchsia OS / Target Logs (formerly fuchsiaLogChecks)
@@ -85,12 +92,14 @@ failure_mode_checks:
   category: "system_or_test"
   skip_passed_test: true
   attribute_to_test: true
+  emit_top_level_test: true
 
 # Image too large causes booting to fail.
 - kind: "string_in_log"
   string: "too large for partition"
   log_types: ["serialLogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42135406.
 # Hardware watchdog tripped, should not happen.
@@ -103,16 +112,19 @@ failure_mode_checks:
   string: "reboot_mode=watchdog_reboot"
   log_types: ["serialLogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 - kind: "string_in_log"
   string: "reboot_mode:watchdog_reboot"
   log_types: ["serialLogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42133287
 - kind: "string_in_log"
   string: " in fx_logger::GetSeverity() "
   log_types: ["swarmingOutputType"]
   category: "system_or_test"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/459462291.
 # This indicates an internal failure between Archivist and Forensics.
@@ -121,10 +133,12 @@ failure_mode_checks:
   string: "Failed to decode log from Archivist."
   log_types: ["serialLogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 - kind: "string_in_log"
   string: "Failed to decode log from Archivist"
   log_types: ["syslogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42151173. Do not check for this in swarming output as this does not indicate
 # an error if logged by unit tests.
@@ -132,20 +146,24 @@ failure_mode_checks:
   string: "intel-display: No displays detected."
   log_types: ["serialLogType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 - kind: "string_in_log"
   string: "intel-display: No displays detected."
   log_types: ["syslogType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42082278. Broken HDMI emulator on vim3.
 - kind: "string_in_log"
   string: "Failed to parse edid (0 bytes) \"Failed to validate base edid\""
   log_types: ["serialLogType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 - kind: "string_in_log"
   string: "Failed to parse edid (0 bytes) \"Failed to validate base edid\""
   log_types: ["syslogType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 
 # For devices which, typically as a result of wear, fail to read any copy of the
@@ -158,6 +176,7 @@ failure_mode_checks:
   log_types: ["serialLogType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 # Infra expects all devices to be locked when running tasks.  Certain requests may
 # be impossible to fulfill when the device is unlocked because they require secrets
@@ -168,6 +187,7 @@ failure_mode_checks:
   string: "Please re-lock the device"
   log_types: ["serialLogType"]
   category: "infra"
+  emit_top_level_test: true
 
 # Certain types of requests on certain devices may be impossible to fulfill when the
 # device has the microphone hardware-muted.  If a device is somehow running tasks
@@ -177,6 +197,7 @@ failure_mode_checks:
   string: "Mic is muted!  (This would cause all subsequent queries to fail!)"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 
 # When the DUT reboots due to out-of-memory conditions, pwrbtn-monitor emits this
 # log line.  Since DUTs rebooting during OOM conditions are generally a sign that
@@ -187,6 +208,7 @@ failure_mode_checks:
   string: "received kernel OOM signal"
   log_types: ["serialLogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/318087737.
 # LINT.IfChange(blob_header_timeout)
@@ -195,23 +217,27 @@ failure_mode_checks:
   log_types: ["syslogType"]
   category: "infra_or_system"
   skip_all_passed_tests: true
+  emit_top_level_test: true
 # LINT.ThenChange(/src/connectivity/policy/http-client/src/resuming_get.rs:blob_header_timeout)
 
 - kind: "string_in_log"
   string: "Got no package for fuchsia-pkg://"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "Exceeded safe temperature range"
   log_types: ["syslogType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # LINT.IfChange(starnix_panic_tefmo)
 - kind: "string_in_log"
   string: "STARNIX KERNEL PANIC"
   log_types: ["syslogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 # LINT.ThenChange(//src/starnix/kernel/main.rs:starnix_panic_tefmo)
 
 # For https://fxbug.dev/506229076.
@@ -222,6 +248,7 @@ failure_mode_checks:
   category: "system_or_test"
   skip_all_passed_tests: true
   emit_synthetic_test_case: true
+  emit_top_level_test: true
 # LINT.ThenChange(//src/starnix/kernel/core/signals/signal_handling.rs:restricted_mode_core_dump_tefmo)
 
 # LINT.IfChange(blob_write_failure)
@@ -229,6 +256,7 @@ failure_mode_checks:
   string: "failed to write blob"
   log_types: ["serialLogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 # LINT.ThenChange(/src/storage/fxfs/platform/src/fuchsia/fxblob/writer.rs:blob_write_failure)
 
 # For https://fxbug.dev/343550891.
@@ -241,6 +269,7 @@ failure_mode_checks:
   ignore_flakes: true
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 # LINT.ThenChange(/src/devices/block/drivers/virtio/block.cc:watchdog_tefmo)
 
 # LINT.IfChange(hrtimer_wait_signaled_sync_tefmo)
@@ -249,6 +278,7 @@ failure_mode_checks:
   log_types: ["syslogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
+  emit_top_level_test: true
 # LINT.ThenChange(//src/starnix/kernel/core/time/hr_timer_manager.rs:hrtimer_wait_signaled_sync_tefmo)
 
 # For https://fxbug.dev/428030027
@@ -256,6 +286,7 @@ failure_mode_checks:
   string: "QBG-D: Exit QBG"
   log_types: ["syslogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/504722922
 - kind: "string_in_log"
@@ -264,6 +295,7 @@ failure_mode_checks:
   category: "system_or_test"
   skip_all_passed_tests: true
   emit_synthetic_test_case: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/437357219
 # LINT.IfChange(failed_to_probe_irremovable_device)
@@ -271,6 +303,7 @@ failure_mode_checks:
   string: "failed to probe irremovable device"
   log_types: ["serialLogType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 # LINT.ThenChange(/src/devices/block/drivers/sdmmc/sdmmc-root-device.cc:failed_to_probe_irremovable_device)
 
 # For https://fxbug.dev/575732757 and https://fxbug.dev/575374637.
@@ -281,6 +314,7 @@ failure_mode_checks:
   log_types: ["serialLogType"]
   category: "infra_or_system"
   skip_passed_task: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/527997914.
 # Matches driver_manager reboots triggered when a root driver in a critical
@@ -291,6 +325,7 @@ failure_mode_checks:
   log_types: ["serialLogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
+  emit_top_level_test: true
 # LINT.ThenChange(//src/devices/bin/driver_manager/node.cc:driver_host_crashed_reboot)
 
 # For https://fxbug.dev/486245491
@@ -301,6 +336,7 @@ failure_mode_checks:
   category: "system_or_test"
   skip_all_passed_tests: true
   emit_synthetic_test_case: true
+  emit_top_level_test: true
 
 # For other suspend blocker timeouts.
 - kind: "string_in_log"
@@ -309,12 +345,14 @@ failure_mode_checks:
   category: "system_or_test"
   skip_all_passed_tests: true
   emit_synthetic_test_case: true
+  emit_top_level_test: true
 - kind: "string_in_log"
   string: "No response to BeforeSuspend"
   log_types: ["serialLogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
   emit_synthetic_test_case: true
+  emit_top_level_test: true
 # LINT.ThenChange(//src/power/system-activity-governor/src/system_activity_governor.rs:no_response_tefmo)
 
 # No particular bug, a generic capture for crashes in system_server.
@@ -323,6 +361,7 @@ failure_mode_checks:
   log_types: ["syslogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
+  emit_top_level_test: true
 
 # TODO(https://fxbug.dev/447188730): Remove once cause of driver crash is resolved.
 - kind: "string_in_log"
@@ -330,12 +369,14 @@ failure_mode_checks:
   log_types: ["serialLogType"]
   category: "system_or_test"
   always_flake: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/438538574
 - kind: "string_in_log"
   string: "Failed to reload the firmware"
   log_types: ["syslogType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42085023. This tracks boot test failures where
 # the success string shows up in the serial log but we fail to read it.
@@ -346,6 +387,7 @@ failure_mode_checks:
   category: "infra"
   skip_all_passed_tests: true
   always_flake: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/507033785
 - kind: "string_in_log"
@@ -354,6 +396,7 @@ failure_mode_checks:
   category: "system_or_test"
   skip_all_passed_tests: true
   emit_synthetic_test_case: true
+  emit_top_level_test: true
 
 # LINT.IfChange(starnix_lockup_detector)
 - kind: "string_in_log"
@@ -361,6 +404,7 @@ failure_mode_checks:
   log_types: ["serialLogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
+  emit_top_level_test: true
 # LINT.ThenChange(//src/starnix/kernel/lockup_detector.rs:starnix_lockup_detector)
 
 # For https://fxbug.dev/42119650.
@@ -368,6 +412,7 @@ failure_mode_checks:
   string: "Timed out loading dynamic linker from fuchsia.ldsvc.Loader"
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "ERROR: AddressSanitizer"
@@ -375,6 +420,7 @@ failure_mode_checks:
   category: "system_or_test"
   attribute_to_test: true
   emit_synthetic_test_case: true
+  emit_top_level_test: true
   except_blocks:
   - start_string: "[===ASAN EXCEPT BLOCK START===]"
     end_string: "[===ASAN EXCEPT BLOCK END===]"
@@ -384,6 +430,7 @@ failure_mode_checks:
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
   attribute_to_test: true
+  emit_top_level_test: true
   except_blocks:
   # startString and endString should match string in //zircon/system/ulib/c/test/sanitizer/lsan-test.cc.
   - start_string: "[===LSAN EXCEPT BLOCK START===]"
@@ -401,12 +448,14 @@ failure_mode_checks:
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
   attribute_to_test: true
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "SUMMARY: UndefinedBehaviorSanitizer"
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
   attribute_to_test: true
+  emit_top_level_test: true
   except_blocks:
   - start_string: "[===UBSAN EXCEPT BLOCK START===]"
     end_string: "[===UBSAN EXCEPT BLOCK END===]"
@@ -417,6 +466,7 @@ failure_mode_checks:
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
   attribute_to_test: true
+  emit_top_level_test: true
   except_blocks:
   # Forced PCIe driver restarts (e.g. via killall) intentionally trigger DMA quarantine OOPS warnings.
   - start_string: "Started executing 'test_driver_host_restart'"
@@ -451,6 +501,7 @@ failure_mode_checks:
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
   attribute_to_test: true
+  emit_top_level_test: true
   except_blocks:
   # Forced PCIe driver restarts (e.g. via killall) intentionally trigger DMA quarantine OOPS warnings.
   - start_string: "Started executing 'test_driver_host_restart'"
@@ -485,6 +536,7 @@ failure_mode_checks:
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
   attribute_to_test: true
+  emit_top_level_test: true
   except_blocks:
   # Forced PCIe driver restarts (e.g. via killall) intentionally trigger DMA quarantine OOPS warnings.
   - start_string: "Started executing 'test_driver_host_restart'"
@@ -521,6 +573,7 @@ failure_mode_checks:
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
   attribute_to_test: true
+  emit_top_level_test: true
 # LINT.ThenChange(//zircon/kernel/kernel/scheduler.rs:scheduler_start_finish_time)
 
 - kind: "string_in_log"
@@ -528,6 +581,7 @@ failure_mode_checks:
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
   attribute_to_test: true
+  emit_top_level_test: true
   except_blocks:
   # These tests intentionally trigger kernel panics.
   - start_string: "RUN   TestBasicCrash"
@@ -559,6 +613,7 @@ failure_mode_checks:
   string: "double fault, halting"
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 
 # This string can show up in some boot tests.
 - kind: "string_in_log"
@@ -566,6 +621,7 @@ failure_mode_checks:
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
   except_strings: ["Boot-test-successful!"]
+  emit_top_level_test: true
 
 # LINT.IfChange(seriallistener_timed_out)
 - kind: "string_in_log"
@@ -574,6 +630,7 @@ failure_mode_checks:
   category: "infra_or_system"
   skip_all_passed_tests: true
   always_flake: true
+  emit_top_level_test: true
 # LINT.ThenChange(/tools/testing/seriallistener/cmd/main.go:timed_out)
 
 # These may be in the output of tests, but the syslog and serial log don't contain any test output.
@@ -583,6 +640,7 @@ failure_mode_checks:
   string: " ASSERT FAILED"
   log_types: ["serialLogType", "syslogType"]
   category: "system_or_test"
+  emit_top_level_test: true
   except_blocks:
   # These tests deliberately trigger asserts in order to verify that they properly terminate
   # the program.
@@ -609,6 +667,7 @@ failure_mode_checks:
   string: "DEVICE SUSPEND TIMED OUT"
   log_types: ["serialLogType", "syslogType"]
   category: "system_or_test"
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "PURE_BLACK_SCREENSHOT_DETECTED: detected a pure black screenshot."
@@ -619,6 +678,7 @@ failure_mode_checks:
   attribute_to_test: true
   add_tag: true
   emit_synthetic_test_case: true
+  emit_top_level_test: true
 
 # ==============================================================================
 # CATEGORY 3: Infrastructure Host Tool Logs (formerly infraToolLogChecks)
@@ -629,36 +689,42 @@ failure_mode_checks:
   string: "Hardware mismatch! Trying to flash images built for"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42124418.
 - kind: "string_in_log"
   string: "kvm run failed Bad address"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42121230.
 - kind: "string_in_log"
   string: "cannot find node"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42119464.
 - kind: "string_in_log"
   string: "/dev/net/tun (qemu): Device or resource busy"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42166512.
 - kind: "string_in_log"
   string: "connect: no route to host"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42135312.
 - kind: "string_in_log"
   string: "QEMU invocation error: signal: segmentation fault"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42079785.
 # LINT.IfChange(fastboot_timeout)
@@ -666,6 +732,7 @@ failure_mode_checks:
   string: "Timed out while waiting to rediscover device in Fastboot"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 # LINT.ThenChange(/src/developer/ffx/lib/fastboot/src/common/fidl_fastboot_compatibility.rs:fastboot_timeout)
 
 # For https://fxbug.dev/42139740.
@@ -673,18 +740,21 @@ failure_mode_checks:
   string: "botanist ERROR: could not resolve target IP address"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42143746.
 - kind: "string_in_log"
   string: "botanist ERROR: failed to set up a package repository"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 
 # For local package server failures.
 - kind: "string_in_log"
   string: "botanist ERROR: [package server] failed to serve"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 
 # For failures to resolve packages.
 # LINT.IfChange(tuf_error)
@@ -696,6 +766,7 @@ failure_mode_checks:
   ignore_flakes: true
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 # LINT.ThenChange(/src/sys/pkg/bin/pkg-resolver/src/error.rs:tuf_error)
 
 # For https://fxbug.dev/42143746.
@@ -703,18 +774,21 @@ failure_mode_checks:
   string: "botanist ERROR: error reading serial log line"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42170540.
 - kind: "string_in_log"
   string: "failed to open serial socket connection"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42170778
 - kind: "string_in_log"
   string: "failed to find cursor"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42054216. Usually indicates an issue with the bot. If the bots
 # with the failures have been consistently failing with the same error, file
@@ -726,6 +800,7 @@ failure_mode_checks:
   # This error may appear as part of a test, so ignore unless it happens
   # during device setup which will cause a task failure.
   skip_passed_task: true
+  emit_top_level_test: true
 
 # This error is emitted by `fastboot` when it fails to write an image
 # to the disk. It is generally caused by ECC errors.
@@ -734,6 +809,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42178156.
 # This error usually means some kind of USB flakiness/instability when fastboot flashing.
@@ -742,12 +818,14 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "Error writing to bulk endpoint"
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/559487345.
 - kind: "string_in_log"
@@ -755,48 +833,56 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "timed out writing to fastboot interface"
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "Could not verify upload: Timed out"
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "Fastboot error: Read error: Timed out"
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "Flash operation cancelled by signal: context deadline exceeded"
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "Failed to upload bootloader: NotFound"
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "Failed to boot: Failed to validate zbi/vbmeta"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
   skip_passed_task: true
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "When running in strict mode, this tool does not support Targets in Product mode."
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 # Emulators sometimes fail to start with this error message.
 # LINT.IfChange(tuntap_in_use)
@@ -805,6 +891,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 # LINT.ThenChange(/src/developer/ffx/plugins/emulator/common/src/tuntap.rs:tuntap_in_use)
 
 # For https://fxbug.dev/42130478.
@@ -812,24 +899,28 @@ failure_mode_checks:
   string: "botanist ERROR: start target error"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42128633.
 - kind: "string_in_log"
   string: "botanist ERROR: could not open config file"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42137283.
 - kind: "string_in_log"
   string: "botanist ERROR: timed out trying to connect to ssh"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/527997914.
 - kind: "string_in_log"
   string: "botanist ERROR: cannot connect to address"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/549755758 and https://fxbug.dev/527997914.
 # LINT.IfChange(gce_init_failed)
@@ -837,16 +928,19 @@ failure_mode_checks:
   string: "botanist ERROR: failed to create GCE instance"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "botanist ERROR: failed to create and connect to GCE instance"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "botanist ERROR: failed to connect to GCE instance"
   log_types: ["swarmingOutputType"]
   category: "infra"
+  emit_top_level_test: true
 # LINT.ThenChange(//tools/botanist/targets/gce.go:gce_init_failed)
 
 # For https://fxbug.dev/42139705.
@@ -855,12 +949,14 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
   only_on_states: ["TIMED_OUT"]
+  emit_top_level_test: true
 
 # LINT.IfChange(syslog_failed)
 - kind: "string_in_log"
   string: "botanist ERROR: failed to stream syslog multiple times"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 # LINT.ThenChange(/tools/botanist/targets/target.go:syslog_failed)
 
 - kind: "string_in_log"
@@ -870,6 +966,7 @@ failure_mode_checks:
   always_flake: true
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42130052.
 # Kernel panics and other low-level errors often cause crashes that
@@ -882,12 +979,14 @@ failure_mode_checks:
   category: "infra_or_system"
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42157731.
 - kind: "string_in_log"
   string: "failed to start test over serial"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42173783.
 # LINT.IfChange(timeout_reaching_target)
@@ -901,6 +1000,7 @@ failure_mode_checks:
   skip_passed_task: true
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 # LINT.ThenChange(
 #     //src/developer/ffx/lib/target/src/lib.rs:timeout_reaching_target,
 #     //src/testing/end_to_end/honeydew/honeydew/transports/ffx/ffx_impl.py:timeout_reaching_target,
@@ -916,6 +1016,7 @@ failure_mode_checks:
   ignore_flakes: true
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/321754579.
 - kind: "string_in_log"
@@ -923,6 +1024,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
   skip_passed_task: true
+  emit_top_level_test: true
 
 
 - kind: "string_in_log"
@@ -932,6 +1034,7 @@ failure_mode_checks:
   always_flake: true
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 
 # This error happens when `botanist run` exceeds its timeout, e.g.
 # because many tests are taking too long. If botanist exceeds its timeout,
@@ -940,6 +1043,7 @@ failure_mode_checks:
   string: "botanist ERROR: Command exceeded timeout"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42176228.
 - kind: "string_in_log"
@@ -950,6 +1054,7 @@ failure_mode_checks:
   ignore_flakes: true
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/350541791
 # This is most often caused by a delay in ffx due to
@@ -962,6 +1067,7 @@ failure_mode_checks:
   ignore_flakes: true
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/368375861.
 - kind: "string_in_log"
@@ -969,11 +1075,13 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   always_flake: true
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "botanist ERROR: failed to start ssh session"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/421926925
 - kind: "string_in_log"
@@ -981,6 +1089,7 @@ failure_mode_checks:
   log_types: ["syslogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/427942765
 - kind: "string_in_log"
@@ -988,6 +1097,7 @@ failure_mode_checks:
   log_types: ["syslogType"]
   category: "system_or_test"
   attribute_to_test: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/439064347
 - kind: "string_in_log"
@@ -995,6 +1105,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
   skip_all_passed_tests: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/447663424
 - kind: "string_in_log"
@@ -1002,6 +1113,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_all_passed_tests: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/447663424
 - kind: "string_in_log"
@@ -1009,6 +1121,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_all_passed_tests: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/491197177
 - kind: "string_in_log"
@@ -1016,6 +1129,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   always_flake: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/494269890
 # LINT.IfChange(no_fdomain_client)
@@ -1024,6 +1138,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
   skip_all_passed_tests: true
+  emit_top_level_test: true
 # LINT.ThenChange(//src/developer/fuchsia-controller/src/lib_context.rs:no_fdomain_client)
 
 # For https://fxbug.dev/505825178
@@ -1032,12 +1147,14 @@ failure_mode_checks:
   log_types: ["serialLogType"]
   category: "system_or_test"
   emit_synthetic_test_case: true
+  emit_top_level_test: true
 
 # For b/532222717
 - kind: "string_in_log"
   string: "mobly.signals.TestFailure: Details=Conne[57 chars]code=92, is_credential_rejected=False, is_reconnect=False)) != Conne[57 chars]code=<StatusCode.SUCCESS: 0>, is_credential_re[29 chars]lse)), Extras=None"
   log_types: ["swarmingOutputType"]
   category: "system_or_test"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/565930479.
 # Keep near the end of Category 3 so more specific device, test, and timeout
@@ -1050,6 +1167,7 @@ failure_mode_checks:
   skip_passed_task: true
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 # LINT.ThenChange(/tools/botanist/common.go:process_finished_with_err, /tools/botanist/cmd/run.go:ffx_usb_driver_failed)
 
 # For https://fxbug.dev/559487345.
@@ -1057,16 +1175,19 @@ failure_mode_checks:
   string: "botanist ERROR: failed to run health check"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "botanist ERROR: failed to reconnect to target"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "botanist ERROR: failed to initialize ffx tester"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # General ffx error check. Keep near the end of Category 3 so more specific
 # test, SSH, and FFX checks above take precedence.
@@ -1074,12 +1195,14 @@ failure_mode_checks:
   string: "botanist FATAL: FFX command failed"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   string: "botanist ERROR: FFX command failed"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
   skip_passed_task: true
+  emit_top_level_test: true
 
 # For https://fxbug.dev/42134411.
 # This error usually happens due to an SSH or device failure, so those errors
@@ -1088,6 +1211,7 @@ failure_mode_checks:
   string: "botanist ERROR: failed to run snapshot over ssh"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
 
 # For https://fxbug.dev/565930479 and https://fxbug.dev/527958327.
 # Catch unhandled Go panics and runtime fatal errors across host tools (e.g.
@@ -1105,6 +1229,7 @@ failure_mode_checks:
   skip_passed_task: true
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 
 - kind: "string_in_log"
   name: "go_fatal_error"
@@ -1117,6 +1242,7 @@ failure_mode_checks:
   skip_passed_task: true
   attribute_to_test: true
   add_tag: true
+  emit_top_level_test: true
 
 # testrunner logs this when the serial socket goes away unexpectedly.
 # testrunner can reconnect and retry after a broken pipe, so skip passing tasks
@@ -1127,6 +1253,7 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   skip_passed_task: true
+  emit_top_level_test: true
 
 # ==============================================================================
 # CATEGORY 4: Catch-all Botanist Execution Failure
@@ -1141,3 +1268,4 @@ failure_mode_checks:
   string: "botanist ERROR: botanist failed"
   log_types: ["swarmingOutputType"]
   category: "infra_or_system"
+  emit_top_level_test: true
