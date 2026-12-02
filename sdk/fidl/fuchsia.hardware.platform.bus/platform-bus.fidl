@@ -188,10 +188,6 @@ type Node = table {
 /// This is originally from the Banjo fuchsia.hardware.platform.device library,
 /// but it is temporarily included here until that is migrated to FIDL.
 type TemporaryBoardInfo = struct {
-    /// Vendor ID for the board.
-    vid uint32;
-    /// Product ID for the board.
-    pid uint32;
     /// Board name from the boot image platform ID record,
     /// (or from the BIOS on x86 platforms).
     board_name string:32;

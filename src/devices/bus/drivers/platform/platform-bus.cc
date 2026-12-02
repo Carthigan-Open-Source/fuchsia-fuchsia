@@ -757,6 +757,7 @@ zx::result<> PlatformBus::Start(fdf::DriverContext context) {
   }
 #endif
 
+  uint32_t platform_vid = 0;
   if (platform_id_result.is_ok()) {
     if (platform_id_result.value()[0].length != sizeof(zbi_platform_id_t)) {
       return zx::error(ZX_ERR_INTERNAL);
@@ -769,16 +770,13 @@ zx::result<> PlatformBus::Start(fdf::DriverContext context) {
     }
     fdf::info("VID: {} PID: {} board: \"{}\"", platform_id.vid, platform_id.pid,
               std::string_view(platform_id.board_name));
-    board_info_.vid() = platform_id.vid;
-    board_info_.pid() = platform_id.pid;
+    platform_vid = platform_id.vid;
     board_info_.board_name() = platform_id.board_name;
   } else {
 #if __x86_64__
     // For x64, we might not find the ZBI_TYPE_PLATFORM_ID, old bootloaders
-    // won't support this, for example. If this is the case, cons up the VID/PID
-    // here for GetBoardInfo() callers.
-    board_info_.vid() = PDEV_VID_INTEL;
-    board_info_.pid() = PDEV_PID_X86;
+    // won't support this, for example.
+    platform_vid = PDEV_VID_INTEL;
 #else
     fdf::error("ZBI_TYPE_PLATFORM_ID not found");
     return zx::error(ZX_ERR_INTERNAL);
@@ -803,7 +801,7 @@ zx::result<> PlatformBus::Start(fdf::DriverContext context) {
 
   std::vector<fuchsia_driver_framework::NodeProperty2> passthrough_props;
   if (std::optional<std::string> board_compat =
-          BoardCompatibleString(board_info_.vid(), board_info_.board_name());
+          BoardCompatibleString(platform_vid, board_info_.board_name());
       board_compat.has_value()) {
     passthrough_props.push_back(fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, *board_compat));
   }

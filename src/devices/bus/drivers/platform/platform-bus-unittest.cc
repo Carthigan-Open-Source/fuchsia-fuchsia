@@ -795,8 +795,6 @@ TEST_F(PlatformBusTest, BoardInfoRevision) {
   auto result = pbus().buffer(arena)->GetBoardInfo();
   ASSERT_TRUE(result.ok());
   ASSERT_TRUE(result->is_ok());
-  EXPECT_EQ(result->value()->info.vid, static_cast<uint32_t>(PDEV_VID_TEST));
-  EXPECT_EQ(result->value()->info.pid, static_cast<uint32_t>(PDEV_PID_PBUS_TEST));
   EXPECT_EQ(result->value()->info.board_revision, static_cast<uint32_t>(BOARD_REVISION_TEST));
 }
 
@@ -1321,8 +1319,6 @@ TEST(PlatformBusBoardNodeTest, MissingPlatformIdEmitsX64Compatible) {
   auto info = pbus.buffer(arena)->GetBoardInfo();
   ASSERT_TRUE(info.ok());
   ASSERT_TRUE(info->is_ok());
-  EXPECT_EQ(info->value()->info.vid, static_cast<uint32_t>(PDEV_VID_INTEL));
-  EXPECT_EQ(info->value()->info.pid, static_cast<uint32_t>(PDEV_PID_X86));
   EXPECT_TRUE(info->value()->info.board_name.empty());
 
   ASSERT_OK(driver_test.StopDriver());
