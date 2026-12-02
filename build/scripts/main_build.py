@@ -953,14 +953,36 @@ class FuchsiaBuildContext(object):
 
     @functools.cached_property
     def jobserver_makeflags(self) -> str:
-        """Return MAKEFLAGS value to pass to build actions
+        """Return MAKEFLAGS value to pass to build actions.
 
-        Empty if no such value is needed, otherwise only contains the
-        jobserver-related flags from the parent env, discarding anything
-        else.
+        Empty if no live FIFO jobserver is available, otherwise returns a
+        sanitized `--jobserver-auth=fifo:<path>` flag (discarding unrelated
+        MAKEFLAGS entries). If MAKEFLAGS does not specify a jobserver flag,
+        auto-detects a live workstation build-jobserver FIFO from
+        `BUILD_JOBSERVER_FIFO` or
+        `${XDG_RUNTIME_DIR:-$FUCHSIA_XDG_RUNTIME_DIR_FROM_FX}/build-jobserver.fifo`.
         """
         makeflags = self.env.get("MAKEFLAGS", "")
-        return check_jobserver_pool_fifo(makeflags)
+        if any(
+            arg.startswith(("--jobserver-fds=", "--jobserver-auth="))
+            for arg in makeflags.split()
+        ):
+            return check_jobserver_pool_fifo(makeflags)
+
+        fifo_candidate = self.env.get("BUILD_JOBSERVER_FIFO", "")
+        if not fifo_candidate:
+            xdg_runtime = self.env.get("XDG_RUNTIME_DIR") or self.env.get(
+                "FUCHSIA_XDG_RUNTIME_DIR_FROM_FX", ""
+            )
+            if xdg_runtime:
+                fifo_candidate = os.path.join(
+                    xdg_runtime, "build-jobserver.fifo"
+                )
+        if fifo_candidate and not any(c.isspace() for c in fifo_candidate):
+            return check_jobserver_pool_fifo(
+                f"--jobserver-auth=fifo:{fifo_candidate}"
+            )
+        return ""
 
     @functools.cached_property
     def configured_env(self) -> dict[str, str]:
@@ -1849,6 +1871,7 @@ class BuildInvocation(object):
         ]
         if (
             self.context.enable_jobserver
+            and not self.context.jobserver_makeflags
             and "--jobserver" not in remaining_args
             and "--jobserver-pool" not in remaining_args
         ):
@@ -2127,13 +2150,19 @@ def new_ninja_build_command_execution(
     if load is None and sys.platform == "darwin":
         load = str(get_cpu_count() * 20)
 
+    ninja_args_list: list[str] = []
     if concurrency is None:
-        concurrency = str(context.concurrency)
-        # Check ulimit for file descriptors
-        if concurrency:
-            ensure_file_descriptor_limit(int(concurrency) * 2)
-
-    ninja_args_list = ["-j", str(concurrency)]
+        default_concurrency = context.concurrency
+        # Check ulimit for file descriptors.
+        if default_concurrency:
+            ensure_file_descriptor_limit(int(default_concurrency) * 2)
+        # When an external FIFO jobserver is active, omit automatic `-j` so
+        # Ninja defers concurrency to the shared jobserver (required by
+        # upstream Ninja, where explicit `-j` disables MAKEFLAGS client mode).
+        if not context.jobserver_makeflags:
+            ninja_args_list.extend(["-j", str(default_concurrency)])
+    else:
+        ninja_args_list.extend(["-j", str(concurrency)])
     if load:
         ninja_args_list.extend(["-l", str(load)])
 

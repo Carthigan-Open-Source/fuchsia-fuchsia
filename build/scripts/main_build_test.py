@@ -57,7 +57,9 @@ def default_args() -> argparse.Namespace:
 
 
 @contextlib.contextmanager
-def _temp_fifo(live: bool = True) -> Generator[pathlib.Path, None, None]:
+def _temp_fifo(
+    live: bool = True, name: str = "pool.fifo"
+) -> Generator[pathlib.Path, None, None]:
     """Creates a temporary FIFO and unlinks it before rmtree.
 
     When `live` is True, holds reader and writer descriptors open so non-blocking
@@ -68,7 +70,7 @@ def _temp_fifo(live: bool = True) -> Generator[pathlib.Path, None, None]:
     this.
     """
     with tempfile.TemporaryDirectory() as tmpdir:
-        fifo = pathlib.Path(tmpdir) / "pool.fifo"
+        fifo = pathlib.Path(tmpdir) / name
         os.mkfifo(fifo)
         rfd = -1
         wfd = -1
@@ -284,6 +286,53 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             ] = f"k --jobserver-auth=fifo:{stale_fifo}"
             self.assertEqual(stale_context.jobserver_makeflags, "")
             self.assertNotIn("MAKEFLAGS", stale_context.configured_env)
+
+    def test_configured_env_makeflags_autodetects_build_jobserver_fifo(
+        self,
+    ) -> None:
+        with _temp_fifo() as fifo:
+            # 1. Explicit BUILD_JOBSERVER_FIFO env var.
+            context = self.create_context(
+                env={"BUILD_JOBSERVER_FIFO": str(fifo)}
+            )
+            expected = f"--jobserver-auth=fifo:{fifo}"
+            self.assertEqual(context.jobserver_makeflags, expected)
+            self.assertEqual(context.configured_env["MAKEFLAGS"], expected)
+
+            # 2. Explicit broken MAKEFLAGS must not silently fall back.
+            missing_fifo = fifo.parent / "nonexistent-fifo"
+            broken_mf_ctx = self.create_context(
+                env={
+                    "MAKEFLAGS": f"--jobserver-auth=fifo:{missing_fifo}",
+                    "BUILD_JOBSERVER_FIFO": str(fifo),
+                }
+            )
+            self.assertEqual(broken_mf_ctx.jobserver_makeflags, "")
+            self.assertNotIn("MAKEFLAGS", broken_mf_ctx.configured_env)
+
+        # 3. Default ${XDG_RUNTIME_DIR:-$FUCHSIA_XDG_RUNTIME_DIR_FROM_FX}/build-jobserver.fifo
+        #    auto-detection.
+        with _temp_fifo(name="build-jobserver.fifo") as xdg_fifo:
+            expected = f"--jobserver-auth=fifo:{xdg_fifo}"
+            for xdg_var in (
+                "XDG_RUNTIME_DIR",
+                "FUCHSIA_XDG_RUNTIME_DIR_FROM_FX",
+            ):
+                xdg_ctx = self.create_context(
+                    env={xdg_var: str(xdg_fifo.parent)}
+                )
+                self.assertEqual(xdg_ctx.jobserver_makeflags, expected)
+                self.assertEqual(xdg_ctx.configured_env["MAKEFLAGS"], expected)
+
+            # Explicit dead BUILD_JOBSERVER_FIFO overrides XDG_RUNTIME_DIR.
+            dead_fifo = xdg_fifo.parent / "nonexistent-jobserver.fifo"
+            dead_override = self.create_context(
+                env={
+                    "BUILD_JOBSERVER_FIFO": str(dead_fifo),
+                    "XDG_RUNTIME_DIR": str(xdg_fifo.parent),
+                }
+            )
+            self.assertEqual(dead_override.jobserver_makeflags, "")
 
     def test_enable_jobserver_non_boolean(self) -> None:
         self.mock_read_json.return_value = {"enable_jobserver": "false"}
@@ -2645,6 +2694,29 @@ class InjectNinjaArgsTest(MainBuildTestBase):
                 self.assertNotIn("--jobserver", injected_pool)
                 self.assertEqual(injected_pool.count("--jobserver-pool"), 1)
 
+    def test_injection_skips_jobserver_pool_when_external_fifo_active(
+        self,
+    ) -> None:
+        self.mock_read_json.return_value = {"enable_jobserver": True}
+        with _temp_fifo() as fifo:
+            for env in (
+                {"MAKEFLAGS": f"-k --jobserver-auth=fifo:{fifo}"},
+                {"BUILD_JOBSERVER_FIFO": str(fifo)},
+            ):
+                context = self.create_context(env=env)
+                with mock.patch.object(main_build, "exists", return_value=True):
+                    with self.mock_invocation_context():
+                        invocation = main_build.BuildInvocation(context)
+                        injected = invocation._inject_ninja_args(
+                            ["ninja", "target"]
+                        )
+                        self.assertNotIn("--jobserver-pool", injected)
+                        self.assertNotIn("--jobserver", injected)
+                        self.assertEqual(
+                            context.configured_env["MAKEFLAGS"],
+                            f"--jobserver-auth=fifo:{fifo}",
+                        )
+
 
 class NewBuildCommandExecutionTest(MainBuildTestBase):
     def test_new_build_command_execution_ninja(self) -> None:
@@ -2898,6 +2970,41 @@ class PrepareFunctionsTest(MainBuildTestBase):
                 )
                 j_idx = exec_info.full_command.index("-j")
                 self.assertEqual(exec_info.full_command[j_idx + 1], "128")
+
+    def test_ninja_jobserver_omits_default_j_and_skips_pool(self) -> None:
+        self.mock_read_json.return_value = {"enable_jobserver": True}
+        with _temp_fifo(name="build-jobserver.fifo") as fifo:
+            context = self.create_context(
+                rbe=True,
+                env={"FUCHSIA_XDG_RUNTIME_DIR_FROM_FX": str(fifo.parent)},
+            )
+            with (
+                mock.patch.object(main_build, "exists", return_value=True),
+                mock.patch.object(main_build, "get_cpu_count", return_value=32),
+                mock.patch.object(
+                    main_build, "ensure_file_descriptor_limit"
+                ) as mock_fd_limit,
+                self.mock_invocation_context(),
+            ):
+                exec_info = main_build.new_ninja_build_command_execution(
+                    context, ["default"]
+                )
+                self.assertNotIn("-j", exec_info.full_command)
+                self.assertNotIn("--jobserver-pool", exec_info.full_command)
+                self.assertNotIn("--jobserver", exec_info.full_command)
+                self.assertEqual(
+                    exec_info.env["MAKEFLAGS"],
+                    f"--jobserver-auth=fifo:{fifo}",
+                )
+                mock_fd_limit.assert_called_once_with(context.concurrency * 2)
+
+                # Explicit user `-j` is still honored verbatim.
+                explicit_exec = main_build.new_ninja_build_command_execution(
+                    context, ["-j", "16", "default"]
+                )
+                j_idx = explicit_exec.full_command.index("-j")
+                self.assertEqual(explicit_exec.full_command[j_idx + 1], "16")
+                self.assertNotIn("--jobserver-pool", explicit_exec.full_command)
 
     def test_ninja_persistent_mode_preflight(self) -> None:
         enabled_ctx = self.create_context(env={"NINJA_PERSISTENT_MODE": "1"})
