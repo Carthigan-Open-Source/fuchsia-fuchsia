@@ -36,7 +36,7 @@ rustc_macro("proc_macros") {
     "//src/connectivity/wlan/wlancfg:*",
   ]
   deps = [
-    "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_rust",
+    "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_rust_common",
     "//third_party/rust_crates:quote",
     "//third_party/rust_crates:syn",
   ]

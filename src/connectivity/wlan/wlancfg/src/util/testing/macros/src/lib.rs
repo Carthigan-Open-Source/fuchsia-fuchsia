@@ -4,9 +4,9 @@
 
 use proc_macro::{Span, TokenStream};
 use quote::{format_ident, quote};
-use syn::{parse_macro_input, ItemFn};
+use syn::{ItemFn, parse_macro_input};
 
-use fidl_fuchsia_wlan_sme as fidl_sme;
+use fidl_fuchsia_wlan_sme_common as fidl_sme;
 
 fn protection_to_str(p: &fidl_sme::Protection) -> &'static str {
     match p {

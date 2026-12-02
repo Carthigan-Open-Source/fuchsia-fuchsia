@@ -13,7 +13,7 @@ rustc_proc_macro(
     edition = "2024",
     visibility = ["//src/connectivity/wlan/wlancfg:__pkg__"],
     deps = [
-        "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_rust",
+        "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_rust_common",
         "//third_party/rust_crates/vendor:quote",
         "//third_party/rust_crates/vendor:syn",
     ],
