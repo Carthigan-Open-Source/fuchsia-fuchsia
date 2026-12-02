@@ -773,6 +773,35 @@ TEST(ExceptionTest, ProcessDebuggerAttached) {
   EXPECT_FALSE(info.flags & ZX_INFO_PROCESS_FLAG_DEBUGGER_ATTACHED);
 }
 
+TEST(ExceptionTest, JobDebuggerAttached) {
+  zx::job job;
+  ASSERT_OK(zx::job::create(*zx::job::default_job(), 0, &job));
+
+  zx_info_job_t info;
+  ASSERT_OK(job.get_info(ZX_INFO_JOB, &info, sizeof(info), nullptr, nullptr));
+  EXPECT_FALSE(info.debugger_attached);
+
+  {
+    zx::channel exception_channel1;
+    ASSERT_OK(job.create_exception_channel(ZX_EXCEPTION_CHANNEL_DEBUGGER, &exception_channel1));
+
+    ASSERT_OK(job.get_info(ZX_INFO_JOB, &info, sizeof(info), nullptr, nullptr));
+    EXPECT_TRUE(info.debugger_attached);
+
+    zx::channel exception_channel2;
+    ASSERT_OK(job.create_exception_channel(ZX_EXCEPTION_CHANNEL_DEBUGGER, &exception_channel2));
+
+    // Closing the first channel leaves the second one active.
+    exception_channel1.reset();
+    ASSERT_OK(job.get_info(ZX_INFO_JOB, &info, sizeof(info), nullptr, nullptr));
+    EXPECT_TRUE(info.debugger_attached);
+  }
+
+  // Closing the last channel must clear debugger_attached immediately without a pruning walk.
+  ASSERT_OK(job.get_info(ZX_INFO_JOB, &info, sizeof(info), nullptr, nullptr));
+  EXPECT_FALSE(info.debugger_attached);
+}
+
 // Removes a right from a task and ensures that channel creation now fails.
 //
 // |task_func|: TestLoop member function to get the task.
