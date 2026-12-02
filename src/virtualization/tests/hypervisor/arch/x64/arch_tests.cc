@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <cpuid.h>
 #include <lib/zx/vcpu.h>
 #include <threads.h>
 #include <zircon/syscalls/hypervisor.h>
@@ -16,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "src/virtualization/bin/vmm/bits.h"
+#include "src/virtualization/tests/hypervisor/arch/x64/constants.h"
 #include "src/virtualization/tests/hypervisor/hypervisor_tests.h"
 #include "zircon/kernel/arch/x86/include/arch/x86/interrupts.h"
 
@@ -25,7 +27,21 @@ constexpr uint32_t kNmiVector = 2u;
 constexpr uint32_t kGpFaultVector = 13u;
 constexpr uint32_t kExceptionVector = 16u;
 
+bool IsAmdCpu() {
+  unsigned int eax = 0;
+  unsigned int ebx = 0;
+  unsigned int ecx = 0;
+  unsigned int edx = 0;
+  if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) == 0) {
+    return false;
+  }
+  // "AuthenticAMD"
+  return ebx == CPUID_VENDOR_AMD_EBX && edx == CPUID_VENDOR_AMD_EDX && ecx == CPUID_VENDOR_AMD_ECX;
+}
+
 DECLARE_TEST_FUNCTION(cpuid_features)
+DECLARE_TEST_FUNCTION(amd_cpuid_features)
+DECLARE_TEST_FUNCTION(vcpu_efer_svme)
 DECLARE_TEST_FUNCTION(vcpu_read_write_state)
 DECLARE_TEST_FUNCTION(vcpu_interrupt)
 DECLARE_TEST_FUNCTION(vcpu_ipi)
@@ -338,6 +354,9 @@ TEST(Guest, VcpuSyscall) {
 }
 
 TEST(Guest, VcpuSysenter) {
+  if (IsAmdCpu()) {
+    GTEST_SKIP() << "SYSENTER/SYSEXIT unconditionally #UD in Long Mode on AMD64.";
+  }
   TestCase test;
   ASSERT_NO_FATAL_FAILURE(SetupGuest(&test, vcpu_sysenter_start, vcpu_sysenter_end));
 
@@ -345,6 +364,9 @@ TEST(Guest, VcpuSysenter) {
 }
 
 TEST(Guest, VcpuSysenterCompat) {
+  if (IsAmdCpu()) {
+    GTEST_SKIP() << "SYSENTER/SYSEXIT unconditionally #UD in Long Mode on AMD64.";
+  }
   TestCase test;
   ASSERT_NO_FATAL_FAILURE(SetupGuest(&test, vcpu_sysenter_compat_start, vcpu_sysenter_compat_end));
 
@@ -459,6 +481,34 @@ TEST(Guest, CpuidFeatures) {
   TestCase test;
   ASSERT_NO_FATAL_FAILURE(SetupGuest(&test, cpuid_features_start, cpuid_features_end));
   ASSERT_NO_FATAL_FAILURE(EnterAndCleanExit(&test));
+}
+
+TEST(Guest, AmdCpuidFeatures) {
+  if (!IsAmdCpu()) {
+    GTEST_SKIP() << "AMD-specific CPUID masking test requires an AuthenticAMD host.";
+  }
+  TestCase test;
+  ASSERT_NO_FATAL_FAILURE(SetupGuest(&test, amd_cpuid_features_start, amd_cpuid_features_end));
+  ASSERT_NO_FATAL_FAILURE(EnterAndCleanExit(&test));
+}
+
+// Intentionally cross-vendor:
+// - On AMD SVM (IA32_EFER intercepted), verifies EFER.SVME (bit 12) stays hidden on RDMSR and
+//   preserved internally across guest WRMSR while writing bit 12 injects #GP(0).
+// - On Intel VMX (ignore_msr(IA32_EFER)), verifies native hardware/VMCS #GP(0) when writing
+//   reserved bit 12.
+TEST(Guest, VcpuEferSvme) {
+  TestCase test;
+  ASSERT_NO_FATAL_FAILURE(SetupGuest(&test, vcpu_efer_svme_start, vcpu_efer_svme_end));
+
+  test.interrupts_enabled = true;
+
+  ASSERT_NO_FATAL_FAILURE(EnterAndCleanExit(&test));
+
+  zx_vcpu_state_t vcpu_state;
+  ASSERT_EQ(test.vcpu.read_state(ZX_VCPU_STATE, &vcpu_state, sizeof(vcpu_state)), ZX_OK);
+  EXPECT_EQ(vcpu_state.rax, kGpFaultVector);
+  EXPECT_EQ(vcpu_state.r10, 1u);
 }
 
 }  // namespace

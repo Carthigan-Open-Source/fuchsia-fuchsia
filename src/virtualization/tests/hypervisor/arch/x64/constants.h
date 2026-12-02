@@ -22,4 +22,9 @@
 // Values less than 32 are reserved by the system: any other vector is fine.
 #define INT_IPI_VECTOR 0x66
 
+// AMD CPUID leaf 0 vendor signature ("AuthenticAMD").
+#define CPUID_VENDOR_AMD_EBX 0x68747541  // "Auth"
+#define CPUID_VENDOR_AMD_EDX 0x69746e65  // "enti"
+#define CPUID_VENDOR_AMD_ECX 0x444d4163  // "cAMD"
+
 #endif  // SRC_VIRTUALIZATION_TESTS_HYPERVISOR_ARCH_X64_CONSTANTS_H_

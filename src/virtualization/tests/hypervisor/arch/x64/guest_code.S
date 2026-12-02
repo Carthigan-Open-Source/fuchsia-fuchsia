@@ -59,6 +59,17 @@
 #define CPUID_EXT_FEATURE_AVX512QVNNIW  2
 #define CPUID_EXT_FEATURE_AVX512QFMA    3
 
+// AMD extended CPUID/EFER constants.
+#define CPUID_AMD_EXT_FEATURES_LEAF     0x80000001
+#define CPUID_AMD_FEATURE_SVM_BIT       2
+#define CPUID_AMD_FEATURE_TOPO_BIT      22
+#define CPUID_AMD_SVM_LEAF              0x8000000a
+#define CPUID_AMD_TOPOLOGY_LEAF         0x8000001e
+#define CPUID_AMD_ENCRYPTED_MEM_LEAF    0x8000001f
+
+#define X86_EFER_SCE_BIT                0
+#define X86_EFER_SVME_BIT               12
+
 // x2APIC constants
 //
 // See Intel Volume 3, Section 10.12.9: ICR Operation in x2APIC Mode
@@ -468,9 +479,28 @@ vcpu_sysenter_compat_done:
     movq $0, (EXIT_TEST_ADDR)
 END_FUNCTION
 
-FUNCTION vcpu_vmcall_invalid_number
+// Execute an invalid hypercall using `vmmcall` on AuthenticAMD and `vmcall`
+// otherwise (Intel). Clobbers rax, rbx, rcx, rdx.
+.macro invoke_invalid_hypercall
+    xor %eax, %eax
+    cpuid
+    cmp $CPUID_VENDOR_AMD_EBX, %ebx
+    jne .Lhypercall_intel\@
+    cmp $CPUID_VENDOR_AMD_EDX, %edx
+    jne .Lhypercall_intel\@
+    cmp $CPUID_VENDOR_AMD_ECX, %ecx
+    jne .Lhypercall_intel\@
+    movq $(INVALID_HYPERCALL), %rax
+    vmmcall
+    jmp .Lhypercall_done\@
+.Lhypercall_intel\@:
     movq $(INVALID_HYPERCALL), %rax
     vmcall
+.Lhypercall_done\@:
+.endm
+
+FUNCTION vcpu_vmcall_invalid_number
+    invoke_invalid_hypercall
     movq $0, (EXIT_TEST_ADDR)
 END_FUNCTION
 
@@ -487,8 +517,7 @@ FUNCTION vcpu_vmcall_invalid_cpl
     sysretq
 
 vcpu_vmcall_invalid_cpl_ring3:
-    movq $(INVALID_HYPERCALL), %rax
-    vmcall
+    invoke_invalid_hypercall
     movq $0, (EXIT_TEST_ADDR)
 END_FUNCTION
 
@@ -653,5 +682,88 @@ FUNCTION cpuid_features
     // success
     movq $0, (EXIT_TEST_ADDR)
 .Lcpuid_features_failure:
+    movq $0, (EXIT_TEST_FAILURE_ADDR)
+END_FUNCTION
+
+FUNCTION amd_cpuid_features
+
+.macro expect_cpuid_leaf_zero leaf
+    mov \leaf, %eax
+    xor %ecx, %ecx
+    cpuid
+    or %ebx, %eax
+    or %ecx, %eax
+    or %edx, %eax
+    jnz .Lamd_cpuid_features_failure
+.endm
+
+    // Leaf 0x8000_0001: SVM and AMD Topology Extensions must be hidden.
+    mov $CPUID_AMD_EXT_FEATURES_LEAF, %eax
+    cpuid
+    bt $CPUID_AMD_FEATURE_SVM_BIT, %ecx
+    jc .Lamd_cpuid_features_failure
+    bt $CPUID_AMD_FEATURE_TOPO_BIT, %ecx
+    jc .Lamd_cpuid_features_failure
+
+    // Leaves 0x8000_000A (SVM features), 0x8000_001E (AMD topology), and
+    // 0x8000_001F (AMD encrypted memory) must be completely zeroed.
+    expect_cpuid_leaf_zero $CPUID_AMD_SVM_LEAF
+    expect_cpuid_leaf_zero $CPUID_AMD_TOPOLOGY_LEAF
+    expect_cpuid_leaf_zero $CPUID_AMD_ENCRYPTED_MEM_LEAF
+
+    movq $0, (EXIT_TEST_ADDR)
+.Lamd_cpuid_features_failure:
+    movq $0, (EXIT_TEST_FAILURE_ADDR)
+END_FUNCTION
+
+// Cross-vendor IA32_EFER.SVME test:
+// - On AMD SVM (IA32_EFER intercepted), verifies EFER.SVME stays hidden on RDMSR and
+//   preserved internally in VMCB.save.efer across guest WRMSR while bit 12 writes #GP(0).
+// - On Intel VMX (ignore_msr(IA32_EFER)), verifies native hardware/VMCS #GP(0) when writing
+//   reserved bit 12.
+FUNCTION vcpu_efer_svme
+    init_interrupt_handling vcpu_efer_svme_start
+
+    // Track progress in %r10d (untouched by `int_13`) so an unexpected `#GP(0)` on any earlier
+    // `IA32_EFER` access cannot cause `VcpuEferSvme` to pass vacuously.
+    xor %r10d, %r10d
+
+    // Read IA32_EFER and verify EFER.SVME (bit 12) is hidden from the guest.
+    mov $X86_MSR_IA32_EFER, %ecx
+    rdmsr
+    bt $X86_EFER_SVME_BIT, %eax
+    jc .Lvcpu_efer_svme_failure
+
+    // Save original EFER (r8d = eax, r9d = edx), toggle SCE (bit 0), and write it back.
+    // On AMD SVM, the hypervisor must preserve EFER.SVME internally in VMCB.save.efer across
+    // guest writes while keeping SVME masked on subsequent reads. On Intel VMX, SVME is already
+    // clear and hardware executes the IA32_EFER access directly.
+    mov %eax, %r8d
+    mov %edx, %r9d
+    xor $(1 << X86_EFER_SCE_BIT), %eax
+    wrmsr
+
+    // Re-read IA32_EFER and verify the guest write persisted and SVME stays clear.
+    rdmsr
+    mov %r8d, %ebx
+    xor $(1 << X86_EFER_SCE_BIT), %ebx
+    cmp %ebx, %eax
+    jne .Lvcpu_efer_svme_failure
+    cmp %r9d, %edx
+    jne .Lvcpu_efer_svme_failure
+
+    // Restore original IA32_EFER.
+    mov %r8d, %eax
+    mov %r9d, %edx
+    wrmsr
+
+    // Attempting to set EFER.SVME must inject #GP(0) (vector 13) on both SVM and VMX.
+    mov %r8d, %eax
+    or $(1 << X86_EFER_SVME_BIT), %eax
+    mov %r9d, %edx
+    mov $1, %r10d
+    wrmsr
+
+.Lvcpu_efer_svme_failure:
     movq $0, (EXIT_TEST_FAILURE_ADDR)
 END_FUNCTION
