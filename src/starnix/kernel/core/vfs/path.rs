@@ -14,7 +14,11 @@ pub struct PathBuilder {
 }
 
 impl PathBuilder {
-    const INITIAL_CAPACITY: usize = 32;
+    // Most paths built by this type (e.g. for /proc/<pid>/maps, readlink of /proc/<pid>/fd/* and
+    // /proc/<pid>/exe, getcwd, and mountinfo) fit in 128 bytes. Most callers drop the built path
+    // right away, so a larger initial buffer avoids repeated reallocations while retaining
+    // negligible extra memory.
+    const INITIAL_CAPACITY: usize = 128;
 
     pub fn new() -> Self {
         Self { data: Default::default(), pos: 0 }
@@ -92,5 +96,58 @@ mod test {
         p.prepend_element("1234567890123456789012345678901234567890".into());
         p.prepend_element("bar".into());
         assert_eq!(p.build_absolute(), "/bar/1234567890123456789012345678901234567890/foo");
+    }
+
+    /// Prepends elements with the given lengths and returns the builder along with the expected
+    /// absolute path.
+    fn build(element_lens: &[usize]) -> (PathBuilder, FsString) {
+        let mut builder = PathBuilder::new();
+        let mut elements = Vec::with_capacity(element_lens.len());
+        for (i, &len) in element_lens.iter().enumerate() {
+            let element: FsString = vec![b'a' + (i % 26) as u8; len].into();
+            builder.prepend_element(element.as_ref());
+            elements.push(element);
+        }
+        let mut expected = FsString::default();
+        for element in elements.iter().rev() {
+            expected.extend_from_slice(b"/");
+            expected.extend_from_slice(element.as_ref());
+        }
+        (builder, expected)
+    }
+
+    #[::fuchsia::test]
+    fn test_path_builder_capacity() {
+        const C: usize = PathBuilder::INITIAL_CAPACITY;
+        // Element lengths in prepend order and the expected buffer size. Each element takes its
+        // length plus one byte for its leading slash.
+        let cases: &[(&[usize], usize)] = &[
+            // Nothing is allocated until the first element is prepended.
+            (&[], 0),
+            // A single element just below, exactly at, and just above the initial capacity.
+            (&[C - 2], C),
+            (&[C - 1], C),
+            (&[C], 2 * C),
+            // Several elements that fill the initial buffer exactly, then one more element that
+            // doubles it once.
+            (&[C / 2 - 1, C / 2 - 1], C),
+            (&[C / 2 - 1, C / 2 - 1, 1], 2 * C),
+            // Growth that lands exactly on twice the initial capacity, then grows again.
+            (&[C - 1, C - 1], 2 * C),
+            (&[C - 1, C - 1, 1], 4 * C),
+            // A long element after a short one needs more than one doubling.
+            (&[1, 2 * C], 4 * C),
+        ];
+        for &(element_lens, expected_capacity) in cases {
+            let (builder, expected) = build(element_lens);
+            assert_eq!(builder.data.len(), expected_capacity, "element lengths {element_lens:?}");
+            assert_eq!(
+                builder.data.len() - builder.pos,
+                expected.len(),
+                "element lengths {element_lens:?}"
+            );
+            let expected = if expected.is_empty() { "/".into() } else { expected };
+            assert_eq!(builder.build_absolute(), expected, "element lengths {element_lens:?}");
+        }
     }
 }
