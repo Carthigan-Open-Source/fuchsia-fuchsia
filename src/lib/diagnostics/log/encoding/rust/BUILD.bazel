@@ -30,7 +30,7 @@ rustc_library(
         "//src/starnix/kernel:__subpackages__",
     ],
     deps = [
-        "//sdk/fidl/fuchsia.diagnostics.types:fuchsia.diagnostics.types_rust",
+        "//sdk/fidl/fuchsia.diagnostics.types:fuchsia.diagnostics.types_rust_common",
         "//src/lib/diagnostics/log/types",
         "//third_party/rust_crates/vendor:bitfield",
         "//third_party/rust_crates/vendor:log",

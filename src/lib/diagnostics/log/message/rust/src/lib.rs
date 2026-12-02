@@ -18,6 +18,12 @@ use std::collections::HashMap;
 use std::{mem, str};
 
 #[cfg(fuchsia_api_level_at_least = "HEAD")]
+extern crate fidl_fuchsia_diagnostics_common as fidl_fuchsia_diagnostics;
+#[cfg(test)]
+extern crate fidl_fuchsia_diagnostics_types_common as fidl_fuchsia_diagnostics_types;
+extern crate fidl_fuchsia_logger_common as fidl_fuchsia_logger;
+
+#[cfg(fuchsia_api_level_at_least = "HEAD")]
 use fidl_fuchsia_diagnostics as fdiagnostics;
 
 mod constants;

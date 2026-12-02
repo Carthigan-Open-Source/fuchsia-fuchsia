@@ -496,7 +496,7 @@ impl TryFrom<u8> for ArgType {
 mod tests {
     use super::*;
     use crate::encode::{Encoder, EncoderOpts, EncodingError, MutableBuffer};
-    use fidl_fuchsia_diagnostics_types::Severity;
+    use fidl_fuchsia_diagnostics_types_common::Severity;
     use std::fmt::Debug;
     use std::io::Cursor;
 

@@ -7,7 +7,7 @@
 use crate::{
     ArgType, Argument, Header, MAX_SIZE_WORDS, Metatag, RawSeverity, Record, Value, constants, zx,
 };
-use fidl_fuchsia_diagnostics_types::Severity;
+use fidl_fuchsia_diagnostics_types_common::Severity;
 use std::array::TryFromSliceError;
 use std::borrow::{Borrow, Cow};
 use std::fmt::Debug;

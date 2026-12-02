@@ -209,7 +209,7 @@ impl From<std::str::Utf8Error> for ParseError {
 mod tests {
     use super::*;
     use crate::encode::{Encoder, EncoderOpts};
-    use fidl_fuchsia_diagnostics_types::Severity;
+    use fidl_fuchsia_diagnostics_types_common::Severity;
     use std::io::Cursor;
 
     #[fuchsia::test]
