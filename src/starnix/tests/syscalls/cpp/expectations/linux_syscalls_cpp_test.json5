@@ -27,9 +27,14 @@
                 "PerfEventOpenTest.MmapMetadataPageIsValid",
                 "PerfEventOpenTest.InvalidDataTailIgnoredByKernel",
 
-                // TODO(https://fxbug.dev/436914153): This is flakey.
+                // WONTFIX(https://fxbug.dev/436914153): As opposed to Starnix, the Linux terminal
+                // PTY buffers are drained in an asynchronous workqueue. This behavior, coupled with
+                // parallelized and virtualized tests in Machina, has resulted in a game of
+                // whack-a-mole for flakes that only convolutes the tests and mitigates the issue.
+                // These are the currently known Pty tests that flake, but more might pop up.
                 "Pty.EchoFlags",
                 "Pty.EchoModes",
+                "Pty.FlushOutputPollEvents",
 
                 // TODO(https://fxbug.dev/437153843): These tests seem to behave erratically across
                 // environments, yet consistently within that environment. For example, they pass
