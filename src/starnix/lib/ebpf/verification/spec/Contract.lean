@@ -250,9 +250,10 @@ theorem link_instructions_preserves_length
 /--
 **Informal**: Interpreter simulation (`execute_core_simulates_run_steps`): for
 any host `EbpfMachineBackend` that refines single-step transitions
-(`BackendSimulatesProgram`), whenever the reference semantics `runSteps` halts
-with return value `ret`, the extracted Rust interpreter loop `execute_core_loop1`
-terminates without runtime error and returns `Ok(ret)`.
+(`BackendSimulatesProgram`, including `secret.preserveCallScratch = true`),
+whenever the reference semantics `runSteps` halts with return value `ret`, the
+extracted Rust interpreter loop `execute_core_loop1` terminates without runtime
+error and returns `Ok(ret)`.
 -/
 theorem execute_core_simulates_run_steps
     {B : Type} (inst : ebpf_core.executor.EbpfMachineBackend B)

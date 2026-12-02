@@ -3565,11 +3565,11 @@ theorem resolve_return_value_ok_valid
       some (memoryIdPrepend schemaId baseAlloc, .kernelReadOnly, none)
 
 private theorem evalHelperReturn_pointer_eq
-    (env : ExecEnv) (l : HostLayout) (s : SecretInit)
-    (preRegs : Nat → RuntimeVal) (preWorld : WorldState) (helperIdx : Nat)
+    (env : ExecEnv) (s : SecretInit)
+    (preRegs : Nat → RuntimeVal) (helperIdx : Nat)
     (nullable : Bool) (relSchema? : Option MemoryId) (inner : HelperPtrReturnKind)
     (wrldBounds : WorldState) :
-    evalHelperReturn env l s preRegs preWorld helperIdx (.pointer nullable relSchema? inner) wrldBounds =
+    evalHelperReturn env s preRegs helperIdx (.pointer nullable relSchema? inner) wrldBounds =
       match evalPtrReturnInner env preRegs
           (freshRuntimeId (wrldBounds.nextAllocId + (if nullable then 1 else 0) +
             (if relSchema?.isSome then 1 else 0)))
@@ -3825,7 +3825,7 @@ private theorem resolve_ptr_return_sound
 
 theorem resolve_return_value_sound
     {env : ExecEnv} {helperIdx numArgs : Nat}
-    {l₁ l₂ : HostLayout} {s₁ s₂ : SecretInit}
+    {s₁ s₂ : SecretInit}
     {ctx next1 next2 : verifier.ComputationContext}
     {vctx1 vctx2 : verifier.VerificationContext}
     {dPre : verifier.DataDependencies}
@@ -3853,9 +3853,9 @@ theorem resolve_return_value_sound
       ok (.Ok retVal, vctx2, next2)) :
     ∃ (r0Val₁ r0Val₂ : RuntimeVal) (wrldFinal₁ wrldFinal₂ : WorldState)
       (ρ' : Std.U64 → Std.U64) (resActive' isNullId' : MemoryId → Bool),
-      evalHelperReturn env l₁ s₁ st₁.regs st₁.world helperIdx retSpec wrldBounds₁ =
+      evalHelperReturn env s₁ st₁.regs helperIdx retSpec wrldBounds₁ =
         some (r0Val₁, wrldFinal₁) ∧
-      evalHelperReturn env l₂ s₂ st₂.regs st₂.world helperIdx retSpec wrldBounds₂ =
+      evalHelperReturn env s₂ st₂.regs helperIdx retSpec wrldBounds₂ =
         some (r0Val₂, wrldFinal₂) ∧
       wrldFinal₁ = wrldFinal₂ ∧
       wrldFinal₁.arrayLen = wrldBounds₁.arrayLen ∧
@@ -4730,7 +4730,7 @@ theorem visit_callExternal_backward
               obtain ⟨r0Val₁, r0Val₂, wrldFinal₁, wrldFinal₂, ρ', resActive', isNullId',
                 hev_ret1, hev_ret2, hwf_eq, hwf_arr_eq, hwf_sfn_eq, hwf_alloc_le,
                 hρ', hag', hres_ag', hnull_ag', hnull_nv', hwf_nodup, hwf_live, hr0_rel⟩ :=
-                resolve_return_value_sound (l₁ := l₁) (l₂ := l₂) (s₁ := s₁) (s₂ := s₂)
+                resolve_return_value_sound (s₁ := s₁) (s₂ := s₂)
                   (helperIdx := idx32.val) hret_match hret_idx hargs_live_sp
                   hctx_vc1 hnext1_valid hrel
                   (by rw [hwb_alloc]; exact hρ_vc1)

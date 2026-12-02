@@ -981,24 +981,20 @@ def checkAndApplyHelperArgs (env : ExecEnv) (layout : HostLayout) (regs : Nat �
 
 /--
 **Informal**: Resolves the return value (`r0`) and updated `WorldState` of an
-external helper call according to `HelperReturnSpec` (including fresh memory and
-`Releasable` resource ID allocation, matching `resolve_return_value` in
-`ebpf_core::verifier`).
+external helper call according to `HelperReturnSpec` (void `.scalar false`
+helpers always overwrite `r0` with `secret.regBits wrldBounds.stepCount 0`;
+pointer returns perform fresh memory and `Releasable` resource ID allocation,
+matching `resolve_return_value` in `ebpf_core::verifier`).
 -/
-def evalHelperReturn (env : ExecEnv) (layout : HostLayout) (secret : SecretInit)
-    (preRegs : Nat → RuntimeVal) (preWorld : WorldState) (helperIdx : Nat)
+def evalHelperReturn (env : ExecEnv) (secret : SecretInit)
+    (preRegs : Nat → RuntimeVal) (helperIdx : Nat)
     (retSpec : HelperReturnSpec) (wrldBounds : WorldState) :
     Option (RuntimeVal × WorldState) :=
   match retSpec with
   | .scalar true =>
       some (.scalar (env.helperScalarOracle wrldBounds.stepCount helperIdx), wrldBounds)
   | .scalar false =>
-      let r0Bits :=
-        if secret.preserveCallScratch then
-          (preRegs 0).toBits layout preWorld.arrayLen
-        else
-          secret.regBits preWorld.stepCount 0
-      some (.scalar r0Bits, wrldBounds)
+      some (.scalar (secret.regBits wrldBounds.stepCount 0), wrldBounds)
   | .pointer nullable relSchema? inner =>
       let resolvedInner? : Option (MemoryId × MemoryOrigin × Option (BitVec 64)) :=
         let baseAlloc :=
@@ -1063,7 +1059,13 @@ def findStructField (fields : List StructFieldDesc) (effOff : BitVec 64) :
 decoded eBPF instruction at `st.pc`. Checks all register, alignment, bounds,
 initialization, helper-contract, and resource-lifetime invariants before
 performing the transition, returning `StepOutcome.stuck err` if any safety
-invariant is violated.
+invariant is violated. On external helper calls and legacy packet loads
+(`.loadPacket`), caller-saved scratch registers `r1`..`r5` either preserve their
+prior bit representations (`secret.preserveCallScratch = true`, matching the
+interpreter) or are clobbered with `secret.regBits`
+(`secret.preserveCallScratch = false`); on external void helper calls
+(`.scalar false`), `r0` is always overwritten with
+`secret.regBits st.world.stepCount 0`.
 -/
 def step (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : SecretInit)
     (st : MachineState) : StepOutcome :=
@@ -1544,7 +1546,7 @@ def step (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : Secret
                   if spec.invalidateArrayBounds then
                     { wrldAfterArgs with arrayLen := env.helperArrayLenOracle wrldAfterArgs.stepCount }
                   else wrldAfterArgs
-                match evalHelperReturn env layout secret st.regs st.world helperIdx
+                match evalHelperReturn env secret st.regs helperIdx
                   spec.ret wrldBounds with
                 | none => .stuck (.helperContractViolation helperIdx)
                 | some (r0Val, wrldFinal) =>
@@ -1694,7 +1696,18 @@ def ConcretizesScalar64Rel2 (d : ebpf_core.scalar_value.U64ScalarValueData) (x�
 **Informal**: Single-step simulation predicate (`BackendSimulatesProgram`)
 connecting the Aeneas-extracted interpreter loop body
 (`ebpf_core.executor.execute_core_loop1.body`) over a host `EbpfMachineBackend`
-to the reference small-step operational semantics (`step`).
+to the reference small-step operational semantics (`step`):
+- `prog.size ≤ Usize.max` and `code.val.length = prog.size`.
+- `secret.preserveCallScratch = true`, matching the Rust interpreter
+  (`executor.rs`), which preserves `r1`..`r5` across external helper calls and
+  legacy packet loads while allowing arbitrary `secret.regBits` for
+  uninitialized `r0` returned by void helpers.
+- For every related `(b, st)` (`R b st`) and matching `InterpreterState`
+  (`result = none`, `pc = st.pc`, `InterpreterRegsMatch`), every `.next`
+  transition of `step` is simulated by one `.cont` iteration of
+  `execute_core_loop1.body` preserving `R` and `InterpreterRegsMatch`, and
+  every `.halted ret wrld'` transition sets `stateDone.result = some ret` and
+  preserves `R`.
 -/
 def BackendSimulatesProgram {B : Type}
     (inst : ebpf_core.executor.EbpfMachineBackend B)
@@ -1703,6 +1716,7 @@ def BackendSimulatesProgram {B : Type}
     (R : B → MachineState → Prop) : Prop :=
   prog.size ≤ Aeneas.Std.Usize.max ∧
   code.val.length = prog.size ∧
+  secret.preserveCallScratch = true ∧
   (∀ b st, R b st →
     ∀ (istate : ebpf_core.executor.InterpreterState),
       istate.result = none →

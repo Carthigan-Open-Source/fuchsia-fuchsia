@@ -794,7 +794,7 @@ theorem execute_core_simulates_run_steps
     simp [runSteps] at h_run
   | succ fuel' ih =>
     simp only [runSteps] at h_run
-    rcases h_sim with ⟨h_size, h_len, h_step⟩
+    rcases h_sim with ⟨h_size, h_len, _h_scratch, h_step⟩
     have ⟨h_next, h_halt⟩ := h_step b st h_rel istate h_res h_pc h_regs
     generalize hst : step prog env layout secret st = out at h_run
     cases out with

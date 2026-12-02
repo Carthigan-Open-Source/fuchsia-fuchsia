@@ -326,13 +326,20 @@ def ValidHostLayout (layout : HostLayout) : Prop :=
 /--
 **Informal**: Adversarial bit-pattern assignment (`SecretInit`) for
 uninitialized stack slots and caller-saved scratch registers (`r0`..`r5`).
-Quantifying over arbitrary `SecretInit` instances proves that verified eBPF
-programs never read or leak uninitialized host memory or register contents.
+When `preserveCallScratch = true` (the default, matching the Starnix eBPF
+interpreter in `executor.rs`), external helper calls and legacy packet loads
+preserve the prior bit representations of `r1`..`r5` as uninitialized scalars;
+when `preserveCallScratch = false` (matching native JIT calling conventions),
+`r1`..`r5` are clobbered with arbitrary `regBits` values. In both modes, void
+helpers (`.scalar false`) overwrite `r0` with `regBits stepCount 0`.
+Quantifying over arbitrary `SecretInit` instances (both `true` and `false`)
+proves that verified eBPF programs never read or leak uninitialized host memory
+or register contents under either backend.
 -/
 structure SecretInit where
   stackBits : Nat → BitVec 64
   regBits : Nat → Nat → BitVec 64
-  preserveCallScratch : Bool := false
+  preserveCallScratch : Bool := true
 
 /--
 **Informal**: Runtime value (`RuntimeVal`) held in an eBPF register or spilled
