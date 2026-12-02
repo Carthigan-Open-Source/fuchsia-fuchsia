@@ -964,6 +964,7 @@ zx_status_t Dwc3::ResetHw() {
     }
   }
   CancelAllEndpointIdleCallbacks();
+  FlushAllHardwareIdleCallbacks();
 
   return ZX_OK;
 }
@@ -1299,6 +1300,7 @@ void Dwc3::Stop(fdf::StopCompleter completer) {
         "ensure quarantine");
     ZX_ASSERT(false);
   }
+  FlushAllHardwareIdleCallbacks();
 
   dwc3_root_ = {};
   phy_ = {};
@@ -1392,6 +1394,7 @@ void Dwc3::PowerDownCore() {
       }
     }
   }
+  FlushAllHardwareIdleCallbacks();
   metrics_.RecordEvent("Power Off / Suspend (PHY Suspended)");
   metrics_.RecordCorePowerDown();
   connection_lease_.reset();
@@ -1475,9 +1478,50 @@ void Dwc3::ConnectToEndpoint(ConnectToEndpointRequest& request,
     return;
   }
 
-  zx_status_t status = uep->server->TryConnect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                               std::move(request.ep()));
-  completer.Reply(zx::make_result(status));
+  if (!request.ep().is_valid()) {
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  if (uep->server->IsBound() || uep->connect_pending) {
+    completer.Reply(fit::as_error(ZX_ERR_ALREADY_BOUND));
+    return;
+  }
+
+  uep->server->CancelAll(ZX_ERR_IO_NOT_PRESENT);
+  uep->server->FlushCancelCompleters(ZX_ERR_CANCELED);
+  uep->server->OnEndpointIdle();
+
+  auto* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
+  if (IsEndpointHardwareIdle(*uep)) {
+    if (stopping_) {
+      completer.Reply(fit::as_error(ZX_ERR_CANCELED));
+      return;
+    }
+    if (uep->ep.dma_quiesce_uncertain) {
+      completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
+      return;
+    }
+    zx_status_t status = uep->server->TryConnect(dispatcher, std::move(request.ep()));
+    completer.Reply(zx::make_result(status));
+    return;
+  }
+
+  uep->connect_pending = true;
+  WaitForEndpointHardwareIdle(*uep, [this, uep, dispatcher, ep = std::move(request.ep()),
+                                     async_completer = completer.ToAsync()] mutable {
+    uep->connect_pending = false;
+    if (stopping_) {
+      async_completer.Reply(fit::as_error(ZX_ERR_CANCELED));
+      return;
+    }
+    if (uep->ep.dma_quiesce_uncertain) {
+      async_completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
+      return;
+    }
+    zx_status_t status = uep->server->TryConnect(dispatcher, std::move(ep));
+    async_completer.Reply(zx::make_result(status));
+  });
 }
 
 void Dwc3::SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) {
@@ -1681,7 +1725,13 @@ void Dwc3::DisableEndpoint(DisableEndpointRequest& request,
   }
   uep->ep.stalled = false;
 
-  completer.Reply(zx::ok());
+  if (IsEndpointHardwareIdle(*uep)) {
+    completer.Reply(zx::ok());
+    return;
+  }
+
+  WaitForEndpointHardwareIdle(
+      *uep, [async_completer = completer.ToAsync()] mutable { async_completer.Reply(zx::ok()); });
 }
 
 void Dwc3::ApplyEndpointStall(Endpoint& ep, bool stall) {
@@ -1954,12 +2004,26 @@ bool Dwc3::IsEndpointIdle(const UserEndpoint& uep) const {
           uep.ep.stale_starts_to_end == 0);
 }
 
+bool Dwc3::IsEndpointHardwareIdle(const UserEndpoint& uep) const {
+  return !power_on_ || !controller_started_ ||
+         (uep.ep.transfer_state == Endpoint::TransferState::kIdle &&
+          uep.ep.stale_starts_to_end == 0 && uep.ep.stale_cancels_to_ignore == 0);
+}
+
 void Dwc3::WaitForEndpointIdle(UserEndpoint& uep, fit::callback<void(bool)> callback) {
   if (IsEndpointIdle(uep)) {
     callback(true);
     return;
   }
   uep.on_idle_callbacks.push_back(std::move(callback));
+}
+
+void Dwc3::WaitForEndpointHardwareIdle(UserEndpoint& uep, fit::callback<void()> callback) {
+  if (IsEndpointHardwareIdle(uep)) {
+    callback();
+    return;
+  }
+  uep.on_hardware_idle_callbacks.push_back(std::move(callback));
 }
 
 void Dwc3::WaitForAllUserEndpointsIdle(fit::callback<void(bool)> callback) {
@@ -1994,6 +2058,12 @@ void Dwc3::NotifyEndpointIdle(UserEndpoint& uep) {
   if (uep.server.has_value()) {
     uep.server->OnEndpointIdle();
   }
+  if (IsEndpointHardwareIdle(uep) && !uep.on_hardware_idle_callbacks.empty()) {
+    auto hw_callbacks = std::move(uep.on_hardware_idle_callbacks);
+    for (auto& cb : hw_callbacks) {
+      cb();
+    }
+  }
   if (!uep.on_idle_callbacks.empty()) {
     auto callbacks = std::move(uep.on_idle_callbacks);
     for (auto& cb : callbacks) {
@@ -2008,6 +2078,17 @@ void Dwc3::CancelAllEndpointIdleCallbacks() {
       auto callbacks = std::move(uep.on_idle_callbacks);
       for (auto& cb : callbacks) {
         cb(false);
+      }
+    }
+  }
+}
+
+void Dwc3::FlushAllHardwareIdleCallbacks() {
+  for (UserEndpoint& uep : user_endpoints_) {
+    if (!uep.on_hardware_idle_callbacks.empty()) {
+      auto callbacks = std::move(uep.on_hardware_idle_callbacks);
+      for (auto& cb : callbacks) {
+        cb();
       }
     }
   }

@@ -240,6 +240,21 @@ class Dwc3EndpointsTestFixture : public Base {
     });
   }
 
+  fidl::WireSharedClient<fdci::UsbDci> ConnectAsyncDci() {
+    auto dci_async_service = dut_.template Connect<fdci::UsbDciService::Device>();
+    ZX_ASSERT(dci_async_service.is_ok());
+    return fidl::WireSharedClient<fdci::UsbDci>(std::move(*dci_async_service),
+                                                client_loop_.dispatcher());
+  }
+
+  void WaitForHardwareIdleCallback(uint8_t ep_num, size_t expected_count = 1) {
+    dut_.runtime().RunUntil([&] {
+      return dut_.template RunInDriverContext<bool>([&](Dwc3& drv) {
+        return GetUserEndpoint(drv, ep_num).on_hardware_idle_callbacks.size() >= expected_count;
+      });
+    });
+  }
+
   void ExpectEndpointIdle(uint8_t ep_num) {
     dut_.RunInDriverContext([&](Dwc3& drv) {
       auto& uep = GetUserEndpoint(drv, ep_num);
@@ -2512,14 +2527,23 @@ TEST_P(Dwc3EndpointsTest, Interrupt_ReconfigureAltSettingTeardown) {
   WaitForState(ep_num, TransferState::kActiveSingle);
 
   // Disable endpoint (simulating alternate setting switch).
-  fidl::WireResult disable_res = dci_->DisableEndpoint(ep_address);
-  ASSERT_OK(disable_res.status());
-  ASSERT_TRUE(disable_res.value().is_ok());
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto disable_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce([disable_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        disable_done->Signal();
+      });
 
   WaitForState(ep_num, TransferState::kCanceling);
+  WaitForHardwareIdleCallback(ep_num);
 
   // Trigger TransferEnded event to simulate hardware completion of EndTransfer.
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  dut_.runtime().RunUntil([&] { return disable_done->signaled(); });
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1u);
@@ -4937,10 +4961,18 @@ TEST_P(Dwc3EndpointsTest,
   });
 
   // Disable endpoint so it enters kCanceling while DEPENDXFER is in flight.
-  fidl::WireResult disable_res = dci_->DisableEndpoint(ep_address);
-  ASSERT_OK(disable_res.status());
-  ASSERT_TRUE(disable_res.value().is_ok());
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto disable_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce([disable_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        disable_done->Signal();
+      });
   WaitForState(ep_num, TransferState::kCanceling);
+  WaitForHardwareIdleCallback(ep_num);
   EXPECT_FALSE(dalepena_disabled->load());
 
   // Simulate DEPEVT_XFER_COMPLETE arriving in the event ring right before DEPEVT_CMD_CMPLT.
@@ -4963,6 +4995,7 @@ TEST_P(Dwc3EndpointsTest,
 
   // Now deliver the DEPENDXFER command completion event.
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  dut_.runtime().RunUntil([&] { return disable_done->signaled(); });
   WaitForState(ep_num, TransferState::kIdle);
   EXPECT_TRUE(dalepena_disabled->load());
 }
@@ -4987,10 +5020,18 @@ TEST_P(Dwc3EndpointsTest, ConfigureEndpointWhileCancelingWaitsForTransferEnded) 
   WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
 
   // DisableEndpoint places the endpoint into kCanceling with enabled == false.
-  fidl::WireResult disable_res = dci_->DisableEndpoint(ep_address);
-  ASSERT_OK(disable_res.status());
-  ASSERT_TRUE(disable_res.value().is_ok());
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto disable_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce([disable_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        disable_done->Signal();
+      });
   WaitForState(ep_num, TransferState::kCanceling);
+  WaitForHardwareIdleCallback(ep_num);
 
   // Issue ConfigureEndpoint while DEPEVT_CMD_CMPLT (HandleEpTransferEndedEvent) is still in flight.
   // ConfigureEndpoint must wait for the in-flight cancellation to complete before re-initializing
@@ -5003,13 +5044,15 @@ TEST_P(Dwc3EndpointsTest, ConfigureEndpointWhileCancelingWaitsForTransferEnded) 
       .w_max_packet_size = 512,
       .b_interval = 0,
   };
-  std::atomic<bool> configure_done{false};
-  std::thread config_thread([&]() {
-    fidl::WireResult config_res = dci_->ConfigureEndpoint(desc, {});
-    EXPECT_OK(config_res.status());
-    EXPECT_TRUE(config_res.value().is_ok());
-    configure_done.store(true);
-  });
+  auto configure_done = std::make_shared<libsync::Completion>();
+  async_dci->ConfigureEndpoint(desc, {}).ThenExactlyOnce(
+      [configure_done](fidl::WireUnownedResult<fdci::UsbDci::ConfigureEndpoint>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        configure_done->Signal();
+      });
 
   // Wait until ConfigureEndpoint has registered its on_idle_callbacks continuation.
   dut_.runtime().RunUntil([&]() {
@@ -5018,7 +5061,8 @@ TEST_P(Dwc3EndpointsTest, ConfigureEndpointWhileCancelingWaitsForTransferEnded) 
       return !uep.on_idle_callbacks.empty();
     });
   });
-  EXPECT_FALSE(configure_done.load());
+  EXPECT_FALSE(disable_done->signaled());
+  EXPECT_FALSE(configure_done->signaled());
   dut_.RunInDriverContext([&](Dwc3& drv) {
     auto& uep = GetUserEndpoint(drv, ep_num);
     EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
@@ -5028,8 +5072,7 @@ TEST_P(Dwc3EndpointsTest, ConfigureEndpointWhileCancelingWaitsForTransferEnded) 
   // Deliver the DEPENDXFER completion event; this completes the canceled request and unblocks
   // ConfigureEndpoint.
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
-  config_thread.join();
-  EXPECT_TRUE(configure_done.load());
+  dut_.runtime().RunUntil([&] { return disable_done->signaled() && configure_done->signaled(); });
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1u);
@@ -5062,19 +5105,30 @@ TEST_P(Dwc3EndpointsTest, RemoveRequestsWhileCancelingDrainsAndIgnoresStaleTrans
   WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
 
   // DisableEndpoint places the endpoint into kCanceling with enabled == false.
-  fidl::WireResult disable_res = dci_->DisableEndpoint(ep_address);
-  ASSERT_OK(disable_res.status());
-  ASSERT_TRUE(disable_res.value().is_ok());
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto disable1_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce(
+          [disable1_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            disable1_done->Signal();
+          });
   WaitForState(ep_num, TransferState::kCanceling);
+  WaitForHardwareIdleCallback(ep_num);
 
   // Teardown (RemoveRequests, as run by StopActiveTransfers()) reaches the endpoint before
   // DEPEVT_CMD_CMPLT arrives; this returns the request immediately and increments
-  // stale_cancels_to_ignore.
+  // stale_cancels_to_ignore while keeping DisableEndpoint parked until the stale cancel completes.
   dut_.RunInDriverContext([&](Dwc3& drv) {
     auto& uep = GetUserEndpoint(drv, ep_num);
     Dwc3TestHelper::RemoveRequests(drv, uep, ZX_ERR_IO_NOT_PRESENT);
     Dwc3TestHelper::EpReset(drv, uep.ep);
   });
+  dut_.runtime().RunUntilIdle();
+  EXPECT_FALSE(disable1_done->signaled());
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1u);
@@ -5103,10 +5157,18 @@ TEST_P(Dwc3EndpointsTest, RemoveRequestsWhileCancelingDrainsAndIgnoresStaleTrans
       [&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId + 1); });
   WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
 
-  fidl::WireResult disable_res2 = dci_->DisableEndpoint(ep_address);
-  ASSERT_OK(disable_res2.status());
-  ASSERT_TRUE(disable_res2.value().is_ok());
+  auto disable2_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce(
+          [disable2_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            disable2_done->Signal();
+          });
   WaitForState(ep_num, TransferState::kCanceling);
+  WaitForHardwareIdleCallback(ep_num, 2);
 
   // The first DEPEVT_CMD_CMPLT is the stale event from the old cancellation and must be ignored via
   // stale_cancels_to_ignore, leaving the new cancellation in kCanceling.
@@ -5116,6 +5178,9 @@ TEST_P(Dwc3EndpointsTest, RemoveRequestsWhileCancelingDrainsAndIgnoresStaleTrans
     EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
     EXPECT_EQ(uep.server->active_reqs.size(), 1u);
   });
+  dut_.runtime().RunUntilIdle();
+  EXPECT_FALSE(disable1_done->signaled());
+  EXPECT_FALSE(disable2_done->signaled());
 
   // The second DEPEVT_CMD_CMPLT completes the new cancellation.
   dut_.RunInDriverContext([&](Dwc3& drv) {
@@ -5134,6 +5199,7 @@ TEST_P(Dwc3EndpointsTest, RemoveRequestsWhileCancelingDrainsAndIgnoresStaleTrans
     EXPECT_FALSE(uep.ep.got_not_ready);
     Dwc3TestHelper::SetPowerOn(drv, true);
   });
+  dut_.runtime().RunUntil([&] { return disable1_done->signaled() && disable2_done->signaled(); });
 
   std::vector<CompletionResult> completions2 = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions2.size(), 1u);
@@ -6798,13 +6864,22 @@ TEST_F(Dwc3EndpointsTestBase, DisableEndpointCoalescesActiveAndQueuedCompletions
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
   WaitForState(ep_num, TransferState::kActiveSingle);
 
-  // DisableEndpoint calls CancelAll(ZX_ERR_IO_NOT_PRESENT) while the transfer is active.
-  // Because reason == ZX_ERR_IO_NOT_PRESENT and transfer_state != kIdle, queued_reqs must NOT be
-  // completed prematurely before the hardware EndTransfer completes.
-  fidl::WireResult disable_res = dci_->DisableEndpoint(ep_address);
-  ASSERT_OK(disable_res.status());
-  ASSERT_TRUE(disable_res.value().is_ok());
+  // DisableEndpoint calls CancelAll(ZX_ERR_IO_NOT_PRESENT) while the transfer is active and waits
+  // for hardware idle before replying. Because reason == ZX_ERR_IO_NOT_PRESENT and
+  // transfer_state != kIdle, queued_reqs must NOT be completed prematurely before the hardware
+  // EndTransfer completes.
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto disable_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce([disable_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        disable_done->Signal();
+      });
   WaitForState(ep_num, TransferState::kCanceling);
+  WaitForHardwareIdleCallback(ep_num);
   dut_.runtime().RunUntilIdle();
 
   dut_.RunInDriverContext([&](Dwc3& drv) {
@@ -6818,6 +6893,7 @@ TEST_F(Dwc3EndpointsTestBase, DisableEndpointCoalescesActiveAndQueuedCompletions
   // active_reqs and queued_reqs in FIFO order in a single SendCompletions() batch.
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
   WaitForState(ep_num, TransferState::kIdle);
+  dut_.runtime().RunUntil([&] { return disable_done->signaled(); });
 
   dut_.RunInDriverContext([&](Dwc3& drv) {
     auto& uep = GetUserEndpoint(drv, ep_num);
@@ -6862,14 +6938,24 @@ TEST_F(Dwc3EndpointsTestBase, DisableEndpointWhileCancelingUpgradesPendingCancel
   WaitForState(ep_num, TransferState::kCanceling);
 
   // Before DEPEVT_CMD_CMPLT arrives, DisableEndpoint (ZX_ERR_IO_NOT_PRESENT) is called;
-  // pending_cancel_reason must upgrade to ZX_ERR_IO_NOT_PRESENT.
-  fidl::WireResult disable_res = dci_->DisableEndpoint(ep_address);
-  ASSERT_OK(disable_res.status());
-  ASSERT_TRUE(disable_res.value().is_ok());
+  // pending_cancel_reason must upgrade to ZX_ERR_IO_NOT_PRESENT while DisableEndpoint waits for
+  // hardware idle.
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto disable_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce([disable_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        disable_done->Signal();
+      });
+  WaitForHardwareIdleCallback(ep_num);
 
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
   WaitForState(ep_num, TransferState::kIdle);
-  dut_.runtime().RunUntil([&]() { return cancel_completed->signaled(); });
+  dut_.runtime().RunUntil(
+      [&]() { return disable_done->signaled() && cancel_completed->signaled(); });
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
@@ -7185,17 +7271,26 @@ TEST_F(Dwc3EndpointsTestBase, PendingStallAndCancelCallbacksAbortOnDisableOrBusR
         [&](Dwc3& drv) { return GetUserEndpoint(drv, ep_num).on_idle_callbacks.size() == 2u; });
   });
 
-  fidl::WireResult disable_res = dci_->DisableEndpoint(ep_address);
-  ASSERT_OK(disable_res.status());
-  ASSERT_TRUE(disable_res.value().is_ok());
+  auto disable_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce([disable_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        disable_done->Signal();
+      });
+  WaitForHardwareIdleCallback(ep_num);
   // DisableEndpoint itself clears ep.stalled via EpSetStall(false); reset the counter so we verify
   // the aborted on_idle_callbacks issue neither DEPCSTALL nor DEPSSTALL on TransferEnded.
   stall_or_clear_cmds->store(0, std::memory_order_relaxed);
 
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
   WaitForState(ep_num, TransferState::kIdle);
-  dut_.runtime().RunUntil(
-      [&]() { return clear_disabled_done->signaled() && set_disabled_done->signaled(); });
+  dut_.runtime().RunUntil([&] {
+    return disable_done->signaled() && clear_disabled_done->signaled() &&
+           set_disabled_done->signaled();
+  });
   EXPECT_EQ(stall_or_clear_cmds->load(), 0u);
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
@@ -7915,6 +8010,556 @@ TEST_F(Dwc3DisconnectDeferredUnpinTest,
     env.reg_region()[DCTL::Get().addr()].SetReadCallback([] -> uint32_t { return 0; });
   });
   StopDriver();
+}
+
+TEST_F(Dwc3DisconnectDeferredUnpinTest, PendingConnectToEndpointDuringStopRepliesCanceled) {
+  StartDriver(/*bypass_platform_extension=*/false);
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  const uint64_t vmo_size = UniqueVmoSize();
+
+  ASSERT_NO_FATAL_FAILURE(
+      SetupDeferredDisconnect(ep_address, vmo_size, /*start_active_transfer=*/true));
+
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kCanceling);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  zx::result new_endpoints = fidl::CreateEndpoints<fendpoint::Endpoint>();
+  ASSERT_OK(new_endpoints);
+
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto connect_done = std::make_shared<libsync::Completion>();
+  auto connect_fidl_status = std::make_shared<std::atomic<zx_status_t>>(ZX_ERR_INTERNAL);
+  auto connect_app_status = std::make_shared<std::atomic<zx_status_t>>(ZX_OK);
+  async_dci->ConnectToEndpoint(ep_address, std::move(new_endpoints->server))
+      .ThenExactlyOnce([connect_done, connect_fidl_status, connect_app_status](
+                           fidl::WireUnownedResult<fdci::UsbDci::ConnectToEndpoint>& res) {
+        connect_fidl_status->store(res.status(), std::memory_order_relaxed);
+        if (res.ok()) {
+          connect_app_status->store(res.value().is_error() ? res.value().error_value() : ZX_OK,
+                                    std::memory_order_relaxed);
+        }
+        connect_done->Signal();
+      });
+
+  WaitForHardwareIdleCallback(ep_num);
+  EXPECT_FALSE(connect_done->signaled());
+
+  StopDriver();
+  connect_done->Wait();
+  EXPECT_OK(connect_fidl_status->load(std::memory_order_relaxed));
+  EXPECT_STATUS(connect_app_status->load(std::memory_order_relaxed), ZX_ERR_CANCELED);
+}
+
+TEST_F(Dwc3DisconnectDeferredUnpinTest, ConnectToEndpointFailsWhenDmaQuiesceUncertain) {
+  StartDriver(/*bypass_platform_extension=*/false);
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  const uint64_t vmo_size = UniqueVmoSize();
+
+  ASSERT_NO_FATAL_FAILURE(
+      SetupDeferredDisconnect(ep_address, vmo_size, /*start_active_transfer=*/true));
+
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kCanceling);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  zx::result pending_endpoints = fidl::CreateEndpoints<fendpoint::Endpoint>();
+  ASSERT_OK(pending_endpoints);
+
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto connect_done = std::make_shared<libsync::Completion>();
+  async_dci->ConnectToEndpoint(ep_address, std::move(pending_endpoints->server))
+      .ThenExactlyOnce(
+          [connect_done](fidl::WireUnownedResult<fdci::UsbDci::ConnectToEndpoint>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              ASSERT_TRUE(res.value().is_error());
+              EXPECT_STATUS(res.value().error_value(), ZX_ERR_IO_NOT_PRESENT);
+            }
+            connect_done->Signal();
+          });
+
+  WaitForHardwareIdleCallback(ep_num);
+  EXPECT_FALSE(connect_done->signaled());
+
+  // Physical disconnect runs StopActiveTransfers() then StopEvents(). RemoveRequests() leaves
+  // stale_cancels_to_ignore > 0 so ConnectToEndpoint stays parked until StopEvents() latches
+  // dma_quiesce_uncertain, causing the pending connect to fail with ZX_ERR_IO_NOT_PRESENT while
+  // deferred VMOs remain pinned.
+  ASSERT_NO_FATAL_FAILURE(TriggerDisconnectAndWaitForDci());
+  dut_.runtime().RunUntil([&] { return connect_done->signaled(); });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_FALSE(uep.connect_pending);
+    EXPECT_FALSE(uep.server->IsBound());
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Subsequent ConnectToEndpoint calls while dma_quiesce_uncertain is latched also fail immediately
+  // with ZX_ERR_IO_NOT_PRESENT.
+  {
+    zx::result rejected_endpoints = fidl::CreateEndpoints<fendpoint::Endpoint>();
+    ASSERT_OK(rejected_endpoints);
+    fidl::WireResult conn_res =
+        dci_->ConnectToEndpoint(ep_address, std::move(rejected_endpoints->server));
+    ASSERT_OK(conn_res.status());
+    ASSERT_TRUE(conn_res.value().is_error());
+    EXPECT_STATUS(conn_res.value().error_value(), ZX_ERR_IO_NOT_PRESENT);
+  }
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Once PowerDownCore() powers off the core, dma_quiesce_uncertain clears, the deferred VMO is
+  // unpinned, and ConnectToEndpoint succeeds again.
+  CompleteDeferredDisconnect();
+  EXPECT_FALSE(IsVmoSizePinned(vmo_size));
+
+  {
+    zx::result rebound_endpoints = fidl::CreateEndpoints<fendpoint::Endpoint>();
+    ASSERT_OK(rebound_endpoints);
+    fidl::WireResult conn_res =
+        dci_->ConnectToEndpoint(ep_address, std::move(rebound_endpoints->server));
+    ASSERT_OK(conn_res.status());
+    EXPECT_TRUE(conn_res.value().is_ok());
+  }
+
+  StopDriver();
+}
+
+TEST_F(Dwc3EndpointsTestBase, ConnectToEndpointRejectsInvalidEndpointHandle) {
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  // Over the FIDL client transport, encoding a non-optional invalid handle fails before dispatch.
+  {
+    fidl::WireResult invalid_res =
+        dci_->ConnectToEndpoint(ep_address, fidl::ServerEnd<fendpoint::Endpoint>{});
+    EXPECT_STATUS(invalid_res.status(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Invoke Dwc3::ConnectToEndpoint directly with an invalid ServerEnd to verify the server-side
+  // guard replies ZX_ERR_INVALID_ARGS without setting connect_pending or binding the endpoint.
+  zx::channel client_chan, server_chan;
+  ASSERT_OK(zx::channel::create(0, &client_chan, &server_chan));
+  class ChannelReplyTransaction final : public fidl::Transaction {
+   public:
+    explicit ChannelReplyTransaction(zx::unowned_channel chan) : chan_(chan) {}
+    std::unique_ptr<Transaction> TakeOwnership() override {
+      ADD_FAILURE() << "Unexpected TakeOwnership";
+      return {};
+    }
+    zx_status_t Reply(fidl::OutgoingMessage* message, fidl::WriteOptions write_options) override {
+      message->Write(chan_->borrow(), std::move(write_options));
+      return message->status();
+    }
+    void Close(zx_status_t epitaph) override {
+      ADD_FAILURE() << "Unexpected Close: " << zx_status_get_string(epitaph);
+    }
+
+   private:
+    zx::unowned_channel chan_;
+  };
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    fdci::UsbDciConnectToEndpointRequest req;
+    req.ep_addr() = ep_address;
+    ChannelReplyTransaction txn(server_chan.borrow());
+    fidl::Server<fdci::UsbDci>::ConnectToEndpointCompleter::Sync completer(&txn);
+    drv.ConnectToEndpoint(req, completer);
+
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.connect_pending);
+    EXPECT_FALSE(uep.server->IsBound());
+  });
+
+  alignas(FIDL_ALIGNMENT) uint8_t bytes[ZX_CHANNEL_MAX_MSG_BYTES];
+  fidl::IncomingHeaderAndMessage msg =
+      fidl::MessageRead(client_chan.borrow(), fidl::ChannelMessageStorageView{
+                                                  .bytes = fidl::BufferSpan(bytes, sizeof(bytes)),
+                                                  .handles = nullptr,
+                                                  .handle_metadata = nullptr,
+                                                  .handle_capacity = 0,
+                                              });
+  ASSERT_OK(msg.status());
+  const fidl::WireFormatMetadata metadata =
+      fidl::WireFormatMetadata::FromTransactionalHeader(*msg.header());
+  fit::result decoded =
+      fidl::StandaloneInplaceDecode<fidl::WireResponse<fdci::UsbDci::ConnectToEndpoint>>(
+          std::move(msg).SkipTransactionHeader(), metadata);
+  ASSERT_TRUE(decoded.is_ok()) << decoded.error_value();
+  ASSERT_TRUE(decoded->is_err());
+  EXPECT_STATUS(decoded->err(), ZX_ERR_INVALID_ARGS);
+
+  zx::result valid_endpoints = fidl::CreateEndpoints<fendpoint::Endpoint>();
+  ASSERT_OK(valid_endpoints);
+  fidl::WireResult valid_res =
+      dci_->ConnectToEndpoint(ep_address, std::move(valid_endpoints->server));
+  ASSERT_OK(valid_res.status());
+  EXPECT_TRUE(valid_res.value().is_ok());
+}
+
+TEST_P(Dwc3EndpointsTest, ConnectToEndpointWhileCancelingWaitsForTransferEndedAndRebindsCleanly) {
+  const bool enqueue_many = GetParam();
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  const uint64_t vmo_size = UniqueVmoSize();
+  RegisterVmo(1, vmo_size);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  const TransferState active_state =
+      enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle;
+  WaitForState(ep_num, active_state);
+
+  // Calling ConnectToEndpoint while a channel is still bound must return ZX_ERR_ALREADY_BOUND
+  // without canceling the active transfer or disturbing the bound client's VMO.
+  {
+    zx::result rejected_endpoints = fidl::CreateEndpoints<fendpoint::Endpoint>();
+    ASSERT_OK(rejected_endpoints);
+    fidl::WireResult conn_res =
+        dci_->ConnectToEndpoint(ep_address, std::move(rejected_endpoints->server));
+    ASSERT_OK(conn_res.status());
+    ASSERT_TRUE(conn_res.value().is_error());
+    EXPECT_STATUS(conn_res.value().error_value(), ZX_ERR_ALREADY_BOUND);
+    dut_.RunInDriverContext([&](Dwc3& drv) {
+      UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+      EXPECT_EQ(uep.ep.transfer_state, active_state);
+      EXPECT_TRUE(uep.server->IsBound());
+      EXPECT_EQ(uep.server->GetRegisteredVmosInfo().size(), 1u);
+    });
+  }
+
+  // Close the active channel so the endpoint becomes unbound while DEPENDXFER is still in flight.
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kCanceling);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  zx::result new_endpoints = fidl::CreateEndpoints<fendpoint::Endpoint>();
+  ASSERT_OK(new_endpoints);
+  auto [new_client_end, new_server_end] = std::move(*new_endpoints);
+
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto connect_done = std::make_shared<libsync::Completion>();
+  async_dci->ConnectToEndpoint(ep_address, std::move(new_server_end))
+      .ThenExactlyOnce(
+          [connect_done](fidl::WireUnownedResult<fdci::UsbDci::ConnectToEndpoint>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            connect_done->Signal();
+          });
+
+  WaitForHardwareIdleCallback(ep_num);
+  EXPECT_FALSE(connect_done->signaled());
+
+  // An overlapping ConnectToEndpoint while the first connect waits for hardware idle must return
+  // ZX_ERR_ALREADY_BOUND without evicting the pending caller.
+  {
+    zx::result overlapping = fidl::CreateEndpoints<fendpoint::Endpoint>();
+    ASSERT_OK(overlapping);
+    fidl::WireResult overlap_res =
+        dci_->ConnectToEndpoint(ep_address, std::move(overlapping->server));
+    ASSERT_OK(overlap_res.status());
+    ASSERT_TRUE(overlap_res.value().is_error());
+    EXPECT_STATUS(overlap_res.value().error_value(), ZX_ERR_ALREADY_BOUND);
+  }
+  EXPECT_FALSE(connect_done->signaled());
+
+  // Old VMO remains pinned while DMA cancellation is still in flight.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_EQ(uep.server->GetTotalPinnedBytes(), vmo_size);
+    EXPECT_TRUE(uep.server->GetRegisteredVmosInfo().empty());
+  });
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Deliver DEPEVT_CMD_CMPLT: old VMO is unpinned and the new Endpoint connection is bound.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  dut_.runtime().RunUntil([&] { return connect_done->signaled(); });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_EQ(uep.server->GetTotalPinnedBytes(), 0u);
+    EXPECT_TRUE(uep.server->GetRegisteredVmosInfo().empty());
+  });
+  EXPECT_FALSE(IsVmoSizePinned(vmo_size));
+
+  ep_client_.Bind(std::move(new_client_end), client_loop_.dispatcher(), &event_handler_);
+  RegisterVmo(2, 4096);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    auto vmos = uep.server->GetRegisteredVmosInfo();
+    ASSERT_EQ(vmos.size(), 1u);
+    EXPECT_EQ(vmos[0].id, 2u);
+  });
+}
+
+TEST_P(Dwc3EndpointsTest, DisableEndpointWhileActiveWaitsForTransferEndedBeforeReplying) {
+  const bool enqueue_many = GetParam();
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto disable_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce([disable_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        disable_done->Signal();
+      });
+
+  WaitForState(ep_num, TransferState::kCanceling);
+  WaitForHardwareIdleCallback(ep_num);
+  EXPECT_FALSE(disable_done->signaled());
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.enabled);
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  dut_.runtime().RunUntil([&] { return disable_done->signaled(); });
+}
+
+TEST_P(Dwc3EndpointsTest,
+       PendingDisableAndConnectToEndpointStayParkedAcrossHandleResetEventUntilTransferEnded) {
+  const bool enqueue_many = GetParam();
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  const uint64_t vmo_size = UniqueVmoSize();
+  RegisterVmo(1, vmo_size);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kCanceling);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  zx::result new_endpoints = fidl::CreateEndpoints<fendpoint::Endpoint>();
+  ASSERT_OK(new_endpoints);
+
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto disable_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce([disable_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        disable_done->Signal();
+      });
+
+  auto connect_done = std::make_shared<libsync::Completion>();
+  async_dci->ConnectToEndpoint(ep_address, std::move(new_endpoints->server))
+      .ThenExactlyOnce(
+          [connect_done](fidl::WireUnownedResult<fdci::UsbDci::ConnectToEndpoint>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            connect_done->Signal();
+          });
+
+  WaitForHardwareIdleCallback(ep_num, 2);
+  EXPECT_FALSE(disable_done->signaled());
+  EXPECT_FALSE(connect_done->signaled());
+
+  // A USB bus reset cancels on_idle_callbacks but must leave hardware-idle waits parked until
+  // DEPEVT_CMD_CMPLT arrives.
+  auto ep0_cleanup = DeferClearDepcmdCallbacks(0);
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    env.reg_region()[DEPCMD::Get(0).addr()].SetReadCallback([]() -> uint32_t { return 0; });
+  });
+  dut_.RunInDriverContext([](Dwc3& drv) { Dwc3TestHelper::HandleResetEvent(drv); });
+  dut_.runtime().RunUntilIdle();
+
+  EXPECT_FALSE(disable_done->signaled());
+  EXPECT_FALSE(connect_done->signaled());
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.on_hardware_idle_callbacks.size(), 2u);
+    EXPECT_TRUE(uep.connect_pending);
+    EXPECT_FALSE(uep.server->IsBound());
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // Deliver DEPEVT_CMD_CMPLT: deferred VMO unpins and both pending calls complete cleanly.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  dut_.runtime().RunUntil([&] { return disable_done->signaled() && connect_done->signaled(); });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.connect_pending);
+    EXPECT_TRUE(uep.server->IsBound());
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_FALSE(IsVmoSizePinned(vmo_size));
+}
+
+TEST_P(Dwc3EndpointsTest, PendingDisableAndConnectStayParkedWhileStaleCancelPending) {
+  const bool enqueue_many = GetParam();
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  const uint64_t vmo_size = UniqueVmoSize();
+  RegisterVmo(1, vmo_size);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+
+  auto dalepena_disabled = std::make_shared<std::atomic<bool>>(false);
+  dut_.RunInEnvironmentTypeContext([ep_num, dalepena_disabled](Environment& env) {
+    env.reg_region()[DALEPENA::Get().addr()].SetWriteCallback(
+        [ep_num, dalepena_disabled](uint64_t val) {
+          if ((val & (1u << ep_num)) == 0) {
+            dalepena_disabled->store(true, std::memory_order_relaxed);
+          }
+        });
+  });
+  auto cleanup_dalepena = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      env.reg_region()[DALEPENA::Get().addr()].SetWriteCallback([](uint64_t) {});
+    });
+  });
+
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kCanceling);
+  ASSERT_TRUE(IsVmoSizePinned(vmo_size));
+
+  zx::result new_endpoints = fidl::CreateEndpoints<fendpoint::Endpoint>();
+  ASSERT_OK(new_endpoints);
+
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto disable_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce([disable_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        disable_done->Signal();
+      });
+
+  auto connect_done = std::make_shared<libsync::Completion>();
+  async_dci->ConnectToEndpoint(ep_address, std::move(new_endpoints->server))
+      .ThenExactlyOnce(
+          [connect_done](fidl::WireUnownedResult<fdci::UsbDci::ConnectToEndpoint>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            connect_done->Signal();
+          });
+
+  WaitForHardwareIdleCallback(ep_num, 2);
+
+  // RemoveRequests() while kCanceling sets transfer_state = kIdle and records a stale cancel.
+  // Hardware-idle callbacks must stay parked until DEPEVT_CMD_CMPLT clears DALEPENA and unpins
+  // deferred VMOs.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    Dwc3TestHelper::RemoveRequests(drv, uep, ZX_ERR_IO_NOT_PRESENT);
+  });
+  dut_.runtime().RunUntilIdle();
+
+  EXPECT_FALSE(dalepena_disabled->load(std::memory_order_relaxed));
+  EXPECT_FALSE(disable_done->signaled());
+  EXPECT_FALSE(connect_done->signaled());
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
+    EXPECT_EQ(uep.ep.stale_cancels_to_ignore, 1u);
+    EXPECT_EQ(uep.on_hardware_idle_callbacks.size(), 2u);
+    EXPECT_TRUE(uep.connect_pending);
+    EXPECT_FALSE(uep.server->IsBound());
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+  });
+  EXPECT_TRUE(IsVmoSizePinned(vmo_size));
+
+  // A new DisableEndpoint arriving while stale_cancels_to_ignore > 0 also waits instead of taking
+  // the synchronous idle fast path.
+  auto disable2_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce(
+          [disable2_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            disable2_done->Signal();
+          });
+  WaitForHardwareIdleCallback(ep_num, 3);
+  EXPECT_FALSE(disable2_done->signaled());
+
+  // Deliver the stale DEPEVT_CMD_CMPLT: DALEPENA clears, deferred VMO unpins, and all parked
+  // hardware-idle callbacks complete.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  dut_.runtime().RunUntil([&] {
+    return disable_done->signaled() && connect_done->signaled() && disable2_done->signaled();
+  });
+
+  EXPECT_TRUE(dalepena_disabled->load(std::memory_order_relaxed));
+  EXPECT_FALSE(IsVmoSizePinned(vmo_size));
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.stale_cancels_to_ignore, 0u);
+    EXPECT_FALSE(uep.connect_pending);
+    EXPECT_TRUE(uep.server->IsBound());
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+  });
 }
 
 INSTANTIATE_TEST_SUITE_P(Dwc3EndpointsTestCases, Dwc3EndpointsTest, testing::Bool());

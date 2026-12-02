@@ -330,7 +330,9 @@ class Dwc3 : public fdf::DriverBase2,
     Endpoint ep;
     std::optional<EpServer> server;
     std::vector<fit::callback<void(bool)>> on_idle_callbacks;
+    std::vector<fit::callback<void()>> on_hardware_idle_callbacks;
     uint64_t configure_generation{0};
+    bool connect_pending{false};
   };
 
   // A small helper class which basically allows us to have a collection of user
@@ -543,10 +545,13 @@ class Dwc3 : public fdf::DriverBase2,
   void UserEpQueueNextSingle(UserEndpoint& uep);
   void UserEpQueueNextOngoing(UserEndpoint& uep, bool start_transfer);
   bool IsEndpointIdle(const UserEndpoint& uep) const;
+  bool IsEndpointHardwareIdle(const UserEndpoint& uep) const;
   void WaitForEndpointIdle(UserEndpoint& uep, fit::callback<void(bool)> callback);
+  void WaitForEndpointHardwareIdle(UserEndpoint& uep, fit::callback<void()> callback);
   void WaitForAllUserEndpointsIdle(fit::callback<void(bool)> callback);
   void NotifyEndpointIdle(UserEndpoint& uep);
   void CancelAllEndpointIdleCallbacks();
+  void FlushAllHardwareIdleCallbacks();
   void ApplyEndpointStall(Endpoint& ep, bool stall);
   template <typename Completer>
   void SetOrClearEndpointStall(uint8_t ep_address, bool stall, Completer& completer);
