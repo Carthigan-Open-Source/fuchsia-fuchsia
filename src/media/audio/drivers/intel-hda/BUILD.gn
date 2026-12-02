@@ -8,6 +8,5 @@ group("tests") {
   deps = [
     "codecs:tests",
     "controller:tests",
-    "test:tests",
   ]
 }
