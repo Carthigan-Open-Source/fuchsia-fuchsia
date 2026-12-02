@@ -1975,6 +1975,116 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
             rust_findings[0]["category"], "dual_build_gn_variant_dropped"
         )
 
+    def test_19_ancillary_dual_build_and_fs_test_suite_above_sentinel(
+        self,
+    ) -> None:
+        # 1. Pre-existing dual-build parent package touched only in BUILD.gn
+        #    (BUILD.bazel unchanged) must not flag untouched GN-only tests
+        #    (such as custom template suites) while still flagging dropped
+        #    `-gn` copies of already dual-built tests.
+        custom_gn = _device_entry(
+            "demo-custom-suite",
+            comp="demo-case",
+            label="//src/demo:demo-custom-suite(//build/toolchain/fuchsia:x64)",
+            source_label="//src/demo:demo-custom-suite",
+        )
+        dual_bz = _device_entry(
+            "demo-unit-tests",
+            comp="demo-unit-test",
+            label="@@//src/demo:demo-unit-tests",
+            source_label="//src/demo:demo-unit-tests",
+        )
+        dual_gn = _device_entry(
+            "demo-unit-tests-gn",
+            comp="demo-unit-test",
+            label="//src/demo:demo-unit-tests(//build/toolchain/fuchsia:x64)",
+            source_label="//src/demo:demo-unit-tests",
+        )
+        parent_bazel = (
+            'rustc_binary(name = "demo")\n'
+            'fx_unittest_package(name = "demo-unit-tests")\n'
+        )
+        parent_gn_before = (
+            'custom_test_suite("demo") {}\n'
+            'group("tests") { deps = [ ":demo-unit-tests", "//src/demo/child:tests" ] }\n'
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            'rustc_binary("demo") {}\n'
+        )
+        parent_gn_after = (
+            'custom_test_suite("demo") {}\n'
+            'group("tests") { deps = [ ":demo-unit-tests" ] }\n'
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            'rustc_binary("demo") {}\n'
+        )
+        ancillary_states = {
+            "//src/demo": vtp.PackageState(
+                pkg_dir="src/demo",
+                before_gn=parent_gn_before,
+                after_gn=parent_gn_after,
+                before_bazel=parent_bazel,
+                after_bazel=parent_bazel,
+            )
+        }
+        self.assertEqual(
+            vtp.verify_parity(
+                [custom_gn, dual_bz, dual_gn],
+                [custom_gn, dual_bz, dual_gn],
+                ancillary_states,
+            ),
+            [],
+        )
+        # Dropping the `-gn` copy of an already dual-built test still errors.
+        dropped_dual = vtp.verify_parity(
+            [custom_gn, dual_bz, dual_gn],
+            [custom_gn, dual_bz],
+            ancillary_states,
+        )
+        self.assertEqual(len(dropped_dual), 1, dropped_dual)
+        self.assertEqual(
+            dropped_dual[0]["category"], "dual_build_gn_variant_dropped"
+        )
+
+        # 2. Even when BUILD.bazel IS edited, `fs_test_suite("demo")` and
+        #    `slow_fs_test_suite("demo")` above the sentinel are recognized as
+        #    kept GN-only test packages (`demo-fs-tests`, `demo-slow-fs-tests`)
+        #    even when `rustc_binary("demo")` shares the stem below the sentinel.
+        fs_gn = _device_entry(
+            "demo-fs-tests",
+            comp="demo-access-tests",
+            label="//src/demo:demo-fs-tests(//build/toolchain/fuchsia:x64)",
+            source_label="//src/demo:demo-fs-tests",
+        )
+        slow_fs_gn = _device_entry(
+            "demo-slow-fs-tests",
+            comp="demo-large-tests",
+            label="//src/demo:demo-slow-fs-tests(//build/toolchain/fuchsia:x64)",
+            source_label="//src/demo:demo-slow-fs-tests",
+        )
+        fs_states = {
+            "//src/demo": vtp.PackageState(
+                pkg_dir="src/demo",
+                before_gn=(
+                    'fs_test_suite("demo") {}\n'
+                    'slow_fs_test_suite("demo") {}\n'
+                    'rustc_binary("demo") {}\n'
+                ),
+                after_gn=(
+                    'fs_test_suite("demo") {}\n'
+                    'slow_fs_test_suite("demo") {}\n'
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'rustc_binary("demo") {}\n'
+                ),
+                before_bazel=None,
+                after_bazel='rustc_binary(name = "demo")\n',
+            )
+        }
+        self.assertEqual(
+            vtp.verify_parity(
+                [fs_gn, slow_fs_gn], [fs_gn, slow_fs_gn], fs_states
+            ),
+            [],
+        )
+
 
 def main() -> None:
     global _CHECKS_DIR

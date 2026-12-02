@@ -509,31 +509,44 @@ def _kept_gn_test_names_above_sentinel(
     any_target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
     post_names = {m.group(2) for m in any_target_re.finditer(clean_post)}
     bazel_names = set(re.findall(r'\bname\s*=\s*"([^"]+)"', clean_bazel))
-    # Record unmigrated pre-sentinel GN targets and fuzzer `*_package` subtargets.
-    # `fuchsia_fuzzer_package` registers `fuchsia_test` against `${package_name}_package`
-    # (`invoker.package_name` when set, otherwise `target_name`).
+    # Record unmigrated pre-sentinel GN targets and template-derived test package
+    # subtargets: fuzzer `*_package` (`invoker.package_name` or `target_name`),
+    # `fs_test_suite` `*-fs-tests`, and `slow_fs_test_suite` `*-slow-fs-tests`.
+    # Check derived subtargets even when `tname` itself appears below the sentinel
+    # (for example a migrated binary sharing the stem of `fs_test_suite("foo")`).
     fuzzer_pkg_templates = ("fuchsia_fuzzer_package", "fuzzer_package")
+    suite_pkg_suffixes = {
+        "fs_test_suite": "-fs-tests",
+        "slow_fs_test_suite": "-slow-fs-tests",
+    }
     for match in any_target_re.finditer(clean_pre):
         tmpl, tname = match.group(1), match.group(2)
         if tmpl in ("group", "bazel_test_suite", "standardized_test_groups"):
             continue
         if tname not in post_names and tname not in bazel_names:
             kept.add(tname)
-            if tmpl in fuzzer_pkg_templates or tmpl.endswith("_fuzzer_package"):
-                body = clean_pre[
-                    match.end() : _closing_brace(clean_pre, match.end() - 1)
-                ]
-                m_pkg = re.search(r'\bpackage_name\s*=\s*"([^"$]+)"', body)
-                pkg_stems = {tname}
-                if m_pkg:
-                    pkg_stems.add(m_pkg.group(1))
-                for stem in pkg_stems:
-                    pkg_subtarget = f"{stem}_package"
-                    if (
-                        pkg_subtarget not in post_names
-                        and pkg_subtarget not in bazel_names
-                    ):
-                        kept.add(pkg_subtarget)
+        if tmpl in fuzzer_pkg_templates or tmpl.endswith("_fuzzer_package"):
+            body = clean_pre[
+                match.end() : _closing_brace(clean_pre, match.end() - 1)
+            ]
+            m_pkg = re.search(r'\bpackage_name\s*=\s*"([^"$]+)"', body)
+            pkg_stems = {tname}
+            if m_pkg:
+                pkg_stems.add(m_pkg.group(1))
+            for stem in pkg_stems:
+                pkg_subtarget = f"{stem}_package"
+                if (
+                    pkg_subtarget not in post_names
+                    and pkg_subtarget not in bazel_names
+                ):
+                    kept.add(pkg_subtarget)
+        elif tmpl in suite_pkg_suffixes:
+            suite_subtarget = f"{tname}{suite_pkg_suffixes[tmpl]}"
+            if (
+                suite_subtarget not in post_names
+                and suite_subtarget not in bazel_names
+            ):
+                kept.add(suite_subtarget)
     # Exclude `<pkg>-gn` dual-build wrapper packages from unmigrated GN-only set.
     target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
     for match in target_re.finditer(clean_pre):
@@ -584,6 +597,18 @@ def detect_package_mode(
     if has_bazel:
         return "case1_full_removal"
     return "gn_only"
+
+
+def _is_unchanged_preexisting_dual_build(
+    pstate: PackageState, mode: str
+) -> bool:
+    """Returns True for a pre-existing dual-build package whose BUILD.bazel is untouched."""
+    return (
+        mode == "case2_dual_build"
+        and bool(pstate.before_gn and SENTINEL_RE.search(pstate.before_gn))
+        and bool(pstate.before_bazel and pstate.before_bazel.strip())
+        and pstate.before_bazel == (pstate.after_bazel or "")
+    )
 
 
 # Strip synthetic `# planter-managed` label assignments from `<build dir>/args.gn`
@@ -1741,6 +1766,7 @@ def verify_parity(
     pkg_modes: dict[str, str] = {}
     kept_gn_by_pkg: dict[str, set[str]] = {}
     bazel_only_host_by_pkg: dict[str, set[str]] = {}
+    unchanged_dual_build_pkgs: set[str] = set()
     for pkg_key, pstate in pkg_states.items():
         norm_pkg = (
             pkg_key if pkg_key.startswith("//") else f"//{pkg_key.strip('/')}"
@@ -1752,6 +1778,8 @@ def verify_parity(
             is_gn2gone_commit=footers.is_gn2gone,
             before_bazel=pstate.before_bazel,
         )
+        if _is_unchanged_preexisting_dual_build(pstate, pkg_modes[norm_pkg]):
+            unchanged_dual_build_pkgs.add(norm_pkg)
         kept_gn_by_pkg[norm_pkg] = _kept_gn_test_names_above_sentinel(
             pstate.after_gn, pstate.after_bazel
         )
@@ -1934,7 +1962,11 @@ def verify_parity(
                     )
                 )
         elif mode == "case2_dual_build":
-            if is_kept_gn_only:
+            is_unchanged_ancillary_dual = (
+                pkg in unchanged_dual_build_pkgs
+                and set(b_by_var) == set(a_by_var)
+            )
+            if is_kept_gn_only or is_unchanged_ancillary_dual:
                 pass
             else:
                 if "bazel" not in a_by_var:
@@ -2154,7 +2186,11 @@ def verify_parity(
                     )
                 )
         elif mode == "case2_dual_build":
-            if not is_kept_gn_only:
+            is_unchanged_ancillary_dual = (
+                pkg in unchanged_dual_build_pkgs
+                and set(b_by_var) == set(a_by_var)
+            )
+            if not is_kept_gn_only and not is_unchanged_ancillary_dual:
                 if "bazel" not in a_by_var:
                     findings.append(
                         make_finding(
