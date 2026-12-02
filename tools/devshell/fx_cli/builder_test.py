@@ -1979,7 +1979,7 @@ class BuilderHelpersTest(_BuilderTestBase):
 
         # Simulate a concurrent invocation staging the tool and stamp while this
         # caller waits to acquire BlockingFileLock.
-        def fake_enter() -> mock.MagicMock:
+        def fake_enter() -> object:
             self._stage_tool("my-tool", install_dir=paths.install_dir)
             paths.stamp_file.parent.mkdir(parents=True, exist_ok=True)
             stamp_hash = builder.compute_stamp_hash(self.fuchsia_dir, target)

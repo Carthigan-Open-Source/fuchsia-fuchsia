@@ -649,7 +649,13 @@ class FxRegistryToolTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            return json.loads(proc.stdout)
+            probe_output = json.loads(proc.stdout)
+            if not isinstance(probe_output, dict):
+                self.fail(
+                    "Expected JSON object from python probe, got "
+                    f"{type(probe_output).__name__}"
+                )
+            return probe_output
 
         # Running the staged interpreter directly with a scrubbed environment
         # (no PYTHONHOME or PYTHONPATH) must derive sys.prefix and stdlib from
