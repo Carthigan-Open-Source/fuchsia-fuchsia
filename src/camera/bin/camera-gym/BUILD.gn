@@ -7,11 +7,6 @@ import("//build/components.gni")
 import("//build/fidl/toolchain.gni")
 import("//build/testing/cc_test_executable.gni")
 import("//src/camera/bin/camera-gym/assets/convert_image.gni")
-import("//src/camera/debug.gni")
-
-declare_args() {
-  camera_gym_configuration_cycle_interval_ms = 10000
-}
 
 group("camera-gym") {
   public_deps = [
@@ -75,8 +70,6 @@ source_set("lib") {
     "//zircon/system/ulib/sysmem-version",
     "//zircon/system/ulib/trace",
   ]
-
-  defines = [ camera_debug_define ]
 }
 
 executable("camera_gym_bin") {
@@ -84,10 +77,6 @@ executable("camera_gym_bin") {
   deps = [
     ":lib",
     "//zircon/system/ulib/trace-provider",
-  ]
-  defines = [
-    camera_debug_define,
-    "CONFIGURATION_CYCLE_INTERVAL_MS=($camera_gym_configuration_cycle_interval_ms)",
   ]
 }
 

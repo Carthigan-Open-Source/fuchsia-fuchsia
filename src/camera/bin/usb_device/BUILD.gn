@@ -5,7 +5,6 @@
 import("//build/components.gni")
 import("//build/info/info.gni")
 import("//build/testing/cc_test_executable.gni")
-import("//src/camera/debug.gni")
 
 group("usb_device") {
   deps = [ ":usb_camera_device" ]
@@ -63,10 +62,8 @@ source_set("lib") {
     "//zircon/system/ulib/zx",
   ]
 
-  defines = [ camera_debug_define ]
-
   if (build_info_product == "terminal") {
-    defines += [ "CAMERA_QUIRK_ADD_CONFIG_CHANGE_DELAY=1" ]
+    defines = [ "CAMERA_QUIRK_ADD_CONFIG_CHANGE_DELAY=1" ]
   }
 }
 
@@ -79,8 +76,6 @@ executable("usb_camera_device_bin") {
     "//sdk/lib/syslog/cpp",
     "//zircon/system/ulib/trace-provider",
   ]
-
-  defines = [ camera_debug_define ]
 }
 
 fuchsia_package_with_single_component("usb_camera_device") {

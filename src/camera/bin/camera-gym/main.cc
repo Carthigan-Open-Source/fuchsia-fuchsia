@@ -29,7 +29,7 @@
 
 using Command = fuchsia::camera::gym::Command;
 
-constexpr zx::duration kDefaultAutoCycleInterval = zx::msec(CONFIGURATION_CYCLE_INTERVAL_MS);
+constexpr zx::duration kDefaultAutoCycleInterval = zx::msec(10000);
 
 namespace {
 int Setup(std::optional<zx::duration> auto_cycle_interval, async::Loop* buffer_collage_loop,
@@ -182,7 +182,7 @@ int main(int argc, char* argv[]) {
     }
   }
   fuchsia_logging::LogSettingsBuilder builder;
-  builder.WithMinLogSeverity(CAMERA_MIN_LOG_LEVEL).WithTags({"camera-gym"}).BuildAndInitialize();
+  builder.WithTags({"camera-gym"}).BuildAndInitialize();
 
   async::Loop buffer_collage_loop(&kAsyncLoopConfigAttachToCurrentThread);
   async::Loop cycler_loop(&kAsyncLoopConfigNoAttachToCurrentThread);

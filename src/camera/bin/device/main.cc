@@ -45,9 +45,7 @@ static zx::result<DeviceHandle> GetCameraHandle() {
 
 int main(int argc, char* argv[]) {
   fuchsia_logging::LogSettingsBuilder builder;
-  builder.WithMinLogSeverity(CAMERA_MIN_LOG_LEVEL)
-      .WithTags({"camera", "camera_device"})
-      .BuildAndInitialize();
+  builder.WithTags({"camera", "camera_device"}).BuildAndInitialize();
 
   async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
   async::Executor executor(loop.dispatcher());

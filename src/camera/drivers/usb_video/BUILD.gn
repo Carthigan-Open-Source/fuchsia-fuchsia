@@ -6,7 +6,6 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/testing/cc_test_executable.gni")
-import("//src/camera/debug.gni")
 
 group("tests") {
   testonly = true
@@ -33,8 +32,6 @@ driver_bind_rules("usb_video_bind") {
 }
 
 source_set("lib") {
-  defines = [ camera_debug_define ]
-
   sources = [
     "descriptors.cc",
     "descriptors.h",
