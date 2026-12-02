@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "zip"
-version = "9.6.0"
+version = "9.7.0"
 authors = [
     "Mathijs van de Nes <git@mathijs.vd-nes.nl>",
     "Marli Frost <marli@frost.red>",
@@ -273,7 +273,7 @@ features = [
 version = "2.5"
 
 [target.'cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies.nix]
-version = "^0.32.0"
+version = ">=0.30.0, <0.33.0"
 features = ["fs"]
 default-features = false
 
