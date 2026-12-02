@@ -11,7 +11,6 @@ use crate::{MlmeRequest, MlmeSink, sec_assoc_update_name};
 use fidl_fuchsia_wlan_ieee80211 as fidl_ieee80211;
 use fidl_fuchsia_wlan_mlme as fidl_mlme;
 use fuchsia_inspect_contrib::inspect_log;
-use fuchsia_inspect_contrib::log::InspectBytes;
 use ieee80211::{Bssid, MacAddr, MacAddrBytes, WILDCARD_BSSID};
 use log::{error, warn};
 use wlan_common::bss::BssDescription;
@@ -656,7 +655,7 @@ fn send_eapol_frame(
     } else {
         None
     };
-    inspect_log!(context.inspect.rsn_events.lock(), tx_eapol_frame: InspectBytes(&frame[..]));
+    inspect_log!(context.inspect.rsn_events.lock(), tx_eapol_frame_len: frame.len() as u64);
     context.mlme_sink.send(MlmeRequest::Eapol(fidl_mlme::EapolRequest {
         src_addr: sta_addr.to_array(),
         dst_addr: bssid.to_array(),
@@ -709,7 +708,7 @@ fn process_eapol_ind(
         Err(e) => {
             error!("received invalid EAPOL Key frame: {:?}", e);
             inspect_log!(context.inspect.rsn_events.lock(), {
-                rx_eapol_frame: InspectBytes(&eapol_pdu),
+                rx_eapol_frame_len: eapol_pdu.len() as u64,
                 status: format!("rejected (parse error): {:?}", e)
             });
             return RsnaStatus::Unchanged;
@@ -720,14 +719,14 @@ fn process_eapol_ind(
     if let Err(e) = rsna.supplicant.on_eapol_frame(&mut update_sink, eapol_frame) {
         error!("error processing EAPOL key frame: {}", e);
         inspect_log!(context.inspect.rsn_events.lock(), {
-            rx_eapol_frame: InspectBytes(&eapol_pdu),
+            rx_eapol_frame_len: eapol_pdu.len() as u64,
             status: format!("rejected (processing error): {}", e)
         });
         return RsnaStatus::Unchanged;
     }
 
     inspect_log!(context.inspect.rsn_events.lock(), {
-        rx_eapol_frame: InspectBytes(&eapol_pdu),
+        rx_eapol_frame_len: eapol_pdu.len() as u64,
         status: "processed"
     });
     let ap_responsive =

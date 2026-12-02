@@ -22,7 +22,6 @@ use fidl_fuchsia_wlan_mlme::{self as fidl_mlme, MlmeEvent};
 use fidl_fuchsia_wlan_sme as fidl_sme;
 use fidl_fuchsia_wlan_stats as fidl_stats;
 use fuchsia_inspect_contrib::inspect_log;
-use fuchsia_inspect_contrib::log::InspectBytes;
 use ieee80211::{Bssid, MacAddr, MacAddrBytes, Ssid};
 use link_state::{LinkState, LinkStateFailure};
 use log::{error, info, warn};
@@ -967,9 +966,8 @@ impl Associated {
 
         // Reject EAPoL frames from other BSS.
         if &ind.src_addr != self.latest_ap_state.bssid.as_array() {
-            let eapol_pdu = &ind.data[..];
             inspect_log!(context.inspect.rsn_events.lock(), {
-                rx_eapol_frame: InspectBytes(&eapol_pdu),
+                rx_eapol_frame_len: ind.data.len() as u64,
                 foreign_bssid: MacAddr::from(ind.src_addr).to_string(),
                 current_bssid: self.latest_ap_state.bssid.to_string(),
                 status: "rejected (foreign BSS)",
@@ -2499,9 +2497,7 @@ mod tests {
     use crate::client::test_utils::{PmkArgs, mock_driver_sae_supplicant};
     use anyhow::format_err;
     use assert_matches::assert_matches;
-    use diagnostics_assertions::{
-        AnyBytesProperty, AnyNumericProperty, AnyStringProperty, assert_data_tree,
-    };
+    use diagnostics_assertions::{AnyNumericProperty, AnyStringProperty, assert_data_tree};
     use fidl_fuchsia_wlan_internal::{Credentials, Protocol};
     use fidl_internal;
     use fuchsia_async::DurationExt;
@@ -3431,7 +3427,7 @@ mod tests {
                 rsn_events: {
                     "0": {
                         "@time": AnyNumericProperty,
-                        rx_eapol_frame: AnyBytesProperty,
+                        rx_eapol_frame_len: 4u64,
                         status: AnyStringProperty,
                     }
                 },
@@ -3466,7 +3462,7 @@ mod tests {
                 rsn_events: {
                     "0": {
                         "@time": AnyNumericProperty,
-                        rx_eapol_frame: AnyBytesProperty,
+                        rx_eapol_frame_len: test_utils::eapol_key_frame().len() as u64,
                         status: AnyStringProperty,
                     }
                 },
@@ -3504,7 +3500,7 @@ mod tests {
                 rsn_events:  {
                     "0" : {
                         "@time": AnyNumericProperty,
-                        rx_eapol_frame: AnyBytesProperty,
+                        rx_eapol_frame_len: test_utils::eapol_key_frame().len() as u64,
                         foreign_bssid: foreign_bssid.to_string(),
                         current_bssid: bss.bssid.to_string(),
                         status: "rejected (foreign BSS)"
@@ -3788,6 +3784,7 @@ mod tests {
         // Check that the connection does not fail
         expect_stream_empty(&mut h.mlme_stream, "unexpected event in mlme stream");
 
+        let expected_eapol_len = test_utils::eapol_key_frame().len() as u64;
         assert_data_tree!(@executor h.executor, h.inspector, root: contains {
             usme: contains {
                 state_events: {
@@ -3805,32 +3802,32 @@ mod tests {
                     },
                     "1": {
                         "@time": AnyNumericProperty,
-                        "rx_eapol_frame": AnyBytesProperty,
+                        "rx_eapol_frame_len": expected_eapol_len,
                         "status": "processed",
                     },
                     "2": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "3": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "4": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "5": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "6": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "7": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                 }
             },
@@ -3935,6 +3932,7 @@ mod tests {
         let state = state.on_mlme_event(deauth_conf, &mut h.context);
         assert_idle(state);
 
+        let expected_eapol_len = test_utils::eapol_key_frame().len() as u64;
         assert_data_tree!(@executor h.executor, h.inspector, root: contains {
             usme: contains {
                 state_events: {
@@ -3963,32 +3961,32 @@ mod tests {
                     },
                     "1": {
                         "@time": AnyNumericProperty,
-                        "rx_eapol_frame": AnyBytesProperty,
+                        "rx_eapol_frame_len": expected_eapol_len,
                         "status": "processed",
                     },
                     "2": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "3": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "4": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "5": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "6": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "7": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     }
                 }
             },
@@ -4120,6 +4118,7 @@ mod tests {
         let state = state.on_mlme_event(deauth_conf, &mut h.context);
         assert_idle(state);
 
+        let expected_eapol_len = test_utils::eapol_key_frame().len() as u64;
         assert_data_tree!(@executor h.executor, h.inspector, root: contains {
             usme: contains {
                 state_events: {
@@ -4148,30 +4147,30 @@ mod tests {
                     },
                     "1": {
                         "@time": AnyNumericProperty,
-                        "rx_eapol_frame": AnyBytesProperty,
+                        "rx_eapol_frame_len": expected_eapol_len,
                         "status": "processed",
                     },
                     "2": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "3": {
                         "@time": AnyNumericProperty,
-                        "rx_eapol_frame": AnyBytesProperty,
+                        "rx_eapol_frame_len": expected_eapol_len,
                         "status": "processed",
                     },
                     "4": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                     "5": {
                         "@time": AnyNumericProperty,
-                        "rx_eapol_frame": AnyBytesProperty,
+                        "rx_eapol_frame_len": expected_eapol_len,
                         "status": "processed",
                     },
                     "6": {
                         "@time": AnyNumericProperty,
-                        "tx_eapol_frame": AnyBytesProperty,
+                        "tx_eapol_frame_len": expected_eapol_len,
                     },
                 }
             },
