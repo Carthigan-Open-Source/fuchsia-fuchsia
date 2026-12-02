@@ -702,9 +702,22 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         "test_data", "testdata", "data", "fixtures", "examples", "example", "integration",
     }
 
-    # Return (index, name) of the deepest informative non-leaf segment of rel_dir.
-    def narrowest_component_segment(rel_dir):
-        segs = rel_dir.split("/")[:-1]
+    # Return the non-leaf path segments shared by all migrated dirs (or the
+    # non-leaf segments of `rel_dir` for single-directory changes).
+    def shared_non_leaf_segments(dir_list, fallback_dir):
+        if len(dir_list) > 1:
+            split_dirs = [d.split("/") for d in dir_list if d]
+            common_len = 0
+            for parts in zip(*split_dirs):
+                if len(set(parts)) == 1:
+                    common_len += 1
+                else:
+                    break
+            return split_dirs[0][:common_len] if split_dirs else []
+        return fallback_dir.split("/")[:-1] if fallback_dir else []
+
+    # Return (index, name) of the deepest informative segment inside `segs`.
+    def narrowest_segment_in(segs):
         for idx in range(len(segs) - 1, -1, -1):
             low = segs[idx].lower()
             if low in generic_dir_segments or low in fixture_dir_segments:
@@ -712,12 +725,19 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             return idx, segs[idx]
         return -1, ""
 
+    # Return (index, name) of the deepest informative non-leaf segment of rel_dir.
+    def narrowest_component_segment(rel_dir):
+        return narrowest_segment_in(rel_dir.split("/")[:-1])
+
     # Return the narrower component tag when tag_name is an area-wide or unestablished grouping segment.
     def narrower_tag_for(tag_name):
-        segs_low = [s.lower() for s in first.split("/")]
-        if not tag_name or tag_name.lower() not in segs_low:
+        if not tag_name:
             return ""
-        comp_idx, comp_seg = narrowest_component_segment(first)
+        ref_segs = shared_non_leaf_segments(dirs, first)
+        segs_low = [s.lower() for s in ref_segs]
+        if tag_name.lower() not in segs_low:
+            return ""
+        comp_idx, comp_seg = narrowest_segment_in(ref_segs)
         if comp_idx < 0:
             return ""
         tag_idx = segs_low.index(tag_name.lower())
@@ -1001,23 +1021,42 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         emit_unestablished_leaf_tag_info(m_tag.group(1))
     # Check area-wide path tags when a narrower component segment exists.
     elif m_tag and narrower_tag_for(m_tag.group(1)):
-        narrow = narrower_tag_for(m_tag.group(1))
+        raw_tag = m_tag.group(1)
+        narrow = narrower_tag_for(raw_tag)
         untagged_subj = abbreviate_subject_path("[bazel_migration]", first)
         narrow_subj = abbreviate_subject_path(f"[bazel_migration][{narrow}]", first)
         if narrow in common:
             rem_msg = f"Use the narrower component tag: '{narrow_subj}'. {hint}"
         else:
             rem_msg = (
-                f"Omit `[{m_tag.group(1)}]` and use '{untagged_subj}' "
+                f"Omit `[{raw_tag}]` and use '{untagged_subj}' "
                 f"(or '{narrow_subj}'). {hint}"
             )
+        # Keep advisory severity when directory git history already establishes
+        # the area tag and no narrower shared path segment is established there.
+        raw_common_low = {t.lower() for t in raw_common}
+        ref_segs_low = [s.lower() for s in shared_non_leaf_segments(dirs, first)]
+        tag_low = raw_tag.lower()
+        deeper_segs = (
+            ref_segs_low[ref_segs_low.index(tag_low) + 1 :]
+            if tag_low in ref_segs_low
+            else []
+        )
+        broad_sev = (
+            "info"
+            if (
+                tag_low in raw_common_low
+                and not any(s in raw_common_low for s in deeper_segs)
+            )
+            else "warning"
+        )
         add(
             "commit_subject_broad_tag",
             1,
-            f"Commit subject tag [{m_tag.group(1)}] names a broad area of the tree rather "
+            f"Commit subject tag [{raw_tag}] names a broad area of the tree rather "
             f"than the component containing `//{first}`.",
             rem_msg,
-            severity="warning",
+            severity=broad_sev,
         )
     # Emit an advisory note for path-segment tags absent from directory git history that
     # force abbreviating that segment out of the `//.../` subject path, without blocking

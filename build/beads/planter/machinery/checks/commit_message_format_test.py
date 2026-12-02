@@ -535,6 +535,98 @@ Change-Id: I1234567890
             self.assertEqual(len(missing_both), 1, findings_both)
             self.assertIn("--config=host", missing_both[0]["remediation"])
 
+    def test_multi_dir_shared_prefix_and_established_broad_tag(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _git(tmpdir, "init", "-q")
+            _git(tmpdir, "config", "user.email", "test@example.com")
+            _git(tmpdir, "config", "user.name", "Test User")
+            dirs = (
+                "src/power/pm/sub/sys_cfg",
+                "src/power/pm/sub/thermal_cfg",
+            )
+            for sub in dirs:
+                p = os.path.join(tmpdir, sub)
+                os.makedirs(p, exist_ok=True)
+                with open(os.path.join(p, "BUILD.gn"), "w") as f:
+                    f.write('group("cfg") {}\n')
+            _git(tmpdir, "add", ".")
+            _git(tmpdir, "commit", "-q", "-m", "[power] init configs")
+            for idx in range(3):
+                for sub in dirs:
+                    with open(os.path.join(tmpdir, sub, "BUILD.gn"), "a") as f:
+                        f.write(f"# rev {idx}\n")
+                _git(tmpdir, "add", ".")
+                _git(tmpdir, "commit", "-q", "-m", f"[power] update {idx}")
+            base_sha = _git(tmpdir, "rev-parse", "HEAD")
+
+            for sub in dirs:
+                with open(os.path.join(tmpdir, sub, "BUILD.bazel"), "w") as f:
+                    f.write('package(default_visibility = ["//:__pkg__"])\n')
+            _git(tmpdir, "add", ".")
+            # Shared prefix is src/power/pm/sub, so [sub] is NOT overly broad.
+            ok_msg = (
+                "[bazel_migration][sub] //src/power/pm/sub: sys_cfg, thermal_cfg\n\n"
+                "Migrate pm configs.\n\n"
+                "Test: fx lint\n"
+                "Bazel-Migration-Target: //src/power/pm/sub/sys_cfg:cfg\n"
+                "Change-Id: I1234567890\n"
+            )
+            _git(tmpdir, "commit", "-q", "-m", ok_msg)
+            git_dir = _git(tmpdir, "rev-parse", "--absolute-git-dir")
+            with open(os.path.join(git_dir, "FETCH_HEAD"), "w") as fh:
+                fh.write(base_sha + "\n")
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIRS": " ".join(dirs),
+                    "PLANTER_CHANGE_BASE": base_sha,
+                    "PLANTER_RESOLVED_CHANGE_BASE": base_sha,
+                    "PLANTER_CHANGED_FILES": "\n".join(
+                        f"{d}/BUILD.bazel" for d in dirs
+                    ),
+                }
+            )
+            res_ok = json.loads(
+                subprocess.check_output(["bash", SCRIPT], env=env, text=True)
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in res_ok
+                    if f["category"] == "commit_subject_broad_tag"
+                ],
+                [],
+                res_ok,
+            )
+
+            # Using [power] when git history establishes [power] (and not [sub])
+            # emits advisory info suggesting [sub] rather than a leaf subdir.
+            info_msg = (
+                "[bazel_migration][power] //src/power/pm/sub: sys_cfg, thermal_cfg\n\n"
+                "Migrate pm configs.\n\n"
+                "Test: fx lint\n"
+                "Bazel-Migration-Target: //src/power/pm/sub/sys_cfg:cfg\n"
+                "Change-Id: I1234567890\n"
+            )
+            _git(tmpdir, "commit", "-q", "--amend", "-m", info_msg)
+            res_info = json.loads(
+                subprocess.check_output(["bash", SCRIPT], env=env, text=True)
+            )
+            broad = [
+                f
+                for f in res_info
+                if f["category"] == "commit_subject_broad_tag"
+            ]
+            self.assertEqual(len(broad), 1, res_info)
+            self.assertEqual(broad[0]["severity"], "info", broad)
+            self.assertIn("[sub]", broad[0]["remediation"])
+            self.assertNotIn("[sys_cfg]", broad[0]["remediation"])
+
 
 if __name__ == "__main__":
     unittest.main()
