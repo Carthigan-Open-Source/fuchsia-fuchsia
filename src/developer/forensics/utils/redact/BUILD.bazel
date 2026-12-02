@@ -1,0 +1,37 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "redact",
+    srcs = [
+        "cache.cc",
+        "redactor.cc",
+        "replacer.cc",
+    ],
+    hdrs = [
+        "cache.h",
+        "redactor.h",
+        "replacer.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:regexp",
+        "//src/lib/fxl",
+        "//third_party/re2",
+    ],
+    # cache.h and redactor.h unguardedly include <lib/inspect/cpp/vmo/types.h>
+    # and src/developer/forensics/feedback/constants.h (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit",
+        "//src/developer/forensics/feedback:constants",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
