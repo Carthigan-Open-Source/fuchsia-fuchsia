@@ -12,7 +12,7 @@ use crate::vfs::buffers::{InputBuffer, OutputBuffer, with_iovec_segments};
 use crate::vfs::{
     Anon, AppendLockWriteGuard, DEFAULT_BYTES_PER_BLOCK, DirEntry, FallocMode, FileHandle,
     FileObject, FileOps, FileSystemHandle, FsNode, FsNodeFlags, FsNodeInfo, FsNodeLinkBehavior,
-    FsNodeOps, FsString, MAX_LFS_FILESIZE, MemoryXattrStorage, Mount, MountInfo, NamespaceNode,
+    FsNodeOps, FsString, MAX_LFS_FILESIZE, MemoryXattrStorage, Mount, NamespaceNode,
     OpenAccessCheck, WhatToMount, XattrStorage as _, anon_fs, fileops_impl_noop_sync,
     fs_node_impl_not_dir, fs_node_impl_xattr_delegate,
 };
@@ -889,19 +889,10 @@ pub fn new_memfd(
         MemFdTmpfs { tmpfs, mount }
     });
 
-    // Create the node as a kernel-internal operation, to skip the filesystem access-checks.
-    // TODO: https://fxbug.dev/455785957 - Validate whether any access-checks should be performed
-    // during "memfd" creation.
-    let fs_node = current_task.override_creds(
-        security::creds_start_internal_operation(current_task),
-        || {
-            fs.tmpfs.root().node.create_tmpfile(
-                current_task,
-                &MountInfo::detached(),
-                mode!(IFREG, 0o600),
-                FsNodeLinkBehavior::Disallowed,
-            )
-        },
+    let fs_node = fs.tmpfs.root().node.create_tmpfile_internal(
+        current_task,
+        mode!(IFREG, 0o600),
+        FsNodeLinkBehavior::Disallowed,
     )?;
 
     // LSM allows security modules to choose to treat mem-FDs as a kind of anonymous inode.

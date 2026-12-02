@@ -1631,7 +1631,7 @@ impl FsNode {
         &self,
         current_task: &CurrentTask,
         mount: &MountInfo,
-        mut mode: FileMode,
+        mode: FileMode,
         link_behavior: FsNodeLinkBehavior,
     ) -> Result<FsNodeHandle, Errno> {
         self.check_access(
@@ -1641,6 +1641,17 @@ impl FsNode {
             CheckAccessReason::InternalPermissionChecks,
             security::Auditable::Location(std::panic::Location::caller()),
         )?;
+        self.create_tmpfile_internal(current_task, mode, link_behavior)
+    }
+
+    /// Creates an unlinked regular file child for a kernel-internal operation without checking
+    /// directory write access, while still initializing the new node's security label.
+    pub(super) fn create_tmpfile_internal(
+        &self,
+        current_task: &CurrentTask,
+        mut mode: FileMode,
+        link_behavior: FsNodeLinkBehavior,
+    ) -> Result<FsNodeHandle, Errno> {
         let mut owner = current_task.current_fscred();
         self.update_metadata_for_child(current_task, &mut mode, &mut owner);
         let node = self.ops().create_tmpfile(self, current_task, mode, owner)?;
