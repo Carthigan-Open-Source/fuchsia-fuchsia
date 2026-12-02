@@ -37,6 +37,10 @@ std::string LogFilePath(const std::string& boot_dir, uint64_t number);
 // Returns an empty vector if |previous_logs_dir| doesn't exist or can't be read.
 std::vector<std::string> GetPreviousBootDirs(const std::string& previous_logs_dir, LogOrder order);
 
+// Returns the path for a new previous-boot directory in |previous_logs_dir| that sorts newer than
+// all existing previous-boot directories.
+std::string NextPreviousBootDir(const std::string& previous_logs_dir);
+
 // Returns the persisted log files in |boot_dir|, ordered according to |order|.
 //
 // Non-log files in |boot_dir| (e.g. metadata or annotations) are ignored. Returns an empty vector

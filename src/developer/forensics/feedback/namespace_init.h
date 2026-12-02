@@ -51,6 +51,9 @@ void LogPreviousBootLogLastTimestampDelta(cobalt::Logger* cobalt,
                                           std::optional<zx::time_boot> last_log_timestamp,
                                           std::optional<zx::duration> last_boot_uptime);
 
+// Read and parse the previous boot's UTC-boot difference stored at |path|.
+std::optional<zx::duration> ReadPreviousBootUtcBootDifference(const std::string& path);
+
 // Move the boot id stored at |current_boot_id_path| to |previous_boot_id_path| and write a new
 // boot id to |current_boot_id_path|.
 //

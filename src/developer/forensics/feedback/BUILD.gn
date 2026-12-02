@@ -30,6 +30,7 @@ source_set("main") {
     ":main_service",
     ":namespace_init",
     "annotations",
+    "previous_boot_logs:startup",
     "reboot_log",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",

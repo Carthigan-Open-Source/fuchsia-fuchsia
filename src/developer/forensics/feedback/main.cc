@@ -21,6 +21,7 @@
 #include "src/developer/forensics/feedback/constants.h"
 #include "src/developer/forensics/feedback/main_service.h"
 #include "src/developer/forensics/feedback/namespace_init.h"
+#include "src/developer/forensics/feedback/previous_boot_logs/startup.h"
 #include "src/developer/forensics/feedback/reboot_log/reboot_log.h"
 #include "src/developer/forensics/feedback/redactor_factory.h"
 #include "src/developer/forensics/feedback_data/constants.h"
@@ -137,8 +138,28 @@ int main() {
                                          reboot_log.GetFinalShutdownInfo().Uptime());
   }
 
+  const Annotations startup_annotations =
+      GetStartupAnnotations(reboot_log.GetFinalShutdownInfo(),
+                            feedback_config->spontaneous_reboot_reason, kBuildCompilationModePath);
+
   if (component.IsFirstInstance()) {
-    CreatePreviousLogsFile(cobalt.get(), feedback_config->persisted_logs_total_size);
+    if (UsesMultiPreviousBootLogs()) {
+      PrepareMultiPreviousBootLogs(
+          reboot_log.GetFinalShutdownInfo().Uptime(), startup_annotations,
+          snapshot_config->default_annotations, snapshot_exclusion_config->excluded_annotations,
+          MultiBootStartupPaths{
+              .current_logs_dir = kCurrentLogsDir,
+              .previous_logs_dir = kPreviousLogsDir,
+              .previous_utc_boot_difference = feedback_data::kPreviousUtcBootDifferencePath,
+          });
+    } else {
+      PrepareSinglePreviousBootLogs(cobalt.get(), feedback_config->persisted_logs_total_size,
+                                    SingleBootStartupPaths{
+                                        .current_logs_dir = kCurrentLogsDir,
+                                        .previous_logs_dir = kPreviousLogsDir,
+                                        .previous_logs_file = kPreviousLogsFilePath,
+                                    });
+    }
   }
 
   std::optional<std::string> local_device_id_path = kDeviceIdPath;
@@ -146,9 +167,6 @@ int main() {
     local_device_id_path = std::nullopt;
   }
 
-  const Annotations startup_annotations =
-      GetStartupAnnotations(reboot_log.GetFinalShutdownInfo(),
-                            feedback_config->spontaneous_reboot_reason, kBuildCompilationModePath);
   zx::channel lifecycle_channel(zx_take_startup_handle(PA_LIFECYCLE));
 
   std::unique_ptr<MainService> main_service = std::make_unique<MainService>(

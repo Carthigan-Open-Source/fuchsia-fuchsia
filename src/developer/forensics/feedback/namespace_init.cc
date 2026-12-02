@@ -6,6 +6,8 @@
 
 #include <lib/syslog/cpp/macros.h>
 
+#include <cstdint>
+#include <string_view>
 #include <vector>
 
 #include "src/developer/forensics/feedback_data/system_log_recorder/encoding/production_encoding.h"
@@ -16,6 +18,7 @@
 #include "src/lib/files/path.h"
 #include "src/lib/fxl/strings/join_strings.h"
 #include "src/lib/fxl/strings/split_string.h"
+#include "src/lib/fxl/strings/string_number_conversions.h"
 #include "src/lib/fxl/strings/string_printf.h"
 #include "src/lib/fxl/strings/trim.h"
 
@@ -186,6 +189,22 @@ void MoveAndRecordBuildVersion(const std::string& current_build_version,
                                const std::string& current_build_version_path) {
   MoveFile(/*from=*/current_build_version_path, /*to=*/previous_build_version_path);
   files::WriteFile(current_build_version_path, current_build_version);
+}
+
+std::optional<zx::duration> ReadPreviousBootUtcBootDifference(const std::string& path) {
+  std::string content;
+  if (!files::ReadFileToString(path, &content)) {
+    return std::nullopt;
+  }
+
+  const std::string_view trimmed = fxl::TrimString(content, " \t\r\n");
+  int64_t nanos = 0;
+  if (!fxl::StringToNumberWithError<int64_t>(trimmed, &nanos)) {
+    FX_LOGS(WARNING) << "Failed to parse UTC-boot difference from " << path;
+    return std::nullopt;
+  }
+
+  return zx::nsec(nanos);
 }
 
 }  // namespace forensics::feedback

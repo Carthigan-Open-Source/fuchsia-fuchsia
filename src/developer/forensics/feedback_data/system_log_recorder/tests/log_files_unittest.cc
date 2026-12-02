@@ -64,6 +64,21 @@ TEST_F(LogFilesTest, GetPreviousBootDirsMissingOrEmpty) {
   EXPECT_THAT(GetPreviousBootDirs(Path("missing"), LogOrder::kNewestFirst), IsEmpty());
 }
 
+TEST_F(LogFilesTest, NextPreviousBootDirEmptyOrMissing) {
+  EXPECT_EQ(NextPreviousBootDir(Dir()), Path("0"));
+  EXPECT_EQ(NextPreviousBootDir(Path("missing")), files::JoinPath(Path("missing"), "0"));
+}
+
+TEST_F(LogFilesTest, NextPreviousBootDirUsesNumericMax) {
+  CreateDirectory("10");
+  CreateDirectory("2");
+  CreateDirectory("0");
+  CreateDirectory("notes");
+  WriteFile("99");
+
+  EXPECT_EQ(NextPreviousBootDir(Dir()), Path("11"));
+}
+
 TEST_F(LogFilesTest, GetLogFilesOldestFirst) {
   WriteFile("10");
   WriteFile("2");

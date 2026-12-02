@@ -43,6 +43,13 @@ std::vector<std::string> GetPreviousBootDirs(const std::string& previous_logs_di
   return dirs;
 }
 
+std::string NextPreviousBootDir(const std::string& previous_logs_dir) {
+  const std::vector<uint64_t> seqs =
+      GetNumberedEntries(previous_logs_dir, EntryType::kDirectory, SortOrder::kDescending);
+  const uint64_t next_seq = seqs.empty() ? 0u : (seqs.front() + 1u);
+  return files::JoinPath(previous_logs_dir, std::to_string(next_seq));
+}
+
 std::vector<LogFile> GetLogFiles(const std::string& boot_dir, const LogOrder order) {
   const std::vector<uint64_t> file_nums =
       GetNumberedEntries(boot_dir, EntryType::kFile, ToSortOrder(order));

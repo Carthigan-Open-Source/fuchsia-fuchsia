@@ -505,5 +505,17 @@ TEST_P(LastTimestampDeltaTest, LogsDelta) {
   }
 }
 
+TEST_F(NamespaceInitTest, ReadPreviousBootUtcBootDifference) {
+  const std::string path = MakeFilepath(RootdDir(), "current_utc_monotonic_difference.txt");
+
+  EXPECT_EQ(ReadPreviousBootUtcBootDifference(path), std::nullopt);
+
+  WriteFile(path, "not-a-number");
+  EXPECT_EQ(ReadPreviousBootUtcBootDifference(path), std::nullopt);
+
+  WriteFile(path, "123456789\n");
+  EXPECT_EQ(ReadPreviousBootUtcBootDifference(path), zx::nsec(123456789));
+}
+
 }  // namespace
 }  // namespace forensics::feedback

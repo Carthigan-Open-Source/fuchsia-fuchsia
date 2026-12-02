@@ -68,6 +68,32 @@ cc_test_executable("single_previous_boot_logs_unittest_exe") {
   ]
 }
 
+cc_test_executable("startup_unittest_exe") {
+  testonly = true
+
+  sources = [ "startup_unittest.cc" ]
+
+  deps = [
+    "//src/developer/forensics/feedback:constants",
+    "//src/developer/forensics/feedback/annotations",
+    "//src/developer/forensics/feedback/previous_boot_logs:boot_info",
+    "//src/developer/forensics/feedback/previous_boot_logs:startup",
+    "//src/developer/forensics/feedback_data:constants",
+    "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/developer/forensics/testing:unit_test_fixture",
+    "//src/developer/forensics/testing/stubs:cobalt",
+    "//src/developer/forensics/utils:errors",
+    "//src/developer/forensics/utils:storage_size",
+    "//src/developer/forensics/utils/cobalt",
+    "//src/lib/files",
+    "//src/lib/timekeeper:testing",
+    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
 ###############################################################################
 # COMPONENTS
 ###############################################################################
@@ -89,6 +115,13 @@ fuchsia_unittest_component("single_previous_boot_logs_unittest") {
   ]
 }
 
+fuchsia_unittest_component("startup_unittest") {
+  deps = [
+    ":startup_unittest_exe",
+    "//src/sys/test_runners:tmp_storage",
+  ]
+}
+
 ###############################################################################
 # PACKAGES
 ###############################################################################
@@ -102,6 +135,7 @@ fuchsia_test_package("previous-boot-logs-tests") {
     ":boot_info_unittest",
     ":multi_previous_boot_logs_unittest",
     ":single_previous_boot_logs_unittest",
+    ":startup_unittest",
   ]
 }
 
