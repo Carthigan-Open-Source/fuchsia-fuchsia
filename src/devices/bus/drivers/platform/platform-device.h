@@ -53,9 +53,6 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
                           fuchsia_hardware_platform_bus::Node node);
 
   const std::string& name() const { return name_; }
-  uint32_t vid() const { return vid_; }
-  uint32_t pid() const { return pid_; }
-  uint32_t did() const { return did_; }
   uint32_t instance_id() const { return instance_id_; }
 
   PlatformBus* bus() { return bus_; }
@@ -71,9 +68,6 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
   };
 
   struct DeviceInfo {
-    uint32_t vid;
-    uint32_t pid;
-    uint32_t did;
     uint32_t mmio_count;
     uint32_t irq_count;
     uint32_t bti_count;
@@ -84,8 +78,6 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
   };
 
   struct BoardInfo {
-    uint32_t vid;
-    uint32_t pid;
     uint32_t board_revision;
     std::string board_name;
   };
@@ -155,9 +147,6 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
 
   PlatformBus* bus_;
   std::string name_;
-  const uint32_t vid_;
-  const uint32_t pid_;
-  const uint32_t did_;
   const uint32_t instance_id_;
 
   fidl::Client<fuchsia_driver_framework::NodeController> node_controller_;

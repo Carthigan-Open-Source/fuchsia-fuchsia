@@ -520,8 +520,11 @@ mod tests {
     #[fuchsia::test]
     async fn test_get_device_info() {
         let device_info = Some(fdevice::natural::NodeDeviceInfo {
-            vid: Some(1),
-            pid: Some(1),
+            mmio_count: Some(1),
+            irq_count: Some(2),
+            bti_count: Some(3),
+            smc_count: Some(4),
+            metadata_count: Some(5),
             name: Some("test device".to_string()),
             ..Default::default()
         });
@@ -531,8 +534,11 @@ mod tests {
                 let res = client.get_node_device_info().await.unwrap();
                 assert!(res.is_ok());
                 let info = res.unwrap();
-                assert_eq!(info.vid, Some(1));
-                assert_eq!(info.pid, Some(1));
+                assert_eq!(info.mmio_count, Some(1));
+                assert_eq!(info.irq_count, Some(2));
+                assert_eq!(info.bti_count, Some(3));
+                assert_eq!(info.smc_count, Some(4));
+                assert_eq!(info.metadata_count, Some(5));
                 assert_eq!(info.name, Some("test device".to_string()));
             },
         )
@@ -541,14 +547,17 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_get_board_info() {
-        let board_info =
-            Some(fdevice::natural::BoardInfo { vid: Some(1), pid: Some(1), ..Default::default() });
+        let board_info = Some(fdevice::natural::BoardInfo {
+            board_name: Some("test board".to_string()),
+            board_revision: Some(1),
+            ..Default::default()
+        });
         run_test_with_config(Config { board_info, ..Default::default() }, |client, _| async move {
             let res = client.get_board_info().await.unwrap();
             assert!(res.is_ok());
             let info = res.unwrap();
-            assert_eq!(info.vid, Some(1));
-            assert_eq!(info.pid, Some(1));
+            assert_eq!(info.board_name, Some("test board".to_string()));
+            assert_eq!(info.board_revision, Some(1));
         })
         .await;
     }

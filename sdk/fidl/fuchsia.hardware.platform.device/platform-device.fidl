@@ -8,12 +8,6 @@ using fuchsia.hardware.power;
 using zx;
 
 type NodeDeviceInfo = table {
-    /// Vendor ID, specified in //zircon/system/ulib/ddk-platform-defs/include/lib/ddk/platform-defs.h
-    1: vid uint32;
-    /// Platform ID, specified in //zircon/system/ulib/ddk-platform-defs/include/lib/ddk/platform-defs.h
-    2: pid uint32;
-    /// Device ID, specified in //zircon/system/ulib/ddk-platform-defs/include/lib/ddk/platform-defs.h
-    3: did uint32;
     /// The number of MMIO regions provided to this device.
     4: mmio_count uint32;
     /// The number of interrupts provided to this device.
@@ -29,10 +23,6 @@ type NodeDeviceInfo = table {
 };
 
 type BoardInfo = table {
-    /// Vendor ID for the board.
-    1: vid uint32;
-    /// Product ID for the board.
-    2: pid uint32;
     /// Board name from the boot image platform ID record,
     /// (or from the BIOS on x86 platforms).
     3: board_name string:32;

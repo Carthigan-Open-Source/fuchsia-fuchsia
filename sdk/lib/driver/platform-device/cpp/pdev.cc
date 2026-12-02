@@ -144,15 +144,6 @@ zx::result<PDev::DeviceInfo> PDev::GetDeviceInfo() const {
   }
 
   DeviceInfo out_info = {};
-  if (result->value()->has_vid()) {
-    out_info.vid = result->value()->vid();
-  }
-  if (result->value()->has_pid()) {
-    out_info.pid = result->value()->pid();
-  }
-  if (result->value()->has_did()) {
-    out_info.did = result->value()->did();
-  }
   if (result->value()->has_mmio_count()) {
     out_info.mmio_count = result->value()->mmio_count();
   }
@@ -186,12 +177,6 @@ zx::result<PDev::BoardInfo> PDev::GetBoardInfo() const {
   }
 
   BoardInfo out_info = {};
-  if (result->value()->has_vid()) {
-    out_info.vid = result->value()->vid();
-  }
-  if (result->value()->has_pid()) {
-    out_info.pid = result->value()->pid();
-  }
   if (result->value()->has_board_name()) {
     out_info.board_name = result->value()->board_name().get();
   }

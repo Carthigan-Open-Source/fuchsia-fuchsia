@@ -166,9 +166,6 @@ void FakePDev::GetNodeDeviceInfo(GetNodeDeviceInfoCompleter::Sync& completer) {
   fdf::PDev::DeviceInfo& info = config_.device_info.value();
   fidl::Arena arena;
   completer.ReplySuccess(fuchsia_hardware_platform_device::wire::NodeDeviceInfo::Builder(arena)
-                             .vid(info.vid)
-                             .pid(info.pid)
-                             .did(info.did)
                              .mmio_count(info.mmio_count)
                              .irq_count(info.irq_count)
                              .bti_count(info.bti_count)
@@ -186,8 +183,6 @@ void FakePDev::GetBoardInfo(GetBoardInfoCompleter::Sync& completer) {
   fdf::PDev::BoardInfo& info = config_.board_info.value();
   fidl::Arena arena;
   completer.ReplySuccess(fuchsia_hardware_platform_device::wire::BoardInfo::Builder(arena)
-                             .vid(info.vid)
-                             .pid(info.pid)
                              .board_name(info.board_name)
                              .board_revision(info.board_revision)
                              .Build());

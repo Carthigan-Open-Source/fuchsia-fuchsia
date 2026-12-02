@@ -83,9 +83,6 @@ class PDev {
   zx::result<zx::resource> GetSmc(uint32_t index) const;
 
   struct DeviceInfo {
-    uint32_t vid;
-    uint32_t pid;
-    uint32_t did;
     uint32_t mmio_count;
     uint32_t irq_count;
     uint32_t bti_count;
@@ -96,8 +93,6 @@ class PDev {
   zx::result<DeviceInfo> GetDeviceInfo() const;
 
   struct BoardInfo {
-    uint32_t vid;
-    uint32_t pid;
     std::string board_name;
     uint32_t board_revision;
   };

@@ -126,9 +126,6 @@ fpromise::promise<inspect::Inspector> PlatformDevice::InspectNodeCallback() cons
 PlatformDevice::PlatformDevice(PlatformBus* bus, inspect::Node inspect_node, fpbus::Node node)
     : bus_(bus),
       name_(node.name().value()),
-      vid_(node.vid().value_or(0)),
-      pid_(node.pid().value_or(0)),
-      did_(node.did().value_or(0)),
       instance_id_(node.instance_id().value_or(0)),
       node_(std::move(node)),
       inspect_node_(std::move(inspect_node)) {}
@@ -301,9 +298,6 @@ zx::result<zx::resource> PlatformDevice::GetSmc(uint32_t index) const {
 
 PlatformDevice::DeviceInfo PlatformDevice::GetDeviceInfo() const {
   return DeviceInfo{
-      .vid = vid_,
-      .pid = pid_,
-      .did = did_,
       .mmio_count = static_cast<uint32_t>(node_.mmio().has_value() ? node_.mmio()->size() : 0),
       .irq_count = static_cast<uint32_t>(node_.irq().has_value() ? node_.irq()->size() : 0),
       .bti_count = static_cast<uint32_t>(node_.bti().has_value() ? node_.bti()->size() : 0),
@@ -318,8 +312,6 @@ PlatformDevice::DeviceInfo PlatformDevice::GetDeviceInfo() const {
 PlatformDevice::BoardInfo PlatformDevice::GetBoardInfo() const {
   auto info = bus_->board_info();
   return BoardInfo{
-      .vid = info.vid(),
-      .pid = info.pid(),
       .board_revision = info.board_revision(),
       .board_name = info.board_name(),
   };
@@ -327,7 +319,8 @@ PlatformDevice::BoardInfo PlatformDevice::GetBoardInfo() const {
 
 zx::result<> PlatformDevice::CreateNode() {
   const fdf::BusType bus_type = node_.bus_type().value_or(
-      did_ == PDEV_DID_DEVICETREE_NODE ? fdf::BusType::kDeviceTree : fdf::BusType::kPlatform);
+      node_.did().value_or(0) == PDEV_DID_DEVICETREE_NODE ? fdf::BusType::kDeviceTree
+                                                          : fdf::BusType::kPlatform);
 
   auto bus_info = fdf::BusInfo{{
       .bus = bus_type,
@@ -734,9 +727,6 @@ void PlatformDevice::GetNodeDeviceInfo(GetNodeDeviceInfoCompleter::Sync& complet
   DeviceInfo device_info = GetDeviceInfo();
   fidl::Arena arena;
   completer.ReplySuccess(fuchsia_hardware_platform_device::wire::NodeDeviceInfo::Builder(arena)
-                             .vid(device_info.vid)
-                             .pid(device_info.pid)
-                             .did(device_info.did)
                              .mmio_count(device_info.mmio_count)
                              .irq_count(device_info.irq_count)
                              .bti_count(device_info.bti_count)
@@ -750,8 +740,6 @@ void PlatformDevice::GetBoardInfo(GetBoardInfoCompleter::Sync& completer) {
   BoardInfo board_info = GetBoardInfo();
   fidl::Arena arena;
   completer.ReplySuccess(fuchsia_hardware_platform_device::wire::BoardInfo::Builder(arena)
-                             .vid(board_info.vid)
-                             .pid(board_info.pid)
                              .board_name(board_info.board_name)
                              .board_revision(board_info.board_revision)
                              .Build());

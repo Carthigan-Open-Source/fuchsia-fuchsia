@@ -22,9 +22,14 @@
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
 
-constexpr uint32_t kVid = 1;
-constexpr uint32_t kPid = 1;
+constexpr uint32_t kMmioCount = 1;
+constexpr uint32_t kIrqCount = 2;
+constexpr uint32_t kBtiCount = 3;
+constexpr uint32_t kSmcCount = 4;
+constexpr uint32_t kMetadataCount = 5;
 constexpr char kName[] = "test device";
+constexpr char kBoardName[] = "test board";
+constexpr uint32_t kBoardRevision = 1;
 
 namespace fhpd = fuchsia_hardware_platform_device;
 class DeviceServer : public fidl::testing::WireTestBase<fuchsia_hardware_platform_device::Device> {
@@ -45,8 +50,8 @@ class DeviceServer : public fidl::testing::WireTestBase<fuchsia_hardware_platfor
   void GetBoardInfo(GetBoardInfoCompleter::Sync& completer) override {
     fidl::Arena arena;
     completer.ReplySuccess(fuchsia_hardware_platform_device::wire::BoardInfo::Builder(arena)
-                               .vid(kVid)
-                               .pid(kPid)
+                               .board_name(kBoardName)
+                               .board_revision(kBoardRevision)
                                .Build());
   }
   std::optional<fidl::ServerBinding<fuchsia_hardware_platform_device::Device>> binding_;
@@ -267,8 +272,11 @@ TEST(PDevTest, GetDeviceInfo) {
       .device_info =
           []() {
             fdf::PDev::DeviceInfo device_info{
-                .vid = kVid,
-                .pid = kPid,
+                .mmio_count = kMmioCount,
+                .irq_count = kIrqCount,
+                .bti_count = kBtiCount,
+                .smc_count = kSmcCount,
+                .metadata_count = kMetadataCount,
                 .name = kName,
             };
             return device_info;
@@ -279,8 +287,11 @@ TEST(PDevTest, GetDeviceInfo) {
   fdf::PDev pdev{std::move(client_channel.value())};
   zx::result device_info = pdev.GetDeviceInfo();
   ASSERT_OK(device_info.status_value());
-  ASSERT_EQ(kPid, device_info->pid);
-  ASSERT_EQ(kVid, device_info->vid);
+  ASSERT_EQ(kMmioCount, device_info->mmio_count);
+  ASSERT_EQ(kIrqCount, device_info->irq_count);
+  ASSERT_EQ(kBtiCount, device_info->bti_count);
+  ASSERT_EQ(kSmcCount, device_info->smc_count);
+  ASSERT_EQ(kMetadataCount, device_info->metadata_count);
   ASSERT_STREQ(kName, device_info->name);
 }
 
@@ -289,8 +300,8 @@ TEST(PDevTest, GetBoardInfo) {
   zx::result client_channel = infra.Start({
       .board_info =
           fdf::PDev::BoardInfo{
-              .vid = kVid,
-              .pid = kPid,
+              .board_name = kBoardName,
+              .board_revision = kBoardRevision,
           },
   });
   ASSERT_OK(client_channel);
@@ -298,8 +309,8 @@ TEST(PDevTest, GetBoardInfo) {
   fdf::PDev pdev{std::move(client_channel.value())};
   zx::result board_info = pdev.GetBoardInfo();
   ASSERT_OK(board_info.status_value());
-  ASSERT_EQ(kPid, board_info->pid);
-  ASSERT_EQ(kVid, board_info->vid);
+  ASSERT_STREQ(kBoardName, board_info->board_name);
+  ASSERT_EQ(kBoardRevision, board_info->board_revision);
 }
 
 TEST(PDevTest, GetPowerConfiguration) {
