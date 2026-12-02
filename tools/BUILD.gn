@@ -117,12 +117,6 @@ group("tests_no_e2e") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//tools/..." ]
-  exclude_tests = [
-    # Run by their own suites. //bundles/fidl:tests_no_e2e includes this
-    # suite but not those.
-    "//tools/create/goldens/...",
-    "//tools/lib/config_value_file:config_value_file_tests",
-  ]
 }
 
 group("tests") {
