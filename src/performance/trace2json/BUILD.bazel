@@ -80,8 +80,6 @@ host_cc_test(
         "convert_test.cc",
         "trace_parser_test.cc",
     ],
-    # convert_test.cc uses angled workspace-root `#include <src/lib/files/file.h>`.
-    copts = ["-I."],
     test_data = [":test_data"],
     deps = [
         ":lib",

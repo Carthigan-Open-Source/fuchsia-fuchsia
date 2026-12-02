@@ -34,9 +34,10 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <src/lib/fsl/socket/strings.h>
 #include <trace-reader/reader.h>
 #include <trace-reader/records.h>
+
+#include "src/lib/fsl/socket/strings.h"
 
 namespace fprofiler = fuchsia_cpu_profiler;
 

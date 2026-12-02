@@ -30,13 +30,12 @@
 #include <utility>
 #include <vector>
 
-#include <src/lib/fsl/socket/strings.h>
-#include <src/lib/unwinder/module.h>
-
 #include "component.h"
 #include "fxt_writer.h"
 #include "kernel_sampler.h"
 #include "sampler.h"
+#include "src/lib/fsl/socket/strings.h"
+#include "src/lib/unwinder/module.h"
 #include "stack_sampler.h"
 #include "symbolization_context.h"
 #include "targets.h"

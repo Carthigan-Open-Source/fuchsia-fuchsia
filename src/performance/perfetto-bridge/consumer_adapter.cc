@@ -23,14 +23,13 @@
 #include <perfetto/ext/tracing/core/trace_packet.h>
 #include <perfetto/ext/tracing/core/tracing_service.h>
 
+#include <protos/perfetto/common/data_source_descriptor.gen.h>
+#include <protos/perfetto/common/trace_stats.gen.h>
+#include <protos/perfetto/common/tracing_service_state.gen.h>
 #include <protos/perfetto/common/track_event_descriptor.gen.h>
+#include <protos/perfetto/config/data_source_config.gen.h>
+#include <protos/perfetto/config/trace_config.gen.h>
 #include <protos/perfetto/config/track_event/track_event_config.gen.h>
-#include <third_party/perfetto/protos/perfetto/common/data_source_descriptor.gen.h>
-#include <third_party/perfetto/protos/perfetto/common/trace_stats.gen.h>
-#include <third_party/perfetto/protos/perfetto/common/tracing_service_state.gen.h>
-#include <third_party/perfetto/protos/perfetto/config/data_source_config.gen.h>
-#include <third_party/perfetto/protos/perfetto/config/trace_config.gen.h>
-#include <third_party/perfetto/protos/perfetto/config/track_event/track_event_config.gen.h>
 
 namespace {
 

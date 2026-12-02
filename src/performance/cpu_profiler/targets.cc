@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-#include <src/lib/unwinder/module.h>
+#include "src/lib/unwinder/module.h"
 
 zx::result<> profiler::JobTarget::ForEachProcess(
     const fit::function<zx::result<>(std::span<const zx_koid_t> job_path,

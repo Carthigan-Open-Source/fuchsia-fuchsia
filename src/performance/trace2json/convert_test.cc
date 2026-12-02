@@ -9,7 +9,8 @@
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 #include <rapidjson/istreamwrapper.h>
-#include <src/lib/files/file.h>
+
+#include "src/lib/files/file.h"
 
 namespace {
 
