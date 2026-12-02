@@ -343,7 +343,7 @@ to accommodate the large number of metrics entries.
 
 **Current value (from the default):** `false`
 
-From //src/storage/blobfs/BUILD.gn:12
+From //src/storage/blobfs/BUILD.gn:11
 
 ### board_configuration_label
 
