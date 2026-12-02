@@ -3,43 +3,13 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/rust/rustc_test.gni")
 
 group("tests") {
   testonly = true
   deps = [ ":trace_tests" ]
 }
 
-source_set("component_context") {
-  testonly = true
-
-  sources = [
-    "component_context.cc",
-    "component_context.h",
-  ]
-
-  deps = [
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/fxl:fxl_cli",
-    "//zircon/system/ulib/zx",
-  ]
-
-  public_deps = [
-    "//sdk/lib/sys/cpp",
-    "//src/lib/testing/loop_fixture",
-  ]
-}
-
-executable("trace_tests_bin") {
-  testonly = true
-
-  output_name = "trace_tests"
-
-  deps = [ "//src/lib/fxl/test:gtest_main" ]
-}
-
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 source_set("run_test") {
   testonly = true
 
@@ -65,6 +35,7 @@ source_set("run_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 source_set("integration_test_utils") {
   testonly = true
 
@@ -94,6 +65,7 @@ source_set("integration_test_utils") {
 
 # Same as "integration_test_utils" except uses trace-with-static-engine.
 # This is done in order to ensure trace-engine-static is used.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
 source_set("integration_test_utils_with_trace_with_static_engine") {
   testonly = true
 
@@ -123,6 +95,7 @@ source_set("integration_test_utils_with_trace_with_static_engine") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 executable("trace_integration_tests") {
   testonly = true
 
@@ -142,6 +115,7 @@ executable("trace_integration_tests") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 executable("basic_integration_test_app") {
   testonly = true
 
@@ -165,6 +139,7 @@ executable("basic_integration_test_app") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
 shared_library("self_contained_provider") {
   testonly = true
 
@@ -183,6 +158,7 @@ shared_library("self_contained_provider") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
 executable("two_providers_two_engines_test_app") {
   testonly = true
 
@@ -205,12 +181,7 @@ executable("two_providers_two_engines_test_app") {
   ]
 }
 
-executable("return_1234") {
-  testonly = true
-
-  sources = [ "return_1234.cc" ]
-}
-
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 executable("return_child_result_tests") {
   testonly = true
 
@@ -225,27 +196,7 @@ executable("return_child_result_tests") {
   ]
 }
 
-rustc_test("list_categories_tests") {
-  edition = "2024"
-  source_root = "list_categories_tests.rs"
-  sources = [ "list_categories_tests.rs" ]
-
-  deps = [
-    "//sdk/rust/zx",
-    "//src/lib/fdio/rust:fdio",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-runtime",
-  ]
-}
-
-executable("run_awhile") {
-  testonly = true
-
-  sources = [ "run_awhile.cc" ]
-
-  deps = [ "//zircon/system/ulib/zx" ]
-}
-
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 executable("detach_tests") {
   testonly = true
 
@@ -261,6 +212,7 @@ executable("detach_tests") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options, //zircon/system/ulib/trace-provider:trace-provider-so migrate
 executable("shared_provider_app") {
   testonly = true
 
@@ -278,6 +230,7 @@ executable("shared_provider_app") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 executable("shared_provider_integration_tests") {
   testonly = true
 
@@ -294,6 +247,7 @@ executable("shared_provider_integration_tests") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 executable("provider_destruction_app") {
   testonly = true
 
@@ -310,6 +264,7 @@ executable("provider_destruction_app") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 executable("provider_destruction_tests") {
   testonly = true
 
@@ -325,6 +280,7 @@ executable("provider_destruction_tests") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:bin, //src/performance/trace:options, //src/performance/trace_manager:component_hermetic, //zircon/system/ulib/trace-provider:trace-provider-so migrate (required above :trace_tests for GN get_target_outputs())
 fuchsia_component("trace_tests_component") {
   testonly = true
   component_name = "trace_tests"
@@ -332,6 +288,7 @@ fuchsia_component("trace_tests_component") {
   deps = [ ":trace_tests_bin" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 fuchsia_component("detach_tests_component") {
   testonly = true
   component_name = "detach_tests"
@@ -339,6 +296,7 @@ fuchsia_component("detach_tests_component") {
   deps = [ ":detach_tests" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 fuchsia_component("provider_destruction_tests_component") {
   testonly = true
   component_name = "provider_destruction_tests"
@@ -346,24 +304,28 @@ fuchsia_component("provider_destruction_tests_component") {
   deps = [ ":provider_destruction_tests" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 fuchsia_test_component("return_child_result_tests_component") {
   component_name = "return_child_result_tests"
   manifest = "meta/return_child_result_tests.cml"
   deps = [ ":return_child_result_tests" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:bin, //src/performance/trace:options, //src/performance/trace_manager:component_hermetic, //zircon/system/ulib/trace-provider:trace-provider-so migrate (required above :trace_tests for GN get_target_outputs())
 fuchsia_test_component("list_categories_tests_component") {
   component_name = "list_categories_tests"
   manifest = "meta/list_categories_tests.cml"
   deps = [ ":list_categories_tests" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
 fuchsia_test_component("shared_provider_integration_tests_component") {
   component_name = "shared_provider_integration_tests"
   manifest = "meta/shared_provider_integration_tests.cml"
   deps = [ ":shared_provider_integration_tests" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
 fuchsia_test_component("trace_integration_tests_component") {
   component_name = "trace_integration_tests"
   manifest = "meta/trace_integration_tests.cml"
@@ -374,6 +336,7 @@ fuchsia_test_component("trace_integration_tests_component") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:bin, //src/performance/trace:options, //src/performance/trace_manager:component_hermetic, //zircon/system/ulib/trace-provider:trace-provider-so migrate
 fuchsia_test_package("trace_tests") {
   package_name = "trace_tests"
   test_components = [
@@ -397,5 +360,83 @@ fuchsia_test_package("trace_tests") {
     log_settings = {
       max_severity = "ERROR"
     }
+  }
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+source_set("component_context") {
+  testonly = true
+  sources = [ "component_context.cc" ]
+  public = [ "component_context.h" ]
+  deps = [
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/fxl:fxl_cli",
+    "//zircon/system/ulib/zx",
+  ]
+  visibility = [
+    ":*",
+    "//src/lib/intl/intl_property_provider_impl:*",
+    "//src/lib/intl/time_zone_info:*",
+  ]
+  public_deps = [
+    "//sdk/lib/sys/cpp",
+    "//src/lib/testing/loop_fixture",
+  ]
+}
+
+executable("trace_tests_bin") {
+  testonly = true
+  output_name = "trace_tests"
+  deps = [ "//src/lib/fxl/test:gtest_main" ]
+}
+
+executable("return_1234") {
+  testonly = true
+  sources = [ "return_1234.cc" ]
+}
+if (is_fuchsia) {
+  rustc_test("list_categories_tests") {
+    sources = [ "list_categories_tests.rs" ]
+    source_root = "list_categories_tests.rs"
+    edition = "2024"
+    deps = [
+      "//sdk/rust/zx",
+      "//src/lib/fdio/rust:fdio",
+      "//src/lib/fuchsia",
+      "//src/lib/fuchsia-runtime",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("run_awhile") {
+    testonly = true
+    sources = [ "run_awhile.cc" ]
+    deps = [ "//zircon/system/ulib/zx" ]
   }
 }
