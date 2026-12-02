@@ -122,10 +122,6 @@ type FailureModeCheck interface {
 	IsExoneration() bool
 	// FailureReason is the human-readable error message.
 	FailureReason() string
-	// EmitSyntheticTestCase is true if the check should add a synthetic
-	// test case to every failed test. If testName is set, the synthetic test case
-	// will be added to the specified test instead of every failed test.
-	EmitSyntheticTestCase() bool
 	// EmitTopLevelTest is true if the check should emit a synthetic top-level
 	// test (testing_failure_mode/...) and record itself in FailureModeSummary.
 	// When false, matching checks still enrich FailureReason.Errors on matching
@@ -134,8 +130,8 @@ type FailureModeCheck interface {
 	EmitTopLevelTest() bool
 	// TestName returns the name of the test this check is attributed to,
 	// or an empty string if the check is global (not attributed to a specific test).
-	// When combined with EmitSyntheticTestCase(), it'll cause the synthetic test case
-	// to be added to the specified test instead of every failed test where possible.
+	// When non-empty, failure reason enrichment and exoneration apply only to that
+	// specific test instead of all failed tests.
 	TestName() string
 }
 
@@ -178,10 +174,6 @@ func (c baseCheck) IsExoneration() bool {
 
 func (c baseCheck) FailureReason() string {
 	return ""
-}
-
-func (c baseCheck) EmitSyntheticTestCase() bool {
-	return false
 }
 
 func (c baseCheck) EmitTopLevelTest() bool {

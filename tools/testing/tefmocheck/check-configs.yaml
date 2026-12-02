@@ -247,7 +247,6 @@ failure_mode_checks:
   log_types: ["syslogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
-  emit_synthetic_test_case: true
   emit_top_level_test: true
 # LINT.ThenChange(//src/starnix/kernel/core/signals/signal_handling.rs:restricted_mode_core_dump_tefmo)
 
@@ -294,7 +293,6 @@ failure_mode_checks:
   log_types: ["syslogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
-  emit_synthetic_test_case: true
   emit_top_level_test: true
 
 # For https://fxbug.dev/437357219
@@ -335,7 +333,6 @@ failure_mode_checks:
   log_types: ["serialLogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
-  emit_synthetic_test_case: true
   emit_top_level_test: true
 
 # For other suspend blocker timeouts.
@@ -344,14 +341,12 @@ failure_mode_checks:
   log_types: ["serialLogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
-  emit_synthetic_test_case: true
   emit_top_level_test: true
 - kind: "string_in_log"
   string: "No response to BeforeSuspend"
   log_types: ["serialLogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
-  emit_synthetic_test_case: true
   emit_top_level_test: true
 # LINT.ThenChange(//src/power/system-activity-governor/src/system_activity_governor.rs:no_response_tefmo)
 
@@ -395,7 +390,6 @@ failure_mode_checks:
   log_types: ["syslogType"]
   category: "system_or_test"
   skip_all_passed_tests: true
-  emit_synthetic_test_case: true
   emit_top_level_test: true
 
 # LINT.IfChange(starnix_lockup_detector)
@@ -419,7 +413,6 @@ failure_mode_checks:
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
   category: "system_or_test"
   attribute_to_test: true
-  emit_synthetic_test_case: true
   emit_top_level_test: true
   except_blocks:
   - start_string: "[===ASAN EXCEPT BLOCK START===]"
@@ -677,7 +670,6 @@ failure_mode_checks:
   ignore_flakes: true
   attribute_to_test: true
   add_tag: true
-  emit_synthetic_test_case: true
   emit_top_level_test: true
 
 # ==============================================================================
@@ -1146,7 +1138,6 @@ failure_mode_checks:
   string: "CRASH: process fxfs.cm"
   log_types: ["serialLogType"]
   category: "system_or_test"
-  emit_synthetic_test_case: true
   emit_top_level_test: true
 
 # For b/532222717

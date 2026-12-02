@@ -426,240 +426,13 @@ func TestRunChecks(t *testing.T) {
 	}
 }
 
-type syntheticCheck struct {
-	baseCheck
-}
-
-func (c syntheticCheck) Check(*TestingOutputs) bool {
-	return true
-}
-
-func (c syntheticCheck) Name() string {
-	return "synthetic_check"
-}
-
-func (c syntheticCheck) EmitSyntheticTestCase() bool {
-	return true
-}
-
-func (c syntheticCheck) FailureReason() string {
-	return "synthetic failure"
-}
-
-func (c syntheticCheck) Category() runtests.FailureCategory {
-	return ""
-}
-
-type targetedCheck struct {
-	syntheticCheck
-	testName string
-}
-
-func (c targetedCheck) TestName() string {
-	return c.testName
-}
-
-func TestRunChecks_TargetedSyntheticTestCase(t *testing.T) {
-	summary := runtests.TestSummary{
-		Tests: []runtests.TestDetails{
-			{
-				Name:   "passing_test",
-				Status: runtests.TestSuccess,
-				TestResult: runtests.TestResult{
-					Cases: []runtests.TestCaseResult{},
-				},
-			},
-			{
-				Name:   "failing_test_1",
-				Status: runtests.TestFailure,
-				TestResult: runtests.TestResult{
-					Cases: []runtests.TestCaseResult{},
-				},
-			},
-			{
-				Name:   "failing_test_2",
-				Status: runtests.TestFailure,
-				TestResult: runtests.TestResult{
-					Cases: []runtests.TestCaseResult{},
-				},
-			},
-		},
-	}
-	to := TestingOutputs{
-		TestSummary: &summary,
-	}
-	outputsDir := t.TempDir()
-
-	// This check should only be attributed to "failing_test_1".
-	check := targetedCheck{testName: "failing_test_1"}
-
-	_, _, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
-	if err != nil {
-		t.Fatalf("RunChecks() failed: %v", err)
-	}
-
-	// Passing test should have NO synthetic case.
-	if got := len(summary.Tests[0].Cases); got != 0 {
-		t.Errorf("summary.Tests[0].Cases length = %d, want 0", got)
-	}
-
-	// failing_test_1 should have ONE synthetic case (Targeted attribution).
-	if got := len(summary.Tests[1].Cases); got != 1 {
-		t.Errorf("summary.Tests[1].Cases length = %d, want 1", got)
-	}
-
-	// failing_test_2 should have ZERO synthetic cases.
-	if got := len(summary.Tests[2].Cases); got != 0 {
-		t.Errorf("summary.Tests[2].Cases length = %d, want 0", got)
-	}
-}
-
-func TestRunChecks_GlobalSyntheticTestCase(t *testing.T) {
-	summary := runtests.TestSummary{
-		Tests: []runtests.TestDetails{
-			{
-				Name:   "passing_test",
-				Status: runtests.TestSuccess,
-				TestResult: runtests.TestResult{
-					Cases: []runtests.TestCaseResult{},
-				},
-			},
-			{
-				Name:   "failing_test_1",
-				Status: runtests.TestFailure,
-				TestResult: runtests.TestResult{
-					Cases: []runtests.TestCaseResult{},
-				},
-			},
-			{
-				Name:   "failing_test_2",
-				Status: runtests.TestFailure,
-				TestResult: runtests.TestResult{
-					Cases: []runtests.TestCaseResult{
-						{
-							CaseName:      "failing_test_2_test-case-name",
-							Status:        runtests.TestFailure,
-							FailureReason: runtests.FailureReasonFromMessage("failing_test_2_test-case-failure-reason"),
-						},
-					},
-				},
-			},
-		},
-	}
-	to := TestingOutputs{
-		TestSummary: &summary,
-	}
-	outputsDir := t.TempDir()
-	check := syntheticCheck{}
-
-	_, _, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
-	if err != nil {
-		t.Fatalf("RunChecks() failed: %v", err)
-	}
-
-	// Passing test should have NO synthetic case.
-	if got := len(summary.Tests[0].Cases); got != 0 {
-		t.Errorf("summary.Tests[0].Cases length = %d, want 0", got)
-	}
-
-	// Failing tests with no test cases should have exactly ONE synthetic case.
-	if got := len(summary.Tests[1].Cases); got != 1 {
-		t.Errorf("summary.Tests[1].Cases length = %d, want 1", got)
-	} else {
-		tc := summary.Tests[1].Cases[0]
-		if tc.SuiteName != "tefmocheck" {
-			t.Errorf("TestCase.SuiteName = %q, want %q", tc.SuiteName, "tefmocheck")
-		}
-		if tc.CaseName != check.Name() {
-			t.Errorf("TestCase.CaseName = %q, want %q", tc.CaseName, check.Name())
-		}
-		if tc.FailureReason == nil || len(tc.FailureReason.Errors) == 0 || tc.FailureReason.Errors[0].Message != check.FailureReason() {
-			t.Errorf("TestCase.FailureReason = %v, want error message %q", tc.FailureReason, check.FailureReason())
-		}
-	}
-
-	// Failing tests with test cases should have exactly ONE synthetic case (one more test case than before).
-	if got := len(summary.Tests[2].Cases); got != 2 {
-		t.Errorf("summary.Tests[2].Cases length = %d, want 2", got)
-	} else {
-		tc := summary.Tests[2].Cases[1] // The last test case is the synthetic one.
-		if tc.SuiteName != "tefmocheck" {
-			t.Errorf("TestCase.SuiteName = %q, want %q", tc.SuiteName, "tefmocheck")
-		}
-		if tc.CaseName != check.Name() {
-			t.Errorf("TestCase.CaseName = %q, want %q", tc.CaseName, check.Name())
-		}
-		if tc.FailureReason == nil || len(tc.FailureReason.Errors) == 0 || tc.FailureReason.Errors[0].Message != check.FailureReason() {
-			t.Errorf("TestCase.FailureReason = %v, want error message %q", tc.FailureReason, check.FailureReason())
-		}
-	}
-}
-
-func TestRunChecks_TargetedSyntheticTestCase_NotFound(t *testing.T) {
-	summary := runtests.TestSummary{
-		Tests: []runtests.TestDetails{
-			{
-				Name:   "failing_test_1",
-				Status: runtests.TestFailure,
-				TestResult: runtests.TestResult{
-					Cases: []runtests.TestCaseResult{},
-				},
-			},
-			{
-				Name:   "passing_test",
-				Status: runtests.TestSuccess,
-				TestResult: runtests.TestResult{
-					Cases: []runtests.TestCaseResult{},
-				},
-			},
-		},
-	}
-	to := TestingOutputs{
-		TestSummary: &summary,
-	}
-	outputsDir := t.TempDir()
-
-	t.Run("not_in_summary", func(t *testing.T) {
-		check := targetedCheck{testName: "non_existent_test"}
-		var buf bytes.Buffer
-		log.SetOutput(&buf)
-		defer log.SetOutput(os.Stderr)
-
-		_, _, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
-		if err != nil {
-			t.Fatalf("RunChecks() failed: %v", err)
-		}
-		wantLog := "Warning: targeted check synthetic_check attributed to test \"non_existent_test\" but test not found in summary"
-		if !strings.Contains(buf.String(), wantLog) {
-			t.Errorf("Log output %q does not contain expected warning %q", buf.String(), wantLog)
-		}
-	})
-
-	t.Run("passing_test_in_summary", func(t *testing.T) {
-		check := targetedCheck{testName: "passing_test"}
-		var buf bytes.Buffer
-		log.SetOutput(&buf)
-		defer log.SetOutput(os.Stderr)
-
-		_, _, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
-		if err != nil {
-			t.Fatalf("RunChecks() failed: %v", err)
-		}
-		wantLog := "Warning: targeted check synthetic_check attributed to test \"passing_test\" but test not found in summary"
-		if !strings.Contains(buf.String(), wantLog) {
-			t.Errorf("Log output %q does not contain expected warning %q", buf.String(), wantLog)
-		}
-	})
-}
-
 type mockCheck struct {
 	baseCheck
-	name                  string
-	testName              string
-	failureReason         string
-	emitSyntheticTestCase bool
-	skipTopLevelTest      bool
-	isFlake               bool
+	name             string
+	testName         string
+	failureReason    string
+	skipTopLevelTest bool
+	isFlake          bool
 }
 
 func (c mockCheck) Name() string {
@@ -671,7 +444,6 @@ func (c mockCheck) Name() string {
 
 func (c mockCheck) TestName() string                   { return c.testName }
 func (c mockCheck) FailureReason() string              { return c.failureReason }
-func (c mockCheck) EmitSyntheticTestCase() bool        { return c.emitSyntheticTestCase }
 func (c mockCheck) EmitTopLevelTest() bool             { return !c.skipTopLevelTest }
 func (c mockCheck) IsFlake() bool                      { return c.isFlake }
 func (c mockCheck) Category() runtests.FailureCategory { return "" }
@@ -979,7 +751,7 @@ func TestRunChecks_EmptyFailureReasonNotEnriched(t *testing.T) {
 }
 
 type exonerationCheck struct {
-	syntheticCheck
+	baseCheck
 	testName string
 }
 
@@ -993,6 +765,10 @@ func (c exonerationCheck) IsExoneration() bool {
 
 func (c exonerationCheck) TestName() string {
 	return c.testName
+}
+
+func (c exonerationCheck) Category() runtests.FailureCategory {
+	return ""
 }
 
 func TestRunChecks_Exoneration(t *testing.T) {
@@ -1054,7 +830,7 @@ func TestRunChecks_Exoneration(t *testing.T) {
 		t.Errorf("summary.Tests[0].Cases[1].Status = %v, want %v", summary.Tests[0].Cases[1].Status, runtests.TestSuccess)
 	}
 
-	// No synthetic test case should be added.
+	// Existing test cases should remain unchanged.
 	if len(summary.Tests[0].Cases) != 2 {
 		t.Fatalf("len(summary.Tests[0].Cases) = %d, want 2", len(summary.Tests[0].Cases))
 	}
@@ -1120,69 +896,6 @@ func TestRunChecks_Exoneration(t *testing.T) {
 		}
 		if summary.Tests[0].Cases[1].Status != runtests.TestSuccess {
 			t.Errorf("summary.Tests[0].Cases[1].Status = %v, want %v", summary.Tests[0].Cases[1].Status, runtests.TestSuccess)
-		}
-	})
-	t.Run("synthetic_case_not_emitted_on_exonerated_test", func(t *testing.T) {
-		summary := runtests.TestSummary{
-			Tests: []runtests.TestDetails{
-				{
-					Name:   "exonerated_test",
-					Status: runtests.TestExonerated,
-					TestResult: runtests.TestResult{
-						Cases: []runtests.TestCaseResult{
-							{
-								CaseName: "exonerated_case",
-								Status:   runtests.TestExonerated,
-							},
-						},
-					},
-				},
-				{
-					Name:   "failing_test",
-					Status: runtests.TestFailure,
-					TestResult: runtests.TestResult{
-						Cases: []runtests.TestCaseResult{
-							{
-								CaseName: "failed_case",
-								Status:   runtests.TestFailure,
-							},
-						},
-					},
-				},
-			},
-		}
-		to := TestingOutputs{TestSummary: &summary}
-		targeted := mockCheck{
-			name:                  "targeted_synth",
-			testName:              "exonerated_test",
-			failureReason:         "targeted reason",
-			emitSyntheticTestCase: true,
-		}
-		var buf bytes.Buffer
-		log.SetOutput(&buf)
-		defer log.SetOutput(os.Stderr)
-		if _, _, err := RunChecks([]FailureModeCheck{targeted}, &to, outputsDir); err != nil {
-			t.Fatalf("RunChecks() failed: %v", err)
-		}
-		if strings.Contains(buf.String(), "test not found in summary") {
-			t.Errorf("unexpected missing-test warning on exonerated test: %q", buf.String())
-		}
-		if got := len(summary.Tests[0].Cases); got != 1 {
-			t.Errorf("len(exonerated_test.Cases) = %d, want 1 (no synthetic FAIL case)", got)
-		}
-		global := mockCheck{
-			name:                  "global_synth",
-			failureReason:         "global reason",
-			emitSyntheticTestCase: true,
-		}
-		if _, _, err := RunChecks([]FailureModeCheck{global}, &to, outputsDir); err != nil {
-			t.Fatalf("RunChecks() failed: %v", err)
-		}
-		if got := len(summary.Tests[0].Cases); got != 1 {
-			t.Errorf("len(exonerated_test.Cases) after global check = %d, want 1", got)
-		}
-		if got := len(summary.Tests[1].Cases); got != 2 {
-			t.Errorf("len(failing_test.Cases) after global check = %d, want 2", got)
 		}
 	})
 }
@@ -1423,33 +1136,6 @@ func TestRunChecks_NoTopLevelTest(t *testing.T) {
 		}
 		if gotErrors := summary.Tests[0].FailureReason.Errors; len(gotErrors) != 2 || gotErrors[1].Message != flakeNoTopLevel.FailureReason() {
 			t.Errorf("failing_test_1 FailureReason.Errors = %+v, want enriched with %q", gotErrors, flakeNoTopLevel.FailureReason())
-		}
-	})
-
-	t.Run("synthetic_test_case_without_top_level_test", func(t *testing.T) {
-		outputsDir := t.TempDir()
-		summary := newSummary()
-		synthNoTopLevel := mockCheck{
-			name:                  "synth_no_top_level",
-			testName:              "failing_test_1",
-			failureReason:         "synthetic case context",
-			emitSyntheticTestCase: true,
-			skipTopLevelTest:      true,
-		}
-		topLevelCheck := mockCheck{
-			name:          "top_level_check",
-			failureReason: "top-level reason",
-		}
-
-		got, _, err := RunChecks([]FailureModeCheck{synthNoTopLevel, topLevelCheck}, &TestingOutputs{TestSummary: &summary}, outputsDir)
-		if err != nil {
-			t.Fatalf("RunChecks() failed: %v", err)
-		}
-		if len(got) != 1 || got[0].Name != checkTestNamePrefix+topLevelCheck.Name() {
-			t.Errorf("RunChecks() returned top-level tests %+v, want only %q", got, checkTestNamePrefix+topLevelCheck.Name())
-		}
-		if gotCases := len(summary.Tests[0].Cases); gotCases != 3 {
-			t.Errorf("len(failing_test_1.Cases) = %d, want 3 (2 existing + 1 synthetic)", gotCases)
 		}
 	})
 }

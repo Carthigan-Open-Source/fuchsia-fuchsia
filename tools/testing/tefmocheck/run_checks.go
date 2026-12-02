@@ -82,8 +82,8 @@ func appendFailureReason(primary *runtests.FailureReason, extra *runtests.Failur
 // cases, but checks with EmitTopLevelTest() == false do not emit top-level
 // tests or FailureModeSummary.Failures entries (and do not prevent subsequent
 // checks from doing so). After the first non-flake failed check with
-// EmitTopLevelTest() == true, no further synthetic test cases, top-level tests,
-// or FailureModeSummary.Failures entries will be emitted. Entries will not be
+// EmitTopLevelTest() == true, no further top-level tests or
+// FailureModeSummary.Failures entries will be emitted. Entries will not be
 // returned for skipped, passed, or exoneration checks.
 // Rationale: In order for the bugs associated with top-level check tests to be
 // useful, we want a failure to be associated only with the most specific,
@@ -138,7 +138,7 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 			if !foundMatch {
 				log.Printf("Warning: exoneration check %s attributed to test %q but test not found in summary", check.Name(), attributedTestName)
 			}
-			// For exoneration, we don't emit synthetic test or test case.
+			// For exoneration, we don't emit a synthetic top-level test.
 			// Just update the status and continue.
 			continue
 		}
@@ -147,7 +147,6 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 		// FailureReason.Errors list at both the top-level-test level and the test-case level.
 		// If the check is attributed to a specific test, then only that test "matches". If it's not
 		// attributed to a specific test, all failures "match".
-		// Block 1: Failure reason enrichment where ever applicable.
 		if to != nil && to.TestSummary != nil {
 			attributedTestName := check.TestName()
 			foundMatch := false
@@ -183,44 +182,8 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 
 		// We run more specific checks first, so once we have our first non-flake
 		// failure, we only enrich FailureReason.Errors above and skip emitting
-		// further synthetic test cases or top-level check tests.
-		if reachedFailure {
-			continue
-		}
-
-		// Block 2: Legacy block gated on check.EmitSyntheticTestCase()
-		if check.EmitSyntheticTestCase() && to != nil && to.TestSummary != nil {
-			attributedTestName := check.TestName()
-			foundMatch := false
-			for i := range to.TestSummary.Tests {
-				test := &to.TestSummary.Tests[i]
-				if runtests.IsFailure(test.Status) {
-					if attributedTestName == "" || test.Name == attributedTestName {
-						if attributedTestName != "" {
-							foundMatch = true
-						}
-						// SkipPassedTest() uses runtests.IsFailure(), which treats TestExonerated
-						// as a failure so Block 1 still enriches FailureReason context on
-						// exonerated tests. Guard synthetic FAIL sub-case emission explicitly
-						// so we do not attach a failing case under an EXONERATED test suite.
-						if test.Status != runtests.TestExonerated {
-							test.Cases = append(test.Cases, runtests.TestCaseResult{
-								DisplayName:   "tefmocheck: " + check.Name(),
-								SuiteName:     "tefmocheck",
-								CaseName:      check.Name(),
-								Status:        runtests.TestFailure,
-								FailureReason: runtests.FailureReasonFromMessage(check.FailureReason()),
-							})
-						}
-					}
-				}
-			}
-			if attributedTestName != "" && !foundMatch {
-				log.Printf("Warning: targeted check %s attributed to test %q but test not found in summary", check.Name(), attributedTestName)
-			}
-		}
-
-		if !check.EmitTopLevelTest() {
+		// further top-level check tests.
+		if reachedFailure || !check.EmitTopLevelTest() {
 			continue
 		}
 

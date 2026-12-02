@@ -78,10 +78,6 @@ type stringInLogCheck struct {
 	// Domain is the optional infra domain ("tools" or "environment") when
 	// category is "infra".
 	Domain runtests.InfraDomain
-	// If true, add a synthetic test case to every failed test. If AttributeToTest is
-	// set, the synthetic test case will be added to the specified test instead
-	// of every failed test.
-	emitSyntheticTestCase bool
 	// If true, emit a synthetic top-level test (testing_failure_mode/...) and
 	// record this check in FailureModeSummary when it matches. Defaults to false
 	// so checks only extend failure reasons unless explicitly enabled.
@@ -122,18 +118,17 @@ type stringInLogCheckConfig struct {
 		Start string `yaml:"start_string"`
 		End   string `yaml:"end_string"`
 	} `yaml:"except_blocks"`
-	SkipPassedTask        bool                     `yaml:"skip_passed_task"`
-	SkipAllPassedTests    bool                     `yaml:"skip_all_passed_tests"`
-	SkipPassedTest        bool                     `yaml:"skip_passed_test"`
-	IgnoreFlakes          bool                     `yaml:"ignore_flakes"`
-	AlwaysFlake           bool                     `yaml:"always_flake"`
-	AttributeToTest       bool                     `yaml:"attribute_to_test"`
-	AddTag                bool                     `yaml:"add_tag"`
-	InfraFailure          *bool                    `yaml:"infra_failure"`
-	Category              runtests.FailureCategory `yaml:"category"`
-	InfraDomain           runtests.InfraDomain     `yaml:"infra_domain"`
-	EmitSyntheticTestCase bool                     `yaml:"emit_synthetic_test_case"`
-	EmitTopLevelTest      bool                     `yaml:"emit_top_level_test"`
+	SkipPassedTask     bool                     `yaml:"skip_passed_task"`
+	SkipAllPassedTests bool                     `yaml:"skip_all_passed_tests"`
+	SkipPassedTest     bool                     `yaml:"skip_passed_test"`
+	IgnoreFlakes       bool                     `yaml:"ignore_flakes"`
+	AlwaysFlake        bool                     `yaml:"always_flake"`
+	AttributeToTest    bool                     `yaml:"attribute_to_test"`
+	AddTag             bool                     `yaml:"add_tag"`
+	InfraFailure       *bool                    `yaml:"infra_failure"`
+	Category           runtests.FailureCategory `yaml:"category"`
+	InfraDomain        runtests.InfraDomain     `yaml:"infra_domain"`
+	EmitTopLevelTest   bool                     `yaml:"emit_top_level_test"`
 }
 
 // toChecks converts a stringInLogCheckConfig to a slice of FailureModeCheck.
@@ -197,26 +192,25 @@ func (c *stringInLogCheckConfig) toChecks() ([]FailureModeCheck, error) {
 			return nil, fmt.Errorf("for string %q: %w", c.String, err)
 		}
 		check := &stringInLogCheck{
-			CheckName:             c.Name,
-			String:                c.String,
-			PrefilterPrefix:       c.PrefilterPrefix,
-			prefilterPrefixBytes:  prefixBytes,
-			OnlyOnStates:          c.OnlyOnStates,
-			ExceptStrings:         c.ExceptStrings,
-			ExceptBlocks:          exceptBlocks,
-			SkipPassedTask:        c.SkipPassedTask,
-			SkipAllPassedTests:    c.SkipAllPassedTests,
-			SkipPassedTest:        c.SkipPassedTest,
-			IgnoreFlakes:          c.IgnoreFlakes,
-			AlwaysFlake:           c.AlwaysFlake,
-			Type:                  lType,
-			AttributeToTest:       c.AttributeToTest,
-			AddTag:                c.AddTag,
-			FailureCategory:       c.Category,
-			Domain:                c.InfraDomain,
-			emitSyntheticTestCase: c.EmitSyntheticTestCase,
-			emitTopLevelTest:      c.EmitTopLevelTest,
-			regex:                 re,
+			CheckName:            c.Name,
+			String:               c.String,
+			PrefilterPrefix:      c.PrefilterPrefix,
+			prefilterPrefixBytes: prefixBytes,
+			OnlyOnStates:         c.OnlyOnStates,
+			ExceptStrings:        c.ExceptStrings,
+			ExceptBlocks:         exceptBlocks,
+			SkipPassedTask:       c.SkipPassedTask,
+			SkipAllPassedTests:   c.SkipAllPassedTests,
+			SkipPassedTest:       c.SkipPassedTest,
+			IgnoreFlakes:         c.IgnoreFlakes,
+			AlwaysFlake:          c.AlwaysFlake,
+			Type:                 lType,
+			AttributeToTest:      c.AttributeToTest,
+			AddTag:               c.AddTag,
+			FailureCategory:      c.Category,
+			Domain:               c.InfraDomain,
+			emitTopLevelTest:     c.EmitTopLevelTest,
+			regex:                re,
 		}
 		ret = append(ret, check)
 	}
@@ -652,10 +646,6 @@ func (c *stringInLogCheck) InfraDomain() runtests.InfraDomain {
 
 func (c *stringInLogCheck) FailureReason() string {
 	return c.line
-}
-
-func (c *stringInLogCheck) EmitSyntheticTestCase() bool {
-	return c.emitSyntheticTestCase
 }
 
 func (c *stringInLogCheck) EmitTopLevelTest() bool {
