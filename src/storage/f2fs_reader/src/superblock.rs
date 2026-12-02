@@ -6,7 +6,8 @@ use anyhow::{Error, anyhow, ensure};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 pub const F2FS_MAGIC: u32 = 0xf2f52010;
-// There are two consecutive superblocks, 1kb each.
+// The primary superblock is at byte offset 1024 in block 0, and the backup superblock
+// is at byte offset 1024 in block 1.
 pub const SUPERBLOCK_OFFSET: u64 = 1024;
 // We only support 4kB blocks.
 pub const BLOCK_SIZE: usize = 4096;
@@ -103,17 +104,18 @@ pub struct Device {
 }
 
 impl SuperBlock {
-    /// Reads the superblock from an device/image.
+    /// Reads the superblock from a device/image at byte `offset`.
     pub async fn read_from_device(
         device: &dyn storage_device::Device,
         offset: u64,
     ) -> Result<Self, Error> {
-        // Reads must be block aligned. Superblock is always first block of device.
-        assert!(offset < BLOCK_SIZE as u64);
+        // Reads must be block aligned. Primary superblock is in block 0 and backup is in block 1.
+        let offset_in_block = offset % BLOCK_SIZE as u64;
+        let block_offset = offset - offset_in_block;
         let mut block = device.allocate_buffer(BLOCK_SIZE).await;
-        device.read(0, block.as_mut()).await?;
+        device.read(block_offset, block.as_mut()).await?;
         let data = block.to_vec();
-        let buffer = &data[offset as usize..];
+        let buffer = &data[offset_in_block as usize..];
         let superblock =
             Self::read_from_bytes(buffer).map_err(|e| anyhow!("Failed to read superblock {e}"))?;
         ensure!(superblock.magic == F2FS_MAGIC, "Invalid F2fs magic number");

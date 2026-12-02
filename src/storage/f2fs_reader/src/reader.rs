@@ -95,9 +95,12 @@ impl F2fsReader {
         let (superblock, checkpoints) =
             match Self::try_from_superblock(device.as_ref(), SUPERBLOCK_OFFSET).await {
                 Ok(x) => x,
-                Err(e) => Self::try_from_superblock(device.as_ref(), SUPERBLOCK_OFFSET * 2)
-                    .await
-                    .map_err(|_| e)?,
+                Err(e) => Self::try_from_superblock(
+                    device.as_ref(),
+                    BLOCK_SIZE as u64 + SUPERBLOCK_OFFSET,
+                )
+                .await
+                .map_err(|_| e)?,
             };
 
         let mut last_error = anyhow!("No checkpoints found");
@@ -561,6 +564,41 @@ mod test {
         assert_eq!(minor_ver, 16);
         assert_eq!(superblock.get_total_size(), 256 << 20);
         assert_eq!(superblock.get_volume_name().expect("get volume name"), "testimage");
+    }
+
+    #[fuchsia::test]
+    async fn test_open_fs_backup_superblock() {
+        let device: Arc<dyn Device> = Arc::new(open_f2fs_test_image());
+
+        // Corrupt the primary superblock in block 0 so open_device must fall back to the
+        // backup superblock in block 1.
+        let mut zero_block = device.allocate_buffer(BLOCK_SIZE).await;
+        zero_block.fill(0);
+        device.write(0, zero_block.as_ref()).await.expect("corrupt primary superblock");
+
+        assert!(SuperBlock::read_from_device(device.as_ref(), SUPERBLOCK_OFFSET).await.is_err());
+        let backup_sb =
+            SuperBlock::read_from_device(device.as_ref(), BLOCK_SIZE as u64 + SUPERBLOCK_OFFSET)
+                .await
+                .expect("read backup superblock");
+
+        let f2fs = F2fsReader::open_device(device.clone()).await.expect("open via backup sb");
+        assert_eq!(f2fs.superblock, backup_sb);
+        assert_eq!(f2fs.root_ino(), 3);
+        let major_ver = f2fs.superblock.major_ver;
+        let minor_ver = f2fs.superblock.minor_ver;
+        assert_eq!(major_ver, 1);
+        assert_eq!(minor_ver, 16);
+        assert_eq!(f2fs.superblock.get_total_size(), 256 << 20);
+        assert_eq!(f2fs.superblock.get_volume_name().expect("get volume name"), "testimage");
+
+        // Corrupting the backup superblock as well should cause open_device to fail.
+        device
+            .write(BLOCK_SIZE as u64, zero_block.as_ref())
+            .await
+            .expect("corrupt backup superblock");
+        drop(zero_block);
+        assert!(F2fsReader::open_device(device).await.is_err());
     }
 
     // Helper method to walk paths.
