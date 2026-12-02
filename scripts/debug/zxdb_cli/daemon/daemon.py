@@ -71,6 +71,7 @@ logger = logging.getLogger(__name__)
 MAX_EVENT_HISTORY_SIZE: Final[int] = 100
 _DAP_READY_TIMEOUT_SECS = 30.0
 _TEARDOWN_GRACE_PERIOD_SECS = 1.0
+_SERVER_WAIT_CLOSED_TIMEOUT_SECS = 0.5
 _MAX_EARLY_EXIT_OUTPUT_CHARS = 2048
 
 
@@ -89,6 +90,17 @@ def _consume_task_exception(task: asyncio.Task[None]) -> None:
         exc = task.exception()
         if exc is not None:
             logger.warning("Session cleanup failed: %s", exc)
+
+
+async def _send_uds_response(
+    writer: asyncio.StreamWriter, resp: Response[Any]
+) -> bool:
+    try:
+        writer.write(serialize(resp).encode("utf-8"))
+        await writer.drain()
+    except OSError:
+        return False
+    return True
 
 
 async def _await_task_deferring_cancel(
@@ -301,6 +313,7 @@ class Daemon:
         self.registry = CommandHandlerRegistry()
         self.dap_client = ZxdbDapClient()
         self.background_tasks: set[asyncio.Task[Any]] = set()
+        self.idle_readers: set[asyncio.Task[Any]] = set()
         self.active_handlers: set[asyncio.Task[Any]] = set()
         self.startup_handlers: set[asyncio.Task[Any]] = set()
         self.event_queue: asyncio.Queue[Any] = asyncio.Queue()
@@ -707,32 +720,81 @@ class Daemon:
         except Exception as e:
             logger.warning("Session cleanup during teardown failed: %s", e)
 
-    async def run(self) -> int:
-        if UDS_PATH.exists():
-            UDS_PATH.unlink()
+    async def _shutdown_teardown(
+        self, server: asyncio.AbstractServer | None
+    ) -> None:
+        async with self.new_event_condition:
+            self.new_event_condition.notify_all()
+        try:
+            await self._teardown_resources()
+        except Exception as e:
+            logger.warning("Failed to tear down daemon resources: %s", e)
 
-        server = await asyncio.start_unix_server(
-            self.handle_uds_client, UDS_PATH
-        )
-        print(f"Daemon listening on {UDS_PATH}")
-        loop = asyncio.get_running_loop()
-        loop.add_signal_handler(signal.SIGINT, self.stop_event.set)
-        loop.add_signal_handler(signal.SIGTERM, self.stop_event.set)
-        loop.add_signal_handler(signal.SIGUSR1, _ignore_sigusr1)
-        self._notify_ready_fd()
+        if server is None:
+            return
 
-        # Wait for stop event (sent by handle_stop)
-        await self.stop_event.wait()
-        await self._teardown_resources()
+        try:
+            UDS_PATH.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("Failed to unlink %s: %s", UDS_PATH, e)
 
         server.close()
-        if UDS_PATH.exists():
-            UDS_PATH.unlink(missing_ok=True)
         # Set shutdown_complete_event first to allow handle_uds_client to unblock
         # and close client connection. In Python 3.12+, server.wait_closed() blocks
         # until all connections drop; doing this out of order causes a mutual deadlock.
         self.shutdown_complete_event.set()
-        await server.wait_closed()
+        if idle_readers := tuple(self.idle_readers):
+            for task in idle_readers:
+                task.cancel()
+            await asyncio.gather(*idle_readers, return_exceptions=True)
+
+        try:
+            await asyncio.wait_for(
+                server.wait_closed(), timeout=_SERVER_WAIT_CLOSED_TIMEOUT_SECS
+            )
+        except TimeoutError:
+            if hasattr(server, "abort_clients"):
+                server.abort_clients()
+                with contextlib.suppress(TimeoutError, Exception):
+                    await asyncio.wait_for(
+                        server.wait_closed(),
+                        timeout=_SERVER_WAIT_CLOSED_TIMEOUT_SECS,
+                    )
+        except Exception as e:
+            logger.warning("Failed waiting for server close: %s", e)
+
+    async def run(self) -> int:
+        server: asyncio.AbstractServer | None = None
+        loop = asyncio.get_running_loop()
+        registered_signals: list[signal.Signals] = []
+        try:
+            UDS_PATH.unlink(missing_ok=True)
+            server = await asyncio.start_unix_server(
+                self.handle_uds_client, UDS_PATH
+            )
+            print(f"Daemon listening on {UDS_PATH}")
+            for sig, handler in (
+                (signal.SIGINT, self.stop_event.set),
+                (signal.SIGTERM, self.stop_event.set),
+                (signal.SIGUSR1, _ignore_sigusr1),
+            ):
+                loop.add_signal_handler(sig, handler)
+                registered_signals.append(sig)
+            self._notify_ready_fd()
+
+            # Wait for stop event (sent by handle_stop)
+            await self.stop_event.wait()
+        finally:
+            try:
+                self.stop_event.set()
+                await cleanup.await_shielded_cleanup(
+                    asyncio.create_task(self._shutdown_teardown(server)),
+                    logger,
+                    "Daemon shutdown teardown failed",
+                )
+            finally:
+                for sig in registered_signals:
+                    loop.remove_signal_handler(sig)
 
         return 0
 
@@ -845,12 +907,14 @@ class Daemon:
         # connections during shutdown.
         current_task = asyncio.current_task()
         assert current_task is not None
-
-        line = await reader.readline()
-        if not line:
-            return
+        self.idle_readers.add(current_task)
 
         try:
+            line = await reader.readline()
+            self.idle_readers.discard(current_task)
+            if not line:
+                return
+
             req = deserialize_request(line.decode("utf-8"))
 
             # To avoid deadlocks during shutdown, do not add the "stop" command
@@ -899,23 +963,19 @@ class Daemon:
                     if seq in self.all_events:
                         resp.events.append(self.all_events[seq])
 
-            payload = serialize(resp).encode("utf-8")
-            try:
-                writer.write(payload)
-                await writer.drain()
-            except OSError:
-                return
-
-            if req.command == "stop":
+            if (
+                await _send_uds_response(writer, resp)
+                and req.command == stop.COMMAND_NAME
+            ):
                 await self.shutdown_complete_event.wait()
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            resp = Response(success=False, message=f"Error: {e}")
-            with contextlib.suppress(OSError):
-                writer.write(serialize(resp).encode("utf-8"))
-                await writer.drain()
+            await _send_uds_response(
+                writer, Response(success=False, message=f"Error: {e}")
+            )
         finally:
+            self.idle_readers.discard(current_task)
             self.active_handlers.discard(current_task)
             self.startup_handlers.discard(current_task)
             writer.close()

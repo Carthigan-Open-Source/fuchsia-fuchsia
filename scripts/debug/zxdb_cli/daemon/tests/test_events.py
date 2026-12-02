@@ -4,9 +4,12 @@
 
 import asyncio
 import unittest
+from typing import Any
+from unittest import mock
 from unittest.mock import AsyncMock, Mock, patch
 
 from daemon.daemon import Daemon
+from daemon.handlers import wait_for_event
 from daemon.tests.helpers import DaemonTestCase
 from pydap.client import READER_STOPPED_EVENT
 from shared.protocol import Response
@@ -144,6 +147,71 @@ class TestDaemonEvents(DaemonTestCase):
         assert resp.events is not None
         self.assertEqual(len(resp.events), 1)
         self.assertEqual(resp.events[0]["seq"], 1)
+
+    async def test_wait_for_event_wakes_on_stop_event(self) -> None:
+        async def start_waiting(
+            daemon: Daemon,
+        ) -> asyncio.Task[Response[Any]]:
+            wait_entered = asyncio.Event()
+            real_wait = daemon.new_event_condition.wait
+
+            async def wrapped_wait() -> bool:
+                wait_entered.set()
+                return await real_wait()
+
+            with mock.patch.object(
+                daemon.new_event_condition,
+                "wait",
+                autospec=True,
+                side_effect=wrapped_wait,
+            ):
+                task = asyncio.create_task(
+                    wait_for_event.handle(
+                        daemon,
+                        WaitForEventRequest(last_seen_seq=0, timeout=10),
+                    )
+                )
+                await asyncio.wait_for(wait_entered.wait(), timeout=5.0)
+            return task
+
+        with self.subTest(case="already_stopping"):
+            daemon = Daemon(port=None)
+            daemon.stop_event.set()
+            resp = await asyncio.wait_for(
+                wait_for_event.handle(
+                    daemon, WaitForEventRequest(last_seen_seq=0, timeout=10)
+                ),
+                timeout=1.0,
+            )
+            self.assertFalse(resp.success)
+            self.assertEqual(resp.message, "Daemon is shutting down")
+
+        with self.subTest(case="stop_set_while_waiting"):
+            daemon = Daemon(port=None)
+            handle_task = await start_waiting(daemon)
+            daemon.stop_event.set()
+            async with daemon.new_event_condition:
+                daemon.new_event_condition.notify_all()
+            resp = await asyncio.wait_for(handle_task, timeout=2.0)
+
+            self.assertFalse(resp.success)
+            self.assertEqual(resp.message, "Daemon is shutting down")
+
+        with self.subTest(case="event_arrives_concurrently_with_stop"):
+            daemon = Daemon(port=None)
+            handle_task = await start_waiting(daemon)
+            daemon.latest_seq = 1
+            daemon.all_events[1] = {"seq": 1, "event": "stopped"}
+            daemon.stop_event.set()
+            async with daemon.new_event_condition:
+                daemon.new_event_condition.notify_all()
+            resp = await asyncio.wait_for(handle_task, timeout=2.0)
+
+            self.assertTrue(resp.success)
+            assert resp.events is not None
+            self.assertSequenceEqual(
+                resp.events, ({"seq": 1, "event": "stopped"},)
+            )
 
     async def test_event_filtering(self) -> None:
         daemon = Daemon(port=None)

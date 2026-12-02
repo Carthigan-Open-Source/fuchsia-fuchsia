@@ -32,9 +32,12 @@ async def handle(daemon: Daemon, req: WaitForEventRequest) -> Response[Any]:
 
     async with daemon.new_event_condition:
         try:
-            # Wait until there is an event with seq > last_seen_seq.
-            # We check the last event's sequence number.
-            while daemon.latest_seq <= req.last_seen_seq:
+            # Wait until there is an event with seq > last_seen_seq or
+            # daemon shutdown starts.
+            while (
+                daemon.latest_seq <= req.last_seen_seq
+                and not daemon.stop_event.is_set()
+            ):
                 if timeout is not None:
                     await asyncio.wait_for(
                         daemon.new_event_condition.wait(),
@@ -46,6 +49,12 @@ async def handle(daemon: Daemon, req: WaitForEventRequest) -> Response[Any]:
             return Response(
                 success=False, message="Timed out waiting for event"
             )
+
+        if (
+            daemon.stop_event.is_set()
+            and daemon.latest_seq <= req.last_seen_seq
+        ):
+            return Response(success=False, message="Daemon is shutting down")
 
     events = []
     for seq in range(req.last_seen_seq + 1, daemon.latest_seq + 1):

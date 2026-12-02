@@ -6,7 +6,10 @@ import asyncio
 import contextlib
 import json
 import os
+import pathlib
+import shutil
 import signal
+import tempfile
 import types
 import unittest
 from collections.abc import Iterator, Mapping, Sequence
@@ -1581,17 +1584,22 @@ class TestDaemonCore(DaemonTestCase):
         self,
     ) -> None:
         events: list[str] = []
-        mock_uds_path, mock_server, _ = self._setup_run_server_mocks()
-        mock_uds_path.exists.side_effect = (False, True)
+        (
+            mock_uds_path,
+            mock_server,
+            server_started,
+        ) = self._setup_run_server_mocks()
 
         daemon = Daemon(port=15678)
 
         def record_unlink(*, missing_ok: bool = False) -> None:
             self.assertTrue(missing_ok)
             self.assertFalse(daemon.shutdown_complete_event.is_set())
-            events.append("unlink")
+            if server_started.is_set():
+                events.append("unlink")
 
         mock_uds_path.unlink.side_effect = record_unlink
+        mock_server.close.side_effect = lambda: events.append("close")
 
         async def record_wait_closed() -> None:
             self.assertTrue(daemon.shutdown_complete_event.is_set())
@@ -1612,12 +1620,12 @@ class TestDaemonCore(DaemonTestCase):
             side_effect=record_shutdown_complete,
         ):
             run_task = asyncio.create_task(daemon.run())
-            await asyncio.sleep(0)
+            await asyncio.wait_for(server_started.wait(), timeout=1.0)
             daemon.stop_event.set()
             self.assertEqual(await asyncio.wait_for(run_task, timeout=1.0), 0)
 
         self.assertSequenceEqual(
-            events, ("unlink", "shutdown_complete", "wait_closed")
+            events, ("unlink", "close", "shutdown_complete", "wait_closed")
         )
 
     async def test_run_registers_signal_handlers_before_notifying_ready_fd(
@@ -1777,7 +1785,6 @@ class TestDaemonCore(DaemonTestCase):
             mock_server,
             server_started,
         ) = self._setup_run_server_mocks()
-        mock_uds_path.exists.side_effect = (False, True)
         daemon = Daemon(port=15678)
 
         with mock.patch.object(
@@ -1794,9 +1801,236 @@ class TestDaemonCore(DaemonTestCase):
         self.assertEqual(exit_code, 0)
         self.assertIn("final cleanup failed", "\n".join(logs.output))
         mock_server.close.assert_called_once_with()
-        mock_uds_path.unlink.assert_called_once_with(missing_ok=True)
+        mock_uds_path.unlink.assert_has_calls(
+            (mock.call(missing_ok=True), mock.call(missing_ok=True))
+        )
+        self.assertEqual(mock_uds_path.unlink.call_count, 2)
         self.assertTrue(daemon.shutdown_complete_event.is_set())
         mock_server.wait_closed.assert_awaited_once_with()
+
+    async def test_run_finally_cleans_up_and_removes_signals_on_cancel(
+        self,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        _, mock_server, server_started = self._setup_run_server_mocks()
+        daemon = Daemon(port=15678)
+        teardown_entered = asyncio.Event()
+        allow_teardown = asyncio.Event()
+
+        async def slow_cleanup() -> None:
+            teardown_entered.set()
+            await allow_teardown.wait()
+
+        with (
+            mock.patch.object(
+                daemon,
+                "cleanup_session_resources",
+                autospec=True,
+                side_effect=slow_cleanup,
+            ) as mock_cleanup,
+            mock.patch.object(
+                loop,
+                "remove_signal_handler",
+                autospec=True,
+                wraps=loop.remove_signal_handler,
+            ) as mock_remove_signal,
+        ):
+            run_task = asyncio.create_task(daemon.run())
+            await asyncio.wait_for(server_started.wait(), timeout=1.0)
+            run_task.cancel()
+            await asyncio.wait_for(teardown_entered.wait(), timeout=1.0)
+            # Second cancel mid-teardown is deferred until cleanup finishes.
+            run_task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(run_task.done())
+            mock_remove_signal.assert_not_called()
+
+            allow_teardown.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(run_task, timeout=1.0)
+
+        mock_cleanup.assert_awaited_once_with()
+        mock_server.close.assert_called_once_with()
+        self.assertTrue(daemon.shutdown_complete_event.is_set())
+        mock_remove_signal.assert_has_calls(
+            (
+                mock.call(signal.SIGINT),
+                mock.call(signal.SIGTERM),
+                mock.call(signal.SIGUSR1),
+            )
+        )
+
+    async def test_run_finally_cleans_up_and_removes_signals_on_error(
+        self,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        _, mock_server, _ = self._setup_run_server_mocks()
+        daemon = Daemon(port=15678)
+
+        with (
+            mock.patch.object(
+                daemon.stop_event,
+                "wait",
+                autospec=True,
+                side_effect=RuntimeError("wait failed"),
+            ),
+            mock.patch.object(
+                loop,
+                "remove_signal_handler",
+                autospec=True,
+                wraps=loop.remove_signal_handler,
+            ) as mock_remove_signal,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "wait failed"):
+                await asyncio.wait_for(daemon.run(), timeout=1.0)
+
+        mock_server.close.assert_called_once_with()
+        self.assertTrue(daemon.shutdown_complete_event.is_set())
+        mock_remove_signal.assert_has_calls(
+            (
+                mock.call(signal.SIGINT),
+                mock.call(signal.SIGTERM),
+                mock.call(signal.SIGUSR1),
+            )
+        )
+
+    async def test_run_cancels_stalled_idle_uds_readers_during_teardown(
+        self,
+    ) -> None:
+        tmp_dir = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        sock_path = pathlib.Path(tmp_dir) / "daemon.sock"
+        daemon = Daemon(port=15678)
+        ready_event = asyncio.Event()
+        reader_registered = asyncio.Event()
+        original_handle_uds_client = daemon.handle_uds_client
+
+        async def track_idle_reader(
+            client_reader: asyncio.StreamReader,
+            client_writer: asyncio.StreamWriter,
+        ) -> None:
+            original_readline = client_reader.readline
+
+            async def notify_before_readline() -> bytes:
+                reader_registered.set()
+                return await original_readline()
+
+            with mock.patch.object(
+                client_reader,
+                "readline",
+                autospec=True,
+                side_effect=notify_before_readline,
+            ):
+                await original_handle_uds_client(client_reader, client_writer)
+
+        with (
+            mock.patch.object(daemon_mod, "UDS_PATH", sock_path),
+            mock.patch.object(
+                daemon,
+                "_notify_ready_fd",
+                autospec=True,
+                side_effect=ready_event.set,
+            ),
+            mock.patch.object(
+                daemon,
+                "handle_uds_client",
+                autospec=True,
+                side_effect=track_idle_reader,
+            ),
+        ):
+            run_task = asyncio.create_task(daemon.run())
+            try:
+                await asyncio.wait_for(ready_event.wait(), timeout=2.0)
+                reader, writer = await asyncio.open_unix_connection(
+                    str(sock_path)
+                )
+                try:
+                    await asyncio.wait_for(
+                        reader_registered.wait(), timeout=2.0
+                    )
+                    self.assertEqual(len(daemon.idle_readers), 1)
+
+                    daemon.stop_event.set()
+                    exit_code = await asyncio.wait_for(run_task, timeout=2.0)
+                    self.assertEqual(exit_code, 0)
+                    self.assertFalse(daemon.idle_readers)
+                    self.assertFalse(sock_path.exists())
+                    self.assertEqual(
+                        await asyncio.wait_for(reader.read(), timeout=1.0),
+                        b"",
+                    )
+                finally:
+                    writer.close()
+                    with contextlib.suppress(ConnectionError):
+                        await writer.wait_closed()
+            finally:
+                if not run_task.done():
+                    daemon.stop_event.set()
+                    await asyncio.wait_for(run_task, timeout=2.0)
+
+    async def test_shutdown_teardown_aborts_clients_on_wait_closed_timeout(
+        self,
+    ) -> None:
+        with self.subTest(case="server_with_abort_clients"):
+            daemon = Daemon(port=15678)
+            mock_server = mock.create_autospec(
+                asyncio.Server, instance=True, spec_set=True
+            )
+            hang_event = asyncio.Event()
+            self.addCleanup(hang_event.set)
+            wait_calls = 0
+
+            async def wait_closed_effect() -> None:
+                nonlocal wait_calls
+                wait_calls += 1
+                if wait_calls == 1:
+                    await hang_event.wait()
+
+            mock_server.wait_closed.side_effect = wait_closed_effect
+
+            with (
+                mock.patch.object(daemon_mod, "UDS_PATH", autospec=True),
+                mock.patch.object(
+                    daemon_mod, "_SERVER_WAIT_CLOSED_TIMEOUT_SECS", 0.01
+                ),
+            ):
+                await asyncio.wait_for(
+                    daemon._shutdown_teardown(mock_server), timeout=1.0
+                )
+
+            mock_server.close.assert_called_once_with()
+            self.assertTrue(daemon.shutdown_complete_event.is_set())
+            mock_server.abort_clients.assert_called_once_with()
+
+        with self.subTest(case="server_without_abort_clients"):
+            daemon = Daemon(port=15678)
+            hang_event = asyncio.Event()
+            self.addCleanup(hang_event.set)
+
+            class _FakeServerWithoutAbort:
+                def __init__(self) -> None:
+                    self.closed = False
+
+                def close(self) -> None:
+                    self.closed = True
+
+                async def wait_closed(self) -> None:
+                    await hang_event.wait()
+
+            fake_server = _FakeServerWithoutAbort()
+            teardown_server: Any = fake_server
+            with (
+                mock.patch.object(daemon_mod, "UDS_PATH", autospec=True),
+                mock.patch.object(
+                    daemon_mod, "_SERVER_WAIT_CLOSED_TIMEOUT_SECS", 0.01
+                ),
+            ):
+                await asyncio.wait_for(
+                    daemon._shutdown_teardown(teardown_server), timeout=1.0
+                )
+
+            self.assertTrue(fake_server.closed)
+            self.assertTrue(daemon.shutdown_complete_event.is_set())
 
 
 @contextlib.contextmanager
