@@ -199,6 +199,9 @@ def _compiled_rust_doc_test_impl(ctx, toolchain, crate_info):
     wrapper_args.add("--")
     wrapper_args.add(action.executable)
 
+    rustdoc_exec_group = "rustdoc" if "rustdoc" in ctx.exec_groups else None
+    rustdoc_toolchain = None if rustdoc_exec_group else Label("//rust:toolchain_type")
+
     ctx.actions.run(
         mnemonic = "RustdocTestCompile",
         progress_message = "RustdocTestCompile {}".format(ctx.attr.crate.label),
@@ -208,7 +211,8 @@ def _compiled_rust_doc_test_impl(ctx, toolchain, crate_info):
         env = action.env,
         arguments = [wrapper_args] + action.arguments,
         tools = action.tools + [action.executable],
-        toolchain = Label("//rust:toolchain_type"),
+        exec_group = rustdoc_exec_group,
+        toolchain = rustdoc_toolchain,
         execution_requirements = {"supports-path-mapping": ""} if action.supports_path_mapping else None,
     )
 
@@ -405,6 +409,14 @@ rust_doc_test = rule(
     },
     test = True,
     fragments = ["cpp"],
+    exec_groups = {
+        "rustdoc": exec_group(
+            toolchains = [
+                str(Label("//rust:toolchain_type")),
+                config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+            ],
+        ),
+    },
     toolchains = [
         str(Label("//rust:toolchain_type")),
         config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),

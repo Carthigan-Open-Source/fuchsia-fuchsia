@@ -327,6 +327,9 @@ def _rust_doc_impl(ctx):
         rustdoc_flags = rustdoc_flags,
     )
 
+    rustdoc_exec_group = "rustdoc" if "rustdoc" in ctx.exec_groups else None
+    rustdoc_toolchain = None if rustdoc_exec_group else Label("//rust:toolchain_type")
+
     ctx.actions.run(
         mnemonic = "Rustdoc",
         progress_message = "Generating Rustdoc for {}".format(crate.label),
@@ -336,7 +339,8 @@ def _rust_doc_impl(ctx):
         env = action.env,
         arguments = action.arguments,
         tools = action.tools,
-        toolchain = Label("//rust:toolchain_type"),
+        exec_group = rustdoc_exec_group,
+        toolchain = rustdoc_toolchain,
     )
 
     # This rule does nothing without a single-file output, though the directory should've sufficed.
@@ -464,6 +468,14 @@ rust_doc = rule(
     fragments = ["cpp"],
     outputs = {
         "rust_doc_zip": "%{name}.zip",
+    },
+    exec_groups = {
+        "rustdoc": exec_group(
+            toolchains = [
+                str(Label("//rust:toolchain_type")),
+                config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+            ],
+        ),
     },
     toolchains = [
         str(Label("//rust:toolchain_type")),

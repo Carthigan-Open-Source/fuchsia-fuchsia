@@ -35,8 +35,12 @@ def with_fuchsia_rust_link_exec_properties(exec_properties):
 
     Must only be used for targets that are linked, i.e. executables, tests,
     dylibs, and proc-macros. Unlike @rules_cc, which assigns CppLink actions
-    to a separate "cpp_link" exec_group, @rules_rust runs compilation and LTO
-    linking in a single Rustc action in the default execution group. See
+    to a separate "cpp_link" exec_group, @rules_rust (as patched in
+    //build/bazel/vendor_patches/rules_rust-0.74.0) runs compilation and LTO
+    linking in a single Rustc action in the shared "rustc" execution group
+    rather than a separate "rust_link" group. :linux_x64 already routes the
+    "rustc" group to large workers; this keeps LTO link actions on large
+    workers even if that global routing is narrowed. See
     //build/config/lto/README.md for details.
     """
     lto_exec_properties = select({

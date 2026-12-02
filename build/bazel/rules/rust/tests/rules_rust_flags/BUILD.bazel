@@ -121,6 +121,31 @@ toolchain(
     toolchain_type = "@rules_rust//rust:toolchain_type",
 )
 
+# Nightly variant of :mock_rust_toolchain_impl, used to exercise compiled
+# doctests (`RustdocTestCompile`), which @rules_rust only creates on nightly
+# toolchains with `@rules_rust//rust/settings:experimental_compile_rustdoc_tests`.
+rust_toolchain(
+    name = "mock_rust_nightly_toolchain_impl",
+    binary_ext = "",
+    channel = "nightly",
+    clippy_driver = ":mock_clippy_bin",
+    default_edition = "2024",
+    dylib_ext = ".so",
+    exec_triple = "x86_64-unknown-linux-gnu",
+    rust_doc = ":mock_rustdoc_bin",
+    rust_std = ":mock_rust_std",
+    rustc = ":mock_rustc_bin",
+    staticlib_ext = ".a",
+    stdlib_linkflags = [],
+    target_triple = "x86_64-unknown-linux-gnu",
+)
+
+toolchain(
+    name = "mock_rust_nightly_toolchain",
+    toolchain = ":mock_rust_nightly_toolchain_impl",
+    toolchain_type = "@rules_rust//rust:toolchain_type",
+)
+
 # End-to-end Clippy execution test: target response files and rustc_flags must
 # override both `lint_config` and fallback `-Dwarnings`.
 rust_lint_config(

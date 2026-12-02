@@ -195,11 +195,34 @@ platform(
 # `:linux_x64` executes link actions for both Fuchsia and host targets,
 # enable the large worker pool when either `fuchsia_has_lto` or `host_has_lto`
 # is true.
-_linux_x64_exec_properties = build_config.rbe_remote_exec_properties | (
+# @rules_rust (patched via //build/bazel/vendor_patches/rules_rust-0.74.0/0008-*)
+# assigns Rust compiler actions to explicit execution groups ("rustc",
+# "rust_clippy", and "rustdoc"), mirroring @rules_cc's "cpp_link" group.
+# Route Rustc, RustcMetadata, and Rustdoc actions to the large RBE worker pool
+# (matching GN's use of large workers for 16-CGU and ThinLTO Rust
+# compilations).
+#
+# "rust_clippy" is intentionally omitted: Clippy only emits metadata (no
+# codegen, LTO, or linking), so it stays on the default RBE worker pool,
+# matching GN (where clippy_wrapper.py strips --remote-worker-pool=large).
+_RUST_EXEC_GROUPS = [
+    "rustc",
+    "rustdoc",
+]
+
+_linux_x64_exec_properties = (
+    build_config.rbe_remote_exec_properties |
     {
-        "cpp_link." + k: v
+        group + "." + k: v
+        for group in _RUST_EXEC_GROUPS
         for k, v in build_config.rbe_large_exec_properties.items()
-    } if (fuchsia_has_lto or host_has_lto) else {}
+    } |
+    (
+        {
+            "cpp_link." + k: v
+            for k, v in build_config.rbe_large_exec_properties.items()
+        } if (fuchsia_has_lto or host_has_lto) else {}
+    )
 )
 
 platform(

@@ -1147,6 +1147,17 @@ _RUST_TEST_ATTRS = {
     ),
 } | _COVERAGE_ATTRS | _EXPERIMENTAL_USE_CC_COMMON_LINK_ATTRS
 
+_RUSTC_TOOLCHAINS = [
+    str(Label("//rust:toolchain_type")),
+    config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+]
+
+_RUSTC_EXEC_GROUPS = {
+    "rustc": exec_group(
+        toolchains = _RUSTC_TOOLCHAINS,
+    ),
+}
+
 rust_library = rule(
     implementation = _rust_library_impl,
     provides = COMMON_PROVIDERS,
@@ -1160,11 +1171,9 @@ rust_library = rule(
             """),
         ),
     },
+    exec_groups = _RUSTC_EXEC_GROUPS,
     fragments = ["cpp"],
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = _RUSTC_TOOLCHAINS,
     doc = dedent("""\
         Builds a Rust library crate.
 
@@ -1254,11 +1263,9 @@ rust_dylib_library = rule(
             """),
         ),
     },
+    exec_groups = _RUSTC_EXEC_GROUPS,
     fragments = ["cpp"],
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = _RUSTC_TOOLCHAINS,
     doc = dedent("""\
         Builds a shared library using the unstable Rust ABI.
 
@@ -1316,12 +1323,10 @@ _rust_static_library_transition = transition(
 rust_static_library = rule(
     implementation = _rust_static_library_impl,
     attrs = _COMMON_ATTRS | _PLATFORM_ATTRS,
+    exec_groups = _RUSTC_EXEC_GROUPS,
     fragments = ["cpp"],
     cfg = _rust_static_library_transition,
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = _RUSTC_TOOLCHAINS,
     provides = [
         CcInfo,
         rust_common.test_crate_info,
@@ -1357,12 +1362,10 @@ _rust_shared_library_transition = transition(
 rust_cdylib_library = rule(
     implementation = _rust_cdylib_library_impl,
     attrs = _COMMON_ATTRS | _PLATFORM_ATTRS | _EXPERIMENTAL_USE_CC_COMMON_LINK_ATTRS,
+    exec_groups = _RUSTC_EXEC_GROUPS,
     fragments = ["cpp"],
     cfg = _rust_shared_library_transition,
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = _RUSTC_TOOLCHAINS,
     provides = [
         CcInfo,
         rust_common.test_crate_info,
@@ -1384,11 +1387,9 @@ rust_proc_macro = rule(
     implementation = _rust_proc_macro_impl,
     provides = COMMON_PROVIDERS,
     attrs = {name: value for name, value in _COMMON_ATTRS.items() if name != "link_deps"},
+    exec_groups = _RUSTC_EXEC_GROUPS,
     fragments = ["cpp"],
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = _RUSTC_TOOLCHAINS,
     doc = dedent("""\
         Builds a Rust proc-macro crate.
     """),
@@ -1459,13 +1460,11 @@ rust_binary = rule(
     implementation = _rust_binary_impl,
     provides = COMMON_PROVIDERS,
     attrs = _COMMON_ATTRS | _RUST_BINARY_ATTRS | _PLATFORM_ATTRS,
+    exec_groups = _RUSTC_EXEC_GROUPS,
     executable = True,
     fragments = ["cpp"],
     cfg = _rust_binary_transition,
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = _RUSTC_TOOLCHAINS,
     doc = dedent("""\
         Builds a Rust binary crate.
 
@@ -1603,12 +1602,10 @@ rust_binary_without_process_wrapper = rule(
     doc = "A variant of `rust_binary` that uses a minimal process wrapper for `Rustc` actions.",
     provides = COMMON_PROVIDERS + [_RustBuiltWithoutProcessWrapperInfo],
     attrs = _common_attrs_for_binary_without_process_wrapper(_COMMON_ATTRS | _RUST_BINARY_ATTRS),
+    exec_groups = _RUSTC_EXEC_GROUPS,
     executable = True,
     fragments = ["cpp"],
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = _RUSTC_TOOLCHAINS,
 )
 
 def _rust_library_without_process_wrapper_impl(ctx):
@@ -1620,11 +1617,9 @@ rust_library_without_process_wrapper = rule(
     doc = "A variant of `rust_library` that uses a minimal process wrapper for `Rustc` actions.",
     provides = COMMON_PROVIDERS + [_RustBuiltWithoutProcessWrapperInfo],
     attrs = dict(_common_attrs_for_binary_without_process_wrapper(_COMMON_ATTRS).items()),
+    exec_groups = _RUSTC_EXEC_GROUPS,
     fragments = ["cpp"],
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = _RUSTC_TOOLCHAINS,
 )
 
 def _rust_static_library_without_process_wrapper_impl(ctx):
@@ -1635,11 +1630,9 @@ rust_static_library_without_process_wrapper = rule(
     implementation = _rust_static_library_without_process_wrapper_impl,
     doc = "A variant of `rust_static_library` that uses a minimal process wrapper for `Rustc` actions.",
     attrs = dict(_common_attrs_for_binary_without_process_wrapper(_COMMON_ATTRS).items()),
+    exec_groups = _RUSTC_EXEC_GROUPS,
     fragments = ["cpp"],
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = _RUSTC_TOOLCHAINS,
     provides = [
         CcInfo,
         rust_common.test_crate_info,
@@ -1678,13 +1671,11 @@ rust_test_without_process_wrapper_test = rule(
     doc = "Unlike other `*_without_process_wrapper` rules, this rule does use the process wrapper but requires it's dependencies were not built with one.",
     provides = COMMON_PROVIDERS,
     attrs = _test_attrs_for_binary_without_process_wrapper(_COMMON_ATTRS | _RUST_TEST_ATTRS),
+    exec_groups = _RUSTC_EXEC_GROUPS,
     executable = True,
     fragments = ["cpp"],
     test = True,
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = _RUSTC_TOOLCHAINS,
 )
 
 def _rust_test_transition_impl(settings, attr):
@@ -1706,14 +1697,12 @@ rust_test = rule(
     implementation = _rust_test_impl,
     provides = COMMON_PROVIDERS,
     attrs = _COMMON_ATTRS | _RUST_TEST_ATTRS | _PLATFORM_ATTRS,
+    exec_groups = _RUSTC_EXEC_GROUPS,
     executable = True,
     fragments = ["cpp"],
     cfg = _rust_test_transition,
     test = True,
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = _RUSTC_TOOLCHAINS,
     doc = dedent("""\
         Builds a Rust test crate.
 

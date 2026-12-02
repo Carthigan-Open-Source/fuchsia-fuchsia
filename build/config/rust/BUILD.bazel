@@ -85,8 +85,9 @@ build_flags(
     # https://doc.rust-lang.org/rustc/codegen-options/index.html#lto
     #
     # NOTE: Assumes rust_incremental == "" in Bazel (see :incremental).
-    # TODO: The GN config also adds //build/config/rbe:big_rbe_machine, which
-    # is not supported in Bazel yet.
+    # Large RBE worker pool routing (GN's //build/config/rbe:big_rbe_machine) is
+    # configured via the "rustc" and "rustdoc" execution groups on
+    # //build/bazel/platforms:linux_x64 rather than compiler flags.
     rustflags = ["-Ccodegen-units=16"],
     visibility = ["//visibility:public"],
 )

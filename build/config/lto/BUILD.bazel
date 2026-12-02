@@ -288,11 +288,12 @@ compiler_build_flags(
         ":lto-rust-linker-plugin",
         ":lto-workarounds",
 
-        # Large RBE worker pool routing: In Bazel, linked Rust targets
-        # (rustc_binary, rustc_test, rustc_dylib) set target exec_properties
-        # via with_fuchsia_rust_link_exec_properties() in
-        # //build/bazel/rules/rust/common.bzl when :rust_lto_enabled matches.
-        # See //build/config/lto/README.md.
+        # Large RBE worker pool routing: In Bazel, Rust compiler actions are
+        # routed to the large worker pool via the "rustc" and "rustdoc"
+        # execution groups on //build/bazel/platforms:linux_x64 (and
+        # linked Rust wrapper macros also apply RBE_USE_LARGE_WORKER via
+        # with_fuchsia_rust_link_exec_properties() when :rust_lto_enabled
+        # matches). See //build/config/lto/README.md.
         # Intentionally commented out:
         # "//build/config/rbe:big_rbe_machine",
     ],

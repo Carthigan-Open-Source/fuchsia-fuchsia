@@ -230,6 +230,9 @@ def rust_clippy_action(ctx, clippy_executable, process_wrapper, crate_info, conf
     env["CLIPPY_CONF_DIR"] = "${{pwd}}/{}".format(config.dirname)
     compile_inputs = depset([config], transitive = [compile_inputs])
 
+    clippy_exec_group = "rust_clippy" if "rust_clippy" in ctx.exec_groups else None
+    clippy_toolchain = None if clippy_exec_group else "@rules_rust//rust:toolchain_type"
+
     ctx.actions.run(
         executable = process_wrapper,
         inputs = compile_inputs,
@@ -239,7 +242,8 @@ def rust_clippy_action(ctx, clippy_executable, process_wrapper, crate_info, conf
         arguments = args.all,
         mnemonic = "Clippy",
         progress_message = "Clippy %{label}",
-        toolchain = "@rules_rust//rust:toolchain_type",
+        exec_group = clippy_exec_group,
+        toolchain = clippy_toolchain,
         execution_requirements = {"supports-path-mapping": ""} if args.supports_path_mapping else None,
     )
 
@@ -366,6 +370,14 @@ rust_clippy_aspect = aspect(
         [rust_common.crate_info],
         [rust_common.test_crate_info],
     ],
+    exec_groups = {
+        "rust_clippy": exec_group(
+            toolchains = [
+                str(Label("//rust:toolchain_type")),
+                config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+            ],
+        ),
+    },
     toolchains = [
         str(Label("//rust:toolchain_type")),
         config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),

@@ -5,7 +5,7 @@
 """Analysis tests for patched `@rules_rust` compiler, clippy, and test flag behavior."""
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
-load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_library", "rust_lint_config", "rust_proc_macro", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_doc", "rust_doc_test", "rust_library", "rust_lint_config", "rust_proc_macro", "rust_test")
 load("@rules_rust//rust:rust_common.bzl", "rust_common")
 
 visibility("private")
@@ -320,6 +320,49 @@ _clippy_flag_order_test = analysistest.make(
     },
 )
 
+def _exec_groups_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+    mnemonics = [a.mnemonic for a in target.actions]
+    for expected in ctx.attr.expected_mnemonics:
+        asserts.true(
+            env,
+            expected in mnemonics,
+            "Expected action mnemonic '{}' in {}.".format(expected, mnemonics),
+        )
+    if env.failures:
+        fail("\n".join(env.failures))
+    return analysistest.end(env)
+
+_exec_groups_test = analysistest.make(
+    _exec_groups_test_impl,
+    # Enable pipelined compilation so `rlib` targets also create the
+    # `RustcMetadata` action, which uses the "rustc" execution group.
+    config_settings = _MOCK_TOOLCHAIN_CONFIG_SETTINGS | {
+        str(Label("@rules_rust//rust/settings:pipelined_compilation")): True,
+    },
+    extra_target_under_test_aspects = [rust_clippy_aspect],
+    attrs = {
+        "expected_mnemonics": attr.string_list(mandatory = True),
+    },
+)
+
+# `rust_doc_test` only creates the `RustdocTestCompile` action (which uses the
+# "rustdoc" execution group) on nightly toolchains with compiled doctests
+# enabled.
+_compiled_doctest_exec_groups_test = analysistest.make(
+    _exec_groups_test_impl,
+    config_settings = {
+        "//command_line_option:extra_toolchains": [
+            str(Label("//build/bazel/rules/rust/tests/rules_rust_flags:mock_rust_nightly_toolchain")),
+        ],
+        str(Label("@rules_rust//rust/settings:experimental_compile_rustdoc_tests")): True,
+    },
+    attrs = {
+        "expected_mnemonics": attr.string_list(mandatory = True),
+    },
+)
+
 def rules_rust_flags_analysis_test_suite(name, *, visibility = None):
     """Defines fixtures and analysis tests for `@rules_rust` flag ordering and opt-out.
 
@@ -589,6 +632,58 @@ def rules_rust_flags_analysis_test_suite(name, *, visibility = None):
         visibility = ["//visibility:private"],
     )
 
+    # Setting exec_group-prefixed exec_properties fails analysis with
+    # InvalidExecGroupException unless the rule declares that execution group.
+    rust_library(
+        name = "exec_groups_lib_fixture",
+        srcs = ["lib_clippy_override.rs"],
+        edition = "2024",
+        exec_properties = {"rustc.test_exec_group_prop": "1"},
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    rust_doc(
+        name = "exec_groups_doc_fixture",
+        crate = ":exec_groups_lib_fixture",
+        exec_properties = {"rustdoc.test_exec_group_prop": "1"},
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    rust_doc_test(
+        name = "exec_groups_doc_test_fixture",
+        crate = ":exec_groups_lib_fixture",
+        exec_properties = {"rustdoc.test_exec_group_prop": "1"},
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    _exec_groups_test(
+        name = "rustc_exec_group_test",
+        expected_mnemonics = [
+            "Clippy",
+            "Rustc",
+            "RustcMetadata",
+        ],
+        target_under_test = ":exec_groups_lib_fixture",
+        visibility = ["//visibility:private"],
+    )
+
+    _exec_groups_test(
+        name = "rustdoc_exec_group_test",
+        expected_mnemonics = ["Rustdoc"],
+        target_under_test = ":exec_groups_doc_fixture",
+        visibility = ["//visibility:private"],
+    )
+
+    _compiled_doctest_exec_groups_test(
+        name = "rustdoc_test_exec_group_test",
+        expected_mnemonics = ["RustdocTestCompile"],
+        target_under_test = ":exec_groups_doc_test_fixture",
+        visibility = ["//visibility:private"],
+    )
+
     native.test_suite(
         name = name,
         tests = [
@@ -596,6 +691,9 @@ def rules_rust_flags_analysis_test_suite(name, *, visibility = None):
             ":clippy_lint_config_precedence_test",
             ":exec_proc_macro_crate_type_flags_test",
             ":external_rules_rust_cap_lints_test",
+            ":rustc_exec_group_test",
+            ":rustdoc_exec_group_test",
+            ":rustdoc_test_exec_group_test",
             ":wrapped_test_preserves_crate_files_by_default_test",
             ":wrapped_test_replace_crate_files_opt_in_test",
         ],

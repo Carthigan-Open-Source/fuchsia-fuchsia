@@ -141,11 +141,24 @@ To route `CppLink` actions to large RBE workers:
    ```python
    load("@fuchsia_build_info//:platforms_flags.bzl", "fuchsia_has_lto", "host_has_lto", "platform_flags_map")
 
-   _linux_x64_exec_properties = build_config.rbe_remote_exec_properties | (
+   _RUST_EXEC_GROUPS = [
+       "rustc",
+       "rustdoc",
+   ]
+
+   _linux_x64_exec_properties = (
+       build_config.rbe_remote_exec_properties |
        {
-           "cpp_link." + k: v
+           group + "." + k: v
+           for group in _RUST_EXEC_GROUPS
            for k, v in build_config.rbe_large_exec_properties.items()
-       } if (fuchsia_has_lto or host_has_lto) else {}
+       } |
+       (
+           {
+               "cpp_link." + k: v
+               for k, v in build_config.rbe_large_exec_properties.items()
+           } if (fuchsia_has_lto or host_has_lto) else {}
+       )
    )
 
    platform(
@@ -159,47 +172,39 @@ To route `CppLink` actions to large RBE workers:
    execution group, routing `CppLink` actions to the large RBE worker pool while keeping
    `CppCompile` and other default-group actions on standard workers.
 
-### Routing Rust Link Actions (`rustc_binary`, `rustc_test`, `rustc_dylib`, `rustc_proc_macro`) to Large RBE Workers in Bazel
+### Routing Rust Actions to Large RBE Workers in Bazel
 
-Unlike `@rules_cc`, `@rules_rust` does not define a separate `rust_link` execution group:
-- `rust_library` targets only compile `.rs` source code into `.rlib` archives without
-  invoking the linker, and therefore do not require large workers.
-- `rust_binary`, `rust_test`, `rust_dylib_library`, and `rust_proc_macro` perform crate
-  compilation and LTO linking together in a single `Rustc` action in the default execution group.
+Upstream `@rules_rust` does not define explicit execution groups, so Fuchsia carries a local
+vendor patch (`//build/bazel/vendor_patches/rules_rust-0.74.0/0008-rules_rust-exec-groups.patch`)
+that mirrors `@rules_cc`'s `"cpp_link"` pattern by defining:
+- `"rustc"` on all `rust_*` compilation rules (used by `Rustc` and `RustcMetadata` actions),
+- `"rust_clippy"` on `rust_clippy_aspect` (used by `Clippy` actions), and
+- `"rustdoc"` on `rust_doc` and `rust_doc_test` (used by `Rustdoc` and `RustdocTestCompile` actions).
 
-To route linked Rust actions to large RBE workers based on the target configuration:
-1. `//build/config/lto/BUILD.bazel` defines a configuration setting group
-   `//build/config/lto:rust_lto_enabled` that matches when either:
-   - `//build/bazel/config/variant_features/lto:true` is active, or
-   - An `optimize` mode that enables LTO/ThinLTO for Rust (`moderate_lto`, `size_lto`,
-     `speed_lto`, `moderate_thinlto`, `size_thinlto`, `speed_thinlto`) is active on a
-     non-instrumented toolchain (excluding `size_thinlto_clang`, which only enables ThinLTO
-     for Clang).
-2. `with_fuchsia_rust_link_exec_properties()` in `//build/bazel/rules/rust/common.bzl`
-   applies `RBE_USE_LARGE_WORKER` (`build_config.rbe_large_exec_properties` from
-   `//build/bazel/rbe:rbe.bzl`) via:
-   ```python
-   select({
-       "//build/config/lto:rust_lto_enabled": RBE_USE_LARGE_WORKER,
-       "//conditions:default": {},
-   })
-   ```
-3. This helper is applied to the target-level `exec_properties` attribute of Fuchsia's
-   in-tree Rust wrapper macros:
-   - `rustc_binary` (`//build/bazel/rules/rust/rustc_binary.bzl`)
-   - `rustc_dylib` (`//build/bazel/rules/rust/rustc_dylib.bzl`)
-   - `rustc_proc_macro` (`//build/bazel/rules/rust/rustc_proc_macro.bzl`)
-   - `rustc_test` (`//build/bazel/rules/rust/rustc_test.bzl`)
-   - Implicit unit test targets created by `generate_unit_tests` (`//build/bazel/rules/rust/generate_unit_tests.bzl`)
+`//build/bazel/platforms:linux_x64` routes the `"rustc"` and `"rustdoc"` execution groups to
+`build_config.rbe_large_exec_properties` unconditionally, covering first-party Fuchsia wrappers,
+raw `@rules_rust` targets, and vendored third-party crates (`//third_party/rust_crates/vendor/**`)
+across both host and Fuchsia builds.
+
+`"rust_clippy"` is intentionally **not** routed to large workers: `Clippy` actions only emit
+metadata (no codegen, LTO, or linking), so they stay on the default RBE worker pool. This
+matches GN, where `//build/rust/clippy_wrapper.py` drops `--remote-*` pseudo-flags such as
+`--remote-worker-pool=large`.
+
+In addition, Fuchsia's in-tree linked Rust wrapper macros (`rustc_binary`, `rustc_test`,
+`rustc_dylib`, `rustc_cdylib`, `rustc_staticlib`, `rustc_proc_macro`, and `generate_unit_tests`)
+still call `with_fuchsia_rust_link_exec_properties()` in `//build/bazel/rules/rust/common.bzl`
+gated on `//build/config/lto:rust_lto_enabled`, which ensures LTO link actions stay on large
+workers even if global `"rustc"` routing on `:linux_x64` is ever narrowed.
 
 ### Limitations and Trade-offs
 
 This design is intentionally kept simple to facilitate review, ensure stability, and
 avoid complex build-graph interactions (such as the `ActionConflictException` that
 arises when registering multiple execution platforms with distinct labels for host
-and Fuchsia targets). However, it introduces important trade-offs:
+and Fuchsia targets). However, it introduces one key trade-off:
 
-1. **Fuchsia / Host Coupling for C++ `CppLink` Actions**:
+1. **Fuchsia / Host Coupling on the Execution Platform**:
    Bazel reads `exec_properties` from the **execution platform**
    (`--host_platform=//build/bazel/platforms:host`, resolving to
    `//build/bazel/platforms:linux_x64`), rather than the **target platform**
@@ -208,17 +213,9 @@ and Fuchsia targets). However, it introduces important trade-offs:
    cannot be used dynamically within `platform(exec_properties = ...)`.
 
    Because `:linux_x64` executes actions for both Fuchsia targets and host tools,
-   if **any** of the Fuchsia or Host build configurations enables LTO
-   (`fuchsia_has_lto or host_has_lto`), **all** C++ `CppLink` actions across both
-   Fuchsia and Host builds are sent to the large RBE worker pool.
-
-2. **In-Tree Wrapper Macro Scope for Rust Link Actions**:
-   Because `@rules_rust` does not define a separate `rust_link` execution group, Rust
-   link routing cannot be configured globally on the execution platform. Instead, it
-   is applied per-target via `with_fuchsia_rust_link_exec_properties()` within Fuchsia's
-   in-tree wrapper macros (`rustc_binary`, `rustc_test`, `rustc_dylib`, `rustc_proc_macro`,
-   and generated unit tests). Linked Rust targets that directly invoke `@rules_rust`
-   definitions without going through these macros will not receive large worker routing.
+   execution-group routing on `:linux_x64` applies uniformly across both Fuchsia and
+   host builds (for `cpp_link` whenever `fuchsia_has_lto or host_has_lto` is true, and
+   unconditionally for `rustc` and `rustdoc`).
 
 ---
 

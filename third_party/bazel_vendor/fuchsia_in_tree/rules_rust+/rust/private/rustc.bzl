@@ -2030,6 +2030,9 @@ def rustc_compile_action(
     if use_split_debuginfo:
         action_outputs.append(dwo_outputs)  # buildifier: disable=uninitialized
 
+    rustc_exec_group = "rustc" if "rustc" in ctx.exec_groups else None
+    rustc_toolchain = None if rustc_exec_group else "@rules_rust//rust:toolchain_type"
+
     if ctx.executable._process_wrapper:
         # Run as normal
         ctx.actions.run(
@@ -2046,7 +2049,8 @@ def rustc_compile_action(
                 len(srcs),
                 "" if len(srcs) == 1 else "s",
             ),
-            toolchain = "@rules_rust//rust:toolchain_type",
+            exec_group = rustc_exec_group,
+            toolchain = rustc_toolchain,
             resource_set = get_rustc_resource_set(toolchain),
             execution_requirements = {"supports-path-mapping": ""} if args.supports_path_mapping else None,
         )
@@ -2065,7 +2069,8 @@ def rustc_compile_action(
                     len(srcs),
                     "" if len(srcs) == 1 else "s",
                 ),
-                toolchain = "@rules_rust//rust:toolchain_type",
+                exec_group = rustc_exec_group,
+                toolchain = rustc_toolchain,
                 execution_requirements = {"supports-path-mapping": ""} if args_metadata.supports_path_mapping else None,
             )
     elif hasattr(ctx.executable, "_bootstrap_process_wrapper"):
@@ -2086,7 +2091,8 @@ def rustc_compile_action(
                 len(srcs),
                 "" if len(srcs) == 1 else "s",
             ),
-            toolchain = "@rules_rust//rust:toolchain_type",
+            exec_group = rustc_exec_group,
+            toolchain = rustc_toolchain,
             resource_set = get_rustc_resource_set(toolchain),
             execution_requirements = {"supports-path-mapping": ""} if args.supports_path_mapping else None,
         )
