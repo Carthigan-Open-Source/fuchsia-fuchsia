@@ -7,11 +7,11 @@
 #include <fidl/fuchsia.hardware.serial/cpp/wire.h>
 #include <lib/ddk/binding.h>
 #include <lib/ddk/debug.h>
+#include <lib/ddk/platform-defs.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/zbi-format/zbi.h>
 #include <unistd.h>
 
-#include <bind/fuchsia/broadcom/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <sdk/lib/driver/component/cpp/composite_node_spec.h>
 #include <sdk/lib/driver/component/cpp/node_add_args.h>
@@ -38,8 +38,8 @@ static const std::vector<fpbus::Irq> bt_uart_irqs{
 
 static const fuchsia_hardware_serial::wire::SerialPortInfo bt_uart_serial_info = {
     .serial_class = fuchsia_hardware_serial::Class::kBluetoothHci,
-    .serial_vid = bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_VID_BROADCOM,
-    .serial_pid = bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_PID_BCM43458,
+    .serial_vid = PDEV_VID_BROADCOM,
+    .serial_pid = PDEV_PID_BCM43458,
 };
 
 static const std::vector<fpbus::BootMetadata> bt_uart_boot_metadata{

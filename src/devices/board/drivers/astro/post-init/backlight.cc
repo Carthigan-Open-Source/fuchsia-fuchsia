@@ -12,7 +12,6 @@
 #include <zircon/compiler.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/ti/platform/cpp/bind.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
 
 #include "src/devices/board/drivers/astro/post-init/post-init.h"

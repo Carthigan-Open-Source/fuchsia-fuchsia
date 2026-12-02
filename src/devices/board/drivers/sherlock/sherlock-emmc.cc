@@ -14,7 +14,6 @@
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/zx/handle.h>
 
-#include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>
 #include <soc/aml-common/aml-sdmmc.h>

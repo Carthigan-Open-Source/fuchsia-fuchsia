@@ -14,7 +14,6 @@
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/zbi-format/zbi.h>
 
-#include <bind/fuchsia/broadcom/platform/cpp/bind.h>
 #include <bind/fuchsia/broadcom/platform/sdio/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/sdio/cpp/bind.h>

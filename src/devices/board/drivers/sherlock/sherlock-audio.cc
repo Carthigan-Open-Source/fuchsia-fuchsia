@@ -12,7 +12,6 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <string.h>
 
-#include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/ti/platform/cpp/bind.h>
 #include <soc/aml-common/aml-audio.h>

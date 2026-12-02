@@ -14,7 +14,6 @@
 #include <limits.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/google/platform/cpp/bind.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
 
 #include "astro.h"

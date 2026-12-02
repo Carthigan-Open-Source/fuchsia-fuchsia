@@ -11,7 +11,6 @@
 #include <lib/ot-radio/ot-radio.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/google/platform/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>
 
 #include "nelson-gpios.h"

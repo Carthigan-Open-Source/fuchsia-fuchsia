@@ -15,10 +15,8 @@ config("factory") {
 template("sherlock_driver") {
   _name = target_name
 
-  # sherlock and sherlock-factory share the same bind rules
-  # (meta/sherlock.bind), which are compiled once by ":sherlock-bind".
-  # Only emit and verify the bind golden on the non-factory target to avoid
-  # racing writes under update_goldens = true.
+  # sherlock and sherlock-factory share the same bind rules compiled once by
+  # ":sherlock-bind" from ":sherlock-dml".
   fuchsia_driver_dml("${_name}-dml") {
     dml = "meta/${_name}.dml"
     driver_name = _name
@@ -102,14 +100,10 @@ template("sherlock_driver") {
       "//src/connectivity/openthread/lib/ot-radio",
       "//src/devices/bind/fuchsia:fuchsia_cpp",
       "//src/devices/bind/fuchsia.amlogic.platform:fuchsia.amlogic.platform_cpp",
-      "//src/devices/bind/fuchsia.ams.platform:fuchsia.ams.platform_cpp",
-      "//src/devices/bind/fuchsia.arm.platform:fuchsia.arm.platform_cpp",
-      "//src/devices/bind/fuchsia.broadcom.platform:fuchsia.broadcom.platform_cpp",
       "//src/devices/bind/fuchsia.broadcom.platform.sdio:fuchsia.broadcom.platform.sdio_cpp",
       "//src/devices/bind/fuchsia.google.platform:fuchsia.google.platform_cpp",
       "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
       "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_cpp",
-      "//src/devices/bind/fuchsia.sony.platform:fuchsia.sony.platform_cpp",
       "//src/devices/bind/fuchsia.ti.platform:fuchsia.ti.platform_cpp",
       "//src/devices/lib/amlogic",
       "//src/devices/lib/broadcom",

@@ -252,26 +252,6 @@ pub static STANDARD_SERVICE_CONFIGS: phf::Map<&'static str, ServiceBindConfig> =
     },
     "fuchsia.hardware.platform.bus.Service" => ServiceBindConfig {
         transport: TransportType::Driver,
-        rules: &[
-            PropertyRule {
-                bind_key: "fuchsia.BIND_PLATFORM_DEV_VID",
-                sources: &[ValueSource::ConstraintKey("vid")],
-                value_type: RuleValueType::Integer,
-                destination: Destination::Both,
-            },
-            PropertyRule {
-                bind_key: "fuchsia.BIND_PLATFORM_DEV_PID",
-                sources: &[ValueSource::ConstraintKey("pid")],
-                value_type: RuleValueType::Integer,
-                destination: Destination::Both,
-            },
-            PropertyRule {
-                bind_key: "fuchsia.BIND_PLATFORM_DEV_DID",
-                sources: &[ValueSource::ConstraintKey("did")],
-                value_type: RuleValueType::Integer,
-                destination: Destination::Both,
-            },
-        ],
         ..DEFAULT_SERVICE_BIND_CONFIG
     },
     "fuchsia.hardware.pci.Service" => ServiceBindConfig {

@@ -52,7 +52,6 @@ cc_driver(
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//sdk/lib/inspect/component/cpp",
         "//sdk/lib/stdcompat",
-        "//src/devices/bind/fuchsia.amlogic.platform:fuchsia.amlogic.platform_cpp",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/lib/amlogic",
         "//src/devices/lib/driver:driver_runtime",

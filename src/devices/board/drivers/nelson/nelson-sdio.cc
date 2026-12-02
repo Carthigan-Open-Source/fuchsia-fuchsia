@@ -14,8 +14,6 @@
 #include <lib/zbi-format/zbi.h>
 #include <lib/zircon-internal/align.h>
 
-#include <bind/fuchsia/amlogic/platform/cpp/bind.h>
-#include <bind/fuchsia/broadcom/platform/cpp/bind.h>
 #include <bind/fuchsia/broadcom/platform/sdio/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>

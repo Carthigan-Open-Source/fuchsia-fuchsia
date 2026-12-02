@@ -14,7 +14,6 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <zircon/compiler.h>
 
-#include <bind/fuchsia/ams/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <soc/aml-t931/t931-pwm.h>
 
