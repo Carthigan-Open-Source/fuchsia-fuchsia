@@ -143,14 +143,6 @@ key mappings and differences you need to know:
 
 - **Approving a Change**: To add a `Code-Review+2` vote, use `fx gh pr review
   <id> --approve`.
-- **Triggering AI Review Agents**: To trigger an AI review agent or list
-  available ones, use `fx gh pr review` with `--agent` or `--list-agents` flags.
-  - **List Agents**: `fx gh pr review <id> --list-agents`
-  - **Trigger Agent (Default)**: `fx gh pr review <id> --agent <agent_id>` (This
-    posts drafts by default. You do not need to take any additional action to
-    post them).
-  - **Trigger Agent (Dry Run)**: `fx gh pr review <id> --agent <agent_id>
-    --dry-run` (This prints suggestions to terminal without posting drafts).
 - **Triggering CQ (Commit Queue) and Landing Changes**: To set Gerrit labels
   like `Commit-Queue+1`, `Commit-Queue+2`, or `Fuchsia-Auto-Submit+1`, use the
   `edit` subcommand with the `--add-label` flag.
