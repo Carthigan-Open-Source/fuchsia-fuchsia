@@ -66,10 +66,6 @@ if (is_fuchsia) {
   static_library("mock-mmio-reg-zxtest") {
     public = [ "include/mock-mmio-reg/mock-mmio-reg.h" ]
     defines = [ "MOCK_MMIO_REG_USE_ZXTEST" ]
-    deps = [
-      "//sdk/lib/driver/mmio/cpp",
-      "//sdk/lib/driver/mmio/testing/cpp",
-    ]
     public_configs = [
       ":headers.config",
       ":zxtest-backend",
@@ -87,6 +83,8 @@ if (is_fuchsia) {
       "//vendor/*",
     ]
     public_deps = [
+      "//sdk/lib/driver/mmio/cpp",
+      "//sdk/lib/driver/mmio/testing/cpp",
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/mmio-ptr",
     ]

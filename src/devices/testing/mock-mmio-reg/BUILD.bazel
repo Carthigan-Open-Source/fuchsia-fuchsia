@@ -10,10 +10,6 @@ fx_cc_library(
     name = "mock-mmio-reg-zxtest",
     hdrs = ["include/mock-mmio-reg/mock-mmio-reg.h"],
     defines = ["MOCK_MMIO_REG_USE_ZXTEST"],
-    implementation_deps = [
-        "//sdk/lib/driver/mmio/cpp",
-        "//sdk/lib/driver/mmio/testing/cpp",
-    ],
     includes = ["include"],
     public_configs = [
         ":headers.config",
@@ -32,6 +28,8 @@ fx_cc_library(
         "//vendor:__subpackages__",
     ],
     deps = [
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/mmio/testing/cpp",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/mmio-ptr",
     ],
