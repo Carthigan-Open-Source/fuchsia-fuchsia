@@ -23,7 +23,7 @@
     "revert": {
         "category": "Source tree",
         "contrib": true,
-        "summary": "Generate a pure revert for a submitted Gerrit CL",
+        "summary": "Generate a stack of pure reverts for a submitted Gerrit CL",
         "target": "//tools/revert:fx_revert"
     }
 }

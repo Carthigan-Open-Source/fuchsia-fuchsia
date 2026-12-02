@@ -7,16 +7,21 @@ use std::collections::HashSet;
 /// Marker separating a rolled commit's message from the roll commit's own footers.
 const PRIVATE_MARKER: &str = "---PRIVATE---";
 
-/// Footers that mark the end of a rolled commit's footers within a roll commit message.
-const ROLLER_BOUNDARY_FOOTERS: &[&str] = &[
+/// Footers emitted exclusively by automated rollers on their own commits.
+const ROLLER_FOOTERS: &[&str] = &["Rolled-Repo", "Rolled-Commits", "Roller-URL"];
+
+/// Footers naming the original commit embedded by a roller or Copybara export, marking the end
+/// of the rolled commit's footers within a roll commit message.
+const ORIGINAL_COMMIT_FOOTERS: &[&str] = &[
     "Original-Reviewed-on",
     "Original-Original-Reviewed-on",
     "Original-Revision",
     "Original-Original-Revision",
-    "Rolled-Repo",
-    "Rolled-Commits",
-    "Roller-URL",
 ];
+
+fn is_footer(key: &str, set: &[&str]) -> bool {
+    set.iter().any(|candidate| key.eq_ignore_ascii_case(candidate))
+}
 
 /// Parsed commit message containing subject, body, footers, and extracted dependencies.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +32,9 @@ pub struct ParsedCommitMessage {
     pub footers: Vec<(String, String)>,
     pub depends_on: Vec<String>,
     pub change_id: Option<String>,
+    /// True if the commit's own trailing footer block carries automated roller markers
+    /// (`---PRIVATE---` or `Rolled-Repo` / `Rolled-Commits` / `Roller-URL`).
+    pub is_roller: bool,
 }
 
 impl ParsedCommitMessage {
@@ -42,6 +50,7 @@ impl ParsedCommitMessage {
                 footers: Vec::new(),
                 depends_on: Vec::new(),
                 change_id: None,
+                is_roller: false,
             };
         }
 
@@ -75,14 +84,21 @@ impl ParsedCommitMessage {
         // Only the footers below the marker (`Rolled-Repo`, `Change-Id`, `Reviewed-on`) belong to
         // the roll commit; the rolled commit's footers above it (including its `Depends-on`) do
         // not.
+        let mut has_private_marker = false;
         let mut footer_paragraphs = Vec::new();
         for para in paragraphs.iter().skip(1).rev() {
             if let Some(marker_idx) = para.iter().rposition(|l| l.contains(PRIVATE_MARKER)) {
                 let below_marker = &para[marker_idx + 1..];
-                if !below_marker.is_empty()
-                    && below_marker.iter().all(|line| parse_footer_line(line).is_some())
-                {
+                let below_all_footers =
+                    below_marker.iter().all(|line| parse_footer_line(line).is_some());
+                if !below_marker.is_empty() && below_all_footers {
                     footer_paragraphs.push(below_marker);
+                }
+                if para[marker_idx].trim() == PRIVATE_MARKER
+                    && below_all_footers
+                    && !footer_paragraphs.is_empty()
+                {
+                    has_private_marker = true;
                 }
                 break;
             }
@@ -107,9 +123,9 @@ impl ParsedCommitMessage {
         // commit's footers into the same block as the roll commit's own footers. Any
         // `Depends-on` preceding a roller/original-commit boundary footer belongs to the rolled
         // commit rather than to this commit.
-        let boundary_idx = footers
-            .iter()
-            .rposition(|(k, _)| ROLLER_BOUNDARY_FOOTERS.iter().any(|b| k.eq_ignore_ascii_case(b)));
+        let boundary_idx = footers.iter().rposition(|(k, _)| {
+            is_footer(k, ROLLER_FOOTERS) || is_footer(k, ORIGINAL_COMMIT_FOOTERS)
+        });
         for (idx, (k, v)) in footers.iter().enumerate() {
             if k.eq_ignore_ascii_case("Depends-on") {
                 if boundary_idx.is_none_or(|b| idx > b) {
@@ -120,10 +136,21 @@ impl ParsedCommitMessage {
             }
         }
 
+        let is_roller =
+            has_private_marker || footers.iter().any(|(k, _)| is_footer(k, ROLLER_FOOTERS));
+
         let body =
             if lines.len() > 1 { lines[1..].join("\n").trim().to_string() } else { String::new() };
 
-        Self { subject, body, raw_message: raw_message.to_string(), footers, depends_on, change_id }
+        Self {
+            subject,
+            body,
+            raw_message: raw_message.to_string(),
+            footers,
+            depends_on,
+            change_id,
+            is_roller,
+        }
     }
 }
 
@@ -337,6 +364,71 @@ Reviewed-on: https://fuchsia-review.googlesource.com/c/integration/+/1888500"#;
         assert!(parsed.depends_on.is_empty(), "{:?}", parsed.depends_on);
         assert_eq!(parsed.change_id.as_deref(), Some("I521ca48e12f61d133b414b0a05d784a546628a63"));
         assert_eq!(parsed.footers.len(), 6);
+        assert!(!parsed.is_roller);
+    }
+
+    #[fuchsia::test]
+    fn test_parse_is_roller() {
+        // Real internal roll with both `---PRIVATE---` and `Rolled-*`/`Roller-URL`.
+        let internal_roll = "[roll] Roll fuchsia Foo\n\nBody.\n\n---PRIVATE---\n\n\
+            Rolled-Repo: https://fuchsia.googlesource.com/fuchsia\n\
+            Rolled-Commits: a..b\n\
+            Roller-URL: https://cr-buildbucket.appspot.com/build/1\n\
+            Change-Id: I_roll";
+        assert!(ParsedCommitMessage::parse(internal_roll).is_roller);
+
+        // Footers-only roll (e.g. vendor/google roll without `---PRIVATE---`).
+        let footers_only = "[roll] Roll third_party\n\n\
+            Rolled-Repo: https://example.com/repo\n\
+            Rolled-Commits: a..b\n\
+            Change-Id: I_roll";
+        assert!(ParsedCommitMessage::parse(footers_only).is_roller);
+
+        // Marker-only roll.
+        let marker_only = "[roll] Roll manifest\n\n---PRIVATE---\n\nChange-Id: I_roll";
+        assert!(ParsedCommitMessage::parse(marker_only).is_roller);
+
+        // Case-insensitive roller footer key.
+        let lowercase = "[roll] Roll\n\nroller-url: https://example.com/build/1\nChange-Id: I_roll";
+        assert!(ParsedCommitMessage::parse(lowercase).is_roller);
+
+        // Normal human CL (even with `[roll]` subject).
+        let normal = "[roll] Manual update\n\nBody.\n\nChange-Id: I_human";
+        assert!(!ParsedCommitMessage::parse(normal).is_roller);
+
+        // Revert quoting a roll commit's `---PRIVATE---` and `Roller-URL:`.
+        let revert_of_roll = "Revert \"[roll] Roll fuchsia Foo\"\n\n\
+            This reverts commit 0123456789abcdef0123456789abcdef01234567.\n\n\
+            Original change's description:\n\
+            > [roll] Roll fuchsia Foo\n\
+            >\n\
+            > ---PRIVATE---\n\
+            >\n\
+            > Rolled-Repo: https://fuchsia.googlesource.com/fuchsia\n\
+            > Roller-URL: https://cr-buildbucket.appspot.com/build/1\n\n\
+            Change-Id: I_revert";
+        assert!(!ParsedCommitMessage::parse(revert_of_roll).is_roller);
+
+        // `Roller-URL:` appearing in a body paragraph above prose is not a trailing footer.
+        let body_mention = "[core] Mention roller\n\n\
+            Roller-URL: https://cr-buildbucket.appspot.com/build/1\n\n\
+            Discussing the build above.\n\n\
+            Change-Id: I_human";
+        assert!(!ParsedCommitMessage::parse(body_mention).is_roller);
+
+        // Standalone `---PRIVATE---` followed by prose or with no trailing footers is not a roll.
+        let marker_then_prose = "[core] Mention marker\n\n\
+            ---PRIVATE---\n\
+            This prose follows the marker in the same paragraph.\n\n\
+            Change-Id: I_human";
+        assert!(!ParsedCommitMessage::parse(marker_then_prose).is_roller);
+
+        let marker_no_footers = "[core] Trailing marker only\n\nBody.\n\n---PRIVATE---";
+        assert!(!ParsedCommitMessage::parse(marker_no_footers).is_roller);
+
+        let marker_above_prose =
+            "[core] Marker above prose\n\n---PRIVATE---\n\nProse.\n\nChange-Id: I_human";
+        assert!(!ParsedCommitMessage::parse(marker_above_prose).is_roller);
     }
 
     #[fuchsia::test]

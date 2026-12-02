@@ -159,6 +159,46 @@ pub struct ParentDetail {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedChangesInfo {
+    #[serde(default)]
+    pub changes: Vec<RelatedChangeAndCommitInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedChangeAndCommitInfo {
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub change_id: String,
+    #[serde(rename = "_change_number", default)]
+    pub change_number: u64,
+    #[serde(rename = "_revision_number", default)]
+    pub revision_number: u32,
+    #[serde(rename = "_current_revision_number", default)]
+    pub current_revision_number: u32,
+    #[serde(default)]
+    pub status: String,
+    pub commit: RelatedCommitInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedCommitInfo {
+    pub commit: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub parents: Vec<ParentDetail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmittedTogetherInfo {
+    #[serde(default)]
+    pub changes: Vec<ChangeDetail>,
+    #[serde(default)]
+    pub non_visible_changes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RevertInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -198,6 +238,18 @@ pub trait GerritFetcher {
     /// Fetches the details of change `change_id` on `host`, including all of its revisions and
     /// their commit messages.
     fn fetch_change_detail(&self, host: &str, change_id: &str) -> Result<ChangeDetail>;
+    /// Returns the changes that were submitted together with `change_id` on `host` (via
+    /// `/changes/{id}/submitted_together`). Fails if the submission contains changes that are
+    /// not visible to the caller.
+    fn fetch_submitted_together(&self, host: &str, change_id: &str) -> Result<Vec<ChangeDetail>>;
+    /// Queries Gerrit's relation chain (`/changes/{id}/revisions/current/related`) on `host`.
+    fn fetch_related_changes(
+        &self,
+        host: &str,
+        change_id: &str,
+    ) -> Result<Vec<RelatedChangeAndCommitInfo>>;
+    /// Runs a Gerrit change search query (e.g. `status:merged message:I1234`) on `host`.
+    fn query_changes(&self, host: &str, query: &str) -> Result<Vec<ChangeDetail>>;
     /// Reverts the single merged change `change_id` on `host` via Gerrit's `/revert` endpoint,
     /// using `message` (if set) as the revert commit message and `topic` (if set) as its topic.
     /// Returns the created revert change.
@@ -284,6 +336,33 @@ fn to_authenticated_url(url: &str) -> String {
     } else {
         url.to_string()
     }
+}
+
+/// Parses a `submitted_together` response body.
+fn parse_submitted_together(body: &str, host: &str, change_id: &str) -> Result<Vec<ChangeDetail>> {
+    let value: serde_json::Value = serde_json::from_str(body).with_context(|| {
+        format!(
+            "Failed to parse submitted_together response for change {change_id} on {host}:\n{}",
+            truncate_for_error(body)
+        )
+    })?;
+    if value.is_array() {
+        return serde_json::from_value::<Vec<ChangeDetail>>(value).with_context(|| {
+            format!("Failed to parse submitted_together change list for {change_id} on {host}")
+        });
+    }
+    let info = serde_json::from_value::<SubmittedTogetherInfo>(value).with_context(|| {
+        format!("Failed to parse submitted_together info for {change_id} on {host}")
+    })?;
+    if info.non_visible_changes > 0 {
+        return Err(anyhow!(
+            "Change {} on {} has {} non-visible change(s) in its submission that cannot be inspected or reverted automatically.",
+            change_id,
+            host,
+            info.non_visible_changes
+        ));
+    }
+    Ok(info.changes)
 }
 
 /// Gerrit client implemented on top of `gob-curl` (when available) or `curl`.
@@ -465,6 +544,43 @@ impl GerritFetcher for CurlGerritFetcher {
         })
     }
 
+    fn fetch_submitted_together(&self, host: &str, change_id: &str) -> Result<Vec<ChangeDetail>> {
+        let url = format!(
+            "https://{host}/changes/{change_id}/submitted_together?o=NON_VISIBLE_CHANGES&o=CURRENT_REVISION&o=CURRENT_COMMIT"
+        );
+        let body = Self::curl_json(&url)?;
+        parse_submitted_together(&body, host, change_id)
+    }
+
+    fn fetch_related_changes(
+        &self,
+        host: &str,
+        change_id: &str,
+    ) -> Result<Vec<RelatedChangeAndCommitInfo>> {
+        let url = format!("https://{host}/changes/{change_id}/revisions/current/related");
+        let body = Self::curl_json(&url)?;
+        let info = serde_json::from_str::<RelatedChangesInfo>(&body).with_context(|| {
+            format!(
+                "Failed to parse related changes response from Gerrit ({url}):\n{}",
+                truncate_for_error(&body)
+            )
+        })?;
+        Ok(info.changes)
+    }
+
+    fn query_changes(&self, host: &str, query: &str) -> Result<Vec<ChangeDetail>> {
+        let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+        let url =
+            format!("https://{host}/changes/?q={encoded}&o=CURRENT_REVISION&o=CURRENT_COMMIT");
+        let body = Self::curl_json(&url)?;
+        serde_json::from_str::<Vec<ChangeDetail>>(&body).with_context(|| {
+            format!(
+                "Failed to parse change query response from Gerrit ({url}):\n{}",
+                truncate_for_error(&body)
+            )
+        })
+    }
+
     fn revert_single(
         &self,
         host: &str,
@@ -620,6 +736,23 @@ mod tests {
         let msg = format!("{:#}", huge.into_json_body("curl", "u").unwrap_err());
         assert!(msg.len() < 2_000, "error message was not truncated: {} chars", msg.len());
         assert!(msg.contains("[truncated]"));
+    }
+
+    #[fuchsia::test]
+    fn test_parse_submitted_together() {
+        let change = r#"{"id":"f~main~I1","project":"fuchsia","branch":"main","change_id":"I1","_number":1,"subject":"S","status":"MERGED"}"#;
+        let obj = format!(r#"{{"changes":[{change}],"non_visible_changes":0}}"#);
+        let list = parse_submitted_together(&obj, "h", "1").unwrap();
+        assert_eq!(list.len(), 1);
+
+        let arr = format!("[{change}]");
+        assert_eq!(parse_submitted_together(&arr, "h", "1").unwrap().len(), 1);
+
+        let hidden = format!(r#"{{"changes":[{change}],"non_visible_changes":2}}"#);
+        let err = parse_submitted_together(&hidden, "h", "1").unwrap_err();
+        assert!(format!("{err}").contains("2 non-visible change(s)"));
+
+        assert!(parse_submitted_together("not json", "h", "1").is_err());
     }
 
     #[fuchsia::test]

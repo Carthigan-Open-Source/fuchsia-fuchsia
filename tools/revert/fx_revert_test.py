@@ -54,6 +54,7 @@ class RevertHostToolTests(unittest.TestCase):
         sources_text = sources_manifest.read_text(encoding="utf-8")
         self.assertIn("tools/revert/src/main.rs", sources_text)
         self.assertIn("tools/revert/src/revert.rs", sources_text)
+        self.assertIn("tools/revert/src/revert/plan.rs", sources_text)
         self.assertNotIn("third_party/", sources_text)
 
         packages_text = packages_manifest.read_text(encoding="utf-8")

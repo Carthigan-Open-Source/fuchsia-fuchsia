@@ -1,7 +1,8 @@
 # `fx revert`
 
-`fx revert` is a host tool that orchestrates pure reverts of submitted Gerrit
-changes across Fuchsia repositories (e.g. `fuchsia.git` and `vendor/google`).
+`fx revert` is a host tool that automatically orchestrates pure reverts of
+submitted Gerrit changes and multi-CL / cross-repository stacks across Fuchsia
+repositories (e.g. `fuchsia.git` and `vendor/google`).
 
 It generates authentic Gerrit server-side reverts via Gerrit's REST API,
 ensuring that **Rubber Stamper** (`rubber-stamper@appspot.gserviceaccount.com`)
@@ -12,10 +13,12 @@ automatically recognizes the reverts and approves them with `Bot-Commit +1` /
 
 ## Features
 
-- **Mechanical Single-CL Reverts**: Reverts a single merged Gerrit change via
-  Gerrit's `/revert` REST endpoint. The change must be `MERGED`; its
-  `Depends-on` footers are reported but related changes are not reverted
-  automatically.
+- **Multi-CL & Cross-Repo Dependency Resolution**: Traces `submitted_together`
+  submission groups, cross-repo `Depends-on` footers, and intra-repo git
+  ancestry to build a complete dependency graph. Changes that depend on the
+  reverted change (reverse `Depends-on`) and atomic cross-repo pairs are
+  reverted with it; one-way prerequisites that landed earlier are not.
+  Changes that have already been reverted on Gerrit are skipped.
 - **Local Jiri Workspace Mapping**: Maps each Gerrit project and host to its
   local repository in the Jiri checkout (including `fx-worktree` checkouts),
   rejecting projects from mismatched hosts and paths outside the checkout.
@@ -24,13 +27,24 @@ automatically recognizes the reverts and approves them with `Bot-Commit +1` /
   so no refs, reflogs, `FETCH_HEAD`, or other user-visible repository state is
   modified. Falls back to the local copy of the change's branch when the
   remote is unreachable.
-- **In-Memory Conflict Simulation**: Simulates the planned revert in-memory
-  using `git merge-tree` (no working-tree, index, or ref modifications) on top
-  of the up-to-date branch tip to verify conflict-free execution before making
-  any API calls. Reverts that conflict with later changes are rejected.
+- **In-Memory Conflict Simulation**: Simulates the planned revert stack
+  in-memory using `git merge-tree` (no working-tree, index, or ref
+  modifications) on top of the up-to-date branch tip to verify conflict-free
+  execution before making any API calls.
+- **Automatic Downstream Conflict Discovery**: Detects later commits (within
+  the 50 most recent commits touching the conflicting files) and pulls in the
+  minimal set needed to make the revert apply cleanly (bounded by
+  `--max-discovered-cls`). Self-canceling pairs of a later commit and its exact
+  revert are ignored.
+- **Relation Chain (Stack) Safety Gate**: Queries Gerrit's `/related` chain to
+  detect merged descendant CLs that landed in separate submissions without
+  physical conflicts. Prints their titles and URLs, and blocks `--upload` until
+  the caller explicitly passes `--whole-stack`, `--no-whole-stack`, or
+  `--include <cls> --no-whole-stack`.
 - **Topological Wave Graphs**: Builds a dependency graph of the planned reverts
-  from intra-repo git ancestry and `Depends-on` footers, and partitions it into
-  topological waves of submission clusters that are printed with the plan.
+  and partitions it into topological waves of submission clusters
+  ($W_0, W_1, \dots$) that are printed with the plan. Uploading plans with more
+  than one revert is not supported yet; preview them with `--dry-run`.
 - **Rubber Stamper & Auto-Submit Integration**: Adds Rubber Stamper as a
   reviewer and optionally applies `Fuchsia-Auto-Submit +1` for hands-off tree
   unblocking.
@@ -82,8 +96,9 @@ modifies any user-visible repository state:
   `releases/f30`). If the branch is not available locally, the tool fails
   instead of simulating against `main`. In that case, `jiri update` is only
   required if the reverted commit itself is missing from local history (or
-  is newer than the local branch). When offline, the conflict simulation only
-  sees commits present in the local fallback ref.
+  is newer than the local branch). When offline, conflict simulation and
+  downstream conflict discovery only see commits present in the local
+  fallback ref.
 - **Root commits and shallow clones**: Reverting an initial (root) commit, or
   a commit whose parent is missing from a shallow clone, is rejected. Run
   `git fetch --unshallow` or `jiri update` to fetch the missing history.
@@ -104,8 +119,8 @@ modifies any user-visible repository state:
 ## Usage
 
 ### 1. Dry Run (Preview Plan)
-Always preview the revert plan before executing. Running without `--upload`
-only prints the plan (dry-run mode is the default):
+Always preview the revert plan and dependency waves before executing. Running
+without `--upload` only prints the plan (dry-run mode is the default):
 
 ```bash
 fx revert <gerrit_url> --dry-run
@@ -133,6 +148,16 @@ fx revert <gerrit_url> \
 
 The full plan summary is always printed before any Gerrit API calls are made.
 
+If the plan reports merged descendant CLs in the change's relation chain that
+were excluded because they do not physically conflict, inspect them for
+semantic dependencies and re-run with one of:
+
+```bash
+fx revert <gerrit_url> --whole-stack --upload
+fx revert <gerrit_url> --include <cl1>,<cl2> --no-whole-stack --upload
+fx revert <gerrit_url> --no-whole-stack --upload
+```
+
 ### 3. Auto-Submit (+1)
 To automatically set `Fuchsia-Auto-Submit +1` on the created revert CL:
 
@@ -157,9 +182,20 @@ fx revert <gerrit_url> \
   `b/12345`).
 - `--upload`: Create and upload the revert CL via Gerrit REST API with Rubber
   Stamper reviewer. Without this flag, the tool runs in dry-run mode.
-- `--dry-run`: Preview the planned revert without executing API calls.
+- `--dry-run`: Preview the planned revert stack and topological waves without
+  executing API calls.
 - `--auto-submit`: Apply `Fuchsia-Auto-Submit +1` vote to the created revert
   CL (default: off).
+- `--whole-stack`: Revert all merged descendant CLs in the Gerrit relation
+  chain (stack), even if they do not physically conflict.
+- `--no-whole-stack`: Proceed with reverting only the planned CLs when other
+  merged descendant CLs in the Gerrit relation chain are excluded.
+- `--include`: Additional Gerrit CL(s) (URL, change number, or `Change-Id`,
+  optionally prefixed with `fuchsia:`, `turquoise-internal:` or
+  `partner-fuchsia:`; repeatable or comma-separated) to include in the revert
+  plan.
+- `--max-discovered-cls`: Maximum number of additional downstream CLs that
+  conflict discovery may add to the plan (default: 3).
 - `-h, --help`: Display usage and help information.
 
 ---

@@ -91,22 +91,31 @@ pub fn depends_on_key(host: &str, project: &str, change_id: &str) -> DependsOnKe
     (host_prefix(host, project).to_string(), change_id.trim().to_string())
 }
 
+/// Returns the Gerrit host named by a `Depends-on` host prefix, or `None` for an unknown prefix.
+pub fn depends_on_prefix_host(prefix: &str) -> Option<&'static str> {
+    match prefix {
+        "fuchsia" => Some("fuchsia-review.googlesource.com"),
+        "turquoise-internal" => Some("turquoise-internal-review.googlesource.com"),
+        "partner-fuchsia" => Some("partner-fuchsia-review.googlesource.com"),
+        _ => None,
+    }
+}
+
 /// Parses a `Depends-on` footer value (`[<host-prefix>:]<Change-Id>`, with whitespace tolerated
 /// around both parts). Values without a prefix refer to a change on the host of the depending
-/// change (`default_host` / `default_project`).
-pub fn parse_depends_on_key(dep: &str, default_host: &str, default_project: &str) -> DependsOnKey {
+/// change (`default_host` / `default_project`). Returns `None` for an unknown host prefix.
+pub fn parse_depends_on_key(
+    dep: &str,
+    default_host: &str,
+    default_project: &str,
+) -> Option<DependsOnKey> {
     match dep.split_once(':') {
         Some((prefix, change_id)) => {
-            let prefix = if prefix.contains("turquoise-internal") {
-                "turquoise-internal"
-            } else if prefix.contains("partner-fuchsia") {
-                "partner-fuchsia"
-            } else {
-                "fuchsia"
-            };
-            (prefix.to_string(), change_id.trim().to_string())
+            let prefix = prefix.trim();
+            depends_on_prefix_host(prefix)?;
+            Some((prefix.to_string(), change_id.trim().to_string()))
         }
-        None => depends_on_key(default_host, default_project, dep),
+        None => Some(depends_on_key(default_host, default_project, dep)),
     }
 }
 
@@ -243,8 +252,12 @@ impl Edges {
         let mut dep = HashSet::new();
         for (u, item) in items.iter().enumerate() {
             for d in item.depends_on {
-                let key = parse_depends_on_key(d, item.host, item.project);
-                let Some(candidates) = key_to_idx.get(&key) else { continue };
+                // Footers with an unknown host prefix name no change in the plan.
+                let Some(candidates) = parse_depends_on_key(d, item.host, item.project)
+                    .and_then(|key| key_to_idx.get(&key))
+                else {
+                    continue;
+                };
                 let targets = select_candidates(candidates, u, |c| items[c].branch == item.branch);
                 dep.extend(targets.into_iter().map(|v| (u, v)));
             }
@@ -897,18 +910,29 @@ mod tests {
     fn test_depends_on_key_parsing() {
         assert_eq!(
             parse_depends_on_key("turquoise-internal: I_b", FUCHSIA_HOST, "fuchsia"),
-            key("turquoise-internal", "I_b")
+            Some(key("turquoise-internal", "I_b"))
         );
         assert_eq!(
             parse_depends_on_key("I_b", INTERNAL_HOST, "vendor/google"),
-            key("turquoise-internal", "I_b")
+            Some(key("turquoise-internal", "I_b"))
         );
-        assert_eq!(parse_depends_on_key(" I_b ", FUCHSIA_HOST, "fuchsia"), key("fuchsia", "I_b"));
-        assert_eq!(parse_depends_on_key("fuchsia:I_b ", INTERNAL_HOST, "x"), key("fuchsia", "I_b"));
+        assert_eq!(
+            parse_depends_on_key(" I_b ", FUCHSIA_HOST, "fuchsia"),
+            Some(key("fuchsia", "I_b"))
+        );
+        assert_eq!(
+            parse_depends_on_key("fuchsia:I_b ", INTERNAL_HOST, "x"),
+            Some(key("fuchsia", "I_b"))
+        );
         assert_eq!(
             parse_depends_on_key("partner-fuchsia:I_c", FUCHSIA_HOST, "fuchsia"),
-            key("partner-fuchsia", "I_c")
+            Some(key("partner-fuchsia", "I_c"))
         );
+        // Unknown host prefixes, including ones that merely contain a known prefix, are
+        // rejected rather than mapped to `fuchsia`.
+        assert_eq!(parse_depends_on_key("internal:I_b", FUCHSIA_HOST, "fuchsia"), None);
+        assert_eq!(parse_depends_on_key("my-turquoise-internal:I_b", FUCHSIA_HOST, "x"), None);
+        assert_eq!(parse_depends_on_key(":I_b", FUCHSIA_HOST, "fuchsia"), None);
         assert_eq!(depends_on_key(FUCHSIA_HOST, "fuchsia", " I_a "), key("fuchsia", "I_a"));
     }
 

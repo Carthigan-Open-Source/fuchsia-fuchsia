@@ -29,6 +29,9 @@ const GIT_ENV_OVERRIDES: [&str; 5] = [
 /// `git merge-tree -z` message kind reported for file/directory conflicts.
 const FILE_DIRECTORY_CONFLICT: &str = "CONFLICT (file/directory)";
 
+/// Prefix of the line in a revert commit message that names the reverted commit.
+const REVERTS_COMMIT_PREFIX: &str = "This reverts commit ";
+
 /// Wrapper around git command operations for a local repository.
 #[derive(Debug, Clone)]
 pub struct GitRepo {
@@ -129,6 +132,18 @@ pub fn is_valid_commit_sha(sha: &str) -> bool {
 /// Returns true if `sha` is a full (40 hex digit) commit SHA.
 pub fn is_valid_full_commit_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Returns the SHA named by a `This reverts commit <sha>.` line in `message`, if any.
+///
+/// Quoted lines (e.g. `> This reverts commit ...` from an embedded original message) are
+/// ignored so that a revert-of-a-revert resolves to the revert it directly reverts.
+pub fn extract_reverted_commit_sha(message: &str) -> Option<String> {
+    message.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(REVERTS_COMMIT_PREFIX)?;
+        let sha = rest.trim_end().strip_suffix('.').unwrap_or(rest).trim();
+        is_valid_full_commit_sha(sha).then(|| sha.to_ascii_lowercase())
+    })
 }
 
 fn ensure_valid_sha(sha: &str) -> Result<()> {
@@ -443,18 +458,60 @@ impl GitRepo {
         }
     }
 
-    /// Returns the parent SHAs of `commit_sha` from its raw object headers, ignoring
+    /// Returns `(tree_sha, parent_shas)` of `commit_sha` from its raw object headers, ignoring
     /// replacement refs and shallow-clone grafts.
-    fn commit_parents(&self, commit_sha: &str) -> Result<Vec<String>> {
+    fn commit_tree_and_parents(&self, commit_sha: &str) -> Result<(String, Vec<String>)> {
         ensure_valid_sha(commit_sha)?;
         let raw =
             self.run_git_lossy(&["--no-replace-objects", "cat-file", "commit", commit_sha])?;
         let headers = raw.split("\n\n").next().unwrap_or_default();
-        Ok(headers
-            .lines()
-            .filter_map(|l| l.strip_prefix("parent "))
-            .map(|p| p.trim().to_string())
-            .collect())
+        let mut tree = None;
+        let mut parents = Vec::new();
+        for line in headers.lines() {
+            if tree.is_none()
+                && let Some(t) = line.strip_prefix("tree ")
+            {
+                tree = Some(t.trim().to_string());
+            } else if let Some(p) = line.strip_prefix("parent ") {
+                parents.push(p.trim().to_string());
+            } else {
+                break;
+            }
+        }
+        let tree = tree
+            .ok_or_else(|| anyhow!("Commit {commit_sha} in {:?} has no tree header", self.path))?;
+        Ok((tree, parents))
+    }
+
+    /// Returns true if `revert_sha` produces the exact tree obtained by cleanly reverting
+    /// `reverted_sha` on top of `revert_sha`'s first parent (like Gerrit's pure-revert check).
+    ///
+    /// Returns `Ok(false)` if either commit is an initial (root) commit or sits at a
+    /// shallow-clone boundary whose first parent is missing, or if the revert required conflict
+    /// resolution or carries extra changes.
+    ///
+    /// Returns `Err` if either SHA is invalid or missing from the repository, or if `git` fails.
+    pub fn is_pure_revert(&self, revert_sha: &str, reverted_sha: &str) -> Result<bool> {
+        ensure_valid_sha(revert_sha)?;
+        ensure_valid_sha(reverted_sha)?;
+        let (tree, parents) = self.commit_tree_and_parents(revert_sha)?;
+        let Some(first_parent) = parents.first() else {
+            return Ok(false);
+        };
+        if !self.has_commit(first_parent) {
+            return Ok(false);
+        }
+        let (_, reverted_parents) = self.commit_tree_and_parents(reverted_sha)?;
+        let Some(reverted_parent) = reverted_parents.first() else {
+            return Ok(false);
+        };
+        if !self.has_commit(reverted_parent) {
+            return Ok(false);
+        }
+        Ok(matches!(
+            self.simulate_revert_merge_tree(reverted_sha, first_parent)?,
+            MergeTreeResult::Success { tree_sha } if tree_sha == tree
+        ))
     }
 
     /// Simulates a 3-way revert of `commit_sha` on top of `target_tree_or_ref` in memory using
@@ -471,7 +528,7 @@ impl GitRepo {
         ensure_valid_sha(commit_sha)?;
         ensure_safe_ref(target_tree_or_ref)?;
 
-        let parents = self.commit_parents(commit_sha)?;
+        let (_, parents) = self.commit_tree_and_parents(commit_sha)?;
         let Some(first_parent) = parents.first() else {
             return Err(anyhow!(
                 "Cannot revert initial (root) commit {commit_sha} in {:?}: it has no parent",
@@ -588,6 +645,47 @@ impl GitRepo {
         self.run_git_lossy(&["log", "-1", "--no-show-signature", "--format=%B", sha, "--"])
     }
 
+    /// Finds up to `max_count` newest commits between `since_sha` and `until_ref` that touched
+    /// any of `files`, ordered oldest first in topological order (each commit after its
+    /// ancestors).
+    ///
+    /// `git log` applies `--max-count` before `--reverse`, so this selects the `max_count` newest
+    /// matching commits and reverses them into oldest-first topological order.
+    pub fn find_commits_touching_files_since(
+        &self,
+        since_sha: &str,
+        until_ref: &str,
+        files: &[String],
+        max_count: usize,
+    ) -> Result<Vec<String>> {
+        ensure_valid_sha(since_sha)?;
+        ensure_safe_ref(until_ref)?;
+        if files.is_empty() || max_count == 0 {
+            return Ok(Vec::new());
+        }
+        // `git log --max-count` parses a signed C `int`.
+        let max_count_arg = format!("--max-count={}", max_count.min(i32::MAX as usize));
+        let range = format!("{since_sha}..{until_ref}");
+        let mut args = vec![
+            "--literal-pathspecs",
+            "log",
+            "--no-show-signature",
+            "--topo-order",
+            "--reverse",
+            &max_count_arg,
+            "--format=%H",
+            &range,
+            "--",
+        ];
+        for f in files {
+            args.push(f.as_str());
+        }
+        let output = self.run_git(&args)?;
+        let shas: Vec<String> =
+            output.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        Ok(shas)
+    }
+
     /// Checks if `ancestor` is an ancestor of `descendant`.
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
         if !is_valid_commit_sha(ancestor) || !is_valid_commit_sha(descendant) {
@@ -611,6 +709,22 @@ impl GitRepo {
         let grep_arg = format!("--grep=^Change-Id: {change_id}$");
         let output = self.run_git(&["rev-list", "--basic-regexp", &grep_arg, target_ref, "--"])?;
         Ok(output.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+    }
+
+    /// Extracts `(Change-Id, Reviewed-on URL)` from a commit's message.
+    pub fn extract_change_id_and_url(&self, sha: &str) -> Result<(Option<String>, Option<String>)> {
+        let msg = self.commit_message(sha)?;
+        let mut cid = None;
+        let mut reviewed_on = None;
+        for line in msg.lines() {
+            let trimmed = line.trim();
+            if let Some(value) = trimmed.strip_prefix("Change-Id:") {
+                cid = Some(value.trim().to_string());
+            } else if let Some(value) = trimmed.strip_prefix("Reviewed-on:") {
+                reviewed_on = Some(value.trim().to_string());
+            }
+        }
+        Ok((cid, reviewed_on))
     }
 
     /// Returns the newest commit on `target_ref` whose message has an exact
@@ -712,8 +826,14 @@ pub(crate) mod test_util {
         repo
     }
 
-    /// Writes `files` (path, content) and commits them with `message`, returning the new SHA.
-    pub fn commit_files(repo: &GitRepo, files: &[(&str, &str)], message: &str) -> String {
+    /// Writes `files` (path, content) and commits them with `message` (and optional
+    /// `GIT_COMMITTER_DATE`), returning the new SHA.
+    pub(super) fn commit_files_with_date(
+        repo: &GitRepo,
+        files: &[(&str, &str)],
+        message: &str,
+        committer_date: Option<&str>,
+    ) -> String {
         for (name, content) in files {
             let full = repo.path.join(name);
             if let Some(parent) = full.parent() {
@@ -722,8 +842,18 @@ pub(crate) mod test_util {
             std::fs::write(full, content).unwrap();
             repo.run_git(&["add", "--", name]).unwrap();
         }
-        repo.run_git(&["commit", "-q", "--no-verify", "-m", message]).unwrap();
+        let mut cmd = repo.git_command();
+        if let Some(date) = committer_date {
+            cmd.env("GIT_COMMITTER_DATE", date);
+        }
+        let status = cmd.args(["commit", "-q", "--no-verify", "-m", message]).status().unwrap();
+        assert!(status.success());
         repo.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string()
+    }
+
+    /// Writes `files` (path, content) and commits them with `message`, returning the new SHA.
+    pub fn commit_files(repo: &GitRepo, files: &[(&str, &str)], message: &str) -> String {
+        commit_files_with_date(repo, files, message, None)
     }
 }
 
@@ -817,6 +947,8 @@ mod tests {
         assert!(repo.commit_message("--all").is_err());
         assert!(repo.simulate_revert_merge_tree("--foo", "HEAD").is_err());
         assert!(repo.simulate_revert_merge_tree(&sha, "--output=/tmp/x").is_err());
+        assert!(repo.find_commits_touching_files_since("-p", "HEAD", &["f".into()], 10).is_err());
+        assert!(repo.find_commits_touching_files_since(&sha, "-p", &["f".into()], 10).is_err());
         assert!(!repo.is_ancestor("--all", &sha));
         assert!(repo.find_commit_by_change_id("I1", "--all").is_err());
     }
@@ -839,6 +971,12 @@ mod tests {
         assert!(!repo.is_ancestor(&sha2, &sha1));
         let message = repo.commit_message(&sha2).unwrap();
         assert!(message.starts_with("Update file\n\nReviewed-on: "), "{message}");
+
+        let (cid, url) = repo.extract_change_id_and_url(&sha2).unwrap();
+        assert_eq!(cid.as_deref(), Some("I2222222222222222222222222222222222222222"));
+        assert_eq!(url.as_deref(), Some("https://fuchsia-review.googlesource.com/c/fuchsia/+/42"));
+        let (cid, url) = repo.extract_change_id_and_url(&sha1).unwrap();
+        assert_eq!((cid, url), (None, None));
 
         assert_eq!(
             repo.find_commit_by_change_id("I2222222222222222222222222222222222222222", "HEAD")
@@ -907,7 +1045,7 @@ mod tests {
         let repo = init_repo(tmp.path());
         commit_files(&repo, &[("a.txt", "a\n"), ("b.txt", "b\n")], "Initial commit");
         let change = commit_files(&repo, &[("a.txt", "a changed\n")], "Change a");
-        commit_files(&repo, &[("b.txt", "b changed\n")], "Change b");
+        let later = commit_files(&repo, &[("b.txt", "b changed\n")], "Change b");
 
         assert_matches!(
             repo.simulate_revert_merge_tree(&change, "HEAD").unwrap(),
@@ -917,6 +1055,16 @@ mod tests {
                 assert_eq!(a, "a\n");
                 assert_eq!(b, "b changed\n");
             }
+        );
+
+        let touching = repo
+            .find_commits_touching_files_since(&change, "HEAD", &["b.txt".into()], usize::MAX)
+            .unwrap();
+        assert_eq!(touching, vec![later]);
+        assert!(
+            repo.find_commits_touching_files_since(&change, "HEAD", &[], usize::MAX)
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -946,6 +1094,11 @@ mod tests {
             repo.simulate_revert_merge_tree(&change, &tree).unwrap(),
             MergeTreeResult::Success { .. }
         );
+
+        let touching = repo
+            .find_commits_touching_files_since(&change, "HEAD", &["a.txt".into()], usize::MAX)
+            .unwrap();
+        assert_eq!(touching, vec![later]);
     }
 
     #[fuchsia::test]
@@ -1116,6 +1269,33 @@ mod tests {
         assert!(!is_valid_full_commit_sha("0123456789abcdef0123456789abcdef012345678"));
         assert!(!is_valid_full_commit_sha("--upload-pack=0123456789abcdef0123456789ab"));
         assert!(!is_valid_full_commit_sha("g123456789abcdef0123456789abcdef01234567"));
+    }
+
+    #[fuchsia::test]
+    fn test_extract_reverted_commit_sha() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let older = "89abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            extract_reverted_commit_sha(&format!("Revert \"x\"\n\nThis reverts commit {sha}.\n")),
+            Some(sha.to_string())
+        );
+        // Quoted original messages of a revert-of-a-revert are ignored.
+        assert_eq!(
+            extract_reverted_commit_sha(&format!(
+                "Revert \"Revert x\"\n\nThis reverts commit {sha}.\n\n> This reverts commit {older}.\n"
+            )),
+            Some(sha.to_string())
+        );
+        assert_eq!(extract_reverted_commit_sha(&format!("> This reverts commit {older}.\n")), None);
+        assert_eq!(
+            extract_reverted_commit_sha(&format!(
+                "This reverts commit {}.",
+                sha.to_ascii_uppercase()
+            )),
+            Some(sha.to_string())
+        );
+        assert_eq!(extract_reverted_commit_sha("This reverts commit abcdef1."), None);
+        assert_eq!(extract_reverted_commit_sha("Unrelated change"), None);
     }
 
     #[fuchsia::test]
@@ -1317,5 +1497,156 @@ mod tests {
         // Reflog selectors would resolve to a stale local tip.
         assert!(repo.local_base_tip_for_branch("releases/f30@{1}").is_err());
         assert!(repo.resolve_remote_base_tip("a b", &[]).is_err());
+    }
+
+    /// Commits `files` with a specific `GIT_COMMITTER_DATE` and returns the new SHA.
+    fn commit_files_at(
+        repo: &GitRepo,
+        files: &[(&str, &str)],
+        message: &str,
+        committer_date: &str,
+    ) -> String {
+        test_util::commit_files_with_date(repo, files, message, Some(committer_date))
+    }
+
+    #[fuchsia::test]
+    fn test_find_commits_touching_files_since_is_topologically_ordered() {
+        require_git!();
+        let tmp = tempdir().unwrap();
+        let repo = init_repo(tmp.path());
+        let lines = |l2: &str, l6: &str, l10: &str| {
+            format!("l1\n{l2}\nl3\nl4\nl5\n{l6}\nl7\nl8\nl9\n{l10}\nl11\nl12\n")
+        };
+        let base = commit_files_at(
+            &repo,
+            &[("f.txt", &lines("l2", "l6", "l10"))],
+            "Base",
+            "2026-01-02T00:00:00Z",
+        );
+        // X is committed on 01-03, P on main on 01-05, Q on side on 01-01 (older committer date
+        // than its ancestor X), then merged on 01-06. Without `--topo-order`, date ordering puts
+        // Q before X.
+        let x = commit_files_at(
+            &repo,
+            &[("f.txt", &lines("X", "l6", "l10"))],
+            "X",
+            "2026-01-03T00:00:00Z",
+        );
+        repo.run_git(&["checkout", "-q", "-b", "side"]).unwrap();
+        let _q = commit_files_at(
+            &repo,
+            &[("f.txt", &lines("X", "l6", "Q"))],
+            "Q",
+            "2026-01-01T00:00:00Z",
+        );
+        repo.run_git(&["checkout", "-q", "main"]).unwrap();
+        let _p = commit_files_at(
+            &repo,
+            &[("f.txt", &lines("X", "P", "l10"))],
+            "P",
+            "2026-01-05T00:00:00Z",
+        );
+        let status = repo
+            .git_command()
+            .env("GIT_COMMITTER_DATE", "2026-01-06T00:00:00Z")
+            .args(["merge", "-q", "--no-ff", "--no-edit", "side"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let merge = repo.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let result =
+            repo.find_commits_touching_files_since(&base, "HEAD", &["f.txt".into()], 10).unwrap();
+        assert_eq!(result.len(), 4, "{result:?}");
+        assert_eq!(result[0], x);
+        assert_eq!(result[3], merge);
+    }
+
+    #[fuchsia::test]
+    fn test_find_commits_touching_files_since_keeps_newest_max_count() {
+        require_git!();
+        let tmp = tempdir().unwrap();
+        let repo = init_repo(tmp.path());
+        let base = commit_files(&repo, &[("f.txt", "0\n")], "Base");
+        let c1 = commit_files(&repo, &[("f.txt", "1\n")], "C1");
+        let c2 = commit_files(&repo, &[("f.txt", "2\n")], "C2");
+        let c3 = commit_files(&repo, &[("f.txt", "3\n")], "C3");
+        let c4 = commit_files(&repo, &[("f.txt", "4\n")], "C4");
+
+        assert_eq!(
+            repo.find_commits_touching_files_since(&base, "HEAD", &["f.txt".into()], 2).unwrap(),
+            vec![c3.clone(), c4.clone()]
+        );
+        assert_eq!(
+            repo.find_commits_touching_files_since(&base, "HEAD", &["f.txt".into()], 10).unwrap(),
+            vec![c1.clone(), c2.clone(), c3.clone(), c4.clone()]
+        );
+        assert_eq!(
+            repo.find_commits_touching_files_since(&base, "HEAD", &["f.txt".into()], usize::MAX)
+                .unwrap(),
+            vec![c1, c2, c3, c4]
+        );
+        assert!(
+            repo.find_commits_touching_files_since(&base, "HEAD", &["f.txt".into()], 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_is_pure_revert() {
+        require_git!();
+        let tmp = tempdir().unwrap();
+        let repo = init_repo(tmp.path());
+        let root = commit_files(&repo, &[("a.txt", "l1\nl2\nl3\n"), ("b.txt", "b\n")], "Root");
+        let d = commit_files(&repo, &[("a.txt", "l1\nD\nl3\n")], "D");
+        // Exact pure revert of D (even with an unrelated commit in between).
+        let _u = commit_files(&repo, &[("b.txt", "b2\n")], "Unrelated");
+        let pure_rev = commit_files(&repo, &[("a.txt", "l1\nl2\nl3\n")], "Revert D");
+        assert!(repo.is_pure_revert(&pure_rev, &d).unwrap());
+
+        // Extra file edit makes the revert impure.
+        let d2 = commit_files(&repo, &[("a.txt", "l1\nD2\nl3\n")], "D2");
+        let extra_rev =
+            commit_files(&repo, &[("a.txt", "l1\nl2\nl3\n"), ("b.txt", "b3\n")], "Revert D2+");
+        assert!(!repo.is_pure_revert(&extra_rev, &d2).unwrap());
+
+        // Different content in the reverted file makes the revert impure.
+        let d3 = commit_files(&repo, &[("a.txt", "l1\nD3\nl3\n")], "D3");
+        let diff_rev = commit_files(&repo, &[("a.txt", "l1\nOTHER\nl3\n")], "Revert D3 diff");
+        assert!(!repo.is_pure_revert(&diff_rev, &d3).unwrap());
+
+        // Conflict-resolved revert (intervening commit modified the same line).
+        let d4 = commit_files(&repo, &[("a.txt", "l1\nD4\nl3\n")], "D4");
+        let _c = commit_files(&repo, &[("a.txt", "l1\nC\nl3\n")], "Conflict");
+        let resolved_rev = commit_files(&repo, &[("a.txt", "l1\nOTHER\nl3\n")], "Revert D4");
+        assert!(!repo.is_pure_revert(&resolved_rev, &d4).unwrap());
+
+        // Root commit as either argument -> false.
+        assert!(!repo.is_pure_revert(&root, &d).unwrap());
+        assert!(!repo.is_pure_revert(&pure_rev, &root).unwrap());
+
+        // Bad SHAs -> Err.
+        assert!(repo.is_pure_revert("--bad", &d).is_err());
+        assert!(repo.is_pure_revert(&pure_rev, "--bad").is_err());
+        assert!(repo.is_pure_revert(&"0".repeat(40), &d).is_err());
+        assert!(repo.is_pure_revert(&pure_rev, &"0".repeat(40)).is_err());
+
+        // Shallow-clone boundary whose parent is missing (as either argument) -> false.
+        let origin = init_repo(&tmp.path().join("origin"));
+        let orig_d = commit_files(&origin, &[("a.txt", "1\n")], "First");
+        commit_files(&origin, &[("a.txt", "2\n")], "Second");
+        let url = format!("file://{}", origin.path.display());
+        GitRepo::new(tmp.path())
+            .run_git(&["clone", "-q", "--depth=1", "--end-of-options", &url, "shallow"])
+            .unwrap();
+        let shallow = GitRepo::new(tmp.path().join("shallow"));
+        shallow.run_git(&["config", "user.email", "tester@example.com"]).unwrap();
+        shallow.run_git(&["config", "user.name", "Tester"]).unwrap();
+        shallow.run_git(&["config", "commit.gpgsign", "false"]).unwrap();
+        let head = shallow.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        assert!(!shallow.is_pure_revert(&head, &orig_d).unwrap());
+        let on_top = commit_files(&shallow, &[("a.txt", "1\n")], "Revert shallow head");
+        assert!(!shallow.is_pure_revert(&on_top, &head).unwrap());
     }
 }
