@@ -77,6 +77,11 @@ zx_status_t read_unified_zbi(fbl::unique_fd zbi_fd, const uintptr_t kernel_zbi_o
     FX_LOGS(ERROR) << "Data ZBI offset has invalid alignment";
     return ZX_ERR_INVALID_ARGS;
   }
+  if (kernel_zbi_off > phys_mem.size() ||
+      sizeof(zbitl::KernelImage) > phys_mem.size() - kernel_zbi_off) {
+    FX_LOGS(ERROR) << "Kernel ZBI headers exceed guest physical memory";
+    return ZX_ERR_OUT_OF_RANGE;
+  }
 
   if (!zbi_fd) {
     FX_LOGS(ERROR) << "Failed to open ZBI";
@@ -133,28 +138,51 @@ zx_status_t read_unified_zbi(fbl::unique_fd zbi_fd, const uintptr_t kernel_zbi_o
   }
 
   zbitl::View view(std::move(zbi_fd));
-  auto first = view.begin();
-  auto second = std::next(first);
-  size_t kernel_zbi_size = second.item_offset();
-  size_t data_zbi_size = view.size_bytes() - (second.item_offset() - first.item_offset());
+  auto kernel_item = view.begin();
+  if (zx_status_t status = LogIfZbiError(view.take_error()); status != ZX_OK) {
+    return status;
+  }
+  // CheckBootable() found the kernel item, but the ZBI could have changed
+  // since.
+  if (kernel_item == view.end()) {
+    FX_LOGS(ERROR) << "ZBI has no kernel item";
+    return ZX_ERR_IO;
+  }
+  auto data_item = std::next(kernel_item);
+  if (zx_status_t status = LogIfZbiError(view.take_error()); status != ZX_OK) {
+    return status;
+  }
+
+  // The kernel ZBI is a container of the kernel item, and the data ZBI a
+  // container, possibly empty, of the items after it. Their sizes come from
+  // offsets within the unified ZBI, whereas kernel_zbi_off and data_zbi_off
+  // are offsets within guest physical memory.
+  size_t kernel_zbi_size = data_item == view.end() ? view.size_bytes() : data_item.item_offset();
+  size_t data_zbi_size = view.size_bytes() - (kernel_zbi_size - kernel_item.item_offset());
+  if (data_zbi_off > phys_mem.size() || data_zbi_size > phys_mem.size() - data_zbi_off) {
+    FX_LOGS(ERROR) << "Data ZBI exceeds guest physical memory";
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+  // The reservation checks above imply that the kernel ZBI fits before the
+  // data ZBI, unless the ZBI changed after they read its headers.
+  if (kernel_zbi_size > phys_mem.size() - kernel_zbi_off ||
+      (data_zbi_off >= kernel_zbi_off && kernel_zbi_size > data_zbi_off - kernel_zbi_off)) {
+    FX_LOGS(ERROR) << "Kernel ZBI exceeds guest physical memory or overlaps the data ZBI";
+    return ZX_ERR_OUT_OF_RANGE;
+  }
   auto kernel_zbi = phys_mem.span<std::byte>(kernel_zbi_off, kernel_zbi_size);
   auto data_zbi = phys_mem.span<std::byte>(data_zbi_off, data_zbi_size);
 
   // Now that we have performed basic data integrity checks and know that the
   // kernel and data ZBI ranges do not overlap, copy.
-  if (auto result = view.Copy(kernel_zbi, first, second); result.is_error()) {
+  if (auto result = view.Copy(kernel_zbi, kernel_item, data_item); result.is_error()) {
     FX_LOGS(ERROR) << "Failed to create kernel ZBI: "
                    << zbitl::ViewCopyErrorString(result.error_value());
-    view.ignore_error();
     return ZX_ERR_INTERNAL;
   }
-  if (auto result = view.Copy(data_zbi, second, view.end()); result.is_error()) {
+  if (auto result = view.Copy(data_zbi, data_item, view.end()); result.is_error()) {
     FX_LOGS(ERROR) << zbitl::ViewCopyErrorString(result.error_value());
-    view.ignore_error();
     return ZX_ERR_INTERNAL;
-  }
-  if (zx_status_t status = LogIfZbiError(view.take_error()); status != ZX_OK) {
-    return status;
   }
 
   *guest_ip = kernel_payload_header.entry + kKernelOffset;

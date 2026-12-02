@@ -59,11 +59,13 @@ fbl::unique_fd FileFd(const T& contents) {
 }
 
 // Returns a file descriptor for a unified ZBI whose kernel reserves
-// `reserve_memory_size` bytes beyond its image, followed by an empty data item.
-fbl::unique_fd UnifiedZbiFd(uint64_t reserve_memory_size) {
+// `reserve_memory_size` bytes beyond its image, followed by an item with the
+// header `data`, which by default is an empty, valid item.
+fbl::unique_fd UnifiedZbiFd(uint64_t reserve_memory_size,
+                            zbi_header_t data = zbitl::SanitizeHeader({.type = ZBI_TYPE_CMDLINE})) {
   return FileFd(UnifiedZbi{
       .kernel = KernelZbiHeaders(sizeof(UnifiedZbi), reserve_memory_size),
-      .data = zbitl::SanitizeHeader({.type = ZBI_TYPE_CMDLINE}),
+      .data = data,
   });
 }
 
@@ -130,6 +132,52 @@ TEST(ZirconTest, ReadUnifiedZbiLoadsZbi) {
   zbi_header_t data_item_header =
       phys_mem.read<zbi_header_t>(kDataZbiOffset + sizeof(zbi_header_t));
   EXPECT_EQ(data_item_header.type, ZBI_TYPE_CMDLINE);
+}
+
+TEST(ZirconTest, ReadUnifiedZbiLoadsZbiWithoutDataItems) {
+  std::vector<std::byte> memory(kGuestMemorySize);
+  PhysMemFake phys_mem(reinterpret_cast<uintptr_t>(memory.data()), memory.size());
+  uintptr_t guest_ip;
+
+  fbl::unique_fd fd = FileFd(KernelZbiHeaders(sizeof(zbitl::KernelImage), 0));
+  ASSERT_TRUE(fd);
+  ASSERT_EQ(read_unified_zbi(std::move(fd), kKernelZbiOffset, kDataZbiOffset, phys_mem, &guest_ip),
+            ZX_OK);
+
+  // The data ZBI is an empty container.
+  zbi_header_t data_zbi_header = phys_mem.read<zbi_header_t>(kDataZbiOffset);
+  EXPECT_EQ(data_zbi_header.type, ZBI_TYPE_CONTAINER);
+  EXPECT_EQ(data_zbi_header.length, 0u);
+}
+
+TEST(ZirconTest, ReadUnifiedZbiRejectsInvalidItemAfterKernel) {
+  std::vector<std::byte> memory(kGuestMemorySize);
+  PhysMemFake phys_mem(reinterpret_cast<uintptr_t>(memory.data()), memory.size());
+  uintptr_t guest_ip;
+
+  // Unsanitized, the data item's header lacks the item magic number.
+  fbl::unique_fd fd = UnifiedZbiFd(0, {.type = ZBI_TYPE_CMDLINE});
+  ASSERT_TRUE(fd);
+  EXPECT_EQ(read_unified_zbi(std::move(fd), kKernelZbiOffset, kDataZbiOffset, phys_mem, &guest_ip),
+            ZX_ERR_INTERNAL);
+}
+
+TEST(ZirconTest, ReadUnifiedZbiRejectsZbiBeyondGuestMemory) {
+  std::vector<std::byte> memory(kGuestMemorySize);
+  uintptr_t guest_ip;
+
+  // Guest memory ends within the kernel ZBI's headers, then within the data
+  // ZBI.
+  for (size_t memory_size :
+       {kKernelZbiOffset + sizeof(zbi_header_t), kDataZbiOffset + sizeof(zbi_header_t)}) {
+    PhysMemFake phys_mem(reinterpret_cast<uintptr_t>(memory.data()), memory_size);
+    fbl::unique_fd fd = UnifiedZbiFd(0);
+    ASSERT_TRUE(fd);
+    EXPECT_EQ(
+        read_unified_zbi(std::move(fd), kKernelZbiOffset, kDataZbiOffset, phys_mem, &guest_ip),
+        ZX_ERR_OUT_OF_RANGE)
+        << "guest memory size: " << memory_size;
+  }
 }
 
 }  // namespace

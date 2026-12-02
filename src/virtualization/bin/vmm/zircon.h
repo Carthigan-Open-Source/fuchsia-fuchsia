@@ -16,14 +16,12 @@
 
 // Loads the unified ZBI read from `zbi_fd` into guest physical memory as a
 // kernel ZBI at `kernel_zbi_off` and a data ZBI at `data_zbi_off`, and stores
-// the kernel's entry point in `guest_ip`. Fails if the kernel's memory
-// reservation exceeds guest physical memory or includes `data_zbi_off`.
+// the kernel's entry point in `guest_ip`. Fails if either ZBI or the kernel's
+// memory reservation exceeds guest physical memory, or if the reservation
+// includes `data_zbi_off`.
 //
 // `data_zbi_off` must not be less than `kernel_zbi_off`, or the data ZBI could
-// overlap the reservation undetected. This aborts, rather than failing, if no
-// valid item follows the ZBI's kernel item, or if the ZBI's headers at
-// `kernel_zbi_off` or the data ZBI at `data_zbi_off` do not fit in guest
-// physical memory.
+// overlap the reservation undetected.
 zx_status_t read_unified_zbi(fbl::unique_fd zbi_fd, uintptr_t kernel_zbi_off,
                              uintptr_t data_zbi_off, const PhysMem& phys_mem, uintptr_t* guest_ip);
 
