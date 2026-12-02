@@ -99,9 +99,6 @@ class _GNBazelTestSuite:
 class ProductBundleGroupBazelInputs:
     """The Bazel tests of one `product_bundle_test_group()`."""
 
-    # A file listing the group's legacy `target_tests` suites.
-    suite_file: Path | None = None
-
     # JSON files of `bazel_test_suite(tests = ...)` metadata, from the group's
     # `target_tests` and its `host_tests`, respectively.
     target_tests_file: Path | None = None
@@ -123,7 +120,6 @@ def product_bundle_groups_from_metadata(
 
     return tuple(
         ProductBundleGroupBazelInputs(
-            suite_file=group_file(test_group, "bazel_target_test_suites"),
             target_tests_file=group_file(test_group, "bazel_target_tests"),
             host_tests_file=group_file(test_group, "bazel_host_tests"),
         )
@@ -303,6 +299,9 @@ def _run_discovery_query(
     )
     # "//foo/..." only matches packages with rules, but "//foo/...:*" also
     # matches each package's BUILD file.
+    # TODO(https://fxbug.dev/564574581): This misses edits in other packages,
+    # e.g. to an `fx_package()`'s `test_components` defined in a different
+    # BUILD file than its `fx_test()`.
     buildfiles_args = sorted(
         {
             f"{pattern}:*" if pattern.endswith("/...") else pattern
@@ -583,13 +582,10 @@ def generate_tests_json(
         for target_suites, _ in pb_suites
     )
 
-    # Host tests don't run against a product bundle, so like legacy
-    # `host_tests`, every one that's built is ungrouped, unless a product
-    # bundle group's `host_tests` claims it. Then it only runs through that
-    # group, e.g. not at all if the group is `build_only`, unless it's also
-    # found outside every group.
-    # TODO(https://fxbug.dev/585649932): A claimed test that's also in a
-    # legacy `host_tests` suite only runs through the group too.
+    # Host tests don't run against a product bundle, so every one that's
+    # built is ungrouped, unless a product bundle group's `host_tests` claims
+    # it. Then it only runs through that group, e.g. not at all if the group
+    # is `build_only`, unless it's also found outside every group.
     grouped_host_tests = {
         test for tests in pb_host_tests for test in tests
     } - set(tests_of_kind(ungrouped_suites, (_RuleKind.HOST_TEST,)))
@@ -613,7 +609,6 @@ def generate_tests_json(
         bazel_paths,
         command_runner,
         quiet,
-        group_suite_files=tuple(pb.suite_file for pb in product_bundle_groups),
         ungrouped_tests=tests_of_kind(ungrouped_suites, _DEVICE_TEST_KINDS),
         built_tests=sorted(
             {
@@ -641,16 +636,6 @@ def generate_tests_json(
         | device_tests.inputs
         | {bazel_paths.fuchsia_dir / f for f in discovered.build_files},
     )
-
-
-def _tests_expr(suites: Sequence[str], tests: Sequence[str]) -> str:
-    """Return a query expression for the tests in `suites`, plus `tests`."""
-    parts = []
-    if suites:
-        parts.append(f"tests({_set_expr(suites)})")
-    if tests:
-        parts.append(_set_expr(tests))
-    return " + ".join(parts)
 
 
 def _execroot_path_to_ninja_path(bazel_paths: BazelPaths, path: str) -> str:
@@ -840,27 +825,6 @@ def _check_incompatible_tests(
     return own_incompatible, wrong_rule_class
 
 
-def _query_tests(
-    bazel_launcher: BazelLauncher, labels: T.Sequence[str]
-) -> set[str]:
-    """Return the normalized labels of the tests in `tests(set(<labels>))`."""
-    with tempfile.NamedTemporaryFile(mode="w") as query_file:
-        # Groups can list hundreds of labels, so pass the expression in a
-        # file to avoid hitting the command-line length limit.
-        query_file.write(f"tests({_set_expr(labels)})")
-        query_file.flush()
-        ret = bazel_launcher.run_query(
-            "query", [f"--query_file={query_file.name}"], False
-        )
-    if ret.returncode != 0:
-        raise RuntimeError(f"Failed to run bazel query: {ret.stderr}")
-    return {
-        normalize_label(stripped)
-        for line in ret.stdout.splitlines()
-        if (stripped := line.strip())
-    }
-
-
 def _write_bazel_targets_file(path: Path, labels: Sequence[str]) -> None:
     """Write the Bazel labels that a test `bazel_action()` builds, one per line.
 
@@ -891,8 +855,8 @@ def _generate_host_tests_json(
     Returns:
         A pair of two values which are:
 
-        - The tests.json entry of each Bazel host test in the legacy
-          `host_tests` suites or `discovered_tests`, keyed by normalized label.
+        - The tests.json entry of each Bazel host test in `discovered_tests`,
+          keyed by normalized label.
 
         - A set of input paths, whose changes would require a regeneration of
           the tests.json file.
@@ -902,12 +866,6 @@ def _generate_host_tests_json(
 
     bazel_launcher = BazelLauncher(bazel_paths.launcher, runner=command_runner)
     starlark_input = _SCRIPT_DIR / "../starlark/FuchsiaHostTestInfo.cquery"
-
-    # Read the text file enumerating all the Bazel targets listed in
-    # `bazel_test_suite` GN targets.
-    bazel_host_test_suites_file = (
-        bazel_paths.ninja_build_dir / "bazel_host_test_suites.txt"
-    )
 
     # LINT.IfChange(bazel_host_tests_debug_symbols_json)
     bazel_host_tests_debug_manifest = (
@@ -920,13 +878,12 @@ def _generate_host_tests_json(
     # `fx coverage`) do not fail.
     bazel_host_tests_debug_manifest.write_text("[]\n")
 
-    suites = bazel_host_test_suites_file.read_text().splitlines()
-    targets = [*suites, *discovered_tests]
+    targets = list(discovered_tests)
     host_targets_file = bazel_paths.ninja_build_dir / _HOST_TEST_TARGETS_FILE
     if not targets:
         _write_bazel_targets_file(host_targets_file, ())
         # Skip running `bazel cquery` to get the full list of tests if no Bazel
-        # test suites are included in the build graph, to save time on regen.
+        # host tests are included in the build graph, to save time on regen.
         return {}, {starlark_input}
 
     if not quiet:
@@ -947,7 +904,7 @@ def _generate_host_tests_json(
         bazel_launcher,
         "--config=host",
         starlark_input,
-        _tests_expr(suites, discovered_tests),
+        _set_expr(targets),
         extra_args=rbe_config_args,
     )
 
@@ -1132,7 +1089,6 @@ def _generate_device_tests_json(
     command_runner: build_utils.CommandRunner,
     quiet: bool = True,
     *,
-    group_suite_files: Sequence[Path | None],
     ungrouped_tests: Sequence[str],
     built_tests: Sequence[str],
     group_tests: Sequence[Sequence[str]],
@@ -1146,8 +1102,6 @@ def _generate_device_tests_json(
         bazel_paths: The BazelPaths object to use for path resolution.
         command_runner: The CommandRunner instance to run `bazel` with.
         quiet: Whether to print status updates.
-        group_suite_files: For each `product_bundle_test_group()`, the file
-            listing its `bazel_test_suite()` `target_tests` labels, if any.
         ungrouped_tests: `fx_test()` labels found by `_discover_tests()` that
             aren't behind a `tests_barrier`.
         built_tests: All `fx_test()` labels found by `_discover_tests()`,
@@ -1162,43 +1116,7 @@ def _generate_device_tests_json(
     bazel_launcher = BazelLauncher(bazel_paths.launcher, runner=command_runner)
     starlark_input = _SCRIPT_DIR / "../starlark/FuchsiaTestInfo.cquery"
 
-    # Read the text files enumerating ungrouped, per-group, and all built
-    # Bazel target test suites. `bazel_target_test_suites_to_build.txt`
-    # includes suites behind a non-PB `tests_barrier` (such as
-    # `//bundles/buildbot/fuchsia:additional_build_targets`) that are built by
-    # `//build/bazel/target_tests` and still need their package manifests in
-    # `bazel_test_packages.list` and their BUILD files tracked as regen inputs.
-    bazel_test_suites_file = (
-        bazel_paths.ninja_build_dir / "ungrouped_bazel_target_test_suites.txt"
-    )
-    all_bazel_test_suites_file = (
-        bazel_paths.ninja_build_dir / "bazel_target_test_suites_to_build.txt"
-    )
-    top_level_suites = tuple(bazel_test_suites_file.read_text().splitlines())
-    all_build_suites = (
-        tuple(all_bazel_test_suites_file.read_text().splitlines())
-        if all_bazel_test_suites_file.exists()
-        else ()
-    )
-    group_suites = tuple(
-        tuple(suite_file.read_text().splitlines())
-        if suite_file is not None
-        else ()
-        for suite_file in group_suite_files
-    )
-    unique_suite_tuples = list(
-        dict.fromkeys(
-            suites for suites in [top_level_suites, *group_suites] if suites
-        )
-    )
-    all_suites = list(
-        dict.fromkeys(
-            suite
-            for suites in [*unique_suite_tuples, all_build_suites]
-            for suite in suites
-        )
-    )
-    targets = [*all_suites, *built_tests]
+    targets = list(built_tests)
     target_targets_file = (
         bazel_paths.ninja_build_dir / _TARGET_TEST_TARGETS_FILE
     )
@@ -1217,7 +1135,7 @@ def _generate_device_tests_json(
         write_bazel_test_packages_list(bazel_paths.ninja_build_dir, [])
         return BazelTestsJson(
             tests=[],
-            product_bundle_tests=[[] for _ in group_suite_files],
+            product_bundle_tests=[[] for _ in group_tests],
             inputs={starlark_input},
         )
 
@@ -1228,12 +1146,6 @@ def _generate_device_tests_json(
             f"in your GN graph."
         )
 
-    # TODO(https://fxbug.dev/564574581): `tests()` silently discards
-    # non-test targets, so e.g. a bare `fx_package()` listed in
-    # `target_tests` is dropped from tests.json instead of hitting the
-    # "Wrap them with fx_test()" error below. Report requested labels
-    # that are neither `test_suite()`s nor matched by `tests()`. The
-    # host test path above has the same gap.
     rbe_config_args = (
         bazel_action_utils.BazelRbeSettings.analysis_config_args_for_build_dir(
             bazel_paths.ninja_build_dir
@@ -1243,7 +1155,7 @@ def _generate_device_tests_json(
         bazel_launcher,
         "--config=fuchsia_platform",
         starlark_input,
-        _tests_expr(all_suites, built_tests),
+        _set_expr(targets),
         extra_args=rbe_config_args,
     )
 
@@ -1291,42 +1203,6 @@ def _generate_device_tests_json(
         bazel_paths.ninja_build_dir, sorted(set(package_manifests))
     )
 
-    # Without these, adding a test to a suite would leave tests.json and
-    # bazel_test_packages.list stale until something else triggers `fx gen`.
-    # TODO(https://fxbug.dev/564574581): This misses edits in other packages,
-    # e.g. to an `fx_package()`'s `test_components` defined in a different
-    # BUILD file than its `fx_test()`.
-    build_files = _main_workspace_build_files(
-        bazel_paths.fuchsia_dir,
-        (*all_suites, *tests_by_label, *skipped_incompatible_labels),
-    )
-
-    all_suites_set = {normalize_label(s) for s in all_suites}
-    test_labels_by_suites: dict[tuple[str, ...], set[str]] = {}
-
-    def tests_in_suites(suites: tuple[str, ...]) -> set[str]:
-        if suites in test_labels_by_suites:
-            return test_labels_by_suites[suites]
-        normalized_suites = {normalize_label(s) for s in suites}
-        if normalized_suites == all_suites_set and not built_tests:
-            # The cquery only found the tests in these suites.
-            labels = set(tests_by_label)
-        elif all(
-            s in tests_by_label or s in skipped_incompatible_labels
-            for s in normalized_suites
-        ):
-            # `bazel_test_suite()` lists `fx_test()` or `fx_bootfs_test()`
-            # labels directly, so there's nothing to expand.
-            labels = normalized_suites
-        else:
-            # Expand the whole group in one loading-phase `bazel query`
-            # rather than one per `test_suite()`, because each Bazel
-            # invocation has a fixed overhead and groups can contain dozens
-            # of suites.
-            labels = _query_tests(bazel_launcher, suites)
-        test_labels_by_suites[suites] = labels
-        return labels
-
     def select_tests(labels: set[str]) -> list[TestSpec]:
         # Keep the cquery's order. Return independent copies per group so
         # in-place mutation of test entries by `build_tests_json.py` (for
@@ -1339,26 +1215,12 @@ def _generate_device_tests_json(
             for test in tests
         ]
 
-    if {normalize_label(s) for s in top_level_suites} == all_suites_set and set(
-        built_tests
-    ) <= set(ungrouped_tests):
-        # Every test that the cquery found is in a top-level suite or is an
-        # ungrouped discovered test, so there's nothing to expand.
-        top_level_labels = set(tests_by_label)
-    else:
-        top_level_labels = tests_in_suites(top_level_suites) | set(
-            ungrouped_tests
-        )
-    top_level_tests = select_tests(top_level_labels)
-    tests_by_group = [
-        select_tests(tests_in_suites(suites) | set(tests))
-        for suites, tests in zip(group_suites, group_tests, strict=True)
-    ]
-
     return BazelTestsJson(
-        tests=top_level_tests,
-        product_bundle_tests=tests_by_group,
-        inputs={starlark_input} | build_files,
+        tests=select_tests(set(ungrouped_tests)),
+        product_bundle_tests=[
+            select_tests(set(tests)) for tests in group_tests
+        ],
+        inputs={starlark_input},
     )
 
 
@@ -1851,26 +1713,6 @@ def _check_unique_test_names(tests: T.Sequence[TestSpec]) -> None:
                 f"'{key[0]}', but test names must be unique. Give each "
                 "fx_test() its own fx_package(), with its own package_name."
             )
-
-
-def _main_workspace_build_files(
-    fuchsia_dir: Path, labels: T.Iterable[str]
-) -> set[Path]:
-    """Return the BUILD files defining the given main-workspace Bazel labels."""
-    build_files: set[Path] = set()
-    for label in labels:
-        # `_normalize_label` strips `@@//` and `@//` to `//` for main-workspace
-        # labels while leaving external repo labels (`@repo//...`, `@@repo//...`)
-        # prefixed with `@`, which the check below skips.
-        label = normalize_label(label)
-        if not label.startswith("//"):
-            continue
-        package_dir = fuchsia_dir / label.removeprefix("//").split(":")[0]
-        for name in ("BUILD.bazel", "BUILD"):
-            if (package_dir / name).is_file():
-                build_files.add(package_dir / name)
-                break
-    return build_files
 
 
 # TODO(https://fxbug.dev/519243783, https://fxbug.dev/519244675): Remove

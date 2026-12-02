@@ -196,9 +196,6 @@ a stale entry doesn't silently drop tests.
 Prefer one pattern for the whole area over a list of packages, so that new
 packages are covered without edits to the `BUILD.gn` file.
 
-The `host_tests` and `target_tests` arguments of `bazel_test_suite()`, which
-take `test_suite()` labels, are deprecated. Don't use them in new code.
-
 ### Product bundle test groups {:#product-bundle-test-groups}
 
 A `product_bundle_test_group()` finds the `bazel_test_suite()` targets that

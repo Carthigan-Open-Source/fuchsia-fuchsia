@@ -1475,68 +1475,14 @@ _bazel_test_suite_roots = [
 
   # And from discoverable, so that --with continues to work
   "//:discoverable_packages",
+
+  # Pull in tests from host_labels.
+  # This is deprecated, and tests should be in //:host_tests instead.
+  "//:host",
+
+  # Pull in tests from the non-device type-specific test groups.
+  "//:host_tests",
 ]
-
-# Collect the labels of the Bazel test_suite() and host_xxx_test() targets
-# holding host tests and write them to a text file, one per line. This is
-# __NOT__ a build API module and is only used by regenerator.py to populate
-# tests.json and the list of targets that //build/bazel/host_tests builds.
-# TODO(https://fxbug.dev/585649932): Delete this once no bazel_test_suite()
-# uses `host_tests`, after moving its debug_symbol_manifests metadata to
-# another target.
-generated_file("bazel_host_test_suites") {
-  testonly = true
-  data_keys = [ "bazel_host_test_suite" ]
-  walk_keys = [ "bazel_host_test_suite_barrier" ]
-  outputs = [ "${root_build_dir}/bazel_host_test_suites.txt" ]
-  output_conversion = "list lines"
-  deps = _bazel_test_suite_roots + [
-           # Pull in tests from host_labels.
-           # This is deprecated, and tests should be in //:host_tests instead.
-           "//:host",
-
-           # Pull in tests from the non-device type-specific test groups.
-           "//:host_tests",
-         ]
-}
-
-# Collect labels of ungrouped Bazel test_suite() and fx_test() targets that run
-# on a Fuchsia device, and write them to a text file, one per line. This is
-# __NOT__ a build API module and is only used by //build/regenerator.
-#
-# These are tracked separately from host tests because they must be queried and
-# built in the `fuchsia_platform` Bazel configuration.
-# TODO(https://fxbug.dev/585649932): Delete this once no bazel_test_suite()
-# uses `target_tests`.
-generated_file("ungrouped_bazel_target_test_suites") {
-  testonly = true
-  data_keys = [ "bazel_target_test_suite" ]
-  walk_keys = [
-    "bazel_target_test_suite_barrier",
-
-    # Exclude tests behind `tests_barrier`, such as those inside a
-    # `product_bundle_test_group()`, which collects its own Bazel target test
-    # suites separately.
-    "tests_barrier",
-  ]
-  outputs = [ "${root_build_dir}/ungrouped_bazel_target_test_suites.txt" ]
-  output_conversion = "list lines"
-  deps = _bazel_test_suite_roots
-}
-
-# Collect all Bazel device test suite labels across the build graph, including
-# those inside `product_bundle_test_group()` targets, so that regenerator.py
-# can tell `//build/bazel/target_tests` to build all of them.
-# TODO(https://fxbug.dev/585649932): Delete this once no bazel_test_suite()
-# uses `target_tests`.
-generated_file("bazel_target_test_suites_to_build") {
-  testonly = true
-  data_keys = [ "bazel_target_test_suite" ]
-  walk_keys = [ "bazel_target_test_suite_barrier" ]
-  outputs = [ "${root_build_dir}/bazel_target_test_suites_to_build.txt" ]
-  output_conversion = "list lines"
-  deps = _bazel_test_suite_roots
-}
 
 # Collect the `tests` of `bazel_test_suite()` targets that aren't behind a
 # `tests_barrier` (such as inside a `product_bundle_test_group()`), as a JSON
@@ -1553,29 +1499,23 @@ generated_file("ungrouped_bazel_tests") {
   outputs = [ "${root_build_dir}/ungrouped_bazel_tests.json" ]
   output_conversion = "json"
 
-  # Include host test roots, so that regenerator.py can tell whether a host
-  # test that a product_bundle_test_group() claims is also ungrouped.
-  deps = _bazel_test_suite_roots + [
-           "//:host",
-           "//:host_tests",
-         ]
+  # This includes host test roots, so that regenerator.py can tell whether a
+  # host test that a product_bundle_test_group() claims is also ungrouped.
+  deps = _bazel_test_suite_roots
 }
 
 # Like //:ungrouped_bazel_tests, but including groups behind a
-# `tests_barrier` and host tests, so that regenerator.py can tell
+# `tests_barrier`, so that regenerator.py can tell
 # //build/bazel/host_tests and //build/bazel/target_tests to build all of
-# them. Host tests found here are also added to tests.json, like the legacy
-# `host_tests` collected by //:bazel_host_test_suites.
+# them. Host tests found here are also added to tests.json, since they don't
+# run against a product bundle.
 generated_file("bazel_tests_to_build") {
   testonly = true
   data_keys = [ "bazel_tests" ]
   walk_keys = [ "bazel_tests_barrier" ]
   outputs = [ "${root_build_dir}/bazel_tests_to_build.json" ]
   output_conversion = "json"
-  deps = _bazel_test_suite_roots + [
-           "//:host",
-           "//:host_tests",
-         ]
+  deps = _bazel_test_suite_roots
 }
 
 # Tools provided by the build or as prebuilts, to be used outside the build.
@@ -2488,12 +2428,9 @@ group("developer_specified_tests") {
 group("discoverable_packages") {
   testonly = true
   visibility = [
-    "//:bazel_host_test_suites",
-    "//:bazel_target_test_suites_to_build",
     "//:bazel_tests_to_build",
     "//:test_components",
     "//:tests_from_metadata",
-    "//:ungrouped_bazel_target_test_suites",
     "//:ungrouped_bazel_tests",
     "//build/images/updates:*",
   ]

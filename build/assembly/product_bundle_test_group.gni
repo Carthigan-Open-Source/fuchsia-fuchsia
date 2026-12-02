@@ -150,8 +150,6 @@ template("product_bundle_test_group") {
     }
 
     _tests_json = "${target_out_dir}/${target_name}/tests.json"
-    _bazel_target_test_suites =
-        "${target_out_dir}/${target_name}/bazel_target_test_suites.txt"
     _bazel_target_tests =
         "${target_out_dir}/${target_name}/bazel_target_tests.json"
     _bazel_host_tests = "${target_out_dir}/${target_name}/bazel_host_tests.json"
@@ -169,25 +167,6 @@ template("product_bundle_test_group") {
       }
     }
     _deps = _target_deps + _host_deps
-
-    generated_file("${target_name}.bazel_target_test_suites") {
-      visibility = [ ":*" ]
-      testonly = true
-      data_keys = [ "bazel_target_test_suite" ]
-      walk_keys = [
-        "bazel_target_test_suite_barrier",
-        "tests_barrier",
-      ]
-      outputs = [ _bazel_target_test_suites ]
-      output_conversion = "list lines"
-      deps = _target_deps
-
-      metadata = {
-        # Avoid walking `_target_deps` a second time through this helper target.
-        tests_barrier = []
-        bazel_target_test_suite_barrier = []
-      }
-    }
 
     generated_file("${target_name}.bazel_target_tests") {
       visibility = [ ":*" ]
@@ -234,7 +213,6 @@ template("product_bundle_test_group") {
 
       deps = _deps + [
                ":${target_name}.bazel_host_tests",
-               ":${target_name}.bazel_target_test_suites",
                ":${target_name}.bazel_target_tests",
              ]
 
@@ -250,8 +228,6 @@ template("product_bundle_test_group") {
             allowed_environments = _allowed_environments
             default_environments = _default_environments
             tests_json = rebase_path(_tests_json, root_build_dir)
-            bazel_target_test_suites =
-                rebase_path(_bazel_target_test_suites, root_build_dir)
             bazel_target_tests =
                 rebase_path(_bazel_target_tests, root_build_dir)
             bazel_host_tests = rebase_path(_bazel_host_tests, root_build_dir)

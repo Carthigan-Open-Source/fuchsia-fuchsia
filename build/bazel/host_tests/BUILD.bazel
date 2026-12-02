@@ -10,8 +10,8 @@ package(default_applicable_licenses = ["//:license"])
 #
 # bazel_action() derives the work to do from the Ninja outputs it is asked for,
 # so it needs a target that produces a file. `deps` is empty because the host
-# test suites cannot be reached through a dependency edge; they are passed to
-# Bazel as top-level command line targets instead, see that target's
+# tests are typically private to their own package, so they're passed to Bazel
+# as top-level command line targets instead, see that target's
 # extra_bazel_targets_file.
 stamp_group(
     name = "host_tests_stamp",

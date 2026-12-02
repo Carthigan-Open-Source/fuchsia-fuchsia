@@ -385,9 +385,6 @@ At a high level:
   nested suite and those tests shouldn't run there, e.g. because the nested
   suite is behind a GN `if`.
 
-- **Don't use `host_tests` or `target_tests`.** These older
-  `bazel_test_suite()` arguments take `test_suite()` labels and are deprecated.
-
 ### When migrating tests from GN {#migrating-gn-tests}
 
 Note: This section only applies when you move existing GN targets to Bazel.

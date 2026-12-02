@@ -47,10 +47,6 @@ class BuildTestsJsonTest(unittest.TestCase):
             BazelPaths(self.source_dir, self.build_dir).execroot,
             self.build_dir,
         )
-        (self.build_dir / "bazel_host_test_suites.txt").write_text("")
-        (self.build_dir / "ungrouped_bazel_target_test_suites.txt").write_text(
-            ""
-        )
         (self.build_dir / "target_tests.gn_targets_manifest.json").write_text(
             "[]"
         )
@@ -69,6 +65,30 @@ class BuildTestsJsonTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._td.cleanup()
+
+    def _set_bazel_tests(
+        self,
+        mock_runner: MockCommandRunner,
+        host: T.Sequence[str] = (),
+        device: T.Sequence[str] = (),
+    ) -> None:
+        """Make a `bazel_test_suite()` find the given tests.
+
+        This pushes the result of the `bazel query` that finds them, so call
+        it before pushing the results of the cqueries that follow.
+        """
+        groups = [{"gn_label": "//:bazel_tests", "tests": ["//..."]}]
+        for name in ("ungrouped_bazel_tests.json", "bazel_tests_to_build.json"):
+            (self.build_dir / name).write_text(json.dumps(groups))
+        mock_runner.push_result(
+            stdout="\n".join(
+                json.dumps(
+                    {"type": "RULE", "rule": {"name": label, "ruleClass": kind}}
+                )
+                for kind, labels in (("host_test", host), ("fx_test", device))
+                for label in labels
+            )
+        )
 
     def _test(
         self,
@@ -285,11 +305,8 @@ class BuildTestsJsonTest(unittest.TestCase):
         self.assertEqual(expected_tests_json, tests)
 
     def test_bazel_tests(self) -> None:
-        (self.build_dir / "bazel_host_test_suites.txt").write_text(
-            "//fake/test1\n//fake/test2"
-        )
-        # Prepare mock runner for bazel cquery
         mock_runner = MockCommandRunner()
+        self._set_bazel_tests(mock_runner, host=["//t1", "//t2"])
         test1 = {
             "name": "test1",
             "label": "@@//t1",
@@ -384,10 +401,8 @@ class BuildTestsJsonTest(unittest.TestCase):
         self.assertDictEqual(expected_tests_json[1], tests[1])
 
     def test_bazel_device_tests_get_default_environments(self) -> None:
-        (self.build_dir / "ungrouped_bazel_target_test_suites.txt").write_text(
-            "//fake/device_tests"
-        )
         mock_runner = MockCommandRunner()
+        self._set_bazel_tests(mock_runner, device=["//src/my_test:my_test"])
         mock_runner.push_result(
             stdout=json.dumps(
                 {
@@ -430,10 +445,10 @@ class BuildTestsJsonTest(unittest.TestCase):
         )
 
     def test_bazel_bootfs_tests_get_default_environments(self) -> None:
-        (self.build_dir / "ungrouped_bazel_target_test_suites.txt").write_text(
-            "//fake/bootfs_tests"
-        )
         mock_runner = MockCommandRunner()
+        self._set_bazel_tests(
+            mock_runner, device=["//src/my_bootfs_test:my-bootfs-test"]
+        )
         mock_runner.push_result(
             stdout=json.dumps(
                 {
@@ -471,10 +486,11 @@ class BuildTestsJsonTest(unittest.TestCase):
         )
 
     def test_bazel_device_tests_custom_environments(self) -> None:
-        (self.build_dir / "ungrouped_bazel_target_test_suites.txt").write_text(
-            "//fake/device_tests"
-        )
         mock_runner = MockCommandRunner()
+        self._set_bazel_tests(
+            mock_runner,
+            device=["//src/my_test:my_test", "//src/hw_only_test:hw_only_test"],
+        )
         # Device test cquery returning two tests:
         # 1) A test specifying AEMU, QEMU (with 1cpu emulator config), NUC11
         #    (x64, filtered out by allowed_device_types = ["AEMU", "QEMU"]),
@@ -545,10 +561,8 @@ class BuildTestsJsonTest(unittest.TestCase):
         self.assertTrue(tests[1]["build_only"])
 
     def test_bazel_device_tests_invalid_environment(self) -> None:
-        (self.build_dir / "ungrouped_bazel_target_test_suites.txt").write_text(
-            "//fake/device_tests"
-        )
         mock_runner = MockCommandRunner()
+        self._set_bazel_tests(mock_runner, device=["//src/bad_test:bad_test"])
         mock_runner.push_result(
             stdout=json.dumps(
                 {
@@ -583,17 +597,30 @@ class BuildTestsJsonTest(unittest.TestCase):
     def test_bazel_device_tests_in_product_bundle_test_group(self) -> None:
         pb_tests_json_path = self.build_dir / "pb_tests.json"
         pb_tests_json_path.write_text("[]")
-        # Like real product_bundle_test_group()s, each group has its own suite
-        # file, even though both list the same Bazel test suite.
-        (self.build_dir / "my_pb_suites.txt").write_text(
-            "//fake/pb_device_tests\n"
-        )
-        (self.build_dir / "my_build_only_pb_suites.txt").write_text(
-            "//fake/pb_device_tests\n"
+        # GN found this suite by walking both groups' `target_tests`.
+        (self.build_dir / "pb_bazel_target_tests.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "gn_label": "//src/my_test:bazel_tests",
+                        "tests": ["//src/my_test:my_test"],
+                    }
+                ]
+            )
         )
 
         mock_runner = MockCommandRunner()
-        # Device test cquery covering both groups' suite files.
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "type": "RULE",
+                    "rule": {
+                        "name": "//src/my_test:my_test",
+                        "ruleClass": "fx_test",
+                    },
+                }
+            )
+        )
         mock_runner.push_result(
             stdout=json.dumps(
                 {
@@ -614,16 +641,18 @@ class BuildTestsJsonTest(unittest.TestCase):
         vim3_env = {"dimensions": {"device_type": "Vim3"}}
         test_groups = [
             {
+                "label": "//bundles:my_pb_tests",
                 "product_bundle_name": "my_pb",
                 "environments": [vim3_env],
                 "tests_json": "pb_tests.json",
-                "bazel_target_test_suites": "my_pb_suites.txt",
+                "bazel_target_tests": "pb_bazel_target_tests.json",
             },
             {
+                "label": "//bundles:my_build_only_pb_tests",
                 "product_bundle_name": "my_build_only_pb",
                 "build_only": True,
                 "tests_json": "pb_tests.json",
-                "bazel_target_test_suites": "my_build_only_pb_suites.txt",
+                "bazel_target_tests": "pb_bazel_target_tests.json",
             },
         ]
         product_bundles = [{"name": "my_pb"}, {"name": "my_build_only_pb"}]
@@ -729,9 +758,6 @@ class BuildTestsJsonTest(unittest.TestCase):
         )
 
     def test_full(self) -> None:
-        (self.build_dir / "bazel_host_test_suites.txt").write_text(
-            "//fake/test1\n//fake/test2"
-        )
         tests_from_metadata = [
             {
                 "test": {"name": "test1", "cpu": "x64"},
@@ -758,6 +784,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         ]
 
         mock_runner = MockCommandRunner()
+        self._set_bazel_tests(mock_runner, host=["//t1"])
         test1 = {
             "name": "test1",
             "label": "@@//t1",

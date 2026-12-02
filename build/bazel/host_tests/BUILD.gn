@@ -14,11 +14,10 @@ bazel_action("host_tests") {
   # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:host_tests_bazel_target)
   bazel_config = "host"
 
-  # The targets are built as top-level Bazel targets, because `test_suite()`s
-  # expose no files to depend on, and tests are typically private to their own
-  # package. `regenerator.py` writes this file (see `bazel_tests_utils.py`)
-  # rather than a GN `generated_file()`, so that it can list targets that are
-  # only known after querying Bazel.
+  # The tests are built as top-level Bazel targets, because they're typically
+  # private to their own package. `regenerator.py` writes this file (see
+  # `bazel_tests_utils.py`) rather than a GN `generated_file()`, so that it can
+  # list targets that are only known after querying Bazel.
   #
   # Note: `tests.json` entries for Bazel host tests point into `*.runfiles`
   # directories under the Bazel execroot, so this action relies on Bazel's

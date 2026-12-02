@@ -181,11 +181,9 @@ hand-maintained `test_suite()` rollups:
   forward `tags` to their `host_test()`, so use `exclude_tests` for them. Use
   `exclude_tests` (with a comment) for tests an area shouldn't run, such as
   tests that still run from their GN twin.
-- **Deprecated:** Don't add new entries to the `host_tests` or `target_tests`
-  arguments of `bazel_test_suite()`. (This is unrelated to the non-deprecated
-  `target_tests` and `host_tests` arguments of `product_bundle_test_group()`,
-  which find `bazel_test_suite()`s and keep their device and host tests,
-  respectively.)
+- **Product bundle groups:** A `product_bundle_test_group()` finds
+  `bazel_test_suite()`s through its `target_tests` (device tests) and
+  `host_tests` (host tests).
 - **Running locally:** Use patterns, such as `fx bazel test --config=host
   //src/foo/...`.
 

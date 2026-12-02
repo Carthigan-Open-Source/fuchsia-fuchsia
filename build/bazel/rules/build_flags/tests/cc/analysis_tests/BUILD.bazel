@@ -4,9 +4,9 @@
 
 """Analysis failure tests for C++ `build_flags()` rules.
 
-Kept in a subpackage separate from `//build/bazel/rules/build_flags/tests/cc:tests`
-because `bazel_host_test_suites` requires every test in `host_tests` to provide
-`FuchsiaHostTestInfo`, which Starlark `analysistest` rules do not provide.
+Kept in a subpackage separate from the C++ `build_flags()` host tests, because
+Starlark `analysistest` rules don't provide `FuchsiaHostTestInfo` and are built
+by //build/bazel/rules/tests:quick_tests instead.
 """
 
 load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")

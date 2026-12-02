@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from unittest import mock
 
 _SCRIPT_DIR = Path(__file__).parent
 
@@ -57,8 +58,7 @@ def _push_mock_results_for_generate_tests_json(
     mock_runner: MockCommandRunner,
 ) -> None:
     # Include an own-incompatible target in both host and device cqueries so
-    # `_check_incompatible_tests` jsonproto cqueries also run, plus a group
-    # suite so the loading-phase `_query_tests` `bazel query` runs.
+    # `_check_incompatible_tests` jsonproto cqueries also run.
     # 1. Host starlark cquery
     mock_runner.push_result(
         stdout=json.dumps(
@@ -123,8 +123,6 @@ def _push_mock_results_for_generate_tests_json(
             }
         )
     )
-    # 5. Loading-phase `bazel query` for group suite expansion
-    mock_runner.push_result(stdout="//src/top:top_test\n")
 
 
 class BazelTestsUtilsTest(unittest.TestCase):
@@ -147,18 +145,17 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.bazel_paths.launcher.write_text("#!/bin/bash\nexit 0")
         self.bazel_paths.execroot.mkdir(parents=True, exist_ok=True)
         (
-            self.bazel_paths.ninja_build_dir / "bazel_host_test_suites.txt"
-        ).write_text("//fake/test1\n//fake/test2")
-        (
-            self.bazel_paths.ninja_build_dir
-            / "ungrouped_bazel_target_test_suites.txt"
-        ).write_text("")
-        (
             self.bazel_paths.ninja_build_dir
             / "target_tests.gn_targets_manifest.json"
         ).write_text("[]")
-        for name in ("ungrouped_bazel_tests.json", "bazel_tests_to_build.json"):
-            (self.bazel_paths.ninja_build_dir / name).write_text("[]")
+        # BazelTestDiscoveryTest covers discovery, so the tests here fake it
+        # and list the discovered tests directly.
+        patcher = mock.patch.object(
+            bazel_tests_utils, "_discover_tests", self._fake_discover_tests
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self._set_tests(host=["//fake:test1", "//fake:test2"])
         (
             self.bazel_paths.ninja_build_dir / "bazel_target_infos.json"
         ).write_text(
@@ -407,7 +404,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
             )
 
     def test_generate_tests_json_starlark_evaluation_error(self) -> None:
-        self._setUpDeviceTests(["//fake/device_tests"])
+        self._setUpDeviceTests(["//src/my_test:my_test"])
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -498,15 +495,74 @@ class BazelTestsUtilsTest(unittest.TestCase):
             ],
         )
 
-    def _setUpDeviceTests(self, suites: Sequence[str]) -> None:
-        """Make only the device cquery run, over the given test suite labels."""
-        (
-            self.bazel_paths.ninja_build_dir / "bazel_host_test_suites.txt"
-        ).write_text("")
-        (
-            self.bazel_paths.ninja_build_dir
-            / "ungrouped_bazel_target_test_suites.txt"
-        ).write_text("\n".join(suites))
+    def _set_tests(
+        self,
+        host: Sequence[str] = (),
+        device: Sequence[str] = (),
+        built_only_device: Sequence[str] = (),
+    ) -> None:
+        """Set the tests that `bazel_test_suite()`s find.
+
+        Args:
+            host: Labels of `host_test()`s.
+            device: Labels of `fx_test()`s.
+            built_only_device: Labels of `fx_test()`s behind a
+                `tests_barrier`, which are built but aren't in tests.json.
+        """
+        self._host_tests = set(host)
+        ungrouped = [*host, *device]
+        groups = [
+            (name, tests)
+            for name, tests in (
+                ("//fake:bazel_tests", ungrouped),
+                ("//fake:barriered_bazel_tests", list(built_only_device)),
+            )
+            if tests
+        ]
+        for filename, file_groups in (
+            ("ungrouped_bazel_tests.json", groups[:1] if ungrouped else []),
+            ("bazel_tests_to_build.json", groups),
+        ):
+            (self.bazel_paths.ninja_build_dir / filename).write_text(
+                json.dumps(
+                    [
+                        {"gn_label": name, "tests": tests}
+                        for name, tests in file_groups
+                    ]
+                )
+            )
+
+    def _fake_discover_tests(
+        self,
+        bazel_launcher: build_utils.BazelLauncher,
+        suites: Sequence[bazel_tests_utils._GNBazelTestSuite],
+    ) -> bazel_tests_utils._DiscoveredTests:
+        """Like `_discover_tests()`, but each suite only lists tests."""
+        return bazel_tests_utils._DiscoveredTests(
+            tests_by_suite={suite: suite.tests for suite in suites},
+            kind_by_label={
+                test: "host_test" if test in self._host_tests else "fx_test"
+                for suite in suites
+                for test in suite.tests
+            },
+            build_files=(),
+        )
+
+    def _setUpDeviceTests(self, tests: Sequence[str]) -> None:
+        """Make only the device cquery run, over the given test labels."""
+        self._set_tests(device=tests)
+
+    def _suite_file(self, gn_label: str, tests: Sequence[str]) -> Path:
+        """Write a product bundle group's `bazel_test_suite()` metadata.
+
+        This is what GN writes for the suites it finds by walking the group's
+        `target_tests` or `host_tests`.
+        """
+        path = self.bazel_paths.ninja_build_dir / (
+            gn_label.strip("/").replace("/", "_").replace(":", "_") + ".json"
+        )
+        path.write_text(json.dumps([{"gn_label": gn_label, "tests": tests}]))
+        return path
 
     def _discover_tests_runner(
         self, query_stdout: str, host_stdout: str, device_stdout: str
@@ -1061,7 +1117,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
         )
 
     def test_generate_device_tests_json(self) -> None:
-        self._setUpDeviceTests(["//fake/device_tests"])
+        self._setUpDeviceTests(["//src/my_test:my_test"])
 
         mock_runner = MockCommandRunner()
         test_info = {
@@ -1125,7 +1181,9 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertIn("FuchsiaTestInfo.cquery", query_command)
 
     def test_generate_device_tests_json_with_debug_symbols(self) -> None:
-        self._setUpDeviceTests(["//fake/device_tests"])
+        self._setUpDeviceTests(
+            ["//src/my_test:my_test", "//src/other_test:other_test"]
+        )
 
         mock_runner = MockCommandRunner()
         test1 = {
@@ -1201,7 +1259,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
         )
 
     def test_generate_device_tests_json_build_only(self) -> None:
-        self._setUpDeviceTests(["//fake/device_tests"])
+        self._setUpDeviceTests(["//src/my_test:my_test"])
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -1229,7 +1287,13 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertNotIn("environments", tests_json[0])
 
     def test_generate_bootfs_tests_json(self) -> None:
-        self._setUpDeviceTests(("//fake/bootfs_tests",))
+        self._setUpDeviceTests(
+            [
+                "//src/my_bootfs_test:my-bootfs-test",
+                "//src/my_bootfs_test:custom-bootfs-test",
+                "//src/my_bootfs_test:build-only-bootfs-test",
+            ]
+        )
 
         mock_runner = MockCommandRunner()
         bootfs_default = {
@@ -1366,7 +1430,9 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertEqual(self.cquery_expressions, {})
 
     def test_generate_mixed_fx_and_bootfs_tests_json(self) -> None:
-        self._setUpDeviceTests(("//fake/device_tests",))
+        self._setUpDeviceTests(
+            ["//src/my_test:my_test", "//src/my_bootfs_test:my-bootfs-test"]
+        )
 
         mock_runner = MockCommandRunner()
         fx_test_info = {
@@ -1455,16 +1521,8 @@ class BazelTestsUtilsTest(unittest.TestCase):
             ),
         )
 
-    def test_generate_device_tests_json_extra_suite_files(self) -> None:
+    def test_generate_device_tests_json_product_bundle_groups(self) -> None:
         self._setUpDeviceTests([])
-        group1_file = self.bazel_paths.ninja_build_dir / "group1_suites.txt"
-        group2_file = self.bazel_paths.ninja_build_dir / "group2_suites.txt"
-        empty_group_file = (
-            self.bazel_paths.ninja_build_dir / "empty_group_suites.txt"
-        )
-        group1_file.write_text("//fake/device_tests\n")
-        group2_file.write_text("//fake/device_tests\n")
-        empty_group_file.write_text("")
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -1487,9 +1545,16 @@ class BazelTestsUtilsTest(unittest.TestCase):
         result = bazel_tests_utils.generate_tests_json(
             self.bazel_paths,
             command_runner=mock_runner,
-            product_bundle_groups=tuple(
-                bazel_tests_utils.ProductBundleGroupBazelInputs(suite_file=f)
-                for f in (group1_file, group2_file, empty_group_file)
+            product_bundle_groups=(
+                *(
+                    bazel_tests_utils.ProductBundleGroupBazelInputs(
+                        target_tests_file=self._suite_file(
+                            gn_label, ["//src/my_test:my_test"]
+                        )
+                    )
+                    for gn_label in ("//pb:group1", "//pb:group2")
+                ),
+                bazel_tests_utils.ProductBundleGroupBazelInputs(),
             ),
         )
         tests_json = result.tests
@@ -1500,7 +1565,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
         ) = result.product_bundle_tests
 
         self.assertEqual(tests_json, [])
-        # Duplicate suite tuples across groups only run a single cquery.
+        # Groups share a single cquery.
         self.assertEqual(len(mock_runner.commands), 1)
         self.assertSequenceEqual(empty_group_tests, ())
         self.assertEqual(len(group1_tests), 1)
@@ -1530,116 +1595,57 @@ class BazelTestsUtilsTest(unittest.TestCase):
             },
         )
 
-    def test_generate_device_tests_json_distinct_groups_and_all_suites(
+    def test_generate_device_tests_json_groups_and_barriered_tests(
         self,
     ) -> None:
-        # Top-level has a direct fx_test label; group1 has both a direct fx_test
-        # label and a test_suite() label; bazel_target_test_suites_to_build.txt
-        # also has a barriered test (e.g. from additional_build_targets) that is not
+        # The top-level test is also in group1, and a test behind a non-PB
+        # `tests_barrier` (e.g. from additional_build_targets) is built but not
         # in any tests.json group.
-        self._setUpDeviceTests(["//src/top:top_test"])
-        (
-            self.bazel_paths.ninja_build_dir
-            / "bazel_target_test_suites_to_build.txt"
-        ).write_text(
-            "//src/top:top_test\n"
-            "//src/group:suite\n"
-            "//src/barriered:barriered_test\n"
+        self._set_tests(
+            device=["//src/top:top_test"],
+            built_only_device=["//src/barriered:barriered_test"],
         )
-        group1_file = self.bazel_paths.ninja_build_dir / "group1_suites.txt"
-        # List the suite first to check that the group's tests follow the
-        # cquery's order rather than the order of the group's labels.
-        group1_file.write_text("//src/group:suite\n//src/top:top_test\n")
-
-        barriered_build_dir = self.bazel_paths.fuchsia_dir / "src/barriered"
-        barriered_build_dir.mkdir(parents=True)
-        barriered_build_file = barriered_build_dir / "BUILD.bazel"
-        barriered_build_file.write_text("")
-
-        def make_cquery_entry(name: str, label: str) -> str:
-            return json.dumps(
-                {
-                    "label": label,
-                    "package_manifest_execroot_path": f"bazel-out/{name}/package_manifest.json",
-                    "os": "fuchsia",
-                    "cpu": "x64",
-                    "test_components": [
-                        {
-                            "component_name": name,
-                            "package_url": f"fuchsia-pkg://fuchsia.com/{name}#meta/{name}.cm",
-                        },
-                    ],
-                }
+        group1 = bazel_tests_utils.ProductBundleGroupBazelInputs(
+            target_tests_file=self._suite_file(
+                "//pb:group1",
+                # List group_test first to check that the group's tests follow
+                # the cquery's order rather than the order of the group's
+                # labels.
+                ["//src/group:group_test", "//src/top:top_test"],
             )
+        )
 
         mock_runner = MockCommandRunner()
-        # Single cquery over the union of all suites.
-        cquery_stdout = "\n".join(
-            [
-                make_cquery_entry("top_test", "@@//src/top:top_test"),
-                make_cquery_entry("suite_test", "@@//src/group:suite_test"),
-                make_cquery_entry(
-                    "barriered_test", "@@//src/barriered:barriered_test"
-                ),
-            ]
-        )
-        # Then one loading-phase `bazel query` to expand group1, which
-        # contains a test_suite() label.
-        query_expressions: list[str] = []
-
-        def command_filter(args: list[str]) -> build_utils.CommandResult:
-            if "cquery" in args:
-                return build_utils.CommandResult(
-                    returncode=0, stdout=cquery_stdout, stderr=""
+        mock_runner.push_result(
+            stdout="\n".join(
+                _device_cquery_line(label)
+                for label in (
+                    "@@//src/top:top_test",
+                    "@@//src/group:group_test",
+                    "@@//src/barriered:barriered_test",
                 )
-            query_file = next(
-                a.removeprefix("--query_file=")
-                for a in args
-                if a.startswith("--query_file=")
             )
-            query_expressions.append(Path(query_file).read_text())
-            return build_utils.CommandResult(
-                returncode=0,
-                stdout="//src/group:suite_test\n//src/top:top_test\n",
-                stderr="",
-            )
-
-        mock_runner.set_command_filter(command_filter)
+        )
 
         result = bazel_tests_utils.generate_tests_json(
             self.bazel_paths,
             command_runner=mock_runner,
-            product_bundle_groups=(
-                bazel_tests_utils.ProductBundleGroupBazelInputs(
-                    suite_file=group1_file
-                ),
-            ),
+            product_bundle_groups=(group1,),
         )
-        tests_json = result.tests
         (group1_tests,) = result.product_bundle_tests
-        inputs = result.inputs
 
-        # Exactly 1 cquery + 1 loading-phase query for the group.
-        self.assertEqual(len(mock_runner.commands), 2)
-        self.assertIn("cquery", mock_runner.commands[0])
-        self.assertIn(" query ", mock_runner.commands[1])
-        self.assertSequenceEqual(
-            query_expressions,
-            ["tests(set(//src/group:suite //src/top:top_test))"],
-        )
-
-        self.assertSequenceEqual(
-            [t["test"]["source_label"] for t in tests_json],
+        self.assertEqual(len(mock_runner.commands), 1)
+        self.assertEqual(
+            [t["test"]["source_label"] for t in result.tests],
             ["//src/top:top_test"],
         )
         self.assertSequenceEqual(
             [t["test"]["source_label"] for t in group1_tests],
-            ["//src/top:top_test", "//src/group:suite_test"],
+            ["//src/top:top_test", "//src/group:group_test"],
         )
 
-        # The barriered test is excluded from tests_json and group1_tests, but
-        # its package manifest is included in bazel_test_packages.list and its
-        # BUILD.bazel is tracked in inputs.
+        # The barriered test is excluded from tests.json and group1_tests, but
+        # its package manifest is included in bazel_test_packages.list.
         packages_list = (
             self.bazel_paths.ninja_build_dir / "bazel_test_packages.list"
         )
@@ -1649,53 +1655,17 @@ class BazelTestsUtilsTest(unittest.TestCase):
                 "content": {
                     "manifests": [
                         export_path_for_manifest(
-                            "bazel-out/barriered_test/package_manifest.json"
-                        ),
-                        export_path_for_manifest(
-                            "bazel-out/suite_test/package_manifest.json"
-                        ),
-                        export_path_for_manifest(
-                            "bazel-out/top_test/package_manifest.json"
-                        ),
+                            f"bazel-out/{name}/package_manifest.json"
+                        )
+                        for name in ("barriered_test", "group_test", "top_test")
                     ]
                 },
                 "version": "1",
             },
         )
-        self.assertIn(barriered_build_file, inputs)
-
-    def test_generate_device_tests_json_group_query_failure(self) -> None:
-        self._setUpDeviceTests(["//src/top:top_test"])
-        group1_file = self.bazel_paths.ninja_build_dir / "group1_suites.txt"
-        group1_file.write_text("//src/group:suite\n")
-
-        def command_filter(args: list[str]) -> build_utils.CommandResult:
-            if "cquery" in args:
-                return build_utils.CommandResult(
-                    returncode=0, stdout="", stderr=""
-                )
-            return build_utils.CommandResult(
-                returncode=1, stdout="", stderr="Bazel error"
-            )
-
-        mock_runner = MockCommandRunner()
-        mock_runner.set_command_filter(command_filter)
-
-        with self.assertRaisesRegex(
-            RuntimeError, "Failed to run bazel query: Bazel error"
-        ):
-            bazel_tests_utils.generate_tests_json(
-                self.bazel_paths,
-                command_runner=mock_runner,
-                product_bundle_groups=(
-                    bazel_tests_utils.ProductBundleGroupBazelInputs(
-                        suite_file=group1_file
-                    ),
-                ),
-            )
 
     def test_generate_device_tests_json_log_settings(self) -> None:
-        self._setUpDeviceTests(["//fake/device_tests"])
+        self._setUpDeviceTests(["//src/my_test:my_test"])
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -1731,7 +1701,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertEqual(tests_json[0]["test"]["cpu"], "riscv64")
 
     def test_generate_device_tests_json_environments(self) -> None:
-        self._setUpDeviceTests(["//fake/device_tests"])
+        self._setUpDeviceTests(["//src/my_test:my_test"])
 
         custom_envs = [
             {"dimensions": {"device_type": "AEMU"}},
@@ -1769,7 +1739,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertEqual(tests_json[1]["environments"], custom_envs)
 
     def test_generate_device_tests_json_realm(self) -> None:
-        self._setUpDeviceTests(["//fake/device_tests"])
+        self._setUpDeviceTests(["//src/my_test:my_test"])
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -1809,7 +1779,9 @@ class BazelTestsUtilsTest(unittest.TestCase):
     def test_generate_device_tests_json_create_no_exception_channel(
         self,
     ) -> None:
-        self._setUpDeviceTests(["//fake/device_tests"])
+        self._setUpDeviceTests(
+            ["//src/my_test:no_exc_test", "//src/my_test:normal_test"]
+        )
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -1860,7 +1832,9 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertNotIn("create_no_exception_channel", tests_json[1]["test"])
 
     def test_generate_device_tests_json_parallel(self) -> None:
-        self._setUpDeviceTests(["//fake/device_tests"])
+        self._setUpDeviceTests(
+            ["//src/my_test:serial_test", "//src/my_test:default_test"]
+        )
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -1911,7 +1885,9 @@ class BazelTestsUtilsTest(unittest.TestCase):
     def test_generate_device_tests_json_package_resolution_timeout_secs(
         self,
     ) -> None:
-        self._setUpDeviceTests(("//fake/device_tests",))
+        self._setUpDeviceTests(
+            ("//src/my_test:slow_test", "//src/my_test:default_test")
+        )
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -1963,42 +1939,8 @@ class BazelTestsUtilsTest(unittest.TestCase):
             "package_resolution_timeout_secs", tests_json[1]["test"]
         )
 
-    def test_generate_device_tests_json_build_file_inputs(self) -> None:
-        self._setUpDeviceTests(["//fake/device_tests:suite"])
-        suite_build = self.fuchsia_dir / "fake" / "device_tests" / "BUILD.bazel"
-        suite_build.parent.mkdir(parents=True)
-        suite_build.write_text("")
-        test_build = self.fuchsia_dir / "src" / "my_test" / "BUILD"
-        test_build.parent.mkdir(parents=True)
-        test_build.write_text("")
-
-        mock_runner = MockCommandRunner()
-        mock_runner.push_result(
-            stdout=json.dumps(
-                {
-                    "label": "@@//src/my_test:my_test",
-                    "package_manifest_execroot_path": "bazel-out/my_test/package_manifest.json",
-                    "os": "fuchsia",
-                    "cpu": "x64",
-                    "test_components": [
-                        {
-                            "component_name": "my_test",
-                            "package_url": "fuchsia-pkg://fuchsia.com/my-test-package#meta/my_test.cm",
-                        },
-                    ],
-                }
-            )
-        )
-
-        inputs = bazel_tests_utils.generate_tests_json(
-            self.bazel_paths, command_runner=mock_runner
-        ).inputs
-
-        self.assertIn(suite_build, inputs)
-        self.assertIn(test_build, inputs)
-
     def test_generate_device_tests_json_missing_test_info(self) -> None:
-        self._setUpDeviceTests(["//fake/device_tests"])
+        self._setUpDeviceTests(["//src/my_test:my_test"])
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -2019,7 +1961,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
             )
 
     def test_generate_device_tests_json_unexpected_error(self) -> None:
-        self._setUpDeviceTests(["//fake/device_tests"])
+        self._setUpDeviceTests(["//src/my_test:my_test"])
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -2044,10 +1986,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
             ("src/my_bootfs_test", "my-bootfs-test", "fx_bootfs_test"),
         ):
             with self.subTest(rule_class=rule_class):
-                self._setUpDeviceTests(("//fake/device_tests",))
-                test_build = self.fuchsia_dir / pkg_dir / "BUILD.bazel"
-                test_build.parent.mkdir(parents=True, exist_ok=True)
-                test_build.write_text("# BUILD")
+                self._setUpDeviceTests([f"//{pkg_dir}:{target}"])
 
                 mock_runner = MockCommandRunner()
                 mock_runner.push_result(
@@ -2076,10 +2015,9 @@ class BazelTestsUtilsTest(unittest.TestCase):
                     self.bazel_paths, command_runner=mock_runner
                 )
                 self.assertSequenceEqual(result.tests, ())
-                self.assertIn(test_build, result.inputs)
 
     def test_generate_device_tests_json_fails_on_dep_incompatible(self) -> None:
-        self._setUpDeviceTests(("//fake/device_tests",))
+        self._setUpDeviceTests(["//src/my_test:my_test"])
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -2160,7 +2098,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
     def test_generate_device_tests_json_incompatible_wrong_rule_class(
         self,
     ) -> None:
-        self._setUpDeviceTests(("//fake/device_tests",))
+        self._setUpDeviceTests(["//src/my_test:misplaced_host_test"])
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -2193,12 +2131,8 @@ class BazelTestsUtilsTest(unittest.TestCase):
                 self.bazel_paths, command_runner=mock_runner
             )
 
-    def test_generate_device_tests_json_skipped_pb_leaf_no_extra_query(
-        self,
-    ) -> None:
-        pb_suite_file = self.build_dir / "pb_suites.txt"
-        pb_suite_file.write_text("//src/my_test:skipped_test\n")
-        self._setUpDeviceTests(("//src/my_test:other_test",))
+    def test_generate_device_tests_json_skipped_pb_test(self) -> None:
+        self._setUpDeviceTests(["//src/my_test:other_test"])
 
         mock_runner = MockCommandRunner()
         mock_runner.push_result(
@@ -2246,7 +2180,9 @@ class BazelTestsUtilsTest(unittest.TestCase):
             command_runner=mock_runner,
             product_bundle_groups=(
                 bazel_tests_utils.ProductBundleGroupBazelInputs(
-                    suite_file=pb_suite_file
+                    target_tests_file=self._suite_file(
+                        "//pb:group", ["//src/my_test:skipped_test"]
+                    )
                 ),
             ),
         )
@@ -2258,13 +2194,10 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertEqual(len(mock_runner.commands), 2)
 
     def test_writes_test_targets_files(self) -> None:
-        for name in (
-            "ungrouped_bazel_target_test_suites.txt",
-            "bazel_target_test_suites_to_build.txt",
-        ):
-            (self.bazel_paths.ninja_build_dir / name).write_text(
-                "//fake/device_tests\n"
-            )
+        self._set_tests(
+            host=["//fake:test1", "//fake:test2"],
+            device=["//src/my_test:my_test"],
+        )
         host_file = (
             self.bazel_paths.ninja_build_dir / "bazel_host_test_targets.txt"
         )
@@ -2281,8 +2214,8 @@ class BazelTestsUtilsTest(unittest.TestCase):
             )
 
         generate()
-        self.assertEqual(host_file.read_text(), "//fake/test1\n//fake/test2\n")
-        self.assertEqual(target_file.read_text(), "//fake/device_tests\n")
+        self.assertEqual(host_file.read_text(), "//fake:test1\n//fake:test2\n")
+        self.assertEqual(target_file.read_text(), "//src/my_test:my_test\n")
 
         # Unchanged files must keep their mtimes, so that rerunning
         # `regenerator.py` alone doesn't rerun //build/bazel/{host,target}_tests.
@@ -2316,7 +2249,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertEqual(json.loads(device_debug_manifest.read_text()), [])
         # `build/bazel/tests_json.gn_targets` is also populated so that direct
         # `fx build --fuchsia_platform <label>` invocations can use it even when
-        # no suites are in `ungrouped_bazel_target_test_suites.txt`.
+        # there are no Bazel device tests.
         self.assertTrue(
             (
                 self.bazel_paths.ninja_build_dir
@@ -2465,16 +2398,10 @@ class BazelTestsUtilsTest(unittest.TestCase):
         )
 
     def test_generate_tests_json_passes_rbe_config_to_cqueries(self) -> None:
-        (
-            self.bazel_paths.ninja_build_dir
-            / "ungrouped_bazel_target_test_suites.txt"
-        ).write_text("//src/top:top_test\n")
-        (
-            self.bazel_paths.ninja_build_dir
-            / "bazel_target_test_suites_to_build.txt"
-        ).write_text("//src/top:top_test\n//src/group:suite\n")
-        group_file = self.bazel_paths.ninja_build_dir / "group_suites.txt"
-        group_file.write_text("//src/group:suite\n")
+        self._set_tests(
+            host=["//src/host:skip_test"],
+            device=["//src/top:top_test", "//src/dev:skip_test"],
+        )
 
         all_rbe_flags = frozenset(
             {
@@ -2496,23 +2423,13 @@ class BazelTestsUtilsTest(unittest.TestCase):
                 _push_mock_results_for_generate_tests_json(mock_runner)
 
                 bazel_tests_utils.generate_tests_json(
-                    self.bazel_paths,
-                    command_runner=mock_runner,
-                    product_bundle_groups=(
-                        bazel_tests_utils.ProductBundleGroupBazelInputs(
-                            suite_file=group_file
-                        ),
-                    ),
+                    self.bazel_paths, command_runner=mock_runner
                 )
 
                 cquery_cmds = tuple(
                     c for c in mock_runner.commands if " cquery " in c
                 )
-                query_cmds = tuple(
-                    c for c in mock_runner.commands if " query " in c
-                )
                 self.assertEqual(len(cquery_cmds), 4)
-                self.assertEqual(len(query_cmds), 1)
 
                 bazel_rbe_settings = (
                     bazel_action_utils.BazelRbeSettings.create_from_build_dir(
@@ -2526,13 +2443,6 @@ class BazelTestsUtilsTest(unittest.TestCase):
                     for flag in expected_flags:
                         self.assertIn(flag, cmd_args)
                     for flag in all_rbe_flags - set(expected_flags):
-                        self.assertNotIn(flag, cmd_args)
-
-                # Unconfigured loading-phase `bazel query` must never receive
-                # `build:`-only RBE `--config` flags.
-                for cmd in query_cmds:
-                    cmd_args = shlex.split(cmd)
-                    for flag in all_rbe_flags:
                         self.assertNotIn(flag, cmd_args)
 
     def test_discover_tests_passes_rbe_config_to_cqueries(self) -> None:
@@ -2683,12 +2593,6 @@ class BazelTestDiscoveryTest(unittest.TestCase):
         self.bazel_paths.launcher.parent.mkdir(parents=True, exist_ok=True)
         self.bazel_paths.launcher.write_text("#!/bin/bash\nexit 0")
         self.bazel_paths.execroot.mkdir(parents=True, exist_ok=True)
-        for name in (
-            "bazel_host_test_suites.txt",
-            "ungrouped_bazel_target_test_suites.txt",
-            "bazel_target_test_suites_to_build.txt",
-        ):
-            (self.build_dir / name).write_text("")
         (self.build_dir / "target_tests.gn_targets_manifest.json").write_text(
             "[]"
         )
@@ -2819,8 +2723,8 @@ class BazelTestDiscoveryTest(unittest.TestCase):
             (self.build_dir / "bazel_target_test_targets.txt").read_text(),
             "//src/area/sub:device\n//src/barriered:device\n",
         )
-        # Host tests behind a `tests_barrier` still run, like legacy
-        # `host_tests`, but barriered device tests are only built.
+        # Host tests behind a `tests_barrier` still run, but barriered device
+        # tests are only built.
         self.assertEqual(
             [t["test"]["label"] for t in tests],
             [
@@ -2829,81 +2733,6 @@ class BazelTestDiscoveryTest(unittest.TestCase):
                 "@@//src/barriered:host",
                 "@@//src/area/sub:device",
             ],
-        )
-
-    def test_merges_legacy_suites(self) -> None:
-        (self.build_dir / "ungrouped_bazel_target_test_suites.txt").write_text(
-            "//legacy:tests\n"
-        )
-        (self.build_dir / "bazel_target_test_suites_to_build.txt").write_text(
-            "//legacy:tests\n"
-        )
-        self._write_suites(
-            ungrouped=[("//new:bazel_tests", ["//new/..."])],
-            built=[("//new:bazel_tests", ["//new/..."])],
-        )
-        runner = _QueryCapturingRunner()
-        runner.push_result(stdout=_query_output("fx_test //new:device"))
-        runner.push_result(
-            stdout="\n".join(
-                _device_cquery_line(label)
-                for label in ("@@//legacy:device", "@@//new:device")
-            )
-        )
-
-        tests = self._generate(runner).tests
-
-        # Every built test is ungrouped, so the legacy suite doesn't need its
-        # own `tests()` query.
-        self.assertEqual(len(runner.commands), 2)
-        self.assertEqual(
-            runner.queries[1], "tests(set(//legacy:tests)) + set(//new:device)"
-        )
-        self.assertEqual(
-            [t["test"]["label"] for t in tests],
-            ["@@//legacy:device", "@@//new:device"],
-        )
-
-    def test_ungrouped_tests_stay_out_of_groups(self) -> None:
-        # The top-level suites and a group's suites are the same, but only
-        # the top-level tests include the ungrouped discovered test.
-        for name in (
-            "ungrouped_bazel_target_test_suites.txt",
-            "bazel_target_test_suites_to_build.txt",
-            "group_suites.txt",
-        ):
-            (self.build_dir / name).write_text("//legacy:tests\n")
-        self._write_suites(
-            ungrouped=[("//new:bazel_tests", ["//new/..."])],
-            built=[("//new:bazel_tests", ["//new/..."])],
-        )
-        runner = MockCommandRunner()
-        runner.push_result(stdout=_query_output("fx_test //new:device"))
-        runner.push_result(
-            stdout="\n".join(
-                _device_cquery_line(label)
-                for label in ("//legacy:device", "//new:device")
-            )
-        )
-        runner.push_result(stdout="//legacy:device\n")  # tests(//legacy:tests)
-
-        result = bazel_tests_utils.generate_tests_json(
-            self.bazel_paths,
-            command_runner=runner,
-            product_bundle_groups=(
-                bazel_tests_utils.ProductBundleGroupBazelInputs(
-                    suite_file=self.build_dir / "group_suites.txt"
-                ),
-            ),
-        )
-
-        self.assertSequenceEqual(
-            [t["test"]["label"] for t in result.tests],
-            ["//legacy:device", "//new:device"],
-        )
-        self.assertSequenceEqual(
-            [t["test"]["label"] for t in result.product_bundle_tests[0]],
-            ["//legacy:device"],
         )
 
     def test_product_bundle_groups(self) -> None:
@@ -2915,7 +2744,6 @@ class BazelTestDiscoveryTest(unittest.TestCase):
         (self.build_dir / "area.json").write_text(
             json.dumps([{"gn_label": area[0], "tests": area[1]}])
         )
-        (self.build_dir / "legacy_suites.txt").write_text("//legacy:tests\n")
         runner = MockCommandRunner()
         runner.push_result(
             stdout=_query_output(
@@ -2930,11 +2758,9 @@ class BazelTestDiscoveryTest(unittest.TestCase):
         )
         runner.push_result(
             stdout="\n".join(
-                _device_cquery_line(label)
-                for label in ("//legacy:device", "//area:device")
+                _device_cquery_line(label) for label in ("//area:device",)
             )
         )
-        runner.push_result(stdout="//legacy:device\n")  # tests(//legacy:tests)
 
         result = bazel_tests_utils.generate_tests_json(
             self.bazel_paths,
@@ -2945,9 +2771,6 @@ class BazelTestDiscoveryTest(unittest.TestCase):
                 ),
                 bazel_tests_utils.ProductBundleGroupBazelInputs(
                     host_tests_file=self.build_dir / "area.json"
-                ),
-                bazel_tests_utils.ProductBundleGroupBazelInputs(
-                    suite_file=self.build_dir / "legacy_suites.txt"
                 ),
             ),
         )
@@ -2960,7 +2783,6 @@ class BazelTestDiscoveryTest(unittest.TestCase):
             [
                 ["//area:device"],
                 ["//area:host"],
-                ["//legacy:device"],
             ],
         )
         # Host tests that a group claims only run through that group. Device

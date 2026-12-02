@@ -2633,7 +2633,7 @@ def is_allowed_scope(path: str) -> bool:
             ):
                 return True
     # Build files under bundles/ wire migrated targets and tests into CQ (test groups,
-    # tests_barrier / bazel_target_test_suite_barrier of builder groups), which migrations
+    # tests_barrier / bazel_tests_barrier of builder groups), which migrations
     # may need so exported bazel_test_suite tests reach tests.json only with their bundle.
     if norm.startswith("bundles/") and (
         os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel") or norm.endswith(".gni")

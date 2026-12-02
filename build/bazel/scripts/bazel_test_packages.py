@@ -25,8 +25,8 @@ Bazel later deletes or replaces its own copy.
 
 This can't be a Bazel rule whose outputs `bazel_action()` copies with
 `directory_outputs`: the test packages reach Bazel as command line targets
-(the `test_suite()`s in `extra_bazel_targets_file`), and a `test_suite()` has
-no default outputs, so no Bazel target can depend on all of them.
+(the `fx_test()`s in `extra_bazel_targets_file`), because tests are typically
+private to their own package, so no Bazel target can depend on all of them.
 """
 
 import argparse
