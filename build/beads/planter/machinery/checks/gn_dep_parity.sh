@@ -53,6 +53,7 @@ TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 python3 - "$WORKDIR" "$TARGET_DIR" "$SCRIPT_DIR" <<'PYEOF'
+import ast
 import json
 import os
 import re
@@ -1221,6 +1222,38 @@ def is_cc_compile_only_config(cfg_label, allow_cc_flags=False, seen=()):
     return True
 
 
+# Check whether a migrated target constrains itself to Fuchsia in BUILD.bazel.
+def _is_bazel_target_fuchsia_only(bz_text, target_name):
+    """Return True if target_name sets target_compatible_with with @platforms//os:fuchsia."""
+    if not bz_text or not target_name:
+        return False
+    try:
+        tree = ast.parse(bz_text)
+    except SyntaxError:
+        return False
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        kws = {kw.arg: kw.value for kw in stmt.value.keywords if kw.arg}
+        nm = kws.get("name")
+        if not (
+            isinstance(nm, ast.Constant)
+            and isinstance(nm.value, str)
+            and nm.value == target_name
+        ):
+            continue
+        tcw = kws.get("target_compatible_with")
+        if isinstance(tcw, ast.List):
+            vals = [
+                elt.value
+                for elt in tcw.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            ]
+            if "@platforms//os:fuchsia" in vals:
+                return True
+    return False
+
+
 # Filter a removed dependency's link attributes to those that actually affect linking
 # of the migrated target or its GN dependents.
 def effective_dropped_link_settings(info, is_public_edge, is_rust_target):
@@ -2309,6 +2342,18 @@ for pkg in sorted(candidate_dirs):
                     ),
                     sub_remedy,
                 )
+            elif (
+                not subs
+                and split(label) == ("zircon/system/public", "public")
+                and _is_bazel_target_fuchsia_only(
+                    new_text(f"{pkg}/BUILD.bazel" if pkg else "BUILD.bazel") or "",
+                    name,
+                )
+            ):
+                # On Fuchsia (is_fuchsia), the sysroot provides Zircon public headers
+                # implicitly, so a target constrained with @platforms//os:fuchsia can
+                # drop //zircon/system/public cleanly without losing compile/link inputs.
+                continue
             elif exists_now and not subs and not gn_unit_test_gone and effective_dropped_link_settings(
                 info, public, rust or tmpl in ("ffx_plugin", "ffx_tool")
             ):

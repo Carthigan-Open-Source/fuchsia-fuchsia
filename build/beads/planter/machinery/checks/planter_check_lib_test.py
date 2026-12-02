@@ -815,6 +815,145 @@ rustc_library(
         )
         self.assertNotIn("unimplemented_fidl_rust_next_dep", split_cats)
 
+    def test_fuchsia_only_target_can_drop_zircon_system_public(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        gn_dep_sh = os.path.join(checks_dir, "gn_dep_parity.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", tmpdir, *args],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            def write(rel: str, content: str) -> None:
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(textwrap.dedent(content))
+
+            git("init", "-q")
+            git("config", "user.email", "test-user")
+            git("config", "user.name", "Test")
+
+            write(
+                "zircon/system/public/BUILD.gn",
+                """
+                config("public.config") {
+                  include_dirs = [ "include" ]
+                }
+                source_set("public") {
+                  public_configs = [ ":public.config" ]
+                }
+                """,
+            )
+            write(
+                "zircon/system/ulib/fbl/BUILD.gn",
+                """
+                source_set("fbl") {}
+                """,
+            )
+            write(
+                "src/sec/lib/BUILD.gn",
+                """
+                source_set("lib") {
+                  sources = [ "lib.cc" ]
+                  public = [ "lib.h" ]
+                  public_deps = [
+                    "//zircon/system/public",
+                    "//zircon/system/ulib/fbl",
+                  ]
+                }
+                """,
+            )
+            write("src/sec/lib/lib.cc", "int f() { return 0; }\n")
+            write("src/sec/lib/lib.h", "int f();\n")
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/sec/lib"
+            env["PLANTER_CHANGE_BASE"] = "HEAD"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            # 1. Fuchsia-only target dropping //zircon/system/public passes.
+            write(
+                "src/sec/lib/BUILD.bazel",
+                """
+                load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+                fx_cc_library(
+                    name = "lib",
+                    srcs = ["lib.cc"],
+                    hdrs = ["lib.h"],
+                    target_compatible_with = ["@platforms//os:fuchsia"],
+                    deps = ["//zircon/system/ulib/fbl"],
+                )
+                """,
+            )
+            write(
+                "src/sec/lib/BUILD.gn",
+                """
+                ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                if (is_fuchsia) {
+                  static_library("lib") {
+                    sources = [ "lib.cc" ]
+                    public = [ "lib.h" ]
+                    public_deps = [ "//zircon/system/ulib/fbl" ]
+                  }
+                }
+                """,
+            )
+            out_ok = subprocess.check_output([gn_dep_sh], env=env, text=True)
+            errs_ok = [
+                f
+                for f in json.loads(out_ok)
+                if f.get("category") == "dep_link_settings_dropped"
+            ]
+            self.assertEqual(errs_ok, [], out_ok)
+
+            # 2. Unguarded multi-platform target dropping //zircon/system/public
+            # still fails with dep_link_settings_dropped.
+            write(
+                "src/sec/lib/BUILD.bazel",
+                """
+                load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+                fx_cc_library(
+                    name = "lib",
+                    srcs = ["lib.cc"],
+                    hdrs = ["lib.h"],
+                    deps = ["//zircon/system/ulib/fbl"],
+                )
+                """,
+            )
+            write(
+                "src/sec/lib/BUILD.gn",
+                """
+                ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                static_library("lib") {
+                  sources = [ "lib.cc" ]
+                  public = [ "lib.h" ]
+                  public_deps = [ "//zircon/system/ulib/fbl" ]
+                }
+                """,
+            )
+            out_bad = subprocess.check_output([gn_dep_sh], env=env, text=True)
+            errs_bad = [
+                f
+                for f in json.loads(out_bad)
+                if f.get("category") == "dep_link_settings_dropped"
+            ]
+            self.assertEqual(len(errs_bad), 1, out_bad)
+            self.assertIn("zircon/system/public", errs_bad[0]["message"])
+
     def test_rdeps_gni_variable_scoping_and_excluded_lists(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)
