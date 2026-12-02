@@ -1,0 +1,55 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# SOURCES
+fx_cc_library(
+    name = "decoder",
+    hdrs = ["decoder.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [":version"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "encoder",
+    hdrs = ["encoder.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [":version"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "identity_decoder",
+    hdrs = ["identity_decoder.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":decoder",
+        ":version",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "identity_encoder",
+    hdrs = ["identity_encoder.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":encoder",
+        ":version",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "version",
+    srcs = ["version.cc"],
+    hdrs = ["version.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = ["//src/developer/forensics/utils/cobalt"],
+    alwayslink = True,
+)
