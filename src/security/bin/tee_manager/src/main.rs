@@ -12,17 +12,18 @@ use crate::config::Config;
 use crate::device_server::{serve_application_passthrough, serve_device_info_passthrough};
 use anyhow::{Context as _, Error, format_err};
 use fidl::endpoints::{DiscoverableProtocolMarker as _, ServerEnd};
-use fidl_fuchsia_hardware_tee::{DeviceConnectorMarker, DeviceConnectorProxy};
+use fidl_fuchsia_hardware_tee::{DeviceConnectorProxy, ServiceMarker};
 use fidl_fuchsia_tee::{self as fuchsia_tee, DeviceInfoMarker};
+use fuchsia_async::{MonotonicDuration, TimeoutExt as _};
+use fuchsia_component::client::Service;
 use fuchsia_component::server::ServiceFs;
-use fuchsia_fs::directory as vfs;
+use futures::channel::oneshot;
 use futures::prelude::*;
-use futures::select;
 use futures::stream::FusedStream;
-use std::path::{Path, PathBuf};
+use futures::{select, select_biased};
 use uuid::Uuid;
 
-const DEV_TEE_PATH: &str = "/dev/class/tee";
+const TEE_DEVICE_WAIT_TIMEOUT: MonotonicDuration = MonotonicDuration::from_seconds(5);
 
 enum IncomingRequest {
     Application(ServerEnd<fuchsia_tee::ApplicationMarker>, fuchsia_tee::Uuid),
@@ -31,24 +32,9 @@ enum IncomingRequest {
 
 #[fuchsia::main(logging_tags = ["tee_manager"])]
 async fn main() -> Result<(), Error> {
-    let device_list = enumerate_tee_devices().await?;
-
-    let path = match device_list.as_slice() {
-        [] => return Err(format_err!("No TEE devices found")),
-        [path] => path.to_str().unwrap(),
-        _device_list => {
-            // Cannot handle more than one TEE device
-            // If this becomes supported, Manager will need to provide a method for clients to
-            // enumerate and select a device to connect to.
-            return Err(format_err!(
-                "Found more than 1 TEE device - this is currently not supported"
-            ));
-        }
-    };
-
-    let dev_connector_proxy =
-        fuchsia_component::client::connect_to_protocol_at_path::<DeviceConnectorMarker>(path)
-            .context("Failed to connect to TEE DeviceConnectorProxy")?;
+    let service =
+        Service::open(ServiceMarker).context("Failed to open fuchsia.hardware.tee.Service")?;
+    let dev_connector_proxy = connect_to_tee_service(service).await?;
 
     let mut fs = ServiceFs::new_local();
     fs.dir("svc").add_service_at(DeviceInfoMarker::PROTOCOL_NAME, |channel| {
@@ -99,34 +85,63 @@ async fn serve(
     }
 }
 
-async fn enumerate_tee_devices() -> Result<Vec<PathBuf>, Error> {
-    let mut device_list = Vec::new();
+async fn connect_to_tee_service(
+    service: Service<ServiceMarker>,
+) -> Result<DeviceConnectorProxy, Error> {
+    let (idle_tx, mut idle_rx) = oneshot::channel();
+    let mut stream = std::pin::pin!(
+        service
+            .watch()
+            .await
+            .context("Failed to watch fuchsia.hardware.tee.Service")?
+            .with_idle_signal(idle_tx)
+    );
 
-    let mut watcher = create_watcher(&DEV_TEE_PATH).await?;
-
-    while let Some(msg) = watcher.try_next().await? {
-        match msg.event {
-            vfs::WatchEvent::EXISTING => {
-                if msg.filename == Path::new(".") {
-                    continue;
-                }
-                device_list.push(PathBuf::new().join(DEV_TEE_PATH).join(msg.filename));
-            }
-            vfs::WatchEvent::IDLE => {
+    let mut instance = None;
+    loop {
+        select_biased! {
+            res = &mut idle_rx => {
+                let () = res.map_err(|_| {
+                    format_err!("fuchsia.hardware.tee.Service watcher closed before IDLE")
+                })?;
                 break;
             }
-            _ => {
-                unreachable!("Non-fio::WatchEvent::EXISTING found before fio::WatchEvent::IDLE");
-            }
+            next = stream.next() => match next {
+                Some(Ok(found)) => {
+                    if instance.replace(found).is_some() {
+                        // Cannot handle more than one TEE device.
+                        // If this becomes supported, Manager will need to provide a method for
+                        // clients to enumerate and select a device to connect to.
+                        return Err(format_err!(
+                            "Found more than 1 TEE device - this is currently not supported"
+                        ));
+                    }
+                }
+                Some(Err(err)) => {
+                    return Err(err).context("Failed reading fuchsia.hardware.tee.Service");
+                }
+                None => {
+                    return Err(format_err!(
+                        "fuchsia.hardware.tee.Service directory was removed"
+                    ));
+                }
+            },
         }
     }
-    Ok(device_list)
-}
 
-async fn create_watcher(path: &str) -> Result<vfs::Watcher, Error> {
-    let dir = fuchsia_fs::directory::open_in_namespace(path, fuchsia_fs::PERM_READABLE)?;
-    let watcher = vfs::Watcher::new(&dir).await?;
-    Ok(watcher)
+    let instance = match instance {
+        Some(instance) => instance,
+        None => stream
+            .try_next()
+            .map(|res| res.context("Failed waiting for fuchsia.hardware.tee.Service"))
+            .on_timeout(TEE_DEVICE_WAIT_TIMEOUT, || Err(format_err!("No TEE devices found")))
+            .await?
+            .ok_or_else(|| {
+                format_err!("fuchsia.hardware.tee.Service watcher closed without a TEE device")
+            })?,
+    };
+
+    instance.connect_to_device_connector().context("Failed to connect to TEE DeviceConnectorProxy")
 }
 
 /// Converts a `uuid::Uuid` to a `fidl_fuchsia_tee::Uuid`.
@@ -145,12 +160,17 @@ fn uuid_to_fuchsia_tee_uuid(uuid: &Uuid) -> fuchsia_tee::Uuid {
 mod tests {
     use super::*;
     use fidl::{Error, endpoints};
-    use fidl_fuchsia_hardware_tee::DeviceConnectorRequest;
+    use fidl_fuchsia_hardware_tee::{
+        DeviceConnectorMarker, DeviceConnectorRequest, DeviceConnectorRequestStream,
+    };
     use fidl_fuchsia_io as fio;
     use fidl_fuchsia_tee::ApplicationMarker;
     use fidl_fuchsia_tee_manager::ProviderProxy;
     use fuchsia_async as fasync;
     use futures::channel::mpsc;
+    use std::sync::Arc;
+    use std::task::Poll;
+    use vfs::directory::helper::DirectlyMutable as _;
     use zx_status::Status;
 
     fn spawn_device_connector<F>(
@@ -293,5 +313,133 @@ mod tests {
             .expect("Could not close DeviceConnector ServerEnd");
         let result = serve(dev_connector_proxy, receiver.fuse()).await;
         assert!(result.is_err());
+    }
+
+    fn make_tee_service_entry() -> Arc<vfs::directory::immutable::Simple> {
+        vfs::pseudo_directory! {
+            "device_connector" => vfs::service::host(
+                |mut stream: DeviceConnectorRequestStream| async move {
+                    while let Some(Ok(request)) = stream.next().await {
+                        match request {
+                            DeviceConnectorRequest::ConnectToDeviceInfo {
+                                device_info_request,
+                                control_handle: _,
+                            } => {
+                                device_info_request
+                                    .close_with_epitaph(Ok(()))
+                                    .expect("Unable to close device_info_request");
+                            }
+                            other => panic!("Unexpected request: {other:?}"),
+                        }
+                    }
+                },
+            ),
+        }
+    }
+
+    async fn assert_device_info_connects(dev_connector: &DeviceConnectorProxy) {
+        let (device_info_proxy, device_info_server) = endpoints::create_proxy::<DeviceInfoMarker>();
+        dev_connector.connect_to_device_info(device_info_server).expect("connect_to_device_info");
+        let (result, _) = device_info_proxy.take_event_stream().into_future().await;
+        assert_closed_with_status(result.unwrap().unwrap_err(), Ok(()));
+    }
+
+    #[fuchsia::test]
+    async fn connect_to_tee_service_single_instance() {
+        let scope = vfs::execution_scope::ExecutionScope::new();
+        let service_dir = vfs::pseudo_directory! {
+            "default" => make_tee_service_entry(),
+        };
+        let dir_proxy = vfs::directory::serve_read_only(service_dir, scope.clone());
+        let service = Service::from_service_dir_proxy(dir_proxy, ServiceMarker);
+        let dev_connector = connect_to_tee_service(service).await.expect("connect_to_tee_service");
+
+        assert_device_info_connects(&dev_connector).await;
+
+        drop(dev_connector);
+        scope.shutdown();
+        scope.wait().await;
+    }
+
+    #[fuchsia::test]
+    async fn connect_to_tee_service_multiple_instances() {
+        let scope = vfs::execution_scope::ExecutionScope::new();
+        let service_dir = vfs::pseudo_directory! {
+            "0" => vfs::pseudo_directory! {
+                "device_connector" => vfs::service::host(
+                    |_stream: DeviceConnectorRequestStream| async {},
+                ),
+            },
+            "1" => vfs::pseudo_directory! {
+                "device_connector" => vfs::service::host(
+                    |_stream: DeviceConnectorRequestStream| async {},
+                ),
+            },
+        };
+        let dir_proxy = vfs::directory::serve_read_only(service_dir, scope.clone());
+        let service = Service::from_service_dir_proxy(dir_proxy, ServiceMarker);
+        let err = connect_to_tee_service(service).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Found more than 1 TEE device"),
+            "unexpected error: {err}"
+        );
+
+        scope.shutdown();
+        scope.wait().await;
+    }
+
+    #[fuchsia::test]
+    fn connect_to_tee_service_waits_for_instance() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let scope = vfs::execution_scope::ExecutionScope::new();
+        let service_dir = vfs::directory::immutable::simple();
+        let dir_proxy = vfs::directory::serve_read_only(service_dir.clone(), scope.clone());
+        let service = Service::from_service_dir_proxy(dir_proxy, ServiceMarker);
+
+        let mut fut = std::pin::pin!(connect_to_tee_service(service));
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+        service_dir.add_entry("default", make_tee_service_entry()).expect("add_entry");
+        let dev_connector = match exec.run_until_stalled(&mut fut) {
+            Poll::Ready(res) => res.expect("connect_to_tee_service"),
+            Poll::Pending => panic!("connect_to_tee_service stayed pending after instance arrived"),
+        };
+
+        assert_eq!(
+            exec.run_until_stalled(&mut std::pin::pin!(async {
+                assert_device_info_connects(&dev_connector).await;
+                drop(dev_connector);
+                scope.shutdown();
+                scope.wait().await;
+            })),
+            Poll::Ready(()),
+        );
+    }
+
+    #[fuchsia::test]
+    fn connect_to_tee_service_empty_times_out() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let scope = vfs::execution_scope::ExecutionScope::new();
+        let service_dir = vfs::pseudo_directory! {};
+        let dir_proxy = vfs::directory::serve_read_only(service_dir, scope.clone());
+        let service = Service::from_service_dir_proxy(dir_proxy, ServiceMarker);
+
+        let mut fut = std::pin::pin!(connect_to_tee_service(service));
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+        exec.set_fake_time(fasync::MonotonicInstant::after(TEE_DEVICE_WAIT_TIMEOUT));
+        let err = match exec.run_until_stalled(&mut fut) {
+            Poll::Ready(res) => res.expect_err("expected timeout"),
+            Poll::Pending => panic!("connect_to_tee_service did not time out"),
+        };
+        assert!(err.to_string().contains("No TEE devices found"), "unexpected error: {err}");
+
+        assert_eq!(
+            exec.run_until_stalled(&mut std::pin::pin!(async {
+                scope.shutdown();
+                scope.wait().await;
+            })),
+            Poll::Ready(()),
+        );
     }
 }
