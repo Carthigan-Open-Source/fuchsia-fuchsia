@@ -6,11 +6,10 @@
 #define SRC_UI_SCENIC_LIB_FLATLAND_RENDERER_NULL_RENDERER_H_
 
 #include <fidl/fuchsia.images2/cpp/fidl.h>
+#include <lib/fit/thread_checker.h>
 
-#include <mutex>
 #include <unordered_map>
 
-#include "src/lib/fxl/synchronization/thread_annotations.h"
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/flatland/buffers/buffer_collection.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
@@ -28,7 +27,7 @@ using allocation::BufferCollectionUsage;
 // `CreateGpuImage()` via `ImageImporterImpl` (image_import/DESIGN.md#renderer-contract).
 class NullRenderer final : public Renderer {
  public:
-  ~NullRenderer() override = default;
+  ~NullRenderer() override;
 
   fit::result<ImportImageError, std::unique_ptr<GpuCollection>> CreateGpuCollection(
       allocation::GlobalBufferCollectionId collection_id,
@@ -77,15 +76,11 @@ class NullRenderer final : public Renderer {
 
  private:
   std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo>&
-  GetBufferCollectionInfosFor(BufferCollectionUsage usage) FXL_EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  GetBufferCollectionInfosFor(BufferCollectionUsage usage);
 
-  // Retained only until the single-threaded renderer cleanup (https://fxbug.dev/42120738);
-  // all render-target and readback accesses run on the main thread.
-  mutable std::mutex lock_;
-  std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo> render_target_map_
-      FXL_GUARDED_BY(lock_);
-  std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo> readback_map_
-      FXL_GUARDED_BY(lock_);
+  fit::thread_checker thread_checker_;
+  std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo> render_target_map_;
+  std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo> readback_map_;
 };
 
 }  // namespace flatland

@@ -10,12 +10,10 @@
 
 #include <memory>
 #include <memory_resource>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <unordered_map>
 
-#include "src/lib/fxl/synchronization/thread_annotations.h"
 #include "src/ui/lib/escher/debug/debug_font.h"
 #include "src/ui/lib/escher/flatland/rectangle_compositor.h"
 #include "src/ui/lib/escher/vk/impl/framebuffer.h"
@@ -150,8 +148,7 @@ class VkRenderer final : public Renderer {
   // The function ExtractImage() creates an escher Image from a sysmem collection vmo.
   escher::ImagePtr ExtractImage(const ImageMetadata& metadata, BufferCollectionUsage bc_usage,
                                 vk::BufferCollectionFUCHSIA collection,
-                                vk::ImageUsageFlags image_usage, bool readback = false)
-      FXL_LOCKS_EXCLUDED(lock_);
+                                vk::ImageUsageFlags image_usage, bool readback = false);
 
   // Copies |source_image| into |dest_image|.
   void BlitRenderTarget(escher::CommandBuffer* command_buffer, escher::ImagePtr source_image,
@@ -164,7 +161,7 @@ class VkRenderer final : public Renderer {
 
   // Returns a reference to the appropriate map of buffer collections for |usage|.
   std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData>& GetBufferCollectionsFor(
-      BufferCollectionUsage usage) FXL_EXCLUSIVE_LOCKS_REQUIRED(lock_);
+      BufferCollectionUsage usage);
 
   // Destroys `vk_collection` under a traced `vkDestroyBufferCollectionFUCHSIA` slice.
   void DestroyVulkanBufferCollection(GlobalBufferCollectionId collection_id,
@@ -188,29 +185,21 @@ class VkRenderer final : public Renderer {
   // Vulkan rendering component.
   escher::RectangleCompositor compositor_;
 
-  // Retained only until the single-threaded renderer cleanup (https://fxbug.dev/42120738);
-  // all render-target and readback accesses run on the main thread.
-  mutable std::mutex lock_;
-
-  // Pool resource to back the polymorphic memory resource containers below. Since all access to
-  // the containers and this resource is serialized via `lock_`, using an unsynchronized pool is
-  // completely safe.
+  // Pool resource to back the polymorphic memory resource containers below. All access to the
+  // containers and this resource runs on the main thread, so using an unsynchronized pool is safe.
   std::pmr::unsynchronized_pool_resource pool_resource_;
 
-  std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData> render_target_collections_
-      FXL_GUARDED_BY(lock_);
-  std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData> readback_collections_
-      FXL_GUARDED_BY(lock_);
+  std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData> render_target_collections_;
+  std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData> readback_collections_;
   struct RenderTarget {
     escher::ImagePtr image;
     escher::impl::FramebufferPtr framebuffer;
     escher::impl::FramebufferPtr color_conversion_framebuffer;
   };
 
-  std::pmr::unordered_map<GlobalImageId, RenderTarget> render_target_map_ FXL_GUARDED_BY(lock_);
-  std::pmr::unordered_map<GlobalImageId, escher::ImagePtr> readback_image_map_
-      FXL_GUARDED_BY(lock_);
-  std::pmr::set<GlobalImageId> pending_render_targets_ FXL_GUARDED_BY(lock_);
+  std::pmr::unordered_map<GlobalImageId, RenderTarget> render_target_map_;
+  std::pmr::unordered_map<GlobalImageId, escher::ImagePtr> readback_image_map_;
+  std::pmr::set<GlobalImageId> pending_render_targets_;
 
   // 1x1 white texture used on the main thread for solid-color layers and
   // protected-content replacement.
