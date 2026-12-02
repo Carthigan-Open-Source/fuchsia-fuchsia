@@ -60,7 +60,6 @@ driver_bind_rules("ahci_bind") {
   dml_label = ":ahci-dml"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
     "//src/devices/bind/fuchsia.pci.massstorage",
   ]

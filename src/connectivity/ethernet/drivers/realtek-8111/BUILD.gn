@@ -16,7 +16,6 @@ driver_bind_rules("realtek_rtl8111_bind") {
   tests = "meta/bind-tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
   ]
 }

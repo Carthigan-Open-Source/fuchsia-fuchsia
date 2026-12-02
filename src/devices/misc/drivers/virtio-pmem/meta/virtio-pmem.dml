@@ -25,8 +25,8 @@
         },
         {
             name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
             availability: "optional",
-            bind: { protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE" },
         },
         { protocol: "fuchsia.kernel.MmioResource" },
     ],

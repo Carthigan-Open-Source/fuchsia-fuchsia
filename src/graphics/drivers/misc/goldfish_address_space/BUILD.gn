@@ -16,10 +16,7 @@ driver_bind_rules("goldfish_address_space-bind") {
   bind_output = "goldfish_address_space.bindbc"
   dml_label = ":goldfish_address_space-dml"
   tests = "meta/tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.acpi",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 common_deps = [

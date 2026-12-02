@@ -13,24 +13,19 @@
     use: [
         {
             name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
             primary: true,
             bind: {
-                one_of: [
-                    {
-                        protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
-                        acpi: {
-                            bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.SPI",
-                            first_cid: "google,cr50",
-                        },
-                    },
-                ],
+                acpi: {
+                    bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.SPI",
+                    first_cid: "google,cr50",
+                },
             },
         },
         {
             name: "irq000",
             service: "fuchsia.hardware.interrupt.Service",
         },
-        { service: "fuchsia.hardware.acpi.Service" },
         { service: "fuchsia.hardware.spi.Service" },
     ],
     expose: [

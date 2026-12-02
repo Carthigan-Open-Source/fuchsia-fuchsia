@@ -35,11 +35,10 @@
             },
         },
         { protocol: "fuchsia.scheduler.RoleManager" },
-        { service: "fuchsia.hardware.acpi.Service" },
         {
             name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
             availability: "optional",
-            bind: { protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE" },
         },
     ],
     expose: [

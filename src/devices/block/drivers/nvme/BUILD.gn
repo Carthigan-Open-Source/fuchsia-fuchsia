@@ -48,7 +48,6 @@ driver_bind_rules("nvme_bind") {
   dml_label = ":nvme-dml"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
     "//src/devices/bind/fuchsia.pci.massstorage",
   ]

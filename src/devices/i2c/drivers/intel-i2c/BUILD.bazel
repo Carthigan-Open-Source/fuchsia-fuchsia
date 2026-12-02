@@ -26,7 +26,6 @@ driver_bind_bytecode(
     dml = ":intel-i2c-dml",
     deps = [
         "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.acpi",
         "//src/devices/bind/fuchsia.intel.platform.pci",
         "//src/devices/bind/fuchsia.pci",
     ],

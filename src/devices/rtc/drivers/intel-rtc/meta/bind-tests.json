@@ -6,7 +6,7 @@
                 "name": "Match HID",
                 "expected": "match",
                 "device": {
-                    "fuchsia.BIND_PROTOCOL": "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+                    "fuchsia.Service": "\"fuchsia.hardware.acpi.Service\"",
                     "fuchsia.acpi.HID": "\"PNP0B00\""
                 }
             },
@@ -14,7 +14,7 @@
                 "name": "Match FIRST_CID",
                 "expected": "match",
                 "device": {
-                    "fuchsia.BIND_PROTOCOL": "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+                    "fuchsia.Service": "\"fuchsia.hardware.acpi.Service\"",
                     "fuchsia.acpi.FIRST_CID": "\"PNP0B00\""
                 }
             }

@@ -11,9 +11,9 @@
     use: [
         {
             name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
             primary: true,
             bind: {
-                protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                 acpi: {
                     bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C",
                     hid: "MX98927",
