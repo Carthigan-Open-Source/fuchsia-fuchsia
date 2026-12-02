@@ -84,7 +84,10 @@ cc_import(
         "-Wl,--pop-state",
     ],
     system_provided = True,
-    visibility = ["//src/recovery/system/android:__pkg__"],
+    visibility = [
+        "//src/power/cpu-manager:__pkg__",
+        "//src/recovery/system/android:__pkg__",
+    ],
 )
 
 fx_cc_library(

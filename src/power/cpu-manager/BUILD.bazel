@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load("//build/bazel/rules/components:fx_component.bzl", "fx_component", "fx_component_manifest")
 load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_rust_lib")
@@ -9,6 +10,7 @@ load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -76,6 +78,180 @@ rustc_binary(
         "//third_party/rust_crates/vendor:serde_derive",
         "//third_party/rust_crates/vendor:strum_macros",
     ],
+    deps = [
+        ":cpu-manager-config-lib",
+        ":node_config",
+        "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_rust",
+        "//sdk/fidl/fuchsia.hardware.trippoint:fuchsia.hardware.trippoint_rust",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
+        "//sdk/fidl/fuchsia.power.cpu:fuchsia.power.cpu_rust",
+        "//sdk/fidl/fuchsia.power.cpu.manager:fuchsia.power.cpu.manager_rust",
+        "//sdk/fidl/fuchsia.power.powercap:fuchsia.power.powercap_rust",
+        "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_rust",
+        "//sdk/lib/power/state_recorder/rust",
+        "//sdk/rust/zx",
+        "//src/lib/async-utils",
+        "//src/lib/diagnostics/inspect/contrib/rust",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/trace/rust:trace",
+        "//src/lib/trace/rust:trace-provider",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:async-lock",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:libm",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:serde_json5",
+        "//third_party/rust_crates/vendor:strum",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+# TODO(https://fxbug.dev/570694755): Verify whether fake_syscalls should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "fake_syscalls",
+    testonly = True,
+    srcs = ["src/test/fake_syscalls.cc"],
+    # Includes unguarded Zircon syscall headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    alwayslink = True,
+)
+
+# TODO(https://fxbug.dev/570694755): Verify whether fake_syscalls_for_integration should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "fake_syscalls_for_integration",
+    testonly = True,
+    srcs = ["src/test/fake_syscalls_for_integration.cc"],
+    # Includes unguarded Zircon syscall headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    alwayslink = True,
+)
+
+rustc_test(
+    name = "bin_test",
+    srcs = [
+        "src/cpu_control_handler.rs",
+        "src/cpu_device_handler.rs",
+        "src/cpu_manager.rs",
+        "src/cpu_manager_main.rs",
+        "src/cpu_stats_handler.rs",
+        "src/cpu_stats_recorder.rs",
+        "src/domain_controller.rs",
+        "src/error.rs",
+        "src/main.rs",
+        "src/message.rs",
+        "src/node.rs",
+        "src/powercap_watcher.rs",
+        "src/syscall_handler.rs",
+        "src/test/mock_node.rs",
+        "src/test/mod.rs",
+        "src/thermal_watcher.rs",
+        "src/trippoint_watcher.rs",
+        "src/utils.rs",
+        "//src/power/common/lib:common_utils.rs",
+        "//src/power/common/lib:types.rs",
+    ],
+    build_flags = ["//build/config/rust:bootfs"],
+    # Set crate_name so the GN output_name matches cpu_manager_bin_test.
+    crate_name = "cpu_manager_bin_test",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    link_deps = [":fake_syscalls"],
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+        "//third_party/rust_crates/vendor:serde_derive",
+        "//third_party/rust_crates/vendor:strum_macros",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":cpu-manager-config-lib",
+        ":node_config",
+        "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_rust",
+        "//sdk/fidl/fuchsia.hardware.trippoint:fuchsia.hardware.trippoint_rust",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
+        "//sdk/fidl/fuchsia.power.cpu:fuchsia.power.cpu_rust",
+        "//sdk/fidl/fuchsia.power.cpu.manager:fuchsia.power.cpu.manager_rust",
+        "//sdk/fidl/fuchsia.power.powercap:fuchsia.power.powercap_rust",
+        "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_rust",
+        "//sdk/lib/power/state_recorder/rust",
+        "//sdk/rust/zx",
+        "//src/lib/async-utils",
+        "//src/lib/diagnostics/inspect/contrib/rust",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/test_util",
+        "//src/lib/trace/rust:trace",
+        "//src/lib/trace/rust:trace-provider",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:async-lock",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:libm",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:serde_json5",
+        "//third_party/rust_crates/vendor:strum",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+rustc_binary(
+    name = "bin_with_fake_time",
+    testonly = True,
+    srcs = [
+        "src/cpu_control_handler.rs",
+        "src/cpu_device_handler.rs",
+        "src/cpu_manager.rs",
+        "src/cpu_manager_main.rs",
+        "src/cpu_stats_handler.rs",
+        "src/cpu_stats_recorder.rs",
+        "src/domain_controller.rs",
+        "src/error.rs",
+        "src/main.rs",
+        "src/message.rs",
+        "src/node.rs",
+        "src/powercap_watcher.rs",
+        "src/syscall_handler.rs",
+        "src/thermal_watcher.rs",
+        "src/trippoint_watcher.rs",
+        "src/utils.rs",
+        "//src/power/common/lib:common_utils.rs",
+        "//src/power/common/lib:types.rs",
+    ],
+    binary_name = "cpu_manager_fake_time",
+    build_flags = ["//build/config/rust:bootfs"],
+    # Propagate `//src/lib/fake-clock/lib`'s runtime shared library runfiles in
+    # Bazel, and emit `non_rust_deps = ["//src/lib/fake-clock/lib"]` in GN.
+    data = ["//src/lib/fake-clock/lib"],
+    edition = "2024",
+    link_deps = [
+        ":fake_syscalls_for_integration",
+        # `rustc_binary(link_deps)` requires `CcInfo` from the `cc_import()` wrapper
+        # in Bazel; GN links `//src/lib/fake-clock/lib` directly via `non_rust_deps`.
+        "//src/lib/fake-clock/lib:lib_import",  # @bazel2gn:skip
+    ],
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+        "//third_party/rust_crates/vendor:serde_derive",
+        "//third_party/rust_crates/vendor:strum_macros",
+    ],
+    visibility = ["//src/power/power-manager/integration/lib:__pkg__"],
     deps = [
         ":cpu-manager-config-lib",
         ":node_config",
