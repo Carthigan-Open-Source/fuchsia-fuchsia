@@ -213,3 +213,119 @@ fx_cc_library(
     visibility = ["//:__subpackages__"],
     alwayslink = True,
 )
+
+# TODO(https://fxbug.dev/428285014): Migrate Banjo-dependent targets to Bazel
+# once Banjo C/C++ bindings are supported in `fidl_library()`.
+fx_cc_library(
+    name = "usb",
+    srcs = [
+        "align.h",
+        "usb.cc",
+        "usb-request.cc",
+        "usb-wrapper.cc",
+    ],
+    hdrs = [
+        "include/usb/request-cpp.h",
+        "include/usb/usb.h",
+        "include/usb/usb-request.h",
+    ],
+    implementation_deps = [
+        "//sdk/banjo/ddk.hw.physiter:ddk.hw.physiter_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
+        "//src/lib/ddktl",
+    ],
+    includes = ["include"],
+    public_configs = [":includes"],
+    # Depends on Fuchsia-only :descriptors, Banjo, DDK, and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/connectivity/bluetooth/hci/transport/usb:__pkg__",
+        "//src/connectivity/ethernet/drivers:__subpackages__",
+        "//src/developer/adb/testing/client:__pkg__",
+        "//src/devices/block/drivers/usb-mass-storage:__pkg__",
+        "//src/devices/board/drivers:__subpackages__",
+        "//src/devices/serial/drivers:__subpackages__",
+        "//src/devices/usb:__subpackages__",
+    ],
+    deps = [
+        ":descriptors",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
+        # <ddk/usb/usb.h> has #include <fuchsia/hardware/usb/c/banjo.h>.
+        "//src/lib/ddk",
+        # <usb/request-cpp.h> has  #include <lib/operation/operation.h>.
+        "//sdk/lib/fit",
+        "//src/devices/lib/dev-operation",
+        "//src/devices/lib/io-buffer",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "usb-dfv2-compat-logging",
+    srcs = [
+        "align.h",
+        "usb.cc",
+        "usb-request.cc",
+        "usb-wrapper.cc",
+    ],
+    hdrs = [
+        "include/usb/request-cpp.h",
+        "include/usb/usb.h",
+        "include/usb/usb-request.h",
+    ],
+    # In GN, DFV2_COMPAT_LOGGING is provided by :enable_dfv2_compat_logging in public_configs.
+    # @bazel2gn:skip
+    defines = ["DFV2_COMPAT_LOGGING"],
+    implementation_deps = [
+        "//sdk/banjo/ddk.hw.physiter:ddk.hw.physiter_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//src/lib/ddktl",
+    ],
+    includes = ["include"],
+    public_configs = [
+        ":enable_dfv2_compat_logging",
+        ":includes",
+    ],
+    # Depends on Fuchsia-only :descriptors, Banjo, DDK, and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/camera:__subpackages__",
+        "//src/connectivity:__subpackages__",
+        "//src/developer:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/firmware:__subpackages__",
+        "//src/media:__subpackages__",
+        "//src/ui:__subpackages__",
+    ],
+    deps = [
+        ":descriptors",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
+        # <ddk/usb/usb.h> has #include <fuchsia/hardware/usb/c/banjo.h>.
+        "//src/lib/ddk",
+        # <usb/request-cpp.h> has  #include <lib/operation/operation.h>.
+        "//sdk/lib/fit",
+        "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
+        "//src/devices/lib/io-buffer",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "usb-header",
+    hdrs = ["include/usb/usb.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    # Depends on Fuchsia-only :descriptors, Banjo, and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//sdk/lib/driver/devicetree/visitors/drivers/usb/aml-usb-phy:__pkg__"],
+    deps = [
+        ":descriptors",
+        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+    ],
+    alwayslink = True,
+)
