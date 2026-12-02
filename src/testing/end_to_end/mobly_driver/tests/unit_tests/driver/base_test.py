@@ -12,6 +12,16 @@ from mobly_driver.driver import base
 from parameterized import parameterized
 
 
+class _FakeDriver(base.BaseDriver):
+    """Concrete BaseDriver subclass for unit testing."""
+
+    def generate_test_config(self) -> str:
+        return ""
+
+    def teardown(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
 class BaseMoblyDriverTest(unittest.TestCase):
     """Base Mobly Driver tests"""
 
@@ -35,30 +45,23 @@ class BaseMoblyDriverTest(unittest.TestCase):
             ),
         ]
     )
-    @patch.multiple(base.BaseDriver, __abstractmethods__=set())
     def test_init_success(
         self,
         unused_name: str,
-        output_path: str,
+        output_path: str | None,
         test_env: dict[str, str],
         expected_output_path: str,
-        *unused_args: Any,
     ) -> None:
         """Test case for initialization success"""
         with patch.dict(os.environ, test_env, clear=True):
-            # pyrefly: ignore[bad-instantiation]
-            d = base.BaseDriver(
+            d = _FakeDriver(
                 honeydew_config={},
                 output_path=output_path,
             )
             self.assertEqual(d._output_path, expected_output_path)
 
-    @patch.multiple(base.BaseDriver, __abstractmethods__=set())
-    def test_init_invalid_environment_raises_exception(
-        self, *unused_args: Any
-    ) -> None:
+    def test_init_invalid_environment_raises_exception(self) -> None:
         """Test case for initialization failure"""
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(KeyError):
-                # pyrefly: ignore[bad-instantiation]
-                base.BaseDriver(honeydew_config={})
+                _FakeDriver(honeydew_config={})

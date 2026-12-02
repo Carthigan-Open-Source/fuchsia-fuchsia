@@ -33,8 +33,7 @@ def _patch_mobly_logger() -> None:
                 format_func=logging_utils.lacewing_log_formatter,
             )
 
-        # pyrefly: ignore[missing-attribute]
-        custom_setup_test_logger._is_color_patched = True
+        setattr(custom_setup_test_logger, "_is_color_patched", True)
         setattr(mobly_logger, "_setup_test_logger", custom_setup_test_logger)
 
 
