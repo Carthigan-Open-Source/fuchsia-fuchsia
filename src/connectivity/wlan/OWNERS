@@ -1,10 +1,3 @@
-bjoernj@google.com
-haydennix@google.com
-johntan@google.com
-kiettran@google.com
-mnck@google.com
-nmccracken@google.com
-sakuma@google.com
-schrems@google.com
-silberst@google.com
-swiggett@google.com
+file: /src/connectivity/wlan/lib/OWNERS
+file: /src/connectivity/wlan/wlancfg/OWNERS
+file: /src/connectivity/wlan/drivers/third_party/OWNERS

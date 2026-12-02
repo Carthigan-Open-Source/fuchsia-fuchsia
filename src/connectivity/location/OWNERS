@@ -1,4 +1,4 @@
-include /src/connectivity/wlan/wlancfg/OWNERS
+file: /src/connectivity/wlan/wlancfg/OWNERS
 
 jsasinowski@google.com
 silberst@google.com
