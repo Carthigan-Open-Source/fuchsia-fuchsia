@@ -8,7 +8,6 @@
 //! This version also silently ignores errors such as out of space.
 
 use fidl_fuchsia_io as fio;
-use fuchsia_async::MonotonicInstant;
 use fuchsia_sync::Mutex;
 use rand::distr::weighted::WeightedIndex;
 use rand::prelude::*;
@@ -102,13 +101,10 @@ impl Stressor {
     /// `target_free_bytes` of free space remains.
     pub fn new(path_prefix: &str, target_free_bytes: u64) -> Arc<Self> {
         let (used_bytes, target_bytes, dir) = if !path_prefix.is_empty() {
-            let dir = fio::DirectorySynchronousProxy::new(
-                fuchsia_async::Channel::from_channel(
-                    fdio::transfer_fd(std::fs::File::open("/data").unwrap()).unwrap().into(),
-                )
-                .into(),
-            );
-            let info = dir.query_filesystem(MonotonicInstant::INFINITE.into()).unwrap().1.unwrap();
+            let dir = fio::DirectorySynchronousProxy::new(zx::Channel::from(
+                fdio::transfer_fd(File::open(path_prefix).unwrap()).unwrap(),
+            ));
+            let info = dir.query_filesystem(zx::MonotonicInstant::INFINITE).unwrap().1.unwrap();
 
             log::info!(
                 "Aggressive stressor mode targetting {} free bytes on a {} byte volume.",
@@ -145,8 +141,7 @@ impl Stressor {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(10));
             if let Some(dir) = &self.dir {
-                let info =
-                    dir.query_filesystem(MonotonicInstant::INFINITE.into()).unwrap().1.unwrap();
+                let info = dir.query_filesystem(zx::MonotonicInstant::INFINITE).unwrap().1.unwrap();
                 self.bytes_stored.store(info.used_bytes, Ordering::SeqCst);
             }
             log::info!(
@@ -216,7 +211,7 @@ impl Stressor {
                                 // internal tally.
                                 if let Some(dir) = &self.dir {
                                     let info = dir
-                                        .query_filesystem(MonotonicInstant::INFINITE.into())
+                                        .query_filesystem(zx::MonotonicInstant::INFINITE)
                                         .unwrap()
                                         .1
                                         .unwrap();
@@ -258,6 +253,8 @@ impl Stressor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
+
     #[test]
     fn stressor() {
         let stressor = Stressor::new("", 10);
@@ -267,5 +264,17 @@ mod tests {
         assert_eq!(stressor.op_stats.lock().iter().sum::<u64>(), 1);
         stressor.work_unit(&mut rng, &mut buf);
         assert_eq!(stressor.op_stats.lock().iter().sum::<u64>(), 2);
+    }
+
+    #[test]
+    fn stressor_with_path_without_async_executor() {
+        let dir = tempdir().unwrap();
+        let stressor = Stressor::new(dir.path().to_str().unwrap(), 0);
+        assert!(stressor.dir.is_some());
+        assert!(stressor.target_bytes > 0);
+        let mut rng = rand::rng();
+        let mut buf = Vec::new();
+        stressor.work_unit(&mut rng, &mut buf);
+        assert_eq!(stressor.op_stats.lock().iter().sum::<u64>(), 1);
     }
 }

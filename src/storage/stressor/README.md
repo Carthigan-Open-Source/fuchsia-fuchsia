@@ -8,12 +8,15 @@ By default the 'gentle' stressor will be used.
 
 ## Gentle variant
 
-This is designed to run in the background and induce moderate disk activity without filling the
-disk or otherwise interfering with system functionality. This variant opens, closes, reads,
-writes, deletes and truncates files randomly but keeps the number of files and sizes to a minimum.
-Sparse reads and writes are heavily exercised.
+This is the default variant designed to exercise the filesystem continuously on long-running
+systems. It concurrently opens, closes, creates, unlinks, reads, writes (including sparse offsets
+and middle-of-file overwrites), truncates, and syncs ~3,000 files (`> DIRENT_CACHE_LIMIT`), cycling
+volume usage between 80% and 100% (`ENOSPC`) so average disk utilization stays near 90%.
 
-The aim of this variant is to exercise the filesystem in long-running healthy systems.
+`StorageFull` (`ENOSPC`) is tolerated only on potentially space-allocating operations; any other
+unexpected I/O error (including failures to unlink, read, or truncate to zero at `ENOSPC`) panics
+immediately. Pair with a `data` volume byte limit (`data_maximum_bytes`) on shared Fxfs partitions
+when `/blob` needs guaranteed headroom for OTAs.
 
 To include it, you will need to use a product that includes a session, such as `workbench_eng`.
 Make sure the package is included in the base or cache set, e.g. add the following to your `fx set`

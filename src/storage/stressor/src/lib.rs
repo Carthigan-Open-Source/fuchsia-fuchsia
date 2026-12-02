@@ -4,5 +4,6 @@
 
 /// A variant that fills the device, inducing disk-full errors and tries to avoid the page-cache.
 pub mod aggressive;
-/// A variant that uses modest storage and tries to exercise all the basic IOP variations.
+/// Default variant that exercises all basic file operations while cycling volume usage between
+/// 80% and 100% (`ENOSPC`) for a ~90% average fill.
 pub mod gentle;

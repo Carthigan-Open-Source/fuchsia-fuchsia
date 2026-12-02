@@ -12,8 +12,8 @@ rustc_library("lib") {
   edition = "2024"
   deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+    "//sdk/rust/zx",
     "//src/lib/fdio/rust:fdio",
-    "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-sync",
     "//third_party/rust_crates:log",
     "//third_party/rust_crates:rand",
@@ -22,6 +22,11 @@ rustc_library("lib") {
     "src/aggressive.rs",
     "src/gentle.rs",
     "src/lib.rs",
+  ]
+  test_deps = [
+    "//src/lib/fuchsia",
+    "//src/sys/test_runners:tmp_storage",
+    "//third_party/rust_crates:tempfile",
   ]
 }
 
