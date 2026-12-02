@@ -8,7 +8,7 @@
 #include <lib/syslog/cpp/macros.h>
 #include <unistd.h>
 
-#include <examples/fidl/new/${series_snake_case}/${variant_snake_case}/cpp_natural/client/config.h>
+#include "examples/fidl/new/${series_snake_case}/${variant_snake_case}/cpp_natural/client/config.h"
 
 // The |EventHandler| is a derived class that we pass into the |fidl::WireClient| to handle incoming
 // events asynchronously.

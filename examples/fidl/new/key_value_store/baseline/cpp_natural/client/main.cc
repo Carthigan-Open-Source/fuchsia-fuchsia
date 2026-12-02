@@ -8,9 +8,9 @@
 #include <lib/syslog/cpp/macros.h>
 #include <unistd.h>
 
-#include <examples/fidl/new/key_value_store/baseline/cpp_natural/client/config.h>
-#include <src/lib/files/file.h>
-#include <src/lib/fxl/strings/string_printf.h>
+#include "examples/fidl/new/key_value_store/baseline/cpp_natural/client/config.h"
+#include "src/lib/files/file.h"
+#include "src/lib/fxl/strings/string_printf.h"
 
 int main(int argc, const char** argv) {
   FX_LOGS(INFO) << "Started";

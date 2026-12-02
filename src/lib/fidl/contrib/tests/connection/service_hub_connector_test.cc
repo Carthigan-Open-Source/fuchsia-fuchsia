@@ -7,13 +7,12 @@
 #include <fidl/test.protocol.connector/cpp/fidl.h>
 #include <lib/component/incoming/cpp/directory.h>
 #include <lib/component/incoming/cpp/protocol.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/fidl/cpp/wire/channel.h>
 
 #include <optional>
 #include <queue>
 #include <type_traits>
-
-#include <sdk/lib/component/outgoing/cpp/outgoing_directory.h>
 
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 

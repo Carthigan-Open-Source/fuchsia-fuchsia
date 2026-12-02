@@ -10,7 +10,7 @@
 
 #include <charconv>
 
-#include <examples/fidl/new/canvas/client_requested_draw/cpp_wire/client/config.h>
+#include "examples/fidl/new/canvas/client_requested_draw/cpp_wire/client/config.h"
 
 // The |EventHandler| is a derived class that we pass into the |fidl::WireClient| to handle incoming
 // events asynchronously.

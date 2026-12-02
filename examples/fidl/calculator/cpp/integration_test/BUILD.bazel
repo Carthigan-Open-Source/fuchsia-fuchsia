@@ -21,9 +21,6 @@ fx_cc_binary(
     name = "bin",
     testonly = True,
     srcs = ["calc_integration_test.cc"],
-    # GN adds the source root as an include directory, which the source relies
-    # on for its angled `<src/lib/testing/...>` includes.
-    copts = ["-I."],
     tags = ["manual"],
     deps = [
         "//examples/fidl/calculator/fidl:calculator_cpp",

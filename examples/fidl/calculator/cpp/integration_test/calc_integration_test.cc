@@ -9,8 +9,9 @@
 #include <lib/syslog/cpp/macros.h>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
-#include <src/lib/testing/predicates/status.h>
+
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
+#include "src/lib/testing/predicates/status.h"
 
 // This is an [Integration
 // Test](https://fuchsia.dev/fuchsia-src/contribute/testing/scope?hl=en#integration-tests) as this

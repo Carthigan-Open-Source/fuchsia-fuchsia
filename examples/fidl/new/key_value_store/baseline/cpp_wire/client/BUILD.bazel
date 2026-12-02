@@ -29,10 +29,6 @@ fuchsia_structured_config_cpp_elf_lib(
 fx_cc_binary(
     name = "bin",
     srcs = ["main.cc"],
-    # main.cc uses angled `#include <src/lib/...>` headers, which GN resolves
-    # via `//build/config:default_include_dirs` (`-I//`), whereas Bazel
-    # defaults to `-iquote .`.
-    copts = ["-I."],
     visibility = ["//examples/fidl/new/key_value_store/baseline/cpp_wire:__pkg__"],
     deps = [
         ":config",

@@ -10,8 +10,8 @@
 #include <lib/syslog/cpp/macros.h>
 #include <unistd.h>
 
-#include <src/lib/fxl/macros.h>
-#include <src/lib/fxl/memory/weak_ptr.h>
+#include "src/lib/fxl/macros.h"
+#include "src/lib/fxl/memory/weak_ptr.h"
 
 // A struct that stores the two things we care about for this example: the set of lines, and the
 // bounding box that contains them.

@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 #include <examples/${series_flat_case}/${variant_flat_case}/cpp/fidl.h>
-#include <examples/fidl/new/${series_snake_case}/${variant_snake_case}/hlcpp/client/config.h>
+#include "examples/fidl/new/${series_snake_case}/${variant_snake_case}/hlcpp/client/config.h"
 
 int main(int argc, const char** argv) {
   FX_LOGS(INFO) << "Started";

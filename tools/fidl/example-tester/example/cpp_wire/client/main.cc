@@ -7,7 +7,7 @@
 #include <lib/syslog/cpp/macros.h>
 #include <unistd.h>
 
-#include <tools/fidl/example-tester/example/cpp_wire/client/config.h>
+#include "tools/fidl/example-tester/example/cpp_wire/client/config.h"
 
 int main(int argc, const char** argv) {
   FX_LOGS(INFO) << "Started";
@@ -47,8 +47,8 @@ int main(int argc, const char** argv) {
     FX_LOGS(INFO) << "Response: " << result.value().sum;
   }
 
-  // TODO(https://fxbug.dev/42156498): We need to sleep here to make sure all logs get drained. Once the
-  // referenced bug has been resolved, we can remove the sleep.
+  // TODO(https://fxbug.dev/42156498): We need to sleep here to make sure all logs get drained. Once
+  // the referenced bug has been resolved, we can remove the sleep.
   sleep(2);
   return 0;
 }
