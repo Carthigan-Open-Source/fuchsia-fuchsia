@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_packaged_binary(
+    name = "encode_camera_packaged",
+    testonly = True,
+    binary = "//src/media/codec/examples/encode_camera",
+    binary_name = "encode_camera",
+)
+
+# LINT.IfChange
+# Test video encode of camera stream
+fx_package(
+    name = "encode-camera",
+    testonly = True,
+    resources = [":encode_camera_packaged"],
+)
+# LINT.ThenChange(BUILD.gn)

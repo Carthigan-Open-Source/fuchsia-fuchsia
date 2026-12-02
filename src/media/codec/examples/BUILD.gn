@@ -2,8 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/components.gni")
-import("//build/fidl/fidl.gni")
 import("//build/testing/environments.gni")
 import("use_media_decoder/test/vp9_file_decoder_conformance_test.gni")
 
@@ -14,17 +14,22 @@ declare_args() {
 # We have a separate package for each example to clarify the dependencies of
 # each example.
 
+# LINT.IfChange
 # Test video encode of camera stream
-fuchsia_package("encode-camera") {
+bazel_fuchsia_package("encode-camera") {
   testonly = true
-  deps = [ "//src/media/codec/examples/encode_camera" ]
+  bazel_config = "fuchsia_platform"
 }
 
+# LINT.ThenChange(BUILD.bazel)
+
 # Test video encode of from raw video file
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/encode_file:encode_file migrate
 fuchsia_package("encode-file") {
   deps = [ "//src/media/codec/examples/encode_file" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_media_decoder migrate
 fuchsia_package("use_media_decoder") {
   testonly = true
   deps = [ "//src/media/codec/examples/use_media_decoder" ]
@@ -74,6 +79,7 @@ resource("test-25fps.vp9") {
 
 # Test amlogic-video h264 decode.  Can also work in QEMU using SW decode, but
 # when decode HW is present we'll use that to decode.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_test migrate
 fuchsia_test_component("use_h264_decoder_test_comp") {
   manifest = "use_media_decoder/meta/use_h264_decoder_test.cml"
   deps = [
@@ -83,6 +89,7 @@ fuchsia_test_component("use_h264_decoder_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_test migrate
 fuchsia_test_package("use_h264_decoder_tests") {
   test_components = [ ":use_h264_decoder_test_comp" ]
   subpackages = [ "//src/media/codec:codec_factory_for_test" ]
@@ -99,6 +106,7 @@ fuchsia_test_package("use_h264_decoder_tests") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_tiled_output_test, //src/media/codec:codec_factory migrate
 fuchsia_test_component("use_h264_decoder_tiled_output_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_h264_decoder_tiled_output_test.cml"
@@ -113,6 +121,7 @@ fuchsia_test_component("use_h264_decoder_tiled_output_test_comp") {
 # Gaps in frame_num are often handled specially. We need to at least verify this
 # doesn't get stuck or crash. At the moment we also verify that the decoder
 # outputs at least a few output frames beyond the first missing input frame.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_frame_num_gaps_test migrate
 fuchsia_unittest_component("use_h264_decoder_frame_num_gaps_test_comp") {
   manifest = "use_media_decoder/meta/use_h264_decoder_frame_num_gaps_test.cml"
   deps = [
@@ -122,6 +131,7 @@ fuchsia_unittest_component("use_h264_decoder_frame_num_gaps_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_frame_num_gaps_test migrate
 fuchsia_test_package("use_h264_decoder_frame_num_gaps_tests") {
   test_components = [ ":use_h264_decoder_frame_num_gaps_test_comp" ]
   subpackages = [ "//src/media/codec:codec_factory_for_test" ]
@@ -139,6 +149,7 @@ fuchsia_test_package("use_h264_decoder_frame_num_gaps_tests") {
 }
 
 # Force SW decode.  Only run in environments where we include a SW h264 decoder.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_sw_decoder_test migrate
 fuchsia_test_component("use_h264_sw_decoder_test_comp") {
   manifest = "use_media_decoder/meta/use_h264_sw_decoder_test.cml"
   deps = [
@@ -148,6 +159,7 @@ fuchsia_test_component("use_h264_sw_decoder_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_sw_decoder_test migrate
 fuchsia_test_package("use_h264_sw_decoder_tests") {
   test_components = [ ":use_h264_sw_decoder_test_comp" ]
   subpackages = [ "//src/media/codec:codec_factory_for_test" ]
@@ -157,6 +169,7 @@ fuchsia_test_package("use_h264_sw_decoder_tests") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_flake_repro_test, //src/media/codec:codec_factory migrate
 fuchsia_test_component("use_h264_decoder_flake_repro_test_comp") {
   manifest = "use_media_decoder/meta/use_h264_decoder_flake_repro_test.cml"
   deps = [
@@ -166,6 +179,7 @@ fuchsia_test_component("use_h264_decoder_flake_repro_test_comp") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_flake_repro_test, //src/media/codec:codec_factory migrate
 fuchsia_test_package("use_h264_decoder_flake_repro_tests") {
   test_components = [ ":use_h264_decoder_flake_repro_test_comp" ]
   test_specs = {
@@ -181,6 +195,7 @@ fuchsia_test_package("use_h264_decoder_flake_repro_tests") {
 
 # Test amlogic-video h264 decode with stream switching.  Can also work in QEMU
 # using SW decode, but when decode HW is present we'll use that to decode.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_stream_switching_test migrate
 fuchsia_unittest_component("use_h264_decoder_stream_switching_test_comp") {
   manifest = "use_media_decoder/meta/use_h264_decoder_stream_switching_test.cml"
   deps = [
@@ -190,6 +205,7 @@ fuchsia_unittest_component("use_h264_decoder_stream_switching_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_stream_switching_test migrate
 fuchsia_test_package("use_h264_decoder_stream_switching_tests") {
   test_components = [ ":use_h264_decoder_stream_switching_test_comp" ]
   subpackages = [ "//src/media/codec:codec_factory_for_test" ]
@@ -207,6 +223,7 @@ fuchsia_test_package("use_h264_decoder_stream_switching_tests") {
 }
 
 # Test amlogic-video h264 decode with stream switching.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_concurrent_stream_switching_test migrate
 fuchsia_test_component(
     "use_h264_decoder_concurrent_stream_switching_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
@@ -218,6 +235,7 @@ fuchsia_test_component(
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_concurrent_stream_switching_test migrate
 fuchsia_test_package("use_h264_decoder_concurrent_stream_switching_tests") {
   test_components =
       [ ":use_h264_decoder_concurrent_stream_switching_test_comp" ]
@@ -237,6 +255,7 @@ fuchsia_test_package("use_h264_decoder_concurrent_stream_switching_tests") {
 }
 
 # Test amlogic-video h264 decode + vp9 decode + PCMM stress (where applicable).
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_and_vp9_decoders_and_pcmm_stress_test, //src/media/codec:codec_factory migrate
 fuchsia_test_component("use_h264_and_vp9_decoders_and_pcmm_stress_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_h264_and_vp9_decoders_and_pcmm_stress_test.cml"
@@ -249,6 +268,7 @@ fuchsia_test_component("use_h264_and_vp9_decoders_and_pcmm_stress_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_and_vp9_decoders_and_pcmm_stress_test, //src/media/codec:codec_factory migrate
 fuchsia_test_package("use_h264_and_vp9_decoders_and_pcmm_stress_test") {
   test_components = [ ":use_h264_and_vp9_decoders_and_pcmm_stress_test_comp" ]
   test_specs = {
@@ -261,6 +281,7 @@ fuchsia_test_package("use_h264_and_vp9_decoders_and_pcmm_stress_test") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_secure_output_test, //src/media/codec:codec_factory migrate
 fuchsia_unittest_component("use_h264_decoder_secure_output_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_h264_decoder_secure_output_test.cml"
@@ -271,6 +292,7 @@ fuchsia_unittest_component("use_h264_decoder_secure_output_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_secure_output_test, //src/media/codec:codec_factory migrate
 fuchsia_test_package("use_h264_decoder_secure_output_tests") {
   test_components = [ ":use_h264_decoder_secure_output_test_comp" ]
 
@@ -286,6 +308,7 @@ fuchsia_test_package("use_h264_decoder_secure_output_tests") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:tee_manager, //src/media/codec/examples/use_media_decoder:use_h264_decoder_secure_input_output_test migrate
 fuchsia_unittest_package("use_h264_decoder_secure_input_output_test") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest =
@@ -303,6 +326,7 @@ fuchsia_unittest_package("use_h264_decoder_secure_input_output_test") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_h264_decoder_dynamic_buffers_test, //src/media/codec:codec_factory migrate
 fuchsia_unittest_package("use_h264_decoder_dynamic_buffers_test") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_h264_decoder_dynamic_buffers_test.cml"
@@ -319,6 +343,7 @@ fuchsia_unittest_package("use_h264_decoder_dynamic_buffers_test") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:h264_decoder_fuzzer_test migrate
 fuchsia_unittest_component("h264_decoder_fuzzer_test_comp") {
   manifest = "use_media_decoder/meta/h264_decoder_fuzzer_test.cml"
   deps = [
@@ -327,12 +352,14 @@ fuchsia_unittest_component("h264_decoder_fuzzer_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:h264_decoder_malformed_stream_test migrate
 fuchsia_unittest_component("h264_decoder_malformed_stream_test_comp") {
   manifest = "use_media_decoder/meta/h264_decoder_malformed_stream_test.cml"
   deps = [ "//src/media/codec/examples/use_media_decoder:h264_decoder_malformed_stream_test" ]
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:h264_decoder_fuzzer_test, //src/media/codec/examples/use_media_decoder:h264_decoder_malformed_stream_test migrate
 fuchsia_test_package("h264_decoder_fuzzer_tests") {
   test_components = [
     ":h264_decoder_fuzzer_test_comp",
@@ -353,6 +380,7 @@ fuchsia_test_package("h264_decoder_fuzzer_tests") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:codec_description_test, //src/media/codec:codec_factory migrate
 fuchsia_unittest_component("codec_description_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/codec_description_test.cml"
@@ -363,6 +391,7 @@ fuchsia_unittest_component("codec_description_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:codec_description_test, //src/media/codec:codec_factory migrate
 fuchsia_test_package("codec_description_tests") {
   test_components = [ ":codec_description_test_comp" ]
 
@@ -377,6 +406,7 @@ fuchsia_test_package("codec_description_tests") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:vp9_decoder_fuzzer_test migrate
 fuchsia_unittest_component("vp9_decoder_fuzzer_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/vp9_decoder_fuzzer_test.cml"
@@ -387,6 +417,7 @@ fuchsia_unittest_component("vp9_decoder_fuzzer_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:vp9_decoder_fuzzer_test migrate
 fuchsia_test_package("vp9_decoder_fuzzer_tests") {
   test_components = [ ":vp9_decoder_fuzzer_test_comp" ]
   test_specs = {
@@ -398,6 +429,7 @@ fuchsia_test_package("vp9_decoder_fuzzer_tests") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_test, //src/media/codec:codec_factory migrate
 fuchsia_unittest_component("use_vp9_decoder_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_vp9_decoder_test.cml"
@@ -410,6 +442,7 @@ fuchsia_unittest_component("use_vp9_decoder_test_comp") {
 }
 
 # Not currently referenced.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_tiled_output_test, //src/media/codec:codec_factory migrate
 fuchsia_unittest_component("use_vp9_decoder_tiled_output_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_vp9_decoder_tiled_output_test.cml"
@@ -421,6 +454,7 @@ fuchsia_unittest_component("use_vp9_decoder_tiled_output_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_1280x546_test, //src/media/codec:codec_factory migrate
 fuchsia_unittest_component("use_vp9_decoder_1280x546_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_vp9_decoder_1280x546_test.cml"
@@ -432,6 +466,7 @@ fuchsia_unittest_component("use_vp9_decoder_1280x546_test_comp") {
 }
 
 # Test amlogic-video vp9 decode.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_1280x546_test, //src/media/codec/examples/use_media_decoder:use_vp9_decoder_test, //src/media/codec:codec_factory migrate
 fuchsia_test_package("use_vp9_decoder_tests") {
   test_components = [
     ":use_vp9_decoder_1280x546_test_comp",
@@ -455,6 +490,7 @@ fuchsia_test_package("use_vp9_decoder_tests") {
 }
 
 # Test decode of vp9 stream produced by Exynos HW encoder.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_test_exynos_stream, //src/media/codec:codec_factory migrate
 fuchsia_unittest_component("use_vp9_decoder_test_exynos_stream_component") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_vp9_decoder_test_exynos_stream.cml"
@@ -466,6 +502,7 @@ fuchsia_unittest_component("use_vp9_decoder_test_exynos_stream_component") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_test_exynos_stream, //src/media/codec:codec_factory migrate
 fuchsia_test_package("use_vp9_decoder_test_exynos_stream") {
   test_components = [ ":use_vp9_decoder_test_exynos_stream_component" ]
 
@@ -482,6 +519,7 @@ fuchsia_test_package("use_vp9_decoder_test_exynos_stream") {
 }
 
 # Test amlogic-video vp9 decode, with stream switching.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_stream_switching_test, //src/media/codec:codec_factory migrate
 fuchsia_unittest_component("use_vp9_decoder_stream_switching_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_vp9_decoder_stream_switching_test.cml"
@@ -493,6 +531,7 @@ fuchsia_unittest_component("use_vp9_decoder_stream_switching_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_stream_switching_test, //src/media/codec:codec_factory migrate
 fuchsia_test_package("use_vp9_decoder_stream_switching_tests") {
   test_components = [ ":use_vp9_decoder_stream_switching_test_comp" ]
 
@@ -506,6 +545,7 @@ fuchsia_test_package("use_vp9_decoder_stream_switching_tests") {
 
 # Test vp9 decoder's ability to skip frames until keyframe when
 # input starts at non-keyframe.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_skip_first_frame_test, //src/media/codec:codec_factory migrate
 fuchsia_unittest_component("use_vp9_decoder_skip_first_frame_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_vp9_decoder_skip_first_frame_test.cml"
@@ -517,6 +557,7 @@ fuchsia_unittest_component("use_vp9_decoder_skip_first_frame_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_skip_first_frame_test, //src/media/codec:codec_factory migrate
 fuchsia_test_package("use_vp9_decoder_skip_first_frame_tests") {
   test_components = [ ":use_vp9_decoder_skip_first_frame_test_comp" ]
 
@@ -531,6 +572,7 @@ fuchsia_test_package("use_vp9_decoder_skip_first_frame_tests") {
 
 # Test amlogic-video vp9 decode with max output frame count, on environments
 # that have enough contiguous SYSTEM_RAM configured for sysmem.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_24_output_frames_test, //src/media/codec:codec_factory migrate
 fuchsia_test_component("use_vp9_decoder_24_output_frames_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_vp9_decoder_24_output_frames_test.cml"
@@ -542,6 +584,7 @@ fuchsia_test_component("use_vp9_decoder_24_output_frames_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_24_output_frames_test, //src/media/codec:codec_factory migrate
 fuchsia_test_package("use_vp9_decoder_24_output_frames_tests") {
   test_components = [ ":use_vp9_decoder_24_output_frames_test_comp" ]
   test_specs = {
@@ -553,6 +596,7 @@ fuchsia_test_package("use_vp9_decoder_24_output_frames_tests") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_secure_output_test, //src/media/codec:codec_factory migrate
 fuchsia_test_component("use_vp9_decoder_secure_output_test_comp") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_vp9_decoder_secure_output_test.cml"
@@ -564,6 +608,7 @@ fuchsia_test_component("use_vp9_decoder_secure_output_test_comp") {
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_vp9_decoder_secure_output_test, //src/media/codec:codec_factory migrate
 fuchsia_test_package("use_vp9_decoder_secure_output_tests") {
   test_components = [ ":use_vp9_decoder_secure_output_test_comp" ]
   test_specs = {
@@ -575,6 +620,7 @@ fuchsia_test_package("use_vp9_decoder_secure_output_tests") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:tee_manager, //src/media/codec/examples/use_media_decoder:use_vp9_decoder_secure_input_output_test migrate
 fuchsia_unittest_package("use_vp9_decoder_secure_input_output_test") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest =
@@ -592,6 +638,7 @@ fuchsia_unittest_package("use_vp9_decoder_secure_input_output_test") {
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_mjpeg_decoder_test, //src/media/codec:codec_factory migrate
 fuchsia_unittest_component("use_mjpeg_decoder_test_component") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   manifest = "use_media_decoder/meta/use_mjpeg_decoder_test.cml"
@@ -607,6 +654,7 @@ fuchsia_unittest_component("use_mjpeg_decoder_test_component") {
 # Tests that don't run on CQ yet.
 #
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:vp9_decoder_conformance_test migrate
 fuchsia_component("vp9_conformance_http_test_component") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   testonly = true
@@ -619,11 +667,13 @@ fuchsia_component("vp9_conformance_http_test_component") {
 # Running this binary, the --http=<url> command-line parameter needs to be
 # passed, and the binary won't verify the MD5.  Instead it'll stream the URL
 # data in, parse it as ivf, decode it, compute MD5, and output the MD5.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:vp9_decoder_conformance_test migrate
 fuchsia_package("vp9_decoder_conformance_http") {
   testonly = true
   deps = [ ":vp9_conformance_http_test_component" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:h264_decoder_conformance_test migrate
 fuchsia_component("h264_conformance_http_test_component") {
   testonly = true
   manifest = "use_media_decoder/meta/h264_decoder_conformance_http.cml"
@@ -633,6 +683,7 @@ fuchsia_component("h264_conformance_http_test_component") {
 # Running this binary, the --http=<url> command-line parameter needs to be
 # passed, and the binary won't verify the MD5.  Instead it'll stream the URL
 # data in, parse it as h264, decode it, compute MD5, and output the MD5.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:h264_decoder_conformance_test migrate
 fuchsia_package("h264_decoder_conformance_http") {
   testonly = true
   deps = [ ":h264_conformance_http_test_component" ]
