@@ -121,6 +121,9 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
             flush=True,
         )
+        # Name the controller (and the forkers forked below) so build_timeout.py
+        # can exclude idle forkserver processes from timeout summaries.
+        worker.set_process_name(worker.FORKSERVER_COMM)
         if args.ready_fd >= 0:
             # Clients can connect now; the forkers forked below accept them.
             os.write(args.ready_fd, b"R")

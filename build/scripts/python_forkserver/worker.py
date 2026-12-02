@@ -12,6 +12,7 @@ script from its file.
 """
 
 import atexit
+import ctypes
 import fcntl
 import gc
 import importlib
@@ -24,7 +25,7 @@ import sys
 import traceback
 import types
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from importlib.machinery import PathFinder, SourceFileLoader
 from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
@@ -46,6 +47,44 @@ _RBE_DIR = _PROJECT_ROOT / "build" / "rbe"
 ENV_PYTHONPATH = "PYTHONPATH"
 ENV_DONT_WRITE_BYTECODE = "PYTHONDONTWRITEBYTECODE"
 ENV_PYCACHE_PREFIX = "PYTHONPYCACHEPREFIX"
+
+# Linux's TASK_COMM_LEN is 16 bytes including the trailing NUL.
+_MAX_COMM_LEN = 15
+# Linux <linux/prctl.h>: PR_SET_NAME updates current->comm via syscall,
+# which works even when /proc is mounted read-only (e.g. inside nsjail).
+_PR_SET_NAME = 15
+# Process name for the forkserver controller and forkers, so timeout summaries
+# can exclude idle server processes without hiding Python build actions
+# (workers reset their own comm in apply_request()).
+# LINT.IfChange(forkserver_process_name)
+FORKSERVER_COMM = b"py_forkserver"
+# LINT.ThenChange(//build/scripts/main_build.py:timeout_excluded_processes)
+
+
+def _load_prctl() -> Callable[[int, bytes, int, int, int], int] | None:
+    try:
+        prctl = ctypes.CDLL(None).prctl
+    except (AttributeError, OSError):
+        return None
+    prctl.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    )
+    prctl.restype = ctypes.c_int
+    return prctl
+
+
+_PRCTL = _load_prctl()
+
+
+def set_process_name(name: bytes) -> None:
+    """Sets this process's comm name (truncated to 15 bytes) via prctl."""
+    if _PRCTL is None:
+        return
+    _PRCTL(_PR_SET_NAME, name.split(b"\0", 1)[0][:_MAX_COMM_LEN], 0, 0, 0)
 
 
 def _abspath(entry: str) -> str:
@@ -266,7 +305,7 @@ def _peer_closed(conn: socket.socket) -> bool:
 
 
 def apply_request(request: client.Request, fds: list[int]) -> None:
-    """Applies a request's umask, environment, stdio fds, and `sys.argv`.
+    """Applies a request's umask, environment, stdio fds, `sys.argv`, and comm.
 
     Takes ownership of `fds` (the client's stdin, stdout, and stderr).
     """
@@ -294,6 +333,14 @@ def apply_request(request: client.Request, fds: list[int]) -> None:
     ):
         sys.stdout.reconfigure(line_buffering=os.isatty(1))
     sys.argv = [os.fsdecode(a) for a in request.argv]
+    # Restore comm from FORKSERVER_COMM inherited across fork() so hung
+    # actions remain visible in timeout process summaries.
+    script_comm = os.path.basename(request.argv[0]).replace(b"\n", b"")[
+        :_MAX_COMM_LEN
+    ]
+    if not script_comm or script_comm == FORKSERVER_COMM:
+        script_comm = b"python3"
+    set_process_name(script_comm)
 
 
 def run_script(warm: WarmState) -> int:

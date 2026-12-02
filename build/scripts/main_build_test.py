@@ -1408,6 +1408,15 @@ class BuildInvocationTest(MainBuildTestBase):
                 str(invocation.timeout_log_dir),
             )
             self.assertIn("--verbose", prefix)
+            excluded = [
+                prefix[i + 1]
+                for i, token in enumerate(prefix)
+                if token == "--exclude-process-from-summary"
+            ]
+            self.assertEqual(
+                set(excluded), main_build.DEFAULT_TIMEOUT_EXCLUDED_PROCESSES
+            )
+            self.assertIn("py_forkserver", excluded)
             self.assertEqual(prefix[-1], "--")
 
     def test_timeout_command_prefix_empty_when_no_timeout(self) -> None:
@@ -4192,6 +4201,80 @@ class CollectTimeoutMetadataTest(MainBuildTestBase):
         with tempfile.TemporaryDirectory() as tmpdir:
             log_dir = pathlib.Path(tmpdir)
             self.assertIsNone(main_build._collect_timeout_metadata(log_dir))
+
+    def test_collect_timeout_metadata_excludes_py_forkserver(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_dir = pathlib.Path(tmpdir)
+            timeout_dir = log_dir / main_build.TIMEOUT_LOGS_DIR
+            main_build.mkdir(timeout_dir)
+            snapshot = {
+                "pid": 100,
+                "ppid": 1,
+                "comm": "ninja",
+                "state": "S",
+                "cmdline": ["ninja", "-C", "out/default"],
+                "children": [
+                    {
+                        "pid": 101,
+                        "ppid": 100,
+                        "comm": "py_forkserver",
+                        "state": "S",
+                        "cmdline": ["python3", "-S", "server.py"],
+                        "children": [
+                            {
+                                "pid": 102,
+                                "ppid": 101,
+                                "comm": "py_forkserver",
+                                "state": "S",
+                                "cmdline": ["python3", "-S", "server.py"],
+                                "children": [],
+                            },
+                            {
+                                "pid": 103,
+                                "ppid": 101,
+                                "comm": "py_forkserver",
+                                "state": "S",
+                                "cmdline": ["python3", "-S", "server.py"],
+                                "children": [
+                                    {
+                                        "pid": 104,
+                                        "ppid": 103,
+                                        "comm": "gen_meta.py",
+                                        "state": "R",
+                                        "cmdline": [
+                                            "python3",
+                                            "-S",
+                                            "server.py",
+                                        ],
+                                        "children": [],
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "pid": 200,
+                        "ppid": 100,
+                        "comm": "rustc",
+                        "state": "R",
+                        "cmdline": ["rustc", "main.rs"],
+                        "children": [],
+                    },
+                ],
+            }
+            (timeout_dir / "pstree_stop.json").write_text(
+                json.dumps(snapshot), encoding="utf-8"
+            )
+
+            metadata = main_build._collect_timeout_metadata(log_dir)
+            self.assertIsNotNone(metadata)
+            assert metadata is not None
+            self.assertEqual(metadata.total_leaf_processes, 3)
+            self.assertEqual(metadata.total_matching_processes, 2)
+            joined = "\n".join(metadata.active_processes)
+            self.assertNotIn("pid 102", joined)
+            self.assertIn("pid 104", joined)
+            self.assertIn("pid 200", joined)
 
     def test_write_metadata_json_triggers_fint_ingest(self) -> None:
         context = self.create_context()

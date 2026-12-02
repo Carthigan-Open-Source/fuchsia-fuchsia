@@ -1071,6 +1071,44 @@ class ForkserverTest(unittest.TestCase):
         stats = json.loads(stats_path.read_text())
         self.assertEqual(stats["completed"], 3)
 
+    def test_process_name_controller_forkers_and_workers(self) -> None:
+        comm_script = (
+            "from pathlib import Path\n"
+            "print(Path('/proc/self/comm').read_bytes().decode().strip())\n"
+        )
+        self._write_tree(
+            self.tree,
+            {
+                "build/tools/check_comm.py": comm_script,
+                "build/tools/very_long_script_name.py": comm_script,
+                "build/tools/py_forkserver": comm_script,
+            },
+        )
+
+        proc, sock, _ = self._start_server("comm", forkers=2)
+        expected_server_comm = worker.FORKSERVER_COMM + b"\n"
+        self.assertEqual(
+            Path(f"/proc/{proc.pid}/comm").read_bytes(), expected_server_comm
+        )
+        forker_pids = self._forker_pids(proc, 2)
+        for pid in forker_pids:
+            self.assertEqual(
+                Path(f"/proc/{pid}/comm").read_bytes(), expected_server_comm
+            )
+
+        cases = (
+            ("../../build/tools/check_comm.py", "check_comm.py"),
+            ("../../build/tools/very_long_script_name.py", "very_long_scrip"),
+            ("../../build/tools/py_forkserver", "python3"),
+        )
+        for script, expected_comm in cases:
+            with self.subTest(script=script):
+                res = self._run_client([], sock, wrapper=script)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.strip(), expected_comm)
+
+        self.assertEqual(self._stop_server(proc), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

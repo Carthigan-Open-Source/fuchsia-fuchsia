@@ -446,8 +446,11 @@ def _collect_bazel_metadata(log_dir: pathlib.Path) -> JSONObject:
 # (e.g. compilers, linkers, code generators) in at-a-glance timeout summaries.
 # Note: Raw process snapshots (pstree_*.json) and full ASCII trees still capture
 # these processes in their entirety for post-mortem forensics.
+# LINT.IfChange(timeout_excluded_processes)
 DEFAULT_TIMEOUT_EXCLUDED_PROCESSES: frozenset[str] = frozenset(
     {
+        # Persistent Python build-action forkserver controller and forkers.
+        "py_forkserver",
         # RBE (Remote Build Execution) client daemon handling remote caching and execution.
         "reproxy",
         # ResultStore streaming proxy daemon recording build telemetry events.
@@ -456,6 +459,7 @@ DEFAULT_TIMEOUT_EXCLUDED_PROCESSES: frozenset[str] = frozenset(
         "scandeps_server",
     }
 )
+# LINT.ThenChange(//build/scripts/python_forkserver/worker.py:forkserver_process_name)
 
 
 def _collect_timeout_metadata(
