@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import traceback
 import typing as T
 import uuid
 from collections.abc import Mapping, Sequence
@@ -709,6 +710,21 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     return 0
 
 
+def _combine_failure_output(
+    build_exception: bazel_action_impl.BazelActionError | None,
+    secondary_output: str,
+) -> str:
+    """Combines earlier BazelActionError diagnostics with a secondary error."""
+    if build_exception is None:
+        return secondary_output
+    bazel_err = _format_bazel_action_error(build_exception)
+    if not bazel_err:
+        return secondary_output
+    if not secondary_output:
+        return bazel_err
+    return f"{bazel_err.rstrip()}\n\n{secondary_output}"
+
+
 def _execute_delayed_actions(
     ninja_request: "DelayedActionsRequest",
     targets_by_platform: Mapping[str, Mapping[str, BazelTargetInfo]],
@@ -722,17 +738,27 @@ def _execute_delayed_actions(
     time_profile: build_utils.TimeProfile,
     env: Mapping[str, str],
 ) -> list["DelayedActionStatus"]:
-    """Executes all platform batches and computes Protocol v2 per-action statuses."""
+    """Executes all platform batches and computes Protocol v2 per-action statuses.
+
+    Catches both BazelActionError and unexpected operational exceptions (e.g.
+    OSError / ENOSPC while writing depfiles or stamps) at this batch boundary so
+    already-completed actions are still reported as succeeded under Delayed
+    Worker Protocol v2 instead of causing Ninja to fail the entire batch.
+    KeyboardInterrupt and SystemExit propagate uncaught.
+    """
     # Track actions completed across all platforms in this batch.
     completed_action_ids: set[int] = set()
     failure_output = ""
     failed_action_ids: set[int] = set()
     current_platform_label: str | None = None
+    current_action_id: int | None = None
+    build_exception: bazel_action_impl.BazelActionError | None = None
 
-    # This will raise an exception on failure.
     try:
         for platform_label, platform_targets in targets_by_platform.items():
             current_platform_label = platform_label
+            current_action_id = None
+            build_exception = None
             time_profile.start("merging_bazel_target_infos")
 
             print(
@@ -826,7 +852,6 @@ def _execute_delayed_actions(
                 ).to_environ(clear_unset_actions=True)
 
             action_result: bazel_action_impl.BazelActionResult | None = None
-            build_exception: bazel_action_impl.BazelActionError | None = None
             successful_targets: set[str] = set()
             failed_targets: set[str] = set()
             try:
@@ -993,6 +1018,7 @@ def _execute_delayed_actions(
 
                 # Locate the action request and stamp path for this target.
                 action, stamp_path = target_request_map[owner]
+                current_action_id = action.action_id
                 target_info = platform_targets[owner.target]
 
                 if target_info.debug_symbols_manifest:
@@ -1064,6 +1090,7 @@ def _execute_delayed_actions(
                         f.write(f"{timestamp}\n")
 
                 completed_action_ids.add(action.action_id)
+                current_action_id = None
 
             if build_exception:
                 raise build_exception
@@ -1075,13 +1102,39 @@ def _execute_delayed_actions(
         if str(e):
             print(str(e), file=sys.stderr)
         failure_output = _format_bazel_action_error(e)
+        failed_targets_for_attr = e.failed_targets
+        if build_exception is not None and e is not build_exception:
+            failure_output = _combine_failure_output(
+                build_exception, failure_output
+            )
+            if not failed_targets_for_attr:
+                failed_targets_for_attr = build_exception.failed_targets
         if current_platform_label is not None:
             failed_action_ids = find_failed_action_ids(
                 current_platform_label,
                 targets_by_platform[current_platform_label],
                 target_request_map,
                 extra_targets_by_owner,
-                e.failed_targets,
+                failed_targets_for_attr,
+            )
+    except Exception:
+        rc = 1
+        formatted_traceback = traceback.format_exc()
+        print(formatted_traceback, end="", file=sys.stderr)
+        failure_output = _combine_failure_output(
+            build_exception, formatted_traceback
+        )
+        if current_action_id is not None:
+            failed_action_ids = {current_action_id}
+        elif current_platform_label is not None:
+            failed_action_ids = find_failed_action_ids(
+                current_platform_label,
+                targets_by_platform[current_platform_label],
+                target_request_map,
+                extra_targets_by_owner,
+                build_exception.failed_targets
+                if build_exception is not None
+                else set(),
             )
 
     time_profile.stop()
@@ -1098,12 +1151,12 @@ def _execute_delayed_actions(
     )
 
     if rc != 0 and all(s.status == 0 for s in per_action_statuses):
-        # Guard against false green builds: Bazel exited with a non-zero exit code,
+        # Guard against false green builds: the batch failed,
         # but every action in the batch happened to evaluate to status 0.
         # Force status 1 for all actions so Ninja fails the build appropriately.
         fallback_output = (
             failure_output
-            or "Ninja delayed action failed: Bazel invocation failed but no specific action failure was identified.\n"
+            or "Ninja delayed action failed: batch failed but no specific action failure was identified.\n"
         )
         per_action_statuses = [
             DelayedActionStatus(
@@ -1136,9 +1189,8 @@ def compute_per_action_statuses(
     Failed actions: Target failed or was unreached, or output files are missing on disk.
     Only one primary uncompleted action receives `failure_output` (or the fallback
     message). IMPORTANT: Do not attach non-empty output to collateral uncompleted
-    actions; `tools/integration/fint/fint_build.py`'s `format_ninja_failures()`
-    relies on empty output to filter collateral batch failures out of build
-    summaries.
+    actions; Buildminder's failure summarization relies on empty output to
+    prioritize diagnostic failures and omit collateral batch failures.
     """
     uncompleted_ids = [
         action.action_id

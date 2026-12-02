@@ -3,7 +3,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import contextlib
 import dataclasses
+import errno
+import io
 import json
 import os
 import shutil
@@ -20,6 +23,7 @@ from build.bazel.scripts import (
     bazel_action_impl,
     bazel_action_utils,
     bazel_build_events,
+    bazel_compdb_utils,
     bazel_ninja_delayed_actions,
     build_utils,
 )
@@ -45,6 +49,7 @@ from build.bazel.scripts.bazel_ninja_delayed_actions import (
     validate_export_test_packages_owners,
     validate_extra_bazel_targets,
 )
+from build.python.modules.depfile.depfile import DepFile
 from build.rbe import rbe_settings
 from build.resultstore import related_invocations as rel_inv
 from build.resultstore import rsclient
@@ -2840,6 +2845,387 @@ class ExecuteDelayedActionsTest(unittest.TestCase):
                 "actions": [{"action_id": 1, "status": 0, "output": ""}],
             },
         )
+
+    @mock.patch.object(
+        bazel_ninja_delayed_actions,
+        "update_gn_targets_symlink",
+        autospec=True,
+    )
+    def test_depfile_enospc_preserves_earlier_actions_and_pinpoints_failure(
+        self, _mock_symlink: mock.MagicMock
+    ) -> None:
+        arm64_platform = "//build/bazel/platforms:host_linux_arm64"
+        request, targets_by_platform, target_request_map = self._make_batch(
+            (
+                (1, "//pkg:host_ok", _HOST),
+                (2, "//pkg:target_ok", _FUCHSIA),
+                (3, "//pkg:target_enospc", _FUCHSIA),
+                (4, "//pkg:arm64_unstarted", arm64_platform),
+            )
+        )
+
+        runner = mock.create_autospec(
+            bazel_action_impl.BazelActionRunner, instance=True
+        )
+
+        def fake_run(
+            *, platform_label: str, **kwargs: T.Any
+        ) -> bazel_action_impl.BazelActionResult:
+            if platform_label == _HOST:
+                return bazel_action_impl.BazelActionResult(
+                    configured_args=[],
+                    output_files=[Path("obj/host_ok.out")],
+                    source_files={"//pkg:host_ok": ["src/host_ok.cc"]},
+                    rust_crates=[],
+                    successful_targets={"//pkg:host_ok"},
+                )
+            if platform_label == _FUCHSIA:
+                return bazel_action_impl.BazelActionResult(
+                    configured_args=[],
+                    output_files=[
+                        Path("obj/target_ok.out"),
+                        Path("obj/target_enospc.out"),
+                    ],
+                    source_files={
+                        "//pkg:target_ok": ["src/target_ok.cc"],
+                        "//pkg:target_enospc": ["src/target_enospc.cc"],
+                    },
+                    rust_crates=[],
+                    successful_targets={
+                        "//pkg:target_ok",
+                        "//pkg:target_enospc",
+                    },
+                )
+            raise AssertionError(f"Unexpected platform run: {platform_label}")
+
+        runner.run.side_effect = fake_run
+
+        orig_write_to = DepFile.write_to
+
+        def failing_write_to(
+            depfile_self: DepFile,
+            file_obj: T.TextIO,
+        ) -> None:
+            if "target_enospc" in str(depfile_self):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            orig_write_to(depfile_self, file_obj)
+
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                DepFile,
+                "write_to",
+                autospec=True,
+                side_effect=failing_write_to,
+            ),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            statuses = _execute_delayed_actions(
+                ninja_request=request,
+                targets_by_platform=targets_by_platform,
+                target_request_map=target_request_map,
+                extra_targets_by_owner={},
+                bazel_paths=self.bazel_paths,
+                global_bazel_args=self.global_args,
+                bazel_action_runner=runner,
+                time_profile=build_utils.TimeProfile(),
+                env={},
+            )
+
+        self.assertEqual(len(statuses), 4)
+        self.assertEqual(
+            statuses[0], DelayedActionStatus(action_id=1, status=0, output="")
+        )
+        self.assertEqual(
+            statuses[1], DelayedActionStatus(action_id=2, status=0, output="")
+        )
+        self.assertEqual(statuses[2].action_id, 3)
+        self.assertEqual(statuses[2].status, 1)
+        self.assertIn("OSError", statuses[2].output)
+        self.assertIn("No space left on device", statuses[2].output)
+        self.assertEqual(
+            statuses[3], DelayedActionStatus(action_id=4, status=1, output="")
+        )
+        self.assertIn("No space left on device", stderr_buf.getvalue())
+
+    @mock.patch.object(
+        bazel_ninja_delayed_actions,
+        "update_gn_targets_symlink",
+        autospec=True,
+    )
+    def test_unexpected_platform_error_preserves_earlier_platform(
+        self, _mock_symlink: mock.MagicMock
+    ) -> None:
+        request, targets_by_platform, target_request_map = self._make_batch(
+            (
+                (1, "//pkg:host_ok", _HOST),
+                (2, "//pkg:target_a", _FUCHSIA),
+                (3, "//pkg:target_b", _FUCHSIA),
+            )
+        )
+
+        runner = mock.create_autospec(
+            bazel_action_impl.BazelActionRunner, instance=True
+        )
+
+        def fake_run(
+            *, platform_label: str, **kwargs: T.Any
+        ) -> bazel_action_impl.BazelActionResult:
+            if platform_label == _HOST:
+                return bazel_action_impl.BazelActionResult(
+                    configured_args=[],
+                    output_files=[Path("obj/host_ok.out")],
+                    source_files={"//pkg:host_ok": ["src/host_ok.cc"]},
+                    rust_crates=[],
+                    successful_targets={"//pkg:host_ok"},
+                )
+            raise RuntimeError("unexpected runner crash")
+
+        runner.run.side_effect = fake_run
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            statuses = _execute_delayed_actions(
+                ninja_request=request,
+                targets_by_platform=targets_by_platform,
+                target_request_map=target_request_map,
+                extra_targets_by_owner={},
+                bazel_paths=self.bazel_paths,
+                global_bazel_args=self.global_args,
+                bazel_action_runner=runner,
+                time_profile=build_utils.TimeProfile(),
+                env={},
+            )
+
+        self.assertEqual(
+            statuses[0], DelayedActionStatus(action_id=1, status=0, output="")
+        )
+        self.assertEqual(statuses[1].action_id, 2)
+        self.assertEqual(statuses[1].status, 1)
+        self.assertIn(
+            "RuntimeError: unexpected runner crash", statuses[1].output
+        )
+        self.assertEqual(
+            statuses[2], DelayedActionStatus(action_id=3, status=1, output="")
+        )
+
+    @mock.patch.object(
+        bazel_ninja_delayed_actions,
+        "update_gn_targets_symlink",
+        autospec=True,
+    )
+    def test_keyboard_interrupt_propagates(
+        self, _mock_symlink: mock.MagicMock
+    ) -> None:
+        request, targets_by_platform, target_request_map = self._make_batch(
+            ((1, "//pkg:host_ok", _HOST),)
+        )
+        runner = mock.create_autospec(
+            bazel_action_impl.BazelActionRunner, instance=True
+        )
+        runner.run.side_effect = KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            _execute_delayed_actions(
+                ninja_request=request,
+                targets_by_platform=targets_by_platform,
+                target_request_map=target_request_map,
+                extra_targets_by_owner={},
+                bazel_paths=self.bazel_paths,
+                global_bazel_args=self.global_args,
+                bazel_action_runner=runner,
+                time_profile=build_utils.TimeProfile(),
+                env={},
+            )
+
+    @mock.patch.object(
+        bazel_ninja_delayed_actions,
+        "update_gn_targets_symlink",
+        autospec=True,
+    )
+    def test_partial_bazel_failure_and_postprocessing_oserror_keeps_both_errors(
+        self, _mock_symlink: mock.MagicMock
+    ) -> None:
+        request, targets_by_platform, target_request_map = self._make_batch(
+            (
+                (1, "//pkg:good", _HOST),
+                (2, "//pkg:bad", _HOST),
+            )
+        )
+        runner = mock.create_autospec(
+            bazel_action_impl.BazelActionRunner, instance=True
+        )
+        partial = bazel_action_impl.BazelActionResult(
+            configured_args=[],
+            output_files=[Path("obj/good.out")],
+            source_files={"//pkg:good": ["src/good.cc"]},
+            rust_crates=[],
+            successful_targets={"//pkg:good"},
+            failed_targets={"//pkg:bad"},
+        )
+        runner.run.side_effect = bazel_action_impl.BazelActionError(
+            msg="Bazel build failed",
+            partial_action_result=partial,
+            successful_targets={"//pkg:good"},
+            failed_targets={"//pkg:bad"},
+            bazel_output="ERROR: compile failed in //pkg:bad\n",
+        )
+
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                DepFile,
+                "write_to",
+                autospec=True,
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            statuses = _execute_delayed_actions(
+                ninja_request=request,
+                targets_by_platform=targets_by_platform,
+                target_request_map=target_request_map,
+                extra_targets_by_owner={},
+                bazel_paths=self.bazel_paths,
+                global_bazel_args=self.global_args,
+                bazel_action_runner=runner,
+                time_profile=build_utils.TimeProfile(),
+                env={},
+            )
+
+        self.assertEqual(statuses[0].action_id, 1)
+        self.assertEqual(statuses[0].status, 1)
+        self.assertIn("ERROR: compile failed in //pkg:bad", statuses[0].output)
+        self.assertIn("No space left on device", statuses[0].output)
+        self.assertEqual(
+            statuses[1], DelayedActionStatus(action_id=2, status=1, output="")
+        )
+
+    @mock.patch.object(
+        bazel_ninja_delayed_actions,
+        "update_gn_targets_symlink",
+        autospec=True,
+    )
+    def test_partial_bazel_failure_and_platform_postprocessing_error_attributes_bazel_failure(
+        self, _mock_symlink: mock.MagicMock
+    ) -> None:
+        request, targets_by_platform, target_request_map = self._make_batch(
+            (
+                (1, "//pkg:good", _HOST),
+                (2, "//pkg:bad", _HOST),
+            )
+        )
+        runner = mock.create_autospec(
+            bazel_action_impl.BazelActionRunner, instance=True
+        )
+        partial = bazel_action_impl.BazelActionResult(
+            configured_args=[],
+            output_files=[Path("obj/good.out")],
+            source_files={"//pkg:good": ["src/good.cc"]},
+            rust_crates=[],
+            successful_targets={"//pkg:good"},
+            failed_targets={"//pkg:bad"},
+        )
+        runner.run.side_effect = bazel_action_impl.BazelActionError(
+            msg="Bazel build failed",
+            partial_action_result=partial,
+            successful_targets={"//pkg:good"},
+            failed_targets={"//pkg:bad"},
+            bazel_output="ERROR: compile failed in //pkg:bad\n",
+        )
+        compdb_args = dataclasses.replace(
+            self.global_args, auto_refresh_compdb=True
+        )
+
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                bazel_compdb_utils,
+                "compdb_for_labels",
+                autospec=True,
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            statuses = _execute_delayed_actions(
+                ninja_request=request,
+                targets_by_platform=targets_by_platform,
+                target_request_map=target_request_map,
+                extra_targets_by_owner={},
+                bazel_paths=self.bazel_paths,
+                global_bazel_args=compdb_args,
+                bazel_action_runner=runner,
+                time_profile=build_utils.TimeProfile(),
+                env={},
+            )
+
+        self.assertEqual(
+            statuses[0], DelayedActionStatus(action_id=1, status=1, output="")
+        )
+        self.assertEqual(statuses[1].action_id, 2)
+        self.assertEqual(statuses[1].status, 1)
+        self.assertIn("ERROR: compile failed in //pkg:bad", statuses[1].output)
+        self.assertIn("No space left on device", statuses[1].output)
+
+    @mock.patch.object(
+        bazel_ninja_delayed_actions,
+        "update_gn_targets_symlink",
+        autospec=True,
+    )
+    def test_partial_bazel_failure_and_compute_sources_error_keeps_both_errors(
+        self, _mock_symlink: mock.MagicMock
+    ) -> None:
+        request, targets_by_platform, target_request_map = self._make_batch(
+            (
+                (1, "//pkg:good", _HOST),
+                (2, "//pkg:bad", _HOST),
+            )
+        )
+        runner = mock.create_autospec(
+            bazel_action_impl.BazelActionRunner, instance=True
+        )
+        # Include an unaccountable label so compute_sources_by_owner raises
+        # ValueError, which is wrapped into a distinct BazelActionError.
+        partial = bazel_action_impl.BazelActionResult(
+            configured_args=[],
+            output_files=[Path("obj/good.out")],
+            source_files={
+                "//pkg:good": ["src/good.cc"],
+                "//pkg:unaccounted": ["src/stray.cc"],
+            },
+            rust_crates=[],
+            successful_targets={"//pkg:good"},
+            failed_targets={"//pkg:bad"},
+        )
+        runner.run.side_effect = bazel_action_impl.BazelActionError(
+            msg="Bazel build failed",
+            partial_action_result=partial,
+            successful_targets={"//pkg:good"},
+            failed_targets={"//pkg:bad"},
+            bazel_output="ERROR: compile failed in //pkg:bad\n",
+        )
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            statuses = _execute_delayed_actions(
+                ninja_request=request,
+                targets_by_platform=targets_by_platform,
+                target_request_map=target_request_map,
+                extra_targets_by_owner={},
+                bazel_paths=self.bazel_paths,
+                global_bazel_args=self.global_args,
+                bazel_action_runner=runner,
+                time_profile=build_utils.TimeProfile(),
+                env={},
+            )
+
+        self.assertEqual(
+            statuses[0], DelayedActionStatus(action_id=1, status=1, output="")
+        )
+        self.assertEqual(statuses[1].action_id, 2)
+        self.assertEqual(statuses[1].status, 1)
+        self.assertIn("ERROR: compile failed in //pkg:bad", statuses[1].output)
+        self.assertIn("//pkg:unaccounted", statuses[1].output)
 
 
 if __name__ == "__main__":
