@@ -86,6 +86,7 @@ class AudioDeviceRegistryServerTestBase : public gtest::TestLoopFixture {
       const std::shared_ptr<Device>& device) {
     return device->sig_proc_element_map_;
   }
+  static bool DropControl(const std::shared_ptr<Device>& device) { return device->DropControl(); }
 
   class FidlHandler {
    public:

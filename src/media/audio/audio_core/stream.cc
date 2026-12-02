@@ -217,7 +217,7 @@ std::optional<ReadableStream::Buffer> ReadableStream::ForwardBuffer(
   // without heap allocation. To break that circular type, we store the forwarded buffer in `this`.
   forwarded_buffer_ = std::move(buffer);
 
-  auto buffer_start = start_frame ? *start_frame : buffer->start();
+  auto buffer_start = start_frame ? *start_frame : forwarded_buffer_->start();
   return ReadableStream::Buffer(
       // Wrap the buffer with a proxy so we can be notified when the buffer is unlocked.
       buffer_start, forwarded_buffer_->length(), forwarded_buffer_->payload(),

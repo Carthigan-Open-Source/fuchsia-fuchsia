@@ -101,7 +101,10 @@ zx_status_t Max98373::Reset() {
 
   uint8_t buffer;
   status = ReadReg(kRegRevId, &buffer);
-  if (status == ZX_OK && buffer != 0x43) {
+  if (status != ZX_OK) {
+    return status;
+  }
+  if (buffer != 0x43) {
     zxlogf(ERROR, "Unexpected Rev Id 0x%02X", buffer);
     return ZX_ERR_INTERNAL;
   }
@@ -126,7 +129,7 @@ zx_status_t Max98373::Reset() {
 
   initialized_ = true;
   zxlogf(INFO, "audio: codec max98373 initialized");
-  return status;
+  return ZX_OK;
 }
 
 zx::result<DriverIds> Max98373::Initialize() {

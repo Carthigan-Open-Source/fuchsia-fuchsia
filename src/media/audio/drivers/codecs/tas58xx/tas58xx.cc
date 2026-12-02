@@ -284,8 +284,10 @@ zx_status_t Tas58xx::Create(zx_device_t* parent) {
     zxlogf(INFO, "No gpio-fault available");
   }
 
-  return SimpleCodecServer::CreateAndAddToDdk<Tas58xx>(parent, std::move(i2c),
-                                                       std::move(fault_gpio.value()));
+  return SimpleCodecServer::CreateAndAddToDdk<Tas58xx>(
+      parent, std::move(i2c),
+      fault_gpio.is_ok() ? std::move(fault_gpio.value())
+                         : fidl::ClientEnd<fuchsia_hardware_gpio::Gpio>{});
 }
 
 Info Tas58xx::GetInfo() {

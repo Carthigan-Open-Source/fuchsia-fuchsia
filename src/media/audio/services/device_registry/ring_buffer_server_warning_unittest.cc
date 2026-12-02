@@ -262,6 +262,67 @@ TEST_F(RingBufferServerCompositeWarningTest, SetActiveChannelsWhilePending) {
   EXPECT_EQ(RingBufferServer::count(), 1u);
 }
 
+// Test SetActiveChannels when the Device fails the request: here, because it is no longer
+// controlled.
+TEST_F(RingBufferServerCompositeWarningTest, SetActiveChannelsDeviceError) {
+  auto fake_driver = CreateFakeComposite();
+  auto element_id = FakeComposite::kMaxRingBufferElementId;
+  fake_driver->ReserveRingBufferSize(element_id, 8192);
+  fake_driver->EnableActiveChannelsSupport(element_id);
+  auto device = EnableDriverAndAddDevice(fake_driver);
+  auto format = SafeRingBufferFormatFromElementRingBufferFormatSets(
+      element_id, device->ring_buffer_format_sets());
+  auto registry = CreateTestRegistryServer();
+
+  auto token_id = WaitForAddedDeviceTokenId(registry->client());
+  ASSERT_TRUE(token_id);
+  auto [status, added_device] = adr_service()->FindDeviceByTokenId(*token_id);
+  ASSERT_EQ(status, AudioDeviceRegistry::DevicePresence::Active);
+  auto control_ = CreateTestControlServer(added_device);
+  auto [ring_buffer_client, ring_buffer_server_end] = CreateRingBufferClient();
+  bool received_callback = false;
+
+  control_->client()
+      ->CreateRingBuffer({{
+          .element_id = element_id,
+          .options = fad::RingBufferOptions{{
+              .format = format,
+              .ring_buffer_min_bytes = 2000,
+          }},
+          .ring_buffer_server = std::move(ring_buffer_server_end),
+      }})
+      .Then([&received_callback](fidl::Result<fad::Control::CreateRingBuffer>& result) {
+        EXPECT_TRUE(result.is_ok()) << result.error_value();
+        received_callback = true;
+      });
+
+  RunLoopUntilIdle();
+  ASSERT_TRUE(received_callback);
+  EXPECT_TRUE(ring_buffer_client.is_valid());
+  ASSERT_EQ(fake_driver->RingBufferActiveChannelsBitmask(element_id),
+            (1u << *format.channel_count()) - 1u);
+  ASSERT_TRUE(DropControl(added_device));
+  received_callback = false;
+
+  ring_buffer_client
+      ->SetActiveChannels({{
+          0,
+      }})
+      .Then([&received_callback](fidl::Result<fad::RingBuffer::SetActiveChannels>& result) {
+        ASSERT_TRUE(result.is_error());
+        ASSERT_TRUE(result.error_value().is_domain_error()) << result.error_value();
+        EXPECT_EQ(result.error_value().domain_error(),
+                  fad::RingBufferSetActiveChannelsError::kDeviceError)
+            << result.error_value();
+        received_callback = true;
+      });
+
+  RunLoopUntilIdle();
+  EXPECT_TRUE(received_callback);
+  EXPECT_EQ(fake_driver->RingBufferActiveChannelsBitmask(element_id),
+            (1u << *format.channel_count()) - 1u);
+}
+
 // Test Start-Start, when the second Start is called before the first Start completes.
 TEST_F(RingBufferServerCompositeWarningTest, StartWhilePending) {
   auto fake_driver = CreateFakeComposite();
@@ -390,6 +451,59 @@ TEST_F(RingBufferServerCompositeWarningTest, StartWhileStarted) {
   RunLoopUntilIdle();
   EXPECT_TRUE(received_callback);
   EXPECT_EQ(RingBufferServer::count(), 1u);
+}
+
+// Test Start when the Device fails the request: here, because it is no longer controlled.
+TEST_F(RingBufferServerCompositeWarningTest, StartDeviceError) {
+  auto fake_driver = CreateFakeComposite();
+  auto element_id = FakeComposite::kMaxRingBufferElementId;
+  fake_driver->ReserveRingBufferSize(element_id, 8192);
+  fake_driver->EnableActiveChannelsSupport(element_id);
+  auto device = EnableDriverAndAddDevice(fake_driver);
+  auto format = SafeRingBufferFormatFromElementRingBufferFormatSets(
+      element_id, device->ring_buffer_format_sets());
+  auto registry = CreateTestRegistryServer();
+
+  auto token_id = WaitForAddedDeviceTokenId(registry->client());
+  ASSERT_TRUE(token_id);
+  auto [status, added_device] = adr_service()->FindDeviceByTokenId(*token_id);
+  ASSERT_EQ(status, AudioDeviceRegistry::DevicePresence::Active);
+  auto control_ = CreateTestControlServer(added_device);
+  auto [ring_buffer_client, ring_buffer_server_end] = CreateRingBufferClient();
+  bool received_callback = false;
+
+  control_->client()
+      ->CreateRingBuffer({{
+          .element_id = element_id,
+          .options = fad::RingBufferOptions{{
+              .format = format,
+              .ring_buffer_min_bytes = 2000,
+          }},
+          .ring_buffer_server = std::move(ring_buffer_server_end),
+      }})
+      .Then([&received_callback](fidl::Result<fad::Control::CreateRingBuffer>& result) {
+        EXPECT_TRUE(result.is_ok()) << result.error_value();
+        received_callback = true;
+      });
+
+  RunLoopUntilIdle();
+  ASSERT_TRUE(received_callback);
+  EXPECT_TRUE(ring_buffer_client.is_valid());
+  ASSERT_TRUE(DropControl(added_device));
+  received_callback = false;
+
+  ring_buffer_client->Start({}).Then(
+      [&received_callback, &fake_driver, element_id](fidl::Result<fad::RingBuffer::Start>& result) {
+        ASSERT_TRUE(result.is_error());
+        ASSERT_TRUE(result.error_value().is_domain_error()) << result.error_value();
+        EXPECT_EQ(result.error_value().domain_error(), fad::RingBufferStartError::kDeviceError)
+            << result.error_value();
+        EXPECT_FALSE(fake_driver->RingBufferStarted(element_id));
+        received_callback = true;
+      });
+
+  RunLoopUntilIdle();
+  EXPECT_TRUE(received_callback);
 }
 
 // Test Stop when not yet Started.

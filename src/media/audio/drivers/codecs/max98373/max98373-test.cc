@@ -153,6 +153,21 @@ TEST_F(Max98373Test, Reset) {
   ASSERT_OK(client_.Reset());
 }
 
+// Failing to read the revision ID must fail Reset() before any defaults are written.
+TEST_F(Max98373Test, ResetRevIdReadError) {
+  mock_i2c_
+      .ExpectWriteStop({0x20, 0x00, 0x01})  // Reset.
+      .ExpectWrite({0x21, 0xff})
+      .ExpectReadStop({0x00}, ZX_ERR_IO)  // Get revision id, error will retry.
+      .ExpectWrite({0x21, 0xff})
+      .ExpectReadStop({0x00}, ZX_ERR_IO)  // Get revision id, error will retry.
+      .ExpectWrite({0x21, 0xff})
+      .ExpectReadStop({0x00}, ZX_ERR_IO);  // Get revision id.
+
+  // The codec server closes the connection when Reset() fails.
+  EXPECT_EQ(client_.Reset(), ZX_ERR_PEER_CLOSED);
+}
+
 TEST_F(Max98373Test, SetDaiFormat) {
   // Good.
   {

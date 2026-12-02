@@ -114,7 +114,7 @@ std::optional<PipelineStage::Packet> PipelineStage::ForwardPacket(
   // without heap allocation. To break that circular type, we store the forwarded packet in `this`.
   forwarded_packet_ = std::move(packet);
 
-  const auto packet_start = start_frame ? *start_frame : packet->start_frame();
+  const auto packet_start = start_frame ? *start_frame : forwarded_packet_->start_frame();
   return Packet(
       // Wrap the packet with a proxy so we can be notified when the packet is unlocked.
       {forwarded_packet_->format(), packet_start, forwarded_packet_->frame_count(),

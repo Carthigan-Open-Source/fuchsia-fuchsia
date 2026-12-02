@@ -7,6 +7,7 @@
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/ddk/metadata.h>
 #include <lib/ddk/platform-defs.h>
 #include <lib/fpromise/single_threaded_executor.h>
@@ -1569,6 +1570,37 @@ TEST(Tas58xxCustomEnvTest, BadFaultGpio) {
   client.SetCodec(std::move(*codec_client));
   mock_i2c.ExpectWrite({0x67}).ExpectReadStop({0x95});  // Check DIE ID.
   [[maybe_unused]] auto info = client.GetInfo();
+}
+
+// Create() must succeed when the parent has no gpio-fault fragment, which is optional.
+TEST(Tas58xxCustomEnvTest, CreateWithoutFaultGpio) {
+  auto fake_parent = MockDevice::FakeRootParent();
+  mock_i2c::MockI2cGtest mock_i2c;
+  async::Loop fidl_servers_loop{&kAsyncLoopConfigNoAttachToCurrentThread};
+  fidl_servers_loop.StartThread("fidl-servers");
+
+  mock_i2c.ExpectWrite({0x67}).ExpectReadStop({0x95});  // Check DIE ID.
+
+  // Provide only the i2c fragment.
+  async_patterns::TestDispatcherBound<component::OutgoingDirectory> outgoing{
+      fidl_servers_loop.dispatcher(), std::in_place, async_patterns::PassDispatcher};
+  fuchsia_hardware_i2c::Service::InstanceHandler i2c_handler(
+      {.device = mock_i2c.bind_handler(fidl_servers_loop.dispatcher())});
+  ASSERT_OK(outgoing
+                .SyncCall([handler = std::move(i2c_handler)](
+                              component::OutgoingDirectory* outgoing) mutable {
+                  return outgoing->AddService<fuchsia_hardware_i2c::Service>(std::move(handler));
+                })
+                .status_value());
+  auto [directory_client, directory_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+  ASSERT_OK(outgoing.SyncCall(&component::OutgoingDirectory::Serve, std::move(directory_server))
+                .status_value());
+  fake_parent->AddFidlService(fuchsia_hardware_i2c::Service::Name, std::move(directory_client),
+                              "i2c");
+
+  ASSERT_OK(Tas58xx::Create(fake_parent.get()));
+  EXPECT_TRUE(fake_parent->GetLatestChild());
+  mock_i2c.VerifyAndClear();
 }
 
 TEST(Tas58xxCustomEnvTest, Bridged) {

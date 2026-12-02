@@ -179,6 +179,7 @@ void RingBufferServer::SetActiveChannels(SetActiveChannelsRequest& request,
                         fidl::ToUnderlying(fad::RingBufferSetActiveChannelsError::kDeviceError),
                         "bitmask", bitmask);
           completer->Reply(fit::error(fad::RingBufferSetActiveChannelsError::kDeviceError));
+          return;
         }
 
         TRACE_INSTANT("power-audio", "ADR::RingBufferServer::SetActiveChannels response",
@@ -188,9 +189,14 @@ void RingBufferServer::SetActiveChannels(SetActiveChannelsRequest& request,
         }}));
       });
 
-  // Should be prevented by the `supports_set_active_channels` check above, but if Device returns
-  // false, it's because the element returned NOT_SUPPORTED from a previous SetActiveChannels.
   if (!succeeded) {
+    // If Device could not make the call at all, it has already invoked the callback, which
+    // replied.
+    if (!active_channels_completer_.has_value()) {
+      return;
+    }
+    // Otherwise, the element returned NOT_SUPPORTED from a previous SetActiveChannels. The
+    // `supports_set_active_channels` check above should prevent this.
     ADR_LOG_METHOD(kLogRingBufferServerMethods) << "device does not support SetActiveChannels";
     auto completer = std::move(active_channels_completer_);
     active_channels_completer_.reset();
@@ -242,6 +248,7 @@ void RingBufferServer::Start(StartRequest& request, StartCompleter::Sync& comple
     if (result.is_error()) {
       ADR_WARN_OBJECT() << "Start callback: device has an error";
       completer->Reply(fit::error(fad::RingBufferStartError::kDeviceError));
+      return;
     }
 
     started_ = true;
