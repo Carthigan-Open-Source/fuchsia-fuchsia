@@ -122,7 +122,7 @@ if (is_host) {
              ] + libc_headers.idk_generate_inputs
     deps = [
       "//build/rbe:rbe_settings",
-      "//build/scripts:properties_lib",
+      "//build/scripts:properties",
     ]
   }
 

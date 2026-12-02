@@ -11,6 +11,19 @@ exports_files(
     visibility = ["//tools/devshell/fx_cli:__pkg__"],
 )
 
+filegroup(
+    name = "devshell_test_files",
+    srcs = [
+        "fuchsia-vendored-python3.14",
+        "fx",
+        "fx-env.sh",
+        "fx-help.awk",
+        "fx-reentry",
+        "hermetic-env",
+    ],
+    visibility = ["//tools/devshell:__pkg__"],
+)
+
 exports_files(
     [
         "third_party/d3_v3/LICENSE",

@@ -22,3 +22,132 @@ host_py_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":textpb"],
 )
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "tablefmt",
+    srcs = ["tablefmt.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "build_summary",
+    srcs = ["build_summary.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+    deps = [
+        ":tablefmt",
+        ":textpb",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "casfs",
+    srcs = ["casfs.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/bazel/scripts:__pkg__",
+        "//build/scripts:__pkg__",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "fuchsia",
+    srcs = ["fuchsia.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "rbe_profile",
+    srcs = ["rbe_profile.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/bazel/scripts:__pkg__",
+        "//build/scripts:__pkg__",
+    ],
+    deps = [
+        "//build/python/modules/serialization",
+        "//build/scripts:service_profile",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "rbe_settings",
+    srcs = ["rbe_settings.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build:__pkg__",
+        "//build/bazel/scripts:__pkg__",
+        "//build/scripts:__pkg__",
+    ],
+    deps = ["//build/python/modules/serialization"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "rbe_diagnose",
+    srcs = ["rbe_diagnose.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/auth:auth_env"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "reclient_e2e",
+    srcs = ["reclient_e2e.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":casfs",
+        ":rbe_profile",
+        "//build/auth:auth_env",
+        "//build/scripts:python_subprocess",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "bazel_rbe_e2e",
+    srcs = ["bazel_rbe_e2e.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":rbe_profile",
+        "//build/auth:auth_env",
+        "//build/scripts:python_subprocess",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "rbe_cli",
+    srcs = ["rbe_cli.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/devshell:__pkg__"],
+    deps = [
+        ":bazel_rbe_e2e",
+        ":fuchsia",
+        ":rbe_diagnose",
+        ":rbe_profile",
+        ":rbe_settings",
+        ":reclient_e2e",
+        "//build/auth:auth_env",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "reproxy_wrap",
+    srcs = ["reproxy_wrap.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+    deps = [
+        ":build_summary",
+        "//build/auth:auth_env",
+        "//build/scripts:python_subprocess",
+        "//build/scripts:signal_utils",
+    ],
+)

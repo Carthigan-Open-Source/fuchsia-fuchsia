@@ -59,10 +59,6 @@ bazel_test_suite("bazel_tests") {
 }
 
 if (is_host) {
-  python_library("fuchsia") {
-    sources = [ "fuchsia.py" ]
-  }
-
   python_build_time_tests("fuchsia_test") {
     tests = [ "fuchsia_test.py" ]
     deps = [ ":fuchsia" ]
@@ -112,10 +108,6 @@ if (is_host) {
     deps = [ ":linker" ]
   }
 
-  python_library("tablefmt") {
-    sources = [ "tablefmt.py" ]
-  }
-
   python_build_time_tests("tablefmt_test") {
     tests = [ "tablefmt_test.py" ]
     deps = [ ":tablefmt" ]
@@ -126,24 +118,9 @@ if (is_host) {
     deps = [ ":textpb" ]
   }
 
-  python_library("rbe_diagnose") {
-    sources = [ "rbe_diagnose.py" ]
-    library_deps = [ "//build/auth:auth_env" ]
-  }
-
   python_build_time_tests("rbe_diagnose_test") {
     tests = [ "rbe_diagnose_test.py" ]
     deps = [ ":rbe_diagnose" ]
-  }
-
-  python_library("reclient_e2e") {
-    sources = [ "reclient_e2e.py" ]
-    library_deps = [
-      ":casfs",
-      ":rbe_profile",
-      "//build/auth:auth_env",
-      "//build/scripts:python_subprocess_lib",
-    ]
   }
 
   python_build_time_tests("reclient_e2e_test") {
@@ -151,31 +128,9 @@ if (is_host) {
     deps = [ ":reclient_e2e" ]
   }
 
-  python_library("bazel_rbe_e2e") {
-    sources = [ "bazel_rbe_e2e.py" ]
-    library_deps = [
-      ":rbe_profile",
-      "//build/auth:auth_env",
-      "//build/scripts:python_subprocess_lib",
-    ]
-  }
-
   python_build_time_tests("bazel_rbe_e2e_test") {
     tests = [ "bazel_rbe_e2e_test.py" ]
     deps = [ ":bazel_rbe_e2e" ]
-  }
-
-  python_library("rbe_cli") {
-    sources = [ "rbe_cli.py" ]
-    library_deps = [
-      ":bazel_rbe_e2e",
-      ":fuchsia",
-      ":rbe_diagnose",
-      ":rbe_profile",
-      ":rbe_settings",
-      ":reclient_e2e",
-      "//build/auth:auth_env",
-    ]
   }
 
   python_build_time_tests("rbe_cli_test") {
@@ -196,10 +151,6 @@ if (is_host) {
     deps = [ ":cas" ]
   }
 
-  python_library("casfs") {
-    sources = [ "casfs.py" ]
-  }
-
   python_build_time_tests("casfs_test") {
     tests = [ "casfs_test.py" ]
     deps = [ ":casfs" ]
@@ -217,14 +168,6 @@ if (is_host) {
   python_build_time_tests("bbtool_test") {
     tests = [ "bbtool_test.py" ]
     deps = [ ":bbtool" ]
-  }
-
-  python_library("build_summary") {
-    sources = [ "build_summary.py" ]
-    library_deps = [
-      ":tablefmt",
-      ":textpb",
-    ]
   }
 
   python_build_time_tests("build_summary_test") {
@@ -259,14 +202,6 @@ if (is_host) {
     deps = [ ":remotetool" ]
   }
 
-  python_library("rbe_profile") {
-    sources = [ "rbe_profile.py" ]
-    library_deps = [
-      "//build/python/modules/serialization",
-      "//build/scripts:service_profile_lib",
-    ]
-  }
-
   python_build_time_tests("rbe_profile_test") {
     tests = [ "rbe_profile_test.py" ]
     deps = [ ":rbe_profile" ]
@@ -285,7 +220,7 @@ if (is_host) {
       ":remotetool",
       ":reproxy_wrap",
       ":textpb",
-      "//build/scripts:lock_utils_lib",
+      "//build/scripts:lock_utils",
     ]
   }
 
@@ -406,11 +341,6 @@ if (is_host) {
     deps = [ ":relativize_args" ]
   }
 
-  python_library("rbe_settings") {
-    sources = [ "rbe_settings.py" ]
-    library_deps = [ "//build/python/modules/serialization" ]
-  }
-
   python_build_time_tests("rbe_settings_test") {
     tests = [ "rbe_settings_test.py" ]
     deps = [ ":rbe_settings" ]
@@ -503,16 +433,6 @@ if (is_host) {
     ]
   }
 
-  python_library("reproxy_wrap") {
-    sources = [ "reproxy_wrap.py" ]
-    library_deps = [
-      ":build_summary",
-      "//build/auth:auth_env",
-      "//build/scripts:python_subprocess_lib",
-      "//build/scripts:signal_utils_lib",
-    ]
-  }
-
   python_build_time_tests("reproxy_wrap_test") {
     tests = [ "reproxy_wrap_test.py" ]
     deps = [ ":reproxy_wrap" ]
@@ -550,6 +470,136 @@ if (is_host) {
     visibility = [
       ":*",
       "//build/auth:*",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("tablefmt") {
+    sources = [ "tablefmt.py" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("build_summary") {
+    sources = [ "build_summary.py" ]
+    visibility = [
+      ":*",
+      "//build/scripts:*",
+    ]
+    deps = [
+      ":tablefmt",
+      ":textpb",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("casfs") {
+    sources = [ "casfs.py" ]
+    visibility = [
+      ":*",
+      "//build/bazel/scripts:*",
+      "//build/scripts:*",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("fuchsia") {
+    sources = [ "fuchsia.py" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("rbe_profile") {
+    sources = [ "rbe_profile.py" ]
+    visibility = [
+      ":*",
+      "//build/bazel/scripts:*",
+      "//build/scripts:*",
+    ]
+    deps = [
+      "//build/python/modules/serialization",
+      "//build/scripts:service_profile",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("rbe_settings") {
+    sources = [ "rbe_settings.py" ]
+    visibility = [
+      ":*",
+      "//build:*",
+      "//build/bazel/scripts:*",
+      "//build/scripts:*",
+    ]
+    deps = [ "//build/python/modules/serialization" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("rbe_diagnose") {
+    sources = [ "rbe_diagnose.py" ]
+    deps = [ "//build/auth:auth_env" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("reclient_e2e") {
+    sources = [ "reclient_e2e.py" ]
+    deps = [
+      ":casfs",
+      ":rbe_profile",
+      "//build/auth:auth_env",
+      "//build/scripts:python_subprocess",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("bazel_rbe_e2e") {
+    sources = [ "bazel_rbe_e2e.py" ]
+    deps = [
+      ":rbe_profile",
+      "//build/auth:auth_env",
+      "//build/scripts:python_subprocess",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("rbe_cli") {
+    sources = [ "rbe_cli.py" ]
+    visibility = [
+      ":*",
+      "//tools/devshell:*",
+    ]
+    deps = [
+      ":bazel_rbe_e2e",
+      ":fuchsia",
+      ":rbe_diagnose",
+      ":rbe_profile",
+      ":rbe_settings",
+      ":reclient_e2e",
+      "//build/auth:auth_env",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("reproxy_wrap") {
+    sources = [ "reproxy_wrap.py" ]
+    visibility = [
+      ":*",
+      "//build/scripts:*",
+    ]
+    deps = [
+      ":build_summary",
+      "//build/auth:auth_env",
+      "//build/scripts:python_subprocess",
+      "//build/scripts:signal_utils",
     ]
     enable_mypy = true
   }

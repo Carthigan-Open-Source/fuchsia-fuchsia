@@ -1,0 +1,81 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+
+package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "setting",
+    srcs = ["setting.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/scripts:__pkg__",
+        "//tools/devshell:__pkg__",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "client",
+    srcs = ["client.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "worker",
+    srcs = ["worker.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":client"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "stats",
+    srcs = ["stats.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "forker",
+    srcs = ["forker.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":client",
+        ":stats",
+        ":worker",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "server",
+    srcs = ["server.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":forker",
+        ":stats",
+        ":worker",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "forkserver_wrap",
+    srcs = ["forkserver_wrap.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+    deps = [
+        ":client",
+        ":server",
+        "//build/scripts:signal_utils",
+    ],
+)

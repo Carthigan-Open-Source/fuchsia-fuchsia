@@ -50,7 +50,7 @@ if (is_host) {
     sources = [ "fint_build.py" ]
     library_deps = [
       "//build/scripts:build_timeout",
-      "//build/scripts:signal_utils_lib",
+      "//build/scripts:signal_utils",
     ]
     deps = [ "proto" ]
   }

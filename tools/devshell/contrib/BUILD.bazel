@@ -16,6 +16,18 @@ test_suite(
     visibility = ["//tools:__pkg__"],
 )
 
+filegroup(
+    name = "devshell_test_files",
+    srcs = [
+        "add-host-test",
+        "add-test",
+        "ffx",
+        "lib/count-ninja-actions.py",
+        "setup-go",
+    ],
+    visibility = ["//tools/devshell:__pkg__"],
+)
+
 host_py_test(
     name = "list_packages_test",
     srcs = [

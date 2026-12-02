@@ -14,13 +14,63 @@ test_suite(
     visibility = ["//build:__pkg__"],
 )
 
+# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "rsclient",
     srcs = ["rsclient.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
+        "//build/bazel/scripts:__pkg__",
         "//build/scripts:__pkg__",
         "//build/tui:__pkg__",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "related_invocations",
+    srcs = ["related_invocations.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/scripts:__pkg__"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "rs_profile",
+    srcs = ["rs_profile.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/bazel/scripts:__pkg__",
+        "//build/scripts:__pkg__",
+    ],
+    deps = [
+        "//build/python/modules/serialization",
+        "//build/scripts:service_profile",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "rsninja",
+    srcs = ["rsninja.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":related_invocations",
+        ":rs_profile",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "rsproxy_wrap",
+    srcs = ["rsproxy_wrap.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+    deps = [
+        ":related_invocations",
+        ":rs_profile",
+        ":rsclient",
+        "//build/auth:auth_env",
     ],
 )
 

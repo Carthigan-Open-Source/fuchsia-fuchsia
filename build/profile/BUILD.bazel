@@ -33,7 +33,20 @@ py_library(
     name = "hardware_profiler",
     srcs = ["hardware_profiler.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
     deps = [":procfs"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "profile_wrap",
+    srcs = ["profile_wrap.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+    deps = [
+        ":system_profiler",
+        "//build/scripts:signal_utils",
+    ],
 )
 
 # The tests below import the module under test from their own directory,

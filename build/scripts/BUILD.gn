@@ -2,102 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/python_library.gni")
 import("//build/testing/python_build_time_tests.gni")
 
 if (is_host) {
-  python_library("main_build_lib") {
-    sources = [ "main_build.py" ]
-    library_deps = [
-      ":build_timeout",
-      ":lock_utils_lib",
-      ":properties_lib",
-      ":pstree_lib",
-      ":python_subprocess_lib",
-      ":signal_utils_lib",
-      ":top_build_wrap_lib",
-      "//build/auth:auth_env",
-      "//build/bazel/scripts:bazel_invocation",
-      "//build/profile:procfs",
-      "//build/rbe:build_summary",
-      "//build/rbe:casfs",
-      "//build/rbe:rbe_profile",
-      "//build/rbe:rbe_settings",
-      "//build/resultstore:rs_profile",
-      "//build/scripts/python_forkserver:setting",
-    ]
-  }
-
-  python_library("lock_utils_lib") {
-    sources = [ "lock_utils.py" ]
-    library_deps = [ "//build/profile:procfs" ]
-  }
-
-  python_library("python_subprocess_lib") {
-    sources = [ "python_subprocess.py" ]
-  }
-
-  python_library("managed_process_lib") {
-    sources = [ "managed_process.py" ]
-  }
-
-  python_library("properties_lib") {
-    sources = [ "properties.py" ]
-  }
-
-  python_library("signal_utils_lib") {
-    sources = [ "signal_utils.py" ]
-    library_deps = [ ":managed_process_lib" ]
-  }
-
-  python_library("pstree_lib") {
-    sources = [ "pstree.py" ]
-    library_deps = [ "//build/profile:procfs" ]
-  }
-
-  python_library("graceful_timeout_lib") {
-    sources = [ "graceful_timeout.py" ]
-    library_deps = [
-      ":managed_process_lib",
-      ":signal_utils_lib",
-      "//build/python/modules/serialization",
-    ]
-  }
-
-  python_library("build_timeout") {
-    sources = [ "build_timeout.py" ]
-    library_deps = [
-      ":graceful_timeout_lib",
-      ":managed_process_lib",
-      ":pstree_lib",
-      "//build/python/modules/serialization",
-    ]
-  }
-
-  python_library("top_build_wrap_lib") {
-    sources = [ "top_build_wrap.py" ]
-    library_deps = [
-      ":python_subprocess_lib",
-      "//build/profile:profile_wrap",
-      "//build/rbe:reproxy_wrap",
-      "//build/resultstore:rsproxy_wrap",
-      "//build/scripts/python_forkserver:forkserver_wrap",
-      "//build/tui:build_tui_wrap",
-    ]
-  }
-
-  python_library("ninjatrace2json_lib") {
-    sources = [ "ninjatrace2json.py" ]
-  }
-
-  python_library("service_profile_lib") {
-    sources = [ "service_profile.py" ]
-  }
-
   python_build_time_tests("lock_utils_test") {
     tests = [ "lock_utils_test.py" ]
     deps = [
-      ":lock_utils_lib",
+      ":lock_utils",
       "//build/profile:procfs_test_utils",
     ]
   }
@@ -105,7 +16,7 @@ if (is_host) {
   python_build_time_tests("main_build_test") {
     tests = [ "main_build_test.py" ]
     deps = [
-      ":main_build_lib",
+      ":main_build",
       "//build/auth:auth_env",
       "//build/auth:gcloud",
     ]
@@ -113,29 +24,29 @@ if (is_host) {
 
   python_build_time_tests("managed_process_test") {
     tests = [ "managed_process_test.py" ]
-    deps = [ ":managed_process_lib" ]
+    deps = [ ":managed_process" ]
   }
 
   python_build_time_tests("properties_test") {
     tests = [ "properties_test.py" ]
-    deps = [ ":properties_lib" ]
+    deps = [ ":properties" ]
   }
 
   python_build_time_tests("python_subprocess_test") {
     tests = [ "python_subprocess_test.py" ]
-    deps = [ ":python_subprocess_lib" ]
+    deps = [ ":python_subprocess" ]
   }
 
   python_build_time_tests("service_profile_test") {
     tests = [ "service_profile_test.py" ]
-    deps = [ ":service_profile_lib" ]
+    deps = [ ":service_profile" ]
   }
 
   python_build_time_tests("signal_utils_test") {
     tests = [ "signal_utils_test.py" ]
     deps = [
-      ":managed_process_lib",
-      ":signal_utils_lib",
+      ":managed_process",
+      ":signal_utils",
     ]
   }
 
@@ -143,9 +54,9 @@ if (is_host) {
     tests = [ "build_timeout_test.py" ]
     deps = [
       ":build_timeout",
-      ":graceful_timeout_lib",
-      ":managed_process_lib",
-      ":pstree_lib",
+      ":graceful_timeout",
+      ":managed_process",
+      ":pstree",
       "//build/python/modules/serialization",
     ]
   }
@@ -153,7 +64,7 @@ if (is_host) {
   python_build_time_tests("pstree_test") {
     tests = [ "pstree_test.py" ]
     deps = [
-      ":pstree_lib",
+      ":pstree",
       "//build/profile:procfs",
     ]
   }
@@ -161,9 +72,9 @@ if (is_host) {
   python_build_time_tests("graceful_timeout_test") {
     tests = [ "graceful_timeout_test.py" ]
     deps = [
-      ":graceful_timeout_lib",
-      ":managed_process_lib",
-      ":signal_utils_lib",
+      ":graceful_timeout",
+      ":managed_process",
+      ":signal_utils",
       "//build/python/modules/serialization",
     ]
   }
@@ -171,14 +82,14 @@ if (is_host) {
   python_build_time_tests("top_build_wrap_test") {
     tests = [ "top_build_wrap_test.py" ]
     deps = [
-      ":top_build_wrap_lib",
+      ":top_build_wrap",
       "//build/resultstore:rsclient",
     ]
   }
 
   python_build_time_tests("ninjatrace2json_test") {
     tests = [ "ninjatrace2json_test.py" ]
-    deps = [ ":ninjatrace2json_lib" ]
+    deps = [ ":ninjatrace2json" ]
   }
 }
 
@@ -199,4 +110,176 @@ group("tests") {
     ":top_build_wrap_test($host_toolchain)",
     "python_forkserver:tests",
   ]
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+if (is_host) {
+  python_library("lock_utils") {
+    sources = [ "lock_utils.py" ]
+    visibility = [
+      ":*",
+      "//build/rbe:*",
+      "//tools/devshell/*",
+    ]
+    deps = [ "//build/profile:procfs" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("python_subprocess") {
+    sources = [ "python_subprocess.py" ]
+    visibility = [
+      ":*",
+      "//build/rbe:*",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("managed_process") {
+    sources = [ "managed_process.py" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("properties") {
+    sources = [ "properties.py" ]
+    visibility = [
+      ":*",
+      "//build:*",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("service_profile") {
+    sources = [ "service_profile.py" ]
+    visibility = [
+      ":*",
+      "//build/rbe:*",
+      "//build/resultstore:*",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("signal_utils") {
+    sources = [ "signal_utils.py" ]
+    visibility = [
+      ":*",
+      "//build/profile:*",
+      "//build/rbe:*",
+      "//build/scripts/python_forkserver:*",
+      "//tools/integration/fint:*",
+    ]
+    deps = [ ":managed_process" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("pstree") {
+    sources = [ "pstree.py" ]
+    deps = [ "//build/profile:procfs" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("graceful_timeout") {
+    sources = [ "graceful_timeout.py" ]
+    deps = [
+      ":managed_process",
+      ":signal_utils",
+      "//build/python/modules/serialization",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("build_timeout") {
+    sources = [ "build_timeout.py" ]
+    visibility = [
+      ":*",
+      "//tools/integration/fint:*",
+    ]
+    deps = [
+      ":graceful_timeout",
+      ":managed_process",
+      ":pstree",
+      "//build/python/modules/serialization",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("top_build_wrap") {
+    sources = [ "top_build_wrap.py" ]
+    deps = [
+      ":python_subprocess",
+      "//build/profile:hardware_profiler",
+      "//build/profile:profile_wrap",
+      "//build/rbe:reproxy_wrap",
+      "//build/resultstore:rsproxy_wrap",
+      "//build/scripts/python_forkserver:forkserver_wrap",
+      "//build/tui:build_tui_wrap",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("ninjatrace2json") {
+    sources = [ "ninjatrace2json.py" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("main_build") {
+    sources = [ "main_build.py" ]
+    visibility = [
+      ":*",
+      "//tools/devshell:*",
+    ]
+    deps = [
+      ":build_timeout",
+      ":lock_utils",
+      ":properties",
+      ":pstree",
+      ":python_subprocess",
+      ":signal_utils",
+      ":top_build_wrap",
+      "//build/auth:auth_env",
+      "//build/bazel/scripts:bazel_invocation",
+      "//build/profile:procfs",
+      "//build/rbe:build_summary",
+      "//build/rbe:casfs",
+      "//build/rbe:rbe_profile",
+      "//build/rbe:rbe_settings",
+      "//build/resultstore:rs_profile",
+      "//build/scripts/python_forkserver:setting",
+    ]
+    enable_mypy = true
+  }
 }

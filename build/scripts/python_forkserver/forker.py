@@ -345,6 +345,8 @@ def run(
     try:
         code = _Forker(listener, warm, import_cwd, stats_path).serve()
     except BaseException:
-        traceback.print_exc()
-    finally:
-        os._exit(code)
+        try:
+            traceback.print_exc()
+        except BaseException:
+            pass
+    os._exit(code)

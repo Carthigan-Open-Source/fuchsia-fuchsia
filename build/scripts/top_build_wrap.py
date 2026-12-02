@@ -606,6 +606,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def parse_args(argv: Sequence[str]) -> tuple[Config | None, list[str]]:
     """Parses CLI arguments into (Config, command), or (None, []) if help was requested."""
     args_list = list(argv)
+    wrapped_command: list[str]
     if "--" in args_list:
         sep_idx = args_list.index("--")
         opt_args = args_list[:sep_idx]

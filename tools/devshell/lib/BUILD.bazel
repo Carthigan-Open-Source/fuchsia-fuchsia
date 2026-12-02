@@ -19,3 +19,33 @@ exports_files(
         "//tools/lib/agents:__pkg__",
     ],
 )
+
+filegroup(
+    name = "devshell_test_files",
+    srcs = [
+        "agent_session_ids.txt",
+        "agents.txt",
+        "bazel_utils.sh",
+        "build_api_client.sh",
+        "disktools.sh",
+        "fvm.sh",
+        "fx-cmd-locator.sh",
+        "fx-flash.sh",
+        "fx-mkzedboot.sh",
+        "fx-optional-features.sh",
+        "fx-remote.sh",
+        "generate-ssh-config.sh",
+        "get_fuchsia_subdir_git_revision.sh",
+        "host_symbolizer.sh",
+        "is_invoked_by_agent.sh",
+        "metrics.sh",
+        "platform.sh",
+        "scm.py",
+        "shac_runner.py",
+        "style.sh",
+        "updates.sh",
+        "vars.sh",
+        "verify-default-keys.sh",
+    ],
+    visibility = ["//tools/devshell:__pkg__"],
+)

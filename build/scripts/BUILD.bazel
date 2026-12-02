@@ -14,15 +14,147 @@ test_suite(
     visibility = ["//build:__pkg__"],
 )
 
+# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "lock_utils",
     srcs = ["lock_utils.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//build/rbe:__pkg__",
-        "//tools/devshell/fx_cli:__pkg__",
+        "//tools/devshell:__subpackages__",
     ],
     deps = ["//build/profile:procfs"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "python_subprocess",
+    srcs = ["python_subprocess.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/rbe:__pkg__"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "managed_process",
+    srcs = ["managed_process.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "properties",
+    srcs = ["properties.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build:__pkg__"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "service_profile",
+    srcs = ["service_profile.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/rbe:__pkg__",
+        "//build/resultstore:__pkg__",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "signal_utils",
+    srcs = ["signal_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/profile:__pkg__",
+        "//build/rbe:__pkg__",
+        "//build/scripts/python_forkserver:__pkg__",
+        "//tools/integration/fint:__pkg__",
+    ],
+    deps = [":managed_process"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "pstree",
+    srcs = ["pstree.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/profile:procfs"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "graceful_timeout",
+    srcs = ["graceful_timeout.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":managed_process",
+        ":signal_utils",
+        "//build/python/modules/serialization",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "build_timeout",
+    srcs = ["build_timeout.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/integration/fint:__pkg__"],
+    deps = [
+        ":graceful_timeout",
+        ":managed_process",
+        ":pstree",
+        "//build/python/modules/serialization",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "top_build_wrap",
+    srcs = ["top_build_wrap.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":python_subprocess",
+        "//build/profile:hardware_profiler",
+        "//build/profile:profile_wrap",
+        "//build/rbe:reproxy_wrap",
+        "//build/resultstore:rsproxy_wrap",
+        "//build/scripts/python_forkserver:forkserver_wrap",
+        "//build/tui:build_tui_wrap",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "ninjatrace2json",
+    srcs = ["ninjatrace2json.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "main_build",
+    srcs = ["main_build.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/devshell:__pkg__"],
+    deps = [
+        ":build_timeout",
+        ":lock_utils",
+        ":properties",
+        ":pstree",
+        ":python_subprocess",
+        ":signal_utils",
+        ":top_build_wrap",
+        "//build/auth:auth_env",
+        "//build/bazel/scripts:bazel_invocation",
+        "//build/profile:procfs",
+        "//build/rbe:build_summary",
+        "//build/rbe:casfs",
+        "//build/rbe:rbe_profile",
+        "//build/rbe:rbe_settings",
+        "//build/resultstore:rs_profile",
+        "//build/scripts/python_forkserver:setting",
+    ],
 )
 
 host_py_test(

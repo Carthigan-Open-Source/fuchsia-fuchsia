@@ -133,7 +133,9 @@ def warm_up(cwd: bytes) -> WarmState:
         rel = os.path.relpath(_RBE_DIR / f"{name}.py", os.fsdecode(cwd))
         wrapper_scripts[rel] = name
     sys.argv = server_argv
+    # pyrefly: ignore[unsupported-operation]
     warnings.filters[:] = filters  # type: ignore[index]
+    # pyrefly: ignore[missing-attribute]
     warnings._filters_mutated()  # type: ignore[attr-defined]
 
     local_mods: set[str] = set()
@@ -325,6 +327,7 @@ def run_script(warm: WarmState) -> int:
             # private, but the public runpy.run_path() differs: it runs the
             # archive in a temporary __main__ module and changes sys.argv[0],
             # then restores both.
+            # pyrefly: ignore[missing-attribute]
             runpy._run_module_as_main("__main__", False)  # type: ignore[attr-defined]
         else:
             # Compile directly from source like `python3 -S SCRIPT` so
@@ -388,9 +391,11 @@ def new_main_module(script: str) -> types.ModuleType:
       script: Absolute path of the script, as from script_path().
     """
     main = types.ModuleType("__main__")
+    # pyrefly: ignore[missing-attribute]
     main.__builtins__ = sys.modules["builtins"]  # type: ignore[attr-defined]
     if not script.endswith(".pyz"):
         main.__file__ = script
+        # pyrefly: ignore[missing-attribute]
         main.__cached__ = None  # type: ignore[attr-defined]
         main.__loader__ = SourceFileLoader("__main__", script)
     sys.modules["__main__"] = main
@@ -426,7 +431,7 @@ def forget_shadowed_modules(
         else:
             stale = set(warm.local_modules) | set(warm.root_modules)
             try:
-                entries = os.listdir(path0)
+                entries: list[str] = os.listdir(path0)
             except OSError:
                 entries = []
             for entry in entries:

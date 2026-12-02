@@ -59,14 +59,6 @@ if (is_host) {
     ]
   }
 
-  python_library("profile_wrap") {
-    sources = [ "profile_wrap.py" ]
-    library_deps = [
-      ":system_profiler",
-      "//build/scripts:signal_utils_lib",
-    ]
-  }
-
   python_build_time_tests("profile_wrap_test") {
     tests = [ "profile_wrap_test.py" ]
     deps = [ ":profile_wrap" ]
@@ -128,7 +120,25 @@ if (is_host) {
 if (is_host) {
   python_library("hardware_profiler") {
     sources = [ "hardware_profiler.py" ]
+    visibility = [
+      ":*",
+      "//build/scripts:*",
+    ]
     deps = [ ":procfs" ]
     enable_mypy = false
+  }
+}
+if (is_host) {
+  python_library("profile_wrap") {
+    sources = [ "profile_wrap.py" ]
+    visibility = [
+      ":*",
+      "//build/scripts:*",
+    ]
+    deps = [
+      ":system_profiler",
+      "//build/scripts:signal_utils",
+    ]
+    enable_mypy = true
   }
 }
