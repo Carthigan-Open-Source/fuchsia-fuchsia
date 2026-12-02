@@ -111,6 +111,7 @@ rustc_library("core") {
     "ptrace/event.rs",
     "ptrace/hooks.rs",
     "ptrace/mod.rs",
+    "ptrace/operations.rs",
     "ptrace/ptrace.rs",
     "ptrace/stop_state.rs",
     "security/audit.rs",

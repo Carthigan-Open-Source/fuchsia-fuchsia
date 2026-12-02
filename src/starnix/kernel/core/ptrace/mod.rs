@@ -4,10 +4,12 @@
 
 mod event;
 mod hooks;
+mod operations;
 mod ptrace;
 mod stop_state;
 
 pub use event::*;
 pub use hooks::*;
+pub use operations::*;
 pub use ptrace::*;
 pub use stop_state::*;
