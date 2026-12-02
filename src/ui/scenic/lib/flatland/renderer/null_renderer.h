@@ -22,6 +22,10 @@ using allocation::BufferCollectionUsage;
 
 // A renderer implementation used for validation. It does everything a standard
 // renderer implementation does except for actually rendering.
+//
+// The `BufferCollectionImporter` overrides accept only `kRenderTarget` and `kReadback`;
+// `kClientImage` aborts via `FX_CHECK` and is imported through `CreateGpuCollection()` /
+// `CreateGpuImage()` via `ImageImporterImpl` (image_import/DESIGN.md#renderer-contract).
 class NullRenderer final : public Renderer {
  public:
   ~NullRenderer() override = default;
@@ -75,16 +79,12 @@ class NullRenderer final : public Renderer {
   std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo>&
   GetBufferCollectionInfosFor(BufferCollectionUsage usage) FXL_EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
-  // This mutex protects access to class members that are accessed on main thread and the Flatland
-  // threads.
+  // Retained only until the single-threaded renderer cleanup (https://fxbug.dev/42120738);
+  // all render-target and readback accesses run on the main thread.
   mutable std::mutex lock_;
-  std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo> client_image_map_
-      FXL_GUARDED_BY(lock_);
   std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo> render_target_map_
       FXL_GUARDED_BY(lock_);
   std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo> readback_map_
-      FXL_GUARDED_BY(lock_);
-  std::unordered_map<allocation::GlobalImageId, fuchsia_sysmem2::ImageFormatConstraints> image_map_
       FXL_GUARDED_BY(lock_);
 };
 

@@ -22,6 +22,7 @@
 #include "src/ui/scenic/lib/flatland/flatland_config.h"
 #include "src/ui/scenic/lib/flatland/flatland_display.h"
 #include "src/ui/scenic/lib/flatland/flatland_presenter.h"
+#include "src/ui/scenic/lib/flatland/image_import/image_importer.h"
 #include "src/ui/scenic/lib/flatland/link_system.h"
 #include "src/ui/scenic/lib/flatland/uber_struct_system.h"
 #include "src/ui/scenic/lib/scheduling/frame_scheduler.h"
@@ -32,13 +33,13 @@ namespace flatland {
 
 class FlatlandManager {
  public:
+  // `image_importer` must be non-null (`FX_CHECK`ed).
   FlatlandManager(async_dispatcher_t* dispatcher,
                   const std::shared_ptr<FlatlandPresenter>& flatland_presenter,
                   const std::shared_ptr<UberStructSystem>& uber_struct_system,
                   const std::shared_ptr<LinkSystem>& link_system,
                   std::shared_ptr<display::Display> display,
-                  std::vector<std::shared_ptr<allocation::BufferCollectionImporter>>
-                      buffer_collection_importers,
+                  std::shared_ptr<ImageImporter> image_importer,
                   std::function<void(fidl::ServerEnd<fuchsia_ui_views::Focuser>, zx_koid_t)>
                       register_view_focuser,
                   std::function<void(fidl::ServerEnd<fuchsia_ui_views::ViewRefFocused>, zx_koid_t)>
@@ -153,14 +154,12 @@ class FlatlandManager {
       std::shared_ptr<FlatlandPresenter> flatland_presenter,
       std::shared_ptr<LinkSystem> link_system,
       std::shared_ptr<UberStructSystem::UberStructQueue> uber_struct_queue,
-      const std::vector<std::shared_ptr<allocation::BufferCollectionImporter>>&
-          buffer_collection_importers,
-      const FlatlandConfig& config) const;
+      std::shared_ptr<ImageImporter> image_importer, const FlatlandConfig& config) const;
 
   std::shared_ptr<FlatlandPresenter> flatland_presenter_;
   std::shared_ptr<UberStructSystem> uber_struct_system_;
   std::shared_ptr<LinkSystem> link_system_;
-  std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> buffer_collection_importers_;
+  std::shared_ptr<ImageImporter> image_importer_;
   std::unordered_map<scheduling::SessionId, /*additional_present_credits*/ uint32_t>
       flatland_instances_updated_;
 

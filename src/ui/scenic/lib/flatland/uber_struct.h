@@ -10,8 +10,8 @@
 #include <string>
 #include <unordered_map>
 
-#include "src/ui/scenic/lib/allocation/image_metadata.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
+#include "src/ui/scenic/lib/flatland/image_import/imported_image.h"
 #include "src/ui/scenic/lib/flatland/transform_graph.h"
 #include "src/ui/scenic/lib/flatland/transform_handle.h"
 #include "src/ui/scenic/lib/types/rotate_flip.h"
@@ -40,8 +40,10 @@ namespace flatland {
 // the properties of every composition mode simultaneously; at `Present()` only the active
 // mode's properties are copied here.  Consequently `content` says everything about what
 // the layer draws: there is no inactive-mode state in the snapshot.  Like the rest of
-// `UberStruct`, this must remain a pure value type: no references to external resources,
-// no session-lifetime state.
+// `UberStruct`, this contains no session-lifetime state; the sole external handle is
+// `ImageModeProperties::image`, through which the engine reads only atomics and
+// once-written import results while the snapshot keeps the `ImportedImage` alive
+// (image_import/DESIGN.md#ownership).
 struct UberStructLayer {
   // Properties which are used regardless of the layer's composition mode.
   struct CommonProperties {
@@ -91,6 +93,10 @@ struct UberStructLayer {
     // snapshot need not consult the image registry.
     uint32_t image_width = 0, image_height = 0;
 
+    // Keeps the imported image alive for as long as this snapshot is in the
+    // scene (image_import/DESIGN.md#ownership).
+    std::shared_ptr<ImportedImage> image;
+
     bool operator==(const ImageModeProperties&) const = default;
   };
 
@@ -117,8 +123,10 @@ struct UberStructLayer {
 
 // TODO(https://fxbug.dev/42122511): find the appropriate name for this struct.
 // of that instance's presented state. Because the UberStruct represents a snapshot of the local
-// state of a Flatland instance, it must be stateless. It should contain only data and no
-// references to external resources.
+// state of a Flatland instance, it must be stateless. Apart from `ImageModeProperties::image`
+// (through which the engine reads only atomics and once-written import results while the snapshot
+// keeps the `ImportedImage` alive), it contains only value data
+// (image_import/DESIGN.md#ownership).
 struct UberStruct {
  private:
   // The memory resource used for allocations in this struct. Must be declared first

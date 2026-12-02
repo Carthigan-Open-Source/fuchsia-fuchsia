@@ -52,9 +52,7 @@ struct DisplaySrcDstFrames {
   static DisplaySrcDstFrames New(SrcToDest geometry);
 };
 
-// The data that gets forwarded either to the display or the software renderer. The lengths
-// of |layers| and |images| must be the same, and each layer/image pair for a given
-// index represents a single renderable object.
+// Per-display resolved layer list forwarded to `DisplayCompositor::RenderFrame()`.
 struct RenderData {
   // TODO(https://fxbug.dev/42149711): should we remove this, and pass to RenderFrame() as a
   // std::map of RenderData keyed by display_id?  That would have the benefit of guaranteeing by

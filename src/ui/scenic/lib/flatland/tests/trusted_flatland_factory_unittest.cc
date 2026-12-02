@@ -10,10 +10,10 @@
 
 #include <gtest/gtest.h>
 
-#include "src/ui/scenic/lib/allocation/mock_buffer_collection_importer.h"
 #include "src/ui/scenic/lib/flatland/flatland_manager.h"
 #include "src/ui/scenic/lib/flatland/tests/logging_event_loop.h"
 #include "src/ui/scenic/lib/flatland/tests/mock_flatland_presenter.h"
+#include "src/ui/scenic/lib/flatland/tests/mock_image_importer.h"
 #include "src/ui/scenic/lib/utils/check_is_on_thread.h"
 
 using flatland::FlatlandManager;
@@ -43,11 +43,12 @@ class TrustedFlatlandFactoryTest : public LoggingEventLoop, public ::testing::Te
 
     const display::WireDisplayId kDisplayId = {.value = 1};
     static constexpr uint32_t kMaxDisplayLayersCount = 2;
-    std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> importers;
-    importers.push_back(std::make_shared<allocation::MockBufferCollectionImporter>());
+    auto image_importer =
+        std::make_shared<::testing::NiceMock<flatland::MockImageImporter>>(this->dispatcher());
     flatland_manager_ = std::make_shared<FlatlandManager>(
         this->dispatcher(), mock_flatland_presenter_, uber_struct_system_, link_system_,
-        std::make_shared<display::Display>(kDisplayId, 640, 480, kMaxDisplayLayersCount), importers,
+        std::make_shared<display::Display>(kDisplayId, 640, 480, kMaxDisplayLayersCount),
+        std::move(image_importer),
         /*register_view_focuser*/ [](auto...) {},
         /*register_view_ref_focused*/ [](auto...) {},
         /*register_touch_source*/ [](auto...) {},

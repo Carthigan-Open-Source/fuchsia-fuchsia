@@ -140,9 +140,8 @@ struct ResolvedLayer {
     uint32_t width = 0;   // full image width
     uint32_t height = 0;  // full image height
     // Borrowed from the frame's `UberStruct` snapshot, which outlives the
-    // frame; null when the image came through the legacy
-    // `BufferCollectionImporter` path or the layer is the render target
-    // (image_import/DESIGN.md#ownership).
+    // frame; null only when `DisplayCompositor` synthesizes a `ResolvedLayer`
+    // for its GPU render target (image_import/DESIGN.md#ownership).
     ImportedImage* image = nullptr;
     bool operator==(const ImageContent&) const = default;
   };

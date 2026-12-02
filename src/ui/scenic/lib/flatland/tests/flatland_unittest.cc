@@ -54,9 +54,7 @@
 using ::testing::_;
 
 using allocation::Allocator;
-using allocation::BufferCollectionImporter;
 using allocation::ImageMetadata;
-using allocation::MockBufferCollectionImporter;
 using allocation::cpp::BufferCollectionImportExportTokens;
 using flatland::ContentId;
 using flatland::Flatland;
@@ -4394,8 +4392,8 @@ TEST_F(FlatlandTest, CreateImageErrorCases) {
     Present(flatland, false);
   }
 
-  // Check to make sure that if the BufferCollectionImporter returns false, then the call
-  // to Flatland::CreateImage() also returns false.
+  // Check to make sure that if `ImageImporter` fails asynchronously, the session fails on
+  // `Present()`.
   {
     std::shared_ptr<Flatland> flatland = CreateFlatland();
     const ContentId kId(100);
@@ -4403,7 +4401,7 @@ TEST_F(FlatlandTest, CreateImageErrorCases) {
     auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
                           .size(fuchsia_math::wire::SizeU{kDefaultWidth, kDefaultHeight})
                           .Build();
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
         .WillOnce(ReturnPromise(fpromise::error()));
     flatland->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), kDefaultVmoIndex,
                           properties);
@@ -4421,10 +4419,9 @@ TEST_F(FlatlandTest, CreateImageErrorCases) {
                             .size(fuchsia_math::wire::SizeU{kDefaultWidth, kDefaultHeight})
                             .Build();
 
-      // This is the first call in these series of test components that makes it down to
-      // the BufferCollectionImporter. We have to make sure it returns true here so that
-      // the test doesn't erroneously fail.
-      EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+      // This is the first valid call in this series that reaches `ImageImporter`; return
+      // `fpromise::ok()` so the import succeeds.
+      EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
           .WillOnce(ReturnPromise(fpromise::ok()));
 
       flatland->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), kDefaultVmoIndex,
@@ -4438,9 +4435,9 @@ TEST_F(FlatlandTest, CreateImageErrorCases) {
                             .size(fuchsia_math::wire::SizeU{kDefaultWidth, kDefaultHeight})
                             .Build();
 
-      // We shouldn't even make it to the BufferCollectionImporter here due to the duplicate
-      // ID causing CreateImage() to return early.
-      EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _)).Times(0);
+      // We shouldn't even make it to `ImageImporter` here due to the duplicate ID causing
+      // `CreateImage()` to return early.
+      EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).Times(0);
       flatland->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), kDefaultVmoIndex,
                             properties);
       Present(flatland, false);
@@ -4484,7 +4481,7 @@ TEST_F(FlatlandTest, CreateImageWithDuplicatedImportTokens) {
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
   const uint64_t kNumImages = 3;
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .Times(kNumImages)
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
@@ -4508,25 +4505,28 @@ TEST_F(FlatlandTest, CreateImageAsyncWaitsForPresent) {
 
   fpromise::bridge<> bridge;
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(testing::Invoke(
-          [&bridge](const ImageMetadata& metadata, allocation::BufferCollectionUsage usage_type) {
-            return bridge.consumer.promise();
-          }));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kWaitForImports))
+      .WillOnce(testing::Invoke([&bridge](const ImageMetadata&, ImageReadinessPolicy) {
+        return bridge.consumer.promise();
+      }));
 
   fidl::Arena arena;
   auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
                         .size(fuchsia_math::wire::SizeU{100, 100})
                         .Build();
 
+  const TransformId kRoot(1);
   const ContentId kId(1);
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
   flatland->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+  flatland->SetContent(kRoot, kId);
 
   // Call Present.
   fuchsia_ui_composition::wire::PresentArgs present_args;
   flatland->Present(present_args);
 
-  // Run loop. The task should be blocked on the fence.
+  // Run loop. The task should be blocked on the readiness fence.
   RunLoopUntilIdle();
 
   // Now resolve the promise.
@@ -4549,50 +4549,10 @@ TEST_F(FlatlandTest, DestroyFlatlandBeforeCreateImageResolves) {
 
   fpromise::bridge<> bridge;
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(testing::Invoke(
-          [&bridge](const ImageMetadata& metadata, allocation::BufferCollectionUsage usage_type) {
-            return bridge.consumer.promise();
-          }));
-
-  fidl::Arena arena;
-  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
-                        .size(fuchsia_math::wire::SizeU{100, 100})
-                        .Build();
-
-  const ContentId kId(1);
-  flatland->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
-
-  // Run loop to get the task scheduled on the executor.
-  RunLoopUntilIdle();
-
-  // Now destroy the flatland instance.
-  flatland.reset();
-
-  // Run loop again. The pending task should be dropped because the executor is
-  // destroyed, i.e. the mock receives no call to ScheduleUpdateForSession().
-  // There should be no crash.
-  RunLoopUntilIdle();
-
-  // We can also resolve the promise to ensure it doesn't cause issues.
-  bridge.completer.complete_ok();
-  RunLoopUntilIdle();
-}
-
-TEST_F(FlatlandTest, ReleaseImageBeforeAsyncCreateImageCompletes) {
-  std::shared_ptr<Allocator> allocator = CreateAllocator();
-  std::shared_ptr<Flatland> flatland = CreateFlatland();
-
-  auto ref_pair = BufferCollectionImportExportTokens::New();
-  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
-
-  fpromise::bridge<> bridge;
   allocation::GlobalImageId global_image_id = allocation::kInvalidImageId;
-
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .WillOnce(testing::Invoke(
-          [&bridge, &global_image_id](const ImageMetadata& metadata,
-                                      allocation::BufferCollectionUsage usage_type) {
+          [&bridge, &global_image_id](const ImageMetadata& metadata, ImageReadinessPolicy) {
             global_image_id = metadata.identifier;
             return bridge.consumer.promise();
           }));
@@ -4605,29 +4565,135 @@ TEST_F(FlatlandTest, ReleaseImageBeforeAsyncCreateImageCompletes) {
   const ContentId kId(1);
   flatland->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
 
-  // Release the image before the promise is resolved.
+  RunLoopUntilIdle();
+
+  zx::event image_release_fence;
+  EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _))
+      .WillOnce(testing::Invoke([&image_release_fence](scheduling::SessionId,
+                                                       std::vector<zx::event> fences,
+                                                       std::vector<zx::counter>) {
+        if (!fences.empty()) {
+          image_release_fence = std::move(fences.front());
+        }
+      }));
+
+  // Destroying the Flatland instance starts session teardown.
+  flatland.reset();
+  RunLoopUntilIdle();
+
+  // Once the session's cleanup fence signals, the unreleased image must be released on the
+  // importer.
+  ASSERT_TRUE(image_release_fence.is_valid());
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
+  image_release_fence.signal(0, ZX_EVENT_SIGNALED);
+  RunLoopUntilIdle();
+
+  // We can also resolve the promise to ensure it doesn't cause issues.
+  bridge.completer.complete_ok();
+  RunLoopUntilIdle();
+}
+
+TEST_F(FlatlandTest, ReleaseAttachedImageBeforeAsyncCreateImageCompletes) {
+  std::shared_ptr<Allocator> allocator = CreateAllocator();
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  fpromise::bridge<> bridge;
+  allocation::GlobalImageId global_image_id = allocation::kInvalidImageId;
+
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kWaitForImports))
+      .WillOnce(testing::Invoke(
+          [&bridge, &global_image_id](const ImageMetadata& metadata, ImageReadinessPolicy) {
+            global_image_id = metadata.identifier;
+            return bridge.consumer.promise();
+          }));
+
+  fidl::Arena arena;
+  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                        .size(fuchsia_math::wire::SizeU{100, 100})
+                        .Build();
+
+  const TransformId kRoot(1);
+  const ContentId kId(1);
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+  flatland->SetContent(kRoot, kId);
+
+  // Release the image before the promise is resolved; it stays attached to `kRoot`.
   flatland->ReleaseImage(kId);
 
   // Call Present.
   fuchsia_ui_composition::wire::PresentArgs present_args;
   flatland->Present(present_args);
 
-  // Run loop to get the task scheduled on the executor. The task should be blocked on the fence.
+  // Run loop to get the task scheduled. The task should be blocked on the fence.
   RunLoopUntilIdle();
 
   // Now resolve the promise.
   bridge.completer.complete_ok();
 
-  // The session update should run and schedule an update, but the image is already marked dead.
   EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _));
-
   RunLoopUntilIdle();
+  ApplySessionUpdatesAndSignalFences();
+  flatland->OnNextFrameBegin(1, {});
 
-  // Once the session update is applied and presentation completed (simulated by signaling the
-  // release fences), the image must be released by the importer.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(1);
+  // Detaching the released image from `kRoot` and signaling the next present's release fence
+  // releases the image on `ImageImporter`.
+  flatland->SetContent(kRoot, kInvalidContentId);
+  PresentArgs detach_args;
+  detach_args.skip_session_update_and_release_fences = true;
+  PresentWithArgs(flatland, std::move(detach_args), true);
+
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
 
   ApplySessionUpdatesAndSignalFences();
+  RunLoopUntilIdle();
+}
+
+TEST_F(FlatlandTest, ReleaseUnattachedImageBeforeAsyncCreateImageCompletes) {
+  std::shared_ptr<Allocator> allocator = CreateAllocator();
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  fpromise::bridge<> bridge;
+  allocation::GlobalImageId global_image_id = allocation::kInvalidImageId;
+
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kWaitForImports))
+      .WillOnce(testing::Invoke(
+          [&bridge, &global_image_id](const ImageMetadata& metadata, ImageReadinessPolicy) {
+            global_image_id = metadata.identifier;
+            return bridge.consumer.promise();
+          }));
+
+  fidl::Arena arena;
+  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                        .size(fuchsia_math::wire::SizeU{100, 100})
+                        .Build();
+
+  const ContentId kId(1);
+  flatland->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+
+  // Release the unattached image before the promise is resolved.
+  flatland->ReleaseImage(kId);
+
+  // Present should schedule without waiting on the pending import because the image is unattached.
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _)).Times(1);
+  fuchsia_ui_composition::wire::PresentArgs present_args;
+  flatland->Present(present_args);
+  RunLoopUntilIdle();
+
+  // The release fence will release the image once signaled.
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
+  ApplySessionUpdatesAndSignalFences();
+  RunLoopUntilIdle();
+
+  // Resolving the bridge now is a clean no-op.
+  bridge.completer.complete_ok();
   RunLoopUntilIdle();
 }
 
@@ -4641,7 +4707,7 @@ TEST_F(FlatlandTest, CreateImageInMultipleFlatlands) {
 
   // We can import the same image in both flatland instances.
   {
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
         .WillOnce(ReturnPromise(fpromise::ok()));
     fidl::Arena arena;
     auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -4651,7 +4717,7 @@ TEST_F(FlatlandTest, CreateImageInMultipleFlatlands) {
     Present(flatland1, true);
   }
   {
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
         .WillOnce(ReturnPromise(fpromise::ok()));
     fidl::Arena arena;
     auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -4661,8 +4727,8 @@ TEST_F(FlatlandTest, CreateImageInMultipleFlatlands) {
     Present(flatland2, true);
   }
 
-  // There are seperate ReleaseBufferImage calls to release them from importers.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(2);
+  // There are separate ReleaseImage() calls to release them from importers.
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(2);
   flatland1->Clear();
   Present(flatland1, true);
   flatland2->Clear();
@@ -4892,7 +4958,7 @@ TEST_F(FlatlandTest, ReleaseBufferCollectionHappensAfterCreateImage) {
   // Send our only import token to CreateImage(). Buffer collection should be released only after
   // Image creation.
   {
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
         .WillOnce(ReturnPromise(fpromise::ok()));
     EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferCollection(_, _)).Times(1);
     flatland->CreateImage(kImageId, ToWire(std::move(ref_pair.import_token)), 0, properties);
@@ -4931,7 +4997,7 @@ TEST_F(FlatlandTest, ReleaseBufferCollectionCompletesAfterFlatlandDestruction1) 
     RunLoopUntilIdle();
 
     // Present, apply updates, and signal fences so that we can verify that the image is released.
-    EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(1);
+    EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
     {
       PresentWithArgs(flatland, PresentArgs{}, true);
     }
@@ -4939,13 +5005,13 @@ TEST_F(FlatlandTest, ReleaseBufferCollectionCompletesAfterFlatlandDestruction1) 
 
     // |flatland| is about to fall out of scope.  Ensure that no image is released, because it
     // always was earlier..
-    EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(0);
+    EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(0);
   }
 }
 
-// In this variation, the image is explicitly released, but the BufferCollectionImporter isn't
-// notified until the Flatland session is destroyed.  This exercises the logic in ~Flatland(), and
-// verifies that we don't call ReleaseBufferImage() twice for the same image.
+// In this variation, the image is explicitly released, but `ImageImporter` isn't notified until
+// the Flatland session is destroyed.  This exercises the logic in `~Flatland()`, and verifies that
+// we don't call `ReleaseImage()` twice for the same image.
 TEST_F(FlatlandTest, ReleaseBufferCollectionCompletesAfterFlatlandDestruction2) {
   allocation::GlobalBufferCollectionId global_collection_id;
   display::ImageId global_image_id;
@@ -4974,7 +5040,7 @@ TEST_F(FlatlandTest, ReleaseBufferCollectionCompletesAfterFlatlandDestruction2) 
     RunLoopUntilIdle();
 
     // Skip session updates to test that release fences are what trigger the importer calls.
-    EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(0);
+    EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(0);
     PresentArgs args;
     args.skip_session_update_and_release_fences = true;
     {
@@ -4982,7 +5048,7 @@ TEST_F(FlatlandTest, ReleaseBufferCollectionCompletesAfterFlatlandDestruction2) 
     }
 
     // |flatland| is about to fall out of scope.  Ensure that the images is released.
-    EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(1);
+    EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
   }
 }
 
@@ -5014,7 +5080,7 @@ TEST_F(FlatlandTest, ReleaseBufferCollectionCompletesAfterFlatlandDestruction3) 
     RunLoopUntilIdle();
 
     // Skip session updates to test that release fences are what trigger the importer calls.
-    EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(0);
+    EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(0);
     PresentArgs args;
     args.skip_session_update_and_release_fences = true;
     {
@@ -5022,7 +5088,7 @@ TEST_F(FlatlandTest, ReleaseBufferCollectionCompletesAfterFlatlandDestruction3) 
     }
 
     // |flatland| is about to fall out of scope.  Ensure that the image is released.
-    EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(1);
+    EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
   }
 }
 
@@ -5051,24 +5117,24 @@ TEST_F(FlatlandTest, ReleaseImageWaitsForReleaseFence) {
   flatland->SetContent(kTransformId, kImageId);
   Present(flatland, true);
 
-  // Release the buffer collection, but ensure that the ReleaseBufferImage call on the importer
+  // Release the buffer collection, but ensure that the ReleaseImage() call on the importer
   // has not happened.
   EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferCollection(global_collection_id, _))
       .Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   import_token_dup.value().reset();
   RunLoopUntilIdle();
 
   // Release the Image that referenced the buffer collection. Because the Image is still attached
   // to a Transform, the deregestration call should still not happen.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   flatland->ReleaseImage(kImageId);
   Present(flatland, true);
 
   // Remove the Image from the transform. This triggers the creation of the release fence, but
   // still does not result in a deregestration call. Skip session updates to test that release
   // fences are what trigger the importer calls.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   flatland->SetContent(kTransformId, kInvalidContentId);
 
   PresentArgs args;
@@ -5076,7 +5142,7 @@ TEST_F(FlatlandTest, ReleaseImageWaitsForReleaseFence) {
   PresentWithArgs(flatland, std::move(args), true);
 
   // Signal the release fences, which triggers the release call.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 }
@@ -5119,42 +5185,8 @@ TEST_F(FlatlandTest, ReleaseImageErrorCases) {
   }
 }
 
-// One importer imports the image and the other fails.  The failed CreateImage() drops the
-// layer's ref, and the image is released from every importer exactly once, through the
-// session-teardown fence: once on the importer that succeeded, and once on the importer that
-// failed, for which the release is a no-op (see BufferCollectionImporter::ReleaseBufferImage).
-TEST_F(FlatlandTest, ImportFailureOnOneImporterReleasesEveryImporterOnce) {
-  // Create a second buffer collection importer.
-  auto local_mock_buffer_collection_importer = new MockBufferCollectionImporter();
-  auto local_buffer_collection_importer =
-      std::shared_ptr<allocation::BufferCollectionImporter>(local_mock_buffer_collection_importer);
-
-  // Create flatland and allocator instances that have two BufferCollectionImporters.
-  std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> importers(
-      {buffer_collection_importer_, local_buffer_collection_importer});
-  std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> screenshot_importers;
-  std::shared_ptr<Allocator> allocator = std::make_shared<Allocator>(
-      dispatcher(), context_provider_.context(), importers, screenshot_importers,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "ImportFailureReleasesEveryImporterOnce"));
-  auto session_id = scheduling::GetNextSessionId();
-
-  std::optional<std::string> error_log;
-  auto [flatland_client_end, flatland_server_end] =
-      fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
-  auto flatland = Flatland::New(
-      std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()),
-      std::move(flatland_server_end), session_id,
-      /*destroy_instance_functon=*/[]() {}, flatland_presenter_, link_system_,
-      uber_struct_system_->AllocateQueueForSession(session_id), importers, [](auto...) {},
-      [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
-      FlatlandConfig{.use_trusted_flatland_api = true});
-  flatland->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
-  // Wait for Bind() to occur within Flatland::New().
-  RunLoopUntilIdle();
-
-  EXPECT_CALL(*local_mock_buffer_collection_importer, ImportBufferCollection(_, _, _, _, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
-
+TEST_F(FlatlandTest, ReadinessPolicyDefaults) {
+  std::shared_ptr<Allocator> allocator = CreateAllocator();
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
@@ -5163,32 +5195,452 @@ TEST_F(FlatlandTest, ImportFailureOnOneImporterReleasesEveryImporterOnce) {
                         .size(fuchsia_math::wire::SizeU{100, 200})
                         .Build();
 
-  allocation::GlobalImageId image_id = allocation::kInvalidImageId;
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce([&image_id](const allocation::ImageMetadata& metadata,
-                            allocation::BufferCollectionUsage) {
-        image_id = metadata.identifier;
-        return fpromise::make_ok_promise();
-      });
-  EXPECT_CALL(*local_mock_buffer_collection_importer, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::error()));
+  // Untrusted sessions default to `kWaitForImports`.
+  {
+    auto untrusted = CreateFlatland(FlatlandConfig{.use_trusted_flatland_api = false});
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kWaitForImports))
+        .WillOnce(ReturnPromise(fpromise::ok()));
+    untrusted->CreateImage(ContentId(1), ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+    EXPECT_EQ(mock_image_importer_->last_policy(), ImageReadinessPolicy::kWaitForImports);
+  }
 
-  flatland->CreateImage(ContentId(1), ToWire(std::move(ref_pair.import_token)), /*vmo_idx*/ 0,
-                        properties);
+  // Trusted sessions default to `kOptimistic`.
+  {
+    auto trusted = CreateFlatland(FlatlandConfig{.use_trusted_flatland_api = true});
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kOptimistic))
+        .WillOnce(ReturnPromise(fpromise::ok()));
+    trusted->CreateImage(ContentId(1), ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+    EXPECT_EQ(mock_image_importer_->last_policy(), ImageReadinessPolicy::kOptimistic);
+  }
+}
+
+TEST_F(FlatlandTest, UnattachedOrOptimisticPendingImportDoesNotBlockPresent) {
+  std::shared_ptr<Allocator> allocator = CreateAllocator();
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  fidl::Arena arena;
+  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                        .size(fuchsia_math::wire::SizeU{100, 200})
+                        .Build();
+
+  // An unattached `kWaitForImports` image is not in the published `UberStruct`, so `Present()`
+  // does not block on its pending import.
+  {
+    auto untrusted = CreateFlatland(FlatlandConfig{.use_trusted_flatland_api = false});
+    fpromise::bridge<> unattached_bridge;
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kWaitForImports))
+        .WillOnce(testing::Invoke([&](const ImageMetadata&, ImageReadinessPolicy) {
+          return unattached_bridge.consumer.promise();
+        }));
+    untrusted->CreateImage(ContentId(1), ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+    Present(untrusted, true);
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_));
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(testing::AtLeast(0));
+    EXPECT_TRUE(mock_image_importer_->last_signal_image_ids().empty());
+    unattached_bridge.completer.complete_ok();
+    RunLoopUntilIdle();
+  }
+
+  // A trusted `kOptimistic` session passes `kOptimistic` to `ImportImage()` and forwards its
+  // attached image to `SignalWhenReady()` without blocking `Present()` (see
+  // `ImageImporterImplTest` for `SignalWhenReady()` collection-allocation behavior).
+  {
+    auto trusted = CreateFlatland(FlatlandConfig{.use_trusted_flatland_api = true});
+    fpromise::bridge<> optimistic_bridge;
+    allocation::GlobalImageId attached_id = allocation::kInvalidImageId;
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kOptimistic))
+        .WillOnce(testing::Invoke([&](const ImageMetadata& metadata, ImageReadinessPolicy) {
+          attached_id = metadata.identifier;
+          return optimistic_bridge.consumer.promise();
+        }));
+    const TransformId kRoot(1);
+    const ContentId kId(1);
+    trusted->CreateTransform(kRoot);
+    trusted->SetRootTransform(kRoot);
+    trusted->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+    trusted->SetContent(kRoot, kId);
+    Present(trusted, true);
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_));
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(testing::AtLeast(0));
+    EXPECT_THAT(mock_image_importer_->last_signal_image_ids(), testing::ElementsAre(attached_id));
+    optimistic_bridge.completer.complete_ok();
+    RunLoopUntilIdle();
+  }
+}
+
+TEST_F(FlatlandTest, TrustedOptimisticPresentBlocksWhileCollectionUnallocated) {
+  std::shared_ptr<Allocator> allocator = CreateAllocator();
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  mock_image_importer_->SetCollectionsAllocated(false);
+
+  auto trusted = CreateFlatland(FlatlandConfig{.use_trusted_flatland_api = true});
+  fpromise::bridge<> optimistic_bridge;
+  allocation::GlobalImageId attached_id = allocation::kInvalidImageId;
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kOptimistic))
+      .WillOnce(testing::Invoke([&](const ImageMetadata& metadata, ImageReadinessPolicy) {
+        attached_id = metadata.identifier;
+        return optimistic_bridge.consumer.promise();
+      }));
+
+  fidl::Arena arena;
+  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                        .size(fuchsia_math::wire::SizeU{100, 200})
+                        .Build();
+  const TransformId kRoot(1);
+  const ContentId kId(1);
+  trusted->CreateTransform(kRoot);
+  trusted->SetRootTransform(kRoot);
+  trusted->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+  trusted->SetContent(kRoot, kId);
+
+  // While the collection is unallocated, `Present()` waits on `SignalWhenReady()`.
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _)).Times(0);
+  auto present_args = fuchsia_ui_composition::wire::PresentArgs::Builder(arena).Build();
+  trusted->Present(present_args);
   RunLoopUntilIdle();
-  ASSERT_TRUE(error_log.has_value());
-  ASSERT_NE(image_id, allocation::kInvalidImageId);
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_));
+  EXPECT_THAT(mock_image_importer_->last_signal_image_ids(), testing::ElementsAre(attached_id));
 
-  // Nothing has been released yet.  The id rides the session-teardown fence, which the fixture's
-  // default RemoveSession() action signals.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(image_id)).Times(1);
-  EXPECT_CALL(*local_mock_buffer_collection_importer, ReleaseBufferImage(image_id)).Times(1);
-  flatland.reset();
+  // Completing allocation unblocks `Present()` even while the image's GPU import is still pending.
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _)).Times(1);
+  mock_image_importer_->CompleteAllocation();
+  RunLoopUntilIdle();
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_));
+  EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(testing::AtLeast(0));
+
+  optimistic_bridge.completer.complete_ok();
   RunLoopUntilIdle();
 }
 
-// Test to make sure that if a buffer collection importer returns |false|
-// on |ImportBufferImage()| that this is caught when we try to present.
+TEST_F(FlatlandTest, PipelinedUntrustedFailedCreateImageNeverPublishesUberStruct) {
+  std::shared_ptr<Allocator> allocator = CreateAllocator();
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  fidl::Arena arena;
+  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                        .size(fuchsia_math::wire::SizeU{100, 200})
+                        .Build();
+
+  // Case 1: `CreateImage()` + `SetContent()` + `Present()` pipelined before the import fails, so
+  // `readiness_fence` signals on `ImportState::kFailed` while `Present()` is queued in
+  // `fence_queue_`.
+  {
+    const auto session_id = scheduling::GetNextSessionId();
+    auto [client_end, server_end] = fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
+    auto queue = uber_struct_system_->AllocateQueueForSession(session_id);
+    std::optional<std::string> error_log;
+    auto session = Flatland::New(
+        std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(server_end),
+        session_id, /*destroy_instance_function=*/[] {}, flatland_presenter_, link_system_, queue,
+        mock_image_importer_, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
+        [](auto...) {}, [](auto...) {}, FlatlandConfig{.use_trusted_flatland_api = false});
+    session->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
+    RunLoopUntilIdle();
+    auto event_handler = std::make_unique<EventHandler>(session_id, flatland_errors_);
+    fidl::Client client(std::move(client_end), dispatcher(), event_handler.get());
+    flatlands_.push_back({std::move(client), std::move(event_handler)});
+
+    fpromise::bridge<> fail_bridge;
+    allocation::GlobalImageId global_id = allocation::kInvalidImageId;
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kWaitForImports))
+        .WillOnce(testing::Invoke([&](const ImageMetadata& metadata, ImageReadinessPolicy) {
+          global_id = metadata.identifier;
+          return fail_bridge.consumer.promise();
+        }));
+
+    const TransformId kRoot(1);
+    const ContentId kId(1);
+    session->CreateTransform(kRoot);
+    session->SetRootTransform(kRoot);
+    session->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+    session->SetContent(kRoot, kId);
+
+    EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _)).Times(0);
+    auto present_args = fuchsia_ui_composition::wire::PresentArgs::Builder(arena).Build();
+    session->Present(present_args);
+    RunLoopUntilIdle();
+    EXPECT_FALSE(queue->Pop().has_value());
+
+    fail_bridge.completer.complete_error();
+    RunLoopUntilIdle();
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_));
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(testing::AtLeast(0));
+    EXPECT_FALSE(queue->Pop().has_value());
+    EXPECT_EQ(GetFlatlandError(session_id), FlatlandError::kBadOperation);
+
+    EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
+    session.reset();
+    RunLoopUntilIdle();
+  }
+
+  // Case 3: a second pipelined `Present()` that no longer references the failed image must not
+  // publish either, even if it runs before the posted `OnImageImportFailed()`. The first present's
+  // task closes the connection as soon as it sees the `kFailed` image.
+  {
+    const auto session_id = scheduling::GetNextSessionId();
+    auto [client_end, server_end] = fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
+    auto queue = uber_struct_system_->AllocateQueueForSession(session_id);
+    std::optional<std::string> error_log;
+    auto session = Flatland::New(
+        std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(server_end),
+        session_id, /*destroy_instance_function=*/[] {}, flatland_presenter_, link_system_, queue,
+        mock_image_importer_, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
+        [](auto...) {}, [](auto...) {}, FlatlandConfig{.use_trusted_flatland_api = false});
+    session->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
+    RunLoopUntilIdle();
+    auto event_handler = std::make_unique<EventHandler>(session_id, flatland_errors_);
+    fidl::Client client(std::move(client_end), dispatcher(), event_handler.get());
+    flatlands_.push_back({std::move(client), std::move(event_handler)});
+
+    fpromise::bridge<> fail_bridge;
+    allocation::GlobalImageId global_id = allocation::kInvalidImageId;
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kWaitForImports))
+        .WillOnce(testing::Invoke([&](const ImageMetadata& metadata, ImageReadinessPolicy) {
+          global_id = metadata.identifier;
+          return fail_bridge.consumer.promise();
+        }));
+
+    const TransformId kRoot(1);
+    const ContentId kId(1);
+    session->CreateTransform(kRoot);
+    session->SetRootTransform(kRoot);
+    session->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+    session->SetContent(kRoot, kId);
+
+    EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _)).Times(0);
+    auto present_args = fuchsia_ui_composition::wire::PresentArgs::Builder(arena).Build();
+    session->Present(present_args);
+    // The second present no longer shows the image, so it is not gated on its import.
+    session->OnNextFrameBegin(1, {});
+    session->SetContent(kRoot, kInvalidContentId);
+    auto present_args2 = fuchsia_ui_composition::wire::PresentArgs::Builder(arena).Build();
+    session->Present(present_args2);
+    RunLoopUntilIdle();
+    EXPECT_FALSE(queue->Pop().has_value());
+
+    // Fail the import, but hold `OnImageImportFailed()` so both queued presents run first.
+    mock_image_importer_->SetDeferFailureCallbacks(true);
+    fail_bridge.completer.complete_error();
+    RunLoopUntilIdle();
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_));
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(testing::AtLeast(0));
+    EXPECT_FALSE(queue->Pop().has_value());
+    EXPECT_EQ(GetFlatlandError(session_id), FlatlandError::kBadOperation);
+
+    // The late `OnImageImportFailed()` still runs cleanup on the already-closed session.
+    mock_image_importer_->SetDeferFailureCallbacks(false);
+    mock_image_importer_->PostDeferredFailureCallbacks();
+    RunLoopUntilIdle();
+    EXPECT_FALSE(queue->Pop().has_value());
+
+    EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
+    session.reset();
+    RunLoopUntilIdle();
+  }
+
+  // Case 2: `OnImageImportFailed()` runs and closes the connection before `Present()` is called.
+  {
+    const auto session_id = scheduling::GetNextSessionId();
+    auto [client_end, server_end] = fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
+    auto queue = uber_struct_system_->AllocateQueueForSession(session_id);
+    std::optional<std::string> error_log;
+    auto session = Flatland::New(
+        std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(server_end),
+        session_id, /*destroy_instance_function=*/[] {}, flatland_presenter_, link_system_, queue,
+        mock_image_importer_, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
+        [](auto...) {}, [](auto...) {}, FlatlandConfig{.use_trusted_flatland_api = false});
+    session->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
+    RunLoopUntilIdle();
+    auto event_handler = std::make_unique<EventHandler>(session_id, flatland_errors_);
+    fidl::Client client(std::move(client_end), dispatcher(), event_handler.get());
+    flatlands_.push_back({std::move(client), std::move(event_handler)});
+
+    allocation::GlobalImageId global_id = allocation::kInvalidImageId;
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kWaitForImports))
+        .WillOnce(testing::Invoke([&](const ImageMetadata& metadata, ImageReadinessPolicy) {
+          global_id = metadata.identifier;
+          return fpromise::make_error_promise();
+        }));
+
+    const TransformId kRoot(1);
+    const ContentId kId(1);
+    session->CreateTransform(kRoot);
+    session->SetRootTransform(kRoot);
+    session->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+    session->SetContent(kRoot, kId);
+    RunLoopUntilIdle();
+    EXPECT_EQ(GetFlatlandError(session_id), FlatlandError::kBadOperation);
+
+    EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _)).Times(0);
+    auto present_args = fuchsia_ui_composition::wire::PresentArgs::Builder(arena).Build();
+    session->Present(present_args);
+    RunLoopUntilIdle();
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_));
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(testing::AtLeast(0));
+    EXPECT_FALSE(queue->Pop().has_value());
+
+    EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
+    session.reset();
+    RunLoopUntilIdle();
+  }
+}
+
+TEST_F(FlatlandTest, GpuImportFailedIsNonFatalForTrustedAndUntrustedSessions) {
+  std::shared_ptr<Allocator> allocator = CreateAllocator();
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  fidl::Arena arena;
+  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                        .size(fuchsia_math::wire::SizeU{100, 200})
+                        .Build();
+
+  mock_image_importer_->SetFailureError(ImportImageError::kGpuImportFailed);
+  auto reset_failure_error = fit::defer(
+      [&] { mock_image_importer_->SetFailureError(ImportImageError::kCollectionFailed); });
+
+  for (const bool trusted : {false, true}) {
+    SCOPED_TRACE(trusted ? "trusted" : "untrusted");
+    const auto session_id = scheduling::GetNextSessionId();
+    auto [client_end, server_end] = fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
+    auto queue = uber_struct_system_->AllocateQueueForSession(session_id);
+    std::optional<std::string> error_log;
+    auto session = Flatland::New(
+        std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(server_end),
+        session_id, /*destroy_instance_function=*/[] {}, flatland_presenter_, link_system_, queue,
+        mock_image_importer_, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
+        [](auto...) {}, [](auto...) {}, FlatlandConfig{.use_trusted_flatland_api = trusted});
+    session->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
+    RunLoopUntilIdle();
+    auto event_handler = std::make_unique<EventHandler>(session_id, flatland_errors_);
+    fidl::Client client(std::move(client_end), dispatcher(), event_handler.get());
+    flatlands_.push_back({std::move(client), std::move(event_handler)});
+
+    fpromise::bridge<> fail_bridge;
+    allocation::GlobalImageId global_id = allocation::kInvalidImageId;
+    const ImageReadinessPolicy expected_policy =
+        trusted ? ImageReadinessPolicy::kOptimistic : ImageReadinessPolicy::kWaitForImports;
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, expected_policy))
+        .WillOnce(testing::Invoke([&](const ImageMetadata& metadata, ImageReadinessPolicy) {
+          global_id = metadata.identifier;
+          return fail_bridge.consumer.promise();
+        }));
+
+    const TransformId kRoot(1);
+    const ContentId kId(1);
+    session->CreateTransform(kRoot);
+    session->SetRootTransform(kRoot);
+    session->CreateImage(kId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+    session->SetContent(kRoot, kId);
+
+    EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _)).Times(1);
+    auto present_args = fuchsia_ui_composition::wire::PresentArgs::Builder(arena).Build();
+    session->Present(present_args);
+
+    // Fail GPU import with `kGpuImportFailed` (both before and after `OnImageImportFailed` runs):
+    // neither trusted nor untrusted sessions should close, and the present must still publish.
+    mock_image_importer_->SetDeferFailureCallbacks(true);
+    fail_bridge.completer.complete_error();
+    RunLoopUntilIdle();
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_));
+    EXPECT_FALSE(flatland_errors_.contains(session_id));
+    auto first_uber = queue->Pop();
+    ASSERT_TRUE(first_uber.has_value());
+    ASSERT_EQ(first_uber->uber_struct->layers.size(), 1u);
+    const auto* first_img = std::get_if<UberStructLayer::ImageModeProperties>(
+        &first_uber->uber_struct->layers.begin()->second.content);
+    ASSERT_NE(first_img, nullptr);
+    ASSERT_NE(first_img->image, nullptr);
+    EXPECT_EQ(first_img->image->id(), global_id);
+
+    mock_image_importer_->SetDeferFailureCallbacks(false);
+    mock_image_importer_->PostDeferredFailureCallbacks();
+    RunLoopUntilIdle();
+    EXPECT_FALSE(flatland_errors_.contains(session_id));
+    EXPECT_FALSE(error_log.has_value());
+
+    // Subsequent `Present()` after `OnImageImportFailed(kGpuImportFailed)` must continue to
+    // publish with the image still bound.
+    EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _)).Times(1);
+    session->OnNextFrameBegin(1, {});
+    auto present_args2 = fuchsia_ui_composition::wire::PresentArgs::Builder(arena).Build();
+    session->Present(present_args2);
+    RunLoopUntilIdle();
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_));
+    EXPECT_FALSE(flatland_errors_.contains(session_id));
+    auto second_uber = queue->Pop();
+    ASSERT_TRUE(second_uber.has_value());
+    ASSERT_EQ(second_uber->uber_struct->layers.size(), 1u);
+    const auto* second_img = std::get_if<UberStructLayer::ImageModeProperties>(
+        &second_uber->uber_struct->layers.begin()->second.content);
+    ASSERT_NE(second_img, nullptr);
+    ASSERT_NE(second_img->image, nullptr);
+    EXPECT_EQ(second_img->image->id(), global_id);
+
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(testing::AtLeast(0));
+    EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
+    session.reset();
+    RunLoopUntilIdle();
+  }
+}
+
+TEST_F(FlatlandTest, CreateImageWithDimensionsExceedingInt32MaxFails) {
+  std::shared_ptr<Allocator> allocator = CreateAllocator();
+  std::optional<std::string> error_log;
+  auto flatland = CreateFlatland();
+  flatland->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  fidl::Arena arena;
+  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                        .size(fuchsia_math::wire::SizeU{0x80000000u, 100})
+                        .Build();
+
+  flatland->CreateImage(ContentId(1), ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(error_log.has_value());
+  EXPECT_EQ(GetFlatlandError(flatland->GetSessionId()), FlatlandError::kBadOperation);
+
+  std::optional<std::string> height_error_log;
+  auto flatland_height = CreateFlatland();
+  flatland_height->SetErrorReporter(std::make_unique<TestErrorReporter>(height_error_log));
+  auto height_properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                               .size(fuchsia_math::wire::SizeU{100, 0x80000000u})
+                               .Build();
+  flatland_height->CreateImage(ContentId(1), ToWire(ref_pair.DuplicateImportToken()), 0,
+                               height_properties);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(height_error_log.has_value());
+  EXPECT_EQ(GetFlatlandError(flatland_height->GetSessionId()), FlatlandError::kBadOperation);
+}
+
+TEST_F(FlatlandTest, TrustedFlatlandOffMainThreadCrashes) {
+  EXPECT_DEATH(
+      ([&] {
+        auto off_main_loop =
+            std::make_shared<utils::LoopDispatcherHolder>(&kAsyncLoopConfigNoAttachToCurrentThread);
+        ZX_ASSERT(off_main_loop->loop().StartThread() == ZX_OK);
+        auto [client_end, server_end] = fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
+        auto session_id = scheduling::GetNextSessionId();
+        auto session = Flatland::New(
+            off_main_loop, std::move(server_end), session_id, [] {}, flatland_presenter_,
+            link_system_, uber_struct_system_->AllocateQueueForSession(session_id),
+            mock_image_importer_, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
+            [](auto...) {}, [](auto...) {}, FlatlandConfig{.use_trusted_flatland_api = true});
+        async::PostTask(off_main_loop->dispatcher(), [&] { off_main_loop->loop().Quit(); });
+        off_main_loop->loop().JoinThreads();
+      }()),
+      "IsOnMainThread");
+}
+
+// Test to make sure that if `ImageImporter` resolves an image import with an error, the failure
+// closes the session on `Present()`.
 TEST_F(FlatlandTest, BufferImporterImportImageReturnsFalseTest) {
   std::shared_ptr<Allocator> allocator = CreateAllocator();
   std::shared_ptr<Flatland> flatland = CreateFlatland();
@@ -5202,22 +5654,21 @@ TEST_F(FlatlandTest, BufferImporterImportImageReturnsFalseTest) {
                          .size(fuchsia_math::wire::SizeU{150, 175})
                          .Build();
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
-  // We've imported a proper image and we have the importer returning true, so
-  // Present() should return true.
+  // We've imported a proper image and `ImageImporter` resolves with `ok`, so `Present()`
+  // succeeds.
   flatland->CreateImage(ContentId(1), ToWire(ref_pair.DuplicateImportToken()), /*vmo_idx*/ 0,
                         properties1);
   RunLoopUntilIdle();
   Present(flatland, true);
 
   // We're using the same buffer collection so we don't need to validate, only import.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .WillOnce(ReturnPromise(fpromise::error()));
 
-  // Import again, but this time have the importer return false. Flatland should catch
-  // this and Present() should return false.
+  // Import again, but this time have `ImageImporter` fail. Flatland closes the session and
+  // `Present()` fails.
   fidl::Arena arena2;
   auto properties2 = fuchsia_ui_composition::wire::ImageProperties::Builder(arena2)
                          .size(fuchsia_math::wire::SizeU{150, 175})
@@ -5228,7 +5679,7 @@ TEST_F(FlatlandTest, BufferImporterImportImageReturnsFalseTest) {
   Present(flatland, false);
 }
 
-// Test to make sure that the release fences signal to the buffer importer
+// Test to make sure that signaling the release fences notifies `ImageImporter`
 // to release the image.
 TEST_F(FlatlandTest, BufferImporterImageReleaseTest) {
   std::shared_ptr<Allocator> allocator = CreateAllocator();
@@ -5265,7 +5716,7 @@ TEST_F(FlatlandTest, BufferImporterImageReleaseTest) {
   args.skip_session_update_and_release_fences = true;
   PresentWithArgs(flatland, std::move(args), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 }
@@ -5305,7 +5756,7 @@ TEST_F(FlatlandTest, ReleasedImageRemainsUntilCleared) {
   EXPECT_TRUE(uber_struct->HasLayerContentForTest(image_handle));
 
   // Releasing the image succeeds, but all data remains in the UberStruct.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   flatland->ReleaseImage(kImageId);
   Present(flatland, true);
 
@@ -5314,7 +5765,7 @@ TEST_F(FlatlandTest, ReleasedImageRemainsUntilCleared) {
   EXPECT_TRUE(uber_struct->HasLayerContentForTest(image_handle));
 
   // Clearing the Transform of its Image detaches it, triggering the release.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(1);
   flatland->SetContent(kTransformId, kInvalidContentId);
   Present(flatland, true);
 
@@ -5375,7 +5826,7 @@ TEST_F(FlatlandTest, ReleasedImageIdCanBeReused) {
   flatland->SetContent(kTransformId2, kImageId);
   // Both images are attached, so releasing the first image ID shouldn't have released it from the
   // importer.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   Present(flatland, true);
 
   const auto maybe_image_handle2 = flatland->GetContentHandle(kImageId);
@@ -5402,6 +5853,7 @@ TEST_F(FlatlandTest, ReleasedImageIdCanBeReused) {
 
   RunLoopUntilIdle();
   testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
 }
 
 // Test that released Images, when attached to a Transform, are not garbage collected even if
@@ -5437,11 +5889,12 @@ TEST_F(FlatlandTest, ReleasedImagePersistsOutsideGlobalTopology) {
 
   // Remove the entire hierarchy. It is detached from the root, but not cleared
   // from the transform, so it should not be released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   flatland->SetRootTransform(kInvalidTransformId);
   Present(flatland, true);
   RunLoopUntilIdle();
   testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
 
   auto uber_struct = GetUberStruct(flatland.get());
   EXPECT_FALSE(uber_struct->HasLayerContentForTest(image_handle));
@@ -5468,10 +5921,8 @@ TEST_F(FlatlandTest, ClearReleasesImagesAndBufferCollections) {
   properties1.size(SizeU{100, 200});
 
   auto import_token_dup = ref_pair_1.DuplicateImportToken();
-  const allocation::GlobalBufferCollectionId global_collection_id1 =
-      CreateImage(flatland.get(), allocator.get(), kImageId, std::move(ref_pair_1),
-                  std::move(properties1))
-          .collection_id;
+  const auto [global_collection_id1, global_image_id1] = CreateImage(
+      flatland.get(), allocator.get(), kImageId, std::move(ref_pair_1), std::move(properties1));
 
   // Create a transform, make it the root transform, and attach the Image.
   const TransformId kTransformId(2);
@@ -5487,8 +5938,7 @@ TEST_F(FlatlandTest, ClearReleasesImagesAndBufferCollections) {
 
   EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferCollection(global_collection_id1, _))
       .Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(display::ImageId(1))).Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(display::ImageId(2))).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id1)).Times(1);
 
   Present(flatland, true);
 
@@ -5497,10 +5947,9 @@ TEST_F(FlatlandTest, ClearReleasesImagesAndBufferCollections) {
   ImageProperties properties2;
   properties2.size(SizeU{400, 800});
 
-  const allocation::GlobalBufferCollectionId global_collection_id2 =
-      CreateImage(flatland.get(), allocator.get(), kImageId, std::move(ref_pair_2),
-                  std::move(properties2))
-          .collection_id;
+  const auto [global_collection_id2, global_image_id2] = CreateImage(
+      flatland.get(), allocator.get(), kImageId, std::move(ref_pair_2), std::move(properties2));
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id2)).Times(1);
 
   EXPECT_NE(global_collection_id1, global_collection_id2);
 
@@ -5557,11 +6006,12 @@ TEST_F(FlatlandTest, BufferSwapReleasesPreviousImage) {
 
   // Releasing image 1 succeeds, but since it is still attached to the transform,
   // it is not yet released from the importer.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   flatland->ReleaseImage(kImageId1);
   Present(flatland, true);
   RunLoopUntilIdle();
   testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
 
   uber_struct = GetUberStruct(flatland.get());
   EXPECT_TRUE(uber_struct->HasLayerContentForTest(image_handle1));
@@ -5569,11 +6019,12 @@ TEST_F(FlatlandTest, BufferSwapReleasesPreviousImage) {
 
   // Now swap the content on the transform to image 2. This detaches image 1,
   // which should trigger its release.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(1);
   flatland->SetContent(kTransformId, kImageId2);
   Present(flatland, true);
   RunLoopUntilIdle();
   testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
 
   // Verify that the topology now has image 2's handle, and no longer contains image 1's handle.
   uber_struct = GetUberStruct(flatland.get());
@@ -5627,15 +6078,13 @@ TEST_F(FlatlandTest, MultithreadedLinkResolution) {
 
   {
     auto session_id = scheduling::GetNextSessionId();
-    std::vector<std::shared_ptr<BufferCollectionImporter>> importers;
-    importers.push_back(buffer_collection_importer_);
 
     child_flatland = Flatland::New(
         child_flatland_thread_loop_holder, std::move(child_flatland_server_end), session_id,
         [](auto...) {}, flatland_presenter_, link_system_,
-        uber_struct_system_->AllocateQueueForSession(session_id), importers, [](auto...) {},
+        uber_struct_system_->AllocateQueueForSession(session_id), mock_image_importer_,
         [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
-        FlatlandConfig{.use_trusted_flatland_api = true});
+        [](auto...) {}, FlatlandConfig{});
 
     auto status = child_flatland_thread_loop.StartThread();
     EXPECT_EQ(status, ZX_OK);
@@ -5717,12 +6166,6 @@ TEST_F(FlatlandTest, MultithreadedLinkResolution) {
 // Verify that `destroy_instance_function_()` is only invoked once, even if there are multiple
 // errors that each would alone cause `destroy_instance_function_()` to be invoked.
 TEST_F(FlatlandTest, NoDoubleDestroyRequest) {
-  // Create flatland and allocator instances that has two BufferCollectionImporters.
-  std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> no_importers;
-  std::shared_ptr<Allocator> allocator = std::make_shared<Allocator>(
-      dispatcher(), context_provider_.context(), no_importers, no_importers,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "NoDoubleDestroyRequest"));
-
   auto session_id = scheduling::GetNextSessionId();
 
   size_t destroy_instance_function_invocation_count = 0;
@@ -5736,8 +6179,8 @@ TEST_F(FlatlandTest, NoDoubleDestroyRequest) {
         ++destroy_instance_function_invocation_count;
       },
       flatland_presenter_, link_system_, uber_struct_system_->AllocateQueueForSession(session_id),
-      no_importers, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
-      [](auto...) {}, FlatlandConfig{.use_trusted_flatland_api = true});
+      mock_image_importer_, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
+      [](auto...) {}, [](auto...) {}, FlatlandConfig{.use_trusted_flatland_api = true});
 
   // Wait for server channel to be bound; see `Flatland::Bind()`.
   RunLoopUntilIdle();
@@ -5760,9 +6203,8 @@ TEST_F(FlatlandTest, NoDoubleDestroyRequest) {
 TEST_F(FlatlandTest, CreateAndReleaseFilledRect) {
   std::shared_ptr<Flatland> flatland = CreateFlatland();
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _)).Times(0);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(allocation::kInvalidImageId))
-      .Times(0);
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(allocation::kInvalidImageId)).Times(0);
   const ContentId kFilledRectId(1);
   flatland->CreateFilledRect(kFilledRectId);
   Present(flatland, true);
@@ -5961,9 +6403,6 @@ TEST_F(FlatlandTest, ReleaseImageImmediatelyTrusted) {
   const auto global_image_id = global_id_pair.image_id;
   EXPECT_NE(flatland->GetImageObjectForTest(global_image_id), nullptr);
 
-  // Verify the image is present.
-  EXPECT_TRUE(flatland->GetContentHandle(kImageId).has_value());
-
   // Calling ReleaseImageImmediately on a trusted session should succeed (one-way call).
   flatland->ReleaseImageImmediately(kImageId);
 
@@ -5992,14 +6431,95 @@ TEST_F(FlatlandTest, ReleaseImageImmediatelyReleasesImportToken) {
                                           std::move(ref_pair), std::move(properties));
 
   // Releasing the image drops that token, which releases the buffer collection.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id_pair.image_id))
-      .Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id_pair.image_id)).Times(1);
   EXPECT_CALL(*mock_buffer_collection_importer_,
               ReleaseBufferCollection(global_id_pair.collection_id, _))
       .Times(1);
   flatland->ReleaseImageImmediately(kImageId);
   RunLoopUntilIdle();
   testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
+}
+
+TEST_F(FlatlandTest, ReleaseImageImmediatelyBeforeImportSucceeds) {
+  std::optional<std::string> error_log;
+  auto flatland = CreateFlatland(FlatlandConfig{.use_trusted_flatland_api = true});
+  flatland->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  const ContentId kImageId(1);
+  allocation::GlobalImageId global_id = allocation::kInvalidImageId;
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
+      .WillOnce(testing::Invoke([&](const ImageMetadata& metadata, ImageReadinessPolicy) {
+        global_id = metadata.identifier;
+        return fpromise::make_ok_promise();
+      }));
+
+  fidl::Arena arena;
+  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                        .size(fuchsia_math::wire::SizeU{100, 200})
+                        .Build();
+  flatland->CreateImage(kImageId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+  ASSERT_NE(global_id, allocation::kInvalidImageId);
+
+  // Release before the loop runs, i.e. before the import promise resolves.
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
+  flatland->ReleaseImageImmediately(kImageId);
+  RunLoopUntilIdle();
+  testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
+
+  EXPECT_FALSE(error_log.has_value());
+  EXPECT_EQ(flatland->GetImageObjectForTest(global_id), nullptr);
+
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
+  Present(flatland, true);
+  flatland.reset();
+  RunLoopUntilIdle();
+}
+
+TEST_F(FlatlandTest, ReleaseImageImmediatelyBeforeImportFails) {
+  std::optional<std::string> error_log;
+  auto flatland = CreateFlatland(FlatlandConfig{.use_trusted_flatland_api = true});
+  flatland->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  const ContentId kImageId(1);
+  allocation::GlobalImageId global_id = allocation::kInvalidImageId;
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
+      .WillOnce(testing::Invoke([&](const ImageMetadata& metadata, ImageReadinessPolicy) {
+        global_id = metadata.identifier;
+        return fpromise::make_error_promise();
+      }));
+
+  fidl::Arena arena;
+  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                        .size(fuchsia_math::wire::SizeU{100, 200})
+                        .Build();
+  flatland->CreateImage(kImageId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+  ASSERT_NE(global_id, allocation::kInvalidImageId);
+
+  // Release before the loop runs, i.e. before the import promise resolves.
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
+  flatland->ReleaseImageImmediately(kImageId);
+  EXPECT_FALSE(error_log.has_value());
+
+  RunLoopUntilIdle();
+  testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
+  ASSERT_TRUE(error_log.has_value());
+  EXPECT_NE(error_log->find("Importer could not import image"), std::string::npos);
+  EXPECT_EQ(GetFlatlandError(flatland->GetSessionId()), FlatlandError::kBadOperation);
+
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
+  flatland.reset();
+  RunLoopUntilIdle();
 }
 
 TEST_F(FlatlandTest, CreateLayerRejectsZeroId) {
@@ -6189,12 +6709,12 @@ TEST_F(FlatlandTest, ImageReleaseRidesExistingMachinery) {
   // Release the buffer collection.
   EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferCollection(global_collection_id, _))
       .Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   import_token_dup.value().reset();
   RunLoopUntilIdle();
 
   // Release the classic image. Since it is bound to our live layer, it should NOT be released yet.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   flatland->ReleaseImage(kImageId);
   Present(flatland, true);
 
@@ -6206,7 +6726,7 @@ TEST_F(FlatlandTest, ImageReleaseRidesExistingMachinery) {
   EXPECT_THAT(released_images, ::testing::ElementsAre(global_image_id));
 
   // The Flatland destructor will release all images.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
   flatland.reset();
   RunLoopUntilIdle();
 }
@@ -6236,12 +6756,12 @@ TEST_F(FlatlandTest, StackRemovalReleasesImageAtPresent) {
   // Release the buffer collection.
   EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferCollection(global_collection_id, _))
       .Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   import_token_dup.value().reset();
   RunLoopUntilIdle();
 
   // Release the classic image. Since it is bound to our live layer, it should NOT be released yet.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   flatland->ReleaseImage(kImageId);
   Present(flatland, true);
 
@@ -6250,11 +6770,11 @@ TEST_F(FlatlandTest, StackRemovalReleasesImageAtPresent) {
   EXPECT_EQ(flatland->GetLayerObjectForTest(layer), nullptr);
 
   // Call Present(); the image is queued for release behind that frame's release fence.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   Present(flatland, true);
 
-  // Signal the release fence: ReleaseBufferImage(id) is called once.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(1);
+  // Signal the release fence: ReleaseImage(id) is called once.
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 
@@ -6280,7 +6800,7 @@ TEST_F(FlatlandTest, SharedImageReleasedWhenLastLayerDies) {
   // Release the buffer collection.
   EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferCollection(global_collection_id, _))
       .Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   import_token_dup.value().reset();
   RunLoopUntilIdle();
 
@@ -6300,7 +6820,7 @@ TEST_F(FlatlandTest, SharedImageReleasedWhenLastLayerDies) {
   flatland->SetLayerStackData(stack, {layer1, layer2});
 
   // Release the facade content. The image remains live because layer1 and layer2 hold refs.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   flatland->ReleaseImage(kImageId);
   Present(flatland, true);
   EXPECT_EQ(image_object->ref_count, 2u);
@@ -6311,7 +6831,7 @@ TEST_F(FlatlandTest, SharedImageReleasedWhenLastLayerDies) {
   EXPECT_EQ(image_object->ref_count, 1u);
 
   // Present: image should not be released yet.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   Present(flatland, true);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
@@ -6322,10 +6842,10 @@ TEST_F(FlatlandTest, SharedImageReleasedWhenLastLayerDies) {
   EXPECT_EQ(flatland->GetLayerObjectForTest(layer2), nullptr);
 
   // Present: image queued for release, released once the release fence signals.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   Present(flatland, true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 
@@ -6409,14 +6929,14 @@ TEST_F(FlatlandTest, PerPresentReleaseFencesAreIndependent) {
   EXPECT_EQ(flatland->PendingImageReleaseCountForTest(), 2u);
 
   // Signal the second fence and run the loop: only the second image is released, count is 1.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id1)).Times(0);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id2)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id1)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id2)).Times(1);
   fences2[0].signal(0, ZX_EVENT_SIGNALED);
   RunLoopUntilIdle();
   EXPECT_EQ(flatland->PendingImageReleaseCountForTest(), 1u);
 
   // Signal the first fence: the first image is released, count is 0.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id1)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id1)).Times(1);
   fences1[0].signal(0, ZX_EVENT_SIGNALED);
   RunLoopUntilIdle();
   EXPECT_EQ(flatland->PendingImageReleaseCountForTest(), 0u);
@@ -6462,14 +6982,14 @@ TEST_F(FlatlandTest, PendingReleasesDrainedAtTeardown) {
         }
       });
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(0);
   flatland.reset();
   RunLoopUntilIdle();
 
   ASSERT_TRUE(teardown_fence.has_value());
 
   // Signal the teardown fence: the image is released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
   teardown_fence->signal(0, ZX_EVENT_SIGNALED);
   RunLoopUntilIdle();
 }
@@ -6529,13 +7049,13 @@ TEST_F(FlatlandTest, NoDoubleReleaseWhenPerPresentFenceSignalsAfterTeardown) {
   RunLoopUntilIdle();
   ASSERT_TRUE(teardown_fence.has_value());
 
-  // 3. Signal the per-Present fence and run the loop: ReleaseBufferImage is NOT called.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(0);
+  // 3. Signal the per-Present fence and run the loop: ReleaseImage() is NOT called.
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(0);
   per_present_fences[0].signal(0, ZX_EVENT_SIGNALED);
   RunLoopUntilIdle();
 
-  // 4. Signal the RemoveSession fence and run the loop: ReleaseBufferImage(id) exactly once.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(1);
+  // 4. Signal the RemoveSession fence and run the loop: ReleaseImage(id) exactly once.
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
   teardown_fence->signal(0, ZX_EVENT_SIGNALED);
   RunLoopUntilIdle();
 }
@@ -6601,15 +7121,15 @@ TEST_F(FlatlandTest, TeardownGathersRecordsAndAccumulator) {
         }
       });
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id_a)).Times(0);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id_b)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id_a)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id_b)).Times(0);
   flatland.reset();
   RunLoopUntilIdle();
 
   ASSERT_TRUE(teardown_fence.has_value());
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id_a)).Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id_b)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id_a)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id_b)).Times(1);
   teardown_fence->signal(0, ZX_EVENT_SIGNALED);
   RunLoopUntilIdle();
 }
@@ -6690,7 +7210,7 @@ TEST_F(FlatlandTest, ImageReleaseFenceAddedOnlyWhenImagesQueued) {
   EXPECT_EQ(scheduled_fences2.size(), 2u);
 
   // Signal the image release fence to cleanly finish.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
   scheduled_fences2[1].signal(0, ZX_EVENT_SIGNALED);
   RunLoopUntilIdle();
 }
@@ -6753,8 +7273,8 @@ TEST_F(FlatlandTest, OnePresentBatchesReleasesBehindOneFence) {
   ASSERT_EQ(release_fences.size(), 1u);
 
   // Signal the single fence: both images are released, count is 0.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id1)).Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id2)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id1)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id2)).Times(1);
   release_fences[0].signal(0, ZX_EVENT_SIGNALED);
   RunLoopUntilIdle();
   EXPECT_EQ(flatland->PendingImageReleaseCountForTest(), 0u);
@@ -6810,19 +7330,19 @@ TEST_F(FlatlandTest, RebindViaTestSeamReleasesOldImage) {
   EXPECT_NE(flatland->GetImageObjectForTest(global_image_id_b), nullptr);
 
   // Present: image A queued for release.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   Present(flatland, true);
 
   // Signal fence: A released once, B not released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id_a)).Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id_b)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id_a)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id_b)).Times(0);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 
   EXPECT_EQ(flatland->GetImageObjectForTest(global_image_id_a), nullptr);
   EXPECT_NE(flatland->GetImageObjectForTest(global_image_id_b), nullptr);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id_b)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id_b)).Times(1);
 }
 
 // The "test seam" is `SetLayerImageForTest()`, the stand-in for the not-yet-implemented Flatland2
@@ -6865,15 +7385,15 @@ TEST_F(FlatlandTest, RebindSameImageViaTestSeamIsNoOp) {
   ASSERT_NE(layer_object, nullptr);
   EXPECT_EQ(layer_object->image_mode.image_id, global_image_id_a);
 
-  // Present, then signal the fence and run the loop: ReleaseBufferImage Times(0).
+  // Present, then signal the fence and run the loop: ReleaseImage() Times(0).
   // PendingImageReleaseCountForTest() == 0 after the Present (nothing was queued).
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   Present(flatland, true);
   EXPECT_EQ(flatland->PendingImageReleaseCountForTest(), 0u);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id_a)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id_a)).Times(1);
 }
 
 TEST_F(FlatlandTest, CreateImageImportFailureRollsBackImageObject) {
@@ -6892,12 +7412,12 @@ TEST_F(FlatlandTest, CreateImageImportFailureRollsBackImageObject) {
                         .Build();
 
   allocation::GlobalImageId failed_image_id = allocation::kInvalidImageId;
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce([&failed_image_id](const allocation::ImageMetadata& metadata,
-                                   allocation::BufferCollectionUsage) {
-        failed_image_id = metadata.identifier;
-        return fpromise::make_error_promise();
-      });
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
+      .WillOnce(
+          [&failed_image_id](const allocation::ImageMetadata& metadata, ImageReadinessPolicy) {
+            failed_image_id = metadata.identifier;
+            return fpromise::make_error_promise();
+          });
 
   flatland->CreateImage(kImageId, ToWire(ref_pair.DuplicateImportToken()), /*vmo_idx*/ 0,
                         properties);
@@ -6926,7 +7446,7 @@ TEST_F(FlatlandTest, CreateImageImportFailureRollsBackImageObject) {
   // 3. Destroying the session releases the image exactly once, through the RemoveSession
   // fence: the binding was dropped through the ref count, so the id rides the normal path
   // and the importer ignores it.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(failed_image_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(failed_image_id)).Times(1);
 
   std::optional<zx::event> teardown_fence;
   EXPECT_CALL(*mock_flatland_presenter_,
@@ -6967,12 +7487,12 @@ TEST_F(FlatlandTest, LateImportFailureLeavesReusedContentIdIntact) {
   fpromise::bridge<> first_import;
   allocation::GlobalImageId first_id = allocation::kInvalidImageId;
   allocation::GlobalImageId second_id = allocation::kInvalidImageId;
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce([&](const allocation::ImageMetadata& metadata, allocation::BufferCollectionUsage) {
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
+      .WillOnce([&](const allocation::ImageMetadata& metadata, ImageReadinessPolicy) {
         first_id = metadata.identifier;
         return first_import.consumer.promise();
       })
-      .WillOnce([&](const allocation::ImageMetadata& metadata, allocation::BufferCollectionUsage) {
+      .WillOnce([&](const allocation::ImageMetadata& metadata, ImageReadinessPolicy) {
         second_id = metadata.identifier;
         return fpromise::make_ok_promise();
       });
@@ -7013,8 +7533,8 @@ TEST_F(FlatlandTest, LateImportFailureLeavesReusedContentIdIntact) {
   EXPECT_EQ(layer_obj->image_mode.image_id, second_id);
 
   // Teardown: capture the RemoveSession fence, flatland.reset(),
-  // RunLoopUntilIdle(), expect ReleaseBufferImage(first_id) once and
-  // ReleaseBufferImage(second_id) once, signal the fence, RunLoopUntilIdle().
+  // RunLoopUntilIdle(), expect ReleaseImage(first_id) once and
+  // ReleaseImage(second_id) once, signal the fence, RunLoopUntilIdle().
   std::optional<zx::event> teardown_fence;
   EXPECT_CALL(*mock_flatland_presenter_,
               RemoveSession(flatland->GetSessionId(), ::testing::_, ::testing::_))
@@ -7029,8 +7549,8 @@ TEST_F(FlatlandTest, LateImportFailureLeavesReusedContentIdIntact) {
   RunLoopUntilIdle();
 
   ASSERT_TRUE(teardown_fence.has_value());
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(first_id)).Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(second_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(first_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(second_id)).Times(1);
   teardown_fence->signal(0, ZX_EVENT_SIGNALED);
   RunLoopUntilIdle();
 }
@@ -7147,10 +7667,10 @@ TEST_F(Flatland2Test, ReleaseLayerReleasesBoundImage) {
   flatland->ReleaseLayer(kId);
 
   // Present: image queued for release, released once the release fence signals.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   Present(flatland, true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(image_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(image_id)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 
@@ -7174,10 +7694,10 @@ TEST_F(Flatland2Test, ClearReleasesClientHeldLayers) {
   flatland->CreateLayer(kId);
   EXPECT_FALSE(error_log.has_value());
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   Present(flatland, true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(image_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(image_id)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 
@@ -7209,7 +7729,7 @@ TEST_F(Flatland2Test, TeardownReleasesClientHeldLayerImage) {
   RunLoopUntilIdle();
 
   ASSERT_TRUE(teardown_fence.has_value());
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(image_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(image_id)).Times(1);
   teardown_fence->signal(0, ZX_EVENT_SIGNALED);
   RunLoopUntilIdle();
 }
@@ -7848,8 +8368,7 @@ TEST_F(Flatland2Test, MultiAttachSameViewport) {
 
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kParentRoot(1);
   const TransformId kTransformA(2);
@@ -8502,8 +9021,7 @@ TEST_F(Flatland2Test, ResetLayerImagePreservesProperties) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -8613,7 +9131,7 @@ TEST_F(Flatland2Test, ResetLayerImageClearsFullImageSampleRect) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .Times(2)
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
@@ -9397,8 +9915,7 @@ TEST_F(Flatland2Test, CreateImage2ImportsAndRegisters) {
   const ImageId kImageId(1);
   const LayerId kLayerId(1);  // Coincides with image id to test per-type id spaces.
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   fidl::Arena arena;
   auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -9414,11 +9931,12 @@ TEST_F(Flatland2Test, CreateImage2ImportsAndRegisters) {
 
   const auto* img_obj = flatland->GetImageObjectForTest(global_id);
   ASSERT_NE(img_obj, nullptr);
+  ASSERT_NE(img_obj->image, nullptr);
   EXPECT_EQ(img_obj->ref_count, 1u);
-  EXPECT_EQ(img_obj->metadata.identifier, global_id);
-  EXPECT_EQ(img_obj->metadata.width, 100u);
-  EXPECT_EQ(img_obj->metadata.height, 200u);
-  EXPECT_EQ(img_obj->metadata.vmo_index, 0u);
+  EXPECT_EQ(img_obj->image->metadata().identifier, global_id);
+  EXPECT_EQ(img_obj->image->metadata().width, 100u);
+  EXPECT_EQ(img_obj->image->metadata().height, 200u);
+  EXPECT_EQ(img_obj->image->metadata().vmo_index, 0u);
 }
 
 TEST_F(Flatland2Test, CreateImage2ImportFailureCleansUp) {
@@ -9432,7 +9950,7 @@ TEST_F(Flatland2Test, CreateImage2ImportFailureCleansUp) {
   const ImageId kImageId(1);
 
   // Return failure on import.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .WillOnce(ReturnPromise(fpromise::error()));
 
   fidl::Arena arena;
@@ -9453,7 +9971,7 @@ TEST_F(Flatland2Test, CreateImage2ImportFailureCleansUp) {
   EXPECT_EQ(flatland->GetGlobalImageIdForTest(kImageId), allocation::kInvalidImageId);
   EXPECT_EQ(flatland->GetImageObjectForTest(global_id), nullptr);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
   flatland.reset();
   RunLoopUntilIdle();
 }
@@ -9471,7 +9989,7 @@ TEST_F(Flatland2Test, CreateImage2ImportFailureUnbindsLayersAndCleansUp) {
   const LayerId kLayer2(3);
 
   // Return failure on import.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .WillOnce(ReturnPromise(fpromise::error()));
 
   fidl::Arena arena;
@@ -9509,7 +10027,147 @@ TEST_F(Flatland2Test, CreateImage2ImportFailureUnbindsLayersAndCleansUp) {
   EXPECT_EQ(flatland->GetLayerObjectForTest(handle2)->image_mode.image_id,
             allocation::kInvalidImageId);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
+  flatland.reset();
+  RunLoopUntilIdle();
+}
+
+TEST_F(Flatland2Test, AsyncCreateImage2ReadinessFollowsReachableImageLayers) {
+  std::optional<std::string> error_log;
+  auto flatland = CreateFlatland2(&error_log);
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  const TransformId kRoot(1);
+  const LayerStackId kStack(2);
+  const LayerId kLayer(3);
+  const ImageId kImageId(4);
+
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->CreateLayerStack(kStack);
+  flatland->CreateLayer(kLayer);
+  flatland->SetStackLayers(kStack, {kLayer});
+  flatland->SetTransformContent(kRoot, kStack);
+
+  fpromise::bridge<> bridge;
+  allocation::GlobalImageId global_id = allocation::kInvalidImageId;
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, ImageReadinessPolicy::kWaitForImports))
+      .WillOnce(testing::Invoke([&](const ImageMetadata& metadata, ImageReadinessPolicy) {
+        global_id = metadata.identifier;
+        return bridge.consumer.promise();
+      }));
+
+  fidl::Arena arena;
+  auto img_props = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                       .size(fuchsia_math::wire::SizeU{100, 200})
+                       .Build();
+  flatland->CreateImage2(kImageId, ToWire(ref_pair.DuplicateImportToken()), 0, img_props);
+  ASSERT_NE(global_id, allocation::kInvalidImageId);
+
+  // 1. Unbound layer (`kInvisible`): `Present()` does not gate on the pending image.
+  Present(flatland, true);
+  EXPECT_TRUE(mock_image_importer_->last_signal_image_ids().empty());
+
+  // 2. Bound via `SetLayerImage()`, still `kInvisible`: `Present()` does not gate.
+  flatland->SetLayerImage(kLayer, kImageId, std::nullopt, std::nullopt);
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 200});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kInvisible);
+    flatland->SetLayerProperties(kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(flatland, true);
+  EXPECT_TRUE(mock_image_importer_->last_signal_image_ids().empty());
+
+  // 3. Switched to `kSolidColor` while `SetLayerImage()` remains stored on the layer: `Present()`
+  // does not gate on the image.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.color(fuchsia_ui_composition::ColorRgba{1.f, 0.f, 0.f, 1.f});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kSolidColor);
+    flatland->SetLayerProperties(kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(flatland, true);
+  EXPECT_TRUE(mock_image_importer_->last_signal_image_ids().empty());
+
+  // 4. Switched to `kImage` on a reachable visible layer: `Present()` gates until `bridge`
+  // completes and passes `global_id` to `SignalWhenReady()`.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    flatland->SetLayerProperties(kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _)).Times(0);
+  auto present_args = fuchsia_ui_composition::wire::PresentArgs::Builder(arena).Build();
+  flatland->Present(present_args);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_));
+  EXPECT_THAT(mock_image_importer_->last_signal_image_ids(), testing::ElementsAre(global_id));
+
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _)).Times(1);
+  bridge.completer.complete_ok();
+  RunLoopUntilIdle();
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_));
+  EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(testing::AtLeast(0));
+
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
+  flatland.reset();
+  RunLoopUntilIdle();
+}
+
+TEST_F(Flatland2Test, LateFailureAfterReleaseAndReuseImageIdPreservesReplacement) {
+  std::optional<std::string> error_log;
+  auto flatland = CreateFlatland2(&error_log);
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  const ImageId kImageId(1);
+  fpromise::bridge<> first_bridge;
+  allocation::GlobalImageId first_global_id = allocation::kInvalidImageId;
+  allocation::GlobalImageId second_global_id = allocation::kInvalidImageId;
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
+      .WillOnce(testing::Invoke([&](const ImageMetadata& metadata, ImageReadinessPolicy) {
+        first_global_id = metadata.identifier;
+        return first_bridge.consumer.promise();
+      }))
+      .WillOnce(testing::Invoke([&](const ImageMetadata& metadata, ImageReadinessPolicy) {
+        second_global_id = metadata.identifier;
+        return fpromise::make_ok_promise();
+      }));
+
+  fidl::Arena arena;
+  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                        .size(fuchsia_math::wire::SizeU{100, 200})
+                        .Build();
+  flatland->CreateImage2(kImageId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+  ASSERT_NE(first_global_id, allocation::kInvalidImageId);
+
+  // Release `kImageId` and immediately reuse the same client `ImageId` before `first_bridge`
+  // fails.
+  flatland->ReleaseImage2(kImageId);
+  flatland->CreateImage2(kImageId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+  ASSERT_NE(second_global_id, allocation::kInvalidImageId);
+  ASSERT_NE(second_global_id, first_global_id);
+  EXPECT_EQ(flatland->GetGlobalImageIdForTest(kImageId), second_global_id);
+
+  // Fail the first import: `OnImageImportFailed(first_global_id)` must NOT erase the replacement
+  // `images2_[kImageId]` or `second_global_id`'s `ImageObject` while closing the session.
+  first_bridge.completer.complete_error();
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(error_log.has_value());
+  EXPECT_NE(error_log->find("Importer could not import image"), std::string::npos);
+  EXPECT_EQ(GetFlatlandError(flatland->GetSessionId()), FlatlandError::kBadOperation);
+  EXPECT_EQ(flatland->GetGlobalImageIdForTest(kImageId), second_global_id);
+  EXPECT_NE(flatland->GetImageObjectForTest(second_global_id), nullptr);
+
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(first_global_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(second_global_id)).Times(1);
   flatland.reset();
   RunLoopUntilIdle();
 }
@@ -9524,8 +10182,7 @@ TEST_F(Flatland2Test, ReleaseImage2FreesUnboundImage) {
 
   const ImageId kImageId(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   fidl::Arena arena;
   auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -9544,8 +10201,7 @@ TEST_F(Flatland2Test, ReleaseImage2FreesUnboundImage) {
   EXPECT_EQ(flatland->GetImageObjectForTest(global_id), nullptr);
 
   // Client ID kImageId can be reused immediately.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
   auto properties2 = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
                          .size(fuchsia_math::wire::SizeU{50, 60})
                          .Build();
@@ -9557,16 +10213,16 @@ TEST_F(Flatland2Test, ReleaseImage2FreesUnboundImage) {
   EXPECT_NE(global_id2, global_id);
 
   // The first image is queued for release behind the next Present's release fence.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(0);
   Present(flatland, true);
 
-  // Signal the release fence: ReleaseBufferImage(global_id) is called once.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  // Signal the release fence: ReleaseImage(global_id) is called once.
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 
   // The Flatland destructor will release the second image.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id2)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id2)).Times(1);
   flatland.reset();
   RunLoopUntilIdle();
 }
@@ -9583,8 +10239,7 @@ TEST_F(Flatland2Test, ImageObjectRefCountLifecycle) {
   const LayerId kLayer1(2);
   const LayerId kLayer2(3);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   fidl::Arena arena;
   auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -9628,9 +10283,9 @@ TEST_F(Flatland2Test, ImageObjectRefCountLifecycle) {
   EXPECT_EQ(flatland->GetImageObjectForTest(global_id), nullptr);
 
   // Deferred release observed after Present + release fence signal!
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(0);
   Present(flatland, true);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 }
@@ -9646,8 +10301,7 @@ TEST_F(Flatland2Test, ResetLayerUnbindsAndReleasesImage) {
   const ImageId kImageId(1);
   const LayerId kLayerId(2);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   fidl::Arena arena;
   auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -9674,9 +10328,9 @@ TEST_F(Flatland2Test, ResetLayerUnbindsAndReleasesImage) {
   EXPECT_EQ(flatland->GetLayerObjectForTest(handle)->image_mode.image_id,
             allocation::kInvalidImageId);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(0);
   Present(flatland, true);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 }
@@ -9692,8 +10346,7 @@ TEST_F(Flatland2Test, ResetLayerImageUnbindsAndReleasesImage) {
   const ImageId kImageId(1);
   const LayerId kLayerId(2);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   fidl::Arena arena;
   auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -9721,9 +10374,9 @@ TEST_F(Flatland2Test, ResetLayerImageUnbindsAndReleasesImage) {
   EXPECT_EQ(flatland->GetLayerObjectForTest(handle)->image_mode.image_id,
             allocation::kInvalidImageId);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(0);
   Present(flatland, true);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 }
@@ -9747,8 +10400,7 @@ TEST_F(Flatland2Test, StackKeepsLayerKeepsImageAlive) {
   const LayerId kLayerId(2);
   const LayerStackId kStackId(3);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   fidl::Arena arena;
   auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -9778,7 +10430,7 @@ TEST_F(Flatland2Test, StackKeepsLayerKeepsImageAlive) {
   EXPECT_EQ(flatland->GetImageObjectForTest(global_id)->ref_count, 1u);
 
   // Present while attached to stack: image is NOT released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(0);
   Present(flatland, true);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
@@ -9790,9 +10442,9 @@ TEST_F(Flatland2Test, StackKeepsLayerKeepsImageAlive) {
   EXPECT_EQ(flatland->GetImageObjectForTest(global_id), nullptr);
 
   // Image release is now observed after the next Present retires.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(0);
   Present(flatland, true);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 }
@@ -9808,17 +10460,15 @@ TEST_F(Flatland2Test, TeardownReleasesLiveImageObjects) {
   allocation::GlobalImageId id1 = allocation::kInvalidImageId;
   allocation::GlobalImageId id2 = allocation::kInvalidImageId;
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(testing::Invoke(
-          [&id1](const ImageMetadata& metadata, allocation::BufferCollectionUsage usage_type) {
-            id1 = metadata.identifier;
-            return fpromise::make_ok_promise();
-          }))
-      .WillOnce(testing::Invoke(
-          [&id2](const ImageMetadata& metadata, allocation::BufferCollectionUsage usage_type) {
-            id2 = metadata.identifier;
-            return fpromise::make_ok_promise();
-          }));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
+      .WillOnce(testing::Invoke([&id1](const ImageMetadata& metadata, ImageReadinessPolicy) {
+        id1 = metadata.identifier;
+        return fpromise::make_ok_promise();
+      }))
+      .WillOnce(testing::Invoke([&id2](const ImageMetadata& metadata, ImageReadinessPolicy) {
+        id2 = metadata.identifier;
+        return fpromise::make_ok_promise();
+      }));
 
   fidl::Arena arena;
   auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -9832,8 +10482,8 @@ TEST_F(Flatland2Test, TeardownReleasesLiveImageObjects) {
   EXPECT_NE(id2, allocation::kInvalidImageId);
 
   // Destroy the flatland session with live image objects. Both should be released by importers.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(id1)).Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(id2)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(id1)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(id2)).Times(1);
 
   flatland.reset();
   RunLoopUntilIdle();
@@ -9879,8 +10529,7 @@ TEST_F(Flatland2Test, CreateImage2DuplicateIdFails) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   fidl::Arena arena;
   auto properties1 = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -10044,8 +10693,7 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2FreesUnboundImage) {
 
   const ImageId kImageId(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   fidl::Arena arena;
   auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -10059,17 +10707,17 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2FreesUnboundImage) {
   ASSERT_NE(global_id, allocation::kInvalidImageId);
 
   // The importer releases the image before any `Present()`.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
   flatland->ReleaseImageImmediately2(kImageId);
   testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
 
   EXPECT_FALSE(error_log.has_value());
   EXPECT_EQ(flatland->GetGlobalImageIdForTest(kImageId), allocation::kInvalidImageId);
   EXPECT_EQ(flatland->GetImageObjectForTest(global_id), nullptr);
 
   // Client ID `kImageId` can be reused immediately.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
   auto properties2 = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
                          .size(fuchsia_math::wire::SizeU{50, 60})
                          .Build();
@@ -10081,10 +10729,10 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2FreesUnboundImage) {
   EXPECT_NE(global_id2, global_id);
 
   // The first image is not released a second time, either at the next `Present()` or at teardown.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(0);
   Present(flatland, true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id2)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id2)).Times(1);
   flatland.reset();
   RunLoopUntilIdle();
 }
@@ -10101,8 +10749,7 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2UnbindsLayer) {
   const auto collection_id = fsl::GetKoid(ref_pair.export_token.value().get());
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -10147,12 +10794,13 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2UnbindsLayer) {
   EXPECT_FALSE(utils::IsEventSignalled(fence_copy, ZX_EVENT_SIGNALED));
 
   // The importer releases the image before any `Present()`.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
   EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferCollection(collection_id, _))
       .Times(1);
   flatland->ReleaseImageImmediately2(kImage);
   RunLoopUntilIdle();
   testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
 
   EXPECT_FALSE(error_log.has_value());
   EXPECT_EQ(flatland->GetGlobalImageIdForTest(kImage), allocation::kInvalidImageId);
@@ -10164,6 +10812,7 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2UnbindsLayer) {
   ASSERT_NE(layer, nullptr);
   EXPECT_EQ(layer->mode, LayerObject::Mode::kImage);
   EXPECT_EQ(layer->image_mode.image_id, allocation::kInvalidImageId);
+  EXPECT_EQ(layer->image_mode.image, nullptr);
   EXPECT_EQ(layer->common.display_rect,
             (types::Rectangle({.x = 10, .y = 20, .width = 100, .height = 200})));
   EXPECT_EQ(layer->common.opacity, 0.75f);
@@ -10187,12 +10836,13 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2UnbindsLayer) {
   ASSERT_TRUE(std::holds_alternative<UberStructLayer::ImageModeProperties>(us_layer.content));
   const auto& img_content = std::get<UberStructLayer::ImageModeProperties>(us_layer.content);
   EXPECT_EQ(img_content.image_id, allocation::kInvalidImageId);
+  EXPECT_EQ(img_content.image, nullptr);
   EXPECT_EQ(img_content.sample_rect,
             (types::RectangleF({.x = 5.f, .y = 10.f, .width = 50.f, .height = 100.f})));
   EXPECT_TRUE(ComputeResolvedLayers(flatland.get()).empty());
 
   // The image is not released a second time at teardown.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   flatland.reset();
   RunLoopUntilIdle();
 }
@@ -10207,7 +10857,7 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2UnbindsAllLayers) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
@@ -10281,10 +10931,11 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2UnbindsAllLayers) {
                   ->pending_acquire_fence.is_valid());
 
   // Only image A is released, before any `Present()`.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_a)).Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_b)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_a)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_b)).Times(0);
   flatland->ReleaseImageImmediately2(kImageA);
   testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
 
   EXPECT_FALSE(error_log.has_value());
   EXPECT_EQ(flatland->GetImageObjectForTest(global_a), nullptr);
@@ -10322,8 +10973,8 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2UnbindsAllLayers) {
   EXPECT_EQ(std::get<ResolvedLayer::ImageContent>(resolved_layers[0].content).image_id, global_b);
 
   // Teardown releases image B, but not image A a second time.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_a)).Times(0);
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_b)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_a)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_b)).Times(1);
   flatland.reset();
   RunLoopUntilIdle();
 }
@@ -10342,8 +10993,7 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2BeforeImportSucceeds) {
 
   const ImageId kImageId(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   fidl::Arena arena;
   auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
@@ -10354,16 +11004,17 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2BeforeImportSucceeds) {
   ASSERT_NE(global_id, allocation::kInvalidImageId);
 
   // Release before the loop runs, i.e. before the import promise resolves.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
   flatland->ReleaseImageImmediately2(kImageId);
   RunLoopUntilIdle();
   testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
 
   EXPECT_FALSE(error_log.has_value());
   EXPECT_EQ(flatland->GetImageObjectForTest(global_id), nullptr);
 
   // The next `Present()` is not blocked by the finished import.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   Present(flatland, true);
   flatland.reset();
   RunLoopUntilIdle();
@@ -10381,7 +11032,7 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2BeforeImportFails) {
 
   const ImageId kImageId(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .WillOnce(ReturnPromise(fpromise::error()));
 
   fidl::Arena arena;
@@ -10393,17 +11044,18 @@ TEST_F(Flatland2Test, ReleaseImageImmediately2BeforeImportFails) {
   ASSERT_NE(global_id, allocation::kInvalidImageId);
 
   // Release before the loop runs, i.e. before the import promise resolves.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id)).Times(1);
   flatland->ReleaseImageImmediately2(kImageId);
   EXPECT_FALSE(error_log.has_value());
 
   RunLoopUntilIdle();
   testing::Mock::VerifyAndClearExpectations(mock_buffer_collection_importer_);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
   ASSERT_TRUE(error_log.has_value());
   EXPECT_NE(error_log->find("Importer could not import image"), std::string::npos);
   EXPECT_EQ(GetFlatlandError(flatland->GetSessionId()), FlatlandError::kBadOperation);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   flatland.reset();
   RunLoopUntilIdle();
 }
@@ -10421,8 +11073,7 @@ TEST_F(Flatland2Test, ClearResetsFlatland2Ids) {
   const ImageId kImageId(3);
   const ViewportId kViewportId(4);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   flatland->CreateLayer(kLayerId);
   flatland->CreateLayerStack(kStackId);
@@ -10460,8 +11111,7 @@ TEST_F(Flatland2Test, ClearResetsFlatland2Ids) {
   EXPECT_EQ(flatland->GetViewportHandleForTest(kViewportId), std::nullopt);
 
   // Recreate all four IDs: succeeds.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   flatland->CreateLayer(kLayerId);
   flatland->CreateLayerStack(kStackId);
@@ -10493,15 +11143,15 @@ TEST_F(Flatland2Test, ClearResetsFlatland2Ids) {
   EXPECT_NE(*new_viewport_handle, *viewport_handle);
 
   // The unbound image's release is observed at the next Present()'s fence.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(0);
   Present(flatland, true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id)).Times(1);
   ApplySessionUpdatesAndSignalFences();
   RunLoopUntilIdle();
 
   // The Flatland destructor will release the recreated image.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(new_global_image_id)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(new_global_image_id)).Times(1);
   flatland.reset();
   RunLoopUntilIdle();
 }
@@ -10514,8 +11164,7 @@ TEST_F(Flatland2Test, BindResolvesIntoSnapshot) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -10584,7 +11233,7 @@ TEST_F(Flatland2Test, ImageCyclingStableLayer) {
     RegisterBufferCollection(allocator, std::move(ref_pair_b.export_token), CreateToken(), true);
   }
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
@@ -10671,8 +11320,7 @@ TEST_F(Flatland2Test, SharedImageTwoLayers) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer1(2);
@@ -10747,7 +11395,7 @@ TEST_F(Flatland2Test, RebindReleasesOldImage) {
     RegisterBufferCollection(allocator, std::move(ref_pair_b.export_token), CreateToken(), true);
   }
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   const LayerId kLayer(1);
@@ -10839,7 +11487,7 @@ TEST_F(Flatland2Test, SentinelReexpandsOnRebind) {
     RegisterBufferCollection(allocator, std::move(ref_pair_b.export_token), CreateToken(), true);
   }
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
@@ -10943,7 +11591,7 @@ TEST_F(Flatland2Test, StompRefCounts) {
     RegisterBufferCollection(allocator, std::move(ref_pair_c.export_token), CreateToken(), true);
   }
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
@@ -11007,8 +11655,7 @@ TEST_F(Flatland2Test, BoundImageSurvivesClientReleaseInAnyMode) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -11079,8 +11726,7 @@ TEST_F(Flatland2Test, ReplaceImagePlaneAlpha) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -11158,7 +11804,7 @@ TEST_F(Flatland2Test, SampleRectExceedingImageBoundsFailsAtPresent) {
     auto ref_pair = BufferCollectionImportExportTokens::New();
     RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
         .WillOnce(ReturnPromise(fpromise::ok()));
 
     const TransformId kRoot(1);
@@ -11206,7 +11852,7 @@ TEST_F(Flatland2Test, SampleRectExceedingImageBoundsFailsAtPresent) {
     auto ref_pair = BufferCollectionImportExportTokens::New();
     RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
         .WillOnce(ReturnPromise(fpromise::ok()));
 
     const TransformId kRoot(1);
@@ -11256,7 +11902,7 @@ TEST_F(Flatland2Test, SampleRectOrderIndependenceSucceeds) {
     auto ref_pair = BufferCollectionImportExportTokens::New();
     RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
         .WillOnce(ReturnPromise(fpromise::ok()));
 
     const TransformId kRoot(1);
@@ -11298,7 +11944,7 @@ TEST_F(Flatland2Test, SampleRectOrderIndependenceSucceeds) {
     auto ref_pair = BufferCollectionImportExportTokens::New();
     RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
         .WillOnce(ReturnPromise(fpromise::ok()));
 
     const TransformId kRoot(1);
@@ -11342,7 +11988,7 @@ TEST_F(Flatland2Test, SampleRectExceedingBoundsIgnoredWhenModeNotImage) {
     auto ref_pair = BufferCollectionImportExportTokens::New();
     RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
         .WillOnce(ReturnPromise(fpromise::ok()));
 
     const TransformId kRoot(1);
@@ -11412,8 +12058,7 @@ TEST_F(Flatland2Test, BindingInNonImageModeSucceedsAndSticky) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -11471,8 +12116,7 @@ TEST_F(Flatland2Test, PresentBlocksOnAcquireFence) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -11530,8 +12174,7 @@ TEST_F(Flatland2Test, CounterAcquireFence) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -11596,7 +12239,7 @@ TEST_F(Flatland2Test, StompDropsSupersededAcquire) {
     RegisterBufferCollection(allocator, std::move(ref_pair2.export_token), CreateToken(), true);
   }
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .Times(2)
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
@@ -11679,7 +12322,7 @@ TEST_F(Flatland2Test, MultipleLayersOneWaitSet) {
     RegisterBufferCollection(allocator, std::move(ref_pair2.export_token), CreateToken(), true);
   }
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .Times(2)
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
@@ -11759,8 +12402,7 @@ TEST_F(Flatland2Test, ResetLayerDropsPendingAcquire) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -11816,8 +12458,7 @@ TEST_F(Flatland2Test, ResetLayerImageDropsPendingAcquire) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -11872,8 +12513,7 @@ TEST_F(Flatland2Test, UnbindLayerImageDropsPendingAcquire) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -11937,7 +12577,7 @@ TEST_F(Flatland2Test, ImageImportFailureDropsPendingAcquire) {
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
   // Return failure on import.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .WillOnce(ReturnPromise(fpromise::error()));
 
   const TransformId kRoot(1);
@@ -11994,8 +12634,7 @@ TEST_F(Flatland2Test, ReleaseLayerDropsPendingAcquire) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -12052,7 +12691,7 @@ TEST_F(Flatland2Test, StompWithNullFenceDropsPendingAcquire) {
     RegisterBufferCollection(allocator, std::move(ref_pair2.export_token), CreateToken(), true);
   }
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .Times(2)
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
@@ -12128,7 +12767,7 @@ TEST_F(Flatland2Test, MixedFenceTypesOneWaitSet) {
     RegisterBufferCollection(allocator, std::move(ref_pair2.export_token), CreateToken(), true);
   }
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .Times(2)
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
@@ -12213,8 +12852,7 @@ TEST_F(Flatland2Test, AcquireFenceWithoutWaitRightClosesSession) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const LayerId kLayer(1);
   const ImageId kImage(2);
@@ -12252,8 +12890,7 @@ TEST_F(Flatland2Test, UnstackedLayerAcquireDoesNotBlockPresent) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -12324,8 +12961,7 @@ TEST_F(Flatland2Test, NonImageModeAcquireDoesNotBlockPresent) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -12405,8 +13041,7 @@ TEST_F(Flatland2Test, AcquiredFenceNotRewaitedOnSubsequentPresent) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -12490,8 +13125,7 @@ TEST_F(Flatland2Test, ReleaseFenceHeldWhileDisplayed) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -12555,7 +13189,7 @@ TEST_F(Flatland2Test, RebindDeliversPredecessorFence) {
   RegisterBufferCollection(allocator, std::move(ref_pair_a.export_token), CreateToken(), true);
   RegisterBufferCollection(allocator, std::move(ref_pair_b.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .Times(2)
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
@@ -12642,7 +13276,7 @@ TEST_F(Flatland2Test, RebindDeliversPredecessorCounterFence) {
   RegisterBufferCollection(allocator, std::move(ref_pair_a.export_token), CreateToken(), true);
   RegisterBufferCollection(allocator, std::move(ref_pair_b.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .Times(2)
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
@@ -12733,8 +13367,7 @@ TEST_F(Flatland2Test, RebindSameImageDeliversPredecessorFence) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -12850,8 +13483,7 @@ TEST_F(Flatland2Test, HeldReleaseFenceSurvivesModeChange) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -12967,8 +13599,7 @@ TEST_F(Flatland2Test, ResetLayerDeliversFence) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -13034,8 +13665,7 @@ TEST_F(Flatland2Test, ResetLayerDeliversCounterFence) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -13102,8 +13732,7 @@ TEST_F(Flatland2Test, ResetLayerImageDeliversFence) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -13169,8 +13798,7 @@ TEST_F(Flatland2Test, ResetLayerImageDeliversCounterFence) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -13237,8 +13865,7 @@ TEST_F(Flatland2Test, LayerCleanupDeliversFence) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -13316,8 +13943,7 @@ TEST_F(Flatland2Test, LayerCleanupDeliversCounterFence) {
   auto ref_pair = BufferCollectionImportExportTokens::New();
   RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   const TransformId kRoot(1);
   const LayerId kLayer(2);
@@ -13401,7 +14027,7 @@ TEST_F(Flatland2Test, StompDeliversMiddleFence) {
   RegisterBufferCollection(allocator, std::move(ref_pair_b.export_token), CreateToken(), true);
   RegisterBufferCollection(allocator, std::move(ref_pair_c.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .Times(3)
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
@@ -13524,7 +14150,7 @@ TEST_F(Flatland2Test, SharedImageFencesIndependent) {
   RegisterBufferCollection(allocator, std::move(ref_pair1.export_token), CreateToken(), true);
   RegisterBufferCollection(allocator, std::move(ref_pair2.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .Times(2)
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
@@ -13620,7 +14246,7 @@ TEST_F(Flatland2Test, ReleaseCounterWithoutWriteRightClosesSession) {
     auto ref_pair = BufferCollectionImportExportTokens::New();
     RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
         .WillOnce(ReturnPromise(fpromise::ok()));
 
     const LayerId kLayer(1);
@@ -13658,7 +14284,7 @@ TEST_F(Flatland2Test, ReleaseCounterWithoutWriteRightClosesSession) {
     auto ref_pair = BufferCollectionImportExportTokens::New();
     RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
 
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
         .WillOnce(ReturnPromise(fpromise::ok()));
 
     const LayerId kLayer(1);
@@ -13700,7 +14326,7 @@ TEST_F(Flatland2Test, ReleaseFencesSignaledOnTeardown) {
   RegisterBufferCollection(allocator, std::move(ref_pair_b.export_token), CreateToken(), true);
   RegisterBufferCollection(allocator, std::move(ref_pair_c.export_token), CreateToken(), true);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
       .Times(3)
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
@@ -14375,8 +15001,7 @@ TEST_F(Flatland2Test, ViewportIdSpaceIsPerType) {
   const ImageId kImageId(1);
   const ViewportId kViewportId(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
 
   flatland->CreateLayer(kLayerId);
   flatland->CreateLayerStack(kStackId);
@@ -14661,12 +15286,14 @@ TEST_F(Flatland1FacadeTest, CreateImagePopulatesLayerStackSchema) {
   ASSERT_TRUE(std::holds_alternative<UberStructLayer::ImageModeProperties>(layer.content));
   const auto& content = std::get<UberStructLayer::ImageModeProperties>(layer.content);
   EXPECT_NE(content.image_id, allocation::kInvalidImageId);
+  EXPECT_NE(content.image, nullptr);
   EXPECT_EQ(content, (UberStructLayer::ImageModeProperties{
                          .sample_rect = {{0.f, 0.f, 100.f, 200.f}},
                          .transform = types::RotateFlip::kIdentity(),
                          .image_id = content.image_id,
                          .image_width = 100u,
                          .image_height = 200u,
+                         .image = content.image,
                      }));
 }
 
@@ -15101,12 +15728,14 @@ TEST_F(Flatland1FacadeTest, FilledRectInterleavesWithImagesInZOrder) {
     const UberStructLayer& layer = uber_struct->layers.find(layer_handle)->second;
     ASSERT_TRUE(std::holds_alternative<UberStructLayer::ImageModeProperties>(layer.content));
     const auto& content = std::get<UberStructLayer::ImageModeProperties>(layer.content);
+    EXPECT_NE(content.image, nullptr);
     EXPECT_EQ(content, (UberStructLayer::ImageModeProperties{
                            .sample_rect = {{0.f, 0.f, 100.f, 200.f}},
                            .transform = types::RotateFlip::kIdentity(),
                            .image_id = content.image_id,
                            .image_width = 100u,
                            .image_height = 200u,
+                           .image = content.image,
                        }));
   }
 
@@ -15145,12 +15774,14 @@ TEST_F(Flatland1FacadeTest, FilledRectInterleavesWithImagesInZOrder) {
     const UberStructLayer& layer = uber_struct->layers.find(layer_handle)->second;
     ASSERT_TRUE(std::holds_alternative<UberStructLayer::ImageModeProperties>(layer.content));
     const auto& content = std::get<UberStructLayer::ImageModeProperties>(layer.content);
+    EXPECT_NE(content.image, nullptr);
     EXPECT_EQ(content, (UberStructLayer::ImageModeProperties{
                            .sample_rect = {{0.f, 0.f, 300.f, 400.f}},
                            .transform = types::RotateFlip::kIdentity(),
                            .image_id = content.image_id,
                            .image_width = 300u,
                            .image_height = 400u,
+                           .image = content.image,
                        }));
   }
 
@@ -15822,43 +16453,32 @@ TEST_F(FlatlandTest, LayerMutatorsLeaveDirtySignalClear) {
   const std::vector<Case> cases = {
       {.name = "SetImageDestinationSize",
        .mutate = [&] { flatland->SetImageDestinationSize(kAttachedImageId, {64, 64}); }},
-      {.name = "SetImageSampleRegion",
-       .mutate =
-           [&] {
-             flatland->SetImageSampleRegion(kAttachedImageId,
-                                            types::RectangleF({0.f, 0.f, 32.f, 32.f}));
-           }},
-      {.name = "SetImageBlendMode",
-       .mutate =
-           [&] {
-             flatland->SetImageBlendMode(kAttachedImageId, types::BlendMode::kPremultipliedAlpha());
-           }},
+      {.name = "SetImageSampleRegion", .mutate = [&] {
+         flatland->SetImageSampleRegion(kAttachedImageId,
+                                        types::RectangleF({0.f, 0.f, 32.f, 32.f}));
+       }},
+      {.name = "SetImageBlendMode", .mutate = [&] {
+         flatland->SetImageBlendMode(kAttachedImageId, types::BlendMode::kPremultipliedAlpha());
+       }},
       {.name = "SetImageOpacity",
        .mutate = [&] { flatland->SetImageOpacity(kAttachedImageId, 0.75f); }},
-      {.name = "SetImageFlip",
-       .mutate =
-           [&] {
-             flatland->SetImageFlip(kAttachedImageId,
-                                    fuchsia_ui_composition::ImageFlip::kLeftRight);
-           }},
-      {.name = "SetSolidFill",
-       .mutate =
-           [&] { flatland->SetSolidFill(kAttachedRectId, {0.2f, 0.4f, 0.6f, 0.8f}, {40, 40}); }},
-      {.name = "CreateImage",
-       .mutate =
-           [&] {
-             CreateImage(flatland.get(), allocator.get(), kUnattachedImageId,
-                         BufferCollectionImportExportTokens::New(),
-                         fuchsia_ui_composition::ImageProperties{{.size = SizeU{32, 32}}});
-           }},
+      {.name = "SetImageFlip", .mutate = [&] {
+         flatland->SetImageFlip(kAttachedImageId, fuchsia_ui_composition::ImageFlip::kLeftRight);
+       }},
+      {.name = "SetSolidFill", .mutate = [&] {
+         flatland->SetSolidFill(kAttachedRectId, {0.2f, 0.4f, 0.6f, 0.8f}, {40, 40});
+       }},
+      {.name = "CreateImage", .mutate = [&] {
+         CreateImage(flatland.get(), allocator.get(), kUnattachedImageId,
+                     BufferCollectionImportExportTokens::New(),
+                     fuchsia_ui_composition::ImageProperties{{.size = SizeU{32, 32}}});
+       }},
       {.name = "ReleaseImage_Attached",
        .mutate = [&] { flatland->ReleaseImage(kAttachedImageId); }},
-      {.name = "ReleaseImage_Unattached",
-       .mutate =
-           [&] {
-             EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
-             flatland->ReleaseImage(kUnattachedImageId);
-           }},
+      {.name = "ReleaseImage_Unattached", .mutate = [&] {
+         EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(1);
+         flatland->ReleaseImage(kUnattachedImageId);
+       }},
       {.name = "CreateFilledRect",
        .mutate = [&] { flatland->CreateFilledRect(kUnattachedRectId); }},
       {.name = "ReleaseFilledRect_Attached",
@@ -15869,38 +16489,31 @@ TEST_F(FlatlandTest, LayerMutatorsLeaveDirtySignalClear) {
       {.name = "ReleaseTransform_Attached",
        .mutate = [&] { flatland->ReleaseTransform(kChildTransform); }},
       {.name = "ReleaseTransform_Unattached",
-       .mutate =
-           [&] {
-             const auto uber_struct = GetUberStruct(flatland.get());
-             EXPECT_TRUE(uber_struct->local_matrices.contains(unattached_handle));
-             EXPECT_TRUE(uber_struct->local_opacity_values.contains(unattached_handle));
-             EXPECT_TRUE(uber_struct->local_clip_regions.contains(unattached_handle));
-             EXPECT_TRUE(uber_struct->local_hit_regions_map.contains(unattached_handle));
-             flatland->ReleaseTransform(kUnattachedTransform);
-           },
+       .mutate = [&] {
+         const auto uber_struct = GetUberStruct(flatland.get());
+         EXPECT_TRUE(uber_struct->local_matrices.contains(unattached_handle));
+         EXPECT_TRUE(uber_struct->local_opacity_values.contains(unattached_handle));
+         EXPECT_TRUE(uber_struct->local_clip_regions.contains(unattached_handle));
+         EXPECT_TRUE(uber_struct->local_hit_regions_map.contains(unattached_handle));
+         flatland->ReleaseTransform(kUnattachedTransform);
+       },
        // The following `Present()` erases the released transform's entries.
-       .verify =
-           [&] {
-             const auto uber_struct = GetUberStruct(flatland.get());
-             EXPECT_FALSE(uber_struct->local_matrices.contains(unattached_handle));
-             EXPECT_FALSE(uber_struct->local_opacity_values.contains(unattached_handle));
-             EXPECT_FALSE(uber_struct->local_clip_regions.contains(unattached_handle));
-             EXPECT_FALSE(uber_struct->local_hit_regions_map.contains(unattached_handle));
-           }},
-      {.name = "SetHitRegions",
-       .mutate =
-           [&] {
-             flatland->SetHitRegions(
-                 kRootTransform,
-                 {{.region = {.x = 0, .y = 0, .width = 10, .height = 10},
-                   .hit_test = fuchsia_ui_composition::HitTestInteraction::kDefault}});
-           }},
-      {.name = "SetInfiniteHitRegion",
-       .mutate =
-           [&] {
-             flatland->SetInfiniteHitRegion(kRootTransform,
-                                            fuchsia_ui_composition::HitTestInteraction::kDefault);
-           }},
+       .verify = [&] {
+         const auto uber_struct = GetUberStruct(flatland.get());
+         EXPECT_FALSE(uber_struct->local_matrices.contains(unattached_handle));
+         EXPECT_FALSE(uber_struct->local_opacity_values.contains(unattached_handle));
+         EXPECT_FALSE(uber_struct->local_clip_regions.contains(unattached_handle));
+         EXPECT_FALSE(uber_struct->local_hit_regions_map.contains(unattached_handle));
+       }},
+      {.name = "SetHitRegions", .mutate = [&] {
+         flatland->SetHitRegions(
+             kRootTransform, {{.region = {.x = 0, .y = 0, .width = 10, .height = 10},
+                               .hit_test = fuchsia_ui_composition::HitTestInteraction::kDefault}});
+       }},
+      {.name = "SetInfiniteHitRegion", .mutate = [&] {
+         flatland->SetInfiniteHitRegion(kRootTransform,
+                                        fuchsia_ui_composition::HitTestInteraction::kDefault);
+       }},
       {.name = "SetDebugName", .mutate = [&] { flatland->SetDebugName("test_client"); }},
   };
 
@@ -15915,7 +16528,7 @@ TEST_F(FlatlandTest, LayerMutatorsLeaveDirtySignalClear) {
   }
 
   // Clean up remaining attached image when flatland is destroyed.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(1);
 }
 
 // Verifies that the Flatland2 mutators that change a transform's priority child or mutate
@@ -15954,20 +16567,18 @@ TEST_F(Flatland2Test, TransformGraphMutatorsSetDirtySignal) {
       {.name = "SetTransformContent_Swap",
        .mutate = [&] { flatland->SetTransformContent(kRoot, kStackB); }},
       {.name = "ClearTransformContent", .mutate = [&] { flatland->ClearTransformContent(kRoot); }},
-      {.name = "CreateViewport2",
-       .mutate =
-           [&] { std::tie(view_token, std::ignore) = CreateViewport2(flatland.get(), kViewport); }},
+      {.name = "CreateViewport2", .mutate = [&] {
+         std::tie(view_token, std::ignore) = CreateViewport2(flatland.get(), kViewport);
+       }},
       {.name = "SetTransformContent_AttachViewport",
        .mutate = [&] { flatland->SetTransformContent(kRoot, kViewport); }},
-      {.name = "SetViewportProperties2",
-       .mutate =
-           [&] {
-             fidl::Arena arena;
-             auto props = fuchsia_ui_composition::wire::ViewportProperties::Builder(arena)
-                              .logical_size({200, 200})
-                              .Build();
-             flatland->SetViewportProperties2(kViewport, props);
-           }},
+      {.name = "SetViewportProperties2", .mutate = [&] {
+         fidl::Arena arena;
+         auto props = fuchsia_ui_composition::wire::ViewportProperties::Builder(arena)
+                          .logical_size({200, 200})
+                          .Build();
+         flatland->SetViewportProperties2(kViewport, props);
+       }},
       {.name = "ReleaseViewport2",
        .mutate = [&] { flatland->ReleaseViewport2(kViewport, [](auto) {}); }},
   };
@@ -16012,8 +16623,7 @@ TEST_F(Flatland2Test, LayerMutatorsLeaveDirtySignalClear) {
   flatland->CreateTransform(kRoot);
   flatland->SetRootTransform(kRoot);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
   flatland->CreateImage2(kImage1, ToWire(ref_pair.DuplicateImportToken()), 0, image_properties);
   RunLoopUntilIdle();
   const auto global_image_id1 = flatland->GetGlobalImageIdForTest(kImage1);
@@ -16036,26 +16646,22 @@ TEST_F(Flatland2Test, LayerMutatorsLeaveDirtySignalClear) {
     std::function<void()> mutate;
   };
   const std::vector<Case> cases = {
-      {.name = "CreateImage2",
-       .mutate =
-           [&] {
-             EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-                 .WillOnce(ReturnPromise(fpromise::ok()));
-             flatland->CreateImage2(kImage2, ToWire(ref_pair.DuplicateImportToken()), 0,
-                                    image_properties);
-             RunLoopUntilIdle();
-           }},
+      {.name = "CreateImage2", .mutate = [&] {
+         EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
+             .WillOnce(ReturnPromise(fpromise::ok()));
+         flatland->CreateImage2(kImage2, ToWire(ref_pair.DuplicateImportToken()), 0,
+                                image_properties);
+         RunLoopUntilIdle();
+       }},
       {.name = "SetLayerImage",
        .mutate = [&] { flatland->SetLayerImage(kLayer2, kImage2, std::nullopt, std::nullopt); }},
       {.name = "ResetLayerImage", .mutate = [&] { flatland->ResetLayerImage(kLayer2); }},
-      {.name = "SetLayerProperties",
-       .mutate =
-           [&] {
-             fuchsia_ui_composition::LayerProperties props;
-             props.display_rect(fuchsia_math::RectU{10, 20, 30, 40});
-             props.opacity(0.5f);
-             flatland->SetLayerProperties(kLayer1, fidl::ToWire(arena, std::move(props)));
-           }},
+      {.name = "SetLayerProperties", .mutate = [&] {
+         fuchsia_ui_composition::LayerProperties props;
+         props.display_rect(fuchsia_math::RectU{10, 20, 30, 40});
+         props.opacity(0.5f);
+         flatland->SetLayerProperties(kLayer1, fidl::ToWire(arena, std::move(props)));
+       }},
       {.name = "ResetLayer", .mutate = [&] { flatland->ResetLayer(kLayer2); }},
       {.name = "SetStackLayers_Reorder",
        .mutate = [&] { flatland->SetStackLayers(kStackA, {kLayer2, kLayer1}); }},
@@ -16073,14 +16679,12 @@ TEST_F(Flatland2Test, LayerMutatorsLeaveDirtySignalClear) {
       {.name = "ReleaseLayerStack_Attached",
        .mutate = [&] { flatland->ReleaseLayerStack(kStackA); }},
       // `ResetLayer()` unbound the second image, so releasing it frees it.
-      {.name = "ReleaseImage2_Unbound",
-       .mutate =
-           [&] {
-             EXPECT_CALL(*mock_buffer_collection_importer_,
-                         ReleaseBufferImage(flatland->GetGlobalImageIdForTest(kImage2)))
-                 .Times(1);
-             flatland->ReleaseImage2(kImage2);
-           }},
+      {.name = "ReleaseImage2_Unbound", .mutate = [&] {
+         EXPECT_CALL(*mock_image_importer_,
+                     ReleaseImageMock(flatland->GetGlobalImageIdForTest(kImage2)))
+             .Times(1);
+         flatland->ReleaseImage2(kImage2);
+       }},
       // The first image stays bound to `kLayer1`, which keeps it alive.
       {.name = "ReleaseImage2_Bound", .mutate = [&] { flatland->ReleaseImage2(kImage1); }},
   };
@@ -16094,7 +16698,7 @@ TEST_F(Flatland2Test, LayerMutatorsLeaveDirtySignalClear) {
   EXPECT_FALSE(error_log.has_value());
 
   // The Flatland destructor releases the first image.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_image_id1)).Times(1);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_image_id1)).Times(1);
   flatland.reset();
   RunLoopUntilIdle();
 }

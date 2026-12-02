@@ -19,6 +19,8 @@
 #include "src/ui/scenic/lib/display/fidl_id_types.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
 #include "src/ui/scenic/lib/flatland/global_matrix_data.h"
+#include "src/ui/scenic/lib/flatland/image_import/imported_image.h"
+#include "src/ui/scenic/lib/flatland/image_import/testing/image_import_test_peer.h"
 #include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
 
 #include <glm/gtc/constants.hpp>
@@ -171,20 +173,18 @@ TEST(GlobalRenderListTest, SingleImageLayerIdentityMatrix) {
   uber_struct->layer_stacks[kRoot] = {kLayer};
 
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kIdentity(),
-              .image_id = display::ImageId(42),
-              .image_width = 100,
-              .image_height = 200,
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 1.f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kIdentity(),
+          .image_id = display::ImageId(42),
+          .image_width = 100,
+          .image_height = 200,
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 1.f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = std::move(uber_struct);
@@ -224,20 +224,18 @@ TEST(GlobalRenderListTest, TranslationAndScaleApplyToDisplayRect) {
   uber_struct->layer_stacks[kRoot] = {kLayer};
 
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kIdentity(),
-              .image_id = display::ImageId(42),
-              .image_width = 100,
-              .image_height = 200,
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 10, .y = 20, .width = 100, .height = 200}),
-              .opacity = 1.f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kIdentity(),
+          .image_id = display::ImageId(42),
+          .image_width = 100,
+          .image_height = 200,
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 10, .y = 20, .width = 100, .height = 200}),
+          .opacity = 1.f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = std::move(uber_struct);
@@ -276,20 +274,18 @@ TEST(GlobalRenderListTest, Rotation90ProducesOrientationAndPermutedUVs) {
   uber_struct->layer_stacks[kRoot] = {kLayer};
 
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 10.f, .y = 20.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kIdentity(),
-              .image_id = display::ImageId(42),
-              .image_width = 500,
-              .image_height = 500,
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 1.f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 10.f, .y = 20.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kIdentity(),
+          .image_id = display::ImageId(42),
+          .image_width = 500,
+          .image_height = 500,
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 1.f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = std::move(uber_struct);
@@ -330,20 +326,18 @@ TEST(GlobalRenderListTest, FlipComposesWithRotation) {
 
   // Flip LEFT_RIGHT under a 90° CCW parent
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 10.f, .y = 20.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kReflectY(),  // LEFT_RIGHT
-              .image_id = display::ImageId(42),
-              .image_width = 500,
-              .image_height = 500,
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 1.f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 10.f, .y = 20.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kReflectY(),  // LEFT_RIGHT
+          .image_id = display::ImageId(42),
+          .image_width = 500,
+          .image_height = 500,
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 1.f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = std::move(uber_struct);
@@ -383,20 +377,18 @@ TEST(GlobalRenderListTest, ClipShrinksDstAndUVsProportionally) {
   uber_struct->layer_stacks[kRoot] = {kLayer};
 
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kIdentity(),
-              .image_id = display::ImageId(42),
-              .image_width = 100,
-              .image_height = 200,
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 1.f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kIdentity(),
+          .image_id = display::ImageId(42),
+          .image_width = 100,
+          .image_height = 200,
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 1.f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = std::move(uber_struct);
@@ -428,20 +420,18 @@ TEST(GlobalRenderListTest, ClipToEmptyDropsLayer) {
   uber_struct->layer_stacks[kRoot] = {kLayer};
 
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kIdentity(),
-              .image_id = display::ImageId(42),
-              .image_width = 100,
-              .image_height = 200,
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 1.f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kIdentity(),
+          .image_id = display::ImageId(42),
+          .image_width = 100,
+          .image_height = 200,
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 1.f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = std::move(uber_struct);
@@ -471,32 +461,28 @@ TEST(GlobalRenderListTest, OpacityMultipliesDownTheChain) {
   uber_struct->layer_stacks[kChild] = {kLayer1, kLayer2};
 
   UberStructLayer uber_layer1{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kIdentity(),
-              .image_id = display::ImageId(42),
-              .image_width = 100,
-              .image_height = 200,
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 0.5f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kIdentity(),
+          .image_id = display::ImageId(42),
+          .image_width = 100,
+          .image_height = 200,
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 0.5f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   UberStructLayer uber_layer2{
-      .content =
-          UberStructLayer::SolidColorModeProperties{
-              .color = {1.f, 1.f, 1.f, 1.f},
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 0.5f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::SolidColorModeProperties{
+          .color = {1.f, 1.f, 1.f, 1.f},
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 0.5f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer1] = uber_layer1;
   uber_struct->layers[kLayer2] = uber_layer2;
@@ -704,31 +690,27 @@ TEST(GlobalRenderListTest, EffectiveOpacityCombinesLayerAndInheritedOpacity) {
   uber_struct->layer_stacks[kChild] = {kImageLayer, kSolidLayer};
 
   uber_struct->layers[kImageLayer] = UberStructLayer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kIdentity(),
-              .image_id = display::ImageId(42),
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 0.5f,
-              .blend_mode = BlendMode::kPremultipliedAlpha(),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kIdentity(),
+          .image_id = display::ImageId(42),
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 0.5f,
+          .blend_mode = BlendMode::kPremultipliedAlpha(),
+      },
   };
 
   uber_struct->layers[kSolidLayer] = UberStructLayer{
-      .content =
-          UberStructLayer::SolidColorModeProperties{
-              .color = {0.5f, 0.25f, 1.f, 0.8f},
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 0.5f,
-              .blend_mode = BlendMode::kPremultipliedAlpha(),
-          },
+      .content = UberStructLayer::SolidColorModeProperties{
+          .color = {0.5f, 0.25f, 1.f, 0.8f},
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 0.5f,
+          .blend_mode = BlendMode::kPremultipliedAlpha(),
+      },
   };
   snapshot[1] = uber_struct;
 
@@ -764,29 +746,25 @@ TEST(GlobalRenderListTest, InvisibleLayersSkipped) {
     const LayerHandle kLayer2(1, 2);
     uber_struct->layer_stacks[kRoot] = {kLayer1, kLayer2};
     UberStructLayer uber_layer1{
-        .content =
-            UberStructLayer::ImageModeProperties{
-                .transform = RotateFlip::kIdentity(),
-                .image_id = display::ImageId(42),
-            },
+        .content = UberStructLayer::ImageModeProperties{
+            .transform = RotateFlip::kIdentity(),
+            .image_id = display::ImageId(42),
+        },
         // width is 0, therefore rect is considered empty.
-        .common =
-            {
-                .display_rect = Rectangle({.x = 0, .y = 0, .width = 0, .height = 200}),
-                .opacity = 1.f,
-            },
+        .common = {
+            .display_rect = Rectangle({.x = 0, .y = 0, .width = 0, .height = 200}),
+            .opacity = 1.f,
+        },
     };
     UberStructLayer uber_layer2{
-        .content =
-            UberStructLayer::SolidColorModeProperties{
-                .color = {1.f, 1.f, 1.f, 1.f},
-            },
+        .content = UberStructLayer::SolidColorModeProperties{
+            .color = {1.f, 1.f, 1.f, 1.f},
+        },
         // height is 0, therefore rect is considered empty.
-        .common =
-            {
-                .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 0}),
-                .opacity = 1.f,
-            },
+        .common = {
+            .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 0}),
+            .opacity = 1.f,
+        },
     };
     uber_struct->layers[kLayer1] = uber_layer1;
     uber_struct->layers[kLayer2] = uber_layer2;
@@ -805,28 +783,24 @@ TEST(GlobalRenderListTest, InvisibleLayersSkipped) {
     const LayerHandle kLayer2(1, 2);
     uber_struct->layer_stacks[kRoot] = {kLayer1, kLayer2};
     UberStructLayer uber_layer1{
-        .content =
-            UberStructLayer::ImageModeProperties{
-                .transform = RotateFlip::kIdentity(),
-                .image_id = display::ImageId(42),
-            },
-        .common =
-            {
-                .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-                .opacity = 0.f,
-            },
+        .content = UberStructLayer::ImageModeProperties{
+            .transform = RotateFlip::kIdentity(),
+            .image_id = display::ImageId(42),
+        },
+        .common = {
+            .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+            .opacity = 0.f,
+        },
     };
     UberStructLayer uber_layer2{
-        .content =
-            UberStructLayer::SolidColorModeProperties{
-                .color = {1.f, 1.f, 1.f, 1.f},
-            },
-        .common =
-            {
-                .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-                .opacity = 0.f,
-                .blend_mode = BlendMode::kReplace(),
-            },
+        .content = UberStructLayer::SolidColorModeProperties{
+            .color = {1.f, 1.f, 1.f, 1.f},
+        },
+        .common = {
+            .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+            .opacity = 0.f,
+            .blend_mode = BlendMode::kReplace(),
+        },
     };
     uber_struct->layers[kLayer1] = uber_layer1;
     uber_struct->layers[kLayer2] = uber_layer2;
@@ -844,16 +818,14 @@ TEST(GlobalRenderListTest, InvisibleLayersSkipped) {
     const LayerHandle kLayer(1, 1);
     uber_struct->layer_stacks[kRoot] = {kLayer};
     UberStructLayer uber_layer{
-        .content =
-            UberStructLayer::ImageModeProperties{
-                .transform = RotateFlip::kIdentity(),
-                .image_id = allocation::kInvalidImageId,
-            },
-        .common =
-            {
-                .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-                .opacity = 1.f,
-            },
+        .content = UberStructLayer::ImageModeProperties{
+            .transform = RotateFlip::kIdentity(),
+            .image_id = allocation::kInvalidImageId,
+        },
+        .common = {
+            .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+            .opacity = 1.f,
+        },
     };
     uber_struct->layers[kLayer] = uber_layer;
     snapshot[1] = std::move(uber_struct);
@@ -872,16 +844,14 @@ TEST(GlobalRenderListTest, InvisibleLayersSkipped) {
     const LayerHandle kLayer(1, 1);
     uber_struct->layer_stacks[kRoot] = {kLayer};
     UberStructLayer uber_layer{
-        .content =
-            UberStructLayer::SolidColorModeProperties{
-                .color = {0.5f, 0.25f, 1.f, 0.f},
-            },
-        .common =
-            {
-                .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-                .opacity = 1.f,
-                .blend_mode = BlendMode::kReplace(),
-            },
+        .content = UberStructLayer::SolidColorModeProperties{
+            .color = {0.5f, 0.25f, 1.f, 0.f},
+        },
+        .common = {
+            .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+            .opacity = 1.f,
+            .blend_mode = BlendMode::kReplace(),
+        },
     };
     uber_struct->layers[kLayer] = uber_layer;
     snapshot[1] = std::move(uber_struct);
@@ -915,16 +885,14 @@ TEST(GlobalRenderListTest, InheritedOpacityZeroSkipsLayers) {
   uber_struct->layer_stacks[kChild] = {kLayer};
 
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::SolidColorModeProperties{
-              .color = {1.f, 1.f, 1.f, 1.f},
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 1.f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::SolidColorModeProperties{
+          .color = {1.f, 1.f, 1.f, 1.f},
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 1.f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = uber_struct;
@@ -997,16 +965,14 @@ TEST(GlobalRenderListTest, DagInstancingEmitsPerPath) {
   uber_struct->layer_stacks[kChild] = {kLayer};
 
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .transform = RotateFlip::kIdentity(),
-              .image_id = display::ImageId(42),
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 1.f,
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .transform = RotateFlip::kIdentity(),
+          .image_id = display::ImageId(42),
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 1.f,
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = std::move(uber_struct);
@@ -1048,16 +1014,14 @@ TEST(GlobalRenderListTest, SolidColorLayer_DemotedReplace) {
   uber_struct->layer_stacks[kRoot] = {kLayer};
 
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::SolidColorModeProperties{
-              .color = {0.5f, 0.25f, 1.f, 0.8f},
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 0.5f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::SolidColorModeProperties{
+          .color = {0.5f, 0.25f, 1.f, 0.8f},
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 0.5f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = std::move(uber_struct);
@@ -1097,16 +1061,14 @@ TEST(GlobalRenderListTest, SolidColorLayer_SurvivingReplace) {
   uber_struct->layer_stacks[kRoot] = {kLayer};
 
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::SolidColorModeProperties{
-              .color = {0.5f, 0.25f, 1.f, 0.8f},
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 1.0f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::SolidColorModeProperties{
+          .color = {0.5f, 0.25f, 1.f, 0.8f},
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 1.0f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = std::move(uber_struct);
@@ -1149,16 +1111,14 @@ TEST(GlobalRenderListTest, SolidColorLayer_AlphaZeroPunch) {
   uber_struct->layer_stacks[kRoot] = {kLayer};
 
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::SolidColorModeProperties{
-              .color = {0.5f, 0.25f, 1.f, 0.f},
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 1.0f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::SolidColorModeProperties{
+          .color = {0.5f, 0.25f, 1.f, 0.f},
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 1.0f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = std::move(uber_struct);
@@ -1199,12 +1159,11 @@ TEST(GlobalRenderListTest, SolidColorLayer_StraightAlphaNormalized) {
     uber_struct->layer_stacks[kRoot] = {kLayer};
     uber_struct->layers[kLayer] = UberStructLayer{
         .content = kSolidColor,
-        .common =
-            {
-                .display_rect = kDisplayRect,
-                .opacity = kOpacity,
-                .blend_mode = BlendMode::kStraightAlpha(),
-            },
+        .common = {
+            .display_rect = kDisplayRect,
+            .opacity = kOpacity,
+            .blend_mode = BlendMode::kStraightAlpha(),
+        },
     };
     straight_snapshot[1] = std::move(uber_struct);
   }
@@ -1216,12 +1175,11 @@ TEST(GlobalRenderListTest, SolidColorLayer_StraightAlphaNormalized) {
     uber_struct->layer_stacks[kRoot] = {kLayer};
     uber_struct->layers[kLayer] = UberStructLayer{
         .content = kSolidColor,
-        .common =
-            {
-                .display_rect = kDisplayRect,
-                .opacity = kOpacity,
-                .blend_mode = BlendMode::kPremultipliedAlpha(),
-            },
+        .common = {
+            .display_rect = kDisplayRect,
+            .opacity = kOpacity,
+            .blend_mode = BlendMode::kPremultipliedAlpha(),
+        },
     };
     premul_snapshot[1] = std::move(uber_struct);
   }
@@ -1292,16 +1250,14 @@ TEST(GlobalRenderListTest, MultipleSessionsMerge) {
     const LayerHandle kLayer(1, 1);
     uber_struct->layer_stacks[kRoot1] = {kLayer};
     UberStructLayer uber_layer{
-        .content =
-            UberStructLayer::ImageModeProperties{
-                .transform = RotateFlip::kIdentity(),
-                .image_id = display::ImageId(11),
-            },
-        .common =
-            {
-                .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-                .opacity = 1.f,
-            },
+        .content = UberStructLayer::ImageModeProperties{
+            .transform = RotateFlip::kIdentity(),
+            .image_id = display::ImageId(11),
+        },
+        .common = {
+            .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+            .opacity = 1.f,
+        },
     };
     uber_struct->layers[kLayer] = uber_layer;
     snapshot[1] = std::move(uber_struct);
@@ -1314,16 +1270,14 @@ TEST(GlobalRenderListTest, MultipleSessionsMerge) {
     const LayerHandle kLayer(2, 1);
     uber_struct->layer_stacks[kRoot2] = {kLayer};
     UberStructLayer uber_layer{
-        .content =
-            UberStructLayer::ImageModeProperties{
-                .transform = RotateFlip::kIdentity(),
-                .image_id = display::ImageId(22),
-            },
-        .common =
-            {
-                .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-                .opacity = 1.f,
-            },
+        .content = UberStructLayer::ImageModeProperties{
+            .transform = RotateFlip::kIdentity(),
+            .image_id = display::ImageId(22),
+        },
+        .common = {
+            .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+            .opacity = 1.f,
+        },
     };
     uber_struct->layers[kLayer] = uber_layer;
     snapshot[2] = std::move(uber_struct);
@@ -1410,30 +1364,26 @@ TEST(LayerStageTest, LayerOnlyChangesMatchFullRebuild) {
   const LayerHandle kLayer2(1, 2);
   uber_struct->layer_stacks[kChild] = {kLayer1, kLayer2};
   uber_struct->layers[kLayer1] = UberStructLayer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kRotateCcw90(),
-              .image_id = display::ImageId(10),
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 10, .y = 20, .width = 50, .height = 80}),
-              .opacity = 0.8f,
-              .blend_mode = BlendMode::kPremultipliedAlpha(),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kRotateCcw90(),
+          .image_id = display::ImageId(10),
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 10, .y = 20, .width = 50, .height = 80}),
+          .opacity = 0.8f,
+          .blend_mode = BlendMode::kPremultipliedAlpha(),
+      },
   };
   uber_struct->layers[kLayer2] = UberStructLayer{
-      .content =
-          UberStructLayer::SolidColorModeProperties{
-              .color = {1.f, 0.f, 0.f, 1.f},
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 40, .height = 40}),
-              .opacity = 0.5f,
-              .blend_mode = BlendMode::kPremultipliedAlpha(),
-          },
+      .content = UberStructLayer::SolidColorModeProperties{
+          .color = {1.f, 0.f, 0.f, 1.f},
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 40, .height = 40}),
+          .opacity = 0.5f,
+          .blend_mode = BlendMode::kPremultipliedAlpha(),
+      },
   };
   snapshot[1] = uber_struct;
 
@@ -1459,30 +1409,26 @@ TEST(LayerStageTest, LayerOnlyChangesMatchFullRebuild) {
   updated_uber->local_topology = uber_struct->local_topology;
   updated_uber->layer_stacks = uber_struct->layer_stacks;
   updated_uber->layers[kLayer1] = UberStructLayer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 5.f, .y = 10.f, .width = 80.f, .height = 120.f}),
-              .transform = RotateFlip::kReflectX(),
-              .image_id = display::ImageId(99),
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 15, .y = 25, .width = 60, .height = 90}),
-              .opacity = 0.6f,
-              .blend_mode = BlendMode::kPremultipliedAlpha(),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 5.f, .y = 10.f, .width = 80.f, .height = 120.f}),
+          .transform = RotateFlip::kReflectX(),
+          .image_id = display::ImageId(99),
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 15, .y = 25, .width = 60, .height = 90}),
+          .opacity = 0.6f,
+          .blend_mode = BlendMode::kPremultipliedAlpha(),
+      },
   };
   updated_uber->layers[kLayer2] = UberStructLayer{
-      .content =
-          UberStructLayer::SolidColorModeProperties{
-              .color = {0.f, 1.f, 0.5f, 1.f},
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 5, .y = 5, .width = 30, .height = 30}),
-              .opacity = 0.9f,
-              .blend_mode = BlendMode::kPremultipliedAlpha(),
-          },
+      .content = UberStructLayer::SolidColorModeProperties{
+          .color = {0.f, 1.f, 0.5f, 1.f},
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 5, .y = 5, .width = 30, .height = 30}),
+          .opacity = 0.9f,
+          .blend_mode = BlendMode::kPremultipliedAlpha(),
+      },
   };
   UberStruct::InstanceMap updated_snapshot;
   updated_snapshot[1] = updated_uber;
@@ -1516,16 +1462,14 @@ TEST(LayerStageTest, LayerOnlyChangesMatchFullRebuild) {
   swapped_uber->layer_stacks = updated_uber->layer_stacks;
   swapped_uber->layers = updated_uber->layers;
   swapped_uber->layers[kLayer1] = UberStructLayer{
-      .content =
-          UberStructLayer::SolidColorModeProperties{
-              .color = {0.f, 0.f, 1.f, 1.f},
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 15, .y = 25, .width = 60, .height = 90}),
-              .opacity = 0.6f,
-              .blend_mode = BlendMode::kPremultipliedAlpha(),
-          },
+      .content = UberStructLayer::SolidColorModeProperties{
+          .color = {0.f, 0.f, 1.f, 1.f},
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 15, .y = 25, .width = 60, .height = 90}),
+          .opacity = 0.6f,
+          .blend_mode = BlendMode::kPremultipliedAlpha(),
+      },
   };
   UberStruct::InstanceMap swapped_snapshot;
   swapped_snapshot[1] = swapped_uber;
@@ -1557,28 +1501,24 @@ TEST(LayerStageTest, MultiLayerStackSharesHostRotation) {
   const LayerHandle kLayerB(1, 2);
   uber_struct->layer_stacks[kRoot] = {kLayerA, kLayerB};
   uber_struct->layers[kLayerA] = UberStructLayer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kIdentity(),
-              .image_id = display::ImageId(1),
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kIdentity(),
+          .image_id = display::ImageId(1),
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+      },
   };
   uber_struct->layers[kLayerB] = UberStructLayer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kReflectX(),
-              .image_id = display::ImageId(2),
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kReflectX(),
+          .image_id = display::ImageId(2),
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+      },
   };
   snapshot[1] = uber_struct;
 
@@ -1730,18 +1670,16 @@ TEST(GlobalRenderListTest, FlatlandVersionGatesImageReplace) {
   uber_struct->layer_stacks[kRoot] = {kLayer};
 
   UberStructLayer uber_layer{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
-              .transform = RotateFlip::kIdentity(),
-              .image_id = display::ImageId(42),
-          },
-      .common =
-          {
-              .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-              .opacity = 0.5f,
-              .blend_mode = BlendMode::kReplace(),
-          },
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f}),
+          .transform = RotateFlip::kIdentity(),
+          .image_id = display::ImageId(42),
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+          .opacity = 0.5f,
+          .blend_mode = BlendMode::kReplace(),
+      },
   };
   uber_struct->layers[kLayer] = uber_layer;
   snapshot[1] = uber_struct;
@@ -1810,16 +1748,14 @@ TEST(GlobalRenderListTest, LayerTransformKeepsDisplayRect) {
     uber_struct->layer_stacks[kRoot] = {kLayer};
 
     UberStructLayer uber_layer{
-        .content =
-            UberStructLayer::ImageModeProperties{
-                .sample_rect = kSampleRect,
-                .transform = transform,
-                .image_id = display::ImageId(42),
-            },
-        .common =
-            {
-                .display_rect = Rectangle({.x = 10, .y = 20, .width = 100, .height = 200}),
-            },
+        .content = UberStructLayer::ImageModeProperties{
+            .sample_rect = kSampleRect,
+            .transform = transform,
+            .image_id = display::ImageId(42),
+        },
+        .common = {
+            .display_rect = Rectangle({.x = 10, .y = 20, .width = 100, .height = 200}),
+        },
     };
     uber_struct->layers[kLayer] = uber_layer;
     snapshot[1] = uber_struct;
@@ -1904,16 +1840,14 @@ TEST(GlobalRenderListTest, ParentTransformAndLayerTransformComposition) {
       const LayerHandle kLayer(1, 1);
       uber_struct->layer_stacks[kRoot] = {kLayer};
       uber_struct->layers[kLayer] = UberStructLayer{
-          .content =
-              UberStructLayer::ImageModeProperties{
-                  .sample_rect = kSampleRect,
-                  .transform = layer.transform,
-                  .image_id = display::ImageId(42),
-              },
-          .common =
-              {
-                  .display_rect = kDisplayRect,
-              },
+          .content = UberStructLayer::ImageModeProperties{
+              .sample_rect = kSampleRect,
+              .transform = layer.transform,
+              .image_id = display::ImageId(42),
+          },
+          .common = {
+              .display_rect = kDisplayRect,
+          },
       };
       snapshot[1] = uber_struct;
 
@@ -1989,16 +1923,14 @@ TEST(GlobalRenderListTest, RotatedLayerWithClipShrinksDstAndUVsProportionally) {
     const LayerHandle kLayer(1, 1);
     uber_struct->layer_stacks[kRoot] = {kLayer};
     uber_struct->layers[kLayer] = UberStructLayer{
-        .content =
-            UberStructLayer::ImageModeProperties{
-                .sample_rect = kSampleRect,
-                .transform = tc.transform,
-                .image_id = display::ImageId(42),
-            },
-        .common =
-            {
-                .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
-            },
+        .content = UberStructLayer::ImageModeProperties{
+            .sample_rect = kSampleRect,
+            .transform = tc.transform,
+            .image_id = display::ImageId(42),
+        },
+        .common = {
+            .display_rect = Rectangle({.x = 0, .y = 0, .width = 100, .height = 200}),
+        },
     };
     snapshot[1] = uber_struct;
 
@@ -2065,16 +1997,14 @@ TEST(LayerStageTest, PmrMonotonicArenaZeroHeapAllocation) {
             ? Rectangle({.x = 0, .y = 0, .width = kDisplayWidth, .height = kDisplayHeight})
             : Rectangle({.x = static_cast<int32_t>(i * 10), .y = 0, .width = 50, .height = 50});
     uber_struct->layers[h] = UberStructLayer{
-        .content =
-            UberStructLayer::ImageModeProperties{
-                .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 100.f}),
-                .transform = RotateFlip::kIdentity(),
-                .image_id = display::ImageId(i + 1),
-            },
-        .common =
-            {
-                .display_rect = display_rect,
-            },
+        .content = UberStructLayer::ImageModeProperties{
+            .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 100.f}),
+            .transform = RotateFlip::kIdentity(),
+            .image_id = display::ImageId(i + 1),
+        },
+        .common = {
+            .display_rect = display_rect,
+        },
     };
   }
   snapshot[1] = uber_struct;
@@ -2102,6 +2032,131 @@ TEST(LayerStageTest, PmrMonotonicArenaZeroHeapAllocation) {
   EXPECT_EQ(upstream.allocation_count(), 0u);
   EXPECT_EQ(pmr_layers.size(), kNumLayers - kOccluderIndex);
   EXPECT_THAT(pmr_layers, ::testing::ElementsAreArray(std_layers));
+}
+
+TEST(GlobalResolvedLayersTest, PropagatesImportedImagePointer) {
+  const TransformHandle kRoot = {1, 0};
+  GlobalTopologyData topology;
+  topology.topology_vector = {kRoot};
+  topology.parent_indices = {0};
+
+  auto imported = std::make_shared<ImportedImage>(
+      allocation::ImageMetadata{
+          .collection_id = 1,
+          .identifier = display::ImageId(42),
+          .vmo_index = 0,
+          .width = 64,
+          .height = 64,
+      },
+      ImageReadinessPolicy::kWaitForImports, /*reply_dispatcher=*/nullptr,
+      ImageImporter::FailureCallback{});
+
+  auto uber_struct = std::make_shared<UberStruct>();
+  uber_struct->local_topology = {{kRoot, 0}};
+  const LayerHandle kLayer(1, 1);
+  uber_struct->layer_stacks[kRoot].push_back(kLayer);
+  uber_struct->layers[kLayer] = UberStructLayer{
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 64.f, .height = 64.f}),
+          .transform = RotateFlip::kIdentity(),
+          .image_id = display::ImageId(42),
+          .image_width = 64,
+          .image_height = 64,
+          .image = imported,
+      },
+      .common = {
+          .display_rect = Rectangle({.x = 0, .y = 0, .width = 64, .height = 64}),
+      },
+  };
+  UberStruct::InstanceMap snapshot{{1, uber_struct}};
+
+  const auto layers =
+      ComputeGlobalResolvedLayers(topology, snapshot, {glm::mat3(1.f)}, {kUnclippedRegion});
+  ASSERT_EQ(layers.size(), 1u);
+  ASSERT_TRUE(std::holds_alternative<ResolvedLayer::ImageContent>(layers[0].content));
+  EXPECT_EQ(std::get<ResolvedLayer::ImageContent>(layers[0].content).image, imported.get());
+}
+
+TEST(GlobalResolvedLayersTest, FailedOrReleasedImageLayerDoesNotCullUnderlyingLayer) {
+  const TransformHandle kRoot = {1, 0};
+  GlobalTopologyData topology;
+  topology.topology_vector = {kRoot};
+  topology.parent_indices = {0};
+
+  auto live_bg = std::make_shared<ImportedImage>(
+      allocation::ImageMetadata{
+          .collection_id = 1,
+          .identifier = display::ImageId(10),
+          .vmo_index = 0,
+          .width = 1024,
+          .height = 768,
+      },
+      ImageReadinessPolicy::kOptimistic, /*reply_dispatcher=*/nullptr,
+      ImageImporter::FailureCallback{});
+  auto failed_fg = std::make_shared<ImportedImage>(
+      allocation::ImageMetadata{
+          .collection_id = 1,
+          .identifier = display::ImageId(11),
+          .vmo_index = 1,
+          .width = 1024,
+          .height = 768,
+      },
+      ImageReadinessPolicy::kOptimistic, /*reply_dispatcher=*/nullptr,
+      ImageImporter::FailureCallback{});
+  ImageImportTestPeer::SetGpuFailed(*failed_fg);
+
+  auto released_fg = std::make_shared<ImportedImage>(
+      allocation::ImageMetadata{
+          .collection_id = 1,
+          .identifier = display::ImageId(12),
+          .vmo_index = 2,
+          .width = 1024,
+          .height = 768,
+      },
+      ImageReadinessPolicy::kOptimistic, /*reply_dispatcher=*/nullptr,
+      ImageImporter::FailureCallback{});
+  ImportWord released_word = released_fg->word();
+  released_word.released = true;
+  ImageImportTestPeer::SetWord(*released_fg, released_word);
+
+  auto uber_struct = std::make_shared<UberStruct>();
+  uber_struct->local_topology = {{kRoot, 0}};
+  const LayerHandle kBgLayer(1, 1);
+  const LayerHandle kFailedLayer(1, 2);
+  const LayerHandle kReleasedLayer(1, 3);
+  uber_struct->layer_stacks[kRoot] = {kBgLayer, kFailedLayer, kReleasedLayer};
+
+  auto make_fullscreen_replace = [](display::ImageId id, std::shared_ptr<ImportedImage> img) {
+    return UberStructLayer{
+        .content = UberStructLayer::ImageModeProperties{
+            .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 1024.f, .height = 768.f}),
+            .transform = RotateFlip::kIdentity(),
+            .image_id = id,
+            .image_width = 1024,
+            .image_height = 768,
+            .image = std::move(img),
+        },
+        .common = {
+            .display_rect = Rectangle({.x = 0, .y = 0, .width = 1024, .height = 768}),
+            .opacity = 1.f,
+            .blend_mode = BlendMode::kReplace(),
+        },
+    };
+  };
+  uber_struct->layers[kBgLayer] = make_fullscreen_replace(display::ImageId(10), live_bg);
+  uber_struct->layers[kFailedLayer] = make_fullscreen_replace(display::ImageId(11), failed_fg);
+  uber_struct->layers[kReleasedLayer] = make_fullscreen_replace(display::ImageId(12), released_fg);
+
+  UberStruct::InstanceMap snapshot{{1, uber_struct}};
+  auto layers =
+      ComputeGlobalResolvedLayers(topology, snapshot, {glm::mat3(1.f)}, {kUnclippedRegion});
+  // Released layer is filtered out by `ComputeGlobalResolvedLayers()`.
+  ASSERT_EQ(layers.size(), 2u);
+  CullLayersInPlace(&layers, 1024, 768);
+  // Full-screen `kFailed` layer must NOT cull the live background layer underneath it.
+  ASSERT_EQ(layers.size(), 2u);
+  EXPECT_EQ(std::get<ResolvedLayer::ImageContent>(layers[0].content).image, live_bg.get());
+  EXPECT_EQ(std::get<ResolvedLayer::ImageContent>(layers[1].content).image, failed_fg.get());
 }
 
 }  // namespace

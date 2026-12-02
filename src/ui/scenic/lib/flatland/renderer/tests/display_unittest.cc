@@ -19,7 +19,6 @@
 #include "src/lib/testing/predicates/status.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
 #include "src/ui/lib/escher/test/common/gtest_vulkan.h"
-#include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/allocation/id.h"
 #include "src/ui/scenic/lib/display/display_manager.h"
 #include "src/ui/scenic/lib/display/util.h"
@@ -27,7 +26,6 @@
 #include "src/ui/scenic/lib/flatland/renderer/vk_renderer.h"
 #include "src/ui/scenic/lib/flatland/testing/build_display_realm.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
-#include "src/ui/scenic/tests/utils/promise.h"
 
 #include <glm/gtc/constants.hpp>
 #include <glm/gtx/matrix_transform_2d.hpp>
@@ -137,14 +135,6 @@ class DisplayTest : public gtest::RealLoopFixture {
     return zx::error(ZX_ERR_TIMED_OUT);
   }
 
-  // Run promise on this test case's executor.
-  // Return true if result `is_ok()`.
-  bool RunPromise(fpromise::promise<> promise) {
-    return integration_tests::RunPromise(
-        *executor_, [this](bool& done) { RunLoopUntil([&done] { return done; }); },
-        std::move(promise));
-  }
-
   std::optional<component_testing::RealmRoot> realm_root_;
   std::unique_ptr<async::Executor> executor_;
   std::unique_ptr<display::DisplayManager> display_manager_;
@@ -170,6 +160,8 @@ VK_TEST_F(DisplayTest, SetAllConstraintsTest) {
   // First create the pair of sysmem tokens, one for the client, one for the renderer.
   auto [local_token, dup_token] = flatland::SysmemTokens::Create(sysmem_allocator_);
   auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  auto [observer_token_client, observer_token_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
 
   fidl::Arena arena;
   auto result =
@@ -179,16 +171,35 @@ VK_TEST_F(DisplayTest, SetAllConstraintsTest) {
                           .token_request(std::move(server_end))
                           .Build());
   FX_DCHECK(result.ok());
+  auto observer_dup_result =
+      fidl::WireCall(local_token)
+          ->Duplicate(fuchsia_sysmem2::wire::BufferCollectionTokenDuplicateRequest::Builder(arena)
+                          .rights_attenuation_mask(ZX_RIGHT_SAME_RIGHTS)
+                          .token_request(std::move(observer_token_server))
+                          .Build());
+  FX_DCHECK(observer_dup_result.ok());
+  ASSERT_TRUE(fidl::WireCall(local_token)->Sync().ok());
 
-  // Register the collection with the renderer, which sets the vk constraints.
+  auto [observer_client, observer_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+  ASSERT_TRUE(sysmem_allocator_
+                  ->BindSharedCollection(
+                      fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
+                          .token(std::move(observer_token_client))
+                          .buffer_collection_request(std::move(observer_server))
+                          .Build())
+                  .ok());
+  fidl::WireSyncClient<fuchsia_sysmem2::BufferCollection> observer_collection(
+      std::move(observer_client));
+  ASSERT_TRUE(observer_collection->SetConstraints({}).ok());
+
+  // Register the client-image collection with the renderer, which sets the vk constraints.
   const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
   const display::WireBufferCollectionId display_collection_id =
       display::ToDisplayFidlBufferCollectionId(collection_id);
   auto image_id = allocation::GenerateUniqueImageId();
-  auto import_promise = renderer.ImportBufferCollection(
-      collection_id, sysmem_allocator_, std::move(dup_token),
-      allocation::BufferCollectionUsage::kClientImage, std::nullopt);
-  EXPECT_TRUE(RunPromise(std::move(import_promise)));
+  auto gpu_collection_result = renderer.CreateGpuCollection(collection_id, std::move(dup_token));
+  ASSERT_TRUE(gpu_collection_result.is_ok());
 
   allocation::ImageMetadata metadata = {.collection_id = collection_id,
                                         .identifier = image_id,
@@ -196,11 +207,11 @@ VK_TEST_F(DisplayTest, SetAllConstraintsTest) {
                                         .width = kWidth,
                                         .height = kHeight};
 
-  // Importing an image should fail at this point because we've only set the renderer constraints.
+  // Buffers should not be allocated yet because only the renderer has set constraints.
   {
-    auto import_image_promise =
-        renderer.ImportBufferImage(metadata, allocation::BufferCollectionUsage::kClientImage);
-    EXPECT_FALSE(RunPromise(std::move(import_image_promise)));
+    auto check_result = observer_collection->CheckAllBuffersAllocated();
+    ASSERT_TRUE(check_result.ok());
+    EXPECT_TRUE(check_result->is_error());
   }
 
   // Set the display constraints on the display coordinator.
@@ -219,11 +230,12 @@ VK_TEST_F(DisplayTest, SetAllConstraintsTest) {
         << release_buffer_collection_result.status_string();
   });
 
-  // Importing should fail again, because we've only set 2 of the 3 constraints.
+  // Buffers should still not be allocated because only 2 of the 3 participants have set
+  // constraints.
   {
-    auto import_image_promise =
-        renderer.ImportBufferImage(metadata, allocation::BufferCollectionUsage::kClientImage);
-    EXPECT_FALSE(RunPromise(std::move(import_image_promise)));
+    auto check_result = observer_collection->CheckAllBuffersAllocated();
+    ASSERT_TRUE(check_result.ok());
+    EXPECT_TRUE(check_result->is_error());
   }
 
   // Create a client-side handle to the buffer collection and set the client constraints.
@@ -241,17 +253,19 @@ VK_TEST_F(DisplayTest, SetAllConstraintsTest) {
   fuchsia_sysmem2::BufferCollectionInfo client_collection_info;
   {
     auto wait_result = client_collection->WaitForAllBuffersAllocated();
-    EXPECT_TRUE(wait_result.is_ok());
+    ASSERT_TRUE(wait_result.is_ok());
     client_collection_info = std::move(wait_result->buffer_collection_info().value());
   }
+  EXPECT_TRUE(observer_collection->Release().ok());
+  const uint64_t per_buffer_bytes = flatland::ImportedCollection::VmoBytesPerBuffer(
+      client_collection_info.settings()->buffer_settings()->size_bytes().value());
 
-  // Now that the renderer, client, and the display have set their constraints, we import one last
-  // time and this time it should return true.
-  {
-    auto import_image_promise =
-        renderer.ImportBufferImage(metadata, allocation::BufferCollectionUsage::kClientImage);
-    EXPECT_TRUE(RunPromise(std::move(import_image_promise)));
-  }
+  // Now that the renderer, client, and display have set their constraints and sysmem has allocated,
+  // creating a GPU image slot should succeed.
+  auto gpu_image_result =
+      renderer.CreateGpuImage(metadata, *gpu_collection_result.value(), per_buffer_bytes);
+  ASSERT_TRUE(gpu_image_result.is_ok());
+  EXPECT_NE(gpu_image_result.value(), nullptr);
 
   // We should now be able to also import an image to the display coordinator, using the
   // display-specific buffer collection id. If it returns OK, then we know that the renderer

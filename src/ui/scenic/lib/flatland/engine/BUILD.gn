@@ -34,12 +34,17 @@ template("engine_library") {
       "//src/ui/scenic/lib/display",
       "//src/ui/scenic/lib/display/coordinator_proxy",
       "//src/ui/scenic/lib/flatland",
+      "//src/ui/scenic/lib/flatland/image_import",
       "//src/ui/scenic/lib/flatland/renderer",
       "//src/ui/scenic/lib/scheduling:frame_scheduler_interface",
+      "//src/ui/scenic/lib/scheduling:vsync_timing",
       "//src/ui/scenic/lib/view_tree:view_tree_snapshot",
     ]
 
-    deps = [ "//sdk/lib/sys/cpp" ]
+    deps = [
+      "//sdk/lib/sys/cpp",
+      "//src/ui/scenic/lib/utils",
+    ]
 
     public_configs = []
 
