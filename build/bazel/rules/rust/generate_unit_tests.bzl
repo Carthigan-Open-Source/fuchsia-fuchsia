@@ -183,7 +183,6 @@ _ALLOWED_PACKAGES = {
     "src/starnix/lib/starnix_stack": True,
     "src/starnix/lib/starnix_syscalls": True,
     "src/starnix/lib/starnix_task_command": True,
-    "src/starnix/lib/starnix_types": True,
     "src/starnix/lib/syncio": True,
     "src/starnix/lib/third_party/rust_netlink/netlink_packet_core": True,
     "src/starnix/lib/third_party/rust_netlink/netlink_packet_generic": True,
