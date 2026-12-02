@@ -18,7 +18,7 @@
                 "name": "Match",
                 "expected": "match",
                 "device": {
-                    "fuchsia.BIND_INIT_STEP": "fuchsia.gpio.BIND_INIT_STEP.GPIO"
+                    "fuchsia.Service": "\"fuchsia.gpio.Init\""
                 }
             }
         ]
@@ -30,7 +30,7 @@
                 "name": "Match",
                 "expected": "match",
                 "device": {
-                    "fuchsia.BIND_INIT_STEP": "fuchsia.clock.BIND_INIT_STEP.CLOCK"
+                    "fuchsia.Service": "\"fuchsia.clock.Init\""
                 }
             }
         ]

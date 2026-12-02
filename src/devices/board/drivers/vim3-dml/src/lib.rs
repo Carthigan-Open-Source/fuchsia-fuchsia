@@ -151,34 +151,20 @@ mod tests {
         })
     }
 
-    fn spec_has_parent_rule_int(
-        spec: &fdf_framework::CompositeNodeSpec,
-        key: &str,
-        expected: u32,
-    ) -> bool {
-        spec.parents2.as_deref().unwrap_or(&[]).iter().any(|parent| {
-            parent.bind_rules.iter().any(|rule| {
-                rule.key == key
-                    && rule.values.contains(&fdf_framework::NodePropertyValue::IntValue(expected))
-            })
-        })
-    }
-
     #[test]
     fn test_vim3_clock_init_and_pwm_pin_states_parents() {
         let prepared = load_prepared_devices();
 
-        const CLOCK_INIT_STEP: u32 = 0x494B4C43;
         let usb_phy = find_spec(&prepared, "usb-phy-ffe09000");
         assert!(
-            spec_has_parent_rule_int(usb_phy, "fuchsia.BIND_INIT_STEP", CLOCK_INIT_STEP),
+            spec_has_parent_rule_string(usb_phy, "fuchsia.Service", "fuchsia.clock.Init"),
             "usb-phy-ffe09000 must depend on fuchsia.clock.Init: {:?}",
             usb_phy.parents2
         );
 
         let audio = find_spec(&prepared, "audio-controller-ff642000");
         assert!(
-            spec_has_parent_rule_int(audio, "fuchsia.BIND_INIT_STEP", CLOCK_INIT_STEP),
+            spec_has_parent_rule_string(audio, "fuchsia.Service", "fuchsia.clock.Init"),
             "audio-controller-ff642000 must depend on fuchsia.clock.Init: {:?}",
             audio.parents2
         );

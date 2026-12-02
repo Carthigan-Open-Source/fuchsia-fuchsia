@@ -95,6 +95,9 @@ pub enum ValueSource {
     /// The target node name (the `to` field) of the DML service offer.
     ResourceNode,
 
+    /// The `service` name of the DML service offer.
+    ServiceName,
+
     /// A literal integer value.
     Integer(u32),
 
@@ -198,9 +201,9 @@ pub static STANDARD_SERVICE_CONFIGS: phf::Map<&'static str, ServiceBindConfig> =
     "fuchsia.clock.Init" => ServiceBindConfig {
         transport: TransportType::None,
         rules: &[PropertyRule {
-            bind_key: "fuchsia.BIND_INIT_STEP",
-            sources: &[ValueSource::Integer(0x494B4C43)],
-            value_type: RuleValueType::Integer,
+            bind_key: "fuchsia.Service",
+            sources: &[ValueSource::ServiceName],
+            value_type: RuleValueType::String,
             destination: Destination::Both,
         }],
         ..DEFAULT_SERVICE_BIND_CONFIG
@@ -210,9 +213,9 @@ pub static STANDARD_SERVICE_CONFIGS: phf::Map<&'static str, ServiceBindConfig> =
     "fuchsia.pwm.Init" => ServiceBindConfig {
         transport: TransportType::None,
         rules: &[PropertyRule {
-            bind_key: "fuchsia.BIND_INIT_STEP",
-            sources: &[ValueSource::Integer(0x004D5750)],
-            value_type: RuleValueType::Integer,
+            bind_key: "fuchsia.Service",
+            sources: &[ValueSource::ServiceName],
+            value_type: RuleValueType::String,
             destination: Destination::Both,
         }],
         ..DEFAULT_SERVICE_BIND_CONFIG
@@ -221,9 +224,9 @@ pub static STANDARD_SERVICE_CONFIGS: phf::Map<&'static str, ServiceBindConfig> =
         transport: TransportType::None,
         rules: &[
             PropertyRule {
-                bind_key: "fuchsia.BIND_INIT_STEP",
-                sources: &[ValueSource::Integer(0x4F495047)],
-                value_type: RuleValueType::Integer,
+                bind_key: "fuchsia.Service",
+                sources: &[ValueSource::ServiceName],
+                value_type: RuleValueType::String,
                 destination: Destination::Both,
             },
             // Multiple GPIO controllers may exist, so we bind to the unique ID of each controller.
@@ -366,6 +369,7 @@ impl Default for DmlParserConfig {
 }
 
 fn resolve_value(
+    service_name: Option<&str>,
     provider_id: Option<u32>,
     source: &ValueSource,
     res: &ResourceEntry,
@@ -385,6 +389,7 @@ fn resolve_value(
         }
         ValueSource::ResourceName => res.name.clone().map(ResolvedValue::String),
         ValueSource::ResourceNode => res.node.clone().map(ResolvedValue::String),
+        ValueSource::ServiceName => service_name.map(|s| ResolvedValue::String(s.to_string())),
         ValueSource::Integer(i) => Some(ResolvedValue::Integer(*i)),
         ValueSource::ProviderId => provider_id.map(ResolvedValue::Integer),
     }
@@ -397,6 +402,7 @@ enum ResolvedValue {
 }
 
 fn apply_rule(
+    service_name: Option<&str>,
     provider_id: Option<u32>,
     rule: &PropertyRule,
     res: &ResourceEntry,
@@ -404,8 +410,10 @@ fn apply_rule(
     bind_rules: &mut Vec<fdf_framework::BindRule2>,
     properties: &mut Vec<fdf_framework::NodeProperty2>,
 ) -> anyhow::Result<()> {
-    let resolved =
-        rule.sources.iter().find_map(|source| resolve_value(provider_id, source, res, constraint));
+    let resolved = rule
+        .sources
+        .iter()
+        .find_map(|source| resolve_value(service_name, provider_id, source, res, constraint));
 
     let Some(val) = resolved else {
         return Ok(());
@@ -502,7 +510,15 @@ pub fn generate_parent_spec_generic(
         res.constraint.as_ref().ok_or_else(|| anyhow!("constraint is missing in ResourceEntry"))?;
 
     for rule in service_config.rules {
-        apply_rule(provider_id, rule, res, constraint, &mut bind_rules, &mut properties)?;
+        apply_rule(
+            agg.service.as_deref(),
+            provider_id,
+            rule,
+            res,
+            constraint,
+            &mut bind_rules,
+            &mut properties,
+        )?;
     }
 
     if !properties.iter().any(|p| p.key == "fuchsia.NAME") {
@@ -520,7 +536,7 @@ pub fn generate_parent_spec_generic(
     }
 
     let resolved_key = service_config.parent_key_sources.iter().find_map(|source| {
-        match resolve_value(provider_id, source, res, constraint) {
+        match resolve_value(agg.service.as_deref(), provider_id, source, res, constraint) {
             Some(ResolvedValue::String(k)) => Some(k),
             _ => None,
         }
@@ -1050,6 +1066,48 @@ mod fuchsia {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_init_step_service_parent_specs() {
+        for (service, name, provider_id) in [
+            ("fuchsia.clock.Init", "clock-init", None),
+            ("fuchsia.pwm.Init", "pwm", None),
+            ("fuchsia.gpio.Init", "gpio-init-0", Some(7)),
+        ] {
+            let res = ResourceEntry {
+                name: Some(name.to_string()),
+                node: Some("consumer".to_string()),
+                constraint: Some(fdr::Dictionary::default()),
+                ..Default::default()
+            };
+            let agg = AggregateEntry {
+                provider: Some("controller".to_string()),
+                service: Some(service.to_string()),
+                resources: Some(vec![res.clone()]),
+                ..Default::default()
+            };
+
+            let (parent, key) =
+                generate_parent_spec_generic(&agg, &res, provider_id, &DEFAULT_DML_PARSER_CONFIG)
+                    .expect("should succeed")
+                    .expect("should return parent spec");
+
+            assert_eq!(key, name);
+            let mut expected_rules =
+                vec![make_accept_bind_rule("fuchsia.Service", property_string(service))];
+            if let Some(id) = provider_id {
+                expected_rules.push(make_accept_bind_rule("fuchsia.ID", property_int(id)));
+            }
+            assert_eq!(parent.bind_rules, expected_rules);
+            assert_eq!(
+                parent.properties,
+                vec![
+                    make_property2("fuchsia.Service", property_string(service)),
+                    make_property2("fuchsia.NAME", property_string(name)),
+                ]
+            );
+        }
+    }
 
     #[test]
     fn test_pci_service_parent_spec() {

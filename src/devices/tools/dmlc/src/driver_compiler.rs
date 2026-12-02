@@ -35,6 +35,12 @@ fn check_no_legacy_pci_fields(val: &Value) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// Returns true if `s` names a synthetic init-step service (e.g. `fuchsia.gpio.Init`)
+/// that is used only for bind ordering and must be excluded from runtime `.cml` `use:` entries.
+fn is_init_step_service(s: &str) -> bool {
+    s.strip_suffix(".Init").is_some_and(|ns| !ns.is_empty() && !ns.ends_with('.'))
+}
+
 /// Sets `node_name` to the parent's name for `match_name: true`, including in nested `one_of`
 /// alternatives.
 fn fill_match_name(bind: &mut DmlBind, parent_name: &str) {
@@ -266,11 +272,8 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                     });
                 }
             }
-            let is_init_step = obj
-                .get("service")
-                .and_then(|v| v.as_str())
-                .map(|s| crate::workarounds::try_generate_init_step_bind_rule(s).is_some())
-                .unwrap_or(false);
+            let is_init_step =
+                obj.get("service").and_then(|v| v.as_str()).is_some_and(is_init_step_service);
             let has_cml_fields = obj.iter().any(|(k, _)| {
                 ![
                     "availability",
@@ -678,9 +681,7 @@ mod tests {
 
         let bind_content = std::fs::read_to_string(&bind_path).unwrap();
         assert!(bind_content.contains("optional parent \"gpio-init\""));
-        assert!(
-            bind_content.contains("fuchsia.BIND_INIT_STEP == fuchsia.gpio.BIND_INIT_STEP.GPIO;")
-        );
+        assert!(bind_content.contains("fuchsia.Service == \"fuchsia.gpio.Init\";"));
 
         let cml_content = std::fs::read_to_string(&cml_path).unwrap();
         assert!(!cml_content.contains("fuchsia.gpio.Init"));
@@ -688,6 +689,20 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_is_init_step_service() {
+        assert!(is_init_step_service("fuchsia.gpio.Init"));
+        assert!(is_init_step_service("fuchsia.clock.Init"));
+        assert!(is_init_step_service("fuchsia.pwm.Init"));
+        assert!(is_init_step_service("fuchsia.power.Init"));
+        assert!(!is_init_step_service("fuchsia.hardware.gpio.Service"));
+        assert!(!is_init_step_service("fuchsia.gpio"));
+        assert!(!is_init_step_service("Init"));
+        assert!(!is_init_step_service(".Init"));
+        assert!(!is_init_step_service("fuchsia..Init"));
+    }
+
     #[test]
     fn test_primary_use_entry_without_service_or_protocol() {
         let temp_dir = std::env::temp_dir().join("test_temp_primary_no_service");

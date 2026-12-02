@@ -33,7 +33,7 @@ parent "gpio-bootloader" {
 }
 
 optional parent "gpio-init-0" {
-  fuchsia.BIND_INIT_STEP == fuchsia.gpio.BIND_INIT_STEP.GPIO;
+  fuchsia.Service == "fuchsia.gpio.Init";
 }
 
 optional parent "pin-states-0" {

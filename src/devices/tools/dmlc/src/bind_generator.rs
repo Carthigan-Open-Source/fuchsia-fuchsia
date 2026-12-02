@@ -768,13 +768,7 @@ pub fn generate_bind_file(
                     content.push_str(&format!("  fuchsia.BIND_PROTOCOL == {};\n", banjo_name));
                 }
                 if let Some(service_name) = service_name {
-                    if let Some(rule) =
-                        crate::workarounds::try_generate_init_step_bind_rule(&service_name)
-                    {
-                        content.push_str(&rule);
-                    } else {
-                        content.push_str(&format!("  fuchsia.Service == \"{}\";\n", service_name));
-                    }
+                    content.push_str(&format!("  fuchsia.Service == \"{}\";\n", service_name));
                 }
             }
             if let Some(bind_rules) = parent_bind {
@@ -858,8 +852,9 @@ mod tests {
 
         assert!(content.contains("using fuchsia;"));
 
-        let expected_gpio_init = "parent \"gpio-init\" {\n  fuchsia.BIND_INIT_STEP == fuchsia.gpio.BIND_INIT_STEP.GPIO;\n  fuchsia.Service == \"fuchsia.hardware.gpio.Service\";\n}";
-        let expected_pwm_init = "optional parent \"pwm-init\" {\n  fuchsia.BIND_INIT_STEP == fuchsia.pwm.BIND_INIT_STEP.PWM;\n}";
+        let expected_gpio_init = "parent \"gpio-init\" {\n  fuchsia.Service == \"fuchsia.gpio.Init\";\n  fuchsia.Service == \"fuchsia.hardware.gpio.Service\";\n}";
+        let expected_pwm_init =
+            "optional parent \"pwm-init\" {\n  fuchsia.Service == \"fuchsia.pwm.Init\";\n}";
 
         assert!(
             content.contains(expected_gpio_init),

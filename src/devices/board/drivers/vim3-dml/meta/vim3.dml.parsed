@@ -1693,10 +1693,10 @@ composite_node_specs {
     }
     parent {
       bind_rules {
-        Accept(fuchsia.BIND_INIT_STEP, [1229671491])
+        Accept(fuchsia.Service, ["fuchsia.clock.Init"])
       }
       properties {
-        property { fuchsia.BIND_INIT_STEP = 1229671491 }
+        property { fuchsia.Service = "fuchsia.clock.Init" }
         property { fuchsia.NAME = "clock-init" }
       }
     }
@@ -1789,10 +1789,10 @@ composite_node_specs {
     }
     parent {
       bind_rules {
-        Accept(fuchsia.BIND_INIT_STEP, [5068624])
+        Accept(fuchsia.Service, ["fuchsia.pwm.Init"])
       }
       properties {
-        property { fuchsia.BIND_INIT_STEP = 5068624 }
+        property { fuchsia.Service = "fuchsia.pwm.Init" }
         property { fuchsia.NAME = "pwm" }
       }
     }
@@ -2433,10 +2433,10 @@ composite_node_specs {
     }
     parent {
       bind_rules {
-        Accept(fuchsia.BIND_INIT_STEP, [5068624])
+        Accept(fuchsia.Service, ["fuchsia.pwm.Init"])
       }
       properties {
-        property { fuchsia.BIND_INIT_STEP = 5068624 }
+        property { fuchsia.Service = "fuchsia.pwm.Init" }
         property { fuchsia.NAME = "pwm" }
       }
     }
@@ -2855,10 +2855,10 @@ composite_node_specs {
     }
     parent {
       bind_rules {
-        Accept(fuchsia.BIND_INIT_STEP, [1229671491])
+        Accept(fuchsia.Service, ["fuchsia.clock.Init"])
       }
       properties {
-        property { fuchsia.BIND_INIT_STEP = 1229671491 }
+        property { fuchsia.Service = "fuchsia.clock.Init" }
         property { fuchsia.NAME = "clock-init" }
       }
     }
@@ -2885,10 +2885,10 @@ composite_node_specs {
     }
     parent {
       bind_rules {
-        Accept(fuchsia.BIND_INIT_STEP, [1229671491])
+        Accept(fuchsia.Service, ["fuchsia.clock.Init"])
       }
       properties {
-        property { fuchsia.BIND_INIT_STEP = 1229671491 }
+        property { fuchsia.Service = "fuchsia.clock.Init" }
         property { fuchsia.NAME = "clock-init" }
       }
     }
@@ -2979,10 +2979,10 @@ composite_node_specs {
     }
     parent {
       bind_rules {
-        Accept(fuchsia.BIND_INIT_STEP, [1229671491])
+        Accept(fuchsia.Service, ["fuchsia.clock.Init"])
       }
       properties {
-        property { fuchsia.BIND_INIT_STEP = 1229671491 }
+        property { fuchsia.Service = "fuchsia.clock.Init" }
         property { fuchsia.NAME = "clock-init" }
       }
     }
