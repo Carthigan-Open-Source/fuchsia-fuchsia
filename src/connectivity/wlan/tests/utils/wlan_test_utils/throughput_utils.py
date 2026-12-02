@@ -8,7 +8,7 @@ import html
 import json
 import logging
 import os
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Literal, TypedDict, get_args, overload
@@ -250,6 +250,7 @@ class LinkMetricSample:
     """Represents link quality and rate metrics perceived by AP and DUT at a single point in time."""
 
     ap_rssi: int | None = None
+    ap_rssi_per_chain: Sequence[int] | None = None
     ap_snr: int | None = None
     ap_tx_rate_mbps: float | None = None
     ap_rx_rate_mbps: float | None = None
@@ -358,9 +359,23 @@ class LinkMetricSummary:
         mode_str = self.phy_mode or "N/A"
         nss_str = str(self.nss) if self.nss is not None else "N/A"
 
+        chain_samples = tuple(
+            s.ap_rssi_per_chain for s in self.samples if s.ap_rssi_per_chain
+        )
+        if chain_samples:
+            num_chains = min(len(c) for c in chain_samples)
+            chain_avgs = tuple(
+                round(sum(c[i] for c in chain_samples) / len(chain_samples), 1)
+                for i in range(num_chains)
+            )
+            formatted_chains = ", ".join(f"{avg:.1f}" for avg in chain_avgs)
+            chain_str = f", Chains: [{formatted_chains}] dBm"
+        else:
+            chain_str = ""
+
         return (
             f"AP PHY (Mode: {mode_str}, NSS: {nss_str}, "
-            f"RSSI: {fmt_rssi(self.ap_rssi.avg)}, "
+            f"RSSI: {fmt_rssi(self.ap_rssi.avg)}{chain_str}, "
             f"SNR: {fmt_snr(self.ap_snr.avg)}, "
             f"TX: {fmt_rate(self.ap_tx_rate_mbps.avg)}, "
             f"RX: {fmt_rate(self.ap_rx_rate_mbps.avg)}), "
@@ -379,6 +394,9 @@ class LinkMetricSummary:
         def v_val(val: int | None) -> str:
             return str(val) if val is not None else "N/A"
 
+        def c_val(val: Sequence[int] | None) -> str:
+            return "[" + ",".join(str(x) for x in val) + "]" if val else "N/A"
+
         rows = [
             (
                 "  RSSI (ap/dut):",
@@ -386,6 +404,10 @@ class LinkMetricSummary:
                     f"{v_val(s.ap_rssi)}/{v_val(s.dut_rssi)}"
                     for s in self.samples
                 ],
+            ),
+            (
+                "  Chain RSSI (ap):",
+                [c_val(s.ap_rssi_per_chain) for s in self.samples],
             ),
             (
                 "  SNR (ap):",
@@ -762,6 +784,11 @@ async def _measure_link_metrics(
         f"Expected positive AP RX PHY rate for {dut_mac}: {ap_status}",
     )
     metrics.ap_rssi = ap_status.rssi
+    metrics.ap_rssi_per_chain = (
+        ap_status.rssi_per_chain
+        if isinstance(ap_status, OpenWrtStationStatus)
+        else None
+    )
     metrics.ap_snr = ap_status.snr
     metrics.ap_tx_rate_mbps = ap_status.tx_rate_mbps
     metrics.ap_rx_rate_mbps = ap_status.rx_rate_mbps

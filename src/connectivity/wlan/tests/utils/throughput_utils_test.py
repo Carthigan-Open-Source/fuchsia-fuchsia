@@ -599,6 +599,59 @@ class ThroughputUtilsTest(unittest.TestCase):
             )
             self.assertIn(expected_row_sequence, html_content)
 
+    def test_link_metric_summary_per_chain_rssi_formatting(self) -> None:
+        samples = [
+            throughput_utils.LinkMetricSample(
+                ap_rssi=-52,
+                ap_rssi_per_chain=(-54, -56),
+                ap_snr=40,
+                ap_tx_rate_mbps=1200.9,
+                ap_rx_rate_mbps=960.7,
+                dut_rssi=-42,
+                dut_tx_rate_mbps=960.5,
+            ),
+            throughput_utils.LinkMetricSample(
+                ap_rssi=-50,
+                ap_rssi_per_chain=(-50, -58, -60),
+                ap_snr=42,
+                ap_tx_rate_mbps=1200.9,
+                ap_rx_rate_mbps=960.7,
+                dut_rssi=-42,
+                dut_tx_rate_mbps=960.5,
+            ),
+            throughput_utils.LinkMetricSample(
+                ap_rssi=-51,
+                ap_rssi_per_chain=None,
+                ap_snr=41,
+                ap_tx_rate_mbps=1200.9,
+                ap_rx_rate_mbps=960.7,
+                dut_rssi=-42,
+                dut_tx_rate_mbps=960.5,
+            ),
+        ]
+        summary = throughput_utils.LinkMetricSummary.from_samples(samples)
+        self.assertIn("Chains: [-52.0, -57.0] dBm", summary.format_summary())
+        table_text = "\n".join(summary.format_sample_table())
+        self.assertIn("Chain RSSI (ap):", table_text)
+        self.assertIn("[-54,-56]", table_text)
+        self.assertIn("[-50,-58,-60]", table_text)
+        self.assertIn("N/A", table_text)
+
+    def test_link_metric_summary_omits_chains_when_absent(self) -> None:
+        samples = [
+            throughput_utils.LinkMetricSample(
+                ap_rssi=-50,
+                ap_rssi_per_chain=None,
+                ap_snr=40,
+                ap_tx_rate_mbps=286.7,
+                ap_rx_rate_mbps=286.7,
+                dut_rssi=-42,
+                dut_tx_rate_mbps=286.5,
+            ),
+        ]
+        summary = throughput_utils.LinkMetricSummary.from_samples(samples)
+        self.assertNotIn("Chains:", summary.format_summary())
+
 
 if __name__ == "__main__":
     unittest.main()

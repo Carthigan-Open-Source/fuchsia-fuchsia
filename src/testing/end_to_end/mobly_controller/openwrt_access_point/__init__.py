@@ -10,6 +10,7 @@ import random
 import re
 import string
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Dict, List
@@ -143,11 +144,29 @@ class StationStatus:
     assoc: bool
     authorized: bool
     rssi: int | None = None
+    rssi_per_chain: Sequence[int] | None = None
     tx_rate_mbps: float | None = None
     rx_rate_mbps: float | None = None
     snr: int | None = None
     phy_mode: str | None = None
     nss: int | None = None
+
+
+def _parse_iw_station_rssi_per_chain(output: str) -> Sequence[int] | None:
+    """Parses per-chain RSSI (dBm) from `iw dev <iface> station get <mac>`."""
+    for pattern in (
+        r"^\s*signal avg:\s*(?:-?\d+\s*)?\[([^\]]+)\]",
+        r"^\s*signal:\s*(?:-?\d+\s*)?\[([^\]]+)\]",
+    ):
+        if (match := re.search(pattern, output, re.MULTILINE)) is not None:
+            values = tuple(
+                int(stripped)
+                for v in match.group(1).split(",")
+                if (stripped := v.strip())
+            )
+            if values:
+                return values
+    return None
 
 
 def parse_iwinfo_ubus_assoclist(
@@ -511,20 +530,27 @@ class OpenWrtAP:
             for client_mac, status in clients.items():
                 if client_mac.lower() == str(mac).lower():
                     telemetry = StationTelemetry()
+                    marker = "---IW_STATION---"
+                    combined_res = self.ssh.run(
+                        f'ubus call iwinfo assoclist \'{{"device": "{iface}", "mac": "{mac}"}}\' '
+                        f'&& echo "{marker}" '
+                        f"&& (iw dev {iface} station get {mac} || true)"
+                    )
+                    combined_out = combined_res.stdout.decode(
+                        "utf-8", errors="replace"
+                    )
+                    ubus_out, _, iw_out = combined_out.partition(marker)
                     try:
-                        ubus_res = self.ssh.run(
-                            f'ubus call iwinfo assoclist \'{{"device": "{iface}", "mac": "{mac}"}}\''
-                        )
-                        telemetry = parse_iwinfo_ubus_assoclist(
-                            ubus_res.stdout, mac
-                        )
+                        telemetry = parse_iwinfo_ubus_assoclist(ubus_out, mac)
                     except (ValueError, json.JSONDecodeError):
                         pass
+                    rssi_per_chain = _parse_iw_station_rssi_per_chain(iw_out)
                     result[iface] = StationStatus(
                         auth=status.get("auth", False),
                         assoc=status.get("assoc", False),
                         authorized=status.get("authorized", False),
                         rssi=telemetry.rssi,
+                        rssi_per_chain=rssi_per_chain,
                         tx_rate_mbps=telemetry.tx_rate_mbps,
                         rx_rate_mbps=telemetry.rx_rate_mbps,
                         snr=telemetry.snr,

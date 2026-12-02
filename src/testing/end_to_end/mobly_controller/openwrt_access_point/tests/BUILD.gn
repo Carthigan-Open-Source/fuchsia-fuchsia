@@ -20,12 +20,21 @@ if (is_host) {
     main_callable = "unittest.main"
     extra_args = [ "-v" ]
   }
+
+  python_host_test("station_status_test") {
+    main_source = "station_status_test.py"
+    libraries =
+        [ "//src/testing/end_to_end/mobly_controller/openwrt_access_point" ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
 }
 
 group("tests") {
   testonly = true
   public_deps = [
     ":dhcp_controller_test($host_toolchain)",
+    ":station_status_test($host_toolchain)",
     ":uci_commands_test($host_toolchain)",
   ]
 }
