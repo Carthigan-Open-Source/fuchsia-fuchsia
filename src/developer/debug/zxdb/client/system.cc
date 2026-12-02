@@ -667,6 +667,7 @@ void System::DidConnect(Where where) {
   // since a new image could have been compiled and launched which will have a different build ID
   // file.
   symbols_.build_id_index().ClearCache();
+  download_manager_.ClearFailedDownloads();
 
   // Force the debug agent to reload its second-chance exception handling policy.
   OnSettingChanged(settings(), ClientSettings::System::kSecondChanceExceptions);
@@ -723,6 +724,7 @@ void System::OnSettingChanged(const SettingStore& store, const std::string& sett
     // Clear the symbol sources and add them back to sync the index with the setting.
     BuildIDIndex& build_id_index = GetSymbols()->build_id_index();
     build_id_index.ClearAll();
+    download_manager_.ClearFailedDownloads();
 
     // Add symbol-index files first. Because they might encode extra information, e.g., build_dir
     // and require_authentication.
@@ -915,8 +917,11 @@ void System::HandlePreviousConnectedProcesses(const std::vector<debug_ipc::Proce
 
 void System::OnDownloadsStopped(size_t num_succeeded, size_t num_failed) {
   for (auto& task : post_download_tasks_) {
-    debug::MessageLoop::Current()->PostTask(FROM_HERE, [cb = std::move(task)]() mutable { cb(); });
+    debug::MessageLoop::Current()->PostTask(FROM_HERE, [cb = std::move(task)] mutable { cb(); });
   }
+  // Moving each callback out of post_download_tasks_ leaves moved-from empty fit::callback entries
+  // in the vector, so clear the vector explicitly to release them.
+  post_download_tasks_.clear();
 }
 
 void System::AddSymbolServer(std::unique_ptr<SymbolServer> unique_server) {

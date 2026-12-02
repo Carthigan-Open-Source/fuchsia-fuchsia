@@ -82,6 +82,9 @@ Executing console verbs produces these session and console side effects:
   through `CommandContext::Output` and `CommandContext::ReportError`.
 - Updates active `ConsoleContext` selections (such as selecting newly created
   breakpoints or active stack frames).
+- Refreshes the symbol index (`BuildIDIndex::ClearCache`) and clears cached
+  404/not-found download failures (`DownloadManager::ClearFailedDownloads`)
+  when running `sym-stat` without `--dump-index`.
 
 ## Verification
 

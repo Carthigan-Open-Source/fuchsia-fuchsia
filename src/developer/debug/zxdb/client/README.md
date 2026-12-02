@@ -234,6 +234,11 @@ Callers and implementations must preserve these invariants:
   frames on the stack.
 - `AnalyticsReporter::ReportDapEventSummary` skips empty summaries with
   `TotalCount() <= 0`.
+- `DownloadManager` records 404/not-found symbol download failures in
+  `failed_downloads_` to prevent duplicate server queries until cleared (when a
+  symbol server becomes ready, on target connection in `System::DidConnect`, on
+  symbol setting changes in `System::OnSettingChanged`, or on explicit
+  `ClearFailedDownloads()` calls such as `sym-stat`).
 
 ## Side Effects
 

@@ -5,6 +5,7 @@
 #ifndef SRC_DEVELOPER_DEBUG_ZXDB_CLIENT_DOWNLOAD_MANAGER_H_
 #define SRC_DEVELOPER_DEBUG_ZXDB_CLIENT_DOWNLOAD_MANAGER_H_
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <set>
@@ -45,13 +46,18 @@ class DownloadManager : public SystemObserver {
 
   bool DownloadsInProgress() const { return !downloads_.empty(); }
 
+  // Clears the cache of failed downloads (e.g. 404 / not found build IDs).
+  void ClearFailedDownloads() {
+    failed_downloads_.clear();
+    ++cache_generation_;
+  }
+
  private:
   using DownloadIdentifier = std::pair<std::string, DebugSymbolFileType>;
-
   // Get a download object corresponding to |build_id| and |file_type|. If no matching object is
   // found, a new one is allocated and will request a download against all configured and ready
   // symbol servers.
-  Download* GetDownload(std::string build_id, DebugSymbolFileType file_type);
+  Download* GetDownload(const std::string& build_id, DebugSymbolFileType file_type);
 
   // Creates a Download object with the given |build_id| and |file_type|, note the caller is
   // responsible for adding the resulting pointer to |downloads_|.
@@ -89,6 +95,13 @@ class DownloadManager : public SystemObserver {
   // Downloads currently in progress or pending server availability. This holds an owning pointer to
   // the Download object so it can be persisted while we wait for servers to become ready.
   std::map<DownloadIdentifier, std::unique_ptr<Download>> downloads_;
+
+  // Negative cache of build IDs and file types that failed to download (e.g. 404 / not found).
+  std::set<DownloadIdentifier> failed_downloads_;
+
+  // Monotonic generation incremented whenever |failed_downloads_| is cleared so in-flight or
+  // finish-queued downloads from an earlier generation cannot repopulate the negative cache.
+  uint64_t cache_generation_ = 0;
 
   System* system_;  // owns |this|.
 

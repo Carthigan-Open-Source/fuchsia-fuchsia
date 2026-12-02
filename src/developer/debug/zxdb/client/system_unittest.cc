@@ -4,11 +4,16 @@
 
 #include "src/developer/debug/zxdb/client/system.h"
 
+#include <filesystem>
+
 #include <gtest/gtest.h>
 
+#include "lib/fit/function.h"
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/ipc/records.h"
+#include "src/developer/debug/zxdb/client/download_manager.h"
 #include "src/developer/debug/zxdb/client/mock_remote_api.h"
+#include "src/developer/debug/zxdb/client/mock_symbol_server.h"
 #include "src/developer/debug/zxdb/client/process.h"
 #include "src/developer/debug/zxdb/client/process_observer.h"
 #include "src/developer/debug/zxdb/client/remote_api_test.h"
@@ -16,6 +21,8 @@
 #include "src/developer/debug/zxdb/client/setting_schema_definition.h"
 #include "src/developer/debug/zxdb/client/target_observer.h"
 #include "src/developer/debug/zxdb/client/thread.h"
+#include "src/developer/debug/zxdb/common/host_util.h"
+#include "src/developer/debug/zxdb/common/scoped_test_env.h"
 
 namespace zxdb {
 
@@ -94,6 +101,61 @@ class MockSystemObserver : public TargetObserver, public ProcessObserver {
   int target_create_count_ = 0;
   int process_create_count_ = 0;
 };
+
+void ExpectFailedDownloadsClearedBy(Session& session, debug::MessageLoop& loop,
+                                    fit::function<void()> reset_action) {
+  ScopedTestEnv env;
+  static auto fake_home =
+      std::filesystem::path(GetSelfPath()).parent_path() / "test_data" / "zxdb" / "fake_home";
+  ASSERT_EQ(env.Set("HOME", fake_home.string()), 0);
+  env.Unset("XDG_CACHE_HOME");
+  env.Unset("GCE_METADATA_HOST");
+
+  size_t fetch_count = 0;
+  auto server = std::make_unique<MockSymbolServer>(&session, "https://debuginfod.fake.server.net");
+  server->on_fetch = [&fetch_count](const std::string&, DebugSymbolFileType,
+                                    SymbolServer::FetchCallback cb) {
+    fetch_count++;
+    cb(Err(ErrType::kNotFound), "");
+  };
+  server->InitForTest();
+  ASSERT_EQ(SymbolServer::State::kReady, server->state());
+  session.system().InjectSymbolServerForTesting(std::move(server));
+
+  constexpr char kMissingBuildId[] = "missing_build_id";
+  DownloadManager* download_manager = session.system().GetDownloadManager();
+
+  // Initial request misses and populates the negative cache.
+  download_manager->RequestDownload(kMissingBuildId, DebugSymbolFileType::kDebugInfo);
+  EXPECT_TRUE(download_manager->HasDownload(kMissingBuildId));
+  loop.RunUntilNoTasks();
+  EXPECT_EQ(1u, fetch_count);
+
+  // Subsequent request is blocked by the negative cache.
+  download_manager->RequestDownload(kMissingBuildId, DebugSymbolFileType::kDebugInfo);
+  EXPECT_FALSE(download_manager->HasDownload(kMissingBuildId));
+  loop.RunUntilNoTasks();
+  EXPECT_EQ(1u, fetch_count);
+
+  // Running the reset action clears the negative cache and allows retrying.
+  reset_action();
+  download_manager->RequestDownload(kMissingBuildId, DebugSymbolFileType::kDebugInfo);
+  EXPECT_TRUE(download_manager->HasDownload(kMissingBuildId));
+  loop.RunUntilNoTasks();
+  EXPECT_EQ(2u, fetch_count);
+}
+
+TEST_F(SystemTest, DidConnectClearsFailedDownloads) {
+  ExpectFailedDownloadsClearedBy(session(), loop(),
+                                 [this] { session().system().DidConnect(System::Where::kRemote); });
+}
+
+TEST_F(SystemTest, SymbolSettingChangeClearsFailedDownloads) {
+  ExpectFailedDownloadsClearedBy(session(), loop(), [this] {
+    session().system().settings().SetList(ClientSettings::System::kSymbolPaths,
+                                          {"/nonexistent/path"});
+  });
+}
 
 }  // namespace
 

@@ -4,8 +4,10 @@
 
 #include "src/developer/debug/zxdb/console/commands/verb_sym_stat.h"
 
+#include "src/developer/debug/zxdb/client/download_manager.h"
 #include "src/developer/debug/zxdb/client/process.h"
 #include "src/developer/debug/zxdb/client/session.h"
+#include "src/developer/debug/zxdb/client/system.h"
 #include "src/developer/debug/zxdb/console/command.h"
 #include "src/developer/debug/zxdb/console/console.h"
 #include "src/developer/debug/zxdb/console/format_table.h"
@@ -27,8 +29,9 @@ const char kSymStatUsage[] = "sym-stat [ --dump-index ]";
 const char kSymStatHelp[] = R"(
   Prints out symbol information.
 
-  With no arguments, this refreshes the symbol index and shows global
-  information and information for the current (or specified) process.
+  With no arguments, this refreshes the symbol index, clears the failed
+  download cache, and shows global information and information for the
+  current (or specified) process.
 
   The global information includes the symbol search paths and how many files are
   indexed from each location. When a symbol path is a "build-id" directory
@@ -177,15 +180,16 @@ void RunVerbSymStat(const Command& cmd, fxl::RefPtr<CommandContext> cmd_context)
   if (!cmd.args().empty())
     return cmd_context->ReportError(Err("\"sym-stat\" takes no arguments."));
 
-  SystemSymbols* system_symbols =
-      cmd_context->GetConsoleContext()->session()->system().GetSymbols();
+  System& system = cmd_context->GetConsoleContext()->session()->system();
+  SystemSymbols* system_symbols = system.GetSymbols();
   OutputBuffer out;
 
   if (cmd.HasSwitch(kDumpIndexSwitch)) {
     DumpBuildIdIndex(system_symbols, &out);
   } else {
-    // Force an update of the symbol index.
+    // Force an update of the symbol index and failed download cache.
     system_symbols->build_id_index().ClearCache();
+    system.GetDownloadManager()->ClearFailedDownloads();
 
     DumpIndexOverview(system_symbols, &out);
 

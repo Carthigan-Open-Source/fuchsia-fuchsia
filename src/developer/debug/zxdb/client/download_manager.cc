@@ -98,9 +98,10 @@ void Download::Finish() {
 
   // Specialize the error message if the build id was not found on any servers.
   if (final_err.type() == ErrType::kNotFound) {
-    final_err = Err("%s for build_id %s not found on %zu servers\n",
-                    DebugSymbolFileTypeToString(file_type_).c_str(), build_id_.c_str(),
-                    failed_server_count_);
+    final_err =
+        Err(ErrType::kNotFound, fxl::StringPrintf("%s for build_id %s not found on %zu servers\n",
+                                                  DebugSymbolFileTypeToString(file_type_).c_str(),
+                                                  build_id_.c_str(), failed_server_count_));
   }
 
   if (final_err.has_error()) {
@@ -112,8 +113,9 @@ void Download::Finish() {
 
   if (debug::MessageLoop::Current()) {
     debug::MessageLoop::Current()->PostTask(
-        FROM_HERE, [result_cb = std::move(result_cb_), final_err,
-                    path = std::move(path_)]() mutable { result_cb(final_err, path); });
+        FROM_HERE, [result_cb = std::move(result_cb_), final_err, path = std::move(path_)] mutable {
+          result_cb(final_err, path);
+        });
   }
 
   result_cb_ = nullptr;
@@ -216,6 +218,7 @@ void DownloadManager::OnSymbolServerStatusChanged(SymbolServer* server) {
 }
 
 void DownloadManager::OnSymbolServerBecomesReady(SymbolServer* server) {
+  ClearFailedDownloads();
   servers_ready_++;
   Download* download = nullptr;
 
@@ -251,21 +254,23 @@ void DownloadManager::AbandonTestingDownload(const std::string& build_id) {
 
 std::unique_ptr<Download> DownloadManager::MakeDownload(const std::string& build_id,
                                                         DebugSymbolFileType file_type) {
+  uint64_t generation = cache_generation_;
   // |this| owns the Download object, so it's safe to capture in these callbacks.
   return std::make_unique<Download>(
-      build_id, file_type, [build_id, file_type, this](const Err& err, const std::string& path) {
+      build_id, file_type,
+      [build_id, file_type, generation, this](const Err& err, const std::string& path) {
         if (err.ok() && !path.empty()) {
           OnDownloadSucceeded(path, build_id, file_type);
-        } else if (servers_ready_ + servers_failed_auth_ < system_->GetSymbolServers().size()) {
-          // Erase the download and return early if not all servers have reported ready or failed to
-          // authenticate. We don't want to report an error yet. Once all the servers have reported,
-          // the download will try again and report the error if none succeed.
-          downloads_.erase({build_id, file_type});
-          return;
-        } else {
+        } else if (servers_ready_ + servers_failed_auth_ >= system_->GetSymbolServers().size()) {
           download_fail_count_++;
+          if (err.type() == ErrType::kNotFound && generation == cache_generation_) {
+            failed_downloads_.insert({build_id, file_type});
+          }
           system_->NotifyFailedToFindDebugSymbols(err, build_id, file_type);
         }
+        // When some servers have not yet reported ready or failed auth, skip recording a
+        // failure (OnSymbolServerBecomesReady retries missing modules) while still balancing
+        // DownloadFinished().
 
         downloads_.erase({build_id, file_type});
 
@@ -273,8 +278,14 @@ std::unique_ptr<Download> DownloadManager::MakeDownload(const std::string& build
       });
 }
 
-Download* DownloadManager::GetDownload(std::string build_id, DebugSymbolFileType file_type) {
+Download* DownloadManager::GetDownload(const std::string& build_id, DebugSymbolFileType file_type) {
+  if (build_id.empty()) {
+    return nullptr;
+  }
   DownloadIdentifier download_id{build_id, file_type};
+  if (failed_downloads_.contains(download_id)) {
+    return nullptr;
+  }
   Download* download = nullptr;
 
   if (const auto& it = downloads_.find(download_id); it != downloads_.end()) {
