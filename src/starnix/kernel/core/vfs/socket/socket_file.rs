@@ -11,8 +11,8 @@ use crate::vfs::socket::{
     SocketType,
 };
 use crate::vfs::{
-    Anon, DowncastedFile, FileHandle, FileObject, FileObjectState, FileOps, FsNodeFlags,
-    FsNodeInfo, SpliceOutputBuffer, fileops_impl_nonseekable, fileops_impl_noop_sync,
+    Anon, BlockingOpWaiter, DowncastedFile, FileHandle, FileObject, FileObjectState, FileOps,
+    FsNodeFlags, FsNodeInfo, SpliceOutputBuffer, fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_uapi::auth::Credentials;
@@ -215,13 +215,14 @@ impl SocketFile {
         let bytes_read_before = data.bytes_read();
 
         // TODO: Implement more `flags`.
-        let mut op = || {
+        let mut op = |waiter: Option<BlockingOpWaiter<'_>>| {
             let offset_before = data.bytes_read();
             let sent_bytes = self.socket.write_unchecked(
                 current_task,
                 data,
                 &mut dest_address,
                 &mut ancillary_data,
+                waiter,
             )?;
             debug_assert!(data.bytes_read() - offset_before == sent_bytes);
             if data.available() > 0 {
@@ -231,10 +232,15 @@ impl SocketFile {
         };
 
         let result = if flags.contains(SocketMessageFlags::DONTWAIT) {
-            op()
+            op(None)
         } else {
             let deadline = self.socket.send_timeout().map(zx::MonotonicInstant::after);
-            file.blocking_op(current_task, FdEvents::POLLOUT | FdEvents::POLLHUP, deadline, op)
+            file.blocking_op_with_waiter(
+                current_task,
+                FdEvents::POLLOUT | FdEvents::POLLHUP,
+                deadline,
+                op,
+            )
         };
 
         let bytes_written = data.bytes_read() - bytes_read_before;

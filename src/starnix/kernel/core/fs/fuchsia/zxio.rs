@@ -87,10 +87,7 @@ pub fn zxio_wait_async(
     };
 
     // unwrap OK here as errors are only generated from misuse
-    WaitCanceler::new_zxio(
-        zxio.downgrade(),
-        waiter.wake_on_zircon_signals(&handle, signals, signal_handler).unwrap(),
-    )
+    WaitCanceler::new_port(waiter.wake_on_zircon_signals(&handle, signals, signal_handler).unwrap())
 }
 
 pub fn zxio_query_events(zxio: &Zxio) -> Result<FdEvents, Errno> {

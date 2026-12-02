@@ -1952,21 +1952,50 @@ impl FileObject {
     where
         Op: FnMut() -> Result<T, Errno>,
     {
+        self.blocking_op_with_waiter(current_task, events, deadline, |_| op())
+    }
+
+    /// Variant of [`Self::blocking_op`] that passes `Some(BlockingOpWaiter<'_>)` to `op` on
+    /// blocking retries so operations whose wait target depends on per-call arguments (such as
+    /// `sendto()`) can register on a target-specific `WaitQueue` without sharing the file's
+    /// `poll()`/`epoll()` wait queue, while canceling that wait on every retry iteration and loop
+    /// exit.
+    pub fn blocking_op_with_waiter<T, Op>(
+        &self,
+        current_task: &CurrentTask,
+        events: FdEvents,
+        deadline: Option<zx::MonotonicInstant>,
+        mut op: Op,
+    ) -> Result<T, Errno>
+    where
+        Op: FnMut(Option<BlockingOpWaiter<'_>>) -> Result<T, Errno>,
+    {
         // Don't return EAGAIN for directories. This can happen because glibc always opens a
         // directory with O_NONBLOCK.
         let can_return_eagain = self.flags().contains(OpenFlags::NONBLOCK)
             && !self.flags().contains(OpenFlags::DIRECTORY);
         // Run the operation a first time without registering a waiter in case no wait is needed.
-        match op() {
+        match op(None) {
             Err(errno) if errno == EAGAIN && !can_return_eagain => {}
             result => return result,
         }
 
         let waiter = Waiter::new();
         loop {
-            // Register the waiter before running the operation to prevent a race.
-            self.wait_async(current_task, &waiter, events, WaitCallback::none());
-            match op() {
+            // Register the waiter before running the operation to prevent a race, and cancel both
+            // the file wait and any op-registered wait at the end of every iteration and on exit.
+            let mut cancelers = scopeguard::guard(
+                (self.wait_async(current_task, &waiter, events, WaitCallback::none()), None),
+                |(file_canceler, op_canceler): (Option<WaitCanceler>, Option<WaitCanceler>)| {
+                    if let Some(canceler) = op_canceler {
+                        canceler.cancel();
+                    }
+                    if let Some(canceler) = file_canceler {
+                        canceler.cancel();
+                    }
+                },
+            );
+            match op(Some(BlockingOpWaiter { waiter: &waiter, canceler: &mut cancelers.1 })) {
                 Err(e) if e == EAGAIN => {}
                 result => return result,
             }
@@ -2578,6 +2607,43 @@ impl OnWakeOps for FileReleaser {
     fn on_wake(&self, _current_task: &CurrentTask, _baton_lease: &zx::NullableHandle) {}
 }
 
+/// Waiter handle passed to [`FileObject::blocking_op_with_waiter`] callbacks on blocking retries,
+/// allowing an operation to register target-specific waits whose [`WaitCanceler`]s are canceled
+/// at the end of every retry iteration and on loop exit.
+pub struct BlockingOpWaiter<'a> {
+    waiter: &'a Waiter,
+    canceler: &'a mut Option<WaitCanceler>,
+}
+
+impl<'a> BlockingOpWaiter<'a> {
+    #[cfg(test)]
+    pub fn new(waiter: &'a Waiter, canceler: &'a mut Option<WaitCanceler>) -> Self {
+        Self { waiter, canceler }
+    }
+
+    pub fn waiter(&self) -> &Waiter {
+        self.waiter
+    }
+
+    /// Records a [`WaitCanceler`] to cancel at the end of the current retry iteration or on loop
+    /// exit, merging with any cancelers already recorded on this iteration.
+    pub fn add_canceler(&mut self, canceler: WaitCanceler) {
+        *self.canceler = Some(match self.canceler.take() {
+            Some(existing) => WaitCanceler::merge_unbounded(existing, canceler),
+            None => canceler,
+        });
+    }
+
+    pub fn reborrow(&mut self) -> BlockingOpWaiter<'_> {
+        BlockingOpWaiter { waiter: self.waiter, canceler: self.canceler }
+    }
+
+    #[cfg(test)]
+    pub fn has_canceler(&self) -> bool {
+        self.canceler.is_some()
+    }
+}
+
 /// A FileObject with the type of its FileOps known. Dereferencing it returns the FileOps.
 pub struct DowncastedFile<'a, Ops> {
     file: &'a FileObject,
@@ -2996,6 +3062,205 @@ mod tests {
                 opath_file.flags(),
                 OpenFlags::PATH | OpenFlags::DIRECTORY | OpenFlags::NOFOLLOW
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_blocking_op_with_waiter() {
+        use super::{EventHandler, FdEvents, FileObject, FileOps, WaitCanceler, Waiter};
+        use crate::task::WaitQueue;
+        use starnix_uapi::error;
+        use starnix_uapi::errors::Errno;
+
+        struct TestWaitFileOps {
+            waiters: WaitQueue,
+        }
+
+        impl FileOps for TestWaitFileOps {
+            fileops_impl_dataless!();
+            fileops_impl_nonseekable!();
+            fileops_impl_noop_sync!();
+
+            fn wait_async(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                waiter: &Waiter,
+                events: FdEvents,
+                handler: EventHandler,
+            ) -> Option<WaitCanceler> {
+                Some(self.waiters.wait_async_fd_events(waiter, events, handler))
+            }
+
+            fn query_events(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+            ) -> Result<FdEvents, Errno> {
+                Ok(FdEvents::empty())
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let file_waiters = WaitQueue::default();
+            let file = Anon::new_file(
+                &current_task,
+                Box::new(TestWaitFileOps { waiters: file_waiters.clone() }),
+                OpenFlags::RDWR,
+                "[test_blocking_op]",
+            )
+            .expect("new_file");
+
+            // Fast-path: succeeds on the first call with `None` without registering any waiter.
+            let mut calls = 0usize;
+            let res =
+                file.blocking_op_with_waiter(&current_task, FdEvents::POLLOUT, None, |waiter| {
+                    calls += 1;
+                    assert!(waiter.is_none());
+                    Ok(42)
+                });
+            assert_eq!(res, Ok(42));
+            assert_eq!(calls, 1);
+            assert!(file_waiters.is_empty());
+
+            // O_NONBLOCK: returns EAGAIN on the first `None` call without registering a waiter.
+            let nb_waiters = WaitQueue::default();
+            let nb_file = Anon::new_file(
+                &current_task,
+                Box::new(TestWaitFileOps { waiters: nb_waiters.clone() }),
+                OpenFlags::RDWR | OpenFlags::NONBLOCK,
+                "[test_blocking_op_nonblock]",
+            )
+            .expect("new_file");
+            let mut nb_calls = 0usize;
+            let nb_res: Result<(), Errno> =
+                nb_file.blocking_op_with_waiter(&current_task, FdEvents::POLLOUT, None, |waiter| {
+                    nb_calls += 1;
+                    assert!(waiter.is_none());
+                    error!(EAGAIN)
+                });
+            assert_eq!(nb_res, error!(EAGAIN));
+            assert_eq!(nb_calls, 1);
+            assert!(nb_waiters.is_empty());
+
+            // Waking solely via an op-registered WaitQueue when `file_waiters` is never notified,
+            // plus cleanup of both cancelers on success exit.
+            let op_wait_queue = WaitQueue::default();
+            let mut op_calls = 0usize;
+            let op_res =
+                file.blocking_op_with_waiter(&current_task, FdEvents::POLLOUT, None, |waiter| {
+                    op_calls += 1;
+                    match op_calls {
+                        1 => {
+                            assert!(waiter.is_none());
+                            error!(EAGAIN)
+                        }
+                        2 => {
+                            let mut w = waiter.expect("expected BlockingOpWaiter on retry");
+                            assert_eq!(file_waiters.len(), 1);
+                            assert_eq!(op_wait_queue.len(), 0);
+                            assert_eq!(w.waiter().wait_queues_len(), 1);
+                            assert_eq!(w.waiter().callbacks_len(), 1);
+                            let canceler = op_wait_queue.wait_async_fd_events(
+                                w.waiter(),
+                                FdEvents::POLLOUT,
+                                EventHandler::None,
+                            );
+                            w.add_canceler(canceler);
+                            assert!(w.has_canceler());
+                            assert_eq!(op_wait_queue.len(), 1);
+                            assert_eq!(w.waiter().wait_queues_len(), 2);
+                            assert_eq!(w.waiter().callbacks_len(), 2);
+                            op_wait_queue.notify_fd_events(FdEvents::POLLOUT);
+                            error!(EAGAIN)
+                        }
+                        3 => {
+                            let w = waiter.expect("expected BlockingOpWaiter on retry");
+                            assert_eq!(file_waiters.len(), 1);
+                            assert_eq!(op_wait_queue.len(), 0);
+                            assert_eq!(w.waiter().wait_queues_len(), 1);
+                            assert_eq!(w.waiter().callbacks_len(), 1);
+                            Ok(7)
+                        }
+                        _ => unreachable!(),
+                    }
+                });
+            assert_eq!(op_res, Ok(7));
+            assert_eq!(op_calls, 3);
+            assert!(file_waiters.is_empty());
+            assert!(op_wait_queue.is_empty());
+
+            // Multiple EAGAIN retries waking from `file_waiters` while two op-registered wait
+            // queues remain armed (verifying `add_canceler` merges via `merge_unbounded` and
+            // WaitQueue/Waiter lengths stay bounded across iterations).
+            let op_q1 = WaitQueue::default();
+            let op_q2 = WaitQueue::default();
+            let mut retry_calls = 0usize;
+            let retry_res =
+                file.blocking_op_with_waiter(&current_task, FdEvents::POLLOUT, None, |waiter| {
+                    retry_calls += 1;
+                    if retry_calls == 1 {
+                        assert!(waiter.is_none());
+                        return error!(EAGAIN);
+                    }
+                    let mut w = waiter.expect("expected BlockingOpWaiter on retry");
+                    assert_eq!(file_waiters.len(), 1);
+                    assert_eq!(op_q1.len(), 0);
+                    assert_eq!(op_q2.len(), 0);
+                    assert_eq!(w.waiter().wait_queues_len(), 1);
+                    assert_eq!(w.waiter().callbacks_len(), 1);
+
+                    if retry_calls <= 5 {
+                        let c1 = op_q1.wait_async_fd_events(
+                            w.waiter(),
+                            FdEvents::POLLOUT,
+                            EventHandler::None,
+                        );
+                        let c2 = op_q2.wait_async_fd_events(
+                            w.waiter(),
+                            FdEvents::POLLOUT,
+                            EventHandler::None,
+                        );
+                        w.add_canceler(c1);
+                        w.add_canceler(c2);
+                        assert_eq!(op_q1.len(), 1);
+                        assert_eq!(op_q2.len(), 1);
+                        assert_eq!(w.waiter().wait_queues_len(), 3);
+                        assert_eq!(w.waiter().callbacks_len(), 3);
+                        file_waiters.notify_fd_events(FdEvents::POLLOUT);
+                        error!(EAGAIN)
+                    } else {
+                        Ok(99)
+                    }
+                });
+            assert_eq!(retry_res, Ok(99));
+            assert_eq!(retry_calls, 6);
+            assert!(file_waiters.is_empty());
+            assert!(op_q1.is_empty());
+            assert!(op_q2.is_empty());
+
+            // Cleanup on timeout exit cancels both the file wait and op-registered wait.
+            let timeout_res: Result<(), Errno> = file.blocking_op_with_waiter(
+                &current_task,
+                FdEvents::POLLOUT,
+                Some(zx::MonotonicInstant::ZERO),
+                |waiter| {
+                    if let Some(mut w) = waiter {
+                        let canceler = op_wait_queue.wait_async_fd_events(
+                            w.waiter(),
+                            FdEvents::POLLOUT,
+                            EventHandler::None,
+                        );
+                        w.add_canceler(canceler);
+                        assert_eq!(op_wait_queue.len(), 1);
+                    }
+                    error!(EAGAIN)
+                },
+            );
+            assert_eq!(timeout_res, error!(EAGAIN));
+            assert!(file_waiters.is_empty());
+            assert!(op_wait_queue.is_empty());
         })
         .await;
     }

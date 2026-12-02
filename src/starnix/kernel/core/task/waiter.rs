@@ -16,14 +16,17 @@ use starnix_sync::{
     PortWaiterWaitQueuesLock, WaitQueueImplLock, WaiterEventHandlerLock,
 };
 use starnix_types::ownership::debug_assert_no_local_temp_ref;
+use starnix_uapi::arc_key::PtrKey;
 use starnix_uapi::error;
 use starnix_uapi::errors::{EINTR, Errno};
 use starnix_uapi::signals::{SIGKILL, SigSet, Signal};
 use starnix_uapi::vfs::FdEvents;
+use std::borrow::Borrow;
 use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
+use syncio::ZxioWeak;
 use syncio::zxio::zxio_signals_t;
-use syncio::{ZxioSignals, ZxioWeak};
 
 #[derive(Debug, Copy, Clone, Eq, Hash, PartialEq)]
 pub enum ReadyItemKey {
@@ -170,17 +173,11 @@ struct WaitCancelerQueue {
     waiter_id: WaitEntryId,
 }
 
-struct WaitCancelerZxio {
-    zxio: ZxioWeak,
-    inner: PortWaitCanceler,
-}
-
 struct WaitCancelerPort {
     inner: PortWaitCanceler,
 }
 
 enum WaitCancelerInner {
-    Zxio(WaitCancelerZxio),
     Queue(WaitCancelerQueue),
     Port(WaitCancelerPort),
 }
@@ -210,10 +207,6 @@ impl WaitCanceler {
 
     pub fn new_noop() -> Self {
         Self { cancellers: Default::default() }
-    }
-
-    pub fn new_zxio(zxio: ZxioWeak, inner: PortWaitCanceler) -> Self {
-        Self::new_inner(WaitCancelerInner::Zxio(WaitCancelerZxio { zxio, inner }))
     }
 
     pub fn new_port(inner: PortWaitCanceler) -> Self {
@@ -254,21 +247,17 @@ impl WaitCanceler {
         let Self { cancellers } = self;
         for canceller in cancellers.into_iter().rev() {
             match canceller {
-                WaitCancelerInner::Zxio(WaitCancelerZxio { zxio, inner }) => {
-                    let Some(zxio) = zxio.upgrade() else { return };
-                    let (_, signals) = zxio.wait_begin(ZxioSignals::NONE.bits());
-                    inner.cancel();
-                    zxio.wait_end(signals);
-                }
                 WaitCancelerInner::Queue(WaitCancelerQueue {
                     wait_queue,
                     waiter,
                     wait_key,
                     waiter_id: WaitEntryId { key, id },
                 }) => {
-                    let Some(wait_queue) = wait_queue.upgrade() else { return };
                     waiter.remove_callback(&wait_key);
-                    waiter.will_remove_from_wait_queue(&wait_key);
+                    if !waiter.will_remove_from_wait_queue(&wait_key) {
+                        continue;
+                    }
+                    let Some(wait_queue) = wait_queue.upgrade() else { continue };
                     let mut wait_queue = wait_queue.lock();
                     let waiters = &mut wait_queue.waiters;
                     if let Some(entry) = waiters.get_mut(key) {
@@ -305,11 +294,20 @@ impl PortWaitCanceler {
     ///
     /// Takes `self` by value since a wait can only be canceled once.
     pub fn cancel(self) {
+        let _ = self.cancel_if_pending();
+    }
+
+    /// Cancels the pending wait if its callback has not already been consumed, returning
+    /// `true` if a pending wait was canceled.
+    fn cancel_if_pending(self) -> bool {
         let Self { waiter, key } = self;
         if let Some(waiter) = waiter.upgrade() {
-            let _ = waiter.port.cancel(key.raw);
-            waiter.remove_callback(&key);
+            if waiter.remove_callback(&key).is_some() {
+                waiter.port.cancel(key.raw);
+                return true;
+            }
         }
+        false
     }
 }
 
@@ -736,6 +734,16 @@ impl Waiter {
     pub fn interrupt(&self) {
         self.inner.interrupt();
     }
+
+    #[cfg(test)]
+    pub fn callbacks_len(&self) -> usize {
+        self.inner.callbacks.lock().len()
+    }
+
+    #[cfg(test)]
+    pub fn wait_queues_len(&self) -> usize {
+        self.inner.wait_queues.lock().len()
+    }
 }
 
 impl Drop for Waiter {
@@ -899,17 +907,16 @@ impl WaiterRef {
     }
 
     /// Called by the WaitQueue when this waiter is about to be removed from the queue.
+    /// Returns `true` if `key` was present in the waiter's queue map and removed.
     ///
     /// TODO(abarth): This function does not appear to be called when the WaitQueue is dropped,
     /// which appears to be a leak.
-    fn will_remove_from_wait_queue(&self, key: &WaitKey) {
+    fn will_remove_from_wait_queue(&self, key: &WaitKey) -> bool {
         match &self.0 {
-            WaiterKind::Port(waiter) => {
-                if let Some(waiter) = waiter.upgrade() {
-                    waiter.wait_queues.lock().remove(key);
-                }
-            }
-            _ => (),
+            WaiterKind::Port(waiter) => waiter
+                .upgrade()
+                .is_some_and(|waiter| waiter.wait_queues.lock().remove(key).is_some()),
+            _ => false,
         }
     }
 }
@@ -965,9 +972,60 @@ impl NotifiableRef {
 #[derive(Default, Debug, Clone)]
 pub struct WaitQueue(Arc<LockDepMutex<WaitQueueImpl, WaitQueueImplLock>>);
 
+/// A pointer-identity key for looking up or removing a [`WeakWaitQueue`] in a set or map
+/// without touching reference counts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WaitQueueKey(PtrKey<LockDepMutex<WaitQueueImpl, WaitQueueImplLock>>);
+
+/// A weak reference to a [`WaitQueue`], keyed by pointer identity so it can be stored in sets
+/// and maps and looked up via [`WaitQueue::key`].
+#[derive(Clone, Debug)]
+pub struct WeakWaitQueue {
+    inner: Weak<LockDepMutex<WaitQueueImpl, WaitQueueImplLock>>,
+    key: WaitQueueKey,
+}
+
+impl WeakWaitQueue {
+    pub fn upgrade(&self) -> Option<WaitQueue> {
+        self.inner.upgrade().map(WaitQueue)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.inner.strong_count() > 0
+    }
+}
+
+impl PartialEq for WeakWaitQueue {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Eq for WeakWaitQueue {}
+
+impl Hash for WeakWaitQueue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
+    }
+}
+
+impl Borrow<WaitQueueKey> for WeakWaitQueue {
+    fn borrow(&self) -> &WaitQueueKey {
+        &self.key
+    }
+}
+
 impl WaitQueue {
     pub fn new() -> Self {
         Self(Arc::new(WaitQueueImpl::default().into()))
+    }
+
+    pub fn downgrade(&self) -> WeakWaitQueue {
+        WeakWaitQueue { inner: Arc::downgrade(&self.0), key: self.key() }
+    }
+
+    pub fn key(&self) -> WaitQueueKey {
+        WaitQueueKey(PtrKey::from(&self.0))
     }
 }
 
@@ -1033,9 +1091,11 @@ impl WaitQueue {
     /// Returns a `WaitCanceler` that can be used to cancel the wait.
     fn wait_async_entry(&self, waiter: &Waiter, entry: WaitEntry) -> WaitCanceler {
         let wait_key = entry.key;
-        let waiter_id = self.add_waiter(entry);
         let wait_queue = Arc::downgrade(&self.0);
+        // Insert into `wait_queues` before `add_waiter()` so a concurrent `notify_events_count()`
+        // always finds and removes `wait_key` instead of racing ahead of insertion.
         waiter.inner.wait_queues.lock().insert(wait_key, wait_queue.clone());
+        let waiter_id = self.add_waiter(entry);
         WaitCanceler::new_inner(WaitCancelerInner::Queue(WaitCancelerQueue {
             wait_queue,
             waiter: waiter.weak(),
@@ -1194,6 +1254,11 @@ impl WaitQueue {
     /// Returns whether there is no active waiters waiting on this `WaitQueue`.
     pub fn is_empty(&self) -> bool {
         self.0.lock().waiters.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.0.lock().waiters.len()
     }
 }
 
@@ -1630,6 +1695,165 @@ mod tests {
             let ready_items = queue.lock();
             assert_eq!(ready_items.len(), 1);
             assert!(ready_items[0].events.contains(FdEvents::POLLIN));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_wait_canceler_short_circuits_consumed_waits() {
+        spawn_kernel_and_run(async |current_task| {
+            fn run_while_queue_locked(queue: &WaitQueue, f: impl FnOnce()) {
+                let locked = std::sync::Barrier::new(2);
+                let done = std::sync::Barrier::new(2);
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let _guard = queue.0.lock();
+                        locked.wait();
+                        done.wait();
+                    });
+                    locked.wait();
+                    f();
+                    done.wait();
+                });
+            }
+
+            // Queue wait: after notify_all() consumes the wait entry, cancel() must short-circuit
+            // without locking `wait_queue.0` (which would deadlock while another thread holds it).
+            let wait_queue = WaitQueue::default();
+            let waiter = Waiter::new();
+            let canceler =
+                wait_queue.wait_async_fd_events(&waiter, FdEvents::POLLOUT, EventHandler::None);
+            wait_queue.notify_all();
+            assert_eq!(waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert_eq!(waiter.callbacks_len(), 0);
+            assert_eq!(waiter.wait_queues_len(), 0);
+            run_while_queue_locked(&wait_queue, || canceler.cancel());
+
+            // Merged canceler: short-circuiting a consumed entry must continue and still cancel
+            // remaining pending entries without locking the consumed queue.
+            let q1 = WaitQueue::default();
+            let q2 = WaitQueue::default();
+            let c1 = q1.wait_async_fd_events(&waiter, FdEvents::POLLOUT, EventHandler::None);
+            let c2 = q2.wait_async_fd_events(&waiter, FdEvents::POLLOUT, EventHandler::None);
+            let merged = c1.merge(c2);
+            q2.notify_all();
+            assert_eq!(waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert_eq!(q1.len(), 1);
+            run_while_queue_locked(&q2, || merged.cancel());
+            assert_eq!(q1.len(), 0);
+            assert_eq!(waiter.callbacks_len(), 0);
+            assert_eq!(waiter.wait_queues_len(), 0);
+
+            // Dropping a wait queue before cancel() still cleans up waiter's callback/queue maps.
+            let dropped_canceler = {
+                let ephemeral_q = WaitQueue::default();
+                ephemeral_q.wait_async_fd_events(&waiter, FdEvents::POLLOUT, EventHandler::None)
+            };
+            assert_eq!(waiter.callbacks_len(), 1);
+            assert_eq!(waiter.wait_queues_len(), 1);
+            dropped_canceler.cancel();
+            assert_eq!(waiter.callbacks_len(), 0);
+            assert_eq!(waiter.wait_queues_len(), 0);
+
+            // PortWaitCanceler: pending cancel returns true and suppresses subsequent signal;
+            // canceling after signal consumption returns false (short-circuit).
+            let event1 = zx::Event::create();
+            let handler = SignalHandler {
+                inner: SignalHandlerInner::None,
+                event_handler: EventHandler::None,
+                err_code: None,
+            };
+            let port_canceler1 =
+                waiter.wake_on_zircon_signals(&event1, zx::Signals::USER_0, handler).unwrap();
+            assert_eq!(waiter.callbacks_len(), 1);
+            assert!(port_canceler1.cancel_if_pending());
+            assert_eq!(waiter.callbacks_len(), 0);
+            event1.signal(zx::Signals::NONE, zx::Signals::USER_0).unwrap();
+            assert_eq!(
+                waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+
+            let event2 = zx::Event::create();
+            let handler = SignalHandler {
+                inner: SignalHandlerInner::None,
+                event_handler: EventHandler::None,
+                err_code: None,
+            };
+            let port_canceler2 =
+                waiter.wake_on_zircon_signals(&event2, zx::Signals::USER_0, handler).unwrap();
+            event2.signal(zx::Signals::NONE, zx::Signals::USER_0).unwrap();
+            assert_eq!(waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert_eq!(waiter.callbacks_len(), 0);
+            assert!(!port_canceler2.cancel_if_pending());
+
+            // Zxio wait (backed by PortWaitCanceler): pending cancel prevents delivery, and
+            // canceling after consumption short-circuits cleanly.
+            let (local_socket, remote_socket) = zx::Socket::create_stream();
+            let pipe = create_fuchsia_pipe(&current_task, remote_socket, OpenFlags::RDWR).unwrap();
+            let ready_queue: Arc<LockDepMutex<VecDeque<ReadyItem>, EventHandlerReadyQueueLock>> =
+                Default::default();
+            let enqueue_handler = EventHandler::Enqueue {
+                key: KEY,
+                queue: ready_queue.clone(),
+                sought_events: FdEvents::POLLIN,
+            };
+            let zxio_canceler1 = pipe
+                .wait_async(&current_task, &waiter, FdEvents::POLLIN, enqueue_handler.clone())
+                .expect("wait_async");
+            assert_eq!(waiter.callbacks_len(), 1);
+            zxio_canceler1.cancel();
+            assert_eq!(waiter.callbacks_len(), 0);
+            assert_eq!(local_socket.write(b"a").unwrap(), 1);
+            assert_eq!(
+                waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+            assert!(ready_queue.lock().is_empty());
+
+            let mut out = VecOutputBuffer::new(1);
+            assert_eq!(pipe.read(&current_task, &mut out).unwrap(), 1);
+
+            let zxio_canceler2 = pipe
+                .wait_async(&current_task, &waiter, FdEvents::POLLIN, enqueue_handler)
+                .expect("wait_async");
+            assert_eq!(local_socket.write(b"b").unwrap(), 1);
+            assert_eq!(waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert_eq!(waiter.callbacks_len(), 0);
+            assert_eq!(ready_queue.lock().len(), 1);
+            zxio_canceler2.cancel();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_weak_wait_queue() {
+        spawn_kernel_and_run(async |current_task| {
+            let mut set = rustc_hash::FxHashSet::<WeakWaitQueue>::default();
+            let q1 = WaitQueue::default();
+            let q2 = WaitQueue::default();
+
+            let weak1 = q1.downgrade();
+            assert!(weak1.is_alive());
+            assert!(set.insert(weak1.clone()));
+            assert!(!set.insert(q1.downgrade()));
+            assert!(set.contains(&q1.key()));
+            assert!(!set.contains(&q2.key()));
+
+            let waiter = Waiter::new();
+            let _canceler = q1.wait_async_fd_events(&waiter, FdEvents::POLLOUT, EventHandler::None);
+            weak1.upgrade().expect("upgrade live queue").notify_fd_events(FdEvents::POLLOUT);
+            assert_eq!(waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO), Ok(()));
+
+            assert!(set.remove(&q1.key()));
+            assert!(!set.contains(&q1.key()));
+
+            set.insert(weak1.clone());
+            drop(q1);
+            assert!(!weak1.is_alive());
+            assert!(weak1.upgrade().is_none());
+            set.retain(WeakWaitQueue::is_alive);
+            assert!(set.is_empty());
         })
         .await;
     }

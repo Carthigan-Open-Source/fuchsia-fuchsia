@@ -12,7 +12,7 @@ use crate::security;
 use crate::syscalls::time::TimeValPtr;
 use crate::task::{CurrentTask, EventHandler, WaitCanceler, Waiter};
 use crate::vfs::buffers::{AncillaryData, InputBuffer, MessageReadInfo, OutputBuffer};
-use crate::vfs::{DowncastedFile, FileHandle, FileObject, FsNodeHandle};
+use crate::vfs::{BlockingOpWaiter, DowncastedFile, FileHandle, FileObject, FsNodeHandle};
 use starnix_logging::track_stub;
 use starnix_sync::{LockDepMutex, SocketStateLock};
 use starnix_syscalls::{SyscallArg, SyscallResult};
@@ -122,6 +122,21 @@ pub trait SocketOps: Send + Sync + AsAny {
         dest_address: &mut Option<SocketAddress>,
         ancillary_data: &mut Vec<AncillaryData>,
     ) -> Result<usize, Errno>;
+
+    /// Writes the data in the provided user buffers to this socket, optionally registering
+    /// `waiter` on a destination-specific wait queue when the write returns `EAGAIN` and recording
+    /// the resulting [`WaitCanceler`] on `waiter` so the caller can cancel it between retries.
+    fn write_with_waiter(
+        &self,
+        socket: &Socket,
+        current_task: &CurrentTask,
+        data: &mut dyn InputBuffer,
+        dest_address: &mut Option<SocketAddress>,
+        ancillary_data: &mut Vec<AncillaryData>,
+        _waiter: Option<BlockingOpWaiter<'_>>,
+    ) -> Result<usize, Errno> {
+        self.write(socket, current_task, data, dest_address, ancillary_data)
+    }
 
     /// Queues an asynchronous wait for the specified `events`
     /// on the `waiter`. Note that no wait occurs until a
@@ -649,7 +664,7 @@ impl Socket {
         ancillary_data: &mut Vec<AncillaryData>,
     ) -> Result<usize, Errno> {
         security::check_socket_sendmsg_access(current_task, self)?;
-        self.write_unchecked(current_task, data, dest_address, ancillary_data)
+        self.write_unchecked(current_task, data, dest_address, ancillary_data, None)
     }
 
     pub(super) fn write_unchecked(
@@ -658,8 +673,9 @@ impl Socket {
         data: &mut dyn InputBuffer,
         dest_address: &mut Option<SocketAddress>,
         ancillary_data: &mut Vec<AncillaryData>,
+        waiter: Option<BlockingOpWaiter<'_>>,
     ) -> Result<usize, Errno> {
-        self.ops.write(self, current_task, data, dest_address, ancillary_data)
+        self.ops.write_with_waiter(self, current_task, data, dest_address, ancillary_data, waiter)
     }
 
     pub fn wait_async(
