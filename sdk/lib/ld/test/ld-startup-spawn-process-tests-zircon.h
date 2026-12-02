@@ -27,6 +27,10 @@ class LdStartupSpawnProcessTests : public ::testing::Test, public LdLoadZirconPr
  public:
   static constexpr std::string_view kName = "LdStartupSpawnProcessTests";
 
+  // The system program loader doesn't plumb the diagnostics handle to the
+  // startup dynamic linker, so its output goes to debuglog rather than stderr.
+  static constexpr bool kCanCollectLog = false;
+
   using LdLoadZirconLdsvcTestsBase::Init;
 
   void Load(std::string_view executable_name,
@@ -39,11 +43,6 @@ class LdStartupSpawnProcessTests : public ::testing::Test, public LdLoadZirconPr
   // then drain and resend the dynamic linker message, but it's not worth the
   // hassle since other test fixtures test the few cases using this already.
   void RunWithCustomBootstrap() = delete;
-
-  template <class... Reports>
-  void LoadAndFail(std::string_view name, Reports&&... reports) {
-    ASSERT_NO_FATAL_FAILURE(StartupLoadAndFail(*this, name, std::forward<Reports>(reports)...));
-  }
 
   ~LdStartupSpawnProcessTests();
 

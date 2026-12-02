@@ -51,6 +51,21 @@ class LdLoadTestsBase {
   void Needed(std::initializer_list<std::string_view> names);
   void Needed(std::initializer_list<std::pair<std::string_view, bool>> name_found_pairs);
 
+  template <class Self, class... Reports>
+  void LoadAndFail(this Self& self, std::string_view name,
+                   elfldltl::testing::ExpectedErrorList<Reports...> diag) {
+    ASSERT_NO_FATAL_FAILURE(self.Load(name));
+    EXPECT_EQ(self.Run(), Self::kRunFailureForTrap);
+    if constexpr (Self::kCanCollectLog) {
+      self.ExpectLogErrors(diag);
+      std::move(diag).Release();
+    } else {
+      std::move(diag).Release();
+      self.ExpectLog("");
+      GTEST_SKIP() << "cannot verify logging contents";
+    }
+  }
+
   ~LdLoadTestsBase();
 
  protected:
@@ -76,15 +91,6 @@ class LdLoadTestsBase {
     os << "startup dynamic linking failed with " << sizeof...(Reports)
        << " errors and 0 warnings\n";
     ExpectLog(std::move(os).str());
-  }
-
-  template <class Derived, class... Reports>
-  static void StartupLoadAndFail(Derived& self, std::string_view name,
-                                 elfldltl::testing::ExpectedErrorList<Reports...> diag) {
-    ASSERT_NO_FATAL_FAILURE(self.Load(name));
-    EXPECT_EQ(self.Run(), Derived::kRunFailureForTrap);
-    self.ExpectLogErrors(diag);
-    std::move(diag).Release();
   }
 
   std::vector<NeededLib> TakeNeededLibs() { return std::exchange(needed_libs_, {}); }
