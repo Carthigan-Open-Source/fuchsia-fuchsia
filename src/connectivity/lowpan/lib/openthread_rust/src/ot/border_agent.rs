@@ -354,18 +354,29 @@ impl BorderAgent for Instance {
 ///
 /// [1]: https://github.com/openthread/ot-br-posix/blob/main/src/border_agent/border_agent.cpp
 pub fn create_ephemeral_key() -> Result<CString, anyhow::Error> {
-    let mut key: Vec<u8> = Vec::new();
+    create_ephemeral_key_with_rng(|| {
+        let mut new_value: u8 = 0;
+        // SAFETY: `new_value` is a valid mutable byte pointer for the duration of the FFI call.
+        let rand_result = unsafe { otRandomCryptoFillBuffer(&mut new_value as *mut u8, 1) };
 
-    // Generate a sequence of integers from 0-9 with equal probability.
+        ot::Error::from(rand_result)
+            .into_result()
+            .map_err(|e| format_err!("Random number generation failed: {}", e))?;
+
+        Ok(new_value)
+    })
+}
+
+fn create_ephemeral_key_with_rng<F>(mut next_byte: F) -> Result<CString, anyhow::Error>
+where
+    F: FnMut() -> Result<u8, anyhow::Error>,
+{
+    let mut key: Vec<u8> = Vec::with_capacity(EPSKC_RANDOM_GEN_LEN + 1);
+
+    // Generate a sequence of ASCII decimal digits ('0'-'9') with equal probability.
     for _ in 0..EPSKC_RANDOM_GEN_LEN {
         loop {
-            let mut new_value: u8 = 0;
-            let rand_result = unsafe { otRandomCryptoFillBuffer(&mut new_value as *mut u8, 1) };
-
-            ot::Error::from(rand_result)
-                .into_result()
-                .map_err(|e| format_err!("Random number generation failed: {}", e))?;
-
+            let new_value = next_byte()?;
             if new_value < 250 {
                 key.push(b'0' + new_value % 10);
                 break;
@@ -373,13 +384,13 @@ pub fn create_ephemeral_key() -> Result<CString, anyhow::Error> {
         }
     }
 
-    // Convert the decimal digits to a string.
-    let key_string: String = key.iter().map(|digit| digit.to_string()).collect();
-
-    // The final element in the key is a checksum.
+    // `key` already contains ASCII decimal digits (`b'0'..=b'9'`).
+    // The final element in the key is a Verhoeff checksum digit.
     let mut checksum_char: c_char = 0;
-    let decimal_string = CString::new(key_string)
-        .map_err(|e| format_err!("Ephemeral key string contains a null byte:: {}", e))?;
+    let decimal_string = CString::new(key.as_slice())
+        .map_err(|e| format_err!("Ephemeral key string contains a null byte: {}", e))?;
+    // SAFETY: `decimal_string` is a valid NUL-terminated C string and `checksum_char` is a valid
+    // mutable pointer for the duration of the FFI call.
     let checksum_result = unsafe {
         otVerhoeffChecksumCalculate(decimal_string.as_ptr(), &mut checksum_char as *mut c_char)
     };
@@ -465,5 +476,42 @@ mod tests {
     fn test_counter_conversion_fails() {
         let null_ptr: *const otBorderAgentCounters = std::ptr::null();
         assert!(unsafe { BorderAgentCounters::from_ot_counters(null_ptr) }.is_none());
+    }
+
+    #[test]
+    fn test_create_ephemeral_key_valid_verhoeff_checksum() {
+        let cases = [
+            ([7u8, 10, 23, 37, 40, 55, 65, 73], c"703705531"),
+            ([3, 0, 7, 3, 1, 8, 4, 2], c"307318421"),
+            ([8, 0, 1, 7, 9, 6, 0, 8], c"801796082"),
+            ([0, 0, 0, 0, 0, 0, 0, 0], c"000000001"),
+            ([249, 199, 149, 99, 49, 29, 19, 9], c"999999994"),
+        ];
+
+        for (input, expected) in cases {
+            let mut bytes = input.into_iter();
+            let key = create_ephemeral_key_with_rng(|| {
+                bytes.next().ok_or_else(|| format_err!("out of test bytes"))
+            })
+            .expect("create_ephemeral_key_with_rng should succeed");
+            assert_eq!(key.as_c_str(), expected);
+            assert!(bytes.next().is_none());
+            // SAFETY: `key` is a valid NUL-terminated C string.
+            let validate_result = unsafe { otVerhoeffChecksumValidate(key.as_ptr()) };
+            assert_eq!(ot::Error::from(validate_result).into_result(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn test_create_ephemeral_key_rejection_sampling() {
+        // Exercises skipping values >= 250 at the start, middle, and before the last digit, while
+        // accepting the boundary value 249 (digit '9') to yield 90123456 with check digit 5.
+        let mut bytes = [255u8, 250, 249, 251, 0, 1, 252, 253, 2, 3, 4, 254, 5, 255, 6].into_iter();
+        let key = create_ephemeral_key_with_rng(|| {
+            bytes.next().ok_or_else(|| format_err!("out of test bytes"))
+        })
+        .expect("create_ephemeral_key_with_rng should succeed");
+        assert_eq!(key.as_c_str(), c"901234565");
+        assert!(bytes.next().is_none());
     }
 }
