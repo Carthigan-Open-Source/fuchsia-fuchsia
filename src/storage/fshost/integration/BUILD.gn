@@ -38,7 +38,6 @@ rustc_library("fshost_test_fixture") {
     "//sdk/lib/driver_test_realm/realm_builder/rust",
     "//sdk/rust/zbi",
     "//sdk/rust/zx",
-    "//src/devices/bind/fuchsia.platform:fuchsia.platform_rust",
     "//src/devices/bus/drivers/platform",
     "//src/lib/diagnostics/reader/rust",
     "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",

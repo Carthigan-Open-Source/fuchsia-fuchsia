@@ -18,7 +18,6 @@
 #include <stdint.h>
 #include <zircon/status.h>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <fbl/ref_ptr.h>
 
 namespace devmgr_integration_test {
@@ -63,21 +62,19 @@ zx::result<IsolatedDevmgr> IsolatedDevmgr::Create(devmgr_launcher::Args args) {
 
   // Create and build the realm.
   auto realm_builder = component_testing::RealmBuilder::Create();
-  driver_test_realm::Setup(
-      realm_builder, devmgr.loop_->dispatcher(),
-      driver_test_realm::OptionsBuilder().driver_exposes(exposes).Build(),
-      fuchsia_driver_test::RealmArgs{{
-          .root_driver = PathToUrl(args.root_device_driver),
-          .driver_tests_enable = std::move(args.driver_tests_enable),
-          .driver_tests_disable = std::move(args.driver_tests_disable),
-          .software_devices =
-              std::vector{
-                  fuchsia_driver_test::SoftwareDevice{{
-                      .device_name = "ram-disk",
-                      .device_id = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_DISK,
-                  }},
-              },
-      }});
+  driver_test_realm::Setup(realm_builder, devmgr.loop_->dispatcher(),
+                           driver_test_realm::OptionsBuilder().driver_exposes(exposes).Build(),
+                           fuchsia_driver_test::RealmArgs{{
+                               .root_driver = PathToUrl(args.root_device_driver),
+                               .driver_tests_enable = std::move(args.driver_tests_enable),
+                               .driver_tests_disable = std::move(args.driver_tests_disable),
+                               .software_devices =
+                                   std::vector{
+                                       fuchsia_driver_test::SoftwareDevice{{
+                                           .device_name = "ram-disk",
+                                       }},
+                                   },
+                           }});
 
   devmgr.realm_ = std::make_unique<component_testing::RealmRoot>(
       realm_builder.Build(devmgr.loop_->dispatcher()));

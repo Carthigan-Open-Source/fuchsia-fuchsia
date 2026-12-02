@@ -89,7 +89,6 @@ source_set("driver-integration-test-shim") {
     "//sdk/lib/fdio-caller",
     "//sdk/lib/sys/cpp",
     "//sdk/lib/vfs/cpp",
-    "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
     "//src/devices/board/drivers/integration-test:fuchsia.board.test_cpp",
     "//src/lib/ddk",
     "//src/storage/lib/vfs/cpp",

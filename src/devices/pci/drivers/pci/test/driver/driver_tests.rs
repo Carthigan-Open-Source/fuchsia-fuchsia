@@ -86,7 +86,6 @@ impl TestFixture {
                     ),
                     software_devices: Some(vec![fdt::SoftwareDevice {
                         device_name: "pci".to_string(),
-                        device_id: 0,
                     }]),
                     ..Default::default()
                 },

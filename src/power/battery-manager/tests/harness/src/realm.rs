@@ -298,7 +298,6 @@ async fn setup_realm_full(
             dtr_exposes: Some(dtr_exposes),
             software_devices: Some(vec![fdt::SoftwareDevice {
                 device_name: "fake-battery".to_string(),
-                device_id: bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_FAKE_BATTERY,
             }]),
             ..Default::default()
         })

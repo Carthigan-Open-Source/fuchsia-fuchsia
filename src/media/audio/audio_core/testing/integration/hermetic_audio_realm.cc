@@ -20,7 +20,6 @@
 
 #include <utility>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
@@ -311,7 +310,6 @@ HermeticAudioRealm::CtorArgs HermeticAudioRealm::BuildRealm(Options options,
   realm_args.software_devices(std::vector{
       fuchsia_driver_test::SoftwareDevice{{
           .device_name = "virtual-audio-legacy",
-          .device_id = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_VIRTUAL_AUDIO_LEGACY,
       }},
   });
 

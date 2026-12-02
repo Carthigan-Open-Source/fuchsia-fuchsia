@@ -209,23 +209,6 @@ uint8_t PowerStateToSuspendReason(fss::SystemPowerState power_state) {
   }
 }
 
-std::optional<std::string_view> SoftwareDeviceCompatible(uint32_t did) {
-  switch (did) {
-    case bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_VIRTUAL_AUDIO:
-      return "fuchsia,virtual-audio";
-    case bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_VIRTUAL_AUDIO_LEGACY:
-      return "fuchsia,virtual-audio-legacy";
-    case bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_DISK:
-      return "fuchsia,ram-disk";
-    case bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_NAND:
-      return "fuchsia,ram-nand";
-    case bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_FAKE_BATTERY:
-      return "fuchsia,fake-battery";
-    default:
-      return std::nullopt;
-  }
-}
-
 }  // anonymous namespace
 
 zx::result<zx::bti> PlatformBus::GetBti(uint32_t iommu_id, uint64_t bti_id,
@@ -856,24 +839,17 @@ zx::result<> PlatformBus::Start(fdf::DriverContext context) {
   }
 
   auto config = context.take_config<platform_bus_config::Config>();
-  if (config.software_device_ids().size() != config.software_device_names().size()) {
-    fdf::error(
-        "Invalid config. software_device_ids and software_device_names must have same length");
-    return zx::error(ZX_ERR_INVALID_ARGS);
-  }
-  for (size_t i = 0; i < config.software_device_ids().size(); i++) {
-    fhpb::Node device = {};
-    device.name() = config.software_device_names()[i];
-    device.vid() = PDEV_VID_GENERIC;
-    device.pid() = PDEV_PID_GENERIC;
-    device.did() = config.software_device_ids()[i];
-    if (std::optional compatible = SoftwareDeviceCompatible(config.software_device_ids()[i]);
-        compatible.has_value()) {
-      device.properties() = {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, *compatible)};
-    } else if (!config.software_device_names()[i].empty()) {
-      device.properties() = {fdf::MakeProperty2(
-          bind_fuchsia::COMPATIBLE, std::string("fuchsia,") + config.software_device_names()[i])};
+  for (const std::string& name : config.software_device_names()) {
+    // A software device is identified only by its name, so an empty one is a config error.
+    if (name.empty()) {
+      fdf::error("Invalid config. software_device_names must not contain empty names");
+      return zx::error(ZX_ERR_INVALID_ARGS);
     }
+    fhpb::Node device = {};
+    device.name() = name;
+    device.properties() = {
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, std::string("fuchsia,") + name),
+    };
     if (zx::result result = NodeAddInternal(device); result.is_error()) {
       return result.take_error();
     }

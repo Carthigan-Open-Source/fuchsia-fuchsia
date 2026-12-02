@@ -365,18 +365,12 @@ class DriverTestRealm final : public fidl::Server<fuchsia_driver_test::Realm> {
     if (request.args().software_devices()) {
       source = component_testing::SelfRef();
       std::vector<std::string> device_names;
-      std::vector<uint32_t> device_ids;
       for (const auto& device : *request.args().software_devices()) {
         device_names.push_back(device.device_name());
-        device_ids.push_back(device.device_id());
       }
       configurations.push_back({
           .name = "fuchsia.platform.bus.SoftwareDeviceNames",
           .value = ConfigValue(device_names),
-      });
-      configurations.push_back({
-          .name = "fuchsia.platform.bus.SoftwareDeviceIds",
-          .value = ConfigValue(device_ids),
       });
     } else {
       source = component_testing::VoidRef();
@@ -386,7 +380,6 @@ class DriverTestRealm final : public fidl::Server<fuchsia_driver_test::Realm> {
         .capabilities =
             {
                 component_testing::Config{.name = "fuchsia.platform.bus.SoftwareDeviceNames"},
-                component_testing::Config{.name = "fuchsia.platform.bus.SoftwareDeviceIds"},
             },
         .source = source,
         .targets = {component_testing::CollectionRef{"boot-drivers"}},

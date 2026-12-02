@@ -92,7 +92,6 @@ if (is_host) {
     deps = [
       "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust_common",
       "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_common",
-      "//src/devices/bind/fuchsia.platform:fuchsia.platform_rust",
       "//src/diagnostics/lib/sampler-config",
       "//src/lib/assembly/cli_args",
       "//src/lib/assembly/component_id_index",
@@ -175,7 +174,6 @@ if (is_host) {
     deps = [
              "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust_common",
              "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_common",
-             "//src/devices/bind/fuchsia.platform:fuchsia.platform_rust",
              "//src/diagnostics/lib/sampler-config",
              "//src/lib/assembly/cli_args",
              "//src/lib/assembly/component_id_index",

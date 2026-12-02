@@ -50,7 +50,6 @@
                 "fuchsia.pkgcache.PostCommitGcEarliestBootSeconds",
                 "fuchsia.pkgcache.RequireSystemImage",
                 "fuchsia.pkgcache.UseDriverBlobPaging",
-                "fuchsia.platform.bus.SoftwareDeviceIds",
                 "fuchsia.platform.bus.SoftwareDeviceNames",
                 "fuchsia.power.cpu.BoostEnabled",
                 "fuchsia.power.DeepSuspendEnabled",

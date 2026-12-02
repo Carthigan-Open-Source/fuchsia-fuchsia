@@ -132,10 +132,7 @@
             availability: "optional",
         },
         {
-            config: [
-                "fuchsia.platform.bus.SoftwareDeviceIds",
-                "fuchsia.platform.bus.SoftwareDeviceNames",
-            ],
+            config: "fuchsia.platform.bus.SoftwareDeviceNames",
             from: "parent",
             to: "#boot-drivers",
         },

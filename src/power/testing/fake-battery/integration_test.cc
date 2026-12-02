@@ -15,7 +15,6 @@
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
 #include <lib/syslog/cpp/macros.h>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <gtest/gtest.h>
 
 class FakeBatteryRealmTest : public ::testing::Test {
@@ -32,8 +31,7 @@ class FakeBatteryRealmTest : public ::testing::Test {
 
     fuchsia_driver_test::RealmArgs args{{
         .root_driver = "fuchsia-boot:///platform-bus#meta/platform-bus.cm",
-        .software_devices = std::vector{fuchsia_driver_test::SoftwareDevice(
-            "fake-battery", bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_FAKE_BATTERY)},
+        .software_devices = std::vector{fuchsia_driver_test::SoftwareDevice("fake-battery")},
     }};
 
     // Create and build the realm.

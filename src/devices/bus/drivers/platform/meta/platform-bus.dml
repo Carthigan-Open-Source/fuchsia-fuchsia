@@ -31,15 +31,6 @@
             default: [],
         },
         {
-            config: "fuchsia.platform.bus.SoftwareDeviceIds",
-            key: "software_device_ids",
-            type: "vector",
-            max_count: 20,
-            element: { type: "uint32" },
-            availability: "optional",
-            default: [],
-        },
-        {
             config: "fuchsia.power.SuspendEnabled",
             key: "suspend_enabled",
             type: "bool",

@@ -164,21 +164,16 @@ impl
         )?;
 
         let mut software_names = Vec::new();
-        let mut software_ids = Vec::new();
         if storage.filesystems.image_mode == FilesystemImageMode::Ramdisk {
             software_names.push("ram-disk");
-            software_ids.push(bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_DISK);
         }
         if *context.build_type == BuildType::Eng {
             let audio_tools = &development_support.tools.audio;
             if audio_tools.is_virtual_audio_modern_enabled() {
                 software_names.push("virtual-audio");
-                software_ids.push(bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_VIRTUAL_AUDIO);
             }
             if audio_tools.is_virtual_audio_legacy_enabled() {
                 software_names.push("virtual-audio-legacy");
-                software_ids
-                    .push(bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_VIRTUAL_AUDIO_LEGACY);
             }
         }
 
@@ -189,19 +184,8 @@ impl
             )
         {
             software_names.push("fake-battery");
-            software_ids.push(bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_FAKE_BATTERY);
         }
 
-        builder.set_config_capability(
-            "fuchsia.platform.bus.SoftwareDeviceIds",
-            Config::new(
-                ConfigValueType::Vector {
-                    nested_type: ConfigNestedValueType::Uint32,
-                    max_count: 20,
-                },
-                software_ids.into(),
-            ),
-        )?;
         builder.set_config_capability(
             "fuchsia.platform.bus.SoftwareDeviceNames",
             Config::new(

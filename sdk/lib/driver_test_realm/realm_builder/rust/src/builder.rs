@@ -524,7 +524,6 @@ impl DriverTestRealmBuilder for RealmBuilder {
         let software_devs_src = match args.software_devices {
             Some(devs) => {
                 let names = devs.iter().map(|dev| dev.device_name.clone()).collect::<Vec<_>>();
-                let ids = devs.iter().map(|dev| dev.device_id).collect::<Vec<_>>();
                 realm
                     .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
                         name: "fuchsia.platform.bus.SoftwareDeviceNames".parse()?,
@@ -532,14 +531,6 @@ impl DriverTestRealmBuilder for RealmBuilder {
                             cm_rust::ConfigVectorValue::StringVector(
                                 names.into_iter().map(FlyStr::new).collect::<Box<[_]>>(),
                             ),
-                        ),
-                    }))
-                    .await?;
-                realm
-                    .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                        name: "fuchsia.platform.bus.SoftwareDeviceIds".parse()?,
-                        value: cm_rust::ConfigValue::Vector(
-                            cm_rust::ConfigVectorValue::Uint32Vector(ids.into()),
                         ),
                     }))
                     .await?;
@@ -617,10 +608,6 @@ impl DriverTestRealmBuilder for RealmBuilder {
                 Route::new()
                     .capability(
                         Capability::configuration("fuchsia.platform.bus.SoftwareDeviceNames")
-                            .optional(),
-                    )
-                    .capability(
-                        Capability::configuration("fuchsia.platform.bus.SoftwareDeviceIds")
                             .optional(),
                     )
                     .from(software_devs_src)

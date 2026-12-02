@@ -29,7 +29,6 @@ rustc_library("battery_manager_test_harness") {
     "//sdk/fidl/fuchsia.time.alarms:fuchsia.time.alarms_rust",
     "//sdk/lib/driver_test_realm/realm_builder/rust",
     "//sdk/rust/zx",
-    "//src/devices/bind/fuchsia.platform:fuchsia.platform_rust",
     "//src/lib/diagnostics/reader/rust",
     "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
     "//src/lib/fake-clock/fidl:fidl_rust",

@@ -22,8 +22,6 @@
 #include <lib/fidl/cpp/hlcpp_conversion.h>
 #include <lib/vfs/cpp/service.h>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
-
 #include "lib/sys/component/cpp/testing/realm_builder.h"
 
 namespace driver_integration_test {
@@ -100,11 +98,9 @@ zx_status_t IsolatedDevmgr::Create(Args* args, IsolatedDevmgr* out) {
            std::vector{
                fuchsia_driver_test::SoftwareDevice{{
                    .device_name = "ram-disk",
-                   .device_id = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_DISK,
                }},
                fuchsia_driver_test::SoftwareDevice{{
                    .device_name = "ram-nand",
-                   .device_id = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_NAND,
                }},
            },
        .boot_driver_components = {{

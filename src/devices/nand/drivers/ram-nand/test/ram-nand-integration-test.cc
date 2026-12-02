@@ -19,7 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <gtest/gtest.h>
 #include <ramdevice-client/ramnand.h>
 
@@ -55,19 +54,17 @@ class RamNandIntegrationTest : public ::testing::Test {
     };
 
     auto realm_builder = component_testing::RealmBuilder::Create();
-    driver_test_realm::Setup(
-        realm_builder, loop_->dispatcher(),
-        driver_test_realm::OptionsBuilder().driver_exposes(exposes).Build(),
-        fuchsia_driver_test::RealmArgs{{
-            .root_driver = "fuchsia-boot:///platform-bus#meta/platform-bus.cm",
-            .software_devices =
-                std::vector{
-                    fuchsia_driver_test::SoftwareDevice{{
-                        .device_name = "ram-nand",
-                        .device_id = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_NAND,
-                    }},
-                },
-        }});
+    driver_test_realm::Setup(realm_builder, loop_->dispatcher(),
+                             driver_test_realm::OptionsBuilder().driver_exposes(exposes).Build(),
+                             fuchsia_driver_test::RealmArgs{{
+                                 .root_driver = "fuchsia-boot:///platform-bus#meta/platform-bus.cm",
+                                 .software_devices =
+                                     std::vector{
+                                         fuchsia_driver_test::SoftwareDevice{{
+                                             .device_name = "ram-nand",
+                                         }},
+                                     },
+                             }});
 
     realm_ =
         std::make_unique<component_testing::RealmRoot>(realm_builder.Build(loop_->dispatcher()));

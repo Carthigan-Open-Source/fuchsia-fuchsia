@@ -1095,15 +1095,10 @@ TEST(PlatformBusBusTypeTest, BusTypeSelection) {
   driver_test.ShutdownAndDestroyDriver();
 }
 
-TEST(PlatformBusSoftwareDevicesTest, SoftwareDeviceIdsEmitCompatible) {
+TEST(PlatformBusSoftwareDevicesTest, SoftwareDeviceNamesEmitCompatible) {
   fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
   ASSERT_OK(driver_test.StartDriverWithCustomStartArgs([](fdf::DriverStartArgs& args) {
     platform_bus_config::Config config;
-    config.software_device_ids() = {
-        bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_VIRTUAL_AUDIO,
-        bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_VIRTUAL_AUDIO_LEGACY,
-        0,
-    };
     config.software_device_names() = {
         "virtual-audio",
         "virtual-audio-legacy",
@@ -1134,6 +1129,16 @@ TEST(PlatformBusSoftwareDevicesTest, SoftwareDeviceIdsEmitCompatible) {
   });
 
   ASSERT_OK(driver_test.StopDriver());
+}
+
+TEST(PlatformBusSoftwareDevicesTest, EmptySoftwareDeviceNameFailsStart) {
+  fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
+  EXPECT_STATUS(driver_test.StartDriverWithCustomStartArgs([](fdf::DriverStartArgs& args) {
+    platform_bus_config::Config config;
+    config.software_device_names() = {""};
+    args.config(config.ToVmo());
+  }),
+                ZX_ERR_INVALID_ARGS);
 }
 
 TEST_F(PlatformBusTest, BoardNodeEmitsCompatible) {

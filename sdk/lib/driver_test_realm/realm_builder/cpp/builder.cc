@@ -576,18 +576,12 @@ void Setup(RealmBuilder& realm_builder, async_dispatcher_t* dispatcher, Options 
       std::vector<ConfigCapability> configs;
       software_dev_source = SelfRef{};
       std::vector<std::string> device_names;
-      std::vector<uint32_t> device_ids;
       for (const auto& device : args.software_devices().value()) {
         device_names.push_back(device.device_name());
-        device_ids.push_back(device.device_id());
       }
       configs.push_back({
           .name = "fuchsia.platform.bus.SoftwareDeviceNames",
           .value = ConfigValue(device_names),
-      });
-      configs.push_back({
-          .name = "fuchsia.platform.bus.SoftwareDeviceIds",
-          .value = ConfigValue(device_ids),
       });
       realm.AddConfiguration(std::move(configs));
     }
@@ -645,10 +639,6 @@ void Setup(RealmBuilder& realm_builder, async_dispatcher_t* dispatcher, Options 
             {
                 Config{
                     .name = "fuchsia.platform.bus.SoftwareDeviceNames",
-                    .availability = fuchsia::component::decl::Availability::OPTIONAL,
-                },
-                Config{
-                    .name = "fuchsia.platform.bus.SoftwareDeviceIds",
                     .availability = fuchsia::component::decl::Availability::OPTIONAL,
                 },
             },
