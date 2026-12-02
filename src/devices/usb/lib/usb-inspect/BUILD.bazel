@@ -13,12 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":usb-inspect-tests_test"],
-    visibility = ["//src/devices:__pkg__"],
-)
-
 fx_cc_library(
     name = "usb-inspect",
     srcs = ["usb-inspect.cc"],

@@ -10,12 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":framebuffer-display-test"],
-    visibility = ["//src/graphics/display:__pkg__"],
-)
-
 cml_shard(
     name = "meta/framebuffer-pci-boot-display-driver.shard",
     includes = [
