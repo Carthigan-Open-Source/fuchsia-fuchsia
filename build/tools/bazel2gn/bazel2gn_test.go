@@ -3079,7 +3079,7 @@ bind_library(
     src = ":fuchsia.example.child.bind",
     deps = [
         ":fuchsia.example",
-        "//src/devices/bind/fuchsia.platform",
+        "//src/devices/bind/fuchsia.test",
     ],
 )
 `,
@@ -3088,7 +3088,7 @@ bind_library(
 	source = "fuchsia.example.child.bind"
 	public_deps = [
 		":fuchsia.example",
-		"//src/devices/bind/fuchsia.platform",
+		"//src/devices/bind/fuchsia.test",
 	]
 }`,
 		},

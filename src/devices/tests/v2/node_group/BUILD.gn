@@ -35,10 +35,7 @@ fuchsia_driver_dml("root-dml") {
 
 driver_bind_rules("root_bind") {
   dml_label = ":root-dml"
-  deps = [
-    "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.test",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.test" ]
   bind_output = "root.bindbc"
 }
 

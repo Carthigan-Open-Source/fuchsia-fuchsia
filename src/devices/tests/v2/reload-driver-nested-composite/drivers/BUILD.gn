@@ -54,7 +54,6 @@ driver_bind_rules("bind_composite_a") {
   dml_label = ":composite-a-dml"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
     "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
   ]
   bind_output = "composite-a.bindbc"
@@ -107,7 +106,6 @@ driver_bind_rules("bind_top_b") {
   dml_label = ":top-b-dml"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
     "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
   ]
   bind_output = "top-b.bindbc"

@@ -58,11 +58,7 @@ fuchsia_driver_dml("aml-saradc-dml") {
 driver_bind_rules("aml_saradc_bind") {
   bind_output = "aml-saradc.bindbc"
   dml_label = ":aml-saradc-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_rust_driver("aml-saradc-driver") {

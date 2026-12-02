@@ -12,10 +12,7 @@
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
             primary: true,
-            requirements: {
-                protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                compat: "fake,device",
-            },
+            requirements: { compat: "fake,device" },
         },
         {
             name: "my-clock",

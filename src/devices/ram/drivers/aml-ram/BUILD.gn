@@ -16,11 +16,7 @@ driver_bind_rules("aml_ram_bind") {
   dml_label = ":aml-ram-dml"
   bind_output = "aml-ram.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("aml-ram-driver") {

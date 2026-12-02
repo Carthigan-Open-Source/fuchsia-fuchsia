@@ -8,7 +8,7 @@
     },
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.BUS"
+            "fuchsia.Service": "\"fuchsia.hardware.other.Service\""
         },
         "expected": "abort",
         "name": "WrongProtocol"

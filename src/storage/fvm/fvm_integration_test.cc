@@ -40,7 +40,6 @@
 #include <memory>
 #include <utility>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <fbl/algorithm.h>
 #include <fbl/auto_lock.h>
 #include <fbl/ref_counted.h>

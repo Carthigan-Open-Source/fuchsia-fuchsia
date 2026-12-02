@@ -27,7 +27,6 @@
 #include <variant>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 
 #include "src/devices/bin/driver_manager/async_sharder.h"
 #include "src/devices/bin/driver_manager/bind/bind_result_tracker.h"

@@ -19,8 +19,6 @@
 #include <algorithm>
 #include <cctype>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
-
 #include "src/devices/bin/driver_manager/driver_host.h"
 #include "src/devices/bin/driver_manager/resource.h"
 #include "src/devices/bin/driver_manager/tests/driver_manager_test_base.h"

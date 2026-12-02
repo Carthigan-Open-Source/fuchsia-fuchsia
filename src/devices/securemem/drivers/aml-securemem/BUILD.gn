@@ -16,11 +16,7 @@ driver_bind_rules("aml-securemem-bind") {
   dml_label = ":aml-securemem-dml"
   bind_output = "aml-securemem.bindbc"
   tests = "meta/aml-securemem-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 group("tests") {

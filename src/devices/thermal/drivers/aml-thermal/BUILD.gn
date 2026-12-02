@@ -16,11 +16,7 @@ driver_bind_rules("aml-thermal-bind") {
   dml_label = ":aml-thermal-dml"
   bind_output = "aml-thermal.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

@@ -24,11 +24,7 @@ driver_bind_rules("aml_mipi_bind") {
   dml_label = ":aml_mipicsi-dml"
   bind_output = "aml_mipicsi.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("aml_mipi_driver_source") {

@@ -18,7 +18,6 @@
 #include <zircon/errors.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 
 #include "driver.h"
 #include "src/devices/misc/drivers/compat/composite_node_spec_util.h"

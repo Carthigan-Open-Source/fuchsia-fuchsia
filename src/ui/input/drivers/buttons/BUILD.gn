@@ -20,10 +20,7 @@ driver_bind_rules("buttons-bind") {
   dml_label = ":buttons-dml"
   bind_output = "buttons.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("buttons-driver") {

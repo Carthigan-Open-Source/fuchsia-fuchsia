@@ -13,7 +13,6 @@
 #include <lib/fdio/cpp/caller.h>
 #include <lib/fdio/fd.h>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <zxtest/zxtest.h>
 
 #include "src/storage/lib/block_server/fake_server.h"

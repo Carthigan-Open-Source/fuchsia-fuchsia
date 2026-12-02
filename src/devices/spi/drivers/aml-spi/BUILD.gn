@@ -17,11 +17,7 @@ driver_bind_rules("aml_spi_bind") {
   bind_output = "aml-spi.bindbc"
   tests = "meta/bind_tests.json"
 
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

@@ -17,7 +17,6 @@ source_set("mock-acpi") {
     "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_cpp",
     "//src/devices/lib/acpi",
     "//zircon/system/ulib/zx",
   ]

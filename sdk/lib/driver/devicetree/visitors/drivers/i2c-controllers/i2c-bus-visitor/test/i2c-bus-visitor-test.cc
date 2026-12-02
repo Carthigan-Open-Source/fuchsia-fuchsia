@@ -20,7 +20,6 @@
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <gtest/gtest.h>
 
 #include "dts/i2c.h"

@@ -16,10 +16,7 @@ driver_bind_rules("optee-bind") {
   dml_label = ":optee-dml"
   bind_output = "optee.bindbc"
   tests = "meta/optee-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("tee_smc") {

@@ -26,14 +26,15 @@ fuchsia.COMPATIBLE == "foo,bar";
 
 ### 2. Handle Resource Bindings (Optional)
 If the devicetree node is published as a composite platform device because it
-contains interrupts, MMIOs, or other parent-provided dependencies, you should
-include the standard platform node definitions to ensure it binds inside the
-correct platform bus topology:
+contains interrupts, MMIOs, or other parent-provided dependencies, bind the
+`pdev` parent on `fuchsia.hardware.platform.device.Service` alongside
+`fuchsia.COMPATIBLE` to ensure it binds to the platform device node:
 
 ```bind
-using fuchsia.platform;
-
-fuchsia.BIND_PROTOCOL == fuchsia.platform.BIND_PROTOCOL.DEVICE;
+primary parent "pdev" {
+  fuchsia.Service == "fuchsia.hardware.platform.device.Service";
+  fuchsia.COMPATIBLE == "foo,bar";
+}
 ```
 
 ## Connect to Platform Resources

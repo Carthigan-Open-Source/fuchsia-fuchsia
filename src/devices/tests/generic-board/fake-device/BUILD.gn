@@ -35,10 +35,7 @@ fuchsia_driver_dml("fake-device-dml") {
 driver_bind_rules("fake-device-bind") {
   bind_output = "fake-device.bindbc"
   dml_label = ":fake-device-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("fake-device-driver") {

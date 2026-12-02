@@ -26,10 +26,7 @@ fuchsia_driver_dml("nonbindable-dml") {
 driver_bind_rules("bind") {
   dml_label = ":nonbindable-dml"
   bind_output = "nonbindable.bindbc"
-  deps = [
-    "//src/devices/bind/fuchsia.pci",
-    "//src/devices/bind/fuchsia.test",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.test" ]
 }
 
 fuchsia_cc_driver("driver") {

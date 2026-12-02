@@ -9,7 +9,6 @@
 #include <lib/driver/devicetree/visitors/registry.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <gtest/gtest.h>
 
 #include "../example-visitor.h"

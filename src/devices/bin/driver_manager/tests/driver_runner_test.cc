@@ -20,8 +20,6 @@
 
 #include <memory>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
-
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "src/devices/bin/driver_manager/composite/composite_node_spec.h"

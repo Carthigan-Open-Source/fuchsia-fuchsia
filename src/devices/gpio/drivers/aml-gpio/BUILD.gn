@@ -34,7 +34,6 @@ driver_bind_rules("aml-gpio-bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
   ]
 }
 

@@ -24,11 +24,7 @@ driver_bind_rules("aml-clk-bind") {
   bind_output = "amlogic-clk.bindbc"
 
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("amlogic-clk-driver-source") {

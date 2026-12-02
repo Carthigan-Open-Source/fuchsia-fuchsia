@@ -24,11 +24,7 @@ driver_bind_rules("ge2d_bind") {
   dml_label = ":ge2d-dml"
   bind_output = "ge2d.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("lib") {

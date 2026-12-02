@@ -9,7 +9,6 @@
 
 #include <vector>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <zxtest/zxtest.h>
 
 #include "src/storage/fvm/format.h"

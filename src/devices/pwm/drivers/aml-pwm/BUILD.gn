@@ -16,11 +16,7 @@ driver_bind_rules("aml-pwm-bind") {
   dml_label = ":aml-pwm-dml"
   bind_output = "aml-pwm.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("aml-pwm-driver") {

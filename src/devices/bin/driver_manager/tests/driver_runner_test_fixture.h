@@ -24,8 +24,6 @@
 
 #include <unordered_set>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
-
 #include "src/devices/bin/driver_manager/driver_runner.h"
 #include "src/devices/bin/driver_manager/testing/fake_driver_index.h"
 #include "src/devices/bin/driver_manager/tests/test_pkg.h"

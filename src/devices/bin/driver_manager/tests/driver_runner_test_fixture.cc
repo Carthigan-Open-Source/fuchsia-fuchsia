@@ -15,8 +15,6 @@
 #include <lib/inspect/cpp/reader.h>
 #include <lib/inspect/testing/cpp/inspect.h>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
-
 #include "src/devices/bin/driver_manager/testing/fake_driver_index.h"
 #include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
 

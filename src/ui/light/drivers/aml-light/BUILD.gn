@@ -16,11 +16,7 @@ driver_bind_rules("aml_light_bind") {
   dml_label = ":aml-light-dml"
   bind_output = "aml-light.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("aml-light-driver-source") {

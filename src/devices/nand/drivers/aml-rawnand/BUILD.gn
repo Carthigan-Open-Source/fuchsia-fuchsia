@@ -58,11 +58,7 @@ fuchsia_driver_dml("aml-rawnand-dml") {
 driver_bind_rules("aml-rawnand-bind") {
   bind_output = "aml-rawnand.bindbc"
   dml_label = ":aml-rawnand-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

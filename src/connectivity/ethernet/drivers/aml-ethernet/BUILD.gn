@@ -19,11 +19,7 @@ fuchsia_driver_dml_cpp_parser("aml-ethernet-metadata") {
 driver_bind_rules("aml_eth_bind") {
   dml_label = ":aml-ethernet-dml"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

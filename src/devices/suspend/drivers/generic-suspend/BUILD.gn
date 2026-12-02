@@ -33,10 +33,7 @@ driver_bind_rules("generic-suspend-bind") {
   dml_label = ":generic-suspend-dml"
   bind_output = "generic-suspend.bindbc"
   tests = "meta/generic-suspend-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 _DEPS = [

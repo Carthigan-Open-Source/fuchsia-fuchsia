@@ -26,8 +26,6 @@ driver_bind_bytecode(
     dml = ":aml-saradc-dml",
     deps = [
         "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.amlogic.platform",
-        "//src/devices/bind/fuchsia.platform",
     ],
 )
 

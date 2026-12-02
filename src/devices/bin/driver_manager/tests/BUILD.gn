@@ -50,7 +50,6 @@ source_set("driver_runner_test_fixture") {
     "modules:modules.basic",
     "//sdk/lib/inspect/testing/cpp",
     "//src/devices/bin/driver_manager:driver_runner",
-    "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
   ]
@@ -84,7 +83,6 @@ cc_test_executable("driver_runner_death_test") {
     "//sdk/lib/inspect/testing/cpp",
     "//sdk/lib/sys/cpp/testing:cpp",
     "//src/devices/bin/driver_manager:driver_runner",
-    "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
   ]
@@ -184,7 +182,6 @@ cc_test_executable("node_test") {
     "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
     "//sdk/lib/async_patterns/testing/cpp",
     "//sdk/lib/driver/component/cpp",
-    "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
   ]
 }
 

@@ -20,11 +20,7 @@ driver_bind_rules("aml-hrtimer-bind") {
   dml_label = ":aml-hrtimer-dml"
   bind_output = "aml-hrtimer.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("aml-hrtimer-driver") {
