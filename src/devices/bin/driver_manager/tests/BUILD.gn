@@ -17,10 +17,12 @@ group("tests") {
       ":driver-host-runner-tests",
       ":driver-manager-tests",
       ":driver-runner-tests",
+      ":firmware-crash-tests_package",
     ]
   }
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 source_set("driver_manager_test_base") {
   testonly = true
   sources = [
@@ -35,6 +37,7 @@ source_set("driver_manager_test_base") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_manager:driver_runner migrate
 source_set("driver_runner_test_fixture") {
   testonly = true
   sources = [
@@ -53,6 +56,7 @@ source_set("driver_runner_test_fixture") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_manager:driver_development_service, //src/devices/bin/driver_manager:driver_runner migrate
 test("driver_runner_test") {
   sources = [ "driver_runner_test.cc" ]
 
@@ -63,6 +67,7 @@ test("driver_runner_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_manager:driver_runner migrate
 cc_test_executable("driver_runner_death_test") {
   testonly = true
   sources = [ "driver_runner_death_test.cc" ]
@@ -85,6 +90,7 @@ cc_test_executable("driver_runner_death_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_component("driver_runner_death_test_component") {
   testonly = true
   manifest = "meta/driver_runner_death_test.cml"
@@ -92,11 +98,13 @@ fuchsia_component("driver_runner_death_test_component") {
   deps = [ ":driver_runner_death_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_manager:driver_development_service, //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("driver-runner-test") {
   manifest = "meta/driver_runner_test.cml"
   deps = [ ":driver_runner_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 cc_test_executable("pending_node_manager_test") {
   testonly = true
   sources = [ "pending_node_manager_test.cc" ]
@@ -111,19 +119,23 @@ cc_test_executable("pending_node_manager_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("pending-node-manager-test") {
   deps = [ ":pending_node_manager_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 test("all_drivers_element_test") {
   sources = [ "all_drivers_element_test.cc" ]
   deps = [ ":driver_manager_test_base" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("all-drivers-element-test") {
   deps = [ ":all_drivers_element_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 cc_test_executable("bind_manager_test") {
   testonly = true
   sources = [
@@ -143,10 +155,12 @@ cc_test_executable("bind_manager_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("bind-manager-test") {
   deps = [ ":bind_manager_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 cc_test_executable("composite_node_spec_impl_test") {
   testonly = true
   sources = [ "composite_node_spec_impl_test.cc" ]
@@ -154,10 +168,12 @@ cc_test_executable("composite_node_spec_impl_test") {
   deps = [ ":driver_manager_test_base" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("node-test") {
   deps = [ ":node_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_manager:driver_runner migrate
 cc_test_executable("node_test") {
   testonly = true
   sources = [ "node_test.cc" ]
@@ -172,10 +188,12 @@ cc_test_executable("node_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("composite-node-spec-impl-test") {
   deps = [ ":composite_node_spec_impl_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 cc_test_executable("dictionary_util_test") {
   testonly = true
   sources = [ "dictionary_util_test.cc" ]
@@ -189,10 +207,12 @@ cc_test_executable("dictionary_util_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("dictionary-util-test") {
   deps = [ ":dictionary_util_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 cc_test_executable("node_removal_tracker_test") {
   testonly = true
   sources = [ "node_removal_tracker_test.cc" ]
@@ -205,14 +225,17 @@ cc_test_executable("node_removal_tracker_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("node-removal-tracker-test") {
   deps = [ ":node_removal_tracker_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("node-shutdown-test") {
   deps = [ ":node_shutdown_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 cc_test_executable("node_shutdown_test") {
   testonly = true
   sources = [ "node_shutdown_test.cc" ]
@@ -223,6 +246,7 @@ cc_test_executable("node_shutdown_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 cc_test_executable("shutdown_manager_test") {
   testonly = true
   sources = [ "shutdown_manager_test.cc" ]
@@ -239,10 +263,12 @@ cc_test_executable("shutdown_manager_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("shutdown-manager-test") {
   deps = [ ":shutdown_manager_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_manager:driver_development_service, //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_test_package("driver-runner-tests") {
   test_specs = {
     log_settings = {
@@ -265,6 +291,7 @@ fuchsia_test_package("driver-runner-tests") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/devfs:devfs migrate
 test("driver_manager_devfs_test") {
   sources = [ "devfs_test.cc" ]
 
@@ -280,12 +307,14 @@ test("driver_manager_devfs_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/devfs:devfs migrate
 fuchsia_unittest_component("driver-manager-devfs-test") {
   deps = [ ":driver_manager_devfs_test" ]
 }
 
 # This is a separate test binary because this test fixture uses gtest, not
 # zxtest
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_host_loader_service migrate
 test("driver_host_loader_service_test") {
   sources = [ "driver_host_loader_service_test.cc" ]
   deps = [
@@ -294,12 +323,14 @@ test("driver_host_loader_service_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_host_loader_service migrate
 fuchsia_unittest_component("driver-host-loader-service-test") {
   manifest = "meta/driver-host-loader-service-test.cml"
   deps = [ ":driver_host_loader_service_test" ]
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_loader:driver_loader, //src/devices/bin/driver_manager:driver_runner migrate
 test("driver_host_runner_test") {
   sources = [ "driver_host_runner_test.cc" ]
   deps = [
@@ -312,12 +343,14 @@ test("driver_host_runner_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_loader:driver_loader, //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("driver-host-runner-test") {
   manifest = "meta/driver-host-runner-test.cml"
   deps = [ ":driver_host_runner_test" ]
   test_type = "system"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 test("composite_node_spec_manager_test") {
   sources = [ "composite_node_spec_manager_test.cc" ]
 
@@ -332,10 +365,12 @@ test("composite_node_spec_manager_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("composite-node-spec-manager-test") {
   deps = [ ":composite_node_spec_manager_test" ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 test("bootup_tracker_test") {
   sources = [
     "bind_manager_test_base.cc",
@@ -353,25 +388,12 @@ test("bootup_tracker_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_unittest_component("bootup-tracker-test") {
   deps = [ ":bootup_tracker_test" ]
 }
 
-test("firmware_crash_test") {
-  sources = [ "firmware_crash_test.cc" ]
-
-  deps = [
-    "//sdk/lib/component/incoming/cpp",
-    "//src/devices/bin/driver_manager/firmware_crash",
-    "//src/lib/fxl/test:gtest_main",
-    "//src/lib/testing/loop_fixture",
-  ]
-}
-
-fuchsia_unittest_component("firmware-crash-test") {
-  deps = [ ":firmware_crash_test" ]
-}
-
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/devfs:devfs, //src/devices/bin/driver_manager:driver_host_loader_service, //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_test_package("driver-manager-tests") {
   test_specs = {
     log_settings = {
@@ -384,10 +406,10 @@ fuchsia_test_package("driver-manager-tests") {
     ":bootup-tracker-test",
     ":driver-host-loader-service-test",
     ":driver-manager-devfs-test",
-    ":firmware-crash-test",
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_loader:driver_loader, //src/devices/bin/driver_manager:driver_runner migrate
 fuchsia_test_package("driver-host-runner-tests") {
   test_specs = {
     log_settings = {
@@ -399,4 +421,57 @@ fuchsia_test_package("driver-host-runner-tests") {
     "modules:modules.basic",
     "//src/devices/bin/driver_host2:component",
   ]
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+if (is_fuchsia) {
+  cc_test_executable("firmware_crash_test") {
+    sources = [ "firmware_crash_test.cc" ]
+    deps = [
+      "//sdk/lib/component/incoming/cpp",
+      "//src/devices/bin/driver_manager/firmware_crash",
+      "//src/lib/fxl/test:gtest_main",
+      "//src/lib/testing/loop_fixture",
+    ]
+    testonly = true
+    emit_tool_path = false
+  }
+}
+
+fuchsia_unittest_component("firmware-crash-test") {
+  deps = [ ":firmware_crash_test" ]
+}
+
+fuchsia_test_package("firmware-crash-tests_package") {
+  package_name = "firmware-crash-tests-gn"
+  test_components = [ ":firmware-crash-test" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

@@ -2,9 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/component/incoming/cpp/directory.h>
+#include <lib/component/incoming/cpp/protocol.h>
+
 #include <gtest/gtest.h>
-#include <sdk/lib/component/incoming/cpp/directory.h>
-#include <sdk/lib/component/incoming/cpp/protocol.h>
 
 #include "src/devices/bin/driver_manager/firmware_crash/firmware_crash_service.h"
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"
