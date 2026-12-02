@@ -4,6 +4,7 @@
 
 #include "src/ui/scenic/lib/allocation/allocator.h"
 
+#include <fidl/fuchsia.sysmem2/cpp/test_base.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <lib/fpromise/promise.h>
 #include <lib/sys/cpp/testing/component_context_provider.h>
@@ -523,6 +524,223 @@ TEST_F(AllocatorTest, RegisterBufferCollectionCombined) {
       .Times(1);
 
   allocator.reset();
+}
+
+namespace {
+
+class FakeSysmemAllocator final : public fidl::testing::TestBase<fuchsia_sysmem2::Allocator> {
+ public:
+  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
+    ADD_FAILURE() << "Unexpected fuchsia.sysmem2.Allocator call: " << name;
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_sysmem2::Allocator> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {
+    ADD_FAILURE() << "Unexpected unknown fuchsia.sysmem2.Allocator method: "
+                  << metadata.method_ordinal;
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  void ValidateBufferCollectionToken(
+      ValidateBufferCollectionTokenRequest& /*request*/,
+      ValidateBufferCollectionTokenCompleter::Sync& completer) override {
+    fuchsia_sysmem2::AllocatorValidateBufferCollectionTokenResponse resp;
+    resp.is_known(true);
+    completer.Reply(std::move(resp));
+  }
+};
+
+class FakeSysmemToken final
+    : public fidl::testing::TestBase<fuchsia_sysmem2::BufferCollectionToken> {
+ public:
+  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
+    ADD_FAILURE() << "Unexpected fuchsia.sysmem2.BufferCollectionToken call: " << name;
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+  void handle_unknown_method(
+      fidl::UnknownMethodMetadata<fuchsia_sysmem2::BufferCollectionToken> metadata,
+      fidl::UnknownMethodCompleter::Sync& completer) override {
+    ADD_FAILURE() << "Unexpected unknown fuchsia.sysmem2.BufferCollectionToken method: "
+                  << metadata.method_ordinal;
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  void DuplicateSync(DuplicateSyncRequest& request,
+                     DuplicateSyncCompleter::Sync& completer) override {
+    ++duplicate_sync_calls_;
+    last_rights_attenuation_masks_ =
+        request.rights_attenuation_masks().value_or(std::vector<zx_rights_t>{});
+    std::vector<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>> tokens;
+    tokens.reserve(last_rights_attenuation_masks_.size());
+    duplicated_token_koids_.clear();
+    for (size_t i = 0; i < last_rights_attenuation_masks_.size(); ++i) {
+      auto [client_end, server_end] =
+          fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+      duplicated_token_koids_.push_back(fsl::GetKoid(client_end.channel().get()));
+      duplicated_server_ends_.push_back(std::move(server_end));
+      tokens.push_back(std::move(client_end));
+    }
+    fuchsia_sysmem2::BufferCollectionTokenDuplicateSyncResponse resp;
+    resp.tokens(std::move(tokens));
+    completer.Reply(std::move(resp));
+  }
+
+  uint32_t duplicate_sync_calls() const { return duplicate_sync_calls_; }
+  const std::vector<zx_rights_t>& last_rights_attenuation_masks() const {
+    return last_rights_attenuation_masks_;
+  }
+  const std::vector<zx_koid_t>& duplicated_token_koids() const { return duplicated_token_koids_; }
+
+ private:
+  uint32_t duplicate_sync_calls_ = 0;
+  std::vector<zx_rights_t> last_rights_attenuation_masks_;
+  std::vector<zx_koid_t> duplicated_token_koids_;
+  std::vector<fidl::ServerEnd<fuchsia_sysmem2::BufferCollectionToken>> duplicated_server_ends_;
+};
+
+}  // namespace
+
+TEST_F(AllocatorTest, DuplicateSyncSkippedForSingleImporterAndBatchedForMultiple) {
+  auto make_fake_sysmem_allocator =
+      [&](FakeSysmemAllocator& server,
+          fidl::ServerBindingGroup<fuchsia_sysmem2::Allocator>& bindings) {
+        auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::Allocator>::Create();
+        bindings.AddBinding(dispatcher(), std::move(server_end), &server,
+                            fidl::kIgnoreBindingClosure);
+        return fidl::WireClient<fuchsia_sysmem2::Allocator>(std::move(client_end), dispatcher());
+      };
+
+  // Single-importer cases (`kDefault` and `kScreenshot`): 0 `DuplicateSync()` calls, and the
+  // original valid token handle is forwarded directly.
+  for (const auto usage :
+       {RegisterBufferCollectionUsages::kDefault, RegisterBufferCollectionUsages::kScreenshot}) {
+    FakeSysmemAllocator fake_sysmem_allocator;
+    fidl::ServerBindingGroup<fuchsia_sysmem2::Allocator> allocator_bindings;
+
+    auto default_importer = std::make_shared<MockBufferCollectionImporter>();
+    auto screenshot_importer = std::make_shared<MockBufferCollectionImporter>();
+    EXPECT_CALL(*default_importer, ReleaseBufferCollection(_, _)).Times(::testing::AtLeast(0));
+    EXPECT_CALL(*screenshot_importer, ReleaseBufferCollection(_, _)).Times(::testing::AtLeast(0));
+
+    auto allocator = std::make_shared<Allocator>(
+        dispatcher(), context_provider_.context(),
+        std::vector<std::shared_ptr<BufferCollectionImporter>>{default_importer},
+        std::vector<std::shared_ptr<BufferCollectionImporter>>{screenshot_importer},
+        make_fake_sysmem_allocator(fake_sysmem_allocator, allocator_bindings));
+
+    FakeSysmemToken fake_token;
+    fidl::ServerBindingGroup<fuchsia_sysmem2::BufferCollectionToken> token_bindings;
+    auto [token_client, token_server] =
+        fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+    const zx_koid_t input_token_koid = fsl::GetKoid(token_client.channel().get());
+    token_bindings.AddBinding(dispatcher(), std::move(token_server), &fake_token,
+                              fidl::kIgnoreBindingClosure);
+
+    auto ref_pair = allocation::cpp::BufferCollectionImportExportTokens::New();
+    const auto koid = fsl::GetKoid(ref_pair.export_token.value().get());
+
+    MockBufferCollectionImporter& expected_importer =
+        (usage == RegisterBufferCollectionUsages::kDefault) ? *default_importer
+                                                            : *screenshot_importer;
+    zx_koid_t forwarded_token_koid = ZX_KOID_INVALID;
+    bool forwarded_token_valid = false;
+    EXPECT_CALL(expected_importer, ImportBufferCollection(koid, _, _, _, _))
+        .WillOnce([&](GlobalBufferCollectionId, fidl::WireClient<fuchsia_sysmem2::Allocator>&,
+                      fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
+                      BufferCollectionUsage, std::optional<fuchsia_math::SizeU>) {
+          forwarded_token_valid = token.is_valid();
+          forwarded_token_koid = fsl::GetKoid(token.channel().get());
+          return fpromise::make_ok_promise();
+        });
+
+    RegisterBufferCollectionArgs args;
+    args.export_token(std::move(ref_pair.export_token));
+    args.buffer_collection_token2(std::move(token_client));
+    args.usages(usage);
+
+    bool processed_callback = false;
+    allocator->RegisterBufferCollection(std::move(args), [&processed_callback](auto result) {
+      EXPECT_TRUE(result.is_ok());
+      processed_callback = true;
+    });
+    RunLoopUntil([&processed_callback] { return processed_callback; });
+
+    EXPECT_EQ(fake_token.duplicate_sync_calls(), 0u);
+    EXPECT_TRUE(forwarded_token_valid);
+    EXPECT_EQ(forwarded_token_koid, input_token_koid);
+  }
+
+  // Multi-importer case (3 importers: 2 default + 1 screenshot): exactly 1 `DuplicateSync()` call
+  // requesting 2 duplicates with `ZX_RIGHT_SAME_RIGHTS`, forwarding valid tokens to all 3.
+  {
+    FakeSysmemAllocator fake_sysmem_allocator;
+    fidl::ServerBindingGroup<fuchsia_sysmem2::Allocator> allocator_bindings;
+
+    auto default_importer_1 = std::make_shared<MockBufferCollectionImporter>();
+    auto default_importer_2 = std::make_shared<MockBufferCollectionImporter>();
+    auto screenshot_importer = std::make_shared<MockBufferCollectionImporter>();
+    EXPECT_CALL(*default_importer_1, ReleaseBufferCollection(_, _)).Times(::testing::AtLeast(0));
+    EXPECT_CALL(*default_importer_2, ReleaseBufferCollection(_, _)).Times(::testing::AtLeast(0));
+    EXPECT_CALL(*screenshot_importer, ReleaseBufferCollection(_, _)).Times(::testing::AtLeast(0));
+
+    auto allocator = std::make_shared<Allocator>(
+        dispatcher(), context_provider_.context(),
+        std::vector<std::shared_ptr<BufferCollectionImporter>>{
+            default_importer_1,
+            default_importer_2,
+        },
+        std::vector<std::shared_ptr<BufferCollectionImporter>>{screenshot_importer},
+        make_fake_sysmem_allocator(fake_sysmem_allocator, allocator_bindings));
+
+    FakeSysmemToken fake_token;
+    fidl::ServerBindingGroup<fuchsia_sysmem2::BufferCollectionToken> token_bindings;
+    auto [token_client, token_server] =
+        fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+    const zx_koid_t input_token_koid = fsl::GetKoid(token_client.channel().get());
+    token_bindings.AddBinding(dispatcher(), std::move(token_server), &fake_token,
+                              fidl::kIgnoreBindingClosure);
+
+    auto ref_pair = allocation::cpp::BufferCollectionImportExportTokens::New();
+    const auto koid = fsl::GetKoid(ref_pair.export_token.value().get());
+
+    std::vector<zx_koid_t> forwarded_koids;
+    auto capture_token = [&](GlobalBufferCollectionId,
+                             fidl::WireClient<fuchsia_sysmem2::Allocator>&,
+                             fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
+                             BufferCollectionUsage, std::optional<fuchsia_math::SizeU>) {
+      EXPECT_TRUE(token.is_valid());
+      forwarded_koids.push_back(fsl::GetKoid(token.channel().get()));
+      return fpromise::make_ok_promise();
+    };
+    EXPECT_CALL(*default_importer_1, ImportBufferCollection(koid, _, _, _, _))
+        .WillOnce(capture_token);
+    EXPECT_CALL(*default_importer_2, ImportBufferCollection(koid, _, _, _, _))
+        .WillOnce(capture_token);
+    EXPECT_CALL(*screenshot_importer, ImportBufferCollection(koid, _, _, _, _))
+        .WillOnce(capture_token);
+
+    RegisterBufferCollectionArgs args;
+    args.export_token(std::move(ref_pair.export_token));
+    args.buffer_collection_token2(std::move(token_client));
+    args.usages(RegisterBufferCollectionUsages::kDefault |
+                RegisterBufferCollectionUsages::kScreenshot);
+
+    bool processed_callback = false;
+    allocator->RegisterBufferCollection(std::move(args), [&processed_callback](auto result) {
+      EXPECT_TRUE(result.is_ok());
+      processed_callback = true;
+    });
+    RunLoopUntil([&processed_callback] { return processed_callback; });
+
+    EXPECT_EQ(fake_token.duplicate_sync_calls(), 1u);
+    const std::vector<zx_rights_t> expected_masks = {ZX_RIGHT_SAME_RIGHTS, ZX_RIGHT_SAME_RIGHTS};
+    EXPECT_EQ(fake_token.last_rights_attenuation_masks(), expected_masks);
+    ASSERT_EQ(fake_token.duplicated_token_koids().size(), 2u);
+    ASSERT_EQ(forwarded_koids.size(), 3u);
+    EXPECT_EQ(forwarded_koids[0], input_token_koid);
+    EXPECT_EQ(forwarded_koids[1], fake_token.duplicated_token_koids()[0]);
+    EXPECT_EQ(forwarded_koids[2], fake_token.duplicated_token_koids()[1]);
+  }
 }
 
 }  // namespace test

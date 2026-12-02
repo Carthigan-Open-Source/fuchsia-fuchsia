@@ -219,10 +219,21 @@ Allocator::Importers Allocator::GetImporters(const RegisterBufferCollectionUsage
 
 void Allocator::DuplicateBufferCollectionToken(ParsedArgs parsed_args, Completer completer) {
   auto& [koid, buffer_collection_usages, export_token, buffer_collection_token] = parsed_args;
-  TRACE_DURATION("gfx", "allocation::Allocator::RegisterBufferCollection[duplicate]");
-  TRACE_FLOW_STEP("gfx", "allocation::Allocator::RegisterBufferCollection", koid);
   auto importers = GetImporters(buffer_collection_usages);
   FX_DCHECK(importers.size() > 0);
+
+  // A single importer reuses the token already validated by `ValidateBufferCollectionToken()`,
+  // skipping an empty `DuplicateSync()` round trip to sysmem.
+  if (importers.size() == 1) {
+    BufferCollectionTokens tokens;
+    tokens.push_back(std::move(buffer_collection_token));
+    ImportBufferCollection(std::move(parsed_args), std::move(importers), std::move(tokens),
+                           std::move(completer));
+    return;
+  }
+
+  TRACE_DURATION("gfx", "allocation::Allocator::RegisterBufferCollection[duplicate]");
+  TRACE_FLOW_STEP("gfx", "allocation::Allocator::RegisterBufferCollection", koid);
 
   fidl::WireClient<fuchsia_sysmem2::BufferCollectionToken> token{std::move(buffer_collection_token),
                                                                  async_get_default_dispatcher()};
@@ -245,8 +256,7 @@ void Allocator::DuplicateBufferCollectionToken(ParsedArgs parsed_args, Completer
           completer(fit::error(RegisterBufferCollectionError::kBadOperation));
           return;
         }
-        // Sysmem always fills out tokens vector (can be 0 length if we passed 0-length
-        // rights_attenuation_masks above)
+        // Sysmem always fills out tokens vector.
         FX_DCHECK(result->has_tokens());
         BufferCollectionTokens tokens;
         tokens.reserve(importers.size());
