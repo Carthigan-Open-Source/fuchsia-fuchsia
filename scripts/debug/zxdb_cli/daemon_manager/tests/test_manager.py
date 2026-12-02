@@ -103,12 +103,13 @@ def _make_mock_popen(
     poll_return: int | None = None,
     returncode: int | None = None,
     spec_set: bool = True,
-) -> mock.Mock:
+) -> mock.NonCallableMock:
     mock_proc = mock.create_autospec(
         subprocess.Popen,
         instance=True,
         spec_set=spec_set if pid is None and returncode is None else False,
     )
+    assert isinstance(mock_proc, mock.NonCallableMock)
     if pid is not None:
         mock_proc.pid = pid
     if returncode is not None:
@@ -609,7 +610,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
 
     def _make_socket_spawn_manager(
         self,
-        mock_proc: Any,
+        mock_proc: mock.NonCallableMock,
         *,
         write_ready: bool = True,
     ) -> tuple[Path, DaemonManager, asyncio.Event]:

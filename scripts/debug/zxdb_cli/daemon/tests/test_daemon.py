@@ -38,10 +38,11 @@ def _make_mock_dap_proc(
     started: asyncio.Event | None = None,
     release: asyncio.Event | None = None,
     cancelled: asyncio.Event | None = None,
-) -> mock.Mock:
+) -> mock.NonCallableMock:
     mock_dap_proc = mock.create_autospec(
         AsyncCommand, instance=True, spec_set=True
     )
+    assert isinstance(mock_dap_proc, mock.NonCallableMock)
     wait_event = release if release is not None else exit_event
     if wait_event is not None:
 
@@ -1422,9 +1423,7 @@ class TestDaemonCore(DaemonTestCase):
         )
         server_started = asyncio.Event()
 
-        async def fake_start_unix_server(
-            *_args: Any, **_kwargs: Any
-        ) -> mock.Mock:
+        async def fake_start_unix_server(*_args: Any, **_kwargs: Any) -> object:
             server_started.set()
             return mock_server
 
