@@ -301,26 +301,42 @@ void* RelocateKernel(const zbi_header_t* zbi, void* relocate_addr, size_t* size)
   return (void*)entry_point;
 }
 
-#define ZBI_UTILS_ROUNDUP(a, b)   \
-  ({                              \
-    const __typeof((a)) _a = (a); \
-    const __typeof((b)) _b = (b); \
-    ((_a + _b - 1) / _b * _b);    \
-  })
-
 void* RelocateKernelToTail(zbi_header_t* zbi, size_t* capacity) {
   size_t kernel_len, required_size;
   if (!GetKernelLength(zbi, &kernel_len, &required_size)) {
     return NULL;
   }
 
-  uint8_t* start = (uint8_t*)zbi;
-  uint8_t* relocate_start = (uint8_t*)ZBI_UTILS_ROUNDUP(
-      (uintptr_t)(start + sizeof(zbi_header_t) + zbi->length), ZIRCON_BOOT_KERNEL_ALIGN);
-  if (relocate_start + required_size > start + *capacity) {
-    *capacity = relocate_start + required_size - start;
+  size_t zbi_len = zbi->length;
+  if (zbi_len > SIZE_MAX - sizeof(zbi_header_t)) {
     return NULL;
   }
-  size_t buffer_size = start + *capacity - relocate_start;
-  return RelocateKernel(zbi, relocate_start, &buffer_size);
+  size_t zbi_size = sizeof(zbi_header_t) + zbi_len;
+
+  uintptr_t start_addr = (uintptr_t)zbi;
+  if (zbi_size > UINTPTR_MAX - start_addr) {
+    return NULL;
+  }
+  uintptr_t zbi_end = start_addr + zbi_size;
+
+  const size_t align = ZIRCON_BOOT_KERNEL_ALIGN;
+  size_t align_rem = (size_t)(zbi_end % align);
+  size_t align_pad = align_rem == 0 ? 0 : align - align_rem;
+  if (align_pad > SIZE_MAX - zbi_size || align_pad > UINTPTR_MAX - zbi_end) {
+    return NULL;
+  }
+  size_t relocate_offset = zbi_size + align_pad;
+  uintptr_t relocate_addr = zbi_end + align_pad;
+
+  if (required_size > SIZE_MAX - relocate_offset || required_size > UINTPTR_MAX - relocate_addr) {
+    return NULL;
+  }
+  size_t required_capacity = relocate_offset + required_size;
+  if (required_capacity > *capacity) {
+    *capacity = required_capacity;
+    return NULL;
+  }
+
+  size_t buffer_size = *capacity - relocate_offset;
+  return RelocateKernel(zbi, (uint8_t*)zbi + relocate_offset, &buffer_size);
 }
