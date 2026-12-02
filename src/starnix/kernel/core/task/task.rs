@@ -30,6 +30,7 @@ use starnix_types::arch::ArchWidth;
 use starnix_types::stats::TaskTimeStats;
 use starnix_uapi::auth::{CAP_SYS_PTRACE, Credentials};
 use starnix_uapi::errors::Errno;
+use starnix_uapi::personality::PersonalityFlags;
 use starnix_uapi::signals::{SIGCHLD, SIGKILL, SigSet, Signal, sigaltstack_contains_pointer};
 use starnix_uapi::user_address::{
     ArchSpecific, MappingMultiArchUserRef, UserAddress, UserCString, UserRef,
@@ -196,6 +197,9 @@ pub struct TaskMutableState {
 
     /// Userspace hint about how to adjust the OOM score for this process.
     pub oom_score_adj: i32,
+
+    /// Personality flags set with `sys_personality()`.
+    pub personality: PersonalityFlags,
 
     /// List of currently installed seccomp_filters
     pub seccomp_filters: SeccompFilterContainer,
@@ -1228,6 +1232,7 @@ impl Task {
         seccomp_filters: SeccompFilterContainer,
         robust_list_head: RobustListHeadPtr,
         timerslack_ns: u64,
+        personality: PersonalityFlags,
         // The Zircon thread that runs this task when it is a kernel thread, `None` otherwise.
         kernel_thread: Option<zx::Thread>,
     ) -> Arc<Self> {
@@ -1264,6 +1269,7 @@ impl Task {
                     uts_ns,
                     no_new_privs,
                     oom_score_adj: Default::default(),
+                    personality,
                     seccomp_filters,
                     robust_list_head,
                     timerslack_ns,

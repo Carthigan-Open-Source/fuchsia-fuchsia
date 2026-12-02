@@ -264,11 +264,8 @@ impl FileOps for Ashmem {
             ASHMEM_SET_PROT_MASK | starnix_uapi::arch32::ASHMEM_SET_PROT_MASK => {
                 let mut prot_flags =
                     ProtectionFlags::from_access_bits(arg.into()).ok_or_else(|| errno!(EINVAL))?;
-                let read_implies_exec = current_task
-                    .thread_group()
-                    .read()
-                    .personality
-                    .contains(PersonalityFlags::READ_IMPLIES_EXEC);
+                let read_implies_exec =
+                    current_task.read().personality.contains(PersonalityFlags::READ_IMPLIES_EXEC);
                 let mut state = self.state.lock();
 
                 // Do not allow protections to be increased

@@ -40,7 +40,6 @@ use starnix_types::time::{itimerspec_from_itimerval, timeval_from_duration};
 use starnix_uapi::auth::{CAP_SYS_ADMIN, CAP_SYS_RESOURCE};
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
-use starnix_uapi::personality::PersonalityFlags;
 use starnix_uapi::resource_limits::{Resource, ResourceLimits};
 use starnix_uapi::signals::{
     SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SigSet, Signal,
@@ -197,9 +196,6 @@ pub struct ThreadGroupMutableState {
 
     /// Time statistics accumulated from the children.
     pub children_time_stats: TaskTimeStats,
-
-    /// Personality flags set with `sys_personality()`.
-    pub personality: PersonalityFlags,
 
     /// Thread groups allowed to trace tasks in this this thread group.
     pub allowed_ptracers: PtraceAllowedPtracers,
@@ -701,10 +697,6 @@ impl ThreadGroup {
                     did_exec: false,
                     last_signal: None,
                     children_time_stats: Default::default(),
-                    personality: parent
-                        .as_ref()
-                        .map(|p| p.personality)
-                        .unwrap_or(Default::default()),
                     allowed_ptracers: PtraceAllowedPtracers::None,
                     exit_notifier: None,
                     notifier: None,

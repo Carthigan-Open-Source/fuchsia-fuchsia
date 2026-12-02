@@ -84,7 +84,7 @@ pub fn sys_mmap(
 /// TODO(https://fxbug.dev/508555755): `READ_IMPLIES_EXEC` should be cleared when executing a
 /// program with more privileges (e.g. set-user-ID, or with an SELinux domain transition).
 fn read_implies_exec(current_task: &CurrentTask) -> bool {
-    current_task.thread_group().read().personality.contains(PersonalityFlags::READ_IMPLIES_EXEC)
+    current_task.read().personality.contains(PersonalityFlags::READ_IMPLIES_EXEC)
 }
 
 pub fn do_mmap(

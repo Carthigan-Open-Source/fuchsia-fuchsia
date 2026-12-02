@@ -17,6 +17,7 @@ use starnix_task_command::TaskCommand;
 use starnix_types::arch::ArchWidth;
 use starnix_uapi::auth::Credentials;
 use starnix_uapi::errors::Errno;
+use starnix_uapi::personality::PersonalityFlags;
 use starnix_uapi::resource_limits::Resource;
 use starnix_uapi::signals::{SIGCHLD, Signal};
 use starnix_uapi::{errno, error, from_status_like_fdio, rlimit};
@@ -394,6 +395,7 @@ where
             SeccompFilterContainer::default(),
             RobustListHeadPtr::null(&ArchWidth::Arch64),
             default_timerslack,
+            PersonalityFlags::default(),
             kernel_thread,
         )),
     )
@@ -452,6 +454,7 @@ pub fn create_kernel_thread(
         SeccompFilterContainer::default(),
         RobustListHeadPtr::null(&ArchWidth::Arch64),
         default_timerslack_ns,
+        PersonalityFlags::default(),
         Some(kernel_thread),
     ));
     Ok(system_task.kernel().pids.lock().publish_task(pid, builder)?.into())

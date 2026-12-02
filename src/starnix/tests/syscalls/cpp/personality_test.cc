@@ -2,8 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <errno.h>
 #include <fcntl.h>
 #include <lib/fit/defer.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -11,10 +13,13 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <optional>
 #include <string>
+#include <thread>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -265,4 +270,126 @@ TEST(PersonalityTest, ReadImpliesExecMprotectMixedMappings) {
   ASSERT_THAT(mprotect(anonymous_page, page_size * 2, PROT_READ), SyscallSucceeds());
   EXPECT_EQ(GetMappingPerms(anonymous_page), "r-xp");
   EXPECT_EQ(GetMappingPerms(file_page), "r--p");
+}
+
+TEST(PersonalityTest, PerThreadIsolationAndForkInheritance) {
+  int orig_pers = personality(0xffffffff);
+  ASSERT_NE(orig_pers, -1);
+  auto restore = fit::defer([orig_pers]() { personality(orig_pers); });
+  ASSERT_NE(personality(PER_LINUX), -1);
+
+  struct utsname base_uts = {};
+  ASSERT_THAT(uname(&base_uts), SyscallSucceeds());
+
+  std::atomic<bool> aborted{false};
+  int forked_child_pers = -1;
+
+  test_helper::Rendezvous worker_spawned = test_helper::MakeRendezvous();
+  test_helper::Rendezvous leader_changed = test_helper::MakeRendezvous();
+
+  std::thread worker([&aborted, &base_uts, &forked_child_pers,
+                      spawned = std::move(worker_spawned.poker),
+                      wait_leader = std::move(leader_changed.holder)]() mutable {
+    // Move Rendezvous endpoints into block-scoped locals so an early return on ASSERT_* closes
+    // the write pipe FDs during stack unwinding (waking Holder::hold() via POLLHUP).
+    auto spawned_poker = std::move(spawned);
+    auto leader_holder = std::move(wait_leader);
+
+    EXPECT_EQ(personality(0xffffffff), PER_LINUX);
+    spawned_poker.poke();
+
+    // Wait for the leader thread to change its own personality, and verify this worker thread's
+    // personality and uname() machine name are unaffected.
+    leader_holder.hold();
+    if (aborted.load(std::memory_order_acquire)) {
+      return;
+    }
+    EXPECT_EQ(personality(0xffffffff), PER_LINUX);
+    struct utsname worker_uts = {};
+    ASSERT_THAT(uname(&worker_uts), SyscallSucceeds());
+    EXPECT_STREQ(worker_uts.machine, base_uts.machine);
+
+    // Change only the worker thread's personality, then verify both a thread cloned from this
+    // non-leader thread (CLONE_THREAD) and a child forked from it inherit the worker's
+    // personality rather than the leader's.
+    ASSERT_NE(personality(ADDR_NO_RANDOMIZE), -1);
+    EXPECT_EQ(personality(0xffffffff), ADDR_NO_RANDOMIZE);
+
+    int nested_thread_pers = -1;
+    std::thread nested_worker(
+        [&nested_thread_pers] { nested_thread_pers = personality(0xffffffff); });
+    nested_worker.join();
+    EXPECT_EQ(nested_thread_pers, ADDR_NO_RANDOMIZE);
+
+    test_helper::ScopedPipe child_pipe;
+    ASSERT_TRUE(child_pipe.ReadSide().is_valid());
+    ASSERT_TRUE(child_pipe.WriteSide().is_valid());
+    pid_t child = fork();
+    ASSERT_GE(child, 0) << strerror(errno);
+    if (child == 0) {
+      child_pipe.ReadSide().reset();
+      int child_pers = personality(0xffffffff);
+      if (child_pers == -1 ||
+          HANDLE_EINTR(write(child_pipe.WriteSide().get(), &child_pers, sizeof(child_pers))) !=
+              static_cast<ssize_t>(sizeof(child_pers))) {
+        _exit(1);
+      }
+      child_pipe.WriteSide().reset();
+      _exit(0);
+    }
+    bool child_reaped = false;
+    auto reap_child = fit::defer([&] {
+      if (!child_reaped) {
+        kill(child, SIGKILL);
+        int status = 0;
+        HANDLE_EINTR(waitpid(child, &status, 0));
+      }
+    });
+    child_pipe.WriteSide().reset();
+    int child_pers = -1;
+    ssize_t n = HANDLE_EINTR(read(child_pipe.ReadSide().get(), &child_pers, sizeof(child_pers)));
+    child_pipe.ReadSide().reset();
+    int status = 0;
+    ASSERT_THAT(HANDLE_EINTR(waitpid(child, &status, 0)), SyscallSucceedsWithValue(child));
+    child_reaped = true;
+    EXPECT_TRUE(WIFEXITED(status)) << "status=" << status;
+    if (WIFEXITED(status)) {
+      EXPECT_EQ(WEXITSTATUS(status), 0);
+    }
+    ASSERT_EQ(n, static_cast<ssize_t>(sizeof(child_pers)));
+    forked_child_pers = child_pers;
+  });
+  auto cleanup_worker = fit::defer([&] {
+    aborted.store(true, std::memory_order_release);
+    if (leader_changed.poker.is_valid()) {
+      leader_changed.poker.poke();
+    }
+    if (worker.joinable()) {
+      worker.join();
+    }
+  });
+
+  worker_spawned.holder.hold();
+
+  // Changing the leader's personality updates the leader's uname() machine name and any new
+  // thread cloned from it, while leaving the already-running worker thread at PER_LINUX.
+  ASSERT_NE(personality(PER_LINUX32), -1);
+  EXPECT_EQ(personality(0xffffffff), PER_LINUX32);
+  struct utsname leader_uts = {};
+  ASSERT_THAT(uname(&leader_uts), SyscallSucceeds());
+  EXPECT_STRNE(leader_uts.machine, base_uts.machine);
+
+  int cloned_thread_pers = -1;
+  std::thread cloned_worker(
+      [&cloned_thread_pers] { cloned_thread_pers = personality(0xffffffff); });
+  cloned_worker.join();
+  EXPECT_EQ(cloned_thread_pers, PER_LINUX32);
+
+  leader_changed.poker.poke();
+  worker.join();
+
+  // Changing the worker's personality is inherited by a child forked from the worker, while the
+  // leader's personality remains PER_LINUX32.
+  EXPECT_EQ(forked_child_pers, ADDR_NO_RANDOMIZE);
+  EXPECT_EQ(personality(0xffffffff), PER_LINUX32);
 }

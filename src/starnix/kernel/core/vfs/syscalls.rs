@@ -2384,11 +2384,7 @@ pub fn sys_pselect6(
     )?;
 
     if !timeout_addr.is_null()
-        && !current_task
-            .thread_group()
-            .read()
-            .personality
-            .contains(PersonalityFlags::STICKY_TIMEOUTS)
+        && !current_task.read().personality.contains(PersonalityFlags::STICKY_TIMEOUTS)
     {
         let now = zx::MonotonicInstant::get();
         let remaining = std::cmp::max(deadline - now, zx::MonotonicDuration::from_seconds(0));
@@ -2426,11 +2422,7 @@ pub fn sys_select(
     )?;
 
     if !timeout_addr.is_null()
-        && !current_task
-            .thread_group()
-            .read()
-            .personality
-            .contains(PersonalityFlags::STICKY_TIMEOUTS)
+        && !current_task.read().personality.contains(PersonalityFlags::STICKY_TIMEOUTS)
     {
         let now = zx::MonotonicInstant::get();
         let remaining = std::cmp::max(deadline - now, zx::MonotonicDuration::from_seconds(0));

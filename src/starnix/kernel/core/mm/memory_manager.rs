@@ -5913,7 +5913,7 @@ impl MemoryManager {
             return error!(ENOMEM);
         }
 
-        let personality = current_task.thread_group().read().personality;
+        let personality = current_task.read().personality;
         // Whether `PROT_EXEC` is requested, or may be implied by `READ_IMPLIES_EXEC`.
         let may_add_exec = prot_flags.contains(ProtectionFlags::EXEC)
             || (prot_flags.contains(ProtectionFlags::READ)

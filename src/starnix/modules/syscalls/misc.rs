@@ -43,8 +43,9 @@ pub fn do_uname(current_task: &CurrentTask, result: &mut utsname) -> Result<(), 
         fixed[..len].copy_from_slice(zerocopy::transmute_ref!(init))
     }
 
+    let personality = current_task.read().personality;
     init_array(&mut result.sysname, b"Linux");
-    if current_task.thread_group().read().personality.contains(PersonalityFlags::UNAME26) {
+    if personality.contains(PersonalityFlags::UNAME26) {
         init_array(&mut result.release, b"2.6.40-starnix");
     } else {
         init_array(&mut result.release, KERNEL_RELEASE.as_bytes());
@@ -65,7 +66,6 @@ pub fn do_uname(current_task: &CurrentTask, result: &mut utsname) -> Result<(), 
 
     init_array(&mut result.version, version.as_bytes());
 
-    let personality = current_task.thread_group().read().personality;
     let machine = if personality.execution_domain() == (uapi::PER_LINUX32 as u32) {
         ARCH_NAME32
     } else {
@@ -236,8 +236,7 @@ pub fn sys_unknown(
 }
 
 pub fn sys_personality(current_task: &CurrentTask, persona: u32) -> Result<SyscallResult, Errno> {
-    let mut state = current_task.task.thread_group().write();
-    let previous_value = state.personality.update_from_syscall(persona);
+    let previous_value = current_task.write().personality.update_from_syscall(persona);
     Ok(previous_value.into())
 }
 

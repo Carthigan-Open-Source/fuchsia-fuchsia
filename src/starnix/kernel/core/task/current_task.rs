@@ -1910,6 +1910,7 @@ impl CurrentTask {
         let robust_list_head = RobustListHeadPtr::null(self);
         let child_signal_mask;
         let timerslack_ns;
+        let personality;
         let uts_ns;
 
         let TaskInfo { thread_group, memory_manager } = {
@@ -1958,6 +1959,7 @@ impl CurrentTask {
             command = self.command();
             creds = self.current_creds().clone();
             timerslack_ns = state.timerslack_ns;
+            personality = state.personality;
 
             uts_ns = if clone_newuts {
                 security::check_task_capable(self, CAP_SYS_ADMIN)?;
@@ -2049,6 +2051,7 @@ impl CurrentTask {
             seccomp_filters,
             robust_list_head,
             timerslack_ns,
+            personality,
             None,
         ));
         child.security_state = security::task_alloc_current_state(self);
