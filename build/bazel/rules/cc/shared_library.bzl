@@ -17,6 +17,7 @@ load("//build/bazel/rules/cc:providers.bzl", "PrebuiltLibraryInfo")
 visibility([
     "//build/bazel/rules/cc/tests/...",
     "//build/bazel/rules/idk/...",
+    "//sdk/lib/c/...",
     "//sdk/lib/ld/...",
     "//src/devices/lib/driver/...",
     "//src/lib/trace/rust/...",
