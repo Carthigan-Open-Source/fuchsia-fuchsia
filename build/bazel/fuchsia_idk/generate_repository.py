@@ -20,6 +20,7 @@ import json
 import os
 import sys
 import typing as T
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # Location of IDK top-level manifest listing all IDK atoms.
@@ -47,6 +48,24 @@ _SYSROOT_GENERATED_HEADERS = sorted(
         )
     ]
 )
+
+
+# _write_file() reads each existing output file so that unchanged files keep
+# their timestamps. When the build directory is on a filesystem that fetches
+# file content lazily on first access (for example a build directory restored
+# from a remote cache), each read is a network round trip, and a full IDK
+# repository has about a thousand such files. Do the writes concurrently.
+_WRITE_FILE_THREADS = 32
+
+
+def _write_files(items: T.Iterable[tuple[Path, str]]) -> None:
+    """Call _write_file() for each (path, content) item, concurrently.
+
+    All paths must be distinct. Re-raises the first exception, if any.
+    """
+    with ThreadPoolExecutor(max_workers=_WRITE_FILE_THREADS) as pool:
+        for _ in pool.map(lambda item: _write_file(*item), items):
+            pass
 
 
 def _write_file(path: Path, content: str) -> None:
@@ -283,9 +302,13 @@ class OutputIdk(object):
         self.get_package_info_for("")
 
         # Write all package BUILD.bazel files.
-        for package_dir, package_info in self._packages.items():
-            package_path = self._output_dir / package_dir / "BUILD.bazel"
-            _write_file(package_path, package_info.generate_build_bazel())
+        _write_files(
+            (
+                self._output_dir / package_dir / "BUILD.bazel",
+                package_info.generate_build_bazel(),
+            )
+            for package_dir, package_info in self._packages.items()
+        )
 
         # Create symlinks.
         for link_relpath, target_path in self._symlinks.items():
@@ -293,9 +316,10 @@ class OutputIdk(object):
             _create_symlink(link_path, target_path)
 
         # Write files.
-        for file_relpath, content in self._files.items():
-            file_path = self._output_dir / file_relpath
-            _write_file(file_path, content)
+        _write_files(
+            (self._output_dir / file_relpath, content)
+            for file_relpath, content in self._files.items()
+        )
 
 
 class PathRewriter(object):

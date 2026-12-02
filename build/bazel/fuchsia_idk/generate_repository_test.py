@@ -286,6 +286,35 @@ alias(
         self.assertNotEqual(build_bazel.stat().st_mtime, 1000)
         self.assertIn('name = "bar"', build_bazel.read_text())
 
+    def test_write_all_many_files(self) -> None:
+        # More files than _WRITE_FILE_THREADS, so that writes overlap.
+        names = [f"pkg/p{i}/meta.json" for i in range(100)]
+        for name in names:
+            self.out_idk.add_file(name, f"content {name}")
+        self.out_idk.write_all()
+        for name in names:
+            path = self.out_dir / name
+            self.assertEqual(path.read_text(), f"content {name}")
+            os.utime(path, (1000, 1000))
+
+        # Unchanged files keep their timestamp, a changed file is rewritten,
+        # and a symlink found at a file's location is replaced by the file.
+        changed = self.out_dir / names[7]
+        relinked = self.out_dir / names[42]
+        changed.write_text("stale")
+        os.utime(changed, (1000, 1000))
+        relinked.unlink()
+        relinked.symlink_to(self.out_dir / names[0])
+        self.out_idk.write_all()
+        for name in names:
+            path = self.out_dir / name
+            self.assertFalse(path.is_symlink(), name)
+            self.assertEqual(path.read_text(), f"content {name}")
+            if path in (changed, relinked):
+                self.assertNotEqual(path.stat().st_mtime, 1000, name)
+            else:
+                self.assertEqual(path.stat().st_mtime, 1000, name)
+
 
 if __name__ == "__main__":
     unittest.main()
