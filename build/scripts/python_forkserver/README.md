@@ -44,7 +44,8 @@ When it's on, `top_build_wrap.py` runs the build under `forkserver_wrap.py`,
 which starts one server per build, sets `FX_PYTHON_FORKSERVER_SOCKET` for the
 build, and stops the server afterwards. The server's log and stats land under
 the build's log directory as `python_forkserver.log` and
-`python_forkserver.stats.json`.
+`python_forkserver.stats.json` (and are included in ResultStore post-build
+uploads and `main_build.py`'s `--output-metadata-json` when enabled).
 
 To turn it off, run `fx build-forkserver disable`, which empties the file.
 `fx build-forkserver status` shows the setting. Only builds with it on have `client.py` in their commands, so toggling

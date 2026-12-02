@@ -161,8 +161,9 @@ class WrapContext:
            Must wrap resultstore so JOBSTATUS_ADDR is exported and ready before
            rsproxy initializes its gRPC client channel.
         2. resultstore (rsproxy): Connects to JOBSTATUS_ADDR (if active) to stream
-           JobStatus events, and handles cloud metadata uploads. Must wrap profile
-           and rbe so their logs and artifacts can be collected for post-build uploads.
+           JobStatus events, and handles cloud metadata uploads. Must wrap profile,
+           rbe, and python_forkserver so their logs and artifacts can be collected
+           for post-build uploads.
         3. profile: Wraps rbe and build actions to collect system-wide resource
            usage and telemetry.
         4. rbe (reproxy): Starts the local reproxy daemon to serve remote
@@ -370,11 +371,14 @@ class WrapContext:
         if self.config.verbose:
             cmd.append("--verbose")
         cmd.append("--")
+        artifacts = forkserver_wrap.forkserver_artifacts(log_dir)
+        uploads = [artifacts["log"], artifacts["stats"]]
         return FeatureLayer(
             name="python_forkserver",
             prefix=cmd,
             log_dir=log_dir,
-            artifacts=forkserver_wrap.forkserver_artifacts(log_dir),
+            artifacts=artifacts,
+            post_build_uploads=uploads,
         )
 
     @functools.cached_property
@@ -414,6 +418,10 @@ class WrapContext:
             all_post_build_uploads.extend(self.profile.post_build_uploads)
         if self.rbe:
             all_post_build_uploads.extend(self.rbe.post_build_uploads)
+        if self.python_forkserver:
+            all_post_build_uploads.extend(
+                self.python_forkserver.post_build_uploads
+            )
 
         if self.config.enable_resultstore:
             for f in self.config.pre_build_uploads:

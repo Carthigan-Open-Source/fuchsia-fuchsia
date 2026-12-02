@@ -1459,6 +1459,18 @@ class BuildInvocation(object):
         if build_profile:
             metadata["build_profile"] = build_profile
 
+        python_forkserver_metadata: JSONObject = {}
+        if self.wrap_context.python_forkserver:
+            for (
+                key,
+                path,
+            ) in self.wrap_context.python_forkserver.artifacts.items():
+                if path.exists():
+                    python_forkserver_metadata[key] = str(path.resolve())
+
+        if python_forkserver_metadata:
+            metadata["python_forkserver"] = python_forkserver_metadata
+
         if self.wrap_context.rbe:
             rbe_metadata = _collect_rbe_metadata(self.wrap_context.rbe.log_dir)
             if rbe_metadata:

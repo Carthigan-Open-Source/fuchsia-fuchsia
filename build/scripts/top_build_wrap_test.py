@@ -345,6 +345,30 @@ class TopBuildWrapTest(unittest.TestCase):
         self.assertEqual(
             layer.artifacts["stats"].name, "python_forkserver.stats.json"
         )
+        self.assertSequenceEqual(
+            layer.post_build_uploads,
+            (layer.artifacts["log"], layer.artifacts["stats"]),
+        )
+
+    def test_python_forkserver_with_resultstore(self) -> None:
+        context = self.make_context(
+            python_forkserver=True,
+            enable_resultstore=True,
+        )
+        assert context.python_forkserver is not None
+        assert context.resultstore is not None
+        prefix = context.command_prefix()
+
+        self.assertIn(str(context.python_forkserver.artifacts["log"]), prefix)
+        self.assertIn(str(context.python_forkserver.artifacts["stats"]), prefix)
+        self.assertIn(
+            context.python_forkserver.artifacts["log"],
+            context.resultstore.post_build_uploads,
+        )
+        self.assertIn(
+            context.python_forkserver.artifacts["stats"],
+            context.resultstore.post_build_uploads,
+        )
 
     def test_python_forkserver_is_innermost(self) -> None:
         context = self.make_context(

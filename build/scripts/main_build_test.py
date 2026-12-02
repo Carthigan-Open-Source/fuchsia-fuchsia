@@ -3848,6 +3848,60 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
                     str(summary_path.resolve()),
                 )
 
+    def test_write_metadata_json_with_python_forkserver(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = pathlib.Path(tmp_dir)
+            log_dir = tmp_path / "logs"
+            out_dir = tmp_path / "out"
+            build_dir = tmp_path / "out/default"
+            output_json_path = tmp_path / "metadata.json"
+
+            main_build.mkdir(log_dir)
+            main_build.mkdir(build_dir)
+            main_build.mkdir(out_dir)
+
+            context = self.create_context(
+                env={"USER": "fake-user"},
+                rbe=False,
+                resultstore="none",
+                profile=False,
+                tui=False,
+                verbose=False,
+                dry_run=False,
+                output_metadata_json=output_json_path,
+            )
+            context.config.python_forkserver = True
+            context.out_dir = out_dir
+            context.build_dir = build_dir
+
+            invocation = main_build.BuildInvocation(context)
+            with mock.patch.object(
+                main_build.BuildInvocation,
+                "log_dir",
+                new_callable=mock.PropertyMock,
+                return_value=log_dir,
+            ):
+                assert invocation.wrap_context.python_forkserver is not None
+                log_path = invocation.wrap_context.python_forkserver.artifacts[
+                    "log"
+                ]
+                stats_path = (
+                    invocation.wrap_context.python_forkserver.artifacts["stats"]
+                )
+                main_build.mkdir(log_path.parent)
+                main_build.write_text(log_path, "forkserver log\n")
+                main_build.write_text(stats_path, '{"requests": 42}\n')
+
+                invocation.write_metadata_json(output_json_path)
+                data = json.loads(output_json_path.read_text())
+                self.assertEqual(
+                    data["python_forkserver"],
+                    {
+                        "log": str(log_path.resolve()),
+                        "stats": str(stats_path.resolve()),
+                    },
+                )
+
 
 class IterDirectoryFileMapTest(unittest.TestCase):
     def test_iter_directory_file_map_nonexistent_dir(self) -> None:
