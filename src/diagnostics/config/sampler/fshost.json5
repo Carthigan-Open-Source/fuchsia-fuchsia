@@ -37,46 +37,6 @@
                 },
                 {
                     event_codes: [
-                        "Skipped",
-                    ],
-                    metric_name: "data_partition_upgrade_migrated",
-                    metric_type: "Occurrence",
-                    selector: "bootstrap/fshost:root/minfs_upgrade:skipped",
-                },
-                {
-                    event_codes: [
-                        "DetectedFailedUpgrade",
-                    ],
-                    metric_name: "data_partition_upgrade_migrated",
-                    metric_type: "Occurrence",
-                    selector: "bootstrap/fshost:root/minfs_upgrade:detected_failed_upgrade",
-                },
-                {
-                    event_codes: [
-                        "ReadOldData",
-                    ],
-                    metric_name: "data_partition_upgrade_migrated",
-                    metric_type: "Occurrence",
-                    selector: "bootstrap/fshost:root/minfs_upgrade:1_read_old",
-                },
-                {
-                    event_codes: [
-                        "WriteNewData",
-                    ],
-                    metric_name: "data_partition_upgrade_migrated",
-                    metric_type: "Occurrence",
-                    selector: "bootstrap/fshost:root/minfs_upgrade:2_write_new",
-                },
-                {
-                    event_codes: [
-                        "Done",
-                    ],
-                    metric_name: "data_partition_upgrade_migrated",
-                    metric_type: "Occurrence",
-                    selector: "bootstrap/fshost:root/minfs_upgrade:3_finished",
-                },
-                {
-                    event_codes: [
                         "minfs",
                     ],
                     metric_name: "out_of_space_events",
