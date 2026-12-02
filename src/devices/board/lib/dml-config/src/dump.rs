@@ -687,8 +687,6 @@ mod tests {
             "\
 platform_bus_nodes {{
   \"uart-5480000\" {{
-    vid = GENERIC (0)
-    did = DEVICETREE (50)
     instance_id = {expected_id}
     mmios {{
       mmio {{
@@ -722,15 +720,11 @@ composite_node_specs {{
     parent {{
       bind_rules {{
         Accept(fuchsia.BIND_PROTOCOL, [PDEV (85)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_VID, [GENERIC (0)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_DID, [DEVICETREE (50)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID, [{expected_id}])
+        Accept(fuchsia.NAME, [\"uart-5480000\"])
         Accept(fuchsia.COMPATIBLE, [\"google,Steppe-uart\"])
       }}
       properties {{
         property {{ fuchsia.BIND_PROTOCOL = PDEV (85) }}
-        property {{ fuchsia.BIND_PLATFORM_DEV_VID = GENERIC (0) }}
-        property {{ fuchsia.BIND_PLATFORM_DEV_DID = DEVICETREE (50) }}
         property {{ fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = {expected_id} }}
         property {{ fuchsia.COMPATIBLE = \"google,Steppe-uart\" }}
         property {{ fuchsia.devicetree.FIRST_COMPATIBLE = \"google,Steppe-uart\" }}

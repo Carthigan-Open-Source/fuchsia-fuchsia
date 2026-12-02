@@ -1,7 +1,5 @@
 platform_bus_nodes {
   "sample-device-0" {
-    vid = GENERIC (0)
-    did = DEVICETREE (50)
     instance_id = 1
     mmios {
       mmio {
@@ -29,8 +27,6 @@ platform_bus_nodes {
   }
 
   "sample-bti-device" {
-    vid = GENERIC (0)
-    did = DEVICETREE (50)
     instance_id = 3
     bti {
       iommu_id = 2
@@ -65,15 +61,11 @@ composite_node_specs {
     parent {
       bind_rules {
         Accept(fuchsia.BIND_PROTOCOL, [PDEV (85)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_VID, [GENERIC (0)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_DID, [DEVICETREE (50)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID, [1])
+        Accept(fuchsia.NAME, ["sample-device-0"])
       }
       properties {
         property { fuchsia.COMPATIBLE = "fuchsia,sample-device" }
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_VID = GENERIC (0) }
-        property { fuchsia.BIND_PLATFORM_DEV_DID = DEVICETREE (50) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1 }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -84,15 +76,11 @@ composite_node_specs {
     parent {
       bind_rules {
         Accept(fuchsia.BIND_PROTOCOL, [PDEV (85)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_VID, [GENERIC (0)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_DID, [DEVICETREE (50)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID, [3])
+        Accept(fuchsia.NAME, ["sample-bti-device"])
       }
       properties {
         property { fuchsia.COMPATIBLE = "fuchsia,sample-bti-device" }
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_VID = GENERIC (0) }
-        property { fuchsia.BIND_PLATFORM_DEV_DID = DEVICETREE (50) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3 }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }

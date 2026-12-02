@@ -1,7 +1,5 @@
 platform_bus_nodes {
   "clock" {
-    vid = GENERIC (0)
-    did = DEVICETREE (50)
     instance_id = 363073373
     metadata {
       id = "raw-test-id"
@@ -20,15 +18,11 @@ composite_node_specs {
     parent {
       bind_rules {
         Accept(fuchsia.BIND_PROTOCOL, [PDEV (85)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_VID, [GENERIC (0)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_DID, [DEVICETREE (50)])
-        Accept(fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID, [363073373])
+        Accept(fuchsia.NAME, ["clock"])
         Accept(fuchsia.COMPATIBLE, ["fuchsia,test-clock"])
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_VID = GENERIC (0) }
-        property { fuchsia.BIND_PLATFORM_DEV_DID = DEVICETREE (50) }
         property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 363073373 }
         property { fuchsia.COMPATIBLE = "fuchsia,test-clock" }
         property { fuchsia.devicetree.FIRST_COMPATIBLE = "fuchsia,test-clock" }

@@ -43,12 +43,13 @@ Node::Node(Node* parent, const std::string_view name, devicetree::Properties pro
   }
 
   fdf_name_ = name_;
-  // '@' and ',' are not a valid character in Node names as per driver framework.
+  // '@', ',', and ':' are not valid characters in Node names as per driver framework and
+  // PlatformBus::ValidateResources().
   std::ranges::replace(fdf_name_, '@', '-');
   std::ranges::replace(fdf_name_, ',', '-');
+  std::ranges::replace(fdf_name_, ':', '_');
 
-  pbus_node_.did() = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_DEVICETREE;
-  pbus_node_.vid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC;
+  pbus_node_.bus_type() = fuchsia_driver_framework::BusType::kDeviceTree;
   pbus_node_.instance_id() = id;
   pbus_node_.name() = fdf_name_;
 
@@ -201,10 +202,6 @@ zx::result<> Node::Publish(PublisherInterface& publisher) {
     platform_node.properties() = node_properties_;
     auto additional_node_properties = std::vector<fdf::NodeProperty2>{
         fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                           bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                           bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_DEVICETREE),
         fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, id_),
         fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
     };
@@ -215,11 +212,7 @@ zx::result<> Node::Publish(PublisherInterface& publisher) {
     platform_node.bind_rules() = std::vector<fdf::BindRule2>{
         fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
                                 bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                                bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC),
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID,
-                                bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_DEVICETREE),
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, id_),
+        fdf::MakeAcceptBindRule(bind_fuchsia::NAME, fdf_name_),
     };
     parents_.insert(parents_.begin(), std::move(platform_node));
   } else if (add_board_child) {

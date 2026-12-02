@@ -24,8 +24,6 @@ use std::collections::{HashMap, HashSet};
 pub use fuchsia::*;
 
 pub const BIND_PROTOCOL_DEVICE: u32 = 85; // 0x55
-pub const BIND_PLATFORM_DEV_VID_GENERIC: u32 = 0;
-pub const BIND_PLATFORM_DEV_DID_DEVICETREE: u32 = 50; // 0x32
 
 pub fn property_int(val: u32) -> fdf_framework::NodePropertyValue {
     fdf_framework::NodePropertyValue::IntValue(val)
@@ -244,26 +242,12 @@ pub static STANDARD_SERVICE_CONFIGS: phf::Map<&'static str, ServiceBindConfig> =
         ..DEFAULT_SERVICE_BIND_CONFIG
     },
     "fuchsia.hardware.platform.device.Service" => ServiceBindConfig {
-        rules: &[
-            PropertyRule {
-                bind_key: "fuchsia.BIND_PROTOCOL",
-                sources: &[ValueSource::Integer(BIND_PROTOCOL_DEVICE)],
-                value_type: RuleValueType::Integer,
-                destination: Destination::Both,
-            },
-            PropertyRule {
-                bind_key: "fuchsia.BIND_PLATFORM_DEV_VID",
-                sources: &[ValueSource::ConstraintKey("vid")],
-                value_type: RuleValueType::Integer,
-                destination: Destination::Both,
-            },
-            PropertyRule {
-                bind_key: "fuchsia.BIND_PLATFORM_DEV_DID",
-                sources: &[ValueSource::ConstraintKey("did")],
-                value_type: RuleValueType::Integer,
-                destination: Destination::Both,
-            },
-        ],
+        rules: &[PropertyRule {
+            bind_key: "fuchsia.BIND_PROTOCOL",
+            sources: &[ValueSource::Integer(BIND_PROTOCOL_DEVICE)],
+            value_type: RuleValueType::Integer,
+            destination: Destination::Both,
+        }],
         ..DEFAULT_SERVICE_BIND_CONFIG
     },
     "fuchsia.hardware.platform.bus.Service" => ServiceBindConfig {
@@ -668,11 +652,10 @@ pub fn prepare_dml_devices(
             log::info!("Publishing disabled DML device '{}' due to runtime override", dev_name);
         }
         let instance_id = compute_instance_id(dev_name);
+        // Match PlatformBus::ValidateResources(), which replaces ':' with '_' in node names.
+        let pbus_name = dev_name.replace(':', "_");
         let mut node = fpbus::Node {
-            name: dev.name.clone(),
-            vid: Some(0),
-            pid: Some(0),
-            did: Some(0),
+            name: dev.name.as_ref().map(|_| pbus_name.clone()),
             instance_id: Some(instance_id),
             driver_host: dev.driver_host.clone(),
             ..Default::default()
@@ -684,8 +667,7 @@ pub fn prepare_dml_devices(
                 key: "fuchsia.COMPATIBLE".to_string(),
                 value: fdf_framework::NodePropertyValue::StringValue(compatible.clone()),
             }]);
-            node.did = Some(BIND_PLATFORM_DEV_DID_DEVICETREE);
-            node.vid = Some(BIND_PLATFORM_DEV_VID_GENERIC);
+            node.bus_type = Some(fdf_framework::BusType::DeviceTree);
         }
 
         let mut mmio_list = Vec::new();
@@ -865,18 +847,7 @@ pub fn prepare_dml_devices(
                         "fuchsia.BIND_PROTOCOL",
                         property_int(BIND_PROTOCOL_DEVICE),
                     ),
-                    make_accept_bind_rule(
-                        "fuchsia.BIND_PLATFORM_DEV_VID",
-                        property_int(BIND_PLATFORM_DEV_VID_GENERIC),
-                    ),
-                    make_accept_bind_rule(
-                        "fuchsia.BIND_PLATFORM_DEV_DID",
-                        property_int(BIND_PLATFORM_DEV_DID_DEVICETREE),
-                    ),
-                    make_accept_bind_rule(
-                        "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID",
-                        property_int(instance_id),
-                    ),
+                    make_accept_bind_rule("fuchsia.NAME", property_string(&pbus_name)),
                     make_accept_bind_rule("fuchsia.COMPATIBLE", property_string(compatible)),
                 ],
                 properties: vec![
@@ -885,14 +856,6 @@ pub fn prepare_dml_devices(
                     // (`driver-index` rejects `ParentSpec2.properties` when `fuchsia.NAME` does not
                     // equal the `.bind` primary parent symbol name).
                     make_property2("fuchsia.BIND_PROTOCOL", property_int(BIND_PROTOCOL_DEVICE)),
-                    make_property2(
-                        "fuchsia.BIND_PLATFORM_DEV_VID",
-                        property_int(BIND_PLATFORM_DEV_VID_GENERIC),
-                    ),
-                    make_property2(
-                        "fuchsia.BIND_PLATFORM_DEV_DID",
-                        property_int(BIND_PLATFORM_DEV_DID_DEVICETREE),
-                    ),
                     make_property2(
                         "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID",
                         property_int(instance_id),
@@ -1394,6 +1357,10 @@ mod tests {
         let (name0, spec0_opt, node0_opt) = &prepared[0];
         assert_eq!(name0, "gpio-controller");
         let node0 = node0_opt.as_ref().expect("should have node");
+        assert_eq!(node0.vid, None);
+        assert_eq!(node0.pid, None);
+        assert_eq!(node0.did, None);
+        assert_eq!(node0.bus_type, Some(fdf_framework::BusType::DeviceTree));
         assert_eq!(node0.instance_id, Some(compute_instance_id("gpio-controller")));
         assert_eq!(node0.interrupt_controller_id, Some(290));
         let mmios0 = node0.mmio.as_ref().expect("should have mmio");
@@ -1435,11 +1402,36 @@ mod tests {
         // 2: interrupt-controller-0 parent (ID = 290)
         assert_eq!(parents1.len(), 3);
         assert!(parents1[0].bind_rules.iter().any(|r| {
-            r.key == "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
+            r.key == "fuchsia.NAME"
                 && r.values
-                    == vec![fdf_framework::NodePropertyValue::IntValue(compute_instance_id(
+                    == vec![fdf_framework::NodePropertyValue::StringValue(
+                        "consumer-dev".to_string(),
+                    )]
+        }));
+        assert!(!parents1[0].bind_rules.iter().any(|r| {
+            matches!(
+                r.key.as_str(),
+                "fuchsia.BIND_PLATFORM_DEV_VID"
+                    | "fuchsia.BIND_PLATFORM_DEV_PID"
+                    | "fuchsia.BIND_PLATFORM_DEV_DID"
+                    | "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
+            )
+        }));
+        assert!(parents1[0].properties.iter().any(|p| {
+            p.key == "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
+                && p.value
+                    == fdf_framework::NodePropertyValue::IntValue(compute_instance_id(
                         "consumer-dev",
-                    ))]
+                    ))
+        }));
+        assert!(!parents1[0].properties.iter().any(|p| {
+            matches!(
+                p.key.as_str(),
+                "fuchsia.BIND_PLATFORM_DEV_VID"
+                    | "fuchsia.BIND_PLATFORM_DEV_PID"
+                    | "fuchsia.BIND_PLATFORM_DEV_DID"
+                    | "fuchsia.NAME"
+            )
         }));
         assert!(parents1[1].properties.iter().any(|p| {
             p.key == "fuchsia.NAME"
@@ -1547,5 +1539,60 @@ mod tests {
         assert_eq!(instance_id("low"), Some(compute_instance_id("low")));
         assert_eq!(instance_id("storage"), Some(compute_instance_id("storage")));
         assert_eq!(instance_id("usb"), Some(compute_instance_id("usb")));
+    }
+
+    #[test]
+    fn test_prepare_dml_devices_sanitizes_colon_in_pbus_name() {
+        let config = BoardConfig {
+            devices: Some(vec![crate::Device {
+                name: Some("bus:dev:0".to_string()),
+                compatible: Some("acme,colon-dev".to_string()),
+                ..Default::default()
+            }]),
+            aggregates: Some(vec![AggregateEntry {
+                provider: Some("pdev".to_string()),
+                service: Some("fuchsia.hardware.platform.device.Service".to_string()),
+                resources: Some(vec![ResourceEntry {
+                    name: Some("pdev".to_string()),
+                    node: Some("bus:dev:0".to_string()),
+                    constraint: Some(fdr::Dictionary {
+                        entries: Some(vec![
+                            fdr::DictionaryEntry {
+                                key: "mmio.0.base".to_string(),
+                                value: fdr::DictionaryValue::Int64(0x3000),
+                            },
+                            fdr::DictionaryEntry {
+                                key: "mmio.0.length".to_string(),
+                                value: fdr::DictionaryValue::Int64(0x100),
+                            },
+                        ]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+
+        let prepared = prepare_dml_devices(&config, &DEFAULT_DML_PARSER_CONFIG, None, None, &[])
+            .expect("should succeed");
+        assert_eq!(prepared.len(), 1);
+
+        let (raw_name, spec_opt, node_opt) = &prepared[0];
+        assert_eq!(raw_name, "bus:dev:0");
+
+        let node = node_opt.as_ref().expect("should have node");
+        assert_eq!(node.name.as_deref(), Some("bus_dev_0"));
+        assert_eq!(node.mmio.as_ref().map(|m| m.len()), Some(1));
+
+        let spec = spec_opt.as_ref().expect("should have spec");
+        let parents = spec.parents2.as_ref().expect("should have parents");
+        assert_eq!(parents.len(), 1);
+        assert!(parents[0].bind_rules.iter().any(|r| {
+            r.key == "fuchsia.NAME"
+                && r.values
+                    == vec![fdf_framework::NodePropertyValue::StringValue("bus_dev_0".to_string())]
+        }));
     }
 }

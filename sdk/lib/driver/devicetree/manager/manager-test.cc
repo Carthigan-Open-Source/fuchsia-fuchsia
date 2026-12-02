@@ -515,26 +515,110 @@ TEST_F(ManagerTest, TestPbusCompositeSpec) {
   ASSERT_EQ(1lu, publisher()->GetBoardChildNodes().size());
   ASSERT_EQ(2lu, publisher()->GetCompositeNodeSpecs().size());
 
+  const auto& pbus_node = publisher()->GetPbusNodes()[0];
+  EXPECT_EQ(pbus_node.bus_type(), fuchsia_driver_framework::BusType::kDeviceTree);
+  EXPECT_FALSE(pbus_node.vid().has_value());
+  EXPECT_FALSE(pbus_node.pid().has_value());
+  EXPECT_FALSE(pbus_node.did().has_value());
+  ASSERT_TRUE(pbus_node.instance_id().has_value());
+
   auto mgr_request = publisher()->GetCompositeNodeSpecs()[1];
   ASSERT_TRUE(mgr_request.parents2().has_value());
   ASSERT_EQ(2lu, mgr_request.parents2()->size());
 
+  const auto& pdev_parent = (*mgr_request.parents2())[0];
   EXPECT_TRUE(testing::CheckHasProperties(
-      {{
+      {
+          fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, SAMPLE_DEVICE_COMPATIBILITY),
           fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-      }},
-      (*mgr_request.parents2())[0].properties(), true));
+          fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, *pbus_node.instance_id()),
+          fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
+      },
+      pdev_parent.properties(), true));
+  for (const auto& prop : pdev_parent.properties()) {
+    EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_VID);
+    EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_PID);
+    EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_DID);
+    EXPECT_NE(prop.key(), bind_fuchsia::NAME);
+  }
   EXPECT_TRUE(testing::CheckHasBindRules(
       {
           fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
                                   bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
+          fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "example-device"),
       },
-      (*mgr_request.parents2())[0].bind_rules(), true));
+      pdev_parent.bind_rules(), false));
 
   EXPECT_TRUE(testing::CheckHasProperties({{fdf::MakeProperty2(kTestKey, kTestProperty)}},
                                           (*mgr_request.parents2())[1].properties(), false));
   EXPECT_TRUE(testing::CheckHasBindRules({{fdf::MakeAcceptBindRule(kTestKey, kTestProperty)}},
                                          (*mgr_request.parents2())[1].bind_rules(), false));
+}
+
+TEST_F(ManagerTest, TestSanitizesColonInNodeName) {
+  class FakeNodeManager final : public NodeManager {
+   public:
+    zx::result<ReferenceNode> GetReferenceNode(Phandle id) override {
+      return zx::error(ZX_ERR_NOT_FOUND);
+    }
+    uint32_t GetPublishIndex(uint32_t node_id) override { return 0; }
+    zx::result<> ChangePublishOrder(uint32_t node_id, uint32_t new_index) override {
+      return zx::ok();
+    }
+    zx::result<> RegisterIommu(uint32_t iommu_id,
+                               fuchsia_hardware_platform_bus::Iommu iommu) override {
+      return zx::ok();
+    }
+    bool IsNodeForceEnabled(std::string_view path) override { return false; }
+  };
+
+  class CapturingPublisher final : public PublisherInterface {
+   public:
+    zx::result<> AddPbusNode(fuchsia_hardware_platform_bus::Node& pbus_node,
+                             std::vector<std::optional<std::string>> metadata_text) override {
+      pbus_nodes.push_back(pbus_node);
+      return zx::ok();
+    }
+    zx::result<> AddBoardChildNode(BoardChildNode args) override { return zx::ok(); }
+    zx::result<> AddCompositeNodeSpec(std::string name,
+                                      std::vector<fuchsia_driver_framework::ParentSpec2> parents,
+                                      std::optional<std::string> driver_host) override {
+      spec_names.push_back(std::move(name));
+      spec_parents.push_back(std::move(parents));
+      return zx::ok();
+    }
+    zx::result<> RegisterIommu(uint32_t iommu_id,
+                               fuchsia_hardware_platform_bus::Iommu iommu) override {
+      return zx::ok();
+    }
+
+    std::vector<fuchsia_hardware_platform_bus::Node> pbus_nodes;
+    std::vector<std::string> spec_names;
+    std::vector<std::vector<fuchsia_driver_framework::ParentSpec2>> spec_parents;
+  };
+
+  FakeNodeManager fake_manager;
+  Node root(nullptr, "", devicetree::Properties{}, 0, &fake_manager);
+  Node node(&root, "bus:dev@0,1", devicetree::Properties{}, 7, &fake_manager);
+  EXPECT_EQ(node.fdf_name(), "bus_dev-0-1");
+
+  node.AddBootMetadata({});
+  CapturingPublisher capturing_publisher;
+  ASSERT_TRUE(node.Publish(capturing_publisher).is_ok());
+
+  ASSERT_EQ(capturing_publisher.pbus_nodes.size(), 1u);
+  EXPECT_EQ(capturing_publisher.pbus_nodes[0].name(), "bus_dev-0-1");
+  ASSERT_EQ(capturing_publisher.spec_names.size(), 1u);
+  EXPECT_EQ(capturing_publisher.spec_names[0], "bus_dev-0-1");
+  ASSERT_EQ(capturing_publisher.spec_parents.size(), 1u);
+  ASSERT_EQ(capturing_publisher.spec_parents[0].size(), 1u);
+  EXPECT_TRUE(testing::CheckHasBindRules(
+      {
+          fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
+                                  bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
+          fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "bus_dev-0-1"),
+      },
+      capturing_publisher.spec_parents[0][0].bind_rules(), false));
 }
 
 TEST_F(ManagerTest, TestPublishOrder) {
