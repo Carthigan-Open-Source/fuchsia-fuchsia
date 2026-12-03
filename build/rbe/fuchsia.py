@@ -42,20 +42,27 @@ def project_root_dir() -> Path:
     This works as expected when this module is loaded from the
     original location in the Fuchsia source tree.
     However, when this script is copied into a zip archive (as is done
-    for `python_host_test` (GN)), it may no longer reside somewhere inside
-    the Fuchsia source tree after it is unpacked.
+    for `python_host_test` (GN)) or unpacked in a Bazel host test runfiles
+    tree (as is done for `host_py_test` (Bazel) on Swarming), it may no
+    longer reside somewhere inside the Fuchsia source tree after it is
+    unpacked.
     """
     d = _SCRIPT_DIR.absolute()
+    saw_runfiles = False
     while True:
         if d.name.endswith(".pyz"):
             # If this point is reached, we are NOT operating in the original
             # location in the source tree as intended.  Treat this like a test
             # and return a fake value.
             return Path("/FAKE/PROJECT/ROOT/FOR/TESTING")
+        if d.name.endswith((".runfiles", ".runtime_dir")):
+            saw_runfiles = True
         elif _dir_is_fuchsia_root(d):
             return d
         next = d.parent
         if next == d:
+            if saw_runfiles:
+                return Path("/FAKE/PROJECT/ROOT/FOR/TESTING")
             raise Exception(
                 f"Unable to find project root searching upward from {_SCRIPT_DIR}."
             )

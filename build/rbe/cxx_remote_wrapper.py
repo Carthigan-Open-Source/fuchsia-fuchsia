@@ -310,6 +310,8 @@ class CxxRemoteAction(object):
             remote_command = self.cxx_action.command
             # TODO: might need -Wno-constant-logical-operand to workaround
             #   ZX_DEBUG_ASSERT.
+        else:
+            raise ValueError(f"Unsupported cpp_strategy: {self.cpp_strategy}")
 
         # In selective coverage builds (e.g. coverage tryjobs that write touched
         # files into profile-source-files.list), stripping coverage flags and

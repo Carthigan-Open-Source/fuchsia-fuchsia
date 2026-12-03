@@ -42,7 +42,6 @@ group("tests") {
     "rbe:tests",
     "rbe:type_checked_scripts($host_toolchain)",
     "rust:tests",
-    "scripts:tests",
     "sdk:tests",
     "toolchain:tests",
     "tools:tests",

@@ -84,7 +84,11 @@ class TopBuildWrapTest(unittest.TestCase):
             source_dir=self.tmp_path,
         )
 
-    def run_dry_run(self, executable: Sequence[str]) -> str:
+    def run_dry_run(
+        self,
+        executable: Sequence[str],
+        source_dir: pathlib.Path,
+    ) -> str:
         """Runs a dry-run invocation and returns stdout."""
         cmd = list(executable) + [
             "--dry-run",
@@ -96,7 +100,7 @@ class TopBuildWrapTest(unittest.TestCase):
             "ninja",
             "target",
         ]
-        return python_subprocess.check_output(cmd, source_dir=self.tmp_path)
+        return python_subprocess.check_output(cmd, source_dir=source_dir)
 
     def test_execution_env_returns_copy_of_environ(self) -> None:
         base_env = {"FOO": "bar", "PATH": "/bin"}
@@ -302,7 +306,8 @@ class TopBuildWrapTest(unittest.TestCase):
 
         context = self.make_context(collect_system_profile=True)
         layer = context.profile
-        self.assertIsNotNone(layer.log_dir)
+        assert layer is not None
+        assert layer.log_dir is not None
         self.assertEqual(layer.log_dir.name, top_build_wrap._BUILD_PROFILE_DIR)
         expected_sys_log = layer.artifacts["system_profile"]
         expected_hw_log = layer.artifacts["hardware_profile"]
@@ -388,6 +393,7 @@ class TopBuildWrapTest(unittest.TestCase):
 
         self.assertIn(self.reproxy_wrapper, prefix)
         self.assertIn("--logdir", prefix)
+        assert context.rbe is not None
         self.assertIn(str(context.rbe.log_dir), prefix)
         self.assertIn("--tmpdir", prefix)
         self.assertIn(
@@ -579,6 +585,8 @@ class TopBuildWrapTest(unittest.TestCase):
         self.assertFalse(
             (self.log_dir / top_build_wrap._REPROXY_LOGS_DIR).exists()
         )
+        assert context.profile is not None
+        assert context.rbe is not None
         _ = context.profile.artifacts
         _ = context.rbe.log_dir
         self.assertFalse(
@@ -644,8 +652,11 @@ class TopBuildWrapTest(unittest.TestCase):
             top_build_wrap._parse_resultstore_mode("invalid")
 
     def test_standalone_cli_dry_run(self) -> None:
-        script_path = pathlib.Path(top_build_wrap.__file__).resolve()
-        stdout = self.run_dry_run([sys.executable, "-S", str(script_path)])
+        script_path = pathlib.Path(top_build_wrap.__file__).absolute()
+        stdout = self.run_dry_run(
+            [sys.executable, "-S", str(script_path)],
+            source_dir=script_path.parent.parent.parent,
+        )
         self.assertEqual(stdout, "ninja target")
 
     @mock.patch("os.execvpe")

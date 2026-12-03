@@ -188,7 +188,7 @@ class PrebuiltToolAction(object):
         ] + self._main_remote_options  # allow forwarded options to override defaults
 
         # Automatically add the tool.
-        remote_inputs = (
+        remote_inputs: list[Path] = (
             [self.remote_tool] if self.remote_tool is not None else []
         )
 

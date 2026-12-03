@@ -293,5 +293,49 @@ class CSysrootFilesTest(unittest.TestCase):
             )
 
 
+class ProjectRootDirTests(unittest.TestCase):
+    def test_runfiles_without_checkout_returns_fake_root(self) -> None:
+        script_dir = Path(
+            "/b/s/w/ir/out/not-default/foo.runtime_dir/foo_bin.runfiles/_main/build/rbe"
+        )
+        with (
+            mock.patch.object(fuchsia, "_SCRIPT_DIR", script_dir),
+            mock.patch.object(
+                fuchsia, "_dir_is_fuchsia_root", return_value=False
+            ),
+        ):
+            self.assertEqual(
+                fuchsia.project_root_dir(),
+                Path("/FAKE/PROJECT/ROOT/FOR/TESTING"),
+            )
+
+    def test_runfiles_inside_checkout_returns_real_root(self) -> None:
+        checkout_root = Path("/workspace/fuchsia")
+        script_dir = (
+            checkout_root / "out/default/foo_bin.runfiles/_main/build/rbe"
+        )
+
+        def is_root(p: Path) -> bool:
+            return p == checkout_root
+
+        with (
+            mock.patch.object(fuchsia, "_SCRIPT_DIR", script_dir),
+            mock.patch.object(
+                fuchsia, "_dir_is_fuchsia_root", side_effect=is_root
+            ),
+        ):
+            self.assertEqual(fuchsia.project_root_dir(), checkout_root)
+
+    def test_non_runfiles_outside_checkout_raises(self) -> None:
+        with (
+            mock.patch.object(fuchsia, "_SCRIPT_DIR", Path("/tmp/other/dir")),
+            mock.patch.object(
+                fuchsia, "_dir_is_fuchsia_root", return_value=False
+            ),
+        ):
+            with self.assertRaises(Exception):
+                fuchsia.project_root_dir()
+
+
 if __name__ == "__main__":
     unittest.main()

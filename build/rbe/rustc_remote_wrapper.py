@@ -500,8 +500,14 @@ class RustRemoteAction(object):
     @staticmethod
     def _replace_with_remote_linker(tok: str) -> str | None:
         """Replace the host platform linker with the remote platform one."""
+
+        def _to_remote_linker(path: str) -> str:
+            return str(fuchsia.remote_executable(Path(path)))
+
         return cl_utils.match_prefix_transform_suffix(
-            tok, "-Clinker=", lambda x: str(fuchsia.remote_executable(Path(x)))
+            tok,
+            "-Clinker=",
+            _to_remote_linker,
         )
 
     @staticmethod
@@ -1182,10 +1188,13 @@ class RustRemoteAction(object):
         # Eliminate inputs that come from the project root ../..,
         # because those are sources or prebuilts.
         remote_artifact_suffixes = {".o", ".a", ".so", ".dylib", ".rlib"}
-        download_statuses = self.remote_action.download_inputs(
-            lambda path: path.suffix in remote_artifact_suffixes
-            and not str(path).startswith(str(self.remote_action.exec_root_rel))
-        )
+
+        def _should_download(path: Path) -> bool:
+            return path.suffix in remote_artifact_suffixes and not str(
+                path
+            ).startswith(str(self.remote_action.exec_root_rel))
+
+        download_statuses = self.remote_action.download_inputs(_should_download)
         for path, status in download_statuses.items():
             if status.returncode != 0:
                 msg(f"Failed to download input: {path}\n{status.stderr_text}")

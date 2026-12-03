@@ -202,7 +202,7 @@ def parse_show_action_output(lines: Iterable[str]) -> ShowActionResult:
     # (not used)
     # This could also be absent with: 'No action result in cache.'
 
-    output_files = dict()
+    output_files: dict[Path, str] = {}
     if result_sep:
         result_section, remainder = _must_partition_sequence(
             remainder, "Output Files"

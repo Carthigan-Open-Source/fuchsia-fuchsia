@@ -50,7 +50,7 @@ class RbeProfileTest(unittest.TestCase):
         self.assertEqual(profile.quota_project, "fake-project")
 
     def test_rbe_profile_from_dict_success(self) -> None:
-        data = {
+        data: rbe_profile.JSONObject = {
             "rbe_instance": "projects/fake-project/instances/default",
             "remote_exec_root": "/fake/root",
             "container_image": "docker://gcr.io/fake/image",
@@ -83,7 +83,7 @@ class RbeProfileTest(unittest.TestCase):
         self.assertEqual(profile.auth_type, "fake-auth")
 
     def test_rbe_profile_from_dict_missing_fields_raises(self) -> None:
-        invalid_data = {
+        invalid_data: rbe_profile.JSONObject = {
             "rbe_instance": "projects/fake-project/instances/fake-instance",
             "remote_exec_root": "/fake/root",
             "container_image": "docker://gcr.io/fake/image",
@@ -97,7 +97,7 @@ class RbeProfileTest(unittest.TestCase):
         self.assertIn("worker_pools", str(ctx.exception))
 
     def test_rbe_profile_from_dict_missing_profile_name_raises(self) -> None:
-        invalid_data = {
+        invalid_data: rbe_profile.JSONObject = {
             "rbe_instance": "projects/fake-project/instances/fake-instance",
             "remote_exec_root": "/fake/root",
             "container_image": "docker://gcr.io/fake/image",
@@ -114,7 +114,7 @@ class RbeProfileTest(unittest.TestCase):
         self.assertIn("profile_name", str(ctx.exception))
 
     def test_rbe_profile_from_dict_missing_container_image_raises(self) -> None:
-        invalid_data = {
+        invalid_data: rbe_profile.JSONObject = {
             "rbe_instance": "projects/fake-project/instances/fake-instance",
             "remote_exec_root": "/fake/root",
             # "container_image" is missing
@@ -131,7 +131,7 @@ class RbeProfileTest(unittest.TestCase):
         self.assertIn("container_image", str(ctx.exception))
 
     def test_rbe_profile_from_dict_missing_os_family_raises(self) -> None:
-        invalid_data = {
+        invalid_data: rbe_profile.JSONObject = {
             "rbe_instance": "projects/fake-project/instances/fake-instance",
             "remote_exec_root": "/fake/root",
             "container_image": "docker://gcr.io/fake/image",
@@ -148,7 +148,7 @@ class RbeProfileTest(unittest.TestCase):
         self.assertIn("os_family", str(ctx.exception))
 
     def test_rbe_profile_worker_pools_missing_default_raises(self) -> None:
-        invalid_data = {
+        invalid_data: rbe_profile.JSONObject = {
             "rbe_instance": "projects/fake-project/instances/fake-instance",
             "remote_exec_root": "/fake/root",
             "container_image": "docker://gcr.io/fake/image",
@@ -163,7 +163,7 @@ class RbeProfileTest(unittest.TestCase):
         self.assertIn("'default'", str(ctx.exception))
 
     def test_rbe_profile_worker_pools_missing_large_raises(self) -> None:
-        invalid_data = {
+        invalid_data: rbe_profile.JSONObject = {
             "rbe_instance": "projects/fake-project/instances/fake-instance",
             "remote_exec_root": "/fake/root",
             "container_image": "docker://gcr.io/fake/image",
@@ -180,7 +180,7 @@ class RbeProfileTest(unittest.TestCase):
     def test_rbe_profile_worker_pools_invalid_platform_variable_raises(
         self,
     ) -> None:
-        invalid_data = {
+        invalid_data: rbe_profile.JSONObject = {
             "rbe_instance": "projects/fake-project/instances/fake-instance",
             "remote_exec_root": "/fake/root",
             "container_image": "docker://gcr.io/fake/image",

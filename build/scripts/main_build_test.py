@@ -1638,12 +1638,13 @@ class BuildInvocationTest(MainBuildTestBase):
         # Bazel commands that don't run through main_build.py see the
         # caller's value, so builds must see exactly the same one, or
         # @fuchsia_build_config re-runs between them.
+        caller_envs: tuple[dict[str, str], ...] = (
+            {},
+            {"FX_BUILD_RBE_PROFILE": ""},
+            {"FX_BUILD_RBE_PROFILE": "user-profile"},
+        )
         for rbe in (True, False):
-            for caller_env in (
-                {},
-                {"FX_BUILD_RBE_PROFILE": ""},
-                {"FX_BUILD_RBE_PROFILE": "user-profile"},
-            ):
+            for caller_env in caller_envs:
                 with self.subTest(rbe=rbe, caller_env=caller_env):
                     env = self.create_context(
                         env=caller_env, rbe=rbe
@@ -2622,7 +2623,7 @@ class TopBuildCommandPrefixTest(MainBuildTestBase):
         with mock.patch.multiple(
             main_build.FuchsiaBuildContext,
             rbe_enabled=mock.PropertyMock(return_value=True),
-            get_reproxy_configs=lambda s: [pathlib.Path("cfg")],
+            get_reproxy_configs=mock.Mock(return_value=[pathlib.Path("cfg")]),
         ):
             with self.mock_invocation_context():
                 invocation = main_build.BuildInvocation(context)
@@ -2877,6 +2878,7 @@ class NewBuildCommandExecutionTest(MainBuildTestBase):
                 exec_info = invocation.new_build_command_execution(
                     "ninja", ["ninja", "target"]
                 )
+                assert invocation.wrap_context.resultstore is not None
                 self.assertIn(
                     invocation.wrap_context.resultstore.prefix[0],
                     exec_info.full_command,
@@ -3275,7 +3277,8 @@ class MainFunctionTest(MainBuildTestBase):
         with mock.patch.object(
             main_build._MAIN_ARG_PARSER, "parse_known_args"
         ) as mock_parse:
-            mock_parse.return_value = (mock_args, [])
+            extra_args: list[str] = []
+            mock_parse.return_value = (mock_args, extra_args)
             mock_args.func.side_effect = main_build.BuildConfigurationError(
                 "test error"
             )
@@ -3295,7 +3298,8 @@ class MainFunctionTest(MainBuildTestBase):
         with mock.patch.object(
             main_build._MAIN_ARG_PARSER, "parse_known_args"
         ) as mock_parse:
-            mock_parse.return_value = (mock_args, [])
+            extra_args: list[str] = []
+            mock_parse.return_value = (mock_args, extra_args)
             mock_args.func.side_effect = KeyboardInterrupt
             with mock.patch.object(
                 main_build.FuchsiaBuildContext, "from_args"
@@ -3316,7 +3320,8 @@ class MainFunctionTest(MainBuildTestBase):
         with mock.patch.object(
             main_build._MAIN_ARG_PARSER, "parse_known_args"
         ) as mock_parse:
-            mock_parse.return_value = (mock_args, [])
+            extra_args: list[str] = []
+            mock_parse.return_value = (mock_args, extra_args)
             mock_args.func.side_effect = signal_utils.BuildInterruptedError(
                 137, signal.SIGKILL
             )
@@ -4327,7 +4332,7 @@ class CollectTimeoutMetadataTest(MainBuildTestBase):
             log_dir = pathlib.Path(tmpdir)
             timeout_dir = log_dir / main_build.TIMEOUT_LOGS_DIR
             main_build.mkdir(timeout_dir)
-            snapshot = {
+            snapshot: dict[str, Any] = {
                 "pid": 100,
                 "ppid": 1,
                 "comm": "ninja",

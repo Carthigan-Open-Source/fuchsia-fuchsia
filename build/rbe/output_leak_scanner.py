@@ -296,6 +296,7 @@ def scan_leaks(argv: Sequence[str], exec_root: Path, working_dir: Path) -> int:
 
     build_subdir = cl_utils.relpath(working_dir, start=exec_root)
     pre_scan_exit_code = 0
+    path_pattern: PathPattern | None = None
     if str(build_subdir) != ".":
         path_pattern = PathPattern(build_subdir)
 
@@ -316,7 +317,7 @@ def scan_leaks(argv: Sequence[str], exec_root: Path, working_dir: Path) -> int:
     if command_exit_code != 0:
         return command_exit_code
 
-    if str(build_subdir) == ".":  # nothing to check
+    if path_pattern is None:  # nothing to check
         return command_exit_code
 
     # Command succeeded, scan its declared outputs.

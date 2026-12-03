@@ -102,7 +102,8 @@ py_library(
     ],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "top_build_wrap",
     srcs = ["top_build_wrap.py"],
@@ -126,7 +127,8 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "main_build",
     srcs = ["main_build.py"],
@@ -244,4 +246,26 @@ host_py_test(
     imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":service_profile"],
+)
+
+host_py_test(
+    name = "top_build_wrap_test",
+    srcs = ["top_build_wrap_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":top_build_wrap",
+        "//build/resultstore:rsclient",
+        "//build/tui:build_tui_wrap",
+    ],
+)
+
+host_py_test(
+    name = "main_build_test",
+    srcs = ["main_build_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":main_build",
+        "//build/auth:auth_env",
+        "//build/auth:gcloud",
+    ],
 )

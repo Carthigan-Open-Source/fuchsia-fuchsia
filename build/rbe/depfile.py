@@ -202,7 +202,7 @@ def _parse_one_dep(toks: Iterable[Token]) -> Dep | None:
     state: _ParserState = _ParserState.EXPECTING_FIRST_TARGET
 
     targets = []
-    colon: Token
+    colon: Token | None = None
     deps = []
 
     for tok in toks:
@@ -245,6 +245,7 @@ def _parse_one_dep(toks: Iterable[Token]) -> Dep | None:
             "Expecting a terminal line-break, but reached end of token stream."
         )
 
+    assert colon is not None
     return Dep(targets=targets, colon=colon, deps=deps)
 
 

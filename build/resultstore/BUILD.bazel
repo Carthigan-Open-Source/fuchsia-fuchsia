@@ -35,6 +35,7 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//build/bazel/scripts:__pkg__",
+        "//build/rbe:__pkg__",
         "//build/scripts:__pkg__",
     ],
     deps = [
@@ -55,7 +56,8 @@ py_library(
     ],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "rsproxy_wrap",
     srcs = ["rsproxy_wrap.py"],

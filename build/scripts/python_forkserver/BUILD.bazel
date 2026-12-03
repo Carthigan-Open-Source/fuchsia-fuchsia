@@ -8,7 +8,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "setting",
     srcs = ["setting.py"],
@@ -26,7 +25,6 @@ host_py_test(
     deps = [":setting"],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "client",
     srcs = ["client.py"],
@@ -34,7 +32,6 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "worker",
     srcs = ["worker.py"],
@@ -43,7 +40,6 @@ py_library(
     deps = [":client"],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "stats",
     srcs = ["stats.py"],
@@ -51,7 +47,6 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "forker",
     srcs = ["forker.py"],
@@ -64,7 +59,6 @@ py_library(
     ],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "server",
     srcs = ["server.py"],
@@ -84,8 +78,6 @@ host_py_test(
     deps = [":client"],
 )
 
-# Bazel-only: test fixture for server_test.
-# @bazel2gn:skip
 py_library(
     name = "server_test_data",
     testonly = True,
@@ -109,7 +101,6 @@ host_py_test(
     ],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "forkserver_wrap",
     srcs = ["forkserver_wrap.py"],

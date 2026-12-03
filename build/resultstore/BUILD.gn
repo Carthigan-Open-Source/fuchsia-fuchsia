@@ -55,27 +55,12 @@ if (is_host) {
     visibility = [
       ":*",
       "//build/bazel/scripts:*",
+      "//build/rbe:*",
       "//build/scripts:*",
     ]
     deps = [
       "//build/python/modules/serialization",
       "//build/scripts:service_profile",
-    ]
-    enable_mypy = true
-  }
-}
-if (is_host) {
-  python_library("rsproxy_wrap") {
-    sources = [ "rsproxy_wrap.py" ]
-    visibility = [
-      ":*",
-      "//build/scripts:*",
-    ]
-    deps = [
-      ":related_invocations",
-      ":rs_profile",
-      ":rsclient",
-      "//build/auth:auth_env",
     ]
     enable_mypy = true
   }

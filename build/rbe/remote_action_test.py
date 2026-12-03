@@ -2526,7 +2526,7 @@ class RemoteActionConstructionTests(unittest.TestCase):
     def _make_remote_action(
         self,
         rewrapper: Path | None = None,
-        command: Sequence[str] | None = None,
+        command: Sequence[str] = (),
         rbe_profile: rbe_profile.RbeProfile | None = None,
         exec_root: Path | None = None,
         working_dir: Path | None = None,
@@ -2535,7 +2535,7 @@ class RemoteActionConstructionTests(unittest.TestCase):
         """Create a RemoteAction for testing with some defaults."""
         return remote_action.RemoteAction(
             rewrapper=rewrapper or self._rewrapper,
-            command=command,  # type: ignore[arg-type]
+            command=command,
             env=kwargs.pop("env", {}),
             rbe_profile=rbe_profile or _FAKE_PROFILE,
             exec_root=exec_root or self._PROJECT_ROOT,

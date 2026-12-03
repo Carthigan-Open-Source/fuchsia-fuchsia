@@ -62,13 +62,14 @@ def timer_cm(text: str) -> Generator[Any, Any, Any]:
 
     Globally enabled/disabled with _ENABLE_TIMERS.
     """
+    start_time: datetime.datetime | None = None
     try:
         if _ENABLE_TIMERS:
             start_time = datetime.datetime.now()
             tmsg(start_time, "start: " + text)
         yield
     finally:
-        if _ENABLE_TIMERS:
+        if start_time is not None:
             end_time = datetime.datetime.now()
             elapsed = end_time - start_time
             tmsg(end_time, "end  : " + text + f" (elapsed: {elapsed})")

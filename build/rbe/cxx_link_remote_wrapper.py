@@ -614,10 +614,13 @@ class CxxLinkRemoteAction(object):
             return prepare_status
 
         remote_artifact_suffixes = {".o", ".a", ".so", ".dylib"}
-        download_statuses = self.remote_action.download_inputs(
-            lambda path: path.suffix in remote_artifact_suffixes
-            and not str(path).startswith(str(self.remote_action.exec_root_rel))
-        )
+
+        def _should_download(path: Path) -> bool:
+            return path.suffix in remote_artifact_suffixes and not str(
+                path
+            ).startswith(str(self.remote_action.exec_root_rel))
+
+        download_statuses = self.remote_action.download_inputs(_should_download)
         for path, status in download_statuses.items():
             if status.returncode != 0:
                 msg(f"Failed to download input: {path}\n{status.stderr_text}")
