@@ -169,15 +169,14 @@ pub fn parse_channel_switch_wrapper<B: SplitByteSlice>(
     for (ie_id, ie_body) in ie_reader {
         match ie_id {
             Id::COUNTRY => {
-                result.new_country.replace(parse_country(ie_body)?);
+                result.new_country = Some(parse_country(ie_body)?);
             }
             Id::WIDE_BANDWIDTH_CHANNEL_SWITCH => {
-                result
-                    .wide_bandwidth_channel_switch
-                    .replace(parse_wide_bandwidth_channel_switch(ie_body)?);
+                result.wide_bandwidth_channel_switch =
+                    Some(parse_wide_bandwidth_channel_switch(ie_body)?);
             }
             Id::TRANSMIT_POWER_ENVELOPE => {
-                result.new_transmit_power_envelope.replace(parse_transmit_power_envelope(ie_body)?);
+                result.new_transmit_power_envelope = Some(parse_transmit_power_envelope(ie_body)?);
             }
             _ => {
                 return Err(FrameParseError(format!(

@@ -198,7 +198,7 @@ impl<'a, D: DeviceOps> BoundScanner<'a, D> {
             }
             .map(|ongoing_scan| self.scanner.ongoing_scan = Some(ongoing_scan))
             .map_err(|e| {
-                self.scanner.ongoing_scan.take();
+                self.scanner.ongoing_scan = None;
                 e
             })
         } else {
@@ -383,7 +383,7 @@ impl<'a, D: DeviceOps> BoundScanner<'a, D> {
                                 });
                             }
                             Err(scan_error) => {
-                                self.scanner.ongoing_scan.take();
+                                self.scanner.ongoing_scan = None;
                                 send_on_scan_end!(mlme_txn_id, scan_error.into());
                             }
                         }
@@ -403,7 +403,7 @@ impl<'a, D: DeviceOps> BoundScanner<'a, D> {
                     "Unexpected scan ID upon scan completion. expected: {}, returned: {}",
                     in_progress_device_scan_id, scan_id
                 );
-                self.scanner.ongoing_scan.replace(other);
+                self.scanner.ongoing_scan = Some(other);
             }
         }
     }

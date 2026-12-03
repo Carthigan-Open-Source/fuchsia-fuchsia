@@ -538,7 +538,7 @@ impl RemoteClient {
             State::Associated {
                 eapol_controlled_port: eapol_controlled_port @ Some(_), ..
             } => {
-                eapol_controlled_port.replace(state);
+                *eapol_controlled_port = Some(state);
                 Ok(())
             }
             State::Associated { eapol_controlled_port: None, .. } => {

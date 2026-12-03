@@ -182,7 +182,7 @@ impl Peer {
                 Some(idx) => idx,
                 None => break,
             };
-            last_attempted_idx.replace(idx);
+            last_attempted_idx = Some(idx);
             // Get the stats for this rate, or attempt to add stats if none exist.
             let stats = match self.tx_stats_map.entry(idx) {
                 hash_map::Entry::Occupied(val) => Some(val.into_mut()),
@@ -193,7 +193,7 @@ impl Peer {
             match stats {
                 Some(stats) => stats.attempts_cur += status_entry.attempts as u64,
                 None => {
-                    last_attempted_idx.take();
+                    last_attempted_idx = None;
                     debug!("error: Invalid TxVecIdx: {:?}", idx)
                 }
             }

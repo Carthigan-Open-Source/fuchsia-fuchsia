@@ -217,7 +217,7 @@ impl Authenticating {
             { deauth_hdr.reason_code }
         );
 
-        sta.sta.connect_timeout.take();
+        sta.sta.connect_timeout = None;
         sta.send_connect_conf_failure(fidl_ieee80211::StatusCode::SpuriousDeauthOrDisassoc);
         if let Err(e) = sta.clear_association().await {
             error!("Failed to clear association: {}", e);
@@ -225,7 +225,7 @@ impl Authenticating {
     }
 
     async fn on_sme_deauthenticate<D: DeviceOps>(&mut self, sta: &mut BoundClient<'_, D>) {
-        sta.sta.connect_timeout.take();
+        sta.sta.connect_timeout = None;
         if let Err(e) = sta.clear_association().await {
             error!("Failed to clear association: {}", e);
         }
@@ -446,7 +446,7 @@ impl Associating {
     }
 
     async fn on_sme_deauthenticate<D: DeviceOps>(&mut self, sta: &mut BoundClient<'_, D>) {
-        sta.sta.connect_timeout.take();
+        sta.sta.connect_timeout = None;
         if let Err(e) = sta.clear_association().await {
             error!("Failed to clear association: {}", e);
         }
@@ -894,7 +894,7 @@ impl Associated {
     }
 
     async fn pre_leaving_associated_state<D: DeviceOps>(&mut self, sta: &mut BoundClient<'_, D>) {
-        self.0.status_check_timeout.next_event.take();
+        self.0.status_check_timeout.next_event = None;
         self.0.controlled_port_open = false;
         if let Err(e) = sta.ctx.device.set_ethernet_down().await {
             error!("Error disabling ethernet device offline: {}", e);
@@ -983,7 +983,7 @@ impl States {
                 let duration =
                     sta.sta.beacon_period() * sta.sta.connect_req.connect_failure_timeout;
                 let timeout = sta.ctx.timer.schedule_after(duration, TimedEvent::Connecting);
-                sta.sta.connect_timeout.replace(timeout);
+                sta.sta.connect_timeout = Some(timeout);
                 match state.start_authenticating(sta).await {
                     Ok(algorithm) => state.transition_to(Authenticating::new(algorithm)).into(),
                     Err(()) => state.transition_to(Joined).into(),
@@ -1200,7 +1200,7 @@ impl States {
     ) -> States {
         match event {
             TimedEvent::Connecting => {
-                sta.sta.connect_timeout.take();
+                sta.sta.connect_timeout = None;
                 sta.send_connect_conf_failure(fidl_ieee80211::StatusCode::RejectedSequenceTimeout);
                 if let Err(e) = sta.clear_association().await {
                     error!("Failed to clear association: {}", e);
@@ -1214,7 +1214,7 @@ impl States {
             }
             TimedEvent::Reassociating => match self {
                 States::Associating(mut state) => {
-                    state.reconnect_timeout.take();
+                    state.reconnect_timeout = None;
                     sta.send_connect_conf_failure(
                         fidl_ieee80211::StatusCode::RejectedSequenceTimeout,
                     );

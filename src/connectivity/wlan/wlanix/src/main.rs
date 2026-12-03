@@ -288,7 +288,7 @@ async fn handle_wifi_sta_iface_request<I: IfaceManager, P: PowerManager>(
                     match iface.start_rssi_monitor(min_rssi_dbm, max_rssi_dbm).await {
                         Ok(()) => Ok(()),
                         Err(status) => {
-                            let _ = state.lock().rssi_monitor_cmd_id.take();
+                            state.lock().rssi_monitor_cmd_id = None;
                             warn!("Failed to start RSSI monitoring: {:?}", status);
                             if prev_cmd_id.is_some()
                                 && let Err(stop_status) = iface.stop_rssi_monitor().await
@@ -1477,7 +1477,7 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
             )
             .await?;
             if let Some(bssid) = payload.bssid {
-                sta_network_state.lock().bssid.replace(Bssid::from(bssid));
+                sta_network_state.lock().bssid = Some(Bssid::from(bssid));
             }
         }
         fidl_wlanix::SupplicantStaNetworkRequest::ClearBssid { .. } => {
@@ -1487,7 +1487,7 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                 &iface_name,
             )
             .await?;
-            sta_network_state.lock().bssid.take();
+            sta_network_state.lock().bssid = None;
         }
         fidl_wlanix::SupplicantStaNetworkRequest::SetSsid { payload, .. } => {
             let _ = get_iface_and_log(
@@ -1497,7 +1497,7 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
             )
             .await?;
             if let Some(ssid) = payload.ssid {
-                sta_network_state.lock().ssid.replace(ssid);
+                sta_network_state.lock().ssid = Some(ssid);
             }
         }
         fidl_wlanix::SupplicantStaNetworkRequest::SetKeyMgmt { payload, .. } => {
@@ -1508,7 +1508,7 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
             )
             .await?;
             if let Some(key_mgmt_mask) = payload.key_mgmt_mask {
-                sta_network_state.lock().key_mgmt.replace(key_mgmt_mask);
+                sta_network_state.lock().key_mgmt = Some(key_mgmt_mask);
             }
         }
         fidl_wlanix::SupplicantStaNetworkRequest::SetPskPassphrase { payload, .. } => {

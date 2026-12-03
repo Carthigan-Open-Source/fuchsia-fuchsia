@@ -721,7 +721,7 @@ impl ClientIface for SmeClientIface {
             None => fidl_sme::ScanRequest::Passive(fidl_sme::PassiveScanRequest { channels }),
         };
         let (abort_sender, mut abort_receiver) = oneshot::channel();
-        self.scan_abort_signal.lock().replace(abort_sender);
+        *self.scan_abort_signal.lock() = Some(abort_sender);
         let mut fut = pin!(
             self.sme_proxy
                 .scan(&scan_request)
@@ -749,7 +749,7 @@ impl ClientIface for SmeClientIface {
                     fasync::BootInstant::now(),
                     wlan_common::scan::read_vmo(scan_result_vmo)?
                 );
-                self.scan_abort_signal.lock().take();
+                *self.scan_abort_signal.lock() = None;
                 Ok(ScanEnd::Complete)
             }
             _ = abort_receiver => {
@@ -918,7 +918,7 @@ impl ClientIface for SmeClientIface {
     }
 
     fn on_disconnect(&self, _info: &fidl_sme::DisconnectSource) {
-        self.connected_network.lock().take();
+        *self.connected_network.lock() = None;
     }
 
     fn on_rssi_threshold_breached(&self, rssi_dbm: i8) {

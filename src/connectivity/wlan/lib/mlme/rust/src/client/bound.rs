@@ -441,13 +441,13 @@ impl<'a, D: DeviceOps> BoundClient<'a, D> {
     pub async fn start_connecting(&mut self) {
         // Safe: |state| is never None and always replaced with Some(..).
         let next_state = self.sta.state.take().unwrap().start_connecting(self).await;
-        self.sta.state.replace(next_state);
+        self.sta.state = Some(next_state);
     }
 
     pub async fn handle_mlme_request(&mut self, msg: wlan_sme::MlmeRequest) {
         // Safe: |state| is never None and always replaced with Some(..).
         let next_state = self.sta.state.take().unwrap().handle_mlme_request(self, msg).await;
-        self.sta.state.replace(next_state);
+        self.sta.state = Some(next_state);
     }
 
     pub fn get_signal_report(&self) -> fidl_stats::SignalReport {
@@ -456,7 +456,7 @@ impl<'a, D: DeviceOps> BoundClient<'a, D> {
     }
 
     pub fn send_connect_conf_failure(&mut self, result_code: fidl_ieee80211::StatusCode) {
-        self.sta.connect_timeout.take();
+        self.sta.connect_timeout = None;
         let bssid = self.sta.connect_req.selected_bss.bssid;
         self.send_connect_conf_failure_with_bssid(bssid, result_code);
     }
@@ -485,7 +485,7 @@ impl<'a, D: DeviceOps> BoundClient<'a, D> {
         association_id: mac::Aid,
         association_ies: B,
     ) {
-        self.sta.connect_timeout.take();
+        self.sta.connect_timeout = None;
         let connect_conf = fidl_mlme::ConnectConfirm {
             peer_sta_address: self.sta.connect_req.selected_bss.bssid.to_array(),
             result_code: fidl_ieee80211::StatusCode::Success,
@@ -597,7 +597,7 @@ impl<'a, D: DeviceOps> BoundClient<'a, D> {
         // Safe: |state| is never None and always replaced with Some(..).
         let state = self.sta.state.take().unwrap();
         let result = state.on_eth_frame(self, frame, async_id);
-        self.sta.state.replace(state);
+        self.sta.state = Some(state);
         result
     }
 

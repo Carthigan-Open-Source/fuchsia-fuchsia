@@ -395,7 +395,7 @@ impl<D: DeviceOps> ClientMlme<D> {
 
         match result {
             Ok((req, client_capabilities)) => {
-                self.sta.replace(Client::new(
+                self.sta = Some(Client::new(
                     req,
                     device::try_query_iface_mac(&mut self.ctx.device).await?,
                     client_capabilities,

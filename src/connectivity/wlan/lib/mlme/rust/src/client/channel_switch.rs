@@ -133,15 +133,15 @@ impl<'a, T: ChannelActions> BoundChannelState<'a, T> {
         bandwidth: fidl_ieee80211::ChannelBandwidth,
         vht_secondary_80_channel: fidl_ieee80211::ChannelNumber,
     ) -> Result<(), zx::Status> {
-        self.channel_state.pending_channel_switch.take();
+        self.channel_state.pending_channel_switch = None;
         let result =
             self.actions.switch_channel(primary, bandwidth, vht_secondary_80_channel).await;
         match result {
             Ok(()) => {
                 log::info!("Switched to new main channel {:?}", primary);
-                self.channel_state.primary.replace(primary);
-                self.channel_state.bandwidth.replace(bandwidth);
-                self.channel_state.vht_secondary_80_channel.replace(vht_secondary_80_channel);
+                self.channel_state.primary = Some(primary);
+                self.channel_state.bandwidth = Some(bandwidth);
+                self.channel_state.vht_secondary_80_channel = Some(vht_secondary_80_channel);
             }
             Err(e) => {
                 log::error!("Failed to switch to new main channel {:?}: {}", primary, e);
@@ -156,10 +156,10 @@ impl<'a, T: ChannelActions> BoundChannelState<'a, T> {
     /// normal idle state. The device will remain on whichever channel was
     /// most recently configured.
     pub fn clear_main_channel(&mut self) {
-        self.channel_state.primary.take();
-        self.channel_state.pending_channel_switch.take();
-        self.channel_state.last_beacon_timestamp.take();
-        self.channel_state.beacon_interval.take();
+        self.channel_state.primary = None;
+        self.channel_state.pending_channel_switch = None;
+        self.channel_state.last_beacon_timestamp = None;
+        self.channel_state.beacon_interval = None;
         self.actions.enable_scanning();
         self.actions.enable_tx();
     }
@@ -169,8 +169,8 @@ impl<'a, T: ChannelActions> BoundChannelState<'a, T> {
         header: &BeaconHdr,
         elements: &[u8],
     ) -> Result<(), anyhow::Error> {
-        self.channel_state.last_beacon_timestamp.replace(fasync::MonotonicInstant::now());
-        self.channel_state.beacon_interval.replace(header.beacon_interval);
+        self.channel_state.last_beacon_timestamp = Some(fasync::MonotonicInstant::now());
+        self.channel_state.beacon_interval = Some(header.beacon_interval);
         self.handle_channel_switch_elements_if_present(elements, false).await
     }
 
@@ -252,7 +252,7 @@ impl<'a, T: ChannelActions> BoundChannelState<'a, T> {
                 .channel_state
                 .channel_switch_time_from_count(channel_switch.channel_switch_count);
             let event_id = self.actions.schedule_channel_switch_timeout(time.into());
-            self.channel_state.pending_channel_switch.replace((channel_switch, event_id));
+            self.channel_state.pending_channel_switch = Some((channel_switch, event_id));
             Ok(())
         }
     }
@@ -390,30 +390,32 @@ impl<B: SplitByteSlice> ChannelSwitchBuilder<B> {
     }
 
     pub fn add_channel_switch_announcement(&mut self, csa: ie::ChannelSwitchAnnouncement) {
-        self.channel_switch.replace(csa);
+        self.channel_switch = Some(csa);
     }
 
     pub fn add_secondary_channel_offset(&mut self, sco: ie::SecChanOffset) {
-        self.secondary_channel_offset.replace(sco);
+        self.secondary_channel_offset = Some(sco);
     }
 
     pub fn add_extended_channel_switch_announcement(
         &mut self,
         ecsa: ie::ExtendedChannelSwitchAnnouncement,
     ) {
-        self.extended_channel_switch.replace(ecsa);
+        self.extended_channel_switch = Some(ecsa);
     }
 
     pub fn add_wide_bandwidth_channel_switch(&mut self, wbcs: ie::WideBandwidthChannelSwitch) {
-        self.wide_bandwidth_channel_switch.replace(wbcs);
+        self.wide_bandwidth_channel_switch = Some(wbcs);
     }
 
     pub fn add_transmit_power_envelope(&mut self, tpe: ie::TransmitPowerEnvelopeView<B>) {
-        self.transmit_power_envelope.replace(tpe);
+        self.transmit_power_envelope = Some(tpe);
     }
 
     pub fn add_channel_switch_wrapper(&mut self, csw: ie::ChannelSwitchWrapperView<B>) {
-        csw.new_country.map(|new_country| self.new_country.replace(new_country));
+        if let Some(new_country) = csw.new_country {
+            self.new_country = Some(new_country);
+        }
         csw.new_transmit_power_envelope.map(|tpe| self.add_transmit_power_envelope(tpe));
         csw.wide_bandwidth_channel_switch.map(|wbcs| self.add_wide_bandwidth_channel_switch(*wbcs));
     }

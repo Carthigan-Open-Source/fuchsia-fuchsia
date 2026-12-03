@@ -106,10 +106,10 @@ pub struct MinstrelTimer {
 
 impl minstrel::TimerManager for MinstrelTimer {
     fn schedule(&mut self, from_now: Duration) {
-        self.current_timer.replace(self.timer.schedule_after(from_now.into(), ()));
+        self.current_timer = Some(self.timer.schedule_after(from_now.into(), ()));
     }
     fn cancel(&mut self) {
-        self.current_timer.take();
+        self.current_timer = None;
     }
 }
 

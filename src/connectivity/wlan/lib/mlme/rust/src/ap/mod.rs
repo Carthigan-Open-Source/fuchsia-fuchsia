@@ -236,7 +236,7 @@ impl<D: DeviceOps> Ap<D> {
             Error::Status(format!("failed to parse bandwidth: {}", e), zx::Status::INVALID_ARGS)
         })?;
         let channel = Channel::new(req.primary.number, bandwidth, req.primary.band);
-        self.bss.replace(
+        self.bss = Some(
             InfraBss::new(
                 &mut self.ctx,
                 Ssid::from_bytes_unchecked(req.ssid),

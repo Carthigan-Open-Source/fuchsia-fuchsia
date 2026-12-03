@@ -594,7 +594,7 @@ impl DeviceOps for Device {
     }
 
     fn set_minstrel(&mut self, minstrel: crate::MinstrelWrapper) {
-        self.minstrel.replace(minstrel);
+        self.minstrel = Some(minstrel);
     }
 
     fn minstrel(&mut self) -> Option<crate::MinstrelWrapper> {
@@ -1142,7 +1142,7 @@ pub mod test_utils {
             }
             let scan_id = state.next_scan_id;
             state.next_scan_id += 1;
-            state.captured_passive_scan_request.replace(request.clone());
+            state.captured_passive_scan_request = Some(request.clone());
             Ok(fidl_softmac::WlanSoftmacBaseStartPassiveScanResponse {
                 scan_id: Some(scan_id),
                 ..Default::default()
@@ -1159,7 +1159,7 @@ pub mod test_utils {
             }
             let scan_id = state.next_scan_id;
             state.next_scan_id += 1;
-            state.captured_active_scan_request.replace(request.clone());
+            state.captured_active_scan_request = Some(request.clone());
             Ok(fidl_softmac::WlanSoftmacBaseStartActiveScanResponse {
                 scan_id: Some(scan_id),
                 ..Default::default()
@@ -1177,7 +1177,7 @@ pub mod test_utils {
             &mut self,
             request: &fidl_driver_common::JoinBssRequest,
         ) -> Result<(), zx::Status> {
-            self.state.lock().join_bss_request.replace(request.clone());
+            self.state.lock().join_bss_request = Some(request.clone());
             Ok(())
         }
 
@@ -1242,7 +1242,7 @@ pub mod test_utils {
             request: &fidl_softmac::WlanSoftmacBaseUpdateWmmParametersRequest,
         ) -> Result<(), zx::Status> {
             let mut state = self.state.lock();
-            state.captured_update_wmm_parameters_request.replace(request.clone());
+            state.captured_update_wmm_parameters_request = Some(request.clone());
             Ok(())
         }
 
@@ -1257,7 +1257,7 @@ pub mod test_utils {
         }
 
         fn set_minstrel(&mut self, minstrel: crate::MinstrelWrapper) {
-            self.state.lock().minstrel.replace(minstrel);
+            self.state.lock().minstrel = Some(minstrel);
         }
 
         fn minstrel(&mut self) -> Option<crate::MinstrelWrapper> {
