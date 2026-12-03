@@ -531,7 +531,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-composite:package",
+            "package_target": "//src/devices/usb/drivers/usb-composite:package",
             "driver_components": ["meta/usb-composite.cm"],
         },
         {

@@ -246,7 +246,6 @@ group("usb_host_drivers") {
     "//bundles/assembly/bazel_inputs/src/devices/block/drivers/usb-mass-storage:package",
     "//bundles/assembly/bazel_inputs/src/devices/serial/drivers/ftdi:package",
     "//bundles/assembly/bazel_inputs/src/devices/serial/drivers/usb-cdc-acm:package",
-    "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-composite:package",
     "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-hub:package",
     "//bundles/assembly/bazel_inputs/src/media/audio/drivers/usb-audio:package",
     "//bundles/assembly/bazel_inputs/src/ui/input/drivers/usb-hid:package",
