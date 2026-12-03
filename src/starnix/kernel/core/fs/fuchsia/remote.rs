@@ -350,7 +350,7 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
         let attrs = get_attributes(&info.attributes);
         let id = attrs.immutable_attributes.id.unwrap_or(fio::INO_UNKNOWN);
         let ops: Box<dyn FsNodeOps> = if is_special_node {
-            Box::new(RemoteSpecialNode { node: BaseNode::new(io, dirty) })
+            Box::new(RemoteSpecialNode::new(io, dirty))
         } else {
             Box::new(RemoteNode::new(io, dirty))
         };
@@ -472,7 +472,7 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
         let is_special_node = is_special(&info);
         self.get_node(io, get_attributes(&info.attributes), |io| {
             if is_special_node {
-                Box::new(RemoteSpecialNode { node: BaseNode::new(io, false) })
+                Box::new(RemoteSpecialNode::new(io, false))
             } else {
                 Box::new(RemoteNode::new(io, false))
             }
@@ -1775,6 +1775,16 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
 
 struct RemoteSpecialNode<I> {
     node: BaseNode<I>,
+}
+
+impl<I: SyncIo> RemoteSpecialNode<I> {
+    fn new(mut io: I, dirty: bool) -> Self {
+        // Special nodes (devices, FIFOs, sockets) are opened as `PROTOCOL_FILE` for metadata and
+        // xattr operations only and never perform remote file I/O, so release any `zx::Stream`
+        // returned in `FileInfo.stream`.
+        io.discard_stream();
+        Self { node: BaseNode::new(io, dirty) }
+    }
 }
 
 impl<I: SyncIo> FsNodeOps for RemoteSpecialNode<I> {
@@ -4553,6 +4563,7 @@ mod test {
         get_attrs_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
         write_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
         sync_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+        file_stream: Option<zx::Stream>,
     }
 
     impl MockRemoteFs {
@@ -4561,6 +4572,7 @@ mod test {
             stream: fio::FileRequestStream,
             control_handle: fio::FileControlHandle,
             attributes_query: fio::NodeAttributesQuery,
+            mode: Option<u32>,
         ) {
             let size = self.file_size.load(Ordering::SeqCst) as u64;
             let selinux_context =
@@ -4573,9 +4585,16 @@ mod test {
                 } else {
                     None
                 };
+            let mode =
+                attributes_query.contains(fio::NodeAttributesQuery::MODE).then_some(mode).flatten();
+            let file_stream = self.file_stream.as_ref().map(|stream| {
+                stream.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle failed")
+            });
             let info = fio::FileInfo {
+                stream: file_stream,
                 attributes: Some(fio::NodeAttributes2 {
                     mutable_attributes: fio::MutableNodeAttributes {
+                        mode,
                         selinux_context,
                         ..Default::default()
                     },
@@ -4812,8 +4831,8 @@ mod test {
                                 self.create_selinux_contexts
                                     .lock()
                                     .push((path.clone(), selinux_ctx));
-                                let self_clone = Arc::clone(&self);
                                 if flags.contains(fio::Flags::PROTOCOL_DIRECTORY) {
+                                    let self_clone = Arc::clone(&self);
                                     sub_tasks.push(fasync::Task::spawn(async move {
                                         let (stream, control_handle) =
                                             ServerEnd::<fio::DirectoryMarker>::new(object)
@@ -4827,25 +4846,20 @@ mod test {
                                             .await;
                                     }));
                                 } else {
-                                    sub_tasks.push(fasync::Task::spawn(async move {
-                                        let (stream, control_handle) =
-                                            ServerEnd::<fio::FileMarker>::new(object)
-                                                .into_stream_and_control_handle();
-                                        self_clone
-                                            .handle_file_requests(stream, control_handle, query)
-                                            .await;
-                                    }));
+                                    let create_mode = options
+                                        .create_attributes
+                                        .as_ref()
+                                        .and_then(|attrs| attrs.mode);
+                                    sub_tasks.push(self.spawn_file_handler(
+                                        object,
+                                        query,
+                                        create_mode,
+                                    ));
                                 }
-                            } else if path == "file" {
-                                let self_clone = Arc::clone(&self);
-                                sub_tasks.push(fasync::Task::spawn(async move {
-                                    let (stream, control_handle) =
-                                        ServerEnd::<fio::FileMarker>::new(object)
-                                            .into_stream_and_control_handle();
-                                    self_clone
-                                        .handle_file_requests(stream, control_handle, query)
-                                        .await;
-                                }));
+                            } else if path == "file" || path == "fifo" {
+                                let mode = (path == "fifo")
+                                    .then_some((FileMode::IFIFO | FileMode::ALLOW_ALL).bits());
+                                sub_tasks.push(self.spawn_file_handler(object, query, mode));
                             } else if path == "symlink" {
                                 sub_tasks.push(fasync::Task::spawn(async move {
                                     let (mut stream, control_handle) =
@@ -4974,6 +4988,48 @@ mod test {
             for sub_task in sub_tasks {
                 let _ = sub_task.await;
             }
+        }
+
+        fn spawn_file_handler(
+            self: &Arc<Self>,
+            object: zx::Channel,
+            query: fio::NodeAttributesQuery,
+            mode: Option<u32>,
+        ) -> fasync::Task<()> {
+            let self_clone = Arc::clone(self);
+            fasync::Task::spawn(async move {
+                let (stream, control_handle) =
+                    ServerEnd::<fio::FileMarker>::new(object).into_stream_and_control_handle();
+                self_clone.handle_file_requests(stream, control_handle, query, mode).await;
+            })
+        }
+
+        async fn run_test<F>(self, test: F)
+        where
+            F: AsyncFnOnce(&mut CurrentTask, Arc<Self>, crate::vfs::NamespaceNode)
+                + Send
+                + Sync
+                + 'static,
+        {
+            let (client, stream) = create_request_stream::<fio::DirectoryMarker>();
+            let state = Arc::new(self);
+            let server_task = fasync::Task::spawn(Arc::clone(&state).run(stream));
+
+            spawn_kernel_and_run(async move |current_task| {
+                let fs = RemoteFs::new_fs(
+                    &current_task.kernel(),
+                    client.into_channel(),
+                    FileSystemOptions { source: FlyByteStr::new(b"."), ..Default::default() },
+                    fio::PERM_READABLE | fio::PERM_WRITABLE,
+                )
+                .expect("failed to mount test remote FS");
+                let ns = Namespace::new(fs);
+                let root = ns.root();
+                test(current_task, state, root).await;
+            })
+            .await;
+
+            server_task.await;
         }
     }
 
@@ -6575,5 +6631,52 @@ mod test {
         .await;
 
         server_task.await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_special_node_discards_stream() {
+        let vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create failed");
+        let server_stream = zx::Stream::create(
+            zx::StreamOptions::MODE_READ | zx::StreamOptions::MODE_WRITE,
+            &vmo,
+            0,
+        )
+        .expect("Stream::create failed");
+        MockRemoteFs { file_stream: Some(server_stream), ..MockRemoteFs::default() }
+            .run_test(async |current_task, state, root| {
+                let server_stream = state.file_stream.as_ref().unwrap();
+                assert_eq!(server_stream.count_info().unwrap().handle_count, 1);
+
+                // Creating a special node via mknod (Factory::create_file with assume_special)
+                // must discard the duplicated stream handle.
+                let created_fifo = root
+                    .create_node(
+                        current_task,
+                        "created_fifo".into(),
+                        mode!(IFIFO, 0o666),
+                        DeviceId::NONE,
+                    )
+                    .expect("create_node failed");
+                assert!(created_fifo.entry.node.is_fifo());
+                assert_eq!(server_stream.count_info().unwrap().handle_count, 1);
+
+                // Looking up an existing special node (LookupFactory::create_file) must also
+                // discard the duplicated stream handle.
+                let mut context = LookupContext::default();
+                let looked_up_fifo = root
+                    .lookup_child(current_task, &mut context, "fifo".into())
+                    .expect("lookup fifo failed");
+                assert!(looked_up_fifo.entry.node.is_fifo());
+                assert_eq!(server_stream.count_info().unwrap().handle_count, 1);
+
+                // Contrast with a regular file, which retains its duplicated stream handle.
+                let mut context = LookupContext::default();
+                let regular_file = root
+                    .lookup_child(current_task, &mut context, "file".into())
+                    .expect("lookup file failed");
+                assert!(regular_file.entry.node.is_reg());
+                assert_eq!(server_stream.count_info().unwrap().handle_count, 2);
+            })
+            .await;
     }
 }

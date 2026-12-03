@@ -197,6 +197,15 @@ pub trait SyncIo: Send + Sync + Sized + 'static {
     /// Returns true if vectored operations are supported.
     fn supports_vectored(&self) -> bool;
 
+    /// Hint to release any `zx::Stream` handle held for fast file data I/O.
+    ///
+    /// Intended for nodes opened with the file protocol that never perform file data I/O (such as
+    /// POSIX special nodes). Implementations with a non-stream fallback (such as [`RemoteIo`]) may
+    /// override this to close the stream handle, after which [`Self::supports_vectored`] returns
+    /// `false` and any subsequent file data I/O uses the non-stream path. Implementations without
+    /// a separate stream handle or non-stream fallback may keep the default no-op.
+    fn discard_stream(&mut self) {}
+
     /// Reads into `iovecs` using a vectored read. This is only supported with a valid stream. See
     /// `supports_vectored` above.
     ///
@@ -471,6 +480,10 @@ impl SyncIo for RemoteIo {
     fn supports_vectored(&self) -> bool {
         // We only support readv and writev if we have a stream.
         !self.stream.is_invalid()
+    }
+
+    fn discard_stream(&mut self) {
+        self.stream = zx::NullableHandle::invalid().into();
     }
 
     /// Reads into `iovecs` using a vectored read.  This is only supported with a valid stream.  See
@@ -1501,5 +1514,44 @@ mod tests {
 
         let size = vmo.get_stream_size().unwrap();
         assert_eq!(size, 15);
+    }
+
+    #[fuchsia::test]
+    async fn test_discard_stream() {
+        let vmo = zx::Vmo::create(zx::system_get_page_size() as u64).unwrap();
+        let server_stream = zx::Stream::create(zx::StreamOptions::MODE_READ, &vmo, 0).unwrap();
+        let client_stream = server_stream.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+
+        assert_eq!(server_stream.count_info().unwrap().handle_count, 2);
+
+        let (client, mut request_stream) =
+            fidl::endpoints::create_request_stream::<fio::FileMarker>();
+        let server_task = fasync::Task::spawn(async move {
+            while let Some(Ok(request)) = request_stream.next().await {
+                match request {
+                    fio::FileRequest::ReadAt { responder, .. } => {
+                        responder.send(Ok(b"fidl")).unwrap();
+                    }
+                    _ => panic!("Unexpected request: {:?}", request),
+                }
+            }
+        });
+
+        let mut io = RemoteIo::with_stream(client.into_channel().into(), client_stream);
+        assert!(io.supports_vectored());
+
+        io.discard_stream();
+        assert!(!io.supports_vectored());
+        assert_eq!(server_stream.count_info().unwrap().handle_count, 1);
+
+        // Discarding again is idempotent, and FIDL operations on the proxy continue to work.
+        io.discard_stream();
+        fasync::unblock(move || {
+            let (data, eof) = io.read_partial(0, 16).expect("FIDL fallback read failed");
+            assert_eq!(data, b"fidl");
+            assert!(eof);
+        })
+        .await;
+        server_task.await;
     }
 }
