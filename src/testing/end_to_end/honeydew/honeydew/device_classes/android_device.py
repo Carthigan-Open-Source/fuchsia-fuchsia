@@ -472,6 +472,20 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         self.register_for_on_device_close(adb_obj.close)
         return adb_obj
 
+    def _trace_session_checker(
+        self,
+    ) -> android_session_affordance.AndroidSession | None:
+        """Returns the Android session, or None without ADB."""
+        try:
+            return self.android_session
+        except (errors.NotSupportedError, errors.NotEnabledError) as err:
+            _LOGGER.debug(
+                "Not checking the Android session of %s while tracing: %s",
+                self.device_name,
+                err,
+            )
+            return None
+
     def _check_connections(self, timeout: int) -> None:
         """Checks health of all device transports including ADB."""
         super()._check_connections(timeout=timeout)

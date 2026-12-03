@@ -43,6 +43,7 @@ from honeydew.affordances.power.system_power_state_controller import (
 from honeydew.affordances.rtc import rtc
 from honeydew.affordances.session import session
 from honeydew.affordances.starnix import starnix
+from honeydew.affordances.trace_session import trace_session
 from honeydew.affordances.tracing import tracing as tracing_affordance
 from honeydew.affordances.tracing import types as tracing_types
 from honeydew.affordances.ui.screenshot import screenshot
@@ -703,6 +704,14 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.fd_fc_obj.tracing,
             tracing_affordance.Tracing,
         )
+
+    def test_trace_session_manager(self) -> None:
+        """Tests the trace session manager affordance, without a session
+        checker."""
+        manager = self.fd_fc_obj.trace_session_manager
+        self.assertIsInstance(manager, trace_session.TraceSessionManager)
+        self.assertIs(self.fd_fc_obj.trace_session_manager, manager)
+        self.assertIsNone(self.fd_fc_obj._trace_session_checker())
 
     @parameterized.expand(
         [

@@ -2298,6 +2298,33 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.device.android_package, package)
         self.assertIs(package._adb, self.mock_adb)
 
+    def test_trace_session_checker(self) -> None:
+        """Verifies the trace session manager checks the Android session, or
+        nothing without ADB."""
+        with mock.patch.object(
+            android_device.AndroidDevice,
+            "tracing",
+            new_callable=mock.PropertyMock,
+        ):
+            manager = self.device.trace_session_manager
+        session_checker = manager._session_checker
+        assert session_checker is not None
+        self.assertIs(session_checker(), self.device.android_session)
+        for exc in (
+            errors.NotEnabledError("ADB disabled"),
+            errors.NotSupportedError("ADB not supported"),
+        ):
+            with (
+                self.subTest(exc=type(exc).__name__),
+                mock.patch.object(
+                    android_device.AndroidDevice,
+                    "android_session",
+                    new_callable=mock.PropertyMock,
+                    side_effect=exc,
+                ),
+            ):
+                self.assertIsNone(session_checker())
+
     def test_android_idle_affordance_and_config(self) -> None:
         """Verifies android_idle returns a cached AndroidIdle, registers close callback, and respects config."""
         with mock.patch.object(

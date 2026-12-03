@@ -61,6 +61,7 @@ from honeydew.affordances.rtc import rtc as rtc_affordance
 from honeydew.affordances.session import session as session_affordance
 from honeydew.affordances.starnix import errors as starnix_errors
 from honeydew.affordances.starnix import starnix as starnix_affordance
+from honeydew.affordances.trace_session import trace_session
 from honeydew.affordances.tracing import tracing as tracing_affordance
 from honeydew.affordances.tracing import types as tracing_types
 from honeydew.affordances.ui.screenshot import (
@@ -589,6 +590,25 @@ class FuchsiaDevice(
             ffx_inst=self.ffx,
             reboot_affordance=self,
         )
+
+    @properties.Affordance
+    def trace_session_manager(self) -> trace_session.TraceSessionManager:
+        """Returns a trace session manager affordance object.
+
+        Returns:
+            trace_session.TraceSessionManager object
+        """
+        return trace_session.TraceSessionManager(
+            tracing=self.tracing,
+            session_checker=self._trace_session_checker,
+        )
+
+    def _trace_session_checker(self) -> trace_session.Session.Checker | None:
+        """Returns the session that must not restart while tracing, if any.
+
+        Overridden by device classes that run a guest OS, e.g. AndroidDevice.
+        """
+        return None
 
     @properties.Affordance
     def user_input(self) -> user_input_affordance.UserInput:
