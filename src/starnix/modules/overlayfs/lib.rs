@@ -941,6 +941,23 @@ impl FsNodeOps for OverlayNodeOps {
         })
     }
 
+    fn check_truncate_access(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+    ) -> Result<(), Errno> {
+        self.node.as_mounter(current_task, || {
+            if let Some(upper) = self.node.upper.get() {
+                upper.entry().node.check_truncate_access(current_task)
+            } else {
+                // Verify mounter write access against the overlay node without triggering copy-up
+                // on denial; if allowed, `append_lock_write()` copies the file up before
+                // truncation.
+                security::check_fs_node_setattr_access(current_task, node, FsNodeAttrFlags::SIZE)
+            }
+        })
+    }
+
     fn truncate(
         &self,
         guard: &AppendLockWriteGuard<'_>,

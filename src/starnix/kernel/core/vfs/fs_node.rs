@@ -249,7 +249,7 @@ pub struct FscryptNodePolicy {
 
 bitflags! {
     /// Flags indicating which [`FsNodeInfo`] attributes are being updated in
-    /// [`FsNode::update_attributes`].
+    /// [`FsNode::update_attributes`] or checked by [`security::check_fs_node_setattr_access`].
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct FsNodeAttrFlags: u16 {
         const MODE = 1 << 0;
@@ -262,6 +262,8 @@ bitflags! {
         const ENCRYPTION_POLICY = 1 << 7;
         /// Bypasses `setattr` access checks.
         const FORCE = 1 << 8;
+        /// File size change (used for access checks on truncation).
+        const SIZE = 1 << 9;
     }
 }
 
@@ -813,6 +815,20 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
         current_task: &CurrentTask,
     ) -> Result<AppendLockWriteGuard<'a>, Errno> {
         return node.append_lock.write(current_task);
+    }
+
+    /// Performs filesystem-specific access checks before `current_task` changes the size of `node`
+    /// via truncation.
+    ///
+    /// Called by [`FsNode::check_truncate_access`] after the LSM check on `node` itself. Layered
+    /// filesystems (such as OverlayFS) override this to also verify access on the underlying node
+    /// before privilege bits are cleared or truncation mutates file contents.
+    fn check_truncate_access(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+    ) -> Result<(), Errno> {
+        Ok(())
     }
 
     /// Change the length of the file.
@@ -1995,6 +2011,12 @@ impl FsNode {
         self.truncate_common(current_task, Some(file), length)
     }
 
+    /// Checks whether `current_task` is allowed to change the size of this node via truncation.
+    pub fn check_truncate_access(&self, current_task: &CurrentTask) -> Result<(), Errno> {
+        security::check_fs_node_setattr_access(current_task, self, FsNodeAttrFlags::SIZE)?;
+        self.ops().check_truncate_access(self, current_task)
+    }
+
     // Called by `truncate` and `ftruncate` above.
     fn truncate_common(
         &self,
@@ -2002,10 +2024,11 @@ impl FsNode {
         file: Option<&FileObject>,
         length: u64,
     ) -> Result<(), Errno> {
-        let guard = self.ops().append_lock_write(self, current_task)?;
         if length > MAX_LFS_FILESIZE as u64 {
             return error!(EINVAL);
         }
+        self.check_truncate_access(current_task)?;
+        let guard = self.ops().append_lock_write(self, current_task)?;
         self.check_size_limit(current_task, length)?;
         self.clear_privilege_bits(current_task)?;
 

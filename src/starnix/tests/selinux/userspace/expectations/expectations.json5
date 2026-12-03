@@ -12,19 +12,10 @@
         {
             type: "expect_failure",
             matchers: [
-                // TODO: https://fxbug.dev/591938226 - Enforce SELinux write permission on
-                // `ftruncate()`.
-                "AppendTest.FtruncateDeniedWithoutWrite",
-
                 // TODO: https://fxbug.dev/398662840 - Support SELinux context= and rootcontext=
                 // mount options on cgroupfs v2.
                 "CgroupFs/CgroupFsTest.SecondMountWithDifferentOptionsChangesLabels/Context",
                 "CgroupFs/CgroupFsTest.SecondMountWithDifferentOptionsChangesLabels/RootContext",
-
-                // TODO: https://fxbug.dev/591938226 - Enforce SELinux write permission on
-                // `ftruncate()`.
-                "FsTest.FtruncateDenied",
-                "FsTest.FtruncateDeniedAfterRelabel",
 
                 // TODO: https://fxbug.dev/532921178 - io_uring memory accounting is not implemented
                 // in Starnix.
@@ -46,10 +37,6 @@
                 // in `open(O_TRUNC)` and path-based `truncate()`.
                 "OpenPermsTest.OpenTruncDenied",
                 "OpenPermsTest.TruncateDenied",
-
-                // TODO: https://fxbug.dev/591938226 - Enforce SELinux write permission on
-                // `ftruncate()` for the OverlayFS mounter on the upper node.
-                "OverlayFsTest.FtruncateDeniedIfMounterLacksWrite",
 
                 // TODO: https://fxbug.dev/501038871 - Make (SE)Starnix match the (SE)Linux behavior
                 // regarding perf_event_open with invalid tracepoint ID.
