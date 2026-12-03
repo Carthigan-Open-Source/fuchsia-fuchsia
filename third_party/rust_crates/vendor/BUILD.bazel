@@ -3712,14 +3712,14 @@ alias(
 )
 
 alias(
-    name = "zip-9.7.0",
-    actual = "//third_party/rust_crates/vendor/zip-9.7.0:zip",
+    name = "zip-9.7.3",
+    actual = "//third_party/rust_crates/vendor/zip-9.7.3:zip",
     tags = ["manual"],
 )
 
 alias(
     name = "zip",
-    actual = "//third_party/rust_crates/vendor/zip-9.7.0:zip",
+    actual = "//third_party/rust_crates/vendor/zip-9.7.3:zip",
     tags = ["manual"],
 )
 

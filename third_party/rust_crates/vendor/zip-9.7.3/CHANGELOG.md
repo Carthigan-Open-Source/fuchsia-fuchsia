@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [9.7.3](https://github.com/zip-rs/zip2/compare/v9.7.2...v9.7.3) - 2026-11-19
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- *(extract)* normalize stat.st_mode to libc::mode_t for 32-bit Android ([#1328](https://github.com/zip-rs/zip2/pull/1328))
+
+## [9.7.2](https://github.com/zip-rs/zip2/compare/v9.7.1...v9.7.2) - 2026-11-19
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- *(write)* write ExtendedTimestamp access and creation times only to local headers ([#1324](https://github.com/zip-rs/zip2/pull/1324))
+- *(extract)* resolve typos check and Linux unreachable-code clippy warnings ([#1325](https://github.com/zip-rs/zip2/pull/1325))
+
+## [9.7.1](https://github.com/zip-rs/zip2/compare/v9.7.0...v9.7.1) - 2026-11-19
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- *(write)* preserve extended modification timestamps in raw copies ([#1291](https://github.com/zip-rs/zip2/pull/1291))
+
+### Fix
+
+- central_directory_start() was incorrect after finish_into_readable() if central directory had been relocated ([#1320](https://github.com/zip-rs/zip2/pull/1320))
+
 ## [9.7.0](https://github.com/zip-rs/zip2/compare/v9.6.1...v9.7.0) - 2026-11-17
 
 ### <!-- 0 -->🚀 Features
