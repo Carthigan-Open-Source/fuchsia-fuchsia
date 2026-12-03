@@ -33,10 +33,11 @@ std::set<std::string> kUtcBootDifferenceAllowlist = {
     kAttachmentLogSystem,
 };
 
+// Previous boot logs add their own UTC-boot difference to their attachment metadata, since with
+// more than one retained boot, it differs for each boot.
 std::set<std::string> kPreviousBootUtcBootDifferenceAllowlist = {
     kAttachmentInspectPreviousBoot,
     kAttachmentLogKernelPrevious,
-    kAttachmentLogSystemPrevious,
 };
 
 std::string ToString(const enum feedback::AttachmentState state) {
@@ -154,6 +155,9 @@ void AddAttachments(const feedback::AttachmentKeys& attachment_allowlist,
                    Value().SetInt64(v.CollectionDuration().get()), allocator);
     if (v.Metadata().source.has_value()) {
       file.AddMember(kAttachmentMetadataSourceKey, MakeValue(*v.Metadata().source), allocator);
+    }
+    if (v.Metadata().utc_boot_difference.has_value()) {
+      AddUtcBootDifference(v.Metadata().utc_boot_difference, &file, allocator);
     }
 
     (*metadata_json)["files"].AddMember(MakeValue(name), file, allocator);

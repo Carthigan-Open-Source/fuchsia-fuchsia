@@ -17,7 +17,6 @@
 #include <gtest/gtest.h>
 
 #include "src/developer/forensics/feedback/attachments/types.h"
-#include "src/developer/forensics/feedback/constants.h"
 #include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/feedback_data/metadata_schema.h"
 #include "src/developer/forensics/testing/stubs/utc_clock_ready_watcher.h"
@@ -553,7 +552,7 @@ TEST_F(MetadataTest, Check_UtcBootDifference) {
 
   const feedback::AttachmentKeys attachment_allowlist = {
       kAttachmentInspect,           kAttachmentInspectPreviousBoot, kAttachmentLogKernel,
-      kAttachmentLogKernelPrevious, kAttachmentLogSystem,           feedback::kPreviousLogsFilePath,
+      kAttachmentLogKernelPrevious, kAttachmentLogSystem,
   };
 
   const feedback::Annotations annotations = {
@@ -568,8 +567,6 @@ TEST_F(MetadataTest, Check_UtcBootDifference) {
   attachments.insert(
       {kAttachmentLogKernelPrevious, feedback::AttachmentValue("", zx::duration(0))});
   attachments.insert({kAttachmentLogSystem, feedback::AttachmentValue("", zx::duration(0))});
-  attachments.insert(
-      {kAttachmentLogSystemPrevious, feedback::AttachmentValue("", zx::duration(0))});
 
   SetUpMetadata(annotation_allowlist, attachment_allowlist);
   RunLoopUntilIdle();
@@ -595,8 +592,6 @@ TEST_F(MetadataTest, Check_UtcBootDifference) {
   UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentLogKernelPrevious,
                          kPreviousBootUtcBootDifference);
   UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentLogSystem, utc_boot_difference);
-  UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentLogSystemPrevious,
-                         kPreviousBootUtcBootDifference);
 
   ASSERT_TRUE(metadata_json["files"].HasMember(kAttachmentAnnotations));
   ASSERT_FALSE(
@@ -641,7 +636,7 @@ TEST_F(MetadataTest, Check_NoUtcBootDifferenceMissingFile) {
       kAttachmentInspect,
       kAttachmentLogKernel,
       kAttachmentLogSystem,
-      feedback::kPreviousLogsFilePath,
+      kAttachmentLogKernelPrevious,
   };
 
   const feedback::Annotations annotations = {
@@ -653,7 +648,7 @@ TEST_F(MetadataTest, Check_NoUtcBootDifferenceMissingFile) {
   attachments.insert({kAttachmentLogKernel, feedback::AttachmentValue("", zx::duration(0))});
   attachments.insert({kAttachmentLogSystem, feedback::AttachmentValue("", zx::duration(0))});
   attachments.insert(
-      {kAttachmentLogSystemPrevious, feedback::AttachmentValue(Error::kCustom, zx::duration(0))});
+      {kAttachmentLogKernelPrevious, feedback::AttachmentValue(Error::kCustom, zx::duration(0))});
 
   SetUpMetadata(annotation_allowlist, attachment_allowlist);
   RunLoopUntilIdle();
@@ -676,13 +671,100 @@ TEST_F(MetadataTest, Check_NoUtcBootDifferenceMissingFile) {
   UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentLogKernel, utc_boot_difference);
   UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentLogSystem, utc_boot_difference);
 
-  ASSERT_TRUE(metadata_json["files"].HasMember(kAttachmentLogSystemPrevious));
-  ASSERT_FALSE(
-      metadata_json["files"][kAttachmentLogSystemPrevious].HasMember("utc_monotonic_difference"));
+  ASSERT_TRUE(metadata_json["files"].HasMember(kAttachmentLogKernelPrevious));
+  ASSERT_FALSE(metadata_json["files"][kAttachmentLogKernelPrevious].HasMember(
+      "utc_monotonic_difference_nanos"));
 
   ASSERT_TRUE(metadata_json["files"].HasMember(kAttachmentAnnotations));
   ASSERT_FALSE(
-      metadata_json["files"][kAttachmentAnnotations].HasMember("utc_monotonic_difference"));
+      metadata_json["files"][kAttachmentAnnotations].HasMember("utc_monotonic_difference_nanos"));
+}
+
+TEST_F(MetadataTest, FormatsPerAttachmentUtcBootDifference) {
+  const std::string boot_1_key = kAttachmentLogSystemPrevious;
+  const std::string boot_2_key = "log.system.previous_boot_2.txt";
+  const feedback::AttachmentKeys attachment_allowlist = {
+      boot_1_key,
+      boot_2_key,
+  };
+
+  constexpr zx::duration kBoot1UtcDiff = zx::sec(200);
+  constexpr zx::duration kBoot2UtcDiff = zx::sec(300);
+
+  feedback::Attachments attachments;
+  attachments.insert(
+      {boot_1_key, feedback::AttachmentValue("boot 1 logs", zx::msec(15),
+                                             feedback::AttachmentMetadata{
+                                                 .utc_boot_difference = kBoot1UtcDiff,
+                                             })});
+  attachments.insert(
+      {boot_2_key, feedback::AttachmentValue("boot 2 logs", zx::msec(25),
+                                             feedback::AttachmentMetadata{
+                                                 .utc_boot_difference = kBoot2UtcDiff,
+                                             })});
+
+  SetUpMetadata(/*annotation_allowlist=*/{}, attachment_allowlist);
+
+  const rapidjson::Document metadata_json = MakeJsonReport(/*annotations=*/{}, attachments);
+
+  HAS_COMPLETE_ATTACHMENT(metadata_json, boot_1_key.c_str());
+  COLLECTION_DURATION_IS(metadata_json, boot_1_key.c_str(), zx::msec(15));
+  UTC_BOOT_DIFFERENCE_IS(metadata_json, boot_1_key.c_str(), kBoot1UtcDiff);
+
+  HAS_COMPLETE_ATTACHMENT(metadata_json, boot_2_key.c_str());
+  COLLECTION_DURATION_IS(metadata_json, boot_2_key.c_str(), zx::msec(25));
+  UTC_BOOT_DIFFERENCE_IS(metadata_json, boot_2_key.c_str(), kBoot2UtcDiff);
+}
+
+TEST_F(MetadataTest, PreviousBootLogDoesNotUseStaticPreviousBootUtcBootDifference) {
+  const feedback::AttachmentKeys attachment_allowlist = {
+      kAttachmentInspectPreviousBoot,
+      kAttachmentLogKernelPrevious,
+      kAttachmentLogSystemPrevious,
+  };
+
+  feedback::Attachments attachments;
+  attachments.insert(
+      {kAttachmentInspectPreviousBoot, feedback::AttachmentValue("inspect", zx::duration(0))});
+  attachments.insert(
+      {kAttachmentLogKernelPrevious, feedback::AttachmentValue("klog", zx::duration(0))});
+  attachments.insert(
+      {kAttachmentLogSystemPrevious, feedback::AttachmentValue("syslog", zx::duration(0))});
+
+  SetUpMetadata(/*annotation_allowlist=*/{}, attachment_allowlist);
+  RunLoopUntilIdle();
+
+  const rapidjson::Document metadata_json = MakeJsonReport(/*annotations=*/{}, attachments);
+
+  UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentInspectPreviousBoot,
+                         kPreviousBootUtcBootDifference);
+  UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentLogKernelPrevious,
+                         kPreviousBootUtcBootDifference);
+
+  ASSERT_TRUE(metadata_json["files"].HasMember(kAttachmentLogSystemPrevious));
+  EXPECT_FALSE(metadata_json["files"][kAttachmentLogSystemPrevious].HasMember(
+      "utc_monotonic_difference_nanos"));
+}
+
+TEST_F(MetadataTest, OmitsPerAttachmentUtcBootDifferenceWhenMissing) {
+  const feedback::AttachmentKeys attachment_allowlist = {
+      kAttachmentLogSystemPrevious,
+  };
+
+  feedback::Attachments attachments;
+  attachments.insert({kAttachmentLogSystemPrevious,
+                      feedback::AttachmentValue(Error::kMissingValue, zx::msec(5),
+                                                feedback::AttachmentMetadata{
+                                                    .utc_boot_difference = zx::sec(200),
+                                                })});
+
+  SetUpMetadata(/*annotation_allowlist=*/{}, attachment_allowlist);
+
+  const rapidjson::Document metadata_json = MakeJsonReport(/*annotations=*/{}, attachments);
+
+  HAS_MISSING_ATTACHMENT(metadata_json, kAttachmentLogSystemPrevious, "no data returned");
+  EXPECT_FALSE(metadata_json["files"][kAttachmentLogSystemPrevious].HasMember(
+      "utc_monotonic_difference_nanos"));
 }
 
 struct TestParam {

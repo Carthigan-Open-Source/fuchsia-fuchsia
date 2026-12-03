@@ -7,14 +7,18 @@
 #include <lib/fpromise/promise.h>
 
 #include <string>
+#include <utility>
 
 #include "src/lib/files/file.h"
 
 namespace forensics::feedback {
 
 FileBackedProvider::FileBackedProvider(AttachmentKey key, std::string path,
-                                       bool warn_if_unavailable)
-    : key_(std::move(key)), path_(std::move(path)), warn_if_unavailable_(warn_if_unavailable) {}
+                                       bool warn_if_unavailable, AttachmentMetadata metadata)
+    : key_(std::move(key)),
+      path_(std::move(path)),
+      warn_if_unavailable_(warn_if_unavailable),
+      metadata_(std::move(metadata)) {}
 
 AttachmentKeys FileBackedProvider::GetKeys() const { return {key_}; }
 
@@ -26,8 +30,8 @@ AttachmentKeys FileBackedProvider::GetKeys() const { return {key_}; }
       FX_LOGS_FIRST_N(WARNING, 1) << "File content was empty: " << path_;
     }
 
-    data =
-        content.empty() ? AttachmentData(Error::kMissingValue) : AttachmentData(std::move(content));
+    data = content.empty() ? AttachmentData(Error::kMissingValue)
+                           : AttachmentData(std::move(content), metadata_);
   } else {
     if (warn_if_unavailable_) {
       FX_LOGS_FIRST_N(WARNING, 1) << "Failed to read: " << path_;

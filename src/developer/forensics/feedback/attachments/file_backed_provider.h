@@ -18,7 +18,8 @@ namespace forensics::feedback {
 // Returns a file's content as an attachment or an error indicating why the content is missing.
 class FileBackedProvider : public AttachmentProvider {
  public:
-  FileBackedProvider(AttachmentKey key, std::string path, bool warn_if_unavailable = true);
+  FileBackedProvider(AttachmentKey key, std::string path, bool warn_if_unavailable = true,
+                     AttachmentMetadata metadata = {});
 
   AttachmentKeys GetKeys() const override;
 
@@ -32,6 +33,7 @@ class FileBackedProvider : public AttachmentProvider {
   AttachmentKey key_;
   std::string path_;
   bool warn_if_unavailable_;
+  AttachmentMetadata metadata_;
 };
 
 }  // namespace forensics::feedback

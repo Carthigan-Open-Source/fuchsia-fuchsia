@@ -24,10 +24,13 @@ namespace forensics::feedback {
 // of uptime. Deletion is attempted in 3 different ways: proactively at construction, "proactively"
 // via a delayed task (which does not advance during suspend), and lazily at snapshot generation if
 // |max_previous_boot_age_uptime| has passed.
+//
+// If |utc_boot_difference| is set, it is carried in the attachment's metadata.
 class SinglePreviousBootLogs : public FileBackedProvider {
  public:
   SinglePreviousBootLogs(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
-                         zx::duration max_previous_boot_age_uptime, std::string path);
+                         zx::duration max_previous_boot_age_uptime, std::string path,
+                         std::optional<zx::duration> utc_boot_difference);
 
   // Returns a promise, that is immediately available, to the previous boot log.
   ::fpromise::promise<AttachmentDataMap> Get(uint64_t ticket) override;

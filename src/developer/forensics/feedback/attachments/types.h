@@ -24,6 +24,7 @@ using AttachmentKeys = std::set<AttachmentKey>;
 
 struct AttachmentMetadata {
   std::optional<std::string> source;
+  std::optional<zx::duration> utc_boot_difference;
 
   bool operator==(const AttachmentMetadata&) const = default;
 };

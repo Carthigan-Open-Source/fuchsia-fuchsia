@@ -68,7 +68,8 @@ class SinglePreviousBootLogsTest : public UnitTestFixture {
 };
 
 TEST_F(SinglePreviousBootLogsTest, CheckKeys) {
-  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(24), "/unused/path");
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(24), "/unused/path",
+                                            /*utc_boot_difference=*/std::nullopt);
   EXPECT_EQ(previous_boot_logs.GetKeys(),
             AttachmentKeys{feedback_data::kAttachmentLogSystemPrevious});
 }
@@ -77,16 +78,20 @@ TEST_F(SinglePreviousBootLogsTest, CollectsPreviousBootLog) {
   const std::string path = LogPath();
   ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
 
-  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(24), path);
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(24), path,
+                                            /*utc_boot_difference=*/std::nullopt);
 
-  EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(kPreviousBootLog)));
+  const std::optional<AttachmentData> data = Collect(previous_boot_logs);
+  ASSERT_THAT(data, Optional(AttachmentDataIs(kPreviousBootLog)));
+  EXPECT_EQ(data->Metadata(), AttachmentMetadata{});
 }
 
 TEST_F(SinglePreviousBootLogsTest, DeletesPreviousBootLogAfterMaxAge) {
   const std::string path = LogPath();
   ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
 
-  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(2), path);
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(2), path,
+                                            /*utc_boot_difference=*/std::nullopt);
 
   RunLoopFor(zx::hour(1));
   EXPECT_TRUE(files::IsFile(path));
@@ -107,7 +112,8 @@ TEST_F(SinglePreviousBootLogsTest, DeletesPreviousBootLogAfterComponentRestart) 
   clock.SetBoot(zx::time_boot(0) + zx::hour(20));
   clock.SetMonotonic(zx::time_monotonic(0) + zx::hour(2));
 
-  SinglePreviousBootLogs previous_boot_logs(dispatcher(), &clock, zx::hour(24), path);
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), &clock, zx::hour(24), path,
+                                            /*utc_boot_difference=*/std::nullopt);
 
   RunLoopFor(zx::hour(3));
   EXPECT_TRUE(files::IsFile(path));
@@ -127,7 +133,8 @@ TEST_F(SinglePreviousBootLogsTest, DeletesAlreadyExpiredPreviousBootLogAtConstru
   clock.SetBoot(zx::time_boot(0) + zx::hour(25));
   clock.SetMonotonic(zx::time_monotonic(0) + zx::hour(1));
 
-  SinglePreviousBootLogs previous_boot_logs(dispatcher(), &clock, zx::hour(24), path);
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), &clock, zx::hour(24), path,
+                                            /*utc_boot_difference=*/std::nullopt);
   EXPECT_FALSE(files::IsFile(path));
 
   EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(Error::kCustom)));
@@ -138,7 +145,8 @@ TEST_F(SinglePreviousBootLogsTest, DoesNotDeleteAfterDestruction) {
   ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
 
   {
-    SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(2), path);
+    SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(2), path,
+                                              /*utc_boot_difference=*/std::nullopt);
     EXPECT_TRUE(files::IsFile(path));
   }
 
@@ -152,7 +160,8 @@ TEST_F(SinglePreviousBootLogsTest, LazilyDeletesPreviousBootLogAfterMaxAge) {
 
   timekeeper::TestClock clock;
   clock.SetBoot(zx::time_boot(0));
-  SinglePreviousBootLogs previous_boot_logs(dispatcher(), &clock, zx::sec(5), path);
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), &clock, zx::sec(5), path,
+                                            /*utc_boot_difference=*/std::nullopt);
   EXPECT_TRUE(files::IsFile(path));
 
   EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(kPreviousBootLog)));
@@ -173,7 +182,8 @@ TEST_F(SinglePreviousBootLogsTest, NoPreviousBootLog) {
   const std::string path = LogPath();
   ASSERT_FALSE(files::IsFile(path));
 
-  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(24), path);
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(24), path,
+                                            /*utc_boot_difference=*/std::nullopt);
 
   EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(Error::kFileReadFailure)));
 
@@ -189,7 +199,8 @@ TEST_F(SinglePreviousBootLogsTest, ForceCompletionCalledWhenPromiseIsIncomplete)
   const std::string path = LogPath();
   ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
 
-  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::sec(5), path);
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::sec(5), path,
+                                            /*utc_boot_difference=*/std::nullopt);
 
   // Schedule Get() directly instead of calling Collect(), which runs the loop before
   // ForceCompletion() can be called.
@@ -207,6 +218,29 @@ TEST_F(SinglePreviousBootLogsTest, ForceCompletionCalledWhenPromiseIsIncomplete)
 
   EXPECT_THAT(data, Optional(AttachmentDataIs(kPreviousBootLog)));
   EXPECT_TRUE(files::IsFile(path));
+}
+
+TEST_F(SinglePreviousBootLogsTest, AddsUtcBootDifferenceToLogMetadata) {
+  const std::string path = LogPath();
+  ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
+
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(24), path,
+                                            /*utc_boot_difference=*/zx::nsec(100));
+
+  const std::optional<AttachmentData> data = Collect(previous_boot_logs);
+  ASSERT_THAT(data, Optional(AttachmentDataIs(kPreviousBootLog)));
+  EXPECT_EQ(data->Metadata(), AttachmentMetadata{.utc_boot_difference = zx::nsec(100)});
+}
+
+TEST_F(SinglePreviousBootLogsTest, OmitsUtcBootDifferenceWhenFileMissing) {
+  const std::string path = LogPath();
+
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(24), path,
+                                            /*utc_boot_difference=*/zx::nsec(100));
+
+  const std::optional<AttachmentData> data = Collect(previous_boot_logs);
+  ASSERT_THAT(data, Optional(AttachmentDataIs(Error::kFileReadFailure)));
+  EXPECT_EQ(data->Metadata(), AttachmentMetadata{});
 }
 
 }  // namespace

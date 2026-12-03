@@ -18,11 +18,13 @@
 
 namespace forensics::feedback {
 
-SinglePreviousBootLogs::SinglePreviousBootLogs(async_dispatcher_t* dispatcher,
-                                               timekeeper::Clock* clock,
-                                               const zx::duration max_previous_boot_age_uptime,
-                                               std::string path)
-    : FileBackedProvider(feedback_data::kAttachmentLogSystemPrevious, path),
+SinglePreviousBootLogs::SinglePreviousBootLogs(
+    async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
+    const zx::duration max_previous_boot_age_uptime, std::string path,
+    const std::optional<zx::duration> utc_boot_difference)
+    : FileBackedProvider(feedback_data::kAttachmentLogSystemPrevious, path,
+                         /*warn_if_unavailable=*/true,
+                         AttachmentMetadata{.utc_boot_difference = utc_boot_difference}),
       clock_(clock),
       is_file_deleted_(false),
       path_(std::move(path)),
