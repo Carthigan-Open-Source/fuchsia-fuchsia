@@ -15,6 +15,7 @@ load("//build/bazel/rules:golden_files.bzl", "verify_golden_files")
 load("//build/bazel/rules/cc:providers.bzl", "PrebuiltLibraryInfo")
 
 visibility([
+    "//build/bazel/rules/cc/private",
     "//build/bazel/rules/cc/tests/...",
     "//build/bazel/rules/idk/...",
     "//sdk/lib/c/...",

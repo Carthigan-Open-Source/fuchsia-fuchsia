@@ -8,10 +8,18 @@ load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/cc:fx_cc_shared_library_no_import.bzl",
+    "fx_cc_shared_library_no_import",
+)
 load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
 load(
     "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
     "built_cc_shared_library_import",
+)
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library.bzl",
+    "fx_cc_shared_library",
 )
 load(
     "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
@@ -20,6 +28,11 @@ load(
 load(
     ":built_cc_shared_library_import_test.bzl",
     "built_cc_shared_library_import_info_test",
+)
+load(
+    ":fx_cc_shared_library_test.bzl",
+    "fx_cc_shared_library_link_actions_test",
+    "fx_cc_shared_library_no_import_info_test",
 )
 load(":shared_library_test.bzl", "cc_link_stub_from_ifs_file_name_test")
 load(
@@ -39,6 +52,21 @@ fx_cc_shared_library_only(
     name = "test_empty_deps_shared_library",
     shared_lib_name = "libtest_empty_deps_shared.so",
     deps = [],
+)
+
+fx_cc_shared_library(
+    name = "test_empty_fx_cc_shared_library",
+    shared_lib_name = "libtest_empty_fx_cc_shared.so",
+)
+
+fx_cc_shared_library(
+    name = "test_subdir_fx_cc_shared_library",
+    shared_lib_name = "subdir/libcustom_fx_shlib.so",
+)
+
+fx_cc_shared_library_no_import(
+    name = "test_no_import_shared_library",
+    shared_lib_name = "libtest_no_import_shlib.so",
 )
 
 # `cc_link_stub_from_ifs_file()` tests. Each `.ifs` file declares a single
@@ -224,14 +252,78 @@ zx_public_headers_propagation_test(
     target_under_test = "//build/bazel/rules/cc/tests/src/zx_lib:test_source_library_fuchsia_only_overlap_zx",
 )
 
+built_cc_shared_library_import_info_test(
+    name = "fx_shlib_info_test",
+    expected_aspect_hints = ["//build/bazel/rules/cc/tests/src/fx_shlib:test_aspect_hint"],
+    expected_default_files_basenames = ["libfx_shlib.so"],
+    expected_defines = [
+        "FX_SHLIB_PUBLIC_DEFINE=10",
+        "STATIC_LIB_DEFINE=1",
+    ],
+    expected_headers = [
+        "fx_shlib.h",
+        "internal.h",
+        "shared_lib.h",
+        "static_lib.h",
+    ],
+    expected_linked_interface_only_libs = ["libzircon.so"],
+    expected_linked_shared_libs_in_topological_order = [
+        "libfx_shlib.so",
+        "libshared_lib.so",
+    ],
+    expected_runfile_shared_libs = [
+        "libfx_shlib.so",
+        "libleaf_shlib.so",
+        "libmid_shlib.so",
+        "libshared_lib.so",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/fx_shlib",
+    unexpected_headers = [
+        "leaf_shlib.h",
+        "mid_shlib.h",
+    ],
+)
+
+built_cc_shared_library_import_info_test(
+    name = "subdir_fx_shlib_info_test",
+    expected_default_files_basenames = ["libcustom_fx_shlib.so"],
+    expected_headers = [],
+    expected_linked_shared_libs_in_topological_order = [
+        "libcustom_fx_shlib.so",
+    ],
+    expected_runfile_shared_libs = ["libcustom_fx_shlib.so"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_subdir_fx_cc_shared_library",
+)
+
+fx_cc_shared_library_no_import_info_test(
+    name = "no_import_shlib_info_test",
+    expected_default_files = ["libtest_no_import_shlib.so"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_no_import_shared_library",
+)
+
+fx_cc_shared_library_link_actions_test(
+    name = "fx_shlib_link_actions_test",
+    expected_link_flag_substrings = ["-Wl,--version-script="],
+    expected_linker_input_basenames = ["fx_shlib.ld"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/fx_shlib",
+)
+
 # Analysis tests to be run in the Fuchsia configuration.
 test_suite(
     name = "analysis_tests",
     tests = [
         ":fuchsia_only_overlap_propagation_test",
+        ":fx_shlib_info_test",
+        ":fx_shlib_link_actions_test",
         ":headers_overlap_propagation_test",
+        ":no_import_shlib_info_test",
         ":platform_overlap_propagation_test",
         ":raw_cc_import_dep_shlib_info_test",
+        ":subdir_fx_shlib_info_test",
         ":test_stub_with_lib_prefix_name_test",
         ":test_stub_with_stub_name_name_test",
         ":test_stub_without_lib_prefix_name_test",
@@ -246,10 +338,16 @@ filegroup(
     testonly = True,
     srcs = [
         ":test_empty_deps_shared_library",
+        ":test_empty_fx_cc_shared_library",
         ":test_empty_shared_library",
+        ":test_no_import_shared_library",
         ":test_stub_with_lib_prefix.link_stub",
         ":test_stub_with_stub_name.link_stub",
         ":test_stub_without_lib_prefix.link_stub",
+        ":test_subdir_fx_cc_shared_library",
+        "//build/bazel/rules/cc/tests/src/fx_shlib",
+        "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib_gn_outputs",
+        "//build/bazel/rules/cc/tests/src/fx_shlib_consumer",
         "//build/bazel/rules/cc/tests/src/shlib_consumer",
         "//build/bazel/rules/cc/tests/src/top_shlib",
         "//build/bazel/rules/cc/tests/src/zx_lib:build_only_tests",

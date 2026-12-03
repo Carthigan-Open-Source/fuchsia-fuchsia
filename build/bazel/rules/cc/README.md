@@ -22,6 +22,10 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
 * [`fx_cc_shared_library.bzl`](./fx_cc_shared_library.bzl): Defines
   `fx_cc_shared_library()`, Fuchsia's wrapper macro for `@rules_cc`'s
   `cc_shared_library()`.
+* [`fx_cc_shared_library_no_import.bzl`](./fx_cc_shared_library_no_import.bzl):
+  Defines `fx_cc_shared_library_no_import()` for shared libraries (such as
+  drivers) that are only referenced as files and not depended on by targets
+  requiring `CcInfo`.
 * [`fx_cc_shared_library_zx.bzl`](./fx_cc_shared_library_zx.bzl): Defines
   `fx_cc_shared_library_zx()` for Zircon C++ shared libraries (`zx_library()`
   in GN).
@@ -48,6 +52,13 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
   Defines `built_cc_shared_library_import()`, a macro that imports a
   Bazel-built `fx_cc_shared_library_only()` via `cc_import()` and augments its
   `CcInfo` and `DefaultInfo` providers using the underlying `fx_cc_library()`.
+* [`private/fx_cc_shared_library.bzl`](./private/fx_cc_shared_library.bzl):
+  Defines `fx_cc_shared_library()` (a complete C++ shared library that can be
+  referenced in the `deps` and `link_deps` of other targets, plus optional
+  `shared_library_gn_outputs()` support when `allow_use_in_gn = True`) and
+  `fx_cc_shared_library_no_import()` (for shared libraries such as drivers that
+  are only referenced as files and not depended on by targets requiring
+  `CcInfo`).
 * [`private/fx_cc_shared_library_only.bzl`](./private/fx_cc_shared_library_only.bzl):
   Defines `fx_cc_shared_library_only()`, Fuchsia's wrapper macro for
   `@rules_cc`'s `cc_shared_library()`.

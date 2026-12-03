@@ -10,6 +10,10 @@ load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library.bzl",
+    "fx_cc_shared_library",
+)
+load(
     "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
     "fx_cc_shared_library_only",
 )
@@ -144,6 +148,12 @@ build_flags(
     defines = ["IN_FX_CC_LIBRARY=1"],
 )
 
+# Tests linker flag precedence (`build_flags` overriding the default
+# `-Wl,-soname=`). Do not use `build_flags` that set `DT_SONAME` with
+# `fx_cc_shared_library*()`; use `shared_lib_name` (which sets both the
+# filename and `DT_SONAME`), or target `linkopts` in rare cases where
+# `fx_cc_binary(linkshared = True)` must be used instead of
+# `fx_cc_shared_library*()`.
 build_flags(
     name = "flags_custom_soname",
     ldflags = ["-Wl,-soname=libcustom_soname.so"],
@@ -230,6 +240,52 @@ fx_cc_shared_library_only(
     deps = [":fx_cc_library_for_test"],
 )
 
+fx_cc_shared_library(
+    name = "fx_cc_shared_library_wrapper_default_soname_for_test",
+    srcs = ["fx_cc_library_for_test.cc"],
+    build_flags = [
+        ":fx_cc_library_flags",
+        ":flags_invalid_ldflags",
+    ],
+    disable_build_flags = [
+        ":flags2",
+        ":flags_invalid_ldflags",
+    ],
+)
+
+fx_cc_shared_library(
+    name = "fx_cc_shared_library_wrapper_for_test",
+    srcs = ["fx_cc_library_for_test.cc"],
+    build_flags = [
+        ":fx_cc_library_flags",
+        ":flags_custom_soname",
+        ":flags_invalid_ldflags",
+    ],
+    disable_build_flags = [
+        ":flags2",
+        ":flags_invalid_ldflags",
+    ],
+)
+
+fx_cc_shared_library(
+    name = "fx_cc_shared_library_wrapper_custom_shared_lib_name_attr_for_test",
+    srcs = ["fx_cc_library_for_test.cc"],
+    build_flags = [":fx_cc_library_flags"],
+    disable_build_flags = [":flags2"],
+    shared_lib_name = "libfx_cc_shared_library_wrapper_custom_shared_lib_name.so",
+)
+
+fx_cc_shared_library(
+    name = "fx_cc_shared_library_wrapper_custom_shared_lib_name_attr_and_soname_for_test",
+    srcs = ["fx_cc_library_for_test.cc"],
+    build_flags = [
+        ":fx_cc_library_flags",
+        ":flags_custom_soname",
+    ],
+    disable_build_flags = [":flags2"],
+    shared_lib_name = "libfx_cc_shared_library_wrapper_custom_shared_lib_name_and_soname.so",
+)
+
 build_flags(
     name = "flags2",
     defines = ["SHOULD_NOT_BE_DEFINED"],
@@ -249,6 +305,10 @@ fx_cc_binary(
         ":fx_cc_shared_library_default_soname_for_test",
         ":fx_cc_shared_library_for_test",
         ":fx_cc_shared_library_shared_lib_name_for_test",
+        ":fx_cc_shared_library_wrapper_custom_shared_lib_name_attr_and_soname_for_test",
+        ":fx_cc_shared_library_wrapper_custom_shared_lib_name_attr_for_test",
+        ":fx_cc_shared_library_wrapper_default_soname_for_test",
+        ":fx_cc_shared_library_wrapper_for_test",
         ":libfx_cc_binary_linkshared_so_name_transitive_features_for_test.so",
     ],
     disable_build_flags = [":flags2"],
@@ -265,6 +325,10 @@ host_test(
         ":fx_cc_shared_library_default_soname_for_test",
         ":fx_cc_shared_library_for_test",
         ":fx_cc_shared_library_shared_lib_name_for_test",
+        ":fx_cc_shared_library_wrapper_custom_shared_lib_name_attr_and_soname_for_test",
+        ":fx_cc_shared_library_wrapper_custom_shared_lib_name_attr_for_test",
+        ":fx_cc_shared_library_wrapper_default_soname_for_test",
+        ":fx_cc_shared_library_wrapper_for_test",
         ":libfx_cc_binary_linkshared_so_name_transitive_features_for_test.so",
     ],
     test_args = [
@@ -275,6 +339,13 @@ host_test(
         "$(location :fx_cc_shared_library_default_soname_for_test)=libfx_cc_shared_library_default_soname_for_test.so",
         "$(location :fx_cc_shared_library_for_test)=libcustom_soname.so",
         "$(location :fx_cc_shared_library_shared_lib_name_for_test)=libfx_cc_shared_library_custom_shared_lib_name.so:libfx_cc_shared_library_custom_shared_lib_name.so",
+        # Unlike the other `<soname>:<filename>` cases above, here `DT_SONAME`
+        # (`build_flags`) intentionally differs from the output filename
+        # (`shared_lib_name`).
+        "$(rootpath :fx_cc_shared_library_wrapper_custom_shared_lib_name_attr_and_soname_for_test)=libcustom_soname.so:libfx_cc_shared_library_wrapper_custom_shared_lib_name_and_soname.so",
+        "$(rootpath :fx_cc_shared_library_wrapper_custom_shared_lib_name_attr_for_test)=libfx_cc_shared_library_wrapper_custom_shared_lib_name.so:libfx_cc_shared_library_wrapper_custom_shared_lib_name.so",
+        "$(rootpath :fx_cc_shared_library_wrapper_default_soname_for_test)=libfx_cc_shared_library_wrapper_default_soname_for_test.so",
+        "$(rootpath :fx_cc_shared_library_wrapper_for_test)=libcustom_soname.so",
     ],
 )
 

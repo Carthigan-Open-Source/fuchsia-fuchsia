@@ -4,10 +4,9 @@
 
 """Implementation shared by `cc_driver()` and the deprecated legacy C++ driver macro."""
 
-load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load(
-    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
-    "fx_cc_shared_library_only",
+    "//build/bazel/rules/cc:fx_cc_shared_library_no_import.bzl",
+    "fx_cc_shared_library_no_import",
 )
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load(":driver_binary.bzl", "driver_binary", "driver_binary_name")
@@ -24,8 +23,6 @@ def _cc_driver_common_impl(
         is_legacy_dfv1,
         linkopts,
         additional_linker_inputs,
-        build_flags,
-        disable_build_flags,
         tags,
         target_compatible_with,
         testonly,
@@ -34,40 +31,30 @@ def _cc_driver_common_impl(
     linker_script = _LEGACY_DFV1_LINKER_SCRIPT if is_legacy_dfv1 else _DRIVER_LINKER_SCRIPT
     inner_tags = ["manual"]
     extra_tags = tags if tags != None else []
-    impl_tags = inner_tags + [
+
+    # Passing `assert_no_deps=...` in `shlib_tags` attaches it to all targets
+    # created by `fx_cc_shared_library_no_import()`, which is harmless since
+    # `assert_no_deps_aspect` deduplicates via `depset`.
+    shlib_tags = inner_tags + [
         "assert_no_deps=//src/devices/bin/driver_runtime:driver_runtime",
     ] + extra_tags
 
-    impl_name = name + ".impl"
     shlib_name = name + ".shlib"
     packaged_name = name + ".packaged"
 
-    fx_cc_library(
-        name = impl_name,
-        alwayslink = True,
-        build_flags = build_flags,
-        disable_build_flags = disable_build_flags,
-        tags = impl_tags,
-        target_compatible_with = target_compatible_with,
-        testonly = testonly,
-        **kwargs
-    )
-
-    fx_cc_shared_library_only(
+    fx_cc_shared_library_no_import(
         name = shlib_name,
-        deps = [":" + impl_name],
         shared_lib_name = binary_name,
         additional_linker_inputs = [linker_script] + (
             additional_linker_inputs if additional_linker_inputs != None else []
         ),
-        user_link_flags = [
-            "-Wl,--version-script=$(location {})".format(linker_script),
+        linkopts = [
+            "-Wl,--version-script=$(execpath {})".format(linker_script),
         ] + (linkopts if linkopts != None else []),
-        build_flags = build_flags,
-        disable_build_flags = disable_build_flags,
-        tags = inner_tags,
+        tags = shlib_tags,
         target_compatible_with = target_compatible_with,
         testonly = testonly,
+        **kwargs
     )
 
     fx_packaged_binary(
@@ -92,18 +79,17 @@ def _cc_driver_common_impl(
     )
 
 cc_driver_common = macro(
-    doc = """Defines a C++ driver target; shared by `cc_driver()` and the deprecated legacy macro.
+    doc = """Defines a C++ driver target; shared by `cc_driver()` and `deprecated_do_not_use_legacy_dfv1_cc_driver()`.
 
     Defines:
-      * `{name}.impl`: an `alwayslink` `fx_cc_library()` with the driver sources and deps.
-      * `{name}.shlib`: the `fx_cc_shared_library_only()` linked with the driver
-        version script, named `{output_name}.so`.
+      * `{name}.shlib`: an `fx_cc_shared_library_no_import()` linked with the
+        driver version script, named `{output_name}.so`.
       * `{name}.packaged`: an `fx_packaged_binary()` that installs it in
         `driver/` along with its runtime shared libraries.
       * `{name}`: the driver binary, for the `deps` of a driver component.
     """,
     implementation = _cc_driver_common_impl,
-    inherit_attrs = fx_cc_library,
+    inherit_attrs = fx_cc_shared_library_no_import,
     attrs = {
         "output_name": attr.string(
             doc = "Base name of the driver shared library (without `.so`). Defaults to `name`.",
@@ -114,9 +100,9 @@ cc_driver_common = macro(
             mandatory = True,
             configurable = False,
         ),
-        # Set internally on `{name}.impl`; drivers are always linked as `.so`s.
-        "alwayslink": None,
-        "linkstatic": None,
+        # Not used for drivers.
         "public_configs": None,
+        # Set internally.
+        "shared_lib_name": None,
     },
 )

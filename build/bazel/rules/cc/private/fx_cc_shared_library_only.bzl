@@ -34,10 +34,8 @@ visibility([
     "//build/bazel/rules/rust/tests/...",
     # TODO(https://fxbug.dev/590592070): Remove once
     # `//build/bazel/rules/cc:fx_cc_shared_library.bzl` points to
-    # `private/fx_cc_shared_library.bzl` and `cc_driver_common.bzl` uses
-    # `fx_cc_shared_library_no_import()`.
+    # `private/fx_cc_shared_library.bzl`.
     "//build/bazel/rules/cc",
-    "//build/bazel/rules/drivers/...",
 ])
 
 def _fx_cc_shared_library_only_impl(
@@ -145,7 +143,17 @@ fx_cc_shared_library_only = macro(
         # select() objects, but shared_lib_name and soname must be known at
         # loading time.
         "shared_lib_name": attr.string(
-            doc = "The name of the output shared library file (including extension).",
+            doc = """The name of the output shared library file (including extension) and default `DT_SONAME`.
+
+            Unlike `@rules_cc`'s `cc_shared_library()`, `-Wl,-soname=<soname>`
+            is automatically passed using the basename of `shared_lib_name`.
+
+            Warning: Any `-Wl,-soname=...` flag in `user_link_flags` or
+            `build_flags` will override this default `DT_SONAME` without
+            changing the output filename, causing them to mismatch. Use
+            `shared_lib_name` rather than `-Wl,-soname=` flags unless a mismatch
+            is explicitly required.
+            """,
             default = "",
             configurable = False,
         ),

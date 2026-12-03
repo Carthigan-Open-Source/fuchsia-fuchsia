@@ -1,0 +1,7 @@
+{
+  global:
+    FxShlibValue;
+    FxShlibUnreferencedValue;
+  local:
+    *;
+};

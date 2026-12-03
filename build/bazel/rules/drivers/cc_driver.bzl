@@ -23,7 +23,11 @@ cc_driver = macro(
     (`output_name` defaults to `name`). List it, and its
     `driver_bind_bytecode()` target, in the `deps` of a `driver_component()`.
 
-    Accepts the attributes of `fx_cc_library()`, plus `output_name`.
+    Accepts the attributes of `fx_cc_shared_library_no_import()` (except
+    `public_configs` and `shared_lib_name`), plus `output_name`. Compared to
+    `fx_cc_library()`, this adds `disable_instrumentation` and
+    `transitive_features` and omits `alwayslink`, `data`, `linkstatic`, and
+    `public_configs`.
 
     Legacy drivers are not supported; see
     //build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl.

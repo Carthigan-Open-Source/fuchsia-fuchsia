@@ -9,6 +9,15 @@ directory exercises cross-package header and `includes` propagation across
 
 ## Directories
 
+* [`fx_shlib/`](./fx_shlib/): Composite shared library (`libfx_shlib.so`)
+  defined with `private:fx_cc_shared_library.bzl`, exercising `srcs` (including
+  an internal header and a separate unreferenced translation unit), `hdrs`,
+  `includes`, `defines`, `local_defines`, `build_flags`, a linker version
+  script via `linkopts` and `additional_linker_inputs`, `allow_use_in_gn = True`,
+  public `deps`, and private `implementation_deps`.
+* [`fx_shlib_consumer/`](./fx_shlib_consumer/): Executable (`fx_cc_binary`) that
+  depends on `fx_shlib` and calls its exported, unreferenced-TU, and inline
+  functions.
 * [`leaf_shlib/`](./leaf_shlib/): Standalone shared library (`libleaf_shlib.so`)
   imported with `built_cc_shared_library_import()`. Reached by `top_shlib` only
   through `mid_shlib`'s private `implementation_deps` so tests can verify that
