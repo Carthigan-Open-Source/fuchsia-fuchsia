@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
@@ -679,7 +680,7 @@ void TestProcessForThreadState::CheckDump(zxdump::TaskHolder& holder) {
                     ZX_ERR_INVALID_ARGS);
           break;
         default:
-          FAIL() << "unsupported machine " << static_cast<uint32_t>(read_process.dump_machine());
+          FAIL() << "unsupported machine " << std::to_underlying(read_process.dump_machine());
       }
     }
   }

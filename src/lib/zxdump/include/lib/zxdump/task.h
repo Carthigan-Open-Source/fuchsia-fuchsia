@@ -103,11 +103,6 @@ class Job;
 class Process;
 class Thread;
 
-// This is an opaque type used internally.
-namespace internal {
-class DumpFile;
-}  // namespace internal
-
 // This is the API for reading in dumps, both `ET_CORE` files and job archives.
 //
 // The zxdump::TaskHolder object is a container that holds the data from any
@@ -615,10 +610,8 @@ class Process : public Task {
 // Only these instantiations are actually defined in the library.
 extern template fit::result<Error, std::basic_string<char>> Process::read_memory_basic_string<char>(
     uint64_t vaddr, size_t limit);
-#if __cpp_lib_char8_t
 extern template fit::result<Error, std::basic_string<char8_t>>
 Process::read_memory_basic_string<char8_t>(uint64_t vaddr, size_t limit);
-#endif
 extern template fit::result<Error, std::basic_string<char16_t>>
 Process::read_memory_basic_string<char16_t>(uint64_t vaddr, size_t limit);
 extern template fit::result<Error, std::basic_string<char32_t>>

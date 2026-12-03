@@ -25,14 +25,6 @@ using LiveJob = LiveHandle;
 using LiveProcess = LiveHandle;
 #endif
 
-#ifdef __Fuchsia__
-using LiveJob = zx::job;
-using LiveProcess = zx::process;
-#else
-using LiveJob = LiveHandle;
-using LiveProcess = LiveHandle;
-#endif
-
 constexpr size_t kMaxPropertySize = ZX_MAX_NAME_LEN;
 
 constexpr Error kTaskNotFound = {

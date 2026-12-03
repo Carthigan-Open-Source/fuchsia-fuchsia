@@ -59,10 +59,8 @@ fit::result<Error, std::basic_string<CharT>> Process::read_memory_basic_string(u
 // Only these instantiations are actually defined in the library.
 template fit::result<Error, std::basic_string<char>> Process::read_memory_basic_string<char>(
     uint64_t vaddr, size_t limit);
-#if __cpp_lib_char8_t
 template fit::result<Error, std::basic_string<char8_t>> Process::read_memory_basic_string<char8_t>(
     uint64_t vaddr, size_t limit);
-#endif
 template fit::result<Error, std::basic_string<char16_t>>
 Process::read_memory_basic_string<char16_t>(uint64_t vaddr, size_t limit);
 template fit::result<Error, std::basic_string<char32_t>>

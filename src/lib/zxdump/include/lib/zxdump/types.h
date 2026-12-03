@@ -14,6 +14,7 @@
 #include <zircon/types.h>
 
 #include <array>
+#include <compare>
 #include <cstdint>
 #include <iostream>
 #include <optional>
@@ -62,6 +63,8 @@ struct DumpError : public Error {
 
 // This is the dump_error_ type used by fd-based Writer classes.
 struct FdError {
+  constexpr auto operator<=>(const FdError&) const = default;
+
   std::string_view error_string() const;
 
   // This describes the failing operation.  When the operation was I/O on a
@@ -299,8 +302,7 @@ struct RemoveSpan<std::span<T>> {
 
 template <class StateType>
 struct ThreadStateTraits {
-  static_assert(!std::is_same_v<StateType, StateType>,
-                "invalid type specialization for zxdump::Thread::read_state<StateType>");
+  static_assert(false, "invalid type specialization for zxdump::Thread::read_state<StateType>");
 };
 
 template <>

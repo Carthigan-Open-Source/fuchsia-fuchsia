@@ -63,12 +63,6 @@ const std::array kElfSearchIds = {
 #include "test-child-elf-search.inc"
 };
 
-// gtest container matchers don't like ranges/views.
-template <std::ranges::input_range Range>
-std::vector<std::ranges::range_value_t<Range>> RangeVector(Range&& range) {
-  return {range.begin(), range.end()};
-}
-
 template <std::ranges::input_range T>
   requires std::derived_from<std::ranges::range_value_t<T>, ElfId>
 auto IdsWithoutSoname(T&& ids) {
@@ -76,8 +70,7 @@ auto IdsWithoutSoname(T&& ids) {
     id.soname = {};
     return id;
   };
-  auto without = std::views::transform(std::forward<T>(ids), clear_soname);
-  return RangeVector(without);
+  return std::views::transform(std::forward<T>(ids), clear_soname) | std::ranges::to<std::vector>();
 }
 
 const auto kElfSearchIdsWithoutSoname = IdsWithoutSoname(kElfSearchIds);
@@ -239,8 +232,7 @@ class RemoteLinker {
   }
 
   ElfIdAtBaseList GetElfIdAtBaseList() const {
-    auto range = std::views::transform(modules(), ModuleElfIdAtBase);
-    return ElfIdAtBaseList{range.begin(), range.end()};
+    return std::views::transform(modules(), ModuleElfIdAtBase) | std::ranges::to<ElfIdAtBaseList>();
   }
 
   const std::filesystem::path lib_path() const { return lib_path_; }
@@ -607,13 +599,15 @@ void TestProcessForElfSearch::CheckNotesElfSearchIds() const {
   EXPECT_THAT(found_ids(), IsSupersetOf(kElfSearchIdsWithoutSoname));
 
   // Now check that each was found at its expected load address.
-  const auto expected_elf = RangeVector(std::views::transform(  //
-      kElfSearchIds, [this](const ElfId& id) -> ElfIdAtBase {
-        return {
-            {.build_id = id.build_id},
-            id.soname.empty() ? main_ptr_ : dso_ptr_,
-        };
-      }));
+  const auto expected_elf = std::views::transform(  //
+                                kElfSearchIds,
+                                [this](const ElfId& id) -> ElfIdAtBase {
+                                  return {
+                                      {.build_id = id.build_id},
+                                      id.soname.empty() ? main_ptr_ : dso_ptr_,
+                                  };
+                                }) |
+                            std::ranges::to<std::vector>();
   EXPECT_THAT(found_elf(), IsSupersetOf(expected_elf));
 }
 

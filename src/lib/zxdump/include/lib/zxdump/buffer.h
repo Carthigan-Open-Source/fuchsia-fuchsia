@@ -11,6 +11,7 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace zxdump {
 
@@ -71,9 +72,9 @@ class Buffer {
   template <typename OtherT, class OtherView>
     requires std::convertible_to<const OtherT*, const T*>
   explicit(false) Buffer(Buffer<OtherT, OtherView>&& other) noexcept
-      : data_{static_cast<const T*>(other->data()), other->size_bytes() / sizeof(T)},
-        impl_{std::move(other.impl_)} {
-    other.data_ = {};
+      : impl_{std::move(other.impl_)} {
+    OtherView old = std::exchange(other.data_, {});
+    data_ = {static_cast<const T*>(old.data()), (old.size() * sizeof(OtherT)) / sizeof(T)};
   }
 
   Buffer& operator=(Buffer&& other) noexcept {
@@ -93,11 +94,11 @@ class Buffer {
   template <typename OtherT, class OtherView>
   Buffer<OtherT, OtherView> Reinterpret() && {
     Buffer<OtherT, OtherView> other;
+    View old = std::exchange(data_, {});
     other.data_ = {
-        reinterpret_cast<const OtherT*>(data_.data()),
-        data_.size_bytes() / sizeof(OtherT),
+        reinterpret_cast<const OtherT*>(old.data()),
+        (old.size() * sizeof(T)) / sizeof(OtherT),
     };
-    data_ = {};
     other.impl_ = std::move(impl_);
     return other;
   }

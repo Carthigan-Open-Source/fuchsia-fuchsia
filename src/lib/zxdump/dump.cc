@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "lib/zxdump/dump.h"
-
 #include <lib/zxdump/dump.h>
 #include <lib/zxdump/elf-search.h>
 #include <zircon/assert.h>
@@ -521,21 +519,6 @@ constexpr auto DumpNoteData =
   (note.AddToNoteData(data), ...);
   return std::move(data).take();
 };
-
-template <size_t N, typename T>
-void CollectJson(rapidjson::Document& dom, const char (&name)[N], T value) {
-  rapidjson::Value json_value{value};
-  dom.AddMember(name, json_value, dom.GetAllocator());
-}
-
-template <size_t N>
-void CollectJson(rapidjson::Document& dom, const char (&name)[N], std::string_view value) {
-  rapidjson::Value json_value{
-      value.data(),
-      static_cast<rapidjson::SizeType>(value.size()),
-  };
-  dom.AddMember(name, json_value, dom.GetAllocator());
-}
 
 fit::result<Error, rapidjson::Document> CollectSystemJson(const TaskHolder& holder) {
   std::string_view version = holder.system_get_version_string();
