@@ -450,6 +450,7 @@ TEST_F(PciDeviceTestsExtendedCam, MapInterruptMsi) {
       CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
   const auto mode = fuchsia_hardware_pci::InterruptMode::kMsi;
   ASSERT_OK(dev.SetIrqMode(mode, 1));
+  EXPECT_EQ(bus().last_allocate_msi_can_target_64bit(), true);
   ExpectMsiState(dev, true);
 
   auto result = dev.MapInterrupt(0);
@@ -469,6 +470,7 @@ TEST_F(PciDeviceTestsExtendedCam, MapInterruptMsiX) {
   ConfigureDownstreamDevices();
   const auto mode = fuchsia_hardware_pci::InterruptMode::kMsiX;
   ASSERT_OK(dev.SetIrqMode(mode, 1));
+  EXPECT_EQ(bus().last_allocate_msi_can_target_64bit(), true);
   ExpectMsixCtrl(dev, /*enabled=*/true, /*function_mask=*/true);
 
   auto result = dev.MapInterrupt(0);
@@ -672,6 +674,43 @@ TEST_F(PciDeviceTestsExtendedCam, MsixInvalidBir) {
   }
 }
 
+TEST_F(PciDeviceTestsExtendedCam, Msi64BitAddressAbove4GiB) {
+  constexpr uint64_t kAbove4GiBAddress = 0x1'0000'1000ULL;
+  bus().set_use_non_kernel_msi_allocation(true, kAbove4GiBAddress);
+  pci::Device& dev =
+      CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
+
+  ASSERT_OK(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kMsi, 1));
+  EXPECT_EQ(bus().last_allocate_msi_can_target_64bit(), true);
+  ExpectMsiState(dev, true);
+
+  const auto& msi = *dev.capabilities().msi;
+  EXPECT_EQ(msi.tgt_addr().ReadFrom(dev.config().get()).reg_value(),
+            static_cast<uint32_t>(kAbove4GiBAddress));
+  EXPECT_EQ(msi.tgt_addr_upper().ReadFrom(dev.config().get()).reg_value(),
+            static_cast<uint32_t>(kAbove4GiBAddress >> 32));
+  EXPECT_TRUE(config::Command.ReadFrom(dev.config().get()).bus_master());
+}
+
+// Verifies that a failed MSI or MSI-X allocation is passed back to the caller and leaves bus
+// mastering off, since the allocation now happens before bus mastering is enabled.
+TEST_F(PciDeviceTestsExtendedCam, MsiAllocationFailureLeavesBusMasteringOff) {
+  pci::Device& dev =
+      CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
+  ConfigureDownstreamDevices();
+  {
+    fbl::AutoLock lock(dev.dev_lock());
+    ASSERT_OK(dev.SetBusMastering(false));
+  }
+
+  bus().set_allocate_msi_status(ZX_ERR_NOT_SUPPORTED);
+  for (const auto mode :
+       {fuchsia_hardware_pci::InterruptMode::kMsi, fuchsia_hardware_pci::InterruptMode::kMsiX}) {
+    EXPECT_STATUS(ZX_ERR_NOT_SUPPORTED, dev.SetIrqMode(mode, 1));
+    EXPECT_FALSE(config::Command.ReadFrom(dev.config().get()).bus_master());
+  }
+}
+
 TEST_F(PciDeviceTestsExtendedCam, Msi32BitAddressLimit) {
   constexpr uint64_t kAbove4GiBAddress = 0x1'0000'1000ULL;
 
@@ -695,6 +734,7 @@ TEST_F(PciDeviceTestsExtendedCam, Msi32BitAddressLimit) {
     EXPECT_FALSE(config::Command.ReadFrom(dev.config().get()).bus_master());
 
     EXPECT_EQ(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kMsi, 1), ZX_ERR_NOT_SUPPORTED);
+    EXPECT_EQ(bus().last_allocate_msi_can_target_64bit(), false);
     EXPECT_FALSE(config::Command.ReadFrom(dev.config().get()).bus_master());
     upstream().DisableDownstream();
     upstream().UnplugDownstream();
@@ -720,6 +760,7 @@ TEST_F(PciDeviceTestsExtendedCam, Msi32BitAddressLimit) {
     EXPECT_TRUE(config::Command.ReadFrom(dev.config().get()).bus_master());
 
     EXPECT_EQ(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kMsi, 1), ZX_ERR_NOT_SUPPORTED);
+    EXPECT_EQ(bus().last_allocate_msi_can_target_64bit(), false);
     EXPECT_TRUE(config::Command.ReadFrom(dev.config().get()).bus_master());
     upstream().DisableDownstream();
     upstream().UnplugDownstream();

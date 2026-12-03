@@ -25,6 +25,12 @@ namespace pci {
 
 // Forward declaration to avoid device.h
 class Device;
+
+struct MsiAllocation {
+  zx::msi allocation;
+  fuchsia_hardware_pci_root::wire::MsiAllocationInfo info;
+};
+
 // This interface allows for bridges/devices to communicate with the top level
 // Bus object to add and remove themselves from the device list of their
 // particular bus instance, obtain their BTIs, and make MSI allocations. This
@@ -36,9 +42,8 @@ class BusDeviceInterface {
   // Get the BTI at |index| for a device.
   virtual zx_status_t GetBti(const pci::Device* device, uint32_t index, zx::bti* bti) = 0;
   virtual uint16_t GetSegmentGroup() = 0;
-  // Allocate |count| messagge signaled interrupts for a device.
-  virtual zx_status_t AllocateMsi(uint32_t count, zx::msi* out_allocation,
-                                  fuchsia_hardware_pci_root::wire::MsiAllocationInfo* out_info) = 0;
+  // Allocate |count| message signaled interrupts for a device.
+  virtual zx::result<MsiAllocation> AllocateMsi(uint32_t count, bool can_target_64bit) = 0;
   virtual zx_status_t GetMsiHandle(const zx::msi& allocation, uint32_t options, uint16_t msi_id,
                                    const zx::vmo& cfg_vmo, uint64_t cfg_offset,
                                    zx::interrupt* out_interrupt) = 0;

@@ -83,8 +83,7 @@ class Bus : public fdf::DriverBase2,
   // Bus Device Interface implementation
   zx_status_t LinkDevice(fbl::RefPtr<pci::Device> device) __TA_EXCLUDES(devices_lock_) final;
   zx_status_t UnlinkDevice(pci::Device* device) __TA_EXCLUDES(devices_lock_) final;
-  zx_status_t AllocateMsi(uint32_t count, zx::msi* out_allocation,
-                          fuchsia_hardware_pci_root::wire::MsiAllocationInfo* out_info)
+  zx::result<MsiAllocation> AllocateMsi(uint32_t count, bool can_target_64bit)
       __TA_EXCLUDES(devices_lock_) final;
   zx_status_t GetMsiHandle(const zx::msi& allocation, uint32_t options, uint16_t msi_id,
                            const zx::vmo& cfg_vmo, uint64_t cfg_offset,

@@ -45,29 +45,40 @@ class FakeBus : public BusDeviceInterface {
     return devices_.erase(device->config()->bdf()) > 0 ? ZX_OK : ZX_ERR_NOT_FOUND;
   }
 
-  zx_status_t AllocateMsi(uint32_t count, zx::msi* out_allocation,
-                          fuchsia_hardware_pci_root::wire::MsiAllocationInfo* out_info) final {
+  zx::result<MsiAllocation> AllocateMsi(uint32_t count, bool can_target_64bit) final {
     fbl::AutoLock devices_lock(&devices_lock_);
+    last_allocate_msi_can_target_64bit_ = can_target_64bit;
+    if (allocate_msi_status_ != ZX_OK) {
+      return zx::error(allocate_msi_status_);
+    }
     if (use_non_kernel_msi_allocation_) {
       zx::event event;
       if (zx_status_t status = zx::event::create(0, &event); status != ZX_OK) {
-        return status;
+        return zx::error(status);
       }
-      *out_allocation = zx::msi(event.release());
-      out_info->target_addr = non_kernel_msi_target_addr_;
-      out_info->target_data = kDefaultNonKernelMsiTargetData;
-      out_info->irq_count = count;
-      return ZX_OK;
+      return zx::ok(MsiAllocation{
+          .allocation = zx::msi(event.release()),
+          .info = {
+              .target_addr = non_kernel_msi_target_addr_,
+              .target_data = kDefaultNonKernelMsiTargetData,
+              .irq_count = count,
+          },
+      });
     }
+    zx::msi allocation;
     zx_status_t status =
-        zx_msi_allocate(ZX_HANDLE_INVALID, count, out_allocation->reset_and_get_address());
+        zx_msi_allocate(ZX_HANDLE_INVALID, count, allocation.reset_and_get_address());
     if (status != ZX_OK) {
-      return status;
+      return zx::error(status);
     }
-    out_info->target_addr = 0xCAFE;
-    out_info->target_data = 0xC0FE;
-    out_info->irq_count = count;
-    return ZX_OK;
+    return zx::ok(MsiAllocation{
+        .allocation = std::move(allocation),
+        .info = {
+            .target_addr = 0xCAFE,
+            .target_data = 0xC0FE,
+            .irq_count = count,
+        },
+    });
   }
 
   zx_status_t GetMsiHandle(const zx::msi& allocation, uint32_t options, uint16_t msi_id,
@@ -86,6 +97,18 @@ class FakeBus : public BusDeviceInterface {
     fbl::AutoLock devices_lock(&devices_lock_);
     use_non_kernel_msi_allocation_ = enable;
     non_kernel_msi_target_addr_ = target_addr;
+  }
+
+  std::optional<bool> last_allocate_msi_can_target_64bit() {
+    fbl::AutoLock devices_lock(&devices_lock_);
+    return last_allocate_msi_can_target_64bit_;
+  }
+
+  // Makes every later AllocateMsi call fail with |status|, like a root that rejects the
+  // request. Pass ZX_OK to let allocations succeed again.
+  void set_allocate_msi_status(zx_status_t status) {
+    fbl::AutoLock devices_lock(&devices_lock_);
+    allocate_msi_status_ = status;
   }
 
   zx_status_t GetBti(const pci::Device* /*device*/, uint32_t /*index*/, zx::bti* /*bti*/) final {
@@ -155,6 +178,8 @@ class FakeBus : public BusDeviceInterface {
   uint16_t segment_group_;
   bool use_non_kernel_msi_allocation_ __TA_GUARDED(devices_lock_) = false;
   uint64_t non_kernel_msi_target_addr_ __TA_GUARDED(devices_lock_) = kDefaultNonKernelMsiTargetAddr;
+  std::optional<bool> last_allocate_msi_can_target_64bit_ __TA_GUARDED(devices_lock_);
+  zx_status_t allocate_msi_status_ __TA_GUARDED(devices_lock_) = ZX_OK;
   fdf::OutgoingDirectory* outgoing_ = nullptr;
   async_dispatcher_t* dispatcher_ = nullptr;
   uint32_t composite_spec_count_ = 0;

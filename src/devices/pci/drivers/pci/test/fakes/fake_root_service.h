@@ -220,6 +220,7 @@ class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_r
   }
 
   void AllocateMsi(AllocateMsiRequestView request, AllocateMsiCompleter::Sync& completer) override {
+    last_msi_can_target_64bit_ = request->can_target_64bit;
     zx::msi allocation;
     zx_status_t status =
         zx_msi_allocate(ZX_HANDLE_INVALID, request->msi_count, allocation.reset_and_get_address());
@@ -267,6 +268,7 @@ class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_r
   void set_get_legacy_interrupt_status(std::optional<zx_status_t> status) {
     get_legacy_interrupt_status_ = status;
   }
+  std::optional<bool> last_msi_can_target_64bit() const { return last_msi_can_target_64bit_; }
 
  private:
   FakeEcam* ecam_ = nullptr;
@@ -278,6 +280,7 @@ class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_r
   std::map<uint32_t, zx::interrupt> legacy_irqs_;
   std::function<fuchsia_hardware_pci_root::PlatformInfo()> platform_info_fn_;
   std::optional<zx_status_t> get_legacy_interrupt_status_;
+  std::optional<bool> last_msi_can_target_64bit_;
 
   bool enable_cam_ = true;
   zx_status_t cam_status_ = ZX_OK;

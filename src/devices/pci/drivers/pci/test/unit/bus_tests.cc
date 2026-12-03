@@ -566,12 +566,17 @@ TEST_F(PciBusTests, BdiAllocateMsi) {
   auto* bus = this->bus();
 
   for (uint32_t cnt = 1; cnt <= 32; cnt *= 2) {
-    zx::msi msi = {};
-    fuchsia_hardware_pci_root::wire::MsiAllocationInfo info = {};
-    bus->AllocateMsi(cnt, &msi, &info);
-    EXPECT_EQ(info.irq_count, cnt);
-    EXPECT_EQ(info.target_addr, 0xCAFEu);
-    EXPECT_EQ(info.target_data, 0xC0FEu);
+    for (bool can_target_64bit : {false, true}) {
+      zx::result result = bus->AllocateMsi(cnt, can_target_64bit);
+      ASSERT_OK(result.status_value());
+      EXPECT_TRUE(result->allocation.is_valid());
+      EXPECT_EQ(result->info.irq_count, cnt);
+      EXPECT_EQ(result->info.target_addr, 0xCAFEu);
+      EXPECT_EQ(result->info.target_data, 0xC0FEu);
+      driver_test().RunInEnvironmentTypeContext([can_target_64bit](PciBusTestEnvironment& env) {
+        EXPECT_EQ(env.root_server().last_msi_can_target_64bit(), can_target_64bit);
+      });
+    }
   }
 }
 
@@ -579,16 +584,15 @@ TEST_F(PciBusTests, BdiGetMsiHandle) {
   ASSERT_OK(StartDriver());
   auto* bus = this->bus();
 
-  zx::msi msi = {};
-  fuchsia_hardware_pci_root::wire::MsiAllocationInfo info = {};
-  ASSERT_OK(bus->AllocateMsi(2, &msi, &info));
+  zx::result alloc = bus->AllocateMsi(2, /*can_target_64bit=*/true);
+  ASSERT_OK(alloc.status_value());
 
   zx::vmo cfg_vmo;
   ASSERT_OK(zx::vmo::create(4096, 0, &cfg_vmo));
   ASSERT_OK(cfg_vmo.set_cache_policy(ZX_CACHE_POLICY_UNCACHED_DEVICE));
 
   zx::interrupt interrupt;
-  ASSERT_OK(bus->GetMsiHandle(msi, /*options=*/0, 0, cfg_vmo, 0, &interrupt));
+  ASSERT_OK(bus->GetMsiHandle(alloc->allocation, /*options=*/0, 0, cfg_vmo, 0, &interrupt));
   EXPECT_TRUE(interrupt.is_valid());
   interrupt.reset();
 }

@@ -21,7 +21,6 @@
 namespace pci {
 
 namespace fpci = fuchsia_hardware_pci;
-namespace fpci_root = fuchsia_hardware_pci_root;
 
 zx::result<uint32_t> Device::QueryIrqMode(fpci::InterruptMode mode) {
   const fbl::AutoLock dev_lock(&dev_lock_);
@@ -201,19 +200,16 @@ void Device::DisableLegacyIrq() {
   irqs_.legacy_disabled = true;
 }
 
-zx::result<std::pair<zx::msi, fpci_root::wire::MsiAllocationInfo>> Device::AllocateMsi(
-    uint32_t irq_cnt) {
-  zx::msi msi;
-  fpci_root::wire::MsiAllocationInfo info{};
-  zx_status_t st = bdi_->AllocateMsi(irq_cnt, &msi, &info);
-  if (st != ZX_OK) {
-    return zx::error(st);
+zx::result<MsiAllocation> Device::AllocateMsi(uint32_t irq_cnt, bool can_target_64bit) {
+  zx::result result = bdi_->AllocateMsi(irq_cnt, can_target_64bit);
+  if (result.is_error()) {
+    return result.take_error();
   }
-  ZX_DEBUG_ASSERT(info.irq_count == irq_cnt);
-  fdf::debug("[{}] allocated MSI range [{:#x}, {:#x})", cfg_->addr(), info.target_data,
-             info.target_data + info.irq_count);
+  ZX_DEBUG_ASSERT(result->info.irq_count == irq_cnt);
+  fdf::debug("[{}] allocated MSI range [{:#x}, {:#x})", cfg_->addr(), result->info.target_data,
+             result->info.target_data + result->info.irq_count);
 
-  return zx::ok(std::make_pair(std::move(msi), info));
+  return result;
 }
 
 zx_status_t Device::EnableLegacy() {
@@ -247,7 +243,19 @@ zx_status_t Device::EnableMsi(uint32_t irq_cnt) {
     return ZX_ERR_INVALID_ARGS;
   }
 
-  bool was_bus_mastering = config::Command.ReadFrom(cfg_.get()).bus_master();
+  zx::result result = AllocateMsi(irq_cnt, caps_.msi->is_64bit());
+  if (result.is_error()) {
+    return result.status_value();
+  }
+  auto [alloc, info] = std::move(result.value());
+  // Roots aren't required to honor can_target_64bit, so a 32-bit device can still be handed an
+  // address above 4 GiB that it would truncate.
+  if (!caps_.msi->is_64bit() && (info.target_addr >> 32u) != 0) {
+    fdf::error("[{}] 32-bit MSI device cannot use target address {:#x}", cfg_->addr(),
+               info.target_addr);
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+
   // Bus mastering must be enabled to generate MSI messages.
   const zx_status_t status = SetBusMastering(true);
   if (status != ZX_OK) {
@@ -256,43 +264,36 @@ zx_status_t Device::EnableMsi(uint32_t irq_cnt) {
     return status;
   }
 
-  auto result = AllocateMsi(irq_cnt);
-  if (result.is_ok()) {
-    auto [alloc, info] = std::move(result.value());
-    if (!caps_.msi->is_64bit() && (info.target_addr >> 32u) != 0) {
-      fdf::error("[{}] 32-bit MSI device cannot use target address {:#x}", cfg_->addr(),
-                 info.target_addr);
-      if (!was_bus_mastering) {
-        if (zx_status_t st = SetBusMastering(false); st != ZX_OK) {
-          fdf::warn("[{}] Failed to restore bus mastering state: {}", cfg_->addr(),
-                    zx_status_get_string(st));
-        }
-      }
-      return ZX_ERR_NOT_SUPPORTED;
-    }
-    auto ctrl = caps_.msi->ctrl().ReadFrom(cfg_.get());
-    caps_.msi->tgt_addr().FromValue(static_cast<uint32_t>(info.target_addr)).WriteTo(cfg_.get());
-    if (caps_.msi->is_64bit()) {
-      caps_.msi->tgt_addr_upper()
-          .FromValue(static_cast<uint32_t>(info.target_addr >> 32u))
-          .WriteTo(cfg_.get());
-    }
-    caps_.msi->tgt_data().FromValue(static_cast<uint16_t>(info.target_data)).WriteTo(cfg_.get());
-    if (ctrl.mm_capable()) {
-      ctrl.set_mm_enable(MsiCapability::CountToMmc(irq_cnt));
-    }
-    ctrl.set_enable(1).WriteTo(cfg_.get());
-
-    irqs_.msi_allocation = std::move(alloc);
-    irqs_.mode = fpci::InterruptMode::kMsi;
+  auto ctrl = caps_.msi->ctrl().ReadFrom(cfg_.get());
+  caps_.msi->tgt_addr().FromValue(static_cast<uint32_t>(info.target_addr)).WriteTo(cfg_.get());
+  if (caps_.msi->is_64bit()) {
+    caps_.msi->tgt_addr_upper()
+        .FromValue(static_cast<uint32_t>(info.target_addr >> 32u))
+        .WriteTo(cfg_.get());
   }
-  return result.status_value();
+  caps_.msi->tgt_data().FromValue(static_cast<uint16_t>(info.target_data)).WriteTo(cfg_.get());
+  if (ctrl.mm_capable()) {
+    ctrl.set_mm_enable(MsiCapability::CountToMmc(irq_cnt));
+  }
+  ctrl.set_enable(1).WriteTo(cfg_.get());
+
+  irqs_.msi_allocation = std::move(alloc);
+  irqs_.mode = fpci::InterruptMode::kMsi;
+  return ZX_OK;
 }
 
 zx_status_t Device::EnableMsix(uint32_t irq_cnt) {
   ZX_DEBUG_ASSERT(irqs_.mode == fpci::InterruptMode::kDisabled);
   ZX_DEBUG_ASSERT(!irqs_.msi_allocation);
   ZX_DEBUG_ASSERT(caps_.msix);
+
+  // MSI-X supports non-pow2 counts, but the MSI allocator still allocates in
+  // pow2 based blocks. MSI-X table entries always support 64-bit message addresses.
+  const uint32_t irq_cnt_pow2 = cpp20::bit_ceil(irq_cnt);
+  zx::result result = AllocateMsi(irq_cnt_pow2, /*can_target_64bit=*/true);
+  if (result.is_error()) {
+    return result.status_value();
+  }
 
   // Bus mastering must be enabled to generate MSI-X messages.
   const zx_status_t status = SetBusMastering(true);
@@ -302,19 +303,12 @@ zx_status_t Device::EnableMsix(uint32_t irq_cnt) {
     return status;
   }
 
-  // MSI-X supports non-pow2 counts, but the MSI allocator still allocates in
-  // pow2 based blocks.
-  const uint32_t irq_cnt_pow2 = cpp20::bit_ceil(irq_cnt);
-  auto result = AllocateMsi(irq_cnt_pow2);
-  if (result.is_ok()) {
-    auto [alloc, info] = std::move(result.value());
-    // Enable MSI-X, but mask off all functions until an interrupt is mapped.
-    caps_.msix->ctrl().ReadFrom(cfg_.get()).set_function_mask(1).set_enable(1).WriteTo(cfg_.get());
+  // Enable MSI-X, but mask off all functions until an interrupt is mapped.
+  caps_.msix->ctrl().ReadFrom(cfg_.get()).set_function_mask(1).set_enable(1).WriteTo(cfg_.get());
 
-    irqs_.msi_allocation = std::move(alloc);
-    irqs_.mode = fpci::InterruptMode::kMsiX;
-  }
-  return result.status_value();
+  irqs_.msi_allocation = std::move(result->allocation);
+  irqs_.mode = fpci::InterruptMode::kMsiX;
+  return ZX_OK;
 }
 
 zx_status_t Device::DisableLegacy() {

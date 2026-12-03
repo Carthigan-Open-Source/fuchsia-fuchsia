@@ -282,8 +282,8 @@ class Device : public fidl::WireServer<fuchsia_hardware_pci::Device> {
   // configuring downstream BARs..
   virtual zx::result<> AllocateBars() __TA_EXCLUDES(dev_lock_);
   zx::result<> ConfigureCapabilities() __TA_EXCLUDES(dev_lock_);
-  zx::result<std::pair<zx::msi, fuchsia_hardware_pci_root::wire::MsiAllocationInfo>> AllocateMsi(
-      uint32_t irq_cnt) __TA_REQUIRES(dev_lock_);
+  zx::result<MsiAllocation> AllocateMsi(uint32_t irq_cnt, bool can_target_64bit)
+      __TA_REQUIRES(dev_lock_);
   zx_status_t VerifyAllMsisFreed() __TA_REQUIRES(dev_lock_);
 
   // Disable a device, and anything downstream of it.  The device will

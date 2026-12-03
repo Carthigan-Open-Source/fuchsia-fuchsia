@@ -26,19 +26,19 @@ zx_status_t Bus::UnlinkDevice(pci::Device* device) {
   return devices_.erase(device->config()->bdf()) > 0 ? ZX_OK : ZX_ERR_NOT_FOUND;
 }
 
-zx_status_t Bus::AllocateMsi(uint32_t count, zx::msi* out_allocation,
-                             fuchsia_hardware_pci_root::wire::MsiAllocationInfo* out_info) {
+zx::result<MsiAllocation> Bus::AllocateMsi(uint32_t count, bool can_target_64bit) {
   fbl::AutoLock _(&devices_lock_);
-  fidl::WireResult result = root_client_->AllocateMsi(count, /*can_target_64bit=*/false);
+  fidl::WireResult result = root_client_->AllocateMsi(count, can_target_64bit);
   if (!result.ok()) {
-    return result.status();
+    return zx::error(result.status());
   }
   if (result->is_error()) {
-    return result->error_value();
+    return result->take_error();
   }
-  *out_allocation = zx::msi(result->value()->allocation.release());
-  *out_info = result->value()->info;
-  return ZX_OK;
+  return zx::ok(MsiAllocation{
+      .allocation = zx::msi(result->value()->allocation.release()),
+      .info = result->value()->info,
+  });
 }
 
 zx_status_t Bus::GetMsiHandle(const zx::msi& allocation, uint32_t options, uint16_t msi_id,
