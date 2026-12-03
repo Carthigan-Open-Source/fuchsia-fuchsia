@@ -479,7 +479,9 @@ class TestDebuggerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager, mock_manager_instance)
         self.assertEqual(manager._proc, mock_process)
         mock_daemon_manager_class.assert_called_once_with(
-            port=1234, connect_to_existing=True
+            port=1234,
+            connect_to_existing=True,
+            reuse_existing_daemon=False,
         )
         mock_manager_instance.start.assert_called_once()
 
@@ -499,7 +501,9 @@ class TestDebuggerTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("Failed to start zxdb-daemon", str(context.exception))
         mock_daemon_manager_class.assert_called_once_with(
-            port=1234, connect_to_existing=True
+            port=1234,
+            connect_to_existing=True,
+            reuse_existing_daemon=False,
         )
         mock_manager_instance.start.assert_called_once()
 

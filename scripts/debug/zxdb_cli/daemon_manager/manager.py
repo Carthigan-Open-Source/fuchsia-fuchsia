@@ -271,10 +271,17 @@ class DaemonManager:
         connect_to_existing: bool = False,
         startup_timeout: float = _DEFAULT_STARTUP_TIMEOUT_SECS,
         spawn_fn: Callable[[int], subprocess.Popen[bytes]] | None = None,
+        *,
+        reuse_existing_daemon: bool | None = None,
     ) -> None:
         self.socket_path = socket_path
         self.port = port
         self.connect_to_existing = connect_to_existing
+        self.reuse_existing_daemon = (
+            connect_to_existing
+            if reuse_existing_daemon is None
+            else reuse_existing_daemon
+        )
         self.startup_timeout = startup_timeout
         self.spawn_fn = spawn_fn
         self._proc: subprocess.Popen[bytes] | None = None
@@ -369,14 +376,14 @@ class DaemonManager:
             return False
 
     async def connect_to_running_daemon(
-        self, timeout: float | None = None
+        self, timeout: float | None = None, *, connect: bool = True
     ) -> None:
-        """Sends a StartRequest to the already running daemon to connect it to DAP."""
+        """Sends a StartRequest to the already running daemon, optionally connecting to DAP."""
         if not self.socket_path.exists():
             raise DaemonConnectionError(
                 f"Daemon socket not found at {self.socket_path}. Is it running?"
             )
-        await self._send_start_request(connect=True, timeout=timeout)
+        await self._send_start_request(connect=connect, timeout=timeout)
 
     def _spawn_daemon_process(self, write_fd: int) -> subprocess.Popen[bytes]:
         """Spawns the zxdb-daemon process in the background using FxCmd."""
@@ -526,9 +533,10 @@ class DaemonManager:
                 )
 
                 if handshake_result is True:
-                    if self.connect_to_existing:
+                    if self.reuse_existing_daemon:
                         await self.connect_to_running_daemon(
-                            timeout=_remaining_budget(deadline)
+                            timeout=_remaining_budget(deadline),
+                            connect=self.connect_to_existing,
                         )
                         return None
                     raise DaemonAlreadyRunningError(

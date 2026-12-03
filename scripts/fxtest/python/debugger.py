@@ -23,7 +23,11 @@ async def _start_zxdb_daemon(
     recorder: EventRecorder | None, port: int
 ) -> DaemonManager:
     try:
-        manager = DaemonManager(port=port, connect_to_existing=True)
+        manager = DaemonManager(
+            port=port,
+            connect_to_existing=True,
+            reuse_existing_daemon=False,
+        )
         proc = await manager.start()
         if proc is None:
             raise RuntimeError(

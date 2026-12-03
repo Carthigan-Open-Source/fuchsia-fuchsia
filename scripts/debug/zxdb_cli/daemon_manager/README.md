@@ -35,6 +35,16 @@ coordinate background debugger attachments:
 ```python
 from daemon_manager import DaemonManager
 
-manager = DaemonManager(port=15678, connect_to_existing=True)
+manager = DaemonManager(
+    port=15678,
+    connect_to_existing=True,
+    reuse_existing_daemon=False,
+)
 process = await manager.start()
 ```
+
+Set `reuse_existing_daemon=True` (or leave it `None` to default to
+`connect_to_existing`) to reuse an already-running daemon on that socket, or
+`reuse_existing_daemon=False` to raise `DaemonAlreadyRunningError` instead of
+attaching to an existing daemon. `connect_to_existing` controls whether
+`StartRequest` passes `connect=True` to attach `zxdb`.

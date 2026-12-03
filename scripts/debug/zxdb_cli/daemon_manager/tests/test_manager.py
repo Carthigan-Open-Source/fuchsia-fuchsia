@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1454,7 +1455,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
                     manager, timeout=manager_mod._HANDSHAKE_TIMEOUT_SECS
                 )
                 mock_connect_running.assert_awaited_once_with(
-                    manager, timeout=17.0
+                    manager, timeout=17.0, connect=True
                 )
                 self.assertTrue(sock_path.exists())
 
@@ -1734,6 +1735,144 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
             payload = json.loads(received_requests[0].decode("utf-8"))
             self.assertEqual(payload["command"], "start")
             self.assertTrue(payload["connect"])
+
+    async def test_connect_to_running_daemon_connect_false_wire_payload(
+        self,
+    ) -> None:
+        """Tests that connect_to_running_daemon(connect=False) overrides connect_to_existing."""
+        received_requests: list[bytes] = []
+        reply_sock_path = await self._start_silent_unix_server(
+            received_requests=received_requests,
+            reply_line=b'{"success": true}\n',
+        )
+        manager = DaemonManager(
+            socket_path=reply_sock_path,
+            connect_to_existing=True,
+        )
+        await asyncio.wait_for(
+            manager.connect_to_running_daemon(timeout=5.0, connect=False),
+            timeout=5.0,
+        )
+        self.assertEqual(len(received_requests), 1)
+        payload = json.loads(received_requests[0].decode("utf-8"))
+        self.assertEqual(payload["command"], "start")
+        self.assertFalse(payload["connect"])
+
+    async def test_start_new_daemon_connect_to_existing_without_reuse_sends_connect_true(
+        self,
+    ) -> None:
+        """Tests that start() spawns and sends connect=True when reuse_existing_daemon=False."""
+        temp_dir = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, temp_dir, True)
+        sock_path = Path(temp_dir) / "daemon.sock"
+        received_requests: list[dict[str, Any]] = []
+        loop = asyncio.get_running_loop()
+        server_task: asyncio.Task[asyncio.AbstractServer] | None = None
+        server_sock: socket.socket | None = None
+        mock_proc = _make_mock_popen()
+
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                line = await reader.readline()
+                if not line:
+                    return
+                req = json.loads(line.decode("utf-8"))
+                received_requests.append(req)
+                if req.get("command") == "hello":
+                    reply: dict[str, Any] = {
+                        "success": True,
+                        "body": {"protocol_version": PROTOCOL_VERSION},
+                    }
+                else:
+                    reply = {"success": True}
+                writer.write(json.dumps(reply).encode("utf-8") + b"\n")
+                await writer.drain()
+            finally:
+                writer.close()
+
+        async def cleanup_server() -> None:
+            if server_task is not None:
+                server = await server_task
+                server.close()
+                await server.wait_closed()
+            elif server_sock is not None:
+                server_sock.close()
+
+        self.addAsyncCleanup(cleanup_server)
+
+        def spawn_with_uds(write_fd: int) -> subprocess.Popen[bytes]:
+            nonlocal server_sock, server_task
+            server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server_sock.bind(str(sock_path))
+            server_sock.listen(5)
+            server_sock.setblocking(False)
+            server_task = loop.create_task(
+                asyncio.start_unix_server(handle_client, sock=server_sock)
+            )
+            os.write(write_fd, b"1")
+            return mock_proc
+
+        manager = DaemonManager(
+            socket_path=sock_path,
+            port=15678,
+            connect_to_existing=True,
+            reuse_existing_daemon=False,
+            spawn_fn=spawn_with_uds,
+        )
+        proc = await asyncio.wait_for(manager.start(), timeout=5.0)
+        self.assertIs(proc, mock_proc)
+        self.assertEqual(len(received_requests), 2)
+        self.assertEqual(received_requests[0]["command"], "hello")
+        self.assertEqual(received_requests[1]["command"], "start")
+        self.assertEqual(received_requests[1]["port"], 15678)
+        self.assertTrue(received_requests[1]["connect"])
+
+    @mock.patch.object(
+        DaemonManager, "connect_to_running_daemon", autospec=True
+    )
+    @mock.patch.object(DaemonManager, "do_handshake_and_connect", autospec=True)
+    async def test_start_already_running_reuse_existing_daemon_combinations(
+        self,
+        mock_handshake: mock.Mock,
+        mock_connect_running: mock.Mock,
+    ) -> None:
+        """Tests reuse_existing_daemon defaults and start() behavior across combinations."""
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        sock_path = Path(temp_dir) / "daemon.sock"
+        sock_path.touch()
+        mock_handshake.return_value = True
+
+        cases = (
+            (False, None, False),
+            (True, False, False),
+            (True, None, True),
+            (False, True, True),
+            (True, True, True),
+        )
+        for connect_to_existing, reuse_existing_daemon, expected_reuse in cases:
+            with self.subTest(
+                connect_to_existing=connect_to_existing,
+                reuse_existing_daemon=reuse_existing_daemon,
+            ):
+                mock_connect_running.reset_mock()
+                manager = DaemonManager(
+                    socket_path=sock_path,
+                    connect_to_existing=connect_to_existing,
+                    reuse_existing_daemon=reuse_existing_daemon,
+                )
+                self.assertIs(manager.reuse_existing_daemon, expected_reuse)
+                if expected_reuse:
+                    proc = await manager.start()
+                    self.assertIsNone(proc)
+                    mock_connect_running.assert_awaited_once_with(
+                        manager, timeout=mock.ANY, connect=connect_to_existing
+                    )
+                else:
+                    with self.assertRaises(DaemonAlreadyRunningError):
+                        await manager.start()
+                    mock_connect_running.assert_not_called()
 
 
 class TestDaemonManagerStopSync(unittest.TestCase):
