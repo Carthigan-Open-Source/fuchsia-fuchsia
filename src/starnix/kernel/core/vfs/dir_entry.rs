@@ -107,9 +107,10 @@ atomic_bitflags! {
 
         /// Whether this entry was looked up or created while its parent directory was locked
         /// (i.e. using an fscrypt no-key name) rather than a plaintext name. Such entries are
-        /// never inserted into their parent's `children` cache, cannot be renamed or unlinked
-        /// once the parent's encryption key is added, and do not cache child entries until
-        /// spliced onto a plaintext name.
+        /// never inserted into their parent's `children` cache and cannot be renamed or unlinked
+        /// once the parent's encryption key is added. Once unlocked, an unspliced `NO_KEY`
+        /// directory may cache plaintext children; they stay valid when it is later spliced in
+        /// place.
         const NO_KEY = 1 << 3;
 
         /// Conservative flag indicating that this entry's parent `DirEntry` may belong to a
@@ -434,20 +435,16 @@ impl DirEntry {
         self.flags().contains(DirEntryFlags::NO_KEY)
     }
 
-    /// Returns true if this directory is allowed to cache children (neither a no-key entry, an
-    /// evicted entry, nor a locked encrypted directory).
+    /// Returns true if this directory is allowed to cache children (neither an evicted entry nor a
+    /// locked encrypted directory).
     fn can_cache_children(&self, current_task: &CurrentTask) -> bool {
-        !self.has_nokey_name()
-            && !self.is_evicted()
-            && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
+        !self.is_evicted() && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
     }
 
     /// Returns true if this directory is allowed to cache children using a pre-acquired
     /// `FsNodeInfo` guard.
     fn can_cache_children_with_info(&self, current_task: &CurrentTask, info: &FsNodeInfo) -> bool {
-        !self.has_nokey_name()
-            && !self.is_evicted()
-            && self.node.fail_if_locked(current_task, info).is_ok()
+        !self.is_evicted() && self.node.fail_if_locked(current_task, info).is_ok()
     }
 
     /// Look up a directory entry with the given name as direct child of this
@@ -1241,7 +1238,7 @@ impl DirEntry {
             renamed.local_name.update(new_basename.to_owned());
 
             // Add the renamed child to `new_parent`'s child cache unless `new_parent` cannot
-            // cache children (e.g. an unspliced no-key or evicted entry).
+            // cache children (e.g. a locked or evicted directory).
             if new_parent_can_cache {
                 state.new_parent_children().children.insert(new_basename, Arc::downgrade(&renamed));
                 register_renamed_in_dcache = !renamed_was_cached;
@@ -1432,7 +1429,7 @@ impl DirEntry {
             if !child.has_nokey_name() {
                 match child.ops.revalidate(current_task, &child)? {
                     RevalidateResult::Valid => {
-                        // Do not cache a child in a locked or no-key directory.
+                        // Do not cache a child in a locked or evicted directory.
                         child.record_dcache_use(|| self.can_cache_children(current_task));
                         return Ok((child, CreationStatus::Existed));
                     }
@@ -1769,7 +1766,7 @@ impl<'a> DirEntryLockedChildren<'a> {
         if let Some(child) = self.children.get(name).and_then(Weak::upgrade) {
             debug_assert!(!child.has_nokey_name());
             debug_assert!(!self.entry.is_evicted());
-            // Do not cache a child in a locked, no-key, or evicted directory.
+            // Do not cache a child in a locked or evicted directory.
             child.record_dcache_use(|| self.entry.can_cache_children(current_task));
             return Ok((child, CreationStatus::Existed));
         }
@@ -1840,8 +1837,8 @@ impl<'a> DirEntryLockedChildren<'a> {
             child.lower_flags(DirEntryFlags::NO_KEY);
         }
 
-        // Do not cache a child in a locked, no-key, or evicted directory.
-        if parent_unlocked && !self.entry.has_nokey_name() && !parent_evicted {
+        // Do not cache a child in a locked or evicted directory.
+        if parent_unlocked && !parent_evicted {
             self.children.insert(name, Arc::downgrade(&child));
             child.node.fs().did_create_dir_entry(&child);
         } else {
@@ -3028,34 +3025,54 @@ mod tests {
             let setup_sub = create_dir(&locked, "nokey_sub");
             create_file(&setup_sub, "leaf");
             create_file(&locked, "locked_file");
+            set_locked(&setup_sub, true);
             drop(setup_sub);
             locked.entry.remove_child("nokey_sub".into(), &current_task.kernel().mounts);
             locked.entry.remove_child("locked_file".into(), &current_task.kernel().mounts);
             set_locked(&locked, true);
 
             // 1. A child resolved under a locked directory is marked `NO_KEY` and not cached in
-            // `locked`.
+            // `locked`, and a locked `NO_KEY` directory likewise refrains from caching lookups.
             let before = lookup_count.load(Ordering::SeqCst);
             let nokey_sub = lookup(&locked, "nokey_sub").expect("lookup nokey_sub");
             assert_eq!(lookup_count.load(Ordering::SeqCst), before + 1);
             assert!(nokey_sub.entry.has_nokey_name());
             let _ = lookup(&locked, "nokey_sub").expect("second lookup while locked");
             assert_eq!(lookup_count.load(Ordering::SeqCst), before + 2);
+            let locked_leaf = lookup(&nokey_sub, "leaf").expect("lookup leaf while locked");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), before + 3);
+            assert!(locked_leaf.entry.has_nokey_name());
+            let _ = lookup(&nokey_sub, "leaf").expect("second lookup leaf while locked");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), before + 4);
             assert_eq!(
                 rename(&locked, "nokey_sub", &locked, "renamed_while_locked").unwrap_err(),
                 errno!(ENOKEY),
             );
 
-            // 2. Unlock `locked`: until spliced by a plaintext lookup, `nokey_sub` refrains from
-            // caching direct children, while plaintext children resolved under it do not inherit
-            // `NO_KEY`.
+            // 2. Unlock `locked` and `nokey_sub`: `nokey_sub` caches plaintext children in the
+            // filesystem dcache even before being spliced, without stamping them `NO_KEY`, and
+            // cached children survive a relock without re-marking `DCACHE_REFERENCED`.
             set_locked(&locked, false);
+            set_locked(&nokey_sub, false);
             let before_leaf = lookup_count.load(Ordering::SeqCst);
             let leaf1 = lookup(&nokey_sub, "leaf").expect("lookup leaf 1");
             assert!(!leaf1.entry.has_nokey_name());
+            let leaf1_weak = Arc::downgrade(&leaf1.entry);
+            drop(leaf1);
             let leaf2 = lookup(&nokey_sub, "leaf").expect("lookup leaf 2");
-            assert_eq!(lookup_count.load(Ordering::SeqCst), before_leaf + 2);
-            assert!(!Arc::ptr_eq(&leaf1.entry, &leaf2.entry));
+            assert_eq!(lookup_count.load(Ordering::SeqCst), before_leaf + 1);
+            assert!(Arc::ptr_eq(&leaf2.entry, &leaf1_weak.upgrade().expect("leaf kept by dcache")));
+            assert!(leaf2.entry.flags().contains(DirEntryFlags::DCACHE_REFERENCED));
+
+            set_locked(&nokey_sub, true);
+            fs.forget_dir_entry_uses();
+            drop(leaf2);
+            let leaf3 = lookup(&nokey_sub, "leaf").expect("lookup cached leaf while relocked");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), before_leaf + 1);
+            assert!(Arc::ptr_eq(&leaf3.entry, &leaf1_weak.upgrade().expect("leaf kept by dcache")));
+            assert!(!leaf3.entry.flags().contains(DirEntryFlags::DCACHE_REFERENCED));
+            drop(leaf3);
+            set_locked(&nokey_sub, false);
 
             // 3. Concurrent unlock mid-lookup rejects `NO_KEY` entries with `ENOKEY` on `rename`
             // and `ENOENT` on `unlink`.
@@ -3101,8 +3118,7 @@ mod tests {
 
             // 4. Destination unlock mid-lookup (`lookup_replaced` TOCTOU) returns `ENOKEY` for
             // both missing and existing destinations, and moving a directory with a submount into
-            // an unspliced `NO_KEY` parent preserves the submount without caching under
-            // `nokey_sub`.
+            // an unlocked unspliced `NO_KEY` parent keeps it cached and preserves the submount.
             let cached_dir = create_dir(&root, "cached_dir");
             create_file(&cached_dir, "toctou_src");
             set_locked(&locked, true);
@@ -3130,13 +3146,15 @@ mod tests {
             assert!(!moved_dir.entry.has_nokey_name());
             assert!(!submount_point.entry.has_nokey_name());
             let lookups_before_nokey = lookup_count.load(Ordering::SeqCst);
-            let _ = lookup(&nokey_sub, "moved_in_nokey").expect("lookup moved_in_nokey");
-            assert_eq!(lookup_count.load(Ordering::SeqCst), lookups_before_nokey + 1);
+            let moved_in_nokey =
+                lookup(&nokey_sub, "moved_in_nokey").expect("lookup moved_in_nokey");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), lookups_before_nokey);
+            assert!(Arc::ptr_eq(&moved_in_nokey.entry, &moved_dir.entry));
             let resolved_mnt = lookup(&moved_dir, "mnt").expect("lookup mnt after rename");
             assert!(Arc::ptr_eq(&resolved_mnt.entry.node.fs(), &sub_fs));
 
-            // 5. Renaming an uncached plaintext entry out of `nokey_sub` into `cached_dir` caches
-            // it under `cached_dir`.
+            // 5. Renaming a plaintext entry out of `nokey_sub` into `cached_dir` keeps it cached
+            // under `cached_dir`.
             create_dir(&nokey_sub, "from_nokey");
             rename(&nokey_sub, "from_nokey", &cached_dir, "into_cached")
                 .expect("rename from nokey parent into cached_dir");
@@ -3146,16 +3164,44 @@ mod tests {
             assert!(!moved_into_cached.entry.has_nokey_name());
 
             // 6. Looking up `nokey_sub` under the unlocked `locked` directory splices it in place,
-            // clears `NO_KEY`, and enables child caching.
+            // clears `NO_KEY`, and preserves its already-cached children.
             let canonical_sub = lookup(&locked, "nokey_sub").expect("lookup canonical_sub");
             assert!(Arc::ptr_eq(&canonical_sub.entry, &nokey_sub.entry));
             assert!(!canonical_sub.entry.has_nokey_name());
 
-            let cached_leaf1 = lookup(&canonical_sub, "leaf").expect("lookup cached_leaf1");
-            let after_first = lookup_count.load(Ordering::SeqCst);
-            let cached_leaf2 = lookup(&canonical_sub, "leaf").expect("lookup cached_leaf2");
-            assert_eq!(lookup_count.load(Ordering::SeqCst), after_first);
-            assert!(Arc::ptr_eq(&cached_leaf1.entry, &cached_leaf2.entry));
+            let before_cached_leaf = lookup_count.load(Ordering::SeqCst);
+            let cached_leaf = lookup(&canonical_sub, "leaf").expect("lookup cached_leaf");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), before_cached_leaf);
+            assert!(Arc::ptr_eq(
+                &cached_leaf.entry,
+                &leaf1_weak.upgrade().expect("leaf kept by dcache across splice"),
+            ));
+
+            // 7. Purging the dcache drops a cached child and unpins its unspliced `NO_KEY`
+            // directory when no external handles remain.
+            let setup_ephemeral = create_dir(&locked, "ephemeral_sub");
+            create_file(&setup_ephemeral, "ephemeral_leaf");
+            set_locked(&setup_ephemeral, true);
+            drop(setup_ephemeral);
+            locked.entry.remove_child("ephemeral_sub".into(), &current_task.kernel().mounts);
+            set_locked(&locked, true);
+
+            let ephemeral_sub = lookup(&locked, "ephemeral_sub").expect("lookup ephemeral_sub");
+            assert!(ephemeral_sub.entry.has_nokey_name());
+            set_locked(&locked, false);
+            set_locked(&ephemeral_sub, false);
+            let ephemeral_leaf =
+                lookup(&ephemeral_sub, "ephemeral_leaf").expect("lookup ephemeral_leaf");
+            let ephemeral_sub_weak = Arc::downgrade(&ephemeral_sub.entry);
+            let ephemeral_leaf_weak = Arc::downgrade(&ephemeral_leaf.entry);
+            drop(ephemeral_leaf);
+            drop(ephemeral_sub);
+            assert!(ephemeral_leaf_weak.upgrade().is_some());
+            assert!(ephemeral_sub_weak.upgrade().is_some());
+
+            fs.purge_dcache();
+            assert!(ephemeral_leaf_weak.upgrade().is_none());
+            assert!(ephemeral_sub_weak.upgrade().is_none());
         })
         .await;
     }

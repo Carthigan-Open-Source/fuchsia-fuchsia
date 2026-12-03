@@ -1738,6 +1738,7 @@ mod fscrypt_test {
         std::fs::create_dir(&sub_path).expect("create sub failed");
         std::fs::write(sub_path.join("src"), "updated").expect("write src failed");
         std::fs::write(sub_path.join("dst"), "initial").expect("write dst failed");
+        std::fs::write(sub_path.join("leaf"), "leaf").expect("write leaf failed");
         std::fs::create_dir(sub_path.join("child_dir")).expect("create child_dir failed");
 
         // Lock `dir_path`, drop caches so unwrapped keys are evicted, and open `sub` via its
@@ -1751,14 +1752,24 @@ mod fscrypt_test {
         let nokey_sub_dir =
             std::fs::File::open(nokey_sub_entry.path()).expect("open no-key subdir failed");
 
-        // Re-add the same wrapping key and open `sub` via its plaintext name so `nokey_sub_dir`
-        // and `plain_sub_dir` hold distinct `DirEntry` handles for the same directory `FsNode`.
+        // Re-add the same wrapping key, cache a direct child (`leaf`) through the unspliced
+        // `nokey_sub_dir`, then open `sub` via its plaintext name so it splices in place.
         assert_eq!(add_encryption_key_with_key_bytes(&root_dir, raw_key).0, 0);
+        let nokey_sub_fd = PathBuf::from(format!("/proc/self/fd/{}", nokey_sub_dir.as_raw_fd()));
+        assert_eq!(std::fs::read_to_string(nokey_sub_fd.join("leaf")).unwrap(), "leaf");
+
         let plain_sub_dir = std::fs::File::open(&sub_path).expect("open plaintext subdir failed");
         let _ = std::fs::File::open(sub_path.join("src")).expect("open plaintext src failed");
 
-        let nokey_sub_fd = PathBuf::from(format!("/proc/self/fd/{}", nokey_sub_dir.as_raw_fd()));
         let plain_sub_fd = PathBuf::from(format!("/proc/self/fd/{}", plain_sub_dir.as_raw_fd()));
+
+        // Unlinking `leaf` through the spliced plaintext path must invalidate the direct child
+        // cached pre-splice under `nokey_sub_dir`.
+        std::fs::remove_file(sub_path.join("leaf")).expect("unlink leaf failed");
+        assert_eq!(
+            std::fs::metadata(nokey_sub_fd.join("leaf")).unwrap_err().kind(),
+            ErrorKind::NotFound,
+        );
 
         std::fs::rename(nokey_sub_fd.join("src"), plain_sub_fd.join("dst"))
             .expect("rename across no-key and plaintext directory fds failed");
