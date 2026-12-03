@@ -43,7 +43,8 @@ py_library(
     ],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "rsninja",
     srcs = ["rsninja.py"],
@@ -73,4 +74,36 @@ host_py_test(
     srcs = ["rsclient_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":rsclient"],
+)
+
+host_py_test(
+    name = "related_invocations_test",
+    srcs = ["related_invocations_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":related_invocations"],
+)
+
+host_py_test(
+    name = "rs_profile_test",
+    srcs = ["rs_profile_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":rs_profile"],
+)
+
+host_py_test(
+    name = "rsninja_test",
+    srcs = ["rsninja_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":rsninja"],
+)
+
+host_py_test(
+    name = "rsproxy_wrap_test",
+    srcs = ["rsproxy_wrap_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":rsproxy_wrap",
+        "//build/auth:auth_env",
+        "//build/auth:select_auth_method",
+    ],
 )

@@ -6,6 +6,7 @@
 import signal
 import subprocess
 import unittest
+from collections.abc import Callable
 from typing import Any
 from unittest import mock
 
@@ -34,7 +35,9 @@ class SignalUtilsTest(unittest.TestCase):
         process: managed_process.ManagedProcess,
         verbose: bool = False,
         timeout: float | None = None,
-        timeout_callback: Any = None,
+        timeout_callback: (
+            Callable[[managed_process.ManagedProcess, float], None] | None
+        ) = None,
         initial_timeout: float | None = None,
     ) -> int:
         return signal_utils.SignalManagedProcess(
@@ -269,12 +272,11 @@ class SignalUtilsTest(unittest.TestCase):
         mock_spawn.return_value = mock_proc
 
         post_spawn_called = []
-        timeout_cb = lambda p, e: None
 
         managed = signal_utils.SignalManagedProcess(
             ["cmd"],
             timeout=60.0,
-            timeout_callback=timeout_cb,
+            timeout_callback=lambda p, e: None,
             post_spawn_callback=lambda p: post_spawn_called.append(p),
         )
         rc = managed.run()
@@ -377,13 +379,11 @@ class SignalUtilsTest(unittest.TestCase):
         mock_spawn.return_value = mock_proc
         mock_wait.return_value = 0
 
-        timeout_cb = lambda p, e: None
-
         managed = signal_utils.SignalManagedProcess(
             ["cmd"],
             timeout=60.0,
             initial_timeout=2.0,
-            timeout_callback=timeout_cb,
+            timeout_callback=lambda p, e: None,
         )
         rc = managed.run()
 

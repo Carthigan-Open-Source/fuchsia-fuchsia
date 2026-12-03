@@ -4,10 +4,7 @@
 
 import("//build/bazel/bazel_host_tool.gni")
 import("//build/go/golden_go_proto.gni")
-import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/python/golden_python_proto.gni")
-import("//build/python/python_library.gni")
-import("//build/testing/python_build_time_tests.gni")
 
 if (is_host) {
   golden_go_proto("build_artifacts") {
@@ -47,25 +44,6 @@ if (is_host) {
     sources = [ "proto/static.proto" ]
   }
 
-  python_library("fint_build_lib") {
-    sources = [ "fint_build.py" ]
-    library_deps = [
-      "//build/scripts:build_timeout",
-      "//build/scripts:signal_utils",
-    ]
-    deps = [ "proto" ]
-  }
-
-  python_build_time_tests("fint_build_test") {
-    tests = [ "fint_build_test.py" ]
-    deps = [
-      ":fint_build_lib",
-      "//build/prebuilt/third_party/protobuf-py3:protobuf-py3-wheel",
-    ]
-    python_wheel_dirs =
-        [ "${cipd_prebuilt_root}/prebuilt/third_party/protobuf-py3-wheel" ]
-  }
-
   bazel_host_tool("fint") {
     bazel_target = ":fint"
     bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/fint_/fint"
@@ -75,7 +53,9 @@ if (is_host) {
 group("tests") {
   testonly = true
   deps = [
-    ":fint_build_test($host_toolchain)",
+    # Type checks fint_build.py with mypy, since Pyrefly can't check its
+    # generated protobuf imports.
+    ":fint_build_lib($host_toolchain)",
     ":fint_lib_tests($host_toolchain)",
   ]
 }
@@ -191,5 +171,16 @@ if (is_host) {
       "//third_party/golibs:github.com/google/go-cmp/cmp/cmpopts",
       "//third_party/golibs:google.golang.org/protobuf",
     ]
+  }
+}
+if (is_host) {
+  python_library("fint_build_lib") {
+    sources = [ "fint_build.py" ]
+    deps = [
+      "//build/scripts:build_timeout",
+      "//build/scripts:signal_utils",
+      "//tools/integration/fint/proto",
+    ]
+    enable_mypy = true
   }
 }

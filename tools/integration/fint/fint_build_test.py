@@ -1588,6 +1588,16 @@ class BuildContextToolPathsTest(unittest.TestCase):
 class MainExecutionTest(unittest.TestCase):
     """Integration tests for the wrapper main() execution flow."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        fake_root = pathlib.Path(
+            self.enterContext(tempfile.TemporaryDirectory())
+        )
+        (fake_root / ".jiri_manifest").touch()
+        self.enterContext(
+            mock.patch.object(fint_build, "fuchsia_root", fake_root)
+        )
+
     @mock.patch.object(subprocess, "run")
     @mock.patch.object(signal_utils, "SignalManagedProcess")
     def test_main_writes_build_artifacts_json(
@@ -2128,6 +2138,16 @@ class MainExecutionTest(unittest.TestCase):
 
 class FintBuildMainTest(unittest.TestCase):
     """Tests for the main() function entrypoint of fint_build.py."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        fake_root = pathlib.Path(
+            self.enterContext(tempfile.TemporaryDirectory())
+        )
+        (fake_root / ".jiri_manifest").touch()
+        self.enterContext(
+            mock.patch.object(fint_build, "fuchsia_root", fake_root)
+        )
 
     def test_main_print_artifact_dir_success(self) -> None:
         """Verifies that --print-artifact-dir outputs the correct directory."""

@@ -121,6 +121,12 @@ class LauncherTest(unittest.TestCase):
         # startup, which would take the closed-stdio slot in these children.
         for key in ("FX_PYTHON_FORKSERVER_SOCKET", "LD_PRELOAD", "PYTHONPATH"):
             env.pop(key, None)
+        stdlib_zip = os.path.join(
+            os.path.dirname(sys.executable),
+            f"lib_python{sys.version_info.major}.{sys.version_info.minor}.zip",
+        )
+        if os.path.isfile(stdlib_zip):
+            env["PYTHONPATH"] = stdlib_zip
         env.update(extra)
         return env
 

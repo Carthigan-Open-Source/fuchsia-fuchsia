@@ -29,7 +29,7 @@ class PropertiesTest(unittest.TestCase):
             properties.str_to_bool("maybe")
 
     def test_parse_properties(self) -> None:
-        test_cases = [
+        test_cases: list[tuple[str, dict[str, str]]] = [
             ("key=value\n", {"key": "value"}),
             ("  key  =  value  \n", {"key": "value"}),
             ('export key="value"\n', {"key": "value"}),

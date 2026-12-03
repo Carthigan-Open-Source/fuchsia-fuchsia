@@ -65,7 +65,10 @@ py_library(
     name = "select_auth_method",
     srcs = ["select_auth_method.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build/scripts:__pkg__"],
+    visibility = [
+        "//build/resultstore:__pkg__",
+        "//build/scripts:__pkg__",
+    ],
     deps = [
         ":gcloud",
         ":loas",

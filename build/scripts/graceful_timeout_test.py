@@ -23,7 +23,7 @@ EXIT_SIGKILL: int = 128 + int(signal.SIGKILL)
 EXIT_SIGINT: int = 128 + int(signal.SIGINT)
 
 
-class FakeManagedProcess:
+class FakeManagedProcess(managed_process.ManagedProcess):
     """Fake process implementing ManagedProcess interface for deterministic unit tests."""
 
     def __init__(
@@ -33,12 +33,16 @@ class FakeManagedProcess:
         returncode: int | None = 0,
     ) -> None:
         self.pid = pid
-        self.pgid = pgid
-        self.returncode = returncode
+        self._pgid = pgid
+        self._returncode = returncode
         self.signals: list[tuple[int, managed_process.ProcessTarget]] = []
         self.poll_responses: list[int | None] = []
         self.wait_responses: list[Any] = [0]
         self.wait_calls = 0
+
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
 
     def poll(self) -> int | None:
         if self.poll_responses:
@@ -56,7 +60,9 @@ class FakeManagedProcess:
         return self.returncode if self.returncode is not None else 0
 
     def send_signal(
-        self, sig: int, target: managed_process.ProcessTarget
+        self,
+        sig: int,
+        target: managed_process.ProcessTarget = managed_process.ProcessTarget.LEADER,
     ) -> None:
         self.signals.append((sig, target))
 
@@ -272,14 +278,15 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(sched_from_json.total_grace_seconds(), 240.0)
 
     def test_schedule_deserialization_invalid_raises_value_error(self) -> None:
+        not_a_dict: Any = "not_a_dict"
         test_cases = [
             (
                 "non-dict schedule",
-                lambda: graceful_timeout.Schedule.from_dict("not_a_dict"),
+                lambda: graceful_timeout.Schedule.from_dict(not_a_dict),
             ),
             (
                 "non-dict step",
-                lambda: graceful_timeout.ScheduleStep.from_dict("not_a_dict"),
+                lambda: graceful_timeout.ScheduleStep.from_dict(not_a_dict),
             ),
             (
                 "step missing duration and scale",
@@ -325,7 +332,7 @@ class ScheduleTest(unittest.TestCase):
     def test_schedule_step_invalid_configuration_raises_value_error(
         self,
     ) -> None:
-        test_cases = [
+        test_cases: list[tuple[str, dict[str, Any], str | None]] = [
             (
                 "both duration and scale specified",
                 {

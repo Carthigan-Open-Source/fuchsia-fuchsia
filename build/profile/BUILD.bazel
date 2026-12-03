@@ -83,3 +83,13 @@ host_py_test(
         ":procfs",
     ],
 )
+
+host_py_test(
+    name = "profile_wrap_test",
+    srcs = ["profile_wrap_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":profile_wrap",
+        "//build/scripts:signal_utils",
+    ],
+)

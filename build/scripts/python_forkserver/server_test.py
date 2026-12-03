@@ -120,9 +120,23 @@ class ForkserverTest(unittest.TestCase):
         env.pop(_SOCKET_ENV, None)
         # Under action tracing, fsatrace's preload opens an fd at startup.
         env.pop("LD_PRELOAD", None)
+        # Bazel's py_binary bootstrap sets PYTHONSAFEPATH=1, which omits the
+        # script directory from sys.path for spawned child scripts.
+        env.pop("PYTHONSAFEPATH", None)
         env.pop(worker.ENV_PYTHONPATH, None)
         env[worker.ENV_DONT_WRITE_BYTECODE] = "1"
         env.update(extra)
+        stdlib_zip = (
+            Path(sys.executable).parent
+            / f"lib_python{sys.version_info.major}.{sys.version_info.minor}.zip"
+        )
+        if stdlib_zip.is_file():
+            existing = env.get(worker.ENV_PYTHONPATH)
+            env[worker.ENV_PYTHONPATH] = (
+                f"{existing}{os.pathsep}{stdlib_zip}"
+                if existing
+                else str(stdlib_zip)
+            )
         return env
 
     def _client_cmd(
@@ -194,7 +208,7 @@ class ForkserverTest(unittest.TestCase):
 
     def _start_server(
         self, tag: str, forkers: int | None = 2
-    ) -> tuple[subprocess.Popen[bytes], str, Path]:
+    ) -> tuple[subprocess.Popen[Any], str, Path]:
         sock_name = self._sock_name(tag)
         stats_path = self.tree / f"stats_{tag}.json"
         args = ["--stats", str(stats_path)]
@@ -216,7 +230,7 @@ class ForkserverTest(unittest.TestCase):
         ready: bytes = b"R",
         server: list[str] | None = None,
         **popen_kwargs: Any,
-    ) -> subprocess.Popen[bytes]:
+    ) -> subprocess.Popen[Any]:
         """Starts server.py like forkserver_wrap.py and waits until it's ready.
 
         Asserts that the ready pipe gets `ready` and then EOF.
@@ -458,12 +472,11 @@ class ForkserverTest(unittest.TestCase):
     def test_parallel_burst_across_forkers(self) -> None:
         proc, sock, stats_path = self._start_server("burst", forkers=4)
         with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
-            rcs = list(
-                pool.map(
-                    lambda _: self._run_client(["noop"], sock).returncode,
-                    range(160),
-                )
+            futures = tuple(
+                pool.submit(self._run_client, ["noop"], sock)
+                for _ in range(160)
             )
+            rcs = tuple(f.result().returncode for f in futures)
         self.assertTrue(all(r == 0 for r in rcs))
         self.assertEqual(self._stop_server(proc), 0)
         stats = json.loads(stats_path.read_text())
@@ -747,7 +760,7 @@ class ForkserverTest(unittest.TestCase):
             "import sys\nsys.stderr.write(str(sys.stdout.line_buffering))\n"
         )
         proc, sock, _ = self._start_server("buffering", forkers=1)
-        runs = {
+        runs: dict[str, tuple[list[str], dict[str, str]]] = {
             "direct": ([sys.executable, *_PY_OPTS, str(script)], {}),
             "served": (self._client_cmd(str(script), []), {_SOCKET_ENV: sock}),
         }

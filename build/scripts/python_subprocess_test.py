@@ -8,6 +8,7 @@ import os
 import pathlib
 import subprocess
 import unittest
+from typing import Any
 from unittest import mock
 
 from build.scripts import python_subprocess
@@ -154,7 +155,7 @@ class PythonSubprocessTest(unittest.TestCase):
         self.assertEqual(env["PYTHONPATH"], str(self.source_dir))
 
     def test_prepare_cmd_and_env_ignores_none_env(self) -> None:
-        popen_kwargs = {"env": None}
+        popen_kwargs: dict[str, Any] = {"env": None}
         cmd, env = python_subprocess.cmd_and_env(
             cmd=["script.py"],
             source_dir=self.source_dir,

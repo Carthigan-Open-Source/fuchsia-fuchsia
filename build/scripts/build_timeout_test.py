@@ -11,9 +11,12 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from build.scripts import build_timeout, graceful_timeout, managed_process
+
+type JSONObject = dict[str, Any]
 
 
 class BuildTimeoutTest(unittest.TestCase):
@@ -89,7 +92,7 @@ class BuildTimeoutTest(unittest.TestCase):
             log_dir = tmp_path / "timeout_logs"
             log_dir.mkdir(parents=True, exist_ok=True)
 
-            snapshot_data = {
+            snapshot_data: JSONObject = {
                 "pid": 1234,
                 "ppid": 1,
                 "comm": "ninja",
@@ -203,7 +206,7 @@ class BuildTimeoutTest(unittest.TestCase):
             log_dir = tmp_path / "timeout_logs"
             log_dir.mkdir(parents=True, exist_ok=True)
 
-            snapshot_data = {
+            snapshot_data: JSONObject = {
                 "pid": 1234,
                 "ppid": 1,
                 "comm": "ninja",
@@ -242,7 +245,7 @@ class BuildTimeoutTest(unittest.TestCase):
             log_dir = tmp_path / "timeout_logs"
             log_dir.mkdir(parents=True, exist_ok=True)
 
-            snapshot_data = {
+            snapshot_data: JSONObject = {
                 "pid": 1234,
                 "ppid": 1,
                 "comm": "ninja",
@@ -341,7 +344,7 @@ class BuildTimeoutTest(unittest.TestCase):
     def test_timeout_metadata_collect(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             timeout_dir = Path(tmpdir)
-            snapshot_data = {
+            snapshot_data: JSONObject = {
                 "pid": 100,
                 "ppid": 1,
                 "comm": "ninja",

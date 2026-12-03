@@ -95,6 +95,7 @@ if (is_host) {
     sources = [ "select_auth_method.py" ]
     visibility = [
       ":*",
+      "//build/resultstore:*",
       "//build/scripts:*",
     ]
     deps = [

@@ -4,6 +4,7 @@
 
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -18,10 +19,18 @@ py_library(
     ],
 )
 
+host_py_test(
+    name = "setting_test",
+    srcs = ["setting_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":setting"],
+)
+
 # @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "client",
     srcs = ["client.py"],
+    imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
@@ -38,6 +47,7 @@ py_library(
 py_library(
     name = "stats",
     srcs = ["stats.py"],
+    imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
@@ -67,6 +77,38 @@ py_library(
     ],
 )
 
+host_py_test(
+    name = "client_test",
+    srcs = ["client_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":client"],
+)
+
+# Bazel-only: test fixture for server_test.
+# @bazel2gn:skip
+py_library(
+    name = "server_test_data",
+    testonly = True,
+    srcs = [
+        "test_data/fake_wrapper.py",
+        "test_data/remote_action.py",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "server_test",
+    testonly = True,
+    srcs = ["server_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":client",
+        ":server",
+        ":server_test_data",
+        ":worker",
+    ],
+)
+
 # @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "forkserver_wrap",
@@ -77,5 +119,15 @@ py_library(
         ":client",
         ":server",
         "//build/scripts:signal_utils",
+    ],
+)
+
+host_py_test(
+    name = "forkserver_wrap_test",
+    srcs = ["forkserver_wrap_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":forkserver_wrap",
+        ":worker",
     ],
 )

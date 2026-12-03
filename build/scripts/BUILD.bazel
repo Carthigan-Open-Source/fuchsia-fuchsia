@@ -118,7 +118,8 @@ py_library(
     ],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "ninjatrace2json",
     srcs = ["ninjatrace2json.py"],
@@ -159,4 +160,88 @@ host_py_test(
         ":lock_utils",
         "//build/profile:procfs_test_utils",
     ],
+)
+
+host_py_test(
+    name = "python_subprocess_test",
+    srcs = ["python_subprocess_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":python_subprocess"],
+)
+
+host_py_test(
+    name = "managed_process_test",
+    srcs = ["managed_process_test.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":managed_process"],
+)
+
+host_py_test(
+    name = "properties_test",
+    srcs = ["properties_test.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":properties"],
+)
+
+host_py_test(
+    name = "signal_utils_test",
+    srcs = ["signal_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":managed_process",
+        ":signal_utils",
+    ],
+)
+
+host_py_test(
+    name = "pstree_test",
+    srcs = ["pstree_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":pstree",
+        "//build/profile:procfs",
+    ],
+)
+
+host_py_test(
+    name = "graceful_timeout_test",
+    srcs = ["graceful_timeout_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":graceful_timeout",
+        ":managed_process",
+        ":signal_utils",
+        "//build/python/modules/serialization",
+    ],
+)
+
+host_py_test(
+    name = "build_timeout_test",
+    srcs = ["build_timeout_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":build_timeout",
+        ":graceful_timeout",
+        ":managed_process",
+        ":pstree",
+        "//build/python/modules/serialization",
+    ],
+)
+
+host_py_test(
+    name = "ninjatrace2json_test",
+    srcs = ["ninjatrace2json_test.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":ninjatrace2json"],
+)
+
+host_py_test(
+    name = "service_profile_test",
+    srcs = ["service_profile_test.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":service_profile"],
 )

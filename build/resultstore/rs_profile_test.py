@@ -68,7 +68,7 @@ class RsProfileTest(unittest.TestCase):
         self.assertEqual(p3.rs_project, "")
 
     def test_rs_profile_from_dict_success(self) -> None:
-        data = {
+        data: rs_profile.JSONObject = {
             "rs_instance": "projects/fake-project/instances/default",
             "cas_instance": "projects/fake-project/instances/default-cas",
             "results_url": "http://fake-results-url/",  # trailing slash should be normalized
@@ -88,7 +88,7 @@ class RsProfileTest(unittest.TestCase):
         self.assertEqual(profile.auth_type, "fake-auth")
 
     def test_rs_profile_from_dict_missing_fields_raises(self) -> None:
-        invalid_data = {
+        invalid_data: rs_profile.JSONObject = {
             "rs_instance": "projects/fake-project/instances/fake-instance",
             "cas_instance": "projects/fake-project/instances/fake-cas",
             # "results_url" is missing
@@ -100,7 +100,7 @@ class RsProfileTest(unittest.TestCase):
         self.assertIn("results_url", str(ctx.exception))
 
     def test_rs_profile_from_dict_missing_profile_name_raises(self) -> None:
-        invalid_data = {
+        invalid_data: rs_profile.JSONObject = {
             "rs_instance": "projects/fake-project/instances/fake-instance",
             "cas_instance": "projects/fake-project/instances/fake-cas",
             "results_url": "http://fake",

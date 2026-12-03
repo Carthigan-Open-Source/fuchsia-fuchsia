@@ -184,6 +184,10 @@ class MainTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             marker = pathlib.Path(td, client.SLOW_PATH_MARKER)
             marker.touch()
+
+            def fake_run_command(*_args: object, **_kwargs: object) -> int:
+                return int(marker.exists())
+
             with (
                 mock.patch.object(
                     forkserver_wrap,
@@ -196,7 +200,7 @@ class MainTest(unittest.TestCase):
                 mock.patch.object(
                     forkserver_wrap.signal_utils,
                     "run_command",
-                    side_effect=lambda *args, **kwargs: int(marker.exists()),
+                    side_effect=fake_run_command,
                 ),
             ):
                 ret = forkserver_wrap.main(
@@ -233,8 +237,14 @@ class LifecycleTest(unittest.TestCase):
             log_dir = pathlib.Path(td, "logs")
             log_dir.mkdir()
             env = dict(os.environ)
-            for key in ("PYTHONPATH", "LD_PRELOAD"):
+            for key in ("PYTHONPATH", "LD_PRELOAD", "PYTHONSAFEPATH"):
                 env.pop(key, None)
+            stdlib_zip = (
+                pathlib.Path(sys.executable).parent
+                / f"lib_python{sys.version_info.major}.{sys.version_info.minor}.zip"
+            )
+            if stdlib_zip.is_file():
+                env["PYTHONPATH"] = str(stdlib_zip)
             with mock.patch.object(forkserver_wrap, "_SERVER", server_py):
                 server, socket_name = forkserver_wrap.start_server(
                     build_dir, log_dir, env
@@ -302,9 +312,19 @@ class SignalEndToEndTest(unittest.TestCase):
 
     def _env(self) -> dict[str, str]:
         env = dict(os.environ)
-        for name in (forkserver_wrap.ENV_SOCKET, "LD_PRELOAD"):
+        for name in (
+            forkserver_wrap.ENV_SOCKET,
+            "LD_PRELOAD",
+            "PYTHONSAFEPATH",
+        ):
             env.pop(name, None)
         env["PYTHONPATH"] = str(self.root)
+        stdlib_zip = (
+            pathlib.Path(sys.executable).parent
+            / f"lib_python{sys.version_info.major}.{sys.version_info.minor}.zip"
+        )
+        if stdlib_zip.is_file():
+            env["PYTHONPATH"] = f"{self.root}{os.pathsep}{stdlib_zip}"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         return env
 

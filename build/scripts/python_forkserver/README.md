@@ -169,10 +169,10 @@ Server-to-client messages are 5 bytes: a tag byte and an i32le value.
 
 ## Testing
 
-The tests run during the build, the same way CQ runs them:
+The tests are Bazel host tests, the same way CQ runs them:
 
 ```sh
-fx build //build/scripts/python_forkserver:tests
+fx bazel test --config=host //build/scripts/python_forkserver:all
 ```
 
 To iterate on one test file without a build, run it the way the build does:
