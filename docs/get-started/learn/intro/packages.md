@@ -49,56 +49,36 @@ are packages that can be delivered to the device.
 ### Monitor package loading
 
 Packages are resolved and loaded on demand by a Fuchsia device. Take a look at
-this in action with the `spinning-square` example package.
+this in action with the `sed` package.
 
-From the device shell prompt, you can confirm whether a known package is
-currently on the device:
+Resolve the package on the target device:
 
 ```posix-terminal
-fx shell pkgctl pkg-status fuchsia-pkg://fuchsia.com/spinning-square-rs
+ffx target package resolve fuchsia-pkg://fuchsia.com/sed
 ```
 
 ```none {:.devsite-disable-click-to-copy}
-Package in registered TUF repo: yes (merkle=ef65e2ed...)
-Package on disk: no
+Successfully resolved fuchsia-pkg://fuchsia.com/sed
 ```
 
-Open a new terminal and begin streaming the device logs for `pkg-resolver`:
+Inspect recent package resolves recorded by `pkg-cache` to verify that the
+package was loaded from your local TUF repository:
 
 ```posix-terminal
-ffx log --filter pkg-resolver
+ffx inspect show bootstrap/pkg-cache:root/fuchsia.pkg.PackageResolver-full/recent | grep -B 7 'fuchsia-pkg://fuchsia.com/sed'
 ```
 
-This shows all the instances where a package was loaded from the package
-server.
-
-From the device shell prompt, attempt to resolve the package:
-
-```posix-terminal
-ffx target package resolve fuchsia-pkg://fuchsia.com/spinning-square-rs
-```
-
-Note: If you work on an older version of Fuchsia, `ffx target package` might not
-be available, and the above command will error out. If this is the case, use
-the following as a fallback:
-`fx shell pkgctl resolve fuchsia-pkg://fuchsia.com/spinning-square-rs`
-
-Notice the new lines added to the log output for `pkg-resolver`:
+The output shows the matching entry with `authority = tuf`:
 
 ```none {:.devsite-disable-click-to-copy}
-[pkg-resolver] INFO: attempting to resolve fuchsia-pkg://fuchsia.com/spinning-square-rs as fuchsia-pkg://default/spinning-square-rs with TUF
-[pkg-resolver] INFO: resolved fuchsia-pkg://fuchsia.com/spinning-square-rs as fuchsia-pkg://default/spinning-square-rs to 21967ecc643257800b8ca14420c7f023c1ede7a76068da5faedf328f9d9d3649 with TUF
-```
-
-From the device shell prompt, check the package status again on the device:
-
-```posix-terminal
-fx shell pkgctl pkg-status fuchsia-pkg://fuchsia.com/spinning-square-rs
-```
-
-```none {:.devsite-disable-click-to-copy}
-Package in registered TUF repo: yes (merkle=21967ecc...)
-Package on disk: yes
+          42:
+            authority = tuf
+            blob_source = Some(http://.../blobs/1)
+            end_boot_ns = ...
+            hash = 0c984164aa7ead991702a47423c042fd2b07159e3a36815b62d095781250aa6e
+            result = success
+            start_boot_ns = ...
+            url = fuchsia-pkg://fuchsia.com/sed
 ```
 
 Fuchsia resolved the package and loaded it from the local TUF repository on
@@ -106,58 +86,64 @@ demand!
 
 ### Explore package metadata
 
-Now that the `spinning-square` package has successfully been resolved, you can
-explore the package contents. Once resolved, the package is referenced on the
-target device using its content address.
+Now that you've seen how packages are resolved, you can explore the contents of
+the `sed` package.
 
-From the device shell prompt, use the `pkgctl get-hash` command to determine the
-package hash for `spinning-square`:
-
-```posix-terminal
-fx shell pkgctl get-hash fuchsia-pkg://fuchsia.com/spinning-square-rs
-```
-
-The command returns the unique package hash:
-
-```none {:.devsite-disable-click-to-copy}
-ef65e2ed...
-```
-
-Provide the full package hash to the `pkgctl open` command to view the package
-contents:
+Use the `ffx target package explore` command to open an interactive shell with
+the package loaded at `/pkg` (this re-resolves the package, so if the remote
+repository has been updated since the previous `ffx target package resolve`, it
+explores the updated package):
 
 ```posix-terminal
-fx shell pkgctl open {{ '<var>' }}ef65e2ed...{{ '</var>' }}
+ffx target package explore fuchsia-pkg://fuchsia.com/sed
 ```
+
+**Inside the explore shell**, list the top-level contents of the package:
+
+<pre class="devsite-click-to-copy">
+<span class="no-select">[explore shell] $ </span>ls /pkg
+</pre>
 
 ```none {:.devsite-disable-click-to-copy}
-opening ef65e2ed...
-package contents:
-/bin/spinning_square
-/lib/VkLayer_khronos_validation.so
-/lib/ld.so.1
-/lib/libasync-default.so
-/lib/libbackend_fuchsia_globals.so
-/lib/libc++.so.2
-/lib/libc++abi.so.1
-/lib/libfdio.so
-/lib/librust-trace-provider.so
-/lib/libstd-e3c06c8874beb723.so
-/lib/libsyslog.so
-/lib/libtrace-engine.so
-/lib/libunwind.so.1
-/lib/libvulkan.so
-/meta/contents
-/meta/package
-/meta/spinning-square-rs.cm
-/data/fonts/RobotoSlab-Regular.ttf
-/meta/fuchsia.abi/abi-revision
-/data/vulkan/explicit_layer.d/VkLayer_khronos_validation.json
+d  0        0 bin
+d  0        0 lib
+-  0       64 meta
 ```
 
-This lists the package metadata and each of the content BLOBs in the package.
-You can see `bin/` entries for executables, `lib/` entries for shared library
-dependencies, additional metadata and resources.
+You can see `bin/` for executables, `lib/` for shared library dependencies, and
+`meta` for package metadata.
+
+**Inside the explore shell**, inspect the package metadata files in `/pkg/meta`:
+
+<pre class="devsite-click-to-copy">
+<span class="no-select">[explore shell] $ </span>cat /pkg/meta/package
+</pre>
+
+```none {:.devsite-disable-click-to-copy}
+{"name":"sed","version":"0"}
+```
+
+<pre class="devsite-click-to-copy">
+<span class="no-select">[explore shell] $ </span>cat /pkg/meta/contents
+</pre>
+
+```none {:.devsite-disable-click-to-copy}
+bin/sed=...
+lib/ld.so.1=...
+lib/libc++.so.2=...
+lib/libc++abi.so.1=...
+lib/libfdio.so=...
+lib/libunwind.so.1=...
+```
+
+This maps each content BLOB in the package to its content address (Merkle root).
+
+**Inside the explore shell**, type `exit` to return to the shell on your
+development machine:
+
+<pre class="devsite-click-to-copy">
+<span class="no-select">[explore shell] $ </span>exit
+</pre>
 
 ## What's Next?
 

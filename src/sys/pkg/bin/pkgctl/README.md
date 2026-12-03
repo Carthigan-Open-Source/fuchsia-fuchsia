@@ -11,10 +11,10 @@ To resolve a package, run:
 % pkgctl resolve fuchsia-pkg://example.com/fonts
 ```
 
-To open a package (and display its contents) by merkle root, run:
+To resolve a package and display its contents, pass `-v`:
 
 ```
-% pkgctl open $MERKLE_ROOT
+% pkgctl resolve -v fuchsia-pkg://example.com/fonts
 ```
 
 ## URI Rewrite Rules
