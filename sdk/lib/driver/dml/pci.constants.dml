@@ -3,10 +3,9 @@
 // found in the LICENSE file.
 {
     constants: {
-        // Shared PCI bind constants mirroring //src/devices/bind/fuchsia.pci,
-        // //src/devices/bind/fuchsia.pci.massstorage,
-        // //src/devices/bind/fuchsia.pci:fuchsia.pci.serial, and
-        // //src/devices/bind/fuchsia.pci:fuchsia.pci.serial.usb.
+        // Shared PCI bind constants. VID, DID, and CLASS mirror
+        // //src/devices/bind/fuchsia.pci; subclass and interface constants
+        // follow the PCI Code and ID Assignment Specification.
         pci: {
             VID: {
                 TEST: 0x0eff,

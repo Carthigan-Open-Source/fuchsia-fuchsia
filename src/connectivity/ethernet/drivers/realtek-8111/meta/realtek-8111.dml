@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 {
     name: "realtek-8111",
+    include: [ "driver/dml/pci.constants.dml" ],
     program: {
         compat: "driver/realtek-8111.so",
     },
@@ -13,8 +14,8 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.REALTEK",
-                    did: "fuchsia.pci.BIND_PCI_DID.RTL8111",
+                    vid: "pci.VID.REALTEK",
+                    did: "pci.DID.RTL8111",
                     interface: "1",
                 },
             },

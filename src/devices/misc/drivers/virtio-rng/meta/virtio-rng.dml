@@ -4,7 +4,10 @@
 {
     name: "virtio_rng_bind",
     composite_name: "virtio_rng",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/virtio_rng.so",
     },
@@ -15,10 +18,10 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
+                    vid: "pci.VID.VIRTIO",
                     did: [
-                        "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_ENTROPY",
-                        "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_T_ENTROPY",
+                        "pci.DID.VIRTIO_DEV_TYPE_ENTROPY",
+                        "pci.DID.VIRTIO_DEV_TYPE_T_ENTROPY",
                     ],
                 },
             },

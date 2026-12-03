@@ -217,8 +217,8 @@ primary parent "pci" {
     fuchsia.BIND_PROTOCOL == fuchsia.pci.BIND_PROTOCOL.DEVICE;
     fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;
     accept fuchsia.BIND_PCI_DID {
-        // For now we only add the DID for the touchpad.
-        fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C2,
+        // For now we only add the DID for the touchpad (SUNRISE_POINT_SERIALIO_I2C2).
+        0x9d62,
     }
 }
 

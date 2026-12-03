@@ -4,7 +4,10 @@
 {
     name: "virtio_socket_bind",
     composite_name: "virtio_socket",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/virtio_socket.so",
     },
@@ -20,8 +23,8 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
-                    did: "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_SOCKET",
+                    vid: "pci.VID.VIRTIO",
+                    did: "pci.DID.VIRTIO_DEV_TYPE_SOCKET",
                 },
             },
         },

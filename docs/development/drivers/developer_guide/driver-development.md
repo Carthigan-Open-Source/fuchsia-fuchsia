@@ -64,11 +64,10 @@ The following example illustrates bind rules for an AHCI PCI device:
 
 ```none
 using fuchsia.pci;
-using fuchsia.pci.massstorage;
 
 fuchsia.BIND_PROTOCOL == fuchsia.pci.BIND_PROTOCOL.DEVICE;
 fuchsia.BIND_PCI_CLASS == fuchsia.pci.BIND_PCI_CLASS.MASS_STORAGE;
-fuchsia.BIND_PCI_SUBCLASS == fuchsia.pci.massstorage.BIND_PCI_SUBCLASS_SATA;
+fuchsia.BIND_PCI_SUBCLASS == 0x06; // SATA
 fuchsia.BIND_PCI_INTERFACE == 0x01;
 fuchsia.BIND_COMPOSITE == 1;
 ```
@@ -81,7 +80,6 @@ driver_bind_rules("bind") {
   bind_output = "ahci.bindbc"
   deps = [
     "//src/devices/bind/fuchsia.pci",
-    "//src/devices/bind/fuchsia.pci.massstorage",
   ]
 }
 ```

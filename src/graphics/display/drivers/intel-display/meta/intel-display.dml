@@ -4,7 +4,10 @@
 {
     name: "intel-display-bind",
     composite_name: "intel_display",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/intel-display.so",
         allowed_scheduler_roles: [ "fuchsia.graphics.display.drivers.intel-display.interrupt" ],
@@ -26,7 +29,7 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+                    vid: "pci.VID.INTEL",
                     did: [
                         // Skylake device IDs: IHD-OS-SKL-Vol 4-05.16 page 11 and page 12
                         "0x1902", // SKL 2+1F DT - GT 1F

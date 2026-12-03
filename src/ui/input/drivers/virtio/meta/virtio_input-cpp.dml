@@ -4,6 +4,7 @@
 {
     name: "virtio_input_bind",
     composite_name: "virtio_input",
+    include: [ "driver/dml/pci.constants.dml" ],
     program: {
         compat: "driver/virtio_input-cpp.so",
     },
@@ -16,10 +17,9 @@
             service: "fuchsia.hardware.pci.Service",
             primary: true,
             bind: {
-                service: "fuchsia.hardware.pci.Service",
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
-                    did: "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_INPUT",
+                    vid: "pci.VID.VIRTIO",
+                    did: "pci.DID.VIRTIO_DEV_TYPE_INPUT",
                 },
             },
         },

@@ -4,6 +4,7 @@
 {
     name: "ihda_controller_bind",
     composite_name: "intel_hda",
+    include: [ "driver/dml/pci.constants.dml" ],
     program: {
         compat: "driver/intel-hda.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -19,7 +20,7 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+                    vid: "pci.VID.INTEL",
                     did: [
                         "0x02C8", // Intel 10th Gen (Cometlake)
                         "0x2668", // Standard (Spec Rev 1.0a; 2010-06-17)

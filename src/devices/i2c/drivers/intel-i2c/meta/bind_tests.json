@@ -6,7 +6,7 @@
                 "name": "Sunrise_I2C0",
                 "expected": "match",
                 "device": {
-                    "fuchsia.BIND_PCI_DID": "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C0",
+                    "fuchsia.BIND_PCI_DID": "0x9d60",
                     "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\""
                 }
@@ -15,7 +15,7 @@
                 "name": "Sunrise_I2C1",
                 "expected": "match",
                 "device": {
-                    "fuchsia.BIND_PCI_DID": "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C1",
+                    "fuchsia.BIND_PCI_DID": "0x9d61",
                     "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\""
                 }
@@ -24,7 +24,7 @@
                 "expected": "match",
                 "name": "Wildcat_I2C0",
                 "device": {
-                    "fuchsia.BIND_PCI_DID": "fuchsia.intel.platform.pci.BIND_PCI_DID.WILDCAT_POINT_SERIALIO_I2C0",
+                    "fuchsia.BIND_PCI_DID": "0x9ce1",
                     "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\""
                 }
@@ -33,7 +33,7 @@
                 "expected": "match",
                 "name": "Wildcat_I2C1",
                 "device": {
-                    "fuchsia.BIND_PCI_DID": "fuchsia.intel.platform.pci.BIND_PCI_DID.WILDCAT_POINT_SERIALIO_I2C1",
+                    "fuchsia.BIND_PCI_DID": "0x9ce2",
                     "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\""
                 }
@@ -42,7 +42,7 @@
                 "expected": "match",
                 "name": "Sunrise_I2C2",
                 "device": {
-                    "fuchsia.BIND_PCI_DID": "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C2",
+                    "fuchsia.BIND_PCI_DID": "0x9d62",
                     "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\""
                 }
@@ -51,7 +51,7 @@
                 "expected": "match",
                 "name": "Sunrise_I2C3",
                 "device": {
-                    "fuchsia.BIND_PCI_DID": "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C3",
+                    "fuchsia.BIND_PCI_DID": "0x9d63",
                     "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\""
                 }
@@ -60,7 +60,7 @@
                 "expected": "match",
                 "name": "Sunrise_I2C4",
                 "device": {
-                    "fuchsia.BIND_PCI_DID": "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C4",
+                    "fuchsia.BIND_PCI_DID": "0x9d64",
                     "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\""
                 }

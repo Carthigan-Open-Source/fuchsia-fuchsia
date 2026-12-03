@@ -4,7 +4,10 @@
 {
     name: "virtio_block_bind",
     composite_name: "virtio_block",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/virtio_block.so",
     },
@@ -18,10 +21,10 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
+                    vid: "pci.VID.VIRTIO",
                     did: [
-                        "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_BLOCK",
-                        "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_T_BLOCK",
+                        "pci.DID.VIRTIO_DEV_TYPE_BLOCK",
+                        "pci.DID.VIRTIO_DEV_TYPE_T_BLOCK",
                     ],
                 },
             },

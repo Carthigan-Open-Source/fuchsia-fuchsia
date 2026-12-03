@@ -6,7 +6,10 @@
     // names the bytecode file in the package.
     name: "framebuffer-intel-display-bind",
     composite_name: "framebuffer_intel_display",
-    include: [ "//src/graphics/display/lib/framebuffer-display/meta/framebuffer-pci-boot-display-driver.shard.cml" ],
+    include: [
+        "//src/graphics/display/lib/framebuffer-display/meta/framebuffer-pci-boot-display-driver.shard.cml",
+        "driver/dml/pci.constants.dml",
+    ],
     program: {
         binary: "driver/framebuffer-intel-display.so",
     },
@@ -17,7 +20,7 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+                    vid: "pci.VID.INTEL",
 
                     // Reject device IDs supported by `intel-display`, so they
                     // bind to `intel-display` instead.
@@ -57,7 +60,7 @@
                             "0x9a70",
                         ],
                     },
-                    class: "fuchsia.pci.BIND_PCI_CLASS.DISPLAY",
+                    class: "pci.CLASS.DISPLAY",
                 },
             },
         },

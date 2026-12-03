@@ -1,0 +1,17 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    constants: {
+        // Intel SerialIO I2C PCI device IDs for Wildcat Point and Sunrise Point.
+        intel_i2c_pci: {
+            WILDCAT_POINT_SERIALIO_I2C0: 0x9ce1,
+            WILDCAT_POINT_SERIALIO_I2C1: 0x9ce2,
+            SUNRISE_POINT_SERIALIO_I2C0: 0x9d60,
+            SUNRISE_POINT_SERIALIO_I2C1: 0x9d61,
+            SUNRISE_POINT_SERIALIO_I2C2: 0x9d62,
+            SUNRISE_POINT_SERIALIO_I2C3: 0x9d63,
+            SUNRISE_POINT_SERIALIO_I2C4: 0x9d64,
+        },
+    },
+}

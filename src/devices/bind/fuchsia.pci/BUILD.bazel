@@ -23,17 +23,3 @@ bind_library(
         "//vendor/google:__subpackages__",
     ],
 )
-
-bind_library(
-    name = "fuchsia.pci.serial",
-    src = "fuchsia.pci.serial.bind",
-    category = "partner",
-    visibility = ["//src/devices/usb/drivers/xhci:__pkg__"],
-)
-
-bind_library(
-    name = "fuchsia.pci.serial.usb",
-    src = "fuchsia.pci.serial.usb.bind",
-    category = "partner",
-    visibility = ["//src/devices/usb/drivers/xhci:__pkg__"],
-)

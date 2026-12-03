@@ -4,7 +4,10 @@
 {
     name: "virtio-pmem",
     composite_name: "virtio_pmem",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/virtio_pmem.so",
     },
@@ -18,8 +21,8 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
-                    did: "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_PMEM",
+                    vid: "pci.VID.VIRTIO",
+                    did: "pci.DID.VIRTIO_DEV_TYPE_PMEM",
                 },
             },
         },

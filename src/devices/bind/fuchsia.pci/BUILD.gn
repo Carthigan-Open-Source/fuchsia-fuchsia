@@ -44,21 +44,3 @@ bind_library("fuchsia.pci") {
     "//vendor/google/*",
   ]
 }
-
-bind_library("fuchsia.pci.serial") {
-  source = "fuchsia.pci.serial.bind"
-  sdk_category = "partner"
-  visibility = [
-    ":*",
-    "//src/devices/usb/drivers/xhci:*",
-  ]
-}
-
-bind_library("fuchsia.pci.serial.usb") {
-  source = "fuchsia.pci.serial.usb.bind"
-  sdk_category = "partner"
-  visibility = [
-    ":*",
-    "//src/devices/usb/drivers/xhci:*",
-  ]
-}

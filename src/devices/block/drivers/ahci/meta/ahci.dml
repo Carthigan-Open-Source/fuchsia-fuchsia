@@ -4,7 +4,10 @@
 {
     name: "ahci_bind",
     composite_name: "ahci",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/ahci.so",
     },
@@ -15,8 +18,8 @@
             primary: true,
             bind: {
                 pci: {
-                    class: "fuchsia.pci.BIND_PCI_CLASS.MASS_STORAGE",
-                    subclass: "fuchsia.pci.massstorage.BIND_PCI_SUBCLASS.SATA",
+                    class: "pci.CLASS.MASS_STORAGE",
+                    subclass: "pci.MASS_STORAGE_SUBCLASS.SATA",
                     interface: "0x01",
                 },
             },

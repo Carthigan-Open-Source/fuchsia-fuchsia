@@ -4,7 +4,10 @@
 {
     name: "igc_bind",
     composite_name: "igc",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/igc.so",
     },
@@ -17,9 +20,8 @@
             service: "fuchsia.hardware.pci.Service",
             primary: true,
             bind: {
-                service: "fuchsia.hardware.pci.Service",
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+                    vid: "pci.VID.INTEL",
                     did: "0x15F2",
                 },
             },

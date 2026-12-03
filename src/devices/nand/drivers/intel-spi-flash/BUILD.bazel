@@ -19,6 +19,7 @@ dml_outputs(
     name = "intel-spi-flash-dml",
     dml = "meta/intel-spi-flash.dml",
     driver_name = "intel-spi-flash",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
 )
 
 driver_bind_bytecode(
@@ -26,7 +27,6 @@ driver_bind_bytecode(
     dml = ":intel-spi-flash-dml",
     deps = [
         "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.intel.platform.pci",
         "//src/devices/bind/fuchsia.pci",
     ],
 )

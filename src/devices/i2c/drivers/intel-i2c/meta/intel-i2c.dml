@@ -3,6 +3,10 @@
 // found in the LICENSE file.
 {
     name: "intel-i2c",
+    include: [
+        "driver/dml/pci.constants.dml",
+        "intel-i2c-pci.constants.dml",
+    ],
     program: {
         compat: "driver/intel-i2c.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -19,15 +23,15 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+                    vid: "pci.VID.INTEL",
                     did: [
-                        "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C0",
-                        "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C1",
-                        "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C2",
-                        "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C3",
-                        "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C4",
-                        "fuchsia.intel.platform.pci.BIND_PCI_DID.WILDCAT_POINT_SERIALIO_I2C0",
-                        "fuchsia.intel.platform.pci.BIND_PCI_DID.WILDCAT_POINT_SERIALIO_I2C1",
+                        "intel_i2c_pci.SUNRISE_POINT_SERIALIO_I2C0",
+                        "intel_i2c_pci.SUNRISE_POINT_SERIALIO_I2C1",
+                        "intel_i2c_pci.SUNRISE_POINT_SERIALIO_I2C2",
+                        "intel_i2c_pci.SUNRISE_POINT_SERIALIO_I2C3",
+                        "intel_i2c_pci.SUNRISE_POINT_SERIALIO_I2C4",
+                        "intel_i2c_pci.WILDCAT_POINT_SERIALIO_I2C0",
+                        "intel_i2c_pci.WILDCAT_POINT_SERIALIO_I2C1",
                     ],
                 },
             },

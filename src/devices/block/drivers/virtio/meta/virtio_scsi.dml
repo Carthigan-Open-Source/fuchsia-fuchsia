@@ -4,7 +4,10 @@
 {
     name: "virtio_scsi_bind",
     composite_name: "virtio_scsi",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/virtio_scsi.so",
     },
@@ -18,10 +21,10 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
+                    vid: "pci.VID.VIRTIO",
                     did: [
-                        "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_SCSI",
-                        "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_T_SCSI_HOST",
+                        "pci.DID.VIRTIO_DEV_TYPE_SCSI",
+                        "pci.DID.VIRTIO_DEV_TYPE_T_SCSI_HOST",
                     ],
                 },
             },

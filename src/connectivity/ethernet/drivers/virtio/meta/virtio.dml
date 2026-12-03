@@ -4,7 +4,10 @@
 {
     name: "virtio_ethernet_bind",
     composite_name: "virtio_netdevice",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/virtio_netdevice.so",
     },
@@ -18,10 +21,10 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
+                    vid: "pci.VID.VIRTIO",
                     did: [
-                        "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_NETWORK",
-                        "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_T_NETWORK",
+                        "pci.DID.VIRTIO_DEV_TYPE_NETWORK",
+                        "pci.DID.VIRTIO_DEV_TYPE_T_NETWORK",
                     ],
                 },
             },

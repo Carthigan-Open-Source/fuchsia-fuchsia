@@ -4,6 +4,8 @@
 {
     name: "intel_spi_flash_bind",
     composite_name: "intel_spi_flash",
+    include: [ "driver/dml/pci.constants.dml" ],
+    constants: { SUNRISE_POINT_SERIALIO_SPIFLASH: 0x9d24 },
     program: {
         compat: "driver/intel-spi-flash.so",
     },
@@ -14,8 +16,8 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
-                    did: "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_SPIFLASH",
+                    vid: "pci.VID.INTEL",
+                    did: "SUNRISE_POINT_SERIALIO_SPIFLASH",
                 },
             },
         },

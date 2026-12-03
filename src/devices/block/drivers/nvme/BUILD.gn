@@ -49,7 +49,6 @@ driver_bind_rules("nvme_bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.pci",
-    "//src/devices/bind/fuchsia.pci.massstorage",
   ]
 }
 

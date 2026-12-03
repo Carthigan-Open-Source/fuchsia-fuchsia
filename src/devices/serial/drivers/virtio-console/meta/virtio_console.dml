@@ -4,6 +4,7 @@
 {
     name: "virtio_console_bind",
     composite_name: "virtio_console",
+    include: [ "driver/dml/pci.constants.dml" ],
     program: {
         compat: "driver/virtio_console.so",
     },
@@ -19,10 +20,10 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
+                    vid: "pci.VID.VIRTIO",
                     did: [
-                        "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_CONSOLE",
-                        "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_T_CONSOLE",
+                        "pci.DID.VIRTIO_DEV_TYPE_CONSOLE",
+                        "pci.DID.VIRTIO_DEV_TYPE_T_CONSOLE",
                     ],
                 },
             },

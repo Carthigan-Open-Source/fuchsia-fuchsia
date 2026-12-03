@@ -18,8 +18,6 @@ driver_bind_rules("usb_xhci_bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.pci",
-    "//src/devices/bind/fuchsia.pci:fuchsia.pci.serial",
-    "//src/devices/bind/fuchsia.pci:fuchsia.pci.serial.usb",
   ]
 }
 

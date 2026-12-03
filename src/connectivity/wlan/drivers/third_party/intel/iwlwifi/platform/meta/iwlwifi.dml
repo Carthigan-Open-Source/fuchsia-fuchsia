@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 {
     name: "iwlwifi",
+    include: [ "driver/dml/pci.constants.dml" ],
     program: {
         binary: "driver/libiwlwifi_driver.so",
         colocate: "false",
@@ -20,7 +21,7 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+                    vid: "pci.VID.INTEL",
                     did: [
                         "0x095A",
                         "0x095B",

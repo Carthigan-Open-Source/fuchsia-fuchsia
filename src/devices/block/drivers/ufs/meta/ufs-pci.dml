@@ -4,7 +4,10 @@
 {
     name: "ufs-pci-bind",
     composite_name: "ufs_pci",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/ufs-pci.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -72,8 +75,8 @@
             primary: true,
             bind: {
                 pci: {
-                    class: "fuchsia.pci.BIND_PCI_CLASS.MASS_STORAGE",
-                    subclass: "fuchsia.pci.massstorage.BIND_PCI_SUBCLASS.UFS",
+                    class: "pci.CLASS.MASS_STORAGE",
+                    subclass: "pci.MASS_STORAGE_SUBCLASS.UFS",
                     interface: "1",
                 },
             },

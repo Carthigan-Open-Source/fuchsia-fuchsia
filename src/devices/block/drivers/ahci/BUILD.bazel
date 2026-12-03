@@ -18,6 +18,7 @@ dml_outputs(
     name = "ahci-dml",
     dml = "meta/ahci.dml",
     driver_name = "ahci",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
 )
 
 driver_bind_bytecode(
@@ -26,7 +27,6 @@ driver_bind_bytecode(
     deps = [
         "//src/devices/bind/fuchsia",
         "//src/devices/bind/fuchsia.pci",
-        "//src/devices/bind/fuchsia.pci.massstorage",
     ],
 )
 
