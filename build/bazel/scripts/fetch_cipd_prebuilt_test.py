@@ -5,6 +5,7 @@
 
 """Unit-tests for fetch_cipd_prebuilt.py."""
 
+import contextlib
 import stat
 import tempfile
 import unittest
@@ -18,7 +19,10 @@ class FetchCipdPrebuiltTest(unittest.TestCase):
         self._temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self._temp_dir.name)
         self.fuchsia_dir = self.root / "fuchsia"
-        self.jiri_bin = self.fuchsia_dir / ".jiri_root" / "bin" / "jiri"
+        (self.fuchsia_dir / ".jiri_root").mkdir(parents=True, exist_ok=True)
+        self.jiri_bin = (
+            self.fuchsia_dir / "prebuilt" / "tools" / "jiri" / "jiri"
+        )
         self.jiri_bin.parent.mkdir(parents=True, exist_ok=True)
         self.args_log = self.root / "jiri_args.txt"
         self._write_fake_jiri(exit_code=0)
@@ -26,14 +30,18 @@ class FetchCipdPrebuiltTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._temp_dir.cleanup()
 
-    def _write_fake_jiri(self, exit_code: int = 0) -> None:
+    def _write_fake_jiri(
+        self, exit_code: int = 0, target: Path | None = None
+    ) -> None:
+        jiri_path = target if target is not None else self.jiri_bin
+        jiri_path.parent.mkdir(parents=True, exist_ok=True)
         script = f"""#!/bin/sh
 echo "$@" > "{self.args_log}"
 exit {exit_code}
 """
-        self.jiri_bin.write_text(script)
-        self.jiri_bin.chmod(
-            self.jiri_bin.stat().st_mode
+        jiri_path.write_text(script)
+        jiri_path.chmod(
+            jiri_path.stat().st_mode
             | stat.S_IXUSR
             | stat.S_IXGRP
             | stat.S_IXOTH
@@ -335,6 +343,87 @@ exit {exit_code}
             {},
         )
         self.assertEqual(rc, 1)
+
+    def test_explicit_jiri_bin(self) -> None:
+        self.jiri_bin.unlink()
+        custom_jiri = self.root / "execroot" / "jiri"
+        self._write_fake_jiri(exit_code=0, target=custom_jiri)
+
+        prebuilt_file = self.fuchsia_dir / "prebuilt" / "foo" / "bar.bin"
+        prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
+        prebuilt_file.write_text("binary-content")
+
+        out_file = self.root / "bazel-out" / "bar.bin"
+        rc = fetch_cipd_prebuilt.main(
+            [
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "--jiri-bin",
+                str(custom_jiri),
+                "--path",
+                "//prebuilt/foo/bar.bin",
+                "--output-file",
+                str(out_file),
+            ],
+            {},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self.args_log.read_text().strip(),
+            "fetch-package prebuilt/foo/bar.bin",
+        )
+        self.assertEqual(out_file.read_text(), "binary-content")
+
+    def test_explicit_relative_jiri_bin(self) -> None:
+        self.jiri_bin.unlink()
+        execroot = self.root / "execroot"
+        custom_jiri = execroot / "tools" / "jiri"
+        self._write_fake_jiri(exit_code=0, target=custom_jiri)
+
+        prebuilt_file = self.fuchsia_dir / "prebuilt" / "foo" / "bar.bin"
+        prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
+        prebuilt_file.write_text("binary-content")
+
+        out_file = self.root / "bazel-out" / "bar.bin"
+        with contextlib.chdir(execroot):
+            rc = fetch_cipd_prebuilt.main(
+                [
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--jiri-bin",
+                    str(Path("tools") / "jiri"),
+                    "--path",
+                    str(Path("prebuilt") / "foo" / "bar.bin"),
+                    "--output-file",
+                    str(out_file),
+                ],
+                {},
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self.args_log.read_text().strip(),
+            "fetch-package prebuilt/foo/bar.bin",
+        )
+        self.assertEqual(out_file.read_text(), "binary-content")
+
+    def test_missing_jiri_bin(self) -> None:
+        missing_jiri = self.root / "nonexistent" / "jiri"
+        out_file = self.root / "bazel-out" / "bar.bin"
+        rc = fetch_cipd_prebuilt.main(
+            [
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "--jiri-bin",
+                str(missing_jiri),
+                "--path",
+                str(Path("prebuilt") / "foo" / "bar.bin"),
+                "--output-file",
+                str(out_file),
+            ],
+            {},
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse(self.args_log.exists())
 
 
 if __name__ == "__main__":

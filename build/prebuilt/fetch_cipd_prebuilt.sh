@@ -32,7 +32,7 @@ shift 3
 # creating a symlink or hardlink to `//prebuilt/...`:
 # - Ninja uses `stat()` (which follows symlinks) to verify that an action's
 #   outputs are newer than its inputs (`.jiri_root/update_history/latest`,
-#   `.jiri_root/bin/jiri`, and this script). Because un-rolled packages in
+#   `prebuilt/tools/jiri/jiri`, and this script). Because un-rolled packages in
 #   `//prebuilt/` have older timestamps than the latest Jiri snapshot or script
 #   checkout, a symlink or hardlink would appear stale to Ninja on every build.
 # - Conversely, `touch`ing the target inside `//prebuilt/` during the build to

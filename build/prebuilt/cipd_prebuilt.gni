@@ -11,7 +11,7 @@ cipd_prebuilt_root =
 
 # Template for declaring on-demand CIPD prebuilt dependencies in GN.
 #
-# Invokes `.jiri_root/bin/jiri fetch-package <paths>...` to ensure the CIPD
+# Invokes `prebuilt/tools/jiri/jiri fetch-package <paths>...` to ensure the CIPD
 # package(s) backing the given `//prebuilt/...` paths are downloaded into
 # `//prebuilt/`, and stages them to `${cipd_prebuilt_root}/prebuilt/...` in
 # `default_toolchain`. In non-default toolchains, this template generates a
@@ -64,7 +64,7 @@ template("cipd_prebuilt") {
       _output_paths += [ "${cipd_prebuilt_root}/${_rebased_path}" ]
     }
 
-    _jiri_bin = "//.jiri_root/bin/jiri"
+    _jiri_bin = "//prebuilt/tools/jiri/jiri"
     _jiri_snapshot = build_info_files.jiri_snapshot
 
     action(target_name) {

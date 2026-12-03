@@ -165,6 +165,7 @@ class GnLabelTest(unittest.TestCase):
         self.assertFalse(is_host_target("//foo:host_"))
         self.assertTrue(is_host_target("//foo:bar(//host_baz)"))
         self.assertFalse(is_host_target("//foo:bar(//not_host)"))
+        self.assertTrue(is_host_target("//prebuilt/tools/jiri/jiri"))
 
     def test_is_third_party(self) -> None:
         def is_3p(s: str) -> bool:

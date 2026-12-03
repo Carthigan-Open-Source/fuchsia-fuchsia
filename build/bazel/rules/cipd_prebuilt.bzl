@@ -34,10 +34,15 @@ def _cipd_prebuilt_file_impl(ctx):
         executable = ctx.file._python_bin,
         arguments = [
             ctx.file._fetch_script.path,
+            "--jiri-bin=%s" % ctx.file._jiri_bin.path,
             "--path=%s" % ctx.attr.path,
             "--output-file=%s" % out.path,
         ],
-        inputs = [ctx.file._fetch_script, ctx.file._jiri_snapshot, ctx.file._python_bin],
+        inputs = [
+            ctx.file._fetch_script,
+            ctx.file._jiri_snapshot,
+        ],
+        tools = [ctx.file._jiri_bin],
         outputs = [out],
         mnemonic = "CipdPrebuiltFetch",
         progress_message = "Fetching CIPD prebuilt %s" % ctx.attr.path,
@@ -61,10 +66,15 @@ def _cipd_prebuilt_directory_impl(ctx):
         executable = ctx.file._python_bin,
         arguments = [
             ctx.file._fetch_script.path,
+            "--jiri-bin=%s" % ctx.file._jiri_bin.path,
             "--path=%s" % ctx.attr.path,
             "--output-dir=%s" % out.path,
         ],
-        inputs = [ctx.file._fetch_script, ctx.file._jiri_snapshot, ctx.file._python_bin],
+        inputs = [
+            ctx.file._fetch_script,
+            ctx.file._jiri_snapshot,
+        ],
+        tools = [ctx.file._jiri_bin],
         outputs = [out],
         mnemonic = "CipdPrebuiltFetch",
         progress_message = "Fetching CIPD prebuilt %s" % ctx.attr.path,
@@ -92,6 +102,15 @@ cipd_prebuilt_file = rule(
             mandatory = True,
             doc = "File path under prebuilt/ to fetch (e.g. 'prebuilt/third_party/...' or '//prebuilt/third_party/...').",
         ),
+        # Do not set `cfg = "exec"` on internal tool attributes (like `_jiri_bin`
+        # or `_python_bin`): `cipd_prebuilt_file` targets can be passed to
+        # `license(license_text = ...)`, which is analyzed in Bazel's no-config
+        # configuration where no Starlark exec transition exists.
+        "_jiri_bin": attr.label(
+            doc = "The Jiri binary used to invoke `jiri fetch-package`.",
+            default = "//:prebuilt/tools/jiri/jiri",
+            allow_single_file = True,
+        ),
         "_jiri_snapshot": attr.label(
             doc = "The Jiri snapshot file used to invalidate cached actions when package versions change.",
             default = "//build/info:jiri_snapshot",
@@ -117,6 +136,15 @@ cipd_prebuilt_directory = rule(
         "path": attr.string(
             mandatory = True,
             doc = "Directory path under prebuilt/ to fetch (e.g. 'prebuilt/third_party/...' or '//prebuilt/third_party/...').",
+        ),
+        # Do not set `cfg = "exec"` on internal tool attributes (like `_jiri_bin`
+        # or `_python_bin`): `cipd_prebuilt_file` targets can be passed to
+        # `license(license_text = ...)`, which is analyzed in Bazel's no-config
+        # configuration where no Starlark exec transition exists.
+        "_jiri_bin": attr.label(
+            doc = "The Jiri binary used to invoke `jiri fetch-package`.",
+            default = "//:prebuilt/tools/jiri/jiri",
+            allow_single_file = True,
         ),
         "_jiri_snapshot": attr.label(
             doc = "The Jiri snapshot file used to invalidate cached actions when package versions change.",

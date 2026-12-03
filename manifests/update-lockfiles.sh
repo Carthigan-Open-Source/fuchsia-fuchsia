@@ -19,21 +19,23 @@ then
 fi
 
 # Looking for path to jiri
-if [[ $1 == "--jiri" ]]
+if [[ "${1:-}" == "--jiri" ]]
 then
   if [[ "$#" != 2 ]]
   then
     usage
   fi
   JIRI_PATH=$2
+elif [[ -x "${SCRIPT_DIR}/../prebuilt/tools/jiri/jiri" ]]
+then
+  JIRI_PATH="${SCRIPT_DIR}/../prebuilt/tools/jiri/jiri"
+elif command -v jiri > /dev/null
+then
+  JIRI_PATH="$(command -v jiri)"
 else
-  if ! which jiri > /dev/null
-  then
-    echo "jiri is not found in current \$PATH."
-    echo "Please use --jiri PATH_TO_JIRI to specify the location of jiri."
-    exit 2
-  fi
-  JIRI_PATH=`which jiri`
+  echo "jiri is not found at ${SCRIPT_DIR}/../prebuilt/tools/jiri/jiri or in current \$PATH."
+  echo "Please use --jiri PATH_TO_JIRI to specify the location of jiri."
+  exit 2
 fi
 
 update_lockfile() {
@@ -42,7 +44,7 @@ update_lockfile() {
   local logfile="${SCRIPT_DIR}/debug.log"
   # -local-manifest-project=fuchsia makes Jiri respect unmerged changes to
   # manifests in fuchsia.git.
-  if ! ${JIRI_PATH} -v resolve -local-manifest-project=fuchsia \
+  if ! "${JIRI_PATH}" -v resolve -local-manifest-project=fuchsia \
     -output "$lockfile" "$manifest" > "$logfile" 2>&1
   then
     echo "Failed to update lockfile $1, jiri logs:"

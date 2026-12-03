@@ -36,6 +36,13 @@ exports_files(
     visibility = ["//build/bazel/rules/host_tests:__pkg__"],
 )
 
+# Used by cipd_prebuilt_file() and cipd_prebuilt_directory() to invoke
+# `jiri fetch-package`.
+exports_files(
+    ["prebuilt/tools/jiri/jiri"],
+    visibility = ["//build/bazel/rules:__pkg__"],
+)
+
 # Used by pyrefly_aspect() to configure static Python type checking
 # hermetically, and by fidlgen_python to format generated FIDL bindings.
 exports_files(

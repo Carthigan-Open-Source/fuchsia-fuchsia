@@ -1939,13 +1939,15 @@ foreach(_target_type, _built_in_target_types_with_internal_wrapper) {
       # Record all resources that have "third_party" or "prebuilt" in their name
       # but ignore anything under out/default (because these are generated via
       # an explicit dependency on a target which will have its own
-      # applicable_licenses metadata) or under //build/prebuilt (1st-party
-      # build infrastructure scripts).
+      # applicable_licenses metadata), under //build/prebuilt (1st-party build
+      # infrastructure scripts), or under //prebuilt/tools/jiri (1st-party host
+      # fetch tool used by cipd_prebuilt() actions).
       _third_party_resources =
           filter_include(filter_exclude(_resources,
                                         [
                                           _root_build_dir_filter,
                                           "//build/prebuilt/*",
+                                          "//prebuilt/tools/jiri/*",
                                         ]),
                          [
                            "*third_party*",

@@ -555,6 +555,16 @@
              version="git_revision:50f73eddb656ed70a991665d2971475b5e2c1b89"
              platforms="linux-amd64,linux-arm64"/>
 
+    <!-- Yo dawg I heard you liked jiri... -->
+    <!-- This is a separate jiri instance which is used by cipd_prebuilt and
+         fx sync. The fact that these processes rely on jiri is an
+         implementation detail, so we don't want to require a jiri instance be
+         available at the repo level. -->
+    <package name="fuchsia/tools/jiri/${platform}"
+             path="prebuilt/tools/jiri"
+             version="git_revision:46761c66a7f475a1621e638538a74e5622e28c60"
+             platforms="linux-amd64,linux-arm64"/>
+
     <!-- rsclient tools -->
     <package name="fuchsia/tools/rsclient/${platform}"
              path="prebuilt/rsclient/{{.OS}}-{{.Arch}}"

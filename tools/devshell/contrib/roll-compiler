@@ -18,9 +18,8 @@ import tempfile
 FUCHSIA_DIR = os.path.normpath(
     os.path.join(__file__, os.pardir, os.pardir, os.pardir, os.pardir)
 )
-JIRI_BIN = os.path.join(FUCHSIA_DIR, ".jiri_root", "bin")
-CIPD = os.path.join(JIRI_BIN, "cipd")
-JIRI = os.path.join(JIRI_BIN, "jiri")
+CIPD = os.path.join(FUCHSIA_DIR, ".jiri_root", "bin", "cipd")
+JIRI = os.path.join(FUCHSIA_DIR, "prebuilt", "tools", "jiri", "jiri")
 
 
 def CallCipd(args):

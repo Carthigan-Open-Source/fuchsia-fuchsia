@@ -139,6 +139,12 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         default=None,
         help="Path to Fuchsia root directory (defaults to FUCHSIA_DIR env var or inferred from script path).",
     )
+    parser.add_argument(
+        "--jiri-bin",
+        type=Path,
+        default=None,
+        help="Path to the jiri binary (defaults to the checkout's prebuilt jiri binary).",
+    )
     output_group = parser.add_mutually_exclusive_group(required=True)
     output_group.add_argument(
         "--output-file",
@@ -174,7 +180,10 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         )
         return 1
 
-    jiri_bin = fuchsia_dir / ".jiri_root" / "bin" / "jiri"
+    if args.jiri_bin is not None:
+        jiri_bin = args.jiri_bin.resolve()
+    else:
+        jiri_bin = fuchsia_dir / "prebuilt" / "tools" / "jiri" / "jiri"
     if not jiri_bin.is_file():
         print(
             f"ERROR: jiri binary not found at {jiri_bin}",

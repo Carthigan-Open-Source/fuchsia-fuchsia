@@ -137,6 +137,7 @@
         },
         {
             "paths": [
+                "prebuilt/tools/jiri",
                 "prebuilt/tools/shac"
             ],
             "description": "1-P project. Metadata files & license files may come in a future CL."

@@ -153,6 +153,7 @@ class GnLabel:
         extra_host_targets = [
             "prebuilt/third_party/rust/",
             "prebuilt/third_party/python3/",
+            "prebuilt/tools/jiri/",
         ]
         if any(substring in self.path_str for substring in extra_host_targets):
             logging.debug(
