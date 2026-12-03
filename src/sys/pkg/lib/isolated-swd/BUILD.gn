@@ -2,11 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/components.gni")
-import("//build/rust/rustc_library.gni")
-import("//build/testing/environments.gni")
 
-# Stays in GN because `:isolated-swd-tests` packages GN-only components.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/testing/driver_test_realm/meta/client.shard.cml migrates (and bazel2gn requires an un-skipped fx_package to sync fx_test_component)
 fuchsia_test_component("isolated-swd-tests-component") {
   component_name = "isolated-swd-tests"
   manifest = "meta/isolated-swd-tests.cml"
@@ -19,20 +18,7 @@ isolated_swd_components = [
   "//src/sys/pkg/bin/system-updater:component",
 ]
 
-# Stays in GN because `isolated_swd_components` are GN-only.
-fuchsia_component("pkg-component") {
-  component_name = "pkg"
-  manifest = "//src/sys/pkg/meta/pkg-recovery.cml"
-  deps = isolated_swd_components
-}
-
-# Stays in GN because it uses GN-only targets (`isolated_swd_components`,
-# `//src/connectivity/network/dns:package`,
-# `//src/connectivity/network/netstack3:package-for-tests`,
-# `//src/connectivity/policy/http-client:package`,
-# `//src/storage/testing:storage_driver_test_realm`,
-# `//src/storage/tools/blobfs-compression`, and
-# `//src/sys/pkg/tests/pkg-resolver:empty-repo`).
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/connectivity/network/dns:package, //src/connectivity/policy/http-client:package, //src/storage/testing:storage_driver_test_realm, //src/storage/tools/blobfs-compression:blobfs-compression migrate
 fuchsia_test_package("isolated-swd-tests") {
   test_components = [ ":isolated-swd-tests-component" ]
 
@@ -58,9 +44,8 @@ fuchsia_test_package("isolated-swd-tests") {
   }
 }
 
-# Stays in GN because `isolated_swd_components` are GN-only.
-fuchsia_package("isolated-swd-components") {
-  deps = isolated_swd_components
+bazel_fuchsia_package("isolated-swd-components") {
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {
@@ -176,4 +161,24 @@ rustc_test("isolated-swd_test") {
          ]
   output_name = "isolated_swd_lib_test"
   lint_config = "//build/config/rust/lints:clippy_warn_all"
+}
+
+fuchsia_component_manifest("pkg-component-manifest") {
+  component_name = "pkg"
+  manifest = "//src/sys/pkg/meta/pkg-recovery.cml"
+}
+
+fuchsia_component("pkg-component") {
+  cm_label = ":pkg-component-manifest"
+  visibility = [
+    ":*",
+    "//src/recovery/integration/android:*",
+    "//src/recovery/system:*",
+    "//src/sys/pkg/tests/isolated-ota:*",
+  ]
+  deps = [
+    "//src/sys/pkg/bin/pkg-cache:component",
+    "//src/sys/pkg/bin/pkg-resolver:component",
+    "//src/sys/pkg/bin/system-updater:component",
+  ]
 }

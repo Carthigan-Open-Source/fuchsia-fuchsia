@@ -25,7 +25,10 @@ exports_files(
 cml_shard(
     name = "offer.shard",
     shard = "offer.shard.cml",
-    visibility = ["//src/sys/component_manager:__pkg__"],
+    visibility = [
+        "//src/sys/component_manager:__pkg__",
+        "//src/sys/pkg/lib/isolated-swd:__pkg__",
+    ],
 )
 
 cml_shard(

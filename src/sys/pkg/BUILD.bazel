@@ -11,3 +11,8 @@ exports_files(
     ],
     visibility = ["//bundles/assembly:__subpackages__"],
 )
+
+exports_files(
+    ["meta/pkg-recovery.cml"],
+    visibility = ["//src/sys/pkg/lib/isolated-swd:__pkg__"],
+)

@@ -2,6 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
@@ -75,5 +81,42 @@ rustc_test(
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:hyper",
         "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+fx_component_manifest(
+    name = "pkg-component-manifest",
+    component_name = "pkg",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:offer.shard",
+    ],
+    manifest = "//src/sys/pkg:meta/pkg-recovery.cml",
+)
+
+fx_component(
+    name = "pkg-component",
+    compiled_manifest = ":pkg-component-manifest",
+    visibility = [
+        "//src/recovery/integration/android:__pkg__",
+        "//src/recovery/system:__pkg__",
+        "//src/sys/pkg/tests/isolated-ota:__pkg__",
+    ],
+    deps = [
+        "//src/sys/pkg/bin/pkg-cache:component",
+        "//src/sys/pkg/bin/pkg-resolver:component",
+        "//src/sys/pkg/bin/system-updater:component",
+    ],
+)
+
+# Bridged back to GN via `bazel_fuchsia_package("isolated-swd-components")` for
+# `//src/sys/pkg/tests/isolated-ota:non_hermetic_tests`.
+fx_package(
+    name = "isolated-swd-components",
+    components = [
+        "//src/sys/pkg/bin/pkg-cache:component",
+        "//src/sys/pkg/bin/pkg-resolver:component",
+        "//src/sys/pkg/bin/system-updater:component",
     ],
 )
