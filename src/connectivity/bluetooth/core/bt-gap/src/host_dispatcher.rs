@@ -40,7 +40,7 @@ use zx::{AsHandleRef, MonotonicDuration};
 use crate::host_device::{HostDevice, HostListener};
 use crate::services::host_watcher;
 use crate::services::pairing::pairing_dispatcher::{PairingDispatcher, PairingDispatcherHandle};
-use crate::store::stash::Stash;
+use crate::store::Store;
 use crate::watch_peers::PeerWatcher;
 use crate::{build_config, generic_access_service, types};
 
@@ -570,7 +570,7 @@ struct HostDispatcherState {
     active_id: Option<HostId>,
 
     // Component storage.
-    stash: Stash,
+    store: Store,
 
     // GAP state
     // Name, if set. If not set, hosts will not have a set name.
@@ -778,7 +778,7 @@ impl HostDispatcher {
     pub fn new(
         appearance: Appearance,
         config: build_config::Config,
-        stash: Stash,
+        store: Store,
         inspect: inspect::Node,
         gas_channel_sender: mpsc::Sender<LocalServiceRequest>,
     ) -> HostDispatcher {
@@ -799,7 +799,7 @@ impl HostDispatcher {
             config_settings: config,
             peers: HashMap::new(),
             gas_channel_sender,
-            stash,
+            store,
             discovery: DiscoveryState::NotDiscovering,
             discoverable: DiscoverableState::NotDiscoverable,
             suppress_connections: SuppressConnectionsState::NotSuppressed,
@@ -1253,8 +1253,8 @@ impl HostDispatcher {
             .map_err(|_| format_err!("Pending connection suppression client channel closed").into())
     }
 
-    pub(crate) fn stash(&self) -> Stash {
-        self.state.read().stash.clone()
+    pub(crate) fn store(&self) -> Store {
+        self.state.read().store.clone()
     }
 
     pub async fn forget(&self, peer_id: PeerId) -> types::Result<()> {
@@ -1280,7 +1280,7 @@ impl HostDispatcher {
             }
         }
 
-        if let Err(_) = self.stash().rm_peer(peer_id).await {
+        if let Err(_) = self.store().rm_peer(peer_id) {
             return Err(format_err!("Couldn't remove peer").into());
         }
 
@@ -1371,13 +1371,8 @@ impl HostDispatcher {
         }
     }
 
-    // This is not an async method as we do not want to borrow `self` for the duration of the async
-    // call, and we also want to trigger the send immediately even if the future is not yet awaited
-    pub fn store_bond(
-        &self,
-        bond_data: BondingData,
-    ) -> impl Future<Output = Result<(), Error>> + use<> {
-        self.stash().store_bond(bond_data)
+    pub fn store_bond(&self, bond_data: BondingData) -> Result<(), Error> {
+        self.store().store_bond(bond_data)
     }
 
     pub fn on_device_updated(&self, peer: Peer) {
@@ -1428,16 +1423,16 @@ impl HostDispatcher {
         Ok(())
     }
 
-    /// Commit all bootstrapped bonding identities to the system. This will update both the Stash
-    /// and our in memory store, and notify all hosts of new bonding identities. If we already have
-    /// bonding data for any of the peers (as identified by address), the new bootstrapped data
-    /// will override them.
+    /// Commit all bootstrapped bonding identities to the system. This will update both the
+    /// persistent Store and our in memory store, and notify all hosts of new bonding identities.
+    /// If we already have bonding data for any of the peers (as identified by address), the new
+    /// bootstrapped data will override them.
     pub async fn commit_bootstrap(&self, identities: Vec<Identity>) -> types::Result<()> {
         // Store all new bonds in our permanent Store. If we cannot successfully record the bonds
         // in the store, then Bootstrap.Commit() has failed.
-        let mut stash = self.state.read().stash.clone();
+        let store = self.store();
         for identity in identities {
-            stash.store_bonds(identity.bonds).await?
+            store.store_bonds(identity.bonds)?
         }
 
         // Notify all current hosts of any changes to their bonding data
@@ -1898,7 +1893,7 @@ impl HostListener for HostDispatcher {
     }
     type HostBondFut = BoxFuture<'static, Result<(), anyhow::Error>>;
     fn on_new_host_bond(&mut self, data: BondingData) -> Self::HostBondFut {
-        self.store_bond(data).boxed()
+        future::ready(self.store_bond(data)).boxed()
     }
 
     type HostInfoFut = BoxFuture<'static, Result<(), anyhow::Error>>;
@@ -1972,7 +1967,7 @@ pub(crate) async fn try_restore_bonds(
     address: &Address,
 ) -> types::Result<()> {
     // Load bonding data that use this host's `address` as their "local identity address".
-    let opt_data = hd.stash().list_bonds(address.clone()).await?;
+    let opt_data = hd.store().list_bonds(address);
     let data = match opt_data {
         Some(data) => data,
         None => return Ok(()),
@@ -2011,7 +2006,7 @@ async fn assign_host_data(
     address: &Address,
 ) -> Result<(), Error> {
     // Obtain an existing IRK or generate a new one if one doesn't already exists for |address|.
-    let data = match hd.stash().get_host_data(address.clone()).await? {
+    let data = match hd.store().get_host_data(address) {
         Some(host_data) => {
             trace!("restored IRK");
             host_data
@@ -2021,7 +2016,7 @@ async fn assign_host_data(
             trace!("generating new IRK");
             let new_data = HostData { irk: Some(generate_irk()?) };
 
-            if let Err(e) = hd.stash().store_host_data(address.clone(), new_data.clone()).await {
+            if let Err(e) = hd.store().store_host_data(address, new_data.clone()) {
                 error!("failed to persist local IRK");
                 return Err(e.into());
             }
@@ -2055,7 +2050,7 @@ pub(crate) mod test {
         HostDispatcher::new(
             Appearance::Display,
             Default::default(),
-            Stash::in_memory_mock(),
+            Store::in_memory_mock(),
             fuchsia_inspect::Node::default(),
             gas_channel_sender,
         )

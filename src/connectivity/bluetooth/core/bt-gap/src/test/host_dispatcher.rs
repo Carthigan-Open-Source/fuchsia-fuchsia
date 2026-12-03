@@ -25,7 +25,7 @@ use crate::host_dispatcher::{
     DEFAULT_DEVICE_NAME, HostDispatcher, NameReplace, test as hd_test, try_restore_bonds,
 };
 use crate::services::host_watcher;
-use crate::store::stash::Stash;
+use crate::store::Store;
 use crate::types;
 
 fn peer(id: PeerId) -> Peer {
@@ -48,14 +48,14 @@ fn peer(id: PeerId) -> Peer {
 #[fuchsia::test]
 async fn on_device_changed_inspect_state() {
     // test setup
-    let stash = Stash::in_memory_mock();
+    let store = Store::in_memory_mock();
     let inspector = inspect::Inspector::default();
     let system_inspect = inspector.root().create_child("system");
     let (gas_channel_sender, _generic_access_req_stream) = mpsc::channel(0);
     let dispatcher = HostDispatcher::new(
         Appearance::Display,
         Default::default(),
-        stash,
+        store,
         system_inspect,
         gas_channel_sender,
     );
@@ -103,14 +103,14 @@ async fn on_device_changed_inspect_state() {
 #[fuchsia::test]
 fn set_pairing_delegate_inspect_state() {
     let mut exec = fasync::TestExecutor::new();
-    let stash = Stash::in_memory_mock();
+    let store = Store::in_memory_mock();
     let inspector = inspect::Inspector::default();
     let system_inspect = inspector.root().create_child("system");
     let (gas_channel_sender, _generic_access_req_stream) = mpsc::channel(0);
     let dispatcher = HostDispatcher::new(
         Appearance::Display,
         Default::default(),
-        stash,
+        store,
         system_inspect,
         gas_channel_sender,
     );
@@ -303,7 +303,7 @@ async fn try_restore_bonds_redacts_secret_keys_on_error() {
 
     let (mut host_server, host_device) = HostDevice::mock_from_id(HostId(1));
     let dispatcher = hd_test::make_simple_test_dispatcher();
-    dispatcher.stash().store_bonds(vec![bond]).await.expect("store_bonds succeeds");
+    dispatcher.store().store_bonds(vec![bond]).expect("store_bonds succeeds");
 
     let echo_errors = async {
         let mut bonding_stream = match host_server.next().await {
@@ -333,7 +333,7 @@ async fn add_host_device_continues_when_restore_bonds_reports_errors() {
     let mut rejected_bond = example::bond(host_addr, Address::Public([3; 6]));
     rejected_bond.identifier = PeerId(11);
     let rejected_id = rejected_bond.identifier;
-    dispatcher.stash().store_bonds(vec![rejected_bond]).await.expect("store_bonds succeeds");
+    dispatcher.store().store_bonds(vec![rejected_bond]).expect("store_bonds succeeds");
 
     let (_host_server, _host_device, _gas_endpoints, _bonding_delegate) =
         hd_test::create_and_add_test_host_with_bond_behavior(
@@ -348,7 +348,7 @@ async fn add_host_device_continues_when_restore_bonds_reports_errors() {
     let second_host_id = HostId(2);
     let second_host_addr = Address::Public([2; 6]);
     let accepted_bond = example::bond(second_host_addr, Address::Public([4; 6]));
-    dispatcher.stash().store_bonds(vec![accepted_bond]).await.expect("store_bonds succeeds");
+    dispatcher.store().store_bonds(vec![accepted_bond]).expect("store_bonds succeeds");
 
     let (_host_server, _host_device, _gas_endpoints, _bonding_delegate) =
         hd_test::create_and_add_test_host_to_dispatcher(second_host_id, &dispatcher)

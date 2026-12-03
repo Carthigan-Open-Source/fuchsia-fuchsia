@@ -173,7 +173,10 @@
         {
             storage: "data",
             from: "parent",
-            to: [ "#bt-fastpair-provider" ],
+            to: [
+                "#bt-fastpair-provider",
+                "#bt-gap",
+            ],
         },
 
         // TODO(b/345827642): Remove once out-of-tree binaries

@@ -137,6 +137,14 @@ impl CoreRealm {
         builder
             .add_route(
                 Route::new()
+                    .capability(Capability::storage("tmp").as_("data"))
+                    .from(Ref::parent())
+                    .to(&bt_init),
+            )
+            .await?;
+        builder
+            .add_route(
+                Route::new()
                     .capability(Capability::protocol::<SecureStoreMarker>())
                     .from(&secure_stash)
                     .to(&bt_init),

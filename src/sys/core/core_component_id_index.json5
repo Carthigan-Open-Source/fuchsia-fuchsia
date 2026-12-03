@@ -140,5 +140,11 @@
             instance_id: "4e37d54851c70b5f3043a139bf4640dd6602a9d52f98040cb3d4f0c992a17ff3",
             moniker: "/core/battery_manager",
         },
+
+        // bt-gap uses persistent storage for Bluetooth host identity and peer bonding data.
+        {
+            instance_id: "39445d16576e97fe24e8091c1b0c75cf98ecf4c6e51f4d8fa410da8f24e7c781",
+            moniker: "/core/bluetooth-core/bt-gap",
+        },
     ],
 }

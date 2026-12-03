@@ -222,13 +222,13 @@ async fn colliding_host_registration_rejected() {
     assert_eq!(hd.active_host().await.expect("active host").id(), registered_id);
     assert!(host_is_in_dispatcher(&registered_id, &hd));
 
-    // Seed a bond for `registered_address` in Stash so that `try_restore_bonds` would send
+    // Seed a bond for `registered_address` in Store so that `try_restore_bonds` would send
     // `RestoreBonds` if it were reached for a colliding host.
     let bond = fuchsia_bluetooth::types::bonding_data::example::bond(
         registered_address,
         Address::Public([0xAA; 6]),
     );
-    hd.store_bond(bond).await.expect("store bond in stash");
+    hd.store_bond(bond).expect("store bond in store");
 
     // 1. Host with a distinct HostId(2) but colliding Address::Public([1; 6]).
     let (colliding_addr_client, colliding_addr_server) =

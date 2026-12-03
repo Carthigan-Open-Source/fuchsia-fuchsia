@@ -4,10 +4,10 @@
 
 //! This module defines data structures to Serialize/Deserialize certain types from
 //! the fuchsia-bluetooth crate based on the JSON schema described in
-//! //docs/concepts/bluetooth/bonding_data_format.md.
+//! //docs/development/bluetooth/concepts/persistent_data_schema.md.
 //!
-//! The BondingDataSerializer, BondingDataDeserializer, HostDataSerializer, and
-//! HostDataDeserializer types can be used to (de)serialize the
+//! The `PersistentStorageData`, `BondingDataSerializer`, `BondingDataDeserializer`,
+//! `HostDataSerializer`, and `HostDataDeserializer` types can be used to (de)serialize the
 //! `fuchsia_bluetooth::types::BondingData` and `fuchsia_bluetooth::types::HostData` types.
 //!
 //! Examples:
@@ -36,6 +36,60 @@ use fuchsia_bluetooth::types::{
 };
 use log::info;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Debug, Default, PartialEq)]
+pub struct PersistentStorageData {
+    pub host_data: HashMap<Address, HostData>,
+    pub bonds: Vec<BondingData>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistentStorageDataSerializer<'a> {
+    host_data: BTreeMap<String, HostDataSerializer<'a>>,
+    bonds: Vec<BondingDataSerializer>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistentStorageDataDef {
+    #[serde(default)]
+    host_data: HashMap<String, HostDataDeserializer>,
+    #[serde(default)]
+    bonds: Vec<BondingDataDef>,
+}
+
+impl PersistentStorageData {
+    pub fn to_json_bytes<'a>(
+        host_data: &'a HashMap<Address, HostData>,
+        bonds: impl IntoIterator<Item = &'a BondingData>,
+    ) -> Result<Vec<u8>, anyhow::Error> {
+        let host_data = host_data
+            .iter()
+            .map(|(addr, data)| (addr.as_hex_string(), HostDataSerializer(data)))
+            .collect();
+        let mut bonds: Vec<BondingDataSerializer> =
+            bonds.into_iter().map(BondingDataSerializer::new).collect();
+        bonds.sort_by_key(|b| b.0.identifier);
+        let serializer = PersistentStorageDataSerializer { host_data, bonds };
+        Ok(serde_json::to_vec(&serializer)?)
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<PersistentStorageData, anyhow::Error> {
+        let def: PersistentStorageDataDef = serde_json::from_slice(bytes)?;
+        let mut host_data = HashMap::with_capacity(def.host_data.len());
+        for (addr_str, data_de) in def.host_data {
+            let address = Address::public_from_str(&addr_str)?;
+            let _ = host_data.insert(address, data_de.0);
+        }
+        let mut bonds = Vec::with_capacity(def.bonds.len());
+        for bond_def in def.bonds {
+            bonds.push(bond_def.try_into()?);
+        }
+        Ok(PersistentStorageData { host_data, bonds })
+    }
+}
 
 #[derive(Serialize)]
 pub struct BondingDataSerializer(BondingDataDef);
@@ -939,6 +993,22 @@ mod tests {
         let bredr = deserialized.bredr().unwrap();
         let link_key = bredr.link_key.as_ref().unwrap();
         assert_eq!(16, link_key.security.encryption_key_size);
+    }
+
+    #[test]
+    fn roundtrip_persistent_storage_data() {
+        let host_addr = Address::Public([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        let host_data = HostData {
+            irk: Some(sys::Key { value: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] }),
+        };
+        let mut hosts = HashMap::new();
+        let _ = hosts.insert(host_addr, host_data);
+        let bond = build_bonding_data();
+        let bonds = vec![bond];
+
+        let json_bytes = PersistentStorageData::to_json_bytes(&hosts, &bonds).unwrap();
+        let deserialized = PersistentStorageData::from_json_bytes(&json_bytes).unwrap();
+        assert_eq!(PersistentStorageData { host_data: hosts, bonds }, deserialized);
     }
 
     mod roundtrip {

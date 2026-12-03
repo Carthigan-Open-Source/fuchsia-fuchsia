@@ -329,16 +329,17 @@ async fn bt_init_component_topology() {
         )
         .await
         .expect("Failed adding LogSink route to test components");
-    // Proxy temp storage to SecureStore impl
+    // Proxy temp storage to bt-init and SecureStore impl
     builder
         .add_route(
             Route::new()
                 .capability(Capability::storage("data"))
                 .from(Ref::parent())
+                .to(&bt_init)
                 .to(&secure_store),
         )
         .await
-        .expect("Failed adding temp storage route to SecureStore component");
+        .expect("Failed adding temp storage route to bt-init and SecureStore components");
 
     // Add the bt-init and bt-gap configuration capabilities to the realm.
     // `fuchsia.bluetooth.FastPairProvider` is disabled as all tests don't require it.

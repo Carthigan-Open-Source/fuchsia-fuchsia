@@ -23,8 +23,8 @@
     ],
     use: [
         {
-            storage: "tmp",
-            path: "/tmp",
+            storage: "data",
+            path: "/data",
         },
         {
             protocol: "fuchsia.stash.SecureStore",

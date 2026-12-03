@@ -3,11 +3,8 @@
 // found in the LICENSE file.
 
 /// These modules provide access to the component storage.
-pub mod stash;
-
-/// A test-only in-memory implementation of the bt-gap store
-#[cfg(test)]
-mod in_memory;
+pub mod store;
+pub use store::{Store, init_store};
 
 mod keys;
 mod serde;

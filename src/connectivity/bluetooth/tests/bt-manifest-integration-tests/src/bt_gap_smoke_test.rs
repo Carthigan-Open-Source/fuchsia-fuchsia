@@ -263,16 +263,17 @@ async fn bt_gap_component_topology() {
         )
         .await
         .expect("Failed adding LogSink route to test components");
-    // Proxy temp storage to SecureStore impl
+    // Proxy temp storage to bt-gap and SecureStore impl
     builder
         .add_route(
             Route::new()
                 .capability(Capability::storage("data"))
                 .from(Ref::parent())
+                .to(&bt_gap)
                 .to(&secure_store),
         )
         .await
-        .expect("Failed adding temp storage route to SecureStore component");
+        .expect("Failed adding temp storage route to bt-gap and SecureStore components");
 
     // Add the bt-gap configuration capabilities to the realm.
     builder

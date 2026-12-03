@@ -168,7 +168,7 @@ mod tests {
     use futures::FutureExt;
 
     use crate::host_dispatcher::{DEFAULT_DEVICE_NAME, NameReplace};
-    use crate::store::stash::Stash;
+    use crate::store::Store;
 
     const TEST_DEVICE_APPEARANCE: Appearance = Appearance::Computer;
 
@@ -191,13 +191,13 @@ mod tests {
             })
         }))
         .detach();
-        let stash = Stash::in_memory_mock();
+        let store = Store::in_memory_mock();
         let inspector = inspect::Inspector::default();
         let system_inspect = inspector.root().create_child("system");
         let dispatcher = HostDispatcher::new(
             TEST_DEVICE_APPEARANCE,
             Default::default(),
-            stash,
+            store,
             system_inspect,
             gas_task_channel,
         );

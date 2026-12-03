@@ -112,11 +112,11 @@ impl BtGap {
         info!("Initializing bt-gap...");
         let inspect = fuchsia_inspect::Inspector::default();
         let config = build_config::load_default()?;
-        let stash_inspect = inspect.root().create_child("persistent");
-        info!("Initializing data store from Stash...");
-        let stash = store::stash::init_stash(BT_GAP_COMPONENT_ID, stash_inspect)
+        let store_inspect = inspect.root().create_child("persistent");
+        info!("Initializing data store...");
+        let store = store::init_store(BT_GAP_COMPONENT_ID, store_inspect)
             .await
-            .context("Error initializing Stash service")?;
+            .context("Error initializing persistent data store")?;
         info!("Data store initialized successfully");
 
         let (gas_channel_sender, gas_requests) = mpsc::channel(0);
@@ -124,7 +124,7 @@ impl BtGap {
         let hd = HostDispatcher::new(
             Appearance::Display,
             config,
-            stash,
+            store,
             inspect.root().create_child("system"),
             gas_channel_sender,
         );

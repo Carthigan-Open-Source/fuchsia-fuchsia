@@ -31,6 +31,10 @@
     ],
     use: [
         {
+            storage: "data",
+            path: "/data",
+        },
+        {
             protocol: [
                 "fuchsia.device.NameProvider",
                 "fuchsia.stash.SecureStore",

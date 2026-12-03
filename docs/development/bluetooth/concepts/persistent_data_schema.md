@@ -6,14 +6,22 @@ includes pairing secrets (such as encryption keys) as well as metadata about the
 establish a connection.
 
 The persistent bonding storage is maintained by the
-[`bt-gap`](/src/connectivity/bluetooth/core/bt-gap) component. The data is stored using the
-[`stash`](/sdk/fidl/fuchsia.stash/) library. There are two kinds of persisted data: Host Data and
-Bonding Data.
+[`bt-gap`](/src/connectivity/bluetooth/core/bt-gap) component in isolated persistent storage at
+`/data/bt-gap-storage.json`. If `/data/bt-gap-storage.json` does not exist on startup, `bt-gap`
+migrates any existing entries from [`fuchsia.stash.SecureStore`](/sdk/fidl/fuchsia.stash/) into
+`/data/bt-gap-storage.json`. There are two kinds of persisted data: Host Data and Bonding Data.
 
 ## JSON schema
 
-The core Bluetooth system stores its persisted data in JSON format. This section describes
-the format used to serialized the data.
+The core Bluetooth system stores its persisted data in JSON format. The `/data/bt-gap-storage.json`
+file contains a top-level JSON object with two keys:
+
+Key      | Value Type                               | Description
+---------|------------------------------------------|------------------------------------------------------
+hostData | Object mapping String to [Host data](#host-data) | Host data keyed by local identity address hex string (for example, `"01:02:03:04:05:06"`)
+bonds    | Array of [Bonding data](#bonding-data-schema) | Bonding data entries for all paired peers
+
+This section describes the format used to serialize these types.
 
 ### Basic types
 
@@ -128,7 +136,7 @@ Example:
 }
 ```
 
-### Host data
+### Host data {#host-data}
 
 The Fuchsia Bluetooth system is compatible with one or more Bluetooth controllers. The system
 instantiates a Bluetooth Host Subsystem ([bt-host](/src/connectivity/bluetooth/core/bt-host))
@@ -185,7 +193,7 @@ rolePreference (optional) | String                | `"leader"` or `"follower"`
 linkKey (optional)        | [Peer key](#peer-key) | The link encryption key
 services                  | Array of String       | Cached discovered service UUIDs
 
-#### Bonding data schema
+#### Bonding data schema {#bonding-data-schema}
 
 Key              | Value Type                      | Description
 -----------------|---------------------------------|------------------------
