@@ -134,6 +134,7 @@ if (is_host) {
     deps = [
       ":ffx_emulator_tests($host_toolchain)",
       "commands/console:tests",
+      "commands/input:tests",
       "commands/list:tests",
       "commands/screenshot:tests",
       "commands/show:tests",

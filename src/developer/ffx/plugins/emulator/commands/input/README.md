@@ -52,7 +52,7 @@ fx build --host //src/developer/ffx/plugins/emulator
 Unit tests:
 
 ```bash
-fx test --host ffx_emulator_input_lib_test ffx_emulator_input_args_lib_test
+fx test --host ffx_emulator_input_test ffx_emulator_input_args_test
 ```
 
 End-to-end with `print-input-report`: the mouse subcommands need a virtual device whose pointing
