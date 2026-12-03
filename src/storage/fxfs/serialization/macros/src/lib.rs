@@ -29,6 +29,20 @@ use syn::{
 /// # Supported `#[fxfs_serialize(...)]` attributes
 /// - On enum variants: `#[fxfs_serialize(skip)]` reserves the variant's discriminant index without
 ///   allowing the variant to be serialized or deserialized.
+/// - On struct or enum variant fields:
+///   - `#[fxfs_serialize(with = "fixed")]`: encodes a multi-byte scalar integer (`u16..u128`,
+///     `i16..i128`) or fixed-size array `[T; N]` thereof as fixed-width little-endian bytes instead
+///     of varints.
+///   - `#[fxfs_serialize(with = "fixed_slice")]`: encodes a `Vec<T>` or `Box<[T]>` of multi-byte
+///     integers or arrays thereof as fixed-width little-endian elements with a single bulk copy.
+///   - `#[fxfs_serialize(with = "path::to::mod")]`: delegates field serialization, deserialization,
+///     size calculation, and fingerprinting to functions in `path::to::mod`. The module must
+///     expose:
+///     - `serialize_into<W: Writer>(value: &T, writer: &mut W) -> Result<(), SerializeError>`
+///     - `deserialize_from<R: Reader>(reader: &mut R) -> Result<T, DeserializeError>`
+///     - `serialized_size(value: &T) -> u64`
+///     - `fingerprint<T>() -> String` (invoked as `path::to::mod::fingerprint::<FieldType>()`, so
+///       `fingerprint` must accept one type parameter even for monomorphic adapters)
 #[proc_macro_derive(FxfsSerialization, attributes(fxfs_serialize))]
 pub fn derive_fxfs_serialization(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -48,10 +62,116 @@ fn derive_fxfs_serialization_impl(input: &DeriveInput) -> syn::Result<TokenStrea
     }
 }
 
-/// Returns the qualified trait projection `<T as ::fxfs_serialization::FxfsSerialization>` used to
-/// invoke serialization methods on a field of type `ty`.
-fn field_ser_ty(ty: &syn::Type) -> TokenStream {
-    quote! { <#ty as ::fxfs_serialization::FxfsSerialization> }
+/// Kind of `#[fxfs_serialize(with = "...")]` encoding on a field.
+enum WithAttr {
+    /// `with = "fixed"` (`::fxfs_serialization::fixed`).
+    Fixed(syn::Path),
+    /// `with = "fixed_slice"` (`::fxfs_serialization::fixed_slice`).
+    FixedSlice(syn::Path),
+    /// Custom module path `with = "path::to::mod"`.
+    Custom(syn::Path),
+}
+
+impl WithAttr {
+    /// Returns the module path providing the field serialization functions.
+    fn mod_path(&self) -> &syn::Path {
+        match self {
+            Self::Fixed(p) | Self::FixedSlice(p) | Self::Custom(p) => p,
+        }
+    }
+}
+
+/// Parsed `#[fxfs_serialize(...)]` attributes on a struct or enum variant field.
+struct FieldAttrs {
+    /// Optional encoding override selected via `#[fxfs_serialize(with = "...")]`.
+    with: Option<WithAttr>,
+}
+
+/// Parses `#[fxfs_serialize(...)]` attributes on a struct or enum variant field.
+fn parse_field_attrs(attrs: &[syn::Attribute]) -> syn::Result<FieldAttrs> {
+    let mut with = None;
+    for attr in attrs {
+        if attr.path().is_ident("fxfs_serialize") {
+            let mut parsed_any = false;
+            attr.parse_nested_meta(|meta| {
+                parsed_any = true;
+                if meta.path.is_ident("with") {
+                    if with.is_some() {
+                        return Err(meta.error("duplicate `with` attribute"));
+                    }
+                    let value = meta.value()?;
+                    let s: syn::LitStr = value.parse()?;
+                    let parsed = match s.value().as_str() {
+                        "fixed" => WithAttr::Fixed(syn::parse_quote!(::fxfs_serialization::fixed)),
+                        "fixed_slice" => WithAttr::FixedSlice(syn::parse_quote!(
+                            ::fxfs_serialization::fixed_slice
+                        )),
+                        _ => WithAttr::Custom(s.parse::<syn::Path>()?),
+                    };
+                    with = Some(parsed);
+                } else {
+                    return Err(meta.error("unrecognized fxfs_serialize attribute"));
+                }
+                Ok(())
+            })?;
+            if !parsed_any {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "empty fxfs_serialize attribute is not allowed",
+                ));
+            }
+        }
+    }
+    Ok(FieldAttrs { with })
+}
+
+/// Generated expressions for a single field.
+struct FieldCalls {
+    serialize_stmt: TokenStream,
+    deserialize_expr: TokenStream,
+    size_expr: TokenStream,
+    fp_expr: TokenStream,
+}
+
+/// Builds the serialization, deserialization, size, and fingerprint expressions for a field of
+/// type `ty` accessed via `access`.
+fn field_calls(ty: &syn::Type, access: TokenStream, attrs: &FieldAttrs) -> FieldCalls {
+    match &attrs.with {
+        None => FieldCalls {
+            serialize_stmt: quote! {
+                <#ty as ::fxfs_serialization::FxfsSerialization>::serialize_into(
+                    #access,
+                    __writer,
+                )?;
+            },
+            deserialize_expr: quote! {
+                <#ty as ::fxfs_serialization::FxfsSerialization>::deserialize_from(__reader)?
+            },
+            size_expr: quote! {
+                <#ty as ::fxfs_serialization::FxfsSerialization>::serialized_size(#access)
+            },
+            fp_expr: quote! {
+                <#ty as ::fxfs_serialization::FxfsSerialization>::fingerprint()
+            },
+        },
+        Some(with_attr) => {
+            let mod_path = with_attr.mod_path();
+            FieldCalls {
+                serialize_stmt: quote! {
+                    #mod_path::serialize_into(#access, __writer)?;
+                },
+                deserialize_expr: quote! {
+                    #mod_path::deserialize_from(__reader)?
+                },
+                size_expr: quote! {
+                    #mod_path::serialized_size(#access)
+                },
+                fp_expr: quote! {
+                    #mod_path::fingerprint::<#ty>()
+                },
+            }
+        }
+    }
 }
 
 /// Collects the names of declared generic type parameters from `generics`.
@@ -121,26 +241,68 @@ fn collect_type_params(ty: &Type, declared: &HashSet<Ident>, used: &mut HashSet<
     }
 }
 
-/// Collects every declared generic type parameter referenced by any field in `fields`.
-fn collect_fields_type_params(
-    fields: &Fields,
+/// Generic trait bounds accumulated across non-skipped struct or enum fields.
+#[derive(Default)]
+struct TraitBounds {
+    /// Declared generic type parameters referenced by fields without `with` (require
+    /// `::fxfs_serialization::FxfsSerialization`).
+    fxfs_params: HashSet<Ident>,
+    /// Additional where-clause predicates required by generic `with = "fixed"` and
+    /// `with = "fixed_slice"` fields (such as `T: Fixed` or `Vec<T>: FixedSlice`).
+    extra_predicates: Vec<syn::WherePredicate>,
+}
+
+/// Returns `true` if `ty` references at least one generic type parameter in `declared`.
+fn type_uses_any_param(ty: &Type, declared: &HashSet<Ident>) -> bool {
+    let mut found = HashSet::new();
+    collect_type_params(ty, declared, &mut found);
+    !found.is_empty()
+}
+
+/// Records the trait bounds required for a single field of type `ty` with attributes `attrs`.
+///
+/// - Fields without `with` add `FxfsSerialization` bounds to any referenced declared type params.
+/// - Fields with `with = "fixed"` or `with = "fixed_slice"` whose type references a declared type
+///   param add a where-clause predicate for `Fixed` or `FixedSlice` on `ty` instead.
+/// - Fields with a custom `with` module add no automatic bounds so foreign types can be adapted.
+fn record_field_bounds(
+    ty: &Type,
+    attrs: &FieldAttrs,
     declared: &HashSet<Ident>,
-    used: &mut HashSet<Ident>,
+    bounds: &mut TraitBounds,
 ) {
-    for field in fields {
-        collect_type_params(&field.ty, declared, used);
+    match &attrs.with {
+        None => collect_type_params(ty, declared, &mut bounds.fxfs_params),
+        Some(WithAttr::Fixed(_)) => {
+            if type_uses_any_param(ty, declared) {
+                bounds
+                    .extra_predicates
+                    .push(syn::parse_quote!(#ty: ::fxfs_serialization::fixed::Fixed));
+            }
+        }
+        Some(WithAttr::FixedSlice(_)) => {
+            if type_uses_any_param(ty, declared) {
+                bounds
+                    .extra_predicates
+                    .push(syn::parse_quote!(#ty: ::fxfs_serialization::fixed_slice::FixedSlice));
+            }
+        }
+        Some(WithAttr::Custom(_)) => {}
     }
 }
 
-/// Adds a `::fxfs_serialization::FxfsSerialization` trait bound to every generic type parameter in
-/// `used`, leaving parameters that only appear in skipped enum variants unconstrained.
-fn add_trait_bounds(mut generics: Generics, used: &HashSet<Ident>) -> Generics {
+/// Applies accumulated [`TraitBounds`] to `generics`, leaving type parameters that only appear in
+/// skipped enum variants or custom `with` fields unconstrained.
+fn add_trait_bounds(mut generics: Generics, bounds: TraitBounds) -> Generics {
     for param in &mut generics.params {
         if let GenericParam::Type(ref mut type_param) = *param
-            && used.contains(&type_param.ident)
+            && bounds.fxfs_params.contains(&type_param.ident)
         {
             type_param.bounds.push(syn::parse_quote!(::fxfs_serialization::FxfsSerialization));
         }
+    }
+    if !bounds.extra_predicates.is_empty() {
+        generics.make_where_clause().predicates.extend(bounds.extra_predicates);
     }
     generics
 }
@@ -186,7 +348,8 @@ fn reject_fxfs_serialize_attrs(attrs: &[syn::Attribute]) -> syn::Result<()> {
     Ok(())
 }
 
-/// Generates serialization, deserialization, size, and fingerprint fragments for `fields`.
+/// Generates serialization, deserialization, size, and fingerprint fragments for `fields`,
+/// recording required generic trait bounds into `bounds`.
 ///
 /// When `is_struct` is `true`, field accesses read from `&self.<field>`; when `false` (for enum
 /// variants), field accesses read from the destructured synthetic pattern bindings (`__f0`, ...).
@@ -194,6 +357,8 @@ fn process_fields(
     fields: &Fields,
     ctor_path: TokenStream,
     is_struct: bool,
+    declared: &HashSet<Ident>,
+    bounds: &mut TraitBounds,
 ) -> syn::Result<ProcessedFields> {
     let mut patterns = Vec::new();
     let mut serialize_stmts = Vec::new();
@@ -204,26 +369,28 @@ fn process_fields(
     match fields {
         Fields::Named(named) => {
             for (i, field) in named.named.iter().enumerate() {
-                reject_fxfs_serialize_attrs(&field.attrs)?;
                 let name = field.ident.as_ref().unwrap();
                 let bind = Ident::new(&format!("__f{i}"), proc_macro2::Span::call_site());
-                let ser_ty = field_ser_ty(&field.ty);
+                let attrs = parse_field_attrs(&field.attrs)?;
+                record_field_bounds(&field.ty, &attrs, declared, bounds);
                 let access = if is_struct {
                     quote! { &self.#name }
                 } else {
                     quote! { #bind }
                 };
+                let FieldCalls { serialize_stmt, deserialize_expr, size_expr, fp_expr } =
+                    field_calls(&field.ty, access, &attrs);
 
                 patterns.push(quote! { #name: ref #bind });
-                serialize_stmts.push(quote! { #ser_ty::serialize_into(#access, __writer)?; });
+                serialize_stmts.push(serialize_stmt);
                 deser_inits.push(quote! {
-                    #name: #ser_ty::deserialize_from(__reader)?
+                    #name: #deserialize_expr
                 });
-                size_exprs.push(quote! { #ser_ty::serialized_size(#access) });
+                size_exprs.push(size_expr);
                 let name_prefix = format!("{name}:");
                 fp_fields.push(quote! {
                     __s.push_str(#name_prefix);
-                    __s.push_str(&#ser_ty::fingerprint());
+                    __s.push_str(&#fp_expr);
                 });
             }
             let construct_expr = quote! { #ctor_path { #(#deser_inits),* } };
@@ -231,23 +398,23 @@ fn process_fields(
         }
         Fields::Unnamed(unnamed) => {
             for (i, field) in unnamed.unnamed.iter().enumerate() {
-                reject_fxfs_serialize_attrs(&field.attrs)?;
                 let idx = Index::from(i);
                 let bind = Ident::new(&format!("__f{i}"), proc_macro2::Span::call_site());
-                let ser_ty = field_ser_ty(&field.ty);
+                let attrs = parse_field_attrs(&field.attrs)?;
+                record_field_bounds(&field.ty, &attrs, declared, bounds);
                 let access = if is_struct {
                     quote! { &self.#idx }
                 } else {
                     quote! { #bind }
                 };
+                let FieldCalls { serialize_stmt, deserialize_expr, size_expr, fp_expr } =
+                    field_calls(&field.ty, access, &attrs);
 
                 patterns.push(quote! { ref #bind });
-                serialize_stmts.push(quote! { #ser_ty::serialize_into(#access, __writer)?; });
-                deser_inits.push(quote! {
-                    #ser_ty::deserialize_from(__reader)?
-                });
-                size_exprs.push(quote! { #ser_ty::serialized_size(#access) });
-                fp_fields.push(quote! { __s.push_str(&#ser_ty::fingerprint()); });
+                serialize_stmts.push(serialize_stmt);
+                deser_inits.push(deserialize_expr);
+                size_exprs.push(size_expr);
+                fp_fields.push(quote! { __s.push_str(&#fp_expr); });
             }
             let construct_expr = quote! { #ctor_path(#(#deser_inits),*) };
             Ok(ProcessedFields { patterns, serialize_stmts, construct_expr, size_exprs, fp_fields })
@@ -267,13 +434,13 @@ fn handle_struct(input: &DeriveInput, data: &DataStruct) -> syn::Result<TokenStr
     reject_fxfs_serialize_attrs(&input.attrs)?;
     let ident = &input.ident;
     let declared = declared_type_params(&input.generics);
-    let mut used = HashSet::new();
-    collect_fields_type_params(&data.fields, &declared, &mut used);
-    let generics = add_trait_bounds(input.generics.clone(), &used);
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let mut bounds = TraitBounds::default();
 
     let ProcessedFields { serialize_stmts, construct_expr, size_exprs, fp_fields, .. } =
-        process_fields(&data.fields, quote! { Self }, true)?;
+        process_fields(&data.fields, quote! { Self }, true, &declared, &mut bounds)?;
+
+    let generics = add_trait_bounds(input.generics.clone(), bounds);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
     let fp_stmts = push_comma_separated(fp_fields);
     let fp_body = quote! {
@@ -344,7 +511,7 @@ fn handle_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
     }
     let ident = &input.ident;
     let declared = declared_type_params(&input.generics);
-    let mut used = HashSet::new();
+    let mut bounds = TraitBounds::default();
 
     let mut serialize_arms = Vec::new();
     let mut deserialize_arms = Vec::new();
@@ -405,9 +572,14 @@ fn handle_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
             continue;
         }
 
-        collect_fields_type_params(&variant.fields, &declared, &mut used);
         let ProcessedFields { patterns, serialize_stmts, construct_expr, size_exprs, fp_fields } =
-            process_fields(&variant.fields, quote! { Self::#var_name }, false)?;
+            process_fields(
+                &variant.fields,
+                quote! { Self::#var_name },
+                false,
+                &declared,
+                &mut bounds,
+            )?;
 
         let pat = match &variant.fields {
             Fields::Unit => quote! { Self::#var_name },
@@ -449,7 +621,7 @@ fn handle_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
         variant_fps.push(Some(fp_stmt));
     }
 
-    let generics = add_trait_bounds(input.generics.clone(), &used);
+    let generics = add_trait_bounds(input.generics.clone(), bounds);
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
     // Trailing skipped variants do not affect earlier variant tags and are omitted from the
@@ -663,6 +835,28 @@ mod tests {
             err.contains("skip does not accept a value or arguments"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_empty_and_duplicate_field_attrs_rejected() {
+        let err = derive_err(quote! {
+            struct EmptyFieldAttr {
+                #[fxfs_serialize()]
+                x: u32,
+            }
+        });
+        assert!(
+            err.contains("empty fxfs_serialize attribute is not allowed"),
+            "unexpected error: {err}"
+        );
+
+        let err = derive_err(quote! {
+            struct DupWithAttr {
+                #[fxfs_serialize(with = "fixed", with = "fixed")]
+                x: u32,
+            }
+        });
+        assert!(err.contains("duplicate `with` attribute"), "unexpected error: {err}");
     }
 
     #[test]

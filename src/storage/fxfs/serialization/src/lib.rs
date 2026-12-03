@@ -11,6 +11,8 @@
 
 mod collections;
 pub mod error;
+pub mod fixed;
+pub mod fixed_slice;
 mod primitives;
 pub mod reader;
 mod tuples;

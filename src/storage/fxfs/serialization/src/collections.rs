@@ -60,8 +60,8 @@ impl FxfsSerialization for String {
 // Only `[u8; N]` implements `FxfsSerialization` directly. A generic `[T; N]` impl would have to
 // serialize multi-byte integers element-by-element as varints to stay compatible with `bincode`,
 // whereas fixed-size integer arrays are typically better encoded as fixed-width little-endian
-// bytes copied in bulk. Omitting `[T; N]` avoids accidentally falling back to per-element varint
-// encoding.
+// bytes copied in bulk. Use `#[fxfs_serialize(with = "fixed")]` for fixed-size arrays of
+// multi-byte integers.
 impl<const N: usize> FxfsSerialization for [u8; N] {
     fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
         writer.write_bytes(self)

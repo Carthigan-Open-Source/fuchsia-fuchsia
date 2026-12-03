@@ -14,6 +14,8 @@ rustc_library(
     srcs = [
         "src/collections.rs",
         "src/error.rs",
+        "src/fixed.rs",
+        "src/fixed_slice.rs",
         "src/lib.rs",
         "src/primitives.rs",
         "src/reader.rs",
@@ -33,6 +35,7 @@ rustc_library(
         "//src/storage/lib/ptr_slice",
         "//third_party/rust_crates/vendor:bit-vec",
         "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:zerocopy",
     ],
 )
 

@@ -41,6 +41,8 @@ rustc_library("serialization") {
   sources = [
     "src/collections.rs",
     "src/error.rs",
+    "src/fixed.rs",
+    "src/fixed_slice.rs",
     "src/lib.rs",
     "src/primitives.rs",
     "src/reader.rs",
@@ -61,6 +63,7 @@ rustc_library("serialization") {
     "//src/storage/lib/ptr_slice",
     "//third_party/rust_crates:bit-vec",
     "//third_party/rust_crates:thiserror",
+    "//third_party/rust_crates:zerocopy",
   ]
 }
 if (is_host) {
@@ -68,6 +71,8 @@ if (is_host) {
     sources = [
       "src/collections.rs",
       "src/error.rs",
+      "src/fixed.rs",
+      "src/fixed_slice.rs",
       "src/lib.rs",
       "src/primitives.rs",
       "src/reader.rs",
@@ -82,6 +87,7 @@ if (is_host) {
       "//src/storage/lib/ptr_slice",
       "//third_party/rust_crates:bit-vec",
       "//third_party/rust_crates:thiserror",
+      "//third_party/rust_crates:zerocopy",
     ]
   }
 }

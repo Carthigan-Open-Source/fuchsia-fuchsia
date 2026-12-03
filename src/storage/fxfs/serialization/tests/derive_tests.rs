@@ -7,7 +7,9 @@
 //! Living in a separate crate outside `fxfs_serialization` ensures the generated
 //! `::fxfs_serialization::...` paths only reference public items and work for downstream callers.
 
-use fxfs_serialization::{DeserializeError, FxfsSerialization, SerializeError, deserialize_from};
+use fxfs_serialization::{
+    DeserializeError, FxfsSerialization, Reader, SerializeError, Writer, deserialize_from,
+};
 
 /// Serializes `val`, checks `serialized_size` and `T::fingerprint()`, verifies roundtrip
 /// deserialization consumes the entire buffer, and confirms every proper prefix fails with
@@ -527,4 +529,335 @@ mod prelude_shadowing_hygiene {
             "enum {First(u32),<skipped>,Named(writer:u64,reader:bool)}"
         );
     }
+}
+
+mod custom_fixed_u32 {
+    use super::*;
+
+    pub fn serialize_into<W: Writer>(val: &u32, writer: &mut W) -> Result<(), SerializeError> {
+        writer.write_bytes(&val.to_le_bytes())
+    }
+
+    pub fn deserialize_from<R: Reader>(reader: &mut R) -> Result<u32, DeserializeError> {
+        let buf = <[u8; 4] as FxfsSerialization>::deserialize_from(reader)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    pub fn serialized_size(_val: &u32) -> u64 {
+        4
+    }
+
+    pub fn fingerprint<T: FxfsSerialization>() -> String {
+        format!("FixedLE<{}>", T::fingerprint())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+struct CustomWithStruct {
+    #[fxfs_serialize(with = "custom_fixed_u32")]
+    a: u32,
+    b: u32,
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+struct CustomWithTuple(#[fxfs_serialize(with = "custom_fixed_u32")] u32);
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+enum CustomWithEnum {
+    Tuple(#[fxfs_serialize(with = "custom_fixed_u32")] u32),
+    Named {
+        #[fxfs_serialize(with = "custom_fixed_u32")]
+        x: u32,
+    },
+}
+
+#[test]
+fn test_custom_with_attribute() {
+    let s = CustomWithStruct { a: 1, b: 1 };
+    let mut buf = Vec::new();
+    s.serialize_into(&mut buf).unwrap();
+    assert_eq!(buf, vec![1, 0, 0, 0, 1]);
+    assert_eq!(s.serialized_size(), 5);
+    assert_eq!(deserialize_from::<CustomWithStruct, _>(&mut buf.as_slice()).unwrap(), s);
+    assert_eq!(CustomWithStruct::fingerprint(), "struct {a:FixedLE<u32>,b:u32}");
+
+    let t = CustomWithTuple(7);
+    let mut buf = Vec::new();
+    t.serialize_into(&mut buf).unwrap();
+    assert_eq!(buf, vec![7, 0, 0, 0]);
+    assert_eq!(t.serialized_size(), 4);
+    assert_eq!(deserialize_from::<CustomWithTuple, _>(&mut buf.as_slice()).unwrap(), t);
+    assert_eq!(CustomWithTuple::fingerprint(), "struct {FixedLE<u32>}");
+
+    for e in [CustomWithEnum::Tuple(42), CustomWithEnum::Named { x: 99 }] {
+        let mut buf = Vec::new();
+        e.serialize_into(&mut buf).unwrap();
+        assert_eq!(buf.len() as u64, e.serialized_size());
+        assert_eq!(deserialize_from::<CustomWithEnum, _>(&mut buf.as_slice()).unwrap(), e);
+    }
+    assert_eq!(CustomWithEnum::fingerprint(), "enum {Tuple(FixedLE<u32>),Named(x:FixedLE<u32>)}");
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+struct FixedFieldStruct {
+    #[fxfs_serialize(with = "fixed")]
+    id: u64,
+    #[fxfs_serialize(with = "fixed")]
+    short: u16,
+    #[fxfs_serialize(with = "fixed")]
+    arr: [u32; 2],
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+enum FixedEnum {
+    One(#[fxfs_serialize(with = "fixed")] u64),
+    Array(#[fxfs_serialize(with = "fixed")] [u16; 2]),
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+struct FixedSliceStruct {
+    #[fxfs_serialize(with = "fixed_slice")]
+    vec_u16: Vec<u16>,
+    #[fxfs_serialize(with = "fixed_slice")]
+    vec_u32: Vec<u32>,
+    #[fxfs_serialize(with = "fixed_slice")]
+    vec_u64: Vec<u64>,
+    #[fxfs_serialize(with = "fixed_slice")]
+    vec_u128: Vec<u128>,
+    #[fxfs_serialize(with = "fixed_slice")]
+    vec_arr: Vec<[u16; 2]>,
+    #[fxfs_serialize(with = "fixed_slice")]
+    box_u16: Box<[u16]>,
+    #[fxfs_serialize(with = "fixed_slice")]
+    box_u32: Box<[u32]>,
+    #[fxfs_serialize(with = "fixed_slice")]
+    box_u64: Box<[u64]>,
+    #[fxfs_serialize(with = "fixed_slice")]
+    box_u128: Box<[u128]>,
+    #[fxfs_serialize(with = "fixed_slice")]
+    box_arr: Box<[[u32; 2]]>,
+}
+
+#[test]
+fn test_fixed_and_fixed_slice_attributes() {
+    let val = FixedFieldStruct {
+        id: 0x1234_5678_9abc_def0,
+        short: 0x55aa,
+        arr: [0x1122_3344, 0x5566_7788],
+    };
+    let mut buf = Vec::new();
+    val.serialize_into(&mut buf).unwrap();
+    assert_eq!(buf.len(), 18);
+    assert_eq!(buf.len() as u64, val.serialized_size());
+    assert_eq!(&buf[0..8], &0x1234_5678_9abc_def0u64.to_le_bytes());
+    assert_eq!(&buf[8..10], &0x55aau16.to_le_bytes());
+    assert_eq!(&buf[10..14], &0x1122_3344u32.to_le_bytes());
+    assert_eq!(&buf[14..18], &0x5566_7788u32.to_le_bytes());
+
+    let decoded: FixedFieldStruct = deserialize_from(&mut buf.as_slice()).unwrap();
+    assert_eq!(decoded, val);
+    assert_eq!(
+        FixedFieldStruct::fingerprint(),
+        "struct {id:Fixed<u64>,short:Fixed<u16>,arr:Fixed<[u32;2]>}"
+    );
+
+    for (e, expected_len) in
+        [(FixedEnum::One(0x99), 1 + 8), (FixedEnum::Array([0x1234, 0x5678]), 1 + 4)]
+    {
+        let mut buf2 = Vec::new();
+        e.serialize_into(&mut buf2).unwrap();
+        assert_eq!(buf2.len(), expected_len);
+        assert_eq!(buf2.len() as u64, e.serialized_size());
+        let decoded_e: FixedEnum = deserialize_from(&mut buf2.as_slice()).unwrap();
+        assert_eq!(decoded_e, e);
+    }
+    assert_eq!(FixedEnum::fingerprint(), "enum {One(Fixed<u64>),Array(Fixed<[u16;2]>)}");
+
+    let slices = FixedSliceStruct {
+        vec_u16: vec![0x1234, 0x5678],
+        vec_u32: vec![0x1234_5678, 0x9abc_def0],
+        vec_u64: vec![0x0102_0304_0506_0708, 0xf1f2_f3f4_f5f6_f7f8],
+        vec_u128: vec![0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10],
+        vec_arr: vec![[0x1122, 0x3344], [0x5566, 0x7788]],
+        box_u16: vec![0xaaaa, 0xbbbb, 0xcccc].into_boxed_slice(),
+        box_u32: vec![0xdead_beef].into_boxed_slice(),
+        box_u64: vec![0x1122_3344_5566_7788].into_boxed_slice(),
+        box_u128: vec![0xff00_ff00_ff00_ff00_ff00_ff00_ff00_ff00].into_boxed_slice(),
+        box_arr: vec![[0x0102_0304, 0x0506_0708]].into_boxed_slice(),
+    };
+    let mut buf3 = Vec::new();
+    slices.serialize_into(&mut buf3).unwrap();
+    // Verify first field (`vec_u16` of len 2)
+    assert_eq!(buf3[0], 2);
+    assert_eq!(&buf3[1..3], &0x1234u16.to_le_bytes());
+    assert_eq!(&buf3[3..5], &0x5678u16.to_le_bytes());
+    assert_eq!(buf3.len() as u64, slices.serialized_size());
+    let decoded_slices: FixedSliceStruct = deserialize_from(&mut buf3.as_slice()).unwrap();
+    assert_eq!(decoded_slices, slices);
+    assert_eq!(
+        FixedSliceStruct::fingerprint(),
+        "struct {vec_u16:Fixed<Vec<u16>>,vec_u32:Fixed<Vec<u32>>,vec_u64:Fixed<Vec<u64>>,vec_u128:Fixed<Vec<u128>>,vec_arr:Fixed<Vec<[u16;2]>>,box_u16:Fixed<Box<[u16]>>,box_u32:Fixed<Box<[u32]>>,box_u64:Fixed<Box<[u64]>>,box_u128:Fixed<Box<[u128]>>,box_arr:Fixed<Box<[[u32;2]]>>}"
+    );
+}
+
+#[test]
+fn test_limited_writer_fixed_struct() {
+    let val = FixedFieldStruct {
+        id: 0x1234_5678_9abc_def0,
+        short: 0x55aa,
+        arr: [0x1122_3344, 0x5566_7788],
+    };
+    // Struct where serialized size <= limit
+    let mut buf = Vec::new();
+    {
+        let mut limited = buf.with_limit(18);
+        val.serialize_into(&mut limited).unwrap();
+    }
+    assert_eq!(buf.len(), 18);
+
+    // Struct where serialized size > limit
+    let mut buf = Vec::new();
+    assert_eq!(val.serialize_into(&mut buf.with_limit(17)), Err(SerializeError::LimitExceeded));
+}
+
+// Foreign-like trait and type intentionally NOT implementing `FxfsSerialization`, used to verify
+// that generic fields using `with = "..."` do not receive spurious `FxfsSerialization` bounds.
+trait ForeignCodec: Sized {
+    fn to_pair(&self) -> (u32, u32);
+    fn from_pair(a: u32, b: u32) -> Self;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NonSerializablePair(u32, u32);
+
+impl ForeignCodec for NonSerializablePair {
+    fn to_pair(&self) -> (u32, u32) {
+        (self.0, self.1)
+    }
+
+    fn from_pair(a: u32, b: u32) -> Self {
+        Self(a, b)
+    }
+}
+
+mod foreign_codec_adapter {
+    use super::ForeignCodec;
+    use fxfs_serialization::{DeserializeError, FxfsSerialization, Reader, SerializeError, Writer};
+
+    pub fn serialize_into<T: ForeignCodec, W: Writer>(
+        val: &T,
+        writer: &mut W,
+    ) -> Result<(), SerializeError> {
+        let (a, b) = val.to_pair();
+        a.serialize_into(writer)?;
+        b.serialize_into(writer)
+    }
+
+    pub fn deserialize_from<T: ForeignCodec, R: Reader>(
+        reader: &mut R,
+    ) -> Result<T, DeserializeError> {
+        Ok(T::from_pair(u32::deserialize_from(reader)?, u32::deserialize_from(reader)?))
+    }
+
+    pub fn serialized_size<T: ForeignCodec>(val: &T) -> u64 {
+        let (a, b) = val.to_pair();
+        a.serialized_size() + b.serialized_size()
+    }
+
+    pub fn fingerprint<T>() -> String {
+        "ForeignCodec".to_owned()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+struct GenericFixed<T> {
+    #[fxfs_serialize(with = "fixed")]
+    val: T,
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+struct GenericFixedSlice<T> {
+    #[fxfs_serialize(with = "fixed_slice")]
+    items: Vec<T>,
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+struct GenericFixedSliceContainer<C> {
+    #[fxfs_serialize(with = "fixed_slice")]
+    items: C,
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+struct GenericCustom<T: ForeignCodec> {
+    #[fxfs_serialize(with = "foreign_codec_adapter")]
+    val: T,
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+enum GenericWithEnum<T, U, V: ForeignCodec> {
+    Fixed(#[fxfs_serialize(with = "fixed")] T),
+    Slice(#[fxfs_serialize(with = "fixed_slice")] Vec<U>),
+    Custom(#[fxfs_serialize(with = "foreign_codec_adapter")] V),
+}
+
+#[test]
+fn test_generic_with_attribute_bounds() {
+    // `[u32; 2]` implements `Fixed` but intentionally does NOT implement `FxfsSerialization`.
+    let fixed_arr = GenericFixed { val: [0x1122_3344u32, 0x5566_7788] };
+    let mut buf = Vec::new();
+    fixed_arr.serialize_into(&mut buf).unwrap();
+    assert_eq!(buf.len() as u64, fixed_arr.serialized_size());
+    assert_eq!(deserialize_from::<GenericFixed<[u32; 2]>, _>(buf.as_slice()).unwrap(), fixed_arr);
+    assert_eq!(GenericFixed::<[u32; 2]>::fingerprint(), "struct {val:Fixed<[u32;2]>}");
+
+    let fixed_slice = GenericFixedSlice { items: vec![[0x1234u16, 0x5678], [0x9abc, 0xdef0]] };
+    let mut buf = Vec::new();
+    fixed_slice.serialize_into(&mut buf).unwrap();
+    assert_eq!(buf.len() as u64, fixed_slice.serialized_size());
+    assert_eq!(
+        deserialize_from::<GenericFixedSlice<[u16; 2]>, _>(buf.as_slice()).unwrap(),
+        fixed_slice,
+    );
+    assert_eq!(GenericFixedSlice::<[u16; 2]>::fingerprint(), "struct {items:Fixed<Vec<[u16;2]>>}");
+
+    let boxed_container = GenericFixedSliceContainer {
+        items: vec![[0x1122_3344u32, 0x5566_7788]].into_boxed_slice(),
+    };
+    let mut buf = Vec::new();
+    boxed_container.serialize_into(&mut buf).unwrap();
+    assert_eq!(
+        deserialize_from::<GenericFixedSliceContainer<Box<[[u32; 2]]>>, _>(buf.as_slice()).unwrap(),
+        boxed_container,
+    );
+
+    let custom = GenericCustom { val: NonSerializablePair(10, 20) };
+    let mut buf = Vec::new();
+    custom.serialize_into(&mut buf).unwrap();
+    assert_eq!(buf.len() as u64, custom.serialized_size());
+    assert_eq!(
+        deserialize_from::<GenericCustom<NonSerializablePair>, _>(buf.as_slice()).unwrap(),
+        custom,
+    );
+    assert_eq!(GenericCustom::<NonSerializablePair>::fingerprint(), "struct {val:ForeignCodec}");
+
+    for val in [
+        GenericWithEnum::<[u32; 2], [u16; 2], NonSerializablePair>::Fixed([1, 2]),
+        GenericWithEnum::Slice(vec![[3, 4], [5, 6]]),
+        GenericWithEnum::Custom(NonSerializablePair(7, 8)),
+    ] {
+        let mut buf = Vec::new();
+        val.serialize_into(&mut buf).unwrap();
+        assert_eq!(buf.len() as u64, val.serialized_size());
+        assert_eq!(
+            deserialize_from::<GenericWithEnum<[u32; 2], [u16; 2], NonSerializablePair>, _>(
+                buf.as_slice(),
+            )
+            .unwrap(),
+            val,
+        );
+    }
+    assert_eq!(
+        GenericWithEnum::<[u32; 2], [u16; 2], NonSerializablePair>::fingerprint(),
+        "enum {Fixed(Fixed<[u32;2]>),Slice(Fixed<Vec<[u16;2]>>),Custom(ForeignCodec)}",
+    );
 }
