@@ -291,6 +291,7 @@ zx_status_t SdmmcBlockDevice::AddCqhciDevice() {
     info.partitions().emplace_back(fuchsia_hardware_cqhci::EmmcPartitionId::kBootPartition2,
                                    boot_partition_block_count, block_info_.block_size);
   }
+  info.supports_inline_crypto(supports_inline_encryption_);
   fuchsia_hardware_cqhci::Service::InstanceHandler handler({
       .cqhci = cqhci_bindings_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->get(),
                                              fidl::kIgnoreBindingClosure),

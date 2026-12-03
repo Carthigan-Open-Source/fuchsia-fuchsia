@@ -486,16 +486,19 @@ class SdmmcBlockDeviceTest : public zxtest::TestWithParam<bool> {
   }
 
   zx_status_t StartDriverForMmc(fuchsia_hardware_sdmmc::SdmmcHostPrefs speed_capabilities = {},
-                                bool supply_power_framework = false) {
-    return StartDriver(/*is_sd=*/false, speed_capabilities, supply_power_framework);
+                                bool supply_power_framework = false,
+                                bool command_queueing_enabled = false) {
+    return StartDriver(/*is_sd=*/false, speed_capabilities, supply_power_framework,
+                       command_queueing_enabled);
   }
   zx_status_t StartDriverForSd(fuchsia_hardware_sdmmc::SdmmcHostPrefs speed_capabilities = {},
                                bool supply_power_framework = false) {
-    return StartDriver(/*is_sd=*/true, speed_capabilities, supply_power_framework);
+    return StartDriver(/*is_sd=*/true, speed_capabilities, supply_power_framework,
+                       /*command_queueing_enabled=*/false);
   }
 
   zx_status_t StartDriver(bool is_sd, fuchsia_hardware_sdmmc::SdmmcHostPrefs speed_capabilities,
-                          bool supply_power_framework) {
+                          bool supply_power_framework, bool command_queueing_enabled) {
     TestSdmmcRootDevice::use_fidl_ = GetParam();
     TestSdmmcRootDevice::is_sd_ = is_sd;
     if (TestSdmmcRootDevice::use_fidl_) {
@@ -575,6 +578,7 @@ class SdmmcBlockDeviceTest : public zxtest::TestWithParam<bool> {
           sdmmc_config::Config fake_config;
           fake_config.enable_suspend() = supply_power_framework;
           fake_config.storage_power_management_enabled() = supply_power_framework;
+          fake_config.command_queueing_enabled() = command_queueing_enabled;
           args.config(fake_config.ToVmo());
           if (supply_power_framework) {
             args.power_element_args(std::move(power_args.value()));
@@ -628,6 +632,27 @@ class SdmmcBlockDeviceTest : public zxtest::TestWithParam<bool> {
     binding_ = fidl::BindServer(dispatcher, std::move(server_end),
                                 block_device_->child_rpmb_device().get());
     rpmb_client_.Bind(std::move(client_end), dispatcher);
+  }
+
+  void ExpectCqhciHostInfoInlineCrypto(bool expected) {
+    sdmmc_host_info_t info;
+    ASSERT_OK(sdmmc_.SdmmcHostInfo(&info));
+    info.caps |= SDMMC_HOST_CAP_COMMAND_QUEUEING;
+    sdmmc_.set_host_info(info);
+    ASSERT_OK(StartDriverForMmc({}, /*supply_power_framework=*/false,
+                                /*command_queueing_enabled=*/true));
+
+    zx::result client_end = driver_test_.Connect<fuchsia_hardware_cqhci::Service::Cqhci>();
+    ASSERT_OK(client_end);
+    fdf::WireSharedClient<fuchsia_hardware_cqhci::Cqhci> cqhci_client(
+        std::move(*client_end), driver_test_.runtime().StartBackgroundDispatcher()->get());
+    driver_test_.runtime().PerformBlockingWork([&] {
+      fdf::Arena arena('TEST');
+      auto result = cqhci_client.sync().buffer(arena)->HostInfo();
+      ASSERT_OK(result.status());
+      ASSERT_TRUE(result->is_ok());
+      EXPECT_EQ(result->value()->info.supports_inline_crypto, expected);
+    });
   }
 
   void FillSdmmc(uint32_t length, uint64_t offset) {
@@ -2171,11 +2196,10 @@ TEST_P(SdmmcBlockDeviceTest, RpmbPartitionReliableWrite) {
   ASSERT_OK(rx_frames.duplicate(ZX_RIGHT_SAME_RIGHTS, &rx_frames_range.vmo));
 
   fuchsia_hardware_rpmb::wire::Request write_read_request = {
-      .tx_frames =
-          {
-              .offset = 512,  // Verify that the offset is applied by the RPMB driver.
-              .size = 512,
-          },
+      .tx_frames = {
+          .offset = 512,  // Verify that the offset is applied by the RPMB driver.
+          .size = 512,
+      },
       .rx_frames = fidl::ObjectView<fuchsia_mem::wire::Range>::FromExternal(&rx_frames_range),
   };
   ASSERT_OK(tx_frames.duplicate(ZX_RIGHT_SAME_RIGHTS, &write_read_request.tx_frames.vmo));
@@ -3442,38 +3466,34 @@ TEST_P(SdmmcBlockDeviceTest, BlockServer) {
 
     BlockFifoRequest requests[] = {
         {
-            .command =
-                {
-                    .opcode = BLOCK_OPCODE_WRITE,
-                },
+            .command = {
+                .opcode = BLOCK_OPCODE_WRITE,
+            },
             .vmoid = vmoid,
             .length = 1,
             .vmo_offset = 0,
             .dev_offset = 0,
         },
         {
-            .command =
-                {
-                    .opcode = BLOCK_OPCODE_WRITE,
-                },
+            .command = {
+                .opcode = BLOCK_OPCODE_WRITE,
+            },
             .vmoid = vmoid,
             .length = 1,
             .vmo_offset = 1,
             .dev_offset = 1,
         },
         {
-            .command =
-                {
-                    .opcode = BLOCK_OPCODE_TRIM,
-                },
+            .command = {
+                .opcode = BLOCK_OPCODE_TRIM,
+            },
             .length = 1,
             .dev_offset = 2,
         },
         {
-            .command =
-                {
-                    .opcode = BLOCK_OPCODE_FLUSH,
-                },
+            .command = {
+                .opcode = BLOCK_OPCODE_FLUSH,
+            },
         },
     };
 
@@ -3492,10 +3512,9 @@ TEST_P(SdmmcBlockDeviceTest, BlockServer) {
     EXPECT_BYTES_EQ(read_buffer.get(), buffer.get(), len);
 
     BlockFifoRequest bad_request{
-        .command =
-            {
-                .opcode = BLOCK_OPCODE_WRITE,
-            },
+        .command = {
+            .opcode = BLOCK_OPCODE_WRITE,
+        },
         .vmoid = vmoid,
         .length = 1,
         .vmo_offset = 1,
@@ -3606,20 +3625,18 @@ TEST_P(SdmmcBlockDeviceTest, BlockServerMaxTransferSize) {
     const uint32_t blocks2 = 2 * max_transfer_size_in_blocks - blocks1;
 
     BlockFifoRequest requests[] = {{
-                                       .command =
-                                           {
-                                               .opcode = BLOCK_OPCODE_WRITE,
-                                           },
+                                       .command = {
+                                           .opcode = BLOCK_OPCODE_WRITE,
+                                       },
                                        .vmoid = vmoid,
                                        .length = blocks1,
                                        .vmo_offset = 0,
                                        .dev_offset = 0,
                                    },
                                    {
-                                       .command =
-                                           {
-                                               .opcode = BLOCK_OPCODE_WRITE,
-                                           },
+                                       .command = {
+                                           .opcode = BLOCK_OPCODE_WRITE,
+                                       },
                                        .vmoid = vmoid,
                                        .length = blocks2,
                                        .vmo_offset = blocks1,
@@ -3707,20 +3724,18 @@ TEST_P(SdmmcBlockDeviceTest, BlockServerSplitTransfer) {
     const uint32_t blocks2 = 2 * max_transfer_size_in_blocks - blocks1;
 
     BlockFifoRequest requests[] = {{
-                                       .command =
-                                           {
-                                               .opcode = BLOCK_OPCODE_WRITE,
-                                           },
+                                       .command = {
+                                           .opcode = BLOCK_OPCODE_WRITE,
+                                       },
                                        .vmoid = vmoid,
                                        .length = blocks1,
                                        .vmo_offset = 0,
                                        .dev_offset = 0,
                                    },
                                    {
-                                       .command =
-                                           {
-                                               .opcode = BLOCK_OPCODE_WRITE,
-                                           },
+                                       .command = {
+                                           .opcode = BLOCK_OPCODE_WRITE,
+                                       },
                                        .vmoid = vmoid,
                                        .length = blocks2,
                                        .vmo_offset = blocks1,
@@ -4145,6 +4160,27 @@ TEST_P(SdmmcBlockDeviceTest, InlineEncryptionNotExposedWhenServiceMemberAbsent) 
     auto result = client->DeriveRawSecret(fidl::VectorView<uint8_t>::FromExternal(key));
     EXPECT_EQ(result.status(), ZX_ERR_PEER_CLOSED, "partition=%s", partition);
   }
+}
+
+TEST_P(SdmmcBlockDeviceTest, CqhciHostInfoReportsInlineCryptoSupport) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ConfigureInlineEncryption(/*max_slots=*/4, /*evict_key_slot_supported=*/false);
+  });
+  ExpectCqhciHostInfoInlineCrypto(/*expected=*/true);
+}
+
+TEST_P(SdmmcBlockDeviceTest, CqhciHostInfoReportsInlineCryptoUnsupported) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.ConfigureSdmmcServiceWithoutInlineEncryption(); });
+  ExpectCqhciHostInfoInlineCrypto(/*expected=*/false);
 }
 
 TEST_P(SdmmcBlockDeviceTest, InlineEncryptionOnlyExposedOnUserPartition) {

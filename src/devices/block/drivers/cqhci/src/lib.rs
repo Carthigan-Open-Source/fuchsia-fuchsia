@@ -20,18 +20,15 @@ use fidl::endpoints::{ServiceMarker as _, ServiceRequest as _};
 use fidl_fuchsia_driver_token as ftoken;
 use fidl_fuchsia_hardware_block_volume as fvolume;
 use fidl_fuchsia_hardware_inlineencryption as finlineencryption;
-use fidl_fuchsia_io as fio;
 use fidl_fuchsia_power_system as fpower;
 use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_block::BlockInfo;
-use fidl_next::DiscoverableService as _;
 use fidl_next_fuchsia_hardware_cqhci::{self as cqhci, EmmcPartitionId};
 use fidl_next_fuchsia_hardware_inlineencryption as finlineencryption_next;
 use fidl_next_fuchsia_hardware_rpmb as rpmb;
 use fuchsia_async as fasync;
 use fuchsia_async::scope::ScopeActiveGuard;
 use fuchsia_async::{Scope, ScopeHandle};
-use fuchsia_component::directory::Directory as _;
 use fuchsia_component::server::{FidlServiceMember, ServiceFs};
 use fuchsia_sync::Mutex;
 use futures::{FutureExt as _, StreamExt as _};
@@ -66,21 +63,6 @@ async fn handle_token_requests(
         }
     }
     Ok(())
-}
-
-/// Probes upstream `inline_crypto` service member presence without opening a persistent
-/// `DriverDevice` channel when unsupported or unused.
-async fn probe_inline_encryption_support(incoming: &fdf_component::Incoming) -> bool {
-    let path = format!(
-        "/svc/{}/{}/inline_crypto",
-        cqhci::Service::SERVICE_NAME,
-        fuchsia_component::DEFAULT_SERVICE_INSTANCE,
-    );
-    let (client_end, server_end) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
-    if incoming.open(&path, fio::Flags::PROTOCOL_NODE, server_end.into_channel()).is_err() {
-        return false;
-    }
-    client_end.into_proxy().query().await.is_ok()
 }
 
 /// Returns false if further `evict_key_slot` calls on `client` would be futile
@@ -425,6 +407,7 @@ impl Driver for CqhciDriver {
         let scope = Scope::new();
         let vmar = context.vmar();
 
+        let parent_supports_inline_crypto = host_info.supports_inline_crypto;
         let (command_queue, partitions_by_id) = CommandQueue::initialize(
             &vmar,
             cqhci,
@@ -451,18 +434,14 @@ impl Driver for CqhciDriver {
             error!(error:?; "Failed to initialize command queueing");
         })?;
 
-        let supports_inline_encryption = if command_queue.supports_inline_crypto() {
-            let available = probe_inline_encryption_support(&context.incoming).await;
-            if !available {
-                warn!(
-                    "Controller supports inline encryption, \
-                     but parent InlineCrypto service is unavailable"
-                );
-            }
-            available
-        } else {
-            false
-        };
+        let supports_inline_encryption =
+            command_queue.supports_inline_crypto() && parent_supports_inline_crypto;
+        if command_queue.supports_inline_crypto() && !parent_supports_inline_crypto {
+            warn!(
+                "Controller supports inline encryption, \
+                 but parent InlineCrypto service is unavailable"
+            );
+        }
         let (inline_encryption, inline_encryption_scope) = supports_inline_encryption
             .then(|| partitions_by_id.get(&EmmcPartitionId::UserDataPartition).cloned())
             .flatten()

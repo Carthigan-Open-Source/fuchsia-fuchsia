@@ -1593,7 +1593,7 @@ async fn test_inline_crypto_isolated_to_user_partition() {
 #[test_case(
     FakeCqhciOptions {
         supports_inline_crypto: false,
-        expose_inline_crypto: true,
+        parent_supports_inline_crypto: true,
         ..Default::default()
     };
     "no_hardware_support"
@@ -1601,7 +1601,7 @@ async fn test_inline_crypto_isolated_to_user_partition() {
 #[test_case(
     FakeCqhciOptions {
         supports_inline_crypto: true,
-        expose_inline_crypto: false,
+        parent_supports_inline_crypto: false,
         ..Default::default()
     };
     "no_parent_service"

@@ -35,6 +35,8 @@ type CqhciHostInfo = struct {
     /// Relative card address.
     rca uint16;
     ext_csd vector<uint8>:512;
+    /// Whether the parent driver provides the `inline_crypto` service member.
+    supports_inline_crypto bool;
 };
 
 @discoverable

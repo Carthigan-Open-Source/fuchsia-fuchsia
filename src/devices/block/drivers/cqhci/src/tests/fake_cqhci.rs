@@ -11,7 +11,6 @@ use fdf_component::ServiceOffer;
 use fdf_component::testing::harness::TestHarness;
 use fdf_fidl::{DriverChannel, FidlExecutor};
 use fidl_fuchsia_power_system as fpower;
-use fidl_next::DiscoverableService as _;
 use fidl_next_fuchsia_hardware_cqhci::{self as cqhci, CqhciHostInfo, EmmcPartitionId};
 use fidl_next_fuchsia_hardware_inlineencryption as finlineencryption;
 use fidl_next_fuchsia_hardware_rpmb as rpmb;
@@ -42,7 +41,7 @@ use std::task::{Context, Poll};
 #[derive(Clone, Copy, Debug)]
 pub struct FakeCqhciOptions {
     pub supports_inline_crypto: bool,
-    pub expose_inline_crypto: bool,
+    pub parent_supports_inline_crypto: bool,
     pub max_crypto_slots: usize,
     pub evict_key_slot_supported: bool,
 }
@@ -51,7 +50,7 @@ impl Default for FakeCqhciOptions {
     fn default() -> Self {
         Self {
             supports_inline_crypto: true,
-            expose_inline_crypto: true,
+            parent_supports_inline_crypto: true,
             max_crypto_slots: 256,
             evict_key_slot_supported: false,
         }
@@ -121,32 +120,9 @@ impl FakeCqhci {
             rpmb_request_sender,
             state: host.task_handler.state.clone(),
         };
-        let offer = if options.expose_inline_crypto {
-            ServiceOffer::<cqhci::Service>::new_next()
-                .add_named_next(&mut service_fs, "default", service)
-                .build_driver_offer()
-        } else {
-            let adapter = Arc::new(
-                fidl_next::ServiceHandlerAdapter::<cqhci::Service, _>::from_untyped(service),
-            );
-            let mut svc_dir = service_fs.dir("svc");
-            let mut cqhci_service_dir = svc_dir.dir(cqhci::Service::SERVICE_NAME);
-            let mut instance_dir = cqhci_service_dir.dir("default");
-            for member_name in ["cqhci", "rpmb"] {
-                let adapter = adapter.clone();
-                instance_dir.add_service_at(member_name, move |channel: zx::Channel| {
-                    fidl_next::protocol::ServiceHandler::on_connection(
-                        &*adapter,
-                        member_name,
-                        channel,
-                    );
-                    None
-                });
-            }
-            ServiceOffer::<cqhci::Service>::new_next()
-                .named_instance("default")
-                .build_driver_offer()
-        };
+        let offer = ServiceOffer::<cqhci::Service>::new_next()
+            .add_named_next(&mut service_fs, "default", service)
+            .build_driver_offer();
         harness = harness.add_offer(offer);
         harness = harness.set_driver_incoming(service_fs);
 
@@ -476,6 +452,7 @@ impl CommandQueueHost for TestCommandQueueHost {
             ],
             rca: 1,
             ext_csd,
+            supports_inline_crypto: self.0.task_handler.state.lock().parent_supports_inline_crypto,
         })
     }
 
@@ -610,6 +587,7 @@ struct FakeHardwareState {
     tasks_in_progress: u32,
     active_partition: u32,
     valid_crypto_slots: std::collections::HashSet<u8>,
+    parent_supports_inline_crypto: bool,
     max_crypto_slots: usize,
     evict_key_slot_supported: bool,
     evicted_crypto_slots: Vec<u8>,
@@ -908,6 +886,7 @@ impl FakeTaskHandler {
                 tasks_in_progress: 0,
                 active_partition: EmmcPartitionId::UserDataPartition as u32,
                 valid_crypto_slots: std::collections::HashSet::new(),
+                parent_supports_inline_crypto: options.parent_supports_inline_crypto,
                 max_crypto_slots: options.max_crypto_slots,
                 evict_key_slot_supported: options.evict_key_slot_supported,
                 evicted_crypto_slots: Vec::new(),
