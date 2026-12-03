@@ -477,16 +477,19 @@ pub struct ThreadGroupParent {
 impl ThreadGroupParent {
     /// Creates a [`ThreadGroupParent`] referencing `thread_group`, defaulting `creator_task`
     /// to the leader [`Task`] of `thread_group`.
-    ///
-    /// When a child process is created by a specific thread via `clone(2)` / `fork(2)`, callers
-    /// override `creator_task` via [`Self::set_creator_task`] with the actual creating [`Task`]
-    /// (or the inherited `creator_task` when `CLONE_PARENT` is specified).
     pub fn new(thread_group: Weak<ThreadGroup>) -> Self {
         let upgraded = thread_group.upgrade();
         debug_assert!(upgraded.is_some());
         let creator_task =
             upgraded.and_then(|tg| tg.leader.get_task().ok()).map(|t| t.weak_self.clone());
         Self { thread_group, creator_task }
+    }
+
+    /// Creates a [`ThreadGroupParent`] referencing `thread_group` and the specific `creator_task`
+    /// that forked the child process.
+    pub(super) fn from_creator(thread_group: Weak<ThreadGroup>, creator_task: Weak<Task>) -> Self {
+        debug_assert!(thread_group.upgrade().is_some());
+        Self { thread_group, creator_task: Some(creator_task) }
     }
 
     /// Creates a [`ThreadGroupParent`] for a child reparented to `thread_group` after its
@@ -517,14 +520,8 @@ impl ThreadGroupParent {
 
     /// Returns the specific [`Task`] in the original parent [`ThreadGroup`] that created this
     /// process, or `None` if this process has been reparented.
-    pub(super) fn creator_task(&self) -> Option<&Weak<Task>> {
+    fn creator_task(&self) -> Option<&Weak<Task>> {
         self.creator_task.as_ref()
-    }
-
-    /// Sets the [`Task`] in the parent [`ThreadGroup`] whose termination triggers
-    /// `PR_SET_PDEATHSIG` delivery for this child process.
-    pub(super) fn set_creator_task(&mut self, creator_task: Option<Weak<Task>>) {
-        self.creator_task = creator_task;
     }
 }
 
@@ -577,19 +574,31 @@ pub enum ThreadGroupLifecycleState {
 }
 
 impl ThreadGroup {
-    /// Creates a ThreadGroup for a regular userspace process.
+    /// Creates an unpublished ThreadGroup for a regular userspace process, inheriting initial
+    /// limits and process group/session defaults from `parent`.
+    ///
+    /// This does not link the new thread group into `parent`'s children set; callers creating a
+    /// child process must link the parent and children set.
     pub fn new(
         kernel: Arc<Kernel>,
         process: zx::Process,
         root_vmar: zx::Vmar,
-        parent: Option<ThreadGroupWriteGuard<'_>>,
+        parent: Option<&ThreadGroupReadGuard<'_>>,
         leader: Pid,
         exit_signal: Option<Signal>,
         signal_actions: Arc<SignalActions>,
     ) -> Arc<ThreadGroup> {
         debug_assert!(!process.is_invalid());
         debug_assert!(!root_vmar.is_invalid());
-        Self::new_internal(kernel, process, root_vmar, parent, leader, exit_signal, signal_actions)
+        Self::new_internal(
+            kernel,
+            process,
+            root_vmar,
+            parent.map(|p| (&*p.base, &**p)),
+            leader,
+            exit_signal,
+            signal_actions,
+        )
     }
 
     /// Creates a ThreadGroup for a kernel system task (e.g., kthreadd).
@@ -608,42 +617,50 @@ impl ThreadGroup {
     /// Creates a ThreadGroup suitable for use in tests.
     ///
     /// This function performs the minimal setup necessary to produce a valid `ThreadGroup`
-    /// instance. It uses an invalid handle for the root VMAR, sets no parent, and uses
+    /// instance. It uses an invalid handle for the root VMAR, links to `parent`, and uses
     /// default signal actions with `SIGCHLD` as the exit signal.
     ///
     /// This should only be used in tests where a full process environment is not required.
     pub fn for_test(
         kernel: Arc<Kernel>,
         process: zx::Process,
-        parent: ThreadGroupWriteGuard<'_>,
+        mut parent: ThreadGroupWriteGuard<'_>,
         leader: Pid,
     ) -> Arc<ThreadGroup> {
-        Self::new_internal(
+        let thread_group = Self::new_internal(
             kernel,
             process,
             zx::Vmar::invalid(),
-            Some(parent),
+            Some((&*parent.base, &*parent)),
             leader,
             Some(SIGCHLD),
             SignalActions::default(),
-        )
+        );
+        {
+            // Locking parent then child follows top-down traversal of the thread group tree, which
+            // cannot form cycles.
+            let _token = allow_subclass();
+            thread_group.write().parent =
+                Some(ThreadGroupParent::new(parent.base.weak_self.clone()));
+        }
+        parent.children.insert(thread_group.leader.clone());
+        thread_group
     }
 
     fn new_internal(
         kernel: Arc<Kernel>,
         process: zx::Process,
         root_vmar: zx::Vmar,
-        parent: Option<ThreadGroupWriteGuard<'_>>,
+        parent: Option<(&ThreadGroup, &ThreadGroupMutableState)>,
         leader: Pid,
         exit_signal: Option<Signal>,
         signal_actions: Arc<SignalActions>,
     ) -> Arc<ThreadGroup> {
         Arc::new_cyclic(|weak_self| {
             let process = ZirconProcess::new(process);
-            let process_group =
-                parent.as_ref().map(|p| p.base.pgid()).unwrap_or_else(|| leader.clone());
+            let process_group = parent.map(|(tg, _)| tg.pgid()).unwrap_or_else(|| leader.clone());
             let session =
-                parent.as_ref().map(|p| p.session.clone()).unwrap_or_else(|| leader.clone());
+                parent.map(|(_, state)| state.session.clone()).unwrap_or_else(|| leader.clone());
             let mut thread_group = ThreadGroup {
                 weak_self: weak_self.clone(),
                 kernel,
@@ -662,7 +679,7 @@ impl ThreadGroup {
                 // with the system default resource limits, with `RLIMIT_NPROC` and
                 // `RLIMIT_SIGPENDING` scaled from the system's total physical memory.
                 limits: LockDepMutex::new(
-                    parent.as_ref().map(|p| p.base.limits.lock().clone()).unwrap_or_else(|| {
+                    parent.map(|(tg, _)| tg.limits.lock().clone()).unwrap_or_else(|| {
                         ResourceLimits::from_total_ram(zx::system_get_physmem())
                     }),
                 ),
@@ -675,9 +692,7 @@ impl ThreadGroup {
                 has_pending_signals: Default::default(),
                 start_time: zx::MonotonicInstant::get(),
                 mutable_state: ThreadGroupMutableState {
-                    parent: parent
-                        .as_ref()
-                        .map(|p| ThreadGroupParent::new(p.base.weak_self.clone())),
+                    parent: None,
                     exit_signal,
                     // From <https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html>:
                     //
@@ -706,10 +721,9 @@ impl ThreadGroup {
                 created_during_shutdown: AtomicBool::new(false),
             };
 
-            if let Some(mut parent) = parent {
-                thread_group.next_seccomp_filter_id.reset(parent.base.next_seccomp_filter_id.get());
-                parent.children.insert(thread_group.leader.clone());
-            };
+            if let Some((parent_tg, _)) = parent {
+                thread_group.next_seccomp_filter_id.reset(parent_tg.next_seccomp_filter_id.get());
+            }
             thread_group
         })
     }
@@ -842,6 +856,17 @@ impl ThreadGroup {
             task_state.set_exiting(exit_status);
             task_state.force_wake_for_exit();
         }
+    }
+
+    /// Links this newly created thread group to `parent` and adds it to `parent`'s children set.
+    pub(super) fn attach_to_parent(&self, parent: ThreadGroupParent) {
+        let parent_tg = parent.upgrade();
+        let mut parent_state = parent_tg.write();
+        // Locking parent then child follows top-down traversal of the thread group tree, which
+        // cannot form cycles.
+        let _token = allow_subclass();
+        self.write().parent = Some(parent);
+        parent_state.children.insert(self.leader.clone());
     }
 
     pub fn add(&self, task: Arc<Task>) -> Result<(), Errno> {

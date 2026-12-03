@@ -1844,6 +1844,9 @@ impl CurrentTask {
         if flags & !VALID_FLAGS != 0 {
             return error!(EINVAL);
         }
+        if clone_parent && self.thread_group().read().parent.is_none() {
+            return error!(EINVAL);
+        }
 
         if clone_vm && !clone_thread {
             // TODO(https://fxbug.dev/42066087) Implement CLONE_VM for child processes (not just child
@@ -1914,34 +1917,23 @@ impl CurrentTask {
         let uts_ns;
 
         let TaskInfo { thread_group, memory_manager } = {
-            // These variables hold the original parent in case we need to switch the parent of the
-            // new task because of CLONE_PARENT.
-            let weak_original_parent;
-            let original_parent;
-            // Whether this process may create processes during shutdown. Determined before
-            // CLONE_PARENT switches to the original parent's state.
-            let create_during_shutdown;
-
-            // Make sure to drop these locks ASAP to avoid inversion
-            let (thread_group_state, creator_task) = {
-                let thread_group_state = self.thread_group().write();
-                create_during_shutdown = if thread_group_state.is_deferred_shutdown_process() {
-                    CreateDuringShutdown::UntilDeadline
-                } else {
-                    CreateDuringShutdown::Never
-                };
-                if clone_parent {
-                    // With the CLONE_PARENT flag, the parent of the new task is our parent
-                    // instead of ourselves.
-                    weak_original_parent =
-                        thread_group_state.parent.clone().ok_or_else(|| errno!(EINVAL))?;
-                    let creator_task = weak_original_parent.creator_task().cloned();
-                    std::mem::drop(thread_group_state);
-                    original_parent = weak_original_parent.upgrade();
-                    (original_parent.write(), creator_task)
-                } else {
-                    (thread_group_state, Some(self.weak_task()))
-                }
+            // Make sure to drop `caller_state` before taking locks on the child thread group or
+            // parent thread group.
+            let caller_state = self.thread_group().read();
+            let create_during_shutdown = if caller_state.is_deferred_shutdown_process() {
+                CreateDuringShutdown::UntilDeadline
+            } else {
+                CreateDuringShutdown::Never
+            };
+            let parent = if clone_parent {
+                // With the CLONE_PARENT flag, the parent of the new task is our parent instead of
+                // ourselves.
+                caller_state.parent.clone().ok_or_else(|| errno!(EINVAL))?
+            } else {
+                ThreadGroupParent::from_creator(
+                    Arc::downgrade(self.thread_group()),
+                    self.weak_task(),
+                )
             };
 
             scheduler_state = self.scheduler_state.lock().fork();
@@ -1987,23 +1979,23 @@ impl CurrentTask {
                 } else {
                     self.thread_group().signal_actions.fork()
                 };
+                let exit_signal =
+                    if clone_parent { caller_state.exit_signal } else { child_exit_signal };
                 let task_info = {
                     fuchsia_trace::duration!(CATEGORY_STARNIX, "create_zircon_process");
                     create_zircon_process(
                         kernel,
-                        Some(thread_group_state),
+                        Some(&caller_state),
                         pid.clone(),
-                        child_exit_signal,
+                        exit_signal,
                         signal_actions,
                         command.clone(),
                         create_during_shutdown,
                     )?
                 };
+                std::mem::drop(caller_state);
 
-                if let Some(parent) = &mut task_info.thread_group.write().parent {
-                    parent.set_creator_task(creator_task);
-                }
-
+                task_info.thread_group.attach_to_parent(parent);
                 cgroup2_pid_table.inherit_cgroup(self.thread_group(), &task_info.thread_group);
 
                 task_info
@@ -2770,6 +2762,65 @@ mod tests {
                 assert!(kernel.pids.get(pid).is_err());
             }
             assert_eq!(kernel.pids.num_tasks(), initial_tasks);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_clone_parent_thread_from_init_fails_with_einval() {
+        spawn_kernel_and_run(async move |current_task| {
+            let result = current_task.clone_task(
+                (CLONE_PARENT | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64,
+                None,
+                UserRef::default(),
+                UserRef::default(),
+                UserRef::default(),
+            );
+            assert_eq!(result.err(), Some(errno!(EINVAL)));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_clone_parent_inherits_caller_exit_signal() {
+        spawn_kernel_and_run(async move |current_task| {
+            let child_sigchld = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let grandchild_from_none = child_sigchld.clone_task_for_test(CLONE_PARENT as u64, None);
+            assert_eq!(grandchild_from_none.thread_group().read().exit_signal, Some(SIGCHLD));
+
+            let grandchild_from_sigkill =
+                child_sigchld.clone_task_for_test(CLONE_PARENT as u64, Some(SIGKILL));
+            assert_eq!(grandchild_from_sigkill.thread_group().read().exit_signal, Some(SIGCHLD));
+
+            let child_sigusr1 =
+                current_task.clone_task_for_test(0, Some(starnix_uapi::signals::SIGUSR1));
+            let grandchild_custom =
+                child_sigusr1.clone_task_for_test(CLONE_PARENT as u64, Some(SIGCHLD));
+            assert_eq!(
+                grandchild_custom.thread_group().read().exit_signal,
+                Some(starnix_uapi::signals::SIGUSR1)
+            );
+
+            let child_none = current_task.clone_task_for_test(0, None);
+            let grandchild_none =
+                child_none.clone_task_for_test(CLONE_PARENT as u64, Some(SIGCHLD));
+            assert_eq!(grandchild_none.thread_group().read().exit_signal, None);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_clone_parent_inherits_caller_pgid_and_session() {
+        spawn_kernel_and_run(async move |current_task| {
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            child.thread_group().setsid().expect("setsid should succeed");
+            assert_ne!(child.thread_group().pgid(), current_task.thread_group().pgid());
+
+            let grandchild = child.clone_task_for_test(CLONE_PARENT as u64, Some(SIGCHLD));
+            assert_eq!(grandchild.thread_group().read().get_ppid(), current_task.get_pid());
+            assert_eq!(grandchild.thread_group().pgid(), child.thread_group().pgid());
+            let child_session = child.thread_group().read().session.clone();
+            assert_eq!(grandchild.thread_group().read().session, child_session);
         })
         .await;
     }

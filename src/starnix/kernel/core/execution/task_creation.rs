@@ -9,7 +9,7 @@ use crate::signals::SignalActions;
 use crate::task::{
     CurrentTask, Kernel, Pid, PidTableGuard, ReservedPid, RobustListHeadPtr,
     SeccompFilterContainer, SeccompState, Task, TaskBuilder, ThreadGroup, ThreadGroupParent,
-    ThreadGroupWriteGuard, UnpublishedTask,
+    ThreadGroupReadGuard, UnpublishedTask,
 };
 use crate::vfs::{FsContext, Namespace, SharedFdTable};
 use starnix_sync::allow_subclass;
@@ -49,7 +49,7 @@ pub enum CreateDuringShutdown {
 
 pub fn create_zircon_process(
     kernel: &Arc<Kernel>,
-    parent: Option<ThreadGroupWriteGuard<'_>>,
+    caller: Option<&ThreadGroupReadGuard<'_>>,
     pid: Pid,
     exit_signal: Option<Signal>,
     signal_actions: Arc<SignalActions>,
@@ -81,7 +81,7 @@ pub fn create_zircon_process(
         kernel.clone(),
         process,
         root_vmar,
-        parent,
+        caller,
         pid,
         exit_signal,
         signal_actions,

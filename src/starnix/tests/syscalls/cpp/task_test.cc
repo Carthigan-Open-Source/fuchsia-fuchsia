@@ -6,11 +6,13 @@
 
 #include <fcntl.h>
 #include <grp.h>
+#include <lib/fit/defer.h>
 #include <limits.h>
 #include <sched.h>
 #include <strings.h>
 #include <sys/fsuid.h>
 #include <sys/mman.h>
+#include <sys/personality.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -363,6 +365,145 @@ TEST(Task, Clone3_InvalidSize) {
   // Pass a structure size smaller than the first supported version, it should report EINVAL.
   EXPECT_EQ(-1, DoClone3(&ca, CLONE_ARGS_SIZE_VER0 - 8, &empty_func, nullptr));
   EXPECT_EQ(EINVAL, errno);
+}
+
+TEST(Task, CloneParentInheritsCallerState) {
+  // Run in a forked grandparent so WaitForChildren() only observes children created by this test.
+  test_helper::ForkHelper grandparent_helper;
+  grandparent_helper.RunInForkedProcess([] {
+    pid_t grandparent_pid = getpid();
+
+    test_helper::ForkHelper child_helper;
+    child_helper.RunInForkedProcess([grandparent_pid] {
+      pid_t child_pid = getpid();
+      // Start a new session and process group distinct from the grandparent.
+      ASSERT_THAT(setsid(), SyscallSucceedsWithValue(child_pid));
+
+      // Lower soft RLIMIT_NOFILE and flip a personality flag so the grandchild observes the
+      // caller's state rather than the grandparent's.
+      struct rlimit rlim = {};
+      ASSERT_THAT(getrlimit(RLIMIT_NOFILE, &rlim), SyscallSucceeds());
+      ASSERT_GT(rlim.rlim_cur, rlim_t{16});
+      rlim.rlim_cur -= 1;
+      ASSERT_THAT(setrlimit(RLIMIT_NOFILE, &rlim), SyscallSucceeds());
+      rlim_t expected_nofile = rlim.rlim_cur;
+
+      int orig_pers = personality(0xffffffff);
+      ASSERT_NE(orig_pers, -1) << strerror(errno);
+      int expected_pers = orig_pers ^ ADDR_NO_RANDOMIZE;
+      ASSERT_NE(personality(expected_pers), -1) << strerror(errno);
+
+      // Keep the child alive until the grandchild finishes reading its IDs so that
+      // child_helper's PR_SET_CHILD_SUBREAPER cannot mask a broken CLONE_PARENT via reparenting.
+      test_helper::Rendezvous grandchild_done = test_helper::MakeRendezvous();
+      test_helper::CloneHelper clone_helper;
+      int grandchild_pid = clone_helper.runInClonedChild(
+          CLONE_PARENT | SIGCHLD, [&, expected_nofile, expected_pers] {
+            grandchild_done.holder = {};
+            auto notify_done = fit::defer([&] { grandchild_done.poker.poke(); });
+            EXPECT_EQ(getppid(), grandparent_pid);
+            EXPECT_EQ(getpgid(0), child_pid);
+            // Read session from /proc/self/stat because getsid(2) is not wired up on arch32.
+            std::string stat;
+            ASSERT_TRUE(files::ReadFileToString("/proc/self/stat", &stat));
+            size_t rparen = stat.rfind(") ");
+            ASSERT_NE(rparen, std::string::npos) << "Malformed /proc/self/stat: " << stat;
+            auto fields = fxl::SplitString(std::string_view(stat).substr(rparen + 2), " ",
+                                           fxl::kTrimWhitespace, fxl::kSplitWantAll);
+            ASSERT_GE(fields.size(), 4u) << "Unexpected /proc/self/stat fields: " << stat;
+            pid_t sid = -1;
+            ASSERT_TRUE(fxl::StringToNumberWithError(fields[3], &sid))
+                << "Unexpected /proc/self/stat fields: " << stat;
+            EXPECT_EQ(sid, child_pid);
+
+            struct rlimit grandchild_rlim = {};
+            ASSERT_THAT(getrlimit(RLIMIT_NOFILE, &grandchild_rlim), SyscallSucceeds());
+            EXPECT_EQ(grandchild_rlim.rlim_cur, expected_nofile);
+            EXPECT_EQ(personality(0xffffffff), expected_pers);
+          });
+      ASSERT_GT(grandchild_pid, 0);
+      grandchild_done.poker = {};
+      grandchild_done.holder.hold();
+    });
+
+    // Both the child and the CLONE_PARENT grandchild are children of this grandparent.
+    auto results = child_helper.WaitForChildrenWithResults();
+    EXPECT_EQ(results.size(), 2u);
+    for (const auto& result : results) {
+      EXPECT_TRUE(result.determined_result);
+    }
+  });
+  ASSERT_TRUE(grandparent_helper.WaitForChildren());
+}
+
+TEST(Task, CloneParentInheritsExitSignal) {
+  test_helper::ForkHelper grandparent_helper;
+  grandparent_helper.RunInForkedProcess([] {
+    // A forked child has exit_signal SIGCHLD. Grandchildren created with CLONE_PARENT must
+    // inherit SIGCHLD regardless of the signal requested in clone flags.
+    {
+      test_helper::ForkHelper child_helper;
+      child_helper.RunInForkedProcess([] {
+        test_helper::CloneHelper clone_helper;
+        ASSERT_GT(clone_helper.runInClonedChild(CLONE_PARENT, test_helper::CloneHelper::doNothing),
+                  0);
+        ASSERT_GT(clone_helper.runInClonedChild(CLONE_PARENT | SIGKILL,
+                                                test_helper::CloneHelper::doNothing),
+                  0);
+      });
+
+      // WaitForChildrenWithResults() uses waitpid(-1, ..., 0), which only reaps children whose
+      // exit_signal is SIGCHLD.
+      auto results = child_helper.WaitForChildrenWithResults();
+      EXPECT_EQ(results.size(), 3u);
+      for (const auto& result : results) {
+        EXPECT_TRUE(result.determined_result);
+      }
+    }
+
+    // A child cloned with SIGUSR1 passes that exit_signal to its CLONE_PARENT grandchild even
+    // when the grandchild requests SIGCHLD.
+    {
+      test_helper::SignalMaskHelper mask_helper;
+      mask_helper.blockSignal(SIGUSR1);
+
+      test_helper::Rendezvous child_can_exit = test_helper::MakeRendezvous();
+      test_helper::CloneHelper parent_clone_helper;
+      int child_pid = parent_clone_helper.runInClonedChild(SIGUSR1, [&] {
+        child_can_exit.poker = {};
+        test_helper::CloneHelper child_clone_helper;
+        ASSERT_GT(child_clone_helper.runInClonedChild(CLONE_PARENT | SIGCHLD,
+                                                      test_helper::CloneHelper::doNothing),
+                  0);
+        child_can_exit.holder.hold();
+      });
+      ASSERT_GT(child_pid, 0);
+      child_can_exit.holder = {};
+      auto release_child = fit::defer([&] { child_can_exit.poker.poke(); });
+
+      siginfo_t siginfo = {};
+      ASSERT_EQ(mask_helper.timedWaitForSignal(SIGUSR1, 10000, &siginfo), SIGUSR1);
+      pid_t grandchild_pid = siginfo.si_pid;
+      EXPECT_NE(grandchild_pid, child_pid);
+
+      int status = 0;
+      EXPECT_THAT(waitpid(grandchild_pid, &status, 0), SyscallFailsWithErrno(ECHILD));
+      ASSERT_THAT(TEMP_FAILURE_RETRY(waitpid(grandchild_pid, &status, __WCLONE)),
+                  SyscallSucceedsWithValue(grandchild_pid));
+      EXPECT_TRUE(WIFEXITED(status));
+      EXPECT_EQ(WEXITSTATUS(status), 0);
+
+      release_child.call();
+      ASSERT_THAT(TEMP_FAILURE_RETRY(waitpid(child_pid, &status, __WCLONE)),
+                  SyscallSucceedsWithValue(child_pid));
+      EXPECT_TRUE(WIFEXITED(status));
+      EXPECT_EQ(WEXITSTATUS(status), 0);
+
+      ASSERT_EQ(mask_helper.timedWaitForSignal(SIGUSR1, 10000, &siginfo), SIGUSR1);
+      EXPECT_EQ(siginfo.si_pid, child_pid);
+    }
+  });
+  ASSERT_TRUE(grandparent_helper.WaitForChildren());
 }
 
 static int CloneVForkFunctionSleepExit(void* param) {
