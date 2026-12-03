@@ -41,7 +41,7 @@ rustc_library(
         "//src/storage/fxfs:lib",
         "//src/storage/fxfs/crypto",
         "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
-        "//src/storage/fxfs/platform",
+        "//src/storage/fxfs/vmo_layer",
         "//src/storage/lib/sync_io_client",
         "//src/storage/lib/units",
         "//src/storage/lib/vfs/rust:vfs",
@@ -60,6 +60,7 @@ rustc_test(
         "//src/lib/fuchsia-async",
         "//src/memory/attribution/refaults_vmo",
         "//src/storage/fxfs/crypto/insecure",
+        "//src/storage/fxfs/platform",
         "//src/storage/lib/storage_device",
     ],
 )

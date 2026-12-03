@@ -34,7 +34,6 @@ use fxfs::object_store::{
     ObjectValue, StoreObjectHandle,
 };
 use fxfs_crypto::CipherHolder;
-use fxfs_platform::fuchsia::layer_pager::VmoLayerObject;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use storage_units::BlockSize;
@@ -43,6 +42,7 @@ use sync_io_client::{
 };
 use vfs::path::Path;
 use vfs::{CreationMode, ProtocolsExt};
+use vmo_layer::VmoLayerObject;
 
 mod directory;
 mod file;
@@ -274,8 +274,11 @@ impl RemoteObjectStore {
         let mut layers: Vec<Arc<dyn Layer<ObjectKey, ObjectValue>>> =
             Vec::with_capacity(initial_layers.layers.len());
         for layer_file in initial_layers.layers {
-            let vmo_object =
-                Arc::new(VmoLayerObject::new(layer_file.vmo, layer_file.object_id, block_size)?);
+            // SAFETY: Fxfs hands out read-only handles to immutable persistent layer files whose
+            // contents are never mutated while mapped.
+            let vmo_object = Arc::new(unsafe {
+                VmoLayerObject::new(layer_file.vmo, layer_file.object_id, block_size)?
+            });
             let layer = SyncPersistentLayer::<ObjectKey, ObjectValue>::open(vmo_object)?;
             layers.push(layer);
         }

@@ -4645,12 +4645,12 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_mount_remote_volume_flushes_journaled_mutations() {
-        use crate::fuchsia::layer_pager::VmoLayerObject;
         use fxfs::lsm_tree::persistent_layer::SyncPersistentLayer;
         use fxfs::lsm_tree::types::Layer;
         use fxfs::object_store::{DirType, ObjectKey, ObjectValue};
         use fxfs_insecure_crypto::new_insecure_crypt;
         use std::ops::Bound;
+        use vmo_layer::VmoLayerObject;
 
         let crypt = Arc::new(new_insecure_crypt());
         let device = {
@@ -4728,9 +4728,17 @@ mod tests {
         let key = ObjectKey::child(info.root_directory_object_id, "dirty_file", DirType::Normal);
         let mut found = false;
         for layer_file in initial_layers.layers {
+            // SAFETY: `mount_remote_volume` returns read-only handles to immutable persistent layer
+            // files whose contents are never mutated while mapped.
             let vmo_obj = Arc::new(
-                VmoLayerObject::new(layer_file.vmo, layer_file.object_id, filesystem.block_size())
-                    .expect("VmoLayerObject::new failed"),
+                unsafe {
+                    VmoLayerObject::new(
+                        layer_file.vmo,
+                        layer_file.object_id,
+                        filesystem.block_size(),
+                    )
+                }
+                .expect("VmoLayerObject::new failed"),
             );
             let layer: Arc<SyncPersistentLayer<ObjectKey, ObjectValue>> =
                 SyncPersistentLayer::open(vmo_obj).expect("SyncPersistentLayer::open failed");
@@ -4753,12 +4761,12 @@ mod tests {
 
     #[fuchsia::test(threads = 2)]
     async fn test_mount_remote_volume_flushes_graveyard_reap() {
-        use crate::fuchsia::layer_pager::VmoLayerObject;
         use fxfs::lsm_tree::persistent_layer::SyncPersistentLayer;
         use fxfs::lsm_tree::types::Layer;
         use fxfs::object_store::{HandleOptions, ObjectKey, ObjectValue};
         use fxfs_insecure_crypto::new_insecure_crypt;
         use std::ops::Bound;
+        use vmo_layer::VmoLayerObject;
 
         let (filesystem, volumes_directory) = test_setup().await;
         let crypt = Arc::new(new_insecure_crypt());
@@ -4833,9 +4841,17 @@ mod tests {
         // Verify that the graveyard object was reaped and compacted out of `initial_layers`.
         let key = ObjectKey::object(graveyard_obj_id);
         for layer_file in initial_layers.layers {
+            // SAFETY: `mount_remote_volume` returns read-only handles to immutable persistent layer
+            // files whose contents are never mutated while mapped.
             let vmo_obj = Arc::new(
-                VmoLayerObject::new(layer_file.vmo, layer_file.object_id, filesystem.block_size())
-                    .expect("VmoLayerObject::new failed"),
+                unsafe {
+                    VmoLayerObject::new(
+                        layer_file.vmo,
+                        layer_file.object_id,
+                        filesystem.block_size(),
+                    )
+                }
+                .expect("VmoLayerObject::new failed"),
             );
             let layer: Arc<SyncPersistentLayer<ObjectKey, ObjectValue>> =
                 SyncPersistentLayer::open(vmo_obj).expect("SyncPersistentLayer::open failed");

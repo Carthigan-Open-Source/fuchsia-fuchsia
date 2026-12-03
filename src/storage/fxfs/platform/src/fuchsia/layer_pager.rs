@@ -19,80 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use storage_device::Device;
 use storage_device::buffer::{BufferFuture, MutableBufferRef};
-use storage_units::{BlockSize, page_size};
+use storage_units::BlockSize;
 use vmo_fifo::{Alignment, AsyncSender};
+use vmo_layer::MappedVmo;
 use zx;
-
-struct MappedVmo {
-    vmo: zx::Vmo,
-    vaddr: usize,
-    len: usize,
-}
-
-impl MappedVmo {
-    fn new(vmo: zx::Vmo, len: usize) -> Result<Self, zx::Status> {
-        let aligned_len =
-            page_size().align_up(len as u64).ok_or(zx::Status::INVALID_ARGS)? as usize;
-        let vaddr = if aligned_len > 0 {
-            fuchsia_runtime::vmar_root_self().map(
-                0,
-                &vmo,
-                0,
-                aligned_len,
-                zx::VmarFlags::PERM_READ,
-            )?
-        } else {
-            0
-        };
-        Ok(Self { vmo, vaddr, len })
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        if self.vaddr == 0 || self.len == 0 {
-            &[]
-        } else {
-            // SAFETY: self.vaddr is mapped for at least self.len bytes with PERM_READ.  Note:
-            // This creates a `&[u8]` slice over memory backed by a pager-supplied VMO.  In
-            // theory, the driver could write to it which is undefined behavior in Rust, but the
-            // driver only supplies pages once (immutable) and this trade-off is acceptable for
-            // now (we could fix this with kernel changes).
-            unsafe { std::slice::from_raw_parts(self.vaddr as *const u8, self.len) }
-        }
-    }
-
-    fn has_io_error(&self) -> bool {
-        self.vmo
-            .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST)
-            .to_result()
-            .is_ok()
-    }
-
-    fn purge_cached_data(&self) {
-        if self.len > 0 {
-            // `DONT_NEED` doesn't actually purge the data immediately; it only serves as a hint
-            // to the kernel, which is the best we can do here.
-            let _ = self.vmo.op_range(zx::VmoOp::DONT_NEED, 0, self.len as u64);
-        }
-    }
-
-    fn prefetch(&self, range: std::ops::Range<u64>) {
-        if range.end > range.start {
-            let _ = self.vmo.op_range(zx::VmoOp::PREFETCH, range.start, range.end - range.start);
-        }
-    }
-}
-
-impl Drop for MappedVmo {
-    fn drop(&mut self) {
-        if self.vaddr != 0 {
-            let aligned_len = page_size().align_up(self.len as u64).unwrap() as usize;
-            // SAFETY: self.vaddr was mapped by vmar_root_self().map with aligned_len.
-            unsafe {
-                let _ = fuchsia_runtime::vmar_root_self().unmap(self.vaddr, aligned_len);
-            }
-        }
-    }
-}
 
 struct PagedLayerObject {
     device: Arc<dyn Device>,
@@ -138,7 +68,7 @@ impl ReadObjectHandle for PagedLayerObject {
     }
 
     fn get_size(&self) -> u64 {
-        self.mapped.len as u64
+        self.mapped.len() as u64
     }
 }
 
@@ -168,7 +98,7 @@ impl LayerObject for PagedLayerObject {
     }
 
     fn get_vmo(&self) -> Option<&zx::Vmo> {
-        Some(&self.mapped.vmo)
+        Some(self.mapped.vmo())
     }
 }
 
@@ -184,73 +114,6 @@ impl Drop for PagedLayerObject {
                 let _ = sender.push(MappingCommand::CloseBlob { key }.into()).await;
             });
         }
-    }
-}
-
-/// A read-only `LayerObject` backed by a `zx::Vmo` mapped into the current process's address
-/// space. Used by remote volume clients to read layer files synchronously via
-/// `SyncPersistentLayer`.
-pub struct VmoLayerObject {
-    mapped: MappedVmo,
-    object_id: u64,
-    block_size: BlockSize,
-}
-
-impl VmoLayerObject {
-    pub fn new(vmo: zx::Vmo, object_id: u64, block_size: BlockSize) -> Result<Self, Error> {
-        let len = vmo.get_content_size().context("Failed to get VMO content size")? as usize;
-        let mapped = MappedVmo::new(vmo, len).context("Failed to map layer VMO")?;
-        Ok(Self { mapped, object_id, block_size })
-    }
-}
-
-impl ObjectHandle for VmoLayerObject {
-    fn object_id(&self) -> u64 {
-        self.object_id
-    }
-
-    fn block_size(&self) -> BlockSize {
-        self.block_size
-    }
-
-    fn allocate_buffer(&self, _size: usize) -> BufferFuture<'_> {
-        unreachable!("VmoLayerObject is slice-backed and does not allocate buffers")
-    }
-}
-
-#[async_trait]
-impl ReadObjectHandle for VmoLayerObject {
-    async fn read_aligned(&self, _offset: u64, _buf: MutableBufferRef<'_>) -> Result<usize, Error> {
-        unreachable!("VmoLayerObject is slice-backed and does not support read_aligned")
-    }
-
-    fn get_size(&self) -> u64 {
-        self.mapped.len as u64
-    }
-}
-
-#[async_trait]
-impl LayerObject for VmoLayerObject {
-    fn as_slice(&self) -> Option<&[u8]> {
-        Some(self.mapped.as_slice())
-    }
-
-    fn has_io_error(&self) -> bool {
-        self.mapped.has_io_error()
-    }
-
-    fn purge_cached_data(&self) {
-        self.mapped.purge_cached_data();
-    }
-
-    fn prefetch(&self, range: std::ops::Range<u64>) {
-        self.mapped.prefetch(range);
-    }
-
-    async fn close(&self) {}
-
-    fn get_vmo(&self) -> Option<&zx::Vmo> {
-        Some(&self.mapped.vmo)
     }
 }
 
@@ -368,7 +231,10 @@ impl LayerPager for LayerPagerImpl {
         let extents = handle.device_extents().await?;
         let (key, vmo) =
             self.register_layer(size, &extents, unwrapped_key.map(|k| k.as_slice())).await?;
-        let mapped = MappedVmo::new(vmo, size as usize).context("Failed to map layer VMO")?;
+        // SAFETY: The layer pager only supplies immutable persistent layer pages once and never
+        // mutates them in place while the VMO is mapped.
+        let mapped =
+            unsafe { MappedVmo::new(vmo, size as usize) }.context("Failed to map layer VMO")?;
         Ok(Some(Arc::new(PagedLayerObject {
             device: handle.store().device().clone(),
             object_id: handle.object_id(),
@@ -393,20 +259,6 @@ mod tests {
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
     use vmo_fifo::Receiver;
-
-    #[fuchsia::test]
-    fn test_mapped_vmo_io_error_signal() {
-        let vmo = zx::Vmo::create(4096).unwrap();
-        vmo.write(&[0x42u8; 4096], 0).unwrap();
-        let vmo_dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
-
-        let mapped = MappedVmo::new(vmo, 4096).unwrap();
-        assert_eq!(mapped.as_slice(), &[0x42u8; 4096]);
-        assert!(!mapped.has_io_error());
-
-        vmo_dup.signal(zx::Signals::empty(), zx::Signals::USER_0).unwrap();
-        assert!(mapped.has_io_error());
-    }
 
     #[fuchsia::test]
     async fn test_register_layer_large_extent() {
@@ -514,7 +366,9 @@ mod tests {
             device,
             object_id: 42,
             block_size: BlockSize::SIZE_4KIB,
-            mapped: MappedVmo::new(vmo, PAYLOAD_LEN).unwrap(),
+            // SAFETY: `vmo_dup` is only used to signal `USER_0`; the VMO contents are never
+            // mutated after mapping.
+            mapped: unsafe { MappedVmo::new(vmo, PAYLOAD_LEN) }.unwrap(),
             sender: Arc::new(AsyncMutex::new(sender)),
             scope: scope.to_handle(),
             key: 1,
