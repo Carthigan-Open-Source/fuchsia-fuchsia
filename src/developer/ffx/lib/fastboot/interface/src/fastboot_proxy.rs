@@ -791,6 +791,7 @@ where
 
             let length_bytes = match op {
                 StreamOp::Fill { val, length_bytes } => {
+                    let length_bytes = length_bytes.get();
                     log::trace!("fastboot: filling {} bytes", length_bytes);
                     let finishing_cmd = Command::StreamFill {
                         partition: name.to_owned(),
@@ -870,7 +871,7 @@ where
                             }
                         }
                     }
-                    u64::try_from(data.len()).unwrap()
+                    data.len_u64().get()
                 }
             };
 
@@ -887,11 +888,13 @@ where
 mod test {
     use super::*;
     use crate::interface_factory::{InterfaceFactoryBase, InterfaceFactoryError};
+    use crate::stream::NonEmptyBytes;
     use fastboot::test_transport::TestTransport;
     use pretty_assertions::assert_eq;
     use rand::RngExt as _;
     use rand::rngs::SmallRng;
     use std::io::{Read, Seek, SeekFrom, Write};
+    use std::num::NonZeroU64;
     use tempfile::{NamedTempFile, TempDir};
     use tokio::sync::mpsc;
     use tokio::sync::mpsc::Receiver;
@@ -1617,12 +1620,17 @@ mod test {
 
         let flash_cmd = StreamCommand {
             offset_bytes: 0,
-            op: StreamOp::Flash { data: bytes::Bytes::from_static(&[1, 2, 3, 4]), crc32: 0x1234 },
+            op: StreamOp::Flash {
+                data: NonEmptyBytes::new(bytes::Bytes::from_static(&[1, 2, 3, 4])).unwrap(),
+                crc32: 0x1234,
+            },
         };
         fastboot_client.stream("zircon_a", flash_cmd, &progress_tx, Duration::seconds(1)).await?;
 
-        let fill_cmd =
-            StreamCommand { offset_bytes: 4, op: StreamOp::Fill { val: 0, length_bytes: 4096 } };
+        let fill_cmd = StreamCommand {
+            offset_bytes: 4,
+            op: StreamOp::Fill { val: 0, length_bytes: NonZeroU64::new(4096).unwrap() },
+        };
         fastboot_client.stream("zircon_a", fill_cmd, &progress_tx, Duration::seconds(1)).await?;
 
         assert_eq!(progress_rx.recv().await, Some(UploadProgress::OnProgress { bytes_written: 4 }));
@@ -1654,7 +1662,10 @@ mod test {
         let (progress_tx, _progress_rx) = mpsc::channel(2);
         let flash_cmd = StreamCommand {
             offset_bytes: 0,
-            op: StreamOp::Flash { data: bytes::Bytes::from_static(&[1, 2, 3, 4]), crc32: 0x1234 },
+            op: StreamOp::Flash {
+                data: NonEmptyBytes::new(bytes::Bytes::from_static(&[1, 2, 3, 4])).unwrap(),
+                crc32: 0x1234,
+            },
         };
 
         let mut stream_fut = Box::pin(fastboot_client.stream(
@@ -1763,14 +1774,17 @@ mod test {
         let flash_cmd = StreamCommand {
             offset_bytes: 0,
             op: StreamOp::Flash {
-                data: bytes::Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]),
+                data: NonEmptyBytes::new(bytes::Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]))
+                    .unwrap(),
                 crc32: 0x9999,
             },
         };
         fastboot_client.stream("fvm", flash_cmd, &progress_tx, Duration::seconds(1)).await?;
 
-        let fill_cmd =
-            StreamCommand { offset_bytes: 8, op: StreamOp::Fill { val: 0, length_bytes: 4096 } };
+        let fill_cmd = StreamCommand {
+            offset_bytes: 8,
+            op: StreamOp::Fill { val: 0, length_bytes: NonZeroU64::new(4096).unwrap() },
+        };
         fastboot_client.stream("fvm", fill_cmd, &progress_tx, Duration::seconds(1)).await?;
         drop(progress_tx);
 
@@ -1907,7 +1921,8 @@ mod test {
         let flash_cmd = StreamCommand {
             offset_bytes: 0,
             op: StreamOp::Flash {
-                data: bytes::Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]),
+                data: NonEmptyBytes::new(bytes::Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]))
+                    .unwrap(),
                 crc32: 0x9999,
             },
         };
@@ -1932,8 +1947,10 @@ mod test {
             TestTransport::new(),
             QueueTransportFactory::new([]).with_resets_session_on_reconnect(false),
         );
-        let fill_cmd =
-            StreamCommand { offset_bytes: 0, op: StreamOp::Fill { val: 0, length_bytes: 4096 } };
+        let fill_cmd = StreamCommand {
+            offset_bytes: 0,
+            op: StreamOp::Fill { val: 0, length_bytes: NonZeroU64::new(4096).unwrap() },
+        };
         assert!(
             fill_client.stream("fvm", fill_cmd, &progress_tx, Duration::seconds(1)).await.is_err()
         );

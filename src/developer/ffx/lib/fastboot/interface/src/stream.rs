@@ -7,8 +7,8 @@ use core::iter::Iterator;
 use sparse::reader::SparseReader;
 use std::cmp::min;
 use std::io::{Read, Seek, SeekFrom};
-use std::num::NonZeroU64;
-use std::range::Range;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::ops::{Deref, Range};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 struct BytesBox<T>(Box<[T]>);
@@ -20,6 +20,55 @@ where
 {
     fn as_ref(&self) -> &[u8] {
         self.0.as_bytes()
+    }
+}
+
+/// Owned byte buffer guaranteed to contain at least one byte.
+///
+/// # Invariants
+/// - `!self.0.is_empty()` holds for all values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NonEmptyBytes(Bytes);
+
+impl NonEmptyBytes {
+    /// Wraps `bytes`, returning `None` if it is empty.
+    #[must_use]
+    pub fn new(bytes: Bytes) -> Option<Self> {
+        (!bytes.is_empty()).then_some(Self(bytes))
+    }
+
+    /// Returns the non-zero byte length of this buffer.
+    #[must_use]
+    pub fn len(&self) -> NonZeroUsize {
+        // Invariant: `self.0` is non-empty.
+        NonZeroUsize::new(self.0.len()).expect("NonEmptyBytes invariant violated")
+    }
+
+    /// Returns the non-zero byte length of this buffer as a `NonZeroU64`.
+    #[must_use]
+    pub fn len_u64(&self) -> NonZeroU64 {
+        // `usize` is at most 64 bits wide on all supported hosts, and `self.0` is non-empty.
+        NonZeroU64::new(self.0.len() as u64).expect("NonEmptyBytes invariant violated")
+    }
+
+    /// Returns the underlying bytes as a slice.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+impl Deref for NonEmptyBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_bytes()
+    }
+}
+
+impl AsRef<[u8]> for NonEmptyBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
     }
 }
 
@@ -40,17 +89,17 @@ where
 // used as intermediate structures while processing the partition image into operations.
 #[derive(Debug, PartialEq)]
 pub enum StreamOp {
-    Flash { data: Bytes, crc32: u32 },
-    Fill { val: u32, length_bytes: u64 },
+    Flash { data: NonEmptyBytes, crc32: u32 },
+    Fill { val: u32, length_bytes: NonZeroU64 },
 }
 
 impl StreamOp {
-    fn from_data(data: Bytes) -> Self {
+    fn from_data(data: NonEmptyBytes) -> Self {
         let crc32 = crc32fast::hash(&data);
         Self::Flash { data, crc32 }
     }
 
-    fn from_fill(val: u32, length_bytes: u64) -> Self {
+    fn from_fill(val: u32, length_bytes: NonZeroU64) -> Self {
         Self::Fill { val, length_bytes }
     }
 }
@@ -62,26 +111,26 @@ pub struct StreamCommand {
 }
 
 impl StreamCommand {
-    fn from_fill(val: u32, offset_bytes: u64, length_bytes: u64) -> Self {
+    fn from_fill(val: u32, offset_bytes: u64, length_bytes: NonZeroU64) -> Self {
         Self { offset_bytes, op: StreamOp::from_fill(val, length_bytes) }
     }
 
-    fn from_data(data: Bytes, offset_bytes: u64) -> Self {
+    fn from_data(data: NonEmptyBytes, offset_bytes: u64) -> Self {
         Self { offset_bytes, op: StreamOp::from_data(data) }
     }
 
-    /// Returns the number of bytes that the command writes to the partition.
-    pub fn length_bytes(&self) -> u64 {
+    /// Returns the non-zero number of bytes that the command writes to the partition.
+    pub fn length_bytes(&self) -> NonZeroU64 {
         match &self.op {
-            // usize is at most 64 bits wide on all supported hosts.
-            StreamOp::Flash { data, .. } => data.len() as u64,
+            StreamOp::Flash { data, .. } => data.len_u64(),
             StreamOp::Fill { length_bytes, .. } => *length_bytes,
         }
     }
 }
 
 struct Chunk {
-    range: Range<u64>,
+    offset_bytes: u64,
+    length_bytes: NonZeroU64,
     payload: Payload,
 }
 
@@ -92,11 +141,14 @@ impl TryFrom<sparse::Chunk> for Chunk {
 
     fn try_from(val: sparse::Chunk) -> Result<Self, Self::Error> {
         match val {
-            sparse::Chunk::Raw { start, size } if size > 0 => {
-                Ok(Self { range: Range { start, end: start + size }, payload: Payload::Flash })
-            }
-            sparse::Chunk::Fill { start, size, value } if size > 0 => Ok(Self {
-                range: Range { start, end: start + size },
+            sparse::Chunk::Raw { start, size } => Ok(Self {
+                offset_bytes: start,
+                length_bytes: NonZeroU64::new(size).ok_or(ChunkError)?,
+                payload: Payload::Flash,
+            }),
+            sparse::Chunk::Fill { start, size, value } => Ok(Self {
+                offset_bytes: start,
+                length_bytes: NonZeroU64::new(size).ok_or(ChunkError)?,
                 payload: Payload::Fill(value),
             }),
             _ => Err(ChunkError),
@@ -111,58 +163,58 @@ enum Payload {
 }
 
 impl Payload {
-    fn from_segment(segment: &[u8]) -> Self {
-        let data: &[u32] = if segment.is_empty() {
-            &[]
-        } else {
-            <[u32]>::ref_from_bytes(segment)
-                .unwrap_or_else(|_| panic!("Data segment length violation"))
-        };
-        // If data.iter().next().is_none(),
-        // we get a 0-length Fill data with a payload of 0,
-        // which is a no-op.
-        // Technically we could filter these no-op commands,
-        // but even though they are syntactically possible in this context
-        // they aren't possible due to the way that chunk_range is constructed.
-        let val = data.iter().next().unwrap_or(&0);
-        if data.iter().all(|v| v == val) { Self::Fill(*val) } else { Self::Flash }
+    fn from_segment(segment: &[u8]) -> Option<Self> {
+        if segment.is_empty() {
+            return None;
+        }
+        let data: &[u32] = <[u32]>::ref_from_bytes(segment)
+            .unwrap_or_else(|_| panic!("Data segment length violation"));
+        let (first, rest) = data.split_first()?;
+        if rest.iter().all(|v| v == first) { Some(Self::Fill(*first)) } else { Some(Self::Flash) }
     }
-}
-
-fn range_length<T: std::ops::Sub>(range: Range<T>) -> <T as std::ops::Sub>::Output {
-    let Range { start, end } = range;
-    end - start
 }
 
 impl Chunk {
-    fn from_payload(range: Range<u64>, payload: Payload) -> Self {
-        Self { range, payload }
+    fn from_payload(offset_bytes: u64, length_bytes: NonZeroU64, payload: Payload) -> Self {
+        Self { offset_bytes, length_bytes, payload }
     }
 
-    fn from_data(range: Range<u64>, data: &[u8]) -> Self {
-        Self::from_payload(range, Payload::from_segment(&data[convert_range::<_, usize>(range)]))
+    fn from_data(offset_bytes: u64, length_bytes: NonZeroU64, data: &[u8]) -> Self {
+        let range = byte_range(offset_bytes, length_bytes);
+        let payload =
+            Payload::from_segment(&data[range]).expect("non-empty segment must yield a Payload");
+        Self::from_payload(offset_bytes, length_bytes, payload)
     }
 
     fn offset(&self) -> u64 {
-        self.range.start
+        self.offset_bytes
     }
 
-    fn len_bytes(&self) -> u64 {
-        range_length(self.range)
+    fn end_offset(&self) -> u64 {
+        self.offset_bytes.checked_add(self.length_bytes.get()).expect("Integer overflow")
     }
 
-    fn with_extension(self, length: u64) -> Self {
-        let Self { range: Range { start, end }, payload } = self;
-        Self { range: Range { start, end: end + length }, payload }
+    fn len_bytes(&self) -> NonZeroU64 {
+        self.length_bytes
+    }
+
+    fn byte_range(&self) -> Range<usize> {
+        byte_range(self.offset_bytes, self.length_bytes)
+    }
+
+    fn with_extension(self, length: NonZeroU64) -> Self {
+        let Self { offset_bytes, length_bytes, payload } = self;
+        let extended = length_bytes.checked_add(length.get()).expect("Integer overflow");
+        Self { offset_bytes, length_bytes: extended, payload }
     }
 }
 
-fn convert_range<T, U>(r: Range<T>) -> Range<U>
-where
-    U: TryFrom<T>,
-    <U as TryFrom<T>>::Error: std::error::Error,
-{
-    Range { start: convert_log_err(r.start).unwrap(), end: convert_log_err(r.end).unwrap() }
+fn byte_range(offset_bytes: u64, length_bytes: NonZeroU64) -> Range<usize> {
+    let start: usize = convert_log_err(offset_bytes).unwrap();
+    let end: usize =
+        convert_log_err(offset_bytes.checked_add(length_bytes.get()).expect("Integer overflow"))
+            .unwrap();
+    start..end
 }
 
 // Process the segment into the work-in-progress chunk.
@@ -171,41 +223,44 @@ where
 // and a new work-in-progress chunk is returned.
 fn process_segment(
     data: &Bytes,
-    segment_range: Range<u64>,
+    segment_offset: u64,
+    segment_len_bytes: NonZeroU64,
     max_download_bytes: u64,
     commands: &mut Vec<StreamCommand>,
     chunk: Chunk,
 ) -> Chunk {
     use Payload::*;
 
-    let segment_len_bytes = range_length(segment_range);
     let new_payload =
-        Payload::from_segment(&data.as_ref()[convert_range::<_, usize>(segment_range)]);
+        Payload::from_segment(&data.as_ref()[byte_range(segment_offset, segment_len_bytes)])
+            .expect("non-empty segment must yield a Payload");
     match (chunk.payload, new_payload) {
         // New payload is a flash or a fill with a different value
         (p1 @ Fill(val), p2) if p1 != p2 => {
             commands.push(StreamCommand::from_fill(val, chunk.offset(), chunk.len_bytes()));
-            Chunk::from_payload(segment_range, new_payload)
+            Chunk::from_payload(segment_offset, segment_len_bytes, new_payload)
         }
         (Flash, Fill(_)) => {
-            commands.push(StreamCommand::from_data(
-                data.slice(convert_range::<_, usize>(chunk.range)),
-                chunk.offset(),
-            ));
-            Chunk::from_payload(segment_range, new_payload)
+            let slice = NonEmptyBytes::new(data.slice(chunk.byte_range()))
+                .expect("Chunk length is guaranteed non-zero");
+            commands.push(StreamCommand::from_data(slice, chunk.offset()));
+            Chunk::from_payload(segment_offset, segment_len_bytes, new_payload)
         }
         (Flash, Flash)
-            if chunk.len_bytes().checked_add(segment_len_bytes).expect("Integer overflow")
+            if chunk
+                .len_bytes()
+                .get()
+                .checked_add(segment_len_bytes.get())
+                .expect("Integer overflow")
                 > max_download_bytes =>
         {
             // Can't have a Flash segment longer than max_download_bytes.
             // Even though the following chunk is also raw data, we need to
             // split it up into multiple commands.
-            commands.push(StreamCommand::from_data(
-                data.slice(convert_range::<_, usize>(chunk.range)),
-                chunk.offset(),
-            ));
-            Chunk::from_payload(segment_range, new_payload)
+            let slice = NonEmptyBytes::new(data.slice(chunk.byte_range()))
+                .expect("Chunk length is guaranteed non-zero");
+            commands.push(StreamCommand::from_data(slice, chunk.offset()));
+            Chunk::from_payload(segment_offset, segment_len_bytes, new_payload)
         }
         // Matching fill or under max size flash
         _ => chunk.with_extension(segment_len_bytes),
@@ -245,9 +300,10 @@ impl<R: Read + Seek> SparseStreamIterator<R> {
             if let Some((last, _)) = merged_chunks.last_mut()
                 && let (Payload::Fill(last_val), Payload::Fill(val)) = (last.payload, chunk.payload)
                 && last_val == val
-                && last.range.end == chunk.range.start
+                && last.end_offset() == chunk.offset_bytes
+                && let Some(merged_len) = last.length_bytes.checked_add(chunk.length_bytes.get())
             {
-                last.range.end = chunk.range.end;
+                last.length_bytes = merged_len;
                 continue;
             }
             merged_chunks.push((chunk, idx));
@@ -274,17 +330,19 @@ impl<R: Read + Seek> SparseStreamIterator<R> {
     // so handling consecutive subchunks works out fine.
     fn handle_subchunk(
         &mut self,
-        bytes_remaining: u64,
+        bytes_remaining: NonZeroU64,
         offset: u64,
     ) -> std::io::Result<StreamCommand> {
-        let buf_len = min(self.max_download_bytes, bytes_remaining);
+        let buf_len = min(self.max_download_bytes, bytes_remaining.get());
         let mut buf = vec![0u8; usize::try_from(buf_len).map_err(std::io::Error::other)?];
         self.reader.read_exact(&mut buf)?;
 
         self.remaining_bytes_and_offset =
-            NonZeroU64::new(bytes_remaining - buf_len).map(|s| (s, offset + buf_len));
+            NonZeroU64::new(bytes_remaining.get() - buf_len).map(|s| (s, offset + buf_len));
 
-        Ok(StreamCommand::from_data(Bytes::from_owner(buf.into_boxed_slice()), offset))
+        let data = NonEmptyBytes::new(Bytes::from_owner(buf.into_boxed_slice()))
+            .expect("sparse raw subchunk length is guaranteed non-zero");
+        Ok(StreamCommand::from_data(data, offset))
     }
 }
 
@@ -299,7 +357,7 @@ impl<R: Read + Seek> Iterator for SparseStreamIterator<R> {
     // max_download_bytes. It's more trouble than it's worth to merge Flash commands.
     fn next(&mut self) -> Option<Self::Item> {
         let cmd = if let Some((remainder, offset)) = self.remaining_bytes_and_offset.take() {
-            self.handle_subchunk(remainder.into(), offset)
+            self.handle_subchunk(remainder, offset)
         } else {
             let (chunk, reader_offset) = self.chunks.next()?;
             match chunk.payload {
@@ -333,7 +391,7 @@ const RAW_READ_BUF_BYTES: usize = 1024 * 1024;
 const INITIAL_FLASH_CAP_WORDS: usize = 16 * 1024;
 
 enum PendingRawOp {
-    Fill { val: u32, offset_bytes: u64, length_bytes: u64 },
+    Fill { val: u32, offset_bytes: u64, length_bytes: NonZeroU64 },
     Flash { offset_bytes: u64, words: Vec<u32> },
 }
 
@@ -343,10 +401,12 @@ impl PendingRawOp {
             Self::Fill { val, offset_bytes, length_bytes } => {
                 StreamCommand::from_fill(val, offset_bytes, length_bytes)
             }
-            Self::Flash { offset_bytes, words } => StreamCommand::from_data(
-                Bytes::from_owner(BytesBox(words.into_boxed_slice())),
-                offset_bytes,
-            ),
+            Self::Flash { offset_bytes, words } => {
+                let data =
+                    NonEmptyBytes::new(Bytes::from_owner(BytesBox(words.into_boxed_slice())))
+                        .expect("pending Flash words are guaranteed non-empty");
+                StreamCommand::from_data(data, offset_bytes)
+            }
         }
     }
 }
@@ -491,8 +551,9 @@ impl<R: Read> Iterator for RawStreamIterator<R> {
             } else {
                 self.segment_size_bytes
             };
-            let seg_len_bytes = min(target_seg_bytes, remaining);
-            let seg_words_len = match usize::try_from(seg_len_bytes / U32_SIZE) {
+            let seg_len_bytes = NonZeroU64::new(min(target_seg_bytes, remaining))
+                .expect("raw segment length is guaranteed non-zero");
+            let seg_words_len = match usize::try_from(seg_len_bytes.get() / U32_SIZE) {
                 Ok(n) => n,
                 Err(e) => return Some(self.fail(std::io::Error::other(e))),
             };
@@ -504,10 +565,11 @@ impl<R: Read> Iterator for RawStreamIterator<R> {
             let seg_offset = self.offset_bytes;
             let seg_words = &self.io_buf[self.io_pos_words..self.io_pos_words + seg_words_len];
             self.io_pos_words += seg_words_len;
-            self.offset_bytes += seg_len_bytes;
+            self.offset_bytes += seg_len_bytes.get();
 
-            let first_word = seg_words.first().copied().unwrap_or(0);
-            let new_payload = if seg_words.iter().all(|&w| w == first_word) {
+            let (&first_word, rest_words) =
+                seg_words.split_first().expect("raw segment has at least one u32 word");
+            let new_payload = if rest_words.iter().all(|&w| w == first_word) {
                 Payload::Fill(first_word)
             } else {
                 Payload::Flash
@@ -534,7 +596,9 @@ impl<R: Read> Iterator for RawStreamIterator<R> {
                     self.pending = Some(PendingRawOp::Fill {
                         val: v1,
                         offset_bytes,
-                        length_bytes: length_bytes + seg_len_bytes,
+                        length_bytes: length_bytes
+                            .checked_add(seg_len_bytes.get())
+                            .expect("Integer overflow"),
                     });
                 }
                 (Some(prev @ PendingRawOp::Fill { .. }), Payload::Fill(val)) => {
@@ -562,7 +626,7 @@ impl<R: Read> Iterator for RawStreamIterator<R> {
                 }
                 (Some(PendingRawOp::Flash { offset_bytes, mut words }), Payload::Flash) => {
                     let cur_bytes = (words.len() as u64) * U32_SIZE;
-                    if cur_bytes.checked_add(seg_len_bytes).expect("Integer overflow")
+                    if cur_bytes.checked_add(seg_len_bytes.get()).expect("Integer overflow")
                         > self.max_download_bytes
                     {
                         let emitted = PendingRawOp::Flash { offset_bytes, words }.into_command();
@@ -610,22 +674,36 @@ pub fn generate_command_list(
     let prefix_bytes = if prefix_bytes == 0 { segment_size_bytes } else { prefix_bytes };
     // The first chunk primes the process_segment sequence
     // and handles a possible unaligned prefix.
-    let mut chunk = Chunk::from_data(Range { start: 0, end: min(prefix_bytes, data_len) }, &data);
+    let first_len =
+        NonZeroU64::new(min(prefix_bytes, data_len)).expect("non-empty data has non-zero prefix");
+    let mut chunk = Chunk::from_data(0, first_len, &data);
 
     let mut commands = vec![];
-    for segment_range in (prefix_bytes..data_len)
+    for (segment_offset, segment_len_bytes) in (prefix_bytes..data_len)
         .step_by(convert_log_err(segment_size_bytes).unwrap())
-        .map(|start| Range { start, end: start + min(segment_size_bytes, data_len - start) })
+        .map(|start| {
+            let len = NonZeroU64::new(min(segment_size_bytes, data_len - start))
+                .expect("segment length is guaranteed non-zero");
+            (start, len)
+        })
     {
-        chunk = process_segment(&data, segment_range, max_download_bytes, &mut commands, chunk);
+        chunk = process_segment(
+            &data,
+            segment_offset,
+            segment_len_bytes,
+            max_download_bytes,
+            &mut commands,
+            chunk,
+        );
     }
 
     let final_command = match chunk.payload {
         Payload::Fill(val) => StreamCommand::from_fill(val, chunk.offset(), chunk.len_bytes()),
-        Payload::Flash => StreamCommand::from_data(
-            data.slice(convert_range::<_, usize>(chunk.range)),
-            chunk.offset(),
-        ),
+        Payload::Flash => {
+            let slice = NonEmptyBytes::new(data.slice(chunk.byte_range()))
+                .expect("Chunk length is guaranteed non-zero");
+            StreamCommand::from_data(slice, chunk.offset())
+        }
     };
     commands.push(final_command);
 
@@ -642,13 +720,32 @@ mod test {
     use super::*;
     use crate::util::{U32_SIZE, multi_chain};
 
+    fn non_empty(bytes: Bytes) -> NonEmptyBytes {
+        NonEmptyBytes::new(bytes).expect("test bytes must be non-empty")
+    }
+
+    fn nz(val: u64) -> NonZeroU64 {
+        NonZeroU64::new(val).expect("test length must be non-zero")
+    }
+
+    #[fuchsia::test]
+    fn test_non_empty_bytes_rejects_empty() {
+        assert!(NonEmptyBytes::new(Bytes::new()).is_none());
+        let buf = NonEmptyBytes::new(Bytes::from_static(b"fastboot")).unwrap();
+        assert_eq!(buf.len().get(), 8);
+        assert_eq!(buf.len_u64().get(), 8);
+        assert_eq!(buf.as_bytes(), b"fastboot");
+        assert_eq!(&*buf, b"fastboot");
+        assert_eq!(buf.as_ref(), b"fastboot");
+    }
+
     #[fuchsia::test]
     fn test_payload_unaligned_empty_segment() {
         let data = Bytes::from_owner(BytesBox(vec![0u32].into_boxed_slice()));
         let empty = data.slice(1..1);
         assert!(empty.is_empty());
         assert!(!empty.as_ptr().cast::<u32>().is_aligned());
-        assert!(matches!(Payload::from_segment(empty.as_ref()), Payload::Fill(0)));
+        assert!(Payload::from_segment(empty.as_ref()).is_none());
     }
 
     #[fuchsia::test]
@@ -660,7 +757,7 @@ mod test {
             (vec![1, 2], Payload::Flash),
         ] {
             let data = Bytes::from_owner(BytesBox(words.into_boxed_slice()));
-            assert!(Payload::from_segment(data.as_ref()) == expected);
+            assert!(Payload::from_segment(data.as_ref()) == Some(expected));
         }
     }
 
@@ -682,13 +779,14 @@ mod test {
         let command_list =
             generate_command_list(data, 1 << 32, u64::from(SEGMENT_SIZE_WORDS) * U32_SIZE, 0);
 
-        let cmd_data =
-            Bytes::from_owner(BytesBox(Vec::from_iter(flash_data.clone()).into_boxed_slice()));
+        let cmd_data = non_empty(Bytes::from_owner(BytesBox(
+            Vec::from_iter(flash_data.clone()).into_boxed_slice(),
+        )));
         assert_eq!(
             command_list,
             [
                 StreamCommand::from_data(cmd_data.clone(), 0),
-                StreamCommand::from_fill(0, 4096, 3 * 4096),
+                StreamCommand::from_fill(0, 4096, nz(3 * 4096)),
                 StreamCommand::from_data(cmd_data.clone(), 16384),
             ]
         );
@@ -722,11 +820,11 @@ mod test {
         assert_eq!(
             command_list,
             [
-                StreamCommand::from_fill(0, 0, 8192),
-                StreamCommand::from_fill(1, 8192, 8192),
-                StreamCommand::from_fill(0, 16384, 4096),
-                StreamCommand::from_fill(1, 20480, 16384),
-                StreamCommand::from_fill(0, 36864, 8192),
+                StreamCommand::from_fill(0, 0, nz(8192)),
+                StreamCommand::from_fill(1, 8192, nz(8192)),
+                StreamCommand::from_fill(0, 16384, nz(4096)),
+                StreamCommand::from_fill(1, 20480, nz(16384)),
+                StreamCommand::from_fill(0, 36864, nz(8192)),
             ]
         );
     }
@@ -756,11 +854,11 @@ mod test {
             0,
         );
 
-        let command_data = Bytes::from_owner(BytesBox(
+        let command_data = non_empty(Bytes::from_owner(BytesBox(
             multi_chain!(flash_data.clone(), flash_data.clone())
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-        ));
+        )));
         assert_eq!(
             command_list,
             [
@@ -796,7 +894,7 @@ mod test {
         assert_eq!(
             command_list,
             [StreamCommand::from_data(
-                Bytes::from_owner(BytesBox(data.clone().into_boxed_slice())),
+                non_empty(Bytes::from_owner(BytesBox(data.clone().into_boxed_slice()))),
                 0
             )]
         );
@@ -824,9 +922,11 @@ mod test {
         assert_eq!(
             command_list,
             [
-                StreamCommand::from_fill(0, 0, 16384),
+                StreamCommand::from_fill(0, 0, nz(16384)),
                 StreamCommand::from_data(
-                    Bytes::from_owner(BytesBox(flash_data.collect::<Vec<_>>().into_boxed_slice())),
+                    non_empty(Bytes::from_owner(BytesBox(
+                        flash_data.collect::<Vec<_>>().into_boxed_slice()
+                    ))),
                     16384
                 )
             ]
@@ -841,7 +941,7 @@ mod test {
         let command_list =
             generate_command_list(data, 1 << 32, u64::from(SEGMENT_SIZE_WORDS) * U32_SIZE, 0);
 
-        assert_eq!(command_list, [StreamCommand::from_fill(0, 0, 32)]);
+        assert_eq!(command_list, [StreamCommand::from_fill(0, 0, nz(32))]);
     }
 
     struct MemFile<B> {
@@ -934,18 +1034,19 @@ mod test {
             .collect::<std::io::Result<Vec<_>>>()
             .unwrap();
 
-        let data_helper =
-            Bytes::from_owner(data[0..8192].iter().copied().collect::<Vec<_>>().into_boxed_slice());
+        let data_helper = non_empty(Bytes::from_owner(
+            data[0..8192].iter().copied().collect::<Vec<_>>().into_boxed_slice(),
+        ));
         assert_eq!(
             commands,
             [
                 StreamCommand::from_data(data_helper.clone(), 0),
                 StreamCommand::from_data(data_helper.clone(), 8192),
-                StreamCommand::from_fill(0, 32768, 16384),
+                StreamCommand::from_fill(0, 32768, nz(16384)),
                 StreamCommand::from_data(data_helper.clone(), 49152),
                 StreamCommand::from_data(data_helper.clone(), 57344),
-                StreamCommand::from_fill(0, 65536, 16384),
-                StreamCommand::from_data(Bytes::from_owner(short_data), 81920),
+                StreamCommand::from_fill(0, 65536, nz(16384)),
+                StreamCommand::from_data(non_empty(Bytes::from_owner(short_data)), 81920),
             ]
         );
     }
@@ -954,6 +1055,18 @@ mod test {
     fn test_stream_command_generation_empty_image() {
         let command_list = generate_command_list(Box::new([]), 1 << 32, 4096, 0);
         assert!(command_list.is_empty());
+
+        let skip_only_sparse = sparse_image(vec![DataSource::Skip(4096)]);
+        let sparse_cmds = SparseStreamIterator::new(1 << 20, skip_only_sparse)
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        assert!(sparse_cmds.is_empty());
+
+        let empty_raw = RawStreamIterator::new(MemFile::new(&[][..]), 0, 4096, 4096, 0)
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        assert!(empty_raw.is_empty());
     }
 
     /// Builds a sparse image from `sources` and returns a reader for it.
@@ -985,20 +1098,20 @@ mod test {
             .collect::<std::io::Result<Vec<_>>>()
             .unwrap();
 
-        let data = Bytes::from_owner(data);
+        let data = non_empty(Bytes::from_owner(data));
         assert_eq!(
             commands,
             [
                 StreamCommand::from_data(data.clone(), 0),
-                StreamCommand::from_fill(0, 4096, 12288),
-                StreamCommand::from_fill(7, 16384, 4096),
-                StreamCommand::from_fill(7, 24576, 4096),
+                StreamCommand::from_fill(0, 4096, nz(12288)),
+                StreamCommand::from_fill(7, 16384, nz(4096)),
+                StreamCommand::from_fill(7, 24576, nz(4096)),
                 StreamCommand::from_data(data.clone(), 28672),
-                StreamCommand::from_fill(7, 32768, 4096),
+                StreamCommand::from_fill(7, 32768, nz(4096)),
             ]
         );
         assert_eq!(
-            commands.iter().map(StreamCommand::length_bytes).collect::<Vec<_>>(),
+            commands.iter().map(|c| c.length_bytes().get()).collect::<Vec<_>>(),
             [4096, 12288, 4096, 4096, 4096, 4096]
         );
     }

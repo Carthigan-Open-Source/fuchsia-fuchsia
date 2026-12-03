@@ -2,11 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#![forbid(unsafe_code)]
+
 pub mod fastboot_interface;
 pub mod fastboot_proxy;
 pub mod interface_factory;
 pub mod stream;
 pub mod util;
+
+pub use crate::stream::NonEmptyBytes;
 
 pub mod test {
     use super::fastboot_interface::{

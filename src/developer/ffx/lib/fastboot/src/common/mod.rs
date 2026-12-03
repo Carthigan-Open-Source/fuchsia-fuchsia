@@ -696,7 +696,7 @@ async fn stream_partition_task<'a, T: FastbootInterface>(
                 std::io::Error::new(e.kind(), format!("reading the {partition_name} image: {e}"))
             })?;
             // Large commands, e.g. long fills, take a while to write.
-            let timeout = timeouts.for_bytes(command.length_bytes());
+            let timeout = timeouts.for_bytes(command.length_bytes().get());
             fastboot_interface.stream(partition_name, command, &prog_client, timeout).await?;
         }
         prog_client
