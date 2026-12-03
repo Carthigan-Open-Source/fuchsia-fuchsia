@@ -141,7 +141,14 @@ filegroup(
         "//build/bazel/debug_symbols/tests:a_rustc_library_doc",
         "//build/bazel/debug_symbols/tests:verify_fuchsia_debug_binaries",
         "//build/bazel/debug_symbols/tests:verify_host_and_oot_debug_binaries_from_fuchsia",
-    ],
+    ] + select({
+        # Starnix Linux C++/Rust binaries are not supported on riscv64.
+        "@platforms//cpu:riscv64": [],
+        "//conditions:default": [
+            # Tests C/C++ sysroot and runtime library linking on linux_starnix_{x64,arm64}.
+            "//build/bazel/toolchains/tests:build_only_tests",
+        ],
+    }),
     # This target is only intended to be built in Fuchsia configurations.
     # Individual test groups can use a transition to build targets in host
     # configurations if needed.

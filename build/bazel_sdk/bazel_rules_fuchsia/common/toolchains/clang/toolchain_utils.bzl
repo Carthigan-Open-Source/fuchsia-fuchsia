@@ -999,14 +999,23 @@ def generate_clang_cc_toolchain(
         srcs = common_linker_files + sysroot_library_files,
     )
 
+    # Deduplicate sysroot labels before passing them to native.filegroup(srcs),
+    # which rejects duplicate entries when headers and libraries come from the
+    # same target (e.g. @//build/bazel/toolchains:linux_target_sysroot).
+    sysroot_files = (
+        list(set(sysroot_header_files + sysroot_library_files)) if (
+            type(sysroot_header_files) == "list" and
+            type(sysroot_library_files) == "list"
+        ) else (sysroot_header_files + sysroot_library_files)
+    )
+
     all_files = name + "_all_files"
     native.filegroup(
         name = all_files,
         srcs = native.glob(["bin/**"]) + (
             common_compiler_files +
             common_linker_files +
-            sysroot_header_files +
-            sysroot_library_files
+            sysroot_files
         ),
     )
 
