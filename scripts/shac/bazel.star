@@ -551,12 +551,121 @@ _bazel_visibility_for_public_by_default_types = _make_bazel_lint_check(
     applies_to_globs = _BUILD_AND_BZL_FILES,
 )
 
+_ZIRCON_PUBLIC_DIR = "zircon/system/public/"
+_ZIRCON_PUBLIC_HEADERS_PREFIX = "zircon/system/public/zircon/"
+_ZIRCON_PUBLIC_BUILD_BAZEL = "zircon/system/public/BUILD.bazel"
+_ZIRCON_PUBLIC_BUILD_GN = "zircon/system/public/BUILD.gn"
+_ZIRCON_PUBLIC_EXCLUDED_HEADERS = set([
+    # Symlink to //sdk/lib/zircon-assert/zircon/assert.h; owned by
+    # //sdk/lib/zircon-assert.
+    "zircon/assert.h",
+])
+
+def _extract_quoted_strings(ctx, block):
+    """Extracts double-quoted string literals from a list body, ignoring comments."""
+    values = []
+    for line in block.splitlines():
+        code = _code(line)
+        for match in ctx.re.allmatches(r'"([^"]+)"', code):
+            values.append(match.groups[1])
+    return values
+
+def _extract_list_block(ctx, contents, anchor_pattern, attr_name):
+    """Finds the `[...]` body for `attr_name` after `anchor_pattern`, or None."""
+    anchor_matches = ctx.re.allmatches(anchor_pattern, contents)
+    if not anchor_matches:
+        return None
+    rest = contents[anchor_matches[0].offset:]
+    list_matches = ctx.re.allmatches(r"\b" + attr_name + r"\s*=\s*\[([^\]]*)\]", rest)
+    if not list_matches:
+        return None
+    return list_matches[0].groups[1]
+
+def _zircon_public_headers_sync(ctx):
+    """Verifies zircon/system/public/BUILD.{bazel,gn} list all headers under zircon/."""
+    if ctx.scm.root != get_fuchsia_dir(ctx):
+        return
+    if not ctx.scm.affected_files(
+        glob = "/zircon/system/public/**",
+        include_deleted = True,
+    ):
+        return
+
+    expected = set([
+        f[len(_ZIRCON_PUBLIC_DIR):]
+        for f in ctx.scm.all_files(glob = [
+            "/zircon/system/public/zircon/**/*.h",
+            "/zircon/system/public/zircon/**/*.inc",
+        ])
+    ]) - _ZIRCON_PUBLIC_EXCLUDED_HEADERS
+
+    targets = [
+        (
+            _ZIRCON_PUBLIC_BUILD_BAZEL,
+            r'name\s*=\s*"public_non_fuchsia"',
+            "hdrs",
+        ),
+        (
+            _ZIRCON_PUBLIC_BUILD_GN,
+            r'basic_source_set\(\s*"public"\s*\)',
+            "public",
+        ),
+    ]
+
+    for filepath, anchor_pattern, attr_name in targets:
+        contents = str(ctx.io.read_file(filepath))
+        block = _extract_list_block(ctx, contents, anchor_pattern, attr_name)
+        if block == None:
+            ctx.emit.finding(
+                level = "error",
+                message = "Could not find `%s = [...]` list to verify zircon public headers." % attr_name,
+                filepath = filepath,
+            )
+            continue
+
+        listed = set(_extract_quoted_strings(ctx, block))
+        forbidden = sorted([h for h in listed if h in _ZIRCON_PUBLIC_EXCLUDED_HEADERS])
+        if forbidden:
+            ctx.emit.finding(
+                level = "error",
+                message = (
+                    "Excluded symlink header(s) must not be listed in `%s`: %s " +
+                    "(owned by //sdk/lib/zircon-assert)."
+                ) % (attr_name, ", ".join(forbidden)),
+                filepath = filepath,
+            )
+
+        missing = sorted([h for h in expected if h not in listed])
+        if missing:
+            ctx.emit.finding(
+                level = "error",
+                message = (
+                    "Header(s) under %s are missing from `%s`: %s"
+                ) % (_ZIRCON_PUBLIC_HEADERS_PREFIX, attr_name, ", ".join(missing)),
+                filepath = filepath,
+            )
+
+        extra = sorted([
+            h
+            for h in listed
+            if h not in expected and h not in _ZIRCON_PUBLIC_EXCLUDED_HEADERS
+        ])
+        if extra:
+            ctx.emit.finding(
+                level = "error",
+                message = (
+                    "Header(s) listed in `%s` do not exist under %s: %s"
+                ) % (attr_name, _ZIRCON_PUBLIC_HEADERS_PREFIX, ", ".join(extra)),
+                filepath = filepath,
+            )
+
 def register_bazel_checks():
     """Registers all Bazel shac checks."""
     shac.register_check(shac.check(_bazel_default_applicable_licenses, formatter = False))
     shac.register_check(shac.check(_bazel_no_glob, formatter = False))
     shac.register_check(shac.check(_bazel_no_recursive_glob, formatter = False))
     shac.register_check(shac.check(_bazel_no_repo_rules_canonical_names, formatter = False))
+    shac.register_check(shac.check(_zircon_public_headers_sync, formatter = False))
 
     # Ensure tests are added and the filegroups used by tests are updated along
     # with checks.

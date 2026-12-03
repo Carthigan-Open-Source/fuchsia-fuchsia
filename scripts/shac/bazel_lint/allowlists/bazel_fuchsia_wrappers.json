@@ -903,13 +903,6 @@
             ]
         },
         {
-            "path": "zircon/system/public/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "public"
-            ]
-        },
-        {
             "path": "zircon/system/ulib/affine/BUILD.bazel",
             "bug": "https://fxbug.dev/590197976",
             "targets": [

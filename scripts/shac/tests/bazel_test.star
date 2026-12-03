@@ -12,6 +12,7 @@ load(
     "_bazel_no_recursive_glob",
     "_bazel_no_repo_rules_canonical_names",
     "_make_bazel_lint_check",
+    "_zircon_public_headers_sync",
 )
 
 # Real checks loaded for use in bazel_lint framework tests below.
@@ -511,5 +512,122 @@ def test_bazel_lint_framework_unchanged_lines_warning_only_file_level_finding():
             ),
         ),
     )
+
+def _make_zircon_public_bazel(hdrs):
+    lines = ['    "%s",' % h for h in hdrs]
+    return (
+        "fx_cc_library(\n" +
+        '    name = "public_non_fuchsia",\n' +
+        "    hdrs = [\n" +
+        "\n".join(lines) +
+        "\n    ],\n" +
+        ")\n"
+    )
+
+def _make_zircon_public_gn(hdrs):
+    lines = ['    "%s",' % h for h in hdrs]
+    return (
+        'basic_source_set("public") {\n' +
+        "  public = [\n" +
+        "\n".join(lines) +
+        "\n  ]\n" +
+        "}\n"
+    )
+
+def test_zircon_public_headers_sync_ok():
+    hdrs = [
+        "zircon/syscalls/clock.h",
+        "zircon/syscalls/gen/cdecls.inc",
+        "zircon/types.h",
+    ]
+    res = testing.run(_zircon_public_headers_sync, files = {
+        "zircon/system/public/BUILD.bazel": _make_zircon_public_bazel(hdrs),
+        "zircon/system/public/BUILD.gn": _make_zircon_public_gn(hdrs),
+        "zircon/system/public/zircon/assert.h": "// symlink\n",
+        "zircon/system/public/zircon/OWNERS": "owner@example.com\n",
+        "zircon/system/public/zircon/types.h": "",
+        "zircon/system/public/zircon/syscalls/clock.h": "",
+        "zircon/system/public/zircon/syscalls/gen/cdecls.inc": "",
+    })
+    asserts.eq(res.findings, ())
+
+def test_zircon_public_headers_sync_missing_and_forbidden():
+    res = testing.run(_zircon_public_headers_sync, files = {
+        "zircon/system/public/BUILD.bazel": _make_zircon_public_bazel([
+            "zircon/assert.h",
+            "zircon/types.h",
+        ]),
+        "zircon/system/public/BUILD.gn": _make_zircon_public_gn([
+            "zircon/types.h",
+        ]),
+        "zircon/system/public/zircon/assert.h": "// symlink\n",
+        "zircon/system/public/zircon/types.h": "",
+        "zircon/system/public/zircon/new.h": "",
+    })
+    asserts.eq(
+        [(f.filepath, f.level, f.message) for f in res.findings],
+        [
+            (
+                "zircon/system/public/BUILD.bazel",
+                "error",
+                "Excluded symlink header(s) must not be listed in `hdrs`: zircon/assert.h (owned by //sdk/lib/zircon-assert).",
+            ),
+            (
+                "zircon/system/public/BUILD.bazel",
+                "error",
+                "Header(s) under zircon/system/public/zircon/ are missing from `hdrs`: zircon/new.h",
+            ),
+            (
+                "zircon/system/public/BUILD.gn",
+                "error",
+                "Header(s) under zircon/system/public/zircon/ are missing from `public`: zircon/new.h",
+            ),
+        ],
+    )
+
+def test_zircon_public_headers_sync_deleted_header():
+    hdrs = ["zircon/old.h", "zircon/types.h"]
+    res = testing.run(_zircon_public_headers_sync, files = {
+        "zircon/system/public/BUILD.bazel": testing.file(
+            content = _make_zircon_public_bazel(hdrs),
+            affected = False,
+        ),
+        "zircon/system/public/BUILD.gn": testing.file(
+            content = _make_zircon_public_gn(hdrs),
+            affected = False,
+        ),
+        "zircon/system/public/zircon/types.h": testing.file(content = "", affected = False),
+        "zircon/system/public/zircon/old.h": testing.file(action = "D"),
+    })
+    asserts.eq(
+        [(f.filepath, f.level, f.message) for f in res.findings],
+        [
+            (
+                "zircon/system/public/BUILD.bazel",
+                "error",
+                "Header(s) listed in `hdrs` do not exist under zircon/system/public/zircon/: zircon/old.h",
+            ),
+            (
+                "zircon/system/public/BUILD.gn",
+                "error",
+                "Header(s) listed in `public` do not exist under zircon/system/public/zircon/: zircon/old.h",
+            ),
+        ],
+    )
+
+def test_zircon_public_headers_sync_skips_unrelated():
+    res = testing.run(_zircon_public_headers_sync, files = {
+        "zircon/system/public/BUILD.bazel": testing.file(
+            content = _make_zircon_public_bazel([]),
+            affected = False,
+        ),
+        "zircon/system/public/BUILD.gn": testing.file(
+            content = _make_zircon_public_gn([]),
+            affected = False,
+        ),
+        "zircon/system/public/zircon/types.h": testing.file(content = "", affected = False),
+        "src/other/foo.cc": "// unrelated\n",
+    })
+    asserts.eq(res.findings, ())
 
 test_bazel_lint_checks = _test_bazel_lint_checks
