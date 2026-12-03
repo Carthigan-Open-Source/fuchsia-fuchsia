@@ -316,7 +316,6 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
         let mut primary_bind = BindPrimary {
             node: parent_name,
             compat: None,
-            instance_id: None,
             protocol,
             service,
             banjo: banjo_name,
@@ -338,7 +337,6 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                 bind_config.composite_name = b.composite_name.clone();
             }
             primary_bind.compat = b.compat;
-            primary_bind.instance_id = b.instance_id;
             primary_bind.pci = b.pci;
             primary_bind.usb = b.usb.clone();
             primary_bind.acpi = b.acpi;
@@ -1646,7 +1644,7 @@ mod tests {
                         one_of: [
                             {
                                 id: 1,
-                                one_of: [ { instance_id: 2 }, { match_name: true } ],
+                                one_of: [ { nand: 2 }, { match_name: true } ],
                             },
                             { id: 3 },
                         ],
@@ -1697,7 +1695,6 @@ mod tests {
                     primary: true,
                     bind: {
                         protocol: { neq: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
-                        instance_id: 0,
                         sdio: {
                             vid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM",
                             pid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458",
@@ -1733,7 +1730,6 @@ mod tests {
             "primary parent \"sdio-function-1\" {\n",
             "  fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
             "  fuchsia.Service == \"fuchsia.hardware.sdio.DriverService\";\n",
-            "  fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;\n",
             "  fuchsia.BIND_SDIO_VID == fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM;\n",
             "  fuchsia.BIND_SDIO_PID == fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458;\n",
             "  fuchsia.BIND_SDIO_FUNCTION == 1;\n",

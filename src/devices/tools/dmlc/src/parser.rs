@@ -55,7 +55,6 @@ pub struct SdioBind {
 pub struct BindPrimary {
     pub node: String,
     pub compat: Option<Value>,
-    pub instance_id: Option<Value>,
     pub protocol: Option<Value>,
     pub service: Option<String>,
     pub banjo: Option<String>,
@@ -79,7 +78,6 @@ pub struct DmlBind {
     pub service: Option<String>,
     pub banjo: Option<String>,
     pub transport: Option<String>,
-    pub instance_id: Option<Value>,
     pub compat: Option<Value>,
     pub pci: Option<PciBind>,
     pub usb: Option<UsbBind>,

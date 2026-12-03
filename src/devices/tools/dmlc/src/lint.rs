@@ -377,7 +377,7 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
     }
 }
 
-fn legacy_bind_property(key: &str, scope_has_compat: bool) -> Option<(LintLevel, String)> {
+fn legacy_bind_property(key: &str) -> Option<(LintLevel, String)> {
     match key {
         "fuchsia.BIND_COMPOSITE" => Some((
             LintLevel::Warning,
@@ -415,29 +415,13 @@ fn legacy_bind_property(key: &str, scope_has_compat: bool) -> Option<(LintLevel,
         )),
         "fuchsia.BIND_PLATFORM_DEV_VID"
         | "fuchsia.BIND_PLATFORM_DEV_PID"
-        | "fuchsia.BIND_PLATFORM_DEV_DID" => Some((
+        | "fuchsia.BIND_PLATFORM_DEV_DID"
+        | "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID" => Some((
             LintLevel::Error,
             format!(
                 "Legacy platform-device bind property '{key}' is no longer supported; match on 'compat' instead."
             ),
         )),
-        "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID" => {
-            if scope_has_compat {
-                Some((
-                    LintLevel::Error,
-                    format!(
-                        "Legacy platform-device bind property '{key}' cannot be combined with 'compat' in the same bind block or sibling 'one_of' branch; use 'compat' alone."
-                    ),
-                ))
-            } else {
-                Some((
-                    LintLevel::Warning,
-                    format!(
-                        "Legacy platform-device bind property '{key}' is deprecated; prefer matching on 'compat' instead."
-                    ),
-                ))
-            }
-        }
         _ => None,
     }
 }
@@ -1093,7 +1077,7 @@ impl<'a> Linter<'a> {
             );
             return;
         }
-        self.lint_bind_object(bind_obj, bind_path, driver_name, false);
+        self.lint_bind_object(bind_obj, bind_path, driver_name);
     }
 
     fn check_duplicate_parent_names(&mut self, use_entries: &[Value]) {
@@ -1605,10 +1589,7 @@ impl<'a> Linter<'a> {
         bind_obj: &Map<String, Value>,
         bind_path: &[PathSeg],
         driver_name: Option<&str>,
-        compat_in_scope: bool,
     ) {
-        let scope_has_compat = compat_in_scope || bind_obj_contains_compat(bind_obj);
-
         // 4. legacy-pci-field
         self.check_legacy_pci_fields(bind_obj, bind_path);
 
@@ -1630,7 +1611,7 @@ impl<'a> Linter<'a> {
                 for (key, val) in rules {
                     let mut p = rules_path.clone();
                     p.push(PathSeg::Key(key.clone()));
-                    if let Some((level, msg)) = legacy_bind_property(key, scope_has_compat) {
+                    if let Some((level, msg)) = legacy_bind_property(key) {
                         self.emit("legacy-bind-property", level, msg, self.spans.entry_span(&p));
                     } else if let Some(spec) = shorthand_for_rule_key(key)
                         && !spec.location.is_set_in(bind_obj)
@@ -1689,29 +1670,14 @@ impl<'a> Linter<'a> {
             if bind_obj.contains_key(key) {
                 let mut p = bind_path.to_vec();
                 p.push(PathSeg::Key(key.into()));
-                let (level, msg) = if key != "instance_id" {
-                    (
-                        LintLevel::Error,
-                        format!(
-                            "Legacy platform-device field '{key}' is no longer supported; match on 'compat' instead."
-                        ),
-                    )
-                } else if scope_has_compat {
-                    (
-                        LintLevel::Error,
-                        format!(
-                            "Legacy platform-device field '{key}' cannot be combined with 'compat' in the same bind block or sibling 'one_of' branch; use 'compat' alone."
-                        ),
-                    )
-                } else {
-                    (
-                        LintLevel::Warning,
-                        format!(
-                            "Legacy platform-device field '{key}' is deprecated; prefer matching on 'compat' instead."
-                        ),
-                    )
-                };
-                self.emit("legacy-vid-pid-did", level, msg, self.spans.entry_span(&p));
+                self.emit(
+                    "legacy-vid-pid-did",
+                    LintLevel::Error,
+                    format!(
+                        "Legacy platform-device field '{key}' is no longer supported; match on 'compat' instead."
+                    ),
+                    self.spans.entry_span(&p),
+                );
             }
         }
 
@@ -1761,7 +1727,7 @@ impl<'a> Linter<'a> {
         if let Some(primary) = bind_obj.get("primary").and_then(|v| v.as_object()) {
             let mut p = bind_path.to_vec();
             p.push(PathSeg::Key("primary".into()));
-            self.lint_bind_object(primary, &p, driver_name, scope_has_compat);
+            self.lint_bind_object(primary, &p, driver_name);
         }
         if let Some(one_of) = bind_obj.get("one_of").and_then(|v| v.as_array()) {
             let mut one_of_path = bind_path.to_vec();
@@ -1787,7 +1753,7 @@ impl<'a> Linter<'a> {
                 if let Some(alt_obj) = alt.as_object() {
                     let mut p = one_of_path.clone();
                     p.push(PathSeg::Index(idx));
-                    self.lint_bind_object(alt_obj, &p, driver_name, scope_has_compat);
+                    self.lint_bind_object(alt_obj, &p, driver_name);
                 }
             }
         }
@@ -1872,30 +1838,6 @@ impl<'a> Linter<'a> {
             );
         }
     }
-}
-
-fn bind_obj_contains_compat(bind_obj: &Map<String, Value>) -> bool {
-    if bind_obj.contains_key("compat") {
-        return true;
-    }
-    if bind_obj
-        .get("rules")
-        .and_then(|v| v.as_object())
-        .is_some_and(|rules| rules.contains_key("fuchsia.COMPATIBLE"))
-    {
-        return true;
-    }
-    if let Some(primary) = bind_obj.get("primary").and_then(|v| v.as_object())
-        && bind_obj_contains_compat(primary)
-    {
-        return true;
-    }
-    if let Some(one_of) = bind_obj.get("one_of").and_then(|v| v.as_array())
-        && one_of.iter().filter_map(|v| v.as_object()).any(bind_obj_contains_compat)
-    {
-        return true;
-    }
-    false
 }
 
 /// Lints a single DML document string, echoing `filepath` verbatim on every
@@ -2631,8 +2573,8 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_vid_pid_did_warning_vs_error_and_bus_exclusions() {
-        // Removed top-level vid/pid/did -> Error; standalone instance_id -> Warning.
+    fn test_legacy_vid_pid_did_errors_and_bus_exclusions() {
+        // Removed top-level vid/pid/did/instance_id -> Error.
         let top_level_dml = r#"{
     name: "drv",
     program: {
@@ -2640,32 +2582,14 @@ mod tests {
             vid: 1,
             pid: 2,
             did: 3,
-            instance_id: 0,
+            instance_id: 4,
         },
     },
 }"#;
         let top_findings = lint_str("meta/drv.dml", top_level_dml);
         let hits = find_by_rule(&top_findings, "legacy-vid-pid-did");
         assert_eq!(hits.len(), 4);
-        assert_eq!(hits.iter().filter(|f| f.level == LintLevel::Error).count(), 3);
-        assert_eq!(hits.iter().filter(|f| f.level == LintLevel::Warning).count(), 1);
-
-        // Sibling one_of with compat -> Error for vid/did/instance_id!
-        let err_dml = r#"{
-    name: "drv",
-    program: {
-        bind: {
-            one_of: [
-                { compat: "vendor,dev" },
-                { vid: 1, did: 2, instance_id: 0 },
-            ],
-        },
-    },
-}"#;
-        let err_findings = lint_str("meta/drv.dml", err_dml);
-        let err_hits = find_by_rule(&err_findings, "legacy-vid-pid-did");
-        assert_eq!(err_hits.len(), 3);
-        assert!(err_hits.iter().all(|f| f.level == LintLevel::Error));
+        assert!(hits.iter().all(|f| f.level == LintLevel::Error));
 
         // pci/usb/sdio vid/pid/did must NOT be flagged!
         let bus_dml = r#"{
@@ -3539,7 +3463,6 @@ mod tests {
             "fuchsia.BIND_ACPI_ID",
             "fuchsia.BIND_SERIAL_CLASS",
             "fuchsia.test.TEST_CHILD",
-            "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID",
         ];
         for key in warning_keys {
             assert!(
@@ -3566,6 +3489,7 @@ mod tests {
             "fuchsia.BIND_PLATFORM_DEV_VID",
             "fuchsia.BIND_PLATFORM_DEV_PID",
             "fuchsia.BIND_PLATFORM_DEV_DID",
+            "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID",
         ];
         for key in error_keys {
             assert!(

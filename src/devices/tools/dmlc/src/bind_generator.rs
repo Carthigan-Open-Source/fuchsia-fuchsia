@@ -208,11 +208,6 @@ fn generate_simple_bind_statements_excluding(
             content.push_str(&format!("fuchsia.Service == \"{}\";\n", svc));
         }
     }
-    if !matches!(trigger, Some(TriggerKind::InstanceId(_))) {
-        if let Some(instance_id) = &bind.instance_id {
-            emit_property_rule(&mut content, "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID", instance_id)?;
-        }
-    }
     if !matches!(trigger, Some(TriggerKind::Compat(_))) {
         if let Some(compat) = &bind.compat {
             emit_string_property_rule(&mut content, "fuchsia.COMPATIBLE", compat)?;
@@ -333,7 +328,6 @@ enum TriggerKind {
     Protocol(String),
     Service(String),
     Compat(String),
-    InstanceId(String),
     PciVid(String),
     PciDid(String),
     PciClass(String),
@@ -357,7 +351,6 @@ impl TriggerKind {
             TriggerKind::Protocol(s)
             | TriggerKind::Service(s)
             | TriggerKind::Compat(s)
-            | TriggerKind::InstanceId(s)
             | TriggerKind::PciVid(s)
             | TriggerKind::PciDid(s)
             | TriggerKind::PciClass(s)
@@ -430,14 +423,6 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
     }
     if let Some(svc) = &alt.service {
         return Ok(Some(TriggerKind::Service(format!("fuchsia.Service == \"{}\"", svc))));
-    }
-    if let Some(instance_id) = &alt.instance_id
-        && is_single_bind_value(instance_id)
-    {
-        return Ok(Some(TriggerKind::InstanceId(format!(
-            "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == {}",
-            format_bind_val(instance_id)?
-        ))));
     }
     if let Some(pci) = &alt.pci {
         if let Some(vid) = &pci.vid
@@ -657,7 +642,6 @@ pub fn generate_bind_file(
                 service: primary.service.clone(),
                 banjo: primary.banjo.clone(),
                 transport: primary.transport.clone(),
-                instance_id: primary.instance_id.clone(),
                 compat: primary.compat.clone(),
                 pci: primary.pci.clone(),
                 usb: primary.usb.clone(),
@@ -826,7 +810,7 @@ mod tests {
     fn test_generate_bind_file_simple_one_of() {
         let bind = DmlBind {
             one_of: Some(vec![
-                DmlBind { instance_id: Some(Value::Number(125.into())), ..Default::default() },
+                DmlBind { id: Some(Value::Number(125.into())), ..Default::default() },
                 DmlBind {
                     compat: Some(Value::String("fuchsia,my-compat".to_string())),
                     ..Default::default()
@@ -838,7 +822,7 @@ mod tests {
         let content = generate_bind_file("my_driver", &bind, &[], "2025").unwrap();
 
         assert!(content.contains("// Copyright 2025 The Fuchsia Authors. All rights reserved."));
-        let expected = "if fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 125 {\n    true;\n} else {\n    fuchsia.COMPATIBLE == \"fuchsia,my-compat\";\n}";
+        let expected = "if fuchsia.ID == 125 {\n    true;\n} else {\n    fuchsia.COMPATIBLE == \"fuchsia,my-compat\";\n}";
         assert!(content.contains(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
     }
 
@@ -846,7 +830,7 @@ mod tests {
     fn test_generate_bind_file_simple_one_of_array_compat() {
         let bind = DmlBind {
             one_of: Some(vec![
-                DmlBind { instance_id: Some(Value::Number(125.into())), ..Default::default() },
+                DmlBind { id: Some(Value::Number(125.into())), ..Default::default() },
                 DmlBind {
                     compat: Some(Value::Array(vec![Value::String(
                         "fuchsia,my-compat".to_string(),
@@ -860,7 +844,7 @@ mod tests {
         let content = generate_bind_file("my_driver", &bind, &[], "2026").unwrap();
 
         assert!(content.contains("// Copyright 2026 The Fuchsia Authors. All rights reserved."));
-        let expected = "if fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 125 {\n    true;\n} else {\n    accept fuchsia.COMPATIBLE {\n      \"fuchsia,my-compat\",\n    }\n}";
+        let expected = "if fuchsia.ID == 125 {\n    true;\n} else {\n    accept fuchsia.COMPATIBLE {\n      \"fuchsia,my-compat\",\n    }\n}";
         assert!(content.contains(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
     }
 
@@ -904,12 +888,12 @@ mod tests {
         let mut rules = std::collections::HashMap::new();
         let mut neq_map = serde_json::Map::new();
         neq_map.insert("neq".to_string(), Value::Number(1.into()));
-        rules.insert("fuchsia.BIND_COMPOSITE".to_string(), Value::Object(neq_map));
+        rules.insert("fuchsia.BIND_AUTOBIND".to_string(), Value::Object(neq_map));
 
         let bind = DmlBind { rules: Some(rules), ..Default::default() };
 
         let content = generate_bind_file("serial", &bind, &[], "2026").unwrap();
-        assert!(content.contains("fuchsia.BIND_COMPOSITE != 1;\n"));
+        assert!(content.contains("fuchsia.BIND_AUTOBIND != 1;\n"));
     }
 
     #[test]
@@ -1232,11 +1216,11 @@ mod tests {
                     "service": "fuchsia.hardware.usb.dci.UsbDciService",
                     "one_of": [
                         {
-                            "instance_id": 1,
+                            "node_name": "usb-dwc",
                             "compat": ["vendor,dwc2", "vendor,dwc3"],
                         },
                         {
-                            "instance_id": 2,
+                            "node_name": "usb-virt",
                             "id": "vendor.ID.VIRTUAL",
                             "compat": "vendor,virtual",
                         },
@@ -1251,14 +1235,14 @@ mod tests {
         let expected = r#"using fuchsia;
 
 if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
-    if fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 1 {
+    if fuchsia.NAME == "usb-dwc" {
         accept fuchsia.COMPATIBLE {
           "vendor,dwc2",
           "vendor,dwc3",
         }
     } else {
-        fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 2;
         fuchsia.COMPATIBLE == "vendor,virtual";
+        fuchsia.NAME == "usb-virt";
         fuchsia.ID == vendor.ID.VIRTUAL;
     }
 } else {
@@ -1274,7 +1258,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             "one_of": [
                 {
                     "compat": "vendor,device",
-                    "rules": { "fuchsia.BIND_COMPOSITE": { "neq": 1 } },
+                    "rules": { "fuchsia.BIND_AUTOBIND": { "neq": 1 } },
                     "one_of": [
                         { "id": 1 },
                         { "id": 2 },
@@ -1286,7 +1270,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         .unwrap();
 
         let content = generate_bind_file("nested", &bind, &[], "2026").unwrap();
-        let expected = "if fuchsia.COMPATIBLE == \"vendor,device\" {\n    fuchsia.BIND_COMPOSITE != 1;\n    if fuchsia.ID == 1 {\n        true;\n    } else {\n        fuchsia.ID == 2;\n    }\n} else {\n    fuchsia.ID == 3;\n}\n";
+        let expected = "if fuchsia.COMPATIBLE == \"vendor,device\" {\n    fuchsia.BIND_AUTOBIND != 1;\n    if fuchsia.ID == 1 {\n        true;\n    } else {\n        fuchsia.ID == 2;\n    }\n} else {\n    fuchsia.ID == 3;\n}\n";
         assert!(content.ends_with(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
     }
 
@@ -1320,12 +1304,12 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
     fn test_generate_bind_file_single_alternative_without_condition() {
         // A single alternative without a condition keeps the enclosing statements.
         let bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "instance_id": 1,
+            "compat": "vendor,single",
             "one_of": [ { "id": ["x.ID.A", "x.ID.B"] } ],
         }))
         .unwrap();
         let content = generate_bind_file("single", &bind, &[], "2026").unwrap();
-        let expected = "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 1;\naccept fuchsia.ID {\n  x.ID.A,\n  x.ID.B,\n}\n";
+        let expected = "fuchsia.COMPATIBLE == \"vendor,single\";\naccept fuchsia.ID {\n  x.ID.A,\n  x.ID.B,\n}\n";
         assert!(content.ends_with(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
     }
 
@@ -1395,20 +1379,19 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
     }
 
     #[test]
-    fn test_generate_bind_file_id_nand_instance_id_and_one_of() {
+    fn test_generate_bind_file_id_nand_and_one_of() {
         let bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "instance_id": 0,
             "id": "fuchsia.test.ID.PRIMARY",
             "nand": "fuchsia.nand.CLASS.PARTMAP",
         }))
         .unwrap();
         let content = generate_bind_file("shorthand_driver", &bind, &[], "2026").unwrap();
-        let expected = "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;\nfuchsia.ID == fuchsia.test.ID.PRIMARY;\nfuchsia.nand.CLASS == fuchsia.nand.CLASS.PARTMAP;\n";
+        let expected = "fuchsia.ID == fuchsia.test.ID.PRIMARY;\nfuchsia.nand.CLASS == fuchsia.nand.CLASS.PARTMAP;\n";
         assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
 
         let one_of_bind: DmlBind = serde_json::from_value(serde_json::json!({
             "one_of": [
-                { "instance_id": 0, "id": [1, 2] },
+                { "compat": "vendor,sensor", "id": [1, 2] },
                 { "id": "fuchsia.test.ID.PRIMARY" },
                 { "nand": "fuchsia.nand.CLASS.BBS" },
                 { "nand": ["fuchsia.nand.CLASS.FTL", "fuchsia.nand.CLASS.TEST"] },
@@ -1417,7 +1400,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         .unwrap();
         let one_of_content =
             generate_bind_file("shorthand_one_of", &one_of_bind, &[], "2026").unwrap();
-        let expected_one_of = "if fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0 {\n    accept fuchsia.ID {\n      1,\n      2,\n    }\n} else if fuchsia.ID == fuchsia.test.ID.PRIMARY {\n    true;\n} else if fuchsia.nand.CLASS == fuchsia.nand.CLASS.BBS {\n    true;\n} else {\n    accept fuchsia.nand.CLASS {\n      fuchsia.nand.CLASS.FTL,\n      fuchsia.nand.CLASS.TEST,\n    }\n}\n";
+        let expected_one_of = "if fuchsia.COMPATIBLE == \"vendor,sensor\" {\n    accept fuchsia.ID {\n      1,\n      2,\n    }\n} else if fuchsia.ID == fuchsia.test.ID.PRIMARY {\n    true;\n} else if fuchsia.nand.CLASS == fuchsia.nand.CLASS.BBS {\n    true;\n} else {\n    accept fuchsia.nand.CLASS {\n      fuchsia.nand.CLASS.FTL,\n      fuchsia.nand.CLASS.TEST,\n    }\n}\n";
         assert!(
             one_of_content.ends_with(expected_one_of),
             "Expected:\n{expected_one_of}\n\nGot:\n{one_of_content}"
@@ -1447,26 +1430,26 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
     fn test_generate_bind_file_neq_on_first_class_fields() {
         let bind: DmlBind = serde_json::from_value(serde_json::json!({
             "protocol": { "neq": "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
-            "instance_id": { "neq": [0, 1] },
             "compat": { "neq": ["vendor.a,dev", "vendor.b,dev"] },
             "pci": {
                 "vid": "fuchsia.pci.BIND_PCI_VID.INTEL",
                 "did": { "neq": ["0x191b", "0x1912"] },
             },
             "node_name": { "neq": "excluded-node" },
+            "id": { "neq": [0, 1] },
         }))
         .unwrap();
         let content = generate_bind_file("neq_fields", &bind, &[], "2026").unwrap();
         let expected = concat!(
             "fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
-            "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID != 0;\n",
-            "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID != 1;\n",
             "fuchsia.COMPATIBLE != \"vendor.a,dev\";\n",
             "fuchsia.COMPATIBLE != \"vendor.b,dev\";\n",
             "fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;\n",
             "fuchsia.BIND_PCI_DID != 0x191b;\n",
             "fuchsia.BIND_PCI_DID != 0x1912;\n",
             "fuchsia.NAME != \"excluded-node\";\n",
+            "fuchsia.ID != 0;\n",
+            "fuchsia.ID != 1;\n",
         );
         assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
 
@@ -1493,7 +1476,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
                     "protocol": { "neq": "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
                     "compat": { "neq": "vendor.skip,dev" },
                     "pci": { "vid": { "neq": "0x1234" } },
-                    "instance_id": 42,
+                    "id": 42,
                 },
                 {
                     "protocol": 1,
@@ -1503,7 +1486,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         .unwrap();
         let content = generate_bind_file("neq_one_of", &bind, &[], "2026").unwrap();
         let expected = concat!(
-            "if fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 42 {\n",
+            "if fuchsia.ID == 42 {\n",
             "    fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
             "    fuchsia.COMPATIBLE != \"vendor.skip,dev\";\n",
             "    fuchsia.BIND_PCI_VID != 0x1234;\n",
@@ -1545,6 +1528,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             serde_json::json!({ "vid": 1 }),
             serde_json::json!({ "pid": 1 }),
             serde_json::json!({ "did": 1 }),
+            serde_json::json!({ "instance_id": 1 }),
             serde_json::json!({ "pci": { "bogus": 1 } }),
             serde_json::json!({ "usb": { "bogus": 1 } }),
             serde_json::json!({ "acpi": { "bogus": 1 } }),
@@ -1553,6 +1537,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             serde_json::json!({ "primary": { "node": "pdev", "vid": 1 } }),
             serde_json::json!({ "primary": { "node": "pdev", "pid": 1 } }),
             serde_json::json!({ "primary": { "node": "pdev", "did": 1 } }),
+            serde_json::json!({ "primary": { "node": "pdev", "instance_id": 1 } }),
         ] {
             let res: Result<DmlBind, _> = serde_json::from_value(bad_json.clone());
             assert!(res.is_err(), "Expected unknown field rejection for {bad_json}");
