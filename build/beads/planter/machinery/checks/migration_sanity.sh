@@ -1878,6 +1878,69 @@ def _collect_ast_str_literals(node, var_map, _seen=frozenset()):
     return out
 
 
+_ASSEMBLY_BOOTFS_ATTRS = frozenset(
+    {
+        "bootfs_packages",
+        "bootfs_files_package",
+        "compiled_packages",
+    }
+)
+
+
+def _assembly_uses_pkg_in_bootfs(pdir, gname):
+    asm_bz = os.path.join(workdir, "bundles", "assembly", "BUILD.bazel")
+    if not os.path.isfile(asm_bz):
+        return False
+    try:
+        asm_txt = open(asm_bz, encoding="utf-8").read()
+        if pdir not in asm_txt:
+            return False
+        asm_tree = ast.parse(asm_txt, filename=asm_bz)
+    except Exception:
+        return False
+    var_map = {
+        st.targets[0].id: st.value
+        for st in asm_tree.body
+        if isinstance(st, ast.Assign)
+        and len(st.targets) == 1
+        and isinstance(st.targets[0], ast.Name)
+    }
+    direct_lbls = {f"//{pdir}:{gname}"}
+    if os.path.basename(pdir) == gname:
+        direct_lbls.add(f"//{pdir}")
+    bridge_prefix = f"//bundles/assembly/bazel_inputs/{pdir}"
+    for st in asm_tree.body:
+        if not (
+            isinstance(st, ast.Expr)
+            and isinstance(st.value, ast.Call)
+            and isinstance(st.value.func, ast.Name)
+        ):
+            continue
+        for kw in st.value.keywords:
+            if kw.arg not in _ASSEMBLY_BOOTFS_ATTRS:
+                continue
+            for s in _collect_ast_str_literals(kw.value, var_map):
+                if (
+                    s in direct_lbls
+                    or s == bridge_prefix
+                    or s.startswith(bridge_prefix + ":")
+                ):
+                    return True
+    return False
+
+
+def _assembly_blobfs_has_bazel_libvfs():
+    """Return True once SWD base packages ship Bazel-built libvfs_rust.so in BlobFS."""
+    asm_bz = os.path.join(workdir, "bundles", "assembly", "BUILD.bazel")
+    if not os.path.isfile(asm_bz):
+        return False
+    try:
+        asm_txt = open(asm_bz, encoding="utf-8").read()
+    except OSError:
+        return False
+    return '"//src/sys/pkg/bin/pkg-resolver"' in asm_txt
+
+
 def _assembly_has_non_testonly_caller_for_pkg(pdir, gname):
     asm_bz = os.path.join(workdir, "bundles", "assembly", "BUILD.bazel")
     if not os.path.isfile(asm_bz):
@@ -7764,9 +7827,28 @@ for pkg_dir in sorted(candidate_dirs):
                 dylib_dep = find_uncollected_rust_dylib_dep(pdir, seeds)
                 if not dylib_dep:
                     continue
+                # Once SWD ships Bazel-built libvfs_rust.so in BlobFS (fxr/1922706) and
+                # aspects.bzl collects rust_dylib_library debug symbols, BlobFS packages
+                # (base_packages/cache_packages/flexible_packages) deduplicate against SWD
+                # and can cut over safely. Keep blocking bootfs packages linking dual-built
+                # rustc_dylib (Astro 16 MiB zircon_a partition limit, fxbug.dev/583936559).
+                if (
+                    _assembly_blobfs_has_bazel_libvfs()
+                    and not _assembly_uses_pkg_in_bootfs(pdir, fpkg["name"])
+                ):
+                    aspects_bzl = os.path.join(
+                        workdir, "build", "bazel", "debug_symbols", "aspects.bzl"
+                    )
+                    try:
+                        if "rust_dylib_library" in open(
+                            aspects_bzl, encoding="utf-8"
+                        ).read():
+                            continue
+                    except OSError:
+                        pass
                 # Reject non-test assembled fx_package targets whose binary transitively
-                # depends on a dual-built rustc_dylib (intra-Bazel runfiles dedup does not
-                # dedupe across the GN/Bazel BlobFS boundary).
+                # depends on a dual-built rustc_dylib (bootfs ZBI partition limit or
+                # pre-cutover BlobFS duplication).
                 found_dylib = True
                 pname = fpkg["name"]
                 if is_unstaged_preexisting_fx_pkg(pname, pdir, gn_info):
