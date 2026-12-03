@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "gesture_manager_tests",
+    srcs = [
+        "gesture_listener_registry_unittest.cc",
+        "gesture_manager_unittest.cc",
+        "gesture_manager_v2_test.cc",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.accessibility.tts:fuchsia.accessibility.tts_hlcpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/a11y/lib/gesture_manager",
+        "//src/ui/a11y/lib/gesture_manager/tests/mocks",
+        "//src/ui/a11y/lib/testing:input",
+        "//src/ui/a11y/lib/view/tests/mocks",
+        "@com_google_googletest//:gtest",
+    ],
+)
