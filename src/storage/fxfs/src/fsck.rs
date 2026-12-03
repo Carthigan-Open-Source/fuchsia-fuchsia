@@ -8,8 +8,8 @@ use crate::log::*;
 use crate::lsm_tree::Query;
 use crate::lsm_tree::skip_list_layer::SkipListLayer;
 use crate::lsm_tree::types::{
-    BoxedLayerIterator, CoalescingIterator, Item, Key, Layer, LayerIterator, LayerKey,
-    MaybeContainsKey, Value,
+    BoxedLayerIterator, CoalescingIterator, Key, Layer, LayerIterator, LayerKey, MaybeContainsKey,
+    Value,
 };
 use crate::object_handle::INVALID_OBJECT_ID;
 use crate::object_store::allocator::{AllocatorKey, AllocatorValue};
@@ -437,21 +437,21 @@ impl<'a> Fsck<'a> {
             FsckFatal::MalformedLayerFile(allocator_or_store_object_id, layer_file_object_id),
         )?;
 
-        let mut last_item: Option<Item<K, V>> = None;
+        let mut last_key: Option<K> = None;
         while let Some(item) = iter.get() {
-            if let Some(last) = last_item {
-                if !last.key.cmp_upper_bound(&item.key).is_le() {
+            if let Some(last) = last_key {
+                if !last.cmp_upper_bound(item.key).is_le() {
                     self.fatal(FsckFatal::MisOrderedLayerFile(
                         allocator_or_store_object_id,
                         layer_file_object_id,
                     ))?;
                 }
-                if last.key.overlaps(&item.key) {
+                if last.overlaps(item.key) {
                     self.fatal(FsckFatal::OverlappingKeysInLayerFile(
                         allocator_or_store_object_id,
                         layer_file_object_id,
                         item.into(),
-                        last.as_item_ref().into(),
+                        (&last).into(),
                     ))?;
                 }
             }
@@ -463,7 +463,7 @@ impl<'a> Fsck<'a> {
                     item.into(),
                 ))?;
             }
-            last_item = Some(item.cloned());
+            last_key = Some(item.key.clone());
             self.assert(
                 iter.advance().await,
                 FsckFatal::MalformedLayerFile(allocator_or_store_object_id, layer_file_object_id),

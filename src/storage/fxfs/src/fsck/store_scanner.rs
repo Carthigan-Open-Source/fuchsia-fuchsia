@@ -1661,47 +1661,49 @@ pub(super) async fn scan_store(
         store.root_directory_object_id(),
     );
 
-    // Scan the store for objects, attributes, and parent/child relationships.
-    let layer_set = store.tree().layer_set();
-    let mut merger = layer_set.merger();
-    let mut iter = merger.query(Query::FullScan).await?;
-    let mut last_item: Option<Item<ObjectKey, ObjectValue>> = None;
-
-    let mut last_object_id = INVALID_OBJECT_ID;
     let mut highest_object_id = INVALID_OBJECT_ID;
 
-    while let Some(item) = iter.get() {
-        if let Some(last_item) = last_item {
-            if last_item.key >= *item.key {
-                fsck.fatal(FsckFatal::MisOrderedObjectStore(store_id))?;
+    // Scan the store for objects, attributes, and parent/child relationships.
+    {
+        let layer_set = store.tree().layer_set();
+        let mut merger = layer_set.merger();
+        let mut iter = merger.query(Query::FullScan).await?;
+        let mut last_key: Option<ObjectKey> = None;
+        let mut last_object_id = INVALID_OBJECT_ID;
+
+        while let Some(item) = iter.get() {
+            if let Some(last_key) = last_key {
+                if last_key >= *item.key {
+                    fsck.fatal(FsckFatal::MisOrderedObjectStore(store_id))?;
+                }
             }
-        }
-        if item.key.object_id == INVALID_OBJECT_ID {
-            fsck.warning(FsckWarning::InvalidObjectIdInStore(
-                store_id,
-                item.key.into(),
-                item.value.into(),
-            ))?;
-        }
-        if let Some(current_file) = &scanned.current_object {
-            if item.key.object_id != current_file.object_id {
-                scanned.finish_file()?;
+            if item.key.object_id == INVALID_OBJECT_ID {
+                fsck.warning(FsckWarning::InvalidObjectIdInStore(
+                    store_id,
+                    item.key.into(),
+                    item.value.into(),
+                ))?;
             }
-        }
-        if item.key.object_id != last_object_id {
-            if item.key.object_id == next_object_id {
-                fsck.error(FsckError::NextObjectIdInUse(store_id, next_object_id))?;
+            if let Some(current_file) = &scanned.current_object {
+                if item.key.object_id != current_file.object_id {
+                    scanned.finish_file()?;
+                }
             }
-            if let Some(id) = store.to_unencrypted_object_id(item.key.object_id)
-                && id > highest_object_id
-            {
-                highest_object_id = id;
+            if item.key.object_id != last_object_id {
+                if item.key.object_id == next_object_id {
+                    fsck.error(FsckError::NextObjectIdInUse(store_id, next_object_id))?;
+                }
+                if let Some(id) = store.to_unencrypted_object_id(item.key.object_id)
+                    && id > highest_object_id
+                {
+                    highest_object_id = id;
+                }
+                last_object_id = item.key.object_id;
             }
-            last_object_id = item.key.object_id;
+            scanned.process(item.key, item.value)?;
+            last_key = Some(item.key.clone());
+            iter.advance().await?;
         }
-        scanned.process(item.key, item.value)?;
-        last_item = Some(item.cloned());
-        iter.advance().await?;
     }
     scanned.finish_file()?;
 
@@ -1720,31 +1722,33 @@ pub(super) async fn scan_store(
     // Add a reference for files in the graveyard (which acts as the file's parent until it is
     // purged, leaving only the Object record in the original store and no links to the file).
     // This must be done after scanning the object store.
-    let layer_set = store.tree().layer_set();
-    let mut merger = layer_set.merger();
-    let mut iter = fsck.assert(
-        Graveyard::iter(store.graveyard_directory_object_id(), &mut merger).await,
-        FsckFatal::MalformedGraveyard,
-    )?;
-    while let Some(info) = iter.get() {
-        match info.value() {
-            ObjectValue::Some => {
-                scanned.handle_graveyard_entry(info.object_id(), info.attribute_id(), true)?
-            }
-            ObjectValue::Trim => {
-                if let Some(attribute_id) = info.attribute_id() {
-                    fsck.error(FsckError::TrimValueForGraveyardAttributeEntry(
-                        store_id,
-                        info.object_id(),
-                        attribute_id,
-                    ))?
-                } else {
-                    scanned.handle_graveyard_entry(info.object_id(), None, false)?
+    {
+        let layer_set = store.tree().layer_set();
+        let mut merger = layer_set.merger();
+        let mut iter = fsck.assert(
+            Graveyard::iter(store.graveyard_directory_object_id(), &mut merger).await,
+            FsckFatal::MalformedGraveyard,
+        )?;
+        while let Some(info) = iter.get() {
+            match info.value() {
+                ObjectValue::Some => {
+                    scanned.handle_graveyard_entry(info.object_id(), info.attribute_id(), true)?
                 }
+                ObjectValue::Trim => {
+                    if let Some(attribute_id) = info.attribute_id() {
+                        fsck.error(FsckError::TrimValueForGraveyardAttributeEntry(
+                            store_id,
+                            info.object_id(),
+                            attribute_id,
+                        ))?
+                    } else {
+                        scanned.handle_graveyard_entry(info.object_id(), None, false)?
+                    }
+                }
+                _ => fsck.error(FsckError::BadGraveyardValue(store_id, info.object_id()))?,
             }
-            _ => fsck.error(FsckError::BadGraveyardValue(store_id, info.object_id()))?,
+            fsck.assert(iter.advance().await, FsckFatal::MalformedGraveyard)?;
         }
-        fsck.assert(iter.advance().await, FsckFatal::MalformedGraveyard)?;
     }
 
     scan_extents_and_directory_children(store, &mut scanned, result).await?;
