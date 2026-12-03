@@ -55,7 +55,7 @@ class StreamBuffer {
   // subsequent Peek() or Read() call.
   size_t Peek(char* buffer, size_t buffer_len) const;
 
-  // Writes the data to the OS sink.
+  // Writes the data to the OS sink. Empty buffers are ignored.
   void Write(std::vector<char> data);
 
  private:

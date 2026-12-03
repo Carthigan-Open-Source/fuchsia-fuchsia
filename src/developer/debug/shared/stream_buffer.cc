@@ -46,6 +46,8 @@ size_t StreamBuffer::Peek(char* buffer, size_t buffer_len) const {
 }
 
 void StreamBuffer::Write(std::vector<char> data) {
+  if (data.empty())
+    return;
   write_buffer_.push_back(std::move(data));
   if (can_write_)
     FlushWriteBuffer();

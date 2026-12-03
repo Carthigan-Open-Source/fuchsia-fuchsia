@@ -19,17 +19,20 @@ class Writer : public StreamBuffer::Writer {
 
   // StreamBuffer::Writer implementation.
   size_t ConsumeStreamBufferData(const char* data, size_t len) override {
+    consume_calls_++;
     size_t to_read = std::min(read_amount_, len);
     data_.insert(data_.end(), data, &data[to_read]);
     read_amount_ -= to_read;
     return to_read;
   }
 
-  const std::vector<char>& data() { return data_; }
+  const std::vector<char>& data() const { return data_; }
+  size_t consume_calls() const { return consume_calls_; }
 
  private:
   std::vector<char> data_;
   size_t read_amount_ = 0;
+  size_t consume_calls_ = 0;
 };
 
 }  // namespace
@@ -144,6 +147,34 @@ TEST(StreamBuffer, Write) {
   ASSERT_EQ(11u, sink.data().size());
   for (size_t i = 0; i < sink.data().size(); i++)
     EXPECT_EQ(i, static_cast<size_t>(sink.data()[i]));
+}
+
+TEST(StreamBuffer, WriteEmpty) {
+  Writer sink;
+  StreamBuffer buf;
+  buf.set_writer(&sink);
+
+  // Empty write while writable should be a no-op.
+  sink.set_read_amount(16);
+  buf.Write({});
+  EXPECT_EQ(0u, sink.consume_calls());
+  EXPECT_TRUE(sink.data().empty());
+
+  // Trigger a partial write so subsequent writes queue behind it.
+  sink.set_read_amount(1);
+  buf.Write({'a', 'b'});
+  EXPECT_EQ(1u, sink.consume_calls());
+  EXPECT_EQ((std::vector<char>{'a'}), sink.data());
+
+  // Empty write while queued should also be ignored before normal writes flush.
+  buf.Write({});
+  buf.Write({'c', 'd'});
+  EXPECT_EQ(1u, sink.consume_calls());
+
+  sink.set_read_amount(16);
+  buf.SetWritable();
+  EXPECT_EQ(3u, sink.consume_calls());
+  EXPECT_EQ((std::vector<char>{'a', 'b', 'c', 'd'}), sink.data());
 }
 
 }  // namespace debug
