@@ -64,12 +64,18 @@ impl<K: Hash + Eq, V> DetachableWeak<K, V> {
         let Some(parent) = self.parent.upgrade() else {
             return;
         };
-        let mut lock = parent.write();
-        if self.key_ref.swap(false, Ordering::Relaxed) {
-            // Dropping this reference only frees the key_ref and value if no other references are
-            // held.
-            let _ = lock.remove(&self.key);
-        }
+        let removed = {
+            let mut lock = parent.write();
+            if self.key_ref.swap(false, Ordering::Relaxed) {
+                // Dropping this reference only frees the key_ref and value if no other references
+                // are held.
+                lock.remove(&self.key)
+            } else {
+                None
+            }
+        };
+        // Drop the removed value outside the write lock in case its Drop impl accesses this map.
+        drop(removed);
     }
 
     /// Get a reference to the key for this entry.
@@ -418,5 +424,34 @@ mod test {
         assert!(!insert_dropped.load(Ordering::Relaxed));
         drop(returned);
         assert!(insert_dropped.load(Ordering::Relaxed));
+    }
+
+    struct DetachOnDrop {
+        other: Option<DetachableWeak<u32, DetachOnDrop>>,
+    }
+
+    impl Drop for DetachOnDrop {
+        fn drop(&mut self) {
+            if let Some(other) = self.other.take() {
+                other.detach();
+            }
+        }
+    }
+
+    #[test]
+    fn detach_drops_value_outside_lock() {
+        let mut map = DetachableMap::default();
+        assert!(map.insert(1, DetachOnDrop { other: None }).is_none());
+        let weak_1 = map.get(&1).expect("key 1 exists");
+
+        assert!(map.insert(0, DetachOnDrop { other: Some(weak_1) }).is_none());
+        let weak_0 = map.get(&0).expect("key 0 exists");
+
+        // Detaching key 0 drops its value, which calls `detach()` on key 1.
+        // This would deadlock if key 0's value were dropped while holding the write lock.
+        weak_0.detach();
+
+        assert!(!map.contains_key(&0));
+        assert!(!map.contains_key(&1));
     }
 }
