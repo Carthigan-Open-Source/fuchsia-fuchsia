@@ -10,10 +10,10 @@
 
 #include <memory>
 
-#include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/flatland/engine/engine.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
 #include "src/ui/scenic/lib/screen_capture/screen_capture.h"
+#include "src/ui/scenic/lib/screen_capture/screen_capture_buffer_collection_importer.h"
 #include "src/ui/scenic/lib/screenshot/flatland_screenshot.h"
 
 using GetRenderables = std::function<flatland::Renderables()>;
@@ -25,8 +25,8 @@ class ScreenshotManager {
   ScreenshotManager(sys::ComponentContext* app_context,
                     std::shared_ptr<allocation::Allocator> allocator_,
                     std::shared_ptr<flatland::Renderer> renderer, GetRenderables get_renderables,
-                    std::vector<std::shared_ptr<allocation::BufferCollectionImporter>>
-                        buffer_collection_importers,
+                    std::shared_ptr<screen_capture::ScreenCaptureBufferCollectionImporter>
+                        screen_capture_buffer_collection_importer,
                     fuchsia_math::SizeU display_size, int display_rotation);
   ~ScreenshotManager() = default;
 
@@ -39,7 +39,8 @@ class ScreenshotManager {
   std::shared_ptr<allocation::Allocator> allocator_;
   std::shared_ptr<flatland::Renderer> renderer_;
   GetRenderables get_renderables_;
-  std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> buffer_collection_importers_;
+  std::shared_ptr<screen_capture::ScreenCaptureBufferCollectionImporter>
+      screen_capture_buffer_collection_importer_;
 
   fuchsia_math::SizeU display_size_;
 

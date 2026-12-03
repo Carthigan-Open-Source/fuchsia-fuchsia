@@ -466,7 +466,7 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
 
     EXPECT_TRUE(RunPromise(image_importer_->ImportBufferCollection(
         collection_id, sysmem_allocator_, std::move(compositor_token),
-        BufferCollectionUsage::kClientImage, std::nullopt)));
+        BufferCollectionUsage::kClientImage)));
 
     fuchsia_sysmem2::BufferCollectionConstraints client_constraints;
     fuchsia_sysmem2::BufferUsage client_usage;

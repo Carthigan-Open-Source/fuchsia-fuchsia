@@ -853,7 +853,7 @@ fpromise::promise<> ImageImporterImpl::ImportBufferCollection(
     allocation::GlobalBufferCollectionId collection_id,
     fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
     fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
-    allocation::BufferCollectionUsage usage, std::optional<fuchsia_math::SizeU> /*size*/) {
+    allocation::BufferCollectionUsage usage) {
   FX_CHECK(utils::IsOnMainThread());
   FX_CHECK(usage == allocation::BufferCollectionUsage::kClientImage);
   TRACE_DURATION("gfx", "ImageImporterImpl::ImportBufferCollection", "collection_id",
@@ -2959,16 +2959,6 @@ void ImageImporterImpl::TearDown(ImportedCollection& collection) {
         display::ToDisplayFidlBufferCollectionId(collection.id()));
   }
   collection.state_.store(ImportedCollection::State::kReleased, std::memory_order_release);
-}
-
-fpromise::promise<> ImageImporterImpl::ImportBufferImage(
-    const allocation::ImageMetadata& /*metadata*/, allocation::BufferCollectionUsage /*usage*/) {
-  FX_CHECK(false) << "Client images must be imported through ImageImporter::ImportImage()";
-  return fpromise::make_error_promise();
-}
-
-void ImageImporterImpl::ReleaseBufferImage(allocation::GlobalImageId /*image_id*/) {
-  FX_CHECK(false) << "Client images must be released through ImageImporter::ReleaseImage()";
 }
 
 }  // namespace flatland

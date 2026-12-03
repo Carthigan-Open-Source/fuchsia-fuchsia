@@ -14,20 +14,23 @@ namespace screen_capture {
 ScreenCaptureManager::ScreenCaptureManager(
     std::shared_ptr<flatland::Engine> engine, std::shared_ptr<flatland::Renderer> renderer,
     std::shared_ptr<flatland::FlatlandManager> flatland_manager,
-    std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> buffer_collection_importers)
+    std::shared_ptr<ScreenCaptureBufferCollectionImporter>
+        screen_capture_buffer_collection_importer)
     : engine_(engine),
       renderer_(renderer),
       flatland_manager_(flatland_manager),
-      buffer_collection_importers_(std::move(buffer_collection_importers)) {
+      screen_capture_buffer_collection_importer_(
+          std::move(screen_capture_buffer_collection_importer)) {
   FX_DCHECK(engine_);
   FX_DCHECK(renderer_);
   FX_DCHECK(flatland_manager_);
+  FX_DCHECK(screen_capture_buffer_collection_importer_);
 }
 
 void ScreenCaptureManager::CreateClient(
     fidl::ServerEnd<fuchsia_ui_composition::ScreenCapture> request) {
   auto impl = std::make_unique<screen_capture::ScreenCapture>(
-      buffer_collection_importers_, renderer_, [this]() {
+      screen_capture_buffer_collection_importer_, renderer_, [this]() {
         FX_DCHECK(flatland_manager_);
         FX_DCHECK(engine_);
 

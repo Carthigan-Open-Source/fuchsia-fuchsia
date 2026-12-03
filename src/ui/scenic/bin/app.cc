@@ -604,12 +604,9 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
   {
     TRACE_DURATION("gfx", "App::InitializeServices[screen_capture_manager]");
 
-    std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> screen_capture_importers;
-    screen_capture_importers.push_back(screen_capture_buffer_collection_importer);
-
     // Capture `flatland_manager_` since the primary display may not have been initialized yet.
     screen_capture_manager_.emplace(flatland_engine_, flatland_renderer, flatland_manager_,
-                                    std::move(screen_capture_importers));
+                                    screen_capture_buffer_collection_importer);
 
     zx::result<> add_screen_capture_protocol_result = zx::make_result(
         app_context_->outgoing()->AddProtocol<fuchsia_ui_composition::ScreenCapture>(
@@ -655,9 +652,6 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
   {
     TRACE_DURATION("gfx", "App::InitializeServices[screenshot_manager]");
 
-    std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> screen_capture_importers;
-    screen_capture_importers.push_back(screen_capture_buffer_collection_importer);
-
     // Capture `flatland_manager_` since the primary display may not have been initialized yet.
     screenshot_manager_.emplace(
         app_context_.get(), allocator_, flatland_renderer,
@@ -674,7 +668,7 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
 
           return flatland_engine_->PrepareRenderablesForGpuComposition(*display);
         },
-        std::move(screen_capture_importers), display_info_delegate_->GetDisplayDimensions(),
+        screen_capture_buffer_collection_importer, display_info_delegate_->GetDisplayDimensions(),
         GetDisplayRotation(config_values_));
 
     FX_CHECK(app_context_->outgoing()->AddProtocol<fuchsia_ui_composition::Screenshot>(

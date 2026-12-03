@@ -566,8 +566,8 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
     auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator_);
 
     auto import_promise = image_importer->ImportBufferCollection(
-        collection_id, sysmem_allocator_, std::move(dup_token), BufferCollectionUsage::kClientImage,
-        std::nullopt);
+        collection_id, sysmem_allocator_, std::move(dup_token),
+        BufferCollectionUsage::kClientImage);
     EXPECT_TRUE(RunPromise(std::move(import_promise)));
 
     auto [buffer_usage, memory_constraints] = GetUsageAndMemoryConstraintsForCpuWriteOften();

@@ -5,21 +5,22 @@
 #include "src/ui/scenic/lib/screen_capture/screen_capture.h"
 
 #include <lib/fit/result.h>
+#include <lib/fpromise/bridge.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/ui/scenic/cpp/buffer_collection_import_export_tokens.h>
 
+#include <optional>
 #include <utility>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"
-#include "src/ui/scenic/lib/allocation/mock_buffer_collection_importer.h"
+#include "src/ui/scenic/lib/allocation/image_metadata.h"
 #include "src/ui/scenic/lib/flatland/renderer/mock_renderer.h"
-#include "src/ui/scenic/lib/utils/helpers.h"
+#include "src/ui/scenic/lib/screen_capture/screen_capture_buffer_collection_importer.h"
 #include "src/ui/scenic/tests/utils/promise.h"
 
-using allocation::BufferCollectionImporter;
 using flatland::SrcToDest;
 using fuchsia_ui_composition::FrameInfo;
 using fuchsia_ui_composition::GetNextFrameArgs;
@@ -30,24 +31,25 @@ using testing::_;
 
 namespace screen_capture::test {
 
+class MockScreenCaptureBufferCollectionImporter : public ScreenCaptureBufferCollectionImporter {
+ public:
+  MockScreenCaptureBufferCollectionImporter()
+      : ScreenCaptureBufferCollectionImporter({}, nullptr) {}
+
+  MOCK_METHOD(fpromise::promise<>, ImportBufferImage, (const allocation::ImageMetadata&),
+              (override));
+  MOCK_METHOD(void, ReleaseBufferImage, (allocation::GlobalImageId), (override));
+};
+
 class ScreenCaptureTest : public gtest::TestLoopFixture {
  public:
   ScreenCaptureTest() = default;
   void SetUp() override {
-    sysmem_allocator_ =
-        utils::CreateSysmemAllocatorClient(dispatcher(), "ScreenCaptureTest::Setup");
-
-    mock_buffer_collection_importer_ = new allocation::MockBufferCollectionImporter();
-    buffer_collection_importer_ =
-        std::shared_ptr<allocation::BufferCollectionImporter>(mock_buffer_collection_importer_);
-
     renderer_ = std::make_shared<flatland::MockRenderer>();
+    buffer_collection_importer_ = std::make_shared<MockScreenCaptureBufferCollectionImporter>();
+
     // Empty vector.
     renderables_ = {};
-
-    // Capture uninteresting cleanup calls from Allocator dtor.
-    EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferCollection(_, _))
-        .Times(::testing::AtLeast(0));
   }
 
   void TearDown() override { RunLoopUntilIdle(); }
@@ -70,22 +72,44 @@ class ScreenCaptureTest : public gtest::TestLoopFixture {
     return response;
   }
 
+  // Configures `sc` with one buffer whose import succeeds, and returns that image's ID. Tests call
+  // this first so a later `Configure()` starts from a configured session: `GetNextFrame()` on a
+  // never-configured session already returns `kBadOperation`, which would hide a `Configure()`
+  // that fails to reset the configured state.
+  allocation::GlobalImageId ConfigureOneBufferSuccessfully(screen_capture::ScreenCapture& sc) {
+    allocation::cpp::BufferCollectionImportExportTokens ref_pair =
+        allocation::cpp::BufferCollectionImportExportTokens::New();
+    ScreenCaptureConfig args;
+    args.import_token(std::move(ref_pair.import_token));
+    args.size(fuchsia_math::SizeU{1, 1});
+    args.buffer_count(1);
+
+    allocation::ImageMetadata metadata;
+    EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
+        .WillOnce(testing::DoAll(testing::SaveArg<0>(&metadata), ReturnPromise(fpromise::ok())))
+        .RetiresOnSaturation();
+
+    std::optional<fit::result<ScreenCaptureError>> configure_result;
+    sc.Configure(std::move(args),
+                 [&configure_result](auto result) { configure_result = std::move(result); });
+    RunLoopUntilIdle();
+    EXPECT_TRUE(configure_result.has_value() && configure_result->is_ok());
+    EXPECT_NE(metadata.identifier, allocation::kInvalidImageId);
+    return metadata.identifier;
+  }
+
   std::vector<flatland::ResolvedLayer> GetRenderables() { return renderables_; }
 
  protected:
-  allocation::MockBufferCollectionImporter* mock_buffer_collection_importer_;
-  std::shared_ptr<allocation::BufferCollectionImporter> buffer_collection_importer_;
+  std::shared_ptr<MockScreenCaptureBufferCollectionImporter> buffer_collection_importer_;
   std::shared_ptr<flatland::MockRenderer> renderer_;
 
  private:
-  fidl::WireClient<fuchsia_sysmem2::Allocator> sysmem_allocator_;
   std::vector<flatland::ResolvedLayer> renderables_;
 };
 
-TEST_F(ScreenCaptureTest, ConfigureSingleImporterSuccess) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, nullptr,
+TEST_F(ScreenCaptureTest, ConfigureSuccess) {
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, nullptr,
                                    [this]() { return this->GetRenderables(); });
 
   allocation::cpp::BufferCollectionImportExportTokens ref_pair =
@@ -95,7 +119,7 @@ TEST_F(ScreenCaptureTest, ConfigureSingleImporterSuccess) {
   args.size(fuchsia_math::SizeU{1, 1});
   args.buffer_count(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   bool configure = false;
@@ -115,13 +139,11 @@ TEST_F(ScreenCaptureTest, ConfigureSingleImporterSuccess) {
   EXPECT_FALSE(configure);
 
   // Ensure that the buffer image is released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
 }
 
-TEST_F(ScreenCaptureTest, ConfigureSingleImporterFailure) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, nullptr,
+TEST_F(ScreenCaptureTest, ConfigureImportFailure) {
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, nullptr,
                                    [this]() { return this->GetRenderables(); });
 
   allocation::cpp::BufferCollectionImportExportTokens ref_pair =
@@ -131,66 +153,25 @@ TEST_F(ScreenCaptureTest, ConfigureSingleImporterFailure) {
   args.size(fuchsia_math::SizeU{1, 1});
   args.buffer_count(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
       .WillRepeatedly(ReturnPromise(fpromise::error()));
 
-  ScreenCaptureError error;
-  sc.Configure(std::move(args), [&error](auto result) {
-    EXPECT_TRUE(result.is_error());
-    error = result.error_value();
-  });
+  std::optional<fit::result<ScreenCaptureError>> configure_result;
+  sc.Configure(std::move(args),
+               [&configure_result](auto result) { configure_result = std::move(result); });
   RunLoopUntilIdle();
-  EXPECT_EQ(error, ScreenCaptureError::kBadOperation);
+  ASSERT_TRUE(configure_result.has_value());
+  ASSERT_TRUE(configure_result->is_error());
+  EXPECT_EQ(configure_result->error_value(), ScreenCaptureError::kBadOperation);
 }
 
-TEST_F(ScreenCaptureTest, ConfigureMultipleImportersSuccess) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-
-  auto mock_buffer_collection_importer2 = new allocation::MockBufferCollectionImporter();
-  auto buffer_collection_importer2 =
-      std::shared_ptr<allocation::BufferCollectionImporter>(mock_buffer_collection_importer2);
-
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture_importers.push_back(buffer_collection_importer2);
-  screen_capture::ScreenCapture sc(screen_capture_importers, nullptr,
+TEST_F(ScreenCaptureTest, ConfigureMultipleBuffersPartialImportFailure) {
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
                                    [this]() { return this->GetRenderables(); });
 
-  allocation::cpp::BufferCollectionImportExportTokens ref_pair =
-      allocation::cpp::BufferCollectionImportExportTokens::New();
-  ScreenCaptureConfig args;
-  args.import_token(std::move(ref_pair.import_token));
-  args.size(fuchsia_math::SizeU{1, 1});
-  args.buffer_count(1);
-
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillRepeatedly(ReturnPromise(fpromise::ok()));
-  EXPECT_CALL(*mock_buffer_collection_importer2, ImportBufferImage(_, _))
-      .WillRepeatedly(ReturnPromise(fpromise::ok()));
-
-  bool configure = false;
-  sc.Configure(std::move(args), [&configure](auto result) {
-    EXPECT_FALSE(result.is_error());
-    configure = true;
-  });
-  RunLoopUntilIdle();
-  EXPECT_TRUE(configure);
-
-  // We expect that for each buffer importer the buffer image will be released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
-  EXPECT_CALL(*mock_buffer_collection_importer2, ReleaseBufferImage(_)).Times(1);
-}
-
-TEST_F(ScreenCaptureTest, ConfigureMultipleImportersImportFailure) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-
-  auto mock_buffer_collection_importer2 = new allocation::MockBufferCollectionImporter();
-  auto buffer_collection_importer2 =
-      std::shared_ptr<allocation::BufferCollectionImporter>(mock_buffer_collection_importer2);
-
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture_importers.push_back(buffer_collection_importer2);
-  screen_capture::ScreenCapture sc(screen_capture_importers, nullptr,
-                                   [this]() { return this->GetRenderables(); });
+  // Start from a configured session; reconfiguring releases its image.
+  const allocation::GlobalImageId initial_image_id = ConfigureOneBufferSuccessfully(sc);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(initial_image_id)).Times(1);
 
   allocation::cpp::BufferCollectionImportExportTokens ref_pair =
       allocation::cpp::BufferCollectionImportExportTokens::New();
@@ -199,34 +180,133 @@ TEST_F(ScreenCaptureTest, ConfigureMultipleImportersImportFailure) {
   args.size(fuchsia_math::SizeU{1, 1});
   args.buffer_count(3);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()))
-      .WillOnce(ReturnPromise(fpromise::ok()))
-      .WillOnce(ReturnPromise(fpromise::ok()));
-  EXPECT_CALL(*mock_buffer_collection_importer2, ImportBufferImage(_, _))
-      .WillOnce(ReturnPromise(fpromise::ok()))
-      .WillOnce(ReturnPromise(fpromise::ok()))
-      .WillOnce(ReturnPromise(fpromise::error()));
+  allocation::ImageMetadata metadata0;
+  allocation::ImageMetadata metadata1;
+  allocation::ImageMetadata metadata2;
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
+      .WillOnce(testing::DoAll(testing::SaveArg<0>(&metadata0), ReturnPromise(fpromise::ok())))
+      .WillOnce(testing::DoAll(testing::SaveArg<0>(&metadata1), ReturnPromise(fpromise::error())))
+      .WillOnce(testing::DoAll(testing::SaveArg<0>(&metadata2), ReturnPromise(fpromise::ok())));
 
-  // We expect that all buffer images up to the failure will be released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(3);
-  EXPECT_CALL(*mock_buffer_collection_importer2, ReleaseBufferImage(_)).Times(2);
+  std::optional<fit::result<ScreenCaptureError>> configure_result;
+  sc.Configure(std::move(args),
+               [&configure_result](auto result) { configure_result = std::move(result); });
 
-  ScreenCaptureError error;
-  sc.Configure(std::move(args), [&error](auto result) {
-    EXPECT_TRUE(result.is_error());
-    error = result.error_value();
-  });
+  // `Configure()` issues all three imports synchronously; set exact rollback expectations on the
+  // two succeeded IDs (`metadata0` and `metadata2`) before `ClearImages()` runs on the executor.
+  EXPECT_NE(metadata0.identifier, allocation::kInvalidImageId);
+  EXPECT_NE(metadata1.identifier, allocation::kInvalidImageId);
+  EXPECT_NE(metadata2.identifier, allocation::kInvalidImageId);
+  EXPECT_EQ(metadata0.vmo_index, 0u);
+  EXPECT_EQ(metadata1.vmo_index, 1u);
+  EXPECT_EQ(metadata2.vmo_index, 2u);
+  EXPECT_NE(metadata0.identifier, metadata1.identifier);
+  EXPECT_NE(metadata0.identifier, metadata2.identifier);
+  EXPECT_NE(metadata1.identifier, metadata2.identifier);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(metadata0.identifier)).Times(1);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(metadata1.identifier)).Times(0);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(metadata2.identifier)).Times(1);
+
   RunLoopUntilIdle();
-  EXPECT_EQ(error, ScreenCaptureError::kBadOperation);
+  ASSERT_TRUE(configure_result.has_value());
+  ASSERT_TRUE(configure_result->is_error());
+  EXPECT_EQ(configure_result->error_value(), ScreenCaptureError::kBadOperation);
 
-  // We expect that all buffer images up to the failure will be released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(testing::Exactly(0));
-  EXPECT_CALL(*mock_buffer_collection_importer2, ReleaseBufferImage(_)).Times(testing::Exactly(0));
+  // The rollback must leave the session unconfigured (`kBadOperation`). A session that still
+  // counted as configured, with no buffers left, would return `kBufferFull` instead.
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(0);
+  const auto& capture_result = CaptureScreen(sc);
+  ASSERT_TRUE(capture_result.is_error());
+  EXPECT_EQ(capture_result.error_value(), ScreenCaptureError::kBadOperation);
+
+  // `~ScreenCapture()`'s `ClearImages()` must not release the already rolled-back images a second
+  // time.
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(0);
+}
+
+TEST_F(ScreenCaptureTest, ConfigureAsyncSequencingAndPendingState) {
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
+                                   [this]() { return this->GetRenderables(); });
+
+  // Start from a configured session; reconfiguring releases its image.
+  const allocation::GlobalImageId initial_image_id = ConfigureOneBufferSuccessfully(sc);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(initial_image_id)).Times(1);
+
+  allocation::cpp::BufferCollectionImportExportTokens ref_pair =
+      allocation::cpp::BufferCollectionImportExportTokens::New();
+  ScreenCaptureConfig args;
+  args.import_token(std::move(ref_pair.import_token));
+  args.size(fuchsia_math::SizeU{1, 1});
+  args.buffer_count(3);
+
+  fpromise::bridge<> bridge0;
+  fpromise::bridge<> bridge1;
+  fpromise::bridge<> bridge2;
+  // Records when buffer 1's import promise is first polled, to check that `Configure()` does not
+  // poll a later buffer's import (and its readback fallback) while buffer 0's is still pending.
+  bool buffer1_polled = false;
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
+      .WillOnce(testing::Return(testing::ByMove(fpromise::promise<>(bridge0.consumer.promise()))))
+      .WillOnce(testing::Return(testing::ByMove(fpromise::promise<>(
+          fpromise::make_promise([&buffer1_polled, promise = bridge1.consumer.promise()]() mutable {
+            buffer1_polled = true;
+            return std::move(promise);
+          })))))
+      .WillOnce(testing::Return(testing::ByMove(fpromise::promise<>(bridge2.consumer.promise()))));
+
+  std::optional<fit::result<ScreenCaptureError>> configure_result;
+  sc.Configure(std::move(args),
+               [&configure_result](auto result) { configure_result = std::move(result); });
+  RunLoopUntilIdle();
+  ASSERT_FALSE(configure_result.has_value());
+  EXPECT_FALSE(buffer1_polled);
+
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(0);
+
+  // Complete buffer 2 first. Its continuation is sequenced after buffers 0 and 1, so no buffer is
+  // available yet and `GetNextFrame()` fails with `kBadOperation` while still configuring.
+  bridge2.completer.complete_ok();
+  RunLoopUntilIdle();
+  ASSERT_FALSE(configure_result.has_value());
+  EXPECT_FALSE(buffer1_polled);
+  {
+    const auto& pending_capture = CaptureScreen(sc);
+    ASSERT_TRUE(pending_capture.is_error());
+    EXPECT_EQ(pending_capture.error_value(), ScreenCaptureError::kBadOperation);
+  }
+
+  // Complete buffer 0 while buffer 1 is still pending. Buffer 1's import is polled only now.
+  // Buffer 0 is available, but `GetNextFrame()` must still fail without rendering, because the
+  // collection is only partially imported.
+  bridge0.completer.complete_ok();
+  RunLoopUntilIdle();
+  ASSERT_FALSE(configure_result.has_value());
+  EXPECT_TRUE(buffer1_polled);
+  {
+    const auto& pending_capture = CaptureScreen(sc);
+    ASSERT_TRUE(pending_capture.is_error());
+    EXPECT_EQ(pending_capture.error_value(), ScreenCaptureError::kBadOperation);
+  }
+
+  bridge1.completer.complete_ok();
+  RunLoopUntilIdle();
+  ASSERT_TRUE(configure_result.has_value());
+  ASSERT_TRUE(configure_result->is_ok());
+
+  // Buffers become available in buffer order, not completion order.
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(3);
+  for (uint32_t expected_buffer_id = 0; expected_buffer_id < 3; ++expected_buffer_id) {
+    const auto& capture = CaptureScreen(sc);
+    ASSERT_TRUE(capture.is_ok());
+    EXPECT_EQ(capture.value().buffer_id(), expected_buffer_id);
+  }
+
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(3);
 }
 
 TEST_F(ScreenCaptureTest, ConfigureWithMissingArguments) {
-  screen_capture::ScreenCapture sc({}, nullptr, [this]() { return this->GetRenderables(); });
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, nullptr,
+                                   [this]() { return this->GetRenderables(); });
   sc.Configure(ScreenCaptureConfig{}, [](auto result) {
     EXPECT_TRUE(result.is_error());
     EXPECT_EQ(result.error_value(), ScreenCaptureError::kMissingArgs);
@@ -235,9 +315,7 @@ TEST_F(ScreenCaptureTest, ConfigureWithMissingArguments) {
 }
 
 TEST_F(ScreenCaptureTest, ConfigureNoBuffers) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, nullptr,
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, nullptr,
                                    [this]() { return this->GetRenderables(); });
 
   allocation::cpp::BufferCollectionImportExportTokens ref_pair =
@@ -247,8 +325,7 @@ TEST_F(ScreenCaptureTest, ConfigureNoBuffers) {
   args.size(fuchsia_math::SizeU{1, 1});
   args.buffer_count(0);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
-      .WillRepeatedly(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_)).Times(0);
 
   sc.Configure(std::move(args), [](auto result) {
     EXPECT_TRUE(result.is_error());
@@ -258,9 +335,7 @@ TEST_F(ScreenCaptureTest, ConfigureNoBuffers) {
 }
 
 TEST_F(ScreenCaptureTest, ConfigureTwice) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, renderer_,
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
                                    [this]() { return this->GetRenderables(); });
 
   // Configure a buffer collection with two (2) VMOs to render into for GetNextFrame().
@@ -271,7 +346,7 @@ TEST_F(ScreenCaptureTest, ConfigureTwice) {
   args1.size(fuchsia_math::SizeU{1, 1});
   args1.buffer_count(2);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   bool alloc_result = false;
@@ -300,9 +375,9 @@ TEST_F(ScreenCaptureTest, ConfigureTwice) {
 
   // We expect that the two images created for the buffer collection will be released when we
   // configure our new buffer collection.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(2);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(2);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   alloc_result = false;
@@ -327,13 +402,11 @@ TEST_F(ScreenCaptureTest, ConfigureTwice) {
   EXPECT_EQ(response2_buffer2.error_value(), ScreenCaptureError::kBufferFull);
 
   // Ensure that the buffer image is released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
 }
 
 TEST_F(ScreenCaptureTest, GetNextFrameNoBuffers) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, nullptr,
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, nullptr,
                                    [this]() { return this->GetRenderables(); });
 
   // Request a frame without configuring the buffers.
@@ -343,9 +416,7 @@ TEST_F(ScreenCaptureTest, GetNextFrameNoBuffers) {
 }
 
 TEST_F(ScreenCaptureTest, GetNextFrameSuccess) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, renderer_,
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
                                    [this]() { return this->GetRenderables(); });
 
   allocation::cpp::BufferCollectionImportExportTokens ref_pair =
@@ -355,7 +426,7 @@ TEST_F(ScreenCaptureTest, GetNextFrameSuccess) {
   args.size(fuchsia_math::SizeU{1, 1});
   args.buffer_count(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   bool configure = false;
@@ -373,13 +444,11 @@ TEST_F(ScreenCaptureTest, GetNextFrameSuccess) {
   EXPECT_TRUE(result.is_ok());
 
   // Ensure that the buffer image is released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
 }
 
 TEST_F(ScreenCaptureTest, GetNextFrameBufferFullError) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, renderer_,
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
                                    [this]() { return this->GetRenderables(); });
 
   allocation::cpp::BufferCollectionImportExportTokens ref_pair =
@@ -389,7 +458,7 @@ TEST_F(ScreenCaptureTest, GetNextFrameBufferFullError) {
   args.size(fuchsia_math::SizeU{1, 1});
   args.buffer_count(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   bool configure = false;
@@ -413,13 +482,11 @@ TEST_F(ScreenCaptureTest, GetNextFrameBufferFullError) {
   EXPECT_EQ(result2.error_value(), ScreenCaptureError::kBufferFull);
 
   // Ensure that the buffer image is released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
 }
 
 TEST_F(ScreenCaptureTest, GetNextFrameMultipleBuffers) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, renderer_,
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
                                    [this]() { return this->GetRenderables(); });
 
   allocation::cpp::BufferCollectionImportExportTokens ref_pair =
@@ -429,7 +496,7 @@ TEST_F(ScreenCaptureTest, GetNextFrameMultipleBuffers) {
   args.size(fuchsia_math::SizeU{1, 1});
   args.buffer_count(2);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   bool configure = false;
@@ -456,13 +523,11 @@ TEST_F(ScreenCaptureTest, GetNextFrameMultipleBuffers) {
   EXPECT_NE(result1.value().buffer_id(), result2.value().buffer_id());
 
   // Ensure that the buffer images are released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(2);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(2);
 }
 
 TEST_F(ScreenCaptureTest, GetNextFrameMissingArgs) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, nullptr,
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, nullptr,
                                    [this]() { return this->GetRenderables(); });
 
   allocation::cpp::BufferCollectionImportExportTokens ref_pair =
@@ -472,7 +537,7 @@ TEST_F(ScreenCaptureTest, GetNextFrameMissingArgs) {
   args.size(fuchsia_math::SizeU{1, 1});
   args.buffer_count(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   bool configure = false;
@@ -496,13 +561,11 @@ TEST_F(ScreenCaptureTest, GetNextFrameMissingArgs) {
   EXPECT_TRUE(alloc_result);
 
   // Ensure that the buffer image is released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
 }
 
 TEST_F(ScreenCaptureTest, ReleaseAvailableFrame) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, renderer_,
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
                                    [this]() { return this->GetRenderables(); });
 
   allocation::cpp::BufferCollectionImportExportTokens ref_pair =
@@ -512,7 +575,7 @@ TEST_F(ScreenCaptureTest, ReleaseAvailableFrame) {
   args.size(fuchsia_math::SizeU{1, 1});
   args.buffer_count(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   bool alloc_result = false;
@@ -534,13 +597,11 @@ TEST_F(ScreenCaptureTest, ReleaseAvailableFrame) {
   EXPECT_TRUE(alloc_result);
 
   // Ensure that the buffer image is released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
 }
 
 TEST_F(ScreenCaptureTest, ReleaseOutOfRangeFrame) {
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, renderer_,
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
                                    [this]() { return this->GetRenderables(); });
 
   allocation::cpp::BufferCollectionImportExportTokens ref_pair =
@@ -550,7 +611,7 @@ TEST_F(ScreenCaptureTest, ReleaseOutOfRangeFrame) {
   args.size(fuchsia_math::SizeU{1, 1});
   args.buffer_count(1);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   bool alloc_result = false;
@@ -573,15 +634,13 @@ TEST_F(ScreenCaptureTest, ReleaseOutOfRangeFrame) {
   EXPECT_TRUE(alloc_result);
 
   // Ensure that the buffer image is released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(1);
 }
 
 TEST_F(ScreenCaptureTest, ReleaseFrameFromFullBuffer) {
   const uint32_t kNumBuffers = 3;
   const uint32_t kFreedBufferId = 1;
-  std::vector<std::shared_ptr<BufferCollectionImporter>> screen_capture_importers;
-  screen_capture_importers.push_back(buffer_collection_importer_);
-  screen_capture::ScreenCapture sc(screen_capture_importers, renderer_,
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
                                    [this]() { return this->GetRenderables(); });
 
   allocation::cpp::BufferCollectionImportExportTokens ref_pair =
@@ -591,7 +650,7 @@ TEST_F(ScreenCaptureTest, ReleaseFrameFromFullBuffer) {
   args.size(fuchsia_math::SizeU{1, 1});
   args.buffer_count(kNumBuffers);
 
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
 
   bool configure = false;
@@ -634,7 +693,7 @@ TEST_F(ScreenCaptureTest, ReleaseFrameFromFullBuffer) {
   EXPECT_EQ(kFreedBufferId, result_after_release.value().buffer_id());
 
   // Ensure that the buffer images are released.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(_)).Times(3);
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(3);
 }
 
 }  // namespace screen_capture::test

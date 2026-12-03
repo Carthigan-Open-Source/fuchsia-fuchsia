@@ -133,7 +133,7 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferCollectio
     allocation::GlobalBufferCollectionId collection_id,
     fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
     fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
-    allocation::BufferCollectionUsage usage, std::optional<fuchsia_math::SizeU> size) {
+    allocation::BufferCollectionUsage usage) {
   TRACE_DURATION("gfx", "ScreenCaptureBufferCollectionImporter::ImportBufferCollection");
   // Expect only RenderTarget usage.
   FX_DCHECK(usage == BufferCollectionUsage::kRenderTarget);
@@ -227,7 +227,7 @@ void ScreenCaptureBufferCollectionImporter::ReleaseBufferCollection(
 }
 
 fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferImage(
-    const allocation::ImageMetadata& metadata, BufferCollectionUsage usage) {
+    const allocation::ImageMetadata& metadata) {
   TRACE_DURATION("gfx", "ScreenCaptureBufferCollectionImporter::ImportBufferImage");
 
   // The metadata can't have an invalid |collection_id|.
@@ -270,7 +270,6 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferImage(
     return fpromise::make_error_promise();
   }
 
-  FX_DCHECK(BufferCollectionUsage::kRenderTarget == usage);
   return renderer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget)
       .and_then([this, metadata]() -> fpromise::promise<> {
         // Render target allocation succeeded. We can use the client buffer as render target and
