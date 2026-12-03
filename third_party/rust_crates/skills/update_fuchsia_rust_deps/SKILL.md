@@ -67,21 +67,21 @@ and
 
 3.  **Apply standard filtering rules:**
 
-    - **Skip recent releases (less than 14 days old):** `Cargo.toml` enforces
-      `min_publish_age = 14` unless overridden for security fixes.
-      * Critical security updates that might qualify can be identified by
-        searching for the crate at RUSTSEC (https://rustsec.org/).
-    - **Prioritize non-`empty/` and non-`forks/` crates first:** Keep the list
-      of outdated `empty/` crates handy, as updating a normal crate often
-      requires bumping a corresponding `empty/<crate>/Cargo.toml` stub (such as
-      `windows-*`, `cc`, `rustversion`, or `wasi`). For outdated `forks/`
-      crates, check `forks/<crate>*/README.fuchsia` to see whether the new
-      upstream release already includes the local patch and can be unforked.
-    - **Group coupled crates:** Update tightly coupled workspace families
-      together in a single CL (for example, `pest` + `pest_derive` +
-      `pest_generator` + `pest_meta`, `schemars` + `schemars_derive`, `askama` +
-      `askama_derive` + `askama_macros` + `askama_parser`, or `toml`
-      + `toml_parser` + `toml_writer` + `toml_datetime` + `serde_spanned`).
+    - **Skip recent releases (< 14 days old):** `Cargo.toml` enforces
+      `min_publish_age = 14` unless overridden for critical security fixes
+      (check RUSTSEC at https://rustsec.org/).
+    - **Batch high-churn data crates (`psl`):** `psl` auto-publishes nearly
+      daily on any Public Suffix List diff and is only a transitive dep
+      (`valico` -> `addr`) for JSON schema validation. Only update it when more
+      than 30 days behind (or for a bug/security fix) to avoid daily churn.
+    - **Prioritize non-`empty/` and non-`forks/` crates first:** Keep outdated
+      `empty/` crates handy, as normal updates often need an `empty/` stub bump
+      (e.g., `windows-*`, `cc`, `rustversion`, `wasi`). For `forks/`, check
+      `forks/<crate>*/README.fuchsia` to see if upstream now carries the local
+      patch and can be unforked.
+    - **Group coupled crates:** Update tightly coupled workspace families in one
+      CL (e.g., `pest*`, `schemars*`, `askama*`, or
+      `toml`/`toml_parser`/`toml_writer`/`toml_datetime`/`serde_spanned`).
 
 ### Separate into Independent Stacks
 
