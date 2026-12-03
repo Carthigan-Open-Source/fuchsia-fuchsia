@@ -491,8 +491,8 @@ struct ByteTracking {
     /// the value is *untrusted*.
     allocated_bytes: Saturating<u64>,
 
-    /// This value is the number of bytes allocated to uncommitted allocations.
-    /// (Bytes allocated, but not yet persisted to disk)
+    /// This value is the number of bytes allocated to uncommitted allocations (including live
+    /// [`Preallocation`] entries), i.e. bytes allocated but not yet persisted to disk.
     uncommitted_allocated_bytes: u64,
 
     /// This value is the number of bytes allocated to reservations.
@@ -806,11 +806,11 @@ impl<'a> Drop for TrimmableExtents<'a> {
 
 /// A single contiguous device range preallocated in memory via [`Allocator::preallocate`].
 ///
-/// The range is tracked in `temporary_allocations` and covered by a byte reservation for
+/// The range is tracked in `temporary_allocations` and counted as uncommitted allocated bytes for
 /// `owner_object_id`, without writing anything to the journal.  Callers carve block-aligned chunks
 /// off the front with [`Preallocation::take`], which records normal `AllocatorMutation::Allocate`
 /// mutations on `transaction`.  Dropping `Preallocation` releases any unused tail back to the
-/// in-memory strategy and returns its reservation.
+/// in-memory strategy and its uncommitted byte count.
 ///
 /// Callers must not deallocate any range taken from a `Preallocation` while the `Preallocation`
 /// (or any uncommitted transaction that took from it) is still alive.
@@ -847,7 +847,7 @@ impl Preallocation {
     /// the preallocation is empty.
     ///
     /// `transaction` must not carry an explicit allocator reservation (`ReservationOptions::Hold`
-    /// or `Borrowed`), since `Preallocation` already holds the byte reservation for
+    /// or `Borrowed`), since `Preallocation` already accounts for the space under
     /// `owner_object_id`.
     pub fn take(&mut self, transaction: &mut Transaction<'_>, len: u64) -> Option<Range<u64>> {
         assert!(self.allocator.block_size.is_aligned(len));
@@ -868,12 +868,6 @@ impl Preallocation {
                 .expect("Preallocation missing from allocator preallocations");
             debug_assert_eq!(inner.preallocations[idx].owner_object_id, self.owner_object_id);
             inner.preallocations[idx].in_flight_takes += 1;
-            inner.remove_reservation(Some(self.owner_object_id), take_len);
-            inner
-                .owner_bytes
-                .entry(self.owner_object_id)
-                .or_default()
-                .uncommitted_allocated_bytes += take_len;
         }
         let mutation = AllocatorMutation::Allocate {
             device_range: taken.clone().into(),
@@ -896,7 +890,14 @@ impl Drop for Preallocation {
         let mut inner = self.allocator.inner.lock();
         if unused_len > 0 {
             inner.strategy.free(unused).expect("drop preallocation");
-            inner.remove_reservation(Some(self.owner_object_id), unused_len);
+            let entry = inner
+                .owner_bytes
+                .get_mut(&self.owner_object_id)
+                .expect("owner missing from owner_bytes");
+            entry.uncommitted_allocated_bytes = entry
+                .uncommitted_allocated_bytes
+                .checked_sub(unused_len)
+                .expect("uncommitted_allocated_bytes underflow");
         }
         let full = self.range.clone();
         let idx = inner
@@ -1795,10 +1796,13 @@ impl Allocator {
                     dropped: false,
                 },
             );
+            inner.remove_reservation(Some(owner_object_id), preallocated_len);
+            inner.owner_bytes.entry(owner_object_id).or_default().uncommitted_allocated_bytes +=
+                preallocated_len;
         }
 
-        // Keep `preallocated_len` reserved for `owner_object_id` now that `Preallocation` creation
-        // cannot fail; `reservation`'s Drop returns any excess.
+        // `preallocated_len` has moved into `uncommitted_allocated_bytes` now that `Preallocation`
+        // creation cannot fail; `reservation`'s Drop returns any excess.
         reservation.forget_some(preallocated_len);
         std::mem::drop(reservation);
 
@@ -4560,6 +4564,74 @@ mod tests {
         }
         assert!(minor_compactions > 1);
         check(&allocator, &store_ranges, &[], bs).await;
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_allocate_syncs_when_preallocations_hide_free_space() {
+        const STORE_OBJECT_ID: u64 = 99;
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let allocator = fs.allocator();
+        let bs = fs.block_size().get();
+
+        // Deallocate half the disk (far larger than the journal's metadata reservation plus one
+        // transaction reservation) without flushing the device, so those blocks stay in
+        // `committed_deallocated` until a sync.
+        let dealloc_len = bs * 4096;
+        let mut dealloc_ranges = Vec::new();
+        let mut remaining = dealloc_len;
+        let mut txn =
+            fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        while remaining > 0 {
+            let range = allocator
+                .allocate(&mut txn, STORE_OBJECT_ID, remaining)
+                .await
+                .expect("allocate failed");
+            remaining -= range.end - range.start;
+            dealloc_ranges.push(range);
+        }
+        txn.commit().await.expect("commit failed");
+
+        let mut txn =
+            fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        for range in dealloc_ranges {
+            allocator
+                .deallocate(&mut txn, STORE_OBJECT_ID, range)
+                .await
+                .expect("deallocate failed");
+        }
+        txn.commit().await.expect("commit failed");
+
+        // Drain every immediately usable free block into live preallocations. Only the unflushed
+        // deallocations remain free once synced, and `device_size - used_bytes()` still covers a
+        // new transaction and allocation.
+        let mut preallocs = Vec::new();
+        loop {
+            let prealloc =
+                allocator.preallocate(STORE_OBJECT_ID, 256 * bs).await.expect("preallocate failed");
+            if prealloc.is_empty() {
+                break;
+            }
+            preallocs.push(prealloc);
+        }
+        assert!(!preallocs.is_empty());
+
+        // Also grab an explicit tail `new_transaction` to prove there is still plenty of logical
+        // space (`used_bytes() < device_size`); the failure before the fix is inside `allocate()`.
+        let mut txn = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction should have space from committed deallocations");
+        let range = allocator
+            .allocate(&mut txn, STORE_OBJECT_ID, bs)
+            .await
+            .expect("allocate must sync to reclaim deallocated blocks");
+        assert_eq!(range.end - range.start, bs);
+        drop(txn);
+        drop(preallocs);
 
         fs.close().await.expect("close failed");
     }
