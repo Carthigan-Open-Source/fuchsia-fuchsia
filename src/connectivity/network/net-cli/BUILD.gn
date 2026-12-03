@@ -2,10 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_package("net-cli") {
-  deps = [ ":bin" ]
+# Kept in GN because
+# //build/images/network-conformance/assemble_network_conformance_system.gni
+# still lists this package in `cache_packages`.
+bazel_fuchsia_package("net-cli") {
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {
@@ -283,8 +286,8 @@ rustc_test("lib_fdomain_test") {
 if (is_fuchsia) {
   rustc_binary("bin") {
     sources = [ "src/main.rs" ]
-    output_name = "net"
     configs += _COMMON_BUILD_FLAGS
+    output_name = "net"
     edition = "2024"
     proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
     deps = [

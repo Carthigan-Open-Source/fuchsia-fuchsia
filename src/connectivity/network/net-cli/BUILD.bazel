@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -173,8 +175,8 @@ wrap_host_rust_test(
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
-    binary_name = "net",
     build_flags = _COMMON_BUILD_FLAGS,
+    crate_name = "net",
     edition = "2024",
     proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     # Fuchsia-only because this binary uses Fuchsia component and FIDL libraries.
@@ -200,6 +202,22 @@ rustc_binary(
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "net_bin",
+    binary = ":bin",
+    binary_name = "net",
+)
+
+fx_package(
+    name = "net-cli",
+    package_repository_name = "fuchsia.com",
+    resources = [":net_bin"],
+    visibility = [
+        "//build/images/network-conformance:__pkg__",
+        "//bundles/assembly:__subpackages__",
     ],
 )
 
