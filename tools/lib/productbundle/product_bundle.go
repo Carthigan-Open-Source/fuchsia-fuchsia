@@ -54,7 +54,7 @@ type Repository struct {
 	Name                    string `json:"name"`
 	MetadataPath            string `json:"metadata_path"`
 	BlobsPath               string `json:"blobs_path"`
-	DeliveryBlobType        uint32 `json:"delivery_blob_type"`
+	DeliveryBlobType        uint32 `json:"delivery_blob_type,omitempty"`
 	RootPrivateKeyPath      string `json:"root_private_key_path,omitempty"`
 	TargetsPrivateKeyPath   string `json:"targets_private_key_path,omitempty"`
 	SnapshotPrivateKeyPath  string `json:"snapshot_private_key_path,omitempty"`

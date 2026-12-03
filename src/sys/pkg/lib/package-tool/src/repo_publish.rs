@@ -14,7 +14,9 @@ use fuchsia_repo::package_manifest_watcher::PackageManifestWatcher;
 use fuchsia_repo::repo_builder::RepoBuilder;
 use fuchsia_repo::repo_client::RepoClient;
 use fuchsia_repo::repo_keys::RepoKeys;
-use fuchsia_repo::repository::{Error as RepoError, PmRepository, RepoProvider as _};
+use fuchsia_repo::repository::{
+    DeliveryBlobType, Error as RepoError, PmRepository, RepoProvider as _,
+};
 use fuchsia_repo::util::copy_dir;
 use futures::{AsyncReadExt as _, StreamExt as _};
 use log::{error, info, warn};
@@ -218,23 +220,21 @@ struct DeliveryBlobConfig {
 
 async fn repo_publish_oneshot(cmd: &RepoPublishCommand) -> Result<()> {
     let mut deps = BTreeSet::new();
-    let raw_delivery_blob_type = if let Some(config_path) = &cmd.delivery_blob_config {
+    let delivery_blob_type = if let Some(config_path) = &cmd.delivery_blob_config {
         let file = File::open(config_path)
             .with_context(|| format!("opening delivery blob config {config_path}"))?;
         let config: DeliveryBlobConfig = serde_json::from_reader(BufReader::new(file))
             .with_context(|| format!("parsing delivery blob config {config_path}"))?;
+        let blob_type = DeliveryBlobType::try_from(config.blob_type)?;
         deps.insert(config_path.clone());
-        config.blob_type
+        blob_type
     } else {
         cmd.delivery_blob_type
     };
-    if raw_delivery_blob_type == 0 {
-        anyhow::bail!("delivery blob type 0 (Reserved) is not supported");
-    }
 
     let mut repo_builder = PmRepository::builder(cmd.repo_path.clone())
         .copy_mode(cmd.copy_mode)
-        .delivery_blob_type(raw_delivery_blob_type.try_into()?);
+        .delivery_blob_type(delivery_blob_type);
 
     if let Some(path) = &cmd.blob_repo_dir {
         repo_builder = repo_builder.blob_repo_path(path.clone());
@@ -381,7 +381,7 @@ async fn republish_with_refresh(pb: &Utf8PathBuf) -> Result<()> {
         clean: false,
         depfile: None,
         copy_mode: fuchsia_repo::repository::CopyMode::Copy,
-        delivery_blob_type: 1,
+        delivery_blob_type: Default::default(),
         delivery_blob_config: None,
         ignore_missing_packages: false,
         blob_manifest: None,
@@ -532,7 +532,7 @@ mod tests {
     use assert_matches::assert_matches;
     use chrono::Duration;
     use fuchsia_async as fasync;
-    use fuchsia_repo::repository::CopyMode;
+    use fuchsia_repo::repository::{CopyMode, DeliveryBlobType};
     use fuchsia_repo::test_utils;
     use futures::FutureExt;
     use pretty_assertions::assert_eq;
@@ -657,7 +657,7 @@ mod tests {
             clean: false,
             depfile: None,
             copy_mode: CopyMode::Copy,
-            delivery_blob_type: 1,
+            delivery_blob_type: Default::default(),
             delivery_blob_config: None,
             ignore_missing_packages: false,
             blob_manifest: None,
@@ -1407,7 +1407,7 @@ mod tests {
                     name: "fuchsia.com".into(),
                     metadata_path: src_repo_path.join("repository"),
                     blobs_path: src_repo_path.join("repository").join("blobs"),
-                    delivery_blob_type: 1,
+                    delivery_blob_type: DeliveryBlobType::default(),
                     root_private_key_path: None,
                     targets_private_key_path: None,
                     snapshot_private_key_path: None,
@@ -1419,7 +1419,7 @@ mod tests {
                     name: "fuchsia.com".into(),
                     metadata_path: second_repo_path.join("repository"),
                     blobs_path: second_repo_path.join("repository").join("blobs"),
-                    delivery_blob_type: 1,
+                    delivery_blob_type: DeliveryBlobType::default(),
                     root_private_key_path: None,
                     targets_private_key_path: None,
                     snapshot_private_key_path: None,
@@ -1500,7 +1500,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: pb_metadata_dir,
                 blobs_path: pb_blobs_dir.clone(),
-                delivery_blob_type: 1,
+                delivery_blob_type: DeliveryBlobType::Type1,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,
@@ -1592,7 +1592,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: pb_metadata_dir,
                 blobs_path: pb_blobs_dir.clone(),
-                delivery_blob_type: 1,
+                delivery_blob_type: DeliveryBlobType::Type1,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,
@@ -1665,7 +1665,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: pb_metadata_dir,
                 blobs_path: pb_blobs_dir.clone(),
-                delivery_blob_type: 1,
+                delivery_blob_type: DeliveryBlobType::Type1,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,
@@ -1727,7 +1727,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: pb_metadata_dir,
                 blobs_path: pb_blobs_dir.clone(),
-                delivery_blob_type: 1,
+                delivery_blob_type: DeliveryBlobType::Type1,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,
@@ -1782,7 +1782,7 @@ mod tests {
             }
             let loaded = PackageManifest::from_blobs_dir(
                 blobs_dir.as_std_path(),
-                Some(2.try_into().unwrap()),
+                Some(DeliveryBlobType::Type2),
                 package_manifest.hash(),
                 env.root.as_std_path(),
             )

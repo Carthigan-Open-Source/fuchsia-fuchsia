@@ -47,7 +47,8 @@ pub struct RepositoryInfo {
     name: String,
     target_json: Utf8PathBuf,
     blobs_dir: Utf8PathBuf,
-    delivery_blob_type: u32,
+    #[serde(with = "delivery_blob::serde_u32")]
+    delivery_blob_type: delivery_blob::DeliveryBlobType,
 }
 
 fn extract_repository_info(
@@ -76,8 +77,8 @@ mod tests {
     use super::*;
 
     use assembly_partitions_config::PartitionsConfig;
-
     use camino::Utf8Path;
+    use delivery_blob::DeliveryBlobType;
     use product_bundle::{ProductBundleV2, Repository};
 
     #[test]
@@ -104,7 +105,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: fuchsia_metadata_dir.clone(),
                 blobs_path: blobs_dir.clone(),
-                delivery_blob_type: 1,
+                delivery_blob_type: DeliveryBlobType::Type1,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,
@@ -123,9 +124,14 @@ mod tests {
             name: String::from("fuchsia.com"),
             target_json: Utf8PathBuf::from("repository/targets.json"),
             blobs_dir: Utf8PathBuf::from("blobs"),
-            delivery_blob_type: 1,
+            delivery_blob_type: DeliveryBlobType::Type1,
         }];
         assert_eq!(expected_info, info);
+
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json[0]["delivery_blob_type"], serde_json::json!(1));
+        let roundtrip: Vec<RepositoryInfo> = serde_json::from_value(json).unwrap();
+        assert_eq!(expected_info, roundtrip);
     }
 
     #[test]
@@ -146,7 +152,7 @@ mod tests {
                     name: "fuchsia.com".into(),
                     metadata_path: Utf8PathBuf::from(meta),
                     blobs_path: Utf8PathBuf::from(blobs),
-                    delivery_blob_type: 1,
+                    delivery_blob_type: DeliveryBlobType::Type1,
                     root_private_key_path: None,
                     targets_private_key_path: None,
                     snapshot_private_key_path: None,
@@ -163,7 +169,7 @@ mod tests {
             name: "fuchsia.com".into(),
             target_json: Utf8PathBuf::from("repository/targets.json"),
             blobs_dir: Utf8PathBuf::from("blobs"),
-            delivery_blob_type: 1,
+            delivery_blob_type: DeliveryBlobType::Type1,
         }];
         let gcs_pb = make_pb("gs://my-bucket/pb/repository", "gs://my-bucket/pb/blobs");
         for pb_arg in ["gs://my-bucket/pb", "gs://my-bucket/pb/product_bundle.json"] {

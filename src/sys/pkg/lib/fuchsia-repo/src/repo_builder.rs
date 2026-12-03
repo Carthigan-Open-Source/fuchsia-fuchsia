@@ -934,7 +934,6 @@ mod tests {
             .unwrap();
 
         // Make sure we wrote all the blobs from package1.
-        let blob_type_num = u32::from(delivery_blob_type);
         assert_eq!(
             read_dir(&blob_repo_path),
             [
@@ -944,7 +943,7 @@ mod tests {
             ]
             .into_iter()
             .map(|(hash, content)| (
-                format!("{blob_type_num}/{hash}"),
+                format!("{}/{hash}", delivery_blob_type.as_blob_dir_name()),
                 delivery_blob::generate(delivery_blob_type, &content)
             ),)
             .collect()
@@ -995,7 +994,7 @@ mod tests {
             ]
             .into_iter()
             .map(|(hash, content)| (
-                format!("{blob_type_num}/{hash}"),
+                format!("{}/{hash}", delivery_blob_type.as_blob_dir_name()),
                 delivery_blob::generate(delivery_blob_type, &content)
             ))
             .collect()
@@ -1173,7 +1172,10 @@ mod tests {
                 test_utils::SUPERPKG_LIB_HASH,
             ]
             .into_iter()
-            .map(|hash| format!("1/{hash}"))
+            .map(|hash| format!(
+                "{}/{hash}",
+                delivery_blob::DeliveryBlobType::default().as_blob_dir_name()
+            ))
             .collect()
         );
 
@@ -1193,8 +1195,8 @@ mod tests {
             ]
             .into_iter()
             .map(|(hash, content)| (
-                format!("1/{hash}"),
-                delivery_blob::generate(delivery_blob::DeliveryBlobType::Type1, &content)
+                format!("{}/{hash}", delivery_blob::DeliveryBlobType::default().as_blob_dir_name()),
+                delivery_blob::generate(delivery_blob::DeliveryBlobType::default(), &content)
             ))
             .collect()
         );
@@ -1874,7 +1876,7 @@ mod tests {
 
         // Corrupt the contents of the blob, and change it's size.
         let shared_blob_path =
-            blob_repo_path.join(format!("{}/{hash}", u32::from(delivery_blob_type)));
+            blob_repo_path.join(format!("{}/{hash}", delivery_blob_type.as_blob_dir_name()));
         let mut perms = fs::metadata(&shared_blob_path).unwrap().permissions();
         perms.set_mode(perms.mode() | 0o664);
         fs::set_permissions(&shared_blob_path, perms).unwrap();
@@ -1949,7 +1951,7 @@ mod tests {
 
         // Corrupt the contents of the blob, but keep it's length the same.
         let shared_blob_path =
-            blob_repo_path.join(format!("{}/{hash}", u32::from(delivery_blob_type)));
+            blob_repo_path.join(format!("{}/{hash}", delivery_blob_type.as_blob_dir_name()));
         let mut perms = fs::metadata(&shared_blob_path).unwrap().permissions();
         perms.set_mode(perms.mode() | 0o664);
         fs::set_permissions(&shared_blob_path, perms).unwrap();

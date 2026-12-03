@@ -23,3 +23,4 @@ pub use v2::{ProductBundleV2, Repository, Type};
 
 // Re-export for convenience with the ProductBundleBuilder.
 pub use assembly_partitions_config::Slot;
+pub use delivery_blob::DeliveryBlobType;

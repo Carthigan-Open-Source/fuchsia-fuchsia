@@ -4,6 +4,7 @@
 
 use argh::{ArgsInfo, FromArgs};
 use camino::Utf8PathBuf;
+use product_bundle::DeliveryBlobType;
 
 /// Extract all blobs from a product bundle to a target directory.
 #[derive(ArgsInfo, FromArgs, Debug, PartialEq)]
@@ -24,5 +25,5 @@ pub struct ExtractBlobsCommand {
     /// specify the delivery blob type to compress extracted blobs to.
     /// If not specified, raw uncompressed blobs are returned.
     #[argh(option, short = 'd')]
-    pub delivery_blob_type: Option<u32>,
+    pub delivery_blob_type: Option<DeliveryBlobType>,
 }

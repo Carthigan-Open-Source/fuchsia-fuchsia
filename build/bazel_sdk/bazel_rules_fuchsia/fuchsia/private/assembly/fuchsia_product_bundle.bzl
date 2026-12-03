@@ -37,8 +37,12 @@ load(
 )
 
 DELIVERY_BLOB_TYPE = struct(
+    # Deprecated and unsupported by fuchsia_product_bundle.
     UNCOMPRESSED = "0",
+    # Deprecated alias for TYPE_1.
     COMPRESSED = "1",
+    TYPE_1 = "1",
+    TYPE_2 = "2",
 )
 
 # Toolchain instrumentation features (sanitizers, coverage, profiling) inflate
@@ -846,8 +850,11 @@ _build_fuchsia_product_bundle = rule(
             default = False,
         ),
         "delivery_blob_type": attr.string(
-            doc = "Delivery blob type of the product bundle.",
-            values = [DELIVERY_BLOB_TYPE.UNCOMPRESSED, DELIVERY_BLOB_TYPE.COMPRESSED],
+            doc = "Delivery blob type of the product bundle (DELIVERY_BLOB_TYPE.TYPE_1 or DELIVERY_BLOB_TYPE.TYPE_2).",
+            values = [
+                DELIVERY_BLOB_TYPE.TYPE_1,
+                DELIVERY_BLOB_TYPE.TYPE_2,
+            ],
         ),
         "main": attr.label(
             doc = "fuchsia_product target to put in slot A.",

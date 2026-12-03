@@ -23,6 +23,7 @@ rustc_library(
         "//src/developer/ffx/lib/writer:lib",
         "//src/lib/assembly/product_bundle",
         "//src/lib/utf8_path",
+        "//src/storage/lib/delivery_blob",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:camino",
@@ -41,6 +42,7 @@ host_rustc_test(
     ],
     deps = [
         "//src/lib/assembly/partitions_config",
+        "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:tempfile",
     ],
 )

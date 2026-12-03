@@ -63,10 +63,7 @@ impl CompressTool {
                 self.cmd.delivery_type,
             )
             .with_context(|| {
-                format!(
-                    "failed to compress {src} to delivery blob type {}",
-                    self.cmd.delivery_type as u32
-                )
+                format!("failed to compress {src} to delivery blob type {}", self.cmd.delivery_type)
             })
         });
 
@@ -345,7 +342,7 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "failed to compress {NAME} to delivery blob type 1\n\nCaused by:\n    0: read file\n    1: No such file or directory (os error 2)\n"
+                "failed to compress {NAME} to delivery blob type Type1\n\nCaused by:\n    0: read file\n    1: No such file or directory (os error 2)\n"
             )
         );
         assert_eq!(out, "");
@@ -370,7 +367,7 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                "{{\"user_error\":\"failed to compress {NAME} to delivery blob type 1\\n\\nCaused by:\\n    0: read file\\n    1: No such file or directory (os error 2)\"}}\n"
+                "{{\"user_error\":\"failed to compress {NAME} to delivery blob type Type1\\n\\nCaused by:\\n    0: read file\\n    1: No such file or directory (os error 2)\"}}\n"
             )
         );
         assert_eq!(err, "");

@@ -107,7 +107,7 @@ async fn refresh_repository_metadata(path: &Utf8PathBuf) -> std::result::Result<
         clean: false,
         depfile: None,
         copy_mode: fuchsia_repo::repository::CopyMode::Copy,
-        delivery_blob_type: 1,
+        delivery_blob_type: Default::default(),
         delivery_blob_config: None,
         watch: false,
         ignore_missing_packages: false,
@@ -673,7 +673,7 @@ pub async fn serve_impl(
             // TODO(https://fxbug.dev/575837246): Wire --auto-publish up to
             // delivery_blob_config.json so incremental serving publishes the
             // assembly-configured delivery blob type.
-            delivery_blob_type: 1,
+            delivery_blob_type: Default::default(),
             delivery_blob_config: None,
             watch: true,
             ignore_missing_packages: true,
@@ -2055,7 +2055,7 @@ mod test {
                 name: repo_name.into(),
                 metadata_path,
                 blobs_path: blobs_dir.clone(),
-                delivery_blob_type: 1,
+                delivery_blob_type: product_bundle::DeliveryBlobType::Type1,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,

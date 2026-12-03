@@ -5,6 +5,7 @@
 use crate::artifact::ArtifactReader;
 use crate::io::ReadSeek;
 use anyhow::{Context, Result, anyhow};
+use delivery_blob::DeliveryBlobType;
 use fuchsia_async::TimeoutExt;
 use fuchsia_merkle::Hash;
 use http_body_util::BodyExt;
@@ -119,12 +120,21 @@ impl HttpFetcher for RealHttpFetcher {
     }
 }
 
-const DEFAULT_DELIVERY_BLOB_TYPES: &[u32] = &[1];
-
 pub struct HttpArtifactReader<F: HttpFetcher> {
     fetcher: F,
     base_url: Url,
-    delivery_blob_type: Option<u32>,
+    /// Optional delivery blob type explicitly requested by the caller (e.g., via the
+    /// `ffx scrutiny verify ota --delivery-blob-type` CLI flag). When `Some`, blobs are
+    /// fetched exclusively from `<base_url>/<type>/<hash>` with no fallback probing, and
+    /// each fetched blob's embedded delivery header must match this type. When `None`,
+    /// candidate types are probed in `DeliveryBlobType::probe_order` starting from
+    /// `detected_delivery_blob_type` (or `DeliveryBlobType::default()`).
+    delivery_blob_type: Option<DeliveryBlobType>,
+    /// Most recently detected delivery blob type when `delivery_blob_type` is `None`.
+    /// Populated after a blob is successfully fetched from `<base_url>/<type>/<hash>`,
+    /// validated against its embedded delivery header, and decompressed, so subsequent
+    /// fetches probe that type first before falling back to other types.
+    detected_delivery_blob_type: Option<DeliveryBlobType>,
     cache_dir: tempfile::TempDir,
 }
 
@@ -132,7 +142,7 @@ impl<F: HttpFetcher> HttpArtifactReader<F> {
     pub fn new(
         fetcher: F,
         blob_server_url: String,
-        delivery_blob_type: Option<u32>,
+        delivery_blob_type: Option<DeliveryBlobType>,
     ) -> Result<Self> {
         if !blob_server_url.ends_with('/') {
             return Err(anyhow!("Base URL for blob repository must end with trailing slash"));
@@ -143,11 +153,17 @@ impl<F: HttpFetcher> HttpArtifactReader<F> {
         let cache_dir =
             tempfile::tempdir().context("Failed to create temporary cache directory")?;
 
-        Ok(Self { fetcher, base_url, delivery_blob_type, cache_dir })
+        Ok(Self {
+            fetcher,
+            base_url,
+            delivery_blob_type,
+            detected_delivery_blob_type: None,
+            cache_dir,
+        })
     }
 
-    fn construct_blob_url(&self, path: &str, blob_type: u32) -> Result<Url> {
-        let path_segment = format!("{}/{}", blob_type, path);
+    fn construct_blob_url(&self, path: &str, blob_type: DeliveryBlobType) -> Result<Url> {
+        let path_segment = format!("{}/{path}", blob_type.as_blob_dir_name());
         self.base_url
             .join(&path_segment)
             .map_err(|e| anyhow!("Failed to construct URL for {}: {:?}", path, e))
@@ -173,9 +189,11 @@ impl<F: HttpFetcher> ArtifactReader for HttpArtifactReader<F> {
         // determining which delivery blob formats to use. The current format
         // selection logic is brittle when servers host multiple formats, as Scrutiny might
         // falsely verify a blob type that the target device does not actually support.
-        let types_to_try: &[u32] = match &self.delivery_blob_type {
+        let types_to_try: &[DeliveryBlobType] = match &self.delivery_blob_type {
             Some(t) => std::slice::from_ref(t),
-            None => DEFAULT_DELIVERY_BLOB_TYPES,
+            None => {
+                DeliveryBlobType::probe_order(self.detected_delivery_blob_type.unwrap_or_default())
+            }
         };
 
         let mut last_error = None;
@@ -189,21 +207,29 @@ impl<F: HttpFetcher> ArtifactReader for HttpArtifactReader<F> {
                     // Verify that the delivery blob type specified in the parsed delivery
                     // blob header matches the `blob_type` requested in the URL.
                     if let Ok(header_type) = delivery_blob::delivery_blob_type(&b) {
-                        let header_type_u32 = u32::from(header_type);
-                        if header_type_u32 != blob_type {
+                        if header_type != blob_type {
                             return Err(anyhow!(
-                                "Delivery blob type mismatch for blob {}: requested type {}, header specified type {}",
+                                "Delivery blob type mismatch for blob {}: requested {}, header specified {}",
                                 hash_str,
                                 blob_type,
-                                header_type_u32
+                                header_type
                             ));
                         }
                     }
 
                     let mut file = std::fs::File::create(&cache_path)?;
                     delivery_blob::decompress_to(&b, &mut file).with_context(|| {
-                        format!("Failed to decompress Type {} blob {}", blob_type, hash_str)
+                        format!("Failed to decompress {} blob {}", blob_type, hash_str)
                     })?;
+
+                    // In auto-detect mode (`delivery_blob_type` is `None`, i.e. the caller did
+                    // not pin a specific type), cache the verified `blob_type` that succeeded
+                    // into `detected_delivery_blob_type` so subsequent opens probe it first
+                    // instead of incurring 404 round-trips. Keep `delivery_blob_type` as `None`
+                    // so later fetches can still fall back if a server hosts multiple types.
+                    if self.delivery_blob_type.is_none() {
+                        self.detected_delivery_blob_type = Some(blob_type);
+                    }
 
                     let file = std::fs::File::open(&cache_path)?;
                     return Ok(Box::new(file));
@@ -244,8 +270,8 @@ pub mod tests {
 
     const TEST_URL: &str = "http://localhost:8083/blobs/";
 
-    fn test_blob_url(blob_type: u32, hash: &Hash) -> String {
-        format!("{}{}/{}", TEST_URL, blob_type, hash)
+    fn test_blob_url(blob_type: DeliveryBlobType, hash: &Hash) -> String {
+        format!("{TEST_URL}{}/{hash}", blob_type.as_blob_dir_name())
     }
 
     /// A mock fetcher that uses a HashMap instead of the network.
@@ -291,9 +317,9 @@ pub mod tests {
         let bytes = vec![1, 2, 3, 4];
         let expected_hash = fuchsia_merkle::root_from_slice(&bytes);
 
-        let type_1_blob = delivery_blob::generate(delivery_blob::DeliveryBlobType::Type1, &bytes);
+        let type_1_blob = delivery_blob::generate(DeliveryBlobType::Type1, &bytes);
 
-        responses.insert(test_blob_url(1, &expected_hash), Ok(type_1_blob));
+        responses.insert(test_blob_url(DeliveryBlobType::Type1, &expected_hash), Ok(type_1_blob));
 
         let fetcher = MockHttpFetcher::new(responses);
         let mut reader = HttpArtifactReader::new(fetcher, TEST_URL.to_string(), None).unwrap();
@@ -309,13 +335,15 @@ pub mod tests {
         let bytes = vec![1, 2, 3, 4];
         let expected_hash = fuchsia_merkle::root_from_slice(&bytes);
 
-        let type_1_blob = delivery_blob::generate(delivery_blob::DeliveryBlobType::Type1, &bytes);
+        let type_1_blob = delivery_blob::generate(DeliveryBlobType::Type1, &bytes);
 
         // Serve type 1 blob under type 2 URL path.
-        responses.insert(test_blob_url(2, &expected_hash), Ok(type_1_blob));
+        responses.insert(test_blob_url(DeliveryBlobType::Type2, &expected_hash), Ok(type_1_blob));
 
         let fetcher = MockHttpFetcher::new(responses);
-        let mut reader = HttpArtifactReader::new(fetcher, TEST_URL.to_string(), Some(2)).unwrap();
+        let mut reader =
+            HttpArtifactReader::new(fetcher, TEST_URL.to_string(), Some(DeliveryBlobType::Type2))
+                .unwrap();
         let result = reader.read_bytes(Path::new(&expected_hash.to_string()));
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
@@ -333,7 +361,9 @@ pub mod tests {
                 .unwrap();
 
         let fetcher = MockHttpFetcher::new(HashMap::new());
-        let mut reader = HttpArtifactReader::new(fetcher, TEST_URL.to_string(), Some(1)).unwrap();
+        let mut reader =
+            HttpArtifactReader::new(fetcher, TEST_URL.to_string(), Some(DeliveryBlobType::Type1))
+                .unwrap();
         let result = reader.read_bytes(Path::new(&expected_hash.to_string()));
 
         assert!(result.is_err());
@@ -353,13 +383,13 @@ pub mod tests {
 
         let fetcher = MockHttpFetcher::new(HashMap::new());
         let reader = HttpArtifactReader::new(fetcher, TEST_URL.to_string(), None).unwrap();
-        let url = reader.construct_blob_url("abc", 1).unwrap();
+        let url = reader.construct_blob_url("abc", DeliveryBlobType::Type1).unwrap();
         assert_eq!(url.as_str(), "http://localhost:8083/blobs/1/abc");
 
         let fetcher2 = MockHttpFetcher::new(HashMap::new());
         let reader2 = HttpArtifactReader::new(fetcher2, TEST_URL.to_string(), None).unwrap();
-        let url = reader2.construct_blob_url("abc", 99).unwrap();
-        assert_eq!(url.as_str(), "http://localhost:8083/blobs/99/abc");
+        let url = reader2.construct_blob_url("abc", DeliveryBlobType::Type2).unwrap();
+        assert_eq!(url.as_str(), "http://localhost:8083/blobs/2/abc");
     }
 
     #[test]
@@ -388,7 +418,8 @@ pub mod tests {
             Hash::from_str("0000000000000000000000000000000000000000000000000000000000000000")
                 .unwrap();
 
-        responses.insert(test_blob_url(1, &expected_hash), Ok(vec![0, 1, 2, 3]));
+        responses
+            .insert(test_blob_url(DeliveryBlobType::Type1, &expected_hash), Ok(vec![0, 1, 2, 3]));
 
         let fetcher = MockHttpFetcher::new(responses);
         let mut reader = HttpArtifactReader::new(fetcher, TEST_URL.to_string(), None).unwrap();
@@ -415,7 +446,7 @@ pub mod tests {
             Hash::from_str("0000000000000000000000000000000000000000000000000000000000000000")
                 .unwrap();
 
-        responses.insert(test_blob_url(1, &expected_hash), Ok(vec![]));
+        responses.insert(test_blob_url(DeliveryBlobType::Type1, &expected_hash), Ok(vec![]));
 
         let fetcher = MockHttpFetcher::new(responses);
         let mut reader = HttpArtifactReader::new(fetcher, TEST_URL.to_string(), None).unwrap();
@@ -432,7 +463,10 @@ pub mod tests {
             Hash::from_str("0000000000000000000000000000000000000000000000000000000000000000")
                 .unwrap();
 
-        responses.insert(test_blob_url(1, &expected_hash), Err(FetchError::HttpError(500)));
+        responses.insert(
+            test_blob_url(DeliveryBlobType::Type1, &expected_hash),
+            Err(FetchError::HttpError(500)),
+        );
 
         let fetcher = MockHttpFetcher::new(responses);
         let mut reader = HttpArtifactReader::new(fetcher, TEST_URL.to_string(), None).unwrap();
@@ -442,5 +476,53 @@ pub mod tests {
         let err = result.unwrap_err();
         let fetch_err = err.downcast_ref::<FetchError>().unwrap();
         assert!(matches!(fetch_err, FetchError::HttpError(500)));
+    }
+
+    #[test]
+    fn test_artifact_reader_remembers_detected_blob_type() {
+        struct RecordingFetcher {
+            responses: HashMap<String, Result<Vec<u8>, FetchError>>,
+            requested_urls: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl HttpFetcher for RecordingFetcher {
+            fn fetch(&self, url: &str) -> Result<Vec<u8>, FetchError> {
+                self.requested_urls.lock().unwrap().push(url.to_string());
+                match self.responses.get(url) {
+                    Some(Ok(bytes)) => Ok(bytes.clone()),
+                    Some(Err(status)) => Err(status.clone()),
+                    None => Err(FetchError::NotFound),
+                }
+            }
+        }
+
+        for delivery_blob_type in [DeliveryBlobType::Type1, DeliveryBlobType::Type2] {
+            let bytes1 = vec![1, 2, 3, 4];
+            let hash1 = fuchsia_merkle::root_from_slice(&bytes1);
+            let bytes2 = vec![5, 6, 7, 8];
+            let hash2 = fuchsia_merkle::root_from_slice(&bytes2);
+            let url2 = test_blob_url(delivery_blob_type, &hash2);
+
+            let mut responses = HashMap::new();
+            responses.insert(
+                test_blob_url(delivery_blob_type, &hash1),
+                Ok(delivery_blob::generate(delivery_blob_type, &bytes1)),
+            );
+            responses
+                .insert(url2.clone(), Ok(delivery_blob::generate(delivery_blob_type, &bytes2)));
+
+            let fetcher =
+                RecordingFetcher { responses, requested_urls: std::sync::Mutex::new(vec![]) };
+            let mut reader = HttpArtifactReader::new(fetcher, TEST_URL.to_string(), None).unwrap();
+
+            assert_eq!(reader.read_bytes(Path::new(&hash1.to_string())).unwrap(), bytes1);
+            let first_count = reader.fetcher.requested_urls.lock().unwrap().len();
+
+            assert_eq!(reader.read_bytes(Path::new(&hash2.to_string())).unwrap(), bytes2);
+            let urls = reader.fetcher.requested_urls.lock().unwrap();
+            // After detecting the server's blob type on the first read, the second read fetches
+            // directly without an extra 404 probe.
+            assert_eq!(&urls[first_count..], &[url2]);
+        }
     }
 }

@@ -655,7 +655,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: dir.join("repository"),
                 blobs_path: dir.join("blobs"),
-                delivery_blob_type: 1,
+                delivery_blob_type: product_bundle::DeliveryBlobType::Type1,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,

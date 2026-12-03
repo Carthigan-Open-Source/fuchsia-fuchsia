@@ -460,13 +460,10 @@ fn resolve_delivery_blob_type(
     delivery_blob_type: Option<u32>,
 ) -> Result<DeliveryBlobType, ArtifactError> {
     match delivery_blob_type {
-        Some(0) => {
-            Err(ArtifactError::new(anyhow!("Invalid delivery blob type in assembled system: 0")))
-        }
         Some(blob_type) => Ok(blob_type.try_into().with_context(|| {
             format!("Invalid delivery blob type in assembled system: {blob_type}")
         })?),
-        None => Ok(DeliveryBlobType::Type1),
+        None => Ok(DeliveryBlobType::default()),
     }
 }
 
@@ -660,7 +657,7 @@ mod test {
 
     #[test]
     fn test_resolve_delivery_blob_type() {
-        assert_eq!(resolve_delivery_blob_type(None).unwrap(), DeliveryBlobType::Type1);
+        assert_eq!(resolve_delivery_blob_type(None).unwrap(), DeliveryBlobType::default());
         assert_eq!(resolve_delivery_blob_type(Some(1)).unwrap(), DeliveryBlobType::Type1);
         assert_eq!(resolve_delivery_blob_type(Some(2)).unwrap(), DeliveryBlobType::Type2);
         assert_eq!(resolve_delivery_blob_type(Some(3)).unwrap(), DeliveryBlobType::Type3);

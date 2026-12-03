@@ -287,7 +287,7 @@ impl RepositoryManager {
                 .blob_mirror_url()
                 .to_owned();
             let blob_base_url = blob_mirror_url
-                .extend_dir_with_path(&u32::from(delivery_blob_type).to_string())
+                .extend_dir_with_path(delivery_blob_type.as_blob_dir_name())
                 .map_err(GetPackageError::BlobUrl)?;
             crate::cache::cache_package(
                 repo,
@@ -341,7 +341,7 @@ impl RepositoryManager {
                 .blob_mirror_url()
                 .to_owned();
             let blob_base_url = blob_mirror_url
-                .extend_dir_with_path(&u32::from(delivery_blob_type).to_string())
+                .extend_dir_with_path(delivery_blob_type.as_blob_dir_name())
                 .map_err(GetPackageHashError::BlobUrl)?;
             Ok((
                 crate::cache::merkle_for_url(repo, url, cobalt_sender)
@@ -484,7 +484,7 @@ impl RepositoryManagerBuilder<UnsetCobaltSender, UnsetInspectNode> {
             inspect_node: UnsetInspectNode,
             tuf_timeouts,
             data_proxy,
-            delivery_blob_type: DeliveryBlobType::Type1,
+            delivery_blob_type: DeliveryBlobType::default(),
         };
 
         if let Some(err) = err { Err((builder, err)) } else { Ok(builder) }

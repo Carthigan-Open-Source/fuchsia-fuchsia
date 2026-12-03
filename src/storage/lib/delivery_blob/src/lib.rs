@@ -44,7 +44,6 @@ pub fn generate_with_mode(
         DeliveryBlobType::Type1 => Type1Blob::generate(data, mode),
         DeliveryBlobType::Type2 => Type2Blob::generate(data, mode),
         DeliveryBlobType::Type3 => Type3Blob::generate(data, mode),
-        _ => panic!("Unsupported delivery blob type: {:?}", delivery_type),
     }
 }
 
@@ -59,7 +58,6 @@ pub fn generate_to(
         DeliveryBlobType::Type1 => Type1Blob::generate_to(data, CompressionMode::Attempt, writer),
         DeliveryBlobType::Type2 => Type2Blob::generate_to(data, CompressionMode::Attempt, writer),
         DeliveryBlobType::Type3 => Type3Blob::generate_to(data, CompressionMode::Attempt, writer),
-        _ => panic!("Unsupported delivery blob type: {:?}", delivery_type),
     }
 }
 
@@ -192,12 +190,11 @@ impl DeliveryBlobHeader {
 ///
 /// **WARNING**: These constants are used when generating delivery blobs and should not be changed.
 /// Non backwards-compatible changes to delivery blob formats should be made by creating a new type.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum DeliveryBlobType {
-    /// Reserved for internal use.
-    Reserved = 0,
     /// Type 1 delivery blobs use zstd-chunked compression with level 14 and 32KiB chunk size.
+    #[default]
     Type1 = 1,
     /// Type 2 delivery blobs use zstd-chunked compression with level 21 and 128KiB chunk size.
     Type2 = 2,
@@ -206,11 +203,77 @@ pub enum DeliveryBlobType {
     Type3 = 3,
 }
 
+impl DeliveryBlobType {
+    /// Returns the subdirectory name used for delivery blobs of this type in blob directories and
+    /// URLs (e.g., `"1"` in `blobs/1/<merkle>`).
+    pub const fn as_blob_dir_name(&self) -> &'static str {
+        match self {
+            DeliveryBlobType::Type1 => "1",
+            DeliveryBlobType::Type2 => "2",
+            DeliveryBlobType::Type3 => "3",
+        }
+    }
+
+    /// Returns all delivery blob types in probe order starting with `preferred`.
+    pub const fn probe_order(preferred: Self) -> &'static [Self] {
+        match preferred {
+            Self::Type1 => &[Self::Type1, Self::Type2, Self::Type3],
+            Self::Type2 => &[Self::Type2, Self::Type1, Self::Type3],
+            Self::Type3 => &[Self::Type3, Self::Type2, Self::Type1],
+        }
+    }
+}
+
+impl std::fmt::Display for DeliveryBlobType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeliveryBlobType::Type1 => f.write_str("Type1"),
+            DeliveryBlobType::Type2 => f.write_str("Type2"),
+            DeliveryBlobType::Type3 => f.write_str("Type3"),
+        }
+    }
+}
+
+impl std::str::FromStr for DeliveryBlobType {
+    type Err = DeliveryBlobError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "1" => Ok(DeliveryBlobType::Type1),
+            "2" => Ok(DeliveryBlobType::Type2),
+            "3" => Ok(DeliveryBlobType::Type3),
+            s if s.eq_ignore_ascii_case("type1") => Ok(DeliveryBlobType::Type1),
+            s if s.eq_ignore_ascii_case("type2") => Ok(DeliveryBlobType::Type2),
+            s if s.eq_ignore_ascii_case("type3") => Ok(DeliveryBlobType::Type3),
+            _ => Err(DeliveryBlobError::InvalidType),
+        }
+    }
+}
+
+/// Serde helpers for serializing and deserializing [`DeliveryBlobType`] as its `u32`
+/// representation.
+pub mod serde_u32 {
+    use super::DeliveryBlobType;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &DeliveryBlobType,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        u32::from(*value).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<DeliveryBlobType, D::Error> {
+        let value = u32::deserialize(deserializer)?;
+        DeliveryBlobType::try_from(value).map_err(serde::de::Error::custom)
+    }
+}
+
 impl TryFrom<u32> for DeliveryBlobType {
     type Error = DeliveryBlobError;
     fn try_from(value: u32) -> Result<Self, Self::Error> {
         match value {
-            value if value == DeliveryBlobType::Reserved as u32 => Ok(DeliveryBlobType::Reserved),
             value if value == DeliveryBlobType::Type1 as u32 => Ok(DeliveryBlobType::Type1),
             value if value == DeliveryBlobType::Type2 as u32 => Ok(DeliveryBlobType::Type2),
             value if value == DeliveryBlobType::Type3 as u32 => Ok(DeliveryBlobType::Type3),
@@ -277,7 +340,6 @@ impl DeliveryBlob {
                 };
                 serialized_header.decode().map(|metadata| Some((metadata.into(), payload)))
             }
-            _ => Err(DeliveryBlobError::InvalidType),
         }
     }
 
@@ -834,5 +896,41 @@ mod tests {
             assert!(header.is_compressed);
             assert_eq!(decompress(&compressed).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn delivery_blob_type_display_and_from_str() {
+        for (delivery_type, expected_display, expected_lower, expected_dir) in [
+            (DeliveryBlobType::Type1, "Type1", "type1", "1"),
+            (DeliveryBlobType::Type2, "Type2", "type2", "2"),
+            (DeliveryBlobType::Type3, "Type3", "type3", "3"),
+        ] {
+            assert_eq!(delivery_type.to_string(), expected_display);
+            assert_eq!(delivery_type.as_blob_dir_name(), expected_dir);
+            assert_eq!(expected_display.parse::<DeliveryBlobType>(), Ok(delivery_type));
+            assert_eq!(expected_lower.parse::<DeliveryBlobType>(), Ok(delivery_type));
+            assert_eq!(expected_dir.parse::<DeliveryBlobType>(), Ok(delivery_type));
+        }
+
+        for invalid in ["0", "4", "Reserved", "reserved", "invalid"] {
+            assert_eq!(invalid.parse::<DeliveryBlobType>(), Err(DeliveryBlobError::InvalidType));
+        }
+        assert_eq!(DeliveryBlobType::try_from(0), Err(DeliveryBlobError::InvalidType));
+    }
+
+    #[test]
+    fn delivery_blob_type_probe_order() {
+        assert_eq!(
+            DeliveryBlobType::probe_order(DeliveryBlobType::Type1),
+            &[DeliveryBlobType::Type1, DeliveryBlobType::Type2, DeliveryBlobType::Type3]
+        );
+        assert_eq!(
+            DeliveryBlobType::probe_order(DeliveryBlobType::Type2),
+            &[DeliveryBlobType::Type2, DeliveryBlobType::Type1, DeliveryBlobType::Type3]
+        );
+        assert_eq!(
+            DeliveryBlobType::probe_order(DeliveryBlobType::Type3),
+            &[DeliveryBlobType::Type3, DeliveryBlobType::Type2, DeliveryBlobType::Type1]
+        );
     }
 }

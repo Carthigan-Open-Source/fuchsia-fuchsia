@@ -24,8 +24,8 @@ pub struct ModelConfig {
     pub update_package_path: PathBuf,
     /// Path to a directory of blobs.
     pub blobs_directory: PathBuf,
-    /// The delivery blob type for the blobs in 'blobs_directory'.
-    pub delivery_blob_type: DeliveryBlobType,
+    /// The delivery blob type for the blobs in `blobs_directory`, or `None` if uncompressed.
+    pub delivery_blob_type: Option<DeliveryBlobType>,
     /// Optional paths to component tree configurations used for customizing
     /// component tree data collection.
     pub component_tree_config_paths: Vec<PathBuf>,
@@ -81,7 +81,7 @@ impl ModelConfig {
         Ok(ModelConfig {
             update_package_path,
             blobs_directory,
-            delivery_blob_type: DeliveryBlobType::Reserved,
+            delivery_blob_type: None,
             component_tree_config_paths: Vec::new(),
             is_recovery,
         })

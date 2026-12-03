@@ -27,17 +27,11 @@ use tempfile::TempDir;
 use walkdir::WalkDir;
 
 /// A builder to simplify construction of TUF repositories containing Fuchsia packages.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RepositoryBuilder<'a> {
     packages: Vec<MaybeOwned<'a, Package>>,
     repodir: Option<PathBuf>,
     delivery_blob_type: DeliveryBlobType,
-}
-
-impl Default for RepositoryBuilder<'_> {
-    fn default() -> Self {
-        Self { packages: vec![], repodir: None, delivery_blob_type: DeliveryBlobType::Type1 }
-    }
 }
 
 impl<'a> RepositoryBuilder<'a> {
@@ -187,11 +181,7 @@ pub struct Repository {
 
 impl Repository {
     fn blobs_dir(&self) -> PathBuf {
-        match self.delivery_blob_type {
-            DeliveryBlobType::Type1 => self.dir.path().join("repository/blobs/1"),
-            DeliveryBlobType::Type2 => self.dir.path().join("repository/blobs/2"),
-            t => panic!("Unsupported delivery blob type: {:?}", t),
-        }
+        self.dir.path().join("repository/blobs").join(self.delivery_blob_type.as_blob_dir_name())
     }
 
     /// Returns an iterator over all blobs contained in this repository.
@@ -231,11 +221,10 @@ impl Repository {
         delivery_blob_type: DeliveryBlobType,
         merkle_root: &Hash,
     ) -> Result<Vec<u8>, io::Error> {
-        fs::read(
-            self.dir
-                .path()
-                .join(format!("repository/blobs/{}/{merkle_root}", u32::from(delivery_blob_type))),
-        )
+        fs::read(self.dir.path().join(format!(
+            "repository/blobs/{}/{merkle_root}",
+            delivery_blob_type.as_blob_dir_name()
+        )))
     }
 
     /// Writes a blob with the given merkle and data (which may not match), into the repository's

@@ -55,7 +55,6 @@ pub fn write_ota_manifest(
     out_path: impl AsRef<std::path::Path>,
 ) -> anyhow::Result<()> {
     let version = version.as_ref().parse().context("parsing version string")?;
-    let delivery_blob_type_val: u32 = delivery_blob_type.into();
 
     let mut images = vec![];
     let mut collect_images = |system: &AssembledSystem, slot| {
@@ -179,7 +178,7 @@ pub fn write_ota_manifest(
         },
         mode: update_package::UpdateMode::Normal,
         // Relative to the OTA manifest URL.
-        blob_base_url: format!("blobs/{delivery_blob_type_val}"),
+        blob_base_url: format!("blobs/{}", delivery_blob_type.as_blob_dir_name()),
         images,
         blobs,
     };

@@ -4,6 +4,7 @@
 
 use argh::{ArgsInfo, FromArgs};
 use camino::Utf8PathBuf;
+use product_bundle::DeliveryBlobType;
 
 /// Create a Product Bundle using the outputs of Product Assembly.
 #[derive(Clone, ArgsInfo, FromArgs, Debug, PartialEq)]
@@ -56,7 +57,7 @@ pub struct CreateCommand {
 
     /// the type of delivery blob the product needs.
     #[argh(option)]
-    pub delivery_blob_type: Option<u32>,
+    pub delivery_blob_type: Option<DeliveryBlobType>,
 
     /// create a deprecated flash manifest for backward compatibility.
     #[argh(switch)]

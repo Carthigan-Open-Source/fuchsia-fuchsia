@@ -1530,7 +1530,7 @@ impl MockPkgAuthority {
                         format!(
                             "{}/{}",
                             config.mirrors()[0].blob_mirror_url(),
-                            u32::from(delivery_blob_type)
+                            delivery_blob_type.as_blob_dir_name()
                         ),
                     )),
                 )

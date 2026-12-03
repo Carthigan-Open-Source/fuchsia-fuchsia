@@ -5,7 +5,7 @@
 use argh::{ArgsInfo, FromArgs};
 use camino::Utf8PathBuf;
 use chrono::{DateTime, Utc};
-use fuchsia_repo::repository::CopyMode;
+use fuchsia_repo::repository::{CopyMode, DeliveryBlobType};
 use std::path::PathBuf;
 use version_history::{AbiRevision, ApiLevel};
 
@@ -239,9 +239,9 @@ pub struct RepoPublishCommand {
     #[argh(option, default = "CopyMode::Copy", from_str_fn(parse_copy_mode))]
     pub copy_mode: CopyMode,
 
-    /// the type of delivery blob to generate (default: type 1)
-    #[argh(option, default = "1")]
-    pub delivery_blob_type: u32,
+    /// the type of delivery blob to generate
+    #[argh(option, default = "DeliveryBlobType::default()")]
+    pub delivery_blob_type: DeliveryBlobType,
 
     /// path to a JSON file specifying the delivery blob type to generate (overrides --delivery-blob-type)
     #[argh(option)]

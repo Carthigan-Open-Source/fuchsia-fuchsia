@@ -945,7 +945,7 @@ mod tests {
                 name: repo_name.into(),
                 metadata_path: metadata_path.into(),
                 blobs_path: blobs_dir.clone().into(),
-                delivery_blob_type: 1,
+                delivery_blob_type: product_bundle::DeliveryBlobType::Type1,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,

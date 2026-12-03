@@ -315,18 +315,22 @@ mod tests {
     #[test]
     fn type_1_invalid_type() {
         // We should fail to parse a Type 1 blob with the wrong type specified in the header.
-        let has_invalid_type: SerializedType1Blob = Type1Blob {
-            header: DeliveryBlobHeader {
-                delivery_type: DeliveryBlobType::Reserved,
-                header_length: 0,
-            },
+        let has_type_2: SerializedType1Blob = crate::Type2Blob {
+            header: crate::Type2Blob::HEADER,
             payload_length: 0,
             is_compressed: false,
         }
-        .try_into()
-        .unwrap();
+        .into();
         assert_eq!(
-            Type1Blob::parse(has_invalid_type.as_bytes()).unwrap_err(),
+            Type1Blob::parse(has_type_2.as_bytes()).unwrap_err(),
+            DeliveryBlobError::InvalidType
+        );
+
+        let mut has_zero_type = has_type_2;
+        has_zero_type.header.delivery_type = 0.into();
+        has_zero_type.checksum = has_zero_type.checksum().into();
+        assert_eq!(
+            Type1Blob::parse(has_zero_type.as_bytes()).unwrap_err(),
             DeliveryBlobError::InvalidType
         );
     }

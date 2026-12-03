@@ -156,7 +156,7 @@ where
     }
 
     pub fn delivery_blob_path(&self, hash: &Hash) -> String {
-        format!("{}/{hash}", u32::from(self.blob_type()))
+        format!("{}/{hash}", self.blob_type().as_blob_dir_name())
     }
 
     /// Return a Vec of the blob decompressed.
@@ -685,7 +685,8 @@ mod tests {
         repo.update().await.unwrap();
 
         // Look up the timestamp for the meta.far for the modified setting.
-        let blob_dir = dir.join(format!("repository/blobs/{}", u32::from(delivery_blob_type)));
+        let blob_dir =
+            dir.join(format!("repository/blobs/{}", delivery_blob_type.as_blob_dir_name()));
         let pkg1_modified = get_modtime(blob_dir.join(PKG1_HASH));
         let pkg2_modified = get_modtime(blob_dir.join(PKG2_HASH));
 
@@ -766,7 +767,8 @@ mod tests {
         repo.update().await.unwrap();
 
         // Look up the timestamps for the blobs.
-        let blob_dir = dir.join(format!("repository/blobs/{}", u32::from(delivery_blob_type)));
+        let blob_dir =
+            dir.join(format!("repository/blobs/{}", delivery_blob_type.as_blob_dir_name()));
         let meta_far_modified = get_modtime(blob_dir.join(PKG1_HASH));
 
         let bin_modified = get_modtime(blob_dir.join(PKG1_BIN_HASH));

@@ -23,9 +23,6 @@ use std::fs::File;
 mod args;
 pub use args::CreateCommand;
 
-/// Default delivery blob type to use for products.
-const DEFAULT_DELIVERY_BLOB_TYPE: u32 = 1;
-
 #[derive(FfxTool)]
 pub struct ProductCreateTool {
     #[command]
@@ -103,18 +100,18 @@ pub async fn pb_create_with_sdk_version(
         pb_builder = pb_builder.update_package(epoch);
     }
     if let Some(tuf_keys) = &cmd.tuf_keys {
-        let raw_blob_type = cmd
-            .delivery_blob_type
-            .or(system_a_delivery_blob_type)
+        let delivery_blob_type = if let Some(blob_type) = cmd.delivery_blob_type {
+            blob_type
+        } else if let Some(raw_blob_type) = system_a_delivery_blob_type
             .or(system_b_delivery_blob_type)
             .or(system_r_delivery_blob_type)
-            .unwrap_or(DEFAULT_DELIVERY_BLOB_TYPE);
-        if raw_blob_type == 0 {
-            anyhow::bail!("Delivery blob type 0 (Reserved) is not supported");
-        }
-        let delivery_blob_type = raw_blob_type
-            .try_into()
-            .with_context(|| format!("Invalid delivery blob type: {raw_blob_type}"))?;
+        {
+            raw_blob_type
+                .try_into()
+                .with_context(|| format!("Invalid delivery blob type: {raw_blob_type}"))?
+        } else {
+            product_bundle::DeliveryBlobType::default()
+        };
         pb_builder = pb_builder.repository(delivery_blob_type, tuf_keys);
     }
     for path in &cmd.virtual_device {
@@ -417,7 +414,7 @@ mod test {
                 virtual_device: vec![],
                 recommended_device: None,
                 out_dir: pb_dir.clone(),
-                delivery_blob_type: Some(1),
+                delivery_blob_type: Some(product_bundle::DeliveryBlobType::Type1),
                 with_deprecated_flash_manifest: false,
                 gerrit_size_report: None,
                 skip_zbi_size_check: false,
@@ -446,7 +443,7 @@ mod test {
                     name: "fuchsia.com".into(),
                     metadata_path: pb_dir.join("repository"),
                     blobs_path: pb_dir.join("blobs"),
-                    delivery_blob_type: 1,
+                    delivery_blob_type: product_bundle::DeliveryBlobType::Type1,
                     root_private_key_path: Some(pb_dir.join("keys/root.json")),
                     targets_private_key_path: Some(pb_dir.join("keys/targets.json")),
                     snapshot_private_key_path: Some(pb_dir.join("keys/snapshot.json")),
@@ -550,7 +547,7 @@ mod test {
                 name: "fuchsia.com".into(),
                 metadata_path: pb_dir.join("repository"),
                 blobs_path: pb_dir.join("blobs"),
-                delivery_blob_type: DEFAULT_DELIVERY_BLOB_TYPE,
+                delivery_blob_type: product_bundle::DeliveryBlobType::default(),
                 root_private_key_path: Some(pb_dir.join("keys/root.json")),
                 targets_private_key_path: Some(pb_dir.join("keys/targets.json")),
                 snapshot_private_key_path: Some(pb_dir.join("keys/snapshot.json")),
@@ -731,7 +728,7 @@ mod test {
 
         let ProductBundle::V2(pb) = ProductBundle::try_load_from(&pb_dir).unwrap();
         assert_eq!(pb.repositories.len(), 1);
-        assert_eq!(pb.repositories[0].delivery_blob_type, 2);
+        assert_eq!(pb.repositories[0].delivery_blob_type, product_bundle::DeliveryBlobType::Type2);
     }
 
     #[fuchsia::test]
@@ -787,7 +784,20 @@ mod test {
 
         let ProductBundle::V2(pb) = ProductBundle::try_load_from(&pb_dir).unwrap();
         assert_eq!(pb.repositories.len(), 1);
-        assert_eq!(pb.repositories[0].delivery_blob_type, 2);
+        assert_eq!(pb.repositories[0].delivery_blob_type, product_bundle::DeliveryBlobType::Type2);
+
+        let invalid_system_r_dir = tempdir.join("system_r_invalid");
+        fs::create_dir(&invalid_system_r_dir).unwrap();
+        AssembledSystem {
+            images: Default::default(),
+            board_name: "my_board".into(),
+            partitions_config: Some(DirectoryPathBuf::new(partitions_dir)),
+            system_release_info: SystemReleaseInfo::new_for_testing(),
+            platform_tools: vec![],
+            delivery_blob_type: Some(0),
+        }
+        .write_to_dir(&invalid_system_r_dir, None::<Utf8PathBuf>)
+        .unwrap();
 
         assert!(
             pb_create_with_sdk_version(
@@ -795,14 +805,14 @@ mod test {
                     product_name: String::default(),
                     system_a: None,
                     system_b: None,
-                    system_r: Some(system_r_dir),
+                    system_r: Some(invalid_system_r_dir),
                     tuf_keys: Some(tuf_keys),
                     update_package_version_file: None,
                     update_package_epoch: None,
                     virtual_device: vec![],
                     recommended_device: None,
                     out_dir: tempdir.join("pb_invalid"),
-                    delivery_blob_type: Some(0),
+                    delivery_blob_type: None,
                     with_deprecated_flash_manifest: false,
                     gerrit_size_report: None,
                     skip_zbi_size_check: false,

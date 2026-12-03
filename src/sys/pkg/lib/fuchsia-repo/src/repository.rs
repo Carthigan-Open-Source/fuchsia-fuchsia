@@ -6,7 +6,7 @@ use crate::range::Range;
 use crate::resource::Resource;
 use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
-use delivery_blob::DeliveryBlobType;
+pub use delivery_blob::DeliveryBlobType;
 use fuchsia_merkle::Hash;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -121,7 +121,7 @@ pub trait RepoProvider: TufRepositoryProvider<Pouf1> + Debug + Send + Sync {
 
     /// Get the type of delivery blobs in this repository.
     fn blob_type(&self) -> DeliveryBlobType {
-        DeliveryBlobType::Type1
+        DeliveryBlobType::default()
     }
 }
 

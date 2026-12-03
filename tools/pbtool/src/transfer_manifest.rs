@@ -52,7 +52,7 @@ impl GenerateTransferManifest {
         let mut entries = vec![];
         // Add all the blobs to the transfer manifest.
         for repository in &product_bundle.repositories {
-            let delivery_blob_path = repository.delivery_blob_type.to_string().into();
+            let delivery_blob_path = repository.delivery_blob_type.as_blob_dir_name().into();
             let canonical_blobs_path = canonical_product_bundle_path
                 .join(&repository.blobs_path)
                 .join(&delivery_blob_path);
@@ -254,7 +254,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: pb_path.join("repository"),
                 blobs_path: pb_path.join("blobs"),
-                delivery_blob_type: 1,
+                delivery_blob_type: product_bundle::DeliveryBlobType::Type1,
                 root_private_key_path: None,
                 targets_private_key_path: Some(pb_path.join("keys/targets.json")),
                 snapshot_private_key_path: Some(pb_path.join("keys/snapshot.json")),

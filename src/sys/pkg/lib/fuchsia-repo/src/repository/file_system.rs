@@ -65,7 +65,7 @@ pub struct FileSystemRepositoryBuilder {
     blob_repo_path: Utf8PathBuf,
     copy_mode: CopyMode,
     aliases: BTreeSet<String>,
-    delivery_blob_type: DeliveryBlobType,
+    delivery_blob_type: Option<DeliveryBlobType>,
 }
 
 impl FileSystemRepositoryBuilder {
@@ -77,7 +77,7 @@ impl FileSystemRepositoryBuilder {
             blob_repo_path,
             copy_mode: CopyMode::Copy,
             aliases: BTreeSet::new(),
-            delivery_blob_type: DeliveryBlobType::Type1,
+            delivery_blob_type: None,
         }
     }
 
@@ -102,8 +102,12 @@ impl FileSystemRepositoryBuilder {
     }
 
     /// Set the type of delivery blob to generate when copying blobs into the repository.
+    ///
+    /// If not set, [`FileSystemRepositoryBuilder::build`] detects an existing non-empty delivery
+    /// blob directory in `blob_repo_path` (preferring [`DeliveryBlobType::default`]) or falls back
+    /// to [`DeliveryBlobType::default`].
     pub fn delivery_blob_type(mut self, delivery_blob_type: DeliveryBlobType) -> Self {
-        self.delivery_blob_type = delivery_blob_type;
+        self.delivery_blob_type = Some(delivery_blob_type);
         self
     }
 
@@ -115,17 +119,29 @@ impl FileSystemRepositoryBuilder {
 
     /// Build a [FileSystemRepository].
     pub fn build(self) -> FileSystemRepository {
+        let delivery_blob_type = self
+            .delivery_blob_type
+            .unwrap_or_else(|| detect_delivery_blob_type(&self.blob_repo_path).unwrap_or_default());
         FileSystemRepository {
             metadata_repo_path: self.metadata_repo_path.clone(),
             blob_repo_path: self.blob_repo_path,
             copy_mode: self.copy_mode,
             aliases: self.aliases,
-            delivery_blob_type: self.delivery_blob_type,
+            delivery_blob_type,
             tuf_repo: TufFileSystemRepositoryBuilder::new(self.metadata_repo_path)
                 .targets_prefix("targets")
                 .build(),
         }
     }
+}
+
+fn detect_delivery_blob_type(blob_repo_path: &Utf8Path) -> Option<DeliveryBlobType> {
+    DeliveryBlobType::probe_order(DeliveryBlobType::default()).iter().copied().find(|blob_type| {
+        let dir = blob_repo_path.join(blob_type.as_blob_dir_name());
+        fs::read_dir(&dir)
+            .ok()
+            .is_some_and(|mut entries| entries.any(|entry| entry.is_ok_and(|e| e.path().is_file())))
+    })
 }
 
 /// Serve a repository from the file system.
@@ -391,7 +407,7 @@ impl RepoStorage for FileSystemRepository {
 
             let dst = sanitize_path(
                 &self.blob_repo_path,
-                &format!("{}/{hash_str}", u32::from(self.delivery_blob_type)),
+                &format!("{}/{hash_str}", self.delivery_blob_type.as_blob_dir_name()),
             )?;
             let existing_len = match fs::File::open(&dst) {
                 Ok(file) => {
@@ -436,7 +452,7 @@ impl RepoStorage for FileSystemRepository {
             }
             let dst = sanitize_path(
                 &self.blob_repo_path,
-                &format!("{}/{hash}", u32::from(delivery_blob_type)),
+                &format!("{}/{hash}", delivery_blob_type.as_blob_dir_name()),
             )?;
 
             let src_metadata = fs::metadata(&src)?;
@@ -860,7 +876,8 @@ mod tests {
         assert_matches!(repo.store_blob(&hash, contents.len() as u64, &path).await, Ok(()));
 
         // Make sure we can read it back.
-        let blob_path = blob_repo_path.join(format!("1/{hash}"));
+        let blob_path = blob_repo_path
+            .join(format!("{}/{hash}", DeliveryBlobType::default().as_blob_dir_name()));
         let delivery_blob = std::fs::read(&blob_path).unwrap();
         let actual = delivery_blob::decompress(&delivery_blob).unwrap();
         assert_eq!(&actual, &contents[..]);
@@ -902,7 +919,8 @@ mod tests {
         assert_matches!(repo.store_blob(&hash, contents.len() as u64, &path).await, Ok(()));
 
         // Make sure we can read it back.
-        let blob_path = blob_repo_path.join(format!("1/{hash}"));
+        let blob_path = blob_repo_path
+            .join(format!("{}/{hash}", DeliveryBlobType::default().as_blob_dir_name()));
         let delivery_blob = std::fs::read(&blob_path).unwrap();
         let actual = delivery_blob::decompress(&delivery_blob).unwrap();
         assert_eq!(&actual, &contents[..]);
@@ -944,7 +962,8 @@ mod tests {
         assert_matches!(repo.store_blob(&hash, contents.len() as u64, &path).await, Ok(()));
 
         // Make sure we can read it back.
-        let blob_path = blob_repo_path.join(format!("1/{hash}"));
+        let blob_path = blob_repo_path
+            .join(format!("{}/{hash}", DeliveryBlobType::default().as_blob_dir_name()));
         let delivery_blob = std::fs::read(&blob_path).unwrap();
         let actual = delivery_blob::decompress(&delivery_blob).unwrap();
         assert_eq!(&actual, &contents[..]);
@@ -992,7 +1011,8 @@ mod tests {
         assert_matches!(repo.store_delivery_blob(&hash, &path, delivery_blob_type).await, Ok(()));
 
         // Make sure we can read it back.
-        let blob_path = blob_repo_path.join(format!("{}/{hash}", u32::from(delivery_blob_type)));
+        let blob_path =
+            blob_repo_path.join(format!("{}/{hash}", delivery_blob_type.as_blob_dir_name()));
         let delivery_blob = std::fs::read(&blob_path).unwrap();
         let actual: Vec<u8> = delivery_blob::decompress(&delivery_blob).unwrap();
         assert_eq!(&actual, &contents[..]);
@@ -1038,7 +1058,7 @@ mod tests {
 
         // Make sure we can read the delivery blob.
         let blob_path =
-            blob_repo_path.join(u32::from(delivery_blob_type).to_string()).join(hash.to_string());
+            blob_repo_path.join(delivery_blob_type.as_blob_dir_name()).join(hash.to_string());
         let delivery_blob = std::fs::read(&blob_path).unwrap();
         let actual = delivery_blob::decompress(&delivery_blob).unwrap();
         assert_eq!(&actual, &contents[..]);
@@ -1075,10 +1095,49 @@ mod tests {
 
         // Make sure we can read the delivery blob.
         let blob_path =
-            blob_repo_path.join(u32::from(delivery_blob_type).to_string()).join(hash.to_string());
+            blob_repo_path.join(delivery_blob_type.as_blob_dir_name()).join(hash.to_string());
         let stored_delivery_blob = std::fs::read(&blob_path).unwrap();
         assert_eq!(stored_delivery_blob, delivery_blob);
 
         assert!(std::fs::metadata(&blob_path).unwrap().permissions().readonly());
+    }
+
+    #[fuchsia::test]
+    async fn test_detect_delivery_blob_type() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+
+        let metadata_repo_path = dir.join("metadata");
+        let blob_repo_path = dir.join("blobs");
+        std::fs::create_dir(&metadata_repo_path).unwrap();
+        std::fs::create_dir(&blob_repo_path).unwrap();
+
+        // Empty blob directory falls back to the default delivery blob type.
+        let repo = FileSystemRepository::new(metadata_repo_path.clone(), blob_repo_path.clone());
+        assert_eq!(repo.blob_type(), DeliveryBlobType::default());
+
+        // Populating only one delivery blob directory causes FileSystemRepository::new to detect it.
+        for blob_type in [DeliveryBlobType::Type1, DeliveryBlobType::Type2, DeliveryBlobType::Type3]
+        {
+            let isolated_blobs = dir.join(format!("blobs_{}", blob_type.as_blob_dir_name()));
+            let type_dir = isolated_blobs.join(blob_type.as_blob_dir_name());
+            std::fs::create_dir_all(&type_dir).unwrap();
+            std::fs::write(type_dir.join("placeholder"), b"blob").unwrap();
+
+            let detected_repo =
+                FileSystemRepository::new(metadata_repo_path.clone(), isolated_blobs.clone());
+            assert_eq!(detected_repo.blob_type(), blob_type);
+
+            // An explicit delivery_blob_type on the builder overrides detection.
+            let explicit_type = match blob_type {
+                DeliveryBlobType::Type1 => DeliveryBlobType::Type2,
+                _ => DeliveryBlobType::Type1,
+            };
+            let explicit_repo =
+                FileSystemRepository::builder(metadata_repo_path.clone(), isolated_blobs)
+                    .delivery_blob_type(explicit_type)
+                    .build();
+            assert_eq!(explicit_repo.blob_type(), explicit_type);
+        }
     }
 }

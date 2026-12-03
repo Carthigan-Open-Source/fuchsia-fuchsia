@@ -185,7 +185,7 @@ impl PackageManifest {
         out_manifest_dir: &Path,
     ) -> Result<Self, PackageManifestError> {
         let blobs_dir = if let Some(delivery_blob_type) = delivery_blob_type {
-            blobs_dir_root.join(u32::from(delivery_blob_type).to_string())
+            blobs_dir_root.join(delivery_blob_type.as_blob_dir_name())
         } else {
             blobs_dir_root.to_path_buf()
         };
@@ -1064,7 +1064,7 @@ mod tests {
         let gen_dir = temp_dir.join("gen");
         std::fs::create_dir_all(&gen_dir).unwrap();
 
-        let blobs_dir = temp_dir.join(format!("blobs/{}", u32::from(delivery_blob_type)));
+        let blobs_dir = temp_dir.join(format!("blobs/{}", delivery_blob_type.as_blob_dir_name()));
         std::fs::create_dir_all(&blobs_dir).unwrap();
 
         let manifests_dir = temp_dir.join("manifests");

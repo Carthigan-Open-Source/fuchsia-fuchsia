@@ -326,7 +326,7 @@ pub async fn make_repo_dir_with_type(
             crate::repository::file_system::generate_delivery_blob(
                 blob.source_path.as_str().into(),
                 &Utf8PathBuf::from_path_buf(
-                    blobs_dir.join(format!("{}/{merkle}", u32::from(delivery_blob_type))),
+                    blobs_dir.join(format!("{}/{merkle}", delivery_blob_type.as_blob_dir_name())),
                 )
                 .unwrap(),
                 delivery_blob_type,
@@ -455,7 +455,7 @@ pub fn read_blob_from_repo_with_type(
     hash: &str,
     delivery_blob_type: DeliveryBlobType,
 ) -> Vec<u8> {
-    let blob_path = blobs_dir.join(format!("{}/{hash}", u32::from(delivery_blob_type)));
+    let blob_path = blobs_dir.join(format!("{}/{hash}", delivery_blob_type.as_blob_dir_name()));
     let delivery_blob = std::fs::read(&blob_path).unwrap();
     delivery_blob::decompress(&delivery_blob).unwrap()
 }

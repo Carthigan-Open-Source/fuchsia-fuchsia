@@ -148,8 +148,8 @@ pub struct Repository {
     /// Specify the delivery blob type of each blob.
     /// This is used by the repo server, not the product bundle per se.
     /// See //src/storage/blobfs/delivery_blob.h for the list of types.
-    #[serde(default = "default_delivery_blob_type")]
-    pub delivery_blob_type: u32,
+    #[serde(default = "default_delivery_blob_type", with = "delivery_blob::serde_u32")]
+    pub delivery_blob_type: delivery_blob::DeliveryBlobType,
 
     /// The path to the file containing all the root metadata private keys.
     pub root_private_key_path: Option<Utf8PathBuf>,
@@ -172,8 +172,8 @@ pub struct Repository {
     pub ota_manifest_path: Option<Utf8PathBuf>,
 }
 
-fn default_delivery_blob_type() -> u32 {
-    1
+fn default_delivery_blob_type() -> delivery_blob::DeliveryBlobType {
+    delivery_blob::DeliveryBlobType::Type1
 }
 
 impl Repository {
@@ -186,7 +186,10 @@ impl Repository {
     /// Return the paths-on-host of the blobs contained in the product bundle.
     pub async fn blobs(&self) -> std::result::Result<HashSet<Utf8PathBuf>, V2Error> {
         let mut all_blobs = HashSet::<Utf8PathBuf>::new();
-        let repo = FileSystemRepository::new(self.metadata_path.clone(), self.blobs_path.clone());
+        let repo =
+            FileSystemRepository::builder(self.metadata_path.clone(), self.blobs_path.clone())
+                .delivery_blob_type(self.delivery_blob_type)
+                .build();
         let mut client =
             RepoClient::from_trusted_remote(&repo).await.map_err(V2Error::CreateRepoClient)?;
         client.update().await.map_err(V2Error::UpdateRepoMetadata)?;
@@ -536,6 +539,7 @@ impl ProductBundleV2 {
 mod tests {
     use super::*;
     use assembly_partitions_config::{BootloaderPartition, BootstrapPartition, Partition, Slot};
+    use delivery_blob::DeliveryBlobType;
     use fuchsia_repo::test_utils;
     use std::fs::File;
     use std::io::Write;
@@ -784,7 +788,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: dir.join("repository"),
                 blobs_path: dir.join("repository").join("blobs"),
-                delivery_blob_type: 1,
+                delivery_blob_type: DeliveryBlobType::Type1,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,
@@ -827,7 +831,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: "repository".into(),
                 blobs_path: "blobs".into(),
-                delivery_blob_type: 1,
+                delivery_blob_type: DeliveryBlobType::Type1,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,

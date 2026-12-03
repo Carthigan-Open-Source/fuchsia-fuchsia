@@ -16,8 +16,7 @@ pub struct CompressCommand {
         short = 't',
         long = "type",
         description = "delivery blob type",
-        default = "DeliveryBlobType::Type1",
-        from_str_fn(parse_delivery_blob)
+        default = "DeliveryBlobType::default()"
     )]
     pub delivery_type: DeliveryBlobType,
 
@@ -29,10 +28,4 @@ pub struct CompressCommand {
 
     #[argh(positional, description = "compress these files")]
     pub paths: Vec<Utf8PathBuf>,
-}
-
-fn parse_delivery_blob(value: &str) -> Result<DeliveryBlobType, String> {
-    let value: u32 = value.parse().map_err(|_| "Delivery blob must be a u32 integer")?;
-
-    DeliveryBlobType::try_from(value).map_err(|err| err.to_string())
 }

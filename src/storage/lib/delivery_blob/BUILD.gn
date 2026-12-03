@@ -39,9 +39,7 @@ rustc_library("delivery_blob") {
   link_deps = [ "//third_party/zstd" ]
   visibility = [
     ":*",
-    "//src/developer/ffx/plugins/package/blob/*",
-    "//src/developer/ffx/plugins/product/extract_blobs:*",
-    "//src/developer/ffx/plugins/product_bundle/create:*",
+    "//src/developer/ffx/plugins/*",
     "//src/lib/assembly/*",
     "//src/security/lib/scrutiny/*",
     "//src/storage/*",

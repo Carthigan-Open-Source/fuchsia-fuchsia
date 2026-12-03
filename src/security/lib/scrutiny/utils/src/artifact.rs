@@ -94,7 +94,7 @@ impl ArtifactReader for CompoundArtifactReader {
 pub struct FileArtifactReader {
     build_path: PathBuf,
     artifact_path: PathBuf,
-    delivery_blob_type: DeliveryBlobType,
+    delivery_blob_type: Option<DeliveryBlobType>,
     deps: HashSet<PathBuf>,
 }
 
@@ -104,7 +104,7 @@ impl FileArtifactReader {
     pub fn new(
         build_path: &Path,
         artifact_path: &Path,
-        delivery_blob_type: DeliveryBlobType,
+        delivery_blob_type: Option<DeliveryBlobType>,
     ) -> Self {
         let build_path = match build_path.canonicalize() {
             Ok(path) => path,
@@ -128,6 +128,21 @@ impl FileArtifactReader {
         };
         Self { build_path, artifact_path, delivery_blob_type, deps: HashSet::new() }
     }
+
+    fn read_and_decompress_delivery_blob(
+        absolute_path_string: &str,
+        expected_type: DeliveryBlobType,
+    ) -> Result<Vec<u8>> {
+        let raw_blob_contents = fs::read(absolute_path_string)
+            .map_err(|err| anyhow!("Artifact read failed ({absolute_path_string}): {err}"))?;
+        let header_type = delivery_blob::delivery_blob_type(&raw_blob_contents)?;
+        if header_type != expected_type {
+            return Err(anyhow!(
+                "Delivery blob type mismatch for {absolute_path_string}: expected {expected_type}, header specified {header_type}",
+            ));
+        }
+        Ok(delivery_blob::decompress(&raw_blob_contents)?)
+    }
 }
 
 impl ArtifactReader for FileArtifactReader {
@@ -141,18 +156,14 @@ impl ArtifactReader for FileArtifactReader {
 
         Ok(match self.delivery_blob_type {
             // Read-in and decompress delivery blobs
-            // TODO(https://fxbug.dev/588412381): Validate that the encoded delivery blob
-            // header type matches `self.delivery_blob_type` (or remove if unused).
-            DeliveryBlobType::Type1 | DeliveryBlobType::Type2 | DeliveryBlobType::Type3 => {
-                let raw_blob_contents = fs::read(&absolute_path_string).map_err(|err| {
-                    anyhow!("Artifact read failed ({}): {}", absolute_path_string, err)
-                })?;
-                let decompressed_contents = delivery_blob::decompress(&raw_blob_contents)?;
+            Some(expected_type) => {
+                let decompressed_contents =
+                    Self::read_and_decompress_delivery_blob(&absolute_path_string, expected_type)?;
                 Box::new(std::io::Cursor::new(decompressed_contents))
             }
 
             // Directly open non-delivery blobs as-is
-            DeliveryBlobType::Reserved => Box::new(
+            None => Box::new(
                 fs::File::open(absolute_path_string)
                     .context("<FileArtifactReader as ArtifactReader>::open")?,
             ),
@@ -167,21 +178,16 @@ impl ArtifactReader for FileArtifactReader {
             .context("Dep path conversion failed during read")?;
         self.deps.insert(dep_path_string);
 
-        // First read in the blob
-        let raw_blob_contents = fs::read(&absolute_path_string)
-            .map_err(|err| anyhow!("Artifact read failed ({}): {}", absolute_path_string, err))?;
-
-        Ok(match self.delivery_blob_type {
+        match self.delivery_blob_type {
             // Decompress delivery blobs
-            // TODO(https://fxbug.dev/588412381): Validate that the encoded delivery blob
-            // header type matches `self.delivery_blob_type` (or remove if unused).
-            DeliveryBlobType::Type1 | DeliveryBlobType::Type2 | DeliveryBlobType::Type3 => {
-                delivery_blob::decompress(raw_blob_contents.as_slice())?
+            Some(expected_type) => {
+                Self::read_and_decompress_delivery_blob(&absolute_path_string, expected_type)
             }
 
             // Directly return non-delivery blobs as-is
-            DeliveryBlobType::Reserved => raw_blob_contents,
-        })
+            None => fs::read(&absolute_path_string)
+                .map_err(|err| anyhow!("Artifact read failed ({}): {}", absolute_path_string, err)),
+        }
     }
 
     fn get_deps(&self) -> HashSet<PathBuf> {
@@ -281,7 +287,7 @@ mod tests {
     fn test_basic() {
         let temp = tempdir().unwrap();
         let dir = temp.path();
-        let mut loader = FileArtifactReader::new(&dir, &dir, DeliveryBlobType::Reserved);
+        let mut loader = FileArtifactReader::new(&dir, &dir, None);
         let mut file = File::create(dir.join("foo")).unwrap();
         file.write_all(b"test_data").unwrap();
         file.sync_all().unwrap();
@@ -307,13 +313,28 @@ mod tests {
             let (parsed, _) = DeliveryBlob::parse(&raw_blob, true).unwrap().unwrap();
             assert!(parsed.is_compressed);
 
-            let mut loader = FileArtifactReader::new(&dir, &dir, blob_type);
+            let mut loader = FileArtifactReader::new(&dir, &dir, Some(blob_type));
             assert_eq!(loader.read_bytes(&Path::new("foo")).unwrap(), TEST_COMPRESSED_PAYLOAD);
 
             let mut opened = Vec::new();
             loader.open(&Path::new("foo")).unwrap().read_to_end(&mut opened).unwrap();
             assert_eq!(opened, TEST_COMPRESSED_PAYLOAD);
         }
+    }
+
+    #[fuchsia::test]
+    fn test_compressed_type_mismatch() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+
+        let mut file = File::create(dir.join("foo")).unwrap();
+        delivery_blob::generate_to(DeliveryBlobType::Type1, b"test_data", &mut file).unwrap();
+        file.sync_all().unwrap();
+
+        let mut wrong_type_loader =
+            FileArtifactReader::new(&dir, &dir, Some(DeliveryBlobType::Type2));
+        assert!(wrong_type_loader.read_bytes(&Path::new("foo")).is_err());
+        assert!(wrong_type_loader.open(&Path::new("foo")).is_err());
     }
 
     #[test]
@@ -323,8 +344,7 @@ mod tests {
         let artifact_path_buf = build_path.join("artifacts");
         let artifact_path = artifact_path_buf.as_path();
         create_dir(&artifact_path).unwrap();
-        let mut loader =
-            FileArtifactReader::new(&build_path, artifact_path, DeliveryBlobType::Reserved);
+        let mut loader = FileArtifactReader::new(&build_path, artifact_path, None);
 
         let mut file = File::create(&artifact_path.join("foo")).unwrap();
         file.write_all(b"test_data").unwrap();

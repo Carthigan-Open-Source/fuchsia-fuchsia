@@ -53,7 +53,7 @@ mod tests {
             clean: false,
             depfile: None,
             copy_mode: CopyMode::Copy,
-            delivery_blob_type: 1,
+            delivery_blob_type: Default::default(),
             delivery_blob_config: None,
             ignore_missing_packages: false,
             blob_manifest: None,

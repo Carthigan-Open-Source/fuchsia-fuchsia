@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -13,4 +15,11 @@ go_library(
     ],
     importpath = "go.fuchsia.dev/fuchsia/tools/lib/productbundle",
     visibility = ["//visibility:public"],
+)
+
+host_go_test(
+    name = "productbundle_test",
+    srcs = ["product_bundle_test.go"],
+    embed = [":productbundle"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
 )

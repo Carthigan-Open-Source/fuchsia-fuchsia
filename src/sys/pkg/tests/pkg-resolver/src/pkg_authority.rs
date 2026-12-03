@@ -47,7 +47,7 @@ async fn lookup(delivery_blob_type: DeliveryBlobType) {
     let expected_blob_url_dir = repo_config.mirrors()[0]
         .blob_mirror_url()
         .clone()
-        .extend_dir_with_path(&u32::from(delivery_blob_type).to_string())
+        .extend_dir_with_path(delivery_blob_type.as_blob_dir_name())
         .unwrap();
 
     // Lookup without variant.

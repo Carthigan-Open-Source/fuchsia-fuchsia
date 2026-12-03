@@ -164,7 +164,7 @@
       "optionality": "optional",
       "long": "--delivery-blob-type",
       "short": null,
-      "description": "the type of delivery blob to generate (default: type 1)",
+      "description": "the type of delivery blob to generate",
       "hidden": false
     },
     {

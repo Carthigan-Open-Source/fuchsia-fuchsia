@@ -24,9 +24,7 @@ rustc_library(
     edition = "2024",
     link_deps = ["//third_party/zstd"],
     visibility = [
-        "//src/developer/ffx/plugins/package/blob:__subpackages__",
-        "//src/developer/ffx/plugins/product/extract_blobs:__pkg__",
-        "//src/developer/ffx/plugins/product_bundle/create:__pkg__",
+        "//src/developer/ffx/plugins:__subpackages__",
         "//src/lib/assembly:__subpackages__",
         "//src/security/lib/scrutiny:__subpackages__",
         "//src/storage:__subpackages__",

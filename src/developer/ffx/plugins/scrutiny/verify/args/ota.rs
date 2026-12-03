@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use argh::{ArgsInfo, FromArgs};
+use delivery_blob::DeliveryBlobType;
 use ffx_core::ffx_command;
 
 #[ffx_command()]
@@ -28,5 +29,5 @@ pub struct Command {
 
     /// optional delivery blob type to use (e.g. 1)
     #[argh(option)]
-    pub delivery_blob_type: Option<u32>,
+    pub delivery_blob_type: Option<DeliveryBlobType>,
 }

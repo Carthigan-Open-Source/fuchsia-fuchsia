@@ -145,10 +145,6 @@ pub enum GetRepositoriesError {
     /// Failed to canonicalize path.
     #[error("Failed to canonicalize path {0}: {1}")]
     Canonicalize(Utf8PathBuf, #[source] std::io::Error),
-
-    /// Failed to convert delivery blob type.
-    #[error("Failed to convert delivery blob type: {0}")]
-    DeliveryBlobType(#[from] delivery_blob::DeliveryBlobError),
 }
 
 fn try_load_product_bundle(r: impl BufRead) -> Result<ProductBundle, ProductBundleLoadError> {
@@ -499,16 +495,9 @@ impl ProductBundle {
         &self,
         slot: assembly_partitions_config::Slot,
         out_dir: impl AsRef<Utf8Path>,
-        delivery_blob_type: Option<u32>,
+        delivery_blob_type: Option<delivery_blob::DeliveryBlobType>,
     ) -> Result<(), ProductBundleExtractError> {
         let ProductBundle::V2(pb) = self;
-        let parsed_delivery_blob_type = match delivery_blob_type {
-            Some(t) => Some(
-                delivery_blob::DeliveryBlobType::try_from(t)
-                    .map_err(|e| ProductBundleExtractError::ExtractionError(anyhow!(e)))?,
-            ),
-            None => None,
-        };
 
         let (system, platform_tools) = match slot {
             assembly_partitions_config::Slot::A => (&pb.system_a, &pb.platform_tools_a),
@@ -518,7 +507,7 @@ impl ProductBundle {
 
         let out_dir_ref = out_dir.as_ref();
         let target_dir = match delivery_blob_type {
-            Some(t) => out_dir_ref.join(t.to_string()),
+            Some(t) => out_dir_ref.join(t.as_blob_dir_name()),
             None => out_dir_ref.to_path_buf(),
         };
 
@@ -559,7 +548,7 @@ impl ProductBundle {
 
             extracted_any_from_fxfs = true;
 
-            if let Some(t) = parsed_delivery_blob_type {
+            if let Some(t) = delivery_blob_type {
                 // Process extracted raw blobs (compress them in-place)
                 let entries = std::fs::read_dir(&target_dir)
                     .context("Failed to read target dir")
@@ -602,7 +591,7 @@ impl ProductBundle {
         // In some cases (e.g. the scrutiny tool), update package blobs must be decompressed.
         let mut copied_any = false;
         if let Some(repo) = pb.repositories.first() {
-            let dir = repo.blobs_path.join(repo.delivery_blob_type.to_string());
+            let dir = repo.blobs_path.join(repo.delivery_blob_type.as_blob_dir_name());
             if dir.exists() {
                 if let Ok(entries) = std::fs::read_dir(&dir) {
                     for entry in entries.flatten() {
@@ -626,8 +615,8 @@ impl ProductBundle {
                             let mut file = std::fs::File::create(&dest_path)
                                 .with_context(|| format!("Failed to create file {dest_path}"))
                                 .map_err(ProductBundleExtractError::ExtractionError)?;
-                            match parsed_delivery_blob_type {
-                                Some(t) if u32::from(t) == repo.delivery_blob_type => {
+                            match delivery_blob_type {
+                                Some(t) if t == repo.delivery_blob_type => {
                                     file.write_all(&file_bytes)
                                         .with_context(|| {
                                             format!("Failed to write file {dest_path}")
@@ -692,7 +681,7 @@ pub fn get_repositories(
                 .map_err(|e| GetRepositoriesError::Canonicalize(repo.blobs_path.clone(), e))?,
         )
         .alias(repo.name)
-        .delivery_blob_type(repo.delivery_blob_type.try_into()?);
+        .delivery_blob_type(repo.delivery_blob_type);
         repos.push(repo_builder.build());
     }
     Ok(repos)
