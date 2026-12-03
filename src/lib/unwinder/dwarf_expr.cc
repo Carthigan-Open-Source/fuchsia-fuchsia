@@ -94,7 +94,7 @@ Error DwarfExpr::Eval(Memory* mem, const Registers& regs, std::vector<uint64_t> 
         if (auto err = expr_->ReadAndAdvance(p, idx); err.has_err()) {
           return err;
         }
-        VALIDATE_STATE(stack.size() >= idx);
+        VALIDATE_STATE(stack.size() > idx);
         stack.push_back(stack[stack.size() - 1 - idx]);
         continue;
       }

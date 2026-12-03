@@ -84,6 +84,42 @@ TEST(DwarfExpr, StackOperations) {
   EXPECT_TRUE(EvaluateWithError({DW_OP_drop}, {}, {0}, res).has_err());
 }
 
+TEST(DwarfExpr, Pick) {
+  // Single-element stack: idx == 0 (top and bottom).
+  EXPECT_EQ(10u, Evaluate({DW_OP_pick, 0}, {}, {10}));
+
+  // Multi-element stack: idx == 0 (top), middle, and idx == stack.size() - 1 (bottom).
+  EXPECT_EQ(30u, Evaluate({DW_OP_pick, 0}, {}, {10, 20, 30}));
+  EXPECT_EQ(20u, Evaluate({DW_OP_pick, 1}, {}, {10, 20, 30}));
+  EXPECT_EQ(10u, Evaluate({DW_OP_pick, 2}, {}, {10, 20, 30}));
+
+  // Verify DW_OP_pick pushes a copy without popping existing elements.
+  EXPECT_EQ(30u, Evaluate({DW_OP_pick, 1, DW_OP_plus}, {}, {10, 20}));
+
+  // Out-of-bounds indices must return an error rather than read out of bounds.
+  uint64_t res;
+  // Empty stack (idx == 0 and idx > 0).
+  EXPECT_TRUE(EvaluateWithError({DW_OP_pick, 0}, {}, {}, res).has_err());
+  EXPECT_TRUE(EvaluateWithError({DW_OP_pick, 1}, {}, {}, res).has_err());
+
+  // idx == stack.size() (off-by-one boundary).
+  EXPECT_TRUE(EvaluateWithError({DW_OP_pick, 1}, {}, {10}, res).has_err());
+  EXPECT_TRUE(EvaluateWithError({DW_OP_pick, 2}, {}, {10, 20}, res).has_err());
+  EXPECT_TRUE(EvaluateWithError({DW_OP_lit1, DW_OP_pick, 1}, {}, {}, res).has_err());
+
+  // idx > stack.size().
+  EXPECT_TRUE(EvaluateWithError({DW_OP_pick, 2}, {}, {10}, res).has_err());
+  EXPECT_TRUE(EvaluateWithError({DW_OP_pick, 3}, {}, {10, 20}, res).has_err());
+  EXPECT_TRUE(EvaluateWithError({DW_OP_pick, 255}, {}, {10, 20}, res).has_err());
+
+  // Max uint8_t index (255): valid on 256-element stack, invalid on 255-element stack.
+  std::vector<uint64_t> large_stack(256);
+  large_stack[0] = 0xdeadbeef;
+  EXPECT_EQ(0xdeadbeefu, Evaluate({DW_OP_pick, 255}, {}, large_stack));
+  large_stack.pop_back();
+  EXPECT_TRUE(EvaluateWithError({DW_OP_pick, 255}, {}, large_stack, res).has_err());
+}
+
 TEST(DwarfExpr, Breg) {
   // breg18 - 8
   EXPECT_EQ(0x1000u, Evaluate({DW_OP_breg18, (-8) & 0x7f}, {{RegisterID::kArm64_x18, 0x1008}}));
