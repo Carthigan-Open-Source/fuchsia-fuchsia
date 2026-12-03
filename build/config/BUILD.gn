@@ -1596,6 +1596,9 @@ config("zero-call-used-regs") {
   if (current_cpu == "x64") {
     cflags = [ "-fzero-call-used-regs=used-gpr" ]
     defines = [ "ZERO_CALL_USED_REGS" ]
+
+    # This reflects the C/C++ codegen only; Rust has no equivalent flag yet.
+    rustflags = [ "--cfg=zero_call_used_regs" ]
   }
 }
 
