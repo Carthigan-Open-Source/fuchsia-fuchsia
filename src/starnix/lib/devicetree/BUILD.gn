@@ -65,5 +65,9 @@ rustc_library("devicetree") {
   edition = "2024"
   version = "0.1.0"
   with_unit_tests = true
-  deps = [ "//third_party/rust_crates:zerocopy" ]
+  deps = [
+    "//sdk/rust/zx",
+    "//src/lib/mapped-vmo",
+    "//third_party/rust_crates:zerocopy",
+  ]
 }

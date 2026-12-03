@@ -21,6 +21,8 @@ rustc_library(
     version = "0.1.0",
     with_unit_tests = True,
     deps = [
+        "//sdk/rust/zx",
+        "//src/lib/mapped-vmo",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
 )
