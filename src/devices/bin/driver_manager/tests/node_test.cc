@@ -96,7 +96,21 @@ class FakeDriverHost : public driver_manager::DriverHost {
              driver_manager::PowerElementStartArgs power_element_args, StartCallback cb) override {
     drivers_[node_name] = std::move(driver);
     clients_[node_name] = std::move(client_end);
+    if (defer_start_) {
+      pending_start_callbacks_[node_name] = std::move(cb);
+      return;
+    }
     cb(zx::ok());
+  }
+
+  void set_defer_start(bool defer) { defer_start_ = defer; }
+
+  void CompletePendingStart(const std::string& node_name, zx::result<> result) {
+    auto it = pending_start_callbacks_.find(node_name);
+    ASSERT_NE(it, pending_start_callbacks_.end());
+    auto cb = std::move(it->second);
+    pending_start_callbacks_.erase(it);
+    cb(result);
   }
 
   zx::result<uint64_t> GetMainThreadKoid() const override {
@@ -143,6 +157,8 @@ class FakeDriverHost : public driver_manager::DriverHost {
   }
 
  private:
+  bool defer_start_ = false;
+  std::unordered_map<std::string, StartCallback> pending_start_callbacks_;
   bool defer_process_koid_async_ = false;
   mutable std::vector<fit::callback<void(zx::result<uint64_t>)>> pending_process_koid_callbacks_;
   std::unordered_map<std::string, fidl::ServerEnd<fuchsia_driver_host::Driver>> drivers_;
@@ -340,6 +356,11 @@ class FakeNodeManager : public TestNodeManagerBase {
   int create_driver_host_calls() const { return create_driver_host_calls_; }
   void set_defer_power_element_creation(bool defer) { defer_power_element_creation_ = defer; }
 
+  void set_start_error(std::optional<fuchsia_component::Error> error) { start_error_ = error; }
+  std::optional<fuchsia_component::Error> start_error() const { return start_error_; }
+  int start_calls() const { return start_calls_; }
+  void RecordStartCall() { start_calls_++; }
+
   bool SuspendEnabled() override { return suspend_enabled_; }
   void set_suspend_enabled(bool enabled) { suspend_enabled_ = enabled; }
 
@@ -365,6 +386,8 @@ class FakeNodeManager : public TestNodeManagerBase {
   std::vector<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>> runners_;
   std::unordered_map<std::string, driver_manager::DriverHost*> hosts_;
   bool defer_power_element_creation_ = false;
+  std::optional<fuchsia_component::Error> start_error_;
+  int start_calls_ = 0;
   bool suspend_enabled_ = false;
   std::vector<fit::callback<void(zx::result<bool>)>> power_element_callbacks_;
   std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> last_topology_client_;
@@ -382,6 +405,11 @@ void TestController::Destroy(DestroyCompleter::Sync& completer) {
 }
 
 void TestController::Start(StartRequestView request, StartCompleter::Sync& completer) {
+  parent_->RecordStartCall();
+  if (auto error = parent_->start_error(); error.has_value()) {
+    completer.ReplyError(*error);
+    return;
+  }
   completer.ReplySuccess();
 }
 
@@ -3403,4 +3431,75 @@ TEST_F(Dfv2NodeTest, OnBindSkipsLateMemoryAttributionAfterShutdown) {
   node_manager->driver_host().CompletePendingProcessKoid(zx::ok(4242));
   RunLoopUntilIdle();
   EXPECT_FALSE(got_updates);
+}
+
+TEST_F(Dfv2NodeTest, RequestStartComponentAlreadyStartedDoesNotQuarantine) {
+  node_manager->driver_host().set_defer_start(true);
+  auto node = CreateNode("already_started_node");
+
+  // Simulate an external Runner::Start (e.g., Component Manager starting the driver when a client
+  // watches an exposed FIDL service) putting the node into DriverComponent (kBinding) before
+  // Controller::Start completes.
+  StartTestDriver(node);
+  ASSERT_TRUE(node->HasDriverComponent());
+  ASSERT_FALSE(node->quarantined());
+  ASSERT_EQ(driver_manager::NodeState::kRunning, node->GetNodeState());
+
+  node_manager->set_start_error(fuchsia_component::Error::kInstanceAlreadyStarted);
+  zx::event token;
+  ASSERT_EQ(ZX_OK, zx::event::create(0, &token));
+  node->RequestStartComponent({.handle = std::move(token), .id = 0}, node->MakeComponentMoniker(),
+                              {});
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(1, node_manager->start_calls());
+  EXPECT_TRUE(node->HasDriverComponent());
+  EXPECT_FALSE(node->quarantined());
+  EXPECT_EQ(driver_manager::NodeState::kRunning, node->GetNodeState());
+
+  // The in-flight external driver start should still complete cleanly.
+  node_manager->driver_host().CompletePendingStart("already_started_node", zx::ok());
+  RunLoopUntilIdle();
+  EXPECT_TRUE(node->HasDriverComponent());
+  EXPECT_FALSE(node->quarantined());
+  EXPECT_EQ(driver_manager::NodeState::kRunning, node->GetNodeState());
+}
+
+TEST_F(Dfv2NodeTest, RequestStartComponentErrorQuarantinesNode) {
+  node_manager->driver_host().set_defer_start(true);
+  auto node = CreateNode("start_error_node");
+  StartTestDriver(node);
+  ASSERT_TRUE(node->HasDriverComponent());
+
+  node_manager->set_start_error(fuchsia_component::Error::kInstanceCannotStart);
+  zx::event token;
+  ASSERT_EQ(ZX_OK, zx::event::create(0, &token));
+  node->RequestStartComponent({.handle = std::move(token), .id = 0}, node->MakeComponentMoniker(),
+                              {});
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(1, node_manager->start_calls());
+  EXPECT_FALSE(node->HasDriverComponent());
+  EXPECT_TRUE(node->quarantined());
+}
+
+TEST_F(Dfv2NodeTest, CompleteBindErrorWhenAlreadyQuarantinedDoesNotCrash) {
+  auto node = CreateNode("double_quarantine_node");
+  StartTestDriver(node);
+  ASSERT_TRUE(node->HasDriverComponent());
+
+  // First failed bind quarantines the node; FinishQuarantine() resets NodeState back to kRunning
+  // while leaving state_ as Quarantined.
+  node->CompleteBind(zx::error(ZX_ERR_INTERNAL));
+  RunLoopUntilIdle();
+  ASSERT_TRUE(node->quarantined());
+  ASSERT_EQ(driver_manager::NodeState::kRunning, node->GetNodeState());
+
+  // A duplicate failed bind completion must neither assert in QuarantineNode() nor reset state_
+  // back to Unbound.
+  node->CompleteBind(zx::error(ZX_ERR_INTERNAL));
+  RunLoopUntilIdle();
+  EXPECT_TRUE(node->quarantined());
+  EXPECT_FALSE(node->HasDriverComponent());
+  EXPECT_EQ(driver_manager::NodeState::kRunning, node->GetNodeState());
 }

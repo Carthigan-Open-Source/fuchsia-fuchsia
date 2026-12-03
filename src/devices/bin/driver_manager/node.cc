@@ -943,7 +943,9 @@ void Node::CompleteBind(zx::result<> result) {
   if (result.is_error()) {
     fdf_log::warn("Bind failed for node '{}'", MakeComponentMoniker());
 
-    if (GetNodeState() == NodeState::kRunning && !std::holds_alternative<Unbound>(state_)) {
+    if (std::holds_alternative<Quarantined>(state_)) {
+      fdf_log::debug("Node '{}' is already quarantined.", MakeComponentMoniker());
+    } else if (GetNodeState() == NodeState::kRunning && !std::holds_alternative<Unbound>(state_)) {
       fdf_log::debug("Quarantining node '{}'", MakeComponentMoniker());
       QuarantineNode();
     } else {
@@ -2766,6 +2768,13 @@ void Node::RequestStartComponent(fuchsia_process::wire::HandleInfo startup_handl
           fdf_log::error("Failed to send StartComponent. {}", result.status_string());
           is_error = true;
         } else if (result->is_error()) {
+          if (result->error_value() == fcomponent::Error::kInstanceAlreadyStarted) {
+            // Component Manager may start a driver component externally (e.g., when a client
+            // connects to or watches an exposed FIDL service) before Controller::Start runs.
+            // That start is delivered through Runner::Start, so do not fail or quarantine the node.
+            fdf_log::info("Component '{}' was already started externally.", moniker);
+            return;
+          }
           fdf_log::error("Failed to StartComponent. {}", result->error_value());
           is_error = true;
         }
