@@ -5,64 +5,7 @@
 import("//build/components.gni")
 import("//build/test.gni")
 
-source_set("loop-backed-dispatcher") {
-  sources = [
-    "loop-backed-dispatcher-factory.cc",
-    "loop-backed-dispatcher-factory.h",
-    "loop-backed-dispatcher.cc",
-    "loop-backed-dispatcher.h",
-  ]
-
-  public_deps = [
-    ":dispatcher",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//src/lib/ddk",
-  ]
-
-  deps = [ "//zircon/system/ulib/fbl" ]
-}
-
-test("loop-backed-dispatcher-tests-bin") {
-  output_name = "loop-backed-dispatcher-tests"
-  sources = [ "loop-backed-dispatcher-test.cc" ]
-
-  deps = [
-    ":loop-backed-dispatcher",
-    "//src/devices/testing/mock-ddk",
-    "//src/lib/fxl/test:gtest_main",
-    "//src/lib/testing/predicates",
-    "//third_party/googletest:gtest",
-    "//zircon/system/ulib/sync:sync-cpp",
-  ]
-}
-
-fuchsia_unittest_package("loop-backed-dispatcher-tests") {
-  deps = [ ":loop-backed-dispatcher-tests-bin" ]
-}
-
-source_set("driver-runtime-backed-dispatcher") {
-  sources = [
-    "driver-runtime-backed-dispatcher-factory.cc",
-    "driver-runtime-backed-dispatcher-factory.h",
-    "driver-runtime-backed-dispatcher.cc",
-    "driver-runtime-backed-dispatcher.h",
-  ]
-
-  public_deps = [
-    ":dispatcher",
-    "//sdk/lib/driver/runtime:driver_runtime_cpp",
-    "//zircon/system/ulib/sync:sync-cpp",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    "//sdk/lib/driver/logging/cpp",
-    "//zircon/system/public",
-    "//zircon/system/ulib/fbl",
-  ]
-}
-
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/display/lib/driver-framework-migration-utils/dispatcher/testing:dfv2-driver-with-dispatcher migrate
 test("driver-runtime-backed-dispatcher-tests-bin") {
   output_name = "driver-runtime-backed-dispatcher-tests"
   sources = [ "driver-runtime-backed-dispatcher-test.cc" ]
@@ -84,6 +27,7 @@ test("driver-runtime-backed-dispatcher-tests-bin") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/display/lib/driver-framework-migration-utils/dispatcher/testing:dfv2-driver-with-dispatcher migrate
 fuchsia_unittest_package("driver-runtime-backed-dispatcher-tests") {
   deps = [ ":driver-runtime-backed-dispatcher-tests-bin" ]
 }
@@ -130,6 +74,71 @@ source_set("dispatcher") {
     "//sdk/lib/fidl/cpp/wire",
     "//zircon/system/public",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+source_set("loop-backed-dispatcher") {
+  sources = [
+    "loop-backed-dispatcher-factory.cc",
+    "loop-backed-dispatcher.cc",
+  ]
+  public = [
+    "loop-backed-dispatcher-factory.h",
+    "loop-backed-dispatcher.h",
+  ]
+  public_deps = [
+    ":dispatcher",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//src/lib/ddk",
+    "//zircon/system/ulib/fbl",
+  ]
+}
+
+cc_test_executable("loop-backed-dispatcher-tests-bin") {
+  sources = [ "loop-backed-dispatcher-test.cc" ]
+  output_name = "loop-backed-dispatcher-tests"
+  deps = [
+    ":loop-backed-dispatcher",
+    "//src/devices/testing/mock-ddk",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/predicates",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/sync:sync-cpp",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+fuchsia_unittest_package("loop-backed-dispatcher-tests") {
+  package_name = "loop-backed-dispatcher-tests-gn"
+  component_name = "loop-backed-dispatcher-tests"
+  deps = [ ":loop-backed-dispatcher-tests-bin" ]
+}
+
+source_set("driver-runtime-backed-dispatcher") {
+  sources = [
+    "driver-runtime-backed-dispatcher-factory.cc",
+    "driver-runtime-backed-dispatcher.cc",
+  ]
+  public = [
+    "driver-runtime-backed-dispatcher-factory.h",
+    "driver-runtime-backed-dispatcher.h",
+  ]
+  deps = [
+    "//sdk/lib/driver/logging/cpp",
+    "//zircon/system/public",
+  ]
+  visibility = [
+    ":*",
+    "//src/graphics/display/lib/driver-framework-migration-utils/dispatcher/testing:*",
+  ]
+  public_deps = [
+    ":dispatcher",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zx",
   ]
 }
