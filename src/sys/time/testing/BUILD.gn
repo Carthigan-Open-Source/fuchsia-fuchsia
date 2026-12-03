@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
 group("testing") {
   testonly = true
   deps = [
@@ -25,19 +23,6 @@ group("tests") {
     "fake-hrtimer:tests",
     "fidl",
   ]
-}
-
-fuchsia_component_manifest("manifest_with_fake_time") {
-  testonly = true
-  component_name = "timekeeper_with_fake_time"
-  manifest = "meta/timekeeper_with_fake_time.cml"
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/sys/time/timekeeper:bin_with_fake_time migrate
-fuchsia_component("timekeeper_with_fake_time") {
-  testonly = true
-  cm_label = ":manifest_with_fake_time"
-  deps = [ "//src/sys/time/timekeeper:bin_with_fake_time" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -117,4 +102,20 @@ fuchsia_component("timekeeper_for_integration") {
     "//src/sys/time/testing/realm-proxy:*",
   ]
   deps = [ "//src/sys/time/timekeeper:bin" ]
+}
+
+fuchsia_component_manifest("manifest_with_fake_time") {
+  testonly = true
+  component_name = "timekeeper_with_fake_time"
+  manifest = "meta/timekeeper_with_fake_time.cml"
+}
+
+fuchsia_component("timekeeper_with_fake_time") {
+  testonly = true
+  cm_label = ":manifest_with_fake_time"
+  visibility = [
+    ":*",
+    "//src/sys/time/testing/realm-proxy:*",
+  ]
+  deps = [ "//src/sys/time/timekeeper:bin_with_fake_time" ]
 }

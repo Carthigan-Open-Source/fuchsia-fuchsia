@@ -99,3 +99,36 @@ fx_package(
     testonly = True,
     components = [":timekeeper_for_integration"],
 )
+
+fx_component_manifest(
+    name = "manifest_with_fake_time",
+    testonly = True,
+    component_name = "timekeeper_with_fake_time",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/lib/fake-clock/lib:client.shard",
+        "//src/sys/time/timekeeper:config.shard",
+    ],
+    manifest = "meta/timekeeper_with_fake_time.cml",
+)
+
+fx_packaged_binary(
+    name = "timekeeper_with_fake_time_packaged_bin",
+    testonly = True,
+    binary = "//src/sys/time/timekeeper:bin_with_fake_time",
+    binary_name = "timekeeper_fake_time",
+)
+
+fx_component(
+    name = "timekeeper_with_fake_time",
+    testonly = True,
+    compiled_manifest = ":manifest_with_fake_time",
+    visibility = ["//src/sys/time/testing/realm-proxy:__pkg__"],
+    deps = [
+        # bazel2gn only unwraps fx_packaged_binary targets defined for a binary
+        # in the same package.
+        ":timekeeper_with_fake_time_packaged_bin",  # @bazel2gn:path_overwrite://src/sys/time/timekeeper:bin_with_fake_time
+    ],
+)
