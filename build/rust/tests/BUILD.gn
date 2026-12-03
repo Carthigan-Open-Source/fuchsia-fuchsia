@@ -22,6 +22,9 @@ group("tests") {
 
     # This tests the .rustdoc subtargets
     "//build/rust/tests/rustdoc($host_toolchain)",
+
+    # This tests the rustversion proc-macro crate
+    "//build/rust/tests/rustversion:tests",
   ]
 }
 

@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+default_rustc_prefix = "//prebuilt/third_party/rust/${host_os}-${host_cpu}"
+
+declare_args() {
+  # Sets a custom base directory for `rustc` and `cargo`.
+  # This can be used to test custom Rust toolchains.
+  # LINT.IfChange
+  rustc_prefix = default_rustc_prefix
+  # LINT.ThenChange(//build/bazel/BUILD.gn)
+}
+
+# rustc_prefix rebased to root_build_dir, useful in string expansions that go
+# into command arguments.
+rebased_rustc_prefix = rebase_path(rustc_prefix, root_build_dir)

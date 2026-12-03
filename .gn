@@ -51,6 +51,7 @@ no_check_targets = [ "//third_party/*" ]
 exec_script_whitelist = [
   "//build/config/fuchsia/platform_version.gni",
   "//build/config/clang/clang_toolchain_info.gni",
+  "//build/config/rust/rust_toolchain_info.gni",
   "//build/icu/build_config.gni",
   "//build/toolchain/default_concurrent_jobs.gni",
   "//build/toolchain/zircon/zircon_toolchain.gni",

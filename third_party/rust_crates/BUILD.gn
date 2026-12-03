@@ -1953,6 +1953,14 @@ group("rustls-webpki-0.103.17") {
   public_deps = [ ":rustls-webpki-v0_103_17" ]
 }
 
+group("rustversion") {
+  public_deps = [ ":rustversion-v1_0_23($host_toolchain)" ]
+}
+
+group("rustversion-1.0.23") {
+  public_deps = [ ":rustversion-v1_0_23" ]
+}
+
 if (!(current_os == "fuchsia")) {
   group("rustyline") {
     public_deps = [ ":rustyline-v19_0_0" ]
@@ -3468,7 +3476,7 @@ rustc_library("arc-swap-v1_9_5") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":rustversion-v1_0_22($host_toolchain)" ]
+  deps += [ ":rustversion-v1_0_23($host_toolchain)" ]
 
   rustenv = []
 
@@ -10546,10 +10554,10 @@ rustc_library("googletest-v0_14_4") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":rustversion-v1_0_22($host_toolchain)" ]
   deps += [ ":googletest_macro-v0_14_4($host_toolchain)" ]
   deps += [ ":num-traits-v0_2_19" ]
   deps += [ ":regex-v1_13_2" ]
+  deps += [ ":rustversion-v1_0_23($host_toolchain)" ]
 
   rustenv = []
 
@@ -17864,7 +17872,7 @@ rustc_library("rapidhash-v4_5_1") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":rustversion-v1_0_22($host_toolchain)" ]
+  deps += [ ":rustversion-v1_0_23($host_toolchain)" ]
 
   rustenv = []
 
@@ -19273,28 +19281,8 @@ rustc_library("rustls-pki-types-v1_16_0") {
   applicable_licenses = [ ":rustls-pki-types-v1_16_0.license" ]
 }
 
-rustc_macro("rustversion-v1_0_22") {
-  crate_name = "rustversion"
-  source_root = "//third_party/rust_crates/empty/rustversion/src/lib.rs"
-  output_name = "rustversion-afce81ab5c44fcc"
-  edition = "2015"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=afce81ab5c44fcc",
-    "-Cextra-filename=-afce81ab5c44fcc",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ "//build/licenses:fuchsia_license" ]
+group("rustversion-v1_0_23") {
+  public_deps = [ "//third_party/rust_crates/compat/rustversion" ]
 }
 
 license("rusty-fork-v0_3_1.license") {

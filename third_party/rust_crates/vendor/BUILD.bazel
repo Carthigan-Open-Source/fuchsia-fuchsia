@@ -2574,6 +2574,18 @@ alias(
 )
 
 alias(
+    name = "rustversion-1.0.23",
+    actual = "//third_party/rust_crates/vendor/rustversion-1.0.23:rustversion",
+    tags = ["manual"],
+)
+
+alias(
+    name = "rustversion",
+    actual = "//third_party/rust_crates/vendor/rustversion-1.0.23:rustversion",
+    tags = ["manual"],
+)
+
+alias(
     name = "rustyline-19.0.0",
     actual = "//third_party/rust_crates/vendor/rustyline-19.0.0:rustyline",
     tags = ["manual"],

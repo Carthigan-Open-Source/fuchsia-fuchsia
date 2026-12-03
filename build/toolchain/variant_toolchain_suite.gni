@@ -6,6 +6,7 @@
 # nor zircon_toolchain(), invoking it through toolchain_template below, GN will
 # refuse to compile if the template is not previously defined.
 import("//build/config/clang/clang_toolchain_info.gni")
+import("//build/config/rust/rust_toolchain_info.gni")
 import("//build/toolchain/clang_toolchain.gni")
 import("//build/toolchain/toolchain_tags.gni")
 import("//build/toolchain/variant_tags.gni")
@@ -63,6 +64,7 @@ template("_variant_toolchain") {
   pass_through_all_toolchain_variants = all_toolchain_variants
 
   pass_through_clang_toolchain_info = clang_toolchain_info
+  pass_through_rust_toolchain_info = rust_toolchain_info
 
   _target_type = invoker.toolchain_template
 
@@ -140,6 +142,9 @@ template("_variant_toolchain") {
       clang_toolchain_info = {
       }
       clang_toolchain_info = pass_through_clang_toolchain_info
+      rust_toolchain_info = {
+      }
+      rust_toolchain_info = pass_through_rust_toolchain_info
 
       # See comment above.
       select_variant_canonical = []

@@ -250,5 +250,6 @@ group("tests") {
     "docs/rustdoc-index",
     "docs/rustdoc-index:rustdoc-index(//build/toolchain:host_x64)",
     "tests",
+    "//build/config/rust:tests",
   ]
 }

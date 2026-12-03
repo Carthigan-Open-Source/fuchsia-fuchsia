@@ -300,6 +300,7 @@ config("no_download") {
     rustflags = [ "--remote-flag=--download_outputs=false" ]
   }
 }
+
 # Unstable features
 #
 # These configs enable unstable Rust features. Configs that enable unstable
@@ -308,3 +309,17 @@ config("no_download") {
 #
 # When adding a new config, make sure to add a TODO with a link to the tracking
 # issue.
+
+if (is_host) {
+  import("//build/testing/python_build_time_tests.gni")
+
+  python_build_time_tests("get_rustc_version_test") {
+    tests = [ "get_rustc_version_test.py" ]
+    inputs = [ "get_rustc_version.py" ]
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":get_rustc_version_test($host_toolchain)" ]
+}

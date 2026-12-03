@@ -23,9 +23,10 @@ import("//build/toolchain/default_tools.gni")
 # more details).
 template("basic_toolchain") {
   if (current_toolchain == default_toolchain) {
-    # This needs to be passed to basic toolchains because they can
-    # include configs() that depend on it.
+    # These need to be passed to basic toolchains because they can
+    # include configs() that depend on them.
     _pass_through_clang_toolchain_info = clang_toolchain_info
+    _pass_through_rust_toolchain_info = rust_toolchain_info
 
     # Basic toolchains should only be expanded once in the default toolchain.
     toolchain(target_name) {
@@ -57,6 +58,9 @@ template("basic_toolchain") {
         clang_toolchain_info = {
         }
         clang_toolchain_info = _pass_through_clang_toolchain_info
+        rust_toolchain_info = {
+        }
+        rust_toolchain_info = _pass_through_rust_toolchain_info
 
         # LINT.IfChange(in_default_toolchain)
         in_default_toolchain = false
