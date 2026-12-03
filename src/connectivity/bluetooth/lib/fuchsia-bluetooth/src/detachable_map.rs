@@ -12,13 +12,15 @@ use std::sync::{Arc, Weak};
 
 // TODO(https://fxbug.dev/42154109): This would be so so much easier with Arc::new_cyclic.
 
+type InnerMap<K, V> = HashMap<K, (Arc<V>, Arc<AtomicBool>)>;
+
 /// A weak reference to an entry in a DetachableMap. This is a weak reference, if the entry is
-/// detached before it is upgraded, the entry can be gone.
+/// detached or the map is dropped before it is upgraded, the entry can be gone.
 pub struct DetachableWeak<K, V> {
     /// Weak reference to the value, upgrading this doesn't guarantee it's in the map, but usually
     /// it is.
     inner: Weak<V>,
-    parent: Arc<RwLock<HashMap<K, (Arc<V>, Arc<AtomicBool>)>>>,
+    parent: Weak<RwLock<InnerMap<K, V>>>,
     /// Key reference, shared with all DetachableWeaks that reference the same entry in `parent`.
     /// false if anyone detached the entry or the key was replaced in `parent`, to prevent removing
     /// an entry at the same key.
@@ -41,7 +43,7 @@ impl<K: Clone, V> Clone for DetachableWeak<K, V> {
 impl<K: Hash + Eq, V> DetachableWeak<K, V> {
     fn new(
         item: &Arc<V>,
-        parent: Arc<RwLock<HashMap<K, (Arc<V>, Arc<AtomicBool>)>>>,
+        parent: Weak<RwLock<InnerMap<K, V>>>,
         key: K,
         key_ref: Arc<AtomicBool>,
     ) -> Self {
@@ -49,7 +51,8 @@ impl<K: Hash + Eq, V> DetachableWeak<K, V> {
     }
 
     /// Attempt to upgrade the weak pointer to an Arc, extending the lifetime of the value if
-    /// successful.  Returns None if the item has been dropped (by another client detaching this)
+    /// successful. Returns None if the item has been dropped (e.g. by another client detaching
+    /// this or by the map being dropped).
     pub fn upgrade(&self) -> Option<Arc<V>> {
         self.inner.upgrade()
     }
@@ -58,7 +61,10 @@ impl<K: Hash + Eq, V> DetachableWeak<K, V> {
     /// If other references to the item exist (from `upgrade`), it will not be dropped until those
     /// references are dropped.
     pub fn detach(self) {
-        let mut lock = self.parent.write();
+        let Some(parent) = self.parent.upgrade() else {
+            return;
+        };
+        let mut lock = parent.write();
         if self.key_ref.swap(false, Ordering::Relaxed) {
             // Dropping this reference only frees the key_ref and value if no other references are
             // held.
@@ -73,7 +79,7 @@ impl<K: Hash + Eq, V> DetachableWeak<K, V> {
 }
 
 pub struct LazyEntry<K, V> {
-    parent: Arc<RwLock<HashMap<K, (Arc<V>, Arc<AtomicBool>)>>>,
+    parent: Weak<RwLock<InnerMap<K, V>>>,
     key: K,
 }
 
@@ -84,7 +90,7 @@ impl<K: Clone, V> Clone for LazyEntry<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V> LazyEntry<K, V> {
-    fn new(parent: Arc<RwLock<HashMap<K, (Arc<V>, Arc<AtomicBool>)>>>, key: K) -> Self {
+    fn new(parent: Weak<RwLock<InnerMap<K, V>>>, key: K) -> Self {
         Self { parent, key }
     }
 
@@ -94,22 +100,33 @@ impl<K: Hash + Eq + Clone, V> LazyEntry<K, V> {
     }
 
     /// Attempt to insert into the map at `key`. Returns a detachable weak entry if the value was
-    /// inserted, and Err(value) if the item already existed.
-    /// Err(value) if the value was not able to be inserted.
+    /// inserted, and Err(value) if the item already existed or the map has been dropped.
     pub fn try_insert(&self, value: V) -> Result<DetachableWeak<K, V>, V> {
-        match self.parent.write().entry(self.key.clone()) {
-            Entry::Occupied(_) => return Err(value),
-            Entry::Vacant(entry) => {
-                let _ = entry.insert((Arc::new(value), Arc::new(AtomicBool::new(true))));
-            }
+        let Some(parent) = self.parent.upgrade() else {
+            return Err(value);
         };
-        Ok(self.get().unwrap())
+        match parent.write().entry(self.key.clone()) {
+            Entry::Occupied(_) => Err(value),
+            Entry::Vacant(entry) => {
+                let value = Arc::new(value);
+                let key_ref = Arc::new(AtomicBool::new(true));
+                let weak = DetachableWeak::new(
+                    &value,
+                    self.parent.clone(),
+                    self.key.clone(),
+                    key_ref.clone(),
+                );
+                let _ = entry.insert((value, key_ref));
+                Ok(weak)
+            }
+        }
     }
 
     /// Attempt to resolve the entry to a weak reference, as returned by `DetachableMap::get`.
-    /// Returns None if the key does not exist.
+    /// Returns None if the key does not exist or the map has been dropped.
     pub fn get(&self) -> Option<DetachableWeak<K, V>> {
-        self.parent.read().get(&self.key).and_then(|(v, key_ref)| {
+        let parent = self.parent.upgrade()?;
+        parent.read().get(&self.key).and_then(|(v, key_ref)| {
             let map = self.parent.clone();
             let key_ref = key_ref.clone();
             let key = self.key.clone();
@@ -124,7 +141,7 @@ impl<K: Hash + Eq + Clone, V> LazyEntry<K, V> {
 pub struct DetachableMap<K, V> {
     /// The map. For each key, it holds a reference to the value, and a shared bool indicating if
     /// the paired value is still in the map.
-    map: Arc<RwLock<HashMap<K, (Arc<V>, Arc<AtomicBool>)>>>,
+    map: Arc<RwLock<InnerMap<K, V>>>,
 }
 
 impl<K: Hash + Eq + Clone, V> Default for DetachableMap<K, V> {
@@ -165,7 +182,7 @@ impl<K: Hash + Eq + Clone, V> DetachableMap<K, V> {
     /// Returns a detachable reference to the value at the given key, if it exists.
     pub fn get(&self, key: &K) -> Option<DetachableWeak<K, V>> {
         self.map.read().get(key).and_then(|(v, key_ref)| {
-            let map = self.map.clone();
+            let map = Arc::downgrade(&self.map);
             let key_ref = key_ref.clone();
             let key = key.clone();
             Some(DetachableWeak::new(&v, map, key, key_ref))
@@ -177,7 +194,7 @@ impl<K: Hash + Eq + Clone, V> DetachableMap<K, V> {
     /// They can also be resolved to a detachable reference (as returned by `DetachableMap::get`) if
     /// the key already exists.
     pub fn lazy_entry(&self, key: &K) -> LazyEntry<K, V> {
-        LazyEntry::new(self.map.clone(), key.clone())
+        LazyEntry::new(Arc::downgrade(&self.map), key.clone())
     }
 }
 
@@ -323,5 +340,83 @@ mod test {
 
         let still_there = map.get(&1).expect("should be there");
         assert!(still_there.upgrade().is_some());
+    }
+
+    #[derive(Debug)]
+    struct DropTracker {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropTracker {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn dropping_map_drops_entries_with_outstanding_weak() {
+        let mut map = DetachableMap::default();
+        let dropped_0 = Arc::new(AtomicBool::new(false));
+        let dropped_1 = Arc::new(AtomicBool::new(false));
+
+        assert!(map.insert(0, DropTracker { dropped: dropped_0.clone() }).is_none());
+        assert!(map.insert(1, DropTracker { dropped: dropped_1.clone() }).is_none());
+
+        let weak = map.get(&0).expect("key exists");
+        drop(map);
+
+        assert!(dropped_0.load(Ordering::Relaxed));
+        assert!(dropped_1.load(Ordering::Relaxed));
+        assert!(weak.upgrade().is_none());
+
+        // Detaching after the map is dropped is a no-op and does not panic.
+        weak.detach();
+    }
+
+    #[test]
+    fn dropping_map_preserves_upgraded_arc_until_dropped() {
+        let mut map = DetachableMap::default();
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        assert!(map.insert(0, DropTracker { dropped: dropped.clone() }).is_none());
+
+        let weak = map.get(&0).expect("key exists");
+        let strong = weak.upgrade().expect("should upgrade");
+        drop(map);
+
+        // The upgraded Arc keeps the value alive even after the map is dropped.
+        assert!(!dropped.load(Ordering::Relaxed));
+        assert!(weak.upgrade().is_some());
+
+        // Once all strong references are dropped, the value is dropped.
+        drop(strong);
+        assert!(dropped.load(Ordering::Relaxed));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn dropping_map_invalidates_lazy_entry() {
+        let mut map = DetachableMap::default();
+        let dropped = Arc::new(AtomicBool::new(false));
+        assert!(map.insert(0, DropTracker { dropped: dropped.clone() }).is_none());
+
+        let existing_entry = map.lazy_entry(&0);
+        let vacant_entry = map.lazy_entry(&1);
+        drop(map);
+
+        // Outstanding LazyEntries must not keep the map or its entries alive.
+        assert!(dropped.load(Ordering::Relaxed));
+        assert!(existing_entry.get().is_none());
+        assert!(vacant_entry.get().is_none());
+
+        // Inserting into a dropped map returns Err(value).
+        let insert_dropped = Arc::new(AtomicBool::new(false));
+        let returned = vacant_entry
+            .try_insert(DropTracker { dropped: insert_dropped.clone() })
+            .err()
+            .expect("cannot insert into dropped map");
+        assert!(!insert_dropped.load(Ordering::Relaxed));
+        drop(returned);
+        assert!(insert_dropped.load(Ordering::Relaxed));
     }
 }
