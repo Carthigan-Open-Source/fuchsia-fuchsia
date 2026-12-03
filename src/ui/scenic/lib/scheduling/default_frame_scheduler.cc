@@ -273,7 +273,8 @@ void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBas
 
   // The second value, `wakeup_time_`, here is important for ensuring our flows stay connected.
   // If you change it please ensure the "request_to_render" flow stays connected.
-  const bool needs_render = ApplyUpdates(target_presentation_time, wakeup_time_, frame_number);
+  const auto [needs_render, min_asap_requested_time] =
+      ApplyUpdates(target_presentation_time, wakeup_time_, frame_number);
 
   if (needs_render) {
     inspect_last_successful_update_start_time_.Set(update_start_time.get());
@@ -318,10 +319,17 @@ void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBas
     TRACE_FLOW_END("gfx", "scenic_frame", frame_number);
 
     last_frame_is_presented_ = false;
+    if (min_asap_requested_time.has_value()) {
+      latched_asap_requested_time_ =
+          latched_asap_requested_time_.has_value()
+              ? std::min(*latched_asap_requested_time_, *min_asap_requested_time)
+              : *min_asap_requested_time;
+    }
     return;
   }
 
   last_frame_is_presented_ = true;
+  latched_asap_requested_time_.reset();
 
   // Logging the first few frames to find common startup bugs.
   if (frame_number < kNumDebugFrames) {
@@ -566,11 +574,25 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
 
   sessions_with_unsquashable_updates_pending_presentation_.clear();
 
-  if (!last_frame_is_presented_ || render_continuously_ || force_render_next_frame_) {
-    // Re-arm a pending `ForceRenderFrame()` immediately (whose wakeup
-    // `CancelPendingWakeupIfViolatesMinFrameInterval()` may have just cancelled with no session
-    // request to re-arm it); otherwise pace via `FramePredictor`.
-    RequestFrame(zx::time(0), /*schedule_asap=*/force_render_next_frame_);
+  FX_DCHECK(!latched_asap_requested_time_.has_value() || !last_frame_is_presented_);
+  if (force_render_next_frame_) {
+    // Re-arm a pending `ForceRenderFrame()` immediately because
+    // `CancelPendingWakeupIfViolatesMinFrameInterval()` may have cancelled its wakeup with no
+    // pending session request.
+    RequestFrame(zx::time(0), /*schedule_asap=*/true);
+  } else if (latched_asap_requested_time_.has_value()) {
+    // `!last_frame_is_presented_` covers deferred in-flight renders (including empty ones under
+    // `render_continuously_` or `force_render_next_frame_`), and any latched presents were already
+    // erased from `pending_present_requests_`, so `HandleNextFrameRequest()` cannot recover their
+    // ASAP flag or requested presentation time. Preserve the minimum latched ASAP
+    // `requested_presentation_time` so immediate ASAP requests wake at `now` while future ASAP
+    // requests pace post-VSync via `ComputeAsapPresentationAndWakeupTimes()` instead of presenting
+    // early.
+    RequestFrame(*latched_asap_requested_time_, /*schedule_asap=*/true);
+  } else if (!last_frame_is_presented_ || render_continuously_) {
+    // Keep non-ASAP latched frames (and `render_continuously_` frames) paced via `FramePredictor`
+    // to avoid waking immediately after presentation and contending with sysmem buffer teardown.
+    RequestFrame(zx::time(0), /*schedule_asap=*/false);
   }
   // Schedule next frame if any unhandled presents are left.
   HandleNextFrameRequest();
@@ -583,9 +605,9 @@ void DefaultFrameScheduler::RemoveSession(SessionId session_id) {
   presents_.erase(begin_it, end_it);
 }
 
-std::unordered_map<SessionId, PresentId> DefaultFrameScheduler::CollectUpdatesForThisFrame(
+DefaultFrameScheduler::CollectedUpdates DefaultFrameScheduler::CollectUpdatesForThisFrame(
     zx::time target_presentation_time) {
-  std::unordered_map<SessionId, PresentId> updates;
+  CollectedUpdates result;
 
   SessionId current_session = scheduling::kInvalidSessionId;
   bool hit_limit = false;
@@ -607,7 +629,13 @@ std::unordered_map<SessionId, PresentId> DefaultFrameScheduler::CollectUpdatesFo
         TRACE_FLOW_END("gfx", "request_to_render", present_request.flow_id);
       }
       // Return only the last relevant present id for each session.
-      updates[current_session] = id_pair.present_id;
+      result.updates[current_session] = id_pair.present_id;
+      if (present_request.schedule_asap) {
+        result.min_asap_requested_time = result.min_asap_requested_time.has_value()
+                                             ? std::min(*result.min_asap_requested_time,
+                                                        present_request.requested_presentation_time)
+                                             : present_request.requested_presentation_time;
+      }
       if (!present_request.squashable) {
         sessions_with_unsquashable_updates_pending_presentation_.emplace(id_pair.session_id);
       }
@@ -621,13 +649,13 @@ std::unordered_map<SessionId, PresentId> DefaultFrameScheduler::CollectUpdatesFo
   }
 
 #if defined(USE_FLATLAND_VERBOSE_LOGGING)
-  if (updates.empty()) {
+  if (result.updates.empty()) {
     FLATLAND_VERBOSE_LOG << "FrameScheduler::CollectUpdatesForThisFrame() frame_number="
                          << frame_number_ << "  no updates for target_presentation_time="
                          << target_presentation_time.get();
   } else {
     std::ostringstream oss;
-    for (const auto& [session_id, present_id] : updates) {
+    for (const auto& [session_id, present_id] : result.updates) {
       oss << "\n                    session_id=" << session_id << " present_id=" << present_id;
     }
     FLATLAND_VERBOSE_LOG << "FrameScheduler::CollectUpdatesForThisFrame() frame_number="
@@ -636,7 +664,7 @@ std::unordered_map<SessionId, PresentId> DefaultFrameScheduler::CollectUpdatesFo
   }
 #endif
 
-  return updates;
+  return result;
 }
 
 void DefaultFrameScheduler::PrepareUpdates(const std::unordered_map<SessionId, PresentId>& updates,
@@ -665,8 +693,8 @@ void DefaultFrameScheduler::SetLatchedTimeForPresentsUpTo(SchedulingIdPair id_pa
                 });
 }
 
-bool DefaultFrameScheduler::ApplyUpdates(zx::time target_presentation_time, zx::time latched_time,
-                                         uint64_t frame_number) {
+DefaultFrameScheduler::ApplyUpdatesResult DefaultFrameScheduler::ApplyUpdates(
+    zx::time target_presentation_time, zx::time latched_time, uint64_t frame_number) {
   FX_DCHECK(latched_time <= target_presentation_time)
       << "latched_time=" << latched_time.get()
       << " target_presentation_time=" << target_presentation_time.get()
@@ -692,9 +720,8 @@ bool DefaultFrameScheduler::ApplyUpdates(zx::time target_presentation_time, zx::
   // possibilities for optimization:
   //   - return vector instead of `unordered_map`
   //   - reuse memory instead of allocating extra frame (more effective with vectors than maps)
-  const std::unordered_map<SessionId, PresentId> update_map =
-      CollectUpdatesForThisFrame(target_presentation_time);
-  PrepareUpdates(update_map, latched_time, frame_number);
+  const CollectedUpdates collected = CollectUpdatesForThisFrame(target_presentation_time);
+  PrepareUpdates(collected.updates, latched_time, frame_number);
 
   // Micro-optimize tracing.
   if (TRACE_CATEGORY_ENABLED("gfx")) {
@@ -702,16 +729,17 @@ bool DefaultFrameScheduler::ApplyUpdates(zx::time target_presentation_time, zx::
     // but there is a non-negligible cost if there are multiple presents.
     TRACE_DURATION("gfx", "scenic_session_present/prepare_to_render", "frame_number",
                    TA_UINT64(frame_number), "latched_time", TA_INT64(latched_time.get()));
-    for (auto [session_id, present_id] : update_map) {
+    for (auto [session_id, present_id] : collected.updates) {
       TRACE_FLOW_STEP("gfx", "scenic_session_present/prepare_to_render",
                       SESSION_TRACE_ID(session_id, present_id));
     }
   }
 
-  update_sessions_(update_map, frame_number);
+  update_sessions_(collected.updates, frame_number);
 
   // If anything was updated, we need to render.
-  return !update_map.empty();
+  return {.needs_render = !collected.updates.empty(),
+          .min_asap_requested_time = collected.min_asap_requested_time};
 }
 
 void DefaultFrameScheduler::SignalPresentedUpTo(uint64_t frame_number,

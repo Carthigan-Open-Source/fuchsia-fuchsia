@@ -972,6 +972,183 @@ TEST_F(FrameSchedulerTest, ScheduleAsapWithZeroTime_ShouldScheduleASAP) {
 }
 
 TEST_F(FrameSchedulerTest,
+       ScheduleAsap_WhenPreviousFrameStillInFlight_ShouldRenderImmediatelyAfterPresentation) {
+  constexpr SessionId kSessionId = 1;
+
+  // Render frame 1 and leave it in flight.
+  ScheduleUpdate(kSessionId, Now(), /*squashable=*/true, /*schedule_asap=*/true);
+  RunLoopUntilIdle();
+  EXPECT_EQ(update_sessions_call_count_, 1u);
+  ASSERT_TRUE(frame_presented_callback_.has_value());
+
+  // Advance slightly and schedule frame 2 with `schedule_asap=true` while frame 1 is still in
+  // flight. Frame 2 will latch updates and then skip rendering until frame 1 completes.
+  RunLoopFor(zx::msec(5));
+  ScheduleUpdate(kSessionId, Now(), /*squashable=*/true, /*schedule_asap=*/true);
+  RunLoopUntilIdle();
+  EXPECT_EQ(update_sessions_call_count_, 2u);
+  EXPECT_EQ(cpu_work_done_count_, 1u);
+
+  // Completing frame 1 should reschedule the skipped ASAP frame to render immediately (`now`), not
+  // defer it to the next predicted latch point.
+  FireFramePresentedCallback();
+  RunLoopUntilIdle();
+  EXPECT_EQ(cpu_work_done_count_, 2u);
+  EXPECT_TRUE(frame_presented_callback_.has_value());
+}
+
+TEST_F(FrameSchedulerTest,
+       NormalSession_WhenPreviousFrameStillInFlight_ShouldPaceViaFramePredictorAfterPresentation) {
+  constexpr SessionId kSessionId = 1;
+  const zx::duration vsync_interval = vsync_timing_->vsync_interval();
+
+  // Render frame 1 for a normal session and leave it in flight.
+  ScheduleUpdate(kSessionId, zx::time(0), /*squashable=*/true, /*schedule_asap=*/false);
+  RunLoopFor(vsync_interval);
+  EXPECT_EQ(update_sessions_call_count_, 1u);
+  EXPECT_EQ(cpu_work_done_count_, 1u);
+  ASSERT_TRUE(frame_presented_callback_.has_value());
+
+  // Schedule normal frame 2 while frame 1 is still in flight; it latches updates and skips
+  // rendering until frame 1 completes.
+  vsync_timing_->set_last_vsync_time(Now());
+  ScheduleUpdate(kSessionId, zx::time(0), /*squashable=*/true, /*schedule_asap=*/false);
+  RunLoopFor(vsync_interval);
+  EXPECT_EQ(update_sessions_call_count_, 2u);
+  EXPECT_EQ(cpu_work_done_count_, 1u);
+
+  // Completing frame 1 must pace the latched normal frame via `FramePredictor` instead of waking
+  // immediately (`schedule_asap=true`).
+  vsync_timing_->set_last_vsync_time(Now());
+  FireFramePresentedCallback();
+  RunLoopUntilIdle();
+  EXPECT_EQ(cpu_work_done_count_, 1u);
+  EXPECT_FALSE(frame_presented_callback_.has_value());
+  ASSERT_TRUE(scheduler_.next_wakeup().has_value());
+  EXPECT_GT(*scheduler_.next_wakeup(), Now());
+
+  RunLoopFor(vsync_interval);
+  EXPECT_EQ(cpu_work_done_count_, 2u);
+  EXPECT_TRUE(frame_presented_callback_.has_value());
+}
+
+TEST_F(FrameSchedulerTest,
+       NormalSession_WithUncollectedFutureAsapWhileInFlight_ShouldPaceViaFramePredictor) {
+  constexpr SessionId kAsapSessionId = 1;
+  constexpr SessionId kNormalSessionId = 2;
+  const zx::duration vsync_interval = vsync_timing_->vsync_interval();
+
+  // Render normal frame 1 and leave it in flight.
+  ScheduleUpdate(kNormalSessionId, zx::time(0), /*squashable=*/true, /*schedule_asap=*/false);
+  RunLoopFor(vsync_interval);
+  ASSERT_EQ(cpu_work_done_count_, 1u);
+  ASSERT_TRUE(frame_presented_callback_.has_value());
+  vsync_timing_->set_last_vsync_time(Now());
+
+  // Schedule a future ASAP present on session 1 and a normal present on session 2 while frame 1 is
+  // in flight. Only session 2 should latch; session 1's future ASAP request remains pending.
+  ScheduleUpdate(kAsapSessionId, Now() + vsync_interval * 5, /*squashable=*/true,
+                 /*schedule_asap=*/true);
+  ScheduleUpdate(kNormalSessionId, zx::time(0), /*squashable=*/true, /*schedule_asap=*/false);
+  RunLoopFor(vsync_interval);
+  EXPECT_EQ(update_sessions_call_count_, 2u);
+  EXPECT_EQ(last_sessions_to_update_.size(), 1u);
+  EXPECT_EQ(cpu_work_done_count_, 1u);
+
+  // Completing frame 1 must pace session 2's latched normal frame via `FramePredictor`, not wake
+  // immediately due to session 1's uncollected future ASAP request.
+  vsync_timing_->set_last_vsync_time(Now());
+  FireFramePresentedCallback();
+  RunLoopUntilIdle();
+  EXPECT_EQ(cpu_work_done_count_, 1u);
+  EXPECT_FALSE(frame_presented_callback_.has_value());
+  ASSERT_TRUE(scheduler_.next_wakeup().has_value());
+  EXPECT_GT(*scheduler_.next_wakeup(), Now());
+}
+
+TEST_F(FrameSchedulerTest,
+       ScheduleAsap_CoLatchedWithHigherIdNormalSessionWhileInFlight_ShouldRenderImmediately) {
+  constexpr SessionId kAsapSessionId = 1;
+  constexpr SessionId kNormalSessionId = 2;
+
+  // Render frame 1 and leave it in flight.
+  ScheduleUpdate(kAsapSessionId, Now(), /*squashable=*/true, /*schedule_asap=*/true);
+  RunLoopUntilIdle();
+  ASSERT_EQ(cpu_work_done_count_, 1u);
+  ASSERT_TRUE(frame_presented_callback_.has_value());
+
+  // Co-latch a higher-ID normal session with a lower-ID ASAP session in the same collection pass
+  // while frame 1 is still in flight.
+  RunLoopFor(zx::msec(5));
+  ScheduleUpdate(kNormalSessionId, zx::time(0), /*squashable=*/true, /*schedule_asap=*/false);
+  ScheduleUpdate(kAsapSessionId, Now(), /*squashable=*/true, /*schedule_asap=*/true);
+  RunLoopUntilIdle();
+  EXPECT_EQ(update_sessions_call_count_, 2u);
+  EXPECT_EQ(last_sessions_to_update_.size(), 2u);
+  EXPECT_EQ(cpu_work_done_count_, 1u);
+
+  // Completing frame 1 must reschedule immediately because session 1's ASAP present was collected.
+  FireFramePresentedCallback();
+  RunLoopUntilIdle();
+  EXPECT_EQ(cpu_work_done_count_, 2u);
+  EXPECT_TRUE(frame_presented_callback_.has_value());
+}
+
+TEST_F(FrameSchedulerTest,
+       ScheduleAsap_FollowedByNormalLatchWhileInFlight_PreservesAsapThenClearsAfterRender) {
+  constexpr SessionId kAsapSessionId = 1;
+  constexpr SessionId kNormalSessionId = 2;
+  const zx::duration vsync_interval = vsync_timing_->vsync_interval();
+
+  // Render frame 1 and leave it in flight.
+  ScheduleUpdate(kAsapSessionId, Now(), /*squashable=*/true, /*schedule_asap=*/true);
+  RunLoopUntilIdle();
+  EXPECT_EQ(update_sessions_call_count_, 1u);
+  ASSERT_TRUE(frame_presented_callback_.has_value());
+
+  // Latch an ASAP update while frame 1 is in flight.
+  RunLoopFor(zx::msec(5));
+  ScheduleUpdate(kAsapSessionId, Now(), /*squashable=*/true, /*schedule_asap=*/true);
+  RunLoopUntilIdle();
+  EXPECT_EQ(update_sessions_call_count_, 2u);
+  EXPECT_EQ(cpu_work_done_count_, 1u);
+
+  // Also latch a normal update on another session while frame 1 is still in flight.
+  ScheduleUpdate(kNormalSessionId, zx::time(0), /*squashable=*/true, /*schedule_asap=*/false);
+  RunLoopFor(vsync_interval);
+  EXPECT_EQ(update_sessions_call_count_, 3u);
+  EXPECT_EQ(cpu_work_done_count_, 1u);
+
+  // Completing frame 1 must still reschedule immediately because the latched frame included an
+  // ASAP update.
+  FireFramePresentedCallback();
+  RunLoopUntilIdle();
+  EXPECT_EQ(update_sessions_call_count_, 4u);
+  EXPECT_EQ(cpu_work_done_count_, 2u);
+  ASSERT_TRUE(frame_presented_callback_.has_value());
+
+  // Once rendered, the latched-ASAP flag must be cleared so a subsequent normal dropped-in-flight
+  // frame paces via `FramePredictor`.
+  vsync_timing_->set_last_vsync_time(Now());
+  ScheduleUpdate(kNormalSessionId, zx::time(0), /*squashable=*/true, /*schedule_asap=*/false);
+  RunLoopFor(vsync_interval);
+  EXPECT_EQ(update_sessions_call_count_, 5u);
+  EXPECT_EQ(cpu_work_done_count_, 2u);
+
+  vsync_timing_->set_last_vsync_time(Now());
+  FireFramePresentedCallback();
+  RunLoopUntilIdle();
+  EXPECT_EQ(cpu_work_done_count_, 2u);
+  EXPECT_FALSE(frame_presented_callback_.has_value());
+  ASSERT_TRUE(scheduler_.next_wakeup().has_value());
+  EXPECT_GT(*scheduler_.next_wakeup(), Now());
+
+  RunLoopFor(vsync_interval);
+  EXPECT_EQ(cpu_work_done_count_, 3u);
+  EXPECT_TRUE(frame_presented_callback_.has_value());
+}
+
+TEST_F(FrameSchedulerTest,
        ScheduleAsap_FutureAsapUpdateOnOtherSession_ShouldNotForceImmediateWakeupForNormalSession) {
   constexpr SessionId kAsapSessionId = 1;
   constexpr SessionId kNormalSessionId = 2;
@@ -1403,6 +1580,73 @@ TEST_F(FrameSchedulerTest, VrrFastTeGrid_InFlightLatchedRecoveryPacesForFullBudg
   RunLoopUntil(zx::time(0) + zx::msec(15));
   ASSERT_EQ(rendered_targets.size(), 2u);
   EXPECT_EQ(rendered_targets[1], zx::time(0) + zx::msec(20));
+}
+
+TEST_F(FrameSchedulerTest,
+       ScheduleAsap_FutureTargetCoLatchedByNormalWhileInFlight_DoesNotPresentEarly) {
+  constexpr SessionId kAsapSessionId = 1;
+  constexpr SessionId kNormalSessionId = 2;
+  constexpr zx::duration kTeInterval = zx::usec(4167);
+
+  // 4.167ms TE grid (240Hz) with 2x (8.334ms) `min_frame_interval` and a 13ms predicted offset.
+  vsync_timing_->set_vsync_interval(kTeInterval);
+  vsync_timing_->set_min_vsync_multiple(2);
+
+  std::vector<zx::time> rendered_targets;
+  std::unordered_map<SessionId, PresentId> last_updated_sessions;
+  std::optional<FramePresentedCallback> pending_present_cb;
+  auto vrr_scheduler = std::make_unique<DefaultFrameScheduler>(
+      std::make_unique<ConstantFramePredictor>(/*static_vsync_offset=*/zx::msec(13)));
+  vrr_scheduler->Initialize(
+      vsync_timing_,
+      /*update_sessions=*/
+      [&](const auto& sessions_to_update, auto) { last_updated_sessions = sessions_to_update; },
+      /*on_cpu_work_done=*/[]() {},
+      /*on_frame_presented=*/[](auto, auto) {},
+      /*render_scheduled_frame=*/
+      [&](auto, zx::time presentation_time, FramePresentedCallback cb) {
+        rendered_targets.push_back(presentation_time);
+        pending_present_cb = std::move(cb);
+      });
+
+  // Launch frame 1 at TE tick 1 (4.167ms) targeting TE tick 2 (8.334ms) and leave it in flight.
+  RunLoopUntil(zx::time(0) + kTeInterval);
+  vsync_timing_->set_last_vsync_time(zx::time(0) + kTeInterval);
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0), {kAsapSessionId, 1}, /*squashable=*/true,
+                                          /*schedule_asap=*/true);
+  RunLoopUntilIdle();
+  ASSERT_EQ(rendered_targets.size(), 1u);
+  EXPECT_EQ(rendered_targets[0], zx::time(0) + 2 * kTeInterval);
+
+  // At 5ms (last VSync 4.167ms), schedule a future ASAP present targeting TE tick 5 (20.835ms) and
+  // a normal present with `zx::time(0)`. With a 13ms offset, the normal session targets 20.835ms
+  // and wakes at 7.835ms, co-latching both presents while frame 1 is still in flight.
+  RunLoopUntil(zx::time(0) + zx::msec(5));
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + 5 * kTeInterval, {kAsapSessionId, 2},
+                                          /*squashable=*/true, /*schedule_asap=*/true);
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0), {kNormalSessionId, 1}, /*squashable=*/true,
+                                          /*schedule_asap=*/false);
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + 5 * kTeInterval - zx::msec(13));
+
+  RunLoopUntil(zx::time(0) + 5 * kTeInterval - zx::msec(13));
+  ASSERT_EQ(rendered_targets.size(), 1u);
+  EXPECT_EQ(last_updated_sessions.size(), 2u);
+
+  // Frame 1 presents at 8.334ms. `HandleFramePresented()` must preserve the latched ASAP present's
+  // 20.835ms target and pace post-VSync (4 * kTeInterval + 1ms = 17.668ms) instead of waking
+  // immediately at 8.334ms and presenting early.
+  RunLoopUntil(zx::time(0) + 2 * kTeInterval);
+  vsync_timing_->set_last_vsync_time(zx::time(0) + 2 * kTeInterval);
+  DeliverPresent(pending_present_cb, zx::time(0) + zx::usec(7500), zx::time(0) + 2 * kTeInterval);
+  ASSERT_TRUE(vrr_scheduler->next_wakeup().has_value());
+  EXPECT_GT(*vrr_scheduler->next_wakeup(), zx::time(0) + 2 * kTeInterval);
+  EXPECT_EQ(*vrr_scheduler->next_wakeup(), zx::time(0) + 4 * kTeInterval + zx::msec(1));
+  RunLoopUntilIdle();
+  EXPECT_EQ(rendered_targets.size(), 1u);
+
+  RunLoopUntil(zx::time(0) + 4 * kTeInterval + zx::msec(1));
+  ASSERT_EQ(rendered_targets.size(), 2u);
+  EXPECT_EQ(rendered_targets[1], zx::time(0) + 5 * kTeInterval);
 }
 
 TEST_F(FrameSchedulerTest, VrrFastTeGrid_SynchronousCallbackAndDroppedFrameClearInFlightTarget) {

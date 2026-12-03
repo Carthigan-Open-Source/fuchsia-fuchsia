@@ -129,9 +129,14 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // reset `in_flight_target_presentation_time_` first and re-request all pending wakeup reasons.
   void CancelPendingWakeupIfViolatesMinFrameInterval();
 
+  struct ApplyUpdatesResult {
+    bool needs_render = false;
+    std::optional<zx::time> min_asap_requested_time;
+  };
+
   // Executes updates that are scheduled up to and including a given presentation time.
-  bool ApplyUpdates(zx::time target_presentation_time, zx::time latched_time,
-                    uint64_t frame_number);
+  ApplyUpdatesResult ApplyUpdates(zx::time target_presentation_time, zx::time latched_time,
+                                  uint64_t frame_number);
 
   // Return true if there are any scheduled session updates that have not yet been applied.
   bool HaveUpdatableSessions() const { return !pending_present_requests_.empty(); }
@@ -147,10 +152,15 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // `present_id`.
   void SetLatchedTimeForPresentsUpTo(SchedulingIdPair id_pair, zx::time latched_time);
 
+  struct CollectedUpdates {
+    std::unordered_map<SessionId, PresentId> updates;
+    std::optional<zx::time> min_asap_requested_time;
+  };
+
   // Extracts all presents that should be updated this frame and returns them as a map of
-  // `SessionIds` to the last `PresentId` that should be updated for that session.
-  std::unordered_map<SessionId, PresentId> CollectUpdatesForThisFrame(
-      zx::time target_presentation_time);
+  // `SessionIds` to the last `PresentId` that should be updated for that session, along with the
+  // minimum `requested_presentation_time` across any collected `schedule_asap` presents.
+  CollectedUpdates CollectUpdatesForThisFrame(zx::time target_presentation_time);
 
   // Prepares all per-present data for later `OnFrameRendered` and `OnFramePresented` events.
   void PrepareUpdates(const std::unordered_map<SessionId, PresentId>& updates,
@@ -194,6 +204,10 @@ class DefaultFrameScheduler final : public FrameScheduler {
   uint64_t frame_number_ = 1;
   uint64_t last_presented_frame_number_ = 0;
   bool last_frame_is_presented_ = false;
+  // Minimum `requested_presentation_time` across `schedule_asap` updates latched while the
+  // previous frame was still in flight. Invariant: `!latched_asap_requested_time_.has_value() ||
+  // !last_frame_is_presented_`. Cleared once those latched updates start rendering.
+  std::optional<zx::time> latched_asap_requested_time_;
   std::deque<zx::time> outstanding_latch_points_;
   bool render_continuously_ = false;
   // Set by `ForceRenderFrame()`; cleared when the forced frame starts rendering.
