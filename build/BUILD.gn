@@ -651,7 +651,6 @@ group("deprecated_zx_wrapper_allowlist") {
     "//zircon/system/ulib/perftest:*",
     "//zircon/system/ulib/pretty:*",
     "//zircon/system/ulib/profile:*",
-    "//zircon/system/ulib/ram-crashlog:*",
     "//zircon/system/ulib/refcount:*",
     "//zircon/system/ulib/region-alloc:*",
     "//zircon/system/ulib/runtests-utils:*",
