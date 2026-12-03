@@ -28,7 +28,7 @@ impl Nla for Nl80211BssAttr {
         match self {
             Bssid(val) => size_of_val(val),
             Frequency(val) => size_of_val(val),
-            InformationElement(val) => size_of_val(&val[..]),
+            InformationElement(val) => size_of_val(val.as_slice()),
             LastSeenBoottime(val) => size_of_val(val),
             SignalMbm(val) => size_of_val(val),
             Capability(val) => size_of_val(val),
@@ -54,9 +54,9 @@ impl Nla for Nl80211BssAttr {
     fn emit_value(&self, buffer: &mut [u8]) {
         use Nl80211BssAttr::*;
         match self {
-            Bssid(val) => buffer.copy_from_slice(&val[..]),
+            Bssid(val) => buffer.copy_from_slice(val),
             Frequency(val) => NativeEndian::write_u32(buffer, *val),
-            InformationElement(val) => buffer.copy_from_slice(&val[..]),
+            InformationElement(val) => buffer.copy_from_slice(val),
             LastSeenBoottime(val) => NativeEndian::write_u64(buffer, *val),
             SignalMbm(val) => NativeEndian::write_i32(buffer, *val),
             Capability(val) => NativeEndian::write_u16(buffer, *val),
@@ -157,6 +157,7 @@ impl Nla for ChainSignalAttr {
         self.id
     }
 
+    #[allow(clippy::indexing_slicing)]
     fn emit_value(&self, buffer: &mut [u8]) {
         buffer[0] = self.rssi as u8;
     }
@@ -166,10 +167,10 @@ impl<'a, T: AsRef<[u8]> + ?Sized> Parseable<NlaBuffer<&'a T>> for ChainSignalAtt
     type Error = DecodeError;
     fn parse(buf: &NlaBuffer<&'a T>) -> Result<Self, DecodeError> {
         let payload = buf.value();
-        if payload.is_empty() {
-            return Err(DecodeError::from("ChainSignalAttr payload is empty".to_string()));
-        }
-        Ok(Self { id: buf.kind(), rssi: payload[0] as i8 })
+        let &rssi = payload
+            .first()
+            .ok_or_else(|| DecodeError::from("ChainSignalAttr payload is empty".to_string()))?;
+        Ok(Self { id: buf.kind(), rssi: rssi as i8 })
     }
 }
 

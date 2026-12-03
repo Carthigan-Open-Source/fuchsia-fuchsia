@@ -69,6 +69,7 @@ impl Nla for Nl80211StaInfoAttr {
         }
     }
 
+    #[allow(clippy::indexing_slicing)]
     fn emit_value(&self, buffer: &mut [u8]) {
         use Nl80211StaInfoAttr::*;
         match self {

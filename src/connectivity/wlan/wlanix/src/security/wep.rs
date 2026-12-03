@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::{format_err, Error};
+use anyhow::{Error, format_err};
 use wlan_common::security::wep::WepKey;
 
 const NUM_WEP_KEYS: usize = 4;
@@ -33,17 +33,10 @@ impl WepKeys {
 
     /// Set one WEP key. This checks that the index is valid and that the key is a valid WEP key.
     pub fn set_key(&mut self, key: Vec<u8>, index: usize) -> Result<(), Error> {
-        let index = match index {
-            0..NUM_WEP_KEYS => index,
-            NUM_WEP_KEYS.. => {
-                return Err(format_err!(
-                    "invalid key index greater than {NUM_WEP_KEYS}, key will not be set"
-                ))
-            }
-        };
-
-        let key = WepKey::parse(key)?;
-        self.keys[index] = Some(key);
+        let entry = self.keys.get_mut(index).ok_or_else(|| {
+            format_err!("invalid key index greater than {NUM_WEP_KEYS}, key will not be set")
+        })?;
+        *entry = Some(WepKey::parse(key)?);
 
         // Set the key index if the index has not been set and this is the first key saved. This
         // will not override the index set through the API.
@@ -57,6 +50,7 @@ impl WepKeys {
     /// This returns the key to use of the multiple that could be saved. The key index is set if a
     /// new key is added and no index has been set, so this should only be None if no key has been
     /// set. The index must be valid to be set, so there is no error checking here.
+    #[allow(clippy::indexing_slicing)] // Invariant: `key_index` is validated `< NUM_WEP_KEYS`.
     pub fn get_key(&self) -> Option<WepKey> {
         self.key_index.and_then(|index| self.keys[index].clone())
     }
@@ -65,7 +59,7 @@ impl WepKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wlan_common::security::wep::{WEP104_KEY_BYTES, WEP40_KEY_BYTES};
+    use wlan_common::security::wep::{WEP40_KEY_BYTES, WEP104_KEY_BYTES};
 
     #[test]
     fn test_wep_keys_new() {

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 // Turn on additional lints that could lead to unexpected crashes in production code
+#![deny(clippy::let_underscore_future)]
 #![warn(clippy::indexing_slicing)]
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 #![warn(clippy::unwrap_used)]

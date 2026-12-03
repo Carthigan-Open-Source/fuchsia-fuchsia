@@ -2,6 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#![deny(clippy::let_underscore_future)]
+#![warn(clippy::indexing_slicing)]
+#![cfg_attr(test, allow(clippy::indexing_slicing))]
+#![warn(clippy::unwrap_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+#![warn(clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::expect_used))]
+#![warn(clippy::unreachable)]
+#![cfg_attr(test, allow(clippy::unreachable))]
+#![warn(clippy::unimplemented)]
+#![cfg_attr(test, allow(clippy::unimplemented))]
+
 use crate::nl80211::{Nl80211RateInfoAttr, Nl80211StaInfoAttr};
 use crate::security::Credential;
 use crate::security::wep::WepKeys;
@@ -480,24 +492,24 @@ async fn handle_wifi_chip_request<I: IfaceManager, P: PowerManager>(
                     // TODO(b/298030634): Use the iface name to identify the correct iface here.
                     let reqs = iface.into_stream();
                     let ifaces = iface_manager.list_ifaces();
-                    if ifaces.is_empty() {
-                        warn!("No iface available for GetStaIface.");
-                        responder
-                            .send(Err(zx::sys::ZX_ERR_INVALID_ARGS))
-                            .context("send GetStaIface response")?;
-                    } else {
+                    if let Some(&iface_id) = ifaces.first() {
                         responder.send(Ok(())).context("send GetStaIface response")?;
                         // Drop the wake lease before the long-running serve_wifi_sta_iface
                         // task takes over.
                         drop(wake_lease);
                         serve_wifi_sta_iface(
-                            ifaces[0],
+                            iface_id,
                             Arc::clone(&iface_manager),
                             Arc::clone(&power_manager),
                             Arc::clone(&state),
                             reqs,
                         )
                         .await;
+                    } else {
+                        warn!("No iface available for GetStaIface.");
+                        responder
+                            .send(Err(zx::sys::ZX_ERR_INVALID_ARGS))
+                            .context("send GetStaIface response")?;
                     }
                 }
                 None => {
@@ -512,18 +524,12 @@ async fn handle_wifi_chip_request<I: IfaceManager, P: PowerManager>(
             let _wake_lease = power_manager.take_wake_lease("wlanix-remove-iface").await;
             // TODO(b/298030634): Use the iface name to identify the correct iface here.
             let ifaces = iface_manager.list_ifaces();
-            if ifaces.is_empty() {
-                warn!("No iface available to remove.");
-                responder
-                    .send(Err(zx::sys::ZX_ERR_INVALID_ARGS))
-                    .context("send RemoveStaIface response")?;
-            } else {
-                info!("Removing iface {}", ifaces[0]);
-                match iface_manager.destroy_iface(ifaces[0]).await {
+            if let Some(&iface_id) = ifaces.first() {
+                info!("Removing iface {}", iface_id);
+                match iface_manager.destroy_iface(iface_id).await {
                     Ok(()) => {
                         state.lock().on_sta_iface_removed();
-                        telemetry_sender
-                            .send(TelemetryEvent::ClientIfaceDestroyed { iface_id: ifaces[0] });
+                        telemetry_sender.send(TelemetryEvent::ClientIfaceDestroyed { iface_id });
                         responder.send(Ok(())).context("send RemoveStaIface response")?;
                     }
                     Err(e) => {
@@ -534,6 +540,11 @@ async fn handle_wifi_chip_request<I: IfaceManager, P: PowerManager>(
                             .context("send RemoveStaIface response")?;
                     }
                 }
+            } else {
+                warn!("No iface available to remove.");
+                responder
+                    .send(Err(zx::sys::ZX_ERR_INVALID_ARGS))
+                    .context("send RemoveStaIface response")?;
             }
         }
         fidl_wlanix::WifiChipRequest::SetCountryCode { payload, responder } => {
@@ -1411,13 +1422,12 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
 async fn get_iface<I: IfaceManager>(iface_manager: Arc<I>) -> Result<(Arc<I::Client>, u16), Error> {
     // TODO(https://fxbug.dev/299349496): Fetch the iface by name.
     let ifaces = iface_manager.list_ifaces();
-    if ifaces.is_empty() {
+    let Some(&iface_id) = ifaces.first() else {
         bail!("no iface available");
-    } else {
-        match iface_manager.get_client_iface(ifaces[0]).await {
-            Ok(iface) => Ok((iface, ifaces[0])),
-            Err(e) => bail!("failed to get client iface: {}", e),
-        }
+    };
+    match iface_manager.get_client_iface(iface_id).await {
+        Ok(iface) => Ok((iface, iface_id)),
+        Err(e) => bail!("failed to get client iface: {}", e),
     }
 }
 
@@ -1428,19 +1438,18 @@ async fn get_iface_and_log<I: IfaceManager>(
 ) -> Result<(Arc<I::Client>, u16), Error> {
     // TODO(https://fxbug.dev/299349496): Fetch the iface by name.
     let ifaces = iface_manager.list_ifaces();
-    if ifaces.is_empty() {
+    let Some(&iface_id) = ifaces.first() else {
         warn!("{} -- no iface available to serve {}", label, iface_name);
         bail!("no iface available");
-    } else {
-        match iface_manager.get_client_iface(ifaces[0]).await {
-            Ok(iface) => {
-                info!("{} ({}, iface {})", label, iface_name, ifaces[0]);
-                Ok((iface, ifaces[0]))
-            }
-            Err(e) => {
-                error!("{} -- failed to get client iface: {}", label, e);
-                bail!("failed to get client iface: {}", e);
-            }
+    };
+    match iface_manager.get_client_iface(iface_id).await {
+        Ok(iface) => {
+            info!("{} ({}, iface {})", label, iface_name, iface_id);
+            Ok((iface, iface_id))
+        }
+        Err(e) => {
+            error!("{} -- failed to get client iface: {}", label, e);
+            bail!("failed to get client iface: {}", e);
         }
     }
 }
@@ -2057,38 +2066,36 @@ async fn handle_supplicant_request<I: IfaceManager, P: PowerManager>(
             // TODO(b/299349496): Check that the iface name matches the request.
             if let Some(supplicant_sta_iface) = payload.iface {
                 let ifaces = iface_manager.list_ifaces();
-                if ifaces.is_empty() {
+                let Some(&iface_id) = ifaces.first() else {
                     bail!("AddStaInterface but no interfaces exist.");
-                } else {
-                    info!("AddStaInterface: serving iface {}", ifaces[0]);
-                    let _client_iface = iface_manager.get_client_iface(ifaces[0]).await?;
-                    let supplicant_sta_iface_stream = supplicant_sta_iface.into_stream();
-                    serve_supplicant_sta_iface(
-                        telemetry_sender,
-                        supplicant_sta_iface_stream,
-                        state,
-                        Arc::clone(&iface_manager),
-                        Arc::clone(&power_manager),
-                        iface_name.clone(),
-                        Arc::clone(&log_throttler),
-                    )
-                    .await;
-                }
+                };
+                info!("AddStaInterface: serving iface {}", iface_id);
+                let _client_iface = iface_manager.get_client_iface(iface_id).await?;
+                let supplicant_sta_iface_stream = supplicant_sta_iface.into_stream();
+                serve_supplicant_sta_iface(
+                    telemetry_sender,
+                    supplicant_sta_iface_stream,
+                    state,
+                    Arc::clone(&iface_manager),
+                    Arc::clone(&power_manager),
+                    iface_name.clone(),
+                    Arc::clone(&log_throttler),
+                )
+                .await;
             }
         }
         fidl_wlanix::SupplicantRequest::RemoveInterface { .. } => {
             info!("fidl_wlanix::SupplicantRequest::RemoveInterface");
             let ifaces = iface_manager.list_ifaces();
-            if ifaces.is_empty() {
+            let Some(&iface_id) = ifaces.first() else {
                 bail!("RemoveInterface but no interfaces exist.");
-            } else {
-                // As a supplicant call, RemoveInterface implies that the interface should no
-                // longer serve connections but does not actually destroy the interface. We
-                // simulate this by tearing down any existing connection.
-                let client_iface = iface_manager.get_client_iface(ifaces[0]).await?;
-                if let Err(e) = client_iface.disconnect().await {
-                    error!("Failed to disconnect on RemoveInterface: {e}");
-                }
+            };
+            // As a supplicant call, RemoveInterface implies that the interface should no
+            // longer serve connections but does not actually destroy the interface. We
+            // simulate this by tearing down any existing connection.
+            let client_iface = iface_manager.get_client_iface(iface_id).await?;
+            if let Err(e) = client_iface.disconnect().await {
+                error!("Failed to disconnect on RemoveInterface: {e}");
             }
         }
         fidl_wlanix::SupplicantRequest::_UnknownMethod { ordinal, .. } => {
@@ -2130,12 +2137,18 @@ async fn serve_supplicant<I: IfaceManager, P: PowerManager>(
     .await;
 }
 
-fn nl80211_message_resp(messages: Vec<fidl_wlanix::Nl80211Message>) -> zx::Vmo {
-    let output = fidl::persist(&fidl_wlanix::Nl80211MessageArray { messages }).unwrap();
-    let vmo = zx::Vmo::create(output.len() as u64).unwrap();
-    vmo.write(&output, 0).unwrap();
-    vmo.set_content_size(&(output.len() as u64)).unwrap();
-    vmo
+fn nl80211_message_resp(messages: Vec<fidl_wlanix::Nl80211Message>) -> Result<zx::Vmo, zx::Status> {
+    let output = fidl::persist(&fidl_wlanix::Nl80211MessageArray { messages }).map_err(|e| {
+        error!("Failed to persist nl80211 messages: {}", e);
+        zx::Status::INTERNAL
+    })?;
+    let vmo = zx::Vmo::create(output.len() as u64)
+        .inspect_err(|e| error!("Failed to create VMO for nl80211 response: {}", e))?;
+    vmo.write(&output, 0)
+        .inspect_err(|e| error!("Failed to write nl80211 response to VMO: {}", e))?;
+    vmo.set_content_size(&(output.len() as u64))
+        .inspect_err(|e| error!("Failed to set VMO content size for nl80211 response: {}", e))?;
+    Ok(vmo)
 }
 
 fn build_nl80211_message(cmd: Nl80211Cmd, attrs: Vec<Nl80211Attr>) -> fidl_wlanix::Nl80211Message {
@@ -2184,9 +2197,12 @@ fn get_supported_frequencies() -> Vec<Vec<Nl80211FrequencyAttr>> {
         .into_iter()
         .map(|channel_idx| {
             // We report the frequency of the beacon, which is always 20MHz on the primary channel.
+            // Invariant: `two_ghz_channels` and `five_ghz_channels` are hardcoded valid 20MHz
+            // channels.
+            #[allow(clippy::expect_used)]
             let freq = Channel::new(channel_idx.number, Bandwidth::Cbw20, channel_idx.band)
                 .get_center_freq()
-                .unwrap();
+                .expect("hardcoded valid 20MHz channel must have a center frequency");
             vec![Nl80211FrequencyAttr::Frequency(freq.into())]
         })
         .collect()
@@ -2202,7 +2218,10 @@ impl MessageResponder for Nl80211MessageV2Responder {
         self,
         result: Result<Vec<fidl_fuchsia_wlan_wlanix::Nl80211Message>, i32>,
     ) -> Result<(), fidl::Error> {
-        Nl80211MessageV2Responder::send(self, result.map(nl80211_message_resp))
+        Nl80211MessageV2Responder::send(
+            self,
+            result.and_then(|msgs| nl80211_message_resp(msgs).map_err(zx::Status::into_raw)),
+        )
     }
 }
 
@@ -2241,12 +2260,15 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
         &payload[..],
         EmptyDeserializeOptions,
     );
-    let Ok(message) = deserialized else {
-        responder
-            .take()
-            .send(Err(zx::sys::ZX_ERR_INTERNAL))
-            .context("sending error status on failing to parse nl80211 message")?;
-        bail!("Failed to parse nl80211 message: {}", deserialized.unwrap_err())
+    let message = match deserialized {
+        Ok(msg) => msg,
+        Err(e) => {
+            responder
+                .take()
+                .send(Err(zx::sys::ZX_ERR_INTERNAL))
+                .context("sending error status on failing to parse nl80211 message")?;
+            bail!("Failed to parse nl80211 message: {}", e);
+        }
     };
     match message.payload.cmd {
         Nl80211Cmd::GetWiphy => {
@@ -2947,8 +2969,14 @@ async fn handle_nl80211_request<I: IfaceManager, P: PowerManager>(
             }
         }
         fidl_wlanix::Nl80211Request::Message { payload, responder } => {
+            let Some(message) = payload.message else {
+                if let Err(e) = responder.send(Err(zx::sys::ZX_ERR_INVALID_ARGS)) {
+                    error!("Failed to send Nl80211 error response: {}", e);
+                }
+                return;
+            };
             if let Err(e) = handle_nl80211_message(
-                payload.message.unwrap(),
+                message,
                 WithDefaultDrop::new(responder),
                 Arc::clone(&state),
                 Arc::clone(&iface_manager),
@@ -3485,6 +3513,27 @@ async fn handle_scheduled_scan_events(
     info!("Scheduled scan event stream terminated");
 }
 
+fn duplicate_power_dependency_tokens(
+    state: &Mutex<WifiState>,
+) -> Vec<(u16, fidl_fuchsia_power_broker::DependencyToken)> {
+    // DependencyToken handles stored in `power_dependency_leases` were already duplicated with
+    // `SAME_RIGHTS` on insertion, so `ZX_RIGHT_DUPLICATE` is guaranteed to be present.
+    #[allow(clippy::expect_used)]
+    state
+        .lock()
+        .power_dependency_leases
+        .iter()
+        .map(|(id, token, _)| {
+            (
+                *id,
+                token
+                    .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                    .expect("DependencyToken must be duplicable with SAME_RIGHTS"),
+            )
+        })
+        .collect()
+}
+
 async fn serve_suspend_blocker<P: PowerManager>(
     state: Arc<Mutex<WifiState>>,
     power_manager: Arc<P>,
@@ -3496,16 +3545,7 @@ async fn serve_suspend_blocker<P: PowerManager>(
             Ok(fsystem::SuspendBlockerRequest::BeforeSuspend { responder }) => {
                 telemetry_sender.send(TelemetryEvent::SuspendImminent);
                 info!("Modifying WLAN driver lease to 'suspend' level");
-                let tokens: Vec<(u16, fidl_fuchsia_power_broker::DependencyToken)> = {
-                    let state_lock = state.lock();
-                    state_lock
-                        .power_dependency_leases
-                        .iter()
-                        .map(|(id, token, _)| {
-                            (*id, token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
-                        })
-                        .collect()
-                };
+                let tokens = duplicate_power_dependency_tokens(&state);
 
                 let mut new_leases = Vec::new();
                 for (phy_id, token) in tokens {
@@ -3522,12 +3562,12 @@ async fn serve_suspend_blocker<P: PowerManager>(
                 {
                     let mut state_lock = state.lock();
                     for (phy_id, lease) in new_leases {
-                        if let Some(pos) = state_lock
+                        if let Some(entry) = state_lock
                             .power_dependency_leases
-                            .iter()
-                            .position(|(id, _, _)| *id == phy_id)
+                            .iter_mut()
+                            .find(|(id, _, _)| *id == phy_id)
                         {
-                            state_lock.power_dependency_leases[pos].2 = lease;
+                            entry.2 = lease;
                         }
                     }
                 }
@@ -3538,16 +3578,7 @@ async fn serve_suspend_blocker<P: PowerManager>(
             }
             Ok(fsystem::SuspendBlockerRequest::AfterResume { responder }) => {
                 info!("Modifying WLAN driver lease to 'on' level");
-                let tokens: Vec<(u16, fidl_fuchsia_power_broker::DependencyToken)> = {
-                    let state_lock = state.lock();
-                    state_lock
-                        .power_dependency_leases
-                        .iter()
-                        .map(|(id, token, _)| {
-                            (*id, token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
-                        })
-                        .collect()
-                };
+                let tokens = duplicate_power_dependency_tokens(&state);
 
                 let mut new_leases = Vec::new();
                 for (phy_id, token) in tokens {
@@ -3564,12 +3595,12 @@ async fn serve_suspend_blocker<P: PowerManager>(
                 {
                     let mut state_lock = state.lock();
                     for (phy_id, lease) in new_leases {
-                        if let Some(pos) = state_lock
+                        if let Some(entry) = state_lock
                             .power_dependency_leases
-                            .iter()
-                            .position(|(id, _, _)| *id == phy_id)
+                            .iter_mut()
+                            .find(|(id, _, _)| *id == phy_id)
                         {
-                            state_lock.power_dependency_leases[pos].2 = lease;
+                            entry.2 = lease;
                         }
                     }
                 }
@@ -3637,6 +3668,7 @@ where
 }
 
 #[fuchsia::main(logging = false)]
+#[allow(clippy::expect_used)]
 async fn main() {
     trace_provider::trace_provider_create_with_fdio();
     diagnostics_log::initialize(

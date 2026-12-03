@@ -5,7 +5,7 @@
 use anyhow::Context;
 use netlink_packet_utils::byteorder::{ByteOrder, NativeEndian};
 use netlink_packet_utils::nla::{Nla, NlaBuffer, NlasIterator};
-use netlink_packet_utils::parsers::{parse_mac, parse_string, parse_u16, parse_u32};
+use netlink_packet_utils::parsers::{parse_mac, parse_string, parse_u8, parse_u16, parse_u32};
 use netlink_packet_utils::{DecodeError, Emitable, Parseable};
 use std::mem::size_of_val;
 
@@ -148,6 +148,7 @@ impl Nla for Nl80211Attr {
         }
     }
 
+    #[allow(clippy::indexing_slicing)]
     fn emit_value(&self, buffer: &mut [u8]) {
         use Nl80211Attr::*;
         // Note: Values are all emitted in host byte order. This is the default
@@ -234,18 +235,20 @@ impl<'a, T: AsRef<[u8]> + ?Sized> Parseable<NlaBuffer<&'a T>> for Nl80211Attr {
             }
             NL80211_ATTR_REG_ALPHA2 => {
                 // Support both 2-byte raw values and 3-byte C-strings.
-                let is_valid_bytes = payload.len() == REG_ALPHA2_LEN;
-                let is_valid_string = payload.len() == REG_ALPHA2_NULL_STR_LEN
-                    && payload[REG_ALPHA2_NULL_STR_LEN - 1] == 0;
-                if !is_valid_bytes && !is_valid_string {
-                    return Err(format!("invalid regulatory region alpha2: {payload:?}").into());
-                }
-                let mut reg = [0u8; REG_ALPHA2_LEN];
-                reg.copy_from_slice(&payload[..REG_ALPHA2_LEN]);
+                let reg = match payload {
+                    [a, b] | [a, b, 0] => [*a, *b],
+                    _ => {
+                        return Err(format!("invalid regulatory region alpha2: {payload:?}").into());
+                    }
+                };
                 Self::RegulatoryRegionAlpha2(reg)
             }
-            NL80211_ATTR_REG_TYPE => Self::RegulatoryRegionType(payload[0]),
-            NL80211_ATTR_MAX_NUM_SCAN_SSIDS => Self::MaxScanSsids(payload[0]),
+            NL80211_ATTR_REG_TYPE => Self::RegulatoryRegionType(
+                parse_u8(payload).context("Invalid NL80211_ATTR_REG_TYPE value")?,
+            ),
+            NL80211_ATTR_MAX_NUM_SCAN_SSIDS => Self::MaxScanSsids(
+                parse_u8(payload).context("Invalid NL80211_ATTR_MAX_NUM_SCAN_SSIDS value")?,
+            ),
             NL80211_ATTR_SCAN_FREQUENCIES => NlasIterator::new(payload)
                 .map(|nla| nla.map_err(DecodeError::from).and_then(|v| parse_u32(v.value())))
                 .collect::<Result<Vec<_>, _>>()
@@ -265,8 +268,12 @@ impl<'a, T: AsRef<[u8]> + ?Sized> Parseable<NlaBuffer<&'a T>> for Nl80211Attr {
             NL80211_ATTR_STATUS_CODE => Self::StatusCode(
                 parse_u16(payload).context("Invalid NL80211_ATTR_STATUS_CODE value")?,
             ),
-            NL80211_ATTR_MAX_NUM_SCHED_SCAN_SSIDS => Self::MaxScheduledScanSsids(payload[0]),
-            NL80211_ATTR_MAX_MATCH_SETS => Self::MaxMatchSets(payload[0]),
+            NL80211_ATTR_MAX_NUM_SCHED_SCAN_SSIDS => Self::MaxScheduledScanSsids(
+                parse_u8(payload).context("Invalid NL80211_ATTR_MAX_NUM_SCHED_SCAN_SSIDS value")?,
+            ),
+            NL80211_ATTR_MAX_MATCH_SETS => Self::MaxMatchSets(
+                parse_u8(payload).context("Invalid NL80211_ATTR_MAX_MATCH_SETS value")?,
+            ),
             NL80211_ATTR_FEATURE_FLAGS => Self::FeatureFlags(
                 parse_u32(payload).context("Invalid NL80211_ATTR_FEATURE_FLAGS value")?,
             ),
@@ -338,7 +345,11 @@ impl<'a, T: AsRef<[u8]> + ?Sized> Parseable<NlaBuffer<&'a T>> for Nl80211Attr {
                 parse_u32(payload).map(Self::SchedScanDelay).context("Invalid SchedScanDelay")?
             }
             NL80211_ATTR_SCHED_SCAN_MULTI => {
-                let val = if payload.is_empty() { true } else { payload[0] != 0 };
+                // Flag attributes omit the payload when enabled; non-empty payloads carry a byte flag.
+                let val = match payload.first() {
+                    Some(&b) => b != 0,
+                    None => true,
+                };
                 Self::SchedScanMulti(val)
             }
             other => {

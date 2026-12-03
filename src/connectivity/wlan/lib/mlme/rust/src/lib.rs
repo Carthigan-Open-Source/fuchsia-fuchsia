@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#![deny(clippy::let_underscore_future)]
+
 //! This crate implements IEEE Std 802.11-2016 MLME as a library for hardware that supports
 //! SoftMAC. This is distinct from FullMAC, which is implemented by drivers and firmware. The
 //! implementation is broadly divided between client and AP stations, with some shared components

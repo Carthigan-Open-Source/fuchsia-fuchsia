@@ -8,9 +8,9 @@
 //! 1-based index. `to_nested_nlas` and `to_nested_values` are helpers to easily
 //! add these indices.
 
+use netlink_packet_utils::Emitable;
 use netlink_packet_utils::byteorder::{ByteOrder, NativeEndian};
 use netlink_packet_utils::nla::Nla;
-use netlink_packet_utils::Emitable;
 use std::mem::size_of_val;
 
 pub(crate) struct NestedNla<'a, T> {
@@ -86,8 +86,9 @@ impl NlaValue for Vec<u8> {
         self.len()
     }
 
+    #[allow(clippy::indexing_slicing)]
     fn emit_value(&self, buffer: &mut [u8]) {
-        buffer[..self.len()].copy_from_slice(&self[..]);
+        buffer[..self.len()].copy_from_slice(self);
     }
 }
 

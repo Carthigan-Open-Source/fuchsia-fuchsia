@@ -88,11 +88,10 @@ impl IfacesTree {
         }
         let destroyed_node_name = format!("{iface_id}");
 
-        if tree.cache_node.is_none() {
-            let cache_node = tree.inspector.root().create_child("destroyed_ifaces");
-            tree.cache_node.replace(cache_node);
-        }
-        let cache_node = tree.cache_node.as_ref().unwrap();
+        let tree = &mut *tree;
+        let cache_node = tree
+            .cache_node
+            .get_or_insert_with(|| tree.inspector.root().create_child("destroyed_ifaces"));
         let destroyed_iface_node = match vmo {
             Some(vmo) => {
                 let vmo = Arc::new(vmo);

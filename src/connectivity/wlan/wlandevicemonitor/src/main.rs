@@ -2,6 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#![deny(clippy::let_underscore_future)]
+#![warn(clippy::indexing_slicing)]
+#![cfg_attr(test, allow(clippy::indexing_slicing))]
+#![warn(clippy::unwrap_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+#![warn(clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::expect_used))]
+#![warn(clippy::unreachable)]
+#![cfg_attr(test, allow(clippy::unreachable))]
+#![warn(clippy::unimplemented)]
+#![cfg_attr(test, allow(clippy::unimplemented))]
+
 mod device;
 mod device_watch;
 mod inspect;

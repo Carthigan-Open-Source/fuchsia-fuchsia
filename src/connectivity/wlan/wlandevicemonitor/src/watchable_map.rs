@@ -61,6 +61,9 @@ where
     pub fn insert(&self, key: K, value: V) {
         let mut inner = self.inner.lock();
         Arc::make_mut(&mut inner.map).insert(key.clone(), Arc::new(value));
+        // UnboundedSender::unbounded_send only fails if the paired receiver was dropped, which
+        // violates wlandevicemonitor's invariant that watcher_fut outlives map mutations.
+        #[allow(clippy::expect_used)]
         inner
             .sender
             .unbounded_send(MapEvent::KeyInserted(key))
@@ -71,6 +74,7 @@ where
     pub fn remove(&self, key: &K) {
         let mut inner = self.inner.lock();
         Arc::make_mut(&mut inner.map).remove(key);
+        #[allow(clippy::expect_used)]
         inner
             .sender
             .unbounded_send(MapEvent::KeyRemoved(key.clone()))
@@ -80,6 +84,7 @@ where
     /// Take a snapshot and push it to the queue
     pub fn request_snapshot(&self) {
         let inner = self.inner.lock();
+        #[allow(clippy::expect_used)]
         inner
             .sender
             .unbounded_send(MapEvent::Snapshot(inner.map.clone()))

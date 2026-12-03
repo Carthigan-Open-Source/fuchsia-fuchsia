@@ -19,6 +19,7 @@ impl<T: DefaultDrop> WithDefaultDrop<T> {
         Self(Some(val))
     }
 
+    #[allow(clippy::unwrap_used)]
     pub fn take(mut self) -> T {
         self.0.take().unwrap()
     }
