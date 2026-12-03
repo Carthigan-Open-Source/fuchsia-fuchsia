@@ -26,7 +26,7 @@ use qemu_based::femu::FemuEngine;
 use qemu_based::qemu::QemuEngine;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The EngineBuilder is used to create and configure an EmulatorEngine, while ensuring the
 /// configuration will result in a valid emulation instance.
@@ -167,9 +167,9 @@ impl EngineBuilder {
 
         let instance_dir =
             self.emu_instances.get_instance_dir(&name, true).map_err(anyhow::Error::from)?;
-        self.emulator_configuration.runtime.instance_directory = instance_dir.clone();
+        self.emulator_configuration.runtime.instance_directory = instance_dir;
 
-        self.configure_short_sockets(&instance_dir);
+        Self::configure_short_sockets(&mut self.emulator_configuration, self.engine_type);
 
         let serial_enabled = self
             .serial_enabled
@@ -197,7 +197,9 @@ impl EngineBuilder {
         Ok(engine)
     }
 
-    fn configure_short_sockets(&mut self, instance_dir: &Path) {
+    /// Configures short UNIX domain socket paths under the system temporary directory, removing any
+    /// stale socket file left at a superseded path.
+    pub fn configure_short_sockets(config: &mut EmulatorConfiguration, engine_type: EngineType) {
         // UNIX domain socket paths are limited to 108 characters on Linux (sockaddr_un.sun_path).
         // In isolated test environments (e.g. on LUCI builders), the instance directory path
         // can be extremely deep, exceeding this limit and causing the emulator to fail to bind
@@ -209,18 +211,20 @@ impl EngineBuilder {
         // the instance directory and the user's UID to ensure the socket paths are unique and
         // do not conflict between multiple users or different emulator instances.
         let mut hasher = DefaultHasher::new();
-        instance_dir.hash(&mut hasher);
+        config.runtime.instance_directory.hash(&mut hasher);
         nix::unistd::getuid().hash(&mut hasher);
         let hash_val = hasher.finish();
         let set_short_socket = |socket: &mut PathBuf, prefix: &str| {
-            if socket.as_os_str().is_empty() {
-                *socket = std::env::temp_dir().join(format!("femu_{prefix}_{hash_val:x}"));
+            let target = std::env::temp_dir().join(format!("femu_{prefix}_{hash_val:x}"));
+            if !socket.as_os_str().is_empty() && *socket != target {
+                let _ = std::fs::remove_file(&*socket);
             }
+            *socket = target;
         };
 
-        let uart_enabled = qemu_based::is_uart_enabled(&self.emulator_configuration);
-        let runtime = &mut self.emulator_configuration.runtime;
-        match self.engine_type {
+        let uart_enabled = qemu_based::is_uart_enabled(config);
+        let runtime = &mut config.runtime;
+        match engine_type {
             EngineType::Qemu | EngineType::Femu => {
                 if uart_enabled {
                     set_short_socket(&mut runtime.serial_socket, "s");
@@ -530,5 +534,62 @@ mod tests {
             .await
             .expect("custom template crosvm engine built");
         assert!(engine_template.emu_config().runtime.control_socket.as_os_str().is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_configure_short_sockets_refreshes_and_removes_stale() {
+        let stale_dir = tempfile::tempdir().expect("stale temp dir");
+        let stale_serial = stale_dir.path().join("femu_s_stale");
+        std::fs::write(&stale_serial, b"").expect("create stale serial file");
+        let stale_ctrl = stale_dir.path().join("femu_ctrl_stale");
+        std::fs::write(&stale_ctrl, b"").expect("create stale ctrl file");
+
+        let mut qemu_cfg = EmulatorConfiguration::default();
+        qemu_cfg.runtime.instance_directory = PathBuf::from("/tmp/fake_instance_dir");
+        qemu_cfg.runtime.addl_kernel_args.push("dev.fdomain.uart=true".to_string());
+        qemu_cfg.runtime.serial_socket = stale_serial.clone();
+        qemu_cfg.runtime.monitor_socket = stale_dir.path().join("femu_m_stale");
+        qemu_cfg.runtime.qmp_socket = stale_dir.path().join("femu_q_stale");
+        qemu_cfg.runtime.console_socket = stale_dir.path().join("femu_c_stale");
+
+        EngineBuilder::configure_short_sockets(&mut qemu_cfg, EngineType::Qemu);
+
+        let sys_tmp = std::env::temp_dir();
+        assert!(!stale_serial.exists());
+        for (socket, prefix) in [
+            (&qemu_cfg.runtime.serial_socket, "femu_s_"),
+            (&qemu_cfg.runtime.monitor_socket, "femu_m_"),
+            (&qemu_cfg.runtime.qmp_socket, "femu_q_"),
+            (&qemu_cfg.runtime.console_socket, "femu_c_"),
+        ] {
+            assert_eq!(socket.parent(), Some(sys_tmp.as_path()));
+            assert!(socket.file_name().unwrap().to_string_lossy().starts_with(prefix));
+        }
+
+        let mut crosvm_cfg = EmulatorConfiguration::default();
+        crosvm_cfg.runtime.instance_directory = PathBuf::from("/tmp/fake_instance_dir");
+        crosvm_cfg.runtime.control_socket = stale_ctrl.clone();
+
+        EngineBuilder::configure_short_sockets(&mut crosvm_cfg, EngineType::Crosvm);
+        assert!(!stale_ctrl.exists());
+        assert_eq!(crosvm_cfg.runtime.control_socket.parent(), Some(sys_tmp.as_path()));
+        assert!(
+            crosvm_cfg
+                .runtime
+                .control_socket
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("femu_ctrl_")
+        );
+
+        let mut tmpl_cfg = EmulatorConfiguration::default();
+        tmpl_cfg.runtime.template = Some(PathBuf::from("/tmp/custom_flags.json.template"));
+        EngineBuilder::configure_short_sockets(&mut tmpl_cfg, EngineType::Qemu);
+        assert!(tmpl_cfg.runtime.monitor_socket.as_os_str().is_empty());
+        assert!(tmpl_cfg.runtime.qmp_socket.as_os_str().is_empty());
+        assert!(tmpl_cfg.runtime.console_socket.as_os_str().is_empty());
+        EngineBuilder::configure_short_sockets(&mut tmpl_cfg, EngineType::Crosvm);
+        assert!(tmpl_cfg.runtime.control_socket.as_os_str().is_empty());
     }
 }

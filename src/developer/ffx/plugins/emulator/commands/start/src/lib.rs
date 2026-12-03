@@ -793,8 +793,15 @@ impl<T: EngineOperations> EmuStartTool<T> {
         // we resolve to the correct path.
         engine.load_emulator_binary()?;
 
+        let engine_type = engine.engine_type();
         {
             let config = engine.emu_config_mut();
+            EngineBuilder::configure_short_sockets(config, engine_type);
+            // TODO(https://fxbug.dev/371614411): Crosvm builds its args in CrosvmEngine::stage()
+            // rather than from a flag template, so calling process_flag_template_with_context
+            // during --reuse overwrites config.flags.args with QEMU/FEMU flags instead of updating
+            // -s <control_socket>.
+            //
             // Process the flag template to regenerate the command line parameters for the emulator
             // binary (QEMU/Femu), incorporating the updated port mappings and configuration parameters.
             config.flags = process_flag_template_with_context(config, &self.context)
@@ -942,6 +949,10 @@ mod tests {
 
         fn emu_config(&self) -> &EmulatorConfiguration {
             &self.config
+        }
+
+        fn engine_type(&self) -> EngineType {
+            self.config.runtime.engine_type
         }
 
         fn is_running(&mut self) -> BoxFuture<'_, bool> {
@@ -2017,6 +2028,79 @@ mod tests {
         assert!(!config.flags.args.contains(&"-loadvm".to_string()));
         // The instance still supports snapshots, since that is decided when it is staged.
         assert!(config.runtime.snapshots_enabled);
+    }
+
+    #[fuchsia::test]
+    async fn test_reuse_existing_engine_refreshes_short_sockets() {
+        let builder = ffx_config::test_env();
+        let builder = make_fake_sdk(builder).await;
+        let env = builder.build().expect("test env");
+
+        let cmd =
+            StartCommand { name: Some("reuse-sockets".into()), reuse: true, ..Default::default() };
+        let tool = make_test_emu_start_tool(&env.context, cmd).await;
+
+        let stale_dir = tempfile::tempdir().expect("stale temp dir");
+        let stale_serial = stale_dir.path().join("femu_s_stale");
+        std::fs::write(&stale_serial, b"").expect("create stale serial file");
+
+        let mut existing_config = EmulatorConfiguration::default();
+        existing_config.runtime.engine_type = EngineType::Qemu;
+        existing_config.runtime.instance_directory = stale_dir.path().join("instance");
+        existing_config.runtime.addl_kernel_args.push("dev.fdomain.uart=true".to_string());
+        existing_config.runtime.serial_socket = stale_serial.clone();
+        existing_config.runtime.monitor_socket = stale_dir.path().join("femu_m_stale");
+        existing_config.runtime.qmp_socket = stale_dir.path().join("femu_q_stale");
+        existing_config.runtime.console_socket = stale_dir.path().join("femu_c_stale");
+
+        let mut existing_engine: Box<dyn EmulatorEngine> = Box::new(TestEngine {
+            config: existing_config,
+            do_configure: true,
+            ..Default::default()
+        });
+
+        let new_config = EmulatorConfiguration::default();
+        tool.reuse_existing_engine(&mut existing_engine, &new_config)
+            .await
+            .expect("reuse_existing_engine");
+
+        let config = existing_engine.emu_config();
+        let sys_tmp = std::env::temp_dir();
+        assert!(!stale_serial.exists());
+        for socket in [
+            &config.runtime.serial_socket,
+            &config.runtime.monitor_socket,
+            &config.runtime.qmp_socket,
+            &config.runtime.console_socket,
+        ] {
+            assert_eq!(socket.parent(), Some(sys_tmp.as_path()));
+            assert!(config.flags.args.iter().any(|a| a.contains(&*socket.to_string_lossy())));
+        }
+        assert!(!config.flags.args.iter().any(|a| {
+            a.contains("femu_q_stale")
+                || a.contains("femu_m_stale")
+                || a.contains("femu_c_stale")
+                || a.contains("femu_s_stale")
+        }));
+
+        let template_path = stale_dir.path().join("custom.json.template");
+        std::fs::write(
+            &template_path,
+            r#"{"args": [], "envs": {}, "features": [], "kernel_args": [], "options": []}"#,
+        )
+        .expect("write template");
+        let mut tmpl_config = EmulatorConfiguration::default();
+        tmpl_config.runtime.engine_type = EngineType::Qemu;
+        tmpl_config.runtime.template = Some(template_path);
+        let mut tmpl_engine: Box<dyn EmulatorEngine> =
+            Box::new(TestEngine { config: tmpl_config, do_configure: true, ..Default::default() });
+        tool.reuse_existing_engine(&mut tmpl_engine, &new_config)
+            .await
+            .expect("reuse_existing_engine with template");
+        let tmpl_runtime = &tmpl_engine.emu_config().runtime;
+        assert!(tmpl_runtime.monitor_socket.as_os_str().is_empty());
+        assert!(tmpl_runtime.qmp_socket.as_os_str().is_empty());
+        assert!(tmpl_runtime.console_socket.as_os_str().is_empty());
     }
 
     /// Sets up the expectations for a start command which loads the product bundle and
