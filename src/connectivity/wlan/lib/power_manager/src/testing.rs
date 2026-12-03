@@ -86,6 +86,8 @@ pub struct FakeSyncPowerManager {
     pub calls: Arc<Mutex<Vec<String>>>,
     pub active_leases: Arc<Mutex<Vec<(String, fsystem::LeaseToken)>>>,
     pub held_leases_at_take: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+    pub watched_driver_leases: Arc<Mutex<Vec<zx::EventPair>>>,
+    pub driver_lease_alive_at_take: Arc<Mutex<Vec<(String, bool)>>>,
 }
 
 impl FakeSyncPowerManager {
@@ -94,6 +96,8 @@ impl FakeSyncPowerManager {
             calls: Arc::new(Mutex::new(vec![])),
             active_leases: Arc::new(Mutex::new(vec![])),
             held_leases_at_take: Arc::new(Mutex::new(vec![])),
+            watched_driver_leases: Arc::new(Mutex::new(vec![])),
+            driver_lease_alive_at_take: Arc::new(Mutex::new(vec![])),
         }
     }
 
@@ -104,6 +108,20 @@ impl FakeSyncPowerManager {
             .rev()
             .find(|(n, _)| n == acquired_lease)
             .map(|(_, held)| held.iter().any(|h| h == held_lease))
+            .unwrap_or(false)
+    }
+
+    pub fn watch_driver_lease(&self, peer_token: zx::EventPair) {
+        self.watched_driver_leases.lock().push(peer_token);
+    }
+
+    pub fn was_driver_lease_alive_at_take(&self, name: &str) -> bool {
+        self.driver_lease_alive_at_take
+            .lock()
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, alive)| *alive)
             .unwrap_or(false)
     }
 
@@ -141,6 +159,16 @@ impl SyncPowerManager for FakeSyncPowerManager {
             })
             .collect();
         self.held_leases_at_take.lock().push((name.to_string(), held));
+        let any_driver_lease_alive = self.watched_driver_leases.lock().iter().any(|peer| {
+            matches!(
+                peer.wait_one(
+                    zx::Signals::EVENTPAIR_PEER_CLOSED,
+                    zx::MonotonicInstant::INFINITE_PAST,
+                ),
+                zx::WaitResult::TimedOut(_)
+            )
+        });
+        self.driver_lease_alive_at_take.lock().push((name.to_string(), any_driver_lease_alive));
         self.calls.lock().push(name.to_string());
         let (local_token, token) = fsystem::LeaseToken::create();
         self.active_leases.lock().push((name.to_string(), local_token));

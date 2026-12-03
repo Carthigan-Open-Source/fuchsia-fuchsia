@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::{Protection, StateChangeContext, StateChangeContextExt, now};
+use super::{EAPOL_REKEY_WAKE_LEASE, Protection, StateChangeContext, StateChangeContextExt, now};
 use crate::client::EstablishRsnaFailureReason;
 use crate::client::event::{self, Event, RsnaCompletionTimeout, RsnaResponseTimeout};
 use crate::client::internal::Context;
@@ -44,7 +44,7 @@ pub struct EstablishingRsna {
     pub handshake_complete: bool,
     // If empty, indicates that we have received confirms for all keys we've installed.
     pub pending_key_ids: std::collections::HashSet<u16>,
-    pub _wake_lease: Option<wlan_power_manager::WakeLease>,
+    pub wake_lease: Option<wlan_power_manager::WakeLease>,
 }
 
 #[derive(Debug)]
@@ -61,7 +61,7 @@ pub struct LinkUpReconfiguring {
     pub completion_timeout: Option<EventHandle>,
     pub eapol_conf_pending: bool,
     pub pending_key_ids: std::collections::HashSet<u16>,
-    pub _wake_lease: Option<wlan_power_manager::WakeLease>,
+    pub wake_lease: Option<wlan_power_manager::WakeLease>,
 }
 
 statemachine!(
@@ -171,7 +171,7 @@ impl EstablishingRsna {
         self.rsna_completion_timeout = None;
         Err(LinkStateFailure {
             reason: self.rsna.supplicant.on_rsna_response_timeout(),
-            wake_lease: self._wake_lease,
+            wake_lease: self.wake_lease,
         })
     }
 
@@ -183,7 +183,7 @@ impl EstablishingRsna {
         self.rsna_completion_timeout = None;
         Err(LinkStateFailure {
             reason: self.rsna.supplicant.on_rsna_completion_timeout(),
-            wake_lease: self._wake_lease,
+            wake_lease: self.wake_lease,
         })
     }
 }
@@ -226,7 +226,7 @@ impl LinkState {
             rsna_retransmission_timeout: None,
             handshake_complete: false,
             pending_key_ids: Default::default(),
-            _wake_lease: wake_lease,
+            wake_lease,
         });
         let (transition, state) = state.release_data();
         match rsna_status {
@@ -246,13 +246,13 @@ impl LinkState {
                 Ok(transition.to(state).into())
             }
             RsnaStatus::Failed(reason) => {
-                Err(LinkStateFailure { reason, wake_lease: state._wake_lease })
+                Err(LinkStateFailure { reason, wake_lease: state.wake_lease })
             }
             rsna_status => {
                 error!("Unexpected RsnaStatus upon Supplicant::start(): {:?}", rsna_status);
                 Err(LinkStateFailure {
                     reason: EstablishRsnaFailureReason::StartSupplicantFailed,
-                    wake_lease: state._wake_lease,
+                    wake_lease: state.wake_lease,
                 })
             }
         }
@@ -264,7 +264,7 @@ impl LinkState {
         match self {
             Self::EstablishingRsna(state) => {
                 let (_, mut state) = state.release_data();
-                let wake_lease = state._wake_lease.take();
+                let wake_lease = state.wake_lease.take();
                 (state.into_protection(), None, wake_lease)
             }
             Self::LinkUp(state) => {
@@ -275,7 +275,7 @@ impl LinkState {
             Self::LinkUpReconfiguring(state) => {
                 let (_, state) = state.release_data();
                 let connected_duration = now() - state.link_up.since;
-                (state.link_up.protection, Some(connected_duration), state._wake_lease)
+                (state.link_up.protection, Some(connected_duration), state.wake_lease)
             }
             // We always transition to EstablishingRsna or LinkUp on initialization
             // and never transition back
@@ -289,6 +289,7 @@ impl LinkState {
         self,
         eapol_event: T,
         process_eapol_event: H,
+        driver_wake_lease: Option<zx::EventPair>,
         bss: &BssDescription,
         state_change_msg: &mut Option<StateChangeContext>,
         context: &mut Context,
@@ -299,12 +300,15 @@ impl LinkState {
         match self {
             Self::EstablishingRsna(state) => {
                 let (transition, mut state) = state.release_data();
+                state.wake_lease = state
+                    .wake_lease
+                    .or_else(|| driver_wake_lease.map(wlan_power_manager::WakeLease::from_token));
                 match process_eapol_event(context, &mut state.rsna, &eapol_event) {
                     RsnaStatus::Failed(failure_reason) => {
                         state_change_msg.set_msg(format!("{failure_reason:?}"));
                         Err(LinkStateFailure {
                             reason: failure_reason,
-                            wake_lease: state._wake_lease,
+                            wake_lease: state.wake_lease,
                         })
                     }
                     RsnaStatus::Progressed {
@@ -359,9 +363,13 @@ impl LinkState {
                                     completion_timeout: ap_responsive,
                                     eapol_conf_pending,
                                     pending_key_ids: sent_keys.into_iter().collect(),
-                                    _wake_lease: context
-                                        .power_manager
-                                        .take_wake_lease("sme-eapol-rekey"),
+                                    wake_lease: driver_wake_lease
+                                        .map(wlan_power_manager::WakeLease::from_token)
+                                        .or_else(|| {
+                                            context
+                                                .power_manager
+                                                .take_wake_lease(EAPOL_REKEY_WAKE_LEASE)
+                                        }),
                                 };
                                 return Ok(transition.to(reconfiguring).into());
                             }
@@ -375,6 +383,9 @@ impl LinkState {
             }
             Self::LinkUpReconfiguring(state) => {
                 let (transition, mut state) = state.release_data();
+                state.wake_lease = state
+                    .wake_lease
+                    .or_else(|| driver_wake_lease.map(wlan_power_manager::WakeLease::from_token));
                 if let Protection::Rsna(rsna) | Protection::LegacyWpa(rsna) =
                     &mut state.link_up.protection
                 {
@@ -418,11 +429,19 @@ impl LinkState {
     pub fn on_eapol_ind(
         self,
         eapol_ind: fidl_mlme::EapolIndication,
+        driver_wake_lease: Option<zx::EventPair>,
         bss: &BssDescription,
         state_change_msg: &mut Option<StateChangeContext>,
         context: &mut Context,
     ) -> Result<Self, LinkStateFailure> {
-        self.on_eapol_event(eapol_ind, process_eapol_ind, bss, state_change_msg, context)
+        self.on_eapol_event(
+            eapol_ind,
+            process_eapol_ind,
+            driver_wake_lease,
+            bss,
+            state_change_msg,
+            context,
+        )
     }
 
     #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
@@ -436,7 +455,7 @@ impl LinkState {
         if let Self::LinkUpReconfiguring(state) = &mut self {
             state.eapol_conf_pending = false;
         }
-        self.on_eapol_event(eapol_conf, process_eapol_conf, bss, state_change_msg, context)
+        self.on_eapol_event(eapol_conf, process_eapol_conf, None, bss, state_change_msg, context)
     }
 
     #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
@@ -451,8 +470,8 @@ impl LinkState {
             if zx::Status::ok(key_result.status).is_err() {
                 state_change_msg.set_msg("Failed to set key in driver".to_string());
                 let wake_lease = match self {
-                    Self::EstablishingRsna(state) => state.release_data().1._wake_lease,
-                    Self::LinkUpReconfiguring(state) => state.release_data().1._wake_lease,
+                    Self::EstablishingRsna(state) => state.release_data().1.wake_lease,
+                    Self::LinkUpReconfiguring(state) => state.release_data().1.wake_lease,
                     Self::Init(_) | Self::LinkUp(_) => None,
                 };
                 return Err(LinkStateFailure {
@@ -534,7 +553,7 @@ impl LinkState {
                     match process_rsna_retransmission_timeout(context, timeout, &mut state.rsna) {
                         RsnaStatus::Failed(failure_reason) => Err(LinkStateFailure {
                             reason: failure_reason,
-                            wake_lease: state._wake_lease,
+                            wake_lease: state.wake_lease,
                         }),
                         RsnaStatus::Unchanged => Ok(transition.to(state).into()),
                         RsnaStatus::Progressed {
