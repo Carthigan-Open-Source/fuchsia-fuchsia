@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::channel::mpsc;
-use futures::future::join;
+use futures::future::{Either, join, select};
 use futures::stream::{FuturesUnordered, StreamExt};
 use linux_uapi::{NLM_F_ACK, NLM_F_CAPPED};
 use netlink::NETLINK_LOG_TAG;
@@ -22,8 +22,10 @@ use netlink_packet_utils::Emitable;
 use starnix_logging::track_stub;
 use starnix_sync::{GenericNetlinkServerStateLock, LockDepMutex};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::num::NonZero;
 use std::ops::DerefMut;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::power::SuspendResumeManagerHandle;
@@ -52,6 +54,23 @@ pub trait GenericNetlinkFamily<S>: Send + Sync {
     /// Each multicast group is assigned a unique ID by the ctrl server.
     fn multicast_groups(&self) -> Vec<String> {
         vec![]
+    }
+
+    /// Returns whether the given multicast group should only be streamed while it has
+    /// subscribers.
+    ///
+    /// By default, the server polls the future returned by [`Self::stream_multicast_messages`]
+    /// for as long as the family is registered. If this returns true, the server instead creates
+    /// that future when the first client subscribes to the group, drops it when the last client
+    /// leaves, and creates a new one if a client subscribes again. Families can use this to avoid
+    /// producing messages that nobody receives.
+    ///
+    /// The server calls this once per group, when it starts streaming the family's groups. If
+    /// the future completes on its own while the group still has subscribers, the server does
+    /// not restart it right away: it creates a new one once all subscribers have left the group
+    /// and a client subscribes again.
+    fn stream_multicast_on_demand(&self, _group: &str) -> bool {
+        false
     }
 
     /// Returns a future that pipes messages for the given multicast group into
@@ -118,6 +137,19 @@ struct GenericNetlinkServerState<S> {
     client_senders: HashMap<ClientId, S>,
     /// Mapping from multicast group -> list of subscribed client IDs.
     multicast_group_memberships: HashMap<ModernGroup, HashSet<ClientId>>,
+    /// Senders that are notified whenever an on-demand multicast group gains its first subscriber
+    /// or loses its last one. Wakeups are coalesced, so the channels stay bounded no matter how
+    /// often clients join and leave a group.
+    on_demand_group_watchers: HashMap<ModernGroup, mpsc::Sender<()>>,
+}
+
+/// Whether a multicast group has subscribers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Subscribers {
+    /// At least one client is subscribed to the group.
+    Present,
+    /// No client is subscribed to the group.
+    Absent,
 }
 
 impl<S: Sender<GenericMessage>> GenericNetlinkServerState<S> {
@@ -131,9 +163,60 @@ impl<S: Sender<GenericMessage>> GenericNetlinkServerState<S> {
             client_id_counter: ClientId(0),
             client_senders: HashMap::new(),
             multicast_group_memberships: HashMap::new(),
+            on_demand_group_watchers: HashMap::new(),
+        }
+    }
+}
+
+impl<S> GenericNetlinkServerState<S> {
+    fn has_subscribers(&self, group_id: ModernGroup) -> bool {
+        self.multicast_group_memberships.get(&group_id).is_some_and(|members| !members.is_empty())
+    }
+
+    /// Runs `update` on the memberships of the given group, and notifies the group's watcher if
+    /// the group gained its first subscriber or lost its last one.
+    fn update_memberships<R>(
+        &mut self,
+        group_id: ModernGroup,
+        update: impl FnOnce(&mut HashSet<ClientId>) -> R,
+    ) -> Option<R> {
+        let members = self.multicast_group_memberships.get_mut(&group_id)?;
+        let had_subscribers = !members.is_empty();
+        let result = update(members);
+        if had_subscribers != !members.is_empty() {
+            if let Some(watcher) = self.on_demand_group_watchers.get_mut(&group_id) {
+                // A full channel already has a pending wakeup, which is enough: the watcher
+                // re-reads the memberships when it wakes up.
+                let _ = watcher.try_send(());
+            }
+        }
+        Some(result)
+    }
+
+    fn add_membership(&mut self, client_id: ClientId, group_id: ModernGroup) -> Result<(), Errno> {
+        match self.update_memberships(group_id, |members| members.insert(client_id)) {
+            Some(_) => Ok(()),
+            None => error!(EINVAL),
         }
     }
 
+    fn drop_membership(&mut self, client_id: ClientId, group_id: ModernGroup) -> Result<(), Errno> {
+        match self.update_memberships(group_id, |members| members.remove(&client_id)) {
+            Some(_) => Ok(()),
+            None => error!(EINVAL),
+        }
+    }
+
+    fn remove_client(&mut self, client_id: ClientId) {
+        let group_ids: Vec<_> = self.multicast_group_memberships.keys().copied().collect();
+        for group_id in group_ids {
+            self.update_memberships(group_id, |members| members.remove(&client_id));
+        }
+        self.client_senders.remove(&client_id);
+    }
+}
+
+impl<S: Sender<GenericMessage>> GenericNetlinkServerState<S> {
     fn add_family(&mut self, family: Arc<dyn GenericNetlinkFamily<S>>) {
         if self.family_ids.contains_key(&family.name()) {
             log_error!(
@@ -403,18 +486,15 @@ impl<S: Sender<GenericMessage>> GenericNetlinkServer<S> {
                 Some(message) => self.handle_generic_message(message, &mut client.sender).await,
                 None => {
                     log_info!(tag = NETLINK_LOG_TAG; "Generic netlink client exited");
-                    let mut state = self.state.lock();
-                    for memberships in state.multicast_group_memberships.values_mut() {
-                        memberships.remove(&client.client_id);
-                    }
-                    state.client_senders.remove(&client.client_id);
+                    self.state.lock().remove_client(client.client_id);
                     return;
                 }
             }
         }
     }
 
-    async fn pipe_single_multicast_group(
+    /// Forwards the messages from `mcast_stream` to all clients subscribed to the given group.
+    async fn forward_multicast_messages(
         &self,
         mcast_group_id: ModernGroup,
         mcast_stream: mpsc::UnboundedReceiver<NetlinkMessage<GenericMessage>>,
@@ -436,13 +516,101 @@ impl<S: Sender<GenericMessage>> GenericNetlinkServer<S> {
         fut.await;
     }
 
+    async fn pipe_single_multicast_group(
+        &self,
+        mcast_group_id: ModernGroup,
+        mcast_stream: mpsc::UnboundedReceiver<NetlinkMessage<GenericMessage>>,
+    ) {
+        self.forward_multicast_messages(mcast_group_id, mcast_stream).await;
+    }
+
+    /// Waits until the given group's subscribers are `subscribers`. Returns false if the group's
+    /// watcher was dropped.
+    async fn wait_for_subscribers(
+        &self,
+        mcast_group_id: ModernGroup,
+        subscribers: Subscribers,
+        changes: &mut mpsc::Receiver<()>,
+    ) -> bool {
+        loop {
+            let current = if self.state.lock().has_subscribers(mcast_group_id) {
+                Subscribers::Present
+            } else {
+                Subscribers::Absent
+            };
+            if current == subscribers {
+                return true;
+            }
+            if changes.next().await.is_none() {
+                return false;
+            }
+        }
+    }
+
+    /// Streams the messages of the given multicast group to its subscribers, but only while the
+    /// group has subscribers. See [`GenericNetlinkFamily::stream_multicast_on_demand`].
+    async fn pipe_on_demand_multicast_group(
+        &self,
+        family: &dyn GenericNetlinkFamily<S>,
+        mcast_group: String,
+        family_id: u16,
+        mcast_group_id: ModernGroup,
+    ) {
+        // With a buffer of zero, the channel holds at most one pending wakeup for its only sender.
+        let (watcher, mut changes) = mpsc::channel(0);
+        self.state.lock().on_demand_group_watchers.insert(mcast_group_id, watcher);
+        loop {
+            if !self.wait_for_subscribers(mcast_group_id, Subscribers::Present, &mut changes).await
+            {
+                return;
+            }
+            // Any pending wakeup is for a change that the check above already saw.
+            while changes.try_recv().is_ok() {}
+            let (sink, receiver) = mpsc::unbounded();
+            let streaming = join(
+                family.stream_multicast_messages(mcast_group.clone(), family_id, sink),
+                self.forward_multicast_messages(mcast_group_id, receiver),
+            );
+            let stopped =
+                self.wait_for_subscribers(mcast_group_id, Subscribers::Absent, &mut changes);
+            // Dropping `streaming` once the last subscriber leaves stops the family's stream.
+            let stopped = match select(Box::pin(streaming), Box::pin(stopped)).await {
+                Either::Left(_) => None,
+                Either::Right((watcher_open, _streaming)) => Some(watcher_open),
+            };
+            let watcher_open = match stopped {
+                Some(watcher_open) => watcher_open,
+                // The stream ended on its own. Rather than restarting it right away, wait for the
+                // group to lose all its subscribers, and then for a new one at the top of the
+                // loop. Waiting for the next wakeup rather than for the group to be empty also
+                // catches a subscriber that leaves and rejoins before this runs, which would
+                // otherwise be left without a stream.
+                None => changes.next().await.is_some(),
+            };
+            if !watcher_open {
+                return;
+            }
+        }
+    }
+
     async fn pipe_multicast_traffic_for_family(self, new_family: NewFamily<S>) {
         let NewFamily { family, family_id, multicast_groups } = new_family;
-        let unordered = FuturesUnordered::new();
+        let unordered: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send + '_>>> =
+            FuturesUnordered::new();
         for (mcast_group, mcast_group_id) in multicast_groups {
-            let (sink, receiver) = mpsc::unbounded();
-            unordered.push(family.stream_multicast_messages(mcast_group, family_id, sink));
-            unordered.push(Box::pin(self.pipe_single_multicast_group(mcast_group_id, receiver)));
+            if family.stream_multicast_on_demand(&mcast_group) {
+                unordered.push(Box::pin(self.pipe_on_demand_multicast_group(
+                    family.as_ref(),
+                    mcast_group,
+                    family_id,
+                    mcast_group_id,
+                )));
+            } else {
+                let (sink, receiver) = mpsc::unbounded();
+                unordered.push(family.stream_multicast_messages(mcast_group, family_id, sink));
+                unordered
+                    .push(Box::pin(self.pipe_single_multicast_group(mcast_group_id, receiver)));
+            }
         }
         unordered.collect::<Vec<()>>().await;
     }
@@ -551,25 +719,13 @@ pub struct GenericNetlinkClientHandle<S> {
 
 impl<S> GenericNetlinkClientHandle<S> {
     pub(crate) fn add_membership(&self, group_id: ModernGroup) -> Result<(), Errno> {
-        let mut state = self.server.state.lock();
-        if let Some(memberships) = state.multicast_group_memberships.get_mut(&group_id) {
-            memberships.insert(self.client_id);
-            Ok(())
-        } else {
-            error!(EINVAL)
-        }
+        self.server.state.lock().add_membership(self.client_id, group_id)
     }
 
     /// Removes this client from the given multicast group. Like on Linux, dropping a group that
     /// the client is not a member of succeeds, and dropping an unknown group fails with `EINVAL`.
     pub(crate) fn drop_membership(&self, group_id: ModernGroup) -> Result<(), Errno> {
-        let mut state = self.server.state.lock();
-        if let Some(memberships) = state.multicast_group_memberships.get_mut(&group_id) {
-            memberships.remove(&self.client_id);
-            Ok(())
-        } else {
-            error!(EINVAL)
-        }
+        self.server.state.lock().drop_membership(self.client_id, group_id)
     }
 }
 
@@ -631,11 +787,30 @@ mod tests {
         multicast_streams_started: starnix_sync::Mutex<HashMap<String, usize>>,
         /// Whether `multicast_groups()` lists the first group twice.
         duplicate_group: bool,
+        /// Groups that are only streamed while they have subscribers.
+        on_demand_groups: HashSet<String>,
+        /// On-demand groups whose stream ends right after it starts.
+        ending_groups: HashSet<String>,
+        /// The on-demand groups whose stream is running.
+        on_demand_streams_running: starnix_sync::Mutex<HashSet<String>>,
     }
 
     impl TestFamily {
         fn multicast_streams_started(&self, group: &str) -> usize {
             self.multicast_streams_started.lock().get(group).copied().unwrap_or(0)
+        }
+    }
+
+    /// Removes an on-demand group from `TestFamily::on_demand_streams_running` when its stream is
+    /// dropped.
+    struct RunningStream<'a> {
+        running: &'a starnix_sync::Mutex<HashSet<String>>,
+        group: String,
+    }
+
+    impl Drop for RunningStream<'_> {
+        fn drop(&mut self) {
+            self.running.lock().remove(&self.group);
         }
     }
 
@@ -653,6 +828,10 @@ mod tests {
             groups
         }
 
+        fn stream_multicast_on_demand(&self, group: &str) -> bool {
+            self.on_demand_groups.contains(group)
+        }
+
         async fn stream_multicast_messages(
             &self,
             group: String,
@@ -660,7 +839,16 @@ mod tests {
             message_sink: mpsc::UnboundedSender<NetlinkMessage<GenericMessage>>,
         ) {
             *self.multicast_streams_started.lock().entry(group.clone()).or_default() += 1;
-            let _ = self.multicast_message_sinks.lock().insert(group, message_sink);
+            if self.ending_groups.contains(&group) {
+                // End the stream, and drop its sink so that the server sees it end.
+                return;
+            }
+            let _ = self.multicast_message_sinks.lock().insert(group.clone(), message_sink);
+            if self.on_demand_groups.contains(&group) {
+                self.on_demand_streams_running.lock().insert(group.clone());
+                let _running = RunningStream { running: &self.on_demand_streams_running, group };
+                std::future::pending::<()>().await;
+            }
         }
 
         async fn handle_message(
@@ -1056,6 +1244,15 @@ mod tests {
         assert_eq!(messages_to_client.lock().len(), 1);
     }
 
+    /// How the stream of an on-demand test group behaves.
+    #[derive(Clone, Copy, PartialEq)]
+    enum TestStream {
+        /// The stream runs until the server drops it.
+        RunsUntilDropped,
+        /// The stream ends right after it starts.
+        EndsImmediately,
+    }
+
     #[test]
     fn test_duplicate_multicast_group_is_streamed_once() {
         let mut exec = TestExecutor::new();
@@ -1077,5 +1274,176 @@ mod tests {
         client_handle.add_membership(mcast_group_1_id).expect("add_membership failed");
         send_multicast_message(&mut exec, &mut fut, &test_family, MCAST_GROUP_1);
         assert_eq!(messages_to_client.lock().len(), 1);
+    }
+
+    /// Returns a netlink server with a test family whose first group is streamed on demand, its
+    /// worker, and the ID of that group.
+    fn netlink_with_on_demand_group(
+        stream: TestStream,
+    ) -> (
+        GenericNetlink<TestSender<GenericMessage>>,
+        Arc<TestFamily>,
+        impl Future<Output = ()> + Send,
+        ModernGroup,
+    ) {
+        let groups = HashSet::from([MCAST_GROUP_1.to_string()]);
+        let test_family = Arc::new(TestFamily {
+            on_demand_groups: groups.clone(),
+            ending_groups: if stream == TestStream::EndsImmediately {
+                groups
+            } else {
+                HashSet::new()
+            },
+            ..Default::default()
+        });
+        let (netlink, fut) = start_test_netlink();
+        netlink.server.state.lock().add_family(Arc::clone(&test_family) as _);
+        let mcast_group_1_id = netlink
+            .server
+            .state
+            .lock()
+            .get_multicast_group_id(TEST_FAMILY.to_string(), MCAST_GROUP_1.to_string());
+        (netlink, test_family, fut, mcast_group_1_id)
+    }
+
+    impl TestFamily {
+        fn on_demand_streams_started(&self) -> usize {
+            self.multicast_streams_started(MCAST_GROUP_1)
+        }
+
+        fn on_demand_stream_running(&self) -> bool {
+            self.on_demand_streams_running.lock().contains(MCAST_GROUP_1)
+        }
+    }
+
+    #[test]
+    fn test_on_demand_group_starts_with_first_subscriber() {
+        let mut exec = TestExecutor::new();
+        let (netlink, test_family, fut, mcast_group_1_id) =
+            netlink_with_on_demand_group(TestStream::RunsUntilDropped);
+        pin_mut!(fut);
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+
+        // The other group is streamed right away, but the on-demand group is not.
+        assert!(test_family.multicast_message_sinks.lock().contains_key(MCAST_GROUP_2));
+        assert!(!test_family.multicast_message_sinks.lock().contains_key(MCAST_GROUP_1));
+        assert_eq!(test_family.on_demand_streams_started(), 0);
+
+        // The first subscriber starts the stream, and later subscribers share it.
+        let (messages_to_client_1, _sender_1, client_handle_1) = new_client(&netlink);
+        let (messages_to_client_2, _sender_2, client_handle_2) = new_client(&netlink);
+        client_handle_1.add_membership(mcast_group_1_id).expect("add_membership failed");
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert_eq!(test_family.on_demand_streams_started(), 1);
+        assert!(test_family.on_demand_stream_running());
+        client_handle_2.add_membership(mcast_group_1_id).expect("add_membership failed");
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert_eq!(test_family.on_demand_streams_started(), 1);
+
+        // Messages from the stream reach all subscribers.
+        send_multicast_message(&mut exec, &mut fut, &test_family, MCAST_GROUP_1);
+        assert_eq!(messages_to_client_1.lock().len(), 1);
+        assert_eq!(messages_to_client_2.lock().len(), 1);
+    }
+
+    #[test]
+    fn test_on_demand_group_subscribed_before_worker_starts() {
+        let mut exec = TestExecutor::new();
+        let (netlink, test_family, fut, mcast_group_1_id) =
+            netlink_with_on_demand_group(TestStream::RunsUntilDropped);
+        pin_mut!(fut);
+        let (messages_to_client, _sender, client_handle) = new_client(&netlink);
+        client_handle.add_membership(mcast_group_1_id).expect("add_membership failed");
+
+        // The stream starts as soon as the worker runs, and serves the early subscriber.
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert_eq!(test_family.on_demand_streams_started(), 1);
+        send_multicast_message(&mut exec, &mut fut, &test_family, MCAST_GROUP_1);
+        assert_eq!(messages_to_client.lock().len(), 1);
+    }
+
+    #[test]
+    fn test_on_demand_group_stops_when_last_subscriber_leaves() {
+        let mut exec = TestExecutor::new();
+        let (netlink, test_family, fut, mcast_group_1_id) =
+            netlink_with_on_demand_group(TestStream::RunsUntilDropped);
+        pin_mut!(fut);
+        let (_messages_to_client_1, _sender_1, client_handle_1) = new_client(&netlink);
+        let (_messages_to_client_2, _sender_2, client_handle_2) = new_client(&netlink);
+        client_handle_1.add_membership(mcast_group_1_id).expect("add_membership failed");
+        client_handle_2.add_membership(mcast_group_1_id).expect("add_membership failed");
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert!(test_family.on_demand_stream_running());
+
+        client_handle_2.drop_membership(mcast_group_1_id).expect("drop_membership failed");
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert!(test_family.on_demand_stream_running());
+        client_handle_1.drop_membership(mcast_group_1_id).expect("drop_membership failed");
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert!(!test_family.on_demand_stream_running());
+        assert_eq!(test_family.on_demand_streams_started(), 1);
+    }
+
+    #[test]
+    fn test_on_demand_group_stops_when_last_subscriber_exits() {
+        let mut exec = TestExecutor::new();
+        let (netlink, test_family, fut, mcast_group_1_id) =
+            netlink_with_on_demand_group(TestStream::RunsUntilDropped);
+        pin_mut!(fut);
+        let (_messages_to_client, sender, client_handle) = new_client(&netlink);
+        client_handle.add_membership(mcast_group_1_id).expect("add_membership failed");
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert!(test_family.on_demand_stream_running());
+
+        // Closing the client's socket removes its memberships.
+        drop(sender);
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert!(!test_family.on_demand_stream_running());
+    }
+
+    #[test]
+    fn test_on_demand_group_restarts_for_new_subscriber() {
+        let mut exec = TestExecutor::new();
+        let (netlink, test_family, fut, mcast_group_1_id) =
+            netlink_with_on_demand_group(TestStream::RunsUntilDropped);
+        pin_mut!(fut);
+        let (_messages_to_client_1, _sender_1, client_handle_1) = new_client(&netlink);
+        client_handle_1.add_membership(mcast_group_1_id).expect("add_membership failed");
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        client_handle_1.drop_membership(mcast_group_1_id).expect("drop_membership failed");
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert!(!test_family.on_demand_stream_running());
+
+        // A new subscriber gets a new stream.
+        let (messages_to_client_2, _sender_2, client_handle_2) = new_client(&netlink);
+        client_handle_2.add_membership(mcast_group_1_id).expect("add_membership failed");
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert_eq!(test_family.on_demand_streams_started(), 2);
+        assert!(test_family.on_demand_stream_running());
+        send_multicast_message(&mut exec, &mut fut, &test_family, MCAST_GROUP_1);
+        assert_eq!(messages_to_client_2.lock().len(), 1);
+    }
+
+    #[test]
+    fn test_on_demand_group_restarts_after_stream_ends() {
+        let mut exec = TestExecutor::new();
+        let (netlink, test_family, fut, mcast_group_1_id) =
+            netlink_with_on_demand_group(TestStream::EndsImmediately);
+        pin_mut!(fut);
+        let (_messages_to_client, _sender, client_handle) = new_client(&netlink);
+        client_handle.add_membership(mcast_group_1_id).expect("add_membership failed");
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert_eq!(test_family.on_demand_streams_started(), 1);
+
+        // A stream that ends on its own is not restarted while the subscriptions stay the same.
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert_eq!(test_family.on_demand_streams_started(), 1);
+
+        // If the subscriber leaves and rejoins before the worker runs, the worker still starts a
+        // new stream for it.
+        client_handle.drop_membership(mcast_group_1_id).expect("drop_membership failed");
+        client_handle.add_membership(mcast_group_1_id).expect("add_membership failed");
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert_eq!(test_family.on_demand_streams_started(), 2);
     }
 }
