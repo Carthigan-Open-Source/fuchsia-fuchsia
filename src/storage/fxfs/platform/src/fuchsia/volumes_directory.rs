@@ -1472,7 +1472,10 @@ impl VolumesDirectory {
 
                     let root_store = self.root_volume.volume_directory().store();
                     let fs = root_store.filesystem();
-                    let _guard = fs
+                    // Acquire `VolumesDirectory`'s lock before `txn_lock` to match `auto_unmount`,
+                    // `create_or_mount_volume`, and `remove_volume`.
+                    let mut guard = self.lock().await;
+                    let _txn_guard = fs
                         .lock_manager()
                         .txn_lock(lock_keys![LockKey::object(
                             root_store.store_object_id(),
@@ -1480,7 +1483,8 @@ impl VolumesDirectory {
                         )])
                         .await;
 
-                    let maybe_volume = self.lock().await.unmount(store_id).await;
+                    let maybe_volume = guard.unmount(store_id).await;
+                    drop(guard);
                     responder
                         .send()
                         .unwrap_or_else(|e| warn!("Failed to send shutdown response: {}", e));
@@ -1643,6 +1647,7 @@ mod tests {
     use fuchsia_async::TimeoutExt;
     use fuchsia_component_client::connect_to_protocol_at_dir_svc;
     use fuchsia_fs::file;
+    use futures::future::join_all;
     use futures::{TryStreamExt, join};
     use fxfs::errors::FxfsError;
     use fxfs::filesystem::{
@@ -5236,5 +5241,56 @@ mod tests {
         remote_proxy.close().await.unwrap().unwrap();
         volumes_directory.terminate().await;
         filesystem.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_admin_shutdown_concurrent_with_volume_lifecycle() {
+        const NUM_VOLUMES: usize = 4;
+        const ITERATIONS: usize = 40;
+
+        let (filesystem, volumes_directory) = test_setup().await;
+        let tasks = (0..NUM_VOLUMES).map(|i| {
+            let volumes_directory = volumes_directory.clone();
+            let name = format!("vol_{i}");
+            fasync::Task::spawn(async move {
+                for _ in 0..ITERATIONS {
+                    let (dir_proxy, dir_server) = create_proxy::<fio::DirectoryMarker>();
+                    volumes_directory
+                        .create_and_serve_volume(
+                            &name,
+                            dir_server,
+                            MountOptions::default(),
+                            CreateOptions::default(),
+                        )
+                        .await
+                        .expect("create_and_serve_volume failed");
+                    let admin_proxy = connect_to_protocol_at_dir_svc::<AdminMarker>(&dir_proxy)
+                        .expect("connect to Admin failed");
+                    admin_proxy.shutdown().await.expect("shutdown failed");
+                    drop((admin_proxy, dir_proxy));
+                    volumes_directory.remove_volume(&name).await.expect("remove_volume failed");
+                }
+            })
+        });
+
+        join_all(tasks)
+            .on_timeout(Duration::from_secs(60), || {
+                panic!("Timed out waiting for concurrent Admin.Shutdown and volume lifecycle");
+            })
+            .await;
+
+        volumes_directory.terminate().await;
+        drop(volumes_directory);
+        filesystem.close().await.expect("close filesystem failed");
+        let device = filesystem.take_device().await;
+        device.reopen(false);
+        let filesystem = FxFilesystem::open(device).await.expect("reopen filesystem failed");
+        fsck_with_options(
+            filesystem.clone(),
+            &FsckOptions { fail_on_warning: true, ..Default::default() },
+        )
+        .await
+        .expect("fsck failed");
+        filesystem.close().await.expect("close filesystem failed");
     }
 }

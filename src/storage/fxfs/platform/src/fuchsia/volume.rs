@@ -477,17 +477,17 @@ impl FxVolume {
             task.await;
         }
 
-        // `NodeCache::terminate` will break any strong reference cycles contained within nodes
-        // (pager registration). The only remaining nodes should be those with open FIDL
-        // connections or vmo references in the process of handling the VMO_ZERO_CHILDREN signal.
-        // `ExecutionScope::shutdown` + `ExecutionScope::wait` will close the open FIDL connections
-        // and synchonrize the signal handling which should result in all nodes flushing and then
-        // dropping. Any async tasks required to flush a node should take an active guard on the
+        // `ExecutionScope::shutdown` + `ExecutionScope::wait` closes open FIDL connections and
+        // waits for any in-flight tasks (such as `get_backing_memory`) before
+        // `NodeCache::terminate` breaks pager registration cycles, preventing concurrent tasks
+        // from re-arming `watch_for_zero_children` after cache teardown (`FxFile::terminate` ->
+        // `on_zero_children` -> `update_state` is synchronous and does not spawn onto `scope`).
+        // Any async tasks required to flush a node should take an active guard on the
         // `ExecutionScope` which will prevent `ExecutionScope::wait` from completing until all
         // nodes are flushed.
         self.scope.shutdown();
-        self.cache.terminate();
         self.scope.wait().await;
+        self.cache.terminate();
 
         // Make sure there are no deferred operations still pending for this volume.
         Epoch::global().barrier().await;
@@ -1179,6 +1179,7 @@ mod tests {
     use fuchsia_async::{self as fasync, TimeoutExt as _};
     use fuchsia_component_client::connect_to_protocol_at_dir_svc;
     use fuchsia_fs::file;
+    use futures::future::join_all;
     use fxfs::filesystem::{FxFilesystem, FxFilesystemBuilder};
     use fxfs::fsck::{FsckOptions, fsck, fsck_volume, fsck_volume_with_options, fsck_with_options};
     use fxfs::object_store::directory::replace_child;
@@ -3157,5 +3158,58 @@ mod tests {
         fs.close().await.unwrap();
         let device = fs.take_device().await;
         device.ensure_unique();
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_shutdown_with_concurrent_get_backing_memory() {
+        const NUM_FILES: usize = 8;
+        const ITERATIONS: usize = 20;
+
+        for iter in 0..ITERATIONS {
+            let fixture = TestFixture::new_unencrypted().await;
+            let (ready_tx, ready_rx) = async_channel::bounded(NUM_FILES);
+            let mut tasks = Vec::with_capacity(NUM_FILES);
+            for i in 0..NUM_FILES {
+                let file = open_file_checked(
+                    fixture.root(),
+                    &format!("file_{i}"),
+                    fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+                    &Default::default(),
+                )
+                .await;
+                let ready_tx = ready_tx.clone();
+                let flags = fio::VmoFlags::READ
+                    | if i % 2 == 0 {
+                        fio::VmoFlags::empty()
+                    } else {
+                        fio::VmoFlags::PRIVATE_CLONE
+                    };
+                tasks.push(fasync::Task::spawn(async move {
+                    let mut signaled = false;
+                    loop {
+                        match file.get_backing_memory(flags).await {
+                            Ok(res) => drop(res.expect("get_backing_memory failed")),
+                            Err(err) if err.is_closed() => break,
+                            Err(err) => panic!("unexpected FIDL error: {err:?}"),
+                        }
+                        if !signaled {
+                            signaled = true;
+                            let _ = ready_tx.send(()).await;
+                        }
+                    }
+                }));
+            }
+            drop(ready_tx);
+            for _ in 0..NUM_FILES {
+                ready_rx.recv().await.unwrap();
+            }
+            fixture
+                .close()
+                .on_timeout(Duration::from_secs(30), || {
+                    panic!("TestFixture::close timed out on iter {iter} (leaked FxVolume ref)")
+                })
+                .await;
+            join_all(tasks).await;
+        }
     }
 }
