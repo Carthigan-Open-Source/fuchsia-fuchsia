@@ -2,7 +2,7 @@ Name: llvm-libc
 URL: https://github.com/llvm/llvm-project
 Original URL: https://llvm.org/docs/Proposals/LLVMLibC.html
 Upstream Git: https://github.com/llvm/llvm-project
-Revision: c72f85104d60c7d95ac241b60fa5823aaf0f1cc9
+Revision: 002b7c44c4b71c5a956f6e5c815e0dbf676818ca
 Security Critical: yes
 
 License: Apache-2.0-with-LLVM-Exception, NCSA
