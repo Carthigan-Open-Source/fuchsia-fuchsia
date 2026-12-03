@@ -42,7 +42,6 @@ rustc_library("rust") {
     "//vendor/*",
   ]
   deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.hardware.powerdomain:fuchsia.hardware.powerdomain_rust_next",
     "//sdk/lib/driver/component/rust",
     "//sdk/lib/driver/resource-vote/rust",
@@ -58,7 +57,6 @@ rustc_test("fake_powerdomain_lib_test") {
   sources = [ "src/lib.rs" ]
   edition = "2024"
   deps = [
-           "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
            "//sdk/fidl/fuchsia.hardware.powerdomain:fuchsia.hardware.powerdomain_rust_next",
            "//sdk/lib/driver/component/rust",
            "//sdk/lib/driver/resource-vote/rust",

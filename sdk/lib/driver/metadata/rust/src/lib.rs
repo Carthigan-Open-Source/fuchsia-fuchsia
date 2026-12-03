@@ -4,8 +4,7 @@
 
 mod serde;
 
-use fdf_component::ServiceOffer;
-use fidl_fuchsia_driver_framework as fdf;
+use fdf_component::{Offer, ServiceOffer};
 use fidl_next::{Responder, ServerEnd};
 use fidl_next_fuchsia_driver_metadata as fmetadata;
 use fidl_next_fuchsia_hardware_platform_device as fdevice_next;
@@ -98,7 +97,7 @@ impl MetadataServer {
         fs: &mut ServiceFs<O>,
         scope: fasync::ScopeHandle,
         instance_name: impl Into<String>,
-    ) -> Option<fdf::Offer>
+    ) -> Option<Offer>
     where
         O: ServiceObjTrait,
     {
@@ -123,7 +122,7 @@ impl MetadataServer {
         fs: &mut ServiceFs<O>,
         dispatcher: impl libasync::GetAsyncDispatcher,
         instance_name: impl Into<String>,
-    ) -> Option<fdf::Offer>
+    ) -> Option<Offer>
     where
         O: ServiceObjTrait,
     {

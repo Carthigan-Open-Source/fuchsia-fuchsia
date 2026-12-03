@@ -12,7 +12,6 @@
 //! reclaimed by the next `Enable` on a new connection to the same instance.
 
 use fdf_resource_vote::{BoolVoteSet, CloseBehavior, Vote};
-use fidl_fuchsia_driver_framework as fdf;
 use fidl_next::Responder;
 use fidl_next_fuchsia_hardware_powerdomain::{self as fpowerdomain, DomainServerHandler};
 use fuchsia_async as fasync;
@@ -143,7 +142,7 @@ impl FakePowerDomain {
         service_fs: &mut ServiceFs<O>,
         scope: fasync::ScopeHandle,
         instance_name: &str,
-    ) -> fdf::Offer {
+    ) -> fdf_component::Offer {
         fdf_component::ServiceOffer::<fpowerdomain::Service>::new_next()
             .add_default_named_next(
                 service_fs,

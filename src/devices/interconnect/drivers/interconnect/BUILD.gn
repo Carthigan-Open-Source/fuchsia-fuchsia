@@ -35,7 +35,7 @@ fuchsia_rust_driver("driver") {
     "src/lib.rs",
   ]
   deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
     "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust_next",
     "//sdk/lib/driver/component/rust",
     "//sdk/rust/zx",

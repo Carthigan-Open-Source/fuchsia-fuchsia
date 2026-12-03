@@ -17,7 +17,6 @@ rustc_library(
         "//src/devices/spi/drivers/dw-spi:__pkg__",
     ],
     deps = [
-        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
         "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_rust_next",
         "//sdk/lib/driver/component/rust",
         "//sdk/rust/zx",

@@ -48,7 +48,6 @@ rustc_library("rust") {
     "//vendor/google/*",
   ]
   deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
     "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_next",
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust",
@@ -74,7 +73,6 @@ if (is_fuchsia) {
     ]
     edition = "2024"
     deps = [
-             "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
              "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
              "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_next",
              "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust",

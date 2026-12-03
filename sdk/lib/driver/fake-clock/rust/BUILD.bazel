@@ -15,7 +15,6 @@ rustc_library(
     edition = "2024",
     visibility = ["//:__subpackages__"],
     deps = [
-        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
         "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_rust_next",
         "//sdk/lib/driver/component/rust",
         "//sdk/lib/driver/resource-vote/rust",

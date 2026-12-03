@@ -12,7 +12,6 @@
 //! `Enable` on a new connection to the same instance.
 
 use fdf_resource_vote::{BoolVoteSet, CloseBehavior, Vote};
-use fidl_fuchsia_driver_framework as fdf;
 use fidl_next::{Request, Responder};
 use fidl_next_fuchsia_hardware_clock::{self as fclock, ClockServerHandler};
 use fuchsia_async as fasync;
@@ -173,7 +172,7 @@ impl FakeClock {
         service_fs: &mut ServiceFs<O>,
         scope: fasync::ScopeHandle,
         instance_name: &str,
-    ) -> fdf::Offer {
+    ) -> fdf_component::Offer {
         fdf_component::ServiceOffer::<fclock::Service>::new_next()
             .add_default_named_next(
                 service_fs,

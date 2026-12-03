@@ -38,7 +38,6 @@ rustc_library("rust") {
   edition = "2024"
   visibility = [ "//*" ]
   deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust_next",
     "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_rust_next",
     "//sdk/lib/driver/component/rust",
@@ -56,7 +55,6 @@ if (is_fuchsia) {
     sources = [ "src/lib.rs" ]
     edition = "2024"
     deps = [
-             "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
              "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust_next",
              "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_rust_next",
              "//sdk/lib/driver/component/rust",

@@ -8,7 +8,6 @@
 
 use arrayvec::ArrayVec;
 use core::fmt::Debug;
-use fidl_fuchsia_driver_framework as fdf;
 use fidl_next::{Request, Responder};
 use fidl_next_fuchsia_hardware_pci::{self as fpci, DeviceServerHandler};
 use fuchsia_async as fasync;
@@ -597,13 +596,13 @@ impl FakePci {
         self.state.lock().write_config32(offset, value).expect("write_config32 failed");
     }
 
-    /// Offers the [`fpci::Service`] to `service_fs` and returns the [`fdf::Offer`].
+    /// Offers the [`fpci::Service`] to `service_fs` and returns the [`fdf_component::Offer`].
     pub fn serve<O: ServiceObjTrait>(
         &self,
         service_fs: &mut ServiceFs<O>,
         scope: fasync::ScopeHandle,
         instance_name: &str,
-    ) -> fdf::Offer {
+    ) -> fdf_component::Offer {
         fdf_component::ServiceOffer::<fpci::Service>::new_next()
             .add_default_named_next(
                 service_fs,

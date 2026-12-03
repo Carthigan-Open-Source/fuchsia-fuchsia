@@ -19,7 +19,6 @@ rustc_library(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     visibility = ["//:__subpackages__"],
     deps = [
-        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
         "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust_next",
         "//sdk/lib/driver/component/rust",
         "//sdk/rust/zx",

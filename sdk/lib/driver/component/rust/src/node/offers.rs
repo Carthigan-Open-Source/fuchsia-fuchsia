@@ -5,9 +5,9 @@
 use std::marker::PhantomData;
 
 use fidl::endpoints::{ServiceMarker, ServiceRequest};
-use fidl_fuchsia_component_decl::{NameMapping, OfferService};
-use fidl_fuchsia_driver_framework::Offer;
 use fidl_next::HasServiceRequest;
+use fidl_next_fuchsia_component_decl::{self as decl_next, NameMapping, OfferService};
+use fidl_next_fuchsia_driver_framework::Offer;
 use fuchsia_component::DEFAULT_SERVICE_INSTANCE;
 use fuchsia_component::server::{FidlServiceMember, ServiceFs, ServiceObjTrait};
 
@@ -201,7 +201,7 @@ impl<S> ServiceOffer<S> {
         self
     }
 
-    fn build_offer(self) -> fidl_fuchsia_component_decl::Offer {
+    fn build_offer(self) -> decl_next::Offer {
         // if no instances were added, assume there's a single default instance
         let mut instances = self.instances;
         if instances.is_empty() {
@@ -217,7 +217,7 @@ impl<S> ServiceOffer<S> {
             renamed_instances: Some(instances),
             ..Default::default()
         };
-        fidl_fuchsia_component_decl::Offer::Service(service)
+        decl_next::Offer::Service(service)
     }
 
     /// Finalize the construction of the [`Offer`] object for use with

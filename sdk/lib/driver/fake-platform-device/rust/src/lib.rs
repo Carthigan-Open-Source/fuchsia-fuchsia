@@ -7,7 +7,6 @@
 //! fake_pdev provides a fake platform-device implementation that can be used in unit tests.
 
 use fake_bti::FakeBti;
-use fidl_fuchsia_driver_framework as fdf;
 use fidl_next::{Request, Responder};
 use fidl_next_fuchsia_hardware_platform_device::{self as fdevice, DeviceServerHandler};
 use fuchsia_async as fasync;
@@ -95,7 +94,7 @@ impl FakePDev {
         service_fs: &mut ServiceFs<fuchsia_component::server::ServiceObj<'static, ()>>,
         scope: fasync::ScopeHandle,
         instance_name: &str,
-    ) -> fdf::Offer {
+    ) -> fdf_component::Offer {
         let state_clone = self.state.clone();
 
         fdf_component::ServiceOffer::<fdevice::Service>::new_next()

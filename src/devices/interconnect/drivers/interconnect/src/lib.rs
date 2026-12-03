@@ -7,8 +7,8 @@ use fdf_component::inspect_publisher::ContentPublisher;
 use fdf_component::{
     Driver, DriverContext, DriverError, Node, NodeBuilder, ServiceOffer, driver_register,
 };
-use fidl_fuchsia_driver_framework::NodeControllerProxy;
 use fidl_next::{Client, ServerEnd};
+use fidl_next_fuchsia_driver_framework::NodeController;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_inspect::Inspector;
 use futures::channel::{mpsc, oneshot};
@@ -38,7 +38,7 @@ struct Child {
     path: Path,
     tag: Option<u32>,
     #[expect(unused)]
-    controller: NodeControllerProxy,
+    controller: Client<NodeController>,
     device: fidl_next::Client<icc::Device>,
     average_bandwidth_bps: Cell<u64>,
     peak_bandwidth_bps: Cell<u64>,
@@ -298,7 +298,7 @@ impl Driver for InterconnectDriver {
                 .add_property(bind_fuchsia::ID, path.id().0)
                 .add_offer(offer)
                 .build();
-            let controller = node.add_child(node_args).await?.into_proxy();
+            let controller = node.add_child(node_args).await?.spawn();
             let device = device.clone();
             let average_bandwidth_bps = Cell::new(0);
             let peak_bandwidth_bps = Cell::new(0);

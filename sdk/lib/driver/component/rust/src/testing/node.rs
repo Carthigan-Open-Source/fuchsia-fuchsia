@@ -6,7 +6,6 @@
 
 use crate::{NodeProperty, PropertyValue};
 use anyhow::Result;
-use fidl_fuchsia_driver_framework as fdf_fidl;
 use fidl_next::{Request, Responder, ServerDispatcher, ServerEnd};
 use fidl_next_fuchsia_device_fs as fdf_devfs;
 use fidl_next_fuchsia_driver_framework as df_next;
@@ -156,20 +155,6 @@ impl NodeHandle {
             .properties(&self.id)
             .into_iter()
             .map(|p| NodeProperty { key: p.key, value: PropertyValue(p.value) })
-            .collect()
-    }
-
-    /// Gets the properties of the node as legacy `fidl_fuchsia_driver_framework::NodeProperty2`.
-    pub fn properties(&self) -> Vec<fdf_fidl::NodeProperty2> {
-        self.manager
-            .upgrade()
-            .expect("manager")
-            .properties(&self.id)
-            .into_iter()
-            .map(|p| fdf_fidl::NodeProperty2 {
-                key: p.key,
-                value: crate::testing::harness::convert::convert_property_value_to_legacy(p.value),
-            })
             .collect()
     }
 

@@ -24,7 +24,6 @@ rustc_library(
         "//vendor/google:__subpackages__",
     ],
     deps = [
-        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
         "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
         "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_next",
         "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust",
