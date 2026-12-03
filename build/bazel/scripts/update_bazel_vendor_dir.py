@@ -164,7 +164,7 @@ def sync_check_licenses_readmes(
         if not any(subdir_readmes.iterdir()):
             subdir_readmes.rmdir()
 
-    sibling_readme_dirs = []
+    sibling_readme_dirs: list[Path] = []
     if readmes_base.is_dir():
         sibling_readme_dirs = sorted(
             (
@@ -407,7 +407,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         #   128 -> not inside a Git repository (skip `git clean -fdX`)
         resolved_vendor_dir = args.bazel_vendor_dir.resolve()
         if (
-            subprocess.run(
+            shutil.which("git") is not None
+            and subprocess.run(
                 [
                     "git",
                     "check-ignore",

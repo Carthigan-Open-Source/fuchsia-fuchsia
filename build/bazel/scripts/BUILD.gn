@@ -39,190 +39,6 @@ if (is_host) {
     ]
   }
 
-  python_library("bazel_action_utils") {
-    sources = [ "bazel_action_utils.py" ]
-    library_deps = [
-      ":bazel_build_events",
-      ":build_utils",
-      "//build/rbe:rbe_settings",
-    ]
-  }
-
-  python_build_time_tests("bazel_action_utils_test") {
-    tests = [ "bazel_action_utils_test.py" ]
-    deps = [ ":bazel_action_utils" ]
-  }
-
-  python_library("generate_invocation_bazelrc") {
-    sources = [ "generate_invocation_bazelrc.py" ]
-    library_deps = [
-      ":bazel_invocation",
-      "//build/auth:auth_env",
-      "//build/rbe:casfs",
-      "//build/resultstore:related_invocations",
-      "//build/resultstore:rs_profile",
-    ]
-  }
-
-  python_build_time_tests("generate_invocation_bazelrc_test") {
-    tests = [ "generate_invocation_bazelrc_test.py" ]
-    deps = [ ":generate_invocation_bazelrc" ]
-  }
-
-  python_library("remote_services_utils") {
-    sources = [ "remote_services_utils.py" ]
-    library_deps = [
-      "//build/rbe:rbe_profile",
-      "//build/resultstore:rs_profile",
-    ]
-  }
-
-  python_build_time_tests("remote_services_utils_test") {
-    tests = [ "remote_services_utils_test.py" ]
-    deps = [ ":remote_services_utils" ]
-  }
-
-  python_library("minimal_workspace") {
-    sources = [ "minimal_workspace.py" ]
-    library_deps = [
-      ":build_utils",
-      ":remote_services_utils",
-      "//build/rbe:rbe_settings",
-    ]
-  }
-
-  python_build_time_tests("minimal_workspace_test") {
-    tests = [ "minimal_workspace_test.py" ]
-    deps = [ ":minimal_workspace" ]
-  }
-
-  python_library("bazel_test_packages") {
-    sources = [ "bazel_test_packages.py" ]
-    library_deps = [ ":build_utils" ]
-  }
-
-  python_build_time_tests("bazel_test_packages_test") {
-    tests = [ "bazel_test_packages_test.py" ]
-    deps = [ ":bazel_test_packages" ]
-  }
-
-  # This library and its test stay in GN: bazel_tests_utils.py imports
-  # bazel_action_utils, which needs the GN-only //build/rbe:rbe_settings.
-  python_library("bazel_tests_utils") {
-    sources = [ "bazel_tests_utils.py" ]
-    library_deps = [
-      ":bazel_action_file_copy_utils",
-      ":bazel_action_utils",
-      ":bazel_test_packages",
-      ":build_utils",
-      "//build/python/modules/bazel_labels",
-    ]
-  }
-
-  python_build_time_tests("bazel_tests_utils_test") {
-    tests = [ "bazel_tests_utils_test.py" ]
-    inputs = [
-      "//build/bazel/rules/testing/fx_test.bzl",
-      "//build/bazel/starlark/FuchsiaTestInfo.cquery",
-    ]
-    deps = [ ":bazel_tests_utils" ]
-  }
-
-  python_library("bazel_action_impl") {
-    enable_mypy = false
-    sources = [ "bazel_action_impl.py" ]
-
-    # LINT.IfChange(bazel_action_impl_imports)
-    # Modules imported by bazel_action_impl.py
-    library_deps = [
-      ":bazel_action_file_copy_utils",
-      ":bazel_action_utils",
-      ":bazel_build_events",
-      ":bazel_label_mapper",
-      ":bazel_rust_analyzer_utils",
-      ":bazel_source_path_mapper",
-      ":bazel_test_packages",
-      ":build_utils",
-      ":stdio_redirection",
-      ":thread_pool_helpers",
-      "//build/api:debug_symbols",
-    ]
-
-    # LINT.ThenChange(
-    #   //build/bazel/scripts/bazel_action_impl.py:imports,
-    #   //build/bazel/bazel_action.gni:bazel_action_python_script_inputs,
-    # )
-  }
-
-  python_library("bazel_ninja_delayed_actions") {
-    sources = [ "bazel_ninja_delayed_actions.py" ]
-
-    # LINT.IfChange(delayed_action_imports)
-    # Modules imported by bazel_ninja_delayed_actions.py
-    library_deps = [
-      ":bazel_action_file_copy_utils",
-      ":bazel_action_impl",
-      ":bazel_action_utils",
-      ":bazel_compdb_utils",
-      ":bazel_rust_analyzer_utils",
-      ":build_utils",
-      ":workspace_utils",
-      "//build/python/modules/depfile",
-      "//build/resultstore:related_invocations",
-      "//build/resultstore:rsclient",
-    ]
-
-    # LINT.ThenChange(
-    #   //build/bazel/scripts/bazel_ninja_delayed_actions.py:imports,
-    #   //build/bazel/bazel_action.gni:bazel_action_python_script_inputs,
-    # )
-  }
-
-  python_build_time_tests("bazel_ninja_delayed_actions_test") {
-    tests = [ "bazel_ninja_delayed_actions_test.py" ]
-    deps = [ ":bazel_ninja_delayed_actions" ]
-  }
-
-  python_library("bazel_besproxy_wrap") {
-    sources = [ "bazel_besproxy_wrap.py" ]
-    library_deps = [
-      ":bazel_invocation",
-      ":build_utils",
-      "//build/auth:auth_env",
-      "//build/resultstore:related_invocations",
-      "//build/resultstore:rsclient",
-    ]
-  }
-
-  python_build_time_tests("bazel_besproxy_wrap_test") {
-    tests = [ "bazel_besproxy_wrap_test.py" ]
-    deps = [ ":bazel_besproxy_wrap" ]
-  }
-
-  python_library("copy_bazel_debug_symbols") {
-    sources = [ "copy_bazel_debug_symbols.py" ]
-    library_deps = [
-      ":bazel_action_impl",
-      ":bazel_action_utils",
-      ":build_utils",
-      "//build/api:debug_symbols",
-    ]
-  }
-
-  python_build_time_tests("copy_bazel_debug_symbols_test") {
-    tests = [ "copy_bazel_debug_symbols_test.py" ]
-    deps = [ ":copy_bazel_debug_symbols" ]
-  }
-
-  python_library("export_rules_fuchsia") {
-    sources = [ "export_rules_fuchsia.py" ]
-  }
-
-  python_build_time_tests("export_rules_fuchsia_test") {
-    tests = [ "export_rules_fuchsia_test.py" ]
-    deps = [ ":export_rules_fuchsia" ]
-  }
-
   # trim_visibility.py is a developer tool, not a build-time script, so its
   # tests are regular host tests. To run them:
   #   fx test //build/bazel/scripts:trim_visibility_test
@@ -230,35 +46,15 @@ if (is_host) {
     main_source = "trim_visibility_test.py"
     sources = [ "trim_visibility.py" ]
   }
-
-  python_library("update_bazel_vendor_dir") {
-    sources = [ "update_bazel_vendor_dir.py" ]
-  }
-
-  python_build_time_tests("update_bazel_vendor_dir_test") {
-    tests = [ "update_bazel_vendor_dir_test.py" ]
-    deps = [ ":update_bazel_vendor_dir" ]
-  }
 }
 
 group("tests") {
   testonly = true
   deps = [
-    ":bazel_action_utils_test($host_toolchain)",
-    ":bazel_besproxy_wrap_test($host_toolchain)",
-    ":bazel_ninja_delayed_actions_test($host_toolchain)",
-    ":bazel_test_packages_test($host_toolchain)",
-    ":bazel_tests_utils_test($host_toolchain)",
     ":build_utils_test($host_toolchain)",
     ":compute_content_hash_test($host_toolchain)",
-    ":copy_bazel_debug_symbols_test($host_toolchain)",
-    ":export_rules_fuchsia_test($host_toolchain)",
-    ":generate_invocation_bazelrc_test($host_toolchain)",
     ":get_git_head_commit_test($host_toolchain)",
-    ":minimal_workspace_test($host_toolchain)",
-    ":remote_services_utils_test($host_toolchain)",
     ":trim_visibility_test($host_toolchain)",
-    ":update_bazel_vendor_dir_test($host_toolchain)",
   ]
 }
 
@@ -342,6 +138,7 @@ if (is_host) {
     sources = [ "build_utils.py" ]
     visibility = [
       ":*",
+      "//build:*",
       "//build/api:*",
       "//build/beads/scripts:*",
       "//build/ninja_implicit_inputs:*",
@@ -493,6 +290,56 @@ if (is_host) {
 if (is_host) {
   python_library("update_no_workspace_bazel_vendor_dir") {
     sources = [ "update_no_workspace_bazel_vendor_dir.py" ]
+    enable_mypy = false
+  }
+}
+if (is_host) {
+  python_library("bazel_action_utils") {
+    sources = [ "bazel_action_utils.py" ]
+    deps = [
+      ":bazel_build_events",
+      ":build_utils",
+      "//build/rbe:rbe_settings",
+    ]
+    enable_mypy = false
+  }
+}
+if (is_host) {
+  python_library("bazel_test_packages") {
+    sources = [ "bazel_test_packages.py" ]
+    deps = [ ":build_utils" ]
+    enable_mypy = false
+  }
+}
+if (is_host) {
+  python_library("bazel_tests_utils") {
+    sources = [ "bazel_tests_utils.py" ]
+    visibility = [
+      ":*",
+      "//build:*",
+      "//build/api:*",
+    ]
+    deps = [
+      ":bazel_action_file_copy_utils",
+      ":bazel_action_utils",
+      ":bazel_test_packages",
+      ":build_utils",
+      ":workspace_utils",
+      "//build/python/modules/bazel_labels",
+    ]
+    enable_mypy = false
+  }
+}
+if (is_host) {
+  python_library("bazel_besproxy_wrap") {
+    sources = [ "bazel_besproxy_wrap.py" ]
+    deps = [
+      ":bazel_invocation",
+      ":build_utils",
+      "//build/auth:auth_env",
+      "//build/resultstore:related_invocations",
+      "//build/resultstore:rsclient",
+    ]
     enable_mypy = false
   }
 }

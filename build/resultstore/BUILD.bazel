@@ -28,7 +28,8 @@ py_library(
     visibility = ["//build/bazel/scripts:__pkg__"],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "rs_profile",
     srcs = ["rs_profile.py"],

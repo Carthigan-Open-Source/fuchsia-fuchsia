@@ -23,6 +23,8 @@ from build.python.modules.serialization.serialization import (
     instance_to_dict,
 )
 
+type JSONObject = dict[str, T.Any]
+
 
 class BuildTestsJsonTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -96,8 +98,8 @@ class BuildTestsJsonTest(unittest.TestCase):
         test_groups: list[T.Any],
         product_bundles: list[T.Any],
         command_runner: CommandRunner | None = None,
-        all_test_environments: dict[str, T.Any] | None = None,
-        default_test_environments: dict[str, T.Any] | None = None,
+        all_test_environments: JSONObject | None = None,
+        default_test_environments: JSONObject | None = None,
     ) -> tuple[set[Path], list[T.Any]]:
         tests_from_metadata_str = json.dumps(tests_from_metadata)
         tests_from_metadata_path = self.build_dir / "tests_from_metadata.json"
@@ -352,7 +354,7 @@ class BuildTestsJsonTest(unittest.TestCase):
             command_runner=mock_runner,
         )
 
-        expected_tests_json: list[dict[str, T.Any]] = [
+        expected_tests_json: list[JSONObject] = [
             dummy_host_test,
             {
                 "environments": [
@@ -804,7 +806,7 @@ class BuildTestsJsonTest(unittest.TestCase):
             command_runner=mock_runner,
         )
 
-        expected_tests_json: list[dict[str, T.Any]] = [
+        expected_tests_json: list[JSONObject] = [
             {
                 "test": {"name": "test1", "cpu": "x64"},
                 "environments": [{"dimensions": {"os": "Linux"}}],
@@ -1141,7 +1143,7 @@ class BuildTestsJsonTest(unittest.TestCase):
             },
         ]
         (_, tests) = self._test(tests_from_metadata, [], [])
-        expected_tests = [
+        expected_tests: list[JSONObject] = [
             {
                 "test": {"name": "pure_host_test", "os": "linux", "cpu": "x64"},
                 "expects_ssh": False,
@@ -1214,7 +1216,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         product_bundles = [{"name": "my_pb"}]
         (_, tests) = self._test([], test_groups, product_bundles)
 
-        expected_tests = [
+        expected_tests: list[JSONObject] = [
             {
                 "test": {"name": "default_pb_test-my_pb", "cpu": "x64"},
                 "product_bundle": "my_pb",
@@ -1270,7 +1272,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         product_bundles = [{"name": "my_pb"}]
         (_, tests) = self._test([], test_groups, product_bundles)
 
-        expected_tests = [
+        expected_tests: list[JSONObject] = [
             {
                 "test": {"name": "default_pb_test-my_pb", "cpu": "x64"},
                 "product_bundle": "my_pb",
@@ -1329,7 +1331,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         product_bundles = [{"name": "my_pb"}]
         (_, tests) = self._test([], test_groups, product_bundles)
 
-        expected_tests = [
+        expected_tests: list[JSONObject] = [
             {
                 "test": {"name": "default_pb_test-my_pb", "cpu": "x64"},
                 "product_bundle": "my_pb",
@@ -1369,7 +1371,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         tests_json_path = self.build_dir / "pb_tests.json"
         tests_json_path.write_text(json.dumps(pb_tests))
 
-        test_groups = [
+        test_groups: list[JSONObject] = [
             {
                 "product_bundle_name": "my_pb",
                 "allowed_environments": [aemu_env, nuc11_env],
@@ -1380,7 +1382,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         product_bundles = [{"name": "my_pb"}]
         (_, tests) = self._test([], test_groups, product_bundles)
 
-        expected_tests = [
+        expected_tests: list[JSONObject] = [
             {
                 "test": {"name": "default_pb_test", "cpu": "x64"},
                 "build_only": True,
@@ -1455,7 +1457,7 @@ class BuildTestsJsonTest(unittest.TestCase):
             tests_from_metadata, test_groups, product_bundles
         )
 
-        expected_tests = [
+        expected_tests: list[JSONObject] = [
             {
                 "test": {"name": "already_build_only", "cpu": "x64"},
                 "build_only": True,
@@ -1628,7 +1630,7 @@ class BuildTestsJsonTest(unittest.TestCase):
             [],
             default_test_environments=default_test_environments,
         )
-        expected_tests = [
+        expected_tests: list[JSONObject] = [
             {
                 "test": {"name": "x64_host_test", "os": "linux", "cpu": "x64"},
                 "expects_ssh": False,
@@ -1709,7 +1711,7 @@ class BuildTestsJsonTest(unittest.TestCase):
                 "is_boot_test": True,
             },
         ]
-        default_test_environments = {
+        default_test_environments: JSONObject = {
             "target_cpu": "arm64",
             "default_environments": [vim3_env],
             "allowed_device_types": ["Vim3"],
@@ -1722,7 +1724,7 @@ class BuildTestsJsonTest(unittest.TestCase):
             default_test_environments=default_test_environments,
         )
 
-        expected_tests: list[dict[str, T.Any]] = [
+        expected_tests: list[JSONObject] = [
             {
                 "test": {
                     "name": "boot_test_1",
@@ -1785,7 +1787,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         #   name; instead it resolves to `build_only: True` when `target_cpu` is
         #   `arm64` (`minimal.arm64`), and resolves to a runnable Linux x64 host
         #   test when `target_cpu` is `x64` (`minimal.x64`).
-        pb_tests: list[dict[str, T.Any]] = [
+        pb_tests: list[JSONObject] = [
             {
                 "build_only": False,
                 "environments": [],
@@ -1843,7 +1845,7 @@ class BuildTestsJsonTest(unittest.TestCase):
             default_test_environments=arm64_default_test_environments,
         )
 
-        expected_arm64_tests: list[dict[str, T.Any]] = [
+        expected_arm64_tests: list[JSONObject] = [
             {
                 "build_only": False,
                 "environments": [c4a_env],
@@ -1894,7 +1896,7 @@ class BuildTestsJsonTest(unittest.TestCase):
             [], x64_test_groups, [{"name": "minimal.x64"}]
         )
 
-        expected_x64_tests: list[dict[str, T.Any]] = [
+        expected_x64_tests: list[JSONObject] = [
             {
                 "build_only": False,
                 "environments": [aemu_env],
@@ -1925,7 +1927,7 @@ class BuildTestsJsonTest(unittest.TestCase):
 
     def _write_dedupe_test_inputs(
         self,
-    ) -> tuple[dict[str, T.Any], dict[str, T.Any], Path, Path]:
+    ) -> tuple[JSONObject, JSONObject, Path, Path]:
         aemu_env = {"dimensions": {"device_type": "AEMU"}}
         nuc_env = {"dimensions": {"device_type": "Intel NUC Kit NUC11TNHv5"}}
 
@@ -2098,7 +2100,7 @@ class BuildTestsJsonTest(unittest.TestCase):
             [], [minimal_group, core_group], product_bundles
         )
 
-        expected_tests = [
+        expected_tests: list[JSONObject] = [
             {
                 "test": {"name": "shared-core.x64", "cpu": "x64"},
                 "environments": [aemu_env, nuc_env],
@@ -2132,7 +2134,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         # c dedupes against b, which dedupes against a.  b doesn't run test1,
         # because a does.  c is deduplicated against what b actually runs, so
         # c still runs test1 (dedupe isn't transitive).
-        def group(name: str, dedupe_against: list[str]) -> dict[str, T.Any]:
+        def group(name: str, dedupe_against: list[str]) -> JSONObject:
             return {
                 "label": f"//:{name}",
                 "product_bundle_name": name,
@@ -2216,7 +2218,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         )
 
         # 1. General test mode
-        test_basic: dict[str, T.Any] = {"test": {"name": "t1"}}
+        test_basic: JSONObject = {"test": {"name": "t1"}}
         build_tests_json.resolve_general_test_environments(
             test_basic,
             default_envs=[aemu_env],
@@ -2231,7 +2233,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         )
 
         # 2. Product bundle test group mode with mandatory environments
-        test_pb_override: dict[str, T.Any] = {
+        test_pb_override: JSONObject = {
             "test": {"name": "t2"},
             "environments": [{"dimensions": {"device_type": "AEMU"}}],
         }
@@ -2245,7 +2247,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         )
 
         # 3. Product bundle test group mode with allowed_envs and default_envs
-        test_pb_no_override: dict[str, T.Any] = {
+        test_pb_no_override: JSONObject = {
             "test": {"name": "t3"},
             "environments": [
                 {"dimensions": {"device_type": "AEMU"}},
@@ -2265,7 +2267,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         )
 
         # Invalid test environment raises ValueError immediately
-        test_invalid: dict[str, T.Any] = {
+        test_invalid: JSONObject = {
             "test": {"name": "bad"},
             "environments": [{"dimensions": {"device_type": "UnknownDevice"}}],
         }

@@ -45,7 +45,7 @@ from build.bazel.scripts.bazel_action_file_copy_utils import (
 
 # LINT.ThenChange(
 #   //build/bazel/bazel_action.gni:bazel_action_python_script_inputs,
-#   //build/bazel/scripts/BUILD.gn:bazel_action_impl_imports,
+#   //build/bazel/scripts/BUILD.bazel:bazel_action_impl_imports,
 # )
 
 
@@ -695,6 +695,7 @@ class BazelActionRunner(object):
                 aspect_manifest_outputs.source_files_manifest_paths
             )
 
+            rust_manifests_by_target: dict[str, list[str]] = {}
             if invocation_error is not None:
                 # Drop any target from successful_targets whose genquery, source
                 # manifest, or declared workspace outputs did not complete on disk,
@@ -822,7 +823,7 @@ class BazelActionRunner(object):
                         export_test_packages=False,
                     )
 
-            input_files = {}
+            input_files: dict[str, list[str]] = {}
             if command == "build":
                 time_profile.start(
                     "read_genquery_outputs",
@@ -1319,6 +1320,7 @@ class BazelActionRunner(object):
         if extra_env:
             merged_env.update(extra_env)
         time_profile.start("run_bazel_command", "Run the Bazel command.")
+        output_sink: stdio_redirection.BytesOutputSink | None = None
         if self.global_args.quiet:
             # Still capture output to print its content if there is an error
             # running the build command below.
@@ -1378,7 +1380,7 @@ class BazelActionRunner(object):
 
         if ret.returncode != 0:
             captured_output = ""
-            if self.global_args.quiet:
+            if output_sink is not None:
                 # Print the captured outputs in quiet mode to help debugging build errors.
                 if output_sink.data:
                     sys.stderr.buffer.write(output_sink.data)

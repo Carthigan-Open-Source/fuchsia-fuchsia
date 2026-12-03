@@ -33,3 +33,24 @@ host_py_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":subbuild"],
 )
+
+py_library(
+    name = "build_tests_json",
+    srcs = ["build_tests_json.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//build/bazel/scripts:bazel_tests_utils",
+        "//build/python/modules/serialization",
+    ],
+)
+
+host_py_test(
+    name = "build_tests_json_test",
+    srcs = ["build_tests_json_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":build_tests_json",
+        "//build/bazel/scripts:build_utils",
+        "//build/python/modules/serialization",
+    ],
+)

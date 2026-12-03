@@ -335,6 +335,7 @@ class MainTest(unittest.TestCase):
         env = {
             rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY: "1",
             bazel_invocation.ENV_RESULTSTORE_BAZEL: "0",
+            auth_env.ENV_RS_AUTH_TYPE: "none",
         }
         with mock.patch.dict(os.environ, env, clear=False):
             ret = bazel_besproxy_wrap.main(argv)

@@ -344,11 +344,9 @@ def set_environments_for_test(
     sorted_envs = sorted(set(environments))
     if not sorted_envs:
         test["build_only"] = True
-        test["environments"] = []
-    else:
-        test["environments"] = sorted_envs
-        if "build_only" in test:
-            test["build_only"] = False
+    elif "build_only" in test:
+        test["build_only"] = False
+    test["environments"] = sorted_envs
 
 
 def resolve_host_test_environments(

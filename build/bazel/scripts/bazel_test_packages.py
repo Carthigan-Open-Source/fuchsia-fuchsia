@@ -341,6 +341,7 @@ def main() -> int:
 
     bazel_paths = build_utils.BazelPaths.new(build_dir=args.ninja_build_dir)
     try:
+        listed_manifests: list[str]
         if (
             args.extra_manifest
             and not (bazel_paths.ninja_build_dir / PACKAGES_LIST).is_file()

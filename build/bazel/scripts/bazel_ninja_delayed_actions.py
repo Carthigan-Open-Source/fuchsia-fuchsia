@@ -45,7 +45,7 @@ from build.resultstore import rsclient
 
 # LINT.ThenChange(
 #   //build/bazel/bazel_action.gni:bazel_action_python_script_inputs,
-#   //build/bazel/scripts/BUILD.gn:delayed_action_imports,
+#   //build/bazel/scripts/BUILD.bazel:delayed_action_imports,
 # )
 
 # LINT.IfChange(fx_build_logdir)
@@ -944,8 +944,7 @@ def _execute_delayed_actions(
                     base_rust_project["sysroot_src"] = str(
                         rust_sysroot.resolve().absolute() / _sysroot_src_subdir
                     )
-                if "crates" not in base_rust_project:
-                    base_rust_project["crates"] = []
+                base_rust_project.setdefault("crates", [])
 
                 new_rust_project = {
                     "sysroot": str(rust_sysroot.resolve().absolute()),

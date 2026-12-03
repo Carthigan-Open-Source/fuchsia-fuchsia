@@ -193,6 +193,7 @@ def _parse_args(argv: Sequence[str]) -> tuple[argparse.Namespace, list[str]]:
         help="Directory where per-invocation logs should be saved.",
     )
     args_list = list(argv)
+    wrapped_command: list[str]
     if "--" in args_list:
         sep_idx = args_list.index("--")
         opt_args = args_list[:sep_idx]

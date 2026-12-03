@@ -21,7 +21,6 @@ group("tests") {
 
   deps = [
     ":bazel_host_tests",
-    ":build_tests_json_tests($host_toolchain)",
     ":regenerator_tests($host_toolchain)",
     ":target_metadata_test($host_toolchain)",
     ":type_checked_scripts($host_toolchain)",
@@ -74,15 +73,6 @@ if (is_host) {
     deps = [
       "//build/rbe:rbe_settings",
       "//build/scripts:properties",
-    ]
-  }
-
-  python_build_time_tests("build_tests_json_tests") {
-    tests = [ "//build/build_tests_json_test.py" ]
-    inputs = [ "//build/build_tests_json.py" ]
-    deps = [
-      "//build/bazel/scripts:bazel_tests_utils",
-      "//build/python/modules/serialization",
     ]
   }
 

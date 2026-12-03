@@ -519,8 +519,11 @@ class BazelTestsUtilsTest(unittest.TestCase):
             )
             if tests
         ]
+        ungrouped_groups: list[tuple[str, list[str]]] = (
+            groups[:1] if ungrouped else []
+        )
         for filename, file_groups in (
-            ("ungrouped_bazel_tests.json", groups[:1] if ungrouped else []),
+            ("ungrouped_bazel_tests.json", ungrouped_groups),
             ("bazel_tests_to_build.json", groups),
         ):
             (self.bazel_paths.ninja_build_dir / filename).write_text(
@@ -1306,7 +1309,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
                 "bazel-out/my_bootfs_test/bin/my_bootfs_test_bin",
             ],
         }
-        bootfs_custom = {
+        bootfs_custom: dict[str, object] = {
             "label": "@@//src/my_bootfs_test:custom-bootfs-test",
             "build_rule": "bootfs_test",
             "test_path": "/boot/test/custom-bin",
@@ -2624,7 +2627,7 @@ class BazelTestDiscoveryTest(unittest.TestCase):
             built: (GN label, tests) pairs for bazel_tests_to_build.json.
             exclude_tests: The `exclude_tests` of each GN label.
         """
-        resolved_exclude_tests = (
+        resolved_exclude_tests: dict[str, list[str]] = (
             exclude_tests if exclude_tests is not None else {}
         )
         for filename, suites in (

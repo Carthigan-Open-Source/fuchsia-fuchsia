@@ -662,9 +662,6 @@ class MergeDebugSymbolManifestsTest(unittest.TestCase):
         from pathlib import Path
         from unittest import mock
 
-        import bazel_action_impl
-        import build_utils
-
         with tempfile.TemporaryDirectory() as tmpdir:
             build_dir = Path(tmpdir)
             execroot = build_dir / "execroot"
@@ -714,6 +711,7 @@ class MergeDebugSymbolManifestsTest(unittest.TestCase):
             with mock.patch.object(
                 debug_symbols,
                 "extract_gnu_build_id",
+                # pyrefly: ignore[implicit-any-lambda]
                 side_effect=lambda p: build_ids[Path(p)],
             ):
                 (
@@ -762,9 +760,6 @@ class MergeDebugSymbolManifestsTest(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        import bazel_action_impl
-        import build_utils
-
         with tempfile.TemporaryDirectory() as tmpdir:
             build_dir = Path(tmpdir)
             with self.assertRaisesRegex(AssertionError, "missing comma"):
@@ -781,9 +776,6 @@ class MergeDebugSymbolManifestsTest(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from unittest import mock
-
-        import bazel_action_impl
-        import build_utils
 
         with tempfile.TemporaryDirectory() as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
@@ -849,6 +841,7 @@ class MergeDebugSymbolManifestsTest(unittest.TestCase):
             with mock.patch.object(
                 bazel_action_impl.DebugSymbolsManifestParser,
                 "extract_build_id",
+                # pyrefly: ignore[implicit-any-lambda]
                 side_effect=lambda p: build_ids.get(Path(p), ""),
             ):
                 (
@@ -886,9 +879,6 @@ class MergeDebugSymbolManifestsTest(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from unittest import mock
-
-        import bazel_action_impl
-        import build_utils
 
         with tempfile.TemporaryDirectory() as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)

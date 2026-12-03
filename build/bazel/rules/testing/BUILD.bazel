@@ -4,6 +4,11 @@
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["fx_test.bzl"],
+    visibility = ["//build/bazel/scripts:__pkg__"],
+)
+
 # The default for `fx_test(environments = ...)`. See `_DEFAULT_ENVIRONMENTS`
 # in fx_test.bzl.
 filegroup(
