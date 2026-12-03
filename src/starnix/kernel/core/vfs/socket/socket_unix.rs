@@ -45,8 +45,10 @@ use starnix_uapi::{
 use std::sync::Arc;
 use zerocopy::IntoBytes;
 
-// From unix.go in gVisor.
-const SOCKET_MIN_SIZE: usize = 4 << 10;
+// Minimum socket buffer sizes from Linux `include/net/sock.h` (`TCP_SKB_MIN_TRUESIZE` =
+// `2048 + SKB_DATA_ALIGN(sizeof(struct sk_buff))` = 2304).
+const SOCK_MIN_RCVBUF: usize = 2304;
+const SOCK_MIN_SNDBUF: usize = 2 * SOCK_MIN_RCVBUF;
 const SOCKET_DEFAULT_SIZE: usize = 208 << 10;
 const SOCKET_MAX_SIZE: usize = 4 << 20;
 
@@ -111,12 +113,16 @@ struct UnixSocketInner {
     /// The `MessageQueue` that contains messages sent to this socket.
     messages: MessageQueue,
 
+    /// Receive buffer size reported by `SO_RCVBUF` (which has no effect on `AF_UNIX` queue
+    /// capacity in Linux; see `unix(7)`).
+    receive_capacity: usize,
+
     /// Wait queues of connected datagram senders polling for write space in `messages` (or socket
     /// close).
     ///
     /// Bound `SOCK_DGRAM` sockets stay `Disconnected` even when senders `connect()` to them, so
     /// `inner.peer()` is `None` (or points elsewhere). Tracking connected senders here lets
-    /// `read_and_append()`, `set_receive_capacity()`, and `close()` wake them on `POLLOUT`.
+    /// `read_and_append()`, `set_messages_capacity()`, and `close()` wake them on `POLLOUT`.
     write_waiters: FxHashSet<WeakWaitQueue>,
 
     /// The address that this socket has been bound to, if it has been bound.
@@ -218,6 +224,7 @@ impl UnixSocket {
         UnixSocket {
             inner: UnixSocketInner {
                 messages: MessageQueue::new(SOCKET_DEFAULT_SIZE),
+                receive_capacity: SOCKET_DEFAULT_SIZE,
                 write_waiters: FxHashSet::default(),
                 address: None,
                 fs_node: None,
@@ -349,7 +356,6 @@ impl UnixSocket {
                 let mut server = downcast_socket_to_unix(&server).lock();
                 server.state = UnixSocketState::Connected(socket.clone());
                 server.address = listener.address.clone();
-                server.messages.set_capacity(listener.messages.capacity())?;
                 server.credentials = Some(current_task.current_ucred());
                 server.passcred = listener.passcred;
                 server.passsec = listener.passsec;
@@ -440,10 +446,14 @@ impl UnixSocket {
     }
 
     fn get_receive_capacity(&self) -> usize {
-        self.lock().messages.capacity()
+        self.lock().receive_capacity
     }
 
-    fn set_receive_capacity(&self, socket_type: SocketType, requested_capacity: usize) {
+    fn set_receive_capacity(&self, requested_capacity: usize) {
+        self.lock().receive_capacity = requested_capacity.clamp(SOCK_MIN_RCVBUF, SOCKET_MAX_SIZE);
+    }
+
+    fn set_messages_capacity(&self, socket_type: SocketType, requested_capacity: usize) {
         let targets = {
             let mut inner = self.lock();
             let available_before = inner.messages.available_capacity();
@@ -479,7 +489,7 @@ impl UnixSocket {
             }
         };
         let unix_socket = downcast_socket_to_unix(&peer);
-        unix_socket.set_receive_capacity(peer.socket_type, requested_capacity);
+        unix_socket.set_messages_capacity(peer.socket_type, requested_capacity);
     }
 
     fn get_linger(&self) -> uapi::linger {
@@ -1115,7 +1125,7 @@ impl SocketOps for UnixSocket {
 
     fn setsockopt(
         &self,
-        socket: &Socket,
+        _socket: &Socket,
         current_task: &CurrentTask,
         level: u32,
         optname: u32,
@@ -1130,7 +1140,9 @@ impl SocketOps for UnixSocket {
                 }
                 SO_RCVBUF => {
                     let requested_capacity: socklen_t = optval.read(current_task)?;
-                    self.set_receive_capacity(socket.socket_type, requested_capacity as usize);
+                    // SO_RCVBUF doubles the requested capacity to leave space for bookkeeping.
+                    // See https://man7.org/linux/man-pages/man7/socket.7.html
+                    self.set_receive_capacity((requested_capacity as usize).saturating_mul(2));
                 }
                 SO_LINGER => {
                     let mut linger: uapi::linger = optval.read(current_task)?;
@@ -1290,7 +1302,7 @@ impl UnixSocketInner {
     }
 
     fn set_capacity(&mut self, requested_capacity: usize) {
-        let capacity = requested_capacity.clamp(SOCKET_MIN_SIZE, SOCKET_MAX_SIZE);
+        let capacity = requested_capacity.clamp(SOCK_MIN_SNDBUF, SOCKET_MAX_SIZE);
         let capacity = std::cmp::max(capacity, self.messages.len());
         // We have validated capacity sufficiently that set_capacity should always succeed.
         self.messages.set_capacity(capacity).unwrap();
@@ -1802,14 +1814,14 @@ mod tests {
         capacity: usize,
     ) -> SocketHandle {
         let socket = create_dgram_socket(current_task);
-        downcast_socket_to_unix(&socket).set_receive_capacity(SocketType::Datagram, capacity);
+        downcast_socket_to_unix(&socket).set_messages_capacity(SocketType::Datagram, capacity);
         socket
     }
 
     #[::fuchsia::test]
     async fn test_datagram_many_to_one_pollout_wakeup_on_drain() {
         spawn_kernel_and_run(async |current_task| {
-            let server = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
             server
                 .bind(current_task, SocketAddress::Unix(b"\0dgram_drain_srv".into()))
                 .expect("bind server");
@@ -1826,8 +1838,8 @@ mod tests {
                 .connect(&client2, current_task, SocketPeer::Handle(server.clone()))
                 .expect("connect client2");
 
-            // Fill server's message queue completely using 1024-byte datagrams.
-            let chunk = vec![b'a'; 1024];
+            // Fill server's message queue completely using 512-byte datagrams.
+            let chunk = vec![b'a'; 512];
             let mut written_count = 0;
             loop {
                 let mut input = VecInputBuffer::new(&chunk);
@@ -1840,7 +1852,7 @@ mod tests {
                     Err(e) => panic!("unexpected write error: {e:?}"),
                 }
             }
-            assert_eq!(written_count, SOCKET_MIN_SIZE / chunk.len());
+            assert_eq!(written_count, SOCK_MIN_SNDBUF / chunk.len());
 
             // Neither connected client should report POLLOUT while server's queue is full.
             assert!(!client1.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
@@ -1885,7 +1897,7 @@ mod tests {
     #[::fuchsia::test]
     async fn test_datagram_many_to_one_pollout_wakeup_on_close() {
         spawn_kernel_and_run(async |current_task| {
-            let server = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
             server
                 .bind(current_task, SocketAddress::Unix(b"\0dgram_close_srv".into()))
                 .expect("bind server");
@@ -1896,11 +1908,11 @@ mod tests {
                 .connect(&client, current_task, SocketPeer::Handle(server.clone()))
                 .expect("connect client");
 
-            let chunk = vec![b'b'; SOCKET_MIN_SIZE];
+            let chunk = vec![b'b'; SOCK_MIN_SNDBUF];
             let mut input = VecInputBuffer::new(&chunk);
             assert_eq!(
                 client.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
-                SOCKET_MIN_SIZE
+                SOCK_MIN_SNDBUF
             );
             assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
 
@@ -1941,7 +1953,7 @@ mod tests {
     #[::fuchsia::test]
     async fn test_datagram_unconnected_sendto_wakeup_and_waiter_cleanup() {
         spawn_kernel_and_run(async |current_task| {
-            let server = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
             let addr_name: FsString = b"\0dgram_unconnected_srv".into();
             current_task
                 .running_state()
@@ -1953,13 +1965,13 @@ mod tests {
             let client = create_dgram_socket(current_task);
 
             // Fill server's queue via unconnected sendto.
-            let chunk = vec![b'c'; SOCKET_MIN_SIZE];
+            let chunk = vec![b'c'; SOCK_MIN_SNDBUF];
             let mut input = VecInputBuffer::new(&chunk);
             assert_eq!(
                 client
                     .write(current_task, &mut input, &mut Some(dest_addr.clone()), &mut Vec::new())
                     .unwrap(),
-                SOCKET_MIN_SIZE
+                SOCK_MIN_SNDBUF
             );
 
             // Unconnected datagram socket still reports POLLOUT for poll().
@@ -2011,7 +2023,7 @@ mod tests {
             );
 
             // Draining server wakes the blocked sendto waiter so it can retry.
-            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            let mut out = VecOutputBuffer::new(SOCK_MIN_SNDBUF);
             server.read(current_task, &mut out, SocketMessageFlags::empty()).expect("read");
             assert_eq!(sendto_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
             sendto_canceler.take().unwrap().cancel();
@@ -2032,7 +2044,7 @@ mod tests {
                 client
                     .write(current_task, &mut input, &mut Some(dest_addr.clone()), &mut Vec::new())
                     .unwrap(),
-                SOCKET_MIN_SIZE
+                SOCK_MIN_SNDBUF
             );
             {
                 let dropped_waiter = Waiter::new();
@@ -2101,8 +2113,8 @@ mod tests {
     #[::fuchsia::test]
     async fn test_datagram_cross_target_sendto_does_not_wake_pollout() {
         spawn_kernel_and_run(async |current_task| {
-            let server1 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
-            let server2 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server1 = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
+            let server2 = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
             let addr1_name: FsString = b"\0dgram_cross_srv1".into();
             let addr2_name: FsString = b"\0dgram_cross_srv2".into();
             current_task
@@ -2120,13 +2132,13 @@ mod tests {
 
             let fill_server = |addr: &SocketAddress| {
                 let filler = create_dgram_socket(current_task);
-                let chunk = vec![b'x'; SOCKET_MIN_SIZE];
+                let chunk = vec![b'x'; SOCK_MIN_SNDBUF];
                 let mut input = VecInputBuffer::new(&chunk);
                 assert_eq!(
                     filler
                         .write(current_task, &mut input, &mut Some(addr.clone()), &mut Vec::new())
                         .unwrap(),
-                    SOCKET_MIN_SIZE
+                    SOCK_MIN_SNDBUF
                 );
             };
             fill_server(&addr1);
@@ -2166,7 +2178,7 @@ mod tests {
             );
             assert!(sendto_canceler.is_some());
 
-            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            let mut out = VecOutputBuffer::new(SOCK_MIN_SNDBUF);
             server2.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain s2");
             assert_eq!(sendto_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
             sendto_canceler.take().unwrap().cancel();
@@ -2176,7 +2188,7 @@ mod tests {
             );
             assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
 
-            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            let mut out = VecOutputBuffer::new(SOCK_MIN_SNDBUF);
             server1.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain s1");
             assert_eq!(pollout_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
 
@@ -2223,7 +2235,7 @@ mod tests {
                 EventHandler::None,
             );
 
-            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            let mut out = VecOutputBuffer::new(SOCK_MIN_SNDBUF);
             server1.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain s1");
             assert_eq!(
                 pollout_waiter2.wait_until(current_task, zx::MonotonicInstant::ZERO),
@@ -2231,7 +2243,7 @@ mod tests {
             );
             assert!(!client2.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
 
-            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            let mut out = VecOutputBuffer::new(SOCK_MIN_SNDBUF);
             server2.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain s2");
             assert_eq!(
                 pollout_waiter2.wait_until(current_task, zx::MonotonicInstant::ZERO),
@@ -2250,17 +2262,17 @@ mod tests {
                     .ops
                     .connect(&filler, current_task, SocketPeer::Handle(s.clone()))
                     .expect("connect filler");
-                let chunk = vec![b'd'; SOCKET_MIN_SIZE];
+                let chunk = vec![b'd'; SOCK_MIN_SNDBUF];
                 let mut input = VecInputBuffer::new(&chunk);
                 assert_eq!(
                     filler.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
-                    SOCKET_MIN_SIZE
+                    SOCK_MIN_SNDBUF
                 );
             };
 
-            let server1 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
-            let server2 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
-            let server3 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server1 = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
+            let server2 = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
+            let server3 = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
             fill_server(&server1);
             fill_server(&server3);
 
@@ -2285,7 +2297,7 @@ mod tests {
                 error!(ETIMEDOUT)
             );
 
-            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            let mut out = VecOutputBuffer::new(SOCK_MIN_SNDBUF);
             server3
                 .read(current_task, &mut out, SocketMessageFlags::empty())
                 .expect("read server3");
@@ -2345,7 +2357,7 @@ mod tests {
             );
             assert_eq!(downcast_socket_to_unix(&server2).lock().write_waiters.len(), 1);
             fill_server(&server2);
-            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            let mut out = VecOutputBuffer::new(SOCK_MIN_SNDBUF);
             server2
                 .read(current_task, &mut out, SocketMessageFlags::empty())
                 .expect("drain server2");
@@ -2361,21 +2373,21 @@ mod tests {
             // Self-connected datagram socket must not deadlock ordered_lock across connect,
             // wait_async, drain, reconnect, and disconnect.
             downcast_socket_to_unix(&client)
-                .set_receive_capacity(SocketType::Datagram, SOCKET_MIN_SIZE);
+                .set_messages_capacity(SocketType::Datagram, SOCK_MIN_SNDBUF);
             client
                 .ops
                 .connect(&client, current_task, SocketPeer::Handle(client.clone()))
                 .expect("self connect");
-            let chunk = vec![b's'; SOCKET_MIN_SIZE];
+            let chunk = vec![b's'; SOCK_MIN_SNDBUF];
             let mut input = VecInputBuffer::new(&chunk);
             assert_eq!(
                 client.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
-                SOCKET_MIN_SIZE
+                SOCK_MIN_SNDBUF
             );
             assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
             let self_waiter = Waiter::new();
             client.wait_async(current_task, &self_waiter, FdEvents::POLLOUT, EventHandler::None);
-            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            let mut out = VecOutputBuffer::new(SOCK_MIN_SNDBUF);
             client.read(current_task, &mut out, SocketMessageFlags::empty()).expect("self read");
             assert_eq!(self_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
             client
@@ -2389,69 +2401,71 @@ mod tests {
     #[::fuchsia::test]
     async fn test_datagram_set_capacity_pollout_wakeup() {
         spawn_kernel_and_run(async |current_task| {
-            let server = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
             let client = create_dgram_socket(current_task);
             client
                 .ops
                 .connect(&client, current_task, SocketPeer::Handle(server.clone()))
                 .expect("connect client");
 
-            let chunk = vec![b'c'; SOCKET_MIN_SIZE];
+            let chunk = vec![b'c'; SOCK_MIN_SNDBUF];
             let mut input = VecInputBuffer::new(&chunk);
             assert_eq!(
                 client.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
-                SOCKET_MIN_SIZE
+                SOCK_MIN_SNDBUF
             );
             assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
 
             let waiter = Waiter::new();
             client.wait_async(current_task, &waiter, FdEvents::POLLOUT, EventHandler::None);
 
-            // Setting SO_RCVBUF or SO_SNDBUF without increasing available capacity must not
-            // spuriously wake POLLOUT waiters.
-            let same_rcvbuf = (SOCKET_MIN_SIZE as socklen_t).to_ne_bytes().to_vec();
+            // Setting SO_RCVBUF (same, smaller, or larger) only records receive_capacity without
+            // mutating messages.capacity() or waking POLLOUT waiters.
+            let same_rcvbuf = ((SOCK_MIN_SNDBUF / 2) as socklen_t).to_ne_bytes().to_vec();
             server
                 .setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, same_rcvbuf.into())
                 .expect("setsockopt SO_RCVBUF same");
-            let smaller_rcvbuf = ((SOCKET_MIN_SIZE / 2) as socklen_t).to_ne_bytes().to_vec();
+            let smaller_rcvbuf = ((SOCK_MIN_RCVBUF / 2) as socklen_t).to_ne_bytes().to_vec();
             server
                 .setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, smaller_rcvbuf.into())
                 .expect("setsockopt SO_RCVBUF smaller");
-            // SO_SNDBUF doubles the requested size, so SOCKET_MIN_SIZE / 2 requests SOCKET_MIN_SIZE.
-            let same_sndbuf = ((SOCKET_MIN_SIZE / 2) as socklen_t).to_ne_bytes().to_vec();
+            let grown_rcvbuf = ((SOCK_MIN_SNDBUF * 2) as socklen_t).to_ne_bytes().to_vec();
+            server
+                .setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, grown_rcvbuf.into())
+                .expect("setsockopt SO_RCVBUF grow");
+            assert_eq!(
+                downcast_socket_to_unix(&server).lock().messages.capacity(),
+                SOCK_MIN_SNDBUF
+            );
+
+            // Setting SO_SNDBUF without increasing available capacity must not spuriously wake
+            // POLLOUT waiters (SO_SNDBUF doubles the requested size, so SOCK_MIN_SNDBUF / 2
+            // requests SOCK_MIN_SNDBUF).
+            let same_sndbuf = ((SOCK_MIN_SNDBUF / 2) as socklen_t).to_ne_bytes().to_vec();
             client
                 .setsockopt(current_task, SOL_SOCKET, SO_SNDBUF, same_sndbuf.into())
                 .expect("setsockopt SO_SNDBUF same");
+            assert_eq!(
+                downcast_socket_to_unix(&server).lock().messages.capacity(),
+                SOCK_MIN_SNDBUF
+            );
             assert_eq!(
                 waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
                 error!(ETIMEDOUT)
             );
             assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
 
-            // Growing receiver capacity via SO_RCVBUF wakes blocked datagram POLLOUT waiters.
-            let grown_rcvbuf = ((SOCKET_MIN_SIZE * 2) as socklen_t).to_ne_bytes().to_vec();
-            server
-                .setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, grown_rcvbuf.into())
-                .expect("setsockopt SO_RCVBUF grow");
-            assert_eq!(waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
-            assert!(client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
-
-            // Refill to the new capacity, then verify growing via SO_SNDBUF also wakes POLLOUT.
-            let mut input = VecInputBuffer::new(&chunk);
-            assert_eq!(
-                client.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
-                SOCKET_MIN_SIZE
-            );
-            assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
-
-            let waiter2 = Waiter::new();
-            client.wait_async(current_task, &waiter2, FdEvents::POLLOUT, EventHandler::None);
-            // SO_SNDBUF doubles the requested size (2 * SOCKET_MIN_SIZE -> 4 * SOCKET_MIN_SIZE).
-            let grown_sndbuf = ((SOCKET_MIN_SIZE * 2) as socklen_t).to_ne_bytes().to_vec();
+            // Growing peer queue capacity via SO_SNDBUF wakes blocked datagram POLLOUT waiters.
+            // SO_SNDBUF doubles the requested size (SOCK_MIN_SNDBUF -> 2 * SOCK_MIN_SNDBUF).
+            let grown_sndbuf = (SOCK_MIN_SNDBUF as socklen_t).to_ne_bytes().to_vec();
             client
                 .setsockopt(current_task, SOL_SOCKET, SO_SNDBUF, grown_sndbuf.into())
                 .expect("setsockopt SO_SNDBUF grow");
-            assert_eq!(waiter2.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert_eq!(
+                downcast_socket_to_unix(&server).lock().messages.capacity(),
+                SOCK_MIN_SNDBUF * 2
+            );
+            assert_eq!(waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
             assert!(client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
         })
         .await;
@@ -2503,18 +2517,18 @@ mod tests {
         }
 
         spawn_kernel_and_run(async |current_task| {
-            let server = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
             let client = create_dgram_socket(current_task);
             client
                 .ops
                 .connect(&client, current_task, SocketPeer::Handle(server.clone()))
                 .expect("connect client");
 
-            let chunk = vec![b'f'; SOCKET_MIN_SIZE];
+            let chunk = vec![b'f'; SOCK_MIN_SNDBUF];
             let mut input = VecInputBuffer::new(&chunk);
             assert_eq!(
                 client.write(current_task, &mut input, &mut None, &mut Vec::new()).unwrap(),
-                SOCKET_MIN_SIZE
+                SOCK_MIN_SNDBUF
             );
             assert!(!client.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
 
@@ -2522,7 +2536,7 @@ mod tests {
             client.wait_async(current_task, &waiter, FdEvents::POLLOUT, EventHandler::None);
 
             // MSG_PEEK with a faulting output buffer leaves the datagram queued and must not wake.
-            let mut faulting_out = FaultingOutputBuffer { available: SOCKET_MIN_SIZE };
+            let mut faulting_out = FaultingOutputBuffer { available: SOCK_MIN_SNDBUF };
             assert_eq!(
                 server.read(current_task, &mut faulting_out, SocketMessageFlags::PEEK).map(|_| ()),
                 error!(EFAULT)
@@ -2550,10 +2564,10 @@ mod tests {
     async fn test_datagram_asymmetric_peer_no_spurious_pollout_wakeup() {
         spawn_kernel_and_run(async |current_task| {
             // Directed datagram chain a -> b -> c: a.peer() == b, while b.peer() == c.
-            let a = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
-            let b = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
-            let c = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
-            let filler_for_a = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let a = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
+            let b = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
+            let c = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
+            let filler_for_a = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
 
             a.ops.connect(&a, current_task, SocketPeer::Handle(b.clone())).expect("connect a -> b");
             b.ops.connect(&b, current_task, SocketPeer::Handle(c.clone())).expect("connect b -> c");
@@ -2563,16 +2577,16 @@ mod tests {
                 .expect("connect filler -> a");
 
             // Fill both c (so b is blocked on POLLOUT) and a (so a can be drained).
-            let chunk = vec![b'a'; SOCKET_MIN_SIZE];
+            let chunk = vec![b'a'; SOCK_MIN_SNDBUF];
             let mut input_c = VecInputBuffer::new(&chunk);
             assert_eq!(
                 b.write(current_task, &mut input_c, &mut None, &mut Vec::new()).unwrap(),
-                SOCKET_MIN_SIZE
+                SOCK_MIN_SNDBUF
             );
             let mut input_a = VecInputBuffer::new(&chunk);
             assert_eq!(
                 filler_for_a.write(current_task, &mut input_a, &mut None, &mut Vec::new()).unwrap(),
-                SOCKET_MIN_SIZE
+                SOCK_MIN_SNDBUF
             );
             assert!(!b.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
 
@@ -2580,7 +2594,7 @@ mod tests {
             b.wait_async(current_task, &waiter_b, FdEvents::POLLOUT, EventHandler::None);
 
             // Draining a must not notify a.peer() (b), because b is waiting on c, not a.
-            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            let mut out = VecOutputBuffer::new(SOCK_MIN_SNDBUF);
             a.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain a");
             assert_eq!(
                 waiter_b.wait_until(current_task, zx::MonotonicInstant::ZERO),
@@ -2589,16 +2603,30 @@ mod tests {
             assert!(!b.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
 
             // Growing a's SO_RCVBUF must also not spuriously wake b.
-            let grown_rcvbuf = ((SOCKET_MIN_SIZE * 2) as socklen_t).to_ne_bytes().to_vec();
+            let grown_rcvbuf = ((SOCK_MIN_SNDBUF * 2) as socklen_t).to_ne_bytes().to_vec();
             a.setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, grown_rcvbuf.into())
                 .expect("grow a SO_RCVBUF");
             assert_eq!(
                 waiter_b.wait_until(current_task, zx::MonotonicInstant::ZERO),
                 error!(ETIMEDOUT)
             );
+            assert!(!b.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
+
+            // Growing a's queue capacity via filler_for_a's SO_SNDBUF must also not spuriously
+            // wake b.
+            let grown_sndbuf = (SOCK_MIN_SNDBUF as socklen_t).to_ne_bytes().to_vec();
+            filler_for_a
+                .setsockopt(current_task, SOL_SOCKET, SO_SNDBUF, grown_sndbuf.into())
+                .expect("grow filler_for_a SO_SNDBUF");
+            assert_eq!(downcast_socket_to_unix(&a).lock().messages.capacity(), SOCK_MIN_SNDBUF * 2);
+            assert_eq!(
+                waiter_b.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+            assert!(!b.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
 
             // Draining c wakes b as expected.
-            let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+            let mut out = VecOutputBuffer::new(SOCK_MIN_SNDBUF);
             c.read(current_task, &mut out, SocketMessageFlags::empty()).expect("drain c");
             assert_eq!(waiter_b.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
             assert!(b.query_events(current_task).unwrap().contains(FdEvents::POLLOUT));
@@ -2622,8 +2650,8 @@ mod tests {
                 assert!(downcast_socket_to_unix(&sock).peer_write_waiters.is_none());
             }
 
-            let server1 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
-            let server2 = create_dgram_socket_with_capacity(current_task, SOCKET_MIN_SIZE);
+            let server1 = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
+            let server2 = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
             let addr1_name: FsString = b"\0dgram_retry_srv1".into();
             let addr2_name: FsString = b"\0dgram_retry_srv2".into();
             current_task
@@ -2641,13 +2669,13 @@ mod tests {
 
             let fill_server = |addr: &SocketAddress| {
                 let filler = create_dgram_socket(current_task);
-                let chunk = vec![b'r'; SOCKET_MIN_SIZE];
+                let chunk = vec![b'r'; SOCK_MIN_SNDBUF];
                 let mut input = VecInputBuffer::new(&chunk);
                 assert_eq!(
                     filler
                         .write(current_task, &mut input, &mut Some(addr.clone()), &mut Vec::new())
                         .unwrap(),
-                    SOCKET_MIN_SIZE
+                    SOCK_MIN_SNDBUF
                 );
             };
             fill_server(&addr1);
@@ -2714,7 +2742,7 @@ mod tests {
                         assert_eq!(w.waiter().wait_queues_len(), 2);
                         assert_eq!(w.waiter().callbacks_len(), 2);
 
-                        let mut out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
+                        let mut out = VecOutputBuffer::new(SOCK_MIN_SNDBUF);
                         if attempt <= 5 {
                             // Connected peer server1 drains (waking client.waiters) and refills
                             // while cross-target server2 stays full.
@@ -2764,6 +2792,165 @@ mod tests {
             assert_eq!(timeout_res, error!(EAGAIN));
             assert!(server2_peer_waiters.is_empty());
             assert!(client_waiters.is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_socket_rcvbuf_and_sndbuf_min_capacity() {
+        spawn_kernel_and_run(async |current_task| {
+            let (left_file, right_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair");
+            let left = Socket::get_from_file(&left_file).expect("left socket");
+            let right = Socket::get_from_file(&right_file).expect("right socket");
+
+            let read_opt = |sock: &SocketHandle, optname: u32| -> usize {
+                socklen_t::from_ne_bytes(
+                    sock.getsockopt(current_task, SOL_SOCKET, optname, 0)
+                        .expect("getsockopt")
+                        .try_into()
+                        .unwrap(),
+                ) as usize
+            };
+
+            // Setting SO_RCVBUF = 0 on `right` clamps `right`'s SO_RCVBUF to SOCK_MIN_RCVBUF
+            // without changing `left`'s SO_SNDBUF or `right`'s message queue capacity.
+            right
+                .setsockopt(
+                    current_task,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    SockOptValue::from(0u32.as_bytes().to_vec()),
+                )
+                .expect("setsockopt SO_RCVBUF 0");
+            assert_eq!(read_opt(right, SO_RCVBUF), SOCK_MIN_RCVBUF);
+            assert_eq!(read_opt(left, SO_SNDBUF), SOCKET_DEFAULT_SIZE);
+            assert_eq!(
+                downcast_socket_to_unix(right).lock().messages.capacity(),
+                SOCKET_DEFAULT_SIZE
+            );
+
+            // Setting SO_SNDBUF = 0 on `left` clamps `left`'s SO_SNDBUF (and `right`'s queue
+            // capacity) to SOCK_MIN_SNDBUF without overwriting `right`'s SO_RCVBUF.
+            left.setsockopt(
+                current_task,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                SockOptValue::from(0u32.as_bytes().to_vec()),
+            )
+            .expect("setsockopt SO_SNDBUF 0");
+            assert_eq!(read_opt(left, SO_SNDBUF), SOCK_MIN_SNDBUF);
+            assert_eq!(downcast_socket_to_unix(right).lock().messages.capacity(), SOCK_MIN_SNDBUF);
+            assert_eq!(read_opt(right, SO_RCVBUF), SOCK_MIN_RCVBUF);
+
+            // Both SO_RCVBUF and SO_SNDBUF double requested values above the minimum.
+            left.setsockopt(
+                current_task,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                SockOptValue::from(2000u32.as_bytes().to_vec()),
+            )
+            .expect("setsockopt SO_RCVBUF 2000");
+            assert_eq!(read_opt(left, SO_RCVBUF), 4000);
+
+            left.setsockopt(
+                current_task,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                SockOptValue::from(3000u32.as_bytes().to_vec()),
+            )
+            .expect("setsockopt SO_SNDBUF 3000");
+            assert_eq!(read_opt(left, SO_SNDBUF), 6000);
+
+            // Upper-bound (i32::MAX) and negative-int (u32::MAX) values clamp to SOCKET_MAX_SIZE.
+            for val in [i32::MAX as u32, u32::MAX] {
+                left.setsockopt(
+                    current_task,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    SockOptValue::from(0u32.as_bytes().to_vec()),
+                )
+                .expect("reset SO_RCVBUF");
+                left.setsockopt(
+                    current_task,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    SockOptValue::from(val.as_bytes().to_vec()),
+                )
+                .expect("setsockopt SO_RCVBUF max");
+                assert_eq!(read_opt(left, SO_RCVBUF), SOCKET_MAX_SIZE);
+
+                left.setsockopt(
+                    current_task,
+                    SOL_SOCKET,
+                    SO_SNDBUF,
+                    SockOptValue::from(0u32.as_bytes().to_vec()),
+                )
+                .expect("reset SO_SNDBUF");
+                left.setsockopt(
+                    current_task,
+                    SOL_SOCKET,
+                    SO_SNDBUF,
+                    SockOptValue::from(val.as_bytes().to_vec()),
+                )
+                .expect("setsockopt SO_SNDBUF max");
+                assert_eq!(read_opt(left, SO_SNDBUF), SOCKET_MAX_SIZE);
+                assert_eq!(
+                    downcast_socket_to_unix(right).lock().messages.capacity(),
+                    SOCKET_MAX_SIZE
+                );
+            }
+
+            // Accepted stream and seqpacket sockets are created with default `receive_capacity`
+            // rather than inheriting the listener's `SO_RCVBUF`.
+            for (socket_type, addr) in [
+                (SocketType::Stream, b"\0rcvbuf_accept_stream".as_slice()),
+                (SocketType::SeqPacket, b"\0rcvbuf_accept_seqpacket".as_slice()),
+            ] {
+                let listener = Socket::new(
+                    current_task,
+                    SocketDomain::Unix,
+                    socket_type,
+                    SocketProtocol::default(),
+                    /* kernel_private = */ false,
+                )
+                .expect("listener");
+                listener.bind(current_task, SocketAddress::Unix(addr.into())).expect("bind");
+                listener.listen(current_task, 5).expect("listen");
+                listener
+                    .setsockopt(
+                        current_task,
+                        SOL_SOCKET,
+                        SO_RCVBUF,
+                        SockOptValue::from(0u32.as_bytes().to_vec()),
+                    )
+                    .expect("listener SO_RCVBUF");
+                assert_eq!(read_opt(&listener, SO_RCVBUF), SOCK_MIN_RCVBUF);
+
+                let client = Socket::new(
+                    current_task,
+                    SocketDomain::Unix,
+                    socket_type,
+                    SocketProtocol::default(),
+                    /* kernel_private = */ false,
+                )
+                .expect("client");
+                client
+                    .ops
+                    .connect(&client, current_task, SocketPeer::Handle(listener.clone()))
+                    .expect("connect");
+                let server = listener.accept(current_task).expect("accept");
+                assert_eq!(read_opt(&server, SO_RCVBUF), SOCKET_DEFAULT_SIZE);
+                assert_eq!(
+                    downcast_socket_to_unix(&server).lock().messages.capacity(),
+                    SOCKET_DEFAULT_SIZE
+                );
+            }
         })
         .await;
     }

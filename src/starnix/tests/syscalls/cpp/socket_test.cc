@@ -2276,6 +2276,152 @@ TEST(UnixSocket, RecvmsgNullControlNonZeroControllen) {
   }
 }
 
+TEST(UnixSocket, MinRcvbufAndSndbufClamping) {
+  constexpr int kLinuxMinRcvbuf = 2304;
+  constexpr int kLinuxMinSndbuf = 4608;
+
+  for (int type : {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET}) {
+    SCOPED_TRACE(type);
+    test_helper::ScopedSocketPair sv(type);
+    ASSERT_TRUE(sv);
+
+    int initial_sndbuf = 0;
+    socklen_t optlen = sizeof(initial_sndbuf);
+    ASSERT_THAT(getsockopt(sv[0].get(), SOL_SOCKET, SO_SNDBUF, &initial_sndbuf, &optlen),
+                SyscallSucceeds());
+    EXPECT_GE(initial_sndbuf, kLinuxMinSndbuf);
+
+    // Setting SO_RCVBUF = 0 on sv[1] clamps sv[1]'s SO_RCVBUF to 2304 without altering sv[0]'s
+    // SO_SNDBUF.
+    int zero = 0;
+    ASSERT_THAT(setsockopt(sv[1].get(), SOL_SOCKET, SO_RCVBUF, &zero, sizeof(zero)),
+                SyscallSucceeds());
+    int actual = 0;
+    optlen = sizeof(actual);
+    ASSERT_THAT(getsockopt(sv[1].get(), SOL_SOCKET, SO_RCVBUF, &actual, &optlen),
+                SyscallSucceeds());
+    EXPECT_EQ(actual, kLinuxMinRcvbuf);
+
+    optlen = sizeof(actual);
+    ASSERT_THAT(getsockopt(sv[0].get(), SOL_SOCKET, SO_SNDBUF, &actual, &optlen),
+                SyscallSucceeds());
+    EXPECT_EQ(actual, initial_sndbuf);
+
+    // SO_RCVBUF has no effect on AF_UNIX queue capacity: a 3000-byte (> 2304) write from sv[0] to
+    // sv[1] must still succeed without EMSGSIZE.
+    std::vector<char> payload(3000, 'a');
+    ASSERT_THAT(send(sv[0].get(), payload.data(), payload.size(), 0),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(payload.size())));
+    std::vector<char> rbuf(payload.size(), 0);
+    ASSERT_THAT(recv(sv[1].get(), rbuf.data(), rbuf.size(), 0),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(payload.size())));
+    EXPECT_EQ(rbuf, payload);
+
+    // Setting SO_SNDBUF = 0 on sv[0] clamps sv[0]'s SO_SNDBUF to 4608 without overwriting sv[1]'s
+    // SO_RCVBUF (still 2304).
+    ASSERT_THAT(setsockopt(sv[0].get(), SOL_SOCKET, SO_SNDBUF, &zero, sizeof(zero)),
+                SyscallSucceeds());
+    optlen = sizeof(actual);
+    ASSERT_THAT(getsockopt(sv[0].get(), SOL_SOCKET, SO_SNDBUF, &actual, &optlen),
+                SyscallSucceeds());
+    EXPECT_EQ(actual, kLinuxMinSndbuf);
+
+    optlen = sizeof(actual);
+    ASSERT_THAT(getsockopt(sv[1].get(), SOL_SOCKET, SO_RCVBUF, &actual, &optlen),
+                SyscallSucceeds());
+    EXPECT_EQ(actual, kLinuxMinRcvbuf);
+
+    // SO_RCVBUF doubles values whose doubled size exceeds the minimum.
+    int rcvbuf = 2000;
+    ASSERT_THAT(setsockopt(sv[0].get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)),
+                SyscallSucceeds());
+    optlen = sizeof(actual);
+    ASSERT_THAT(getsockopt(sv[0].get(), SOL_SOCKET, SO_RCVBUF, &actual, &optlen),
+                SyscallSucceeds());
+    EXPECT_EQ(actual, 2 * rcvbuf);
+
+    // Upper-bound (INT_MAX) and negative (-1, treated as unsigned) values both clamp to the same
+    // maximum buffer size for SO_RCVBUF and SO_SNDBUF.
+    for (int optname : {SO_RCVBUF, SO_SNDBUF}) {
+      SCOPED_TRACE(optname);
+      int min_expected = optname == SO_RCVBUF ? kLinuxMinRcvbuf : kLinuxMinSndbuf;
+
+      int max_int = std::numeric_limits<int>::max();
+      ASSERT_THAT(setsockopt(sv[0].get(), SOL_SOCKET, optname, &max_int, sizeof(max_int)),
+                  SyscallSucceeds());
+      int max_buf = 0;
+      optlen = sizeof(max_buf);
+      ASSERT_THAT(getsockopt(sv[0].get(), SOL_SOCKET, optname, &max_buf, &optlen),
+                  SyscallSucceeds());
+      EXPECT_GT(max_buf, min_expected);
+
+      // Reset to 0 before setting -1 so the assertion proves -1 updates the buffer size back up
+      // to max_buf rather than leaving it untouched.
+      ASSERT_THAT(setsockopt(sv[0].get(), SOL_SOCKET, optname, &zero, sizeof(zero)),
+                  SyscallSucceeds());
+      optlen = sizeof(actual);
+      ASSERT_THAT(getsockopt(sv[0].get(), SOL_SOCKET, optname, &actual, &optlen),
+                  SyscallSucceeds());
+      EXPECT_EQ(actual, min_expected);
+
+      int neg_one = -1;
+      ASSERT_THAT(setsockopt(sv[0].get(), SOL_SOCKET, optname, &neg_one, sizeof(neg_one)),
+                  SyscallSucceeds());
+      optlen = sizeof(actual);
+      ASSERT_THAT(getsockopt(sv[0].get(), SOL_SOCKET, optname, &actual, &optlen),
+                  SyscallSucceeds());
+      EXPECT_EQ(actual, max_buf);
+    }
+  }
+
+  // Accepted AF_UNIX SOCK_STREAM and SOCK_SEQPACKET sockets retain the initial default SO_RCVBUF
+  // even when the listener's SO_RCVBUF is clamped to 0.
+  for (int type : {SOCK_STREAM, SOCK_SEQPACKET}) {
+    SCOPED_TRACE(type);
+    fbl::unique_fd listener(socket(AF_UNIX, type, 0));
+    ASSERT_TRUE(listener.is_valid()) << strerror(errno);
+
+    int default_rcvbuf = 0;
+    socklen_t optlen = sizeof(default_rcvbuf);
+    ASSERT_THAT(getsockopt(listener.get(), SOL_SOCKET, SO_RCVBUF, &default_rcvbuf, &optlen),
+                SyscallSucceeds());
+    ASSERT_GT(default_rcvbuf, kLinuxMinRcvbuf);
+
+    struct sockaddr_un addr = {};
+    addr.sun_family = AF_UNIX;
+    std::string abstract_name = fxl::StringPrintf("rcvbuf_accept_default_%d_%d", getpid(), type);
+    memcpy(addr.sun_path + 1, abstract_name.data(), abstract_name.size());
+    socklen_t addr_len =
+        static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + abstract_name.size());
+    ASSERT_THAT(bind(listener.get(), reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+                SyscallSucceeds());
+    ASSERT_THAT(listen(listener.get(), 5), SyscallSucceeds());
+
+    int zero = 0;
+    ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_RCVBUF, &zero, sizeof(zero)),
+                SyscallSucceeds());
+    int listener_rcvbuf = 0;
+    optlen = sizeof(listener_rcvbuf);
+    ASSERT_THAT(getsockopt(listener.get(), SOL_SOCKET, SO_RCVBUF, &listener_rcvbuf, &optlen),
+                SyscallSucceeds());
+    EXPECT_EQ(listener_rcvbuf, kLinuxMinRcvbuf);
+
+    fbl::unique_fd client(socket(AF_UNIX, type, 0));
+    ASSERT_TRUE(client.is_valid()) << strerror(errno);
+    ASSERT_THAT(connect(client.get(), reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+                SyscallSucceeds());
+
+    fbl::unique_fd accepted(accept(listener.get(), nullptr, nullptr));
+    ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+
+    int accepted_rcvbuf = 0;
+    optlen = sizeof(accepted_rcvbuf);
+    ASSERT_THAT(getsockopt(accepted.get(), SOL_SOCKET, SO_RCVBUF, &accepted_rcvbuf, &optlen),
+                SyscallSucceeds());
+    EXPECT_EQ(accepted_rcvbuf, default_rcvbuf);
+  }
+}
+
 // This test verifies that we can concurrently attempt to create the same type of socket from
 // multiple threads.
 TEST(Socket, ConcurrentCreate) {
