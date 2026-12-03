@@ -84,7 +84,8 @@ constexpr auto ReadPhdrsFromFile =
         return OptionalResult();
       }
 
-      if (phoff % alignof(Phdr) != 0) [[unlikely]] {
+      static_assert(sizeof(size_type) >= alignof(Phdr));
+      if (phoff % sizeof(size_type) != 0) [[unlikely]] {
         diagnostics.FormatError("e_phoff has insufficient alignment"sv, FileOffset{phoff});
         return OptionalResult();
       }
@@ -112,6 +113,12 @@ constexpr auto ReadPhdrsFromFile =
       const size_type shoff = ehdr.shoff;
       if (shoff < sizeof(Ehdr)) [[unlikely]] {
         diagnostics.FormatError("e_shoff overlaps with ELF file header"sv, FileOffset{shoff});
+        return OptionalResult();
+      }
+
+      static_assert(sizeof(size_type) >= alignof(Shdr));
+      if (shoff % sizeof(size_type) != 0) [[unlikely]] {
+        diagnostics.FormatError("e_shoff has insufficient alignment"sv, FileOffset{shoff});
         return OptionalResult();
       }
 

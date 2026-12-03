@@ -8,6 +8,8 @@
 #include <lib/elfldltl/phdr.h>
 #include <lib/elfldltl/testing/typed-test.h>
 
+#include <array>
+#include <cstddef>
 #include <optional>
 #include <span>
 #include <string>
@@ -1684,6 +1686,43 @@ TYPED_TEST(ElfldltlPhdrTests, ReadPhdrsFromFilePhXNumBadShOff) {
   EXPECT_EQ("e_shoff overlaps with ELF file header", errors[0]);
   EXPECT_EQ(0u, diag.warnings());
   EXPECT_FALSE(result);
+}
+
+TYPED_TEST(ElfldltlPhdrTests, ReadPhdrsFromFilePhXNumBadShAlign) {
+  using Elf = TestFixture::Elf;
+  using Ehdr = Elf::Ehdr;
+  using Phdr = Elf::Phdr;
+  using Shdr = Elf::Shdr;
+  using size_type = Elf::size_type;
+
+  // Back DirectMemory with enough bytes for an in-bounds Shdr at misaligned
+  // offsets so the alignment check catches them before ReadFromFile<Shdr>.
+  alignas(Shdr) std::array<std::byte, sizeof(Ehdr) + sizeof(size_type) + sizeof(Shdr)> image{};
+  elfldltl::DirectMemory file{image};
+
+  for (size_type misalign : {size_type{1}, static_cast<size_type>(sizeof(size_type) / 2)}) {
+    std::vector<std::string> errors;
+    auto diag = elfldltl::CollectStringsDiagnostics(errors, kFlags);
+
+    Ehdr ehdr{
+        .elfclass = Elf::kClass,
+        .elfdata = Elf::kData,
+        .ident_version = elfldltl::ElfVersion::kCurrent,
+        .phoff = sizeof(Ehdr),
+        .shoff = static_cast<size_type>(sizeof(Ehdr) + misalign),
+        .phentsize = sizeof(Phdr),
+        .phnum = Ehdr::kPnXnum,
+        .shentsize = sizeof(Shdr),
+        .shnum = 1,
+    };
+    auto result = elfldltl::ReadPhdrsFromFile(diag, file, elfldltl::NoArrayFromFile<Phdr>(), ehdr);
+
+    EXPECT_EQ(1u, diag.errors());
+    ASSERT_EQ(1u, errors.size());
+    EXPECT_EQ("e_shoff has insufficient alignment", errors[0]);
+    EXPECT_EQ(0u, diag.warnings());
+    EXPECT_FALSE(result);
+  }
 }
 
 TYPED_TEST(ElfldltlPhdrTests, ReadPhdrsFromFilePhXNumNoShdrs) {
