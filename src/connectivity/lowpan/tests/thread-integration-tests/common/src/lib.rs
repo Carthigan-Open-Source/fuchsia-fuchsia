@@ -32,7 +32,7 @@ mod test_services;
 pub mod utilities;
 mod wifi_node;
 
-pub use node::{LOWPAN_INTERFACE_NAME, Node, OperationalDataset, ThreadNodeKind};
+pub use node::{LOWPAN_INTERFACE_NAME, Nat64Prefix, Node, OperationalDataset, ThreadNodeKind};
 pub use realm::WLAN_INTERFACE_NAME;
 pub use test_services::{MasqueradeInstance, TestServices};
 pub use wifi_node::WifiNode;

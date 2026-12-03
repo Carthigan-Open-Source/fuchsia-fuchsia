@@ -4,11 +4,15 @@ Hermetic multi-node Thread integration tests.
 
 * `common/`: the fixture, crate `thread_testing_common`. It runs Thread nodes in netemul realms on
   a simulated radio medium; see the crate documentation in `common/src/lib.rs` for the topology.
+  Its fake `fuchsia.net.masquerade.Factory` installs the masquerade rule netcfg would, so that
+  replies to a Thread Border Router's NAT64 traffic come back.
 * Every other directory is a suite of tests using the fixture, grouping behaviors that are close
   together, in a package of its own:
   * `baseline/`: the baseline test cases, which establish what works before the Thread test plan's
     manual tests are ported: forming a Thread network, and IP reachability between Thread nodes
     and other hosts. The manual tests go to suites of their own, in other directories.
+  * `nat64/`: NAT64 tests, where Thread nodes reach IPv4 hosts on the WLAN through a Thread Border
+    Router's NAT64 translator.
 
 ```
 fx test //src/connectivity/lowpan/tests/thread-integration-tests

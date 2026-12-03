@@ -6,8 +6,8 @@
 //! handle tests use to control it.
 
 use crate::medium::MediumConnector;
-use crate::realm;
 use crate::test_services::{self, TestServices};
+use crate::{realm, utilities};
 use anyhow::{Context as _, format_err};
 use async_utils::hanging_get::client::HangingGetStream;
 use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker};
@@ -16,8 +16,10 @@ use fidl_fuchsia_device as fdevice;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_lowpan as flowpan;
 use fidl_fuchsia_lowpan_device as flowpan_device;
+use fidl_fuchsia_lowpan_experimental as flowpan_experimental;
 use fidl_fuchsia_lowpan_thread as flowpan_thread;
 use fidl_fuchsia_net as fnet;
+use fidl_fuchsia_net_filter as fnet_filter;
 use fidl_fuchsia_net_interfaces_admin as fnet_interfaces_admin;
 use fidl_fuchsia_net_resources as fnet_resources;
 use fidl_fuchsia_net_root as fnet_root;
@@ -25,10 +27,11 @@ use fidl_fuchsia_net_routes_admin as fnet_routes_admin;
 use fidl_fuchsia_net_routes_ext as fnet_routes_ext;
 use fidl_fuchsia_netemul as fnetemul;
 use fidl_test_lowpan_rfsim as rfsim;
+use fuchsia_async as fasync;
 use futures::{Stream, StreamExt as _};
 use net_declare::net_subnet_v6;
 use net_types::ip::{Ipv6, Subnet};
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Name of the LoWPAN interface `lowpan-ot-driver` registers (its default).
 pub const LOWPAN_INTERFACE_NAME: &str = "lowpan0";
@@ -129,8 +132,8 @@ pub enum ThreadNodeKind {
     BorderRouter,
     /// Thread-only node: no interface besides the LoWPAN one, so no backbone. Stands for a Thread
     /// end device. The fixture routes the unique local addresses (`fc00::/7`), which include e.g.
-    /// the on-link prefix a Thread Border Router advertises on the WLAN, to its LoWPAN interface,
-    /// so that its netstack hands OpenThread the packets to hosts there.
+    /// the on-link and NAT64 prefixes a Thread Border Router publishes, to its LoWPAN interface, so
+    /// that its netstack hands OpenThread the packets to hosts there.
     ThreadOnly,
 }
 
@@ -258,11 +261,19 @@ impl<'a> Node<'a> {
         kind: ThreadNodeKind,
         node_id: rfsim::NodeId,
     ) -> Result<Node<'a>, anyhow::Error> {
+        // The fake masquerade service configures the node's netstack, which only exists once the
+        // realm does.
+        let (filter_control, filter_control_server) =
+            fidl::endpoints::create_proxy::<fnet_filter::ControlMarker>();
         let (test_services, test_services_dir) =
-            TestServices::serve(name.to_string(), medium).context("serving test-services")?;
+            TestServices::serve(name.to_string(), medium, filter_control)
+                .context("serving test-services")?;
         let realm = sandbox
             .create_realm(name.to_string(), realm_children(node_id, test_services_dir))
             .context("creating realm")?;
+        realm
+            .connect_to_protocol_with_server_end(filter_control_server)
+            .context("connecting to fuchsia.net.filter.Control")?;
 
         // `lowpan-ot-driver` picks the backbone interface when it starts, and restarts itself if a
         // WLAN client interface shows up later. Installing the interface first keeps startup
@@ -274,12 +285,17 @@ impl<'a> Node<'a> {
                 // netstack forwards what arrives on an interface with forwarding enabled:
                 // `lowpan-ot-driver` enables it on the LoWPAN interface, and netcfg on interfaces
                 // of the device classes in its `forwarded_device_classes` config, which on a
-                // Thread Border Router product lists WLAN client. Only unicast forwarding is
-                // enabled here.
+                // Thread Border Router product lists WLAN client for both IPv4 and IPv6. Only
+                // unicast forwarding is enabled here. IPv4 forwarding carries the replies to NAT64
+                // traffic from the WLAN to the LoWPAN interface.
                 interface
                     .set_ipv6_forwarding_enabled(true)
                     .await
                     .context("enabling IPv6 forwarding on the WLAN interface")?;
+                interface
+                    .set_ipv4_forwarding_enabled(true)
+                    .await
+                    .context("enabling IPv4 forwarding on the WLAN interface")?;
                 Some(interface)
             }
             ThreadNodeKind::ThreadOnly => None,
@@ -504,6 +520,101 @@ impl<'a> Node<'a> {
         };
         Subnet::new(net_types::ip::Ipv6Addr::from_bytes(addr), prefix_len)
             .unwrap_or_else(|e| panic!("mesh-local prefix on {name:?}: {e:?}"))
+    }
+
+    /// Enables or disables NAT64 on the node. A Thread Border Router with NAT64 enabled publishes
+    /// a NAT64 prefix in the network data, and translates the packets to it from the Thread network
+    /// into IPv4 packets to its infrastructure network.
+    pub async fn set_nat64_enabled(&self, enabled: bool) {
+        let connector = self.connect_to_lowpanservice::<flowpan_thread::FeatureConnectorMarker>();
+        let (feature, server) = fidl::endpoints::create_proxy::<flowpan_thread::FeatureMarker>();
+        connector
+            .connect(LOWPAN_INTERFACE_NAME, server)
+            .unwrap_or_else(|e| panic!("FeatureConnector.Connect on {:?}: {e:?}", self.name));
+        feature
+            .update_feature_config(&flowpan_thread::FeatureConfig {
+                nat64_enabled: Some(enabled),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| panic!("Feature.UpdateFeatureConfig on {:?}: {e:?}", self.name));
+    }
+
+    /// Waits until the network data the node has holds a NAT64 prefix, and returns it.
+    pub async fn wait_for_nat64_prefix(&self) -> Nat64Prefix {
+        let connector = self
+            .connect_to_lowpanservice::<flowpan_experimental::TelemetryProviderConnectorMarker>();
+        let (provider, server) =
+            fidl::endpoints::create_proxy::<flowpan_experimental::TelemetryProviderMarker>();
+        connector.connect(LOWPAN_INTERFACE_NAME, server).unwrap_or_else(|e| {
+            panic!("TelemetryProviderConnector.Connect on {:?}: {e:?}", self.name)
+        });
+        // `TelemetryProvider.GetTelemetry` has no hanging-get or watcher protocol for Thread
+        // network data / external routes, so poll until the NAT64 prefix appears.
+        loop {
+            let flowpan_experimental::Telemetry { network_data, .. } =
+                provider.get_telemetry().await.unwrap_or_else(|e| {
+                    panic!("TelemetryProvider.GetTelemetry on {:?}: {e:?}", self.name)
+                });
+            let flowpan_experimental::NetworkData { external_routes, .. } = network_data
+                .unwrap_or_else(|| panic!("Telemetry.network_data missing on {:?}", self.name));
+            let external_routes = external_routes.unwrap_or_else(|| {
+                panic!("NetworkData.external_routes missing on {:?}", self.name)
+            });
+            let prefix = external_routes.into_iter().find_map(|route| {
+                let flowpan_experimental::ExternalRouteConfig { prefix, nat64, .. } = route;
+                let nat64 = nat64.unwrap_or_else(|| {
+                    panic!("ExternalRouteConfig.nat64 missing on {:?}", self.name)
+                });
+                let prefix = prefix.unwrap_or_else(|| {
+                    panic!("ExternalRouteConfig.prefix missing on {:?}", self.name)
+                });
+                nat64.then_some(prefix)
+            });
+            if let Some(prefix) = prefix {
+                return Nat64Prefix::parse(&prefix).unwrap_or_else(|e| {
+                    panic!("parsing NAT64 prefix {prefix:?} on {:?}: {e:?}", self.name)
+                });
+            }
+            fasync::Timer::new(fasync::MonotonicInstant::after(utilities::POLL_INTERVAL)).await;
+        }
+    }
+}
+
+/// A NAT64 prefix of length 96, the length OpenThread publishes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Nat64Prefix(Subnet<net_types::ip::Ipv6Addr>);
+
+impl Nat64Prefix {
+    /// The IPv4-embedded IPv6 address of `addr` in this prefix: the prefix followed by `addr`
+    /// (RFC 6052, section 2.2).
+    pub fn embed(&self, addr: Ipv4Addr) -> Ipv6Addr {
+        let Self(subnet) = self;
+        // The host bits of a `Subnet` are zero, and those of a /96 are exactly the 32 bits of
+        // `addr`.
+        Ipv6Addr::from_bits(Ipv6Addr::from(subnet.network()).to_bits() | u128::from(addr.to_bits()))
+    }
+
+    /// Parses a prefix in the form `lowpan-ot-driver` reports it in, e.g. `fd00:0:0:2::/96`.
+    fn parse(s: &str) -> Result<Self, anyhow::Error> {
+        // `embed` relies on it: only in a /96 is the IPv4 address the last 32 bits.
+        const PREFIX_LEN: u8 = 96;
+        let (addr, len) = s.split_once('/').ok_or_else(|| format_err!("no prefix length"))?;
+        let addr: Ipv6Addr = addr.parse().context("parsing the address")?;
+        let len: u8 = len.parse().context("parsing the prefix length")?;
+        if len != PREFIX_LEN {
+            return Err(format_err!("prefix length is {len}, not {PREFIX_LEN}"));
+        }
+        let subnet = Subnet::new(net_types::ip::Ipv6Addr::from(addr), len)
+            .map_err(|e| format_err!("invalid prefix: {e:?}"))?;
+        Ok(Self(subnet))
+    }
+}
+
+impl std::fmt::Display for Nat64Prefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(subnet) = self;
+        write!(f, "{subnet}")
     }
 }
 

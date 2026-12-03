@@ -32,6 +32,7 @@ rustc_library(
     build_flags = _COMMON_BUILD_FLAGS,
     edition = "2024",
     visibility = [
+        "//src/connectivity/lowpan/tests/thread-integration-tests:__subpackages__",
         "//src/connectivity/network:__subpackages__",
         "//src/connectivity/policy/netcfg:__pkg__",
         "//src/connectivity/policy/tests/integration/management:__pkg__",

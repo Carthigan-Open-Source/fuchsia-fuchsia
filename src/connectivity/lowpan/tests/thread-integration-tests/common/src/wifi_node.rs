@@ -12,8 +12,8 @@ use std::net::Ipv6Addr;
 /// A Wi-Fi node of a [`crate::ThreadTestNetwork`]: unlike a [`crate::Node`], it runs no Thread
 /// stack.
 pub struct WifiNode<'a> {
-    // Held to keep the interface installed. Dropped first: it holds a clone of `realm`.
-    _wlan_interface: netemul::TestInterface<'a>,
+    // Dropped first: it holds a clone of `realm`.
+    wlan_interface: netemul::TestInterface<'a>,
     realm: netemul::TestRealm<'a>,
 }
 
@@ -28,7 +28,7 @@ impl<'a> WifiNode<'a> {
             .create_realm(name.to_string(), [realm::netstack_child()])
             .context("creating realm")?;
         let wlan_interface = realm::join_wlan(&realm, wlan, name).await?;
-        Ok(WifiNode { _wlan_interface: wlan_interface, realm })
+        Ok(WifiNode { wlan_interface, realm })
     }
 
     /// The node's name, also the name of its realm.
@@ -39,6 +39,11 @@ impl<'a> WifiNode<'a> {
     /// The node's realm.
     pub fn realm(&self) -> &netemul::TestRealm<'a> {
         &self.realm
+    }
+
+    /// The node's WLAN client interface.
+    pub fn wlan_interface(&self) -> &netemul::TestInterface<'a> {
+        &self.wlan_interface
     }
 
     /// Waits until the node has an IPv6 address beyond link-local on its WLAN interface, and
@@ -52,7 +57,7 @@ impl<'a> WifiNode<'a> {
 
 impl std::fmt::Debug for WifiNode<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { _wlan_interface: _, realm } = self;
+        let Self { wlan_interface: _, realm } = self;
         f.debug_struct("WifiNode").field("name", &realm.name()).finish_non_exhaustive()
     }
 }

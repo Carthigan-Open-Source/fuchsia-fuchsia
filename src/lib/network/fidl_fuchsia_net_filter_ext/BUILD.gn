@@ -69,6 +69,7 @@ rustc_library("fidl_fuchsia_net_filter_ext") {
   edition = "2024"
   visibility = [
     ":*",
+    "//src/connectivity/lowpan/tests/thread-integration-tests/*",
     "//src/connectivity/network/*",
     "//src/connectivity/policy/netcfg:*",
     "//src/connectivity/policy/tests/integration/management:*",

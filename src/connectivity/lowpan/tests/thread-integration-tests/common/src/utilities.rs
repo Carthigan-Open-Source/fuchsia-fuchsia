@@ -17,6 +17,9 @@ use std::pin::pin;
 /// The IEEE 802.15.4 channel of the network formed in the tests.
 pub const CHANNEL: u8 = 15;
 
+/// How often tests poll a node's state that they can't watch, such as its telemetry.
+pub const POLL_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(20);
+
 /// How long [`RealmExt::ping_until_answered`] waits for a reply to a ping: well above a round trip
 /// over the simulated medium, even on a loaded host.
 const PING_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);

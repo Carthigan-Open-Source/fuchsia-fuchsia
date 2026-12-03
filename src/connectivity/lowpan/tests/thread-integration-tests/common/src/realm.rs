@@ -28,6 +28,7 @@ const NETSTACK_URL: &str = "netstack-debug#meta/netstack3-debug.cm";
 /// What netstack exposes to the realm. A subset of what it serves: the protocols the node
 /// components and the fixture use.
 const NETSTACK_PROTOCOLS: &[&str] = &[
+    "fuchsia.net.filter.Control",
     "fuchsia.net.interfaces.State",
     "fuchsia.net.interfaces.admin.Installer",
     "fuchsia.net.multicast.admin.Ipv6RoutingTableController",
