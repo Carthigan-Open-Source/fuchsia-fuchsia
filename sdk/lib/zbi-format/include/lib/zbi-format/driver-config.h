@@ -121,18 +121,22 @@ typedef uint32_t zbi_kernel_driver_irq_flags_t;
 
 // When no flag is set, implies no information was obtained, and the
 // kernel will apply default configuration as it sees fit.
-#define ZBI_KERNEL_DRIVER_IRQ_FLAGS_EDGE_TRIGGERED ((zbi_kernel_driver_irq_flags_t)(1u << 0))
-#define ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED ((zbi_kernel_driver_irq_flags_t)(1u << 1))
+#define ZBI_KERNEL_DRIVER_IRQ_FLAGS_EDGE_TRIGGERED \
+  ((zbi_kernel_driver_irq_flags_t)((uint32_t)(1u) << 0))
+#define ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED \
+  ((zbi_kernel_driver_irq_flags_t)((uint32_t)(1u) << 1))
 
 // Interpretation depends on whether is edge or level triggered.
 // When `LEVEL_TRIGGERED` refers to `ACTIVE_LOW`.
 // When `EDGE_TRIGGERED` refers to `HIGH_TO_LOW`.
-#define ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_LOW ((zbi_kernel_driver_irq_flags_t)(1u << 2))
+#define ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_LOW \
+  ((zbi_kernel_driver_irq_flags_t)((uint32_t)(1u) << 2))
 
 // Interpretation depends on whether is edge or level triggered.
 // When `LEVEL_TRIGGERED` refers to `ACTIVE_HIGH`.
 // When `EDGE_TRIGGERED` refers to `LOW_TO_HIGH`.
-#define ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH ((zbi_kernel_driver_irq_flags_t)(1u << 3))
+#define ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH \
+  ((zbi_kernel_driver_irq_flags_t)((uint32_t)(1u) << 3))
 
 // Used by ZBI_KERNEL_DRIVER_I8250_PIO_UART.
 typedef struct {
@@ -283,7 +287,7 @@ typedef struct {
 typedef uint32_t zbi_kernel_driver_generic32_watchdog_flags_t;
 
 #define ZBI_KERNEL_DRIVER_GENERIC32_WATCHDOG_FLAGS_ENABLED \
-  ((zbi_kernel_driver_generic32_watchdog_flags_t)(1u << 0))
+  ((zbi_kernel_driver_generic32_watchdog_flags_t)((uint32_t)(1u) << 0))
 
 // 1ms
 #define ZBI_KERNEL_DRIVER_GENERIC32_WATCHDOG_MIN_PERIOD ((int64_t)(1000000u))
@@ -341,13 +345,13 @@ typedef uint32_t zbi_arm_psci_cpu_suspend_state_flags_t;
 // turned off, making it an unsuitable source for exiting the low power state.
 // A different source must be programmed.
 #define ZBI_ARM_PSCI_CPU_SUSPEND_STATE_FLAGS_LOCAL_TIMER_STOPS \
-  ((zbi_arm_psci_cpu_suspend_state_flags_t)(1u << 0))
+  ((zbi_arm_psci_cpu_suspend_state_flags_t)((uint32_t)(1u) << 0))
 
 // If set, the PSCI CPU Suspend operation will affect the entire power domain, implying all other
 // CPUs of the power domain must be in a low power mode. That is, the last CPU in the power
 // domain is the one to enter this power state.
 #define ZBI_ARM_PSCI_CPU_SUSPEND_STATE_FLAGS_TARGETS_POWER_DOMAIN \
-  ((zbi_arm_psci_cpu_suspend_state_flags_t)(1u << 1))
+  ((zbi_arm_psci_cpu_suspend_state_flags_t)((uint32_t)(1u) << 1))
 
 // The ZBI_KERNEL_DRIVER_ARM_PSCI_CPU_SUSPEND's payload consists on any number of
 // `DcfgArmPsciCpuSuspendState` entries.
@@ -390,7 +394,7 @@ typedef struct {
 typedef uint32_t zbi_qcom_rng_flags_t;
 
 // The driver has been handed off, configured and initialized.
-#define ZBI_QCOM_RNG_FLAGS_ENABLED ((zbi_qcom_rng_flags_t)(1u << 0))
+#define ZBI_QCOM_RNG_FLAGS_ENABLED ((zbi_qcom_rng_flags_t)((uint32_t)(1u) << 0))
 
 typedef struct {
   // Base address of the register banks for the device.
@@ -407,16 +411,16 @@ typedef struct {
 typedef uint32_t zbi_arm_smmu_irq_flags_t;
 
 // A rising edge triggered interrupt.
-#define ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE ((zbi_arm_smmu_irq_flags_t)(1u << 0))
+#define ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE ((zbi_arm_smmu_irq_flags_t)((uint32_t)(1u) << 0))
 
 // A falling edge triggered interrupt.
-#define ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE ((zbi_arm_smmu_irq_flags_t)(1u << 1))
+#define ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE ((zbi_arm_smmu_irq_flags_t)((uint32_t)(1u) << 1))
 
 // An active high level triggered interrupt.
-#define ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH ((zbi_arm_smmu_irq_flags_t)(1u << 2))
+#define ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH ((zbi_arm_smmu_irq_flags_t)((uint32_t)(1u) << 2))
 
 // An active low level triggered interrupt.
-#define ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW ((zbi_arm_smmu_irq_flags_t)(1u << 3))
+#define ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW ((zbi_arm_smmu_irq_flags_t)((uint32_t)(1u) << 3))
 
 typedef struct {
   // The IRQ number reported as an "absolute" GIC interrupt index.  SMMU
@@ -438,26 +442,26 @@ typedef uint32_t zbi_arm_smmu_v2_flags_t;
 // must not be accessed until the kernel is told that it has been powered,
 // so what the kernel would read from its ID registers is given by
 // `S1_TS`, `PAGESIZE`, `numpagendxb`, `numsidb`, and `oas` instead.
-#define ZBI_ARM_SMMU_V2_FLAGS_OFF_AT_BOOT ((zbi_arm_smmu_v2_flags_t)(1u << 0))
+#define ZBI_ARM_SMMU_V2_FLAGS_OFF_AT_BOOT ((zbi_arm_smmu_v2_flags_t)((uint32_t)(1u) << 0))
 
 // SMMU_IDR0.S1TS (stage 1 translation is supported).
 // Only meaningful when `OFF_AT_BOOT` is set; must be zero otherwise.
-#define ZBI_ARM_SMMU_V2_FLAGS_S1_TS ((zbi_arm_smmu_v2_flags_t)(1u << 1))
+#define ZBI_ARM_SMMU_V2_FLAGS_S1_TS ((zbi_arm_smmu_v2_flags_t)((uint32_t)(1u) << 1))
 
 // SMMU_IDR1.PAGESIZE (register pages are 64KB when set, 4KB when clear).
 // Only meaningful when `OFF_AT_BOOT` is set; must be zero otherwise.
-#define ZBI_ARM_SMMU_V2_FLAGS_PAGESIZE ((zbi_arm_smmu_v2_flags_t)(1u << 2))
+#define ZBI_ARM_SMMU_V2_FLAGS_PAGESIZE ((zbi_arm_smmu_v2_flags_t)((uint32_t)(1u) << 2))
 
 // Permanent "do not use" sentinel bit; a boot shim sets it when an
 // off-at-boot instance's description is incomplete or invalid so the
 // kernel refuses the instance without reading its unpowered registers.
 // Must be zero in valid items.
-#define ZBI_ARM_SMMU_V2_FLAGS_DO_NOT_USE ((zbi_arm_smmu_v2_flags_t)(1u << 3))
+#define ZBI_ARM_SMMU_V2_FLAGS_DO_NOT_USE ((zbi_arm_smmu_v2_flags_t)((uint32_t)(1u) << 3))
 
 // The instance is an Arm CoreLink MMU-500 (or compatible variant using
 // MMU-500 `SMMU_sACR` and `SMMU_CBn_ACTLR` definitions).  Applies whether
 // `OFF_AT_BOOT` is set or not.
-#define ZBI_ARM_SMMU_V2_FLAGS_MMU_500 ((zbi_arm_smmu_v2_flags_t)(1u << 4))
+#define ZBI_ARM_SMMU_V2_FLAGS_MMU_500 ((zbi_arm_smmu_v2_flags_t)((uint32_t)(1u) << 4))
 
 // Boot-to-driver parameters for an Arm SMMUv2 instance.
 //

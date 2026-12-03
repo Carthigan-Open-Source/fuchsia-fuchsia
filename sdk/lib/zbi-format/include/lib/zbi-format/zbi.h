@@ -297,11 +297,11 @@ typedef uint32_t zbi_type_t;
 typedef uint32_t zbi_flags_t;
 
 // This flag is always required.
-#define ZBI_FLAGS_VERSION ((zbi_flags_t)(1u << 16))
+#define ZBI_FLAGS_VERSION ((zbi_flags_t)((uint32_t)(1u) << 16))
 
 // ZBI items with the CRC32 flag must have a valid crc32.
 // Otherwise their crc32 field must contain ZBI_ITEM_NO_CRC32
-#define ZBI_FLAGS_CRC32 ((zbi_flags_t)(1u << 17))
+#define ZBI_FLAGS_CRC32 ((zbi_flags_t)((uint32_t)(1u) << 17))
 
 // Value for zbi_header_t.crc32 when ZBI_FLAGS_CRC32 is not set.
 #define ZBI_ITEM_NO_CRC32 ((uint32_t)(0x4a87e8d6u))

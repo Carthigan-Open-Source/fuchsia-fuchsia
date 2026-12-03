@@ -20,11 +20,12 @@ extern "C" {
 typedef uint16_t zbi_topology_processor_flags_t;
 
 // The associated processor boots the system and is the last to be shutdown.
-#define ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY ((zbi_topology_processor_flags_t)(1u << 0))
+#define ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY ((zbi_topology_processor_flags_t)((uint16_t)(1u) << 0))
 
 // The associated processor handles all interrupts. Some architectures
 // will not have such a processor.
-#define ZBI_TOPOLOGY_PROCESSOR_FLAGS_INTERRUPT ((zbi_topology_processor_flags_t)(1u << 1))
+#define ZBI_TOPOLOGY_PROCESSOR_FLAGS_INTERRUPT \
+  ((zbi_topology_processor_flags_t)((uint16_t)(1u) << 1))
 
 typedef struct {
   // Cluster ids for each level, one being closest to the cpu.
