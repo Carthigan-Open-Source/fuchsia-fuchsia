@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/rust/rustc_binary.gni")
 
 group("timekeeper") {
   testonly = true
@@ -28,90 +27,15 @@ group("tests") {
   ]
 }
 
-# Kept in GN because it links shared_library `//src/lib/fake-clock/lib`.
-rustc_binary("bin_with_fake_time") {
-  name = "timekeeper_fake_time"
-  edition = "2024"
-  with_unit_tests = false
-  testonly = true
-
-  deps = [
-    # The generated structured config data schema.
-    ":timekeeper-config",
-    "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
-    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-    "//sdk/fidl/fuchsia.hardware.hrtimer:fuchsia.hardware.hrtimer_rust",
-    "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_rust",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-    "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
-    "//sdk/fidl/fuchsia.net.reachability:fuchsia.net.reachability_rust",
-    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
-    "//sdk/fidl/fuchsia.time:fuchsia.time_rust",
-    "//sdk/fidl/fuchsia.time.alarms:fuchsia.time.alarms_rust",
-    "//sdk/fidl/fuchsia.time.external:fuchsia.time.external_rust",
-    "//sdk/fidl/fuchsia.time.test:fuchsia.time.test_rust",
-    "//sdk/rust/zx",
-    "//src/lib/async-utils",
-    "//src/lib/cobalt/rust/builders",
-    "//src/lib/diagnostics/inspect/runtime/rust",
-    "//src/lib/diagnostics/inspect/rust",
-    "//src/lib/fdio/rust:fdio",
-    "//src/lib/fidl/rust/fidl",
-    "//src/lib/fidl/rust/fidl-contrib",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuchsia-component",
-    "//src/lib/fuchsia-runtime",
-    "//src/lib/fuchsia-sync",
-    "//src/lib/trace/rust:trace",
-    "//src/lib/trace/rust:trace-provider",
-    "//src/sys/time/lib/inspect-writable",
-    "//src/sys/time/lib/time-util",
-    "//src/sys/time/lib/time_metrics_registry",
-    "//src/sys/time/timekeeper/adjust:time_adjust",
-    "//src/sys/time/timekeeper/alarms",
-    "//src/sys/time/timekeeper/persistence:lib",
-    "//src/sys/time/timekeeper/pretty:time_pretty",
-    "//third_party/cobalt/src/lib/client/rust:cobalt-client",
-    "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:async-trait",
-    "//third_party/rust_crates:chrono",
-    "//third_party/rust_crates:futures",
-    "//third_party/rust_crates:log",
-    "//third_party/rust_crates:serde",
-    "//third_party/rust_crates:serde_json",
-    "//third_party/rust_crates:thiserror",
-  ]
-
-  sources = [
-    "src/clock_manager.rs",
-    "src/diagnostics/cobalt.rs",
-    "src/diagnostics/composite.rs",
-    "src/diagnostics/fake.rs",
-    "src/diagnostics/inspect.rs",
-    "src/diagnostics/mod.rs",
-    "src/enums.rs",
-    "src/estimator/frequency.rs",
-    "src/estimator/kalman_filter.rs",
-    "src/estimator/mod.rs",
-    "src/main.rs",
-    "src/power_topology_integration.rs",
-    "src/reachability.rs",
-    "src/rtc.rs",
-    "src/rtc_testing.rs",
-    "src/time_source.rs",
-    "src/time_source_manager.rs",
-  ]
-
-  non_rust_deps = [ "//src/lib/fake-clock/lib" ]
-}
-
+# Kept in GN because `:bin` links dual-built `rustc_dylib`
+# `//src/storage/lib/vfs/rust:vfs_dylib`.
 fuchsia_package("timekeeper-without-config") {
   package_name = "timekeeper"
   deps = [ ":service" ]
 }
 
 # A component that should be dropped verbatim into starnix syscall test fixture.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/sys/time/testing/dev_time_source:pkg migrate
 fuchsia_package("timekeeper-with-config-for-starnix-tests") {
   testonly = true
   package_name = "timekeeper-for-starnix-tests"
@@ -127,9 +51,7 @@ resource("testdata") {
   outputs = [ "data/{{source_file_part}}" ]
 }
 
-# Kept in GN because it uses GN-only targets
-# `//src/connectivity/network/dns:package` and
-# `//src/connectivity/network/netstack3:package-for-tests`.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/connectivity/network/dns:package migrate
 fuchsia_unittest_package("timekeeper-tests") {
   manifest = "meta/unittests.cml"
   deps = [
@@ -345,4 +267,80 @@ fuchsia_component("service") {
     "//src/sys/time:*",
   ]
   deps = [ ":bin" ]
+}
+
+rustc_binary("bin_with_fake_time") {
+  testonly = true
+  sources = [
+    "src/clock_manager.rs",
+    "src/diagnostics/cobalt.rs",
+    "src/diagnostics/composite.rs",
+    "src/diagnostics/fake.rs",
+    "src/diagnostics/inspect.rs",
+    "src/diagnostics/mod.rs",
+    "src/enums.rs",
+    "src/estimator/frequency.rs",
+    "src/estimator/kalman_filter.rs",
+    "src/estimator/mod.rs",
+    "src/main.rs",
+    "src/power_topology_integration.rs",
+    "src/reachability.rs",
+    "src/rtc.rs",
+    "src/rtc_testing.rs",
+    "src/time_source.rs",
+    "src/time_source_manager.rs",
+  ]
+  output_name = "timekeeper_fake_time"
+  non_rust_deps = [ "//src/lib/fake-clock/lib" ]
+  edition = "2024"
+  proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
+  visibility = [
+    ":*",
+    "//src/sys/time/testing:*",
+  ]
+  deps = [
+    ":timekeeper-config",
+    "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+    "//sdk/fidl/fuchsia.hardware.hrtimer:fuchsia.hardware.hrtimer_rust",
+    "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_rust",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+    "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+    "//sdk/fidl/fuchsia.net.reachability:fuchsia.net.reachability_rust",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+    "//sdk/fidl/fuchsia.time:fuchsia.time_rust",
+    "//sdk/fidl/fuchsia.time.alarms:fuchsia.time.alarms_rust",
+    "//sdk/fidl/fuchsia.time.external:fuchsia.time.external_rust",
+    "//sdk/fidl/fuchsia.time.test:fuchsia.time.test_rust",
+    "//sdk/rust/zx",
+    "//src/lib/async-utils",
+    "//src/lib/cobalt/rust/builders",
+    "//src/lib/diagnostics/inspect/runtime/rust",
+    "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/fdio/rust:fdio",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fidl/rust/fidl-contrib",
+    "//src/lib/fuchsia",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-runtime",
+    "//src/lib/fuchsia-sync",
+    "//src/lib/trace/rust:trace",
+    "//src/lib/trace/rust:trace-provider",
+    "//src/sys/time/lib/inspect-writable",
+    "//src/sys/time/lib/time-util",
+    "//src/sys/time/lib/time_metrics_registry",
+    "//src/sys/time/timekeeper/adjust:time_adjust",
+    "//src/sys/time/timekeeper/alarms",
+    "//src/sys/time/timekeeper/persistence:lib",
+    "//src/sys/time/timekeeper/pretty:time_pretty",
+    "//third_party/cobalt/src/lib/client/rust:cobalt-client",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:chrono",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
+    "//third_party/rust_crates:serde",
+    "//third_party/rust_crates:serde_json",
+    "//third_party/rust_crates:thiserror",
+  ]
 }
