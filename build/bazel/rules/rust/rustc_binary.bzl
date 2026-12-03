@@ -28,6 +28,7 @@ def _rustc_binary_impl(
         disable_clippy,
         rustc_flags,
         build_flags,
+        disable_build_flags,
         visibility,
         **kwargs):
     if lint_config == None:
@@ -46,6 +47,7 @@ def _rustc_binary_impl(
         name = name,
         rust_rule_name = "rust_binary",
         build_flags = build_flags,
+        disable_build_flags = disable_build_flags,
     )
 
     rust_binary(
@@ -59,6 +61,7 @@ def _rustc_binary_impl(
     )
 
     if with_host_unit_tests or with_unit_tests:
+        has_crate_build_flags = bool(build_flags or disable_build_flags)
         test_raw_kwargs = dict(kwargs)
 
         # The following values are set for rust_binary() but are not supported by rust_test()
@@ -73,7 +76,9 @@ def _rustc_binary_impl(
             kwargs = test_raw_kwargs,
             name = "{}_test".format(name),
             rust_rule_name = "rust_test",
-            build_flags = build_flags,
+            build_flags = [],
+            disable_build_flags = disable_build_flags,
+            wrapped_crate = ":" + name if has_crate_build_flags else None,
         )
 
         generate_unit_tests(

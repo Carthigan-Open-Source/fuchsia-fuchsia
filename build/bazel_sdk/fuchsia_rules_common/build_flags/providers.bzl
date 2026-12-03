@@ -119,9 +119,25 @@ BuildFlagsListInfo = provider(
     doc = "A provider for a list of BuildFlagsInfo values.",
     fields = {
         "infos": "A list of BuildFlagsInfo values.",
-        "target_infos": "Optional subset of BuildFlagsInfo values representing target-specific build_flags.",
         "extra_cpp_link_flags": "Optional list of extra linker flag strings from link_deps for static cquery command reconstruction when cc_shared_library serializes link_deps into its link response file (see 'Supporting cc_shared_library() targets' in build_flags/README.md).",
         "extra_cpp_link_items": "Optional list of extra linker flag strings and File artifacts from link_deps written to cc_shared_library link response files via Args so File paths remain RBE path-mapped (see 'Supporting cc_shared_library() targets' in build_flags/README.md).",
+        "default_infos": "Optional subset of BuildFlagsInfo values representing toolchain and macro defaults (applied before lint_config).",
+        "target_infos": "Optional subset of BuildFlagsInfo values representing target-specific build_flags (applied after lint_config).",
+        "disabled_labels": "Optional list of BuildFlagsInfo labels disabled on this target via disable_build_flags (including those inherited from a wrapped crate).",
+    },
+)
+
+#############################################################################
+#############################################################################
+#####
+#####    ResponseFileContentInfo
+#####
+
+ResponseFileContentInfo = provider(
+    doc = "Maps generated build_flags response/env file execpaths to their exact emitted flag/env lists.",
+    fields = {
+        "files": "(dict[str, list[str]]) Mapping from response file execpath to its exact emitted argument list.",
+        "env_files": "(dict[str, list[str]]) Mapping from env file execpath to its exact emitted NAME=value lines.",
     },
 )
 
@@ -152,6 +168,7 @@ DefaultBuildFlagsSetInfo = provider(
         "rust_non_lto_optimize_source_label": """
             (Label | None) Optional canonical optimization BuildFlagsInfo label replaced on Rust
             proc-macro and exec targets after disable_build_flags is applied (see
+            //build/bazel_sdk/fuchsia_rules_common/build_flags/README.md and
             //build/config/lto/README.md).""",
         "rust_non_lto_optimize_target_info": """
             (BuildFlagsInfo | None) Optional non-LTO optimization BuildFlagsInfo substituted for

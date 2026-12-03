@@ -274,7 +274,7 @@ dependencies) avoid default LTO/ThinLTO for three reasons:
    - `//build/bazel/scripts/bazel_build_flags.py` emits these on `build_flags_toolchain_instance`
      as `rust_proc_macro_build_flags`, `rust_non_lto_optimize_source`, and
      `rust_non_lto_optimize_target` (carried on `DefaultBuildFlagsSetInfo`).
-   - `@fuchsia_rules_common//build_flags` provides `apply_rust_non_lto_optimize_swap()`
-     (`//build/bazel_sdk/fuchsia_rules_common/build_flags/toolchain.bzl`) so follow-up
-     Rust toolchain and target rule changes can perform the swap on `proc-macro` and
-     `exec` targets late after `disable_build_flags` has pruned disabled defaults.
+   - Rust toolchain and target rules in `@fuchsia_rules_common//build_flags` call
+     `apply_rust_non_lto_optimize_swap()` (`//build/bazel_sdk/fuchsia_rules_common/build_flags/toolchain.bzl`)
+     on `proc-macro` and `exec` targets *after* `disable_build_flags` has already pruned
+     disabled defaults (see `//build/bazel_sdk/fuchsia_rules_common/build_flags/README.md`).

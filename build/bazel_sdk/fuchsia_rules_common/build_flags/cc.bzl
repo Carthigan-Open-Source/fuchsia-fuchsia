@@ -23,6 +23,7 @@ load(
     "BUILD_FLAGS_FEATURE_NAME",
     "BuildFlagsInfo",
     "BuildFlagsListInfo",
+    "ResponseFileContentInfo",
 )
 
 # Common attributes for all C++ macros that support build_flags().
@@ -391,8 +392,10 @@ def _cc_response_file_internal_impl(ctx):
     list_info = ctx.attr.final_build_flags[BuildFlagsListInfo]
     flags = list(_compute_build_flags_for_cc_action(list_info.infos, ctx.attr.action_kind))
     extra_items = []
+    extra_flags = []
     if ctx.attr.action_kind == ACTION_KIND_CPP_LINK:
         extra_items = getattr(list_info, "extra_cpp_link_items", None) or []
+        extra_flags = getattr(list_info, "extra_cpp_link_flags", None) or []
 
     output = ctx.actions.declare_file(ctx.label.name)
     args = ctx.actions.args()
@@ -414,11 +417,16 @@ def _cc_response_file_internal_impl(ctx):
     return [
         DefaultInfo(files = depset([output])),
         CcInfo(compilation_context = compilation_context),
+        ResponseFileContentInfo(
+            files = {output.path: flags + list(extra_flags)},
+            env_files = {},
+        ),
     ]
 
 _cc_response_file_internal = rule(
     doc = "Generate a response file containing build flags for a given C++ action kind.",
     implementation = _cc_response_file_internal_impl,
+    provides = [CcInfo, ResponseFileContentInfo],
     attrs = {
         "action_kind": attr.string(
             doc = "The kind of C++ action to generate build flags for.",

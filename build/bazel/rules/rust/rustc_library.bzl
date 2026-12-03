@@ -27,6 +27,7 @@ def _rustc_library_impl(
         disable_clippy,
         rustc_flags,
         build_flags,
+        disable_build_flags,
         output_name,  # buildifier: disable=unused-variable
         validations,
         visibility,
@@ -64,6 +65,7 @@ def _rustc_library_impl(
         name = name,
         rust_rule_name = "rust_library",
         build_flags = build_flags,
+        disable_build_flags = disable_build_flags,
         target_type = "rust_common",
     )
 
@@ -75,11 +77,14 @@ def _rustc_library_impl(
     )
 
     if with_host_unit_tests or with_unit_tests:
+        has_crate_build_flags = bool(build_flags or disable_build_flags)
         test_kwargs = wrap_fuchsia_rust_executable_build_flags(
             kwargs = kwargs,
             name = "{}_test".format(name),
             rust_rule_name = "rust_test",
-            build_flags = build_flags,
+            build_flags = [],
+            disable_build_flags = disable_build_flags,
+            wrapped_crate = ":" + name if has_crate_build_flags else None,
         )
 
         # Even when not set in the parent rustc_library() call, these values appear

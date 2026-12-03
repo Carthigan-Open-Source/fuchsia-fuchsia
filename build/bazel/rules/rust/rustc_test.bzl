@@ -68,5 +68,7 @@ rustc_test = macro(
             default = False,
             configurable = False,
         ),
+        # Internal @rules_rust escape hatch superseded by rustc_build_flags_target.
+        "replace_crate_rustc_flags_files": None,
     } | BUILD_FLAGS_RUST_MACRO_ATTRS,
 )

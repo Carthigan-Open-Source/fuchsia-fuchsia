@@ -28,6 +28,7 @@ def _rustc_proc_macro_impl(
         disable_clippy,
         rustc_flags,
         build_flags,
+        disable_build_flags,
         visibility,
         **kwargs):
     if lint_config == None:
@@ -46,6 +47,7 @@ def _rustc_proc_macro_impl(
         name = name,
         rust_rule_name = "rust_proc_macro",
         build_flags = build_flags,
+        disable_build_flags = disable_build_flags,
         target_type = "rust_proc_macro",
     )
 
@@ -59,11 +61,14 @@ def _rustc_proc_macro_impl(
     )
 
     if with_host_unit_tests or with_unit_tests:
+        has_crate_build_flags = bool(build_flags or disable_build_flags)
         test_kwargs = wrap_fuchsia_rust_executable_build_flags(
             kwargs = kwargs,
             name = "{}_test".format(name),
             rust_rule_name = "rust_test",
-            build_flags = build_flags,
+            build_flags = [],
+            disable_build_flags = disable_build_flags,
+            wrapped_crate = ":" + name if has_crate_build_flags else None,
         )
         generate_unit_tests(
             name = name,

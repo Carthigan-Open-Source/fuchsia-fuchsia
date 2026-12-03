@@ -6,6 +6,7 @@ load(":cdylib_with_hdrs_test.bzl", "cdylib_with_hdrs_test_suite")
 load(":clippy_test.bzl", "clippy_test_suite")
 load(":dylib_link_boundary_test.bzl", "dylib_link_boundary_test_suite")
 load(":staticlib_shared_link_deps_test.bzl", "staticlib_shared_link_deps_test_suite")
+load(":unit_test_build_flags_test.bzl", "unit_test_build_flags_test_suite")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -25,6 +26,10 @@ staticlib_shared_link_deps_test_suite(
     name = "staticlib_shared_link_deps_tests",
 )
 
+unit_test_build_flags_test_suite(
+    name = "unit_test_build_flags_tests",
+)
+
 # Targets for which building (i.e. linking) successfully is the test.
 filegroup(
     name = "build_only_tests",
@@ -40,6 +45,7 @@ test_suite(
         ":clippy_tests",
         ":dylib_link_boundary_tests",
         ":staticlib_shared_link_deps_tests",
+        ":unit_test_build_flags_tests",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

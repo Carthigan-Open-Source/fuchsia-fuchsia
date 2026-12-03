@@ -13,6 +13,12 @@ load(
     "DefaultBuildFlagsSetInfo",
 )
 
+def is_exec_configuration(ctx):
+    """Returns True if `ctx` is being analyzed in the Bazel exec configuration."""
+    bin_parts = ctx.bin_dir.path.split("/")
+    config_dir = bin_parts[1] if len(bin_parts) >= 3 and bin_parts[0] == "bazel-out" else ""
+    return "-exec-" in config_dir or config_dir.endswith("-exec")
+
 #############################################################################
 #############################################################################
 #####

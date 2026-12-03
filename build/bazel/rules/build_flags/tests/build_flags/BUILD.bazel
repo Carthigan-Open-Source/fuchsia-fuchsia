@@ -273,6 +273,7 @@ platform(
         "--//build/bazel/config/variables:optimize=size_thinlto",
         "--compilation_mode=opt",
     ],
+    visibility = ["//build/bazel/rules/build_flags/tests:__subpackages__"],
 )
 
 platform(
@@ -287,6 +288,7 @@ platform(
         "--//build/bazel/config/variables:optimize=speed_lto",
         "--compilation_mode=opt",
     ],
+    visibility = ["//build/bazel/rules/build_flags/tests:__subpackages__"],
 )
 
 platform(
@@ -301,6 +303,7 @@ platform(
         "--//build/bazel/config/variables:optimize=size_thinlto_clang",
         "--compilation_mode=opt",
     ],
+    visibility = ["//build/bazel/rules/build_flags/tests:__subpackages__"],
 )
 
 default_optimize_without_lto_test(

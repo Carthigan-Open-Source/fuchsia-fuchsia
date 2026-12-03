@@ -61,7 +61,6 @@ _vx_component_entry_src = rule(
 # (not the generated `_start` shim) when `component_entry = True`.
 _USER_LIBRARY_ONLY_ATTRS = (
     "aliases",
-    "build_flags",
     "compile_data",
     "crate_features",
     "crate_root",
@@ -109,6 +108,18 @@ def _vx_rust_binary_impl(
         testonly = bin_kwargs.get("testonly")
         if testonly != None:
             lib_kwargs["testonly"] = testonly
+
+        # Forward `build_flags` and `disable_build_flags` to both the user
+        # library and the generated `_start` shim binary so compilation/codegen
+        # flags and disable-and-replace pairs apply consistently across both
+        # crates while executable/link-time opt-outs still take effect on the
+        # final `rustc_binary` link. User lint settings (`lint_config`,
+        # `disable_clippy`, `rustc_flags`) stay library-only via
+        # `_USER_LIBRARY_ONLY_ATTRS`.
+        for attr_name in ("build_flags", "disable_build_flags"):
+            attr_val = bin_kwargs.get(attr_name)
+            if attr_val:
+                lib_kwargs[attr_name] = attr_val
 
         rustc_library(
             name = lib_name,

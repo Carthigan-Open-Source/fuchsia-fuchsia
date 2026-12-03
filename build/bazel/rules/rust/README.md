@@ -17,6 +17,8 @@ properties, and standard library link dependencies, and are enforced by the
 
 * [`rustc_binary.bzl`](./rustc_binary.bzl): Defines `rustc_binary()`, Fuchsia's
   wrapper macro for `@rules_rust`'s `rust_binary()`.
+* [`rustc_cdylib.bzl`](./rustc_cdylib.bzl): Defines `rustc_cdylib()`, Fuchsia's
+  wrapper macro for C-compatible dynamic libraries (`cdylib`).
 * [`rustc_dylib.bzl`](./rustc_dylib.bzl): Defines `rustc_dylib()`, Fuchsia's
   wrapper macro for `@rules_rust`'s `rust_dylib_library()`.
 * [`rustc_library.bzl`](./rustc_library.bzl): Defines `rustc_library()`,
@@ -26,6 +28,8 @@ properties, and standard library link dependencies, and are enforced by the
   `rust_library_group()` with support for native `link_deps`.
 * [`rustc_proc_macro.bzl`](./rustc_proc_macro.bzl): Defines `rustc_proc_macro()`,
   Fuchsia's wrapper macro for `@rules_rust`'s `rust_proc_macro()`.
+* [`rustc_staticlib.bzl`](./rustc_staticlib.bzl): Defines `rustc_staticlib()`,
+  Fuchsia's wrapper macro for static libraries (`staticlib`).
 * [`rustc_test.bzl`](./rustc_test.bzl): Defines `rustc_test()`, Fuchsia's
   wrapper macro for `@rules_rust`'s `rust_test()`.
 
@@ -48,6 +52,19 @@ properties, and standard library link dependencies, and are enforced by the
 * [`rustc_embed_files.bzl`](./rustc_embed_files.bzl): Defines
   `rustc_embed_files()`, a macro for embedding files as byte array constants in
   a Rust library.
+
+## Build Flags and Dylib Link Boundaries
+
+Rust rules support unified build flags and dylib link boundaries:
+
+- `build_flags` and `disable_build_flags`: Applied to compiler and linker invocations
+  using `@fuchsia_rules_common//build_flags:rust.bzl`.
+  See [//build/bazel_sdk/fuchsia_rules_common/build_flags/README.md](/build/bazel_sdk/fuchsia_rules_common/build_flags/README.md) for fast-path vs. slow-path mechanics, lint precedence, and RBE path-mapping details.
+- `_rustc_dylib_link_boundary`: Implemented in `rustc_dylib.bzl`, strips
+  transitive static native libraries from `CcInfo` and `DepInfo` at Rust dylib
+  link boundaries (forwarding only shared libraries and dropping
+  `user_link_flags` and `additional_inputs`) so
+  downstream binaries do not re-link archives already bundled into the dylib.
 
 ## Adding a New Wrapper Macro or Rule
 

@@ -64,7 +64,14 @@ def with_fuchsia_rust_tags(tags, disable_clippy):
         tags.append("noclippy")
     return tags
 
-def wrap_fuchsia_rust_executable_build_flags(*, kwargs, name, rust_rule_name, build_flags):
+def wrap_fuchsia_rust_executable_build_flags(
+        *,
+        kwargs,
+        name,
+        rust_rule_name,
+        build_flags,
+        disable_build_flags = None,
+        wrapped_crate = None):
     """Wrap macro kwargs with Fuchsia default build_flags() for Rust executables and tests.
 
     Args:
@@ -72,6 +79,8 @@ def wrap_fuchsia_rust_executable_build_flags(*, kwargs, name, rust_rule_name, bu
       name: Target name of the Rust executable or test rule.
       rust_rule_name: Underlying `@rules_rust` rule name (e.g. `"rust_binary"`, `"rust_test"`).
       build_flags: List of per-target `build_flags()` labels.
+      disable_build_flags: Optional list of `build_flags()` labels to exclude.
+      wrapped_crate: Optional crate label wrapped by a generated unit-test target.
 
     Returns:
       Updated keyword-argument dictionary with default and per-target build flags wired.
@@ -81,9 +90,11 @@ def wrap_fuchsia_rust_executable_build_flags(*, kwargs, name, rust_rule_name, bu
         name = name,
         rust_rule_name = rust_rule_name,
         build_flags = build_flags,
+        disable_build_flags = disable_build_flags,
         target_type = "rust_executable",
         default_build_flags = [
             Label("//build/config/fuchsia:maybe_scudo_default_options"),
         ],
         fast_path_link_dep = Label("//build/bazel/rules/rust:default_rust_executable_link_deps"),
+        wrapped_crate = wrapped_crate,
     )

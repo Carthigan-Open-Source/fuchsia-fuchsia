@@ -104,7 +104,7 @@ final_rust_build_flags(
 
 analysis_failure_test(
     name = "verify_final_rust_build_flags_default_compiler_flags_fail",
-    expected_message = "sets rustflags, rustenv, or lib_dirs, which are only applied for link-time attributes without default compiler flag/env response files.",
+    expected_message = "sets rustflags, rustenv, or lib_dirs, which are not applied without generating compiler flag/env response files.",
     target_under_test = ":invalid_default_compiler_flags",
 )
 

@@ -18,12 +18,10 @@ Build flags are used to solve different problems in a consistent way:
   in a way similar to GN `config()`s. This makes porting existing Fuchsia
   GN targets to Bazel considerably easier.
 
-- A way for C++ Bazel targets to specify exclusion of certain flags,
-  even if they are part of the toolchain defaults. For example
-  if one wants to force a target to always be compiled in "debug"
-  mode, even if the default is "release".
-
-  This feature only works for C++ due to limitations in `@rules_rust`.
+- A way for C++ and Rust Bazel targets to specify exclusion of certain
+  flags, even if they are part of the toolchain defaults. For example if
+  one wants to force a target to always be compiled in "debug" mode, even
+  if the default is "release".
 
 There are several subtle differences between Bazel `build_flags()`
 and GN `config()`s that are documented below.
@@ -207,42 +205,16 @@ rustc_binary(
 )
 ```
 
-There are however a few IMPORTANT DIFFERENCES:
+Both `build_flags` and `disable_build_flags` are supported for Rust targets,
+matching the semantics of C++ targets:
 
-- First, there is no support for `disable_build_flags`, because
-  of the way `@rules_rust` is implemented, it simply doesn't allow disabling
-  the default Rust toolchain flags for a given target. So only
-  `build_flags` is supported.
+- `disable_build_flags`: Any label specified in `disable_build_flags` is pruned
+  from the final build flags list (including default flags provided by the toolchain).
 
-  To disable some features, it might be necessary to define "negative"
-  build flags that undo the effect of the default toolchain flags, but this
-  is not simple, and some Rust compiler flags have *no* way to be disabled
-  once set on the command line (e.g. `--cap-lints`).
-
-- Second, the `build_flags` values are not configurable, unlike their C++
-  counterpart. This means you cannot use a select() statement as in:
-
-  ```py
-  # A set of Rust flags that should only be applied to Rust targets when
-  # building for Fuchsia.
-  build_flags(
-      name = "extra_fuchsia_rust_flags",
-      rustflags = [ ... ]
-  )
-
-  rustc_binary(
-      name = "rust_bin1",
-      ...
-      # This will cause an error.
-      build_flags = select({
-        "@platforms//os:fuchsia": [ ":extra_fuchsia_rust_flags" ],
-        "//conditions:default": [],
-      })
-  )
-  ```
-
-  A simple solution is to move the `select()` statement to the `build_flags()`
-  definition, as in:
+- Non-configurable attributes (`select()`): Like `build_flags`,
+  `disable_build_flags` on Rust targets is currently non-configurable
+  (`configurable = False`; see https://fxbug.dev/516778625). Place `select()`
+  expressions inside the `build_flags()` definition instead:
 
   ```py
   build_flags(
@@ -250,7 +222,7 @@ There are however a few IMPORTANT DIFFERENCES:
       rustflags = select({
         "@platforms//os:fuchsia": [ ... ],
         "//conditions:default": [],
-      })
+      }),
   )
 
   rustc_binary(
@@ -260,8 +232,25 @@ There are however a few IMPORTANT DIFFERENCES:
   )
   ```
 
-  This limitation may be lifted once https://fxbug.dev/516778625 is fixed
-  though.
+- Flag propagation: `_final_rust_build_flags` resolves `build_flags` and
+  `disable_build_flags` into a single `rustc_build_flags_target` exposing
+  `OutputGroupInfo` response files (`rust_default_compile` applied before
+  `lint_config` and `rust_compile` applied after `lint_config`) together with
+  `TemplateVariableInfo` (`RUSTC_*_FLAGS_CFGS` and `RUSTC_*_ENV_JSON`), which
+  `@rules_rust` stages directly into compilation actions.
+
+- Extra link inputs and dependencies: When `build_flags()` definitions include
+  `extra_linker_flags` (such as link scripts or runtime C++ libraries via `link_deps`
+  or `executable_link_deps`), `CcInfo(linking_context = ...)` is forwarded to the
+  linking action for Rust binaries, tests, and shared libraries (`cdylib` and `dylib`).
+
+- Fast-path `default_build_flags` restriction: Targets without `build_flags` or
+  `disable_build_flags` use toolchain defaults directly without generating
+  response or env files. Consequently, macro-provided `default_build_flags` on
+  the fast path is only supported on linking rules (`rust_executable` and
+  `rust_shared_library`) and must only set link-time input/dependency attributes
+  (`link_inputs`, `link_deps`, `executable_link_deps`), not `rustflags`,
+  `rustenv`, or `lib_dirs` (`ldflags` is C++-only and ignored by Rust rules).
 
 # Configs vs Build Flags
 
@@ -718,25 +707,226 @@ consequences across the `build_flags()` implementation:
   `:<name>.final_build_flags` is attached unconditionally) and falls back to
   `additional_linker_inputs` for `cc_shared_library()`.
 
-## Default `build_flags()` labels.
+## Adding overrides to a `rustc_binary()` target
 
-The list of default `build_flags()` labels to use for C++ artifacts is
+Rust targets use the same `build_flags` and `disable_build_flags` attributes
+via `wrap_rust_macro_args_with_build_flags()` in
+`@fuchsia_rules_common//build_flags:rust.bzl`, using two execution paths to
+avoid generating per-target response files in the common case:
+
+### Fast path vs. slow path
+
+- **Fast path (neither `build_flags` nor `disable_build_flags` is set)**:
+  `rust_toolchain_with_build_flags()` populates `rust_toolchain`'s gated
+  `default_rustc_flags_for_crate_types`,
+  `default_exec_rustc_flags_for_crate_types`, and `default_rustc_env` directly
+  from `@fuchsia_rules_common//build_flags:toolchain_type` (using
+  `rust_proc_macro_build_flags` and `apply_rust_non_lto_optimize_swap()` for
+  both `proc-macro` and `exec` targets; see
+  [Non-LTO optimization for proc-macro and exec targets](#non-lto-optimization-for-proc-macro-and-exec-targets)).
+  Executable and shared-library targets attach a shared target via
+  `fast_path_link_dep` (such as
+  `//build/bazel/rules/rust:default_rust_executable_link_deps` or
+  `//build/bazel/rules/rust:default_rust_shared_library_link_deps`) to
+  `link_deps`, falling back to a per-target `<name>.final_build_flags` when
+  `fast_path_link_dep` is omitted. Standalone `rust_test(crate = ...)` targets
+  take the slow path below (replacing defaults only when `disable_build_flags`
+  is set on the test or inherited from the wrapped crate). No per-target
+  response or env files are generated for other fast-path targets.
+
+  Prefer `rustc_flags` (fast path) over `build_flags` (slow path) for
+  target-local literal flags (such as `--cfg=...`), which also sync to GN
+  `rustflags` via `bazel2gn`. Use `build_flags` for reusable or shared config
+  targets (`//build/config/...`, synced by `bazel2gn` as GN `configs`),
+  `select()`-conditional flag bundles, `lib_dirs`, or `link_deps` /
+  `executable_link_deps`.
+
+- **Slow path (`build_flags`, `disable_build_flags`, or `rust_test(crate = ...)` is set)**:
+
+  A single `_final_rust_build_flags` helper target (`<name>.final_build_flags`)
+  is emitted and wired via `rustc_build_flags_target`. It directly writes any
+  needed response files (`<name>.rust_default_compile.build_flags` and
+  `<name>.rust_compile.build_flags`) into `OutputGroupInfo`, exports `--cfg`
+  metadata and JSON-encoded `rustenv` dicts via `TemplateVariableInfo`, and
+  exposes exact emitted response-file contents via `ResponseFileContentInfo`:
+
+  - When only `build_flags` is set (`disable_build_flags` is empty), toolchain
+    defaults stay on the fast path (no `features = ["-fuchsia_default_build_flags"]`
+    and no default response file); `_final_rust_build_flags` emits only
+    `<name>.rust_compile.build_flags` (when non-empty) and target `rustenv`.
+  - When `disable_build_flags` is non-empty (or a wrapped crate on
+    `rust_test(crate = ...)` disabled defaults), defaults are disabled via
+    `features = ["-fuchsia_default_build_flags"]` and replaced by surviving
+    defaults emitted in `<name>.rust_default_compile.build_flags` and
+    `RUSTC_DEFAULT_ENV_JSON`. For example:
+
+  ```py
+  # From //src/foo/BUILD.bazel
+  load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+  rustc_binary(
+      name = "bin1",
+      srcs = ["src/main.rs"],
+      build_flags = ["//src/build_flags:thinlto"],
+      disable_build_flags = ["//build/config:werror"],
+  )
+  ```
+
+  `wrap_rust_macro_args_with_build_flags()` expands this into:
+
+  ```py
+  _final_rust_build_flags(
+      name = "bin1.final_build_flags",
+      default_build_flags = ["//build/config/fuchsia:maybe_scudo_default_options"],
+      build_flags = ["//src/build_flags:thinlto"],
+      disable_build_flags = ["//build/config:werror"],
+      emit_default_flags = True,
+      emit_target_flags = True,
+      target_type = "rust_executable",
+  )
+
+  rust_binary(
+      name = "bin1",
+      srcs = ["src/main.rs"],
+      features = ["-fuchsia_default_build_flags"],
+      rustc_build_flags_target = ":bin1.final_build_flags",
+      link_deps = [":bin1.final_build_flags"],
+  )
+  ```
+
+### Non-LTO optimization for proc-macro and exec targets
+
+Bazel `exec` (`-exec-` configuration) and `rust_proc_macro` targets inherit
+top-level `optimize` build settings (`--//build/bazel/config/variables:optimize`),
+which select LTO/ThinLTO on Fuchsia builds. Instead of storing an already-swapped
+non-LTO target in `rust_proc_macro_build_flags`, `rust_proc_macro_infos` retains
+the canonical optimization target (`rust_non_lto_optimize_source_label`, i.e.,
+`//build/config:default_optimize`, with top-level `//build/config/lto*` and
+variant configs omitted), and `apply_rust_non_lto_optimize_swap()` substitutes
+`rust_non_lto_optimize_target_info` (`//build/config:default_optimize_without_lto`)
+late:
+
+- **Why swap late:** Existing targets write
+  `disable_build_flags = ["//build/config:default_optimize"]` to opt out of
+  default optimization (e.g., to use `optimize_speed` or
+  `default_optimize_without_lto`). Pruning `disable_build_flags` before running
+  `apply_rust_non_lto_optimize_swap()` guarantees that disabling
+  `default_optimize` removes optimization cleanly without substituting
+  `default_optimize_without_lto`, while an explicit per-target
+  `default_optimize_without_lto` in `build_flags` is retained. Conversely,
+  if `default_optimize_without_lto` itself is listed in `disable_build_flags`,
+  the swap strips `default_optimize` as well so LTO flags cannot re-enter.
+- **Consumers:** `apply_rust_non_lto_optimize_swap()` runs at all three
+  resolution points for `proc-macro` and `exec` configurations:
+  1. `_rust_toolchain_with_build_flags_impl()` in `toolchain.bzl` (fast path).
+  2. `_final_rust_build_flags_impl()` in `rust.bzl` (slow path, passing
+     `disabled_labels` before deduplicating crate and target `build_flags`).
+  3. `_collect_build_flags_labels_aspect_impl()` in `aspects.bzl` (fast-path
+     label inspection).
+
+See `//build/config/lto/README.md` ("Disabling LTO for Host, Proc-Macro, and
+Exec Targets") for the full GN and Bazel design (including `host_optimize`,
+`default_rust_proc_macro_configs`, and `rustc_macro.gni`).
+
+### Why Rust cannot use `@$(location ...)` in `rustc_flags` (RBE path mapping)
+
+Unlike `cc_binary()`, which passes `@$(location :bin1.cc_compile.build_flags)`
+in `copts`, `@rules_rust` enables remote build path mapping when
+`--experimental_output_paths=strip` is active by setting
+`execution_requirements = {"supports-path-mapping": ""}` on compilation
+actions. Path mapping replaces configuration-specific output prefixes (including
+`-ST-<hash>` transition hashes) with a canonical `bazel-out/cfg/...` prefix so
+transitioned targets can share RBE cache hits.
+
+- If a target passed `rustc_flags = ["@$(location :bin1.rust_compile.build_flags)"]`,
+  `$(location ...)` would expand during analysis to a plain string containing
+  the unmapped configuration directory, for example:
+  `@bazel-out/fuchsia_platform_x64-opt-ST-1111aaaa/bin/src/foo/bin1.rust_compile.build_flags`.
+  Bazel's `Args` cannot rewrite string arguments to
+  `@bazel-out/cfg/bin/src/foo/bin1.rust_compile.build_flags` when staging a
+  path-mapped RBE sandbox, so `@rules_rust`'s `has_location_expansion()` check
+  disables `supports-path-mapping`, sacrificing cross-transition RBE cache hits.
+- Passing `File` artifacts through `rustc_build_flags_target` (or
+  `default_rustc_flags_files` / `rustc_flags_files`) lets `@rules_rust` stage
+  them directly as action inputs and emit them with
+  `rustc_flags.add_all(..., format_each = "@%s")`. This defers path formatting
+  to execution time so Bazel rewrites both the staged input file path and the
+  `@%s` command-line argument, keeping `supports-path-mapping` enabled.
+- A dedicated `rustc_build_flags_target` also propagates response files, cfgs,
+  and env cleanly through `CrateInfo` to `rust_test(crate = ...)` and `rustdoc`
+  actions, and lets `_final_rust_build_flags` expose response files via
+  `OutputGroupInfo` (`rust_default_compile`, `rust_compile`), `--cfg` entries
+  via `TemplateVariableInfo` (`RUSTC_DEFAULT_FLAGS_CFGS`,
+  `RUSTC_TARGET_FLAGS_CFGS`), and `rustenv` maps via `TemplateVariableInfo`
+  (`RUSTC_DEFAULT_ENV_JSON`, `RUSTC_TARGET_ENV_JSON`) so `@rules_rust`'s
+  `_collect_cfgs` and `rust-analyzer` observe `build_flags` settings directly.
+
+### Why two response-file attributes exist (`default_rustc_flags_files` vs. `rustc_flags_files`)
+
+`rustc` evaluates lint flags (`-Dwarnings`, `-W...`, `-A...`) with last-wins
+precedence. `@rules_rust` emits compilation flags in five stages around
+`lint_config` (`rust_flags`):
+
+1. `default_rustc_flags_files`: surviving default `build_flags()`, emitted
+   *before* `collect_extra_rustc_flags()` and `lint_config` only when defaults
+   are replaced.
+2. `collect_extra_rustc_flags()`: toolchain `default_*` defaults (omitted when
+   `-fuchsia_default_build_flags` is set on `disable_build_flags` / wrapped
+   `rust_test` targets), followed by unconditional toolchain `extra_*` flags
+   and command-line `//rust/settings:extra_rustc_flags`.
+3. `rust_flags`: `lint_config` (`//build/config/rust/lints:*`) and `--test`.
+4. `rustc_flags_files`: target-specific `build_flags()`, emitted *after*
+   `lint_config`.
+5. `rustc_flags`: explicit string flags authored on the target.
+
+Because default flags include `-Dwarnings` (from `//build/config:werror`),
+emitting surviving defaults in `default_rustc_flags_files` before
+`collect_extra_rustc_flags()` and `lint_config` allows command-line flags,
+unconditional toolchain `extra_*` flags, and target lint allowances in
+`lint_config` to override default warnings, while emitting target `build_flags`
+in `rustc_flags_files` after `lint_config` allows per-target `build_flags` to
+override `lint_config` and still be overridden by explicit target `rustc_flags`.
+
+### Separating gated defaults from unconditional toolchain flags
+
+Adding `features = ["-fuchsia_default_build_flags"]` triggers
+`extra_rustc_flags_feature` on `rust_toolchain`, which omits
+`toolchain.default_rustc_flags_for_crate_types`,
+`toolchain.default_exec_rustc_flags_for_crate_types`, and
+`toolchain.default_rustc_env`. Unconditional non-`build_flags()` ABI/platform
+settings configured on `rust_toolchain` / `rust_toolchain_with_build_flags`
+in `build/bazel/toolchains/rust/rust.BUILD.bazel` (including
+`-Clink-arg=-Wno-unused-command-line-argument`, `-Cdefault-linker-libraries`,
+API-level `--cfg` flags, `toolchain.extra_*`, and `toolchain.env`
+(`RUST_BACKTRACE=1`)) remain active unconditionally on all targets without
+requiring a second toolchain type or re-serialization into response/env files.
+
+## Default `build_flags()` labels
+
+The list of default `build_flags()` labels to use for C++ and Rust artifacts is
 determined using the following scheme:
 
 - A Bazel toolchain type (`@fuchsia_rules_common//build_flags:toolchain_type`)
-  is defined to expose lists of default flags for different target types
-  (i.e. "common", "executable" and "shared_library" artifacts).
+  is defined to expose lists of default flags for both C++ and Rust target types
+  (common, proc-macro, executable, and shared library artifacts).
 
-  Instances of this toolchain type provide a provider that provides
-  three lists of build_flags() information. Such as:
+  Instances of this toolchain type provide a provider that exposes lists of
+  `BuildFlagsInfo` targets:
 
-  ```py
+  ```python
   DefaultBuildFlagsSetInfo = provider(
-    fields = {
-      "common_build_flags": "(list[BuildFlagsInfo]) ...",
-      "executable_build_flags": "(list[BuildFlagsInfo]) ...",
-      "shared_library_build_flags": "(list[BuildFlagsInfo]) ...",
-    }
+      fields = {
+          "cxx_common_infos": "(list[BuildFlagsInfo]) ...",
+          "cxx_shared_library_infos": "(list[BuildFlagsInfo]) ...",
+          "cxx_executable_infos": "(list[BuildFlagsInfo]) ...",
+          "rust_common_infos": "(list[BuildFlagsInfo]) ...",
+          "rust_proc_macro_infos": "(list[BuildFlagsInfo]) ...",
+          "rust_non_lto_optimize_source_label": "(Label | None) ...",
+          "rust_non_lto_optimize_target_info": "(BuildFlagsInfo | None) ...",
+          "rust_shared_library_infos": "(list[BuildFlagsInfo]) ...",
+          "rust_executable_infos": "(list[BuildFlagsInfo]) ...",
+          "rust_exec_excluded_flags": "(list[string]) ...",
+      },
   )
   ```
 
@@ -765,9 +955,15 @@ determined using the following scheme:
   # Default build_flags() for Fuchsia toolchains.
   build_flags_toolchain_instance(
       name = "fuchsia_default_build_flags_instance",
-      common_build_flags = [ ... ],
-      executable_build_flags = [ ... ],
-      shared_library_build_flags = [ ... ],
+      cxx_common_build_flags = [ ... ],
+      cxx_executable_build_flags = [ ... ],
+      cxx_shared_library_build_flags = [ ... ],
+      rust_common_build_flags = [ ... ],
+      rust_proc_macro_build_flags = [ ... ],
+      rust_non_lto_optimize_source = "@@//build/config:default_optimize",
+      rust_non_lto_optimize_target = "@@//build/config:default_optimize_without_lto",
+      rust_executable_build_flags = [ ... ],
+      rust_shared_library_build_flags = [ ... ],
   )
 
   toolchain(
@@ -780,9 +976,15 @@ determined using the following scheme:
   # Default build_flags() for host toolchains.
   build_flags_toolchain_instance(
       name = "host_default_build_flags_instance",
-      common_build_flags = [ ... ],
-      executable_build_flags = [ ... ],
-      shared_library_build_flags = [ ... ],
+      cxx_common_build_flags = [ ... ],
+      cxx_executable_build_flags = [ ... ],
+      cxx_shared_library_build_flags = [ ... ],
+      rust_common_build_flags = [ ... ],
+      rust_proc_macro_build_flags = [ ... ],
+      rust_non_lto_optimize_source = "@@//build/config:default_optimize",
+      rust_non_lto_optimize_target = "@@//build/config:default_optimize_without_lto",
+      rust_executable_build_flags = [ ... ],
+      rust_shared_library_build_flags = [ ... ],
   )
 
   toolchain(

@@ -19,6 +19,16 @@ def _verify_build_flags_labels_bin_impl(ctx):
     actual_labels = ctx.attr.target_under_test[BuildFlagsLabelsInfo].labels
     failures = []
 
+    seen_labels = {}
+    for label in actual_labels:
+        seen_labels[label] = seen_labels.get(label, 0) + 1
+    duplicate_labels = [label for label, count in seen_labels.items() if count > 1]
+    if duplicate_labels:
+        failures.append("Duplicate build_flags labels {} in {}".format(
+            duplicate_labels,
+            actual_labels,
+        ))
+
     # Verify every expected build_flags() label is present and appears
     # strictly after the preceding expected label, confirming flag precedence
     # order (e.g., no-fat-lto-objects-linking after caller flags).

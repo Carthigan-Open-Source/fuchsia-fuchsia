@@ -10,3 +10,13 @@ const RUSTENV_VAL: &str = env!("RUSTENV_TEST_VAR");
 pub fn get_env_val() -> &'static str {
     RUSTENV_VAL
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_env_val() {
+        assert_eq!(get_env_val(), "hello_world");
+    }
+}

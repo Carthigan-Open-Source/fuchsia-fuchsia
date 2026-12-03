@@ -318,17 +318,17 @@ directories without modifying `zxdb` or `ffx debug symbolize`.
   which retains `Some("<path>")`). Conversely, `exec`-configured Rust compiles
   (`cargo_build_script`, `rustc_proc_macro`, and `cfg = "exec"` host build
   tools) omit `--remap-path-prefix==../..` via
-  `rust_toolchain_with_build_flags(exclude_exec_rustc_flags = ...)` in
-  `//build/bazel/toolchains/rust/rust.BUILD.bazel`, keeping `file!()` (and
+  `DefaultBuildFlagsSetInfo.rust_exec_excluded_flags` (configured in
+  `//build/bazel/config/BUILD.gn`, covering both toolchain defaults and
+  slow-path `default_rustc_flags_files`), keeping `file!()` (and
   `cfg = "exec"` tool DWARF, matching `main`, unlike `--config=host`
   `fx_host_tool` binaries which emit `../../<path>`) execroot-relative
   (`<path>`).
 - **Generated `compile_data` and mixed generated `srcs` (intentional limitation
-  for future work)**: Only `.rust_compile.build_flags` response files injected
-  by `wrap_rust_macro_args_with_build_flags` are temporarily exempted in
-  `@rules_rust`'s `transform_sources()` (until https://fxrev.dev/1991901 moves
-  `build_flags` off `compile_data`). Checked-in Rust crates that attach other
-  generated `compile_data` artifacts (e.g., `//src/sys/component_manager` or
+  for future work)**: Per-target `build_flags` response files use
+  `rustc_build_flags_target` rather than
+  `compile_data`. Checked-in Rust crates that attach generated `compile_data`
+  artifacts (e.g., `//src/sys/component_manager` or
   `//src/sys/pkg/bin/system-updater`) or mix generated `.rs` files into `srcs`
   intentionally retain upstream `@rules_rust` `transform_sources()` symlinking
   under `bazel-out/...` (and therefore emit `bazel-out/...` DWARF and coverage
