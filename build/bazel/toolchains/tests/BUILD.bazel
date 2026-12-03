@@ -6,6 +6,7 @@ load("@fuchsia_build_config//:defs.bzl", "build_config")
 load("@rules_cc//cc:defs.bzl", "cc_binary")
 load("//build/bazel/rules:stamp_group.bzl", "stamp_group")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
 
 package(default_applicable_licenses = ["//:license"])
@@ -45,8 +46,16 @@ linux_resource(
     target_compatible_with = _NOT_RISCV64,
 )
 
-# Exercises C/C++ toolchain sysroot and runtime linking on the Starnix Linux
-# target platform matching the current Fuchsia build architecture.
+linux_resource(
+    name = "hello_rust_linux",
+    testonly = True,
+    src = ":hello_rust",
+    dest = "data/tests/hello_rust",
+    target_compatible_with = _NOT_RISCV64,
+)
+
+# Exercises C/C++ toolchain sysroot/runtime linking and Rust compilation on the
+# Starnix Linux target platform matching the current Fuchsia build architecture.
 stamp_group(
     name = "build_only_tests",
     testonly = True,
@@ -57,6 +66,7 @@ stamp_group(
         ":hello_fx_libcpp_linux",
         ":hello_libc_linux",
         ":hello_libcpp_linux",
+        ":hello_rust_linux",
     ] if build_config.host_os == "linux" else [],
 )
 
@@ -71,6 +81,7 @@ stamp_group(
         ":hello_fx_libcpp",
         ":hello_libc",
         ":hello_libcpp",
+        ":hello_rust",
     ],
 )
 
@@ -96,4 +107,11 @@ fx_cc_binary(
     srcs = ["hello_libcpp.cc"],
     disable_instrumentation = True,
     disable_syslog_backend = True,
+)
+
+# A trivial Rust binary that prints "hello rust" to stdout.
+rustc_binary(
+    name = "hello_rust",
+    srcs = ["hello_rust.rs"],
+    edition = "2024",
 )

@@ -22,6 +22,11 @@ _LINUX_CPUS = ("x64", "arm64", "riscv64")
 
 _FEATURES = "//command_line_option:features"
 
+# Coverage/profile .bazelrc configs pass Fuchsia linker flags (such as
+# -Clink-arg=-lzircon) via extra_rustc_flags, so reset it across the
+# transition.
+_EXTRA_RUSTC_FLAGS = "@rules_rust//rust/settings:extra_rustc_flags"
+
 # The C++ toolchain features that build a target with instrumentation, such as
 # sanitizers. As in GN, which never builds Starnix Linux binaries in variant
 # toolchains, linux_resource builds its sources with these disabled: nothing
@@ -61,6 +66,7 @@ def _linux_settings(cpu, settings):
             for f in settings[_FEATURES]
             if f not in _INSTRUMENTATION_FEATURES and f not in disabled
         ] + disabled,
+        _EXTRA_RUSTC_FLAGS: [],
     }
 
 def _target_linux_transition_impl(settings, _attr):
@@ -75,12 +81,13 @@ def _target_linux_transition_impl(settings, _attr):
     return {
         "//command_line_option:platforms": current_platforms,
         _FEATURES: settings[_FEATURES],
+        _EXTRA_RUSTC_FLAGS: settings[_EXTRA_RUSTC_FLAGS],
     }
 
 _target_linux_transition = transition(
     implementation = _target_linux_transition_impl,
-    inputs = ["//command_line_option:platforms", _FEATURES],
-    outputs = ["//command_line_option:platforms", _FEATURES],
+    inputs = ["//command_line_option:platforms", _FEATURES, _EXTRA_RUSTC_FLAGS],
+    outputs = ["//command_line_option:platforms", _FEATURES, _EXTRA_RUSTC_FLAGS],
 )
 
 def _arch32_linux_transition_impl(settings, _attr):
@@ -89,7 +96,7 @@ def _arch32_linux_transition_impl(settings, _attr):
 _arch32_linux_transition = transition(
     implementation = _arch32_linux_transition_impl,
     inputs = [_FEATURES],
-    outputs = ["//command_line_option:platforms", _FEATURES],
+    outputs = ["//command_line_option:platforms", _FEATURES, _EXTRA_RUSTC_FLAGS],
 )
 
 def _linux_resource_impl(ctx):
