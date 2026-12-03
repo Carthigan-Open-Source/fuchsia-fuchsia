@@ -7,17 +7,7 @@ import("//build/images/tools/fastboot.gni")
 import("//build/python/python_library.gni")
 import("//build/testing/host_test_data.gni")
 import("//sdk/categories/compatibility.gni")
-
-declare_args() {
-  # Path to directory containing *.adb_key files to bundle into Honeydew.
-  # Defaults to Google's internal ADB vendor keys repository if present.
-  #
-  # To bundle custom ADB keys (e.g., in an open-source checkout or for custom
-  # devices), override this GN argument in args.gn or via `fx set`:
-  #   fx set ... --args='honeydew_adb_keys_dir="//path/to/custom/keys"'
-  honeydew_adb_keys_dir =
-      "//third_party/android/platform/vendor/google/security/adb"
-}
+import("//src/testing/end_to_end/honeydew/args.gni")
 
 _has_adb_keys =
     honeydew_adb_keys_dir != "" && path_exists(honeydew_adb_keys_dir)

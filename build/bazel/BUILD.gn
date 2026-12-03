@@ -231,6 +231,20 @@ generated_file("gn_build_variables_for_bazel") {
 
   # LINT.ThenChange(//src/fonts/build/font_args.gni:include_internal_fonts)
 
+  # LINT.IfChange(honeydew_adb_keys_dir)
+  declaration = "//src/testing/end_to_end/honeydew/args.gni"
+  import(declaration)
+  contents += [
+    {
+      name = "honeydew_adb_keys_dir"
+      value = honeydew_adb_keys_dir
+      type = "string"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//src/testing/end_to_end/honeydew/args.gni:honeydew_adb_keys_dir)
+
   # LINT.IfChange
   declaration = "//build/info/info.gni"
   import(declaration)

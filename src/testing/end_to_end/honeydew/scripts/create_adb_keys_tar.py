@@ -37,8 +37,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--depfile",
-        required=True,
-        help="Path to write Ninja depfile.",
+        required=False,
+        default=None,
+        help="Optional path to write Ninja depfile.",
     )
     args = parser.parse_args()
 
@@ -54,7 +55,9 @@ def main() -> int:
         )
         return 1
 
-    os.makedirs(os.path.dirname(args.output), exist_ok=True)
+    output_dir = os.path.dirname(args.output)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
     with tarfile.open(
         args.output, "w", dereference=True, format=tarfile.GNU_FORMAT
     ) as tar:
@@ -67,9 +70,12 @@ def main() -> int:
                 filter=_reset_tarinfo,
             )
 
-    os.makedirs(os.path.dirname(args.depfile), exist_ok=True)
-    with open(args.depfile, "w") as f:
-        f.write(f"{args.output}: {' '.join(key_files)}\n")
+    if args.depfile is not None:
+        depfile_dir = os.path.dirname(args.depfile)
+        if depfile_dir:
+            os.makedirs(depfile_dir, exist_ok=True)
+        with open(args.depfile, "w") as f:
+            f.write(f"{args.output}: {' '.join(key_files)}\n")
 
     return 0
 

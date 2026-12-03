@@ -1,0 +1,95 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for Honeydew ADB keys repository and tarball rules."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//src/testing/end_to_end/honeydew/build:adb_keys_tar.bzl", "adb_keys_tar")
+load(
+    ":adb_keys_tar_analysis_test.bzl",
+    "adb_keys_tar_empty_test",
+    "adb_keys_tar_populated_test",
+    "adb_keys_tar_repo_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":adb_keys_tar_empty_test",
+        ":adb_keys_tar_populated_test",
+        ":adb_keys_tar_repo_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+filegroup(
+    name = "populated_keys",
+    testonly = True,
+    srcs = [
+        "testdata/nested/sub.adb_key",
+        "testdata/top.adb_key",
+    ],
+)
+
+filegroup(
+    name = "empty_keys",
+    testonly = True,
+    srcs = [],
+)
+
+adb_keys_tar(
+    name = "populated_adb_keys_tar",
+    testonly = True,
+    out = "populated_adb_keys.tar",
+    keys = ":populated_keys",
+    strip_prefix = "testdata",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+adb_keys_tar(
+    name = "empty_adb_keys_tar",
+    testonly = True,
+    out = "empty_adb_keys.tar",
+    keys = ":empty_keys",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+adb_keys_tar(
+    name = "repo_adb_keys_tar",
+    testonly = True,
+    out = "repo_adb_keys.tar",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+adb_keys_tar_populated_test(
+    name = "adb_keys_tar_populated_test",
+    expected_out_basename = "populated_adb_keys.tar",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":populated_adb_keys_tar",
+)
+
+adb_keys_tar_empty_test(
+    name = "adb_keys_tar_empty_test",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":empty_adb_keys_tar",
+)
+
+adb_keys_tar_repo_test(
+    name = "adb_keys_tar_repo_test",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":repo_adb_keys_tar",
+)
+
+host_py_test(
+    name = "adb_keys_tar_test",
+    srcs = ["adb_keys_tar_test.py"],
+    test_data = [
+        ":populated_adb_keys_tar",
+        "//src/testing/end_to_end/honeydew/scripts:create_adb_keys_tar.py",
+    ],
+    deps = ["@rules_python//python/runfiles"],
+)

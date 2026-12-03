@@ -449,6 +449,15 @@ cobalt_repository(
     name = "cobalt",
 )
 
+honeydew_adb_keys_repository = use_repo_rule(
+    "//src/testing/end_to_end/honeydew/build:adb_keys_repository.bzl",
+    "honeydew_adb_keys_repository",
+)
+
+honeydew_adb_keys_repository(
+    name = "honeydew_adb_keys",
+)
+
 local_repository = use_repo_rule(
     "@bazel_tools//tools/build_defs/repo:local.bzl",
     "local_repository",
