@@ -1,0 +1,23 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+# TODO(https://fxbug.dev/592360908): Verify whether boot_info should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "boot_info",
+    srcs = ["boot_info.cc"],
+    hdrs = ["boot_info.h"],
+    implementation_deps = ["//third_party/rapidjson"],
+    # boot_info.h unguardedly includes <lib/zx/time.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = ["//zircon/system/ulib/zx"],
+    alwayslink = True,
+)
