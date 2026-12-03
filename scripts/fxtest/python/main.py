@@ -736,6 +736,16 @@ class AsyncMain:
                 "Specify --timestamp-artifacts to output in timestamped subdirectories. This will soon become the default."
             )
 
+        # Check whether the artifact output directory is already non-empty
+        # before opening the log file so placing --logpath inside --outdir does
+        # not falsely trigger the non-empty check, while still logging the
+        # error below when pre-existing files are present.
+        outdir_already_non_empty = (
+            flags.artifact_output_directory is not None
+            and os.path.exists(flags.artifact_output_directory)
+            and len(os.listdir(flags.artifact_output_directory)) > 0
+        )
+
         # Configure file logging based on flags.
         if flags.log and exec_env.log_file:
             output_file: typing.TextIO
@@ -766,11 +776,7 @@ class AsyncMain:
             )
 
         # Validate output directory
-        if (
-            flags.artifact_output_directory
-            and os.path.exists(flags.artifact_output_directory)
-            and len(os.listdir(flags.artifact_output_directory)) > 0
-        ):
+        if outdir_already_non_empty:
             recorder.emit_end(
                 "Your output directory already exists and is not empty.\nUse --timestamp-artifacts to create new subdirectories for each run, and use `fx test --prev artifact-path` to get the path from the previous run.",
             )

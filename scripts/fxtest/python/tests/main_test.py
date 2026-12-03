@@ -4753,6 +4753,29 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
                     "Expected to find an error about output directory existing",
                 )
 
+        with self.subTest(
+            "placing --logpath inside an empty or new --outdir succeeds"
+        ):
+            for create_dir in (False, True):
+                with tempfile.TemporaryDirectory() as td:
+                    artifact_root = os.path.join(td, "artifacts")
+                    if create_dir:
+                        os.mkdir(artifact_root)
+                    logpath = os.path.join(artifact_root, "log.json.gz")
+                    flags = args.parse_args(
+                        [
+                            "--simple",
+                            "--logpath",
+                            logpath,
+                            "--outdir",
+                            artifact_root,
+                            "--no-timestamp-artifacts",
+                        ]
+                    )
+                    ret = await main.async_main_wrapper(flags)
+                    self.assertEqual(ret, 0)
+                    self.assertTrue(os.path.isfile(logpath))
+
     async def test_previous_stats_analytics(self) -> None:
         """Test that --previous stats-analytics outputs valid compact JSON."""
         self._mock_run_command(0)
