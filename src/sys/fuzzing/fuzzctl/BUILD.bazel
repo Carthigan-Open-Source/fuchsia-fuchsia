@@ -81,7 +81,6 @@ rustc_library(
 
 rustc_binary(
     name = "bin",
-    testonly = True,
     srcs = [
         "src/args.rs",
         "src/fuzzctl.rs",
@@ -89,9 +88,6 @@ rustc_binary(
     ],
     crate_name = "fuzz_ctl",
     edition = "2024",
-    # Matches GN's testonly = true lint defaults.
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     tags = ["manual"],
     deps = [
         ":lib",

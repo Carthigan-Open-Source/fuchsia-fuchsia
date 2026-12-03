@@ -26,11 +26,9 @@ group("tests") {
 }
 
 fuchsia_package("fuzz-manager") {
-  testonly = true
   deps = [ "manager" ]
 }
 
 fuchsia_package("fuzz-registry") {
-  testonly = true
   deps = [ "registry" ]
 }

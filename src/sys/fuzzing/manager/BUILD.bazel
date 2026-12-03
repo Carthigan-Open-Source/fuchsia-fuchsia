@@ -58,7 +58,6 @@ fx_packaged_binary(
 
 fx_component_manifest(
     name = "manifest",
-    testonly = True,
     component_name = "fuzz-manager",
     includes = ["//sdk/lib/syslog:client.shard"],
     manifest = "meta/fuzz-manager.cml",
@@ -66,7 +65,6 @@ fx_component_manifest(
 
 fx_component(
     name = "manager",
-    testonly = True,
     compiled_manifest = ":manifest",
     visibility = [
         "//src/sys/fuzzing:__pkg__",

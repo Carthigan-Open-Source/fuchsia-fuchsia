@@ -62,13 +62,11 @@ rustc_binary("bin") {
 }
 
 fuchsia_component_manifest("manifest") {
-  testonly = true
   component_name = "fuzz-manager"
   manifest = "meta/fuzz-manager.cml"
 }
 
 fuchsia_component("manager") {
-  testonly = true
   cm_label = ":manifest"
   visibility = [
     ":*",

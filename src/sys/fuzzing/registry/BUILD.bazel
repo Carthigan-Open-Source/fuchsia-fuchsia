@@ -51,7 +51,6 @@ fx_packaged_binary(
 
 fx_component_manifest(
     name = "manifest",
-    testonly = True,
     component_name = "fuzz-registry",
     includes = ["//sdk/lib/syslog:client.shard"],
     manifest = "meta/fuzz-registry.cml",
@@ -59,7 +58,6 @@ fx_component_manifest(
 
 fx_component(
     name = "registry",
-    testonly = True,
     compiled_manifest = ":manifest",
     visibility = [
         "//src/sys/fuzzing:__pkg__",

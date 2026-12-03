@@ -5,11 +5,9 @@
 import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 
 export_fuchsia_package_to_bazel("fuzz-manager") {
-  testonly = true
   package = "//src/sys/fuzzing:fuzz-manager"
 }
 
 export_fuchsia_package_to_bazel("fuzz-registry") {
-  testonly = true
   package = "//src/sys/fuzzing:fuzz-registry"
 }

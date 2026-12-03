@@ -358,7 +358,7 @@ impl<O: OutputSink> LibFuzzerWorkflow<O> {
     fn take_corpora(&mut self) -> Result<Vec<InputPair>> {
         let first = self.dirs.first().cloned();
         let mut input_pairs = Vec::new();
-        let dirs: Vec<_> = self.dirs.drain(..).collect();
+        let dirs = std::mem::take(&mut self.dirs);
         for relpath in dirs {
             let dir = self.fuzzer_dir.abspath(relpath).unwrap();
             for entry in WalkDir::new(dir).follow_links(true).into_iter().filter_map(|e| e.ok()) {

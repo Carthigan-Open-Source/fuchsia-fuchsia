@@ -5,7 +5,6 @@
 import("//build/components.gni")
 
 fuchsia_package("fuzzctl") {
-  testonly = true
   deps = [
     ":bin",
     ":lib_fdomain",
@@ -104,7 +103,6 @@ rustc_library("lib_fdomain") {
 }
 
 rustc_binary("bin") {
-  testonly = true
   sources = [
     "src/args.rs",
     "src/fuzzctl.rs",
