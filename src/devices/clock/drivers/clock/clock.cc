@@ -15,6 +15,7 @@
 #include <zircon/types.h>
 
 #include <algorithm>
+#include <format>
 #include <memory>
 
 #include <bind/fuchsia/cpp/bind.h>
@@ -96,45 +97,150 @@ fuchsia_hardware_clockimpl::ClockIdsMetadata ConvertMetadata(
 
 }  // namespace
 
-void ClockDevice::Enable(EnableCompleter::Sync& completer) {
+// Serves one connection. Owns that connection's vote; everything else is forwarded to the
+// `ClockDevice`.
+class ClockDevice::Connection final : public fidl::WireServer<fuchsia_hardware_clock::Clock> {
+ public:
+  Connection(ClockDevice& device, std::string node_key,
+             fdf_resource_vote::CloseBehavior close_behavior)
+      : device_(device), vote_(std::move(node_key), close_behavior) {}
+
+  const fdf_resource_vote::Vote& vote() const { return vote_; }
+
+  void Enable(EnableCompleter::Sync& completer) override { device_.Enable(vote_, completer); }
+  void Disable(DisableCompleter::Sync& completer) override { device_.Disable(vote_, completer); }
+  void IsEnabled(IsEnabledCompleter::Sync& completer) override { device_.IsEnabled(completer); }
+  void SetRate(SetRateRequestView request, SetRateCompleter::Sync& completer) override {
+    device_.SetRate(request, completer);
+  }
+  void QuerySupportedRate(QuerySupportedRateRequestView request,
+                          QuerySupportedRateCompleter::Sync& completer) override {
+    device_.QuerySupportedRate(request, completer);
+  }
+  void GetRate(GetRateCompleter::Sync& completer) override { device_.GetRate(completer); }
+  void SetInput(SetInputRequestView request, SetInputCompleter::Sync& completer) override {
+    device_.SetInput(request, completer);
+  }
+  void GetNumInputs(GetNumInputsCompleter::Sync& completer) override {
+    device_.GetNumInputs(completer);
+  }
+  void GetInput(GetInputCompleter::Sync& completer) override { device_.GetInput(completer); }
+  void GetProperties(GetPropertiesCompleter::Sync& completer) override {
+    device_.GetProperties(completer);
+  }
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_clock::Clock> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {
+    device_.handle_unknown_method(metadata, completer);
+  }
+
+ private:
+  ClockDevice& device_;
+  fdf_resource_vote::Vote vote_;
+};
+
+ClockDevice::ClockDevice(const std::shared_ptr<ByteBuffer>& inspect_rate_buffer,
+                         const std::shared_ptr<BitBuffer>& inspect_enable_buffer,
+                         ClockDriver* parent, fdf_resource_vote::BoolVoteSet& votes, uint32_t id,
+                         std::string_view name)
+    : inspect_rate_buffer_(inspect_rate_buffer),
+      inspect_enable_buffer_(inspect_enable_buffer),
+      parent_(parent),
+      votes_(votes),
+      id_(id),
+      name_(name) {}
+
+ClockDevice::~ClockDevice() = default;
+
+void ClockDevice::Bind(async_dispatcher_t* dispatcher,
+                       fidl::ServerEnd<fuchsia_hardware_clock::Clock> server_end,
+                       std::string node_key, fdf_resource_vote::CloseBehavior close_behavior) {
+  auto connection = std::make_unique<Connection>(*this, std::move(node_key), close_behavior);
+  Connection* connection_ptr = connection.get();
+  connections_.emplace(connection_ptr, std::move(connection));
+  bindings_.AddBinding(
+      dispatcher, std::move(server_end), connection_ptr,
+      [this](Connection* closed, fidl::UnbindInfo) { OnConnectionClosed(closed); });
+}
+
+void ClockDevice::OnConnectionClosed(Connection* connection) {
+  // Orphan-on-close votes never change the aggregate. Release-on-close (debug) votes may.
+  fdf_resource_vote::Plan<bool> plan = votes_.PrepareClose(connection->vote());
+  zx_status_t status = ZX_OK;
+  if (plan.changed()) {
+    status = SetHardwareEnabled(plan.new_aggregate().value_or(false));
+  }
+  if (status == ZX_OK) {
+    votes_.Commit(std::move(plan));
+  } else {
+    // The vote is kept as an orphan and its release is retried on the next reclaim.
+    fdf::error("Failed to release the vote from {} on clock {} on connection close: {}",
+               connection->vote().node_key(), id_, zx_status_get_string(status));
+    votes_.Abandon(std::move(plan));
+  }
+  connections_.erase(connection);
+}
+
+zx_status_t ClockDevice::SetHardwareEnabled(bool enabled) {
   fdf::Arena arena{'CLOC'};
-  fdf::WireUnownedResult result = clock_impl_.sync().buffer(arena)->Enable(id_);
-  if (!result.ok()) {
-    fdf::error("Failed to send Enable request to clock {}: {}", id_, result.status_string());
-    completer.ReplyError(result.status());
-    return;
-  }
-  if (result->is_error()) {
-    fdf::error("Failed to enable clock {}: {}", id_, zx_status_get_string(result->error_value()));
-    completer.ReplyError(result->error_value());
-    return;
+  if (enabled) {
+    fdf::WireUnownedResult result = clock_impl_.sync().buffer(arena)->Enable(id_);
+    if (!result.ok()) {
+      fdf::error("Failed to send Enable request to clock {}: {}", id_, result.status_string());
+      return result.status();
+    }
+    if (result->is_error()) {
+      fdf::error("Failed to enable clock {}: {}", id_, zx_status_get_string(result->error_value()));
+      return result->error_value();
+    }
+  } else {
+    fdf::WireUnownedResult result = clock_impl_.sync().buffer(arena)->Disable(id_);
+    if (!result.ok()) {
+      fdf::error("Failed to send Disable request to clock {}: {}", id_, result.status_string());
+      return result.status();
+    }
+    if (result->is_error()) {
+      fdf::error("Failed to disable clock {}: {}", id_,
+                 zx_status_get_string(result->error_value()));
+      return result->error_value();
+    }
   }
 
-  inspect_enable_buffer_->AddEntry(true, GetCurrentMsec());
+  inspect_enable_buffer_->AddEntry(enabled, GetCurrentMsec());
+  return ZX_OK;
+}
 
+void ClockDevice::Enable(const fdf_resource_vote::Vote& vote,
+                         ClockServer::EnableCompleter::Sync& completer) {
+  fdf_resource_vote::Plan<bool> plan = votes_.PrepareEnable(vote);
+  if (plan.changed()) {
+    zx_status_t status = SetHardwareEnabled(true);
+    if (status != ZX_OK) {
+      votes_.Abandon(std::move(plan));
+      completer.ReplyError(status);
+      return;
+    }
+  }
+  votes_.Commit(std::move(plan));
   completer.ReplySuccess();
 }
 
-void ClockDevice::Disable(DisableCompleter::Sync& completer) {
-  fdf::Arena arena{'CLOC'};
-  fdf::WireUnownedResult result = clock_impl_.sync().buffer(arena)->Disable(id_);
-  if (!result.ok()) {
-    fdf::error("Failed to send Disable request to clock {}: {}", id_, result.status_string());
-    completer.ReplyError(result.status());
-    return;
+void ClockDevice::Disable(const fdf_resource_vote::Vote& vote,
+                          ClockServer::DisableCompleter::Sync& completer) {
+  // Disabling without a vote is a no-op.
+  fdf_resource_vote::Plan<bool> plan = votes_.PrepareDisable(vote);
+  if (plan.changed()) {
+    zx_status_t status = SetHardwareEnabled(false);
+    if (status != ZX_OK) {
+      votes_.Abandon(std::move(plan));
+      completer.ReplyError(status);
+      return;
+    }
   }
-  if (result->is_error()) {
-    fdf::error("Failed to disable clock {}: {}", id_, zx_status_get_string(result->error_value()));
-    completer.ReplyError(result->error_value());
-    return;
-  }
-
-  inspect_enable_buffer_->AddEntry(false, GetCurrentMsec());
-
+  votes_.Commit(std::move(plan));
   completer.ReplySuccess();
 }
 
-void ClockDevice::IsEnabled(IsEnabledCompleter::Sync& completer) {
+void ClockDevice::IsEnabled(ClockServer::IsEnabledCompleter::Sync& completer) {
   fdf::Arena arena{'CLOC'};
   fdf::WireUnownedResult result = clock_impl_.sync().buffer(arena)->IsEnabled(id_);
   if (!result.ok()) {
@@ -152,7 +258,8 @@ void ClockDevice::IsEnabled(IsEnabledCompleter::Sync& completer) {
   completer.ReplySuccess(result.value()->enabled);
 }
 
-void ClockDevice::SetRate(SetRateRequestView request, SetRateCompleter::Sync& completer) {
+void ClockDevice::SetRate(ClockServer::SetRateRequestView request,
+                          ClockServer::SetRateCompleter::Sync& completer) {
   fdf::Arena arena{'CLOC'};
   clock_impl_.buffer(arena)
       ->SetRate(id_, request->hz)
@@ -176,8 +283,8 @@ void ClockDevice::SetRate(SetRateRequestView request, SetRateCompleter::Sync& co
       });
 }
 
-void ClockDevice::QuerySupportedRate(QuerySupportedRateRequestView request,
-                                     QuerySupportedRateCompleter::Sync& completer) {
+void ClockDevice::QuerySupportedRate(ClockServer::QuerySupportedRateRequestView request,
+                                     ClockServer::QuerySupportedRateCompleter::Sync& completer) {
   fdf::Arena arena{'CLOC'};
   fdf::WireUnownedResult result =
       clock_impl_.sync().buffer(arena)->QuerySupportedRate(id_, request->hz_in);
@@ -201,7 +308,7 @@ void ClockDevice::QuerySupportedRate(QuerySupportedRateRequestView request,
   completer.ReplySuccess(result.value()->hz);
 }
 
-void ClockDevice::GetRate(GetRateCompleter::Sync& completer) {
+void ClockDevice::GetRate(ClockServer::GetRateCompleter::Sync& completer) {
   fdf::Arena arena{'CLOC'};
   fdf::WireUnownedResult result = clock_impl_.sync().buffer(arena)->GetRate(id_);
   if (!result.ok()) {
@@ -219,7 +326,8 @@ void ClockDevice::GetRate(GetRateCompleter::Sync& completer) {
   completer.ReplySuccess(result.value()->hz);
 }
 
-void ClockDevice::SetInput(SetInputRequestView request, SetInputCompleter::Sync& completer) {
+void ClockDevice::SetInput(ClockServer::SetInputRequestView request,
+                           ClockServer::SetInputCompleter::Sync& completer) {
   fdf::Arena arena{'CLOC'};
   fdf::WireUnownedResult result = clock_impl_.sync().buffer(arena)->SetInput(id_, request->idx);
   if (!result.ok()) {
@@ -237,7 +345,7 @@ void ClockDevice::SetInput(SetInputRequestView request, SetInputCompleter::Sync&
   completer.ReplySuccess();
 }
 
-void ClockDevice::GetNumInputs(GetNumInputsCompleter::Sync& completer) {
+void ClockDevice::GetNumInputs(ClockServer::GetNumInputsCompleter::Sync& completer) {
   fdf::Arena arena{'CLOC'};
   fdf::WireUnownedResult result = clock_impl_.sync().buffer(arena)->GetNumInputs(id_);
   if (!result.ok()) {
@@ -255,7 +363,7 @@ void ClockDevice::GetNumInputs(GetNumInputsCompleter::Sync& completer) {
   completer.ReplySuccess(result.value()->n);
 }
 
-void ClockDevice::GetInput(GetInputCompleter::Sync& completer) {
+void ClockDevice::GetInput(ClockServer::GetInputCompleter::Sync& completer) {
   fdf::Arena arena{'CLOC'};
   fdf::WireUnownedResult result = clock_impl_.sync().buffer(arena)->GetInput(id_);
   if (!result.ok()) {
@@ -273,7 +381,7 @@ void ClockDevice::GetInput(GetInputCompleter::Sync& completer) {
   completer.ReplySuccess(result.value()->index);
 }
 
-void ClockDevice::GetProperties(GetPropertiesCompleter::Sync& completer) {
+void ClockDevice::GetProperties(ClockServer::GetPropertiesCompleter::Sync& completer) {
   completer.Reply(id_, fidl::StringView::FromExternal(name_));
 }
 
@@ -319,9 +427,15 @@ zx_status_t ClockDevice::Init(const std::shared_ptr<fdf::Namespace>& incoming,
     node_properties.push_back(fdf::MakeProperty2(bind_fuchsia::ID, id_));
   }
 
+  async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
+
+  // Votes from consumer connections are attributed to this device's node and are orphaned (held)
+  // when the connection closes, until the node's driver reclaims them.
   fuchsia_hardware_clock::Service::InstanceHandler instance_handler{
-      {.clock = bindings_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                        fidl::kIgnoreBindingClosure)}};
+      {.clock = [this, dispatcher](fidl::ServerEnd<fuchsia_hardware_clock::Clock> server_end) {
+        Bind(dispatcher, std::move(server_end), child_name_,
+             fdf_resource_vote::CloseBehavior::kOrphanOnClose);
+      }}};
   zx::result result = outgoing->AddService<fuchsia_hardware_clock::Service>(
       std::move(instance_handler), child_name_);
   if (result.is_error()) {
@@ -329,9 +443,12 @@ zx_status_t ClockDevice::Init(const std::shared_ptr<fdf::Namespace>& incoming,
     return result.status_value();
   }
 
+  // Debug connections have no node that could rebind, so their votes are released on close.
   fuchsia_hardware_clock::DebugService::InstanceHandler debug_instance_handler{
-      {.device = bindings_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                         fidl::kIgnoreBindingClosure)}};
+      {.device = [this, dispatcher](fidl::ServerEnd<fuchsia_hardware_clock::Clock> server_end) {
+        Bind(dispatcher, std::move(server_end), kDebugNodeKey,
+             fdf_resource_vote::CloseBehavior::kReleaseOnClose);
+      }}};
   result = outgoing->AddService<fuchsia_hardware_clock::DebugService>(
       std::move(debug_instance_handler), child_name_);
   if (result.is_error()) {
@@ -397,13 +514,16 @@ void ClockDevice::WaitForDriverCompleted(
 zx::result<> ClockDriver::Start(fdf::DriverContext context) {
   component_inspector_.emplace(context.CreateInspector(this));
   auto incoming = std::shared_ptr<fdf::Namespace>(context.take_incoming());
-  zx::result clock_impl = incoming->Connect<fuchsia_hardware_clockimpl::Service::Device>();
-  if (clock_impl.is_error()) {
-    fdf::error("Failed to connect to the clock-impl FIDL protocol: {}", clock_impl);
-    return clock_impl.take_error();
+  zx::result clock_impl_client = incoming->Connect<fuchsia_hardware_clockimpl::Service::Device>();
+  if (clock_impl_client.is_error()) {
+    fdf::error("Failed to connect to the clock-impl FIDL protocol: {}", clock_impl_client);
+    return clock_impl_client.take_error();
   }
+  fdf::WireSyncClient<fuchsia_hardware_clockimpl::ClockImpl> clock_impl{
+      std::move(clock_impl_client.value())};
 
   std::unordered_set<uint32_t> reported_initial_conditions;
+  std::map<uint32_t, uint32_t> boot_claims;
 
   std::optional<fuchsia_hardware_clockimpl::InitMetadata> metadata;
   {
@@ -416,8 +536,8 @@ zx::result<> ClockDriver::Start(fdf::DriverContext context) {
     metadata = std::move(result.value());
   }
   if (metadata.has_value()) {
-    zx_status_t status = ConfigureClocks(metadata.value(), std::move(clock_impl.value()),
-                                         reported_initial_conditions);
+    zx_status_t status =
+        ConfigureClocks(metadata.value(), clock_impl, reported_initial_conditions, boot_claims);
     if (status != ZX_OK) {
       fdf::error("Failed to configure clocks: {}", zx_status_get_string(status));
       return zx::error(status);
@@ -437,11 +557,17 @@ zx::result<> ClockDriver::Start(fdf::DriverContext context) {
     fdf::info("No init metadata provided");
   }
 
+  clock_votes_node_ = component_inspector_->root().CreateChild("clock_votes");
+
   zx_status_t status = CreateClockDevices(reported_initial_conditions, incoming);
   if (status != ZX_OK) {
     fdf::error("Failed to create clock devices: {}", zx_status_get_string(status));
     return zx::error(status);
   }
+
+  // No consumer connection can be served before `Start()` returns, so the holds are in place
+  // before the first vote.
+  CreateBootHolds(clock_impl, boot_claims);
 
   component_inspector_->root().RecordLazyNode(
       "power_observability_state_recorders",
@@ -729,8 +855,9 @@ zx_status_t ClockDriver::CreateClockDevices(
 
     // ClockDevice must be dynamically allocated because it has a ServerBindingGroup and compat
     // server property which cannot be moved.
-    auto clock_device = std::make_unique<ClockDevice>(
-        GetOrCreateRateBuffer(clock_id), GetOrCreateEnableBuffer(clock_id), this, clock_id, name);
+    auto clock_device = std::make_unique<ClockDevice>(GetOrCreateRateBuffer(clock_id),
+                                                      GetOrCreateEnableBuffer(clock_id), this,
+                                                      GetOrCreateVotes(clock_id), clock_id, name);
     zx_status_t status =
         clock_device->Init(incoming, outgoing(), std::move(child_name), node.node_id(),
                            this->node(), !reported_initial_conditions.contains(clock_id));
@@ -766,12 +893,81 @@ const std::shared_ptr<BitBuffer>& ClockDriver::GetOrCreateEnableBuffer(uint32_t 
   return inspect_enable_buffers_[clock_id];
 }
 
+fdf_resource_vote::BoolVoteSet& ClockDriver::GetOrCreateVotes(uint32_t clock_id) {
+  if (auto it = clock_votes_.find(clock_id); it != clock_votes_.end()) {
+    return *it->second;
+  }
+
+  std::string name_or_id;
+  if (auto it = id_to_name_.find(clock_id); it != id_to_name_.end()) {
+    name_or_id = it->second;
+  } else {
+    name_or_id = std::to_string(clock_id);
+  }
+
+  auto votes = std::make_unique<fdf_resource_vote::BoolVoteSet>(
+      std::format("clock {} (0x{:x})", name_or_id, clock_id));
+  votes->AttachInspect(
+      clock_votes_node_.CreateChild(std::format("{}:0x{:x}", name_or_id, clock_id)));
+  return *clock_votes_.emplace(clock_id, std::move(votes)).first->second;
+}
+
+fdf_resource_vote::BoolVoteSet* ClockDriver::GetVotesForTesting(uint32_t clock_id) {
+  auto it = clock_votes_.find(clock_id);
+  return it == clock_votes_.end() ? nullptr : it->second.get();
+}
+
+void ClockDriver::CreateBootHolds(
+    fdf::WireSyncClient<fuchsia_hardware_clockimpl::ClockImpl>& clock_impl,
+    const std::map<uint32_t, uint32_t>& boot_claims) {
+  for (const auto& [clock_id, claims] : boot_claims) {
+    if (claims > 0) {
+      GetOrCreateVotes(clock_id);
+    }
+  }
+
+  fdf::Arena arena{'CLOC'};
+  for (auto& [clock_id, votes] : clock_votes_) {
+    uint32_t claims = 0;
+    if (auto it = boot_claims.find(clock_id); it != boot_claims.end()) {
+      claims = it->second;
+    }
+
+    if (claims == 0) {
+      // The init steps did not leave this clock enabled (they never touched it, or their enables
+      // and disables cancelled out). If the clock impl reports it enabled anyway, claim it with
+      // one `Enable` (which does not change the hardware state) so that releasing the hold later
+      // is balanced. An `IsEnabled` error is treated as "off".
+      //
+      // Impls whose `IsEnabled` reflects internal votes (e.g. msm-clk, where a parent clock is
+      // voted on by its enabled children) can report such a clock as enabled; it is then claimed
+      // and held like any other clock found enabled, and the boot hold release undoes the claim.
+      fdf::WireUnownedResult is_enabled = clock_impl.buffer(arena)->IsEnabled(clock_id);
+      if (!is_enabled.ok() || is_enabled->is_error() || !is_enabled.value()->enabled) {
+        continue;
+      }
+      fdf::WireUnownedResult enable = clock_impl.buffer(arena)->Enable(clock_id);
+      if (!enable.ok() || enable->is_error()) {
+        fdf::warn(
+            "Failed to claim enabled clock {} for the boot hold: {}", clock_id,
+            enable.ok() ? zx_status_get_string(enable->error_value()) : enable.status_string());
+        continue;
+      }
+      claims = 1;
+    }
+
+    // The clock impl already holds an enable on behalf of the boot hold (made by the init steps
+    // or claimed above), so there is no hardware change to apply.
+    votes->Commit(votes->PrepareAddHold(kBootHoldName, true));
+    boot_hold_claims_[clock_id] = claims;
+  }
+}
+
 zx_status_t ClockDriver::ConfigureClocks(
     const fuchsia_hardware_clockimpl::InitMetadata& metadata,
-    fdf::ClientEnd<fuchsia_hardware_clockimpl::ClockImpl> clock_impl_client,
-    std::unordered_set<uint32_t>& reported_initial_conditions) {
-  fdf::WireSyncClient<fuchsia_hardware_clockimpl::ClockImpl> clock_impl{
-      std::move(clock_impl_client)};
+    fdf::WireSyncClient<fuchsia_hardware_clockimpl::ClockImpl>& clock_impl,
+    std::unordered_set<uint32_t>& reported_initial_conditions,
+    std::map<uint32_t, uint32_t>& boot_claims) {
   fdf::Arena arena{'CLOC'};
 
   // Stop processing the list if any call returns an error so that clocks are not accidentally
@@ -820,6 +1016,7 @@ zx_status_t ClockDriver::ConfigureClocks(
         }
 
         GetOrCreateEnableBuffer(clock_id.value())->AddEntry(true, GetCurrentMsec());
+        boot_claims[clock_id.value()]++;
         break;
       }
       case fuchsia_hardware_clockimpl::InitCall::Tag::kDisable: {
@@ -836,6 +1033,9 @@ zx_status_t ClockDriver::ConfigureClocks(
         }
 
         GetOrCreateEnableBuffer(clock_id.value())->AddEntry(false, GetCurrentMsec());
+        if (uint32_t& claims = boot_claims[clock_id.value()]; claims > 0) {
+          claims--;
+        }
         break;
       }
       case fuchsia_hardware_clockimpl::InitCall::Tag::kRateHz: {

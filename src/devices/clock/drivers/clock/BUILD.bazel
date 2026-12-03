@@ -60,6 +60,7 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_cpp",
         "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/resource-vote/cpp",
         "//sdk/lib/power/state_recorder/cpp",
         "//src/devices/lib/driver:driver_runtime",
     ],

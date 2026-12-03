@@ -23,6 +23,18 @@
 
 namespace {
 
+// Whether a FIDL call succeeded at both the transport and the application level.
+template <typename FidlMethod>
+::testing::AssertionResult CallOk(const fidl::WireResult<FidlMethod>& result) {
+  if (!result.ok()) {
+    return ::testing::AssertionFailure() << result.FormatDescription();
+  }
+  if (result->is_error()) {
+    return ::testing::AssertionFailure() << zx_status_get_string(result->error_value());
+  }
+  return ::testing::AssertionSuccess();
+}
+
 class GenericMetadataServer final : public fidl::WireServer<fuchsia_driver_metadata::Metadata> {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& outgoing, async_dispatcher_t* dispatcher,
@@ -55,6 +67,11 @@ class FakeClockImpl : public fdf::WireServer<fuchsia_hardware_clockimpl::ClockIm
     std::optional<bool> enabled;
     std::optional<uint64_t> rate_hz;
     std::optional<uint32_t> input_idx;
+    // The number of successful `Enable` / `Disable` calls.
+    uint32_t enable_calls = 0;
+    uint32_t disable_calls = 0;
+    // The reply to `IsEnabled`, or `ZX_ERR_NOT_SUPPORTED` if unset.
+    std::optional<bool> is_enabled_reply;
   };
 
   fuchsia_hardware_clockimpl::Service::InstanceHandler GetInstanceHandler() {
@@ -64,6 +81,10 @@ class FakeClockImpl : public fdf::WireServer<fuchsia_hardware_clockimpl::ClockIm
   }
 
   cpp20::span<const FakeClock> clocks() const { return {clocks_.data(), clocks_.size()}; }
+
+  void set_is_enabled_reply(uint32_t id, bool enabled) {
+    clocks_.at(id).is_enabled_reply.emplace(enabled);
+  }
 
  private:
   void handle_unknown_method(
@@ -77,6 +98,7 @@ class FakeClockImpl : public fdf::WireServer<fuchsia_hardware_clockimpl::ClockIm
       return;
     }
     clocks_[request->id].enabled.emplace(true);
+    clocks_[request->id].enable_calls++;
     completer.buffer(arena).ReplySuccess();
   }
 
@@ -87,12 +109,17 @@ class FakeClockImpl : public fdf::WireServer<fuchsia_hardware_clockimpl::ClockIm
       return;
     }
     clocks_[request->id].enabled.emplace(false);
+    clocks_[request->id].disable_calls++;
     completer.buffer(arena).ReplySuccess();
   }
 
   void IsEnabled(fuchsia_hardware_clockimpl::wire::ClockImplIsEnabledRequest* request,
                  fdf::Arena& arena, IsEnabledCompleter::Sync& completer) override {
-    completer.buffer(arena).ReplyError(ZX_ERR_NOT_SUPPORTED);
+    if (request->id >= clocks_.size() || !clocks_[request->id].is_enabled_reply.has_value()) {
+      completer.buffer(arena).ReplyError(ZX_ERR_NOT_SUPPORTED);
+      return;
+    }
+    completer.buffer(arena).ReplySuccess(clocks_[request->id].is_enabled_reply.value());
   }
 
   void SetRate(fuchsia_hardware_clockimpl::wire::ClockImplSetRateRequest* request,
@@ -235,6 +262,8 @@ class Environment : public fdf_testing::Environment {
   std::optional<fuchsia_driver_metadata::Dictionary> generic_metadata_;
 };
 
+using ClockNode = fuchsia_hardware_clockimpl::ClockNodeDescriptor;
+
 class ClockTestConfig {
  public:
   using DriverType = ClockDriver;
@@ -272,9 +301,81 @@ class ClockTest : public ::testing::Test {
     return clocks;
   }
 
+  FakeClockImpl::FakeClock GetClock(uint32_t id) { return GetClocks().at(id); }
+
+  fidl::WireSyncClient<fuchsia_hardware_clock::Clock> ConnectClock(std::string_view instance) {
+    zx::result client_end = driver_test_.Connect<fuchsia_hardware_clock::Service::Clock>(instance);
+    EXPECT_OK(client_end);
+    return fidl::WireSyncClient(std::move(client_end.value()));
+  }
+
+  fidl::WireSyncClient<fuchsia_hardware_clock::Clock> ConnectDebug(std::string_view instance) {
+    zx::result client_end =
+        driver_test_.Connect<fuchsia_hardware_clock::DebugService::Device>(instance);
+    EXPECT_OK(client_end);
+    return fidl::WireSyncClient(std::move(client_end.value()));
+  }
+
+  // Runs `task` on the driver dispatcher with the votes for `clock_id`, which must exist.
+  template <typename T>
+  T WithVotes(uint32_t clock_id, fit::callback<T(fdf_resource_vote::BoolVoteSet&)> task) {
+    return driver_test_.RunInDriverContext<T>(
+        [clock_id, task = std::move(task)](ClockDriver& driver) mutable {
+          fdf_resource_vote::BoolVoteSet* votes = driver.GetVotesForTesting(clock_id);
+          ZX_ASSERT(votes != nullptr);
+          return task(*votes);
+        });
+  }
+
+  std::vector<fdf_resource_vote::Entry<bool>> GetVoteEntries(uint32_t clock_id) {
+    return WithVotes<std::vector<fdf_resource_vote::Entry<bool>>>(
+        clock_id, [](fdf_resource_vote::BoolVoteSet& votes) { return votes.entries(); });
+  }
+
+  // Waits until `condition` holds for the votes for `clock_id`, e.g. after a connection closed.
+  void WaitForVotes(uint32_t clock_id,
+                    fit::function<bool(const fdf_resource_vote::BoolVoteSet&)> condition) {
+    while (!WithVotes<bool>(clock_id, [&condition](fdf_resource_vote::BoolVoteSet& votes) {
+      return condition(votes);
+    })) {
+      zx::nanosleep(zx::deadline_after(zx::msec(1)));
+    }
+  }
+
+  // Captures the log messages emitted by the votes for `clock_id` into `logs()`.
+  void CaptureVoteLogs(uint32_t clock_id) {
+    driver_test_.RunInDriverContext([this, clock_id](ClockDriver& driver) {
+      fdf_resource_vote::BoolVoteSet* votes = driver.GetVotesForTesting(clock_id);
+      ZX_ASSERT(votes != nullptr);
+      votes->SetLogSinkForTesting([this](fdf_resource_vote::LogSeverity,
+                                         const std::string& message) { logs_.push_back(message); });
+    });
+  }
+
+  // The messages captured by `CaptureVoteLogs()`.
+  std::vector<std::string> logs() {
+    return driver_test_.RunInDriverContext<std::vector<std::string>>(
+        [this](ClockDriver&) { return logs_; });
+  }
+
+  void ConfigureClockImpl(fit::callback<void(FakeClockImpl&)> task) {
+    driver_test_.RunInEnvironmentTypeContext(
+        [task = std::move(task)](Environment& environment) mutable {
+          task(environment.clock_impl());
+        });
+  }
+
+  static fuchsia_hardware_clockimpl::ClockIdsMetadata ClockIds(
+      std::vector<fuchsia_hardware_clockimpl::ClockNodeDescriptor> clock_nodes) {
+    return fuchsia_hardware_clockimpl::ClockIdsMetadata{{.clock_nodes = std::move(clock_nodes)}};
+  }
+
   fdf_testing::BackgroundDriverTest<ClockTestConfig>& driver_test() { return driver_test_; }
 
  private:
+  // Only accessed on the driver dispatcher. Declared before `driver_test_` so it outlives the
+  // background driver dispatcher torn down by `~BackgroundDriverTest()`.
+  std::vector<std::string> logs_;
   fdf_testing::BackgroundDriverTest<ClockTestConfig> driver_test_;
 };
 
@@ -448,6 +549,215 @@ TEST_F(ClockTest, GenericMetadataTest) {
 
   zx::result clk2 = driver_test().Connect<fuchsia_hardware_clock::Service::Clock>("clock-2");
   EXPECT_TRUE(clk2.is_ok());
+}
+
+TEST_F(ClockTest, DoubleEnableOnOneConnection) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 1}}}));
+
+  fidl::WireSyncClient clock = ConnectClock("clock-1");
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 1u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+
+  // Phase 1 votes are counted: the first disable leaves the clock on.
+  ASSERT_TRUE(CallOk(clock->Disable()));
+  EXPECT_EQ(GetClock(1).disable_calls, 0u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+
+  ASSERT_TRUE(CallOk(clock->Disable()));
+  EXPECT_EQ(GetClock(1).disable_calls, 1u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+
+  // An unbalanced disable is a no-op and is not forwarded to the clock impl.
+  ASSERT_TRUE(CallOk(clock->Disable()));
+  EXPECT_EQ(GetClock(1).disable_calls, 1u);
+  EXPECT_EQ(GetClock(1).enable_calls, 1u);
+  EXPECT_TRUE(GetVoteEntries(1).empty());
+}
+
+TEST_F(ClockTest, CloseOrphansAndHolds) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 1}}}));
+  CaptureVoteLogs(1);
+
+  {
+    fidl::WireSyncClient clock = ConnectClock("clock-1");
+    ASSERT_TRUE(CallOk(clock->Enable()));
+    ASSERT_TRUE(CallOk(clock->Enable()));
+  }
+  WaitForVotes(1, [](const auto& votes) { return votes.orphan_count() == 1; });
+
+  // The clock stays on, held by the orphaned vote of the consumer node.
+  EXPECT_EQ(GetClock(1).enable_calls, 1u);
+  EXPECT_EQ(GetClock(1).disable_calls, 0u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+
+  std::vector entries = GetVoteEntries(1);
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_EQ(entries[0].kind, fdf_resource_vote::EntryKind::kOrphan);
+  EXPECT_EQ(entries[0].key, "clock-1");
+  EXPECT_EQ(entries[0].count, 2u);
+
+  // Exactly one warning naming the node.
+  std::vector messages = logs();
+  ASSERT_EQ(messages.size(), 1u);
+  EXPECT_NE(messages[0].find("clock-1"), std::string::npos);
+}
+
+TEST_F(ClockTest, ReclaimByNewConnectionOnSameNode) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 1}}}));
+
+  {
+    fidl::WireSyncClient clock = ConnectClock("clock-1");
+    ASSERT_TRUE(CallOk(clock->Enable()));
+  }
+  WaitForVotes(1, [](const auto& votes) { return votes.orphan_count() == 1; });
+
+  // A new connection on the same node reclaims the orphan without toggling the clock.
+  fidl::WireSyncClient clock = ConnectClock("clock-1");
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 1u);
+  EXPECT_EQ(GetClock(1).disable_calls, 0u);
+
+  std::vector entries = GetVoteEntries(1);
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_EQ(entries[0].kind, fdf_resource_vote::EntryKind::kLive);
+  EXPECT_EQ(entries[0].key, "clock-1");
+
+  // Its disable is the last vote, so the clock turns off.
+  ASSERT_TRUE(CallOk(clock->Disable()));
+  EXPECT_EQ(GetClock(1).disable_calls, 1u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+}
+
+TEST_F(ClockTest, DevicesSharingClockId) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 2, .node_id = 1}},
+                            ClockNode{{.clock_id = 2, .node_id = 3}}}));
+
+  fidl::WireSyncClient clock_a = ConnectClock("clock-2-0");
+  fidl::WireSyncClient clock_b = ConnectClock("clock-2-1");
+
+  // The clock impl only sees the aggregate edges.
+  ASSERT_TRUE(CallOk(clock_a->Enable()));
+  ASSERT_TRUE(CallOk(clock_b->Enable()));
+  EXPECT_EQ(GetClock(2).enable_calls, 1u);
+
+  ASSERT_TRUE(CallOk(clock_a->Disable()));
+  EXPECT_EQ(GetClock(2).disable_calls, 0u);
+  EXPECT_TRUE(GetClock(2).enabled.value_or(false));
+
+  ASSERT_TRUE(CallOk(clock_b->Disable()));
+  EXPECT_EQ(GetClock(2).disable_calls, 1u);
+  EXPECT_FALSE(GetClock(2).enabled.value_or(true));
+
+  // An orphan of one node is not reclaimed by another node.
+  ASSERT_TRUE(CallOk(clock_a->Enable()));
+  EXPECT_EQ(GetClock(2).enable_calls, 2u);
+  clock_a = {};
+  WaitForVotes(2, [](const auto& votes) { return votes.orphan_count() == 1; });
+
+  ASSERT_TRUE(CallOk(clock_b->Enable()));
+  ASSERT_TRUE(CallOk(clock_b->Disable()));
+  EXPECT_EQ(GetClock(2).enable_calls, 2u);
+  EXPECT_EQ(GetClock(2).disable_calls, 1u);
+  EXPECT_TRUE(GetClock(2).enabled.value_or(false));
+
+  std::vector entries = GetVoteEntries(2);
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_EQ(entries[0].kind, fdf_resource_vote::EntryKind::kOrphan);
+  EXPECT_EQ(entries[0].key, "clock-2-0");
+}
+
+TEST_F(ClockTest, DebugReleaseOnClose) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 1}}}));
+
+  {
+    fidl::WireSyncClient debug = ConnectDebug("clock-1");
+    ASSERT_TRUE(CallOk(debug->Enable()));
+    EXPECT_EQ(GetClock(1).enable_calls, 1u);
+  }
+  // The debug vote is released, not orphaned, when its connection closes.
+  WaitForVotes(1, [](const auto& votes) { return !votes.enabled(); });
+  EXPECT_EQ(GetClock(1).disable_calls, 1u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+  EXPECT_TRUE(GetVoteEntries(1).empty());
+
+  // A debug connection cannot withdraw a consumer's vote.
+  fidl::WireSyncClient clock = ConnectClock("clock-1");
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  fidl::WireSyncClient debug = ConnectDebug("clock-1");
+  ASSERT_TRUE(CallOk(debug->Disable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 2u);
+  EXPECT_EQ(GetClock(1).disable_calls, 1u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+}
+
+TEST_F(ClockTest, EnableFailureRecordsNoVote) {
+  // The fake clock impl rejects ids it does not know.
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 10}}}));
+
+  fidl::WireSyncClient clock = ConnectClock("clock-10");
+  fidl::WireResult result = clock->Enable();
+  ASSERT_OK(result.status());
+  ASSERT_TRUE(result->is_error());
+  EXPECT_EQ(result->error_value(), ZX_ERR_OUT_OF_RANGE);
+  EXPECT_TRUE(GetVoteEntries(10).empty());
+
+  // There is no vote to withdraw, so nothing is sent to the clock impl.
+  ASSERT_TRUE(CallOk(clock->Disable()));
+}
+
+TEST_F(ClockTest, BootHoldFromInitSteps) {
+  fuchsia_hardware_clockimpl::InitMetadata init{
+      {.steps = {{{.id = 3, .call = fuchsia_hardware_clockimpl::InitCall::WithEnable({})}},
+                 {{.id = 1, .call = fuchsia_hardware_clockimpl::InitCall::WithEnable({})}},
+                 {{.id = 1, .call = fuchsia_hardware_clockimpl::InitCall::WithDisable({})}}}}};
+  StartDriver(std::move(init), ClockIds({ClockNode{{.clock_id = 3}}, ClockNode{{.clock_id = 1}}}));
+
+  // The init steps' enable is the boot hold's claim: no extra enable is sent.
+  EXPECT_EQ(GetClock(3).enable_calls, 1u);
+  std::vector entries = GetVoteEntries(3);
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_EQ(entries[0].kind, fdf_resource_vote::EntryKind::kHold);
+  EXPECT_EQ(entries[0].key, ClockDriver::kBootHoldName);
+
+  // Consumer votes do not toggle a clock held on by the boot hold.
+  fidl::WireSyncClient clock = ConnectClock("clock-3");
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  ASSERT_TRUE(CallOk(clock->Disable()));
+  EXPECT_EQ(GetClock(3).enable_calls, 1u);
+  EXPECT_EQ(GetClock(3).disable_calls, 0u);
+  EXPECT_TRUE(GetClock(3).enabled.value_or(false));
+
+  // A clock the init steps left disabled gets no hold.
+  EXPECT_EQ(GetClock(1).enable_calls, 1u);
+  EXPECT_EQ(GetClock(1).disable_calls, 1u);
+  EXPECT_TRUE(GetVoteEntries(1).empty());
+}
+
+TEST_F(ClockTest, BootHoldClaimsClockReportedEnabled) {
+  ConfigureClockImpl([](FakeClockImpl& clock_impl) {
+    clock_impl.set_is_enabled_reply(4, true);
+    clock_impl.set_is_enabled_reply(5, false);
+  });
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 4}}, ClockNode{{.clock_id = 5}}}));
+
+  // Clock 4 was found enabled, so it is claimed with exactly one enable before it is held.
+  EXPECT_EQ(GetClock(4).enable_calls, 1u);
+  std::vector entries = GetVoteEntries(4);
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_EQ(entries[0].kind, fdf_resource_vote::EntryKind::kHold);
+  EXPECT_EQ(entries[0].key, ClockDriver::kBootHoldName);
+
+  fidl::WireSyncClient clock = ConnectClock("clock-4");
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  ASSERT_TRUE(CallOk(clock->Disable()));
+  EXPECT_EQ(GetClock(4).enable_calls, 1u);
+  EXPECT_EQ(GetClock(4).disable_calls, 0u);
+
+  // Clock 5 was found disabled: no claim, no hold.
+  EXPECT_EQ(GetClock(5).enable_calls, 0u);
+  EXPECT_TRUE(GetVoteEntries(5).empty());
 }
 
 }  // namespace

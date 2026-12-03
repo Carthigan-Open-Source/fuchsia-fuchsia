@@ -4,7 +4,7 @@
 
 #include "meson_gate.h"
 
-#include <zircon/assert.h>
+#include <lib/driver/logging/cpp/logger.h>
 
 namespace vim3_clock {
 
@@ -17,9 +17,12 @@ void MesonGate::Enable() {
 }
 
 void MesonGate::Disable() {
-  // It's an error to disable a clock that's never been enabled.
-  ZX_ASSERT_MSG(vote_count_ > 0, "Attempted to Disable a clock that's never been enabled, id = %u",
-                id_);
+  // Disabling a clock that is not enabled is a caller bug, but it must not take down the driver
+  // (and with it every clock consumer). Log it and leave the clock alone.
+  if (vote_count_ <= 0) {
+    fdf::error("Attempted to Disable a clock that's not enabled, id = {}", id_);
+    return;
+  }
 
   vote_count_--;
 

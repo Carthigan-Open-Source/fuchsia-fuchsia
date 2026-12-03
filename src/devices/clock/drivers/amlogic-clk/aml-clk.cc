@@ -233,16 +233,17 @@ zx_status_t AmlClock::ClkToggle(uint32_t id, bool enable) {
 
   uint32_t enable_count = meson_gate_enable_count_[id];
 
-  // For the sake of catching bugs, disabling a clock that has never
-  // been enabled is a bug.
-  ZX_ASSERT_MSG((enable == true || enable_count > 0),
-                "Cannot disable already disabled clock. clkid = %u", id);
+  // Disabling a clock that is not enabled is a caller bug, but it must not take down the driver
+  // (and with it every clock consumer). Log it and leave the clock alone.
+  if (!enable && enable_count == 0) {
+    fdf::error("Cannot disable already disabled clock. clkid = {}", id);
+    return ZX_OK;
+  }
 
   // Update the refcounts.
   if (enable) {
     meson_gate_enable_count_[id]++;
   } else {
-    ZX_ASSERT(enable_count > 0);
     meson_gate_enable_count_[id]--;
   }
 

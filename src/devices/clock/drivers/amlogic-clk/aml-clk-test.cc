@@ -472,7 +472,7 @@ TEST_F(AmlClockTest, TestCpuClkG12b) {
 
 TEST_F(AmlClockTest, DisableRefZero) {
   // Attempts to disable a clock that has never been enabled.
-  // Confirm that this is fatal.
+  // Confirm that this is a no-op and that the refcount is not corrupted.
   auto expected = std::make_unique<uint8_t[]>(S905D2_HIU_LENGTH);
   auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
   auto actual = buffer.View(0);
@@ -488,11 +488,20 @@ TEST_F(AmlClockTest, DisableRefZero) {
   constexpr uint16_t kTestClock = 0;
   const uint32_t clk_id =
       aml_clk_common::AmlClkId(kTestClock, aml_clk_common::aml_clk_type::kMesonGate);
+  constexpr uint32_t reg = g12a_clk_gates[kTestClock].reg;
+  constexpr uint32_t bit = (1u << g12a_clk_gates[kTestClock].bit);
 
-  auto assert_death_regex =
-      "ASSERT FAILED at \\(.*\\): \\(.*\\)Cannot disable already disabled clock. clkid = " +
-      std::to_string(kTestClock);
-  ASSERT_DEATH(DisableClock(clk_id), assert_death_regex);
+  // Write the gate bit behind the driver's back: an unbalanced disable must not touch it.
+  actual.Write32(bit, reg);
+  DisableClock(clk_id);
+  EXPECT_EQ(actual.Read32(reg), bit);
+
+  // The refcount did not underflow: one enable and one disable turn the clock on and off.
+  actual.Write32(0, reg);
+  EnableClock(clk_id);
+  EXPECT_EQ(actual.Read32(reg), bit);
+  DisableClock(clk_id);
+  EXPECT_EQ(actual.Read32(reg), 0u);
 }
 
 TEST_F(AmlClockTest, EnableDisableRefCount) {

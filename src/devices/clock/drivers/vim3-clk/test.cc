@@ -308,4 +308,37 @@ TEST_F(DriverTest, ClkTestHcodecRegRegion) {
   });
 }
 
+TEST_F(DriverTest, DisableNotEnabledMesonGate) {
+  // Disabling a gate that is not enabled is a no-op, and does not corrupt its vote count.
+  fdf::Arena arena('TEST');
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ClearDos();
+    env.ClearHiu();
+  });
+
+  auto unbalanced_result = client_.buffer(arena)->Disable(g12b_clk::G12B_CLK_DOS_GCLK_VDEC);
+  ASSERT_TRUE(unbalanced_result.ok());
+  ASSERT_TRUE(unbalanced_result->is_ok());
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_FALSE(env.IsHiuDirty());
+    EXPECT_FALSE(env.IsDosDirty());
+  });
+
+  auto enable_result = client_.buffer(arena)->Enable(g12b_clk::G12B_CLK_DOS_GCLK_VDEC);
+  ASSERT_TRUE(enable_result.ok());
+  ASSERT_TRUE(enable_result->is_ok());
+
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { EXPECT_EQ(env.GetDosReg(kG12bDosGclkEn0) & 0x3ffu, 0x3ffu); });
+
+  auto disable_result = client_.buffer(arena)->Disable(g12b_clk::G12B_CLK_DOS_GCLK_VDEC);
+  ASSERT_TRUE(disable_result.ok());
+  ASSERT_TRUE(disable_result->is_ok());
+
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { EXPECT_EQ(env.GetDosReg(kG12bDosGclkEn0) & 0x3ffu, 0u); });
+}
+
 }  // namespace vim3_clock

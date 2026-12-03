@@ -7,6 +7,11 @@ import("//build/bazel/bazel_fuchsia_test_package.gni")
 bazel_fuchsia_test_package("vim3-clk-test") {
   bazel_target = ":vim3-clk-test-package"
   test_component_names = [ "vim3-clk-test-bin" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }
 
 if (target_cpu == "arm64") {
