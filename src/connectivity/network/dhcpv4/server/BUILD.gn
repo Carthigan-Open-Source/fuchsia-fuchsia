@@ -2,12 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 # TODO(https://fxbug.dev/582745291): Move this package entirely to Bazel.
-fuchsia_package("package") {
+bazel_fuchsia_package("package") {
   package_name = "dhcpv4-server"
-  deps = [ ":component" ]
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {
@@ -42,8 +42,8 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_binary("bin") {
   sources = [ "src/main.rs" ]
-  output_name = "dhcpv4_server"
   configs += [ "//build/config/rust/lints:deny_unused_results" ]
+  output_name = "dhcpv4_server"
   edition = "2024"
   deps = [
     ":config",
