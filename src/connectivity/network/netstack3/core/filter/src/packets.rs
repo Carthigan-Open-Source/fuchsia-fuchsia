@@ -1351,15 +1351,14 @@ impl<C: SerializationContext, I: IpExt, B: BufferMut> PartialSerializer<C>
         constraints: PacketConstraints,
         alloc: A,
     ) -> Result<(BB, usize), SerializeError<A::Error>> {
-        let bytes_to_copy = cmp::min(
-            self.buffer.as_ref().len(),
-            self.transport_header_offset + TRANSPORT_HEADER_MAX_SIZE,
-        );
+        let total_size = cmp::min(self.buffer.as_ref().len(), constraints.max_body_len());
+        let bytes_to_copy =
+            cmp::min(total_size, self.transport_header_offset + TRANSPORT_HEADER_MAX_SIZE);
         let mut buffer = alloc.layout_alloc(constraints.header_len(), bytes_to_copy, 0)?;
         buffer.with_parts_mut(|_prefix, mut body, _suffix| {
             body.copy_from_slice(&self.buffer.as_ref()[..bytes_to_copy]);
         });
-        Ok((buffer, self.buffer.as_ref().len()))
+        Ok((buffer, total_size))
     }
 }
 
@@ -2629,13 +2628,13 @@ impl<I: IpExt, B: BufferMut> PartialSerializer<NetworkSerializationContext> for 
         constraints: PacketConstraints,
         alloc: A,
     ) -> Result<(BB, usize), SerializeError<A::Error>> {
-        let bytes_to_copy = cmp::min(self.body.len(), TRANSPORT_HEADER_MAX_SIZE);
+        let total_size = cmp::min(self.body.len(), constraints.max_body_len());
+        let bytes_to_copy = cmp::min(total_size, TRANSPORT_HEADER_MAX_SIZE);
         let header_len = constraints.header_len();
         let mut buffer = alloc.layout_alloc(header_len, bytes_to_copy, 0)?;
         buffer.with_parts_mut(|_prefix, mut body, _suffix| {
             body.copy_from_slice(&self.body.as_ref()[..bytes_to_copy]);
         });
-        let total_size = cmp::min(self.body.len(), constraints.max_body_len());
         Ok((buffer, total_size))
     }
 }
@@ -3880,6 +3879,7 @@ pub mod testutil {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     use alloc::vec::Vec;
     use core::fmt::Debug;
     use core::marker::PhantomData;
@@ -5309,6 +5309,162 @@ mod tests {
     }
 
     #[ip_test(I)]
+    #[test_case(PhantomData::<Udp>, 65_508; "udp_exceeds_ipv4_max")]
+    #[test_case(PhantomData::<Udp>, 65_528; "udp_exceeds_udp_and_ipv6_max")]
+    #[test_case(PhantomData::<Udp>, 70_000; "udp_large")]
+    #[test_case(PhantomData::<Tcp>, 65_508; "tcp_exceeds_ipv4_max")]
+    #[test_case(PhantomData::<Tcp>, 70_000; "tcp_large")]
+    #[test_case(PhantomData::<IcmpEchoRequest>, 65_508; "icmp_exceeds_ipv4_max")]
+    #[test_case(PhantomData::<IcmpEchoRequest>, 70_000; "icmp_large")]
+    fn tx_packet_partial_serialize_oversized<I: TestIpExt, P: Protocol>(
+        _proto: PhantomData<P>,
+        payload_len: usize,
+    ) {
+        let data = vec![0xAB; payload_len];
+        let mut body = P::make_serializer_with_ports_data::<I>(
+            I::SRC_IP,
+            I::DST_IP,
+            SRC_PORT,
+            DST_PORT,
+            &data,
+        );
+        let packet = TxPacket::<I, _>::new(I::SRC_IP, I::DST_IP, P::proto::<I>(), &mut body);
+
+        let (buf, total_size) = PartialSerializer::partial_serialize_new_buf(
+            &packet,
+            &mut NetworkSerializationContext::default(),
+            PacketConstraints::UNCONSTRAINED,
+            packet::new_buf_vec,
+        )
+        .unwrap();
+
+        let headers_size = I::MIN_HEADER_LENGTH + P::HEADER_SIZE;
+        let IpInvariant((expected_total_size, ip_len_field, expected_ip_len, clamped_payload_len)) =
+            I::map_ip(
+                (),
+                |()| {
+                    let expected_total =
+                        cmp::min(headers_size + payload_len, usize::from(u16::MAX));
+                    IpInvariant((
+                        expected_total,
+                        u16::from_be_bytes([buf.as_ref()[2], buf.as_ref()[3]]),
+                        u16::try_from(expected_total).unwrap(),
+                        expected_total - headers_size,
+                    ))
+                },
+                |()| {
+                    let expected_payload =
+                        cmp::min(P::HEADER_SIZE + payload_len, usize::from(u16::MAX));
+                    IpInvariant((
+                        I::MIN_HEADER_LENGTH + expected_payload,
+                        u16::from_be_bytes([buf.as_ref()[4], buf.as_ref()[5]]),
+                        u16::try_from(expected_payload).unwrap(),
+                        expected_payload - P::HEADER_SIZE,
+                    ))
+                },
+            );
+        let whole_packet = P::make_serializer_with_ports_data::<I>(
+            I::SRC_IP,
+            I::DST_IP,
+            SRC_PORT,
+            DST_PORT,
+            &data[..clamped_payload_len],
+        )
+        .wrap_in(I::PacketBuilder::new(I::SRC_IP, I::DST_IP, TX_PACKET_NO_TTL, P::proto::<I>()))
+        .serialize_vec_outer(&mut NetworkSerializationContext::default())
+        .expect("serialize packet")
+        .unwrap_b()
+        .into_inner();
+
+        assert_eq!(total_size, expected_total_size);
+        assert_eq!(total_size, whole_packet.len());
+        assert_eq!(buf.len(), headers_size);
+        assert_eq!(ip_len_field, expected_ip_len);
+
+        let num_bytes_differ = buf
+            .as_ref()
+            .iter()
+            .zip(whole_packet[..headers_size].iter())
+            .map(|(a, b)| if a != b { 1 } else { 0 })
+            .sum::<usize>();
+        let checksum_bytes = I::map_ip((), |()| 4, |()| 2);
+        assert!(num_bytes_differ <= checksum_bytes);
+    }
+
+    #[ip_test(I)]
+    #[test_case(65_516; "exceeds_ipv4_max")]
+    #[test_case(70_000; "large")]
+    fn tx_packet_raw_ip_body_partial_serialize_oversized<I: TestIpExt>(body_len: usize) {
+        let body_bytes: Vec<u8> = (0..body_len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let mut body = RawIpBody::new(
+            IpProto::Udp.into(),
+            I::SRC_IP,
+            I::DST_IP,
+            Buf::new(body_bytes.clone(), ..),
+        );
+        let packet = TxPacket::<I, _>::new(I::SRC_IP, I::DST_IP, IpProto::Udp.into(), &mut body);
+
+        let (buf, total_size) = PartialSerializer::partial_serialize_new_buf(
+            &packet,
+            &mut NetworkSerializationContext::default(),
+            PacketConstraints::UNCONSTRAINED,
+            packet::new_buf_vec,
+        )
+        .unwrap();
+
+        let IpInvariant((expected_total_size, ip_len_field, expected_ip_len, clamped_body_len)) =
+            I::map_ip(
+                (),
+                |()| {
+                    let expected_total =
+                        cmp::min(I::MIN_HEADER_LENGTH + body_len, usize::from(u16::MAX));
+                    IpInvariant((
+                        expected_total,
+                        u16::from_be_bytes([buf.as_ref()[2], buf.as_ref()[3]]),
+                        u16::try_from(expected_total).unwrap(),
+                        expected_total - I::MIN_HEADER_LENGTH,
+                    ))
+                },
+                |()| {
+                    let expected_payload = cmp::min(body_len, usize::from(u16::MAX));
+                    IpInvariant((
+                        I::MIN_HEADER_LENGTH + expected_payload,
+                        u16::from_be_bytes([buf.as_ref()[4], buf.as_ref()[5]]),
+                        u16::try_from(expected_payload).unwrap(),
+                        expected_payload,
+                    ))
+                },
+            );
+        let whole_packet = Buf::new(body_bytes[..clamped_body_len].to_vec(), ..)
+            .wrap_in(I::PacketBuilder::new(
+                I::SRC_IP,
+                I::DST_IP,
+                TX_PACKET_NO_TTL,
+                IpProto::Udp.into(),
+            ))
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .expect("serialize packet")
+            .unwrap_b()
+            .into_inner();
+
+        let headers_size = I::MIN_HEADER_LENGTH + TRANSPORT_HEADER_MAX_SIZE;
+        assert_eq!(total_size, expected_total_size);
+        assert_eq!(total_size, whole_packet.len());
+        assert_eq!(buf.len(), headers_size);
+        assert_eq!(ip_len_field, expected_ip_len);
+        assert_eq!(&buf.as_ref()[I::MIN_HEADER_LENGTH..], &body_bytes[..TRANSPORT_HEADER_MAX_SIZE]);
+
+        let num_bytes_differ = buf
+            .as_ref()
+            .iter()
+            .zip(whole_packet[..headers_size].iter())
+            .map(|(a, b)| if a != b { 1 } else { 0 })
+            .sum::<usize>();
+        let checksum_bytes = I::map_ip((), |()| 2, |()| 0);
+        assert!(num_bytes_differ <= checksum_bytes);
+    }
+
+    #[ip_test(I)]
     #[test_case(PhantomData::<Udp>)]
     #[test_case(PhantomData::<Tcp>)]
     #[test_case(PhantomData::<IcmpEchoRequest>)]
@@ -5397,6 +5553,80 @@ mod tests {
             cmp::min(packet_bytes.len(), meta.header_len() + TRANSPORT_HEADER_MAX_SIZE);
         assert_eq!(total_size, packet_bytes.len());
         assert_eq!(buf.as_ref(), &packet_bytes[..expected_len]);
+    }
+
+    #[ip_test(I)]
+    #[test_case(0; "zero")]
+    #[test_case(10; "within_ip_header")]
+    #[test_case(50; "within_copied_prefix")]
+    #[test_case(110; "between_copied_prefix_and_total")]
+    #[test_case(usize::MAX; "unconstrained")]
+    fn forwarded_packet_partial_serialize_constrained<I: TestIpExt>(max_body_len: usize) {
+        let payload: Vec<u8> = (0u8..100).collect();
+        let mut packet_buf = Udp::make_serializer_with_ports_data::<I>(
+            I::SRC_IP,
+            I::DST_IP,
+            SRC_PORT,
+            DST_PORT,
+            &payload,
+        )
+        .wrap_in(I::PacketBuilder::new(I::SRC_IP, I::DST_IP, TX_PACKET_NO_TTL, IpProto::Udp.into()))
+        .serialize_vec_outer(&mut NetworkSerializationContext::default())
+        .expect("serialize packet")
+        .unwrap_b();
+        let packet_bytes = packet_buf.to_flattened_vec();
+        let meta = packet_buf.parse::<I::Packet<_>>().expect("parse IP packet").parse_metadata();
+        packet_buf.undo_parse(meta);
+        let packet = ForwardedPacket::<I, _>::new(
+            I::SRC_IP,
+            I::DST_IP,
+            IpProto::Udp.into(),
+            meta.header_len(),
+            packet_buf,
+            false,
+        );
+
+        let (buf, total_size) = PartialSerializer::partial_serialize_new_buf(
+            &packet,
+            &mut NetworkSerializationContext::default(),
+            PacketConstraints::new(0, 0, 0, max_body_len),
+            packet::new_buf_vec,
+        )
+        .unwrap();
+
+        let expected_total_size = cmp::min(packet_bytes.len(), max_body_len);
+        let expected_buf_len =
+            cmp::min(expected_total_size, meta.header_len() + TRANSPORT_HEADER_MAX_SIZE);
+        assert_eq!(total_size, expected_total_size);
+        assert_eq!(buf.as_ref(), &packet_bytes[..expected_buf_len]);
+    }
+
+    #[ip_test(I)]
+    #[test_case(0; "zero")]
+    #[test_case(16; "within_copied_prefix")]
+    #[test_case(80; "between_copied_prefix_and_total")]
+    #[test_case(usize::MAX; "unconstrained")]
+    fn raw_ip_body_partial_serialize_constrained<I: TestIpExt>(max_body_len: usize) {
+        let body_bytes: Vec<u8> = (0u8..100).collect();
+        let body = RawIpBody::<I, _>::new(
+            IpProto::Udp.into(),
+            I::SRC_IP,
+            I::DST_IP,
+            Buf::new(body_bytes.clone(), ..),
+        );
+
+        let (buf, total_size) = PartialSerializer::partial_serialize_new_buf(
+            &body,
+            &mut NetworkSerializationContext::default(),
+            PacketConstraints::new(0, 0, 0, max_body_len),
+            packet::new_buf_vec,
+        )
+        .unwrap();
+
+        let expected_total_size = cmp::min(body_bytes.len(), max_body_len);
+        let expected_buf_len = cmp::min(expected_total_size, TRANSPORT_HEADER_MAX_SIZE);
+        assert_eq!(total_size, expected_total_size);
+        assert_eq!(buf.as_ref(), &body_bytes[..expected_buf_len]);
     }
 
     #[test_matrix(

@@ -274,23 +274,27 @@ impl<B: SplitByteSlice, C: IpSerializationContext<Ipv4>> PartialSerializer<C> fo
         constraints: PacketConstraints,
         alloc: A,
     ) -> Result<(BB, usize), SerializeError<A::Error>> {
-        // Copy IP header, extension header and up to 64 bytes of the body,
-        // which includes the transport headers.
+        // Copy IP header, options and up to 64 bytes of the body, which
+        // includes the transport headers, capped to the clamped total size.
         let hdr_prefix = Ref::bytes(&self.hdr_prefix);
         let options = self.options.bytes();
-        let hdr_prefix_len = hdr_prefix.len();
-        let header_len = hdr_prefix_len + options.len();
-        let body_to_copy = self.body().len().min(TRANSPORT_HEADER_MAX_SIZE);
+        let header_len = hdr_prefix.len() + options.len();
+        let total_size = (header_len + self.body.len()).min(constraints.max_body_len());
+        let hdr_prefix_to_copy = hdr_prefix.len().min(total_size);
+        let options_to_copy = options.len().min(total_size - hdr_prefix_to_copy);
+        let header_to_copy = hdr_prefix_to_copy + options_to_copy;
+        let body_to_copy =
+            self.body().len().min(TRANSPORT_HEADER_MAX_SIZE).min(total_size - header_to_copy);
         let outer_header_len = constraints.header_len();
-        let mut buffer = alloc.layout_alloc(outer_header_len + header_len, body_to_copy, 0)?;
+        let mut buffer = alloc.layout_alloc(outer_header_len + header_to_copy, body_to_copy, 0)?;
         buffer.with_parts_mut(|prefix, mut body, _suffix| {
-            let options_pos = outer_header_len + hdr_prefix_len;
-            prefix[outer_header_len..options_pos].copy_from_slice(hdr_prefix);
-            prefix[options_pos..].copy_from_slice(options);
+            let options_pos = outer_header_len + hdr_prefix_to_copy;
+            prefix[outer_header_len..options_pos]
+                .copy_from_slice(&hdr_prefix[..hdr_prefix_to_copy]);
+            prefix[options_pos..].copy_from_slice(&options[..options_to_copy]);
             body.copy_from_slice(&self.body()[..body_to_copy]);
         });
-        buffer.grow_front(header_len);
-        let total_size = header_len + self.body.len();
+        buffer.grow_front(header_to_copy);
         Ok((buffer, total_size))
     }
 }
@@ -1434,6 +1438,7 @@ mod tests {
     use assert_matches::assert_matches;
     use net_types::ethernet::Mac;
     use packet::{Buf, FragmentedBuffer, ParseBuffer, PartialSerializeResult};
+    use test_case::test_case;
 
     use super::*;
     use crate::ethernet::{
@@ -2016,5 +2021,41 @@ mod tests {
             Ok(PartialSerializeResult::NewBuffer { buffer, total_size: PACKET_LEN }) => buffer
         );
         assert_eq!(buf.as_ref(), PACKET_BYTES);
+    }
+
+    #[test_case(0, 0, 0; "zero")]
+    #[test_case(10, 10, 10; "within_header_prefix")]
+    #[test_case(22, 22, 22; "within_options")]
+    #[test_case(50, 50, 50; "within_copied_body")]
+    #[test_case(100, 100, 24 + TRANSPORT_HEADER_MAX_SIZE; "between_copied_body_and_total")]
+    #[test_case(200, 124, 24 + TRANSPORT_HEADER_MAX_SIZE; "unclamped")]
+    fn test_partial_serialize_parsed_constrained(
+        max_body_len: usize,
+        expected_total_size: usize,
+        expected_buf_len: usize,
+    ) {
+        let body: Vec<u8> = (0u8..100).collect();
+        let builder = Ipv4PacketBuilderWithOptions::new(
+            Ipv4PacketBuilder::new(DEFAULT_SRC_IP, DEFAULT_DST_IP, 64, IpProto::Tcp.into()),
+            &[Ipv4Option::RouterAlert { data: 0 }],
+        )
+        .unwrap();
+        let mut serialized = body
+            .into_serializer()
+            .wrap_in(builder)
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .unwrap();
+        let packet_bytes = serialized.as_ref().to_vec();
+        let packet = serialized.parse::<Ipv4Packet<_>>().unwrap();
+
+        let (buf, total_size) = packet
+            .partial_serialize_new_buf(
+                &mut NoOpSerializationContext,
+                PacketConstraints::new(0, 0, 0, max_body_len),
+                packet::new_buf_vec,
+            )
+            .unwrap();
+        assert_eq!(total_size, expected_total_size);
+        assert_eq!(buf.as_ref(), &packet_bytes[..expected_buf_len]);
     }
 }

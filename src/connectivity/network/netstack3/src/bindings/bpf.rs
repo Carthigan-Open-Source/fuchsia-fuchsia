@@ -1284,14 +1284,16 @@ mod tests {
     };
 
     #[ip_test(I)]
-    #[test_case(AttachType::CgroupInetEgress, None; "Egress")]
-    #[test_case(AttachType::CgroupInetEgress, Some(TEST_GSO_INFO); "Egress GSO")]
-    #[test_case(AttachType::CgroupInetIngress, None; "Ingress")]
-    #[test_case(AttachType::CgroupInetIngress, Some(TEST_GSO_INFO); "Ingress GSO")]
+    #[test_case(AttachType::CgroupInetEgress, None, 6; "Egress")]
+    #[test_case(AttachType::CgroupInetEgress, Some(TEST_GSO_INFO), 6; "Egress GSO")]
+    #[test_case(AttachType::CgroupInetEgress, None, 70_000; "Egress oversized")]
+    #[test_case(AttachType::CgroupInetIngress, None, 6; "Ingress")]
+    #[test_case(AttachType::CgroupInetIngress, Some(TEST_GSO_INFO), 6; "Ingress GSO")]
     #[fuchsia::test]
     async fn run_skb_prog<I: TestIpExt + FilterIpExt>(
         attach_type: AttachType,
         gso_info: Option<GsoInfo>,
+        payload_len: usize,
     ) {
         let manager = EbpfManager::default();
         let test_program =
@@ -1314,14 +1316,19 @@ mod tests {
         const SRC_PORT: NonZeroU16 = NonZeroU16::new(1234).unwrap();
         const DST_PORT: NonZeroU16 = NonZeroU16::new(5678).unwrap();
 
-        let data = b"PACKET";
+        test_program.write_test_config(ebpf_test_util::TestConfig {
+            src_port: SRC_PORT.get(),
+            dst_port: DST_PORT.get(),
+        });
+
+        let data = vec![0xAB; payload_len];
         let mut udp_packet = UdpPacketBuilder::new(
             I::TEST_ADDRS.local_ip.get(),
             I::TEST_ADDRS.remote_ip.get(),
             Some(SRC_PORT),
             DST_PORT,
         )
-        .wrap_body(data.into_serializer());
+        .wrap_body(data.as_slice().into_serializer());
 
         const UID: u32 = 231;
 

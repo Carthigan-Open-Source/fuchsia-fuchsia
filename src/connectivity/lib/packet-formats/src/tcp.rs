@@ -1020,13 +1020,25 @@ impl<A: IpAddress, O> TcpSegmentBuilderWithOptions<A, O> {
     }
 }
 
+fn max_body_len<A: IpAddress>(header_len: usize) -> usize {
+    let max_segment_len = if A::Version::VERSION.is_v4() {
+        // IPv4 pseudo-header carries a 16-bit TCP length field.
+        usize::from(u16::MAX)
+    } else {
+        // IPv6 pseudo-header carries a 32-bit upper-layer packet length
+        // (RFC 8200 Section 8.1).
+        u32::MAX as usize
+    };
+    max_segment_len - header_len
+}
+
 impl<A: IpAddress, O: InnerPacketBuilder> NestablePacketBuilder
     for TcpSegmentBuilderWithOptions<A, O>
 {
     fn constraints(&self) -> PacketConstraints {
         let header_len = HDR_PREFIX_LEN + self.options.bytes_len();
         assert_eq!(header_len % 4, 0);
-        PacketConstraints::new(header_len, 0, 0, (1 << 16) - 1 - header_len)
+        PacketConstraints::new(header_len, 0, 0, max_body_len::<A>(header_len))
     }
 }
 
@@ -1264,7 +1276,7 @@ impl<A: IpAddress> TcpSegmentBuilder<A> {
 
 impl<A: IpAddress> NestablePacketBuilder for TcpSegmentBuilder<A> {
     fn constraints(&self) -> PacketConstraints {
-        PacketConstraints::new(HDR_PREFIX_LEN, 0, 0, usize::MAX)
+        PacketConstraints::new(HDR_PREFIX_LEN, 0, 0, max_body_len::<A>(HDR_PREFIX_LEN))
     }
 }
 
@@ -1882,7 +1894,10 @@ mod tests {
     use assert_matches::assert_matches;
     use byteorder::{ByteOrder, NetworkEndian};
     use net_types::ip::{Ipv4, Ipv4Addr, Ipv6Addr};
-    use packet::{Buf, NestableSerializer as _, ParseBuffer};
+    use packet::{
+        Buf, NestableSerializer as _, ParseBuffer, PartialSerializeResult, PartialSerializer as _,
+        SerializeError, new_buf_vec,
+    };
     use test_case::test_case;
 
     use super::*;
@@ -2202,13 +2217,48 @@ mod tests {
         expected = "total TCP segment length of 65536 bytes overflows length field of pseudo-header"
     )]
     fn test_serialize_panic_segment_too_long_ipv4() {
-        // Test that a segment length which overflows u16 is rejected because it
-        // can't fit in the length field in the IPv4 pseudo-header.
-        let _: Buf<&mut [u8]> = new_builder(TEST_SRC_IPV4, TEST_DST_IPV4)
-            .wrap_body(Buf::new(&mut [0; (1 << 16) - HDR_PREFIX_LEN][..], ..))
+        // Test that a segment length which overflows u16 panics if constraints
+        // are bypassed because it can't fit in the length field in the IPv4
+        // pseudo-header.
+        let mut buf = vec![0u8; 1 << 16];
+        let mut buf = [&mut buf[..]];
+        let buf = FragmentedBytesMut::new(&mut buf[..]);
+        let (header, body, footer) = buf.try_split_contiguous(HDR_PREFIX_LEN..).unwrap();
+        let builder = new_builder(TEST_SRC_IPV4, TEST_DST_IPV4);
+        builder.serialize(
+            &mut NoOpSerializationContext,
+            &mut SerializeTarget { header, footer },
+            body,
+        );
+    }
+
+    #[test]
+    fn test_serialize_ipv4_max_body_len() {
+        const MAX_BODY_LEN: usize = u16::MAX as usize - HDR_PREFIX_LEN;
+        let max_body = vec![0u8; MAX_BODY_LEN];
+        let buf = new_builder(TEST_SRC_IPV4, TEST_DST_IPV4)
+            .wrap_body(Buf::new(max_body, ..))
             .serialize_vec_outer(&mut NoOpSerializationContext)
-            .unwrap()
-            .unwrap_a();
+            .expect("maximum valid IPv4 TCP body should serialize");
+        assert_eq!(buf.as_ref().len(), usize::from(u16::MAX));
+
+        for oversized_len in [MAX_BODY_LEN + 1, usize::from(u16::MAX), usize::from(u16::MAX) + 100]
+        {
+            let (err, _serializer) = new_builder(TEST_SRC_IPV4, TEST_DST_IPV4)
+                .wrap_body(Buf::new(vec![0u8; oversized_len], ..))
+                .serialize_vec_outer(&mut NoOpSerializationContext)
+                .unwrap_err();
+            assert_eq!(err, SerializeError::SizeLimitExceeded);
+
+            let (header, total_size) = assert_matches!(
+                new_builder(TEST_SRC_IPV4, TEST_DST_IPV4)
+                    .wrap_body(Buf::new(vec![0u8; oversized_len], ..))
+                    .partial_serialize(&mut NoOpSerializationContext, new_buf_vec),
+                Ok(PartialSerializeResult::NewBuffer { buffer, total_size }) => (buffer, total_size)
+            );
+            assert_eq!(header.as_ref().len(), HDR_PREFIX_LEN);
+            assert_eq!(total_size, usize::from(u16::MAX));
+        }
     }
 
     #[test]

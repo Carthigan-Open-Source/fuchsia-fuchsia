@@ -667,7 +667,7 @@ impl<A: IpAddress> NestablePacketBuilder for UdpPacketBuilder<A> {
             0,
             0,
             if A::Version::VERSION.is_v4() {
-                (1 << 16) - 1
+                (1 << 16) - 1 - HEADER_BYTES
             } else {
                 // IPv6 supports jumbograms, so a UDP packet may be greater than
                 // 2^16 bytes. In this case, the size doesn't fit in the 16-bit
@@ -750,7 +750,10 @@ mod tests {
     use assert_matches::assert_matches;
     use byteorder::{ByteOrder, NetworkEndian};
     use net_types::ip::{Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
-    use packet::{Buf, NestableSerializer as _, ParseBuffer, ParseBufferMut};
+    use packet::{
+        Buf, NestableSerializer as _, ParseBuffer, ParseBufferMut, PartialSerializeResult,
+        PartialSerializer as _, SerializeError, new_buf_vec,
+    };
     use test_case::test_case;
 
     use super::*;
@@ -1004,10 +1007,17 @@ mod tests {
     #[should_panic(expected = "total UDP packet length of 65536 bytes overflows 16-bit length \
                                field of UDP header")]
     fn test_serialize_fail_packet_too_long_ipv4() {
-        let ser =
-            UdpPacketBuilder::new(TEST_SRC_IPV4, TEST_DST_IPV4, None, NonZeroU16::new(1).unwrap())
-                .wrap_body((&[0; (1 << 16) - HEADER_BYTES][..]).into_serializer());
-        let _ = ser.serialize_vec_outer(&mut NoOpSerializationContext);
+        let mut buf = [0u8; 1 << 16];
+        let mut buf = [&mut buf[..]];
+        let buf = FragmentedBytesMut::new(&mut buf[..]);
+        let (header, body, footer) = buf.try_split_contiguous(HEADER_BYTES..).unwrap();
+        let builder =
+            UdpPacketBuilder::new(TEST_SRC_IPV4, TEST_DST_IPV4, None, NonZeroU16::new(1).unwrap());
+        builder.serialize(
+            &mut NoOpSerializationContext,
+            &mut SerializeTarget { header, footer },
+            body,
+        );
     }
 
     #[test]
@@ -1176,5 +1186,36 @@ mod tests {
         assert_ne!(packet.header.checksum, [0xFF, 0xFF]);
         packet.update_checksum_pseudo_header_address(OTHER_ADDR, ADDR); // Real Change.
         assert_eq!(packet.header.checksum, [0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn test_serialize_ipv4_max_body_len() {
+        const MAX_BODY_LEN: usize = u16::MAX as usize - HEADER_BYTES;
+        let max_body = vec![0u8; MAX_BODY_LEN];
+        let buf = new_test_udp_builder()
+            .wrap_body(Buf::new(max_body, ..))
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .expect("maximum valid IPv4 UDP body should serialize");
+        assert_eq!(buf.as_ref().len(), usize::from(u16::MAX));
+
+        for oversized_len in [MAX_BODY_LEN + 1, usize::from(u16::MAX), usize::from(u16::MAX) + 100]
+        {
+            let oversized_body = vec![0u8; oversized_len];
+            let (err, _serializer) = new_test_udp_builder()
+                .wrap_body(Buf::new(oversized_body, ..))
+                .serialize_vec_outer(&mut NoOpSerializationContext)
+                .unwrap_err();
+            assert_eq!(err, SerializeError::SizeLimitExceeded);
+
+            let (header, total_size) = assert_matches!(
+                new_test_udp_builder()
+                    .wrap_body(Buf::new(vec![0u8; oversized_len], ..))
+                    .partial_serialize(&mut NoOpSerializationContext, new_buf_vec),
+                Ok(PartialSerializeResult::NewBuffer { buffer, total_size }) => (buffer, total_size)
+            );
+            assert_eq!(header.as_ref().len(), HEADER_BYTES);
+            assert_eq!(NetworkEndian::read_u16(&header.as_ref()[4..6]), u16::MAX);
+            assert_eq!(total_size, usize::from(u16::MAX));
+        }
     }
 }

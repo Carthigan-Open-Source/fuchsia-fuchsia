@@ -2132,8 +2132,11 @@ pub trait PartialPacketBuilder<C: SerializationContext>: PacketBuilder<C> {
     /// should be set to 0.
     ///
     /// `body_len` specifies size of the packet body wrapped by this
-    /// `PacketBuilder`. It is supplied so the correct packet size can be
-    /// written in the header.
+    /// `PacketBuilder`, clamped to `[constraints().min_body_len(),
+    /// constraints().max_body_len()]`. It is supplied so the packet size can be
+    /// written in the header without overflowing header length fields when
+    /// partially serializing oversized packets (such as unfragmented or GSO
+    /// packets).
     fn partial_serialize(&self, context: &mut C, body_len: usize, buffer: &mut [u8]);
 }
 
@@ -2182,6 +2185,13 @@ pub trait PartialSerializer<C: SerializationContext> {
     /// for by [`Nested`] at that layer. Including it here would cause
     /// intermediate layers to observe a longer body than they would during
     /// full serialization.
+    ///
+    /// Unlike full serialization, implementations do not fail with
+    /// [`SerializeError::SizeLimitExceeded`] if the body exceeds
+    /// `constraints.max_body_len()`. Instead, the returned total size is
+    /// cropped to satisfy `constraints.max_body_len()` so encapsulating layers
+    /// see a body length within their constraints and the final `total_size`
+    /// matches the cropped packet size.
     fn partial_serialize_new_buf<B: GrowBufferMut, A: LayoutBufferAlloc<B>>(
         &self,
         context: &mut C,
@@ -2201,8 +2211,9 @@ where
         constraints: PacketConstraints,
         alloc: A,
     ) -> Result<(BB, usize), SerializeError<A::Error>> {
+        let total_size = cmp::min(self.len(), constraints.max_body_len());
         let buffer = alloc.layout_alloc(constraints.header_len(), 0, 0)?;
-        Ok((buffer, self.len()))
+        Ok((buffer, total_size))
     }
 }
 
@@ -2235,7 +2246,7 @@ where
         constraints: PacketConstraints,
         alloc: A,
     ) -> Result<(BB, usize), SerializeError<A::Error>> {
-        let total_size = self.inner().bytes_len();
+        let total_size = cmp::min(self.inner().bytes_len(), constraints.max_body_len());
         let buffer = alloc.layout_alloc(constraints.header_len(), 0, 0)?;
         Ok((buffer, total_size))
     }
@@ -2283,8 +2294,11 @@ where
             // Account for any padding required to satisfy this packet's minimum
             // body length, as `GrowBufferMut::serialize` does when fully
             // serializing. Per the contract of `partial_serialize_new_buf`, the
-            // inner serializer does not include it in `inner_len`.
-            let body_len = cmp::max(inner_len, header_constraints.min_body_len());
+            // inner serializer does not include it in `inner_len`. Also clamp
+            // to `constraints.max_body_len()` so oversized packets satisfy both
+            // this layer's and any encapsulating layers' maximum body length.
+            let body_len =
+                inner_len.clamp(header_constraints.min_body_len(), constraints.max_body_len());
             buffer.with_parts_mut(|prefix, _body, _suffix| {
                 let header_offset = prefix.len() - header_len;
                 let header = &mut prefix[header_offset..];
@@ -4057,5 +4071,89 @@ mod tests {
         let mut context = TrackingSerializationContext { history: Vec::new() };
         let _result = serializer.partial_serialize(&mut context, new_buf_vec).unwrap();
         assert_eq!(context.history, vec![3, 2, 1]);
+    }
+
+    #[derive(Copy, Clone, Debug)]
+    struct MaxBodyLenPacketBuilder {
+        footer_len: usize,
+        max_body_len: usize,
+    }
+
+    impl NestablePacketBuilder for MaxBodyLenPacketBuilder {
+        fn constraints(&self) -> PacketConstraints {
+            PacketConstraints::new(1, self.footer_len, 0, self.max_body_len)
+        }
+    }
+
+    impl<C: SerializationContext> PacketBuilder<C> for MaxBodyLenPacketBuilder {
+        fn serialize(
+            &self,
+            _context: &mut C,
+            target: &mut SerializeTarget<'_>,
+            body: FragmentedBytesMut<'_, '_>,
+        ) {
+            assert!(body.len() <= self.max_body_len);
+            target.header[0] = u8::try_from(body.len()).unwrap();
+        }
+    }
+
+    impl<C: SerializationContext> PartialPacketBuilder<C> for MaxBodyLenPacketBuilder {
+        fn partial_serialize(&self, _context: &mut C, body_len: usize, buffer: &mut [u8]) {
+            assert!(body_len <= self.max_body_len);
+            buffer[0] = u8::try_from(body_len).unwrap();
+        }
+    }
+
+    #[test_case(TruncateDirection::NoTruncating, 20, 10, 12; "no_truncating")]
+    #[test_case(TruncateDirection::DiscardBack, 20, 10, 12; "discard_back")]
+    #[test_case(TruncateDirection::DiscardFront, 20, 10, 12; "discard_front")]
+    fn truncating_partial_serialize_oversized(
+        direction: TruncateDirection,
+        body_len: usize,
+        max_body_len: usize,
+        expected_total_size: usize,
+    ) {
+        let body = TruncatingSerializer::new(Buf::new(vec![0; body_len], ..), direction);
+        let serializer = body.wrap_in(MaxBodyLenPacketBuilder { footer_len: 1, max_body_len });
+        let (buffer, total_size) = assert_matches!(
+            serializer.partial_serialize(&mut NoOpSerializationContext, new_buf_vec),
+            Ok(PartialSerializeResult::NewBuffer { buffer, total_size }) => (buffer, total_size)
+        );
+        assert_eq!(buffer.as_ref(), &[u8::try_from(max_body_len).unwrap()]);
+        assert_eq!(total_size, expected_total_size);
+    }
+
+    #[test_case(200, 150, 149, 150, 151; "outer_tighter_than_inner")]
+    #[test_case(100, 200, 100, 101, 102; "inner_tighter_than_outer")]
+    fn nested_partial_serialize_oversized_body(
+        inner_max_body: usize,
+        outer_max_body: usize,
+        expected_inner_header: u8,
+        expected_outer_header: u8,
+        expected_total_size: usize,
+    ) {
+        const BODY_LEN: usize = 300;
+        let data = vec![0u8; BODY_LEN];
+
+        let buf_serializer = Buf::new(data.clone(), ..)
+            .wrap_in(MaxBodyLenPacketBuilder { footer_len: 0, max_body_len: inner_max_body })
+            .wrap_in(MaxBodyLenPacketBuilder { footer_len: 0, max_body_len: outer_max_body });
+        let inner_serializer = data
+            .as_slice()
+            .into_serializer()
+            .wrap_in(MaxBodyLenPacketBuilder { footer_len: 0, max_body_len: inner_max_body })
+            .wrap_in(MaxBodyLenPacketBuilder { footer_len: 0, max_body_len: outer_max_body });
+
+        for result in [
+            buf_serializer.partial_serialize(&mut NoOpSerializationContext, new_buf_vec),
+            inner_serializer.partial_serialize(&mut NoOpSerializationContext, new_buf_vec),
+        ] {
+            let (buffer, total_size) = assert_matches!(
+                result,
+                Ok(PartialSerializeResult::NewBuffer { buffer, total_size }) => (buffer, total_size)
+            );
+            assert_eq!(buffer.as_ref(), &[expected_outer_header, expected_inner_header]);
+            assert_eq!(total_size, expected_total_size);
+        }
     }
 }

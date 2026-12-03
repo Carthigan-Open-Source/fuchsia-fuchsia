@@ -366,23 +366,28 @@ where
         constraints: PacketConstraints,
         alloc: A,
     ) -> Result<(BB, usize), SerializeError<A::Error>> {
-        // Copy IP header, extension header and up to 64 bytes of the body,
-        // which includes the transport headers.
+        // Copy IP header, extension headers and up to 64 bytes of the body,
+        // which includes the transport headers, capped to the clamped total
+        // size.
         let fixed_hdr = Ref::bytes(&self.fixed_hdr);
         let extension_hdrs = self.extension_hdrs.bytes();
-        let fixed_hdr_len = fixed_hdr.len();
-        let header_len = fixed_hdr_len + extension_hdrs.len();
-        let body_to_copy = self.body().len().min(TRANSPORT_HEADER_MAX_SIZE);
+        let header_len = fixed_hdr.len() + extension_hdrs.len();
+        let total_size = (header_len + self.body.len()).min(constraints.max_body_len());
+        let fixed_hdr_to_copy = fixed_hdr.len().min(total_size);
+        let extension_hdrs_to_copy = extension_hdrs.len().min(total_size - fixed_hdr_to_copy);
+        let header_to_copy = fixed_hdr_to_copy + extension_hdrs_to_copy;
+        let body_to_copy =
+            self.body().len().min(TRANSPORT_HEADER_MAX_SIZE).min(total_size - header_to_copy);
         let outer_header_len = constraints.header_len();
-        let mut buffer = alloc.layout_alloc(outer_header_len + header_len, body_to_copy, 0)?;
+        let mut buffer = alloc.layout_alloc(outer_header_len + header_to_copy, body_to_copy, 0)?;
         buffer.with_parts_mut(|prefix, mut body, _suffix| {
-            let extensions_pos = outer_header_len + fixed_hdr_len;
-            prefix[outer_header_len..extensions_pos].copy_from_slice(fixed_hdr);
-            prefix[extensions_pos..].copy_from_slice(extension_hdrs);
+            let extensions_pos = outer_header_len + fixed_hdr_to_copy;
+            prefix[outer_header_len..extensions_pos]
+                .copy_from_slice(&fixed_hdr[..fixed_hdr_to_copy]);
+            prefix[extensions_pos..].copy_from_slice(&extension_hdrs[..extension_hdrs_to_copy]);
             body.copy_from_slice(&self.body()[..body_to_copy]);
         });
-        buffer.grow_front(header_len);
-        let total_size = header_len + self.body.len();
+        buffer.grow_front(header_to_copy);
         Ok((buffer, total_size))
     }
 }
@@ -3524,6 +3529,43 @@ mod tests {
             Ok(PartialSerializeResult::NewBuffer { buffer, total_size: PACKET_LEN }) => buffer
         );
         assert_eq!(buf.as_ref(), PACKET_BYTES);
+    }
+
+    #[test_case(0, 0, 0; "zero")]
+    #[test_case(20, 20, 20; "within_fixed_header")]
+    #[test_case(44, 44, 44; "within_extension_headers")]
+    #[test_case(60, 60, 60; "within_copied_body")]
+    #[test_case(120, 120, 48 + TRANSPORT_HEADER_MAX_SIZE; "between_copied_body_and_total")]
+    #[test_case(200, 148, 48 + TRANSPORT_HEADER_MAX_SIZE; "unclamped")]
+    fn test_partial_serialize_parsed_constrained(
+        max_body_len: usize,
+        expected_total_size: usize,
+        expected_buf_len: usize,
+    ) {
+        let body: Vec<u8> = (0u8..100).collect();
+        let builder = Ipv6PacketBuilderWithFragmentHeader::new(
+            Ipv6PacketBuilder::new(DEFAULT_SRC_IP, DEFAULT_DST_IP, 64, IpProto::Tcp.into()),
+            FragmentOffset::ZERO,
+            /* more_fragments */ false,
+            12345,
+        );
+        let mut serialized = body
+            .into_serializer()
+            .wrap_in(builder)
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .unwrap();
+        let packet_bytes = serialized.as_ref().to_vec();
+        let packet = serialized.parse::<Ipv6Packet<_>>().unwrap();
+
+        let (buf, total_size) = packet
+            .partial_serialize_new_buf(
+                &mut NoOpSerializationContext,
+                PacketConstraints::new(0, 0, 0, max_body_len),
+                packet::new_buf_vec,
+            )
+            .unwrap();
+        assert_eq!(total_size, expected_total_size);
+        assert_eq!(buf.as_ref(), &packet_bytes[..expected_buf_len]);
     }
 
     #[test]
