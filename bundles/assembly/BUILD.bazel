@@ -1906,7 +1906,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/sys/runners/dso:package",
+        "//src/sys/runners/dso:package",
     ],
     core_shards = [
         "//src/sys/runners/dso:meta/dso_runner.core_shard.cml",

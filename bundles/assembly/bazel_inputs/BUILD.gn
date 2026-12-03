@@ -694,7 +694,7 @@ group("core_realm_eng") {
 }
 
 group("dso_runner") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/sys/runners/dso:package" ]
+  deps = []
 }
 
 group("core_realm_user_and_userdebug") {

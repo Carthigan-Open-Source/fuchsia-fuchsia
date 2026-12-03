@@ -38,7 +38,7 @@ rustc_binary(
         "src/main.rs",
         "src/util.rs",
     ],
-    binary_name = "dso_runner",
+    crate_name = "dso_runner",
     edition = "2024",
     link_deps = [
         "//sdk/lib/async-default",
@@ -202,6 +202,13 @@ fx_component(
     compiled_manifest = ":component_manifest",
     visibility = ["//src/sys/runners/dso/tests:__pkg__"],
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "dso_runner",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(
