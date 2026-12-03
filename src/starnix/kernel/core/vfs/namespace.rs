@@ -1555,12 +1555,11 @@ impl NamespaceNode {
         mode: FileMode,
         dev: DeviceId,
     ) -> Result<(NamespaceNode, CreationStatus), Errno> {
-        let mode = current_task.fs().apply_umask(mode);
         let (entry, status) = self.entry.get_or_create_entry(
             current_task,
             &self.mount,
             name,
-            |dir, mount, name| dir.create_node(current_task, mount, name, mode, dev),
+            |dir, mount, name| dir.create_node_with_umask(current_task, mount, name, mode, dev),
         )?;
         Ok((self.with_new_entry(entry), status))
     }
@@ -1581,10 +1580,9 @@ impl NamespaceNode {
         mode: FileMode,
         dev: DeviceId,
     ) -> Result<NamespaceNode, Errno> {
-        let mode = current_task.fs().apply_umask(mode);
         let entry =
             self.entry.create_entry(current_task, &self.mount, name, |dir, mount, name| {
-                dir.create_node(current_task, mount, name, mode, dev)
+                dir.create_node_with_umask(current_task, mount, name, mode, dev)
             })?;
         Ok(self.with_new_entry(entry))
     }
@@ -1616,7 +1614,6 @@ impl NamespaceNode {
         mode: FileMode,
         flags: OpenFlags,
     ) -> Result<NamespaceNode, Errno> {
-        let mode = current_task.fs().apply_umask(mode);
         Ok(self.with_new_entry(self.entry.create_tmpfile(
             current_task,
             &self.mount,

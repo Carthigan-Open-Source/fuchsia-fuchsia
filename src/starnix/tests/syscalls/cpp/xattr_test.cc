@@ -50,6 +50,7 @@ class XattrTest : public ::testing::Test {
   }
 
   int fd() const { return fd_.get(); }
+  const std::string& dir() const { return temp_dir_.path(); }
   const std::string& path() const { return test_file_path_; }
 
  private:
@@ -233,5 +234,26 @@ INSTANTIATE_TEST_SUITE_P(
                     XattrInvalidNameParam{"NoDotPrefix", "noprefix", ENOTSUP},
                     XattrInvalidNameParam{"EmptySuffixUserPrefix", "user.", EINVAL}),
     [](const testing::TestParamInfo<XattrInvalidNameParam>& info) { return info.param.test_name; });
+
+TEST_F(XattrTest, RemovexattrOnFifo) {
+  std::string fifo_path = dir() + "/xattr_test_fifo";
+  ASSERT_THAT(mkfifo(fifo_path.c_str(), 0644), SyscallSucceeds());
+
+  // With CAP_SYS_ADMIN, trusted.* xattrs can be set and removed on a FIFO.
+  constexpr char kTrustedAttr[] = "trusted.test";
+  ASSERT_THAT(setxattr(fifo_path.c_str(), kTrustedAttr, "val", 3, 0), SyscallSucceeds());
+  EXPECT_THAT(removexattr(fifo_path.c_str(), kTrustedAttr), SyscallSucceeds());
+  char buf[16];
+  EXPECT_THAT(getxattr(fifo_path.c_str(), kTrustedAttr, buf, sizeof(buf)),
+              SyscallFailsWithErrno(ENODATA));
+
+  // user.* xattrs remain disallowed on FIFOs with EPERM.
+  EXPECT_THAT(removexattr(fifo_path.c_str(), kAttrName), SyscallFailsWithErrno(EPERM));
+
+  // Empty name fails with ERANGE before prefix/type checks.
+  EXPECT_THAT(removexattr(fifo_path.c_str(), ""), SyscallFailsWithErrno(ERANGE));
+
+  EXPECT_THAT(unlink(fifo_path.c_str()), SyscallSucceeds());
+}
 
 }  // namespace

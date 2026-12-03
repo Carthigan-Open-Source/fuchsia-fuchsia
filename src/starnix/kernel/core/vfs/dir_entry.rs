@@ -659,7 +659,7 @@ impl DirEntry {
             FsNodeLinkBehavior::Allowed
         };
 
-        let node = self.node.create_tmpfile(current_task, mount, mode, link_behavior)?;
+        let node = self.node.create_tmpfile_with_umask(current_task, mount, mode, link_behavior)?;
         let local_name = format!("#{}", node.ino).into();
         Ok(DirEntry::new_deleted(node, Some(self.clone()), local_name))
     }

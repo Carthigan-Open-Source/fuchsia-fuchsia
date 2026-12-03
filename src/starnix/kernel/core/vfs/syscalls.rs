@@ -1456,10 +1456,6 @@ fn do_removexattr(
     node: &NamespaceNode,
     name_addr: UserCString,
 ) -> Result<(), Errno> {
-    let mode = node.entry.node.info().mode;
-    if mode.is_chr() || mode.is_fifo() {
-        return error!(EPERM);
-    }
     let name = read_xattr_name(current_task, name_addr)?;
     node.entry.node.remove_xattr(current_task, &node.mount, name.as_ref())
 }

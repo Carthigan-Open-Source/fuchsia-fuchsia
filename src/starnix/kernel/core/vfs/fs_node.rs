@@ -1501,13 +1501,62 @@ impl FsNode {
         }
     }
 
+    /// Creates a child node using `mode` verbatim without applying `current_task.fs().umask()`.
+    ///
+    /// Intended for internal creation paths (such as overlay upper-layer creation or callers that
+    /// have already computed the final mode). User-facing creation paths should go through
+    /// [`NamespaceNode::create_node`] or [`NamespaceNode::open_create_node`] (which delegate to
+    /// `Self::create_node_with_umask`).
     pub fn create_node(
+        &self,
+        current_task: &CurrentTask,
+        mount: &MountInfo,
+        name: &FsStr,
+        mode: FileMode,
+        dev: DeviceId,
+    ) -> Result<FsNodeHandle, Errno> {
+        self.create_node_internal(
+            current_task,
+            mount,
+            name,
+            mode,
+            dev,
+            /* apply_umask = */ false,
+        )
+    }
+
+    /// Creates a child node for user-facing creation paths, applying `current_task.fs().umask()`
+    /// to `mode`.
+    ///
+    /// Unlike [`Self::create_node`], which uses `mode` verbatim for internal creation paths, this
+    /// variant handles `umask` inside `FsNode` so filesystems supporting POSIX ACLs can suppress
+    /// `umask` when inheriting a parent directory's default ACL.
+    pub(super) fn create_node_with_umask(
+        &self,
+        current_task: &CurrentTask,
+        mount: &MountInfo,
+        name: &FsStr,
+        mode: FileMode,
+        dev: DeviceId,
+    ) -> Result<FsNodeHandle, Errno> {
+        self.create_node_internal(
+            current_task,
+            mount,
+            name,
+            mode,
+            dev,
+            /* apply_umask = */ true,
+        )
+    }
+
+    fn create_node_internal(
         &self,
         current_task: &CurrentTask,
         mount: &MountInfo,
         name: &FsStr,
         mut mode: FileMode,
         dev: DeviceId,
+        apply_umask: bool,
     ) -> Result<FsNodeHandle, Errno> {
         assert!(
             !matches!(mode.fmt(), FileMode::EMPTY | FileMode::IFLNK),
@@ -1521,6 +1570,10 @@ impl FsNode {
             CheckAccessReason::InternalPermissionChecks,
             security::Auditable::Name(name),
         )?;
+
+        if apply_umask {
+            mode = current_task.fs().apply_umask(mode);
+        }
 
         if mode.is_dir() {
             // Even though the man page for mknod(2) says that mknod "cannot be used to create
@@ -1635,12 +1688,74 @@ impl FsNode {
             .unwrap_or_else(|| Ok(()))
     }
 
+    /// Creates an anonymous temporary file using `mode` verbatim without applying
+    /// `current_task.fs().umask()`.
+    ///
+    /// Intended for internal creation paths. User-facing `O_TMPFILE` creation paths should go
+    /// through [`NamespaceNode::create_tmpfile`] (which delegates to
+    /// `Self::create_tmpfile_with_umask`).
     pub fn create_tmpfile(
         &self,
         current_task: &CurrentTask,
         mount: &MountInfo,
         mode: FileMode,
         link_behavior: FsNodeLinkBehavior,
+    ) -> Result<FsNodeHandle, Errno> {
+        self.create_tmpfile_checked(
+            current_task,
+            mount,
+            mode,
+            link_behavior,
+            /* apply_umask = */ false,
+        )
+    }
+
+    /// Creates an anonymous temporary file for user-facing `O_TMPFILE` creation paths, applying
+    /// `current_task.fs().umask()` to `mode`.
+    ///
+    /// Unlike [`Self::create_tmpfile`], which uses `mode` verbatim for internal creation paths,
+    /// this variant handles `umask` inside `FsNode` so filesystems supporting POSIX ACLs can
+    /// suppress `umask` when inheriting a parent directory's default ACL.
+    pub(super) fn create_tmpfile_with_umask(
+        &self,
+        current_task: &CurrentTask,
+        mount: &MountInfo,
+        mode: FileMode,
+        link_behavior: FsNodeLinkBehavior,
+    ) -> Result<FsNodeHandle, Errno> {
+        self.create_tmpfile_checked(
+            current_task,
+            mount,
+            mode,
+            link_behavior,
+            /* apply_umask = */ true,
+        )
+    }
+
+    /// Creates an unlinked regular file child for a kernel-internal operation without checking
+    /// directory write access or applying `current_task.fs().umask()`, while still initializing
+    /// the new node's security label.
+    pub(super) fn create_tmpfile_internal(
+        &self,
+        current_task: &CurrentTask,
+        mode: FileMode,
+        link_behavior: FsNodeLinkBehavior,
+    ) -> Result<FsNodeHandle, Errno> {
+        self.create_tmpfile_unchecked(
+            current_task,
+            mode,
+            link_behavior,
+            /* apply_umask = */ false,
+        )
+    }
+
+    fn create_tmpfile_checked(
+        &self,
+        current_task: &CurrentTask,
+        mount: &MountInfo,
+        mode: FileMode,
+        link_behavior: FsNodeLinkBehavior,
+        apply_umask: bool,
     ) -> Result<FsNodeHandle, Errno> {
         self.check_access(
             current_task,
@@ -1649,17 +1764,19 @@ impl FsNode {
             CheckAccessReason::InternalPermissionChecks,
             security::Auditable::Location(std::panic::Location::caller()),
         )?;
-        self.create_tmpfile_internal(current_task, mode, link_behavior)
+        self.create_tmpfile_unchecked(current_task, mode, link_behavior, apply_umask)
     }
 
-    /// Creates an unlinked regular file child for a kernel-internal operation without checking
-    /// directory write access, while still initializing the new node's security label.
-    pub(super) fn create_tmpfile_internal(
+    fn create_tmpfile_unchecked(
         &self,
         current_task: &CurrentTask,
         mut mode: FileMode,
         link_behavior: FsNodeLinkBehavior,
+        apply_umask: bool,
     ) -> Result<FsNodeHandle, Errno> {
+        if apply_umask {
+            mode = current_task.fs().apply_umask(mode);
+        }
         let mut owner = current_task.current_fscred();
         self.update_metadata_for_child(current_task, &mut mode, &mut owner);
         let node = self.ops().create_tmpfile(self, current_task, mode, owner)?;

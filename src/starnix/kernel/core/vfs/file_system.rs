@@ -257,6 +257,12 @@ impl FileSystem {
         self.ops.has_casefold_support()
     }
 
+    /// Returns whether this filesystem supports POSIX.1e ACLs (`system.posix_acl_access` and
+    /// `system.posix_acl_default`).
+    pub fn supports_posix_acl(&self) -> bool {
+        self.ops.supports_posix_acl()
+    }
+
     /// Returns whether any node in this filesystem currently has an active inotify watch.
     #[inline]
     pub fn has_inotify_watches(&self) -> bool {
@@ -691,6 +697,12 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
 
     /// Returns whether this filesystem supports casefolded directory lookups.
     fn has_casefold_support(&self) -> bool {
+        false
+    }
+
+    /// Returns whether this filesystem supports POSIX.1e ACLs (`system.posix_acl_access` and
+    /// `system.posix_acl_default`).
+    fn supports_posix_acl(&self) -> bool {
         false
     }
 

@@ -572,9 +572,7 @@ impl StarnixNodeConnection {
                         ResolveFlags::empty(),
                     ) {
                         Err(e) if e == errno!(EISDIR) && create_directory => {
-                            let mode = current_task
-                                .fs()
-                                .apply_umask(FileMode::from_bits(0o777) | FileMode::IFDIR);
+                            let mode = FileMode::from_bits(0o777) | FileMode::IFDIR;
                             let name = node.create_node(
                                 &current_task,
                                 name.as_ref(),
