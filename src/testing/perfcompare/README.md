@@ -100,3 +100,8 @@ side:
 ```sh
 python3 src/testing/perfcompare/perfcompare.py compare_perf perf_results_before perf_results_after
 ```
+
+## See also
+
+* [Sample builds](sample_builds.md): Reference on how sample builds in
+  Fuchsia Infra can be used as shared baseline builds.

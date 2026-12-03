@@ -2,6 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+"""Subcommands for interacting with Fuchsia Infra perf builds.
+
+See sample_builds.md in this directory for a reference on how sample
+builds in Fuchsia Infra can be used as shared baseline builds.
+"""
+
 import argparse
 import collections
 import concurrent.futures
