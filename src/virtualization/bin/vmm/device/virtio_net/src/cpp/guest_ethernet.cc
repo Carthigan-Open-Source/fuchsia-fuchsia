@@ -288,7 +288,8 @@ void GuestEthernet::Init(
 
             // Inform our parent that the port is active.
             ZX_ASSERT(parent_.buffer(arena)
-                          ->PortStatusChanged(kPortId, fidl::ToWire(arena, GetPortStatus()))
+                          ->PortStatusChanged(kPortId, fidl::ToWire(arena, GetPortStatus()),
+                                              zx::eventpair{})
                           .ok());
 
             completer.buffer(arena).Reply(ZX_OK);

@@ -999,8 +999,8 @@ void IgcDriver::HandleIrq(async_dispatcher_t* dispatcher, async::IrqBase* irq_ba
       auto builder = netdev::wire::PortStatus::Builder(arena);
       builder.mtu(kEtherMtu).flags(online_ ? netdev::wire::StatusFlags::kOnline
                                            : netdev::wire::StatusFlags{});
-      if (fidl::OneWayStatus status =
-              adapter_->netdev_ifc.buffer(arena)->PortStatusChanged(kPortId, builder.Build());
+      if (fidl::OneWayStatus status = adapter_->netdev_ifc.buffer(arena)->PortStatusChanged(
+              kPortId, builder.Build(), zx::eventpair{});
           !status.ok()) {
         fdf::error("Failed to update port status: {}", status.FormatDescription());
         return;

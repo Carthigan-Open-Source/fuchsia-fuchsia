@@ -41,6 +41,7 @@ fidl("fuchsia.hardware.network.driver") {
     "//sdk/fidl/fuchsia.hardware.network",
     "//sdk/fidl/fuchsia.net",
     "//sdk/fidl/fuchsia.power.broker",
+    "//sdk/fidl/fuchsia.power.system",
     "//zircon/vdso/zx",
   ]
 }

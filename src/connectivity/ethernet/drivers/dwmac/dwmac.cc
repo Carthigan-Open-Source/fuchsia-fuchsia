@@ -154,7 +154,8 @@ void DWMacDevice::SendPortStatus() {
                          .Build();
 
   zxlogf(ERROR, "Communicating port status of %d", (int)online_);
-  if (auto result = netdevice_.buffer(arena)->PortStatusChanged(kPortId, port_status);
+  if (auto result =
+          netdevice_.buffer(arena)->PortStatusChanged(kPortId, port_status, zx::eventpair{});
       !result.ok()) {
     zxlogf(ERROR, "Failed to send port status changed: %s", result.FormatDescription().c_str());
     return;
@@ -467,17 +468,15 @@ DWMacDevice::DWMacDevice(zx_device_t* device, fdf::PDev pdev, zx::bti bti,
       pdev_(std::move(pdev)),
       eth_board_(fidl::WireSyncClient(std::move(eth_board))),
       vmo_store_({
-          .map =
-              vmo_store::MapOptions{
-                  .vm_option = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_REQUIRE_NON_RESIZABLE,
-                  .vmar = nullptr,
-              },
-          .pin =
-              vmo_store::PinOptions{
-                  .bti = zx::unowned_bti(bti_),
-                  .bti_pin_options = ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE,
-                  .index = true,
-              },
+          .map = vmo_store::MapOptions{
+              .vm_option = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_REQUIRE_NON_RESIZABLE,
+              .vmar = nullptr,
+          },
+          .pin = vmo_store::PinOptions{
+              .bti = zx::unowned_bti(bti_),
+              .bti_pin_options = ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE,
+              .index = true,
+          },
       }) {}
 
 void DWMacDevice::ReleaseBuffers() {

@@ -965,7 +965,7 @@ impl GvnicDriver {
                     inner.netdev_ifc.clone().map(|ifc| (ifc, inner.port_status()))
                 };
                 if let Some((ifc, status)) = status_update {
-                    let _ = ifc.port_status_changed(PORT_ID, status).await;
+                    let _ = ifc.port_status_changed(PORT_ID, status, None::<zx::EventPair>).await;
                 }
             }
         });

@@ -70,17 +70,15 @@ NetworkDevice::NetworkDevice(VirtioNetDriver* driver, zx::bti bti_handle,
       incoming_(incoming),
       node_name_(node_name),
       vmo_store_({
-          .map =
-              vmo_store::MapOptions{
-                  .vm_option = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_REQUIRE_NON_RESIZABLE,
-                  .vmar = nullptr,
-              },
-          .pin =
-              vmo_store::PinOptions{
-                  .bti = zx::unowned_bti(bti()),
-                  .bti_pin_options = ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE,
-                  .index = true,
-              },
+          .map = vmo_store::MapOptions{
+              .vm_option = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_REQUIRE_NON_RESIZABLE,
+              .vmar = nullptr,
+          },
+          .pin = vmo_store::PinOptions{
+              .bti = zx::unowned_bti(bti()),
+              .bti_pin_options = ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE,
+              .index = true,
+          },
       }) {}
 
 NetworkDevice::~NetworkDevice() {}
@@ -345,11 +343,10 @@ bool NetworkDevice::IrqRingUpdateInternal() {
           .length = len,
       };
       *rx_it++ = netdev::wire::RxBuffer{
-          .meta =
-              {
-                  .port = kPortId,
-                  .frame_type = fuchsia_hardware_network::wire::FrameType::kEthernet,
-              },
+          .meta = {
+              .port = kPortId,
+              .frame_type = fuchsia_hardware_network::wire::FrameType::kEthernet,
+          },
           .data = fidl::VectorView<netdev::wire::RxBufferPart>::FromExternal(&*parts_list, 1),
       };
       rx_.FreeDesc(id);
@@ -385,8 +382,8 @@ void NetworkDevice::IrqConfigChange() {
 
   const fuchsia_hardware_network::PortStatus port_status = ReadStatus();
   fdf::Arena arena(0u);
-  if (fidl::OneWayStatus status =
-          ifc_.buffer(arena)->PortStatusChanged(kPortId, fidl::ToWire(arena, port_status));
+  if (fidl::OneWayStatus status = ifc_.buffer(arena)->PortStatusChanged(
+          kPortId, fidl::ToWire(arena, port_status), zx::eventpair{});
       !status.ok()) {
     fdf::error("Failed to send port status changed: {}", status.FormatDescription());
     RemoveDevice();
@@ -486,8 +483,8 @@ void NetworkDevice::Start(fdf::Arena& arena, StartCompleter::Sync& completer) {
       fbl::AutoLock lock(&state_lock_);
       if (ifc_.is_valid()) {
         const fuchsia_hardware_network::PortStatus port_status = ReadStatus();
-        if (fidl::OneWayStatus status =
-                ifc_.buffer(arena)->PortStatusChanged(kPortId, fidl::ToWire(arena, port_status));
+        if (fidl::OneWayStatus status = ifc_.buffer(arena)->PortStatusChanged(
+                kPortId, fidl::ToWire(arena, port_status), zx::eventpair{});
             !status.ok()) {
           fdf::error("Failed to send port status changed: {}", status.FormatDescription());
           completer.Close(status.status());
@@ -515,8 +512,8 @@ void NetworkDevice::Stop(fdf::Arena& arena, StopCompleter::Sync& completer) {
     fuchsia_hardware_network::PortStatus port_status = ReadStatus();
     port_status.flags().value() &= ~fuchsia_hardware_network::wire::StatusFlags::kOnline;
 
-    if (fidl::OneWayStatus status =
-            ifc_.buffer(arena)->PortStatusChanged(kPortId, fidl::ToWire(arena, port_status));
+    if (fidl::OneWayStatus status = ifc_.buffer(arena)->PortStatusChanged(
+            kPortId, fidl::ToWire(arena, port_status), zx::eventpair{});
         !status.ok()) {
       fdf::error("Failed to send port status changed: {}", status.FormatDescription());
       completer.Close(status.status());

@@ -237,7 +237,8 @@ void FakeNetworkPortImpl::SetStatus(const PortStatus& status) {
     auto builder = fuchsia_hardware_network::wire::PortStatus::Builder(fidl_arena);
     builder.mtu(status_.mtu).flags(status_.flags);
     fdf::Arena arena('NETD');
-    EXPECT_TRUE(netdev_ifc_->buffer(arena)->PortStatusChanged(id_, builder.Build()).ok());
+    EXPECT_TRUE(
+        netdev_ifc_->buffer(arena)->PortStatusChanged(id_, builder.Build(), zx::eventpair{}).ok());
   }
 }
 
@@ -414,10 +415,9 @@ void FakeNetworkDeviceImpl::QueueRxSpace(
           .length = length,
       };
       rx_buffer = {
-          .meta =
-              {
-                  .frame_type = fuchsia_hardware_network::wire::FrameType::kEthernet,
-              },
+          .meta = {
+              .frame_type = fuchsia_hardware_network::wire::FrameType::kEthernet,
+          },
           .data =
               fidl::VectorView<fuchsia_hardware_network_driver::wire::RxBufferPart>::FromExternal(
                   &part, 1),

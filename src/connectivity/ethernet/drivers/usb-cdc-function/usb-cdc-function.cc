@@ -1934,8 +1934,8 @@ fuchsia_hardware_network::PortStatus UsbCdcFunction::ReadStatus() const {
 void UsbCdcFunction::UpdatePortStatus() {
   if (netdevice_ifc_.is_valid()) {
     fdf::Arena arena(kArenaTag);
-    fidl::OneWayStatus status =
-        netdevice_ifc_.buffer(arena)->PortStatusChanged(kPortId, fidl::ToWire(arena, ReadStatus()));
+    fidl::OneWayStatus status = netdevice_ifc_.buffer(arena)->PortStatusChanged(
+        kPortId, fidl::ToWire(arena, ReadStatus()), zx::eventpair{});
     if (!status.ok()) {
       fdf::error("Failed to notify port status: {}", status.FormatDescription());
     }

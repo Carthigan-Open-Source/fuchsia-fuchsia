@@ -51,11 +51,10 @@ zx::result<> NetdeviceMigration::Start(fdf::DriverContext context) {
   }
 
   vmo_store::Options opts = {
-      .map =
-          vmo_store::MapOptions{
-              .vm_option = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_REQUIRE_NON_RESIZABLE,
-              .vmar = nullptr,
-          },
+      .map = vmo_store::MapOptions{
+          .vm_option = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_REQUIRE_NON_RESIZABLE,
+          .vmar = nullptr,
+      },
   };
   ethernet_info_t eth_info;
   if (zx_status_t status = ethernet_.Query(0, &eth_info); status != ZX_OK) {
@@ -227,7 +226,8 @@ void NetdeviceMigration::EthernetIfcStatus(uint32_t status) __TA_EXCLUDES(status
                       .flags(port_status_flags_)
                       .Build();
   }
-  if (fidl::OneWayStatus status = netdevice_.buffer(arena)->PortStatusChanged(kPortId, port_status);
+  if (fidl::OneWayStatus status =
+          netdevice_.buffer(arena)->PortStatusChanged(kPortId, port_status, zx::eventpair{});
       !status.ok()) {
     fdf::error("Failed to send port status changed: {}", status.FormatDescription());
     return;
@@ -273,11 +273,10 @@ void NetdeviceMigration::EthernetIfcRecv(const uint8_t* data_buffer, size_t data
         .length = static_cast<uint32_t>(data_size),
     };
     netdev::wire::RxBuffer buf = {
-        .meta =
-            {
-                .port = kPortId,
-                .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
-            },
+        .meta = {
+            .port = kPortId,
+            .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
+        },
         .data = fidl::VectorView<netdev::wire::RxBufferPart>::FromExternal(&part, 1),
     };
     fdf::Arena arena(0u);

@@ -1578,8 +1578,8 @@ void RndisFunction::UpdatePortStatus() {
     return;
   }
   fdf::Arena arena(kArenaTag);
-  fidl::OneWayStatus status =
-      netdevice_ifc_.buffer(arena)->PortStatusChanged(kPortId, fidl::ToWire(arena, ReadStatus()));
+  fidl::OneWayStatus status = netdevice_ifc_.buffer(arena)->PortStatusChanged(
+      kPortId, fidl::ToWire(arena, ReadStatus()), zx::eventpair{});
   if (!status.ok()) {
     fdf::error("Failed to update port status: {}", status.FormatDescription());
   }

@@ -226,8 +226,8 @@ void NetworkPort::SetPortOnline(bool online) {
   }
 
   fdf::Arena arena('NETD');
-  auto status =
-      netdev_ifc_.buffer(arena)->PortStatusChanged(port_id_, fidl::ToWire(arena, port_status));
+  auto status = netdev_ifc_.buffer(arena)->PortStatusChanged(
+      port_id_, fidl::ToWire(arena, port_status), zx::eventpair{});
   if (!status.ok()) {
     fdf::error("Call to PortStatusChanged failed: {}", status.FormatDescription());
   }

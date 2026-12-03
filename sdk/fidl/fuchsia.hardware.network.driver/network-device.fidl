@@ -79,6 +79,7 @@ library fuchsia.hardware.network.driver;
 
 using fuchsia.hardware.network;
 using fuchsia.power.broker;
+using fuchsia.power.system;
 using zx;
 
 /// Maximum number of disjoint parts a buffer may have.
@@ -388,14 +389,17 @@ type RxBufferManagement = flexible union {
 closed protocol NetworkDeviceIfc {
     /// Notifies the interface of status changes on port with `id`.
     ///
-    /// Port status changes must always be notified through `StatusChanged`. The
-    /// interface will not poll ports for status via [`NetworkPort.GetStatus`].
+    /// Port status changes must always be notified through `PortStatusChanged`.
+    /// The interface will not poll ports for status via [`NetworkPort.GetStatus`].
     ///
     /// + request `id` port identifier.
     /// + request `new_status` new port's status.
-    strict PortStatusChanged(struct {
+    /// + request `wake_lease` an optional wake lease to prevent system
+    ///   suspension while the status change is processed.
+    strict PortStatusChanged(resource struct {
         id fuchsia.hardware.network.BasePortId;
         new_status fuchsia.hardware.network.PortStatus;
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
     /// Instantiates a new port with `id`.
     ///

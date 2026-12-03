@@ -106,10 +106,9 @@ void DeviceAdapter::Stop(fdf::Arena& arena, StopCompleter::Sync& completer) {
           .length = 0,
       };
       *return_head++ = {
-          .meta =
-              {
-                  .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
-              },
+          .meta = {
+              .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
+          },
           .data =
               fidl::VectorView<fuchsia_hardware_network_driver::wire::RxBufferPart>::FromExternal(
                   &part, 1),
@@ -232,10 +231,9 @@ void DeviceAdapter::QueueRxSpace(
             .length = 0,
         };
         *return_head++ = {
-            .meta =
-                {
-                    .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
-                },
+            .meta = {
+                .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
+            },
             .data =
                 fidl::VectorView<fuchsia_hardware_network_driver::wire::RxBufferPart>::FromExternal(
                     &part, 1),
@@ -432,11 +430,10 @@ void DeviceAdapter::EnqueueRx(uint8_t port_id, fuchsia_hardware_network::wire::F
                       return_rx_parts_[return_rx_parts_count_++] = part;
                     });
   auto& ret = return_rx_list_.emplace_back(fuchsia_hardware_network_driver::wire::RxBuffer{
-      .meta =
-          {
-              .port = port_id,
-              .frame_type = frame_type,
-          },
+      .meta = {
+          .port = port_id,
+          .frame_type = frame_type,
+      },
       .data = fidl::VectorView<fuchsia_hardware_network_driver::wire::RxBufferPart>::FromExternal(
           &return_rx_parts_[old_rx_parts_count], return_rx_parts_count_ - old_rx_parts_count),
   });
@@ -541,7 +538,8 @@ void DeviceAdapter::OnPortStatusChanged(uint8_t port_id, const PortStatus& new_s
   fdf::Arena arena(0u);
   auto wire = fuchsia_hardware_network::wire::PortStatus::Builder(arena);
   new_status.AddToBuilder(wire);
-  fidl::OneWayStatus status = device_iface_.buffer(arena)->PortStatusChanged(port_id, wire.Build());
+  fidl::OneWayStatus status =
+      device_iface_.buffer(arena)->PortStatusChanged(port_id, wire.Build(), zx::eventpair{});
   if (!status.ok()) {
     FX_PLOGST(ERROR, "tun", status.status()) << "failed to report online status change";
     parent_->RequestErrorUnbind();

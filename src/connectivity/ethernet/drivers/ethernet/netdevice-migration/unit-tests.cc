@@ -613,7 +613,8 @@ TEST_F(NetdeviceMigrationEthernetSetupTest, EthernetIfcStatus) {
                           testing::Property(&fuchsia_hardware_network::wire::PortStatus::flags,
                                             fuchsia_hardware_network::wire::StatusFlags::kOnline),
                           testing::Property(&fuchsia_hardware_network::wire::PortStatus::mtu,
-                                            ETH_MTU_SIZE)))),
+                                            ETH_MTU_SIZE)),
+                      testing::Property(&zx::eventpair::is_valid, false))),
                   testing::_, testing::_))
       .WillOnce([&] { port_status_changed.Signal(); });
 
@@ -646,7 +647,8 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, EthernetIfcStatusCalledFromEthernetIm
                           testing::Property(&fuchsia_hardware_network::wire::PortStatus::flags,
                                             fuchsia_hardware_network::wire::StatusFlags::kOnline),
                           testing::Property(&fuchsia_hardware_network::wire::PortStatus::mtu,
-                                            ETH_MTU_SIZE)))),
+                                            ETH_MTU_SIZE)),
+                      testing::Property(&zx::eventpair::is_valid, false))),
                   testing::_, testing::_))
       .WillOnce([&] { port_status_changed.Signal(); });
 
@@ -747,25 +749,22 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, NetworkDeviceImplQueueRxSpace) {
   // buffers to assert on, while observing preconditions on length.
   netdev::wire::RxSpaceBuffer spaces[] = {
       {
-          .region =
-              {
-                  .offset = 42,
-                  .length = ETH_MTU_SIZE,
-              },
+          .region = {
+              .offset = 42,
+              .length = ETH_MTU_SIZE,
+          },
       },
       {
-          .region =
-              {
-                  .offset = 0,
-                  .length = kMaxBufferSize,
-              },
+          .region = {
+              .offset = 0,
+              .length = kMaxBufferSize,
+          },
       },
       {
-          .region =
-              {
-                  .offset = 13,
-                  .length = ETH_MTU_SIZE + 100,
-              },
+          .region = {
+              .offset = 13,
+              .length = ETH_MTU_SIZE + 100,
+          },
       },
   };
   // An unstarted netdevice will immediately return queued buffers.
@@ -808,10 +807,9 @@ TEST_P(QueueRxSpaceFailedPreconditionTest, RemovesDriver) {
   netdev::wire::RxSpaceBuffer spaces[] = {
       {
           .id = kSpaceId,
-          .region =
-              {
-                  .length = GetParam(),
-              },
+          .region = {
+              .length = GetParam(),
+          },
       },
   };
   AssertDriverIsRunning();
@@ -841,12 +839,11 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, EthernetIfcRecv) {
   netdev::wire::RxSpaceBuffer spaces[] = {
       {
           .id = kSpaceId,
-          .region =
-              {
-                  .vmo = kVmoId,
-                  .offset = 0,
-                  .length = kMaxBufferSize,
-              },
+          .region = {
+              .vmo = kVmoId,
+              .offset = 0,
+              .length = kMaxBufferSize,
+          },
       },
   };
   QueueRxSpace(spaces, std::size(spaces));
@@ -908,12 +905,11 @@ TEST_P(RecvFailedPreconditionTest, RemovesDriver) {
   netdev::wire::RxSpaceBuffer spaces[] = {
       {
           .id = kSpaceId,
-          .region =
-              {
-                  .vmo = input.vmo_id,
-                  .offset = input.offset,
-                  .length = kMaxBufferSize,
-              },
+          .region = {
+              .vmo = input.vmo_id,
+              .offset = input.offset,
+              .length = kMaxBufferSize,
+          },
       },
   };
   QueueRxSpace(spaces, std::size(spaces));
@@ -1345,11 +1341,10 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, ReturnsRxBuffersOnStop) {
   netdev::wire::RxSpaceBuffer spaces[] = {
       {
           .id = kBufId,
-          .region =
-              {
-                  .offset = 42,
-                  .length = ETH_MTU_SIZE,
-              },
+          .region = {
+              .offset = 42,
+              .length = ETH_MTU_SIZE,
+          },
       },
   };
   ASSERT_NO_FATAL_FAILURE(NetdevImplStart(ZX_OK));
