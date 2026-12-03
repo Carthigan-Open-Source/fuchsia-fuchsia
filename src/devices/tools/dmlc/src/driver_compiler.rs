@@ -1218,7 +1218,6 @@ mod tests {
                     name: "acpi",
                     primary: true,
                     bind: {
-                        banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                         acpi: {
                             hid: "PNP0C0A",
                         },
@@ -1248,7 +1247,7 @@ mod tests {
         compile_driver(&args, "2026").unwrap();
 
         let bind_content = std::fs::read_to_string(&bind_path).unwrap();
-        assert!(bind_content.contains("primary parent \"acpi\" {\n  fuchsia.BIND_PROTOCOL == fuchsia.acpi.BIND_PROTOCOL.DEVICE;\n  fuchsia.Service == \"fuchsia.hardware.acpi.Service\";\n  fuchsia.acpi.HID == \"PNP0C0A\";\n}"));
+        assert!(bind_content.contains("primary parent \"acpi\" {\n  fuchsia.Service == \"fuchsia.hardware.acpi.Service\";\n  fuchsia.acpi.HID == \"PNP0C0A\";\n}"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

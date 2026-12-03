@@ -426,11 +426,9 @@ DeviceBuilder::GetFragmentBindRulesAndPropertiesForChild(size_t child_index) {
 std::pair<std::vector<ddk::BindRule>, std::vector<device_bind_prop_t>>
 DeviceBuilder::GetFragmentBindRulesAndPropertiesForSelf() {
   std::vector<ddk::BindRule> bind_rules = {
-      ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_acpi::BIND_PROTOCOL_DEVICE),
       ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.acpi.Service"),
   };
   std::vector<device_bind_prop_t> properties = {
-      ddk::MakeProperty(bind_fuchsia::PROTOCOL, bind_fuchsia_acpi::BIND_PROTOCOL_DEVICE),
       ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.hardware.acpi.Service"),
   };
 
