@@ -3354,7 +3354,6 @@ mod tests {
         let scheduler_manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
 
         spawn_kernel_with_scheduler_and_run_sync(scheduler_manager, move |current_task| {
-            current_task.thread_group().write().did_exec = true;
             current_task.set_command_name(TaskCommand::new(b"RenderThread"));
 
             let attr_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
@@ -3362,7 +3361,7 @@ mod tests {
 
             let current_role = || {
                 let state = current_task.scheduler_state.lock().clone();
-                current_task.kernel().scheduler.role_name(current_task, &state).unwrap()
+                current_task.kernel().scheduler.role_name(current_task, &state)
             };
 
             // Initial sched_getattr returns default uclamp values (0, 1024).

@@ -61,7 +61,6 @@ use starnix_uapi::errors::{Errno, errno};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::signals::SIGKILL;
 use starnix_uapi::{VMADDR_CID_HOST, from_status_like_fdio};
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -1155,10 +1154,7 @@ impl Kernel {
                         node.record_child("sched", |node| {
                             node.record_string(
                                 "role_name",
-                                self.scheduler
-                                    .role_name(&task, &scheduler_state)
-                                    .map(|n| Cow::Borrowed(n))
-                                    .unwrap_or_else(|e| Cow::Owned(e.to_string())),
+                                self.scheduler.role_name(&task, &scheduler_state),
                             );
                             node.record_string("state", format!("{scheduler_state:?}"));
                         });

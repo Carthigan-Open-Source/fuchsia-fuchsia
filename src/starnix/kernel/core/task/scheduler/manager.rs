@@ -176,37 +176,27 @@ impl SchedulerManager {
     }
 
     /// Return the currently active role name for this task. Requires read access to `task`'s state,
-    /// should only be called by code which is not already modifying the provided `task` or holding
-    /// `task.scheduler_state`.
-    pub(crate) fn role_name(
-        &self,
-        task: &Task,
-        scheduler_state: &SchedulerState,
-    ) -> Result<&str, Errno> {
-        let thread_group = task.thread_group();
-        let thread_group_state = thread_group.read();
-        // Only inherit custom roles if the process has executed `execve`. Child processes created
-        // via `fork` only inherit standard scheduling policies (SCHED_NORMAL/SCHED_FIFO) with
-        // default profiles to maintain basic parity with Linux and prevent demand amplification.
-        if thread_group_state.did_exec {
-            let thread_name = task.command();
-            let process_name = if task.tid == task.pid {
-                thread_name.clone()
-            } else {
-                task.pid.get_task().map_err(|_| errno!(EINVAL))?.command()
-            };
+    /// should only be called by code which is not already modifying the provided `task`.
+    pub(crate) fn role_name(&self, task: &Task, scheduler_state: &SchedulerState) -> &str {
+        self.resolve_task_role(task, scheduler_state).0
+    }
 
-            return Ok(self
-                .resolve_role_name(
-                    &process_name,
-                    &thread_name,
-                    &task.read().cpuset_path,
-                    task.is_leader(),
-                    scheduler_state,
-                )
-                .0);
-        }
-        Ok(scheduler_state.role_name())
+    fn resolve_task_role(&self, task: &Task, scheduler_state: &SchedulerState) -> (&str, bool) {
+        let is_leader = task.is_leader();
+        let thread_name = task.explicit_command();
+        let process_name = if is_leader {
+            thread_name.clone()
+        } else {
+            task.pid.get_task().ok().and_then(|leader| leader.explicit_command())
+        };
+
+        self.resolve_role_name(
+            process_name.as_ref(),
+            thread_name.as_ref(),
+            &task.read().cpuset_path,
+            is_leader,
+            scheduler_state,
+        )
     }
 
     /// Resolves `(role_name, is_system_mode_dependent)` for offline role-override tests without a
@@ -228,10 +218,12 @@ impl SchedulerManager {
             !is_leader || process_name == thread_name,
             "is_leader=true requires matching process_name ({process_name:?}) and thread_name ({thread_name:?})"
         );
+        let process_command = TaskCommand::new(process_name.as_bytes());
+        let thread_command = TaskCommand::new(thread_name.as_bytes());
         Ok(Self::resolve_role_name_with_overrides(
             role_overrides,
-            &TaskCommand::new(process_name.as_bytes()),
-            &TaskCommand::new(thread_name.as_bytes()),
+            Some(&process_command),
+            Some(&thread_command),
             cgroup_path,
             is_leader,
             scheduler_state,
@@ -241,8 +233,8 @@ impl SchedulerManager {
 
     fn resolve_role_name(
         &self,
-        process_name: &TaskCommand,
-        thread_name: &TaskCommand,
+        process_name: Option<&TaskCommand>,
+        thread_name: Option<&TaskCommand>,
         cgroup_path: &str,
         is_leader: bool,
         scheduler_state: &SchedulerState,
@@ -261,8 +253,8 @@ impl SchedulerManager {
 
     fn resolve_role_name_with_overrides<'a>(
         role_overrides: &'a RoleOverrides,
-        process_name: &TaskCommand,
-        thread_name: &TaskCommand,
+        process_name: Option<&TaskCommand>,
+        thread_name: Option<&TaskCommand>,
         cgroup_path: &str,
         is_leader: bool,
         scheduler_state: &SchedulerState,
@@ -292,22 +284,7 @@ impl SchedulerManager {
             return Ok(());
         };
 
-        let thread_name = task.command();
-        let process_name = if task.tid == task.pid {
-            thread_name.clone()
-        } else {
-            task.pid
-                .get_task()
-                .map(|l| l.command())
-                .unwrap_or_else(|_| TaskCommand::new(b"<leader exited>"))
-        };
-        let (role_name, is_system_mode_dependent) = self.resolve_role_name(
-            &process_name,
-            &thread_name,
-            &task.read().cpuset_path,
-            task.is_leader(),
-            scheduler_state,
-        );
+        let (role_name, is_system_mode_dependent) = self.resolve_task_role(task, scheduler_state);
         if scheduler_state.committed_role_name.as_deref() == Some(role_name) {
             scheduler_state.is_system_mode_dependent = is_system_mode_dependent;
             return Ok(());
@@ -985,7 +962,10 @@ const REALTIME_ROLE_NAME: &str = "fuchsia.starnix.realtime";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{spawn_kernel_and_run_sync, spawn_kernel_with_scheduler_and_run_sync};
+    use crate::task::CurrentTask;
+    use crate::testing::{
+        AutoReleasableTask, spawn_kernel_and_run_sync, spawn_kernel_with_scheduler_and_run_sync,
+    };
     use fidl_fuchsia_scheduler::{
         RoleManagerGetProfileForRoleResponse, RoleManagerRequest, RoleManagerSetRoleResponse,
     };
@@ -993,7 +973,7 @@ mod tests {
     use futures::StreamExt;
     use futures::channel::oneshot;
     use starnix_sync::Mutex;
-    use starnix_uapi::signals::SIGCHLD;
+    use starnix_uapi::signals::{SIGCHLD, Signal};
     use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM};
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -1198,14 +1178,12 @@ mod tests {
             let overrides = builder.build().unwrap();
             let manager = SchedulerManager::new_for_tests(None, overrides);
 
-            // Set did_exec = true so custom role overrides are applied.
-            current_task.thread_group().write().did_exec = true;
             current_task.set_command_name(TaskCommand::new(b"my_task"));
 
             let mut state = SchedulerState::default();
             state.policy = SchedulingPolicy::Normal;
 
-            let role = manager.role_name(current_task, &state).expect("role_name");
+            let role = manager.role_name(current_task, &state);
             assert_eq!(role, "overridden_role");
         })
         .await;
@@ -1250,13 +1228,12 @@ mod tests {
         let scheduler_manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
 
         spawn_kernel_with_scheduler_and_run_sync(scheduler_manager, move |current_task| {
-            current_task.thread_group().write().did_exec = true;
             current_task.set_command_name(TaskCommand::new(b"app_proc"));
 
             let kernel = current_task.kernel();
             let current_role = || {
                 let state = current_task.scheduler_state.lock().clone();
-                kernel.scheduler.role_name(current_task, &state).unwrap()
+                kernel.scheduler.role_name(current_task, &state)
             };
             assert_eq!(kernel.scheduler.system_mode(), DEFAULT_SYSTEM_MODE);
             assert_eq!(current_role(), "default_app_role");
@@ -1411,7 +1388,6 @@ mod tests {
         let scheduler_manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
 
         spawn_kernel_with_scheduler_and_run_sync(scheduler_manager, move |current_task| {
-            current_task.thread_group().write().did_exec = true;
             current_task.set_command_name(TaskCommand::new(b"app_proc"));
 
             let kernel = current_task.kernel();
@@ -1570,7 +1546,6 @@ mod tests {
         let scheduler_manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
 
         spawn_kernel_with_scheduler_and_run_sync(scheduler_manager, move |current_task| {
-            current_task.thread_group().write().did_exec = true;
             let sibling = current_task.clone_task_for_test(
                 (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64,
                 Some(SIGCHLD),
@@ -2079,5 +2054,297 @@ mod tests {
             format!("{err:#}").contains("is_leader=true requires matching process_name"),
             "{err:#}"
         );
+    }
+
+    async fn run_with_fake_role_manager(
+        overrides: RoleOverrides,
+        callback: impl FnOnce(&mut CurrentTask) + Send + Sync + 'static,
+    ) {
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (role_manager, server_end) = fidl::endpoints::create_sync_proxy::<RoleManagerMarker>();
+        let server_thread = thread::spawn(move || {
+            let mut executor = LocalExecutor::default();
+            executor.run_singlethreaded(async move {
+                let mut stream = server_end.into_stream().take_until(stop_rx);
+                while let Some(Ok(request)) = stream.next().await {
+                    match request {
+                        RoleManagerRequest::GetProfileForRole { responder, .. } => {
+                            let _ = responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+                        }
+                        RoleManagerRequest::SetRole { responder, .. } => {
+                            let _ = responder.send(Ok(RoleManagerSetRoleResponse::default()));
+                        }
+                        _ => panic!("unexpected RoleManagerRequest"),
+                    }
+                }
+            });
+        });
+
+        let manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
+        spawn_kernel_with_scheduler_and_run_sync(manager, callback).await;
+        let _ = stop_tx.send(());
+        server_thread.join().unwrap();
+    }
+
+    fn clone_task_with_thread_for_test(
+        creator: &CurrentTask,
+        flags: u64,
+        exit_signal: Option<Signal>,
+    ) -> AutoReleasableTask {
+        let task = creator.clone_task_for_test(flags, exit_signal);
+        let thread = creator.running_state().thread.get().unwrap().clone();
+        task.running_state().thread.set(thread).unwrap();
+        task
+    }
+
+    #[fuchsia::test]
+    async fn forked_process_without_exec_does_not_inherit_parent_deadline_role() {
+        let mut builder = RoleOverrides::new();
+        builder
+            .add("phone.surfaceflinger.main")
+            .processes(["surfaceflinger"])
+            .threads(["surfaceflinger"]);
+
+        run_with_fake_role_manager(builder.build().unwrap(), |current_task| {
+            current_task.set_command_name(TaskCommand::new(b"surfaceflinger"));
+            assert_eq!(
+                current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.surfaceflinger.main")
+            );
+
+            // Set a non-default Linux priority on the parent before forking. The parent keeps its
+            // name-based override while the forked child inherits the Linux nice priority.
+            let parent_nice = NormalPriority::from_setpriority_syscall(10);
+            current_task.set_scheduler_nice(parent_nice).expect("set nice");
+            assert_eq!(
+                current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.surfaceflinger.main")
+            );
+
+            // Fork a new child process (without CLONE_THREAD). The child has not called execve()
+            // or PR_SET_NAME, so it should inherit the parent's Linux nice priority
+            // ("fuchsia.starnix.fair.11") instead of the parent's name-based deadline role.
+            let forked_child = clone_task_with_thread_for_test(current_task, 0, Some(SIGCHLD));
+
+            // Simulate execute_task() syncing the newly created child's scheduler role.
+            forked_child.sync_scheduler_state_to_role().expect("sync role");
+
+            assert_eq!(
+                forked_child.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("fuchsia.starnix.fair.11"),
+                "Forked child process should inherit parent's nice priority instead of parent's deadline role"
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn cloned_thread_without_rename_does_not_inherit_creator_deadline_role() {
+        let mut builder = RoleOverrides::new();
+        builder.add("phone.render_thread").threads(["RenderThread"]);
+
+        run_with_fake_role_manager(builder.build().unwrap(), |current_task| {
+            current_task.set_command_name(TaskCommand::new(b"com.android.chrome"));
+            assert_eq!(
+                current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                Some(SchedulerState::default().role_name())
+            );
+
+            let clone_thread_flags = (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64;
+
+            // Spawn the real RenderThread and explicitly name it via set_command_name (PR_SET_NAME).
+            let render_thread =
+                clone_task_with_thread_for_test(current_task, clone_thread_flags, None);
+            render_thread.sync_scheduler_state_to_role().expect("sync role");
+            render_thread.set_command_name(TaskCommand::new(b"RenderThread"));
+            assert_eq!(
+                render_thread.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.render_thread")
+            );
+
+            // Now RenderThread spawns an unnamed background worker thread via pthread_create
+            // (CLONE_THREAD) that never calls PR_SET_NAME, and even lowers its nice priority.
+            let unnamed_worker =
+                clone_task_with_thread_for_test(&render_thread, clone_thread_flags, None);
+            unnamed_worker.sync_scheduler_state_to_role().expect("sync role");
+            let bg_nice = NormalPriority::from_setpriority_syscall(10);
+            unnamed_worker.set_scheduler_nice(bg_nice).expect("set nice");
+            let expected_bg_role = unnamed_worker.scheduler_state.lock().role_name();
+
+            assert_eq!(
+                unnamed_worker.scheduler_state.lock().committed_role_name.as_deref(),
+                Some(expected_bg_role),
+                "Unnamed child thread cloned from RenderThread was pinned to RenderThread's deadline role"
+            );
+
+            // Explicitly setting the same name it inherited transitions it to the deadline role.
+            unnamed_worker.set_command_name(TaskCommand::new(b"RenderThread"));
+            assert_eq!(
+                unnamed_worker.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.render_thread")
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn cloned_thread_from_main_thread_without_rename_does_not_inherit_main_deadline_role() {
+        let mut builder = RoleOverrides::new();
+        builder
+            .add("phone.surfaceflinger.main")
+            .processes(["surfaceflinger"])
+            .threads(["surfaceflinger"]);
+
+        run_with_fake_role_manager(builder.build().unwrap(), |current_task| {
+            current_task.set_command_name(TaskCommand::new(b"surfaceflinger"));
+            assert_eq!(
+                current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.surfaceflinger.main")
+            );
+
+            let clone_thread_flags = (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64;
+
+            // Main thread ("surfaceflinger") spawns an unnamed worker thread via CLONE_THREAD
+            // that never calls PR_SET_NAME.
+            let unnamed_worker =
+                clone_task_with_thread_for_test(current_task, clone_thread_flags, None);
+            unnamed_worker.sync_scheduler_state_to_role().expect("sync role");
+
+            assert_eq!(
+                unnamed_worker.scheduler_state.lock().committed_role_name.as_deref(),
+                Some(SchedulerState::default().role_name()),
+                "Unnamed worker thread cloned from main thread was pinned to main thread's deadline role"
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn cloned_unnamed_thread_still_matches_cgroup_and_process_wildcard_overrides() {
+        let mut builder = RoleOverrides::new();
+        builder.add("phone.render_thread").threads(["RenderThread"]);
+        builder.add("phone.foreground").processes(["system_server"]);
+        builder.add("phone.top_app.bg").cgroups(["/top-app"]).min_nice(1);
+        builder.add("phone.top_app").cgroups(["/top-app"]);
+        builder.add("phone.background").cgroups(["/background"]);
+
+        run_with_fake_role_manager(builder.build().unwrap(), |current_task| {
+            current_task.write().cpuset_path = "/top-app".to_string();
+            current_task.set_command_name(TaskCommand::new(b"com.android.chrome"));
+            assert_eq!(
+                current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.top_app")
+            );
+
+            let clone_thread_flags = (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64;
+
+            // Spawn RenderThread in /top-app; it matches the specific thread rule.
+            let render_thread =
+                clone_task_with_thread_for_test(current_task, clone_thread_flags, None);
+            render_thread.set_command_name(TaskCommand::new(b"RenderThread"));
+            assert_eq!(
+                render_thread.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.render_thread")
+            );
+
+            // RenderThread spawns an unnamed worker thread in /top-app. It must not inherit
+            // "phone.render_thread", but must still match the cgroup wildcard rule "phone.top_app".
+            let unnamed_worker =
+                clone_task_with_thread_for_test(&render_thread, clone_thread_flags, None);
+            unnamed_worker.sync_scheduler_state_to_role().expect("sync role");
+            assert_eq!(
+                unnamed_worker.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.top_app")
+            );
+
+            // Lowering nice on the unnamed worker in /top-app matches "phone.top_app.bg".
+            let bg_nice = NormalPriority::from_setpriority_syscall(10);
+            unnamed_worker.set_scheduler_nice(bg_nice).expect("set nice");
+            assert_eq!(
+                unnamed_worker.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.top_app.bg")
+            );
+
+            // Moving the unnamed worker to /background demotes it to "phone.background".
+            unnamed_worker.write().cpuset_path = "/background".to_string();
+            unnamed_worker.sync_scheduler_state_to_role().expect("sync role");
+            assert_eq!(
+                unnamed_worker.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.background")
+            );
+
+            // Process-wide rule (`processes: ["system_server"]`, no thread filter) applies to
+            // unnamed worker threads in that process.
+            let system_server = clone_task_with_thread_for_test(current_task, 0, Some(SIGCHLD));
+            system_server.write().cpuset_path = "/".to_string();
+            system_server.set_command_name(TaskCommand::new(b"system_server"));
+            let ss_unnamed_worker =
+                clone_task_with_thread_for_test(&system_server, clone_thread_flags, None);
+            ss_unnamed_worker.sync_scheduler_state_to_role().expect("sync role");
+            assert_eq!(
+                ss_unnamed_worker.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.foreground")
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn named_thread_in_forked_child_does_not_match_parent_process_override_before_leader_rename()
+     {
+        let mut builder = RoleOverrides::new();
+        builder
+            .add("phone.surfaceflinger.main")
+            .processes(["surfaceflinger"])
+            .threads(["surfaceflinger"]);
+        builder
+            .add("phone.surfaceflinger.binder")
+            .processes(["surfaceflinger"])
+            .thread_prefix("binder:");
+
+        run_with_fake_role_manager(builder.build().unwrap(), |current_task| {
+            current_task.set_command_name(TaskCommand::new(b"surfaceflinger"));
+            assert_eq!(
+                current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.surfaceflinger.main")
+            );
+
+            // Fork a child process that has not called execve or renamed its leader.
+            let forked_child = clone_task_with_thread_for_test(current_task, 0, Some(SIGCHLD));
+            assert_eq!(forked_child.explicit_command(), None);
+            // Simulate execute_task() committing the child's initial default role.
+            forked_child.sync_scheduler_state_to_role().expect("sync role");
+            assert_eq!(
+                forked_child.scheduler_state.lock().committed_role_name.as_deref(),
+                Some(SchedulerState::default().role_name())
+            );
+
+            let clone_thread_flags = (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64;
+
+            // Spawn a thread inside the forked child and explicitly name it "binder:123".
+            // Because the child's leader has not explicitly set its process name, the thread must
+            // not match the parent's `processes: ["surfaceflinger"]` override.
+            let child_binder_thread =
+                clone_task_with_thread_for_test(&forked_child, clone_thread_flags, None);
+            child_binder_thread.set_command_name(TaskCommand::new(b"binder:123"));
+            assert_eq!(
+                child_binder_thread.scheduler_state.lock().committed_role_name.as_deref(),
+                Some(SchedulerState::default().role_name())
+            );
+
+            // Once the child process leader explicitly sets its name (even to the same name it
+            // inherited), both the leader and its sibling binder thread match the process-scoped
+            // overrides.
+            forked_child.set_command_name(TaskCommand::new(b"surfaceflinger"));
+            assert_eq!(
+                forked_child.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.surfaceflinger.main")
+            );
+            assert_eq!(
+                child_binder_thread.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("phone.surfaceflinger.binder")
+            );
+        })
+        .await;
     }
 }

@@ -5,10 +5,12 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <lib/fit/defer.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/fsuid.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
@@ -1554,6 +1556,135 @@ TEST_F(PrSetVmaAnonNameTest, VdsoAndVvarPreserveNames) {
     }
   });
   ASSERT_TRUE(helper.WaitForChildren());
+}
+
+std::string ReadCommFile(const std::string &path) {
+  std::string comm;
+  if (!files::ReadFileToString(path, &comm)) {
+    ADD_FAILURE() << "Failed to read " << path << ": " << strerror(errno);
+    return "";
+  }
+  if (!comm.empty() && comm.back() == '\n') {
+    comm.pop_back();
+  } else {
+    ADD_FAILURE() << "Expected trailing newline in " << path << ": " << comm;
+  }
+  return comm;
+}
+
+std::string GetCurrentThreadPrctlName() {
+  char name[16] = {};
+  EXPECT_THAT(prctl(PR_GET_NAME, name), SyscallSucceeds());
+  return std::string(name);
+}
+
+int GetCurrentThreadNiceness() {
+  errno = 0;
+  int prio = getpriority(PRIO_PROCESS, 0);
+  EXPECT_EQ(errno, 0);
+  return prio;
+}
+
+TEST(PrctlTest, ForkInheritsCommAndPriority) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    ASSERT_THAT(prctl(PR_SET_NAME, "RenderThread"), SyscallSucceeds());
+    ASSERT_THAT(setpriority(PRIO_PROCESS, 0, 5), SyscallSucceeds());
+
+    EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+    EXPECT_EQ(ReadCommFile("/proc/self/comm"), "RenderThread");
+    EXPECT_THAT(sched_getscheduler(0), SyscallSucceedsWithValue(SCHED_OTHER));
+    EXPECT_EQ(GetCurrentThreadNiceness(), 5);
+
+    test_helper::ForkHelper child_helper;
+    child_helper.RunInForkedProcess([] {
+      // A forked child that has not called execve(2) or prctl(PR_SET_NAME)
+      // inherits its parent thread's comm and scheduler priority.
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+      EXPECT_EQ(ReadCommFile("/proc/self/comm"), "RenderThread");
+      EXPECT_THAT(sched_getscheduler(0), SyscallSucceedsWithValue(SCHED_OTHER));
+      EXPECT_EQ(GetCurrentThreadNiceness(), 5);
+
+      // Updating niceness in the child without renaming updates its priority
+      // while preserving the inherited comm.
+      ASSERT_THAT(setpriority(PRIO_PROCESS, 0, 10), SyscallSucceeds());
+      EXPECT_EQ(GetCurrentThreadNiceness(), 10);
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+
+      // Renaming the child updates only the child's comm.
+      ASSERT_THAT(prctl(PR_SET_NAME, "WorkerProc"), SyscallSucceeds());
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "WorkerProc");
+      EXPECT_EQ(ReadCommFile("/proc/self/comm"), "WorkerProc");
+    });
+    EXPECT_TRUE(child_helper.WaitForChildren());
+
+    // Parent's comm and niceness are unaffected by the child's changes.
+    EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+    EXPECT_EQ(ReadCommFile("/proc/self/comm"), "RenderThread");
+    EXPECT_EQ(GetCurrentThreadNiceness(), 5);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PrctlTest, ClonedThreadInheritsCommAndPriority) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    ASSERT_THAT(prctl(PR_SET_NAME, "surfaceflinger"), SyscallSucceeds());
+    ASSERT_THAT(setpriority(PRIO_PROCESS, 0, 4), SyscallSucceeds());
+
+    EXPECT_EQ(GetCurrentThreadPrctlName(), "surfaceflinger");
+    EXPECT_EQ(ReadCommFile("/proc/self/comm"), "surfaceflinger");
+    EXPECT_EQ(GetCurrentThreadNiceness(), 4);
+
+    std::thread creator_thread([] {
+      // Initially inherits the main thread's comm and priority.
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "surfaceflinger");
+      EXPECT_EQ(GetCurrentThreadNiceness(), 4);
+
+      // Rename creator thread to "RenderThread" and adjust its niceness.
+      ASSERT_THAT(prctl(PR_SET_NAME, "RenderThread"), SyscallSucceeds());
+      ASSERT_THAT(setpriority(PRIO_PROCESS, 0, 6), SyscallSucceeds());
+
+      pid_t creator_tid = static_cast<pid_t>(syscall(SYS_gettid));
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+      EXPECT_EQ(ReadCommFile("/proc/self/task/" + std::to_string(creator_tid) + "/comm"),
+                "RenderThread");
+      // Process comm (/proc/self/comm) still reflects the thread group leader.
+      EXPECT_EQ(ReadCommFile("/proc/self/comm"), "surfaceflinger");
+      EXPECT_EQ(GetCurrentThreadNiceness(), 6);
+
+      // Spawn a child thread from "RenderThread" that does not rename itself.
+      std::thread unnamed_child_thread([] {
+        pid_t child_tid = static_cast<pid_t>(syscall(SYS_gettid));
+
+        // Inherits comm ("RenderThread") and niceness (6) from its creator thread,
+        // NOT from the thread group leader ("surfaceflinger", niceness 4).
+        EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+        EXPECT_EQ(ReadCommFile("/proc/self/task/" + std::to_string(child_tid) + "/comm"),
+                  "RenderThread");
+        EXPECT_EQ(ReadCommFile("/proc/self/comm"), "surfaceflinger");
+        EXPECT_THAT(sched_getscheduler(0), SyscallSucceedsWithValue(SCHED_OTHER));
+        EXPECT_EQ(GetCurrentThreadNiceness(), 6);
+
+        // Lowering priority via setpriority(2) without renaming updates niceness.
+        ASSERT_THAT(setpriority(PRIO_PROCESS, 0, 10), SyscallSucceeds());
+        EXPECT_EQ(GetCurrentThreadNiceness(), 10);
+        EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+      });
+      unnamed_child_thread.join();
+
+      // Creator thread's comm and niceness remain intact.
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+      EXPECT_EQ(GetCurrentThreadNiceness(), 6);
+    });
+    creator_thread.join();
+
+    // Main thread's comm and niceness remain intact.
+    EXPECT_EQ(GetCurrentThreadPrctlName(), "surfaceflinger");
+    EXPECT_EQ(ReadCommFile("/proc/self/comm"), "surfaceflinger");
+    EXPECT_EQ(GetCurrentThreadNiceness(), 4);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
 }
 
 }  // namespace

@@ -823,7 +823,6 @@ async fn available_threads_push_pop_wave_does_not_livelock() {
     let scheduler = SchedulerManager::new(role_overrides.build().expect("build role overrides"));
 
     spawn_kernel_with_scheduler_and_run_sync(scheduler, move |current_task| {
-        current_task.thread_group().write().did_exec = true;
         current_task.set_command_name(TaskCommand::new(b"watchdog"));
         let _ = current_task.sync_scheduler_state_to_role();
 

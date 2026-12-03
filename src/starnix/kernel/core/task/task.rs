@@ -1069,6 +1069,12 @@ pub struct Task {
     /// Whether this task has dequeued a stop signal and is acquiring the [`ThreadGroup`] write
     /// lock to initiate group-stop.
     pub(crate) stop_in_delivery: AtomicBool,
+
+    /// Whether this task has explicitly set its command name (via `execve`, `PR_SET_NAME`, or
+    /// `/proc/<pid>/[task/<tid>/]comm`). Tasks created via `fork` or `clone` inherit their
+    /// creator's [`TaskCommand`], which must not trigger name-specific [`RoleOverrides`] until the
+    /// new task explicitly sets its own command name.
+    has_explicit_command: LockGuarded<AtomicBool, TaskCommand>,
 }
 
 /// The decoded cross-platform parts we care about for page fault exception reports.
@@ -1285,6 +1291,7 @@ impl Task {
                 seccomp_filter_state,
                 trace_syscalls: LockGuarded::new(AtomicBool::new(false)),
                 stop_in_delivery: AtomicBool::new(false),
+                has_explicit_command: LockGuarded::new(AtomicBool::new(false)),
             };
 
             #[cfg(any(test, debug_assertions))]
@@ -1601,6 +1608,13 @@ impl Task {
         self.persistent_info.command.lock().clone()
     }
 
+    /// Returns the task's command name if it was explicitly set (via `execve`, `PR_SET_NAME`, or
+    /// `/proc/<pid>/[task/<tid>/]comm`), or `None` if the task is still using the command name
+    /// inherited from `fork` or `clone`.
+    pub fn explicit_command(&self) -> Option<TaskCommand> {
+        self.has_explicit_command.load(Ordering::Relaxed).then(|| self.command())
+    }
+
     /// Constructs a [`TaskCommand`] from a Linux UAPI `comm` byte slice (`PR_SET_NAME` or
     /// `/proc/<pid>/comm`). For the thread-group leader, extends the name from `argv[0]` in user
     /// memory when `comm` is a substring of `argv[0]`'s basename.
@@ -1650,18 +1664,21 @@ impl Task {
         if name_changed {
             *command_guard = new_name;
         }
+        let became_explicit =
+            !self.has_explicit_command.write(&command_guard).swap(true, Ordering::Relaxed);
         // Avoid a lock cycle by dropping the guard before notifying memory attribution of the
         // change.
         drop(command_guard);
 
-        if !name_changed && self.scheduler_state.lock().has_committed_role() {
+        let role_identity_changed = name_changed || became_explicit;
+        if !role_identity_changed && self.scheduler_state.lock().has_committed_role() {
             return true;
         }
 
-        if name_changed && is_leader {
+        if role_identity_changed && is_leader {
             let tasks = {
                 let thread_group = self.thread_group().read();
-                if let Some(notifier) = &thread_group.notifier {
+                if name_changed && let Some(notifier) = &thread_group.notifier {
                     let _ =
                         notifier.send(MemoryAttributionLifecycleEvent::name_change(self.tid.id));
                 }
@@ -2088,22 +2105,18 @@ mod test {
         let scheduler_manager = SchedulerManager::new_for_tests(None, overrides);
 
         spawn_kernel_with_scheduler_and_run_sync(scheduler_manager, |current_task| {
-            // Set did_exec = true so custom role overrides are applied.
-            current_task.thread_group().write().did_exec = true;
-
             let scheduler = &current_task.thread_group().kernel.scheduler;
 
             // Before rename, check task's role name.
             let initial_state = current_task.scheduler_state.lock().clone();
-            let initial_role = scheduler.role_name(current_task, &initial_state).unwrap();
+            let initial_role = scheduler.role_name(current_task, &initial_state);
             assert_ne!(initial_role, "test-role");
 
             // Rename the task's thread to renamed-thread.
-            current_task
-                .set_command_name(starnix_task_command::TaskCommand::new(b"renamed-thread"));
+            current_task.set_command_name(TaskCommand::new(b"renamed-thread"));
 
             let renamed_state = current_task.scheduler_state.lock().clone();
-            let renamed_role = scheduler.role_name(current_task, &renamed_state).unwrap();
+            let renamed_role = scheduler.role_name(current_task, &renamed_state);
             assert_eq!(renamed_role, "test-role");
         })
         .await;
@@ -2183,23 +2196,30 @@ mod test {
         let scheduler_manager = SchedulerManager::new_for_tests(None, overrides);
 
         spawn_kernel_with_scheduler_and_run_sync(scheduler_manager, |current_task| {
-            // Fork a child process (which sets did_exec = false on the child's thread group)
-            let child = current_task.clone_task_for_test(0, None);
+            current_task.set_command_name(TaskCommand::new(b"renamed-thread"));
 
             let scheduler = &current_task.thread_group().kernel.scheduler;
+            let parent_state = current_task.scheduler_state.lock().clone();
+            let parent_role = scheduler.role_name(current_task, &parent_state);
+            assert_eq!(parent_role, "test-role");
 
-            // Before rename, check child's role name.
+            // Fork a child process. Even though it inherits the parent's command name
+            // ("renamed-thread"), it has not called `execve` or `PR_SET_NAME`, so it should not
+            // inherit the parent's custom role override.
+            let child = current_task.clone_task_for_test(0, None);
+            assert_eq!(child.command(), TaskCommand::new(b"renamed-thread"));
+
             let initial_state = child.scheduler_state.lock().clone();
-            let initial_role = scheduler.role_name(&child, &initial_state).unwrap();
+            let initial_role = scheduler.role_name(&child, &initial_state);
             assert_ne!(initial_role, "test-role");
 
-            // Rename the child's thread to renamed-thread. Since did_exec is false on the child,
-            // this should NOT map to "test-role" from the overrides.
-            child.set_command_name(starnix_task_command::TaskCommand::new(b"renamed-thread"));
+            // Once the child explicitly sets its command name (e.g. via `PR_SET_NAME` or
+            // `execve`), custom role overrides apply.
+            child.set_command_name(TaskCommand::new(b"renamed-thread"));
 
             let renamed_state = child.scheduler_state.lock().clone();
-            let renamed_role = scheduler.role_name(&child, &renamed_state).unwrap();
-            assert_ne!(renamed_role, "test-role");
+            let renamed_role = scheduler.role_name(&child, &renamed_state);
+            assert_eq!(renamed_role, "test-role");
         })
         .await;
     }

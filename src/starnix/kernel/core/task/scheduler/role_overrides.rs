@@ -121,13 +121,14 @@ impl IdentityLayer {
     }
 
     #[inline]
-    fn matches(&self, process_name: &str, thread_name: &str) -> bool {
+    fn matches(&self, process_name: Option<&str>, thread_name: Option<&str>) -> bool {
         match self {
             Self::ProcessAndThread { process, thread } => {
-                process.is_match(process_name) && thread.is_match(thread_name)
+                process_name.is_some_and(|p| process.is_match(p))
+                    && thread_name.is_some_and(|t| thread.is_match(t))
             }
-            Self::Thread { thread } => thread.is_match(thread_name),
-            Self::Process { process } => process.is_match(process_name),
+            Self::Thread { thread } => thread_name.is_some_and(|t| thread.is_match(t)),
+            Self::Process { process } => process_name.is_some_and(|p| process.is_match(p)),
             Self::Unidentified => true,
         }
     }
@@ -241,8 +242,8 @@ impl RoleOverrides {
         cgroup_path: &str,
     ) -> Option<&str> {
         self.get_role_name_with_filters(
-            process_name,
-            thread_name,
+            Some(process_name),
+            Some(thread_name),
             cgroup_path,
             false,
             0,
@@ -255,13 +256,18 @@ impl RoleOverrides {
     /// Returns `(role_name, is_system_mode_dependent)` for the provided task attributes and active
     /// `system_mode` in a single pass.
     ///
+    /// A `None` `process_name` or `thread_name` represents an inherited command name that has not
+    /// been explicitly set (e.g. after `fork` or `clone` before `execve` or `PR_SET_NAME`), and
+    /// will not match rules that filter on that name while still matching rules that leave it
+    /// unconstrained.
+    ///
     /// `is_system_mode_dependent` is `true` if the task's attributes (`is_leader`, `uclamp_min`,
     /// `nice`, `cgroup_path`, `process_name`, `thread_name`) match at least one `system_mode`-gated
     /// rule before any unconditional rule match.
     pub(super) fn get_role_name_with_filters(
         &self,
-        process_name: &TaskCommand,
-        thread_name: &TaskCommand,
+        process_name: Option<&TaskCommand>,
+        thread_name: Option<&TaskCommand>,
         cgroup_path: &str,
         is_leader: bool,
         nice: i8,
@@ -271,12 +277,8 @@ impl RoleOverrides {
         if self.rules.is_empty() {
             return (None, false);
         }
-        let Some(process_name) = process_name.as_bytes().to_str().ok() else {
-            return (None, false);
-        };
-        let Some(thread_name) = thread_name.as_bytes().to_str().ok() else {
-            return (None, false);
-        };
+        let process_name = process_name.and_then(|name| name.as_bytes().to_str().ok());
+        let thread_name = thread_name.and_then(|name| name.as_bytes().to_str().ok());
         let mut is_system_mode_dependent = false;
         for rule in &self.rules {
             if rule.identity.matches(process_name, thread_name)
@@ -580,8 +582,8 @@ mod tests {
 
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &proc_cmd,
-                &proc_cmd,
+                Some(&proc_cmd),
+                Some(&proc_cmd),
                 "/active",
                 true,
                 0,
@@ -592,8 +594,8 @@ mod tests {
         );
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &proc_cmd,
-                &worker_cmd,
+                Some(&proc_cmd),
+                Some(&worker_cmd),
                 "/active",
                 false,
                 0,
@@ -604,8 +606,8 @@ mod tests {
         );
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &proc_cmd,
-                &worker_cmd,
+                Some(&proc_cmd),
+                Some(&worker_cmd),
                 "/active",
                 false,
                 10,
@@ -616,8 +618,8 @@ mod tests {
         );
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &proc_cmd,
-                &worker_cmd,
+                Some(&proc_cmd),
+                Some(&worker_cmd),
                 "/active",
                 false,
                 -2,
@@ -659,8 +661,8 @@ mod tests {
 
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &proc,
-                &launch_only_thread,
+                Some(&proc),
+                Some(&launch_only_thread),
                 "/top-app",
                 false,
                 0,
@@ -671,8 +673,8 @@ mod tests {
         );
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &proc,
-                &launch_only_thread,
+                Some(&proc),
+                Some(&launch_only_thread),
                 "/top-app",
                 false,
                 0,
@@ -683,48 +685,105 @@ mod tests {
         );
 
         assert_eq!(
-            mappings
-                .get_role_name_with_filters(&proc, &thread, "/top-app", false, 0, 0, "NOMINAL",),
+            mappings.get_role_name_with_filters(
+                Some(&proc),
+                Some(&thread),
+                "/top-app",
+                false,
+                0,
+                0,
+                "NOMINAL",
+            ),
             (Some("render_thread_default"), true)
         );
         assert_eq!(
-            mappings.get_role_name_with_filters(&proc, &thread, "/top-app", false, 0, 0, "LAUNCH",),
+            mappings.get_role_name_with_filters(
+                Some(&proc),
+                Some(&thread),
+                "/top-app",
+                false,
+                0,
+                0,
+                "LAUNCH",
+            ),
             (Some("render_thread_launch"), true)
         );
         assert_eq!(
-            mappings
-                .get_role_name_with_filters(&proc, &thread, "/top-app", false, 0, 1, "NOMINAL",),
+            mappings.get_role_name_with_filters(
+                Some(&proc),
+                Some(&thread),
+                "/top-app",
+                false,
+                0,
+                1,
+                "NOMINAL",
+            ),
             (Some("render_thread_low_boost"), false)
         );
         assert_eq!(
-            mappings
-                .get_role_name_with_filters(&proc, &thread, "/top-app", false, 0, 256, "NOMINAL",),
+            mappings.get_role_name_with_filters(
+                Some(&proc),
+                Some(&thread),
+                "/top-app",
+                false,
+                0,
+                256,
+                "NOMINAL",
+            ),
             (Some("render_thread_low_boost"), false)
         );
         assert_eq!(
-            mappings
-                .get_role_name_with_filters(&proc, &thread, "/top-app", false, 0, 511, "NOMINAL",),
+            mappings.get_role_name_with_filters(
+                Some(&proc),
+                Some(&thread),
+                "/top-app",
+                false,
+                0,
+                511,
+                "NOMINAL",
+            ),
             (Some("render_thread_low_boost"), false)
         );
         assert_eq!(
-            mappings
-                .get_role_name_with_filters(&proc, &thread, "/top-app", false, 0, 512, "NOMINAL",),
-            (Some("render_thread_high_boost"), false)
-        );
-        assert_eq!(
-            mappings
-                .get_role_name_with_filters(&proc, &thread, "/top-app", false, 0, 768, "NOMINAL",),
-            (Some("render_thread_high_boost"), false)
-        );
-        assert_eq!(
-            mappings
-                .get_role_name_with_filters(&proc, &thread, "/top-app", false, 0, 1024, "NOMINAL",),
+            mappings.get_role_name_with_filters(
+                Some(&proc),
+                Some(&thread),
+                "/top-app",
+                false,
+                0,
+                512,
+                "NOMINAL",
+            ),
             (Some("render_thread_high_boost"), false)
         );
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &proc,
-                &thread,
+                Some(&proc),
+                Some(&thread),
+                "/top-app",
+                false,
+                0,
+                768,
+                "NOMINAL",
+            ),
+            (Some("render_thread_high_boost"), false)
+        );
+        assert_eq!(
+            mappings.get_role_name_with_filters(
+                Some(&proc),
+                Some(&thread),
+                "/top-app",
+                false,
+                0,
+                1024,
+                "NOMINAL",
+            ),
+            (Some("render_thread_high_boost"), false)
+        );
+        assert_eq!(
+            mappings.get_role_name_with_filters(
+                Some(&proc),
+                Some(&thread),
                 "/background",
                 false,
                 0,
@@ -735,8 +794,8 @@ mod tests {
         );
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &proc,
-                &other_thread,
+                Some(&proc),
+                Some(&other_thread),
                 "/top-app",
                 false,
                 0,
@@ -806,11 +865,27 @@ mod tests {
 
         // Layer 1 (ProcessAndThread): state-modified beats unqualified, and beats Layer 2 (Thread).
         assert_eq!(
-            mappings.get_role_name_with_filters(&app, &render, "/top-app", false, 0, 0, "LAUNCH",),
+            mappings.get_role_name_with_filters(
+                Some(&app),
+                Some(&render),
+                "/top-app",
+                false,
+                0,
+                0,
+                "LAUNCH",
+            ),
             (Some("app_render_thread_launch"), true)
         );
         assert_eq!(
-            mappings.get_role_name_with_filters(&app, &render, "/top-app", false, 0, 0, "NOMINAL",),
+            mappings.get_role_name_with_filters(
+                Some(&app),
+                Some(&render),
+                "/top-app",
+                false,
+                0,
+                0,
+                "NOMINAL",
+            ),
             (Some("app_render_thread"), true)
         );
 
@@ -818,8 +893,8 @@ mod tests {
         // when no Layer 1 rule matches `(app, SharedWorker)`.
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &app,
-                &shared_worker,
+                Some(&app),
+                Some(&shared_worker),
                 "/background",
                 false,
                 0,
@@ -830,8 +905,8 @@ mod tests {
         );
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &other_proc,
-                &render,
+                Some(&other_proc),
+                Some(&render),
                 "/background",
                 false,
                 0,
@@ -842,8 +917,8 @@ mod tests {
         );
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &other_proc,
-                &render,
+                Some(&other_proc),
+                Some(&render),
                 "/top-app",
                 false,
                 0,
@@ -857,8 +932,8 @@ mod tests {
         // beats baseline, and all beat Layer 4 (Unidentified).
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &app,
-                &worker,
+                Some(&app),
+                Some(&worker),
                 "/background",
                 false,
                 0,
@@ -868,20 +943,35 @@ mod tests {
             (Some("process_in_bg"), false)
         );
         assert_eq!(
-            mappings
-                .get_role_name_with_filters(&app, &worker, "/top-app", false, 0, 512, "NOMINAL",),
+            mappings.get_role_name_with_filters(
+                Some(&app),
+                Some(&worker),
+                "/top-app",
+                false,
+                0,
+                512,
+                "NOMINAL",
+            ),
             (Some("process_boosted"), false)
         );
         assert_eq!(
-            mappings.get_role_name_with_filters(&app, &worker, "/top-app", false, 0, 0, "NOMINAL",),
+            mappings.get_role_name_with_filters(
+                Some(&app),
+                Some(&worker),
+                "/top-app",
+                false,
+                0,
+                0,
+                "NOMINAL",
+            ),
             (Some("process_default"), false)
         );
 
         // Layer 4 (Unidentified): state-modified (is_leader) beats unqualified cgroup baseline.
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &other_proc,
-                &other_proc,
+                Some(&other_proc),
+                Some(&other_proc),
                 "/top-app",
                 true,
                 0,
@@ -892,8 +982,8 @@ mod tests {
         );
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &other_proc,
-                &worker,
+                Some(&other_proc),
+                Some(&worker),
                 "/top-app",
                 false,
                 0,
@@ -924,8 +1014,8 @@ mod tests {
         // Layer 1 matches when in `/background`.
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &app,
-                &worker,
+                Some(&app),
+                Some(&worker),
                 "/background",
                 false,
                 0,
@@ -937,22 +1027,45 @@ mod tests {
 
         // Layer 1 (`cgroup`) fails -> falls through to Layer 2 (`system_mode == LAUNCH`).
         assert_eq!(
-            mappings.get_role_name_with_filters(&app, &worker, "/top-app", false, 0, 0, "LAUNCH"),
+            mappings.get_role_name_with_filters(
+                Some(&app),
+                Some(&worker),
+                "/top-app",
+                false,
+                0,
+                0,
+                "LAUNCH",
+            ),
             (Some("layer2_thread_launch"), true)
         );
 
         // Layer 1 (`cgroup`) and Layer 2 (`system_mode`) fail -> falls through to Layer 3
         // (`uclamp_min`), preserving `is_system_mode_dependent = true`.
         assert_eq!(
-            mappings
-                .get_role_name_with_filters(&app, &worker, "/top-app", false, 0, 768, "NOMINAL"),
+            mappings.get_role_name_with_filters(
+                Some(&app),
+                Some(&worker),
+                "/top-app",
+                false,
+                0,
+                768,
+                "NOMINAL",
+            ),
             (Some("layer3_proc_boosted"), true)
         );
 
         // Layers 1, 2 (`system_mode`), and 3 (`uclamp_min`) all fail -> falls through to Layer 4
         // (`cgroup`), preserving `is_system_mode_dependent = true`.
         assert_eq!(
-            mappings.get_role_name_with_filters(&app, &worker, "/top-app", false, 0, 0, "NOMINAL"),
+            mappings.get_role_name_with_filters(
+                Some(&app),
+                Some(&worker),
+                "/top-app",
+                false,
+                0,
+                0,
+                "NOMINAL",
+            ),
             (Some("layer4_cgroup"), true)
         );
 
@@ -960,8 +1073,8 @@ mod tests {
         // `system_mode`-gated rule falls through to Layer 4 with `is_system_mode_dependent = false`.
         assert_eq!(
             mappings.get_role_name_with_filters(
-                &app,
-                &other_thread,
+                Some(&app),
+                Some(&other_thread),
                 "/top-app",
                 false,
                 0,
@@ -969,6 +1082,87 @@ mod tests {
                 "NOMINAL",
             ),
             (Some("layer4_cgroup"), false)
+        );
+    }
+
+    #[fuchsia::test]
+    fn optional_process_and_thread_names_by_layer() {
+        let mut builder = RoleOverrides::new();
+        builder.add("layer1_sf_binder").processes(["surfaceflinger"]).thread_prefix("binder:");
+        builder.add("layer2_render_bg").threads(["RenderThread"]).cgroups(["/background"]);
+        builder.add("layer2_render").threads(["RenderThread"]);
+        builder.add("layer3_system_server").processes(["system_server"]);
+        builder.add("layer4_top_app").cgroups(["/top-app"]);
+        let mappings = builder.build().unwrap();
+
+        let ss_cmd = TaskCommand::new(b"system_server");
+        let render_cmd = TaskCommand::new(b"RenderThread");
+        let binder_cmd = TaskCommand::new(b"binder:123");
+
+        // Unnamed process and unnamed thread (e.g., forked child before execve/prctl):
+        // skips Layers 1-3, matches Layer 4 (Unidentified).
+        assert_eq!(
+            mappings.get_role_name_with_filters(None, None, "/top-app", false, 0, 0, "NOMINAL"),
+            (Some("layer4_top_app"), false)
+        );
+        assert_eq!(
+            mappings.get_role_name_with_filters(None, None, "/other", false, 0, 0, "NOMINAL"),
+            (None, false)
+        );
+
+        // Named process with unnamed worker thread (e.g., clone(CLONE_THREAD) without prctl):
+        // skips Layers 1-2, matches Layer 3 (Process).
+        assert_eq!(
+            mappings.get_role_name_with_filters(
+                Some(&ss_cmd),
+                None,
+                "/top-app",
+                false,
+                0,
+                0,
+                "NOMINAL",
+            ),
+            (Some("layer3_system_server"), false)
+        );
+
+        // Unnamed process with named thread:
+        // matches Layer 2 (Thread) rules, but does NOT match Layer 1 (ProcessAndThread) rules
+        // that require an explicit process name.
+        assert_eq!(
+            mappings.get_role_name_with_filters(
+                None,
+                Some(&render_cmd),
+                "/background",
+                false,
+                0,
+                0,
+                "NOMINAL",
+            ),
+            (Some("layer2_render_bg"), false)
+        );
+        assert_eq!(
+            mappings.get_role_name_with_filters(
+                None,
+                Some(&render_cmd),
+                "/other",
+                false,
+                0,
+                0,
+                "NOMINAL",
+            ),
+            (Some("layer2_render"), false)
+        );
+        assert_eq!(
+            mappings.get_role_name_with_filters(
+                None,
+                Some(&binder_cmd),
+                "/other",
+                false,
+                0,
+                0,
+                "NOMINAL",
+            ),
+            (None, false)
         );
     }
 
