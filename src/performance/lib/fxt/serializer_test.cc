@@ -734,9 +734,85 @@ TEST(Serializer, KernelObjectRecord) {
   EXPECT_EQ(header & 0x0000'0000'00FF'0000, uint64_t{0x0000'0000'0004'0000});
   // Name Ref
   EXPECT_EQ(header & 0x0000'00FF'FF00'0000, uint64_t{0x0000'0077'7700'0000});
+  // HasTimestamp bit (44) must be 0 for legacy overload
+  EXPECT_EQ(fxt::KernelObjectRecordFields::HasTimestamp::Get<uint64_t>(header), uint64_t{0});
   EXPECT_EQ(bytes[1], koid);
   // Argument (true)
   EXPECT_EQ(bytes[2], uint64_t{0x0000'0000'4321'0019});
+}
+
+TEST(Serializer, KernelObjectRecordWithTimestamp) {
+  fxt::StringRef name(0x7777);
+  fxt::StringRef arg_name(0x4321);
+  zx_koid_t koid = 0xDEADBEEF;
+  zx_obj_type_t obj_type = ZX_OBJ_TYPE_CHANNEL;
+  uint64_t timestamp = 0x1122'3344'5566'7788;
+
+  FakeWriter writer;
+  EXPECT_EQ(ZX_OK, fxt::WriteKernelObjectRecord(&writer, timestamp, fxt::Koid(koid), obj_type, name,
+                                                fxt::Argument(arg_name, false)));
+  // 1 word header, 1 word koid, 1 word argument, 1 word trailing timestamp
+  ASSERT_EQ(writer.bytes.size(), fxt::WordSize(4).SizeInBytes());
+  uint64_t* bytes = reinterpret_cast<uint64_t*>(writer.bytes.data());
+  uint64_t header = bytes[0];
+  // Record type is 7
+  EXPECT_EQ(header & 0x0000'0000'0000'000F, uint64_t{0x0000'0000'0000'0007});
+  // Size is 4 words
+  EXPECT_EQ(header & 0x0000'0000'0000'FFF0, uint64_t{0x0000'0000'0000'0040});
+  // Obj type
+  EXPECT_EQ(header & 0x0000'0000'00FF'0000, uint64_t{0x0000'0000'0004'0000});
+  // Name Ref
+  EXPECT_EQ(header & 0x0000'00FF'FF00'0000, uint64_t{0x0000'0077'7700'0000});
+  // Argument count = 1, HasTimestamp (bit 44) = 1, reserved bits [45..63] = 0
+  EXPECT_EQ(header & 0xFFFF'FF00'0000'0000, uint64_t{0x0000'1100'0000'0000});
+  EXPECT_EQ(fxt::KernelObjectRecordFields::HasTimestamp::Get<uint64_t>(header), uint64_t{1});
+  EXPECT_EQ(bytes[1], koid);
+  // Argument (false)
+  EXPECT_EQ(bytes[2], uint64_t{0x0000'0000'4321'0019});
+  // Trailing timestamp word
+  EXPECT_EQ(bytes[3], timestamp);
+}
+
+TEST(Serializer, KernelObjectRecordInlineNamesWithTimestampZero) {
+  fxt::StringRef name("name");
+  fxt::StringRef arg_name("arg");
+  zx_koid_t koid = 0xDEADBEEF;
+  zx_obj_type_t obj_type = ZX_OBJ_TYPE_PROCESS;
+  uint64_t timestamp = 0;
+
+  FakeWriter writer;
+  EXPECT_EQ(ZX_OK, fxt::WriteKernelObjectRecord(&writer, timestamp, fxt::Koid(koid), obj_type, name,
+                                                fxt::Argument(arg_name, false)));
+  // 1 word header, 1 word koid, 1 word inline name, 2 words arg, 1 word trailing timestamp
+  ASSERT_EQ(writer.bytes.size(), fxt::WordSize(6).SizeInBytes());
+  uint64_t* bytes = reinterpret_cast<uint64_t*>(writer.bytes.data());
+  uint64_t header = bytes[0];
+  EXPECT_EQ(header & 0x0000'0000'0000'000F, uint64_t{0x0000'0000'0000'0007});
+  EXPECT_EQ(header & 0x0000'0000'0000'FFF0, uint64_t{0x0000'0000'0000'0060});
+  EXPECT_EQ(fxt::KernelObjectRecordFields::HasTimestamp::Get<uint64_t>(header), uint64_t{1});
+  EXPECT_EQ(bytes[1], koid);
+  EXPECT_EQ(bytes[2], uint64_t{0x0000'0000'656d'616e});
+  EXPECT_EQ(bytes[3], uint64_t{0x0000'0000'8003'0029});
+  EXPECT_EQ(bytes[4], uint64_t{0x0000'0000'0067'7261});
+  EXPECT_EQ(bytes[5], uint64_t{0});
+}
+
+TEST(Serializer, KernelObjectRecordNoArgsWithTimestamp) {
+  fxt::StringRef name(0x1234);
+  zx_koid_t koid = 42;
+  uint64_t timestamp = 9999;
+
+  FakeWriter writer;
+  EXPECT_EQ(ZX_OK, fxt::WriteKernelObjectRecord(&writer, timestamp, fxt::Koid(koid),
+                                                ZX_OBJ_TYPE_THREAD, name));
+  // 1 word header, 1 word koid, 1 word trailing timestamp
+  ASSERT_EQ(writer.bytes.size(), fxt::WordSize(3).SizeInBytes());
+  uint64_t* bytes = reinterpret_cast<uint64_t*>(writer.bytes.data());
+  uint64_t header = bytes[0];
+  EXPECT_EQ(fxt::KernelObjectRecordFields::HasTimestamp::Get<uint64_t>(header), uint64_t{1});
+  EXPECT_EQ(fxt::KernelObjectRecordFields::ArgumentCount::Get<uint64_t>(header), uint64_t{0});
+  EXPECT_EQ(bytes[1], koid);
+  EXPECT_EQ(bytes[2], timestamp);
 }
 
 TEST(Serializer, KernelObjectRecordInlineNames) {

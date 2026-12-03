@@ -239,6 +239,7 @@ layout!({
     /// Header word for an FXT Kernel Object record (RecordType = 7).
     pub struct KernelObjectRecordHeader(u64);
     {
+        let has_timestamp @ 44;
         let arg_count @ 43..40;
         let name_ref @ 39..24;
         let obj_type @ 23..16;
@@ -480,12 +481,18 @@ mod tests {
         assert_eq!(ko.obj_type(), 1);
         assert_eq!(ko.name_ref(), 0x8009);
         assert_eq!(ko.arg_count(), 1);
+        assert!(!ko.has_timestamp());
         let raw = ko.bits();
         assert_eq!(raw & 0xf, 7);
         assert_eq!((raw >> 4) & 0xfff, 6);
         assert_eq!((raw >> 16) & 0xff, 1);
         assert_eq!((raw >> 24) & 0xffff, 0x8009);
         assert_eq!((raw >> 40) & 0xf, 1);
+        assert_eq!((raw >> 44) & 0x1, 0);
+
+        ko.set_has_timestamp(true);
+        assert!(ko.has_timestamp());
+        assert_eq!((ko.bits() >> 44) & 0x1, 1);
     }
 
     #[test]

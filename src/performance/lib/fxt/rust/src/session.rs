@@ -532,6 +532,68 @@ mod tests {
             })
             .expect("expected KernelObj record in parsed records");
         assert_eq!(kobj.name, FlyByteStr::new(b"binder:936_D\xff\xff\xff"));
+        assert_eq!(kobj.timestamp, None);
+    }
+
+    #[fuchsia::test]
+    fn session_with_timestamped_kernel_object() {
+        let mut session = vec![];
+        session.extend(&SIMPLE_TRACE_FXT[..8]);
+
+        // Init record: 2_000_000_000 ticks/sec (2 ticks per ns).
+        let init_record = FxtBuilder::new(crate::init::InitHeader::empty())
+            .atom(2_000_000_000u64.to_le_bytes())
+            .build();
+        session.extend_from_slice(init_record.as_bytes());
+
+        // Timestamped kernel object record (1000 ticks => 500 ns).
+        let mut ts_header = crate::objects::KernelObjHeader::empty();
+        ts_header.set_kernel_obj_type(zx_types::ZX_OBJ_TYPE_PROCESS);
+        let ts_name = b"renamed_proc";
+        ts_header.set_name_ref(fxt_layout::StringRefHeader::inline(ts_name.len() as u16).bits());
+        ts_header.set_num_args(0);
+        ts_header.set_has_timestamp(1);
+        let ts_kobj = FxtBuilder::new(ts_header)
+            .atom(42u64.to_le_bytes())
+            .atom(ts_name)
+            .atom(1000u64.to_le_bytes())
+            .build();
+        session.extend_from_slice(ts_kobj.as_bytes());
+
+        // Untimestamped kernel object record.
+        let mut legacy_header = crate::objects::KernelObjHeader::empty();
+        legacy_header.set_kernel_obj_type(zx_types::ZX_OBJ_TYPE_PROCESS);
+        let legacy_name = b"legacy_proc";
+        legacy_header
+            .set_name_ref(fxt_layout::StringRefHeader::inline(legacy_name.len() as u16).bits());
+        legacy_header.set_num_args(0);
+        let legacy_kobj =
+            FxtBuilder::new(legacy_header).atom(43u64.to_le_bytes()).atom(legacy_name).build();
+        session.extend_from_slice(legacy_kobj.as_bytes());
+
+        let (records, warnings) = parse_full_session(&session).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(
+            records,
+            vec![
+                TraceRecord::KernelObj(crate::KernelObjRecord {
+                    provider: None,
+                    koid: 42,
+                    ty: crate::objects::KernelObjType::Process,
+                    name: FlyByteStr::new(b"renamed_proc"),
+                    args: vec![],
+                    timestamp: Some(500),
+                }),
+                TraceRecord::KernelObj(crate::KernelObjRecord {
+                    provider: None,
+                    koid: 43,
+                    ty: crate::objects::KernelObjType::Process,
+                    name: FlyByteStr::new(b"legacy_proc"),
+                    args: vec![],
+                    timestamp: None,
+                }),
+            ]
+        );
     }
 
     #[fuchsia::test]

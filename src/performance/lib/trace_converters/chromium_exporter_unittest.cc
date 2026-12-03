@@ -257,4 +257,146 @@ TEST(ChromiumExporterTest, SplitOutput) {
             "\"prio\":5},\"in\":{\"pid\":3,\"tid\":4,\"prio\":10}}");
 }
 
+TEST(ChromiumExporterTest, KernelObjectLegacyLongestNameWins) {
+  const std::filesystem::path main_output = "/tmp/test-trace-kobj-legacy.json";
+  const std::filesystem::path system_output = "/tmp/test-trace-kobj-legacy.system.json";
+
+  {
+    tracing::ChromiumExporter exporter(main_output, system_output);
+    exporter.ExportRecord(trace::Record(trace::Record::KernelObject{
+        .koid = 10, .object_type = ZX_OBJ_TYPE_PROCESS, .name = "short", .arguments = {}}));
+    exporter.ExportRecord(trace::Record(trace::Record::KernelObject{
+        .koid = 10, .object_type = ZX_OBJ_TYPE_PROCESS, .name = "much-longer", .arguments = {}}));
+    exporter.ExportRecord(trace::Record(trace::Record::KernelObject{
+        .koid = 10, .object_type = ZX_OBJ_TYPE_PROCESS, .name = "mid-len", .arguments = {}}));
+  }
+
+  std::ifstream system_input(system_output);
+  std::string line;
+  ASSERT_TRUE(std::getline(system_input, line));
+  EXPECT_EQ(line, "{\"ph\":\"p\",\"pid\":10,\"name\":\"much-longer\"}");
+  EXPECT_FALSE(std::getline(system_input, line));
+}
+
+TEST(ChromiumExporterTest, KernelObjectTimestampedOrdering) {
+  const std::filesystem::path main_output = "/tmp/test-trace-kobj-ts-order.json";
+  const std::filesystem::path system_output = "/tmp/test-trace-kobj-ts-order.system.json";
+
+  auto make_thread = [](zx_koid_t pid, zx_koid_t tid, std::string name,
+                        std::optional<trace_ticks_t> ts) {
+    std::vector<trace::Argument> args;
+    args.emplace_back("process", trace::ArgumentValue::MakeKoid(pid));
+    return trace::Record(trace::Record::KernelObject{
+        .koid = tid,
+        .object_type = ZX_OBJ_TYPE_THREAD,
+        .name = std::move(name),
+        .arguments = std::move(args),
+        .timestamp = ts,
+    });
+  };
+
+  {
+    tracing::ChromiumExporter exporter(main_output, system_output);
+    // Process 10: newer timestamp with shorter name arrives first, then older with longer name.
+    exporter.ExportRecord(trace::Record(trace::Record::KernelObject{
+        .koid = 10,
+        .object_type = ZX_OBJ_TYPE_PROCESS,
+        .name = "new",
+        .arguments = {},
+        .timestamp = 200,
+    }));
+    exporter.ExportRecord(trace::Record(trace::Record::KernelObject{
+        .koid = 10,
+        .object_type = ZX_OBJ_TYPE_PROCESS,
+        .name = "much-longer-older-name",
+        .arguments = {},
+        .timestamp = 100,
+    }));
+    // Equal timestamp overwrites (>= semantics).
+    exporter.ExportRecord(trace::Record(trace::Record::KernelObject{
+        .koid = 10,
+        .object_type = ZX_OBJ_TYPE_PROCESS,
+        .name = "eq",
+        .arguments = {},
+        .timestamp = 200,
+    }));
+
+    // Thread 20 in process 10: strictly ascending timestamp overwrites even if shorter,
+    // and updates stored timestamp so a subsequent intermediate out-of-order timestamp is ignored.
+    exporter.ExportRecord(make_thread(10, 20, "t-init-long", 100));
+    exporter.ExportRecord(make_thread(10, 20, "t-new", 500));
+    exporter.ExportRecord(make_thread(10, 20, "t-older-much-longer", 200));
+  }
+
+  std::ifstream system_input(system_output);
+  std::string line;
+  std::vector<std::string> lines;
+  while (std::getline(system_input, line)) {
+    lines.push_back(line);
+  }
+  ASSERT_EQ(lines.size(), 2UL);
+  EXPECT_EQ(lines[0], "{\"ph\":\"p\",\"pid\":10,\"name\":\"eq\"}");
+  EXPECT_EQ(lines[1], "{\"ph\":\"t\",\"pid\":10,\"tid\":20,\"name\":\"t-new\"}");
+}
+
+TEST(ChromiumExporterTest, KernelObjectTimestampZeroAndMixedLegacy) {
+  const std::filesystem::path main_output = "/tmp/test-trace-kobj-mixed.json";
+  const std::filesystem::path system_output = "/tmp/test-trace-kobj-mixed.system.json";
+
+  auto make_thread = [](zx_koid_t pid, zx_koid_t tid, std::string name,
+                        std::optional<trace_ticks_t> ts) {
+    std::vector<trace::Argument> args;
+    args.emplace_back("process", trace::ArgumentValue::MakeKoid(pid));
+    return trace::Record(trace::Record::KernelObject{
+        .koid = tid,
+        .object_type = ZX_OBJ_TYPE_THREAD,
+        .name = std::move(name),
+        .arguments = std::move(args),
+        .timestamp = ts,
+    });
+  };
+
+  {
+    tracing::ChromiumExporter exporter(main_output, system_output);
+    // Legacy untimestamped long name, then timestamp == 0 short name -> timestamped wins.
+    exporter.ExportRecord(trace::Record(trace::Record::KernelObject{
+        .koid = 10,
+        .object_type = ZX_OBJ_TYPE_PROCESS,
+        .name = "very-long-legacy-name",
+        .arguments = {},
+        .timestamp = std::nullopt,
+    }));
+    exporter.ExportRecord(trace::Record(trace::Record::KernelObject{
+        .koid = 10,
+        .object_type = ZX_OBJ_TYPE_PROCESS,
+        .name = "ts0",
+        .arguments = {},
+        .timestamp = 0,
+    }));
+    // Subsequent untimestamped longer name must NOT overwrite timestamped name.
+    exporter.ExportRecord(trace::Record(trace::Record::KernelObject{
+        .koid = 10,
+        .object_type = ZX_OBJ_TYPE_PROCESS,
+        .name = "even-longer-legacy-name-after",
+        .arguments = {},
+        .timestamp = std::nullopt,
+    }));
+
+    // Same for threads: timestamp == 0 beats untimestamped before and after.
+    exporter.ExportRecord(make_thread(10, 20, "very-long-legacy-thread", std::nullopt));
+    exporter.ExportRecord(make_thread(10, 20, "t0", 0));
+    exporter.ExportRecord(make_thread(10, 20, "even-longer-legacy-thread", std::nullopt));
+  }
+
+  std::ifstream system_input(system_output);
+  std::string line;
+  std::vector<std::string> lines;
+  while (std::getline(system_input, line)) {
+    lines.push_back(line);
+  }
+  ASSERT_EQ(lines.size(), 2UL);
+  EXPECT_EQ(lines[0], "{\"ph\":\"p\",\"pid\":10,\"name\":\"ts0\"}");
+  EXPECT_EQ(lines[1], "{\"ph\":\"t\",\"pid\":10,\"tid\":20,\"name\":\"t0\"}");
+}
+
 }  // namespace

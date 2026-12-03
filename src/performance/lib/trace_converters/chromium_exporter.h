@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -66,11 +67,17 @@ class ChromiumExporter {
   // By default ticks are in nanoseconds.
   double tick_scale_ = 0.001;
 
-  std::unordered_map<zx_koid_t, std::string> processes_;
+  struct KernelObjectName {
+    std::string name;
+    std::optional<trace_ticks_t> timestamp;
+  };
+
+  std::unordered_map<zx_koid_t, KernelObjectName> processes_;
   // Virtual threads mean the same thread id can appear in different processes.
   // Organize threads by process to cope with this.
-  std::unordered_map<zx_koid_t /* process id */,
-                     std::unordered_map<zx_koid_t /* thread id */, std::string /* thread name */>>
+  std::unordered_map<
+      zx_koid_t /* process id */,
+      std::unordered_map<zx_koid_t /* thread id */, KernelObjectName /* thread name */>>
       threads_;
 };
 

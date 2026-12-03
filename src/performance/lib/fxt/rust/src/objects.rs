@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use crate::args::{Arg, RawArg};
+use crate::init::Ticks;
 use crate::session::ResolveCtx;
 use crate::string::{RawByteStringRef, StringRef};
 use crate::thread::{ProcessKoid, ProcessRef};
@@ -11,7 +12,7 @@ use crate::{
 };
 use flyweights::{FlyByteStr, FlyStr};
 use nom::Parser;
-use nom::combinator::all_consuming;
+use nom::combinator::{all_consuming, cond};
 use nom::number::complete::le_u64;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +73,7 @@ pub struct KernelObjRecord {
     pub ty: KernelObjType,
     pub name: FlyByteStr,
     pub args: Vec<Arg>,
+    pub timestamp: Option<i64>,
 }
 
 impl KernelObjRecord {
@@ -94,6 +96,7 @@ impl KernelObjRecord {
             ty: raw.ty,
             name: ctx.resolve_bstr(raw.name),
             args: Arg::resolve_n(ctx, raw.args),
+            timestamp: raw.timestamp.map(|t| ctx.resolve_ticks(t)),
         }
     }
 }
@@ -104,6 +107,7 @@ pub(crate) struct RawKernelObjRecord<'a> {
     ty: KernelObjType,
     name: RawByteStringRef<'a>,
     args: Vec<RawArg<'a>>,
+    timestamp: Option<Ticks>,
 }
 
 impl<'a> RawKernelObjRecord<'a> {
@@ -113,10 +117,12 @@ impl<'a> RawKernelObjRecord<'a> {
         let (rem, payload) = header.take_payload(buf)?;
         let (payload, koid) = le_u64(payload)?;
         let (payload, name) = RawByteStringRef::parse(header.name_ref(), payload)?;
-        let (empty, args) =
-            all_consuming(|p| RawArg::parse_n(header.num_args(), p)).parse(payload)?;
-        assert!(empty.is_empty(), "all_consuming must not return any remaining buffer");
-        Ok((rem, Self { koid, name, args, ty }))
+        let (payload, args) = RawArg::parse_n(header.num_args(), payload)?;
+        // Omit `all_consuming` so future trailing record extensions are skipped cleanly
+        // via `header.take_payload`, matching C++ `TraceReader` and `RawEventRecord::parse`.
+        let (_trailing, timestamp) =
+            cond(header.has_timestamp() != 0, Ticks::parse).parse(payload)?;
+        Ok((rem, Self { koid, name, args, ty, timestamp }))
     }
 }
 
@@ -125,6 +131,7 @@ trace_header! {
         u32, kernel_obj_type: 16, 23;
         u16, name_ref: 24, 39;
         u8, num_args: 40, 43;
+        u8, has_timestamp: 44, 44;
     }
 }
 
@@ -209,6 +216,7 @@ mod tests {
     use crate::args::RawArgValue;
     use crate::fxt_builder::FxtBuilder;
     use std::num::{NonZeroU8, NonZeroU16};
+    use zerocopy::IntoBytes;
 
     #[test]
     fn userspace_obj_no_args() {
@@ -298,6 +306,7 @@ mod tests {
                 ty: KernelObjType::Channel,
                 name: RawByteStringRef::Index(NonZeroU16::new(19).unwrap()),
                 args: vec![],
+                timestamp: None,
             },),
         );
     }
@@ -352,6 +361,154 @@ mod tests {
                     },
                     RawArg { name: StringRef::Inline("hello"), value: RawArgValue::Unsigned32(23) },
                 ],
+                timestamp: None,
+            }),
+        );
+    }
+
+    #[test]
+    fn kernel_obj_with_timestamp_no_args() {
+        let mut header = KernelObjHeader::empty();
+        header.set_kernel_obj_type(zx_types::ZX_OBJ_TYPE_PROCESS);
+        header.set_name_ref(19);
+        header.set_num_args(0);
+        header.set_has_timestamp(1);
+
+        let words = FxtBuilder::new(header)
+            .atom(64u64.to_le_bytes())
+            .atom(987654321u64.to_le_bytes())
+            .build();
+        // Verify has_timestamp maps to literal bit 44 (and reserved bits 45..63 remain zero).
+        assert_eq!(words[0] & (1u64 << 44), 1u64 << 44);
+        assert_eq!(words[0] >> 45, 0);
+
+        assert_parses_to_record!(
+            words,
+            RawTraceRecord::KernelObj(RawKernelObjRecord {
+                koid: 64,
+                ty: KernelObjType::Process,
+                name: RawByteStringRef::Index(NonZeroU16::new(19).unwrap()),
+                args: vec![],
+                timestamp: Some(Ticks(987654321)),
+            }),
+        );
+    }
+
+    #[test]
+    fn kernel_obj_with_timestamp_zero() {
+        let mut header = KernelObjHeader::empty();
+        header.set_kernel_obj_type(zx_types::ZX_OBJ_TYPE_THREAD);
+        header.set_name_ref(19);
+        header.set_num_args(0);
+
+        // Set bit 44 literally rather than via set_has_timestamp so the parser's bit offset is
+        // verified independently of the setter.
+        let mut words =
+            FxtBuilder::new(header).atom(64u64.to_le_bytes()).atom(0u64.to_le_bytes()).build();
+        words[0] |= 1u64 << 44;
+
+        assert_parses_to_record!(
+            words,
+            RawTraceRecord::KernelObj(RawKernelObjRecord {
+                koid: 64,
+                ty: KernelObjType::Thread,
+                name: RawByteStringRef::Index(NonZeroU16::new(19).unwrap()),
+                args: vec![],
+                timestamp: Some(Ticks(0)),
+            }),
+        );
+    }
+
+    #[test]
+    fn kernel_obj_with_args_and_timestamp() {
+        let mut header = KernelObjHeader::empty();
+        let name = "my_thread";
+        header.set_kernel_obj_type(zx_types::ZX_OBJ_TYPE_THREAD);
+        header.set_name_ref(fxt_layout::StringRefHeader::inline(name.len() as u16).bits());
+        header.set_num_args(1);
+        header.set_has_timestamp(1);
+
+        let mut arg_header = crate::args::KobjHeader::empty();
+        let arg_name = "process";
+        arg_header.set_name_ref(fxt_layout::StringRefHeader::inline(arg_name.len() as u16).bits());
+
+        assert_parses_to_record!(
+            FxtBuilder::new(header)
+                .atom(200u64.to_le_bytes())
+                .atom(name)
+                .atom_words(
+                    FxtBuilder::new(arg_header).atom(arg_name).atom(100u64.to_le_bytes()).build()
+                )
+                .atom(4242u64.to_le_bytes())
+                .build(),
+            RawTraceRecord::KernelObj(RawKernelObjRecord {
+                koid: 200,
+                ty: KernelObjType::Thread,
+                name: RawByteStringRef::Inline(name.as_bytes().into()),
+                args: vec![RawArg {
+                    name: StringRef::Inline(arg_name),
+                    value: RawArgValue::KernelObj(100),
+                }],
+                timestamp: Some(Ticks(4242)),
+            }),
+        );
+    }
+
+    #[test]
+    fn kernel_obj_with_timestamp_truncated_fails() {
+        let mut header = KernelObjHeader::empty();
+        header.set_kernel_obj_type(zx_types::ZX_OBJ_TYPE_PROCESS);
+        header.set_name_ref(19);
+        header.set_num_args(0);
+        header.set_has_timestamp(1);
+
+        // Missing trailing timestamp word despite has_timestamp == 1.
+        let bytes = FxtBuilder::new(header).atom(64u64.to_le_bytes()).build();
+        assert!(RawKernelObjRecord::parse(bytes.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn kernel_obj_without_timestamp_ignores_trailing_word() {
+        let mut header = KernelObjHeader::empty();
+        header.set_kernel_obj_type(zx_types::ZX_OBJ_TYPE_PROCESS);
+        header.set_name_ref(19);
+        header.set_num_args(0);
+        header.set_has_timestamp(0);
+
+        // Extra trailing word when has_timestamp == 0 should be skipped for forward compatibility.
+        assert_parses_to_record!(
+            FxtBuilder::new(header).atom(64u64.to_le_bytes()).atom(1234u64.to_le_bytes()).build(),
+            RawTraceRecord::KernelObj(RawKernelObjRecord {
+                koid: 64,
+                ty: KernelObjType::Process,
+                name: RawByteStringRef::Index(NonZeroU16::new(19).unwrap()),
+                args: vec![],
+                timestamp: None,
+            }),
+        );
+    }
+
+    #[test]
+    fn kernel_obj_with_timestamp_ignores_extra_trailing_word() {
+        let mut header = KernelObjHeader::empty();
+        header.set_kernel_obj_type(zx_types::ZX_OBJ_TYPE_PROCESS);
+        header.set_name_ref(19);
+        header.set_num_args(0);
+        header.set_has_timestamp(1);
+
+        // Extra trailing word after the timestamp should be skipped for forward compatibility.
+        assert_parses_to_record!(
+            FxtBuilder::new(header)
+                .atom(64u64.to_le_bytes())
+                .atom(987654321u64.to_le_bytes())
+                .atom(0xdeadbeefu64.to_le_bytes())
+                .build(),
+            RawTraceRecord::KernelObj(RawKernelObjRecord {
+                koid: 64,
+                ty: KernelObjType::Process,
+                name: RawByteStringRef::Index(NonZeroU16::new(19).unwrap()),
+                args: vec![],
+                timestamp: Some(Ticks(987654321)),
             }),
         );
     }

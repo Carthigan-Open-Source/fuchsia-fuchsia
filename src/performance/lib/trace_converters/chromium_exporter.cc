@@ -248,13 +248,13 @@ void ChromiumExporter::StartSchedulerPass() {
   system_events_writer_->Start();
 
   for (const auto& pair : processes_) {
-    system_events_writer_->ExportProcessInfo(pair.first, pair.second);
+    system_events_writer_->ExportProcessInfo(pair.first, pair.second.name);
   }
 
   for (const auto& process_threads : threads_) {
     const zx_koid_t process_koid = process_threads.first;
     for (const auto& thread : process_threads.second) {
-      system_events_writer_->ExportThreadInfo(process_koid, thread.first, thread.second);
+      system_events_writer_->ExportThreadInfo(process_koid, thread.first, thread.second.name);
     }
   }
   pass_ = Pass::kScheduler;
@@ -433,18 +433,31 @@ void ChromiumExporter::ExportEvent(const trace::Record::Event& event) {
 
 void ChromiumExporter::ExportKernelObject(const trace::Record::KernelObject& kernel_object) {
   // The same kernel objects may appear repeatedly within the trace as
-  // they are logged by multiple trace providers.  Stash the best quality
-  // information to be output at the end of the trace.  In particular, note
-  // that the ktrace provider may truncate names, so we try to pick the
-  // longest one to preserve.
+  // they are logged by multiple trace providers or renamed over time.
+  // For timestamped records, prefer the latest timestamp (>=) and never allow
+  // an older or untimestamped record to overwrite a newer timestamped one.
+  // For untimestamped legacy records, preserve longest-name-wins (historically
+  // needed when pre-FXT ktrace truncated names shorter than ZX_MAX_NAME_LEN).
+  auto update_name = [](std::unordered_map<zx_koid_t, KernelObjectName>& map, zx_koid_t koid,
+                        const std::string& name, std::optional<trace_ticks_t> timestamp) {
+    auto it = map.find(koid);
+    if (it == map.end()) {
+      map.emplace(koid, KernelObjectName{.name = name, .timestamp = timestamp});
+      return;
+    }
+    if (timestamp.has_value()) {
+      if (!it->second.timestamp.has_value() || *timestamp >= *it->second.timestamp) {
+        it->second.name = name;
+        it->second.timestamp = timestamp;
+      }
+    } else if (!it->second.timestamp.has_value() && name.size() > it->second.name.size()) {
+      it->second.name = name;
+    }
+  };
+
   switch (kernel_object.object_type) {
     case ZX_OBJ_TYPE_PROCESS: {
-      auto it = processes_.find(kernel_object.koid);
-      if (it == processes_.end()) {
-        processes_.emplace(kernel_object.koid, kernel_object.name);
-      } else if (kernel_object.name.size() > it->second.size()) {
-        it->second = kernel_object.name;
-      }
+      update_name(processes_, kernel_object.koid, kernel_object.name, kernel_object.timestamp);
       break;
     }
     case ZX_OBJ_TYPE_THREAD: {
@@ -460,13 +473,8 @@ void ChromiumExporter::ExportKernelObject(const trace::Record::KernelObject& ker
                                   std::forward_as_tuple())
                          .first;
       }
-      auto& threads = process_it->second;
-      auto thread_it = threads.find(kernel_object.koid);
-      if (thread_it == threads.end()) {
-        threads.emplace(kernel_object.koid, kernel_object.name);
-      } else if (kernel_object.name.size() > thread_it->second.size()) {
-        thread_it->second = kernel_object.name;
-      }
+      update_name(process_it->second, kernel_object.koid, kernel_object.name,
+                  kernel_object.timestamp);
       break;
     }
   }

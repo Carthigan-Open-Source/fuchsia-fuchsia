@@ -830,7 +830,9 @@ _header word_
   [zircon/syscalls/types.h](/zircon/system/public/zircon/syscalls/types.h)
 - `[24 .. 39]`: name (string ref)
 - `[40 .. 43]`: number of arguments
-- `[44 .. 63]`: reserved (must be zero)
+- `[44]`: `has_timestamp` (1 bit; `0` = no trailing timestamp word, `1` =
+  trailing 64-bit timestamp word present)
+- `[45 .. 63]`: reserved (must be zero)
 
 _kernel object id word_
 
@@ -848,6 +850,19 @@ or thread names from guest operating systems) without failing trace parsing.
 _argument data_ (repeats for each argument)
 
 - (see below)
+
+_timestamp word_ (omitted unless `has_timestamp` is 1)
+
+- `[0 .. 63]`: timestamp in ticks (uses the same timebase as Event and
+  Scheduling records, defined by the most recent
+  [Initialization record](#initialization-record))
+
+When multiple kernel object records describe the same koid, consumers that
+maintain a single name per object should prefer records with a newer timestamp
+over older ones (and prefer timestamped records over untimestamped records).
+Consumers that support time-varying names (for example, when a process or thread
+is renamed mid-trace) may associate each name with the time interval starting at
+its timestamp.
 
 ##### Argument Conventions
 

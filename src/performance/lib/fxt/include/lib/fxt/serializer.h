@@ -651,6 +651,37 @@ constexpr zx_status_t WriteUserspaceObjectRecord(
   return res.status_value();
 }
 
+namespace internal {
+
+template <typename Writer, EnableIfWriter<Writer> = 0, RefType name_type, ArgumentType... arg_types,
+          RefType... arg_name_types, RefType... arg_val_types>
+constexpr zx_status_t WriteKernelObjectRecord(
+    Writer* writer, bool has_timestamp, uint64_t timestamp, Koid koid, zx_obj_type_t obj_type,
+    const StringRef<name_type>& name_arg,
+    const Argument<arg_types, arg_name_types, arg_val_types>&... args) {
+  const WordSize record_size = WordSize(1) /*header*/ + WordSize(1) /*koid*/ +
+                               TotalPayloadSize(name_arg, args...) +
+                               WordSize(has_timestamp ? 1 : 0) /*timestamp*/;
+  const uint64_t header = MakeHeader(RecordType::kKernelObject, record_size) |
+                          KernelObjectRecordFields::ObjectType::Make(obj_type) |
+                          KernelObjectRecordFields::NameStringRef::Make(name_arg.HeaderEntry()) |
+                          KernelObjectRecordFields::ArgumentCount::Make(sizeof...(args)) |
+                          KernelObjectRecordFields::HasTimestamp::Make(has_timestamp ? 1 : 0);
+
+  zx::result<typename WriterTraits<Writer>::Reservation> res = writer->Reserve(header);
+  if (res.is_ok()) {
+    res->WriteWord(koid.koid);
+    WriteElements(*res, name_arg, args...);
+    if (has_timestamp) {
+      res->WriteWord(timestamp);
+    }
+    res->Commit();
+  }
+  return res.status_value();
+}
+
+}  // namespace internal
+
 // Write a Kernel Object Record using the given Writer
 //
 // Describes a kernel object, assigns it a label, and optionally associates
@@ -663,20 +694,24 @@ template <typename Writer, internal::EnableIfWriter<Writer> = 0, RefType name_ty
 constexpr zx_status_t WriteKernelObjectRecord(
     Writer* writer, Koid koid, zx_obj_type_t obj_type, const StringRef<name_type>& name_arg,
     const Argument<arg_types, arg_name_types, arg_val_types>&... args) {
-  const WordSize record_size =
-      WordSize(1) /*header*/ + WordSize(1) /*koid*/ + internal::TotalPayloadSize(name_arg, args...);
-  const uint64_t header = MakeHeader(RecordType::kKernelObject, record_size) |
-                          KernelObjectRecordFields::ObjectType::Make(obj_type) |
-                          KernelObjectRecordFields::NameStringRef::Make(name_arg.HeaderEntry()) |
-                          KernelObjectRecordFields::ArgumentCount::Make(sizeof...(args));
+  return internal::WriteKernelObjectRecord(writer, /*has_timestamp=*/false, /*timestamp=*/0, koid,
+                                           obj_type, name_arg, args...);
+}
 
-  zx::result<typename internal::WriterTraits<Writer>::Reservation> res = writer->Reserve(header);
-  if (res.is_ok()) {
-    res->WriteWord(koid.koid);
-    internal::WriteElements(*res, name_arg, args...);
-    res->Commit();
-  }
-  return res.status_value();
+// Write a timestamped Kernel Object Record using the given Writer
+//
+// Sets the has_timestamp header bit (bit 44) and appends the 64-bit timestamp
+// in ticks after any arguments.
+//
+// See also: https://fuchsia.dev/fuchsia-src/reference/tracing/trace-format#kernel-object-record
+template <typename Writer, internal::EnableIfWriter<Writer> = 0, RefType name_type,
+          ArgumentType... arg_types, RefType... arg_name_types, RefType... arg_val_types>
+constexpr zx_status_t WriteKernelObjectRecord(
+    Writer* writer, uint64_t timestamp, Koid koid, zx_obj_type_t obj_type,
+    const StringRef<name_type>& name_arg,
+    const Argument<arg_types, arg_name_types, arg_val_types>&... args) {
+  return internal::WriteKernelObjectRecord(writer, /*has_timestamp=*/true, timestamp, koid,
+                                           obj_type, name_arg, args...);
 }
 
 // Write a Legacy Context Switch Record using the given Writer
