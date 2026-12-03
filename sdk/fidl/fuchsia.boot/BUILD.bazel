@@ -91,3 +91,10 @@ fuchsia_cc_library(
         "//conditions:default": [":fuchsia.boot_in_tree_cpp"],
     }),
 )
+
+# @bazel2gn:skip
+alias(
+    name = "fuchsia.boot_cpp_testing",
+    actual = ":fuchsia.boot_in_tree_cpp_testing",
+    visibility = ["//src/developer/sshd-host:__pkg__"],
+)
