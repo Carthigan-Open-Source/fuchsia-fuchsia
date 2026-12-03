@@ -323,9 +323,6 @@ fn deprecated_keys() -> Vec<(String, u32)> {
     keys.push(("BIND_PCI_INTERFACE".to_string(), 0x0104));
     keys.push(("BIND_PCI_TOPO".to_string(), 0x0107));
 
-    // Platform bus binding variables at 0x03XX
-    keys.push(("BIND_PLATFORM_DEV_INSTANCE_ID".to_string(), 0x0304));
-
     // SDIO binding variables at 0x09XX
     keys.push(("BIND_SDIO_VID".to_string(), 0x0900));
     keys.push(("BIND_SDIO_PID".to_string(), 0x0901));
@@ -367,9 +364,6 @@ pub fn get_deprecated_key_identifier_str(key: u32) -> Option<&'static str> {
         0x0104 => Some("fuchsia.BIND_PCI_INTERFACE"),
         0x0107 => Some("fuchsia.BIND_PCI_TOPO"),
 
-        // Platform bus binding variables at 0x03XX.
-        0x0304 => Some("fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"),
-
         // SDIO binding variables at 0x09XX.
         0x0900 => Some("fuchsia.BIND_SDIO_VID"),
         0x0901 => Some("fuchsia.BIND_SDIO_PID"),
@@ -391,9 +385,6 @@ pub fn get_deprecated_key_value(key: &str) -> Option<u32> {
         "fuchsia.BIND_PCI_SUBCLASS" => Some(0x0103),
         "fuchsia.BIND_PCI_INTERFACE" => Some(0x0104),
         "fuchsia.BIND_PCI_TOPO" => Some(0x0107),
-
-        // Platform bus binding variables at 0x03XX
-        "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID" => Some(0x0304),
 
         // SDIO binding variables at 0x09XX
         "fuchsia.BIND_SDIO_VID" => Some(0x0900),

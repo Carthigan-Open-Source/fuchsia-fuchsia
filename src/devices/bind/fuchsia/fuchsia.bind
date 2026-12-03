@@ -27,9 +27,6 @@ uint BIND_PCI_SUBCLASS;
 uint BIND_PCI_INTERFACE;
 uint BIND_PCI_TOPO;
 
-// Platform bus bind properties.
-uint BIND_PLATFORM_DEV_INSTANCE_ID;
-
 // SDIO bind properties.
 uint BIND_SDIO_VID;
 uint BIND_SDIO_PID;
