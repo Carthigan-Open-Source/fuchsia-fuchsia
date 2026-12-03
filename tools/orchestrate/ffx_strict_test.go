@@ -1539,3 +1539,51 @@ exit 0
 		t.Errorf("Expected '-c sdk.overrides.qemu_internal=/path/to/custom_qemu' in args, got: %s", args)
 	}
 }
+
+func TestFFXStrictClient_TargetPackageGcAndResolve(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	argsFile := filepath.Join(tmpDir, "args.txt")
+	script := fmt.Sprintf(`#!/bin/bash
+echo "$@" >> %s
+if [[ "$@" == *"missing_pkg"* ]]; then
+  echo '{"user_error":{"message":"Failed to resolve missing_pkg: PackageNotFound"}}'
+  exit 1
+fi
+exit 0
+`, argsFile)
+	fakeFfx := createFakeFfx(t, tmpDir, script)
+
+	ctx := context.Background()
+	client, err := NewFFXStrictClient(ctx, fakeFfx, tmpDir, "test-repo", nil)
+	if err != nil {
+		t.Fatalf("NewFFXStrictClient failed: %v", err)
+	}
+	defer client.Close()
+
+	target := "my-target"
+	client.SetDefaultTarget(&target)
+
+	if err := client.TargetPackageGc(ctx); err != nil {
+		t.Fatalf("TargetPackageGc failed: %v", err)
+	}
+	if err := client.TargetPackageResolve(ctx, "fuchsia-pkg://fuchsia.com/my_pkg"); err != nil {
+		t.Fatalf("TargetPackageResolve failed: %v", err)
+	}
+	if err := client.TargetPackageResolve(ctx, "fuchsia-pkg://fuchsia.com/missing_pkg"); err == nil || !strings.Contains(err.Error(), "PackageNotFound") {
+		t.Fatalf("expected PackageNotFound in error, got: %v", err)
+	}
+
+	data, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("Failed to read args file: %v", err)
+	}
+	args := string(data)
+
+	if !strings.Contains(args, "--target my-target target package gc") {
+		t.Errorf("Expected '--target my-target target package gc' in args, got: %s", args)
+	}
+	if !strings.Contains(args, "--target my-target target package resolve fuchsia-pkg://fuchsia.com/my_pkg") {
+		t.Errorf("Expected '--target my-target target package resolve fuchsia-pkg://fuchsia.com/my_pkg' in args, got: %s", args)
+	}
+}

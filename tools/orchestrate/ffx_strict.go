@@ -595,6 +595,28 @@ func (c *FFXStrictClient) TargetRepositoryRegister(ctx context.Context, repoName
 	return nil
 }
 
+func (c *FFXStrictClient) TargetPackageGc(ctx context.Context) error {
+	c.mu.Lock()
+	target := c.ffxInst.GetTarget()
+	c.mu.Unlock()
+
+	if err := ffxutil.FFXWithTarget(c.ffxInst, target).RunWithTarget(ctx, "target", "package", "gc"); err != nil {
+		return fmt.Errorf("target package gc failed: %w", err)
+	}
+	return nil
+}
+
+func (c *FFXStrictClient) TargetPackageResolve(ctx context.Context, packageURL string) error {
+	c.mu.Lock()
+	target := c.ffxInst.GetTarget()
+	c.mu.Unlock()
+
+	if err := ffxutil.FFXWithTarget(c.ffxInst, target).PackageResolve(ctx, packageURL); err != nil {
+		return fmt.Errorf("target package resolve %q failed: %w", packageURL, err)
+	}
+	return nil
+}
+
 func (c *FFXStrictClient) Symbolize(ctx context.Context, input io.Reader, output io.Writer) error {
 	cmd := c.ffxInst.Command("debug", "symbolize")
 	cmd.Stdin = input

@@ -43,7 +43,10 @@ go_library(
     deps = [
         ":ffx",
         ":utils",
+        "//src/sys/pkg/lib/far/go:far",
+        "//third_party/golibs:golang.org/x/sync/errgroup",
         "//tools/lib/ffxutil",
+        "//tools/lib/retry",
     ],
 )
 
@@ -90,7 +93,9 @@ host_go_test(
     ],
     embed = [":lib"],
     deps = [
+        "//src/sys/pkg/lib/far/go:far",
         "//third_party/golibs:github.com/google/go-cmp/cmp",
+        "//tools/lib/retry",
     ],
 )
 

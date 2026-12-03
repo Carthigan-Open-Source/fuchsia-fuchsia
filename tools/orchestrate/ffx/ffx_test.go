@@ -185,3 +185,34 @@ func TestFfxFlash(t *testing.T) {
 		})
 	}
 }
+
+func TestFfxTargetPackageGcAndResolve(t *testing.T) {
+	tmpDir := t.TempDir()
+	argsFile := filepath.Join(tmpDir, "args.txt")
+	fakeFfx := filepath.Join(tmpDir, "ffx")
+	script := "#!/bin/bash\necho \"$@\" >> " + argsFile + "\nif [[ \"$4\" == *\"fail_pkg\" ]]; then exit 1; fi\n"
+	if err := os.WriteFile(fakeFfx, []byte(script), 0755); err != nil {
+		t.Fatalf("WriteFile fake ffx: %v", err)
+	}
+
+	f := &Ffx{Dir: tmpDir, bin: fakeFfx}
+	if err := f.TargetPackageGc(context.Background()); err != nil {
+		t.Fatalf("TargetPackageGc failed: %v", err)
+	}
+	if err := f.TargetPackageResolve(context.Background(), "fuchsia-pkg://fuchsia.com/test_pkg"); err != nil {
+		t.Fatalf("TargetPackageResolve failed: %v", err)
+	}
+	if err := f.TargetPackageResolve(context.Background(), "fuchsia-pkg://fuchsia.com/fail_pkg"); err == nil || !strings.Contains(err.Error(), "fuchsia-pkg://fuchsia.com/fail_pkg") {
+		t.Fatalf("expected error containing package URL, got: %v", err)
+	}
+
+	data, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("ReadFile args: %v", err)
+	}
+	got := strings.TrimSpace(string(data))
+	want := "target package gc\ntarget package resolve fuchsia-pkg://fuchsia.com/test_pkg\ntarget package resolve fuchsia-pkg://fuchsia.com/fail_pkg"
+	if got != want {
+		t.Errorf("got args:\n%s\nwant:\n%s", got, want)
+	}
+}

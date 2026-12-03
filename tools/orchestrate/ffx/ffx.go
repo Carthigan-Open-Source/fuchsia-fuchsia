@@ -506,6 +506,20 @@ func (f *Ffx) TargetRepositoryRegister(ctx context.Context, repoName string, ali
 	return err
 }
 
+// TargetPackageGc triggers garbage collection on the target.
+func (f *Ffx) TargetPackageGc(ctx context.Context) error {
+	_, err := f.RunCmdSync(ctx, "target", "package", "gc")
+	return err
+}
+
+// TargetPackageResolve resolves a package URL on the target.
+func (f *Ffx) TargetPackageResolve(ctx context.Context, packageURL string) error {
+	if _, err := f.RunCmdSync(ctx, "target", "package", "resolve", packageURL); err != nil {
+		return fmt.Errorf("target package resolve %q: %w", packageURL, err)
+	}
+	return nil
+}
+
 // TargetSnapshot takes a target snapshot.
 func (f *Ffx) TargetSnapshot(ctx context.Context, dir string) error {
 	_, err := f.RunCmdSync(ctx, "target", "snapshot", "-d", dir)

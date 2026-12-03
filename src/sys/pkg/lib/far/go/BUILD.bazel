@@ -18,6 +18,7 @@ go_library(
         "//src/sys/pkg/lib/far:__pkg__",
         "//src/testing/host-target-testing/build:__pkg__",
         "//src/testing/host-target-testing/packages:__pkg__",
+        "//tools/orchestrate:__pkg__",
     ],
 )
 

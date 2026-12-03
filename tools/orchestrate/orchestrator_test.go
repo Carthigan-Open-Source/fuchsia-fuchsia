@@ -6,21 +6,29 @@ package orchestrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
+	far "go.fuchsia.dev/fuchsia/src/sys/pkg/lib/far/go"
+	"go.fuchsia.dev/fuchsia/tools/lib/retry"
 	ffx "go.fuchsia.dev/fuchsia/tools/orchestrate/ffx"
 	utils "go.fuchsia.dev/fuchsia/tools/orchestrate/utils"
 )
 
 // mockFFXClient is a mock implementation of the FFXClient interface.
 type mockFFXClient struct {
-	t *testing.T
+	t  *testing.T
+	mu sync.Mutex
 	// Expected calls and their results.
 	calls   []mockCall
 	callIdx int
@@ -217,6 +225,31 @@ func (m *mockFFXClient) TargetRepositoryRegister(ctx context.Context, repoName s
 	return call.retErr
 }
 
+func (m *mockFFXClient) TargetPackageGc(ctx context.Context) error {
+	call := m.recordCall("TargetPackageGc")
+	return call.retErr
+}
+
+func (m *mockFFXClient) TargetPackageResolve(ctx context.Context, packageURL string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.callIdx >= len(m.calls) {
+		m.t.Errorf("unexpected call TargetPackageResolve (args: [%s])", packageURL)
+		return retry.Fatal(errors.New("unexpected TargetPackageResolve call"))
+	}
+	expected := &m.calls[m.callIdx]
+	if expected.method != "TargetPackageResolve" {
+		m.t.Errorf("expected call [%d] to %s, got TargetPackageResolve", m.callIdx, expected.method)
+		return retry.Fatal(errors.New("unexpected call order"))
+	}
+	if diff := cmp.Diff(expected.args, []string{packageURL}); diff != "" {
+		m.t.Errorf("args mismatch for TargetPackageResolve at call [%d] (-want +got):\n%s", m.callIdx, diff)
+		return retry.Fatal(errors.New("args mismatch"))
+	}
+	m.callIdx++
+	return expected.retErr
+}
+
 func (m *mockFFXClient) TargetSnapshot(ctx context.Context, dir string) error {
 	call := m.recordCall("TargetSnapshot", dir)
 	return call.retErr
@@ -230,6 +263,8 @@ func (m *mockFFXClient) Symbolize(ctx context.Context, input io.Reader, output i
 // recordCall records a call and returns a predefined error if one exists.
 func (m *mockFFXClient) recordCall(method string, args ...string) *mockCall {
 	m.t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.callIdx >= len(m.calls) {
 		m.t.Fatalf("unexpected call %s (args: %v)", method, args)
 		return nil
@@ -360,6 +395,17 @@ func runOrchestratorScenario(t *testing.T, isEmulator bool, runInput *RunInput, 
 	mockFfx.expectCall("TargetShow")
 	mockFfx.expectCall("TargetLogStart")
 	mockFfx.expectCall("TargetRepositoryRegister", repoName, "fuchsia.com", "chromium.org")
+	if len(targetRunInput.PackageArchives) > 1 {
+		t.Fatalf("runOrchestratorScenario supports at most 1 package archive (got %d); mockFFXClient expects ordered calls", len(targetRunInput.PackageArchives))
+	}
+	if len(targetRunInput.PackageArchives) == 1 {
+		mockFfx.expectCall("TargetPackageGc")
+		pkgName, err := packageNameFromArchive(targetRunInput.PackageArchives[0])
+		if err != nil {
+			t.Fatalf("packageNameFromArchive(%q): %v", targetRunInput.PackageArchives[0], err)
+		}
+		mockFfx.expectCall("TargetPackageResolve", fmt.Sprintf("fuchsia-pkg://%s/%s", repoName, pkgName))
+	}
 
 	// Test execution environment setup (ApplyEnv)
 	mockFfx.expectCall("ApplyEnv")
@@ -438,15 +484,46 @@ func runOrchestratorScenario(t *testing.T, isEmulator bool, runInput *RunInput, 
 	}
 }
 
+func writeTestPackageArchive(t *testing.T, dir, filename, pkgName string) string {
+	t.Helper()
+	pkgJSONPath := filepath.Join(dir, pkgName+".package.json")
+	if err := os.WriteFile(pkgJSONPath, []byte(fmt.Sprintf(`{"name":%q,"version":"0"}`, pkgName)), 0644); err != nil {
+		t.Fatalf("write meta/package: %v", err)
+	}
+	metaFarPath := filepath.Join(dir, pkgName+".meta.far")
+	metaFile, err := os.Create(metaFarPath)
+	if err != nil {
+		t.Fatalf("create meta.far: %v", err)
+	}
+	if err := far.Write(metaFile, map[string]string{"meta/package": pkgJSONPath}); err != nil {
+		metaFile.Close()
+		t.Fatalf("write meta.far: %v", err)
+	}
+	metaFile.Close()
+
+	archivePath := filepath.Join(dir, filename)
+	archiveFile, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatalf("create archive far: %v", err)
+	}
+	if err := far.Write(archiveFile, map[string]string{"meta.far": metaFarPath}); err != nil {
+		archiveFile.Close()
+		t.Fatalf("write archive far: %v", err)
+	}
+	archiveFile.Close()
+	return archivePath
+}
+
 func TestOrchestrator_Run_Unit(t *testing.T) {
 	deviceConfig := &DeviceConfig{
 		SerialNumber: "serial123",
 		Network:      DeviceNetworkConfig{IPv4: "192.168.1.10"},
 	}
+	archivePath := writeTestPackageArchive(t, t.TempDir(), "pkg1-0.far", "pkg1")
 	runInput := &RunInput{
 		Hardware: TargetRunInput{
 			TransferURL:     "gs://bucket/product.json",
-			PackageArchives: []string{"/tmp/pkg1.far"},
+			PackageArchives: []string{archivePath},
 			BuildIds:        []string{"abc1234"},
 		},
 	}
@@ -482,10 +559,11 @@ func TestOrchestrator_Run_HardwareLocalPB(t *testing.T) {
 		SerialNumber: "serial123",
 		Network:      DeviceNetworkConfig{IPv4: "192.168.1.10"},
 	}
+	archivePath := writeTestPackageArchive(t, t.TempDir(), "pkg1-0.far", "pkg1")
 	runInput := &RunInput{
 		Hardware: TargetRunInput{
 			LocalPB:         "relative/path/to/pb",
-			PackageArchives: []string{"/tmp/pkg1.far"},
+			PackageArchives: []string{archivePath},
 			BuildIds:        []string{"abc1234"},
 		},
 	}
@@ -641,4 +719,263 @@ func TestOrchestrator_FlashDevice_NoSerialNumber(t *testing.T) {
 	if mockFfx.callIdx != len(mockFfx.calls) {
 		t.Errorf("Mock not fully exercised: called %d of %d", mockFfx.callIdx, len(mockFfx.calls))
 	}
+}
+
+type fakeResolveFFXClient struct {
+	FFXClient
+	gcFunc      func(ctx context.Context) error
+	resolveFunc func(ctx context.Context, pkgURL string) error
+}
+
+func (f *fakeResolveFFXClient) TargetPackageGc(ctx context.Context) error {
+	return f.gcFunc(ctx)
+}
+
+func (f *fakeResolveFFXClient) TargetPackageResolve(ctx context.Context, packageURL string) error {
+	return f.resolveFunc(ctx, packageURL)
+}
+
+func TestPackageNameFromArchive(t *testing.T) {
+	tmpDir := t.TempDir()
+	validArchive := writeTestPackageArchive(t, tmpDir, "mismatched-name-0.far", "real_pkg")
+	name, err := packageNameFromArchive(validArchive)
+	if err != nil {
+		t.Fatalf("packageNameFromArchive failed: %v", err)
+	}
+	if name != "real_pkg" {
+		t.Errorf("got %q, want %q", name, "real_pkg")
+	}
+
+	if _, err := packageNameFromArchive(filepath.Join(tmpDir, "missing.far")); err == nil {
+		t.Errorf("expected error for missing archive")
+	}
+
+	invalidFar := filepath.Join(tmpDir, "invalid.far")
+	if err := os.WriteFile(invalidFar, []byte("not a far"), 0644); err != nil {
+		t.Fatalf("write invalid.far: %v", err)
+	}
+	if _, err := packageNameFromArchive(invalidFar); err == nil {
+		t.Errorf("expected error for invalid far")
+	}
+
+	emptyNameArchive := writeTestPackageArchive(t, tmpDir, "empty.far", "")
+	if _, err := packageNameFromArchive(emptyNameArchive); err == nil {
+		t.Errorf("expected error for empty package name")
+	}
+}
+
+func TestResolvePackages_ParallelDedupAndConcurrencyCap(t *testing.T) {
+	tmpDir := t.TempDir()
+	var archives []string
+	for i := 0; i < 7; i++ {
+		name := fmt.Sprintf("pkg_%d", i)
+		archives = append(archives, writeTestPackageArchive(t, tmpDir, fmt.Sprintf("%s-0.far", name), name))
+	}
+	// Duplicate package name under a different filename should only resolve once.
+	archives = append(archives, writeTestPackageArchive(t, tmpDir, "dup.far", "pkg_0"))
+
+	var (
+		gcCalled      atomic.Bool
+		inFlight      atomic.Int32
+		maxInFlight   atomic.Int32
+		mu            sync.Mutex
+		resolvedOrder []string
+		releaseCh     = make(chan struct{})
+		reachedCap    = make(chan struct{})
+		reachedOnce   sync.Once
+	)
+	orchestrator := NewTestOrchestrator(nil)
+	orchestrator.ffx = &fakeResolveFFXClient{
+		gcFunc: func(ctx context.Context) error {
+			gcCalled.Store(true)
+			return nil
+		},
+		resolveFunc: func(ctx context.Context, pkgURL string) error {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Errorf("TargetPackageResolve(%q) called without deadline", pkgURL)
+			}
+			if !gcCalled.Load() {
+				t.Errorf("TargetPackageResolve(%q) called before TargetPackageGc", pkgURL)
+			}
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if cur >= 5 {
+				reachedOnce.Do(func() { close(reachedCap) })
+			}
+			select {
+			case <-releaseCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			mu.Lock()
+			resolvedOrder = append(resolvedOrder, pkgURL)
+			mu.Unlock()
+			return nil
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- orchestrator.resolvePackages(context.Background(), archives)
+	}()
+
+	select {
+	case <-reachedCap:
+		close(releaseCh)
+	case err := <-done:
+		close(releaseCh)
+		t.Fatalf("resolvePackages exited before reaching 5 concurrent workers (max=%d): %v", maxInFlight.Load(), err)
+	case <-time.After(5 * time.Second):
+		close(releaseCh)
+		<-done
+		t.Fatalf("expected 5 concurrent resolves, max observed: %d", maxInFlight.Load())
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("resolvePackages failed: %v", err)
+	}
+	if maxInFlight.Load() != 5 {
+		t.Errorf("peak concurrency = %d, want 5", maxInFlight.Load())
+	}
+	var wantURLs []string
+	for i := 0; i < 7; i++ {
+		wantURLs = append(wantURLs, fmt.Sprintf("fuchsia-pkg://%s/pkg_%d", orchestrator.repoName, i))
+	}
+	slices.Sort(wantURLs)
+	slices.Sort(resolvedOrder)
+	if diff := cmp.Diff(wantURLs, resolvedOrder); diff != "" {
+		t.Errorf("resolved URLs mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestResolvePackages_NonFatalGcAndRetry(t *testing.T) {
+	origDelay := resolveRetryDelay
+	resolveRetryDelay = 0
+	t.Cleanup(func() { resolveRetryDelay = origDelay })
+
+	archive := writeTestPackageArchive(t, t.TempDir(), "pkg-0.far", "pkg")
+	var attempts atomic.Int32
+	orchestrator := NewTestOrchestrator(nil)
+	orchestrator.ffx = &fakeResolveFFXClient{
+		gcFunc: func(ctx context.Context) error {
+			return errors.New("PendingCommit")
+		},
+		resolveFunc: func(ctx context.Context, pkgURL string) error {
+			if attempts.Add(1) < 3 {
+				return errors.New("transient error")
+			}
+			return nil
+		},
+	}
+
+	if err := orchestrator.resolvePackages(context.Background(), []string{archive}); err != nil {
+		t.Fatalf("resolvePackages failed despite retry recovery: %v", err)
+	}
+	if attempts.Load() != 3 {
+		t.Errorf("expected 3 resolve attempts, got %d", attempts.Load())
+	}
+}
+
+func TestResolvePackages_ResolveError(t *testing.T) {
+	origDelay := resolveRetryDelay
+	resolveRetryDelay = 0
+	t.Cleanup(func() { resolveRetryDelay = origDelay })
+
+	archive := writeTestPackageArchive(t, t.TempDir(), "broken.far", "broken_pkg")
+	var attempts atomic.Int32
+	orchestrator := NewTestOrchestrator(nil)
+	orchestrator.ffx = &fakeResolveFFXClient{
+		gcFunc: func(ctx context.Context) error { return nil },
+		resolveFunc: func(ctx context.Context, pkgURL string) error {
+			attempts.Add(1)
+			return errors.New("package not found")
+		},
+	}
+
+	if err := orchestrator.resolvePackages(context.Background(), []string{archive}); err == nil {
+		t.Fatalf("expected resolvePackages error on resolve failure")
+	}
+	if attempts.Load() != 5 {
+		t.Errorf("expected 5 resolve attempts, got %d", attempts.Load())
+	}
+}
+
+func TestResolvePackages_CancelDuringResolve(t *testing.T) {
+	t.Run("canceled while worker succeeds", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		orchestrator := NewTestOrchestrator(nil)
+		orchestrator.ffx = &fakeResolveFFXClient{
+			gcFunc: func(ctx context.Context) error { return nil },
+			resolveFunc: func(ctx context.Context, pkgURL string) error {
+				cancel()
+				return nil
+			},
+		}
+
+		if err := orchestrator.resolvePackages(ctx, []string{writeTestPackageArchive(t, t.TempDir(), "pkg-0.far", "pkg")}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("resolvePackages err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("stops queued packages on cancel", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		var archives []string
+		for i := 0; i < 7; i++ {
+			name := fmt.Sprintf("pkg_%d", i)
+			archives = append(archives, writeTestPackageArchive(t, tmpDir, fmt.Sprintf("%s-0.far", name), name))
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var (
+			resolveCalls atomic.Int32
+			reachedCap   = make(chan struct{})
+			reachedOnce  sync.Once
+			releaseCh    = make(chan struct{})
+		)
+		orchestrator := NewTestOrchestrator(nil)
+		orchestrator.ffx = &fakeResolveFFXClient{
+			gcFunc: func(ctx context.Context) error { return nil },
+			resolveFunc: func(ctx context.Context, pkgURL string) error {
+				if resolveCalls.Add(1) >= 5 {
+					reachedOnce.Do(func() { close(reachedCap) })
+				}
+				<-releaseCh
+				return nil
+			},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- orchestrator.resolvePackages(ctx, archives)
+		}()
+
+		select {
+		case <-reachedCap:
+			cancel()
+			close(releaseCh)
+		case err := <-done:
+			close(releaseCh)
+			t.Fatalf("resolvePackages exited before reaching 5 concurrent workers: %v", err)
+		case <-time.After(5 * time.Second):
+			cancel()
+			close(releaseCh)
+			<-done
+			t.Fatalf("timed out waiting for 5 concurrent resolves")
+		}
+
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("resolvePackages err = %v, want context.Canceled", err)
+		}
+		if got := resolveCalls.Load(); got != 5 {
+			t.Errorf("TargetPackageResolve calls = %d, want 5", got)
+		}
+	})
 }

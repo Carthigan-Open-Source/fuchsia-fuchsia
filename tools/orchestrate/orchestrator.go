@@ -16,8 +16,11 @@ import (
 	"syscall"
 	"time"
 
+	far "go.fuchsia.dev/fuchsia/src/sys/pkg/lib/far/go"
+	"go.fuchsia.dev/fuchsia/tools/lib/retry"
 	ffx "go.fuchsia.dev/fuchsia/tools/orchestrate/ffx"
 	utils "go.fuchsia.dev/fuchsia/tools/orchestrate/utils"
+	"golang.org/x/sync/errgroup"
 )
 
 // FFXClient defines the interface for interacting with ffx commands.
@@ -44,6 +47,8 @@ type FFXClient interface {
 	TargetWait(ctx context.Context) error
 	TargetShow(ctx context.Context) (string, error)
 	TargetRepositoryRegister(ctx context.Context, repoName string, aliases []string) error
+	TargetPackageGc(ctx context.Context) error
+	TargetPackageResolve(ctx context.Context, packageURL string) error
 	TargetSnapshot(ctx context.Context, dir string) error
 	Symbolize(ctx context.Context, input io.Reader, output io.Writer) error
 	TargetLogStart(ctx context.Context, output io.Writer) (io.Closer, error)
@@ -59,12 +64,13 @@ type TestOrchestrator struct {
 }
 
 var (
-	ffxConfigDump   = filepath.Join(utils.GetOutputsDir(), "ffx_config.txt")
-	subrunnerLog    = filepath.Join(utils.GetOutputsDir(), "subrunner.log")
-	subrunnerSymLog = filepath.Join(utils.GetOutputsDir(), "subrunner.symbolized.log")
-	targetLog       = filepath.Join(utils.GetOutputsDir(), "target.log")
-	targetSymLog    = filepath.Join(utils.GetOutputsDir(), "target.symbolized.log")
-	summaryPath     = filepath.Join(utils.GetOutputsDir(), "summary.json")
+	ffxConfigDump     = filepath.Join(utils.GetOutputsDir(), "ffx_config.txt")
+	subrunnerLog      = filepath.Join(utils.GetOutputsDir(), "subrunner.log")
+	subrunnerSymLog   = filepath.Join(utils.GetOutputsDir(), "subrunner.symbolized.log")
+	targetLog         = filepath.Join(utils.GetOutputsDir(), "target.log")
+	targetSymLog      = filepath.Join(utils.GetOutputsDir(), "target.symbolized.log")
+	summaryPath       = filepath.Join(utils.GetOutputsDir(), "summary.json")
+	resolveRetryDelay = 3 * time.Second
 )
 
 // NewTestOrchestrator creates a TestOrchestrator with default dependencies.
@@ -178,6 +184,12 @@ func (r *TestOrchestrator) Run(ctx context.Context, in *RunInput, testCmd []stri
 			return fmt.Errorf("reachDevice: %w", err)
 		}
 		defer r.stopFfxLog()
+		if len(in.Target().PackageArchives) > 0 {
+			fmt.Println("=== orchestrate - Resolving Packages ===")
+			if err := r.resolvePackages(ctx, in.Target().PackageArchives); err != nil {
+				return fmt.Errorf("resolvePackages: %w", err)
+			}
+		}
 	} else {
 		fmt.Println("=== orchestrate - Skipped Target Provisioning (1-5/6) ===")
 	}
@@ -352,6 +364,83 @@ func (r *TestOrchestrator) reachDevice(ctx context.Context) error {
 		return fmt.Errorf("ffx target repository register: %w", err)
 	}
 	return nil
+}
+
+func packageNameFromArchive(archivePath string) (string, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	outer, err := far.NewReader(f)
+	if err != nil {
+		return "", fmt.Errorf("outer far: %w", err)
+	}
+	metaFar, err := outer.Open("meta.far")
+	if err != nil {
+		return "", fmt.Errorf("open meta.far: %w", err)
+	}
+	inner, err := far.NewReader(metaFar)
+	if err != nil {
+		return "", fmt.Errorf("read meta.far: %w", err)
+	}
+	raw, err := inner.ReadFile("meta/package")
+	if err != nil {
+		return "", fmt.Errorf("read meta/package: %w", err)
+	}
+	var pkg struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &pkg); err != nil {
+		return "", fmt.Errorf("parse meta/package: %w", err)
+	}
+	if pkg.Name == "" {
+		return "", fmt.Errorf("meta/package has empty name")
+	}
+	return pkg.Name, nil
+}
+
+func (r *TestOrchestrator) resolvePackages(ctx context.Context, packageArchives []string) error {
+	urls := make(map[string]struct{}, len(packageArchives))
+	for _, archivePath := range packageArchives {
+		name, err := packageNameFromArchive(archivePath)
+		if err != nil {
+			return fmt.Errorf("reading package name from %q: %w", archivePath, err)
+		}
+		urls[fmt.Sprintf("fuchsia-pkg://%s/%s", r.repoName, name)] = struct{}{}
+	}
+
+	if err := r.ffx.TargetPackageGc(ctx); err != nil && ctx.Err() == nil {
+		// GC can fail with PendingCommit right after a flash/OTA; treat as best-effort.
+		fmt.Printf("ffx target package gc (non-fatal): %v\n", err)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	// Cap concurrency at 5 to match pkg-resolver's MAX_CONCURRENT_PACKAGE_FETCHES
+	// and avoid overwhelming direct-mode SSH connections.
+	g, resolveCtx := errgroup.WithContext(ctx)
+	g.SetLimit(5)
+	for u := range urls {
+		if resolveCtx.Err() != nil {
+			break
+		}
+		g.Go(func() error {
+			if resolveCtx.Err() != nil {
+				return resolveCtx.Err()
+			}
+			return retry.Retry(resolveCtx, retry.WithMaxAttempts(retry.NewConstantBackoff(resolveRetryDelay), 5), func() error {
+				attemptCtx, cancel := context.WithTimeout(resolveCtx, 5*time.Minute)
+				defer cancel()
+				return r.ffx.TargetPackageResolve(attemptCtx, u)
+			}, nil)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func (r *TestOrchestrator) dumpFfxLog(ctx context.Context) error {

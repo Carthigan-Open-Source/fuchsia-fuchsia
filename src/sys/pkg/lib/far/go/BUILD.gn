@@ -34,5 +34,6 @@ go_library("far") {
     "//src/sys/pkg/lib/far:*",
     "//src/testing/host-target-testing/build:*",
     "//src/testing/host-target-testing/packages:*",
+    "//tools/orchestrate:*",
   ]
 }
