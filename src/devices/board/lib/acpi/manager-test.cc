@@ -263,13 +263,13 @@ TEST_F(AcpiManagerTest, TestSpiDevice) {
 
   Device* test = acpi_.GetDeviceRoot()->FindByPath("\\_SB_.SPI0.S002");
   acpi::DeviceBuilder* builder = manager_.LookupDevice(test);
-  ASSERT_NO_FATAL_FAILURE(
-      ExpectProps(builder, {
-                               ddk::MakeStrProperty("fuchsia.ID", static_cast<uint32_t>(0)),
-                               ddk::MakeStrProperty("fuchsia.NAME", "spi"),
-                               ddk::MakeStrProperty("fuchsia.BIND_ACPI_BUS_TYPE",
-                                                    static_cast<uint32_t>(acpi::BusType::kSpi)),
-                           }));
+  ASSERT_NO_FATAL_FAILURE(ExpectProps(
+      builder,
+      {
+          ddk::MakeStrProperty("fuchsia.ID", static_cast<uint32_t>(0)),
+          ddk::MakeStrProperty("fuchsia.NAME", "spi"),
+          ddk::MakeStrProperty("fuchsia.acpi.BUS_TYPE", static_cast<uint32_t>(acpi::BusType::kSpi)),
+      }));
 }
 
 TEST_F(AcpiManagerTest, TestI2cDevice) {
@@ -301,13 +301,13 @@ TEST_F(AcpiManagerTest, TestI2cDevice) {
 
   Device* test = acpi_.GetDeviceRoot()->FindByPath("\\_SB_.I2C0.H084");
   acpi::DeviceBuilder* builder = manager_.LookupDevice(test);
-  ASSERT_NO_FATAL_FAILURE(
-      ExpectProps(builder, {
-                               ddk::MakeStrProperty("fuchsia.ID", static_cast<uint32_t>(0)),
-                               ddk::MakeStrProperty("fuchsia.NAME", "i2c"),
-                               ddk::MakeStrProperty("fuchsia.BIND_ACPI_BUS_TYPE",
-                                                    static_cast<uint32_t>(acpi::BusType::kI2c)),
-                           }));
+  ASSERT_NO_FATAL_FAILURE(ExpectProps(
+      builder,
+      {
+          ddk::MakeStrProperty("fuchsia.ID", static_cast<uint32_t>(0)),
+          ddk::MakeStrProperty("fuchsia.NAME", "i2c"),
+          ddk::MakeStrProperty("fuchsia.acpi.BUS_TYPE", static_cast<uint32_t>(acpi::BusType::kI2c)),
+      }));
 }
 
 TEST_F(AcpiManagerTest, TestMultipleI2cDevice) {
@@ -347,23 +347,23 @@ TEST_F(AcpiManagerTest, TestMultipleI2cDevice) {
 
   Device* test = acpi_.GetDeviceRoot()->FindByPath("\\_SB_.I2C0.H084");
   acpi::DeviceBuilder* builder = manager_.LookupDevice(test);
-  ASSERT_NO_FATAL_FAILURE(
-      ExpectProps(builder, {
-                               ddk::MakeStrProperty("fuchsia.ID", static_cast<uint32_t>(0)),
-                               ddk::MakeStrProperty("fuchsia.NAME", "i2c"),
-                               ddk::MakeStrProperty("fuchsia.BIND_ACPI_BUS_TYPE",
-                                                    static_cast<uint32_t>(acpi::BusType::kI2c)),
-                           }));
+  ASSERT_NO_FATAL_FAILURE(ExpectProps(
+      builder,
+      {
+          ddk::MakeStrProperty("fuchsia.ID", static_cast<uint32_t>(0)),
+          ddk::MakeStrProperty("fuchsia.NAME", "i2c"),
+          ddk::MakeStrProperty("fuchsia.acpi.BUS_TYPE", static_cast<uint32_t>(acpi::BusType::kI2c)),
+      }));
 
   test = acpi_.GetDeviceRoot()->FindByPath("\\_SB_.I2C1.H072");
   builder = manager_.LookupDevice(test);
-  ASSERT_NO_FATAL_FAILURE(
-      ExpectProps(builder, {
-                               ddk::MakeStrProperty("fuchsia.ID", static_cast<uint32_t>(1)),
-                               ddk::MakeStrProperty("fuchsia.NAME", "i2c"),
-                               ddk::MakeStrProperty("fuchsia.BIND_ACPI_BUS_TYPE",
-                                                    static_cast<uint32_t>(acpi::BusType::kI2c)),
-                           }));
+  ASSERT_NO_FATAL_FAILURE(ExpectProps(
+      builder,
+      {
+          ddk::MakeStrProperty("fuchsia.ID", static_cast<uint32_t>(1)),
+          ddk::MakeStrProperty("fuchsia.NAME", "i2c"),
+          ddk::MakeStrProperty("fuchsia.acpi.BUS_TYPE", static_cast<uint32_t>(acpi::BusType::kI2c)),
+      }));
 }
 
 TEST_F(AcpiManagerTest, TestMultipleI2cDevicesOnSameBus) {

@@ -35,7 +35,7 @@ fn shorthand_for_rule_key(key: &str) -> Option<&'static str> {
         "fuchsia.BIND_SDIO_FUNCTION" => Some("sdio: { function: ... }"),
         "fuchsia.acpi.HID" => Some("acpi: { hid: ... }"),
         "fuchsia.acpi.FIRST_CID" => Some("acpi: { first_cid: ... }"),
-        "fuchsia.BIND_ACPI_BUS_TYPE" => Some("acpi: { bus_type: ... }"),
+        "fuchsia.acpi.BUS_TYPE" => Some("acpi: { bus_type: ... }"),
         "fuchsia.NAME" => Some("node_name: ... (or match_name: true)"),
         "fuchsia.ID" => Some("id: ..."),
         "fuchsia.nand.CLASS" => Some("nand: ..."),
@@ -278,7 +278,7 @@ fn generate_simple_bind_statements_excluding(
         }
         if let Some(bus) = &acpi.bus_type {
             if !matches!(trigger, Some(TriggerKind::AcpiBusType(_))) {
-                emit_property_rule(&mut content, "fuchsia.BIND_ACPI_BUS_TYPE", bus)?;
+                emit_property_rule(&mut content, "fuchsia.acpi.BUS_TYPE", bus)?;
             }
         }
     }
@@ -392,7 +392,7 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
             && is_single_bind_value(bus)
         {
             return Ok(Some(TriggerKind::AcpiBusType(format!(
-                "fuchsia.BIND_ACPI_BUS_TYPE == {}",
+                "fuchsia.acpi.BUS_TYPE == {}",
                 format_bind_val(bus)?
             ))));
         }
@@ -1118,17 +1118,14 @@ mod tests {
             acpi: Some(crate::parser::AcpiBind {
                 hid: Some(Value::String("PNP0C0A".to_string())),
                 first_cid: Some(Value::String("PNP0C0B".to_string())),
-                bus_type: Some(Value::String("fuchsia.acpi.BIND_ACPI_BUS_TYPE.PCI".to_string())),
+                bus_type: Some(Value::String("fuchsia.acpi.BUS_TYPE.PCI".to_string())),
             }),
             ..Default::default()
         };
         let content = generate_bind_file("acpi_driver", &bind, &[], "2026").unwrap();
         assert!(content.contains("fuchsia.acpi.HID == \"PNP0C0A\";\n"));
         assert!(content.contains("fuchsia.acpi.FIRST_CID == \"PNP0C0B\";\n"));
-        assert!(
-            content
-                .contains("fuchsia.BIND_ACPI_BUS_TYPE == fuchsia.acpi.BIND_ACPI_BUS_TYPE.PCI;\n")
-        );
+        assert!(content.contains("fuchsia.acpi.BUS_TYPE == fuchsia.acpi.BUS_TYPE.PCI;\n"));
     }
 
     #[test]
@@ -1161,9 +1158,7 @@ mod tests {
                 },
                 DmlBind {
                     acpi: Some(crate::parser::AcpiBind {
-                        bus_type: Some(Value::String(
-                            "fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C".to_string(),
-                        )),
+                        bus_type: Some(Value::String("fuchsia.acpi.BUS_TYPE.I2C".to_string())),
                         ..Default::default()
                     }),
                     id: Some(Value::Number(20.into())),
@@ -1173,7 +1168,7 @@ mod tests {
             ..Default::default()
         };
         let content = generate_bind_file("acpi_driver", &bind, &[], "2026").unwrap();
-        let expected = "if fuchsia.acpi.HID == \"PNP0C0A\" {\n    fuchsia.ID == 10;\n} else {\n    fuchsia.BIND_ACPI_BUS_TYPE == fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C;\n    fuchsia.ID == 20;\n}";
+        let expected = "if fuchsia.acpi.HID == \"PNP0C0A\" {\n    fuchsia.ID == 10;\n} else {\n    fuchsia.acpi.BUS_TYPE == fuchsia.acpi.BUS_TYPE.I2C;\n    fuchsia.ID == 20;\n}";
         assert!(content.contains(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
     }
 
@@ -1572,7 +1567,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             ("fuchsia.BIND_SDIO_FUNCTION", "sdio: { function: ... }"),
             ("fuchsia.acpi.HID", "acpi: { hid: ... }"),
             ("fuchsia.acpi.FIRST_CID", "acpi: { first_cid: ... }"),
-            ("fuchsia.BIND_ACPI_BUS_TYPE", "acpi: { bus_type: ... }"),
+            ("fuchsia.acpi.BUS_TYPE", "acpi: { bus_type: ... }"),
             ("fuchsia.NAME", "node_name: ... (or match_name: true)"),
             ("fuchsia.ID", "id: ..."),
             ("fuchsia.nand.CLASS", "nand: ..."),

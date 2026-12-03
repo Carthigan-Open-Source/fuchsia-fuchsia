@@ -17,7 +17,7 @@
             primary: true,
             bind: {
                 acpi: {
-                    bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.SPI",
+                    bus_type: "fuchsia.acpi.BUS_TYPE.SPI",
                     first_cid: "google,cr50",
                 },
             },

@@ -52,8 +52,6 @@ static const char PLATFORM_DEV_DID[] = "fuchsia.BIND_PLATFORM_DEV_DID";
 
 static const char PLATFORM_DEV_INSTANCE_ID[] = "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID";
 
-static const char ACPI_BUS_TYPE[] = "fuchsia.BIND_ACPI_BUS_TYPE";
-
 static const char SERIAL_CLASS[] = "fuchsia.BIND_SERIAL_CLASS";
 
 static const char SDIO_VID[] = "fuchsia.BIND_SDIO_VID";

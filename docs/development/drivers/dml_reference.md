@@ -574,7 +574,7 @@ bind: {
   acpi: {
     hid: "PNP0C0A",
     first_cid: "PNP0C0B",
-    bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.PCI"
+    bus_type: "fuchsia.acpi.BUS_TYPE.PCI"
   }
 }
 ```
@@ -584,7 +584,7 @@ Generated bind rules:
 ```bind
 fuchsia.acpi.HID == "PNP0C0A";
 fuchsia.acpi.FIRST_CID == "PNP0C0B";
-fuchsia.BIND_ACPI_BUS_TYPE == fuchsia.acpi.BIND_ACPI_BUS_TYPE.PCI;
+fuchsia.acpi.BUS_TYPE == fuchsia.acpi.BUS_TYPE.PCI;
 ```
 
 ### 4.5 SDIO bus

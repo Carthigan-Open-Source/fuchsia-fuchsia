@@ -52,14 +52,13 @@ fuchsia_driver_framework::CompositeNodeSpec CreateCompositeNodeSpec(const Compos
     // match by PCI_TOPO and is ambiguous across segments on multi-segment systems.
     const std::vector<fuchsia_driver_framework::BindRule2> kAcpiBindRules = {
         fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.acpi.Service"),
-        fdf::MakeAcceptBindRule(bind_fuchsia::ACPI_BUS_TYPE,
-                                bind_fuchsia_acpi::BIND_ACPI_BUS_TYPE_PCI),
+        fdf::MakeAcceptBindRule(bind_fuchsia_acpi::BUS_TYPE, bind_fuchsia_acpi::BUS_TYPE_PCI),
         fdf::MakeAcceptBindRule(bind_fuchsia::PCI_TOPO, kPciBindTopo),
     };
 
     const std::vector<fuchsia_driver_framework::NodeProperty2> kAcpiBindProperties = {
         fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.acpi.Service"),
-        fdf::MakeProperty2(bind_fuchsia::ACPI_BUS_TYPE, bind_fuchsia_acpi::BIND_ACPI_BUS_TYPE_PCI),
+        fdf::MakeProperty2(bind_fuchsia_acpi::BUS_TYPE, bind_fuchsia_acpi::BUS_TYPE_PCI),
         fdf::MakeProperty2(bind_fuchsia::PCI_TOPO, kPciBindTopo),
     };
 

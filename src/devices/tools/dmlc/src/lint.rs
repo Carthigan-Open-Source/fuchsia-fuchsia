@@ -353,7 +353,7 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
             ShorthandLocation::Nested("acpi", "first_cid"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_ACPI_BUS_TYPE" => Some(ShorthandSpec::new(
+        "fuchsia.acpi.BUS_TYPE" => Some(ShorthandSpec::new(
             "acpi: { bus_type: ... }",
             ShorthandLocation::Nested("acpi", "bus_type"),
             ShorthandValueKind::RuleValue,
@@ -2072,7 +2072,7 @@ mod tests {
             "fuchsia.BIND_SDIO_FUNCTION",
             "fuchsia.acpi.HID",
             "fuchsia.acpi.FIRST_CID",
-            "fuchsia.BIND_ACPI_BUS_TYPE",
+            "fuchsia.acpi.BUS_TYPE",
             "fuchsia.NAME",
             "fuchsia.ID",
             "fuchsia.nand.CLASS",

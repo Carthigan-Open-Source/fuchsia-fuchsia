@@ -7,7 +7,7 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.acpi.Service\"",
-                    "fuchsia.BIND_ACPI_BUS_TYPE": "fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C",
+                    "fuchsia.acpi.BUS_TYPE": "fuchsia.acpi.BUS_TYPE.I2C",
                     "fuchsia.acpi.HID": "\"MX98927\""
                 }
             }

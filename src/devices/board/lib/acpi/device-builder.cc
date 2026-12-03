@@ -170,7 +170,7 @@ acpi::status<> DeviceBuilder::GatherResources(acpi::Acpi* acpi, acpi::Manager* m
   // If our parent has a bus type, and we have an address on that bus, then we'll expose it in our
   // bind properties.
   if (parent_->GetBusType() != BusType::kUnknown && has_address_) {
-    str_props_.emplace_back(OwnedStringProp(bind_fuchsia::ACPI_BUS_TYPE, parent_->GetBusType()));
+    str_props_.emplace_back(OwnedStringProp(bind_fuchsia_acpi::BUS_TYPE, parent_->GetBusType()));
   }
   if (result.status_value() == AE_NOT_FOUND) {
     return acpi::ok();

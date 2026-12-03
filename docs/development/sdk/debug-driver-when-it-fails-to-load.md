@@ -183,7 +183,7 @@ Driver : None
 5 Properties
 [ 1/ 5] : Key fuchsia.BIND_ACPI_ID Value 0x000034
 [ 2/ 5] : Key fuchsia.BIND_PCI_TOPO Value 0x0000aa
-[ 3/ 5] : Key fuchsia.BIND_ACPI_BUS_TYPE Value 0x000001
+[ 3/ 5] : Key fuchsia.acpi.BUS_TYPE Value 0x000001
 [ 4/ 5] : Key "fuchsia.hardware.acpi.Device" Value true
 [ 5/ 5] : Key fuchsia.BIND_PROTOCOL Value 0x00001e
 ...
@@ -227,7 +227,7 @@ parent "acpi" {
 
     fuchsia.BIND_ACPI_ID == 0x000034;
     fuchsia.BIND_PCI_TOPO == 0x0000aa;
-    fuchsia.BIND_ACPI_BUS_TYPE == 0x000001;
+    fuchsia.acpi.BUS_TYPE == 0x000001;
 }
 ```
 

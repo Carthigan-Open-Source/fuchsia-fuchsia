@@ -15,7 +15,7 @@
             primary: true,
             bind: {
                 acpi: {
-                    bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C",
+                    bus_type: "fuchsia.acpi.BUS_TYPE.I2C",
                     hid: "MX98927",
                 },
             },

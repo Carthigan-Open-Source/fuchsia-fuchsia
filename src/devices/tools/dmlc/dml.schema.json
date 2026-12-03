@@ -280,7 +280,7 @@
                 },
                 "bus_type": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "ACPI Bus Type (e.g. 'fuchsia.acpi.BIND_ACPI_BUS_TYPE.PCI' or 'fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C'). Matches fuchsia.BIND_ACPI_BUS_TYPE."
+                    "description": "ACPI Bus Type (e.g. 'fuchsia.acpi.BUS_TYPE.PCI' or 'fuchsia.acpi.BUS_TYPE.I2C'). Matches fuchsia.acpi.BUS_TYPE."
                 }
             },
             "additionalProperties": false

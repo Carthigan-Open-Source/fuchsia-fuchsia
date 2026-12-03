@@ -7,7 +7,7 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.acpi.Service\"",
-                    "fuchsia.BIND_ACPI_BUS_TYPE": "fuchsia.acpi.BIND_ACPI_BUS_TYPE.SPI",
+                    "fuchsia.acpi.BUS_TYPE": "fuchsia.acpi.BUS_TYPE.SPI",
                     "fuchsia.acpi.FIRST_CID": "\"google,cr50\""
                 }
             }

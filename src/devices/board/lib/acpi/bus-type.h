@@ -12,10 +12,10 @@
 namespace acpi {
 #ifdef __Fuchsia__
 enum BusType {
-  kUnknown = bind_fuchsia_acpi::BIND_ACPI_BUS_TYPE_UNKNOWN,
-  kPci = bind_fuchsia_acpi::BIND_ACPI_BUS_TYPE_PCI,
-  kSpi = bind_fuchsia_acpi::BIND_ACPI_BUS_TYPE_SPI,
-  kI2c = bind_fuchsia_acpi::BIND_ACPI_BUS_TYPE_I2C,
+  kUnknown = bind_fuchsia_acpi::BUS_TYPE_UNKNOWN,
+  kPci = bind_fuchsia_acpi::BUS_TYPE_PCI,
+  kSpi = bind_fuchsia_acpi::BUS_TYPE_SPI,
+  kI2c = bind_fuchsia_acpi::BUS_TYPE_I2C,
 };
 #else
 enum BusType {
