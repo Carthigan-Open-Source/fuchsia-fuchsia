@@ -44,6 +44,7 @@ fn main() {
     let sampling_group_id =
         thermal_mcast_groups.get(THERMAL_GENL_SAMPLING_GROUP_NAME.to_str().unwrap()).unwrap();
     check_thermal_sampling_returns_samples(*sampling_group_id);
+    check_thermal_sampling_stops_after_unsubscribing(*sampling_group_id);
     println!("done");
 }
 
@@ -672,25 +673,32 @@ fn check_cooling_fcc() {
     assert_eq!("0\n", str::from_utf8(&new_cur_state).unwrap());
 }
 
+/// A `SOL_NETLINK` socket option that takes a multicast group ID, such as
+/// `NETLINK_ADD_MEMBERSHIP` or `NETLINK_DROP_MEMBERSHIP`.
 #[derive(Clone)]
-struct NetlinkAddMembership;
+struct NetlinkMembership(libc::c_int);
 
-impl socket::SetSockOpt for NetlinkAddMembership {
+impl socket::SetSockOpt for NetlinkMembership {
     type Val = u32;
 
     fn set<F: AsFd>(&self, fd: &F, val: &Self::Val) -> nix::Result<()> {
-        unsafe {
-            let res = libc::setsockopt(
+        // SAFETY: `val` points to a valid `u32` for the duration of the call, and the length
+        // passed to `setsockopt` is its size.
+        let res = unsafe {
+            libc::setsockopt(
                 fd.as_fd().as_raw_fd(),
                 libc::SOL_NETLINK,
-                libc::NETLINK_ADD_MEMBERSHIP,
+                self.0,
                 <*const _>::cast(val),
                 std::mem::size_of_val(val) as libc::socklen_t,
-            );
-            nix::Error::result(res).map(drop)
-        }
+            )
+        };
+        nix::Error::result(res).map(drop)
     }
 }
+
+const NETLINK_ADD_MEMBERSHIP: NetlinkMembership = NetlinkMembership(libc::NETLINK_ADD_MEMBERSHIP);
+const NETLINK_DROP_MEMBERSHIP: NetlinkMembership = NetlinkMembership(libc::NETLINK_DROP_MEMBERSHIP);
 
 fn check_thermal_is_available() -> HashMap<String, u32> {
     let nl_socket = socket::socket(
@@ -772,10 +780,10 @@ fn check_thermal_sampling_returns_samples(sampling_group_id: u32) {
     .unwrap();
     socket::bind(nl_socket.as_raw_fd(), &socket::NetlinkAddr::new(0, 0)).unwrap();
     socket::connect(nl_socket.as_raw_fd(), &socket::NetlinkAddr::new(0, 0)).unwrap();
-    socket::setsockopt(&nl_socket, NetlinkAddMembership, &sampling_group_id).unwrap();
+    socket::setsockopt(&nl_socket, NETLINK_ADD_MEMBERSHIP, &sampling_group_id).unwrap();
 
-    // Receive one normal sample first to synchronize with the start of run_samplers's 2-second
-    // SAMPLING_DELAY timer before setting emul_temp to -274000.
+    // Receive one normal sample first to synchronize with the 2-second sampling timer, which starts
+    // when the socket subscribes, before setting emul_temp to -274000.
     let mut rxbuf = vec![0u8; 256];
     let (recv_size, _addr) =
         socket::recvfrom::<socket::NetlinkAddr>(nl_socket.as_raw_fd(), &mut rxbuf).unwrap();
@@ -861,6 +869,43 @@ fn check_thermal_sampling_returns_samples(sampling_group_id: u32) {
     // This assumes the thermal netlink server serves samples every 2 seconds
     // plus some buffer time for test variance.
     assert!(now.elapsed().as_secs() < 10);
+}
+
+fn check_thermal_sampling_stops_after_unsubscribing(sampling_group_id: u32) {
+    let nl_socket = socket::socket(
+        socket::AddressFamily::Netlink,
+        socket::SockType::Datagram,
+        socket::SockFlag::SOCK_CLOEXEC,
+        socket::SockProtocol::NetlinkGeneric,
+    )
+    .unwrap();
+    socket::bind(nl_socket.as_raw_fd(), &socket::NetlinkAddr::new(0, 0)).unwrap();
+    socket::connect(nl_socket.as_raw_fd(), &socket::NetlinkAddr::new(0, 0)).unwrap();
+    let mut rxbuf = vec![0u8; 256];
+
+    // Subscribers receive samples.
+    socket::setsockopt(&nl_socket, NETLINK_ADD_MEMBERSHIP, &sampling_group_id).unwrap();
+    assert!(
+        socket::recv(nl_socket.as_raw_fd(), &mut rxbuf, socket::MsgFlags::empty()).unwrap() > 0
+    );
+
+    // Once the socket leaves the sampling group, no more samples arrive. Drain any sample that was
+    // already queued before unsubscribing, then wait longer than the 2-second sampling period.
+    socket::setsockopt(&nl_socket, NETLINK_DROP_MEMBERSHIP, &sampling_group_id).unwrap();
+    while socket::recv(nl_socket.as_raw_fd(), &mut rxbuf, socket::MsgFlags::MSG_DONTWAIT).is_ok() {}
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        Err(nix::errno::Errno::EAGAIN),
+        socket::recv(nl_socket.as_raw_fd(), &mut rxbuf, socket::MsgFlags::MSG_DONTWAIT)
+    );
+
+    // Sampling resumes when the socket subscribes again.
+    socket::setsockopt(&nl_socket, NETLINK_ADD_MEMBERSHIP, &sampling_group_id).unwrap();
+    let now = Instant::now();
+    assert!(
+        socket::recv(nl_socket.as_raw_fd(), &mut rxbuf, socket::MsgFlags::empty()).unwrap() > 0
+    );
+    assert!(now.elapsed() < Duration::from_secs(10));
 }
 
 fn check_powercap() {

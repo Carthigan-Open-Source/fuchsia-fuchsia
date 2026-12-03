@@ -557,11 +557,7 @@ fn thermal_device_init(kernel: &Kernel) -> Result<(), Error> {
         );
     }
 
-    let (thermal_family, thermal_family_worker) = ThermalFamily::new(sensor_proxies);
-    kernel.generic_netlink().add_family(Arc::new(thermal_family));
-    kernel
-        .kthreads
-        .spawn_future(move || async move { thermal_family_worker.await }, "thermal_netlink_worker");
+    kernel.generic_netlink().add_family(Arc::new(ThermalFamily::new(sensor_proxies)));
 
     Ok(())
 }

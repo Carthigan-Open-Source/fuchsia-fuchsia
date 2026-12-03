@@ -59,7 +59,6 @@ rustc_library(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
-        "//src/lib/mpmc",
         "//src/starnix/kernel/core",
         "//src/starnix/lib/linux_uapi",
         "//src/starnix/lib/starnix_logging",
