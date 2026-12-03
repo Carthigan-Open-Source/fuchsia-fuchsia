@@ -22,7 +22,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <span>
 
 #include <fbl/alloc_checker.h>
@@ -146,25 +145,16 @@ display::DriverConfigStamp RdmaEngine::GetLastConfigStampApplied() {
   return latest_submitted_configuration_;
 }
 
-bool RdmaEngine::HasReservedSlotLocked() const {
-  for (uint64_t entry : rdma_usage_table_) {
-    if (entry == kRdmaTableReserved) {
-      return true;
-    }
-  }
-  return false;
-}
-
 void RdmaEngine::ProcessRdmaUsageTable() {
-  ZX_ASSERT(rdma_active_);
-  ZX_ASSERT(start_index_used_ <= end_index_used_);
-  ZX_ASSERT(end_index_used_ < kNumberOfTables);
+  ZX_DEBUG_ASSERT(rdma_active_);
 
   // Find out how far did the RDMA write
-  const uint64_t val = (static_cast<uint64_t>(vpu_mmio_.Read32(VPP_DUMMY_DATA1)) << 32) |
-                       (vpu_mmio_.Read32(VPP_OSD_SC_DUMMY_DATA));
-  std::optional<size_t> last_table_index;
-  for (size_t i = start_index_used_; i <= end_index_used_ && !last_table_index.has_value(); i++) {
+  uint64_t val = (static_cast<uint64_t>(vpu_mmio_.Read32(VPP_DUMMY_DATA1)) << 32) |
+                 (vpu_mmio_.Read32(VPP_OSD_SC_DUMMY_DATA));
+  size_t last_table_index = -1;
+  // FIXME: or search until end_index_used_. Either way, end_index_used_ will
+  // always be less than kNumberOfTables. So no penalty
+  for (size_t i = start_index_used_; i < kNumberOfTables && last_table_index == -1ul; i++) {
     if (val == rdma_usage_table_[i]) {
       // Found the last table that was written to
       last_table_index = i;
@@ -173,44 +163,34 @@ void RdmaEngine::ProcessRdmaUsageTable() {
     }
     rdma_usage_table_[i] = kRdmaTableUnavailable;  // mark as unavailable for now
   }
-  if (!last_table_index.has_value()) {
+  if (last_table_index == -1ul) {
     fdf::error("RDMA handler could not find last used table index");
     DumpRdmaState();
 
     // Pretend that all configs have been completed to recover. The next code block will initialize
-    // the entire table as ready to consume new configs unless an in-flight reservation exists.
+    // the entire table as ready to consume new configs.
     last_table_index = end_index_used_;
   }
 
   rdma_active_ = false;
 
-  // Only mark ready if we actually completed all the configs and no new table
-  // slot is currently reserved and awaiting ExecRdmaTable(). Otherwise, keep
-  // completed prefix slots marked unavailable until the reserved batch drains
-  // so active RDMA table indices remain contiguous and monotonically ordered.
-  if (*last_table_index == end_index_used_) {
-    if (!HasReservedSlotLocked()) {
-      // Clear them up
-      for (size_t i = 0; i <= *last_table_index; i++) {
-        rdma_usage_table_[i] = kRdmaTableReady;
-      }
-      start_index_used_ = 0;
-      end_index_used_ = 0;
+  // Only mark ready if we actually completed all the configs.
+  if (last_table_index == end_index_used_) {
+    // Clear them up
+    for (size_t i = 0; i <= last_table_index; i++) {
+      rdma_usage_table_[i] = kRdmaTableReady;
     }
   } else {
     // We have pending configs. Let's schedule it. First,
-    // We want to schedule a new RDMA from <*last_table_index + 1> to end_index_used_
+    // We want to schedule a new RDMA from <last_table_index + 1> to end_index_used
     // Write the start and end address of the table. End address is the last address that
     // the RDMA engine reads from.
-    start_index_used_ = *last_table_index + 1;
-    ZX_ASSERT(start_index_used_ <= end_index_used_);
-    const uint32_t start_addr =
-        static_cast<uint32_t>(rdma_channels_[start_index_used_].phys_offset);
-    const uint32_t end_addr =
-        static_cast<uint32_t>(rdma_channels_[end_index_used_].phys_offset + kTableSize - 4);
-    ZX_ASSERT(start_addr <= end_addr);
-    vpu_mmio_.Write32(start_addr, VPU_RDMA_AHB_START_ADDR(kRdmaChannel));
-    vpu_mmio_.Write32(end_addr, VPU_RDMA_AHB_END_ADDR(kRdmaChannel));
+    start_index_used_ = static_cast<uint8_t>(last_table_index + 1);
+    vpu_mmio_.Write32(static_cast<uint32_t>(rdma_channels_[start_index_used_].phys_offset),
+                      VPU_RDMA_AHB_START_ADDR(kRdmaChannel));
+    vpu_mmio_.Write32(
+        static_cast<uint32_t>(rdma_channels_[start_index_used_].phys_offset + kTableSize - 4),
+        VPU_RDMA_AHB_END_ADDR(kRdmaChannel));
     uint32_t regVal = vpu_mmio_.Read32(VPU_RDMA_ACCESS_AUTO);
     regVal |= RDMA_ACCESS_AUTO_INT_EN(kRdmaChannel);  // VSYNC interrupt source
     regVal |= RDMA_ACCESS_AUTO_WRITE(kRdmaChannel);   // Write
@@ -220,16 +200,11 @@ void RdmaEngine::ProcessRdmaUsageTable() {
   }
 }
 
-int RdmaEngine::TryReserveNextRdmaTableIndex() {
+int RdmaEngine::GetNextAvailableRdmaTableIndex() {
   fbl::AutoLock lock(&rdma_lock_);
-  if (HasReservedSlotLocked()) {
-    rdma_allocation_failures_.Add(1);
-    return -1;
-  }
   for (uint32_t i = 0; i < kNumberOfTables; i++) {
     if (rdma_usage_table_[i] == kRdmaTableReady) {
-      rdma_usage_table_[i] = kRdmaTableReserved;
-      return static_cast<int>(i);
+      return i;
     }
   }
   rdma_allocation_failures_.Add(1);
@@ -294,34 +269,24 @@ void RdmaEngine::FlushRdmaTable(uint32_t table_index) {
 void RdmaEngine::ExecRdmaTable(uint32_t next_table_idx, display::DriverConfigStamp config_stamp,
                                bool use_afbc) {
   fbl::AutoLock lock(&rdma_lock_);
-  ZX_ASSERT(next_table_idx < kNumberOfTables);
-  ZX_ASSERT(config_stamp != display::kInvalidDriverConfigStamp);
-  ZX_ASSERT(config_stamp.value() < kRdmaTableReserved);
-  ZX_ASSERT(rdma_usage_table_[next_table_idx] == kRdmaTableReserved);
-
-  const uint32_t start_addr = static_cast<uint32_t>(rdma_channels_[next_table_idx].phys_offset);
-  const uint32_t end_addr =
-      static_cast<uint32_t>(rdma_channels_[next_table_idx].phys_offset + kTableSize - 4);
-  ZX_ASSERT(start_addr <= end_addr);
-
   // Write the start and end address of the table. End address is the last address that the
   // RDMA engine reads from.
   // if rdma is already active, just update the end_addr
   if (rdma_active_) {
-    ZX_ASSERT(start_index_used_ <= end_index_used_);
-    ZX_ASSERT(next_table_idx == end_index_used_ + 1);
-    const uint32_t active_start_addr =
-        static_cast<uint32_t>(rdma_channels_[start_index_used_].phys_offset);
-    ZX_ASSERT(active_start_addr <= end_addr);
-    end_index_used_ = next_table_idx;
+    end_index_used_ = static_cast<uint8_t>(next_table_idx);
     rdma_usage_table_[next_table_idx] = config_stamp.value();
-    vpu_mmio_.Write32(end_addr, VPU_RDMA_AHB_END_ADDR(kRdmaChannel));
+    vpu_mmio_.Write32(
+        static_cast<uint32_t>(rdma_channels_[next_table_idx].phys_offset + kTableSize - 4),
+        VPU_RDMA_AHB_END_ADDR(kRdmaChannel));
   } else {
-    start_index_used_ = next_table_idx;
+    start_index_used_ = static_cast<uint8_t>(next_table_idx);
     end_index_used_ = start_index_used_;
 
-    vpu_mmio_.Write32(start_addr, VPU_RDMA_AHB_START_ADDR(kRdmaChannel));
-    vpu_mmio_.Write32(end_addr, VPU_RDMA_AHB_END_ADDR(kRdmaChannel));
+    vpu_mmio_.Write32(static_cast<uint32_t>(rdma_channels_[next_table_idx].phys_offset),
+                      VPU_RDMA_AHB_START_ADDR(kRdmaChannel));
+    vpu_mmio_.Write32(
+        static_cast<uint32_t>(rdma_channels_[next_table_idx].phys_offset + kTableSize - 4),
+        VPU_RDMA_AHB_END_ADDR(kRdmaChannel));
 
     // Enable Auto mode: Non-Increment, VSync Interrupt Driven, Write
     uint32_t regVal = vpu_mmio_.Read32(VPU_RDMA_ACCESS_AUTO);
@@ -378,9 +343,6 @@ zx_status_t RdmaEngine::SetupRdma() {
   // At this point, we have a table initialized.
   // Initialize each rdma channel container
   fbl::AutoLock l(&rdma_lock_);
-  rdma_active_ = false;
-  start_index_used_ = 0;
-  end_index_used_ = 0;
   for (uint32_t i = 0; i < kNumberOfTables; i++) {
     rdma_channels_[i].phys_offset = rdma_physical_address + (i * kTableSize);
     const std::span<uint8_t> rdma_table_subregion = rdma_region.subspan(i * kTableSize, kTableSize);
@@ -488,8 +450,6 @@ void RdmaEngine::StopRdma() {
   // Clear interrupt status
   RdmaCtrlReg::Get().ReadFrom(&vpu_mmio_).set_clear_done(0xFF).WriteTo(&vpu_mmio_);
   rdma_active_ = false;
-  start_index_used_ = 0;
-  end_index_used_ = 0;
   for (auto& i : rdma_usage_table_) {
     i = kRdmaTableReady;
   }

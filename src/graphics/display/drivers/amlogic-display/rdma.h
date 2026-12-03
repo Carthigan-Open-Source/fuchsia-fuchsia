@@ -20,7 +20,6 @@
 #include <zircon/syscalls/port.h>
 #include <zircon/types.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -89,9 +88,6 @@ constexpr uint32_t kNumberOfTables = std::min(16ul, (ZX_MIN_PAGE_SIZE / (kTableS
 // - Create a larger RDMA table allocation
 static_assert(kNumberOfTables >= 3, "RDMA table is too large");
 
-// Indicates an entry reserved by `TryReserveNextRdmaTableIndex()` that is
-// currently being populated and has not yet been submitted via `ExecRdmaTable()`.
-constexpr uint64_t kRdmaTableReserved = UINT64_MAX - 2;
 // This value indicates an available entry into the RDMA table
 constexpr uint64_t kRdmaTableReady = UINT64_MAX - 1;
 // An entry is marked as unavailable temporarily when there are unapplied configs. This will ensure
@@ -149,12 +145,12 @@ struct RdmaChannelContainer {
  * next sequential index and RDMA end_index_used_ will get updated.
  *
  * rdma_usage_table_ is used to keep track of tables being used by RDMA. rdma_usage_table_ may
- * contain four possible values:
+ * contain three possible values:
  * kRdmaTableReady: This index may be used by RDMA
- * kRdmaTableReserved: This index has been reserved and is being populated before ExecRdmaTable()
- * kRdmaTableUnavailable: This index is unavailable
- * <config stamp>: This index includes a valid config. The stored value corresponds to the config
- *                 stamp of the submitted configuration.
+ * kRdmaTableUnavailable: This index is unavailble
+ * <config stamp>: This index includes a valid config. The stored value corresponds to the first
+ *                 image handle that is contained in the config (we currently assume 1 image per
+ *                 config).
  *
  * The client of the Osd instance is expected to call Osd::GetLastConfigStampApplied() on every
  * vsync interrupt to obtain the most recently applied config. This method checks if a previously
@@ -192,24 +188,18 @@ class RdmaEngine {
   ~RdmaEngine();
 
   // This must be called before any other methods.
-  zx_status_t SetupRdma() __TA_EXCLUDES(rdma_lock_);
+  zx_status_t SetupRdma();
 
   // Drop all hardware resources prior to destruction.
   void Release();
 
-  void StopRdma() __TA_EXCLUDES(rdma_lock_);
+  void StopRdma();
   void ResetRdmaTable();
   void SetRdmaTableValue(uint32_t table_index, uint32_t idx, uint32_t val);
   void FlushRdmaTable(uint32_t table_index);
   void ExecRdmaTable(uint32_t next_table_idx, display::DriverConfigStamp config_stamp,
-                     bool use_afbc) __TA_EXCLUDES(rdma_lock_);
-  // Reserves the next available RDMA table slot for the caller to populate and
-  // submit via `ExecRdmaTable()`.
-  //
-  // At most one slot may be reserved at a time. Returns the reserved table
-  // index in `[0, kNumberOfTables)` on success, or `-1` if another slot is
-  // already reserved or no ready slot is available.
-  int TryReserveNextRdmaTableIndex() __TA_EXCLUDES(rdma_lock_);
+                     bool use_afbc);
+  int GetNextAvailableRdmaTableIndex() __TA_EXCLUDES(rdma_lock_);
   display::DriverConfigStamp GetLastConfigStampApplied() __TA_EXCLUDES(rdma_lock_);
   void ResetConfigStamp(display::DriverConfigStamp config_stamp) __TA_EXCLUDES(rdma_lock_);
 
@@ -236,7 +226,6 @@ class RdmaEngine {
   uint32_t GetRdmaTableValueForTesting(uint32_t table_index, uint32_t idx) const;
 
  private:
-  bool HasReservedSlotLocked() const __TA_REQUIRES(rdma_lock_);
   zx::result<> InitializeIrqHandler();
   void InterruptHandler(async_dispatcher_t* dispatcher, async::IrqBase* irq, zx_status_t status,
                         const zx_packet_interrupt_t* interrupt);
