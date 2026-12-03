@@ -139,6 +139,47 @@ impl FakeUfs {
 /// enough because each critical section is a single load and store.
 static SHARED_REGISTER_LOCK: Mutex<()> = Mutex::new(());
 
+/// Issues a full-system memory barrier to order plain VMO register and descriptor accesses across
+/// the driver and fake-hardware threads.
+fn fake_register_fence() {
+    // ORDERING: Fake registers (`CachePolicy::UnCachedDevice` -> `Device-nGnRE`) and DMA buffers
+    // (`CachePolicy::UnCached` -> `Device-nGnRnE`) live in RAM-backed VMOs mapped Outer Shareable
+    // on arm64 rather than real device registers. `std::sync::atomic::fence(Ordering::SeqCst)`
+    // emits `dmb ish` (Inner Shareable only) on aarch64 and `fence rw,rw` on riscv64, which do not
+    // order Outer Shareable Device or RISC-V `io` accesses on real silicon. Use a full-system
+    // barrier so both threads observe fake register and descriptor accesses in program order.
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `dsb sy` is an unprivileged ARMv8-A full-system data synchronization barrier (and a
+    // full compiler memory fence without `nomem`/`readonly`) that does not access registers, the
+    // stack, or condition flags.
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: `fence iorw,iorw` is an unprivileged RISC-V full-system memory and I/O barrier (and
+    // a full compiler memory fence without `nomem`/`readonly`) that does not access registers, the
+    // stack, or flags.
+    unsafe {
+        core::arch::asm!("fence iorw,iorw", options(nostack, preserves_flags));
+    }
+}
+
+/// Runs a fake register load or store with a full fence before and after it.
+fn ordered_register_access<T>(op: impl FnOnce() -> T) -> T {
+    fake_register_fence();
+    let res = op();
+    fake_register_fence();
+    res
+}
+
+/// Holds `SHARED_REGISTER_LOCK` across both fences so the next holder's load follows this store.
+fn ordered_shared_register_access<T>(op: impl FnOnce() -> T) -> T {
+    let _guard = SHARED_REGISTER_LOCK.lock();
+    ordered_register_access(op)
+}
+
 /// Driver-side MMIO backed by a plain VMO that emulates the register semantics the driver relies
 /// on: `IS` is write-1-to-clear, `UTRLDBR` is write-1-to-set, `UTRLCLR` clears `0` bits in
 /// `UTRLDBR`, and `UECPA..UECDME` clear on read. Other registers are plain memory; the fake
@@ -216,67 +257,70 @@ impl Mmio for FakeMmio {
     }
 
     fn try_load8(&self, offset: usize) -> Result<u8, MmioError> {
-        self.inner.try_load8(offset)
+        ordered_register_access(|| self.inner.try_load8(offset))
     }
 
     fn try_load16(&self, offset: usize) -> Result<u16, MmioError> {
-        self.inner.try_load16(offset)
+        ordered_register_access(|| self.inner.try_load16(offset))
     }
 
     fn try_load32(&self, offset: usize) -> Result<u32, MmioError> {
         self.check_powered();
-        let val = self.inner.try_load32(offset)?;
-        if matches!(
-            offset,
-            HostUicErrorCodePhyAdapterLayerReg::OFFSET
-                | HostUicErrorCodeDataLinkLayerReg::OFFSET
-                | HostUicErrorCodeNetworkLayerReg::OFFSET
-                | HostUicErrorCodeTransportLayerReg::OFFSET
-                | HostUicErrorCodeDmeReg::OFFSET
-        ) {
-            // ORDERING: Standalone test counter tracking read-to-clear UIC register accesses.
-            self.uic_error_reads.fetch_add(1, Ordering::Relaxed);
-            if val != 0 {
-                self.clear_inner.lock().store32(offset, 0);
+        ordered_register_access(|| {
+            let val = self.inner.try_load32(offset)?;
+            if matches!(
+                offset,
+                HostUicErrorCodePhyAdapterLayerReg::OFFSET
+                    | HostUicErrorCodeDataLinkLayerReg::OFFSET
+                    | HostUicErrorCodeNetworkLayerReg::OFFSET
+                    | HostUicErrorCodeTransportLayerReg::OFFSET
+                    | HostUicErrorCodeDmeReg::OFFSET
+            ) {
+                // ORDERING: Standalone test counter tracking read-to-clear UIC register accesses.
+                self.uic_error_reads.fetch_add(1, Ordering::Relaxed);
+                if val != 0 {
+                    self.clear_inner.lock().store32(offset, 0);
+                }
             }
-        }
-        Ok(val)
+            Ok(val)
+        })
     }
 
     fn try_load64(&self, offset: usize) -> Result<u64, MmioError> {
-        self.inner.try_load64(offset)
+        ordered_register_access(|| self.inner.try_load64(offset))
     }
 
     fn try_store8(&mut self, offset: usize, value: u8) -> Result<(), MmioError> {
-        self.inner.try_store8(offset, value)
+        ordered_register_access(|| self.inner.try_store8(offset, value))
     }
 
     fn try_store16(&mut self, offset: usize, value: u16) -> Result<(), MmioError> {
-        self.inner.try_store16(offset, value)
+        ordered_register_access(|| self.inner.try_store16(offset, value))
     }
 
     fn try_store32(&mut self, offset: usize, value: u32) -> Result<(), MmioError> {
         self.check_powered();
-        let _guard = SHARED_REGISTER_LOCK.lock();
-        let value = match offset {
-            HostControllerEnableReg::OFFSET if self.hce_stuck && (value & 1) == 0 => {
-                return Ok(());
-            }
-            InterruptStatusReg::OFFSET => self.inner.try_load32(offset)? & !value,
-            UtrListDoorBellReg::OFFSET => self.inner.try_load32(offset)? | value,
-            UtrListClearReg::OFFSET => {
-                // ORDERING: Standalone test counter tracking `UTRLCLR` writes.
-                self.utrlclr_writes.fetch_add(1, Ordering::Relaxed);
-                let doorbell = self.inner.try_load32(UtrListDoorBellReg::OFFSET)?;
-                return self.inner.try_store32(UtrListDoorBellReg::OFFSET, doorbell & value);
-            }
-            _ => value,
-        };
-        self.inner.try_store32(offset, value)
+        ordered_shared_register_access(|| {
+            let value = match offset {
+                HostControllerEnableReg::OFFSET if self.hce_stuck && (value & 1) == 0 => {
+                    return Ok(());
+                }
+                InterruptStatusReg::OFFSET => self.inner.try_load32(offset)? & !value,
+                UtrListDoorBellReg::OFFSET => self.inner.try_load32(offset)? | value,
+                UtrListClearReg::OFFSET => {
+                    // ORDERING: Standalone test counter tracking `UTRLCLR` writes.
+                    self.utrlclr_writes.fetch_add(1, Ordering::Relaxed);
+                    let doorbell = self.inner.try_load32(UtrListDoorBellReg::OFFSET)?;
+                    return self.inner.try_store32(UtrListDoorBellReg::OFFSET, doorbell & value);
+                }
+                _ => value,
+            };
+            self.inner.try_store32(offset, value)
+        })
     }
 
     fn try_store64(&mut self, offset: usize, value: u64) -> Result<(), MmioError> {
-        self.inner.try_store64(offset, value)
+        ordered_register_access(|| self.inner.try_store64(offset, value))
     }
 
     fn write_barrier(&self) {
@@ -367,7 +411,9 @@ impl FakeUtp {
 
     /// Returns `UTRLDBR`.
     pub fn doorbell(&self) -> u32 {
-        UtrListDoorBellReg::read(&self.regs).door_bell()
+        let doorbell = UtrListDoorBellReg::read(&self.regs).door_bell();
+        fake_register_fence();
+        doorbell
     }
 
     /// Waits for `slot`'s doorbell bit to be set.
@@ -377,9 +423,10 @@ impl FakeUtp {
 
     /// Clears `slot`'s doorbell bit, as the controller does on completion. Raises no interrupt.
     pub fn clear_doorbell(&mut self, slot: u8) {
-        let _guard = SHARED_REGISTER_LOCK.lock();
-        let doorbell = self.doorbell() & !(1 << slot);
-        self.regs.store32(UtrListDoorBellReg::OFFSET, doorbell);
+        ordered_shared_register_access(|| {
+            let doorbell = UtrListDoorBellReg::read(&self.regs).door_bell() & !(1 << slot);
+            self.regs.store32(UtrListDoorBellReg::OFFSET, doorbell);
+        });
     }
 
     /// Returns `slot`'s UTRD.
@@ -414,12 +461,11 @@ impl FakeUtp {
     /// Sets `IS.UTRCS` and delivers the interrupt to the processor, as the controller and IRQ
     /// thread do once a doorbell bit has been cleared.
     pub fn raise_completion_interrupt(&mut self) {
-        {
-            let _guard = SHARED_REGISTER_LOCK.lock();
+        ordered_shared_register_access(|| {
             let mut is = InterruptStatusReg::read(&self.regs);
             is.set_utp_transfer_request_completion_status(true);
             is.write(&mut self.regs);
-        }
+        });
         (self.on_interrupt)();
     }
 
@@ -459,16 +505,19 @@ pub fn complete_uic_command(
     arg2.write(regs);
     UicCommandArgument3Reg::from_raw(value).write(regs);
     UicCommandReg::from_raw(0).write(regs);
-    let _guard = SHARED_REGISTER_LOCK.lock();
-    let mut is = InterruptStatusReg::read(regs);
-    is.set_uic_command_completion_status(true);
-    extra_status(&mut is);
-    is.write(regs);
+    ordered_shared_register_access(|| {
+        let mut is = InterruptStatusReg::read(regs);
+        is.set_uic_command_completion_status(true);
+        extra_status(&mut is);
+        is.write(regs);
+    });
 }
 
 /// Returns the opcode of the UIC command currently in `UICCMD`.
 pub fn uic_opcode(regs: &MmioRegion<VmoMemory>) -> u32 {
-    UicCommandReg::read(regs).command_opcode()
+    let opcode = UicCommandReg::read(regs).command_opcode();
+    fake_register_fence();
+    opcode
 }
 
 mod tests {
