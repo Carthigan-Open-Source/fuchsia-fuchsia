@@ -789,6 +789,47 @@ async fn handle_touchscreen_request_stream(
     }
 }
 
+const COARSE_TIMER_RESOLUTION: zx::BootDuration = zx::BootDuration::from_seconds(1);
+const COARSE_TIMER_ABOVE_BOUNDARY_MARGIN: zx::BootDuration = zx::BootDuration::from_millis(30);
+const COARSE_TIMER_BELOW_BOUNDARY_MARGIN: zx::BootDuration = zx::BootDuration::from_millis(250);
+
+/// Nudges wake-alarm delays near an integer-second boundary past `N + 30 ms`.
+///
+/// On boards with a coarse 1 Hz RTC wake timer without +1 s driver padding
+/// (https://fxbug.dev/592282287), a delay near an integer-second boundary
+/// drops below the boundary after caller pre-call setup latency (e.g.,
+/// `wakeup_test`'s `create_media_buttons_proxy` takes ~48-53 ms on cold runs
+/// before subtracting elapsed time from `target_boot`) and `input_helper ->
+/// Timekeeper` FIDL IPC latency (~0.2-0.7 ms). That causes `ceil(duration)` to
+/// pick `N` ticks (`N - phi` s, 0-1 s early) and hold the SoC awake in
+/// Timekeeper's `ImminentGuard` instead of waking directly on hardware resume.
+///
+/// The boundary window is asymmetric: the 250 ms below-boundary window absorbs
+/// caller pre-call setup latency, while the 30 ms above-boundary target absorbs
+/// `input_helper -> Timekeeper` FIDL IPC latency while keeping the early-wake
+/// rate under ~3%.
+fn adjust_delay_for_coarse_wake_timer(delay: zx::BootDuration) -> zx::BootDuration {
+    if delay < COARSE_TIMER_RESOLUTION {
+        return delay;
+    }
+    let one_second_nanos = COARSE_TIMER_RESOLUTION.into_nanos();
+    let above_margin_nanos = COARSE_TIMER_ABOVE_BOUNDARY_MARGIN.into_nanos();
+    let below_margin_nanos = COARSE_TIMER_BELOW_BOUNDARY_MARGIN.into_nanos();
+    let delay_nanos = delay.into_nanos();
+    let remainder_nanos = delay_nanos % one_second_nanos;
+    if remainder_nanos < above_margin_nanos {
+        zx::BootDuration::from_nanos(
+            delay_nanos.saturating_add(above_margin_nanos - remainder_nanos),
+        )
+    } else if remainder_nanos > one_second_nanos - below_margin_nanos {
+        zx::BootDuration::from_nanos(
+            delay_nanos.saturating_add((one_second_nanos - remainder_nanos) + above_margin_nanos),
+        )
+    } else {
+        delay
+    }
+}
+
 /// Serves `fuchsia.ui.test.input.MediaButtonsDevice`.
 async fn handle_media_buttons_device_request_stream(
     media_buttons_device: input_device::InputDevice,
@@ -850,7 +891,9 @@ async fn handle_media_buttons_device_request_stream(
 
                     Some(Ok(MediaButtonsDeviceRequest::ScheduleSimulateButtonPress { payload, responder })) => {
                         let button = fidl_fuchsia_input::ConsumerControlButton::from_primitive(payload.button.expect("missing button").into_primitive()).unwrap();
-                        let delay = zx::Duration::from_nanos(payload.delay.expect("missing delay"));
+                        let delay = adjust_delay_for_coarse_wake_timer(
+                            zx::BootDuration::from_nanos(payload.delay.expect("missing delay")),
+                        );
                         let sender = alarm_sender.clone();
                         let proxy = wake_alarm_proxy.clone();
 
@@ -1136,8 +1179,11 @@ mod tests {
     // `handle_registry_request_stream_with_factory` using fake FIDL proxies.
 
     use super::{
-        KeyboardReport, Usages, derive_key_sequence, handle_media_buttons_device_request_stream,
+        InputReport, KeyboardReport, MediaButtonsDeviceMarker, StreamExt, Usages,
+        adjust_delay_for_coarse_wake_timer, derive_key_sequence, fta,
+        handle_media_buttons_device_request_stream,
     };
+    use futures::FutureExt;
     use pretty_assertions::assert_eq;
 
     // TODO(https://fxbug.dev/42059899): Remove this macro.
@@ -1365,6 +1411,132 @@ mod tests {
             let cc = release_report.consumer_control.unwrap();
             assert_eq!(cc.pressed_buttons, Some(vec![]));
             assert!(release_report.wake_lease.is_some());
+        };
+
+        futures::select! {
+            _ = handler_fut.fuse() => panic!("handler exited early"),
+            _ = test_fut.fuse() => (),
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_adjust_delay_for_coarse_wake_timer() {
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_seconds(-5)),
+            zx::BootDuration::from_seconds(-5)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::ZERO),
+            zx::BootDuration::ZERO
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_millis(750)),
+            zx::BootDuration::from_millis(750)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_millis(999)),
+            zx::BootDuration::from_millis(999)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_millis(1_000)),
+            zx::BootDuration::from_millis(1_030)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_millis(19_750)),
+            zx::BootDuration::from_millis(19_750)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_millis(19_751)),
+            zx::BootDuration::from_millis(20_030)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_millis(19_900)),
+            zx::BootDuration::from_millis(20_030)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_millis(19_990)),
+            zx::BootDuration::from_millis(20_030)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_millis(20_000)),
+            zx::BootDuration::from_millis(20_030)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_millis(20_010)),
+            zx::BootDuration::from_millis(20_030)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_millis(20_030)),
+            zx::BootDuration::from_millis(20_030)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_millis(20_500)),
+            zx::BootDuration::from_millis(20_500)
+        );
+        assert_eq!(
+            adjust_delay_for_coarse_wake_timer(zx::BootDuration::from_nanos(i64::MAX)),
+            zx::BootDuration::from_nanos(i64::MAX)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_schedule_simulate_button_press_nudges_integer_second_delay() {
+        let (report_sender, _report_receiver) = futures::channel::mpsc::unbounded::<InputReport>();
+        let input_device = crate::input_device::InputDevice::new_for_test(report_sender);
+
+        let (proxy, stream) =
+            fidl::endpoints::create_proxy_and_stream::<MediaButtonsDeviceMarker>();
+        let (alarm_proxy, mut alarm_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fta::WakeAlarmsMarker>();
+
+        let handler_fut = handle_media_buttons_device_request_stream(
+            input_device,
+            stream,
+            None,
+            Some(alarm_proxy),
+        );
+
+        let test_fut = async {
+            for requested_delay in
+                [zx::BootDuration::from_seconds(20), zx::BootDuration::from_millis(19_940)]
+            {
+                let before = zx::BootInstant::get();
+                proxy
+                    .schedule_simulate_button_press(
+                        &fidl_fuchsia_ui_test_input::MediaButtonsDeviceScheduleSimulateButtonPressRequest {
+                            #[cfg(fuchsia_api_level_at_least = "32")]
+                            button: Some(fidl_fuchsia_input::ConsumerControlButton::Power),
+                            #[cfg(not(fuchsia_api_level_at_least = "32"))]
+                            button: Some(fidl_fuchsia_input_report::ConsumerControlButton::Power),
+                            delay: Some(requested_delay.into_nanos()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("failed to schedule");
+
+                match alarm_stream.next().await {
+                    Some(Ok(fta::WakeAlarmsRequest::SetAndWait {
+                        deadline, responder, ..
+                    })) => {
+                        let after = zx::BootInstant::get();
+                        let expected_delay = zx::BootDuration::from_millis(20_030);
+                        let expected_min_deadline = before + expected_delay;
+                        let expected_max_deadline = after + expected_delay;
+                        assert!(
+                            deadline >= expected_min_deadline,
+                            "for {requested_delay:?}: expected deadline ({deadline:?}) >= {expected_min_deadline:?}",
+                        );
+                        assert!(
+                            deadline <= expected_max_deadline,
+                            "for {requested_delay:?}: expected deadline ({deadline:?}) <= {expected_max_deadline:?}",
+                        );
+                        let (lease, _peer) = zx::EventPair::create();
+                        responder.send(Ok(lease)).expect("failed to respond");
+                    }
+                    other => panic!("expected WakeAlarms::SetAndWait, got {other:?}"),
+                }
+            }
         };
 
         futures::select! {
