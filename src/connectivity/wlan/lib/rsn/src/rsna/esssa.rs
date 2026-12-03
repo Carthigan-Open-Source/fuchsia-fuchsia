@@ -252,6 +252,8 @@ impl EssSa {
 
     pub fn reset_security_associations(&mut self) {
         info!("resetting ESSSA security associations");
+        self.last_key_frame_buf = None;
+        self.updates_awaiting_confirm = None;
         self.pmksa.replace_state(|state| state.reset());
         self.ptksa.replace_state(|state| state.reset());
         self.gtksa.replace_state(|state| state.reset());
@@ -1604,6 +1606,11 @@ mod tests {
             supplicant.on_rsna_retransmission_timeout(&mut updates),
             Err(Error::NoKeyFrameTransmissionConfirm(0))
         );
+
+        // Resetting clears both the pending confirm and saved key frame.
+        supplicant.reset();
+        assert_matches!(supplicant.on_rsna_retransmission_timeout(&mut updates), Ok(()));
+        assert!(updates.is_empty(), "{:?}", updates);
     }
 
     #[test]
@@ -1682,6 +1689,11 @@ mod tests {
             supplicant.on_rsna_retransmission_timeout(&mut updates),
             Err(Error::NoKeyFrameTransmissionConfirm(4))
         );
+
+        // Resetting drops the buffered updates so a late confirm emits nothing.
+        supplicant.reset();
+        assert_matches!(supplicant.on_eapol_conf(&mut updates, EapolResultCode::Success), Ok(()));
+        assert!(updates.is_empty(), "{:?}", updates);
     }
 
     // TODO(hahnr): Add additional tests:
