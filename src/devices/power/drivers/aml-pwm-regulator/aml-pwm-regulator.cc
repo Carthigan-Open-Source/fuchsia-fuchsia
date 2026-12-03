@@ -220,11 +220,11 @@ zx::result<> AmlPwmRegulatorDriver::Start(fdf::DriverContext context) {
   zx::result ids_result =
       pdev.GetFidlMetadata<fuchsia_driver_metadata::Dictionary>("fuchsia.hardware.vreg.Metadata");
   if (ids_result.is_ok()) {
-    std::optional parsed = aml_pwm_regulator_metadata::VregIdsMetadata::Parse(ids_result.value());
+    std::optional parsed = aml_pwm_regulator_metadata::Metadata::Parse(ids_result.value());
     if (parsed.has_value() && parsed->vregs.has_value()) {
-      for (const aml_pwm_regulator_metadata::VregInfo& vreg : parsed->vregs.value()) {
-        if (vreg.name == metadata.name().value()) {
-          global_id = vreg.id;
+      for (const aml_pwm_regulator_metadata::Service& vreg : parsed->vregs.value()) {
+        if (vreg.id.has_value() && vreg.name.has_value() && *vreg.name == metadata.name().value()) {
+          global_id = *vreg.id;
           break;
         }
       }
