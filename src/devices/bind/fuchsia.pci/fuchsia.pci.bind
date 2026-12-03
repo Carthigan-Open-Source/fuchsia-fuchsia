@@ -5,7 +5,6 @@
 library fuchsia.pci;
 
 extend uint fuchsia.BIND_PROTOCOL {
-  DEVICE = 0x1F,
   ROOT = 0x20
 };
 

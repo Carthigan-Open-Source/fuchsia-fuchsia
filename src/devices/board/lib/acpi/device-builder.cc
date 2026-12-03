@@ -5,11 +5,11 @@
 #include "src/devices/board/lib/acpi/device-builder.h"
 
 #include <lib/ddk/debug.h>
+#include <zircon/assert.h>
 #include <zircon/compiler.h>
 
 #include <bind/fuchsia/acpi/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/pci/cpp/bind.h>
 #include <fbl/string_printf.h>
 
 #ifdef __Fuchsia__
@@ -373,11 +373,7 @@ DeviceBuilder::GetFragmentBindRulesAndPropertiesForChild(size_t child_index) {
 
   switch (bus_type_) {
     case BusType::kPci:
-      bind_rules.emplace_back(
-          ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_pci::BIND_PROTOCOL_DEVICE));
-      properties.emplace_back(
-          ddk::MakeProperty(bind_fuchsia::PROTOCOL, bind_fuchsia_pci::BIND_PROTOCOL_DEVICE));
-      break;
+      ZX_PANIC("PCI children are published as composites by the PCI bus driver");
     case BusType::kI2c:
       // No Banjo protocol needed for I2C.
       break;

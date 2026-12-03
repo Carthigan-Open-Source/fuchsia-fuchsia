@@ -39,7 +39,6 @@ shared_fuchsia_public_deps = [
 ]
 
 shared_deps = [
-  "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
   "//zircon/system/ulib/fbl",
   "//zircon/system/ulib/zx",
 ]

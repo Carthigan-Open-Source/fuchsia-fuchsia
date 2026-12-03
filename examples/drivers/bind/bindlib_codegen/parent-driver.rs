@@ -8,6 +8,6 @@ use bind_fuchsia_example_library::bind_fuchsia_pci;
 fn main() {
     let _a: &str = bind_fuchsia_example_library::NAME;
     let _b: u32 = bind_fuchsia_example_library::BIND_PCI_VID_GIZMOTRONICS;
-    let _c: u32 = bind_fuchsia_pci::BIND_PROTOCOL_DEVICE;
+    let _c: u32 = bind_fuchsia_pci::BIND_PROTOCOL_ROOT;
 }
 // [END code]

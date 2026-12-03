@@ -7,5 +7,5 @@
 
 std::string a = bind_fuchsia_example_library::NAME;
 uint32_t b = bind_fuchsia_example_library::BIND_PCI_VID_GIZMOTRONICS;
-uint32_t c = bind_fuchsia_pci::BIND_PROTOCOL_DEVICE;
+uint32_t c = bind_fuchsia_pci::BIND_PROTOCOL_ROOT;
 // [END code]
