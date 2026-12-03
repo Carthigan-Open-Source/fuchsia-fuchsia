@@ -147,7 +147,6 @@ zx_status_t AddI2cBus(const I2cBus& bus,
 
   fpbus::Node i2c_node({
       .name = name,
-      .instance_id = bus.bus_id,
       .mmio = mmios,
       .irq = irqs,
       .metadata = std::move(i2c_metadata),

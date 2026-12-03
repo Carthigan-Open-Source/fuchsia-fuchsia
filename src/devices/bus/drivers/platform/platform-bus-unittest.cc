@@ -799,11 +799,8 @@ TEST_F(PlatformBusTest, BoardInfoRevision) {
 }
 
 TEST_F(PlatformBusTest, AddCompositeNodeSpecForwardsProperties) {
-  constexpr uint32_t kInstanceId = 1;
-
   const fuchsia_hardware_platform_bus::Node kNode{{
       .name = "test-composite-pdev",
-      .instance_id = kInstanceId,
       .properties =
           std::vector<fuchsia_driver_framework::NodeProperty2>{
               fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "test,compat"),
@@ -836,7 +833,6 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecForwardsProperties) {
         pdev_parent.properties(),
         ::testing::ElementsAre(
             fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-            fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, kInstanceId),
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
             fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "test,compat")));
     for (const auto& prop : pdev_parent.properties()) {
@@ -855,7 +851,6 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecForwardsProperties) {
         props,
         ::testing::IsSupersetOf({
             fdf::MakeProperty2(bind_fuchsia::NAME, "test-composite-pdev"),
-            fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, kInstanceId),
             fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
             fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "test,compat"),
@@ -894,7 +889,6 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecSanitizesColonInName) {
         pdev_parent.properties(),
         ::testing::ElementsAre(
             fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-            fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, uint32_t{0}),
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service")));
     for (const auto& prop : pdev_parent.properties()) {
       EXPECT_NE(prop.key(), bind_fuchsia::NAME);
@@ -912,7 +906,6 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecSanitizesColonInName) {
         props,
         ::testing::IsSupersetOf({
             fdf::MakeProperty2(bind_fuchsia::NAME, "test_colon_name"),
-            fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, uint32_t{0}),
             fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
         }));
@@ -921,14 +914,12 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecSanitizesColonInName) {
 
 TEST_F(PlatformBusTest, InterruptFragmentDefaultProperties) {
   constexpr std::string_view kDeviceName = "test-irq-device";
-  constexpr uint32_t kInstanceId = 3;
   fuchsia_hardware_platform_bus::UserspaceIrq userspace_irq{{
       .irq = 10,
       .controller_id = 1,
   }};
   const fuchsia_hardware_platform_bus::Node kNode{{
       .name{kDeviceName},
-      .instance_id = kInstanceId,
       .irq = std::vector<fuchsia_hardware_platform_bus::Irq>{{
           {
               .irq = fuchsia_hardware_platform_bus::IrqSpec::WithUserspaceIrq(
@@ -949,10 +940,9 @@ TEST_F(PlatformBusTest, InterruptFragmentDefaultProperties) {
     ASSERT_TRUE(sys_node.children().contains("platform"));
     auto& platform_node = sys_node.children().at("platform");
     ASSERT_TRUE(platform_node.children().contains("test-irq-device-irq000"));
-    EXPECT_THAT(platform_node.children().at("test-irq-device-irq000").GetProperties(),
-                ::testing::ElementsAre(
-                    fdf::MakeProperty2(bind_fuchsia::NAME, "test-irq-device-irq000"),
-                    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, kInstanceId)));
+    EXPECT_THAT(
+        platform_node.children().at("test-irq-device-irq000").GetProperties(),
+        ::testing::ElementsAre(fdf::MakeProperty2(bind_fuchsia::NAME, "test-irq-device-irq000")));
   });
 }
 

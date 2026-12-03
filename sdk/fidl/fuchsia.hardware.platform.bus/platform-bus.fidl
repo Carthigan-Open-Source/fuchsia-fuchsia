@@ -145,9 +145,6 @@ type BootloaderInfo = table {
 type Node = table {
     /// Name of the node.
     1: name string:fuchsia.driver.framework.MAX_NODE_NAME_LENGTH;
-    /// Instance ID. Contributes to device-name if non-zero.
-    /// `BIND_PLATFORM_DEV_INSTANCE_ID`
-    5: instance_id uint32;
     /// MMIO regions.
     6: mmio vector<Mmio>:MAX_MMIO;
     /// Interrupts.

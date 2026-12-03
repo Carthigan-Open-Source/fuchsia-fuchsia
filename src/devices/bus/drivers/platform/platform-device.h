@@ -53,7 +53,6 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
                           fuchsia_hardware_platform_bus::Node node);
 
   const std::string& name() const { return name_; }
-  uint32_t instance_id() const { return instance_id_; }
 
   PlatformBus* bus() { return bus_; }
   const PlatformBus* bus() const { return bus_; }
@@ -147,7 +146,6 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
 
   PlatformBus* bus_;
   std::string name_;
-  const uint32_t instance_id_;
 
   fidl::Client<fuchsia_driver_framework::NodeController> node_controller_;
 

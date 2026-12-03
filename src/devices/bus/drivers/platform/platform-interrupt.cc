@@ -41,7 +41,6 @@ zx::result<> PlatformInterruptFragment::Add(std::string_view name, PlatformDevic
   } else {
     props = {
         fdf::MakeProperty2(bind_fuchsia::NAME, name),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, pdev->instance_id()),
     };
   }
 

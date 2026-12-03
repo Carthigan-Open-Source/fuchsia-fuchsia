@@ -125,7 +125,6 @@ fpromise::promise<inspect::Inspector> PlatformDevice::InspectNodeCallback() cons
 PlatformDevice::PlatformDevice(PlatformBus* bus, inspect::Node inspect_node, fpbus::Node node)
     : bus_(bus),
       name_(node.name().value()),
-      instance_id_(node.instance_id().value_or(0)),
       node_(std::move(node)),
       inspect_node_(std::move(inspect_node)) {}
 
@@ -327,7 +326,6 @@ zx::result<> PlatformDevice::CreateNode() {
 
   std::vector props{
       fdf::MakeProperty2(bind_fuchsia::NAME, name_),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, instance_id_),
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
   };

@@ -172,7 +172,6 @@ zx_status_t Nelson::Spi0Init() {
 
   fpbus::Node spi_0_dev;
   spi_0_dev.name() = "spi-0";
-  spi_0_dev.instance_id() = 0;
   spi_0_dev.mmio() = spi_0_mmios;
   spi_0_dev.irq() = spi_0_irqs;
   spi_0_dev.properties() = std::vector{
@@ -281,7 +280,6 @@ zx_status_t Nelson::Spi1Init() {
 
   fpbus::Node spi_1_dev;
   spi_1_dev.name() = "spi-1";
-  spi_1_dev.instance_id() = 1;
   spi_1_dev.mmio() = spi_1_mmios;
   spi_1_dev.irq() = spi_1_irqs;
   spi_1_dev.bti() = spi_1_btis;

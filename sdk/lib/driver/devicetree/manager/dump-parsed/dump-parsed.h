@@ -245,9 +245,6 @@ inline void StringifyPbusNode(const fuchsia_hardware_platform_bus::Node& node,
                               std::ostream& os) {
   std::string name = node.name() ? *node.name() : "unnamed";
   os << "  \"" << name << "\" {\n";
-  if (node.instance_id()) {
-    os << "    instance_id = " << *node.instance_id() << "\n";
-  }
   if (node.interrupt_controller_id()) {
     os << "    interrupt_controller_id = " << *node.interrupt_controller_id() << "\n";
   }

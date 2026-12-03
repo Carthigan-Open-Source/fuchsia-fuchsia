@@ -170,9 +170,6 @@ fn stringify_pbus_node(
 ) {
     let name = node.name.as_deref().unwrap_or("unnamed");
     let _ = writeln!(out, "  \"{name}\" {{");
-    if let Some(instance_id) = node.instance_id {
-        let _ = writeln!(out, "    instance_id = {instance_id}");
-    }
     if let Some(ic_id) = node.interrupt_controller_id {
         let _ = writeln!(out, "    interrupt_controller_id = {ic_id}");
     }

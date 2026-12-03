@@ -457,8 +457,6 @@ void PlatformBus::AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request, 
   }
 
   // Create the pdev fragments
-  auto instance_id = natural.instance_id().value_or(0);
-
   fuchsia_driver_framework::CompositeNodeSpec composite_node_spec = fidl::ToNatural(request->spec);
   if (!composite_node_spec.parents2().has_value()) {
     composite_node_spec.parents2().emplace();
@@ -483,7 +481,6 @@ void PlatformBus::AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request, 
   }
   std::vector<fuchsia_driver_framework::NodeProperty2> pdev_properties = {
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, instance_id),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
   };
   if (const auto& node_props = natural.properties(); node_props.has_value()) {

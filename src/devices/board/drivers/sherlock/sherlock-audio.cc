@@ -32,11 +32,10 @@ namespace sherlock {
 namespace fpbus = fuchsia_hardware_platform_bus;
 
 zx_status_t AddTas5720Device(fdf::WireSyncClient<fuchsia_hardware_platform_bus::PlatformBus>& pbus,
-                             const char* device_name, uint32_t device_instance_id,
-                             uint32_t i2c_address, const uint32_t* instance_count) {
+                             const char* device_name, uint32_t i2c_address,
+                             const uint32_t* instance_count) {
   fpbus::Node dev;
   dev.name() = device_name;
-  dev.instance_id() = device_instance_id;
   dev.properties() = std::vector{
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ti,tas5720"),
   };
@@ -97,7 +96,6 @@ zx_status_t AddTas5720Device(fdf::WireSyncClient<fuchsia_hardware_platform_bus::
 zx_status_t Sherlock::AudioInit() {
   using fuchsia_hardware_clockimpl::wire::InitCall;
 
-  uint8_t tdm_instance_id = 1;
   // Grant only the EE audio registers. Neither T931_GPIO_BASE nor T931_GPIO_AO_BASE
   // (Always-On GPIO) is mapped or required by the aml-g12-tdm driver on Sherlock.
   static const std::vector<fpbus::Mmio> audio_mmios{
@@ -225,16 +223,14 @@ zx_status_t Sherlock::AudioInit() {
     gpio_init_steps_.push_back(GpioOutput(T931_GPIOH(7), true));  // SOC_AUDIO_EN.
 
     constexpr uint32_t woofer_instance_count = 1;
-    zx_status_t status = AddTas5720Device(pbus_, "audio-codec-6f", woofer_instance_count, 0x6f,
-                                          &woofer_instance_count);
+    zx_status_t status = AddTas5720Device(pbus_, "audio-codec-6f", 0x6f, &woofer_instance_count);
     if (status != ZX_OK) {
       zxlogf(ERROR, "Failed to add woofer composite device: %s", zx_status_get_string(status));
       return status;
     }
 
     constexpr uint32_t left_tweeter_instance_count = 2;
-    status = AddTas5720Device(pbus_, "audio-codec-6c", left_tweeter_instance_count, 0x6c,
-                              &left_tweeter_instance_count);
+    status = AddTas5720Device(pbus_, "audio-codec-6c", 0x6c, &left_tweeter_instance_count);
     if (status != ZX_OK) {
       zxlogf(ERROR, "Failed to add left tweeter composite device: %s",
              zx_status_get_string(status));
@@ -242,8 +238,7 @@ zx_status_t Sherlock::AudioInit() {
     }
 
     constexpr uint32_t right_tweeter_instance_count = 3;
-    status = AddTas5720Device(pbus_, "audio-codec-6d", right_tweeter_instance_count, 0x6d,
-                              &right_tweeter_instance_count);
+    status = AddTas5720Device(pbus_, "audio-codec-6d", 0x6d, &right_tweeter_instance_count);
     if (status != ZX_OK) {
       zxlogf(ERROR, "Failed to add right tweeter composite device: %s",
              zx_status_get_string(status));
@@ -316,7 +311,6 @@ zx_status_t Sherlock::AudioInit() {
   char name[device_name_max_length];
   snprintf(name, sizeof(name), "audio-tdm-ff642000");
   tdm_dev.name() = name;
-  tdm_dev.instance_id() = tdm_instance_id++;
   tdm_dev.mmio() = audio_mmios;
   tdm_dev.bti() = tdm_btis;
   tdm_dev.irq() = frddr_b_irqs;
@@ -388,7 +382,6 @@ zx_status_t Sherlock::AudioInit() {
     char tdm_name[device_name_max_length];
     snprintf(tdm_name, sizeof(tdm_name), "%s-pcm-dai-out", product_name);
     tdm_dev.name() = tdm_name;
-    tdm_dev.instance_id() = tdm_instance_id++;
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_out_btis;
     tdm_dev.metadata() = tdm_metadata;
@@ -527,7 +520,6 @@ zx_status_t Sherlock::AudioInit() {
     char name[device_name_max_length];
     snprintf(name, sizeof(name), "%s-pcm-dai-in", product_name);
     tdm_dev.name() = name;
-    tdm_dev.instance_id() = tdm_instance_id++;
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_in_btis;
     tdm_dev.metadata() = tdm_metadata;

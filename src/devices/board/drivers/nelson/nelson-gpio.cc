@@ -124,7 +124,6 @@ zx_status_t CreateGpioHPlatformDevice(
 
   fpbus::Node gpio_h_dev{{
       .name = "gpio-h",
-      .instance_id = 1,
       .mmio = kGpioMmios,
       .metadata = std::move(gpio_h_metadata),
       .properties = std::vector{
@@ -180,7 +179,6 @@ zx_status_t CreateGpioCPlatformDevice(
 
   fpbus::Node gpio_c_dev{{
       .name = "gpio-c",
-      .instance_id = 2,
       .mmio = kGpioMmios,
       .metadata = std::move(gpio_c_metadata),
       .properties = std::vector{

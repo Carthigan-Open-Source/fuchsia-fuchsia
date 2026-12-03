@@ -145,7 +145,6 @@ zx_status_t AddI2cBus(const I2cBus& bus,
   dev.mmio() = mmios;
   dev.irq() = irqs;
   dev.metadata() = std::move(metadata);
-  dev.instance_id() = bus.bus_id;
   dev.properties() = std::vector{
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-axg-i2c"),
   };

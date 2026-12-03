@@ -227,7 +227,6 @@ zx_status_t CreateGpioCPlatformDevice(
 
   fpbus::Node gpio_c_dev{{
       .name = "gpio-controller-c-ff634400",
-      .instance_id = 1,
       .mmio = kGpioMmios,
       .metadata = std::move(gpio_c_metadata),
       .properties = std::vector{
@@ -333,7 +332,6 @@ zx_status_t Sherlock::CreateGpioPlatformDevice() {
 
   fpbus::Node gpio_dev{{
       .name = "gpio-controller-ff634400",
-      .instance_id = 0,
       .mmio = kGpioMmios,
       .irq = kGpioIrqs,
       .metadata = std::move(gpio_metadata),

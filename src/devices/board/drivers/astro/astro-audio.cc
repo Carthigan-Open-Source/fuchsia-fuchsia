@@ -128,7 +128,6 @@ zx_status_t Astro::AudioInit() {
   using fuchsia_hardware_clockimpl::wire::InitCall;
 
   fdf::Arena arena('AUDI');
-  uint8_t tdm_instance_id = 1;
 
   clock_init_steps_.push_back(ClockDisable(g12a_clk::CLK_HIFI_PLL));
   clock_init_steps_.push_back(ClockSetRate(g12a_clk::CLK_HIFI_PLL, 768'000'000));
@@ -338,7 +337,6 @@ zx_status_t Astro::AudioInit() {
 
     fpbus::Node tdm_dev;
     tdm_dev.name() = "astro-i2s-audio-out";
-    tdm_dev.instance_id() = tdm_instance_id++;
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = tdm_btis;
     tdm_dev.irq() = frddr_b_irqs;

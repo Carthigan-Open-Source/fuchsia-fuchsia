@@ -78,7 +78,6 @@ const std::vector<fuchsia_driver_framework::NodeProperty2> kClkDosProperties = s
 static const fpbus::Node hevc_enc_dev = []() {
   fpbus::Node dev = {};
   dev.name() = "hevc-encoder-ffd00000";
-  dev.instance_id() = 1;
   dev.mmio() = sherlock_hevc_enc_mmios;
   dev.bti() = sherlock_hevc_enc_btis;
   dev.irq() = sherlock_hevc_enc_irqs;
