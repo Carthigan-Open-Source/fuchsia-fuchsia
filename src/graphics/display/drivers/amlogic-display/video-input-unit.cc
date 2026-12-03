@@ -192,7 +192,7 @@ void VideoInputUnit::DisableLayer(display::DriverConfigStamp config_stamp) {
 bool VideoInputUnit::DisableLayerOnVsync(const display::Mode& display_mode,
                                          const display::ColorConversion& color_conversion,
                                          display::DriverConfigStamp config_stamp) {
-  const int next_table_idx = rdma_->GetNextAvailableRdmaTableIndex();
+  const int next_table_idx = rdma_->TryReserveNextRdmaTableIndex();
   if (next_table_idx < 0) {
     fdf::error("No table available!");
     return false;
@@ -344,7 +344,7 @@ void VideoInputUnit::FlipOnVsync(const display::DriverLayer& layer, const ImageI
   ZX_DEBUG_ASSERT_MSG(layer.image_source().height() != 0, "Solid color fill layers not supported");
   ZX_DEBUG_ASSERT(layer.image_id() == image_info.id);
 
-  const int next_table_idx = rdma_->GetNextAvailableRdmaTableIndex();
+  const int next_table_idx = rdma_->TryReserveNextRdmaTableIndex();
   if (next_table_idx < 0) {
     fdf::error("No table available!");
     return;
