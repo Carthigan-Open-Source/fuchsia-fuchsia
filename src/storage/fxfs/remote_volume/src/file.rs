@@ -189,10 +189,12 @@ impl RemoteFile {
     }
 
     pub fn get_extended_attribute(&self, name: Vec<u8>) -> Result<Vec<u8>, Error> {
-        RemoteObjectStore::get_extended_attribute(&self.handle, name)
+        let _guard = self.handle.store().read_lock(self.handle.object_id());
+        RemoteObjectStore::get_extended_attribute_locked(&self.handle, name)
     }
 
     pub fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Error> {
+        let _guard = self.handle.store().read_lock(self.handle.object_id());
         block_on(self.handle.list_extended_attributes())
     }
 }

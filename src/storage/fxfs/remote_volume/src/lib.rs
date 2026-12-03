@@ -26,7 +26,8 @@ use fxfs::lsm_tree::persistent_layer::SyncPersistentLayer;
 use fxfs::lsm_tree::types::Layer;
 use fxfs::object_store::allocator::Reservation;
 use fxfs::object_store::transaction::{
-    self, LockKeys, LockManager, Transaction, TransactionConcurrencyLimiter, TransactionSink,
+    self, LockKey, LockKeys, LockManager, ReadGuard, Transaction, TransactionConcurrencyLimiter,
+    TransactionSink, lock_keys,
 };
 use fxfs::object_store::{
     ExtendedAttributeValue, HandleOwner, ObjectDescriptor, ObjectKey, ObjectStoreTrait,
@@ -288,14 +289,25 @@ impl RemoteObjectStore {
         }))
     }
 
-    /// Looks up an extended attribute on `handle`. Inline values are returned from the local tree;
-    /// out-of-line values stored in an attribute currently return `FxfsError::NotSupported`.
-    fn get_extended_attribute(
+    /// Acquires a read lock on `object_id` in this store, blocking the calling thread until the
+    /// lock is acquired.
+    ///
+    /// Panics if called from within `futures::executor::block_on`, and will deadlock if the lock
+    /// is held by another task on the same single-threaded executor.
+    #[track_caller]
+    pub(crate) fn read_lock(&self, object_id: u64) -> ReadGuard<'_> {
+        self.filesystem
+            .lock_manager()
+            .blocking_read_lock(lock_keys![LockKey::object(self.store_object_id, object_id)])
+    }
+
+    /// Looks up an extended attribute on `handle`, assuming the caller already holds a read lock on
+    /// `handle.object_id()`. Inline values are returned from the local tree; out-of-line values
+    /// stored in an attribute currently return `FxfsError::NotSupported`.
+    pub(crate) fn get_extended_attribute_locked(
         handle: &StoreObjectHandle<Self>,
         name: Vec<u8>,
     ) -> Result<Vec<u8>, Error> {
-        // TODO(https://fxbug.dev/570053552): Take a read lock on the object via `LockManager` to
-        // prevent concurrent modification to the attribute.
         match block_on(handle.lookup_extended_attribute(name))?.ok_or(FxfsError::NotFound)? {
             ExtendedAttributeValue::Inline(value) => Ok(value),
             ExtendedAttributeValue::AttributeId(_) => {
@@ -766,7 +778,8 @@ impl SyncIoDirectory for LocalFxIoDirectory {
 
 #[cfg(test)]
 mod tests {
-    use super::{LocalFxIo, LocalFxIoDirectory};
+    use super::{LocalFxIo, LocalFxIoDirectory, Volume};
+    use crate::directory::READDIR_BATCH_BYTES;
     use crate::testing::{
         CASEFOLD_DIR_NAME, CASEFOLD_NAMES, CORRUPT_DIR_NAME, CORRUPT_DIR_NAMES, EMPTY_DIR_NAME,
         EMPTY_FILE_PATH, FILE_CONTENTS, FILE_GID, FILE_MODE, FILE_PATH, FILE_RDEV,
@@ -781,6 +794,7 @@ mod tests {
         multi_layer_readdir_volume,
     };
     use fidl_fuchsia_io as fio;
+    use fuchsia_async::LocalExecutor;
     use futures::executor::block_on;
     use fxfs::errors::FxfsError;
     use fxfs::filesystem::{Filesystem, SyncOptions};
@@ -796,7 +810,10 @@ mod tests {
     use fxfs_crypto::Crypt;
     use fxfs_insecure_crypto::new_insecure_crypt;
     use std::ops::ControlFlow;
-    use std::sync::Arc;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::sync::{Arc, Barrier};
+    use std::thread::scope;
+    use std::time::Duration;
     use sync_io_client::{
         AllocateMode, Factory, SyncIo, SyncIoDirectory, XattrSetMode, zxio_fsverity_descriptor_t,
     };
@@ -3007,5 +3024,384 @@ mod tests {
         let dir = root.open_directory().expect("open_directory failed");
         assert_eq!(dir.sync(), Ok(()));
         assert!(dir.clone_proxy().expect("clone_proxy failed").is_none());
+    }
+
+    /// Verifies that `op` blocks while a write lock is held on `object_id`, and completes once the
+    /// write lock is dropped.
+    fn assert_blocked_by_write_lock<T: Send>(
+        volume: &Volume,
+        object_id: u64,
+        op: impl FnOnce() -> T + Send,
+    ) -> T {
+        let store_id = volume.store.store_object_id();
+        let lock_manager = volume.store.filesystem.lock_manager();
+        let write_guard =
+            lock_manager.blocking_write_lock(lock_keys![LockKey::object(store_id, object_id)]);
+        let (started_tx, started_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        scope(|scope| {
+            let handle = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = op();
+                done_tx.send(()).unwrap();
+                result
+            });
+            started_rx.recv().unwrap();
+            assert_eq!(
+                done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(RecvTimeoutError::Timeout),
+                "operation completed while write lock was held",
+            );
+            drop(write_guard);
+            handle.join().unwrap()
+        })
+    }
+
+    #[fuchsia::test]
+    fn read_locks_block_on_write_lock() {
+        let test_volume = TestVolume::new();
+        let volume = test_volume.volume();
+        let root = volume.root();
+        let file = open(&root, FILE_PATH).expect("open file failed");
+        let subdir = open(&root, SUBDIR_PATH).expect("open subdir failed");
+        let symlink = open(&root, SYMLINK_PATH).expect("open symlink failed");
+
+        // Directory lookup in root directory.
+        let opened =
+            assert_blocked_by_write_lock(volume, test_volume.root_directory_object_id(), || {
+                open(&root, FILE_PATH)
+            })
+            .expect("open file failed")
+            .expect_file();
+        assert_eq!(
+            opened.attributes().unwrap().immutable_attributes.id,
+            Some(test_volume.file_object_id()),
+        );
+
+        // Multi-component lookup locked on the intermediate parent directory
+        // (`RemoteDirectory::lookup_directory`).
+        let opened =
+            assert_blocked_by_write_lock(volume, test_volume.root_directory_object_id(), || {
+                open(&root, NESTED_FILE_PATH)
+            })
+            .expect("open nested file failed")
+            .expect_file();
+        assert_eq!(
+            opened.attributes().unwrap().immutable_attributes.id,
+            Some(test_volume.nested_file_object_id()),
+        );
+
+        // Multi-component lookup locked on the child directory (`RemoteDirectory::open_child`).
+        let opened = assert_blocked_by_write_lock(volume, test_volume.subdir_object_id(), || {
+            open(&root, NESTED_FILE_PATH)
+        })
+        .expect("open nested file failed")
+        .expect_file();
+        assert_eq!(
+            opened.attributes().unwrap().immutable_attributes.id,
+            Some(test_volume.nested_file_object_id()),
+        );
+
+        // Directory readdir.
+        let dir_iter = subdir.io().open_directory().expect("open_directory failed");
+        let entries = assert_blocked_by_write_lock(volume, test_volume.subdir_object_id(), || {
+            read_all_entries(&dir_iter)
+        });
+        assert_eq!(sorted_child_names(&entries), vec![b"nested".to_vec()]);
+
+        // Once the cursor is at the end, `readdir` returns `Ok(None)` without taking the read lock.
+        {
+            let _write_guard =
+                volume.store.filesystem.lock_manager().blocking_write_lock(lock_keys![
+                    LockKey::object(volume.store.store_object_id(), test_volume.subdir_object_id()),
+                ]);
+            assert_eq!(dir_iter.readdir(|_, _, _| ControlFlow::Break(())), Ok(None));
+        }
+
+        // Symlink target lookup without attributes (`RemoteSymlink::target`).
+        let opened = assert_blocked_by_write_lock(volume, test_volume.symlink_object_id(), || {
+            root.open(
+                SYMLINK_PATH,
+                fio::PERM_READABLE,
+                None,
+                fio::NodeAttributesQuery::empty(),
+                TestFactory,
+            )
+        })
+        .expect("open symlink without query failed")
+        .expect_symlink();
+        assert_eq!(opened.target(), Some(SYMLINK_TARGET));
+        assert_eq!(opened.attributes(), None);
+
+        // Symlink target and attributes lookup (`RemoteSymlink::read_target_and_attributes`).
+        let opened = assert_blocked_by_write_lock(volume, test_volume.symlink_object_id(), || {
+            open(&root, SYMLINK_PATH)
+        })
+        .expect("open symlink failed")
+        .expect_symlink();
+        assert_eq!(opened.target(), Some(SYMLINK_TARGET));
+        assert_eq!(
+            opened.attributes().unwrap().immutable_attributes.id,
+            Some(test_volume.symlink_object_id()),
+        );
+
+        // Symlink attributes lookup (`RemoteSymlink::get_attributes`).
+        let (_, immutable) =
+            assert_blocked_by_write_lock(volume, test_volume.symlink_object_id(), || {
+                symlink.io().attr_get(BASIC_ATTRIBUTES)
+            })
+            .expect("symlink attr_get failed");
+        assert_eq!(immutable.id, Some(test_volume.symlink_object_id()));
+
+        // Extended attribute lookup on file, directory, and symlink.
+        let value = assert_blocked_by_write_lock(volume, test_volume.file_object_id(), || {
+            file.io().xattr_get(FILE_XATTR_NAME)
+        })
+        .expect("file xattr_get failed");
+        assert_eq!(value, FILE_XATTR_VALUE);
+
+        let value = assert_blocked_by_write_lock(volume, test_volume.subdir_object_id(), || {
+            subdir.io().xattr_get(SUBDIR_XATTR_NAME)
+        })
+        .expect("dir xattr_get failed");
+        assert_eq!(value, SUBDIR_XATTR_VALUE);
+
+        let value = assert_blocked_by_write_lock(volume, test_volume.symlink_object_id(), || {
+            symlink.io().xattr_get(SYMLINK_XATTR_NAME)
+        })
+        .expect("symlink xattr_get failed");
+        assert_eq!(value, SYMLINK_XATTR_VALUE);
+
+        // Extended attribute listing on file, directory, and symlink.
+        let mut names = assert_blocked_by_write_lock(volume, test_volume.file_object_id(), || {
+            file.io().xattr_list()
+        })
+        .expect("file xattr_list failed");
+        names.sort();
+        assert_eq!(names, xattr_names(file.io()));
+
+        let mut names =
+            assert_blocked_by_write_lock(volume, test_volume.subdir_object_id(), || {
+                subdir.io().xattr_list()
+            })
+            .expect("dir xattr_list failed");
+        names.sort();
+        assert_eq!(names, xattr_names(subdir.io()));
+
+        let mut names =
+            assert_blocked_by_write_lock(volume, test_volume.symlink_object_id(), || {
+                symlink.io().xattr_list()
+            })
+            .expect("symlink xattr_list failed");
+        names.sort();
+        assert_eq!(names, xattr_names(symlink.io()));
+    }
+
+    #[fuchsia::test]
+    fn readdir_does_not_hold_read_lock_across_sink() {
+        const MULTI_BATCH_DIR: &str = "multi_batch";
+        const ENTRY_COUNT: usize = 100;
+        let expected_names: Vec<String> =
+            (0..ENTRY_COUNT).map(|i| format!("entry_{i:03}_{}", "x".repeat(190))).collect();
+        // Ensure the directory spans multiple `READDIR_BATCH_BYTES` batches even considering name
+        // bytes alone.
+        assert!(expected_names.iter().map(String::len).sum::<usize>() > 2 * READDIR_BATCH_BYTES);
+
+        let names_for_populate = expected_names.clone();
+        let (mounted, dir_id) = MountedVolume::start(None, |store| async move {
+            let root_id = store.root_directory_object_id();
+            let root_dir = Directory::open(&store, root_id).await.expect("open root failed");
+            let mut transaction = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), root_id)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let dir = root_dir
+                .create_child_dir(&mut transaction, MULTI_BATCH_DIR)
+                .await
+                .expect("create multi_batch dir failed");
+            transaction.commit().await.expect("commit failed");
+
+            for chunk in names_for_populate.chunks(25) {
+                let mut transaction = store
+                    .filesystem()
+                    .new_transaction(
+                        lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                for name in chunk {
+                    dir.create_child_file(&mut transaction, name)
+                        .await
+                        .expect("create file failed");
+                }
+                transaction.commit().await.expect("commit failed");
+            }
+            store.flush().await.expect("flush failed");
+            dir.object_id()
+        });
+
+        let volume = mounted.volume();
+        let store_id = volume.store.store_object_id();
+        let lock_manager = volume.store.filesystem.lock_manager();
+        let root = volume.root();
+        let dir = open_dir(&root, MULTI_BATCH_DIR);
+
+        // Acquiring a write lock on the directory inside `sink` succeeds for `.`, `..`, and every
+        // child across multiple batches without deadlocking.
+        let mut all = Vec::new();
+        let result = dir.readdir(|ino, entry_type, name| {
+            let _write_guard =
+                lock_manager.blocking_write_lock(lock_keys![LockKey::object(store_id, dir_id)]);
+            all.push((ino, entry_type, name.to_vec()));
+            ControlFlow::<()>::Continue(())
+        });
+        assert_eq!(result, Ok(None));
+        assert_eq!(sorted_child_names(&all), sorted_names(&expected_names));
+
+        // Stopping mid-batch with `ControlFlow::Break` across batch boundaries and resuming yields
+        // the exact same listing without duplicates or skipped entries.
+        let dir = open_dir(&root, MULTI_BATCH_DIR);
+        let mut stepped = Vec::new();
+        for limit in [1, 1, 7, 19, 31, 17, usize::MAX] {
+            stepped.extend(read_entries(&dir, limit));
+            assert_eq!(peek_entry(&dir), all.get(stepped.len()).cloned());
+        }
+        assert_eq!(stepped, all);
+    }
+
+    #[fuchsia::test]
+    fn concurrent_reads_do_not_deadlock() {
+        let test_volume = TestVolume::new();
+        let volume = test_volume.volume();
+        let store_id = volume.store.store_object_id();
+        let lock_manager = volume.store.filesystem.lock_manager();
+        let root = volume.root();
+        let file = open(&root, FILE_PATH).expect("open file failed");
+        let subdir = open(&root, SUBDIR_PATH).expect("open subdir failed");
+        let symlink = open(&root, SYMLINK_PATH).expect("open symlink failed");
+
+        // All read operations share read locks without blocking while read locks are held on the
+        // same objects.
+        let _read_guard = lock_manager.blocking_read_lock(lock_keys![
+            LockKey::object(store_id, test_volume.root_directory_object_id()),
+            LockKey::object(store_id, test_volume.subdir_object_id()),
+            LockKey::object(store_id, test_volume.file_object_id()),
+            LockKey::object(store_id, test_volume.symlink_object_id()),
+        ]);
+
+        let barrier = Barrier::new(4);
+        scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..10 {
+                    open(&root, NESTED_FILE_PATH).expect("open failed").expect_file();
+                    let opened =
+                        open(&root, SYMLINK_PATH).expect("open symlink failed").expect_symlink();
+                    assert_eq!(opened.target(), Some(SYMLINK_TARGET));
+                    let opened_no_query = root
+                        .open(
+                            SYMLINK_PATH,
+                            fio::PERM_READABLE,
+                            None,
+                            fio::NodeAttributesQuery::empty(),
+                            TestFactory,
+                        )
+                        .expect("open symlink without query failed")
+                        .expect_symlink();
+                    assert_eq!(opened_no_query.target(), Some(SYMLINK_TARGET));
+                    let (_, immutable) =
+                        symlink.io().attr_get(BASIC_ATTRIBUTES).expect("symlink attr_get failed");
+                    assert_eq!(immutable.id, Some(test_volume.symlink_object_id()));
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..10 {
+                    let dir = subdir.io().open_directory().expect("open_directory failed");
+                    dir.readdir(|_, _, _| ControlFlow::<()>::Continue(())).expect("readdir failed");
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..10 {
+                    assert_eq!(file.io().xattr_get(FILE_XATTR_NAME), Ok(FILE_XATTR_VALUE.to_vec()));
+                    assert_eq!(
+                        subdir.io().xattr_get(SUBDIR_XATTR_NAME),
+                        Ok(SUBDIR_XATTR_VALUE.to_vec())
+                    );
+                    assert_eq!(
+                        symlink.io().xattr_get(SYMLINK_XATTR_NAME),
+                        Ok(SYMLINK_XATTR_VALUE.to_vec())
+                    );
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..10 {
+                    assert!(!file.io().xattr_list().expect("file xattr_list failed").is_empty());
+                    assert!(!subdir.io().xattr_list().expect("dir xattr_list failed").is_empty());
+                    assert!(
+                        !symlink.io().xattr_list().expect("symlink xattr_list failed").is_empty()
+                    );
+                }
+            });
+        });
+    }
+
+    #[fuchsia::test]
+    fn read_locks_work_inside_existing_local_executor() {
+        let test_volume = TestVolume::new();
+        let volume = test_volume.volume();
+        let root = volume.root();
+
+        // Uncontended `LockManager` read locks inside an active `LocalExecutor` (such as Starnix
+        // `mount_filesystems` / `spawn_kernel_and_run`).
+        LocalExecutor::default().run_singlethreaded(async {
+            let file = open(&root, FILE_PATH).expect("open file failed");
+            assert_eq!(file.io().xattr_get(FILE_XATTR_NAME), Ok(FILE_XATTR_VALUE.to_vec()));
+            assert!(!file.io().xattr_list().expect("file xattr_list failed").is_empty());
+            let subdir = open(&root, SUBDIR_PATH).expect("open subdir failed");
+            let dir_iter = subdir.io().open_directory().expect("open_directory failed");
+            assert_eq!(sorted_child_names(&read_all_entries(&dir_iter)), vec![b"nested".to_vec()]);
+            let symlink = open(&root, SYMLINK_PATH).expect("open symlink failed");
+            assert_eq!(symlink.target(), Some(SYMLINK_TARGET));
+            let symlink_no_query = root
+                .open(
+                    SYMLINK_PATH,
+                    fio::PERM_READABLE,
+                    None,
+                    fio::NodeAttributesQuery::empty(),
+                    TestFactory,
+                )
+                .expect("open symlink without query failed")
+                .expect_symlink();
+            assert_eq!(symlink_no_query.target(), Some(SYMLINK_TARGET));
+            let (_, immutable) =
+                symlink.io().attr_get(BASIC_ATTRIBUTES).expect("symlink attr_get failed");
+            assert_eq!(immutable.id, Some(test_volume.symlink_object_id()));
+            assert_eq!(
+                symlink.io().xattr_get(SYMLINK_XATTR_NAME),
+                Ok(SYMLINK_XATTR_VALUE.to_vec())
+            );
+            assert!(!symlink.io().xattr_list().expect("symlink xattr_list failed").is_empty());
+        });
+
+        // Contended `LockManager` read lock inside an active `LocalExecutor`: blocks until the
+        // write lock drops, then completes without panicking.
+        let opened =
+            assert_blocked_by_write_lock(volume, test_volume.root_directory_object_id(), || {
+                LocalExecutor::default().run_singlethreaded(async { open(&root, FILE_PATH) })
+            })
+            .expect("open file failed")
+            .expect_file();
+        assert_eq!(
+            opened.attributes().unwrap().immutable_attributes.id,
+            Some(test_volume.file_object_id()),
+        );
     }
 }

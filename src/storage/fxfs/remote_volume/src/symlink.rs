@@ -18,6 +18,8 @@ use vfs::attributes;
 // TODO(https://fxbug.dev/570053552): Add `UPDATE_ATTRIBUTES` once remote volumes support writes.
 const SYMLINK_ABILITIES: fio::Operations = fio::Operations::GET_ATTRIBUTES;
 
+// TODO(https://fxbug.dev/570053552): Once unlink is supported, open handles must prevent purging
+// the symlink object until the last handle drops (ref-counting).
 #[derive(Debug)]
 pub struct RemoteSymlink {
     handle: StoreObjectHandle<RemoteObjectStore>,
@@ -37,13 +39,12 @@ impl RemoteSymlink {
 
     /// Returns the target, like the local-only `StoreObjectHandle::read_symlink`.
     pub fn target(&self) -> Result<Vec<u8>, Error> {
-        // TODO(https://fxbug.dev/570053552): Take a read lock on the symlink via `LockManager` to
-        // prevent concurrent modification or removal.
+        let _guard = self.handle.store().read_lock(self.handle.object_id());
         match block_on(resolve_symlink(self.handle.store(), self.handle.object_id()))? {
             SymlinkTarget::Inline(target) => Ok(target),
             SymlinkTarget::Encrypted(_) | SymlinkTarget::NonInline => {
-                // TODO(https://fxbug.dev/570053552): FIDL fallback. Long targets are stored out of
-                // line in the data attribute, and fscrypt targets need the crypt service to
+                // TODO(https://fxbug.dev/570053552): FIDL fallback. Long targets are stored out
+                // of line in the data attribute, and fscrypt targets need the crypt service to
                 // decrypt.
                 Err(FxfsError::NotSupported.into())
             }
@@ -59,8 +60,7 @@ impl RemoteSymlink {
         if query.is_empty() {
             return Ok((self.target()?, None));
         }
-        // TODO(https://fxbug.dev/570053552): Take a read lock on the symlink via `LockManager` to
-        // prevent concurrent modification or removal.
+        let _guard = self.handle.store().read_lock(self.handle.object_id());
         let (kind, object_attrs) = self.read_object_record()?;
         let (refs, target) = match kind {
             ObjectKind::Symlink { refs, link } => (refs, link.into_vec()),
@@ -81,6 +81,7 @@ impl RemoteSymlink {
         &self,
         query: fio::NodeAttributesQuery,
     ) -> Result<fio::NodeAttributes2, Error> {
+        let _guard = self.handle.store().read_lock(self.handle.object_id());
         let (kind, object_attrs) = self.read_object_record()?;
         let (ObjectKind::Symlink { refs, .. }
         | ObjectKind::EncryptedSymlink { refs, .. }
@@ -185,10 +186,12 @@ impl RemoteSymlink {
     }
 
     pub fn get_extended_attribute(&self, name: Vec<u8>) -> Result<Vec<u8>, Error> {
-        RemoteObjectStore::get_extended_attribute(&self.handle, name)
+        let _guard = self.handle.store().read_lock(self.handle.object_id());
+        RemoteObjectStore::get_extended_attribute_locked(&self.handle, name)
     }
 
     pub fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Error> {
+        let _guard = self.handle.store().read_lock(self.handle.object_id());
         block_on(self.handle.list_extended_attributes())
     }
 }

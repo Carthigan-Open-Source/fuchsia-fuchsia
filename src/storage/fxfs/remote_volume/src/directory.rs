@@ -21,6 +21,20 @@ const DIRECTORY_ABILITIES: fio::Operations = fio::Operations::GET_ATTRIBUTES
     .union(fio::Operations::ENUMERATE)
     .union(fio::Operations::TRAVERSE);
 
+/// Maximum byte budget of directory entries buffered under the directory read lock per `readdir`
+/// batch, matching `FxDirectory::read_dirents` (`fio::MAX_BUF`).
+pub(crate) const READDIR_BATCH_BYTES: usize = fio::MAX_BUF as usize;
+
+struct BufferedEntry {
+    object_id: u64,
+    descriptor: ObjectDescriptor,
+    name: String,
+    /// Present when `DirectoryIterator::traversal_position` uses bincode-serialized
+    /// `ObjectKey` bytes (in encrypted directories); otherwise `name` is the
+    /// `ChildPosition::Name`.
+    position_bytes: Option<Box<[u8]>>,
+}
+
 #[derive(Debug)]
 pub struct RemoteDirectory {
     directory: Directory<RemoteObjectStore>,
@@ -58,28 +72,6 @@ enum NextEntry {
     End,
 }
 
-impl NextEntry {
-    /// Sets this to the position after the child `iter` is on, reusing any `Name` buffer.
-    fn set_after(&mut self, iter: &DirectoryIterator<'_, '_>) {
-        if let Some(next) = iter
-            .traversal_position(
-                |name| match self {
-                    Self::After(ChildPosition::Name(buf)) => {
-                        buf.clear();
-                        buf.push_str(name);
-                        None
-                    }
-                    _ => Some(Self::After(ChildPosition::Name(name.to_string()))),
-                },
-                |bytes| Some(Self::After(ChildPosition::Bytes(bytes))),
-            )
-            .expect("iterator is on a child")
-        {
-            *self = next;
-        }
-    }
-}
-
 /// Where a child is in the listing order.
 #[derive(Debug)]
 enum ChildPosition {
@@ -107,12 +99,12 @@ impl RemoteDirectory {
     }
 
     fn lookup_directory(&self, name: &str) -> Result<Arc<Self>, Error> {
-        // TODO(https://fxbug.dev/570053552): Take a read lock on the directory once remote
-        // volumes support writes.
+        let store = self.directory.owner();
+        let _guard = store.read_lock(self.directory.object_id());
         let (object_id, descriptor, _locked) =
             block_on(self.directory.lookup(name))?.ok_or(FxfsError::NotFound)?;
         match descriptor {
-            ObjectDescriptor::Directory => Self::open(self.directory.owner(), object_id),
+            ObjectDescriptor::Directory => Self::open(store, object_id),
             ObjectDescriptor::Volume => Err(FxfsError::Inconsistent.into()),
             ObjectDescriptor::File | ObjectDescriptor::Symlink => Err(zx::Status::NOT_DIR.into()),
         }
@@ -124,15 +116,18 @@ impl RemoteDirectory {
         must_be_directory: bool,
         flags: fio::Flags,
     ) -> Result<NodeKind, Error> {
-        // TODO(https://fxbug.dev/570053552): Take a read lock on the directory once remote
-        // volumes support writes.
+        let store = self.directory.owner();
+        let _guard = store.read_lock(self.directory.object_id());
         let (object_id, descriptor, _locked) =
             block_on(self.directory.lookup(name))?.ok_or(FxfsError::NotFound)?;
         crate::validate_open_protocol(&descriptor, must_be_directory, flags)?;
-        let store = self.directory.owner();
         match descriptor {
             ObjectDescriptor::Directory => Ok(NodeKind::Directory(Self::open(store, object_id)?)),
             ObjectDescriptor::File => {
+                // Drop the client-side parent directory read lock before the blocking
+                // `RemoteVolume.OpenFile` IPC. Fxfs never reuses object IDs and checks the
+                // graveyard under its own server-side read lock.
+                drop(_guard);
                 Ok(NodeKind::File(RemoteFile::open(store.clone(), object_id)?))
             }
             ObjectDescriptor::Symlink => {
@@ -170,34 +165,64 @@ impl RemoteDirectory {
         cursor: &mut ReaddirCursor,
         mut sink: impl FnMut(u64, fio::DirentType, &[u8]) -> ControlFlow<B>,
     ) -> Result<Option<B>, Error> {
-        // TODO(https://fxbug.dev/570053552): Take a read lock on the directory once remote
-        // volumes support writes.
-        if self.directory.is_deleted() || matches!(cursor.next, NextEntry::End) {
-            return Ok(None);
-        }
-        block_on(async {
-            let layer_set = self.directory.store().tree().layer_set();
-            let mut merger = layer_set.merger();
-            // Create the iterator before returning any entries, so that a directory that can't be
-            // listed (an encrypted one, for now) fails before returning `.` and `..`.
-            let mut iter = match &cursor.next {
-                NextEntry::Dot | NextEntry::DotDot | NextEntry::FirstChild => {
-                    self.directory.iter(&mut merger).await?
-                }
-                NextEntry::After(ChildPosition::Name(name)) => {
-                    self.directory.iter_from(&mut merger, name).await?
-                }
-                NextEntry::After(ChildPosition::Bytes(bytes)) => {
-                    self.directory.iter_from_bytes(&mut merger, bytes).await?
-                }
-                NextEntry::End => return Ok(None),
-            };
-            if let NextEntry::After(last) = &cursor.next {
-                // The iterator starts on the last consumed child, unless it has since been removed.
-                if last.matches(&iter) {
-                    iter.advance().await?;
-                }
+        let mut batch = Vec::new();
+        loop {
+            if matches!(cursor.next, NextEntry::End) {
+                return Ok(None);
             }
+            let reached_end = {
+                let _guard = self.directory.owner().read_lock(self.directory.object_id());
+                if self.directory.is_deleted() {
+                    cursor.next = NextEntry::End;
+                    return Ok(None);
+                }
+                let layer_set = self.directory.store().tree().layer_set();
+                let mut merger = layer_set.merger();
+                block_on(async {
+                    // Open the iterator before emitting `.` and `..` so errors fail before
+                    // returning any entries.
+                    let mut iter = match &cursor.next {
+                        NextEntry::Dot | NextEntry::DotDot | NextEntry::FirstChild => {
+                            self.directory.iter(&mut merger).await?
+                        }
+                        NextEntry::After(ChildPosition::Name(name)) => {
+                            self.directory.iter_from(&mut merger, name).await?
+                        }
+                        NextEntry::After(ChildPosition::Bytes(bytes)) => {
+                            self.directory.iter_from_bytes(&mut merger, bytes).await?
+                        }
+                        NextEntry::End => unreachable!(),
+                    };
+                    if let NextEntry::After(last) = &cursor.next {
+                        // The iterator starts on the last consumed child, unless it has since been
+                        // removed.
+                        if last.matches(&iter) {
+                            iter.advance().await?;
+                        }
+                    }
+                    let mut batch_bytes = 0;
+                    while let Some((name, object_id, descriptor)) = iter.get() {
+                        let position_bytes = iter
+                            .traversal_position(|_| None, Some)
+                            .expect("iterator is on a child");
+                        batch_bytes += size_of::<BufferedEntry>()
+                            + name.len()
+                            + position_bytes.as_deref().map_or(0, |b| b.len());
+                        batch.push(BufferedEntry {
+                            object_id,
+                            descriptor: *descriptor,
+                            name: name.to_owned(),
+                            position_bytes,
+                        });
+                        iter.advance().await?;
+                        if batch_bytes >= READDIR_BATCH_BYTES {
+                            break;
+                        }
+                    }
+                    Ok::<_, Error>(iter.get().is_none())
+                })?
+            };
+
             if let NextEntry::Dot = cursor.next {
                 if let ControlFlow::Break(b) =
                     sink(fio::INO_UNKNOWN, fio::DirentType::Directory, b".")
@@ -217,23 +242,29 @@ impl RemoteDirectory {
             // Move the cursor past each child as soon as the sink consumes it. The caller keeps
             // consumed entries even if this call fails later, so the next call has to carry on
             // after them.
-            while let Some((name, object_id, descriptor)) = iter.get() {
-                let entry_type = match descriptor {
+            for entry in batch.drain(..) {
+                let entry_type = match entry.descriptor {
                     ObjectDescriptor::File => fio::DirentType::File,
                     ObjectDescriptor::Directory => fio::DirentType::Directory,
                     ObjectDescriptor::Symlink => fio::DirentType::Symlink,
                     ObjectDescriptor::Volume => bail!(FxfsError::Inconsistent),
                 };
-                if let ControlFlow::Break(b) = sink(object_id, entry_type, name.as_bytes()) {
+                if let ControlFlow::Break(b) =
+                    sink(entry.object_id, entry_type, entry.name.as_bytes())
+                {
                     return Ok(Some(b));
                 }
                 cursor.index += 1;
-                cursor.next.set_after(&iter);
-                iter.advance().await?;
+                cursor.next = NextEntry::After(match entry.position_bytes {
+                    Some(bytes) => ChildPosition::Bytes(bytes),
+                    None => ChildPosition::Name(entry.name),
+                });
             }
-            cursor.next = NextEntry::End;
-            Ok(None)
-        })
+            if reached_end {
+                cursor.next = NextEntry::End;
+                return Ok(None);
+            }
+        }
     }
 
     pub fn get_attributes(
@@ -269,11 +300,13 @@ impl RemoteDirectory {
     }
 
     pub fn get_extended_attribute(&self, name: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let _guard = self.directory.owner().read_lock(self.directory.object_id());
         ensure!(!self.directory.is_deleted(), FxfsError::Deleted);
-        RemoteObjectStore::get_extended_attribute(self.directory.handle(), name)
+        RemoteObjectStore::get_extended_attribute_locked(self.directory.handle(), name)
     }
 
     pub fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Error> {
+        let _guard = self.directory.owner().read_lock(self.directory.object_id());
         block_on(self.directory.list_extended_attributes())
     }
 }
