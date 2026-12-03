@@ -270,7 +270,7 @@ pub static STANDARD_SERVICE_CONFIGS: phf::Map<&'static str, ServiceBindConfig> =
     "fuchsia.hardware.serial.Service" => ServiceBindConfig {
         rules: &[
             PropertyRule {
-                bind_key: "fuchsia.BIND_SERIAL_CLASS",
+                bind_key: "fuchsia.serial.CLASS",
                 sources: &[ValueSource::ConstraintKey("class")],
                 value_type: RuleValueType::Integer,
                 destination: Destination::BindRules,

@@ -12,7 +12,6 @@
 #include <lib/driver/logging/cpp/structured_logger.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 
-#include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/serial/cpp/bind.h>
 
 namespace serial {
@@ -107,10 +106,9 @@ zx::result<> AmlUartV2::Start(fdf::DriverContext context) {
     offers.push_back(std::move(mac_address_offer.value()));
   }
 
-  const uint32_t serial_class = static_cast<uint32_t>(aml_uart_->serial_port_info().serial_class);
   std::vector<fuchsia_driver_framework::NodeProperty2> properties = {{
-      fdf::MakeProperty2(bind_fuchsia::SERIAL_CLASS, serial_class),
-      fdf::MakeProperty2(bind_fuchsia_serial::CLASS, serial_class),
+      fdf::MakeProperty2(bind_fuchsia_serial::CLASS,
+                         static_cast<uint32_t>(aml_uart_->serial_port_info().serial_class)),
   }};
 
   auto result = AddChild(std::string(kChildName), properties, offers);

@@ -333,7 +333,6 @@ zx_status_t SerialDevice::Bind(serial_config::Config config) {
   }
 
   std::vector<fuchsia_driver_framework::NodeProperty2> legacy_props{
-      fdf::MakeProperty2(bind_fuchsia::SERIAL_CLASS, serial_class_),
       fdf::MakeProperty2(bind_fuchsia_serial::CLASS, serial_class_),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.serial.Service"),
   };
@@ -371,7 +370,6 @@ zx_status_t SerialDevice::Bind(serial_config::Config config) {
 
   std::vector<fuchsia_driver_framework::NodeProperty2> impl_props{
       fdf::MakeProperty2(bind_fuchsia::NAME, "serial-impl"),
-      fdf::MakeProperty2(bind_fuchsia::SERIAL_CLASS, serial_class_),
       fdf::MakeProperty2(bind_fuchsia_serial::CLASS, serial_class_),
   };
 

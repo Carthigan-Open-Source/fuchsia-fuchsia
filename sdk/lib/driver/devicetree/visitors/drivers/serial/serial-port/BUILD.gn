@@ -28,6 +28,7 @@ devicetree_visitor("serial-port-visitor") {
     "//sdk/lib/driver/devicetree/visitors:registration",
     "//sdk/lib/driver/logging/cpp",
     "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.serial",
   ]
   public_deps = [
     "//sdk/lib/driver/devicetree/manager:node",
@@ -35,6 +36,7 @@ devicetree_visitor("serial-port-visitor") {
   ]
   non_sdk_deps = [
     "//src/devices/bind/fuchsia:fuchsia_cpp",
+    "//src/devices/bind/fuchsia.serial:fuchsia.serial_cpp",
     "//src/lib/ddk",
   ]
 }
@@ -48,6 +50,7 @@ test("serial-port-visitor-test-bin") {
     "//sdk/lib/driver/devicetree/visitors:registry",
     "//sdk/lib/driver/devicetree/visitors/default/bind-property",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
+    "//src/devices/bind/fuchsia.serial:fuchsia.serial_cpp",
     "//src/lib/fxl/test:gtest_main",
   ]
 }
