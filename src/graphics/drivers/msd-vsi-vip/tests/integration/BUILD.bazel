@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "magma-conformance-vendor-helper-vsi",
+    testonly = True,
+    srcs = ["vendor_helper_vsi.cc"],
+    visibility = ["//src/graphics/drivers/msd-vsi-vip/tests:__pkg__"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/graphics/magma/tests/integration:vendor_helper_interface",
+    ],
+)
