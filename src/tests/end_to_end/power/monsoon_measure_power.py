@@ -549,9 +549,11 @@ def main():
         sampler.sample()
 
     except OSError as err:
-        print("OS Error : " % (err,))
+        print("OS Error : %s" % (err,))
         if err.filename is not None:
             print("Filename : %s" % (err.filename,))
+        # Exit non-zero so callers (e.g. powerserver.py) see the failure.
+        raise
 
     finally:
         HVMON.closeDevice()
