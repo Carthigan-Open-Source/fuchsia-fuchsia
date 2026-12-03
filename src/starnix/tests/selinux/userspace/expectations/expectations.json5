@@ -26,6 +26,11 @@
                 // policy is loaded.
                 "MountTests/MountOptionValidationTest.RejectedBeforePolicyLoad/*",
 
+                // TODO: https://fxbug.dev/591938350 - Enforce `file { open }` before truncating
+                // in `open(O_TRUNC)` and path-based `truncate()`.
+                "OpenPermsTest.OpenTruncDenied",
+                "OpenPermsTest.TruncateDenied",
+
                 // TODO: https://fxbug.dev/501038871 - Make (SE)Starnix match the (SE)Linux behavior
                 // regarding perf_event_open with invalid tracepoint ID.
                 "PerfEventTest.InvalidTracepointIdAndNoPermission",

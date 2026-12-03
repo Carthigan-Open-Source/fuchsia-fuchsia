@@ -1673,6 +1673,60 @@ TEST_P(FsMountTest, OpenWithTruncAndCreatWithNoPermsReturnsEACCES) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+TEST_P(FsMountTest, FailedOpenReadOnlyTruncOnWriteOnlyFileDoesNotTruncate) {
+  constexpr std::string_view kPayload = "0123456789abcdef";
+  std::string path = mount_path_ + "/write_only";
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_CREAT | O_RDWR, 0600));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    ASSERT_THAT(write(fd.get(), kPayload.data(), kPayload.size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+  }
+  ASSERT_THAT(chown(path.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+  ASSERT_THAT(chmod(path.c_str(), S_IWUSR), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([path] {
+    ASSERT_TRUE(change_ids(kUser1Uid, kUser1Gid));
+    test_helper::DropAllCapabilities();
+
+    EXPECT_THAT(open(path.c_str(), O_RDONLY | O_TRUNC), SyscallFailsWithErrno(EACCES));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  struct stat st{};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, static_cast<off_t>(kPayload.size()));
+}
+
+TEST_P(FsMountTest, FailedOpenNoAtimeTruncByNonOwnerDoesNotTruncateOrClearSuid) {
+  constexpr std::string_view kPayload = "0123456789abcdef";
+  std::string path = mount_path_ + "/foreign_suid";
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_CREAT | O_RDWR, 0600));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    ASSERT_THAT(write(fd.get(), kPayload.data(), kPayload.size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+  }
+  ASSERT_THAT(chown(path.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+  ASSERT_THAT(chmod(path.c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([path] {
+    ASSERT_TRUE(change_ids(kUser2Uid, kUser2Gid));
+    test_helper::DropAllCapabilities();
+
+    EXPECT_THAT(open(path.c_str(), O_WRONLY | O_NOATIME | O_TRUNC), SyscallFailsWithErrno(EPERM));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  struct stat st{};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, static_cast<off_t>(kPayload.size()));
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID),
+            static_cast<mode_t>(S_ISUID | S_ISGID));
+}
+
 TEST_P(FsMountTest, CreateAndRenameDirectory) {
   std::string old_name = mount_path_ + "/old";
   std::string new_name = mount_path_ + "/new";
