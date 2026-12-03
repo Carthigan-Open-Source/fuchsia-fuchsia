@@ -42,9 +42,9 @@ cases are handled. There are a couple techniques that make this possible:
    for dual-stack-capable and non-dual-stack-capable sockets.
 
 3. Use uninstantiable types for associated types that will never be constructed.
-   The `dual_stack_context` trait method from above returns a notional
-   `Either<Self::DualStackContext, Self::NotDualStackContext>` which can contain
-   an instance of one or the other associated types. For a given
+   The `dual_stack_context` trait method from above returns a
+   `MaybeDualStack<&Self::DualStackContext, &Self::NonDualStackContext>` which
+   can contain a reference to one or the other associated types. For a given
    `[IP version, socket type]`, the choice is fixed and knowable at compile time
    - only one of these types is ever instantiated, so the other can be
    uninstantiable! That allows the compiler to optimize out branches in
@@ -53,114 +53,93 @@ cases are handled. There are a couple techniques that make this possible:
    types (assuming the trait methods take `self`, `&self` or `&mut self`).
 
 Putting these together, we get something like the following:
-```
-trait StateContext<I: IpExt> {
-   type DualStackContext: DualStackStateContext<I>;
-   type SingleStackContext: SingleStackStateContext<I>;
-   fn dual_stack_context(&mut self)
-      -> Either<&mut Self::DualStackContext, &mut Self::SingleStackContext>;
+```rust
+trait BoundStateContext<I: IpExt> {
+    type DualStackContext: DualStackBoundStateContext<I>;
+    type NonDualStackContext: NonDualStackBoundStateContext<I>;
+    fn dual_stack_context(
+        &self,
+    ) -> MaybeDualStack<&Self::DualStackContext, &Self::NonDualStackContext>;
 }
 
-trait DualStackStateContext<I: IpExt> { /* ... */ }
-trait SingleStackStateContext<I: IpExt> { /* ... */ }
+trait DualStackBoundStateContext<I: IpExt> { /* ... */ }
+trait NonDualStackBoundStateContext<I: IpExt> { /* ... */ }
 
-impl StateContext<Ipv4> for &SyncCtx {
-   type DualStackContext = !; // uninstantiable
-   type SingleStackContext = Self;
-   fn dual_stack_context(&mut self)
-      -> Either<&mut Self::DualStackContext, &mut Self::SingleStackContext> {
-         Either::Right(self)
-      }
+impl<BC, L> BoundStateContext<Ipv4> for CoreCtx<'_, BC, L> {
+    type DualStackContext = UninstantiableWrapper<Self>;
+    type NonDualStackContext = Self;
+    fn dual_stack_context(
+        &self,
+    ) -> MaybeDualStack<&Self::DualStackContext, &Self::NonDualStackContext> {
+        MaybeDualStack::NotDualStack(self)
+    }
 }
 
-impl StateContext<Ipv6> for &SyncCtx {
-   type DualStackContext = Self;
-   type SingleStackContext = !; // uninstantiable
-   fn dual_stack_context(&mut self)
-      -> Either<&mut Self::DualStackContext, &mut Self::SingleStackContext> {
-         Either::Left(self)
-      }
+impl<BC, L> BoundStateContext<Ipv6> for CoreCtx<'_, BC, L> {
+    type DualStackContext = Self;
+    type NonDualStackContext = UninstantiableWrapper<Self>;
+    fn dual_stack_context(
+        &self,
+    ) -> MaybeDualStack<&Self::DualStackContext, &Self::NonDualStackContext> {
+        MaybeDualStack::DualStack(self)
+    }
 }
 
 // Real implementations that access state.
-impl DualStackStateContext<Ipv6> for &SyncCtx { /* ... */ }
-impl SingleStackStateContext<Ipv4> for &SyncCtx { /* ... */ }
+impl<BC, L> DualStackBoundStateContext<Ipv6> for CoreCtx<'_, BC, L> { /* ... */ }
+impl<BC, L> NonDualStackBoundStateContext<Ipv4> for CoreCtx<'_, BC, L> { /* ... */ }
 
 // Implementations on uninstantiable types with unreachable method impls.
-impl<I: IpExt> DualStackStateContext<I> for ! { /* ... */ }
-impl<I: IpExt> SingleStackStateContext<I> for ! { /* ... */ }
+impl<I: IpExt, P> DualStackBoundStateContext<I> for UninstantiableWrapper<P> { /* ... */ }
+impl<I: IpExt, P> NonDualStackBoundStateContext<I> for UninstantiableWrapper<P> { /* ... */ }
 ```
 
-## Holding dual-stack state
+## Holding and converting dual-stack state
 
-Some socket state types are different for a particular dual-stack-capable
-protocol (UDP or TCP) depending on the IP version. For example, the state for a
-bound IPv4 socket should hold only an `Option<Specified<Ipv4Addr>>` as the bound
-address. An IPv6 socket, however, can be bound to either an assigned IPv6
-address or an IPv4-mapped IPv6 address (or to the unspecified address), and the
-type for storing the address should reflect the additional possibility.
+Some socket state fields differ by IP version for dual-stack-capable protocols.
+For example, a bound IPv4 listener address holds only an optional IPv4 address
+(`ListenerIpAddr<Ipv4Addr, ...>`), whereas an IPv6 listener can bind to an IPv6
+address, an IPv4-mapped IPv6 address, or the wildcard address on either or both
+stacks (`DualStackListenerIpAddr`).
 
-The tricky part is that this bound address will comprise one field in an
-IP-generic "bound state" type. We can model the IP variability by declaring an
-associated type on an IP extension trait and using that in IP-generic code. So a
-bound socket state might look like this:
-```
-struct BoundSocketState<I: IpExt> {
-  bound_addr: I::BoundAddr
+To embed version-dependent state inside IP-generic socket structs,
+`DualStackBaseIpExt` in `netstack3_tcp` (and similar in `netstack3_datagram`)
+defines associated types implemented differently for `Ipv4` and `Ipv6`:
+
+```rust
+struct BoundSocketState<I: DualStackBaseIpExt> {
+    listener_addr: I::ListenerIpAddr,
 }
 
-trait IpExt: Ip {
-  type BoundAddr;
+trait DualStackBaseIpExt: Ip {
+    type ListenerIpAddr<A, LI>;
 }
 
-impl IpExt for Ipv4 { type BoundAddr = Option<Specified<Ipv4Addr>>; }
-impl IpExt for Ipv6 { type BoundAddr = DualStackBoundAddr<Ipv6>; }
-```
-
-This allows us to store the state but not to easily access it, since IP-generic
-code sees only `I::BoundAddr`, not the possible concrete types. To enable access
-to the concrete types, we provide IP-generic code access to infallible
-conversion routines via the same dual-stack and non-dual-stack context traits
-from earlier. This lets IP-generic code convert IP-generic types like
-`I::BoundAddr` into their dual-stack or non-dual-stack versions. Since the
-conversions are implemented on the same types returned by the
-`dual_stack_context` trait method, it's only possible to perform a conversion
-once the question of dual-stack or non-dual-stack operation is already known.
-
-Extending the above example:
-```
-trait DualStackContext<I: IpExt> {
-   fn to_dual_stack_bound_addr(&self, addr: I::BoundAddr)
-      -> DualStackBoundAddr<I>;
+impl DualStackBaseIpExt for Ipv4 {
+    type ListenerIpAddr = ListenerIpAddr<Ipv4Addr, NonZeroU16>;
 }
-
-trait SingleStackContext<I: IpExt> {
-   fn to_single_stack_bound_addr(&self, addr: I::BoundAddr)
-      -> Option<Specified<I::Addr>>;
+impl DualStackBaseIpExt for Ipv6 {
+    type ListenerIpAddr = DualStackListenerIpAddr<Ipv6Addr, NonZeroU16>;
 }
 ```
 
-These conversion routes are trivially implementable for uninstantiable types
-(see above) and should be effectively pass-through methods on concrete
-dual-stack and non-dual-stack context trait implementations:
+IP-generic code cannot directly inspect `I::ListenerIpAddr` without knowing
+whether `I` is dual-stack or single-stack. To bridge from the associated type to
+its concrete representation, Core uses `BidirectionalConverter<Input, Output>`,
+obtained from the `MaybeDualStack` branch:
 
-```
-impl DualStackContext<Ipv6> for &SyncCtx {
-   fn to_dual_stack_bound_addr(&self, addr: Ipv6::BoundAddr)
-      -> DualStackBoundAddr<Ipv6> {
-      // Ipv6::BoundAddr is definitionally DualStackBoundAddr<Ipv6>.
-      addr
-   }
-}
+- On the **active** branch (e.g., `Ipv6` dual-stack or `Ipv4` single-stack), the
+  converter is the unit type `()`, which implements
+  `BidirectionalConverter<T, T>` as an infallible no-op pass-through because
+  the associated type is definitionally equal to the concrete target type.
+- On the **inactive** branch, the converter is `Uninstantiable`, which
+  implements `BidirectionalConverter<Input, Output>` via
+  `self.uninstantiable_unreachable()`.
 
-impl SingleStackContext<Ipv4> for &SyncCtx {
-   fn to_single_stack_bound_addr(&self, addr: Ipv4::BoundAddr)
-     -> Option<SpecifiedAddr<Ipv4Addr>> {
-      // Like above, Ipv4::BoundAddr is definitionally the output type.
-      addr
-   }
-}
-```
+Because a converter value can only be obtained after matching on
+`MaybeDualStack`, IP-generic socket code can safely and zero-costly convert
+between `I`'s associated state types and their concrete dual-stack or
+single-stack forms inside the corresponding match arm.
 
 [IPv4-mapped IPv6]: https://en.wikipedia.org/wiki/IPv6#IPv4-mapped_IPv6_addresses
 [RFC 3493]: https://datatracker.ietf.org/doc/html/rfc3493

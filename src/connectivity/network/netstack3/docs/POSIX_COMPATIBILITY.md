@@ -1,13 +1,14 @@
 # POSIX-like Compatibility
 
 Fuchsia is [committed][Fuchsia RFC-0184] to supporting a POSIX-like interface
-for the system netstack. Like the existing networking stack, Netstack3 will
-do this by implementing the same [`fuchsia.posix.socket`] FIDL services.
+for the system netstack. Netstack3 provides this interface by implementing the
+[`fuchsia.posix.socket`], [`fuchsia.posix.socket.packet`], and
+[`fuchsia.posix.socket.raw`] FIDL services.
 
 ## How does Netstack3 support a POSIX-like interface?
 
 The Netstack3 ["bindings"][core and bindings] component (a.k.a. the `netstack3`
-crate) provides the top-level implementation of the `fuchsia.posix.socket`
+crate) provides the top-level implementation of the `fuchsia.posix.socket*`
 services to other Fuchsia components running on the system. The `netstack3`
 bindings crate provides a direct implementation of some of these calls, like
 `fuchsia.posix.socket.BaseDatagramSocket/GetInfo`, though most calls are
@@ -24,8 +25,9 @@ and more.
 
 Because the `core` surface is written in Rust and called into by other Rust
 code, it can provide stronger guarantees than POSIX at compile time via type
-constraints. The POSIX [`getpeername`] function, for example, can only be called
-on connected sockets.
+constraints. For example, it requires `NonZeroUsize` for TCP
+[`listen`][POSIX listen] backlog sizes, `NonZeroU16` for bound/destination
+ports, and validated witness types such as `SpecifiedAddr` and `SocketIpAddr`.
 
 ## Known incompatibilities with existing POSIX-like systems
 
@@ -44,31 +46,43 @@ Linux does not adhere to this requirement, and instead treats a backlog size
 less than 0 as requesting the maximum. Netstack3 treats a backlog size of 0 or
 less as requesting the minimum, and applies a minimum backlog size of 1.
 
-### `SO_REUSEPORT`
+### `SO_REUSEPORT` and `SO_REUSEADDR`
 
-Netstack3 supports the `SO_REUSEPORT` socket option present in Linux and
-BSD-based systems. The behavior of sockets that have `SO_REUSEPORT` set is
-similar on Netstack3 and Linux with regards to sending and receiving packets.
-Where Linux allows setting a socket's `SO_REUSEPORT` flag at any point,
-including after it has been bound, Netstack3 only allows setting `SO_REUSEPORT`
-on a socket before it is bound to a local address.
+Netstack3 supports `SO_REUSEPORT` on UDP sockets (TCP support is tracked in
+https://fxbug.dev/411702408). Where Linux allows setting a socket's
+`SO_REUSEPORT` flag at any point, including after it has been bound, Netstack3
+only allows setting `SO_REUSEPORT` on a socket before it is bound to a local
+address. Additionally, where Linux restricts `SO_REUSEPORT` sharing to sockets
+with the same effective UID, Netstack3 isolates `SO_REUSEPORT` sharing using
+Zircon token handle KOIDs (`SharingDomain`).
 
-TODO(https://fxbug.dev/411702408): This socket option is only supported for UDP
-sockets and not TCP sockets.
+Similarly, where Linux allows toggling `SO_REUSEADDR` at any point in a socket's
+lifecycle (even after binding or connecting), Netstack3 restricts mutating
+`SO_REUSEADDR` when doing so would create inconsistent sharing state:
+- On UDP sockets, `SO_REUSEADDR` can only be modified before the socket is bound
+  (`EINVAL` after bind).
+- On TCP sockets, `SO_REUSEADDR` cannot be modified on connected sockets
+  (`EOPNOTSUPP`), and clearing `SO_REUSEADDR` on a bound socket returns
+  `EADDRINUSE` if the socket is actively sharing its bound address with other
+  sockets.
 
 ### `SO_BINDTODEVICE`
 
-Netstack3 supports setting the interface on which a socket will send and receive
-packets using the Linux `SO_BINDTODEVICE` socket option. Unlike Linux, Netstack3
-checks that the bound device does not conflict with other functionality that
-controls the interface used for sending and receiving, including
-- [`IPV6_MULTICAST_IF`] and [`IP_MULTICAST_IF`],
-- for an IPv6 socket, the scope ID associated with its local or remote address,
+Netstack3 supports restricting the interface on which a socket sends and
+receives packets via `SO_BINDTODEVICE`. Unlike Linux, Netstack3 rejects device
+bindings that conflict with other interface-pinning state on the socket:
+- Multicast membership changes that specify an interface index
+  (`IP_ADD_MEMBERSHIP` / `IP_DROP_MEMBERSHIP`, `IPV6_ADD_MEMBERSHIP` /
+  `IPV6_DROP_MEMBERSHIP`) fail with `EINVAL` if the requested interface differs
+  from the socket's bound device.
+- For an IPv6 socket, the scope ID associated with its local or remote address.
+- For bound and connected sockets, conflicts in the socket map are re-evaluated.
+- For connected sockets, route reachability is re-evaluated.
 
 ### `IP_MULTICAST_IF`
 
-On Linux the IPv4 address set with `IP_MULTICAST_IF` is also used as the source
-address for outgoing multicast packets. Netstack3 uses the regular source
+On Linux the IPv4 address set with [`IP_MULTICAST_IF`] is also used as the
+source address for outgoing multicast packets. Netstack3 uses the regular source
 address selection algorithm, using the provided address only to pick the
 multicast interface.
 
@@ -98,6 +112,14 @@ These socket options include
     while getting the value unconditionally returns true.
   * `SO_IP_TTL` & `SO_IP_MULTICAST_TTL`: Attempting to set or get the value will
     result in `ENOPROTOOPT`.
+
+### Raw ICMPv6 sockets with `ICMP6_FILTER`
+
+Netstack3 supports `ICMP6_FILTER` on raw ICMPv6 sockets (IPv4 `ICMP_FILTER` is
+not exposed over [`fuchsia.posix.socket.raw`]). When an `ICMP6_FILTER` bitmask
+is installed on a raw ICMPv6 socket, Netstack3 drops incoming packets whose
+ICMPv6 message type is unrecognized by its parser, whereas Linux delivers
+unrecognized ICMPv6 types if permitted by the filter bitmask.
 
 ### UDP Destination Port 0
 Like Linux, Netstack3 allows UDP sockets to connect to a remote address with
@@ -145,16 +167,20 @@ When a filtering rule in the `LOCAL_EGRESS` hook rewrites a packet, both Linux
 and Netstack3 perform a new route lookup for the packet. Linux
 ([`ip_route_me_harder`]) keeps the packet's source address and allows the new
 route to egress an interface that is not assigned that address. Netstack3
-applies its strong host model to the new lookup: a route is only used if its
-egress interface is assigned the packet's source address; otherwise route
-resolution continues to the next matching rule or table.
+applies its [host model](./HOST_MODEL.md) to the new lookup: a route is only
+used if its egress interface is assigned the packet's source address (unless
+weak host semantics are permitted via internal forwarding, loopback local
+delivery, or `IP_TRANSPARENT`). Otherwise, resolution continues to the next
+matching route in the table and then to subsequent policy routing rules and
+tables.
 
-[Fuchsia RFC-0184]: /docs/contribute/governance/rfcs/0184_posix_compatibility_for_the_system_netstack
+[Fuchsia RFC-0184]: /docs/contribute/governance/rfcs/0184_posix_compatibility_for_the_system_netstack.md
 [`fuchsia.posix.socket`]: /sdk/fidl/fuchsia.posix.socket/socket.fidl
-[core and bindings]: ./CORE_BINDINGS.md#core-and-bindings
+[`fuchsia.posix.socket.packet`]: /sdk/fidl/fuchsia.posix.socket.packet/socket.fidl
+[`fuchsia.posix.socket.raw`]: /sdk/fidl/fuchsia.posix.socket.raw/socket.fidl
+[core and bindings]: ./CORE_BINDINGS.md
 [`getpeername`]: https://pubs.opengroup.org/onlinepubs/9699919799/functions/getpeername.html
 [POSIX listen]: https://pubs.opengroup.org/onlinepubs/9699919799/functions/listen.html
-[`IPV6_MULTICAST_IF`]: https://pubs.opengroup.org/onlinepubs/9699919799/functions/V2_chap02.html
 [`IP_MULTICAST_IF`]: https://man7.org/linux/man-pages/man7/ip.7.html
 [POSIX buffer sizes]: https://pubs.opengroup.org/onlinepubs/9699919799/functions/V2_chap02.html#tagtcjh_8
 [Linux buffer sizes]: https://man7.org/linux/man-pages/man7/socket.7.html

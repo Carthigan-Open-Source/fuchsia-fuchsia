@@ -17,7 +17,7 @@ interface basis:
     operate as a Weak Host (see
     [Weak Host on Loopback](#weak-host-on-loopback)).
   * If the interface has unicast forwarding enabled, the netstack will operate
-    as a Weak Host (see [Weak Host on Routers](#weak-host-on-routers))
+    as a Weak Host (see [Weak Host on Routers](#weak-host-on-routers)).
 
 With this decision, Netstack3 prefers to act as a Strong Host for the security
 benefits, but is willing to act as a Weak Host in situations that require the
@@ -61,3 +61,19 @@ we consider the netstack to have internally forwarded the packet from `IF-B` to
 `IF-A` and evaluate the packet against the filtering engine's `FORWARDING` hook.
 `IF-B` is considered the ingress device and `IF-A` is considered the egress
 device.
+
+### Weak Host for Transparent Proxies
+
+Netstack3 also relaxes strong host checks to support transparent proxying on UDP
+sockets, provided they have the `IP_TRANSPARENT` socket option enabled.
+
+  * **Sending**: Enabling `IP_TRANSPARENT` on a socket allows it to bind to an
+    arbitrary IP address (even one not assigned to any local interface) and send
+    packets using that source address over whichever egress interface route
+    resolution selects, without requiring the egress interface to own the source
+    address.
+  * **Receiving**: A filtering rule in the `INGRESS` hook with a
+    `TransparentProxy` action short-circuits normal destination address checks
+    and routing, delivering matching packets locally to a socket with
+    `IP_TRANSPARENT` enabled even when the packet's destination address is not
+    assigned to the receiving interface (or to the host at all).

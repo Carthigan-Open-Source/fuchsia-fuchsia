@@ -5,15 +5,22 @@ This document describes and motivates the design of the netstack into separate
 
 ## Architecture
 
-The netstack codebase is split into two crates - the `core` crate, and the
-top-level `netstack3` crate. We refer to these as the "core" and bindings"
-respectively.
+The Netstack3 codebase is split into two logical components: "core" (under
+`src/connectivity/network/netstack3/core/`) and "bindings" (the top-level
+`netstack3` binary crate under `src/connectivity/network/netstack3/src/`).
 
-The core is a library crate, and contains most of the logic of the netstack.
-However, it is also platform-agnostic. Any client of the core which produces a
-binary is known as "bindings" because they bind the core to a particular
-platform. Currently, `netstack3` crate, which provides bindings to Fuchsia, is
-the only bindings crate in existence.
+Core is `#![no_std]` and platform-agnostic, containing the protocol logic and
+state machines of the networking stack. Core is organized into a top-level
+integration crate (`netstack3_core`) backed by domain and support crates (e.g.
+`netstack3_base`, `netstack3_device`, `netstack3_ip`, `netstack3_tcp`, etc.).
+
+Any client of the core which produces a binary is known as "bindings" because
+they bind the core to a particular platform. Currently, `netstack3` crate, which
+provides bindings to Fuchsia, is the only bindings crate in existence.
+
+Bindings interacts with Core through `CoreApi` and implements the
+`BindingsTypes` and `BindingsContext` traits to supply platform capabilities to
+Core.
 
 ## Benefits
 
@@ -36,30 +43,22 @@ core is not functional in this sense, but our architecture still shares many
 properties with that design, so the comparison still makes sense.*
 
 This architecture provides us with a number of benefits:
-- High-level testing of the core is easy. Since, to the core, the outside world
-  simply looks like a trait implementation, faking out the entire world is
-  simply a matter of implementing that trait (in particular, the
-  `EventDispatcher` trait). The core's `testutil::FakeEventDispatcher` serves
-  this purpose, and allows many of our tests to create an entire faked
-  execution environment, execute a sequence of actions, and test to see that the
-  right events were emitted in response, and in only a few lines of code.
+- High-level testing of Core is easy. Since, to Core, the outside world simply
+  looks like trait implementations (`BindingsTypes` and `BindingsContext`, or
+  narrower per-crate `*BindingsContext` traits), faking out the entire external
+  environment is simply a matter of implementing those traits. Test utilities
+  such as `FakeBindingsCtx`, `FakeCoreCtx`, and `FakeCtx` (in
+  `netstack3_core::testutil` and `netstack3_base::testutil`) allow tests to
+  construct a complete deterministic execution environment.
 - The core can be largely infallible. It can provide types and methods whose
   signatures force the bindings to perform any input validation ahead of time
   before calling into the core. This both simplifies the core, and also forces
   the best practice of validating external input as early as possible.
-- While the core must, at a minimum, enable whatever execution model the
-  bindings want to use (e.g., if the core's data structures are not thread-safe,
-  then the bindings cannot execute across multiple threads), it can simply
-  expose functions and leave it up to the bindings to call those functions at
-  appropriate times.
-
-### Ease of development
-
-Since the core is platform-agnostic, it doesn't require Fuchsia's full build
-system to develop on. In fact, the author of this document usually develops by
-using the normal `cargo` tool rather than the Fuchsia-specific `fx` or `fargo`
-tools. This unlocks both fast development cycles and the full suite of `cargo`
-tooling.
+- While Core enables concurrent execution across threads via fine-grained
+  internal synchronization (`netstack3_sync` and compile-time `lock_order`
+  checks on `StackState`), Core itself contains no `async` code or executor
+  assumptions. It simply exposes synchronous operations on `CoreApi` and leaves
+  task and thread scheduling up to Bindings.
 
 ### Platform-agnosticism
 

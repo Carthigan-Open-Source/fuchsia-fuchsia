@@ -1,6 +1,7 @@
 # Static Typing
 
-This document describes and motivates the use of static typing in netstack3.
+This document describes and motivates the use of static typing and witness types
+in Netstack3.
 
 Netstack3 makes heavy use of static typing largely for the same reasons that any
 program does - to catch bugs at compile time. But there are a number of benefits
@@ -25,6 +26,8 @@ number of invariants which the caller must uphold:
   bits for IPv4 or 128 bits for IPv6)
 - `network` must only have its uppermost `prefix` bits set
 - `addr` must be an address in the subnet identified by `network` and `prefix`
+- `addr` must be a valid unicast address within that subnet (e.g., not the IPv4
+  limited broadcast address)
 
 Assuming we wanted to design the interface this way, the canonical way of
 enforcing these invariants would be a) to document them in a doc comment and, b)
@@ -45,7 +48,7 @@ To address this problem, we instead write `set_ip_addr` like this:
 pub fn set_ip_addr<A: IpAddress>(iface: Interface, addr_subnet: AddrSubnet<A>) { ... }
 ```
 
-An `AddrSubnet` is a type which guarantees all of the invariants we listed
+An [`AddrSubnet`][AddrSubnet] is a type which guarantees all of the invariants we listed
 above. Instead of having to worry about documenting the invariants and hoping
 that the caller upholds them, we can simply assume that, by virtue of the fact
 that the caller has an `AddrSubnet` value, the invariants *must* be upheld.
@@ -53,31 +56,17 @@ that the caller has an `AddrSubnet` value, the invariants *must* be upheld.
 What's more, `AddrSubnet` has the following constructor:
 
 ```rust
-impl<A: IpAddress> AddrSubnet<A> {
-    pub fn new(addr: A, prefix: u8) -> Option<AddrSubnet<A>> { ... }
+impl<S: IpAddress, A: Witness<S> + Copy> AddrSubnet<S, A> {
+    pub fn new(addr: S, prefix: u8) -> Result<AddrSubnet<S, A>, AddrSubnetError> { ... }
 }
 ```
 
-The caller must guarantee that `prefix` is valid for the IP version as described
-above. However, instead of panicking if `prefix` is invalid, `new` simply
-returns `None`. This forces the programmer to be cognizant of the potential for
-error even if they didn't read the documentation. If `new` panicked on an
-invalid `prefix`, we could write the innocuous code:
-
-```rust
-let (addr, prefix) = read_addr_prefix_from_client();
-let addr_subnet = AddrSubnet::new(addr, prefix);
-...
-```
-
-To someone reading this code, it's not at all clear that there's a
-denial-of-service waiting to happen if a client passes an invalid `prefix`.
-Instead, with `new` returning an `Option`, this code becomes:
+Instead of panicking on invalid inputs, `AddrSubnet::new` returns an
+`AddrSubnetError`. If a programmer carelessly unwraps untrusted client input:
 
 ```rust
 let (addr, prefix) = read_addr_prefix_from_client();
 let addr_subnet = AddrSubnet::new(addr, prefix).unwrap();
-...
 ```
 
 The `unwrap` makes it clear what's happening, and will hopefully tip off a code
@@ -88,6 +77,25 @@ as arguments, rather than the raw inputs from which the types are produced. This
 has the effect of naturally pushing input validation as close to client-provided
 input as possible, which is exactly where we want it.
 
+## Witness Types
+
+Netstack3 applies this pattern pervasively through **witness types**: thin
+wrapper types whose values can only be constructed after verifying a property.
+[`net_types::Witness<A>`][Witness] standardizes address witnesses, which
+can also be composed:
+
+- **Address properties (`net_types`)**: `SpecifiedAddr<A>` (non-zero),
+  `UnicastAddr<A>`, `MulticastAddr<A>`, etc.
+- **Netstack3 domain witnesses**:
+  - Domain Specific Addresses. For example `SocketIpAddr<A>` for addresses that
+    are valid for sockets, or `IpDeviceAddr<A>` for addresses that may be
+    assigned to interfaces.
+  - Bounded Numerics. For example `NonZeroU16` for transport layer ports, and
+    `NonZeroUsize` for the TCP listener backlogs.
+  - Capabilities & Proofs. For example `ProofOfEgressCheck` which proves a
+    packet has traversed the filtering engine's `EGRESS` hook before reaching
+    the device transmit path.
+
 To summarize, using static typing to uphold invariants gives us the following benefits:
 - It allows us to express our invariants in code rather than documentation,
   making it much harder to violate them accidentally
@@ -97,3 +105,6 @@ To summarize, using static typing to uphold invariants gives us the following be
 - As a result of the previous property, it becomes both trivial and natural to
   perform input validation as close to the client as possible, leaving the core
   of the application to simply operate on already-verified values
+
+[AddrSubnet]: https://fuchsia-docs.firebaseapp.com/rust/net_types/ip/struct.AddrSubnet.html
+[Witness]: https://fuchsia-docs.firebaseapp.com/rust/net_types/trait.Witness.html
