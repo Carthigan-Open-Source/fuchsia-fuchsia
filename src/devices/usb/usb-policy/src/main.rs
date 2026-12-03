@@ -21,7 +21,8 @@ use fidl_fuchsia_time_alarms as ftalarms;
 use fidl_fuchsia_usb_policy as usb_policy;
 use fuchsia_component::client::Service;
 
-use fidl::endpoints::{ControlHandle as _, Proxy as _, RequestStream as _};
+use fidl::endpoints::{ControlHandle as _, RequestStream as _};
+use fidl_fuchsia_hardware_usb_connector::DataRole;
 use fidl_fuchsia_hardware_usb_policy::DeviceState;
 use fuchsia_async::TimeoutExt as _;
 
@@ -1078,27 +1079,153 @@ async fn monitor_controller_instance(
     controller_state.monitor_device_state().await
 }
 
+const WATCH_RETRY_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(1);
+
 #[derive(Debug)]
 struct DiscoveryOutcome {
     deferred: bool,
+    watched: bool,
     result: Result<(), Error>,
 }
 
-fn log_discovery_restart(outcome: DiscoveryOutcome) {
+fn log_discovery_restart(label: &str, outcome: DiscoveryOutcome) {
     match outcome {
-        DiscoveryOutcome { deferred: true, result: Err(e) } => info!(
-            "Active controller exited after background discovery failure ({e:?}); restarting discovery"
+        DiscoveryOutcome { deferred: true, result: Err(e), .. } => info!(
+            "Active {label} exited after background discovery failure ({e:?}); restarting discovery"
         ),
-        DiscoveryOutcome { deferred: true, result: Ok(()) } => info!(
-            "Active controller exited after controller service directory watcher ended; restarting discovery"
+        DiscoveryOutcome { deferred: true, result: Ok(()), .. } => info!(
+            "Active {label} exited after {label} service directory watcher ended; restarting discovery"
         ),
-        DiscoveryOutcome { deferred: false, result: Err(e) } => {
-            warn!("Background discovery failed ({e:?}); restarting discovery");
+        DiscoveryOutcome { deferred: false, result: Err(e), .. } => {
+            warn!("Background {label} discovery failed ({e:?}); restarting discovery");
         }
-        DiscoveryOutcome { deferred: false, result: Ok(()) } => {
-            warn!("Controller service directory watcher ended; restarting discovery");
+        DiscoveryOutcome { deferred: false, result: Ok(()), .. } => {
+            warn!("Service directory watcher for {label} ended; restarting discovery");
         }
     }
+}
+
+struct RoleClearGuard {
+    policy_inspect: controller::PolicyInspect,
+}
+
+impl Drop for RoleClearGuard {
+    fn drop(&mut self) {
+        self.policy_inspect.clear_active_role();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RoleWatchErrorKind {
+    DuplicateRole,
+    MissingRole,
+    Domain(i32),
+}
+
+#[cfg(test)]
+async fn monitor_role_watcher(
+    watcher: fpolicy::RoleWatcherProxy,
+    policy_inspect: controller::PolicyInspect,
+) -> Result<(), Error> {
+    monitor_role_watcher_inner(watcher, policy_inspect, None).await
+}
+
+async fn monitor_role_watcher_inner(
+    watcher: fpolicy::RoleWatcherProxy,
+    policy_inspect: controller::PolicyInspect,
+    observed_role: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), Error> {
+    let _clear_guard = RoleClearGuard { policy_inspect: policy_inspect.clone() };
+    let mut stream = async_utils::hanging_get::client::HangingGetStream::new_with_fn_ptr(
+        watcher,
+        fpolicy::RoleWatcherProxy::watch_role,
+    );
+    let mut last_seen: Option<DataRole> = None;
+    let mut last_error: Option<RoleWatchErrorKind> = None;
+    while let Some(res) = stream.next().await {
+        let error_kind = match res {
+            Ok(Ok(update)) => match update.data_role {
+                Some(role) if last_seen == Some(role) => {
+                    if last_error != Some(RoleWatchErrorKind::DuplicateRole) {
+                        warn!("WatchRole returned unchanged role {role:?}; backing off");
+                    }
+                    RoleWatchErrorKind::DuplicateRole
+                }
+                Some(role) => {
+                    last_seen = Some(role);
+                    last_error = None;
+                    if let Some(flag) = observed_role {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    info!("Received active USB data role: {role:?}");
+                    policy_inspect.record_role_if_changed(role);
+                    continue;
+                }
+                None => {
+                    if last_error != Some(RoleWatchErrorKind::MissingRole) {
+                        warn!("WatchRole reply missing data_role; ignoring update");
+                    }
+                    RoleWatchErrorKind::MissingRole
+                }
+            },
+            Ok(Err(status)) if status == zx::Status::NOT_SUPPORTED.into_raw() => {
+                warn!("WatchRole returned ZX_ERR_NOT_SUPPORTED; exiting watcher loop");
+                break;
+            }
+            Ok(Err(e)) => {
+                let kind = RoleWatchErrorKind::Domain(e);
+                if last_error != Some(kind) {
+                    match zx::Status::try_from_raw(e) {
+                        Some(status) => warn!("WatchRole returned error: {status}"),
+                        None => warn!("WatchRole returned unexpected raw status: {e}"),
+                    }
+                }
+                kind
+            }
+            Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::NO_RESOURCES)),
+                ..
+            }) => {
+                return Err(format_err!("RoleWatcher rejected connection (ZX_ERR_NO_RESOURCES)"));
+            }
+            Err(fidl::Error::ClientChannelClosed { epitaph, .. }) => {
+                info!("RoleWatcher channel closed by server ({epitaph}); exiting watcher loop");
+                break;
+            }
+            Err(fidl::Error::UnsupportedMethod { method_name, protocol_name }) => {
+                warn!(
+                    "WatchRole unsupported ({protocol_name}.{method_name}); exiting watcher loop"
+                );
+                break;
+            }
+            Err(e) => {
+                warn!("WatchRole FIDL error: {e:?}; exiting watcher loop");
+                break;
+            }
+        };
+        last_error = Some(error_kind);
+        fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(WATCH_RETRY_DELAY)).await;
+    }
+    Ok(())
+}
+
+async fn watch_service_instances<M, F, Fut>(service: Service<M>, monitor: F) -> DiscoveryOutcome
+where
+    M: fidl::endpoints::ServiceMarker,
+    F: FnOnce(
+        fuchsia_component::client::ServiceInstanceStream<M>,
+        futures::channel::oneshot::Receiver<()>,
+    ) -> Fut,
+    Fut: futures::Future<Output = DiscoveryOutcome>,
+{
+    let (idle_tx, idle_rx) = futures::channel::oneshot::channel();
+    let instance_stream = match service.watch().await {
+        Ok(stream) => stream.with_idle_signal(idle_tx),
+        Err(e) => return DiscoveryOutcome { deferred: false, watched: false, result: Err(e) },
+    };
+    let mut outcome = monitor(instance_stream, idle_rx).await;
+    outcome.watched = true;
+    outcome
 }
 
 /// Watches `service` on a single directory-watcher stream while concurrently monitoring the active
@@ -1116,51 +1243,196 @@ async fn monitor_service_instances(
     service: Service<fpolicy::ServiceMarker>,
     shared_state: &Arc<UsbPolicySharedState>,
 ) -> DiscoveryOutcome {
-    let (idle_tx, idle_rx) = futures::channel::oneshot::channel();
-    let instance_stream = match service.watch().await {
-        Ok(stream) => stream.with_idle_signal(idle_tx),
-        Err(e) => return DiscoveryOutcome { deferred: false, result: Err(e) },
-    };
-    monitor_instance_stream(instance_stream, idle_rx, shared_state).await
+    watch_service_instances(service, |stream, idle_rx| {
+        monitor_instance_stream(stream, idle_rx, shared_state)
+    })
+    .await
+}
+
+/// Watches optional `RoleService` instances with the same `EXISTING`/`IDLE` supersession semantics
+/// as [`monitor_service_instances`], without pruning closed pending instances before reading
+/// any buffered epitaphs (such as `ZX_ERR_NO_RESOURCES`).
+async fn monitor_role_service_instances(
+    service: Service<fpolicy::RoleServiceMarker>,
+    policy_inspect: &controller::PolicyInspect,
+    observed_role: Option<&std::sync::atomic::AtomicBool>,
+) -> DiscoveryOutcome {
+    watch_service_instances(service, |stream, idle_rx| {
+        monitor_role_instance_stream_with_signal(stream, idle_rx, policy_inspect, observed_role)
+    })
+    .await
+}
+
+fn is_service_not_found(err: &Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<fidl::Error>(),
+            Some(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::NOT_FOUND)),
+                ..
+            })
+        ) || matches!(cause.downcast_ref::<zx::Status>(), Some(&zx::Status::NOT_FOUND))
+    })
+}
+
+async fn run_role_discovery_loop(role_inspect: controller::PolicyInspect) {
+    run_role_discovery_loop_with(role_inspect, || Service::open(fpolicy::RoleServiceMarker)).await;
+}
+
+async fn run_role_discovery_loop_with<F>(
+    role_inspect: controller::PolicyInspect,
+    mut open_service: F,
+) where
+    F: FnMut() -> Result<Service<fpolicy::RoleServiceMarker>, Error>,
+{
+    let mut logged_unavailable = false;
+    let mut ever_watched = false;
+    let observed_role = std::sync::atomic::AtomicBool::new(false);
+    loop {
+        observed_role.store(false, std::sync::atomic::Ordering::Relaxed);
+        let outcome = match open_service() {
+            Ok(client) => {
+                monitor_role_service_instances(client, &role_inspect, Some(&observed_role)).await
+            }
+            Err(e) => DiscoveryOutcome { deferred: false, watched: false, result: Err(e) },
+        };
+        if outcome.watched {
+            ever_watched = true;
+        }
+        if observed_role.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            logged_unavailable = false;
+        }
+        let mut retry_backoff = false;
+        if outcome.deferred {
+            logged_unavailable = false;
+            log_discovery_restart("role", outcome);
+        } else {
+            match (&outcome.result, logged_unavailable) {
+                (Err(e), _) if !ever_watched && is_service_not_found(e) => {
+                    info!("RoleService is not routed in this realm ({e:?}); disabling discovery");
+                    break;
+                }
+                (Err(e), false) => {
+                    info!("RoleService discovery unavailable ({e:?}); will retry");
+                    logged_unavailable = true;
+                }
+                (Ok(()), _) => {
+                    logged_unavailable = false;
+                    log_discovery_restart("role", outcome);
+                }
+                (Err(_), true) => {
+                    retry_backoff = true;
+                }
+            }
+        }
+        let delay = if retry_backoff {
+            zx::MonotonicDuration::from_seconds(5)
+        } else {
+            zx::MonotonicDuration::from_millis(500)
+        };
+        fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(delay)).await;
+    }
 }
 
 async fn monitor_instance_stream<S>(
     instance_stream: S,
-    mut idle_rx: futures::channel::oneshot::Receiver<()>,
+    idle_rx: futures::channel::oneshot::Receiver<()>,
     shared_state: &Arc<UsbPolicySharedState>,
 ) -> DiscoveryOutcome
 where
     S: futures::Stream<Item = Result<fpolicy::ServiceProxy, Error>> + Unpin,
 {
+    monitor_service_stream(
+        "controller",
+        true,
+        instance_stream,
+        idle_rx,
+        |instance| instance.connect_to_controller(),
+        |proxy| monitor_controller_instance(proxy, shared_state),
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn monitor_role_instance_stream<S>(
+    instance_stream: S,
+    idle_rx: futures::channel::oneshot::Receiver<()>,
+    policy_inspect: &controller::PolicyInspect,
+) -> DiscoveryOutcome
+where
+    S: futures::Stream<Item = Result<fpolicy::RoleServiceProxy, Error>> + Unpin,
+{
+    monitor_role_instance_stream_with_signal(instance_stream, idle_rx, policy_inspect, None).await
+}
+
+async fn monitor_role_instance_stream_with_signal<S>(
+    instance_stream: S,
+    idle_rx: futures::channel::oneshot::Receiver<()>,
+    policy_inspect: &controller::PolicyInspect,
+    observed_role: Option<&std::sync::atomic::AtomicBool>,
+) -> DiscoveryOutcome
+where
+    S: futures::Stream<Item = Result<fpolicy::RoleServiceProxy, Error>> + Unpin,
+{
+    monitor_service_stream(
+        "role",
+        false,
+        instance_stream,
+        idle_rx,
+        |instance| instance.connect_to_watcher(),
+        |proxy| monitor_role_watcher_inner(proxy, policy_inspect.clone(), observed_role),
+    )
+    .await
+}
+
+async fn monitor_service_stream<S, Inst, P, FConnect, FMonitor, Fut>(
+    label: &str,
+    prune_closed_pending: bool,
+    instance_stream: S,
+    mut idle_rx: futures::channel::oneshot::Receiver<()>,
+    mut connect: FConnect,
+    start_monitor: FMonitor,
+) -> DiscoveryOutcome
+where
+    S: futures::Stream<Item = Result<Inst, Error>> + Unpin,
+    P: fidl::endpoints::Proxy,
+    FConnect: FnMut(Inst) -> Result<P, fidl::Error>,
+    FMonitor: Fn(P) -> Fut,
+    Fut: futures::Future<Output = Result<(), Error>>,
+{
     let mut instance_stream = Some(instance_stream);
     let mut is_idle = false;
-    let mut pending_existing: VecDeque<fpolicy::ControllerProxy> = VecDeque::new();
+    let mut pending_existing: VecDeque<P> = VecDeque::new();
     let mut active_monitor = Fuse::terminated();
     let mut watcher_exit: Option<DiscoveryOutcome> = None;
-
-    let start_monitor = |proxy: fpolicy::ControllerProxy| {
-        monitor_controller_instance(proxy, shared_state).boxed().fuse()
-    };
+    let mut monitor_err: Option<Error> = None;
 
     loop {
         if active_monitor.is_terminated() {
             while let Some(next) = pending_existing.pop_front() {
-                if !next.is_closed() {
-                    active_monitor = start_monitor(next);
+                if !prune_closed_pending || !next.is_closed() {
+                    active_monitor = Box::pin(start_monitor(next)).fuse();
                     break;
                 }
             }
-            if active_monitor.is_terminated()
-                && let Some(outcome) = watcher_exit.take()
-            {
-                return outcome;
+            if active_monitor.is_terminated() {
+                if let Some(err) = monitor_err.take() {
+                    return DiscoveryOutcome {
+                        deferred: watcher_exit.is_some(),
+                        watched: false,
+                        result: Err(err),
+                    };
+                }
+                if let Some(outcome) = watcher_exit.take() {
+                    return outcome;
+                }
             }
         }
 
         futures::select_biased! {
             res = active_monitor => {
                 if let Err(e) = res {
-                    return DiscoveryOutcome { deferred: false, result: Err(e) };
+                    monitor_err = Some(e);
                 }
             }
             maybe_instance = async {
@@ -1171,10 +1443,10 @@ where
             }.fuse() => {
                 let result = match maybe_instance {
                     Some(Ok(instance)) => {
-                        let controller = match instance.connect_to_controller() {
-                            Ok(controller) => controller,
+                        let proxy = match connect(instance) {
+                            Ok(proxy) => proxy,
                             Err(e) => {
-                                warn!("Failed to connect to controller service instance: {e:?}");
+                                warn!("Failed to connect to {label} service instance: {e:?}");
                                 continue;
                             }
                         };
@@ -1183,13 +1455,17 @@ where
                         }
                         if is_idle {
                             // A newly published instance after IDLE supersedes any active or queued
-                            // earlier controller immediately.
+                            // earlier instance immediately.
                             pending_existing.clear();
-                            active_monitor = start_monitor(controller);
+                            monitor_err = None;
+                            active_monitor = Box::pin(start_monitor(proxy)).fuse();
                         } else if active_monitor.is_terminated() {
-                            active_monitor = start_monitor(controller);
+                            active_monitor = Box::pin(start_monitor(proxy)).fuse();
                         } else {
-                            pending_existing.push_back(controller);
+                            if prune_closed_pending {
+                                pending_existing.retain(|p| !p.is_closed());
+                            }
+                            pending_existing.push_back(proxy);
                         }
                         continue;
                     }
@@ -1201,14 +1477,14 @@ where
                 if deferred {
                     match &result {
                         Err(err) => warn!(
-                            "Controller service directory watcher failed while controller active ({err:?}); keeping active controller running"
+                            "Service directory watcher for {label} failed while active ({err:?}); keeping active {label} running"
                         ),
                         Ok(()) => warn!(
-                            "Controller service directory watcher ended while controller active; keeping active controller running"
+                            "Service directory watcher for {label} ended while active; keeping active {label} running"
                         ),
                     }
                 }
-                watcher_exit = Some(DiscoveryOutcome { deferred, result });
+                watcher_exit = Some(DiscoveryOutcome { deferred, watched: false, result });
             }
         }
     }
@@ -1223,19 +1499,22 @@ async fn run_usb_policy_service() -> Result<(), Error> {
 
     let shared_state_clone = shared_state.clone();
     let scope = fuchsia_async::Scope::new();
-    let _task = scope.spawn(async move {
+    let _task = scope.spawn_local(async move {
         loop {
             let outcome = match Service::open(fpolicy::ServiceMarker) {
                 Ok(client) => monitor_service_instances(client, &shared_state_clone).await,
-                Err(e) => DiscoveryOutcome { deferred: false, result: Err(e) },
+                Err(e) => DiscoveryOutcome { deferred: false, watched: false, result: Err(e) },
             };
-            log_discovery_restart(outcome);
+            log_discovery_restart("controller", outcome);
             fuchsia_async::Timer::new(zx::MonotonicInstant::after(
                 zx::MonotonicDuration::from_millis(500),
             ))
             .await;
         }
     });
+
+    let role_inspect = shared_state.policy_inspect().clone();
+    let _role_task = scope.spawn_local(run_role_discovery_loop(role_inspect));
 
     let mut fs = ServiceFs::new_local();
     fs.dir("svc")
@@ -4474,6 +4753,787 @@ mod tests {
                 wake_alarm_cancelled_count: 1u64,
             }
         });
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_monitor_role_watcher_records_transitions_and_clears_on_close()
+    -> anyhow::Result<()> {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+        controller::assert_initial_policy_state(&inspector).await;
+
+        let (watcher_proxy, mut watcher_stream) =
+            create_proxy_and_stream::<fpolicy::RoleWatcherMarker>();
+        let monitor_task =
+            fasync::Task::local(monitor_role_watcher(watcher_proxy, policy_inspect.clone()));
+
+        for role in [DataRole::None, DataRole::Device, DataRole::Host, DataRole::None] {
+            match watcher_stream.next().await {
+                Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder })) => {
+                    responder.send(Ok(&fpolicy::RoleUpdate {
+                        data_role: Some(role),
+                        ..Default::default()
+                    }))?;
+                }
+                other => return Err(format_err!("unexpected RoleWatcher request: {other:?}")),
+            }
+        }
+        // Wait for the next hanging get and keep its responder bound until teardown so
+        // DataRole::None is committed without shutting down the channel early.
+        let _parked = match watcher_stream.next().await {
+            Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder })) => responder,
+            other => return Err(format_err!("unexpected parked RoleWatcher request: {other:?}")),
+        };
+        assert_data_tree!(inspector, root: {
+            policy_state: contains {
+                current_role: "None",
+                role_transition_counts: {
+                    none: 1u64,
+                    device: 1u64,
+                    host: 1u64,
+                    unknown: 0u64,
+                },
+                role_history: {
+                    "0": { "@time": AnyProperty, role: "None" },
+                    "1": { "@time": AnyProperty, role: "Device" },
+                    "2": { "@time": AnyProperty, role: "Host" },
+                    "3": { "@time": AnyProperty, role: "None" },
+                },
+            }
+        });
+
+        drop(_parked);
+        drop(watcher_stream);
+        monitor_task.await?;
+        assert_data_tree!(inspector, root: {
+            policy_state: contains {
+                current_role: "Unavailable",
+            }
+        });
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_monitor_role_watcher_retries_transient_errors_and_stops_on_not_supported()
+    -> anyhow::Result<()> {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+
+        let (watcher_proxy, mut watcher_stream) =
+            create_proxy_and_stream::<fpolicy::RoleWatcherMarker>();
+        let mut monitor_task =
+            fasync::Task::local(monitor_role_watcher(watcher_proxy, policy_inspect.clone()));
+
+        // 1. Missing data_role logs a warning and backs off for 1s without spinning.
+        let first_req = match exec.run_until_stalled(&mut watcher_stream.next()) {
+            std::task::Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole {
+                responder,
+            }))) => responder,
+            other => return Err(format_err!("expected initial WatchRole, got {other:?}")),
+        };
+        first_req.send(Ok(&fpolicy::RoleUpdate::default()))?;
+        assert!(exec.run_until_stalled(&mut monitor_task).is_pending());
+        assert!(exec.run_until_stalled(&mut watcher_stream.next()).is_pending());
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut monitor_task).is_pending());
+
+        // 2. Domain error ZX_ERR_BAD_STATE backs off 1s, then retries and records Device.
+        let second_req = match exec.run_until_stalled(&mut watcher_stream.next()) {
+            std::task::Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole {
+                responder,
+            }))) => responder,
+            other => return Err(format_err!("expected second WatchRole after 1s, got {other:?}")),
+        };
+        second_req.send(Err(zx::Status::BAD_STATE.into_raw()))?;
+        assert!(exec.run_until_stalled(&mut monitor_task).is_pending());
+        assert!(exec.run_until_stalled(&mut watcher_stream.next()).is_pending());
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(2_000_000_000));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut monitor_task).is_pending());
+
+        let third_req = match exec.run_until_stalled(&mut watcher_stream.next()) {
+            std::task::Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole {
+                responder,
+            }))) => responder,
+            other => return Err(format_err!("expected third WatchRole after 1s, got {other:?}")),
+        };
+        third_req.send(Ok(&fpolicy::RoleUpdate {
+            data_role: Some(DataRole::Device),
+            ..Default::default()
+        }))?;
+        assert!(exec.run_until_stalled(&mut monitor_task).is_pending());
+
+        // 3. ZX_ERR_NOT_SUPPORTED exits the watcher loop without retrying and clears current_role.
+        let fourth_req = match exec.run_until_stalled(&mut watcher_stream.next()) {
+            std::task::Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole {
+                responder,
+            }))) => responder,
+            other => return Err(format_err!("expected fourth WatchRole, got {other:?}")),
+        };
+        let mut check_device = Box::pin(async {
+            assert_data_tree!(inspector, root: {
+                policy_state: contains {
+                    current_role: "Device",
+                    role_transition_counts: contains { device: 1u64 },
+                }
+            });
+        });
+        assert!(exec.run_until_stalled(&mut check_device).is_ready());
+        fourth_req.send(Err(zx::Status::NOT_SUPPORTED.into_raw()))?;
+        match exec.run_until_stalled(&mut monitor_task) {
+            std::task::Poll::Ready(Ok(())) => {}
+            other => {
+                return Err(format_err!("expected monitor_task to exit Ok(()), got {other:?}"));
+            }
+        }
+        let mut check_unavailable = Box::pin(async {
+            assert_data_tree!(inspector, root: {
+                policy_state: contains {
+                    current_role: "Unavailable",
+                }
+            });
+        });
+        assert!(exec.run_until_stalled(&mut check_unavailable).is_ready());
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_monitor_role_instance_stream_supersedes_and_recovers() -> anyhow::Result<()> {
+        let mut exec = fasync::TestExecutor::new();
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+
+        let (instance_tx, instance_rx) =
+            fmpsc::unbounded::<Result<fpolicy::RoleServiceProxy, Error>>();
+        let (idle_tx, idle_rx) = futures::channel::oneshot::channel::<()>();
+
+        let make_role_service = |name: &'static str| -> Result<_, Error> {
+            let (dir_proxy, dir_server) = fidl::endpoints::create_proxy();
+            let (watcher_tx, watcher_rx) = fmpsc::unbounded::<fpolicy::RoleWatcherRequestStream>();
+            let mut fs = ServiceFs::new_local();
+            fs.add_fidl_service_at("watcher", move |stream: fpolicy::RoleWatcherRequestStream| {
+                let _ = watcher_tx.unbounded_send(stream);
+            });
+            fs.serve_connection(dir_server)?;
+            let task = fasync::Task::local(async move {
+                fs.collect::<()>().await;
+            });
+            let proxy = fpolicy::RoleServiceProxy::from_member_opener(Box::new(
+                fuchsia_component::client::ServiceInstanceDirectory(dir_proxy, name.to_string()),
+            ));
+            Ok((proxy, watcher_rx, task))
+        };
+
+        let (svc1, mut rx1, _svc1_task) = make_role_service("inst1")?;
+        let (svc2, mut rx2, _svc2_task) = make_role_service("inst2")?;
+
+        let inspect_clone = policy_inspect.clone();
+        let mut discovery_task = fasync::Task::local(async move {
+            monitor_role_instance_stream(instance_rx, idle_rx, &inspect_clone).await
+        });
+
+        instance_tx.unbounded_send(Ok(svc1))?;
+        let (mut stream1, parked1) = exec.run_singlethreaded(async {
+            let mut stream1 =
+                rx1.next().await.ok_or_else(|| format_err!("missing inst1 watcher"))?;
+            match stream1.next().await {
+                Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder })) => {
+                    responder.send(Ok(&fpolicy::RoleUpdate {
+                        data_role: Some(DataRole::Device),
+                        ..Default::default()
+                    }))?;
+                }
+                other => return Err(format_err!("unexpected inst1 request: {other:?}")),
+            }
+            // Hold the second WatchRole parked on inst1 so it is active when inst2 arrives after IDLE.
+            let parked1 = match stream1.next().await {
+                Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder })) => responder,
+                other => return Err(format_err!("unexpected parked inst1 request: {other:?}")),
+            };
+            assert_data_tree!(inspector, root: {
+                policy_state: contains {
+                    current_role: "Device",
+                    role_transition_counts: contains { device: 1u64 },
+                }
+            });
+            Ok::<_, Error>((stream1, parked1))
+        })?;
+
+        let _ = idle_tx.send(());
+        instance_tx.unbounded_send(Ok(svc2))?;
+        let (stream2, parked2) = exec.run_singlethreaded(async {
+            let mut stream2 =
+                rx2.next().await.ok_or_else(|| format_err!("missing inst2 watcher"))?;
+            // Before inst2 sends its first reply, inst1 has been dropped by client-side
+            // supersession while parked1 is still alive on the server side, clearing current_role.
+            assert!(stream1.next().await.is_none());
+            assert_data_tree!(inspector, root: {
+                policy_state: contains {
+                    current_role: "Unavailable",
+                }
+            });
+            drop(parked1);
+            match stream2.next().await {
+                Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder })) => {
+                    responder.send(Ok(&fpolicy::RoleUpdate {
+                        data_role: Some(DataRole::Host),
+                        ..Default::default()
+                    }))?;
+                }
+                other => return Err(format_err!("unexpected inst2 request: {other:?}")),
+            }
+            let parked2 = match stream2.next().await {
+                Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder })) => responder,
+                other => return Err(format_err!("unexpected parked inst2 request: {other:?}")),
+            };
+            assert_data_tree!(inspector, root: {
+                policy_state: contains {
+                    current_role: "Host",
+                    role_transition_counts: contains { device: 1u64, host: 1u64 },
+                }
+            });
+            Ok::<_, Error>((stream2, parked2))
+        })?;
+
+        // Closing the directory watcher stream while inst2 is active must defer exit until inst2
+        // itself closes. Stall the executor so discovery_task processes instance_tx's EOF first.
+        drop(instance_tx);
+        assert!(exec.run_until_stalled(&mut discovery_task).is_pending());
+
+        drop(parked2);
+        drop(stream2);
+        let outcome = exec.run_singlethreaded(discovery_task);
+        assert!(outcome.deferred);
+        assert!(outcome.result.is_ok());
+        exec.run_singlethreaded(async {
+            assert_data_tree!(inspector, root: {
+                policy_state: contains {
+                    current_role: "Unavailable",
+                }
+            });
+        });
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_monitor_role_watcher_returns_err_on_no_resources_epitaph() -> anyhow::Result<()> {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+        policy_inspect.record_role_if_changed(DataRole::Device);
+
+        let (watcher_proxy, server_end) =
+            fidl::endpoints::create_proxy::<fpolicy::RoleWatcherMarker>();
+        server_end.close_with_epitaph(zx::Status::NO_RESOURCES)?;
+
+        let res = monitor_role_watcher(watcher_proxy, policy_inspect.clone()).await;
+        assert!(res.is_err(), "expected NO_RESOURCES epitaph to return Err for discovery retry");
+        assert_data_tree!(inspector, root: {
+            policy_state: contains {
+                current_role: "Unavailable",
+            }
+        });
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_monitor_role_watcher_stops_on_unsupported_method() -> anyhow::Result<()> {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+        policy_inspect.record_role_if_changed(DataRole::Device);
+
+        // Binding the server end to a different open protocol causes fidlgen_rust to reply with
+        // FrameworkErr::UnknownMethod (fidl::Error::UnsupportedMethod on the client).
+        let (watcher_proxy, server_end) =
+            fidl::endpoints::create_proxy::<fpolicy::RoleWatcherMarker>();
+        let mut wrong_stream =
+            fidl::endpoints::ServerEnd::<fpolicy::ControllerMarker>::new(server_end.into_channel())
+                .into_stream();
+        let _server_task =
+            fasync::Task::local(
+                async move { while let Some(Ok(_)) = wrong_stream.next().await {} },
+            );
+
+        monitor_role_watcher(watcher_proxy, policy_inspect.clone()).await?;
+        assert_data_tree!(inspector, root: {
+            policy_state: contains {
+                current_role: "Unavailable",
+            }
+        });
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_monitor_role_watcher_backs_off_on_duplicate_role() -> anyhow::Result<()> {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+        let (watcher_proxy, mut watcher_stream) =
+            create_proxy_and_stream::<fpolicy::RoleWatcherMarker>();
+        let mut monitor_task =
+            fasync::Task::local(monitor_role_watcher(watcher_proxy, policy_inspect));
+
+        let first = match exec.run_until_stalled(&mut watcher_stream.next()) {
+            Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder }))) => {
+                responder
+            }
+            other => return Err(format_err!("expected first WatchRole, got {other:?}")),
+        };
+        first.send(Ok(&fpolicy::RoleUpdate {
+            data_role: Some(DataRole::Device),
+            ..Default::default()
+        }))?;
+        assert!(exec.run_until_stalled(&mut monitor_task).is_pending());
+
+        // Immediately repeating the same role violates the hanging-get contract and must sleep 1s.
+        let second = match exec.run_until_stalled(&mut watcher_stream.next()) {
+            Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder }))) => {
+                responder
+            }
+            other => return Err(format_err!("expected second WatchRole, got {other:?}")),
+        };
+        second.send(Ok(&fpolicy::RoleUpdate {
+            data_role: Some(DataRole::Device),
+            ..Default::default()
+        }))?;
+        assert!(exec.run_until_stalled(&mut monitor_task).is_pending());
+        assert!(exec.run_until_stalled(&mut watcher_stream.next()).is_pending());
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut monitor_task).is_pending());
+        assert!(matches!(
+            exec.run_until_stalled(&mut watcher_stream.next()),
+            Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { .. })))
+        ));
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_monitor_role_watcher_breaks_on_fidl_error() -> anyhow::Result<()> {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+        policy_inspect.record_role_if_changed(DataRole::Device);
+
+        let (client_end, server_end) =
+            fidl::endpoints::create_endpoints::<fpolicy::RoleWatcherMarker>();
+        let watcher_proxy = client_end.into_proxy();
+        let monitor_task =
+            fasync::Task::local(monitor_role_watcher(watcher_proxy, policy_inspect.clone()));
+
+        let server_chan = fasync::Channel::from_channel(server_end.into_channel());
+        let mut msg_buf = zx::MessageBufEtc::new();
+        server_chan.recv_etc_msg(&mut msg_buf).await?;
+        // Write a malformed short FIDL frame so HangingGetStream fails decoding and breaks out.
+        server_chan.write_etc(&[0u8; 8], &mut [])?;
+
+        monitor_task.await?;
+        assert_data_tree!(inspector, root: {
+            policy_state: contains {
+                current_role: "Unavailable",
+            }
+        });
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_is_service_not_found_and_discovery_loop() {
+        let not_found_epitaph = anyhow::Error::new(fidl::Error::ClientChannelClosed {
+            protocol_name: "fuchsia.io.Directory",
+            epitaph: fidl::Epitaph::Explicit(Err(zx::Status::NOT_FOUND)),
+        });
+        assert!(is_service_not_found(&not_found_epitaph));
+        assert!(is_service_not_found(&anyhow::Error::new(zx::Status::NOT_FOUND)));
+
+        let peer_closed = anyhow::Error::new(fidl::Error::ClientChannelClosed {
+            protocol_name: "fuchsia.io.Directory",
+            epitaph: fidl::Epitaph::PeerClosed,
+        });
+        assert!(!is_service_not_found(&peer_closed));
+
+        let no_resources = anyhow::Error::new(fidl::Error::ClientChannelClosed {
+            protocol_name: "fuchsia.hardware.usb.policy.RoleWatcher",
+            epitaph: fidl::Epitaph::Explicit(Err(zx::Status::NO_RESOURCES)),
+        });
+        assert!(!is_service_not_found(&no_resources));
+
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+
+        // First call returns transient UNAVAILABLE (retries after 500ms); second returns
+        // UNAVAILABLE again (backs off to 5s); third returns NOT_FOUND before ever watching.
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+        let mut loop_task =
+            fasync::Task::local(run_role_discovery_loop_with(policy_inspect, move || {
+                match attempts_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 | 1 => Err(anyhow::Error::new(zx::Status::UNAVAILABLE)),
+                    _ => Err(anyhow::Error::new(zx::Status::NOT_FOUND)),
+                }
+            }));
+
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(499_999_999));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(500_000_000));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_499_999_999));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_500_000_000));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut loop_task).is_ready());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[fuchsia::test]
+    fn test_role_discovery_loop_exits_on_directory_not_found_epitaph() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+        let mut loop_task =
+            fasync::Task::local(run_role_discovery_loop_with(policy_inspect, move || {
+                attempts_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (dir_proxy, dir_server) =
+                    fidl::endpoints::create_proxy::<fidl_fuchsia_io::DirectoryMarker>();
+                dir_server.close_with_epitaph(zx::Status::NOT_FOUND)?;
+                Ok(Service::from_service_dir_proxy(dir_proxy, fpolicy::RoleServiceMarker))
+            }));
+
+        assert!(exec.run_until_stalled(&mut loop_task).is_ready());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[fuchsia::test]
+    fn test_role_discovery_loop_no_resources_not_found_and_recovery_clears_backoff()
+    -> anyhow::Result<()> {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (fs_task_tx, mut fs_task_rx) = fmpsc::unbounded::<fasync::Task<()>>();
+        let (host_req_tx, mut host_req_rx) =
+            fmpsc::unbounded::<fpolicy::RoleWatcherRequestStream>();
+        let (dir3_server_tx, mut dir3_server_rx) = fmpsc::unbounded::<fasync::Task<()>>();
+
+        let attempts_clone = attempts.clone();
+        let mut loop_task =
+            fasync::Task::local(run_role_discovery_loop_with(policy_inspect, move || {
+                let attempt = attempts_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                match attempt {
+                    0 => {
+                        // Attempt 0: RoleService watcher rejected with ZX_ERR_NO_RESOURCES.
+                        let mut fs = ServiceFs::new_local();
+                        let (dir_proxy, dir_server) = fidl::endpoints::create_proxy();
+                        fs.dir("svc").add_fidl_service_instance(
+                            "default",
+                            move |req: fpolicy::RoleServiceRequest| match req {
+                                fpolicy::RoleServiceRequest::Watcher(stream) => {
+                                    stream
+                                        .control_handle()
+                                        .shutdown_with_epitaph(zx::Status::NO_RESOURCES);
+                                }
+                            },
+                        );
+                        fs.serve_connection(dir_server)?;
+                        let task = fasync::Task::local(fs.collect::<()>());
+                        let _ = fs_task_tx.unbounded_send(task);
+                        Service::open_from_dir_prefix(&dir_proxy, "svc", fpolicy::RoleServiceMarker)
+                    }
+                    1 => {
+                        // Attempt 1: Directory closed with NOT_FOUND after ever_watched=true must
+                        // not disable discovery and must back off 5s.
+                        let (dir_proxy, dir_server) =
+                            fidl::endpoints::create_proxy::<fidl_fuchsia_io::DirectoryMarker>();
+                        dir_server.close_with_epitaph(zx::Status::NOT_FOUND)?;
+                        Ok(Service::from_service_dir_proxy(dir_proxy, fpolicy::RoleServiceMarker))
+                    }
+                    2 => {
+                        // Attempt 2: First instance serves DataRole::Host (clearing
+                        // logged_unavailable), then closes cleanly; second instance rejects with
+                        // NO_RESOURCES so discovery exits with deferred=false, Err(NO_RESOURCES)
+                        // and must retry in 500ms rather than 5s.
+                        let mut fs = ServiceFs::new_local();
+                        let (dir_proxy, dir_server) = fidl::endpoints::create_proxy();
+                        let tx = host_req_tx.clone();
+                        let mut svc = fs.dir("svc");
+                        svc.add_fidl_service_instance(
+                            "a_live",
+                            move |req: fpolicy::RoleServiceRequest| match req {
+                                fpolicy::RoleServiceRequest::Watcher(stream) => {
+                                    let _ = tx.unbounded_send(stream);
+                                }
+                            },
+                        );
+                        svc.add_fidl_service_instance(
+                            "b_capped",
+                            move |req: fpolicy::RoleServiceRequest| match req {
+                                fpolicy::RoleServiceRequest::Watcher(stream) => {
+                                    stream
+                                        .control_handle()
+                                        .shutdown_with_epitaph(zx::Status::NO_RESOURCES);
+                                }
+                            },
+                        );
+                        fs.serve_connection(dir_server)?;
+                        let task = fasync::Task::local(fs.collect::<()>());
+                        let _ = dir3_server_tx.unbounded_send(task);
+                        Service::open_from_dir_prefix(&dir_proxy, "svc", fpolicy::RoleServiceMarker)
+                    }
+                    _ => {
+                        let (dir_proxy, dir_server) =
+                            fidl::endpoints::create_proxy::<fidl_fuchsia_io::DirectoryMarker>();
+                        dir_server.close_with_epitaph(zx::Status::NOT_FOUND)?;
+                        Ok(Service::from_service_dir_proxy(dir_proxy, fpolicy::RoleServiceMarker))
+                    }
+                }
+            }));
+
+        // Drive attempt 0 (NO_RESOURCES -> ever_watched=true, retries after 500ms).
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        let _fs0_task = match exec.run_until_stalled(&mut fs_task_rx.next()) {
+            Poll::Ready(Some(t)) => t,
+            other => return Err(format_err!("expected fs0 task, got {other:?}")),
+        };
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Advance 500ms -> attempt 1 (transient NOT_FOUND with ever_watched=true, backs off 5s).
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(500_000_000));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_499_999_999));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Advance to 5.5s -> attempt 2 connects and serves DataRole::Host.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_500_000_000));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let fs2_task = match exec.run_until_stalled(&mut dir3_server_rx.next()) {
+            Poll::Ready(Some(t)) => t,
+            other => return Err(format_err!("expected fs2 task, got {other:?}")),
+        };
+        let mut host_stream = match exec.run_until_stalled(&mut host_req_rx.next()) {
+            Poll::Ready(Some(s)) => s,
+            _ => return Err(format_err!("expected host RoleWatcher stream")),
+        };
+        match exec.run_until_stalled(&mut host_stream.next()) {
+            Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder }))) => {
+                responder.send(Ok(&fpolicy::RoleUpdate {
+                    data_role: Some(DataRole::Host),
+                    ..Default::default()
+                }))?;
+            }
+            other => return Err(format_err!("expected WatchRole, got {other:?}")),
+        }
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        let mut check_host = Box::pin(async {
+            assert_data_tree!(inspector, root: {
+                policy_state: contains {
+                    current_role: "Host",
+                    role_transition_counts: contains { host: 1u64 },
+                }
+            });
+        });
+        assert!(exec.run_until_stalled(&mut check_host).is_ready());
+
+        // Close a_live cleanly; b_capped fails with NO_RESOURCES (deferred=false, Err). Because
+        // Host cleared logged_unavailable, the post-recovery failure must retry in 500ms.
+        drop(host_stream);
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        drop(fs2_task);
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_999_999_999));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(6_000_000_000));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_role_discovery_loop_multi_existing_no_resources_failover() -> anyhow::Result<()> {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (fs_task_tx, mut fs_task_rx) = fmpsc::unbounded::<fasync::Task<()>>();
+        let (host_req_tx, mut host_req_rx) =
+            fmpsc::unbounded::<fpolicy::RoleWatcherRequestStream>();
+
+        let attempts_clone = attempts.clone();
+        let mut loop_task =
+            fasync::Task::local(run_role_discovery_loop_with(policy_inspect, move || {
+                let attempt = attempts_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut fs = ServiceFs::new_local();
+                let (dir_proxy, dir_server) = fidl::endpoints::create_proxy();
+                match attempt {
+                    0 => {
+                        // Case A: first EXISTING fails with NO_RESOURCES, second returns
+                        // ZX_ERR_NOT_SUPPORTED. monitor_service_stream must preserve NO_RESOURCES.
+                        let mut svc = fs.dir("svc");
+                        svc.add_fidl_service_instance(
+                            "a_capped",
+                            move |req: fpolicy::RoleServiceRequest| match req {
+                                fpolicy::RoleServiceRequest::Watcher(stream) => {
+                                    stream
+                                        .control_handle()
+                                        .shutdown_with_epitaph(zx::Status::NO_RESOURCES);
+                                }
+                            },
+                        );
+                        svc.add_fidl_service_instance(
+                            "b_unsupported",
+                            move |req: fpolicy::RoleServiceRequest| match req {
+                                fpolicy::RoleServiceRequest::Watcher(mut stream) => {
+                                    fasync::Task::local(async move {
+                                        if let Some(Ok(fpolicy::RoleWatcherRequest::WatchRole {
+                                            responder,
+                                        })) = stream.next().await
+                                        {
+                                            let _ = responder
+                                                .send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+                                        }
+                                    })
+                                    .detach();
+                                }
+                            },
+                        );
+                    }
+                    1 => {
+                        // Case B: first EXISTING closes cleanly (dying instance), second EXISTING
+                        // is queued in pending_existing with buffered NO_RESOURCES epitaph.
+                        // Because prune_closed_pending=false for role, second is promoted and read.
+                        let mut svc = fs.dir("svc");
+                        svc.add_fidl_service_instance(
+                            "a_dying",
+                            move |req: fpolicy::RoleServiceRequest| match req {
+                                fpolicy::RoleServiceRequest::Watcher(stream) => {
+                                    drop(stream);
+                                }
+                            },
+                        );
+                        svc.add_fidl_service_instance(
+                            "b_capped",
+                            move |req: fpolicy::RoleServiceRequest| match req {
+                                fpolicy::RoleServiceRequest::Watcher(stream) => {
+                                    stream
+                                        .control_handle()
+                                        .shutdown_with_epitaph(zx::Status::NO_RESOURCES);
+                                }
+                            },
+                        );
+                    }
+                    _ => {
+                        let tx = host_req_tx.clone();
+                        fs.dir("svc").add_fidl_service_instance(
+                            "c_live",
+                            move |req: fpolicy::RoleServiceRequest| match req {
+                                fpolicy::RoleServiceRequest::Watcher(stream) => {
+                                    let _ = tx.unbounded_send(stream);
+                                }
+                            },
+                        );
+                    }
+                }
+                fs.serve_connection(dir_server)?;
+                let task = fasync::Task::local(fs.collect::<()>());
+                let _ = fs_task_tx.unbounded_send(task);
+                Service::open_from_dir_prefix(&dir_proxy, "svc", fpolicy::RoleServiceMarker)
+            }));
+
+        // Attempt 0: both EXISTING instances drain and loop retries after 500ms.
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        let _fs0 = match exec.run_until_stalled(&mut fs_task_rx.next()) {
+            Poll::Ready(Some(t)) => t,
+            other => return Err(format_err!("expected fs0 task, got {other:?}")),
+        };
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(500_000_000));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Attempt 1: a_dying exits Ok(()), b_capped is promoted despite PEER_CLOSED and yields
+        // NO_RESOURCES, backing off 5s.
+        let _fs1 = match exec.run_until_stalled(&mut fs_task_rx.next()) {
+            Poll::Ready(Some(t)) => t,
+            other => return Err(format_err!("expected fs1 task, got {other:?}")),
+        };
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_500_000_000));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let _fs2 = match exec.run_until_stalled(&mut fs_task_rx.next()) {
+            Poll::Ready(Some(t)) => t,
+            other => return Err(format_err!("expected fs2 task, got {other:?}")),
+        };
+        let mut live_stream = match exec.run_until_stalled(&mut host_req_rx.next()) {
+            Poll::Ready(Some(s)) => s,
+            _ => return Err(format_err!("expected live stream")),
+        };
+        match exec.run_until_stalled(&mut live_stream.next()) {
+            Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder }))) => {
+                responder.send(Ok(&fpolicy::RoleUpdate {
+                    data_role: Some(DataRole::Host),
+                    ..Default::default()
+                }))?;
+            }
+            other => return Err(format_err!("expected WatchRole, got {other:?}")),
+        }
+        assert!(exec.run_until_stalled(&mut loop_task).is_pending());
+        let mut check_host = Box::pin(async {
+            assert_data_tree!(inspector, root: {
+                policy_state: contains {
+                    current_role: "Host",
+                    role_transition_counts: contains { host: 1u64 },
+                }
+            });
+        });
+        assert!(exec.run_until_stalled(&mut check_host).is_ready());
         Ok(())
     }
 }

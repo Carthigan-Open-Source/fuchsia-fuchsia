@@ -43,6 +43,7 @@ rustc_binary(
     deps = [
         "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_rust",
         "//sdk/fidl/fuchsia.hardware.power.usb:fuchsia.hardware.power.usb_rust",
+        "//sdk/fidl/fuchsia.hardware.usb.connector:fuchsia.hardware.usb.connector_rust",
         "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_rust",
         "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_rust",
         "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_rust",
@@ -73,6 +74,7 @@ rustc_test(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.power.source:fuchsia.hardware.power.source_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
     ],
 )
@@ -112,10 +114,15 @@ rustc_test(
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.connector:fuchsia.hardware.usb.connector_rust",
         "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_rust",
         "//sdk/fidl/fuchsia.usb.policy:fuchsia.usb.policy_rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
         "//src/lib/fuchsia-component-test",
         "//third_party/rust_crates/vendor:anyhow",

@@ -30,6 +30,7 @@
             service: [
                 "fuchsia.hardware.power.charger.DebugService",
                 "fuchsia.hardware.power.usb.DebugService",
+                "fuchsia.hardware.usb.policy.RoleService",
             ],
             availability: "optional",
         },

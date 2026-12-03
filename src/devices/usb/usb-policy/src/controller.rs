@@ -6,6 +6,7 @@ use futures::StreamExt;
 
 use async_utils::hanging_get::client::HangingGetStream;
 
+use fidl_fuchsia_hardware_usb_connector::DataRole;
 use fidl_fuchsia_hardware_usb_policy as fpolicy;
 use fpolicy::{ControllerProxy, DeviceState};
 
@@ -24,9 +25,9 @@ use std::sync::{Arc, Mutex};
 const HISTORY_CAPACITY: usize = 50;
 
 #[derive(Debug)]
-struct InspectHistoryState {
+struct InspectHistory<T> {
     history: Option<BoundedListNode>,
-    last_recorded: Option<UsbState>,
+    last_recorded: Option<T>,
 }
 
 fn device_state_to_str(state: DeviceState) -> &'static str {
@@ -39,6 +40,47 @@ fn device_state_to_str(state: DeviceState) -> &'static str {
         DeviceState::Configured => "Configured",
         DeviceState::Suspended => "Suspended",
         _ => "Unknown",
+    }
+}
+
+fn data_role_to_str(role: DataRole) -> &'static str {
+    match role {
+        DataRole::None => "None",
+        DataRole::Device => "Device",
+        DataRole::Host => "Host",
+        _ => "Unknown",
+    }
+}
+
+#[derive(Debug)]
+struct RoleTransitionCounters {
+    _node: Node,
+    none: UintProperty,
+    device: UintProperty,
+    host: UintProperty,
+    unknown: UintProperty,
+}
+
+impl RoleTransitionCounters {
+    fn new(parent: &Node) -> Self {
+        let node = parent.create_child("role_transition_counts");
+        Self {
+            none: node.create_uint("none", 0),
+            device: node.create_uint("device", 0),
+            host: node.create_uint("host", 0),
+            unknown: node.create_uint("unknown", 0),
+            _node: node,
+        }
+    }
+
+    fn record(&self, role: DataRole) {
+        let counter = match role {
+            DataRole::None => &self.none,
+            DataRole::Device => &self.device,
+            DataRole::Host => &self.host,
+            _ => &self.unknown,
+        };
+        counter.add(1);
     }
 }
 
@@ -90,8 +132,11 @@ impl StateTransitionCounters {
 struct PolicyInspectInner {
     node: Node,
     current_usb_state: StringProperty,
+    current_role: StringProperty,
     state_counts: StateTransitionCounters,
-    history: Mutex<InspectHistoryState>,
+    role_counts: RoleTransitionCounters,
+    history: Mutex<InspectHistory<UsbState>>,
+    role_history: Mutex<InspectHistory<DataRole>>,
     cable_disconnected: BoolProperty,
     disconnect_cable_count: UintProperty,
     connect_cable_count: UintProperty,
@@ -104,13 +149,16 @@ struct PolicyInspectInner {
 }
 
 /// Shared, thread-safe handle to the component's `policy_state` Inspect node, including its
-/// lazily created `usb_state_history` child list.
+/// lazily created `usb_state_history` and `role_history` child lists.
 ///
-/// The `usb_state_history` child node is created lazily on the first recorded state so
-/// startup without a bound controller does not publish an empty history node. Seeding an initial
-/// `NotAttached` state on first controller bind logs entry `"0"` in `usb_state_history` without
-/// incrementing `state_transition_counts.not_attached`, since `current_usb_state` starts at
-/// `"NotAttached"`.
+/// Both history child nodes are created lazily on their first recorded entry so startup without a
+/// bound controller or role provider does not publish empty history nodes. Seeding an initial
+/// `NotAttached` state (or initial `DataRole::None` idle boot seed) logs entry `"0"` in history
+/// without incrementing `state_transition_counts.not_attached` (or `role_transition_counts.none`).
+/// `role_transition_counts` and `role_history` count observed role transitions (intermediate
+/// transitions may be coalesced by `RoleWatcher`). `current_role` is `"Unavailable"` before any
+/// `RoleWatcher` reports a role or while disconnected, distinct from `"Unknown"` for unrecognized
+/// flexible `DataRole` ordinals.
 #[derive(Clone, Debug)]
 pub struct PolicyInspect {
     inner: Arc<PolicyInspectInner>,
@@ -120,14 +168,18 @@ impl PolicyInspect {
     pub fn new(parent: &Node) -> Self {
         let node = parent.create_child("policy_state");
         let state_counts = StateTransitionCounters::new(&node);
+        let role_counts = RoleTransitionCounters::new(&node);
         Self {
             inner: Arc::new(PolicyInspectInner {
                 current_usb_state: node.create_string(
                     "current_usb_state",
                     device_state_to_str(DeviceState::NotAttached),
                 ),
+                current_role: node.create_string("current_role", "Unavailable"),
                 state_counts,
-                history: Mutex::new(InspectHistoryState { history: None, last_recorded: None }),
+                role_counts,
+                history: Mutex::new(InspectHistory { history: None, last_recorded: None }),
+                role_history: Mutex::new(InspectHistory { history: None, last_recorded: None }),
                 cable_disconnected: node.create_bool("cable_disconnected", false),
                 disconnect_cable_count: node.create_uint("disconnect_cable_count", 0),
                 connect_cable_count: node.create_uint("connect_cable_count", 0),
@@ -149,7 +201,7 @@ impl PolicyInspect {
         Self::new(&Node::default())
     }
 
-    fn record_state_locked(&self, inner: &mut InspectHistoryState, state: UsbState) {
+    fn record_state_locked(&self, inner: &mut InspectHistory<UsbState>, state: UsbState) {
         let is_initial_not_attached =
             inner.last_recorded.is_none() && state.device_state == DeviceState::NotAttached;
         self.inner.node.atomic_update(|node| {
@@ -186,6 +238,39 @@ impl PolicyInspect {
             return;
         }
         self.record_state_locked(&mut guard, state);
+    }
+
+    /// Records `role` atomically across `role_history`, `current_role`, and
+    /// `role_transition_counts` when it differs from the most recently recorded role.
+    ///
+    /// If a previous `RoleWatcher` disconnected (clearing `current_role` to `"Unavailable"`) and a
+    /// replacement reports the same role, `current_role` is restored without duplicating history
+    /// entries or transition counts.
+    pub fn record_role_if_changed(&self, role: DataRole) {
+        let mut guard = self.inner.role_history.lock().unwrap_or_else(|e| e.into_inner());
+        let role_str = data_role_to_str(role);
+        if guard.last_recorded == Some(role) {
+            self.inner.current_role.set(role_str);
+            return;
+        }
+        let is_initial_none = guard.last_recorded.is_none() && role == DataRole::None;
+        self.inner.node.atomic_update(|node| {
+            let history = guard.history.get_or_insert_with(|| {
+                BoundedListNode::new(node.create_child("role_history"), HISTORY_CAPACITY)
+            });
+            inspect_log!(history, role: role_str);
+            self.inner.current_role.set(role_str);
+            if !is_initial_none {
+                self.inner.role_counts.record(role);
+            }
+        });
+        guard.last_recorded = Some(role);
+    }
+
+    /// Resets `current_role` to `"Unavailable"` when the active `RoleWatcher` disconnects.
+    pub fn clear_active_role(&self) {
+        let _guard = self.inner.role_history.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.current_role.set("Unavailable");
     }
 
     /// Clears `cable_disconnected` after an automatic scheduled or fallback reconnect without
@@ -430,6 +515,7 @@ pub async fn assert_initial_policy_state(inspector: &fuchsia_inspect::Inspector)
     diagnostics_assertions::assert_data_tree!(inspector, root: {
         policy_state: {
             current_usb_state: "NotAttached",
+            current_role: "Unavailable",
             state_transition_counts: {
                 not_attached: 0u64,
                 attached: 0u64,
@@ -438,6 +524,12 @@ pub async fn assert_initial_policy_state(inspector: &fuchsia_inspect::Inspector)
                 address: 0u64,
                 configured: 0u64,
                 suspended: 0u64,
+                unknown: 0u64,
+            },
+            role_transition_counts: {
+                none: 0u64,
+                device: 0u64,
+                host: 0u64,
                 unknown: 0u64,
             },
             cable_disconnected: false,
@@ -1203,5 +1295,141 @@ mod tests {
                 },
             }
         });
+    }
+
+    #[test]
+    fn test_data_role_to_str_mapping() {
+        assert_eq!(data_role_to_str(DataRole::None), "None");
+        assert_eq!(data_role_to_str(DataRole::Device), "Device");
+        assert_eq!(data_role_to_str(DataRole::Host), "Host");
+        assert_eq!(data_role_to_str(DataRole::unknown()), "Unknown");
+    }
+
+    #[fuchsia::test]
+    async fn test_policy_inspect_role_transitions_lazy_history_and_reconnect() {
+        let inspector = Inspector::default();
+        let policy_inspect = PolicyInspect::new(inspector.root());
+
+        assert_initial_policy_state(&inspector).await;
+
+        // Initial None seed creates role_history without incrementing role_transition_counts.none.
+        policy_inspect.record_role_if_changed(DataRole::None);
+        policy_inspect.record_role_if_changed(DataRole::None);
+        assert_data_tree!(inspector, root: {
+            policy_state: contains {
+                current_role: "None",
+                role_transition_counts: {
+                    none: 0u64,
+                    device: 0u64,
+                    host: 0u64,
+                    unknown: 0u64,
+                },
+                role_history: {
+                    "0": {
+                        "@time": AnyProperty,
+                        role: "None",
+                    },
+                },
+            }
+        });
+
+        // Disconnect resets current_role to "Unavailable"; reconnecting with None restores "None"
+        // without duplicating role_history or incrementing none.
+        policy_inspect.clear_active_role();
+        assert_data_tree!(inspector, root: {
+            policy_state: contains {
+                current_role: "Unavailable",
+            }
+        });
+        policy_inspect.record_role_if_changed(DataRole::None);
+        policy_inspect.record_role_if_changed(DataRole::Device);
+        // Disconnect and reconnect while still in Device must restore "Device" without adding a
+        // duplicate history entry or incrementing device again.
+        policy_inspect.clear_active_role();
+        assert_data_tree!(inspector, root: {
+            policy_state: contains {
+                current_role: "Unavailable",
+            }
+        });
+        policy_inspect.record_role_if_changed(DataRole::Device);
+        policy_inspect.record_role_if_changed(DataRole::Host);
+        policy_inspect.record_role_if_changed(DataRole::unknown());
+        policy_inspect.record_role_if_changed(DataRole::None);
+
+        assert_data_tree!(inspector, root: {
+            policy_state: contains {
+                current_role: "None",
+                role_transition_counts: {
+                    none: 1u64,
+                    device: 1u64,
+                    host: 1u64,
+                    unknown: 1u64,
+                },
+                role_history: {
+                    "0": {
+                        "@time": AnyProperty,
+                        role: "None",
+                    },
+                    "1": {
+                        "@time": AnyProperty,
+                        role: "Device",
+                    },
+                    "2": {
+                        "@time": AnyProperty,
+                        role: "Host",
+                    },
+                    "3": {
+                        "@time": AnyProperty,
+                        role: "Unknown",
+                    },
+                    "4": {
+                        "@time": AnyProperty,
+                        role: "None",
+                    },
+                },
+            }
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_policy_inspect_initial_active_role_and_bounded_history() -> anyhow::Result<()> {
+        let inspector = Inspector::default();
+        let policy_inspect = PolicyInspect::new(inspector.root());
+
+        // An initial non-None role increments its counter immediately alongside entry "0".
+        policy_inspect.record_role_if_changed(DataRole::Host);
+        assert_data_tree!(inspector, root: {
+            policy_state: contains {
+                current_role: "Host",
+                role_transition_counts: {
+                    none: 0u64,
+                    device: 0u64,
+                    host: 1u64,
+                    unknown: 0u64,
+                },
+                role_history: {
+                    "0": {
+                        "@time": AnyProperty,
+                        role: "Host",
+                    },
+                },
+            }
+        });
+
+        // Alternating transitions beyond HISTORY_CAPACITY evict oldest entries.
+        for i in 1..=(HISTORY_CAPACITY + 5) {
+            let role = if i % 2 == 0 { DataRole::Host } else { DataRole::Device };
+            policy_inspect.record_role_if_changed(role);
+        }
+        let hierarchy = fuchsia_inspect::reader::read(&inspector).await?;
+        let role_history = hierarchy
+            .get_child("policy_state")
+            .and_then(|n| n.get_child("role_history"))
+            .ok_or_else(|| anyhow::anyhow!("missing role_history child"))?;
+        assert_eq!(role_history.children.len(), HISTORY_CAPACITY);
+        assert!(role_history.get_child("0").is_none());
+        assert!(role_history.get_child("6").is_some());
+        assert!(role_history.get_child(&(HISTORY_CAPACITY + 5).to_string()).is_some());
+        Ok(())
     }
 }
