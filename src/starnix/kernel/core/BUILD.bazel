@@ -207,6 +207,7 @@ rustc_library(
         "vfs/path.rs",
         "vfs/pidfd.rs",
         "vfs/pipe.rs",
+        "vfs/posix_acl.rs",
         "vfs/pseudo/dynamic_file.rs",
         "vfs/pseudo/mod.rs",
         "vfs/pseudo/simple_directory.rs",
