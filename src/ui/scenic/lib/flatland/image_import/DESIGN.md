@@ -51,9 +51,13 @@ rules that no single header can express.
   safe while either import is in flight.
 - Aside from keeping `reply_loop` running until `StopOnMain()` returns so
   `StopOnMain()` can drain in-flight display import replies on it
-  (`#cleanup-on-main`), Scenic's shutdown order does not matter to the
-  importer: `StopOnMain()` leaves nothing alive that needs the Vulkan device,
-  and any call arriving after it is safe.
+  (`#cleanup-on-main`), and keeping any `sysmem_allocator` passed to
+  `ImportBufferCollection()` alive and bound while an uncanceled registration
+  promise is awaiting async sysmem `Sync()` (until the promise settles or is
+  canceled, `ReleaseBufferCollection()` is called, or `StopOnMain()` returns;
+  [fxb/583950650](https://fxbug.dev/583950650)), Scenic's shutdown order does
+  not matter to the importer: `StopOnMain()` leaves nothing alive that needs the
+  Vulkan device, and any call arriving after it is safe.
 - Trusted sessions may present before their images finish importing; untrusted
   sessions wait for both imports (`#readiness`), because with `kOptimistic` a
   frame can reach images whose imports have not finished, and must then start

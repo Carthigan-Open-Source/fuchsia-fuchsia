@@ -80,9 +80,10 @@ struct CollectionSpec {
   fuchsia_math::SizeU max_size{4096, 4096};
 };
 
-// In-process `fuchsia.sysmem2` test server running on its own loop thread so
-// synchronous `DuplicateSync()` and `CreateChildrenSync()` calls from main work
-// without external sysmem dependencies.
+// In-process `fuchsia.sysmem2` test server running on its own loop thread for
+// async `Duplicate()`, `CreateChild()`, and `Sync()` calls; keeping it on a
+// dedicated thread keeps blocking `SetSyncGate()` waits and helper completions
+// off the main thread.
 class FakeSysmem final {
  public:
   explicit FakeSysmem(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
@@ -156,21 +157,27 @@ class FakeSysmem final {
     uint32_t root_releases = 0;
     uint32_t display_releases = 0;
     uint32_t token_releases = 0;
+    uint32_t root_syncs = 0;
+    uint32_t display_syncs = 0;
   };
 
-  void SetFailDuplicateSyncIndex(int index) {
-    fail_duplicate_sync_index_ = index;
-    duplicate_sync_count_ = 0;
+  void SetFailSyncIndex(int index) {
+    fail_sync_index_ = index;
+    sync_count_ = 0;
   }
-  void SetFailCreateChildrenSyncIndex(int index) {
-    fail_create_children_sync_index_ = index;
-    create_children_sync_count_ = 0;
+  void SetSyncGate(libsync::Completion* entered, libsync::Completion* allow_reply) {
+    std::scoped_lock lock(mutex_);
+    sync_entered_ = entered;
+    allow_sync_reply_ = allow_reply;
   }
   void ResetFailureInjections() {
-    fail_duplicate_sync_index_ = -1;
-    duplicate_sync_count_ = 0;
-    fail_create_children_sync_index_ = -1;
-    create_children_sync_count_ = 0;
+    fail_sync_index_ = -1;
+    sync_count_ = 0;
+    {
+      std::scoped_lock lock(mutex_);
+      sync_entered_ = nullptr;
+      allow_sync_reply_ = nullptr;
+    }
   }
 
   Stats GetStats(uint64_t index) const {
@@ -247,7 +254,37 @@ class FakeSysmem final {
         fidl::UnknownMethodMetadata<fuchsia_sysmem2::BufferCollectionToken> /*metadata*/,
         fidl::UnknownMethodCompleter::Sync& /*completer*/) override {}
 
-    void Sync(SyncCompleter::Sync& completer) override { completer.Reply(); }
+    void Sync(SyncCompleter::Sync& completer) override {
+      EXPECT_TRUE(saw_duplicate_);
+      {
+        std::scoped_lock lock(parent_.mutex_);
+        if (auto it = parent_.collections_.find(index_); it != parent_.collections_.end()) {
+          if (branch_ == TokenBranch::kGroupChild0) {
+            ++it->second->stats.display_syncs;
+          } else if (branch_ == TokenBranch::kRoot) {
+            ++it->second->stats.root_syncs;
+          }
+        }
+      }
+      libsync::Completion* entered = nullptr;
+      libsync::Completion* allow_reply = nullptr;
+      {
+        std::scoped_lock lock(parent_.mutex_);
+        entered = parent_.sync_entered_;
+        allow_reply = parent_.allow_sync_reply_;
+      }
+      if (entered) {
+        entered->Signal();
+      }
+      if (allow_reply) {
+        allow_reply->Wait();
+      }
+      if (parent_.sync_count_.fetch_add(1) == parent_.fail_sync_index_.load()) {
+        completer.Close(ZX_ERR_INTERNAL);
+        return;
+      }
+      completer.Reply();
+    }
 
     void Release(ReleaseCompleter::Sync& completer) override {
       {
@@ -259,34 +296,22 @@ class FakeSysmem final {
       completer.Close(ZX_OK);
     }
 
-    void DuplicateSync(DuplicateSyncRequest& request,
-                       DuplicateSyncCompleter::Sync& completer) override {
-      if (parent_.duplicate_sync_count_.fetch_add(1) == parent_.fail_duplicate_sync_index_.load()) {
-        // Reply without `tokens` rather than closing the channel, so the importer's failure
-        // path can still `Release()` this token and the test can observe it in `token_releases`.
-        completer.Reply(fuchsia_sysmem2::BufferCollectionTokenDuplicateSyncResponse{});
+    void Duplicate(DuplicateRequest& request, DuplicateCompleter::Sync& /*completer*/) override {
+      EXPECT_TRUE(request.rights_attenuation_mask().has_value());
+      if (request.rights_attenuation_mask().has_value()) {
+        EXPECT_EQ(request.rights_attenuation_mask().value(), ZX_RIGHT_SAME_RIGHTS);
+      }
+      if (!request.token_request().has_value()) {
         return;
       }
-      const size_t count = request.rights_attenuation_masks().has_value()
-                               ? request.rights_attenuation_masks()->size()
-                               : 0;
-      std::vector<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>> tokens;
-      tokens.reserve(count);
-      for (size_t i = 0; i < count; ++i) {
-        auto [client_end, server_end] =
-            fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
-        const zx_koid_t server_koid = fsl::GetKoid(server_end.channel().get());
-        {
-          std::scoped_lock lock(parent_.mutex_);
-          parent_.token_routes_.emplace(server_koid,
-                                        TokenRoute{.index = index_, .branch = branch_});
-        }
-        parent_.BindTokenOnServerThread(index_, branch_, std::move(server_end));
-        tokens.push_back(std::move(client_end));
+      saw_duplicate_ = true;
+      auto server_end = std::move(request.token_request().value());
+      const zx_koid_t server_koid = fsl::GetKoid(server_end.channel().get());
+      {
+        std::scoped_lock lock(parent_.mutex_);
+        parent_.token_routes_.emplace(server_koid, TokenRoute{.index = index_, .branch = branch_});
       }
-      fuchsia_sysmem2::BufferCollectionTokenDuplicateSyncResponse resp;
-      resp.tokens(std::move(tokens));
-      completer.Reply(std::move(resp));
+      parent_.BindTokenOnServerThread(index_, branch_, std::move(server_end));
     }
 
     void CreateBufferCollectionTokenGroup(
@@ -308,6 +333,7 @@ class FakeSysmem final {
     FakeSysmem& parent_;
     const uint64_t index_;
     const TokenBranch branch_;
+    bool saw_duplicate_ = false;
   };
 
   class GroupServer final
@@ -325,38 +351,30 @@ class FakeSysmem final {
     void AllChildrenPresent(AllChildrenPresentCompleter::Sync& /*completer*/) override {}
     void Release(ReleaseCompleter::Sync& completer) override { completer.Close(ZX_OK); }
 
-    void CreateChildrenSync(CreateChildrenSyncRequest& request,
-                            CreateChildrenSyncCompleter::Sync& completer) override {
-      if (parent_.create_children_sync_count_.fetch_add(1) ==
-          parent_.fail_create_children_sync_index_.load()) {
-        completer.Close(ZX_ERR_INTERNAL);
+    void CreateChild(CreateChildRequest& request,
+                     CreateChildCompleter::Sync& /*completer*/) override {
+      EXPECT_TRUE(request.rights_attenuation_mask().has_value());
+      if (request.rights_attenuation_mask().has_value()) {
+        EXPECT_EQ(request.rights_attenuation_mask().value(), ZX_RIGHT_SAME_RIGHTS);
+      }
+      if (!request.token_request().has_value()) {
         return;
       }
-      const size_t count = request.rights_attenuation_masks().has_value()
-                               ? request.rights_attenuation_masks()->size()
-                               : 0;
-      std::vector<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>> tokens;
-      tokens.reserve(count);
-      for (size_t i = 0; i < count; ++i) {
-        const TokenBranch branch = (i == 0) ? TokenBranch::kGroupChild0 : TokenBranch::kGroupChild1;
-        auto [client_end, server_end] =
-            fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
-        const zx_koid_t server_koid = fsl::GetKoid(server_end.channel().get());
-        {
-          std::scoped_lock lock(parent_.mutex_);
-          parent_.token_routes_.emplace(server_koid, TokenRoute{.index = index_, .branch = branch});
-        }
-        parent_.BindTokenOnServerThread(index_, branch, std::move(server_end));
-        tokens.push_back(std::move(client_end));
+      const TokenBranch branch =
+          (next_child_index_++ == 0) ? TokenBranch::kGroupChild0 : TokenBranch::kGroupChild1;
+      auto server_end = std::move(request.token_request().value());
+      const zx_koid_t server_koid = fsl::GetKoid(server_end.channel().get());
+      {
+        std::scoped_lock lock(parent_.mutex_);
+        parent_.token_routes_.emplace(server_koid, TokenRoute{.index = index_, .branch = branch});
       }
-      fuchsia_sysmem2::BufferCollectionTokenGroupCreateChildrenSyncResponse resp;
-      resp.tokens(std::move(tokens));
-      completer.Reply(std::move(resp));
+      parent_.BindTokenOnServerThread(index_, branch, std::move(server_end));
     }
 
    private:
     FakeSysmem& parent_;
     const uint64_t index_;
+    size_t next_child_index_ = 0;
   };
 
   class CollectionServer final : public fidl::testing::TestBase<fuchsia_sysmem2::BufferCollection> {
@@ -484,11 +502,11 @@ class FakeSysmem final {
   }
 
   async_dispatcher_t* const dispatcher_;
-  std::atomic<int> fail_duplicate_sync_index_{-1};
-  std::atomic<int> duplicate_sync_count_{0};
-  std::atomic<int> fail_create_children_sync_index_{-1};
-  std::atomic<int> create_children_sync_count_{0};
+  std::atomic<int> fail_sync_index_{-1};
+  std::atomic<int> sync_count_{0};
   mutable std::mutex mutex_;
+  libsync::Completion* sync_entered_ FXL_GUARDED_BY(mutex_) = nullptr;
+  libsync::Completion* allow_sync_reply_ FXL_GUARDED_BY(mutex_) = nullptr;
   uint64_t next_index_ FXL_GUARDED_BY(mutex_) = 0;
   std::unordered_map<uint64_t, std::shared_ptr<CollectionState>> collections_
       FXL_GUARDED_BY(mutex_);
@@ -574,12 +592,14 @@ class ControllableRenderer final : public Renderer {
   uint32_t unsampled_off_main_destructions() const {
     return unsampled_off_main_destructions_.load();
   }
+  uint32_t create_gpu_collection_calls() const { return create_gpu_collection_calls_.load(); }
   uint32_t create_gpu_image_calls() const { return create_gpu_image_calls_.load(); }
 
   fit::result<ImportImageError, std::unique_ptr<GpuCollection>> CreateGpuCollection(
       allocation::GlobalBufferCollectionId /*collection_id*/,
       fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token) override {
     EXPECT_TRUE(utils::IsOnMainThread());
+    create_gpu_collection_calls_.fetch_add(1, std::memory_order_relaxed);
     if (token.is_valid()) {
       auto st = fidl::WireCall(token)->Release();
       (void)st;
@@ -643,6 +663,7 @@ class ControllableRenderer final : public Renderer {
   std::atomic<uint32_t> live_gpu_images_{0};
   std::atomic<uint32_t> off_main_destructions_{0};
   std::atomic<uint32_t> unsampled_off_main_destructions_{0};
+  std::atomic<uint32_t> create_gpu_collection_calls_{0};
   std::atomic<uint32_t> create_gpu_image_calls_{0};
   std::mutex mutex_;
   std::vector<uint64_t> created_image_order_ FXL_GUARDED_BY(mutex_);
@@ -1142,6 +1163,8 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMa
   EXPECT_EQ(disp_stats.token_groups_created, 1u);
   EXPECT_EQ(disp_stats.root_collections_bound, 1u);
   EXPECT_EQ(disp_stats.display_collections_bound, 1u);
+  EXPECT_EQ(disp_stats.display_syncs, 1u);
+  EXPECT_EQ(disp_stats.root_syncs, 0u);
 
   auto img = importer_->ImportImage(MakeMetadata(disp_coll.id, /*vmo_index=*/1, 64, 64),
                                     ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
@@ -1554,45 +1577,108 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationErrorAndCancelPaths) {
   // active registration failure paths.
   CreateImporter(cfg);
 
-  // 8. Sysmem failure on first `DuplicateSync()` (GPU token) releases `parent_token` and rejects.
-  {
-    fake_sysmem_->SetFailDuplicateSyncIndex(0);
-    auto res = RegisterCollection();
-    EXPECT_FALSE(res.registered_ok);
-    RunLoopUntil([&] { return fake_sysmem_->GetStats(res.sysmem_index).token_releases == 1u; });
-    fake_sysmem_->ResetFailureInjections();
-  }
+  auto sync_coord_loop = [&] {
+    if (coord_loop_) {
+      libsync::Completion synced;
+      async::PostTask(coord_loop_->dispatcher(), [&synced] { synced.Signal(); });
+      synced.Wait();
+    }
+  };
 
-  // 9. Sysmem failure on `CreateChildrenSync()` releases `parent_token` and `gpu_token`.
+  // 8. Async `Sync()` failure with `enable_direct_to_display == true` releases `empty_child`,
+  // `parent_token`, `gpu_token`, and `display_check_token`, rejects without calling the renderer
+  // or display coordinator, and leaves `collection_id` reusable.
   {
-    fake_sysmem_->SetFailCreateChildrenSyncIndex(0);
-    auto res = RegisterCollection();
-    EXPECT_FALSE(res.registered_ok);
-    RunLoopUntil([&] { return fake_sysmem_->GetStats(res.sysmem_index).token_releases == 2u; });
-    fake_sysmem_->ResetFailureInjections();
-  }
+    sync_coord_loop();
+    const uint32_t gpu_calls_before = renderer_->create_gpu_collection_calls();
+    const uint32_t coord_imports_before = mock_coordinator_->import_buffer_collection_count();
+    const uint32_t coord_releases_before = mock_coordinator_->release_buffer_collection_count();
 
-  // 10. Sysmem failure on second `DuplicateSync()` (display check token) releases all 4 tokens
-  // (`empty_child`, `child0`, `parent_token`, `gpu_token`).
-  {
-    fake_sysmem_->SetFailDuplicateSyncIndex(1);
+    fake_sysmem_->SetFailSyncIndex(0);
     auto res = RegisterCollection();
     EXPECT_FALSE(res.registered_ok);
     RunLoopUntil([&] { return fake_sysmem_->GetStats(res.sysmem_index).token_releases == 4u; });
+    EXPECT_EQ(renderer_->create_gpu_collection_calls(), gpu_calls_before);
+    sync_coord_loop();
+    EXPECT_EQ(mock_coordinator_->import_buffer_collection_count(), coord_imports_before);
+    EXPECT_EQ(mock_coordinator_->release_buffer_collection_count(), coord_releases_before);
+    EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
     fake_sysmem_->ResetFailureInjections();
+
+    // Abandoned `collection_id` must be erased from `pending_registrations_` and remain reusable.
+    auto re_reg = RegisterCollection(CollectionSpec{}, res.id);
+    EXPECT_TRUE(re_reg.registered_ok);
   }
 
-  // There is no subcase for a synchronous `BindEmptyConstraintsParticipant()` failure on the first
-  // call (display participant): that call sends a token freshly duplicated by sysmem, and FIDL
-  // clients report one-way writes to a closed or unbound peer as success, so a test cannot make it
-  // fail synchronously.
+  // 9. Async `Sync()` failure with `enable_direct_to_display == false` releases `gpu_token` and
+  // rejects without calling the renderer.
+  {
+    ImageImporterImpl::Config no_disp_cfg;
+    no_disp_cfg.enable_direct_to_display = false;
+    CreateImporter(no_disp_cfg);
+    const uint32_t gpu_calls_before = renderer_->create_gpu_collection_calls();
+
+    fake_sysmem_->SetFailSyncIndex(0);
+    auto res = RegisterCollection();
+    EXPECT_FALSE(res.registered_ok);
+    RunLoopUntil([&] { return fake_sysmem_->GetStats(res.sysmem_index).token_releases == 1u; });
+    EXPECT_EQ(renderer_->create_gpu_collection_calls(), gpu_calls_before);
+    fake_sysmem_->ResetFailureInjections();
+    CreateImporter(cfg);
+  }
+
+  // 10. Synchronous `BindEmptyConstraintsParticipant()` failure on first call (display
+  // participant, triggered by passing a local `Allocator` client with `ZX_RIGHT_WRITE` stripped
+  // while keeping its server end alive) rejects, releases all 4 remaining tokens (`empty_child`,
+  // `child0`, `parent_token`, `gpu_token`), and never calls the renderer or display coordinator.
+  {
+    sync_coord_loop();
+    const uint32_t gpu_calls_before = renderer_->create_gpu_collection_calls();
+    const uint32_t coord_imports_before = mock_coordinator_->import_buffer_collection_count();
+    const uint32_t coord_releases_before = mock_coordinator_->release_buffer_collection_count();
+
+    auto [alloc_client, alloc_server] = fidl::Endpoints<fuchsia_sysmem2::Allocator>::Create();
+    zx::channel stripped_alloc_ch;
+    ASSERT_EQ(alloc_client.TakeChannel().replace(ZX_DEFAULT_CHANNEL_RIGHTS & ~ZX_RIGHT_WRITE,
+                                                 &stripped_alloc_ch),
+              ZX_OK);
+    fidl::WireClient<fuchsia_sysmem2::Allocator> no_write_allocator(
+        fidl::ClientEnd<fuchsia_sysmem2::Allocator>(std::move(stripped_alloc_ch)), dispatcher());
+
+    const auto coll_id = allocation::GenerateUniqueBufferCollectionId();
+    auto [sysmem_idx, root_token] = fake_sysmem_->CreateRootToken();
+    std::optional<bool> ok;
+    async::Executor exec(dispatcher());
+    exec.schedule_task(importer_
+                           ->ImportBufferCollection(coll_id, no_write_allocator,
+                                                    std::move(root_token),
+                                                    allocation::BufferCollectionUsage::kClientImage)
+                           .then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
+    RunLoopUntil([&] { return ok.has_value(); });
+    EXPECT_FALSE(*ok);
+    RunLoopUntil([&] {
+      const auto s = fake_sysmem_->GetStats(sysmem_idx);
+      return s.token_releases == 4u && s.display_releases == 0u && s.root_releases == 0u;
+    });
+    EXPECT_EQ(renderer_->create_gpu_collection_calls(), gpu_calls_before);
+    sync_coord_loop();
+    EXPECT_EQ(mock_coordinator_->import_buffer_collection_count(), coord_imports_before);
+    EXPECT_EQ(mock_coordinator_->release_buffer_collection_count(), coord_releases_before);
+    EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+    (void)alloc_server;
+  }
 
   // 11. Synchronous `BindEmptyConstraintsParticipant()` failure on second call (allocation
   // participant, triggered by stripping `ZX_RIGHT_TRANSFER` from `parent_token` so token-method
   // calls succeed but transferring `parent_token` in `BindSharedCollection()` fails synchronously)
-  // abandons the display participant (`display_releases == 1u`) and releases the 3 surviving
-  // tokens (`empty_child`, `child0`, `gpu_token`).
+  // abandons the display participant (`display_releases == 1u`), releases the 3 surviving tokens
+  // (`empty_child`, `child0`, `gpu_token`), and never calls the renderer or display coordinator.
   {
+    sync_coord_loop();
+    const uint32_t gpu_calls_before = renderer_->create_gpu_collection_calls();
+    const uint32_t coord_imports_before = mock_coordinator_->import_buffer_collection_count();
+    const uint32_t coord_releases_before = mock_coordinator_->release_buffer_collection_count();
+
     const auto coll_id = allocation::GenerateUniqueBufferCollectionId();
     auto [sysmem_idx, root_token] = fake_sysmem_->CreateRootToken();
     zx::channel stripped_ch;
@@ -1615,6 +1701,237 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationErrorAndCancelPaths) {
       const auto s = fake_sysmem_->GetStats(sysmem_idx);
       return s.display_releases == 1u && s.token_releases == 3u;
     });
+    EXPECT_EQ(renderer_->create_gpu_collection_calls(), gpu_calls_before);
+    sync_coord_loop();
+    EXPECT_EQ(mock_coordinator_->import_buffer_collection_count(), coord_imports_before);
+    EXPECT_EQ(mock_coordinator_->release_buffer_collection_count(), coord_releases_before);
+    EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+  }
+
+  // 12. Synchronous `BindEmptyConstraintsParticipant()` failure with
+  // `enable_direct_to_display == false` (stripping `ZX_RIGHT_TRANSFER` from the root token)
+  // rejects, releases `gpu_token`, and never calls the renderer.
+  {
+    ImageImporterImpl::Config no_disp_cfg;
+    no_disp_cfg.enable_direct_to_display = false;
+    CreateImporter(no_disp_cfg);
+    const uint32_t gpu_calls_before = renderer_->create_gpu_collection_calls();
+
+    const auto coll_id = allocation::GenerateUniqueBufferCollectionId();
+    auto [sysmem_idx, root_token] = fake_sysmem_->CreateRootToken();
+    zx::channel stripped_ch;
+    ASSERT_EQ(root_token.TakeChannel().replace(ZX_DEFAULT_CHANNEL_RIGHTS & ~ZX_RIGHT_TRANSFER,
+                                               &stripped_ch),
+              ZX_OK);
+    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> no_transfer_token(
+        std::move(stripped_ch));
+
+    std::optional<bool> ok;
+    async::Executor exec(dispatcher());
+    exec.schedule_task(importer_
+                           ->ImportBufferCollection(coll_id, sysmem_allocator_,
+                                                    std::move(no_transfer_token),
+                                                    allocation::BufferCollectionUsage::kClientImage)
+                           .then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
+    RunLoopUntil([&] { return ok.has_value(); });
+    EXPECT_FALSE(*ok);
+    RunLoopUntil([&] {
+      const auto s = fake_sysmem_->GetStats(sysmem_idx);
+      return s.token_releases == 1u && s.root_releases == 0u;
+    });
+    EXPECT_EQ(renderer_->live_gpu_collections(), 0u);
+    EXPECT_EQ(renderer_->create_gpu_collection_calls(), gpu_calls_before);
+  }
+}
+
+TEST_F(ImageImporterImplTest, AsyncSysmemSyncInFlightCancelAndErrorPaths) {
+  ImageImporterImpl::Config cfg;
+  CreateImporter(cfg);
+
+  auto sync_coord_loop = [&] {
+    if (coord_loop_) {
+      libsync::Completion synced;
+      async::PostTask(coord_loop_->dispatcher(), [&synced] { synced.Signal(); });
+      synced.Wait();
+    }
+  };
+
+  // 1. `DuplicateTokenAsync()` failure (triggered by stripping `ZX_RIGHT_WRITE` from the root
+  // token) rejects synchronously without creating a token group or calling the renderer or
+  // coordinator, in both `enable_direct_to_display` modes.
+  {
+    sync_coord_loop();
+    const uint32_t gpu_calls_before = renderer_->create_gpu_collection_calls();
+    const uint32_t coord_imports_before = mock_coordinator_->import_buffer_collection_count();
+    const uint32_t coord_releases_before = mock_coordinator_->release_buffer_collection_count();
+
+    const auto coll_id = allocation::GenerateUniqueBufferCollectionId();
+    auto [sysmem_idx, root_token] = fake_sysmem_->CreateRootToken();
+    zx::channel stripped_ch;
+    ASSERT_EQ(
+        root_token.TakeChannel().replace(ZX_DEFAULT_CHANNEL_RIGHTS & ~ZX_RIGHT_WRITE, &stripped_ch),
+        ZX_OK);
+    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> no_write_token(std::move(stripped_ch));
+
+    std::optional<bool> ok;
+    async::Executor exec(dispatcher());
+    exec.schedule_task(importer_
+                           ->ImportBufferCollection(coll_id, sysmem_allocator_,
+                                                    std::move(no_write_token),
+                                                    allocation::BufferCollectionUsage::kClientImage)
+                           .then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
+    RunLoopUntil([&] { return ok.has_value(); });
+    EXPECT_FALSE(*ok);
+    EXPECT_EQ(fake_sysmem_->GetStats(sysmem_idx).token_groups_created, 0u);
+    EXPECT_EQ(renderer_->live_gpu_collections(), 0u);
+    EXPECT_EQ(renderer_->create_gpu_collection_calls(), gpu_calls_before);
+    sync_coord_loop();
+    EXPECT_EQ(mock_coordinator_->import_buffer_collection_count(), coord_imports_before);
+    EXPECT_EQ(mock_coordinator_->release_buffer_collection_count(), coord_releases_before);
+    EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+  }
+  // Companion check with `enable_direct_to_display == false`: immediate re-registration of the
+  // same `coll_id` before pumping `dispatcher()` succeeds because synchronous rejection keeps
+  // `coll_id` out of `pending_registrations_`.
+  {
+    ImageImporterImpl::Config no_disp_cfg;
+    no_disp_cfg.enable_direct_to_display = false;
+    CreateImporter(no_disp_cfg);
+    const uint32_t gpu_calls_before = renderer_->create_gpu_collection_calls();
+
+    const auto coll_id = allocation::GenerateUniqueBufferCollectionId();
+    auto [sysmem_idx, root_token] = fake_sysmem_->CreateRootToken();
+    zx::channel stripped_ch;
+    ASSERT_EQ(
+        root_token.TakeChannel().replace(ZX_DEFAULT_CHANNEL_RIGHTS & ~ZX_RIGHT_WRITE, &stripped_ch),
+        ZX_OK);
+    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> no_write_token(std::move(stripped_ch));
+
+    std::optional<bool> ok;
+    async::Executor exec(dispatcher());
+    exec.schedule_task(importer_
+                           ->ImportBufferCollection(coll_id, sysmem_allocator_,
+                                                    std::move(no_write_token),
+                                                    allocation::BufferCollectionUsage::kClientImage)
+                           .then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
+    EXPECT_EQ(renderer_->create_gpu_collection_calls(), gpu_calls_before);
+
+    auto re_reg = RegisterCollection(CollectionSpec{}, coll_id);
+    EXPECT_TRUE(re_reg.registered_ok);
+    RunLoopUntil([&] { return ok.has_value(); });
+    EXPECT_FALSE(*ok);
+    CreateImporter(cfg);
+  }
+
+  auto run_gated_sync_case =
+      [&](fit::function<void(allocation::GlobalBufferCollectionId)> action_while_gated) {
+        sync_coord_loop();
+        const uint32_t gpu_calls_before = renderer_->create_gpu_collection_calls();
+        const uint32_t coord_imports_before = mock_coordinator_->import_buffer_collection_count();
+        const uint32_t coord_releases_before = mock_coordinator_->release_buffer_collection_count();
+
+        libsync::Completion sync_entered;
+        libsync::Completion allow_sync_reply;
+        fake_sysmem_->SetSyncGate(&sync_entered, &allow_sync_reply);
+
+        const auto coll_id = allocation::GenerateUniqueBufferCollectionId();
+        auto [sysmem_idx, token] = fake_sysmem_->CreateRootToken();
+        std::optional<bool> ok;
+        async::Executor exec(dispatcher());
+        exec.schedule_task(
+            importer_
+                ->ImportBufferCollection(coll_id, sysmem_allocator_, std::move(token),
+                                         allocation::BufferCollectionUsage::kClientImage)
+                .then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
+
+        sync_entered.Wait();
+        RunLoopUntilIdle();
+        EXPECT_FALSE(ok.has_value());
+        EXPECT_EQ(renderer_->create_gpu_collection_calls(), gpu_calls_before);
+        sync_coord_loop();
+        EXPECT_EQ(mock_coordinator_->import_buffer_collection_count(), coord_imports_before);
+        EXPECT_EQ(mock_coordinator_->release_buffer_collection_count(), coord_releases_before);
+        EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+
+        action_while_gated(coll_id);
+        allow_sync_reply.Signal();
+
+        RunLoopUntil([&] { return ok.has_value(); });
+        EXPECT_FALSE(*ok);
+        RunLoopUntil([&] { return fake_sysmem_->GetStats(sysmem_idx).token_releases == 5u; });
+        EXPECT_EQ(renderer_->live_gpu_collections(), 0u);
+        EXPECT_EQ(renderer_->create_gpu_collection_calls(), gpu_calls_before);
+        if (coord_loop_) {
+          sync_coord_loop();
+          EXPECT_EQ(mock_coordinator_->import_buffer_collection_count(), coord_imports_before);
+          EXPECT_EQ(mock_coordinator_->release_buffer_collection_count(), coord_releases_before);
+          EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+        }
+        fake_sysmem_->ResetFailureInjections();
+      };
+
+  // 2. `ReleaseBufferCollection()` while async `Sync()` is in flight marks `released_by_allocator`,
+  // abandons cleanly when `Sync()` replies, and releases all 5 tokens (`empty_child`, `child0`,
+  // `parent_token`, `gpu_token`, `display_check_token`).
+  run_gated_sync_case([&](allocation::GlobalBufferCollectionId coll_id) {
+    importer_->ReleaseBufferCollection(coll_id, allocation::BufferCollectionUsage::kClientImage);
+  });
+
+  // 3. `StopOnMain()` while async `Sync()` is in flight cancels the pending registration, resolves
+  // the promise as failed, and releases all 5 tokens cleanly.
+  run_gated_sync_case([&](allocation::GlobalBufferCollectionId) { importer_->StopOnMain(); });
+
+  // 4. Coordinator peer-closure while async `Sync()` is in flight (with
+  // `display_reply_thread == false`) abandons cleanly on `Sync()` reply and releases all 5 tokens.
+  CreateImporter(cfg);
+  run_gated_sync_case([&](allocation::GlobalBufferCollectionId) {
+    coord_loop_->Shutdown();
+    coord_loop_.reset();
+    mock_coordinator_.reset();
+    RunLoopUntilIdle();
+  });
+
+  // 5. Dropping the returned promise and destroying the caller's `sysmem_allocator` while async
+  // `Sync()` is in flight abandons cleanly on `Sync()` reply without dereferencing the destroyed
+  // allocator and releases all 5 tokens.
+  {
+    CreateImporter(cfg);
+    sync_coord_loop();
+    const uint32_t gpu_calls_before = renderer_->create_gpu_collection_calls();
+    const uint32_t coord_imports_before = mock_coordinator_->import_buffer_collection_count();
+    const uint32_t coord_releases_before = mock_coordinator_->release_buffer_collection_count();
+
+    libsync::Completion sync_entered;
+    libsync::Completion allow_sync_reply;
+    fake_sysmem_->SetSyncGate(&sync_entered, &allow_sync_reply);
+
+    const auto coll_id = allocation::GenerateUniqueBufferCollectionId();
+    auto [sysmem_idx, token] = fake_sysmem_->CreateRootToken();
+    {
+      auto local_allocator = fake_sysmem_->ConnectAllocator(dispatcher());
+      auto promise =
+          importer_->ImportBufferCollection(coll_id, local_allocator, std::move(token),
+                                            allocation::BufferCollectionUsage::kClientImage);
+      sync_entered.Wait();
+      RunLoopUntilIdle();
+      EXPECT_EQ(renderer_->create_gpu_collection_calls(), gpu_calls_before);
+      sync_coord_loop();
+      EXPECT_EQ(mock_coordinator_->import_buffer_collection_count(), coord_imports_before);
+      EXPECT_EQ(mock_coordinator_->release_buffer_collection_count(), coord_releases_before);
+      EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+      // Exiting this scope drops `promise` (canceling `pending.completer`) and destroys
+      // `local_allocator` before `Sync()` replies.
+    }
+    allow_sync_reply.Signal();
+
+    RunLoopUntil([&] { return fake_sysmem_->GetStats(sysmem_idx).token_releases == 5u; });
+    EXPECT_EQ(renderer_->live_gpu_collections(), 0u);
+    EXPECT_EQ(renderer_->create_gpu_collection_calls(), gpu_calls_before);
+    sync_coord_loop();
+    EXPECT_EQ(mock_coordinator_->import_buffer_collection_count(), coord_imports_before);
+    EXPECT_EQ(mock_coordinator_->release_buffer_collection_count(), coord_releases_before);
+    EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+    fake_sysmem_->ResetFailureInjections();
   }
 }
 
@@ -1784,6 +2101,8 @@ TEST_F(ImageImporterImplTest, DirectToDisplayDisabledSkipsTokenGroupAndCoordinat
   const auto stats = fake_sysmem_->GetStats(coll.sysmem_index);
   EXPECT_EQ(stats.token_groups_created, 0u);
   EXPECT_EQ(stats.display_collections_bound, 0u);
+  EXPECT_EQ(stats.root_syncs, 1u);
+  EXPECT_EQ(stats.display_syncs, 0u);
 
   auto img = importer_->ImportImage(MakeMetadata(coll.id, 0, 32, 32),
                                     ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
@@ -1914,8 +2233,10 @@ TEST_P(ReplyThreadModeTest, DisplayImportsFrameWaitFailureForgetAndPeerClosed) {
   EXPECT_FALSE(after_close.registered_ok);
   RunLoopUntil([&] {
     const auto s = fake_sysmem_->GetStats(after_close.sysmem_index);
-    return s.root_releases == 1u && s.display_releases == 1u &&
-           s.token_releases == (GetParam() ? 2u : 3u);
+    if (GetParam()) {
+      return s.root_releases == 1u && s.display_releases == 1u && s.token_releases == 2u;
+    }
+    return s.root_releases == 0u && s.display_releases == 0u && s.token_releases == 1u;
   });
   EXPECT_EQ(renderer_->live_gpu_collections(), live_gpu_colls_before);
 
@@ -1936,7 +2257,7 @@ TEST_P(ReplyThreadModeTest, DisplayImportsFrameWaitFailureForgetAndPeerClosed) {
     EXPECT_FALSE(post_unbind_reg.registered_ok);
     RunLoopUntil([&] {
       const auto s = fake_sysmem_->GetStats(post_unbind_reg.sysmem_index);
-      return s.root_releases == 1u && s.display_releases == 1u && s.token_releases == 3u;
+      return s.root_releases == 0u && s.display_releases == 0u && s.token_releases == 1u;
     });
     importer_->StopOnMain();
     importer_.reset();

@@ -107,32 +107,48 @@ fit::result<std::string, uint32_t> ParseStrictUint32(std::string_view key, std::
   return fit::ok(parsed);
 }
 
-std::optional<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>> DuplicateTokenSync(
-    fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken>& token,
-    allocation::GlobalBufferCollectionId collection_id) {
-  TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionToken::DuplicateSync", "collection_id",
-                 collection_id);
-  fuchsia_sysmem2::BufferCollectionTokenDuplicateSyncRequest request;
-  request.rights_attenuation_masks(std::vector<zx_rights_t>{ZX_RIGHT_SAME_RIGHTS});
-  auto result = token->DuplicateSync(request);
-  if (result.is_error() || !result->tokens().has_value() || result->tokens()->size() != 1) {
-    FX_LOGS(ERROR) << "Failed to duplicate sysmem token for collection " << collection_id;
-    return std::nullopt;
+void ReleaseToken(fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>& token,
+                  allocation::GlobalBufferCollectionId collection_id) {
+  if (token.is_valid()) {
+    TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionToken::Release", "collection_id",
+                   collection_id);
+    auto status = fidl::WireCall(token)->Release();
+    (void)status;
+    token.reset();
   }
-  return std::move(result->tokens()->at(0));
 }
 
-std::optional<std::vector<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>>>
-CreatePrunableChildren(fidl::UnownedClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
-                       size_t num_children, allocation::GlobalBufferCollectionId collection_id) {
-  TRACE_DURATION("gfx", "ImageImporterImpl::CreatePrunableChildren", "collection_id",
+std::optional<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>> DuplicateTokenAsync(
+    fidl::UnownedClientEnd<fuchsia_sysmem2::BufferCollectionToken> token, fidl::AnyArena& arena,
+    allocation::GlobalBufferCollectionId collection_id) {
+  TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionToken::Duplicate", "collection_id",
+                 collection_id);
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  const fidl::OneWayStatus status = fidl::WireCall(token)->Duplicate(
+      fuchsia_sysmem2::wire::BufferCollectionTokenDuplicateRequest::Builder(arena)
+          .rights_attenuation_mask(ZX_RIGHT_SAME_RIGHTS)
+          .token_request(std::move(server_end))
+          .Build());
+  if (!status.ok()) {
+    FX_LOGS(ERROR) << "Failed to duplicate sysmem token for collection " << collection_id << ": "
+                   << status.status_string();
+    return std::nullopt;
+  }
+  return std::move(client_end);
+}
+
+std::optional<std::pair<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>,
+                        fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>>>
+CreatePrunableChildrenAsync(fidl::UnownedClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
+                            fidl::AnyArena& arena,
+                            allocation::GlobalBufferCollectionId collection_id) {
+  TRACE_DURATION("gfx", "ImageImporterImpl::CreatePrunableChildrenAsync", "collection_id",
                  collection_id);
   auto [group_client_end, group_server_end] =
       fidl::Endpoints<fuchsia_sysmem2::BufferCollectionTokenGroup>::Create();
   {
     TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionToken::CreateBufferCollectionTokenGroup",
                    "collection_id", collection_id);
-    fidl::Arena arena;
     const fidl::OneWayStatus status = fidl::WireCall(token)->CreateBufferCollectionTokenGroup(
         fuchsia_sysmem2::wire::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest::
             Builder(arena)
@@ -144,46 +160,50 @@ CreatePrunableChildren(fidl::UnownedClientEnd<fuchsia_sysmem2::BufferCollectionT
     }
   }
 
-  fidl::SyncClient<fuchsia_sysmem2::BufferCollectionTokenGroup> group(std::move(group_client_end));
-  fuchsia_sysmem2::BufferCollectionTokenGroupCreateChildrenSyncRequest children_req;
-  children_req.rights_attenuation_masks(
-      std::vector<zx_rights_t>(num_children, ZX_RIGHT_SAME_RIGHTS));
-  std::vector<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>> out_tokens;
-  {
-    TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionTokenGroup::CreateChildrenSync",
+  auto [child0_client, child0_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  auto [child1_client, child1_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  fidl::ServerEnd<fuchsia_sysmem2::BufferCollectionToken>* const child_servers[] = {
+      &child0_server,
+      &child1_server,
+  };
+  for (size_t i = 0; i < std::size(child_servers); ++i) {
+    TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionTokenGroup::CreateChild",
                    "collection_id", collection_id);
-    auto children_res = group->CreateChildrenSync(children_req);
-    if (children_res.is_error() || !children_res->tokens().has_value() ||
-        children_res->tokens()->size() != num_children) {
-      FX_LOGS(ERROR) << "Failed to create sysmem token group children for collection "
-                     << collection_id;
+    if (const fidl::OneWayStatus status =
+            fidl::WireCall(group_client_end)
+                ->CreateChild(
+                    fuchsia_sysmem2::wire::BufferCollectionTokenGroupCreateChildRequest::Builder(
+                        arena)
+                        .token_request(std::move(*child_servers[i]))
+                        .rights_attenuation_mask(ZX_RIGHT_SAME_RIGHTS)
+                        .Build());
+        !status.ok()) {
+      FX_LOGS(ERROR) << "Failed to create sysmem token group child " << i << ": "
+                     << status.status_string();
       return std::nullopt;
     }
-    out_tokens = std::move(children_res->tokens().value());
   }
-  fit::result<fidl::OneWayError> all_present_status = fit::ok();
   {
     TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionTokenGroup::AllChildrenPresent",
                    "collection_id", collection_id);
-    all_present_status = group->AllChildrenPresent();
+    if (const fidl::OneWayStatus status = fidl::WireCall(group_client_end)->AllChildrenPresent();
+        !status.ok()) {
+      FX_LOGS(ERROR) << "AllChildrenPresent failed: " << status.status_string();
+      return std::nullopt;
+    }
   }
-  if (all_present_status.is_error()) {
-    FX_LOGS(ERROR) << "AllChildrenPresent failed: "
-                   << all_present_status.error_value().FormatDescription();
-    return std::nullopt;
-  }
-  fit::result<fidl::OneWayError> release_status = fit::ok();
   {
     TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionTokenGroup::Release", "collection_id",
                    collection_id);
-    release_status = group->Release();
+    if (const fidl::OneWayStatus status = fidl::WireCall(group_client_end)->Release();
+        !status.ok()) {
+      FX_LOGS(ERROR) << "TokenGroup::Release failed: " << status.status_string();
+      return std::nullopt;
+    }
   }
-  if (release_status.is_error()) {
-    FX_LOGS(ERROR) << "TokenGroup::Release failed: "
-                   << release_status.error_value().FormatDescription();
-    return std::nullopt;
-  }
-  return out_tokens;
+  return std::make_pair(std::move(child0_client), std::move(child1_client));
 }
 
 fidl::Client<fuchsia_sysmem2::BufferCollection> BindEmptyConstraintsParticipant(
@@ -271,16 +291,6 @@ uint64_t ImageImporterImpl::SafeCollectionBufferBytes(const ImportedCollection* 
           s == ImportedCollection::State::kGpuOnly)
              ? collection->per_buffer_bytes_
              : 0;
-}
-
-void ImageImporterImpl::SysmemParticipants::Abandon() {
-  ReleaseSysmemClient(allocation_participant);
-  ReleaseSysmemClient(display_participant);
-  if (display_token.is_valid()) {
-    TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionToken::Release");
-    auto status = fidl::WireCall(display_token)->Release();
-    (void)status;
-  }
 }
 
 // LINT.IfChange
@@ -704,8 +714,9 @@ void ImageImporterImpl::StopOnMain() {
         lock, [this] { return display_imports_outstanding_.load(std::memory_order_acquire) == 0; });
   }
 
-  // Cancel any collections still awaiting coordinator constraint setup so their
-  // `GpuCollection` slots release Vulkan handles before Escher tears down.
+  // Cancel all pending registrations: both collections awaiting async sysmem `Sync()` (canceling
+  // callbacks and releasing pending tokens) and collections awaiting coordinator constraint setup
+  // (releasing `GpuCollection` slots before Escher tears down).
   auto pending_to_abandon = std::move(pending_registrations_);
   pending_registrations_.clear();
   for (auto& [collection_id, pending] : pending_to_abandon) {
@@ -758,57 +769,131 @@ void ImageImporterImpl::StopOnMain() {
   stopped_ = true;
 }
 
-std::optional<ImageImporterImpl::SysmemParticipants> ImageImporterImpl::SetupSysmemParticipants(
-    allocation::GlobalBufferCollectionId collection_id,
-    fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
-    fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken>& parent_token) {
-  SysmemParticipants parts;
-  if (config_.enable_direct_to_display) {
-    auto children = CreatePrunableChildren(parent_token.client_end(), 2, collection_id);
-    if (!children.has_value()) {
-      {
-        TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionToken::Release", "collection_id",
-                       collection_id);
-        auto release_parent = parent_token->Release();
-        (void)release_parent;
-      }
-      return std::nullopt;
-    }
-    fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken> child0(std::move(children->at(0)));
-    // Releasing the unconstrained second group child gives sysmem a GPU-only fallback branch if the
-    // display constraints on child0 are rejected (DESIGN.md#gpu-readable).
-    fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken> empty_child(
-        std::move(children->at(1)));
-    auto release_empty = empty_child->Release();
-    (void)release_empty;
+void ImageImporterImpl::OnSysmemSyncCompleteOnMain(
+    allocation::GlobalBufferCollectionId collection_id, zx_status_t sync_status) {
+  FX_CHECK(utils::IsOnMainThread());
 
-    auto display_check_token = DuplicateTokenSync(child0, collection_id);
-    if (!display_check_token.has_value()) {
-      auto release_child0 = child0->Release();
-      (void)release_child0;
-      auto release_parent = parent_token->Release();
-      (void)release_parent;
-      return std::nullopt;
-    }
-    parts.display_participant = BindEmptyConstraintsParticipant(
-        sysmem_allocator, std::move(*display_check_token), main_dispatcher_, collection_id);
-    if (!parts.display_participant.is_valid()) {
-      auto release_child0 = child0->Release();
-      (void)release_child0;
-      auto release_parent = parent_token->Release();
-      (void)release_parent;
-      return std::nullopt;
-    }
-    parts.display_token = child0.TakeClientEnd();
+  auto it = pending_registrations_.find(collection_id);
+  if (it == pending_registrations_.end()) {
+    return;
   }
 
-  parts.allocation_participant = BindEmptyConstraintsParticipant(
-      sysmem_allocator, parent_token.TakeClientEnd(), main_dispatcher_, collection_id);
-  if (!parts.allocation_participant.is_valid()) {
-    parts.Abandon();
-    return std::nullopt;
+  auto abandon_pending = [&] {
+    std::unique_ptr<PendingRegistration> pending = std::move(it->second);
+    pending_registrations_.erase(it);
+    AbandonRegistration(collection_id, *pending);
+  };
+
+  PendingRegistration& pending = *it->second;
+  if (sync_status != ZX_OK || stopping_.load(std::memory_order_relaxed) ||
+      pending.released_by_allocator || !pending.completer || pending.completer.was_canceled()) {
+    if (sync_status != ZX_OK) {
+      FX_LOGS(ERROR) << "Failed to sync sysmem token for collection " << collection_id << ": "
+                     << zx_status_get_string(sync_status);
+    }
+    abandon_pending();
+    return;
   }
-  return parts;
+
+  auto synced_token = pending.sync_token.UnbindMaybeGetEndpoint();
+  // `UnbindMaybeGetEndpoint()` tears down the binding without resetting the internal client
+  // controller, so clear `sync_token` explicitly to keep `is_valid()` accurate for cleanup.
+  pending.sync_token = {};
+  if (synced_token.is_error() || !synced_token->is_valid()) {
+    abandon_pending();
+    return;
+  }
+
+  fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator = *pending.sysmem_allocator;
+  if (!config_.enable_direct_to_display) {
+    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> parent_token =
+        std::move(synced_token.value());
+    pending.allocation_participant = BindEmptyConstraintsParticipant(
+        sysmem_allocator, std::move(parent_token), main_dispatcher_, collection_id);
+    pending.sysmem_allocator = nullptr;
+    if (!pending.allocation_participant.is_valid()) {
+      abandon_pending();
+      return;
+    }
+    auto gpu_res = renderer_->CreateGpuCollection(collection_id, std::move(pending.gpu_token));
+    if (gpu_res.is_error()) {
+      abandon_pending();
+      return;
+    }
+
+    std::unique_ptr<PendingRegistration> finished = std::move(it->second);
+    pending_registrations_.erase(it);
+
+    auto collection = std::make_shared<ImportedCollection>(collection_id);
+    collection->gpu_collection_ = std::move(gpu_res.value());
+    collection->allocation_participant_ = std::move(finished->allocation_participant);
+    collection->display_reply_received_ = true;
+    collection->display_won_ = false;
+    {
+      std::scoped_lock lock(collections_mutex_);
+      collections_.emplace(collection_id, collection);
+    }
+    StartCollectionAllocationWaits(collection);
+    if (finished->completer) {
+      finished->completer.complete_ok();
+    }
+    return;
+  }
+
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> display_token =
+      std::move(synced_token.value());
+  if (!coordinator_ || (!config_.display_reply_thread &&
+                        watch_state_->channel_closed.load(std::memory_order_relaxed))) {
+    ReleaseToken(display_token, collection_id);
+    abandon_pending();
+    return;
+  }
+
+  pending.display_participant = BindEmptyConstraintsParticipant(
+      sysmem_allocator, std::move(pending.display_check_token), main_dispatcher_, collection_id);
+  if (!pending.display_participant.is_valid()) {
+    pending.sysmem_allocator = nullptr;
+    ReleaseToken(display_token, collection_id);
+    abandon_pending();
+    return;
+  }
+
+  pending.allocation_participant = BindEmptyConstraintsParticipant(
+      sysmem_allocator, std::move(pending.parent_token), main_dispatcher_, collection_id);
+  pending.sysmem_allocator = nullptr;
+  if (!pending.allocation_participant.is_valid()) {
+    ReleaseToken(display_token, collection_id);
+    abandon_pending();
+    return;
+  }
+
+  pending.coordinator_import_in_flight = true;
+  const display::WireBufferCollectionId wire_collection_id =
+      display::ToDisplayFidlBufferCollectionId(collection_id);
+  coordinator_->ImportBufferCollection(
+      wire_collection_id, std::move(display_token),
+      [weak_this = weak_from_this(), gate = main_dispatcher_gate_, collection_id,
+       wire_collection_id](zx::result<> import_res) {
+        gate->Post([weak_this, collection_id, wire_collection_id, import_res]() {
+          if (auto self = weak_this.lock()) {
+            self->FinishCoordinatorCollectionImportOnMain(collection_id, wire_collection_id,
+                                                          import_res);
+          }
+        });
+      });
+
+  auto gpu_res = renderer_->CreateGpuCollection(collection_id, std::move(pending.gpu_token));
+  if (gpu_res.is_error()) {
+    ReleaseSysmemClient(pending.allocation_participant);
+    ReleaseSysmemClient(pending.display_participant);
+    // Intentionally leave `pending` in `pending_registrations_` with a null `gpu_collection` so
+    // `FinishCoordinatorCollectionImportOnMain()` rejects the registration and releases the
+    // coordinator collection once the in-flight `ImportBufferCollection()` reply arrives, keeping
+    // `collection_id` reserved until then.
+    return;
+  }
+
+  pending.gpu_collection = std::move(gpu_res.value());
 }
 
 void ImageImporterImpl::FinishCoordinatorCollectionImportOnMain(
@@ -856,6 +941,7 @@ fpromise::promise<> ImageImporterImpl::ImportBufferCollection(
     allocation::BufferCollectionUsage usage) {
   FX_CHECK(utils::IsOnMainThread());
   FX_CHECK(usage == allocation::BufferCollectionUsage::kClientImage);
+  FX_CHECK(sysmem_allocator.is_valid());
   TRACE_DURATION("gfx", "ImageImporterImpl::ImportBufferCollection", "collection_id",
                  collection_id);
 
@@ -863,12 +949,7 @@ fpromise::promise<> ImageImporterImpl::ImportBufferCollection(
     return fpromise::make_error_promise();
   }
   if (stopping_.load(std::memory_order_relaxed)) {
-    {
-      TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionToken::Release", "collection_id",
-                     collection_id);
-      auto release_token = fidl::WireCall(token)->Release();
-      (void)release_token;
-    }
+    ReleaseToken(token, collection_id);
     return fpromise::make_error_promise();
   }
 
@@ -880,97 +961,110 @@ fpromise::promise<> ImageImporterImpl::ImportBufferCollection(
   }
   if (already_registered) {
     FX_LOGS(ERROR) << "Buffer collection " << collection_id << " is already registered";
-    {
-      TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionToken::Release", "collection_id",
-                     collection_id);
-      auto release_token = fidl::WireCall(token)->Release();
-      (void)release_token;
-    }
+    ReleaseToken(token, collection_id);
     return fpromise::make_error_promise();
   }
 
-  fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken> parent_token(std::move(token));
-  // TODO(https://fxbug.dev/583950650): Avoid blocking main on synchronous sysmem
-  // round trips here and in `SetupSysmemParticipants()`.
-  auto gpu_token = DuplicateTokenSync(parent_token, collection_id);
+  if (config_.enable_direct_to_display &&
+      (!coordinator_ || (!config_.display_reply_thread &&
+                         watch_state_->channel_closed.load(std::memory_order_relaxed)))) {
+    ReleaseToken(token, collection_id);
+    return fpromise::make_error_promise();
+  }
+
+  fidl::Arena<256> arena;
+  auto gpu_token = DuplicateTokenAsync(token, arena, collection_id);
   if (!gpu_token.has_value()) {
-    auto release_parent = parent_token->Release();
-    (void)release_parent;
-    return fpromise::make_error_promise();
-  }
-
-  auto participants = SetupSysmemParticipants(collection_id, sysmem_allocator, parent_token);
-  if (!participants.has_value()) {
-    auto release_gpu = fidl::WireCall(*gpu_token)->Release();
-    (void)release_gpu;
-    return fpromise::make_error_promise();
-  }
-
-  if (!config_.enable_direct_to_display) {
-    auto gpu_res = renderer_->CreateGpuCollection(collection_id, std::move(*gpu_token));
-    if (gpu_res.is_error()) {
-      participants->Abandon();
-      return fpromise::make_error_promise();
-    }
-    auto collection = std::make_shared<ImportedCollection>(collection_id);
-    collection->gpu_collection_ = std::move(gpu_res.value());
-    collection->allocation_participant_ = std::move(participants->allocation_participant);
-    collection->display_reply_received_ = true;
-    collection->display_won_ = false;
-    {
-      std::scoped_lock lock(collections_mutex_);
-      collections_.emplace(collection_id, collection);
-    }
-    StartCollectionAllocationWaits(collection);
-    return fpromise::make_ok_promise();
-  }
-
-  if (!coordinator_ || (!config_.display_reply_thread &&
-                        watch_state_->channel_closed.load(std::memory_order_relaxed))) {
-    auto release_gpu = fidl::WireCall(*gpu_token)->Release();
-    (void)release_gpu;
-    participants->Abandon();
+    ReleaseToken(token, collection_id);
     return fpromise::make_error_promise();
   }
 
   fpromise::bridge<> bridge;
   auto pending = std::make_unique<PendingRegistration>();
-  pending->allocation_participant = std::move(participants->allocation_participant);
-  pending->display_participant = std::move(participants->display_participant);
+  pending->gpu_token = std::move(*gpu_token);
+  pending->sysmem_allocator = &sysmem_allocator;
   pending->completer = std::move(bridge.completer);
-  pending->coordinator_import_in_flight = true;
 
-  const display::WireBufferCollectionId wire_collection_id =
-      display::ToDisplayFidlBufferCollectionId(collection_id);
-  coordinator_->ImportBufferCollection(
-      wire_collection_id, std::move(participants->display_token),
-      [weak_this = weak_from_this(), gate = main_dispatcher_gate_, collection_id,
-       wire_collection_id](zx::result<> import_res) {
-        gate->Post([weak_this, collection_id, wire_collection_id, import_res]() {
-          if (auto self = weak_this.lock()) {
-            self->FinishCoordinatorCollectionImportOnMain(collection_id, wire_collection_id,
-                                                          import_res);
-          }
-        });
-      });
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token_to_sync;
+  if (config_.enable_direct_to_display) {
+    auto children = CreatePrunableChildrenAsync(token, arena, collection_id);
+    if (!children.has_value()) {
+      ReleaseToken(pending->gpu_token, collection_id);
+      ReleaseToken(token, collection_id);
+      return fpromise::make_error_promise();
+    }
+    auto [child0, empty_child] = std::move(*children);
+    // Releasing the unconstrained second group child gives sysmem a GPU-only fallback branch if
+    // the display constraints on child0 are rejected (DESIGN.md#gpu-readable).
+    ReleaseToken(empty_child, collection_id);
 
-  auto gpu_res = renderer_->CreateGpuCollection(collection_id, std::move(*gpu_token));
-  if (gpu_res.is_error()) {
-    ReleaseSysmemClient(pending->allocation_participant);
-    ReleaseSysmemClient(pending->display_participant);
-    pending_registrations_.emplace(collection_id, std::move(pending));
-    return bridge.consumer.promise();
+    auto display_check_token = DuplicateTokenAsync(child0, arena, collection_id);
+    if (!display_check_token.has_value()) {
+      ReleaseToken(child0, collection_id);
+      ReleaseToken(pending->gpu_token, collection_id);
+      ReleaseToken(token, collection_id);
+      return fpromise::make_error_promise();
+    }
+    pending->parent_token = std::move(token);
+    pending->display_check_token = std::move(*display_check_token);
+    token_to_sync = std::move(child0);
+  } else {
+    token_to_sync = std::move(token);
   }
 
-  pending->gpu_collection = std::move(gpu_res.value());
+  // Pipelined one-way `Duplicate()` / `CreateBufferCollectionTokenGroup()` / `CreateChild()` /
+  // `child0->Duplicate()` messages are ordered FIFO on their channels, and sysmem tracks each
+  // created token synchronously before handling the next message. `child0` is bound only after the
+  // root token's `Duplicate()` (for `gpu_token`) and `CreateBufferCollectionTokenGroup()` plus the
+  // group's `CreateChild()` have been processed, and `child0->Duplicate()` (for
+  // `display_check_token`) is queued ahead of `child0->Sync()`. A single async `Sync()` on
+  // `token_to_sync` (`child0` when direct-to-display is enabled, or `token` otherwise) therefore
+  // guarantees `gpu_token`, `child0`, and `display_check_token` are known to sysmem before binding
+  // or handing them to Vulkan / the display coordinator. `empty_child` is only released on its own
+  // channel (never passed to `BindSharedCollection()`), with `AllChildrenPresent()` queued behind
+  // its `CreateChild()`.
+  pending->sync_token.Bind(std::move(token_to_sync), main_dispatcher_);
+  const trace_flow_id_t flow_id = TRACE_CATEGORY_ENABLED("gfx") ? TRACE_NONCE() : 0;
+  if (flow_id != 0) {
+    TRACE_FLOW_BEGIN("gfx", "ImageImporterImpl::ImportBufferCollection[sysmem_sync]", flow_id);
+  }
+  {
+    TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionToken::Sync", "collection_id",
+                   collection_id);
+    pending->sync_token->Sync().ThenExactlyOnce(
+        [weak_this = weak_from_this(), collection_id,
+         flow_id](fidl::WireUnownedResult<fuchsia_sysmem2::BufferCollectionToken::Sync>& result) {
+          TRACE_DURATION("gfx", "ImageImporterImpl::OnSysmemSyncCompleteOnMain", "collection_id",
+                         collection_id);
+          if (flow_id != 0) {
+            TRACE_FLOW_END("gfx", "ImageImporterImpl::ImportBufferCollection[sysmem_sync]",
+                           flow_id);
+          }
+          if (auto self = weak_this.lock()) {
+            self->OnSysmemSyncCompleteOnMain(collection_id, result.status());
+          }
+        });
+  }
+
   pending_registrations_.emplace(collection_id, std::move(pending));
   return bridge.consumer.promise();
 }
 
 void ImageImporterImpl::AbandonRegistration(allocation::GlobalBufferCollectionId collection_id,
                                             PendingRegistration& pending) {
+  pending.sysmem_allocator = nullptr;
   ReleaseSysmemClient(pending.allocation_participant);
   ReleaseSysmemClient(pending.display_participant);
+  if (pending.sync_token.is_valid()) {
+    TRACE_DURATION("gfx", "fuchsia.sysmem2.BufferCollectionToken::Release", "collection_id",
+                   collection_id);
+    auto status = pending.sync_token->Release();
+    (void)status;
+    pending.sync_token = {};
+  }
+  ReleaseToken(pending.parent_token, collection_id);
+  ReleaseToken(pending.gpu_token, collection_id);
+  ReleaseToken(pending.display_check_token, collection_id);
   pending.gpu_collection.reset();
   // FIDL message ordering over the coordinator channel is strictly FIFO: the display coordinator
   // driver is guaranteed to receive `ImportBufferCollection()` first and

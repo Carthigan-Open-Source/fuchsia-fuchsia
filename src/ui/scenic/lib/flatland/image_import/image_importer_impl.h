@@ -155,7 +155,10 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   zx::event SignalWhenReady(std::span<ImportedImage* const> images) override;
 
   // `allocation::BufferCollectionImporter` (main thread only, `kClientImage`
-  // collections; registered with `allocation::Allocator`):
+  // collections; registered with `allocation::Allocator`). The returned promise
+  // completes asynchronously; `sysmem_allocator` must remain alive and bound
+  // until the promise settles or is canceled, `ReleaseBufferCollection()` is
+  // called, or `StopOnMain()` returns.
   fpromise::promise<> ImportBufferCollection(
       allocation::GlobalBufferCollectionId collection_id,
       fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
@@ -220,11 +223,25 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   };
 
   struct PendingRegistration {
+    // Phase-1 async sysmem `Sync()` state (cleared or consumed in `OnSysmemSyncCompleteOnMain()`):
+    // - `sync_token` holds `child0` (later `display_token`) when `enable_direct_to_display` is
+    //   true, and the root `token` when false (leaving `parent_token` and `display_check_token`
+    //   empty).
+    // - `sysmem_allocator` is a non-owning pointer used only in `OnSysmemSyncCompleteOnMain()`.
+    fidl::WireClient<fuchsia_sysmem2::BufferCollectionToken> sync_token;
+    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> parent_token;
+    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> gpu_token;
+    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> display_check_token;
+    fidl::WireClient<fuchsia_sysmem2::Allocator>* sysmem_allocator = nullptr;
+
+    // Phase-2 coordinator collection import and constraint setup state:
     std::unique_ptr<ImportedCollection::GpuCollection> gpu_collection;
     fidl::Client<fuchsia_sysmem2::BufferCollection> allocation_participant;
     fidl::Client<fuchsia_sysmem2::BufferCollection> display_participant;
     bool coordinator_import_in_flight = false;
     bool coordinator_imported_collection = false;
+
+    // Shared across both phases:
     bool released_by_allocator = false;
     fpromise::completer<> completer;
   };
@@ -234,18 +251,8 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
     async::Wait readable_wait;
   };
 
-  struct SysmemParticipants {
-    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> display_token;
-    fidl::Client<fuchsia_sysmem2::BufferCollection> display_participant;
-    fidl::Client<fuchsia_sysmem2::BufferCollection> allocation_participant;
-
-    void Abandon();
-  };
-
-  std::optional<SysmemParticipants> SetupSysmemParticipants(
-      allocation::GlobalBufferCollectionId collection_id,
-      fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
-      fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken>& parent_token);
+  void OnSysmemSyncCompleteOnMain(allocation::GlobalBufferCollectionId collection_id,
+                                  zx_status_t sync_status);
 
   void FinishCoordinatorCollectionImportOnMain(allocation::GlobalBufferCollectionId collection_id,
                                                display::WireBufferCollectionId wire_collection_id,

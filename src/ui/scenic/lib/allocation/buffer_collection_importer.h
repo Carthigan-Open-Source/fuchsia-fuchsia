@@ -37,6 +37,9 @@ class BufferCollectionImporter {
   // is already imported. The collection_id can be reused if the importation fails.
   // |token| must be a valid sysmem token.
   // |usage| determines the type of buffer collection to be imported.
+  // The returned promise may complete asynchronously. `sysmem_allocator` must remain alive and
+  // bound until the promise settles; dropping the promise does not cancel the borrow on all
+  // implementations (for example, `VkRenderer`).
   virtual fpromise::promise<> ImportBufferCollection(
       GlobalBufferCollectionId collection_id,
       fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
