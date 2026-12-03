@@ -129,11 +129,9 @@ void UsbHidbus::HandleInterrupt(fendpoint::Completion completion) {
   if (requeue) {
     req.reset_buffers(ep_in_.GetMapped());
     req.CacheFlushInvalidate(ep_in_.GetMapped());
-    std::vector<fuchsia_hardware_usb_request::Request> requests;
-    requests.push_back(req.take_request());
-    auto result = ep_in_->QueueRequests(std::move(requests));
-    if (result.is_error()) {
-      fdf::error("Failed to queue requests: {}", result.error_value().FormatDescription());
+    fidl::OneWayStatus result = ep_in_.QueueRequest(std::move(req));
+    if (!result.ok()) {
+      fdf::error("Failed to queue requests: {}", result.FormatDescription());
     }
   } else {
     ep_in_.PutRequest(std::move(req));
@@ -151,16 +149,13 @@ void UsbHidbus::Start(
   }
 
   started_ = true;
-  auto req = ep_in_.GetRequest();
-  if (req.has_value()) {
-    req->reset_buffers(ep_in_.GetMapped());
-    req->CacheFlushInvalidate(ep_in_.GetMapped());
-    std::vector<fuchsia_hardware_usb_request::Request> requests;
-    requests.push_back(req->take_request());
-    auto result = ep_in_->QueueRequests(std::move(requests));
-    if (result.is_error()) {
-      fdf::error("Failed to queue requests: {}", result.error_value().FormatDescription());
-    }
+  zx::result<> status = ep_in_.QueueFreeRequest([this](usb::FidlRequest& req) {
+    req.reset_buffers(ep_in_.GetMapped());
+    req.CacheFlushInvalidate(ep_in_.GetMapped());
+    return zx::ok();
+  });
+  if (status.is_error() && status.status_value() != ZX_ERR_SHOULD_WAIT) {
+    fdf::error("Failed to queue requests: {}", status.status_string());
   }
   completer.ReplySuccess();
 }
@@ -283,42 +278,27 @@ void UsbHidbus::SetReport(fhidbus::wire::HidbusSetReportRequest* request,
       return;
     }
 
-    auto req = ep_out_->GetRequest();
-    if (!req.has_value()) {
-      completer.ReplyError(ZX_ERR_SHOULD_WAIT);
-      return;
-    }
-    req->clear_buffers();
-    zx::result<std::vector<size_t>> actual =
-        req->CachedCopyTo(0, request->data.data(), request->data.size(), ep_out_->GetMapped());
-    if (actual.is_error()) {
-      ep_out_->PutRequest(std::move(*req));
-      completer.ReplyError(actual.status_value());
-      return;
-    }
-    ZX_ASSERT(actual->size() == 1);
-    if (request->data.size() != (*actual)[0]) {
-      ep_out_->PutRequest(std::move(*req));
-      completer.ReplyError(ZX_ERR_BUFFER_TOO_SMALL);
-      return;
-    }
-    (*req)->data()->at(0).size((*actual)[0]);
-    const auto& buffer = (*req)->data()->at(0).buffer();
-    std::optional<uint64_t> vmo_id;
-    if (buffer.has_value() && buffer->vmo_id().has_value()) {
-      vmo_id = buffer->vmo_id().value();
-    }
-    std::vector<fuchsia_hardware_usb_request::Request> requests;
-    requests.push_back(req->take_request());
-    auto result = (*ep_out_)->QueueRequests(std::move(requests));
-    if (result.is_error()) {
-      fdf::error("Failed to queue requests: {}", result.error_value().FormatDescription());
-      if (vmo_id.has_value()) {
-        usb::FidlRequest recycle(usb::EndpointType::INTERRUPT);
-        recycle.add_vmo_id(*vmo_id);
-        ep_out_->PutRequest(std::move(recycle));
+    bool prepared = false;
+    zx::result<> result = ep_out_->QueueFreeRequest([&](usb::FidlRequest& req) -> zx::result<> {
+      req.clear_buffers();
+      zx::result<std::vector<size_t>> actual =
+          req.CachedCopyTo(0, request->data.data(), request->data.size(), ep_out_->GetMapped());
+      if (actual.is_error()) {
+        return actual.take_error();
       }
-      completer.ReplyError(result.error_value().status());
+      ZX_ASSERT(actual->size() == 1);
+      if (request->data.size() != (*actual)[0]) {
+        return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
+      }
+      req->data()->at(0).size((*actual)[0]);
+      prepared = true;
+      return zx::ok();
+    });
+    if (result.is_error()) {
+      if (prepared) {
+        fdf::error("Failed to queue requests: {}", result.status_string());
+      }
+      completer.ReplyError(result.status_value());
       return;
     }
     set_report_completer_ = completer.ToAsync();

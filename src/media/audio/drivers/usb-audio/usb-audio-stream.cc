@@ -207,18 +207,17 @@ void UsbAudioStream::ComputePersistentUniqueId() {
   uint16_t vid = parent_.desc().id_vendor;
   uint16_t pid = parent_.desc().id_product;
   audio_stream_unique_id_t fallback_id{
-      .data =
-          {
-              'U',
-              'S',
-              'B',
-              ' ',
-              static_cast<uint8_t>(vid >> 8),
-              static_cast<uint8_t>(vid),
-              static_cast<uint8_t>(pid >> 8),
-              static_cast<uint8_t>(pid),
-              ifc_->iid(),
-          },
+      .data = {
+          'U',
+          'S',
+          'B',
+          ' ',
+          static_cast<uint8_t>(vid >> 8),
+          static_cast<uint8_t>(vid),
+          static_cast<uint8_t>(pid >> 8),
+          static_cast<uint8_t>(pid),
+          ifc_->iid(),
+      },
   };
   persistent_unique_id_ = fallback_id;
 
@@ -1151,7 +1150,7 @@ zx_status_t UsbAudioStream::QueueRequestLocked() {
   ZX_DEBUG_ASSERT((ring_buffer_state_ == RingBufferState::STARTING) ||
                   (ring_buffer_state_ == RingBufferState::STARTED));
 
-  std::vector<fuchsia_hardware_usb_request::Request> request;
+  std::vector<::usb::FidlRequest> request;
   while (auto req = ep_.GetRequest()) {
     // Figure out how much we want to send or receive this time (short or long
     // packet)
@@ -1180,15 +1179,15 @@ zx_status_t UsbAudioStream::QueueRequestLocked() {
     // Schedule this packet to be sent out on the next frame.
     (*req)->information()->isochronous()->frame_id(++usb_frame_num_);
 
-    request.emplace_back(req->take_request());
+    request.emplace_back(std::move(*req));
   }
 
   usb_requests_sent_.Add(request.size());
   usb_requests_outstanding_.Add(request.size());
-  auto result = ep_->QueueRequests(std::move(request));
-  if (result.is_error()) {
-    zxlogf(ERROR, "QueueRequests failed %s", result.error_value().FormatDescription().c_str());
-    return result.error_value().status();
+  fidl::OneWayStatus result = ep_.QueueRequests(std::move(request));
+  if (!result.ok()) {
+    zxlogf(ERROR, "QueueRequests failed %s", result.FormatDescription().c_str());
+    return result.status();
   }
   return ZX_OK;
 }

@@ -227,14 +227,11 @@ zx_status_t RndisFunction::SetOid(uint32_t oid, const uint8_t* buffer, size_t le
         *reqs_iter++ = fidl::ToWire(arena, req.value().take_request());
       }
       if (reqs_iter != requests.begin()) {
-        fidl::OneWayStatus status = bulk_out_ep_.client().wire()->QueueRequests(
-            fidl::VectorView<frequest::wire::Request>::FromExternal(
+        fidl::OneWayStatus status =
+            bulk_out_ep_.QueueRequests(fidl::VectorView<frequest::wire::Request>::FromExternal(
                 requests.data(), std::distance(requests.begin(), reqs_iter)));
         if (!status.ok()) {
           fdf::error("Failed to queue requests: {}", status.FormatDescription());
-          for (auto it = requests.begin(); it != reqs_iter; it++) {
-            bulk_out_ep_.PutRequest(usb::FidlRequest(fidl::ToNatural(std::move(*it))));
-          }
         }
       }
 
@@ -830,7 +827,7 @@ void RndisFunction::QueueTx(QueueTxRequestView request, fdf::Arena& arena,
   }
 
   if (reqs_count > 0) {
-    fidl::OneWayStatus queue_status = bulk_in_ep_.client().wire()->QueueRequests(
+    fidl::OneWayStatus queue_status = bulk_in_ep_.QueueRequests(
         fidl::VectorView<frequest::wire::Request>::FromExternal(reqs.data(), reqs_count));
 
     if (queue_status.ok()) {
@@ -841,7 +838,6 @@ void RndisFunction::QueueTx(QueueTxRequestView request, fdf::Arena& arena,
     } else {
       fdf::error("failed to queue tx requests: {}", queue_status.FormatDescription());
       for (size_t i = 0; i < reqs_count; ++i) {
-        bulk_in_ep_.PutRequest(usb::FidlRequest(fidl::ToNatural(std::move(reqs[i]))));
         results[results_count++] = {.id = queued_ids[i], .status = queue_status.status()};
         transmit_errors_++;
       }
@@ -865,11 +861,10 @@ void RndisFunction::QueueRxSpace(QueueRxSpaceRequestView request, fdf::Arena& ar
           .length = 0,
       };
       rx_buffers[i] = {
-          .meta =
-              {
-                  .port = kPortId,
-                  .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
-              },
+          .meta = {
+              .port = kPortId,
+              .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
+          },
           .data =
               fidl::VectorView<fnetdev::wire::RxBufferPart>::FromExternal(&rx_buffers_parts[i], 1),
       };
@@ -1005,11 +1000,10 @@ void RndisFunction::ProcessRxCompletions(std::vector<fendpoint::Completion> comp
         .length = length,
     };
     rx_buffers[rx_buffers_count] = {
-        .meta =
-            {
-                .port = kPortId,
-                .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
-            },
+        .meta = {
+            .port = kPortId,
+            .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
+        },
         .data = fidl::VectorView<fnetdev::wire::RxBufferPart>::FromExternal(
             &rx_buffers_parts[rx_buffers_count], 1),
     };
@@ -1150,50 +1144,44 @@ void RndisFunction::ProcessRxCompletions(std::vector<fendpoint::Completion> comp
   }
 
   if (reqs_count > 0) {
-    fidl::OneWayStatus queue_status = bulk_out_ep_.client().wire()->QueueRequests(
+    fidl::OneWayStatus queue_status = bulk_out_ep_.QueueRequests(
         fidl::VectorView<frequest::wire::Request>::FromExternal(reqs.data(), reqs_count));
     if (!queue_status.ok()) {
       fdf::error("failed to queue rx requests: {}", queue_status.FormatDescription());
-      for (size_t i = 0; i < reqs_count; ++i) {
-        bulk_out_ep_.PutRequest(usb::FidlRequest(fidl::ToNatural(std::move(reqs[i]))));
-      }
     }
   }
   bulk_out_inspect_.UpdateRxQueue(bulk_out_ep_.GetInFlightCount());
 }
 
 void RndisFunction::Notify() {
-  std::optional<usb::FidlRequest> req = notification_ep_.GetRequest();
-  if (!req) {
-    fdf::error("No notify request available");
-    return;
-  }
-
   rndis_notification notification{
       .notification = htole32(1),
       .reserved = 0,
   };
 
-  zx::result<std::vector<size_t>> copied =
-      req->CachedCopyTo(0, &notification, sizeof(notification), notification_ep_.GetMapped());
-  if (copied.is_error()) {
-    fdf::error("Failed to copy notify request: {}", copied.status_string());
-    notification_ep_.PutRequest(std::move(req.value()));
+  bool copied_ok = false;
+  zx::result<> queue_status =
+      notification_ep_.QueueFreeRequest([&](usb::FidlRequest& req) -> zx::result<> {
+        zx::result<std::vector<size_t>> copied =
+            req.CachedCopyTo(0, &notification, sizeof(notification), notification_ep_.GetMapped());
+        if (copied.is_error()) {
+          fdf::error("Failed to copy notify request: {}", copied.status_string());
+          return copied.take_error();
+        }
+        for (size_t i = 0; i < copied->size(); i++) {
+          req->data()->at(i).size((*copied)[i]);
+        }
+        copied_ok = true;
+        return zx::ok();
+      });
+  if (queue_status.is_error()) {
+    if (copied_ok) {
+      fdf::error("failed to queue notify requests: {}", queue_status.status_string());
+      notification_inspect_.UpdateTxQueue(notification_ep_.GetInFlightCount());
+    } else if (queue_status.status_value() == ZX_ERR_SHOULD_WAIT) {
+      fdf::error("No notify request available");
+    }
     return;
-  }
-  for (size_t i = 0; i < copied->size(); i++) {
-    req.value()->data()->at(i).size((*copied)[i]);
-  }
-
-  fdf::Arena arena(kArenaTag);
-  frequest::wire::Request req_wire = fidl::ToWire(arena, req->take_request());
-
-  fidl::OneWayStatus queue_status = notification_ep_.client().wire()->QueueRequests(
-      fidl::VectorView<frequest::wire::Request>::FromExternal(&req_wire, 1));
-
-  if (!queue_status.ok()) {
-    fdf::error("failed to queue notify requests: {}", queue_status.FormatDescription());
-    notification_ep_.PutRequest(usb::FidlRequest(fidl::ToNatural(std::move(req_wire))));
   }
   notification_inspect_.UpdateTxQueue(notification_ep_.GetInFlightCount());
 }
@@ -1687,11 +1675,10 @@ void RndisFunction::ReturnPendingRxSpace() {
     };
     rx_space_buffers_.pop();
     rx_buffers[idx] = {
-        .meta =
-            {
-                .port = kPortId,
-                .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
-            },
+        .meta = {
+            .port = kPortId,
+            .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
+        },
         .data =
             fidl::VectorView<fnetdev::wire::RxBufferPart>::FromExternal(&rx_buffers_parts[idx], 1),
     };

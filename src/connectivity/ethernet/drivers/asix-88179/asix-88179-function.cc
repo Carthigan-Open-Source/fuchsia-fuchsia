@@ -111,18 +111,16 @@ void FakeUsbAx88179Function::SetOnline(SetOnlineRequestView request,
   memset(&status, 0, sizeof(status));
   status[2] = request->online;
 
-  std::optional<usb::FidlRequest> req = intr_ep_.GetRequest();
-  ZX_ASSERT(req.has_value());
-
-  zx::result<std::vector<size_t>> actual =
-      req->CachedCopyTo(0, status, sizeof(status), intr_ep_.GetMapped());
-  ZX_ASSERT(actual.is_ok());
-  ZX_ASSERT(actual->size() == 1);
-  ZX_ASSERT((*actual)[0] == sizeof(status));
-
-  std::vector<fuchsia_hardware_usb_request::Request> reqs;
-  reqs.emplace_back(req->take_request());
-  ZX_ASSERT(intr_ep_->QueueRequests({std::move(reqs)}).is_ok());
+  ZX_ASSERT(intr_ep_
+                .QueueFreeRequest([&](usb::FidlRequest& req) {
+                  zx::result<std::vector<size_t>> actual =
+                      req.CachedCopyTo(0, status, sizeof(status), intr_ep_.GetMapped());
+                  ZX_ASSERT(actual.is_ok());
+                  ZX_ASSERT(actual->size() == 1);
+                  ZX_ASSERT((*actual)[0] == sizeof(status));
+                  return zx::ok();
+                })
+                .is_ok());
 
   completer.Reply(ZX_OK);
 }

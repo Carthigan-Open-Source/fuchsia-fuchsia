@@ -177,11 +177,10 @@ void UsbCdcFunction::ReturnPendingRxSpace() {
     };
     rx_space_buffers_.pop();
     rx_buffers[i] = {
-        .meta =
-            {
-                .port = kPortId,
-                .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
-            },
+        .meta = {
+            .port = kPortId,
+            .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
+        },
         .data =
             fidl::VectorView<fnetdev::wire::RxBufferPart>::FromExternal(&rx_buffers_parts[i], 1),
     };
@@ -225,15 +224,13 @@ void UsbCdcFunction::CdcSendNotifications() {
   };
 
   usb_cdc_speed_change_notification_t speed_notification = {
-      .notification =
-          {
-              .bmRequestType = kClassInterfaceIn,
-              .bNotification =
-                  fidl::ToUnderlying(fdescriptor::CdcNotification::kConnectionSpeedChange),
-              .wValue = 0,
-              .wIndex = descriptors_.cdc_intf_0.b_interface_number,
-              .wLength = 2 * sizeof(uint32_t),
-          },
+      .notification = {
+          .bmRequestType = kClassInterfaceIn,
+          .bNotification = fidl::ToUnderlying(fdescriptor::CdcNotification::kConnectionSpeedChange),
+          .wValue = 0,
+          .wIndex = descriptors_.cdc_intf_0.b_interface_number,
+          .wLength = 2 * sizeof(uint32_t),
+      },
       .downlink_br = 0,
       .uplink_br = 0,
   };
@@ -307,18 +304,13 @@ void UsbCdcFunction::CdcSendNotifications() {
     return;
   }
 
-  fdf::Arena arena(kArenaTag);
-  std::array<frequest::wire::Request, 2> reqs = {
-      fidl::ToWire(arena, req->take_request()),
-      fidl::ToWire(arena, req2->take_request()),
+  std::array<usb::FidlRequest, 2> reqs = {
+      std::move(*req),
+      std::move(*req2),
   };
-  fidl::OneWayStatus queue_status = intr_ep_.client().wire()->QueueRequests(
-      fidl::VectorView<frequest::wire::Request>::FromExternal(reqs.data(), reqs.size()));
+  fidl::OneWayStatus queue_status = intr_ep_.QueueRequests(reqs);
   if (!queue_status.ok()) {
-    fdf::error("[bug] intr_ep_->QueueRequests(): {}", queue_status.FormatDescription());
-    for (auto &r : reqs) {
-      intr_ep_.PutRequest(usb::FidlRequest(fidl::ToNatural(r)));
-    }
+    fdf::error("[bug] intr_ep_.QueueRequests(): {}", queue_status.FormatDescription());
   }
 }
 
@@ -417,11 +409,10 @@ void UsbCdcFunction::ProcessRxCompletions(std::vector<fendpoint::Completion> com
         .length = static_cast<uint32_t>(request_length),
     };
     rx_buffers[rx_buffers_count] = {
-        .meta =
-            {
-                .port = kPortId,
-                .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
-            },
+        .meta = {
+            .port = kPortId,
+            .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
+        },
         .data = fidl::VectorView<fnetdev::wire::RxBufferPart>::FromExternal(
             &rx_buffers_parts[rx_buffers_count], 1),
     };
@@ -438,13 +429,10 @@ void UsbCdcFunction::ProcessRxCompletions(std::vector<fendpoint::Completion> com
         bulk_out_ep_.PutRequest(usb::FidlRequest(fidl::ToNatural(reqs[i])));
       }
     } else {
-      fidl::OneWayStatus queue_status = bulk_out_ep_.client().wire()->QueueRequests(
+      fidl::OneWayStatus queue_status = bulk_out_ep_.QueueRequests(
           fidl::VectorView<frequest::wire::Request>::FromExternal(reqs.data(), reqs_count));
       if (!queue_status.ok()) {
         fdf::error("failed to queue rx requests: {}", queue_status.FormatDescription());
-        for (size_t i = 0; i < reqs_count; ++i) {
-          bulk_out_ep_.PutRequest(usb::FidlRequest(fidl::ToNatural(reqs[i])));
-        }
       }
     }
   }
@@ -1105,12 +1093,9 @@ struct UsbCdcFunction::SetInterfaceSharedState
       reqs[i] = fidl::ToWire(arena, popped_reqs[i].take_request());
     }
     if (count > 0) {
-      fidl::OneWayStatus queue_status = self->bulk_out_ep_.client().wire()->QueueRequests(reqs);
+      fidl::OneWayStatus queue_status = self->bulk_out_ep_.QueueRequests(reqs);
       if (!queue_status.ok()) {
         fdf::error("Failed to queue rx requests: {}", queue_status.FormatDescription());
-        for (size_t i = 0; i < count; ++i) {
-          self->bulk_out_ep_.PutRequest(usb::FidlRequest(fidl::ToNatural(reqs[i])));
-        }
         if (self->set_interface_state_ == self_shared) {
           self->set_interface_state_.reset();
         }
@@ -1784,14 +1769,11 @@ void UsbCdcFunction::QueueTx(fnetdev::wire::NetworkDeviceImplQueueTxRequest *req
   }
 
   if (reqs_count > 0) {
-    fidl::OneWayStatus queue_status = bulk_in_ep_.client().wire()->QueueRequests(
+    fidl::OneWayStatus queue_status = bulk_in_ep_.QueueRequests(
         fidl::VectorView<frequest::wire::Request>::FromExternal(reqs.data(), reqs_count));
 
     if (!queue_status.ok()) {
       fdf::error("failed to queue tx requests: {}", queue_status.FormatDescription());
-      for (size_t i = 0; i < reqs_count; ++i) {
-        bulk_in_ep_.PutRequest(usb::FidlRequest(fidl::ToNatural(reqs[i])));
-      }
       fidl::VectorView<fnetdev::wire::TxResult> fail_results(arena, reqs_count);
       for (size_t i = 0; i < reqs_count; ++i) {
         fail_results[i] = {.id = queued_ids[i], .status = ZX_ERR_INTERNAL};
@@ -1825,11 +1807,10 @@ void UsbCdcFunction::QueueRxSpace(fnetdev::wire::NetworkDeviceImplQueueRxSpaceRe
           .length = 0,
       };
       rx_buffers[i] = {
-          .meta =
-              {
-                  .port = kPortId,
-                  .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
-              },
+          .meta = {
+              .port = kPortId,
+              .frame_type = fuchsia_hardware_network::FrameType::kEthernet,
+          },
           .data =
               fidl::VectorView<fnetdev::wire::RxBufferPart>::FromExternal(&rx_buffers_parts[i], 1),
       };

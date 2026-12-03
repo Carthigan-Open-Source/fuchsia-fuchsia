@@ -6,8 +6,11 @@
 #define SRC_DEVICES_USB_LIB_USB_ENDPOINT_INCLUDE_USB_ENDPOINT_USB_ENDPOINT_CLIENT_H_
 
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
+#include <lib/zx/result.h>
 
 #include <mutex>
+#include <span>
+#include <vector>
 
 #include <usb/request-fidl.h>
 
@@ -26,9 +29,10 @@ class EndpointClientBase {
   // unmaps VMOs.
   ~EndpointClientBase();
 
-  // Only allow access to client_. Generally this should only be used to call GetInfo,
-  // QueueRequests, and CancelAll, where RegisterVmos and UnregisterVmos will be called accordingly
-  // by AddRequests and DeleteRequest.
+  // Only allow access to client_. Generally this should only be used to call GetInfo, CancelAll,
+  // or client().wire()->QueueRequests() for caller-managed non-pool requests; prefer
+  // QueueRequest/QueueRequests/QueueFreeRequest for pool requests so failed sends recycle requests
+  // back into the pool, and RegisterVmos/UnregisterVmos are managed by AddRequests/DeleteRequest.
   fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint>& operator->() { return client_; }
   fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint>& client() { return client_; }
 
@@ -40,6 +44,49 @@ class EndpointClientBase {
   size_t AddRequests(size_t req_count, size_t size, fuchsia_hardware_usb_request::Buffer::Tag type);
   std::optional<usb::FidlRequest> GetRequest() { return free_reqs_.Get(); }
   void PutRequest(usb::FidlRequest&& request) { free_reqs_.Put(std::move(request)); }
+
+  // Queues `requests` on the endpoint via the wire client. All requests must originate from
+  // `GetRequest()`, because if `client_` is unbound or the one-way FIDL send fails, all requests
+  // are returned to `free_reqs_` via `PutRequest()`. Callers managing their own non-pool requests
+  // should use `client().wire()->QueueRequests()` instead.
+  // Note: because `Endpoint::QueueRequests` is one-way, FIDL intentionally reports
+  // `ZX_ERR_PEER_CLOSED` as `ZX_OK`; observe `SetOnUnbind()` to handle peer closure.
+  fidl::OneWayStatus QueueRequests(
+      fidl::VectorView<fuchsia_hardware_usb_request::wire::Request> requests);
+  fidl::OneWayStatus QueueRequests(std::span<usb::FidlRequest> requests);
+  fidl::OneWayStatus QueueRequests(std::vector<usb::FidlRequest>&& requests) {
+    return QueueRequests(std::span<usb::FidlRequest>(requests));
+  }
+  fidl::OneWayStatus QueueRequest(usb::FidlRequest&& request) {
+    return QueueRequests(std::span<usb::FidlRequest>(&request, 1));
+  }
+
+  // Pops a free request from `free_reqs_`, invokes `prepare(usb::FidlRequest&)`, and queues it via
+  // `QueueRequest()`. Returns `ZX_ERR_SHOULD_WAIT` if no free request is available. If `prepare`
+  // fails or `QueueRequest()` fails, the request is automatically returned to `free_reqs_`.
+  template <typename PrepareFn>
+  zx::result<> QueueFreeRequest(PrepareFn&& prepare) {
+    std::optional<usb::FidlRequest> req = GetRequest();
+    if (!req.has_value()) {
+      return zx::error(ZX_ERR_SHOULD_WAIT);
+    }
+    if (zx::result<> prep_status = prepare(*req); prep_status.is_error()) {
+      PutRequest(std::move(*req));
+      return prep_status;
+    }
+    fidl::OneWayStatus status = QueueRequest(std::move(*req));
+    if (!status.ok()) {
+      return zx::error(status.status());
+    }
+    return zx::ok();
+  }
+
+  // Pops a free request from `free_reqs_` and queues it directly via `QueueRequest()`.
+  // Returns `ZX_ERR_SHOULD_WAIT` if no free request is available. On queue failure, the request is
+  // automatically returned to `free_reqs_`.
+  zx::result<> QueueFreeRequest() {
+    return QueueFreeRequest([](usb::FidlRequest&) { return zx::ok(); });
+  }
   bool RequestsFull() { return free_reqs_.Full(); }
   bool RequestsEmpty() { return free_reqs_.Empty(); }
   size_t GetInFlightCount() { return free_reqs_.GetInFlightCount(); }

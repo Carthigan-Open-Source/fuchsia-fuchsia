@@ -170,10 +170,7 @@ void UmsFunction::RequestQueue(usb::FidlRequest* req) {
   }
 
   atomic_fetch_add(&pending_request_count_, 1);
-  std::vector<frequest::Request> reqs;
-  reqs.emplace_back(req->take_request());
-
-  ZX_ASSERT(ep->client()->QueueRequests(std::move(reqs)).is_ok());
+  ZX_ASSERT(ep->QueueRequest(std::move(*req)).ok());
 }
 
 void UmsFunction::InEpCallback(std::vector<fendpoint::Completion> completion) {

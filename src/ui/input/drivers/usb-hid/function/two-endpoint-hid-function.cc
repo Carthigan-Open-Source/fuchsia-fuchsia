@@ -238,16 +238,10 @@ zx::result<> FakeUsbHidFunction::Start(fdf::DriverContext context) {
 
   out_ep_.AddRequests(1, BULK_MAX_PACKET, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
 
-  std::optional req = out_ep_.GetRequest();
-  FDF_ASSERT(req.has_value());
-
-  std::vector<fuchsia_hardware_usb_request::Request> requests;
-  requests.push_back(req->take_request());
-  fuchsia_hardware_usb_endpoint::EndpointQueueRequestsRequest queue_req;
-  queue_req.req() = std::move(requests);
-  fit::result<fidl::OneWayError> queue_result = out_ep_->QueueRequests(std::move(queue_req));
+  zx::result<> queue_result = out_ep_.QueueFreeRequest();
+  FDF_ASSERT(queue_result.status_value() != ZX_ERR_SHOULD_WAIT);
   if (queue_result.is_error()) {
-    fdf::error("QueueRequests failed: {}", queue_result.error_value().FormatDescription());
+    fdf::error("QueueRequests failed: {}", queue_result.status_string());
   }
 
   fidl::BindServer(dispatcher(), std::move(iface_endpoints->server), this);
@@ -285,16 +279,9 @@ void FakeUsbHidFunction::UsbEndpointOutCallback(
   }
 
   if (active_) {
-    std::optional req = out_ep_.GetRequest();
-    if (req) {
-      std::vector<fuchsia_hardware_usb_request::Request> requests;
-      requests.push_back(req->take_request());
-      fuchsia_hardware_usb_endpoint::EndpointQueueRequestsRequest queue_req;
-      queue_req.req() = std::move(requests);
-      auto queue_result = out_ep_->QueueRequests(std::move(queue_req));
-      if (queue_result.is_error()) {
-        fdf::error("QueueRequests failed: {}", queue_result.error_value().status());
-      }
+    zx::result<> queue_result = out_ep_.QueueFreeRequest();
+    if (queue_result.is_error() && queue_result.status_value() != ZX_ERR_SHOULD_WAIT) {
+      fdf::error("QueueRequests failed: {}", queue_result.status_string());
     }
   }
 }

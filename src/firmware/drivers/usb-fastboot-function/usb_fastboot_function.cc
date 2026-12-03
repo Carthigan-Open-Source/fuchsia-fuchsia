@@ -54,7 +54,7 @@ void UsbFastbootFunction::CleanUpTx(zx_status_t status, usb::FidlRequest req) {
 }
 
 void UsbFastbootFunction::QueueTx() {
-  std::vector<fuchsia_hardware_usb_request::Request> requests;
+  std::vector<usb::FidlRequest> requests;
   requests.reserve(kMaxRequestCount);
 
   while (queued_tx_size_ < total_to_send_) {
@@ -75,17 +75,14 @@ void UsbFastbootFunction::QueueTx() {
     }
     (*req)->data()->at(0).size((*actual)[0]);
 
-    requests.emplace_back(req->take_request());
+    requests.emplace_back(std::move(*req));
     queued_tx_size_ += tx_size;
   }
 
   if (!requests.empty()) {
-    auto result = bulk_in_ep_->QueueRequests(std::move(requests));
-    if (result.is_error()) {
-      fdf::error("Failed to QueueRequests: {}", result.error_value().FormatDescription());
-      for (auto& req : requests) {
-        bulk_in_ep_.PutRequest(usb::FidlRequest(std::move(req)));
-      }
+    fidl::OneWayStatus result = bulk_in_ep_.QueueRequests(std::move(requests));
+    if (!result.ok()) {
+      fdf::error("Failed to QueueRequests: {}", result.FormatDescription());
       if (send_completer_.has_value()) {
         send_completer_->ReplyError(ZX_ERR_INTERNAL);
         send_completer_.reset();
@@ -194,7 +191,7 @@ void UsbFastbootFunction::CleanUpRx(zx_status_t status, usb::FidlRequest req) {
 }
 
 void UsbFastbootFunction::QueueRx() {
-  std::vector<fuchsia_hardware_usb_request::Request> requests;
+  std::vector<usb::FidlRequest> requests;
   requests.reserve(kMaxRequestCount);
   while (queued_rx_size_ < requested_size_) {
     auto req = bulk_out_ep_.GetRequest();
@@ -212,17 +209,14 @@ void UsbFastbootFunction::QueueRx() {
       return;
     }
 
-    requests.emplace_back(req->take_request());
+    requests.emplace_back(std::move(*req));
     queued_rx_size_ += rx_size;
   }
 
   if (!requests.empty()) {
-    auto result = bulk_out_ep_->QueueRequests(std::move(requests));
-    if (result.is_error()) {
-      fdf::error("Failed to QueueRequests: {}", result.error_value().FormatDescription());
-      for (auto& req : requests) {
-        bulk_out_ep_.PutRequest(usb::FidlRequest(std::move(req)));
-      }
+    fidl::OneWayStatus result = bulk_out_ep_.QueueRequests(std::move(requests));
+    if (!result.ok()) {
+      fdf::error("Failed to QueueRequests: {}", result.FormatDescription());
       if (receive_completer_.has_value()) {
         receive_completer_->ReplyError(ZX_ERR_INTERNAL);
         receive_completer_.reset();

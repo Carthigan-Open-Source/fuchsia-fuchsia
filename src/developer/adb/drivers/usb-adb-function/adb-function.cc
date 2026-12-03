@@ -374,7 +374,7 @@ void UsbAdbDevice::SendQueued() {
       continue;
     }
 
-    std::vector<fuchsia_hardware_usb_request::Request> requests;
+    std::vector<usb::FidlRequest> requests;
     std::vector<uint64_t> queued_vmo_ids;
     bool copy_failed = false;
     while (it->start < it->request.data().size()) {
@@ -402,7 +402,7 @@ void UsbAdbDevice::SendQueued() {
       }
 
       queued_vmo_ids.push_back((*req)->data()->at(0).buffer()->vmo_id().value());
-      requests.emplace_back(req->take_request());
+      requests.emplace_back(std::move(*req));
       it->start += actual_total;
     }
 
@@ -422,12 +422,9 @@ void UsbAdbDevice::SendQueued() {
       return;
     }
 
-    // QueueRequests transfers ownership of `requests` to the endpoint FIDL client transport.
-    // If QueueRequests fails, the endpoint channel is closed/unbound; mark transaction failed and
-    // return.
-    auto result = bulk_in_ep_->QueueRequests(std::move(requests));
-    if (result.is_error()) {
-      zxlogf(ERROR, "Failed to QueueRequests %s", result.error_value().FormatDescription().c_str());
+    fidl::OneWayStatus result = bulk_in_ep_.QueueRequests(std::move(requests));
+    if (!result.ok()) {
+      zxlogf(ERROR, "Failed to QueueRequests %s", result.FormatDescription().c_str());
       it->status = ZX_ERR_IO;
       it->start = it->request.data().size();
       if (it->in_flight_vmo_ids.empty()) {
@@ -519,14 +516,9 @@ void UsbAdbDevice::ReceiveQueued() {
       continue;
     }
 
-    // QueueRequests transfers ownership of `requests` via std::move to the endpoint FIDL client,
-    // leaving `requests` empty. If QueueRequests returns an error (e.g. channel closed), return
-    // early as endpoint teardown is initiated.
-    std::vector<fuchsia_hardware_usb_request::Request> requests;
-    requests.emplace_back(req.take_request());
-    auto result = bulk_out_ep_->QueueRequests(std::move(requests));
-    if (result.is_error()) {
-      zxlogf(ERROR, "Failed to QueueRequests %s", result.error_value().FormatDescription().c_str());
+    fidl::OneWayStatus result = bulk_out_ep_.QueueRequest(std::move(req));
+    if (!result.ok()) {
+      zxlogf(ERROR, "Failed to QueueRequests %s", result.FormatDescription().c_str());
       return;
     }
   }
@@ -872,7 +864,7 @@ zx::result<> UsbAdbDevice::EnableEndpoints() {
   function_inspect_.OnConfigured();
 
   // queue RX requests
-  std::vector<fuchsia_hardware_usb_request::Request> requests;
+  std::vector<usb::FidlRequest> requests;
   while (auto req = bulk_out_ep_.GetRequest()) {
     req->reset_buffers(bulk_out_ep_.GetMapped());
     auto status = req->CacheFlushInvalidate(bulk_out_ep_.GetMapped());
@@ -882,15 +874,12 @@ zx::result<> UsbAdbDevice::EnableEndpoints() {
       continue;
     }
 
-    requests.emplace_back(req->take_request());
+    requests.emplace_back(std::move(*req));
   }
 
-  // QueueRequests transfers ownership of `requests` via std::move to the endpoint FIDL client,
-  // leaving `requests` empty. If QueueRequests returns an error (e.g. channel closed), endpoint
-  // teardown is initiated.
-  auto result = bulk_out_ep_->QueueRequests(std::move(requests));
-  if (result.is_error()) {
-    zxlogf(ERROR, "Failed to QueueRequests %s", result.error_value().FormatDescription().c_str());
+  fidl::OneWayStatus result = bulk_out_ep_.QueueRequests(std::move(requests));
+  if (!result.ok()) {
+    zxlogf(ERROR, "Failed to QueueRequests %s", result.FormatDescription().c_str());
   }
 
   if (adb_binding_.has_value()) {

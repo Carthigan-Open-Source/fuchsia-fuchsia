@@ -5,6 +5,7 @@
 #include "src/devices/usb/lib/usb-endpoint/include/usb-endpoint/usb-endpoint-client.h"
 
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
+#include <lib/async/cpp/task.h>
 #include <lib/fit/defer.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/pager.h>
@@ -116,6 +117,7 @@ class UsbEndpointClientTest : public zxtest::Test {
       std::function<void(std::vector<fuchsia_hardware_usb_endpoint::Completion>)> on_completion) {
     on_completion_ = std::move(on_completion);
   }
+  async_dispatcher_t* client_dispatcher() { return client_loop_.dispatcher(); }
 
  private:
   async::Loop client_loop_{&kAsyncLoopConfigNeverAttachToThread};
@@ -228,13 +230,12 @@ TEST_F(UsbEndpointClientTest, RxRequests) {
   std::optional<usb::FidlRequest> req_vmo = client_->GetRequest();
   ASSERT_TRUE(req_vmo.has_value());
 
-  std::vector<fuchsia_hardware_usb_request::Request> f_reqs;
-  f_reqs.push_back(req_data->take_request());
-  f_reqs.push_back(req_vmo->take_request());
+  std::vector<usb::FidlRequest> f_reqs;
+  f_reqs.push_back(std::move(*req_data));
+  f_reqs.push_back(std::move(*req_vmo));
 
-  fit::result<fidl::OneWayError> res = (*client_)->QueueRequests(
-      fuchsia_hardware_usb_endpoint::EndpointQueueRequestsRequest{std::move(f_reqs)});
-  ASSERT_TRUE(res.is_ok(), "%s", res.error_value().FormatDescription().c_str());
+  fidl::OneWayStatus res = client_->QueueRequests(std::move(f_reqs));
+  ASSERT_TRUE(res.ok(), "%s", res.FormatDescription().c_str());
 
   libsync::Completion completion;
   std::vector<fuchsia_hardware_usb_endpoint::Completion> completed_reqs;
@@ -308,9 +309,6 @@ TEST_F(UsbEndpointClientTest, TxRequests) {
     std::vector<uint8_t> test_data = {0x1, 0x2, 0x3, 0x4};
     req->CopyTo(0, test_data.data(), test_data.size(), client_->GetMapped());
 
-    std::vector<fuchsia_hardware_usb_request::Request> f_reqs;
-    f_reqs.push_back(req->take_request());
-
     server_->fake_endpoint(kEpAddr).set_on_queue_requests([&](FakeUsbEndpoint& ep) {
       auto complete = fit::defer([&]() { read_completion.Signal(); });
       zx::result read_res = ep.ReadPendingRequestData();
@@ -318,9 +316,8 @@ TEST_F(UsbEndpointClientTest, TxRequests) {
       EXPECT_BYTES_EQ(read_res.value().data(), test_data.data(), test_data.size());
     });
 
-    fit::result<fidl::OneWayError> res = (*client_)->QueueRequests(
-        fuchsia_hardware_usb_endpoint::EndpointQueueRequestsRequest{std::move(f_reqs)});
-    ASSERT_TRUE(res.is_ok(), "%s", res.error_value().FormatDescription().c_str());
+    fidl::OneWayStatus res = client_->QueueRequest(std::move(*req));
+    ASSERT_TRUE(res.ok(), "%s", res.FormatDescription().c_str());
 
     read_completion.Wait();
     read_completion.Reset();
@@ -349,9 +346,6 @@ TEST_F(UsbEndpointClientTest, TxRequests) {
     std::vector<uint8_t> test_data = {0x5, 0x6, 0x7, 0x8};
     req->CopyTo(0, test_data.data(), test_data.size(), client_->GetMapped());
 
-    std::vector<fuchsia_hardware_usb_request::Request> f_reqs;
-    f_reqs.push_back(req->take_request());
-
     server_->fake_endpoint(kEpAddr).set_on_queue_requests([&](FakeUsbEndpoint& ep) {
       auto read_res = ep.ReadPendingRequestData();
       ASSERT_OK(read_res.status_value());
@@ -359,9 +353,8 @@ TEST_F(UsbEndpointClientTest, TxRequests) {
       read_completion.Signal();
     });
 
-    fit::result<fidl::OneWayError> res = (*client_)->QueueRequests(
-        fuchsia_hardware_usb_endpoint::EndpointQueueRequestsRequest{std::move(f_reqs)});
-    ASSERT_TRUE(res.is_ok(), "%s", res.error_value().FormatDescription().c_str());
+    fidl::OneWayStatus res = client_->QueueRequest(std::move(*req));
+    ASSERT_TRUE(res.ok(), "%s", res.FormatDescription().c_str());
 
     read_completion.Wait();
     read_completion.Reset();
@@ -540,6 +533,156 @@ TEST_F(UsbEndpointClientTest, FakeEndpointRegisterClientProvidedVmo) {
         unreg_wait.Signal();
       });
   unreg_wait.Wait();
+}
+
+TEST_F(UsbEndpointClientTest, QueueRequestsEmptyReturnsOk) {
+  std::vector<usb::FidlRequest> empty_reqs;
+  EXPECT_TRUE(client_->QueueRequests(std::move(empty_reqs)).ok());
+  EXPECT_TRUE(
+      client_->QueueRequests(fidl::VectorView<fuchsia_hardware_usb_request::wire::Request>{}).ok());
+}
+
+TEST_F(UsbEndpointClientTest, QueueRequestsUnboundRecyclesToPool) {
+  struct StubDevice {
+    void Complete(std::vector<fuchsia_hardware_usb_endpoint::Completion>) {}
+  } stub;
+  usb::EndpointClient<StubDevice> unbound(usb::EndpointType::BULK, &stub,
+                                          std::mem_fn(&StubDevice::Complete));
+  ASSERT_EQ(unbound.AddRequests(2, 16, fuchsia_hardware_usb_request::Buffer::Tag::kData), 2u);
+
+  std::optional<usb::FidlRequest> req1 = unbound.GetRequest();
+  ASSERT_TRUE(req1.has_value());
+  EXPECT_FALSE(unbound.QueueRequest(std::move(*req1)).ok());
+  EXPECT_TRUE(unbound.RequestsFull());
+
+  std::vector<usb::FidlRequest> batch;
+  batch.push_back(std::move(*unbound.GetRequest()));
+  batch.push_back(std::move(*unbound.GetRequest()));
+  EXPECT_TRUE(unbound.RequestsEmpty());
+  EXPECT_FALSE(unbound.QueueRequests(std::move(batch)).ok());
+  EXPECT_TRUE(unbound.RequestsFull());
+
+  fidl::Arena arena;
+  fidl::VectorView<fuchsia_hardware_usb_request::wire::Request> wire_reqs(arena, 1);
+  wire_reqs[0] = fidl::ToWire(arena, unbound.GetRequest()->take_request());
+  EXPECT_FALSE(unbound.QueueRequests(wire_reqs).ok());
+  EXPECT_TRUE(unbound.RequestsFull());
+}
+
+TEST_F(UsbEndpointClientTest, QueueRequestsExceedingMaxRecyclesAll) {
+  constexpr size_t kOverMax = fuchsia_hardware_usb_endpoint::kRequestMax + 1;
+  ASSERT_EQ(client_->AddRequests(kOverMax, 16, fuchsia_hardware_usb_request::Buffer::Tag::kData),
+            kOverMax);
+
+  std::vector<usb::FidlRequest> batch;
+  batch.reserve(kOverMax);
+  for (size_t i = 0; i < kOverMax; ++i) {
+    std::optional<usb::FidlRequest> req = client_->GetRequest();
+    ASSERT_TRUE(req.has_value());
+    batch.push_back(std::move(*req));
+  }
+  EXPECT_TRUE(client_->RequestsEmpty());
+
+  fidl::OneWayStatus status = client_->QueueRequests(std::move(batch));
+  EXPECT_FALSE(status.ok());
+  EXPECT_TRUE(client_->RequestsFull());
+  EXPECT_EQ(client_->GetInFlightCount(), 0u);
+}
+
+TEST_F(UsbEndpointClientTest, QueueRequestsAfterTeardownRecyclesVmoId) {
+  server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
+  ASSERT_EQ(client_->AddRequests(1, 32, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId), 1u);
+
+  std::optional<usb::FidlRequest> req = client_->GetRequest();
+  ASSERT_TRUE(req.has_value());
+  const uint64_t expected_vmo_id = (*req)->data()->at(0).buffer()->vmo_id().value();
+
+  client_->client().AsyncTeardown();
+  libsync::Completion teardown_done;
+  ASSERT_OK(async::PostTask(client_dispatcher(), [&]() { teardown_done.Signal(); }));
+  teardown_done.Wait();
+
+  fidl::OneWayStatus status = client_->QueueRequest(std::move(*req));
+  EXPECT_FALSE(status.ok());
+  EXPECT_STATUS(status.status(), ZX_ERR_CANCELED);
+  EXPECT_TRUE(client_->RequestsFull());
+
+  std::optional<usb::FidlRequest> recycled = client_->GetRequest();
+  ASSERT_TRUE(recycled.has_value());
+  EXPECT_EQ((*recycled)->data()->at(0).buffer()->vmo_id().value(), expected_vmo_id);
+  client_->PutRequest(std::move(*recycled));
+}
+
+TEST_F(UsbEndpointClientTest, QueueFreeRequest) {
+  // Empty pool returns ZX_ERR_SHOULD_WAIT without invoking callback.
+  bool called = false;
+  zx::result<> empty_res = client_->QueueFreeRequest([&](usb::FidlRequest&) {
+    called = true;
+    return zx::ok();
+  });
+  EXPECT_STATUS(empty_res.status_value(), ZX_ERR_SHOULD_WAIT);
+  EXPECT_FALSE(called);
+  EXPECT_STATUS(client_->QueueFreeRequest().status_value(), ZX_ERR_SHOULD_WAIT);
+
+  server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
+  ASSERT_EQ(client_->AddRequests(1, 32, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId), 1u);
+
+  // Prepare error recycles the request back into the pool.
+  zx::result<> prep_err = client_->QueueFreeRequest(
+      [](usb::FidlRequest&) -> zx::result<> { return zx::error(ZX_ERR_BUFFER_TOO_SMALL); });
+  EXPECT_STATUS(prep_err.status_value(), ZX_ERR_BUFFER_TOO_SMALL);
+  EXPECT_TRUE(client_->RequestsFull());
+
+  // Successful prepared send delivers payload and completes cleanly.
+  libsync::Completion read_completion;
+  libsync::Completion event_completion;
+  const std::vector<uint8_t> payload = {0xaa, 0xbb, 0xcc, 0xdd};
+  server_->fake_endpoint(kEpAddr).set_on_queue_requests([&](FakeUsbEndpoint& ep) {
+    zx::result read_res = ep.ReadPendingRequestData();
+    ASSERT_OK(read_res.status_value());
+    EXPECT_BYTES_EQ(read_res->data(), payload.data(), payload.size());
+    read_completion.Signal();
+  });
+  set_on_completion([&](std::vector<fuchsia_hardware_usb_endpoint::Completion> completions) {
+    ASSERT_EQ(completions.size(), 1u);
+    client_->PutRequest(usb::FidlRequest(std::move(*completions[0].request())));
+    event_completion.Signal();
+  });
+
+  zx::result<> ok_res = client_->QueueFreeRequest([&](usb::FidlRequest& req) {
+    req.clear_buffers();
+    std::vector<size_t> copied =
+        req.CopyTo(0, payload.data(), payload.size(), client_->GetMapped());
+    EXPECT_EQ(copied.size(), 1u);
+    req->data()->at(0).size(copied[0]);
+    return zx::ok();
+  });
+  ASSERT_OK(ok_res.status_value());
+  read_completion.Wait();
+  server_->fake_endpoint(kEpAddr).RequestComplete(ZX_OK, 0);
+  event_completion.Wait();
+  EXPECT_TRUE(client_->RequestsFull());
+
+  // No-callback overload queues directly.
+  read_completion.Reset();
+  event_completion.Reset();
+  server_->fake_endpoint(kEpAddr).set_on_queue_requests(
+      [&](FakeUsbEndpoint&) { read_completion.Signal(); });
+  ASSERT_OK(client_->QueueFreeRequest().status_value());
+  read_completion.Wait();
+  server_->fake_endpoint(kEpAddr).RequestComplete(ZX_OK, 0);
+  event_completion.Wait();
+  EXPECT_TRUE(client_->RequestsFull());
+
+  // Send failure after teardown recycles the request.
+  client_->client().AsyncTeardown();
+  libsync::Completion teardown_done;
+  ASSERT_OK(async::PostTask(client_dispatcher(), [&]() { teardown_done.Signal(); }));
+  teardown_done.Wait();
+
+  zx::result<> send_err = client_->QueueFreeRequest();
+  EXPECT_STATUS(send_err.status_value(), ZX_ERR_CANCELED);
+  EXPECT_TRUE(client_->RequestsFull());
 }
 
 }  // namespace

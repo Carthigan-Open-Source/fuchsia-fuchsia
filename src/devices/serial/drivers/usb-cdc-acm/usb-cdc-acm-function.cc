@@ -112,14 +112,9 @@ void FakeUsbCdcAcmFunction::SetConfigured(SetConfiguredRequest& request,
 
   function_->ConfigureEndpoint({bulk_out_addr_, std::move(config_out)});
 
-  auto req = bulk_out_ep_.GetRequest();
-  if (req.has_value()) {
-    std::vector<fuchsia_hardware_usb_request::Request> reqs;
-    reqs.emplace_back(req->take_request());
-    fit::result<fidl::OneWayError> result = bulk_out_ep_->QueueRequests({std::move(reqs)});
-    if (result.is_error()) {
-      fdf::error("QueueRequests failed: {}", result.error_value().FormatDescription());
-    }
+  zx::result<> result = bulk_out_ep_.QueueFreeRequest();
+  if (result.is_error() && result.status_value() != ZX_ERR_SHOULD_WAIT) {
+    fdf::error("QueueRequests failed: {}", result.status_string());
   }
 
   completer.Reply(zx::ok());
@@ -148,7 +143,7 @@ void FakeUsbCdcAcmFunction::OutComplete(
     std::vector<fuchsia_hardware_usb_endpoint::Completion> completions) {
   fbl::AutoLock lock(&mtx_);
   uint8_t buffer[kBulkMaxPacket];
-  std::vector<fuchsia_hardware_usb_request::Request> return_reqs;
+  std::vector<usb::FidlRequest> return_reqs;
   for (auto& c : completions) {
     usb::FidlRequest req(std::move(c.request().value()));
     if (*c.status() != ZX_OK || !configured_) {
@@ -157,40 +152,35 @@ void FakeUsbCdcAcmFunction::OutComplete(
     }
     uint64_t size = c.transfer_size().value();
     FDF_ASSERT(size <= kBulkMaxPacket);
-    auto put_req = fit::defer([&] { return_reqs.emplace_back(req.take_request()); });
+    auto put_req = fit::defer([&] { return_reqs.emplace_back(std::move(req)); });
     if (size == 0) {
       continue;
     }
-    std::optional req_out = bulk_in_ep_.GetRequest();
-    if (!req_out.has_value()) {
-      fdf::error("No IN request available");
-      continue;
-    }
+    zx::result<> in_result = bulk_in_ep_.QueueFreeRequest([&](usb::FidlRequest& req_out) {
+      req.CopyFrom(0, buffer, size, bulk_out_ep_.GetMapped());
 
-    req.CopyFrom(0, buffer, size, bulk_out_ep_.GetMapped());
-
-    // Queue up the exact same read data, unless the read was a single '0', in which case queue an
-    // empty response.
-    if (size == 1 && buffer[0] == '0') {
-      size = 0;
-    }
-    std::vector<size_t> copied = req_out->CopyTo(0, buffer, size, bulk_in_ep_.GetMapped());
-    for (size_t i = 0; i < copied.size(); i++) {
-      req_out.value()->data()->at(i).size(copied[i]);
-    }
-
-    std::vector<fuchsia_hardware_usb_request::Request> reqs;
-    reqs.emplace_back(req_out->take_request());
-    fit::result<fidl::OneWayError> result = bulk_in_ep_->QueueRequests({std::move(reqs)});
-    if (result.is_error()) {
-      fdf::error("QueueRequests IN failed: {}", result.error_value().FormatDescription());
+      // Queue up the exact same read data, unless the read was a single '0', in which case queue an
+      // empty response.
+      size_t reply_size = (size == 1 && buffer[0] == '0') ? 0 : size;
+      std::vector<size_t> copied = req_out.CopyTo(0, buffer, reply_size, bulk_in_ep_.GetMapped());
+      for (size_t i = 0; i < copied.size(); i++) {
+        req_out->data()->at(i).size(copied[i]);
+      }
+      return zx::ok();
+    });
+    if (in_result.is_error()) {
+      if (in_result.status_value() == ZX_ERR_SHOULD_WAIT) {
+        fdf::error("No IN request available");
+      } else {
+        fdf::error("QueueRequests IN failed: {}", in_result.status_string());
+      }
     }
   }
 
   if (!return_reqs.empty()) {
-    fit::result<fidl::OneWayError> result = bulk_out_ep_->QueueRequests(std::move(return_reqs));
-    if (result.is_error()) {
-      fdf::error("QueueRequests OUT failed: {}", result.error_value().FormatDescription());
+    fidl::OneWayStatus result = bulk_out_ep_.QueueRequests(std::move(return_reqs));
+    if (!result.ok()) {
+      fdf::error("QueueRequests OUT failed: {}", result.FormatDescription());
     }
   }
 }

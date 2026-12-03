@@ -27,53 +27,45 @@ void FidlDevice::Stop(fdf::StopCompleter completer) {
 }
 
 void FidlDevice::QueueOut(std::vector<uint8_t> data) {
-  std::optional<usb::FidlRequest> req = bulk_out_ep_.GetRequest();
-  if (!req) {
-    fdf::error("No requests available");
-    out_completer_->Reply(zx::error(ZX_ERR_BAD_STATE));
-    out_completer_.reset();
-    return;
-  }
-
-  req->clear_buffers();
-  auto actual = req->CopyTo(0, data.data(), data.size(), bulk_out_ep_.GetMapped());
-  (*req)->data()->at(0).size(actual[0]);
-  if (actual[0] != data.size()) {
-    out_completer_->Reply(zx::error(ZX_ERR_BUFFER_TOO_SMALL));
-    out_completer_.reset();
-    return;
-  }
-
-  std::vector<fuchsia_hardware_usb_request::Request> requests;
-  requests.emplace_back(req->take_request());
-  auto result = bulk_out_ep_->QueueRequests(std::move(requests));
+  bool prepared = false;
+  zx::result<> result = bulk_out_ep_.QueueFreeRequest([&](usb::FidlRequest& req) -> zx::result<> {
+    req.clear_buffers();
+    std::vector<size_t> actual = req.CopyTo(0, data.data(), data.size(), bulk_out_ep_.GetMapped());
+    req->data()->at(0).size(actual[0]);
+    if (actual[0] != data.size()) {
+      return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
+    }
+    prepared = true;
+    return zx::ok();
+  });
   if (result.is_error()) {
-    fdf::error("Failed to QueueRequests {}", result.error_value().FormatDescription().c_str());
-    out_completer_->Reply(zx::error(ZX_ERR_INTERNAL));
+    if (prepared) {
+      fdf::error("Failed to QueueRequests {}", result.status_string());
+      out_completer_->Reply(zx::error(ZX_ERR_INTERNAL));
+    } else if (result.status_value() == ZX_ERR_SHOULD_WAIT) {
+      fdf::error("No requests available");
+      out_completer_->Reply(zx::error(ZX_ERR_BAD_STATE));
+    } else {
+      out_completer_->Reply(zx::error(result.status_value()));
+    }
     out_completer_.reset();
-    return;
   }
 }
 
 void FidlDevice::QueueIn(size_t size) {
-  std::optional<usb::FidlRequest> req = bulk_in_ep_.GetRequest();
-  if (!req) {
-    fdf::error("No requests available");
-    in_completer_->Reply(zx::error(ZX_ERR_BAD_STATE));
-    in_completer_.reset();
-    return;
-  }
-
-  (*req)->data()->at(0).size(size);
-
-  std::vector<fuchsia_hardware_usb_request::Request> requests;
-  requests.emplace_back(req->take_request());
-  auto result = bulk_in_ep_->QueueRequests(std::move(requests));
+  zx::result<> result = bulk_in_ep_.QueueFreeRequest([size](usb::FidlRequest& req) {
+    req->data()->at(0).size(size);
+    return zx::ok();
+  });
   if (result.is_error()) {
-    fdf::error("Failed to QueueRequests {}", result.error_value().FormatDescription().c_str());
-    in_completer_->Reply(zx::error(ZX_ERR_INTERNAL));
+    if (result.status_value() == ZX_ERR_SHOULD_WAIT) {
+      fdf::error("No requests available");
+      in_completer_->Reply(zx::error(ZX_ERR_BAD_STATE));
+    } else {
+      fdf::error("Failed to QueueRequests {}", result.status_string());
+      in_completer_->Reply(zx::error(ZX_ERR_INTERNAL));
+    }
     in_completer_.reset();
-    return;
   }
 }
 

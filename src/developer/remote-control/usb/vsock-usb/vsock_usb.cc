@@ -308,7 +308,7 @@ zx_status_t VsockUsb::StartSocketSession() {
   HandleSocketAvailable();
   ProcessReadsFromSocket();
 
-  std::vector<fuchsia_hardware_usb_request::Request> requests;
+  std::vector<usb::FidlRequest> requests;
   while (auto req = bulk_out_ep_.GetRequest()) {
     req->reset_buffers(bulk_out_ep_.GetMapped());
     zx_status_t cache_status = req->CacheFlushInvalidate(bulk_out_ep_.GetMapped());
@@ -316,17 +316,14 @@ zx_status_t VsockUsb::StartSocketSession() {
       FDF_SLOG(ERROR, "Cache flush failed", KV("status", zx_status_get_string(cache_status)));
     }
 
-    requests.emplace_back(req->take_request());
+    requests.emplace_back(std::move(*req));
   }
   if (!requests.empty()) {
     FDF_SLOG(TRACE, "Queueing read requests", KV("count", requests.size()));
-    auto result = bulk_out_ep_->QueueRequests(std::move(requests));
-    if (result.is_error()) {
-      FDF_SLOG(ERROR, "Failed to QueueRequests",
-               KV("status", result.error_value().FormatDescription()));
-      // Note: `requests` was moved into QueueRequests and consumed by the FIDL transport.
-      // If QueueRequests fails, these requests cannot be reclaimed at this layer.
-      return result.error_value().status();
+    fidl::OneWayStatus result = bulk_out_ep_.QueueRequests(std::move(requests));
+    if (!result.ok()) {
+      FDF_SLOG(ERROR, "Failed to QueueRequests", KV("status", result.FormatDescription()));
+      return result.status();
     }
   }
 
@@ -621,14 +618,10 @@ void VsockUsb::HandleSocketReadable(async_dispatcher_t*, async::WaitBase*, zx_st
       ZX_ASSERT(!bulk_in_ep_.RequestsFull());
       bulk_in_ep_.PutRequest(std::move(*request));
     } else {
-      std::vector<fuchsia_hardware_usb_request::Request> requests;
-      requests.emplace_back(request->take_request());
       FDF_LOG(DEBUG, "Queuing write request (data)");
-      auto result = bulk_in_ep_->QueueRequests(std::move(requests));
-      if (result.is_error()) {
-        FDF_SLOG(ERROR, "Failed to QueueRequests",
-                 KV("status", result.error_value().FormatDescription()));
-        // Note: `requests` was moved into QueueRequests and consumed by the FIDL transport.
+      fidl::OneWayStatus result = bulk_in_ep_.QueueRequest(std::move(*request));
+      if (!result.ok()) {
+        FDF_SLOG(ERROR, "Failed to QueueRequests", KV("status", result.FormatDescription()));
       }
     }
   } else {
@@ -895,19 +888,10 @@ void VsockUsb::ReadComplete(fendpoint::Completion completion) {
 
   if (Online() && status != ZX_ERR_CANCELED && status != ZX_ERR_BAD_STATE) {
     request.reset_buffers(bulk_out_ep_.GetMapped());
-
-    // Only extract the underlying FIDL request when we are actively online and
-    // re-queueing to the endpoint. If the driver is offline or shutting down,
-    // `request` must remain intact so it can be returned to `bulk_out_ep_` in
-    // the else branch below.
-    std::vector<fuchsia_hardware_usb_request::Request> requests;
-    requests.emplace_back(request.take_request());
     FDF_LOG(TRACE, "Re-queuing read request");
-    auto result = bulk_out_ep_->QueueRequests(std::move(requests));
-    if (result.is_error()) {
-      FDF_SLOG(ERROR, "Failed to QueueRequests",
-               KV("status", result.error_value().FormatDescription()));
-      // Note: `requests` was moved into QueueRequests and consumed by the FIDL transport.
+    fidl::OneWayStatus result = bulk_out_ep_.QueueRequest(std::move(request));
+    if (!result.ok()) {
+      FDF_SLOG(ERROR, "Failed to QueueRequests", KV("status", result.FormatDescription()));
     }
   } else {
     ZX_ASSERT(!bulk_out_ep_.RequestsFull());

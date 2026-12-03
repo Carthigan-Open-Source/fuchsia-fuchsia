@@ -84,6 +84,41 @@ size_t EndpointClientBase::AddRequests(size_t req_count, size_t size,
   }
 }
 
+fidl::OneWayStatus EndpointClientBase::QueueRequests(
+    fidl::VectorView<fuchsia_hardware_usb_request::wire::Request> requests) {
+  if (requests.empty()) {
+    return fidl::OneWayStatus(fidl::Status::Ok());
+  }
+  ZX_DEBUG_ASSERT(GetInFlightCount() >= requests.size());
+  fidl::OneWayStatus status = client_.is_valid() ? client_.wire()->QueueRequests(requests)
+                                                 : fidl::OneWayStatus(fidl::Status::Unbound());
+  if (!status.ok()) {
+    for (fuchsia_hardware_usb_request::wire::Request& req : requests) {
+      PutRequest(usb::FidlRequest(fidl::ToNatural(req)));
+    }
+  }
+  return status;
+}
+
+fidl::OneWayStatus EndpointClientBase::QueueRequests(std::span<usb::FidlRequest> requests) {
+  if (requests.empty()) {
+    return fidl::OneWayStatus(fidl::Status::Ok());
+  }
+  ZX_DEBUG_ASSERT(GetInFlightCount() >= requests.size());
+  if (!client_.is_valid()) {
+    for (usb::FidlRequest& req : requests) {
+      PutRequest(std::move(req));
+    }
+    return fidl::OneWayStatus(fidl::Status::Unbound());
+  }
+  fidl::Arena<2048> arena;
+  fidl::VectorView<fuchsia_hardware_usb_request::wire::Request> wire_reqs(arena, requests.size());
+  for (size_t i = 0; i < requests.size(); ++i) {
+    wire_reqs[i] = fidl::ToWire(arena, requests[i].take_request());
+  }
+  return QueueRequests(wire_reqs);
+}
+
 zx_status_t EndpointClientBase::DeleteRequest(usb::FidlRequest&& request) {
   zx_status_t ret_status = ZX_OK;
   std::vector<uint64_t> vmo_ids;

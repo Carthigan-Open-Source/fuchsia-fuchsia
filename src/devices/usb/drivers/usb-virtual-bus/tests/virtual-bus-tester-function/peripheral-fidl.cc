@@ -234,71 +234,53 @@ void FidlTestFunction::handle_unknown_method(
 }
 
 void FidlTestFunction::QueueOut() {
-  auto req = bulk_out_ep_.GetRequest();
-  if (!req.has_value()) {
-    fdf::error("Failed to get request for bulk_out_ep_");
-    expect_out_->Reply(zx::error(ZX_ERR_SHOULD_WAIT));
-    expect_out_.reset();
-    return;
-  }
-  (*req)->data()->at(0).size(kMaxPacketSize);
-
-  const uint64_t vmo_id = (*req)->data()->at(0).buffer()->vmo_id().value();
-  std::vector<fuchsia_hardware_usb_request::Request> requests;
-  requests.push_back(req->take_request());
-  auto result = bulk_out_ep_->QueueRequests(std::move(requests));
+  zx::result<> result = bulk_out_ep_.QueueFreeRequest([](usb::FidlRequest& req) {
+    req->data()->at(0).size(kMaxPacketSize);
+    return zx::ok();
+  });
   if (result.is_error()) {
-    fdf::error("Failed to QueueRequests {}", result.error_value().FormatDescription().c_str());
-    usb::FidlRequest recycle(usb::EndpointType::BULK);
-    recycle.add_vmo_id(vmo_id);
-    bulk_out_ep_.PutRequest(std::move(recycle));
-    expect_out_->Reply(zx::error(ZX_ERR_INTERNAL));
+    if (result.status_value() == ZX_ERR_SHOULD_WAIT) {
+      fdf::error("Failed to get request for bulk_out_ep_");
+      expect_out_->Reply(zx::error(ZX_ERR_SHOULD_WAIT));
+    } else {
+      fdf::error("Failed to QueueRequests {}", result.status_string());
+      expect_out_->Reply(zx::error(ZX_ERR_INTERNAL));
+    }
     expect_out_.reset();
-    return;
   }
 }
 
 void FidlTestFunction::QueueIn(std::vector<uint8_t> data) {
   size_t size = data.size();
-  auto req = bulk_in_ep_.GetRequest();
-  if (!req.has_value()) {
-    fdf::error("Failed to get request for bulk_in_ep_");
-    expect_in_->Reply(zx::error(ZX_ERR_SHOULD_WAIT));
-    expect_in_.reset();
-    return;
-  }
-
-  req->clear_buffers();
-  auto actual = req->CachedCopyTo(0, data.data(), size, bulk_in_ep_.GetMapped());
-  if (actual.is_error()) {
-    fdf::error("Failed to CachedCopyTo VMO: {}", actual.status_string());
-    bulk_in_ep_.PutRequest(std::move(*req));
-    expect_in_->Reply(zx::error(actual.status_value()));
-    expect_in_.reset();
-    return;
-  }
-  ZX_ASSERT(actual->size() == 1);
-  if (size != (*actual)[0]) {
-    fdf::error("Failed to copy all data to VMO");
-    bulk_in_ep_.PutRequest(std::move(*req));
-    expect_in_->Reply(zx::error(ZX_ERR_BUFFER_TOO_SMALL));
-    expect_in_.reset();
-    return;
-  }
-  (*req)->data()->at(0).size((*actual)[0]);
-
-  const uint64_t vmo_id = (*req)->data()->at(0).buffer()->vmo_id().value();
-  std::vector<fuchsia_hardware_usb_request::Request> requests;
-  requests.push_back(req->take_request());
-  auto result = bulk_in_ep_->QueueRequests(std::move(requests));
+  bool prepared = false;
+  zx::result<> result = bulk_in_ep_.QueueFreeRequest([&](usb::FidlRequest& req) -> zx::result<> {
+    req.clear_buffers();
+    zx::result<std::vector<size_t>> actual =
+        req.CachedCopyTo(0, data.data(), size, bulk_in_ep_.GetMapped());
+    if (actual.is_error()) {
+      fdf::error("Failed to CachedCopyTo VMO: {}", actual.status_string());
+      return actual.take_error();
+    }
+    ZX_ASSERT(actual->size() == 1);
+    if (size != (*actual)[0]) {
+      fdf::error("Failed to copy all data to VMO");
+      return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
+    }
+    req->data()->at(0).size((*actual)[0]);
+    prepared = true;
+    return zx::ok();
+  });
   if (result.is_error()) {
-    fdf::error("Failed to QueueRequests {}", result.error_value().FormatDescription().c_str());
-    usb::FidlRequest recycle(usb::EndpointType::BULK);
-    recycle.add_vmo_id(vmo_id);
-    bulk_in_ep_.PutRequest(std::move(recycle));
-    expect_in_->Reply(zx::error(ZX_ERR_INTERNAL));
+    if (prepared) {
+      fdf::error("Failed to QueueRequests {}", result.status_string());
+      expect_in_->Reply(zx::error(ZX_ERR_INTERNAL));
+    } else {
+      if (result.status_value() == ZX_ERR_SHOULD_WAIT) {
+        fdf::error("Failed to get request for bulk_in_ep_");
+      }
+      expect_in_->Reply(zx::error(result.status_value()));
+    }
     expect_in_.reset();
-    return;
   }
 }
 

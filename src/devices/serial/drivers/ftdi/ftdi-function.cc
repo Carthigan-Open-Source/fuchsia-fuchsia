@@ -106,31 +106,22 @@ void FakeFtdiFunction::OutComplete(
     usb::FidlRequest req(std::move(*completion.request()));
     req.CopyFrom(0, data.data(), size, bulk_out_ep_.GetMappedLocked());
 
-    auto in_req = bulk_in_ep_.GetRequest();
-    if (in_req) {
-      in_req->CopyTo(FTDI_STATUS_SIZE, data.data(), size, bulk_in_ep_.GetMappedLocked());
-      auto& d = (*in_req->operator->()->data())[0];
-      d.size(size + FTDI_STATUS_SIZE);
-
-      std::vector<fuchsia_hardware_usb_request::Request> in_reqs;
-      in_reqs.push_back(in_req->take_request());
-      fit::result<fidl::OneWayError> result = bulk_in_ep_->QueueRequests({std::move(in_reqs)});
-      if (result.is_error()) {
-        logger().log(fdf::ERROR, "QueueRequests IN failed: {}",
-                     result.error_value().FormatDescription());
-      }
+    zx::result<> in_result = bulk_in_ep_.QueueFreeRequest([&](usb::FidlRequest& in_req) {
+      in_req.CopyTo(FTDI_STATUS_SIZE, data.data(), size, bulk_in_ep_.GetMappedLocked());
+      (*in_req->data())[0].size(size + FTDI_STATUS_SIZE);
+      return zx::ok();
+    });
+    if (in_result.is_error() && in_result.status_value() != ZX_ERR_SHOULD_WAIT) {
+      logger().log(fdf::ERROR, "QueueRequests IN failed: {}", in_result.status_string());
     }
 
     // Re-queue OUT request
     auto& out_d = (*req.operator->()->data())[0];
     out_d.size(BULK_MAX_PACKET);
 
-    std::vector<fuchsia_hardware_usb_request::Request> out_reqs;
-    out_reqs.push_back(req.take_request());
-    fit::result<fidl::OneWayError> result = bulk_out_ep_->QueueRequests({std::move(out_reqs)});
-    if (result.is_error()) {
-      logger().log(fdf::ERROR, "QueueRequests OUT failed: {}",
-                   result.error_value().FormatDescription());
+    fidl::OneWayStatus result = bulk_out_ep_.QueueRequest(std::move(req));
+    if (!result.ok()) {
+      logger().log(fdf::ERROR, "QueueRequests OUT failed: {}", result.FormatDescription());
     }
   }
 }
@@ -187,15 +178,9 @@ void FakeFtdiFunction::SetConfigured(
   }
 
   // Queue first read on OUT endpoint
-  auto req = bulk_out_ep_.GetRequest();
-  if (req) {
-    std::vector<fuchsia_hardware_usb_request::Request> reqs;
-    reqs.push_back(req->take_request());
-    fit::result<fidl::OneWayError> result = bulk_out_ep_->QueueRequests({std::move(reqs)});
-    if (result.is_error()) {
-      logger().log(fdf::ERROR, "QueueRequests OUT failed: {}",
-                   result.error_value().FormatDescription());
-    }
+  zx::result<> result = bulk_out_ep_.QueueFreeRequest();
+  if (result.is_error() && result.status_value() != ZX_ERR_SHOULD_WAIT) {
+    logger().log(fdf::ERROR, "QueueRequests OUT failed: {}", result.status_string());
   }
   completer.Reply(zx::ok());
 }
