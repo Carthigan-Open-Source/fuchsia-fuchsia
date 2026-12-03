@@ -88,7 +88,7 @@ def _same_user(conn: socket.socket) -> bool:
         socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize(_UCRED_FORMAT)
     )
     _, uid, _ = struct.unpack(_UCRED_FORMAT, creds)
-    return uid == os.getuid()
+    return bool(uid == os.getuid())
 
 
 def _recv_request(conn: socket.socket) -> _ReceivedRequest:
