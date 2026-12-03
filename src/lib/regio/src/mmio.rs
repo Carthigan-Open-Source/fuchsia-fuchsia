@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use core::marker::PhantomData;
+use core::ptr;
 
 use super::{
     AccessRestrictsTo, Accessible, IoHandle, LayoutOver, NoWrite, ReadHandle, Readable, Register,
@@ -129,8 +130,8 @@ impl<T, Access: Writable> MmioPtr<T, Access> {
 
     /// Returns the underlying pointer.
     pub const fn as_ptr(self) -> *mut T {
-        // `MmioPtr`s with writable access were necessarily constructed with a
-        // mutable pointer (see above).
+        // `MmioPtr`s with writable access were necessarily constructed from a
+        // mutable pointer (see above and `MmioBank::at()`).
         self.0.cast_mut()
     }
 }
@@ -186,7 +187,8 @@ macro_rules! impl_mmio_ptr_handle {
             #[inline(always)]
             unsafe fn write_raw(&self, value: $ty) {
                 // Regarding the `cast_mut()`, `MmioPtr`s with writable access were
-                // necessarily constructed with a mutable pointer (see above).
+                // necessarily constructed from a mutable pointer (see above and
+                // `MmioBank::at()`).
                 unsafe { mmio_ptr::$write_fn(value, self.0.cast_mut()) }
             }
         }
@@ -206,22 +208,85 @@ unsafe impl<T, Access: Accessible> Send for MmioPtr<T, Access> {}
 // Safety: All accesses through `MmioPtr` are volatile operations.
 unsafe impl<T, Access: Accessible> Sync for MmioPtr<T, Access> {}
 
-/// Represents a contiguous region of memory containing registers. Contained
-/// registers are accessed via [`MmioBank::at`] and must feature access
-/// permissions narrower than `MaxAccess`.
-pub struct MmioBank<Base, MaxAccess: Accessible> {
-    base: MmioPtr<Base, MaxAccess>,
+/// Represents a contiguous region of memory containing registers, which are
+/// accessed via [`MmioBank::at`].
+pub struct MmioBank<Base> {
+    base: usize,
     size_bytes: usize,
+    _marker: PhantomData<Base>,
 }
 
-impl<Base, MaxAccess> MmioBank<Base, MaxAccess>
-where
-    Base: Copy,
-    MaxAccess: Accessible,
-{
-    /// Constructs a new bank from its base pointer and length.
-    pub const fn new(base: MmioPtr<Base, MaxAccess>, size_bytes: usize) -> Self {
-        Self { base, size_bytes }
+//
+// We manually implement Clone, Copy, and Debug, without having to make further
+// assumptions about `Base`.
+//
+
+impl<Base> Clone for MmioBank<Base> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Base> Copy for MmioBank<Base> {}
+
+impl<Base> core::fmt::Debug for MmioBank<Base> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MmioBank")
+            .field("base", &self.base)
+            .field("size_bytes", &self.size_bytes)
+            .finish()
+    }
+}
+
+impl<Base: Copy> MmioBank<Base> {
+    /// Constructs a new bank from its base address and length in bytes.
+    ///
+    /// `Base` must not be zero-sized, which is checked at compile time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if...
+    ///
+    /// * the base address is null or misaligned for `Base`;
+    ///
+    /// * the length is too small to hold a single `Base`;
+    ///
+    /// * the length is not a multiple of the size of `Base`;
+    ///
+    /// * the span would wrap around the address space.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that `[base, base + size_bytes)` is indeed
+    /// mapped MMIO, and remains so for the lifetime of the returned
+    /// [`MmioBank`], that of any register obtained from it via
+    /// [`MmioBank::at`], and those of any copies of either.
+    ///
+    /// The mapping need not permit both reads and writes: whether it permits
+    /// a given kind of access is attested to per register in [`MmioBank::at`].
+    ///
+    /// Register pointers are minted from the exposed provenance of the span
+    /// (see [`core::ptr::with_exposed_provenance_mut()`]). So if the span is
+    /// instead backed by a Rust allocation (e.g., in a test), `base` must have
+    /// come from exposing the provenance of a pointer into that allocation
+    /// (e.g., with `expose_provenance()`) that is valid for the accesses later
+    /// made through [`MmioBank::at`]; those accesses must abide by the aliasing
+    /// rules, and any memory read must be initialized.
+    #[inline]
+    pub const unsafe fn new(base: usize, size_bytes: usize) -> Self {
+        const { assert!(size_of::<Base>() > 0) };
+        assert!(base != 0);
+        assert!(base.is_multiple_of(align_of::<Base>()));
+        assert!(size_of::<Base>() <= size_bytes);
+        assert!(size_bytes.is_multiple_of(size_of::<Base>()));
+        assert!(base.checked_add(size_bytes - 1).is_some());
+        Self { base, size_bytes, _marker: PhantomData }
+    }
+
+    /// Returns the base address of the bank.
+    #[inline]
+    pub const fn base(&self) -> usize {
+        self.base
     }
 
     /// Returns the memory-backed register at the specified offset into the
@@ -234,30 +299,38 @@ where
     ///
     /// # Safety
     ///
-    /// Same as [`MmioPtr::new`] for underlying offset pointer.
+    /// With the validity of the bank's mapping having been attested to in
+    /// [`MmioBank::new`], the caller must guarantee the remaining
+    /// preconditions of [`MmioPtr::new`] for the underlying offset pointer
+    /// with respect to `Access`. In particular...
+    ///
+    /// * accesses must never trap (which includes the mapping permitting the
+    ///   kinds of access that `Access` expresses);
+    ///
+    /// * if `Access` expresses safe-writability (see
+    ///   [`SafeWrite`](crate::SafeWrite)), that writing any value whatsoever to
+    ///   this address cannot result in undefined behaviour.
     #[inline]
-    pub const unsafe fn at<Layout, Access>(
+    pub unsafe fn at<Layout, Access>(
         &self,
         offset: Offset<Layout, Access>,
     ) -> Mmio<Layout, Base, Access>
     where
         Layout: LayoutOver<Base>,
         Access: Accessible,
-        MaxAccess: AccessRestrictsTo<Access>,
     {
         assert!(offset.value.is_multiple_of(align_of::<Base>()));
-        assert!(size_of::<Base>() <= self.size_bytes);
         assert!(offset.value <= self.size_bytes - size_of::<Base>());
 
-        // Safety: The offset pointer inherits the attested access
-        // preconditions of `self.base` (including having been constructed from
-        // a mutable pointer, if writable), with the asserts above ensuring
-        // that it remains within the bank's bounds.
-        let ptr = unsafe {
-            let offset_addr = self.base.0.byte_add(offset.value);
-            MmioPtr::<Base, MaxAccess>(offset_addr, PhantomData)
-        };
-        Mmio::new(ptr)
+        // Minted as a mutable pointer, as is expected of `MmioPtr`s with
+        // writable access.
+        let ptr = ptr::with_exposed_provenance_mut::<Base>(self.base + offset.value).cast_const();
+
+        // Safety: The mapping was attested to in `new()`, with the asserts
+        // above ensuring that the offset pointer is aligned and within it; the
+        // caller attested to the remaining access preconditions and that
+        // `Access` correctly models them.
+        unsafe { Register::from_io(MmioPtr(ptr, PhantomData)) }
     }
 }
 
@@ -266,120 +339,201 @@ mod tests {
     use super::*;
     use crate::{Ro, RwSafe, RwUnsafe, WoSafe, WoUnsafe};
 
+    // Note on the tests below: backing memory is only inspected directly once
+    // all register access is done, so as not to invalidate the pointers (or
+    // exposed provenance) that the registers use.
+
     #[test]
     fn mmio_ptr_ro() {
         let data = [10u32, 20u32];
 
         // Safety: obviously a valid pointer.
         let ptr = unsafe { MmioPtr::<u32, Ro>::new(data.as_ptr()) };
+        assert_eq!(ptr.as_ptr(), data.as_ptr());
 
-        // Compile-time test of the raw pointer constructor.
-        //
-        // Safety: obviously points to valid memory.
-        let bank = MmioBank::new(ptr, size_of_val(&data));
-
-        const OFFSET0: Offset<u32, Ro> = Offset::new(0);
-        let reg0 = unsafe { bank.at(OFFSET0) }; // Safety: within bounds
-        assert_eq!(reg0.read(), 10);
-
-        const OFFSET4: Offset<u32, Ro> = Offset::new(4);
-        let reg4 = unsafe { bank.at(OFFSET4) }; // Safety: within bounds
-        assert_eq!(reg4.read(), 20);
-    }
-
-    #[test]
-    fn mmio_ptr_wo_safe() {
-        let mut data = [10u32, 20u32];
-
-        // Safety: obviously a valid pointer.
-        let ptr = unsafe { MmioPtr::<u32, WoSafe>::new(data.as_mut_ptr()) };
-        let bank = MmioBank::new(ptr, size_of_val(&data));
-
-        const OFFSET0: Offset<u32, WoSafe> = Offset::new(0);
-        let reg0 = unsafe { bank.at(OFFSET0) }; // Safety: within bounds
-        assert_eq!(data[0], 10);
-        reg0.write(100u32);
-        assert_eq!(data[0], 100);
-
-        const OFFSET4: Offset<u32, WoSafe> = Offset::new(4);
-        let reg4 = unsafe { bank.at(OFFSET4) }; // Safety: within bounds
-        assert_eq!(data[1], 20);
-        reg4.write(200u32);
-        assert_eq!(data[1], 200);
-    }
-
-    #[test]
-    fn mmio_ptr_wo_unsafe() {
-        let mut data = [10u32, 20u32];
-
-        // Safety: obviously a valid pointer.
-        let ptr = unsafe { MmioPtr::<u32, WoUnsafe>::new(data.as_mut_ptr()) };
-        let bank = MmioBank::new(ptr, size_of_val(&data));
-
-        const OFFSET0: Offset<u32, WoUnsafe> = Offset::new(0);
-        let reg0 = unsafe { bank.at(OFFSET0) }; // Safety: within bounds
-        assert_eq!(data[0], 10);
-        unsafe { reg0.write(100u32) }; // Unsafe required: WAI!
-        assert_eq!(data[0], 100);
-
-        const OFFSET4: Offset<u32, WoUnsafe> = Offset::new(4);
-        let reg4 = unsafe { bank.at(OFFSET4) }; // Safety: within bounds
-        assert_eq!(data[1], 20);
-        unsafe { reg4.write(200u32) }; // Unsafe required: WAI!
-        assert_eq!(data[1], 200);
+        let reg: Mmio<u32, u32, Ro> = Mmio::new(ptr);
+        assert_eq!(reg.read(), 10);
     }
 
     #[test]
     fn mmio_ptr_rw_safe() {
         let mut data = [10u32, 20u32];
+        let raw = data.as_mut_ptr();
 
         // Safety: obviously a valid pointer.
-        let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(data.as_mut_ptr()) };
-        let bank = MmioBank::new(ptr, size_of_val(&data));
+        let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(raw) };
+        assert_eq!(ptr.as_ptr(), raw);
+
+        let reg: Mmio<u32, u32, RwSafe> = Mmio::new(ptr);
+        assert_eq!(reg.read(), 10);
+        reg.write(100u32);
+        assert_eq!(reg.read(), 100);
+
+        assert_eq!(data, [100, 20]);
+    }
+
+    // A compile-time test of which access permissions restrict to which.
+    #[test]
+    fn mmio_ptr_access_restrictions() {
+        let mut data = [0u32; 1];
+        let raw = data.as_mut_ptr();
+
+        // Ro allows Ro
+        {
+            // Safety: obviously a valid pointer.
+            let ptr = unsafe { MmioPtr::<u32, Ro>::new(raw) };
+            let _: MmioPtr<u32, Ro> = ptr.restrict();
+            let _: Mmio<u32, u32, Ro> = Mmio::new(ptr);
+        }
+
+        // WoSafe allows WoSafe, WoUnsafe
+        {
+            // Safety: obviously a valid pointer.
+            let ptr = unsafe { MmioPtr::<u32, WoSafe>::new(raw) };
+            let _: MmioPtr<u32, WoSafe> = ptr.restrict();
+            let _: MmioPtr<u32, WoUnsafe> = ptr.restrict();
+            let _: Mmio<u32, u32, WoUnsafe> = Mmio::new(ptr);
+        }
+
+        // WoUnsafe allows WoUnsafe
+        {
+            // Safety: obviously a valid pointer.
+            let ptr = unsafe { MmioPtr::<u32, WoUnsafe>::new(raw) };
+            let _: MmioPtr<u32, WoUnsafe> = ptr.restrict();
+            let _: Mmio<u32, u32, WoUnsafe> = Mmio::new(ptr);
+        }
+
+        // RwSafe allows RwSafe, RwUnsafe, WoSafe, WoUnsafe, Ro
+        {
+            // Safety: obviously a valid pointer.
+            let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(raw) };
+            let _: MmioPtr<u32, RwSafe> = ptr.restrict();
+            let _: MmioPtr<u32, RwUnsafe> = ptr.restrict();
+            let _: MmioPtr<u32, WoSafe> = ptr.restrict();
+            let _: MmioPtr<u32, WoUnsafe> = ptr.restrict();
+            let _: MmioPtr<u32, Ro> = ptr.restrict();
+            let _: Mmio<u32, u32, Ro> = Mmio::new(ptr);
+        }
+
+        // RwUnsafe allows RwUnsafe, WoUnsafe, Ro
+        {
+            // Safety: obviously a valid pointer.
+            let ptr = unsafe { MmioPtr::<u32, RwUnsafe>::new(raw) };
+            let _: MmioPtr<u32, RwUnsafe> = ptr.restrict();
+            let _: MmioPtr<u32, WoUnsafe> = ptr.restrict();
+            let _: MmioPtr<u32, Ro> = ptr.restrict();
+            let _: Mmio<u32, u32, Ro> = Mmio::new(ptr);
+        }
+    }
+
+    #[test]
+    fn mmio_bank_ro() {
+        let data = [10u32, 20u32];
+
+        // Safety: obviously a valid span of memory.
+        let bank =
+            unsafe { MmioBank::<u32>::new(data.as_ptr().expose_provenance(), size_of_val(&data)) };
+        assert_eq!(bank.base(), data.as_ptr().addr());
+
+        const OFFSET0: Offset<u32, Ro> = Offset::new(0);
+        let reg0 = unsafe { bank.at(OFFSET0) }; // Safety: ordinary memory
+        assert_eq!(reg0.read(), 10);
+
+        const OFFSET4: Offset<u32, Ro> = Offset::new(4);
+        let reg4 = unsafe { bank.at(OFFSET4) }; // Safety: ordinary memory
+        assert_eq!(reg4.read(), 20);
+    }
+
+    #[test]
+    fn mmio_bank_wo_safe() {
+        let mut data = [10u32, 20u32];
+
+        // Safety: obviously a valid span of memory.
+        let bank = unsafe {
+            MmioBank::<u32>::new(data.as_mut_ptr().expose_provenance(), size_of_val(&data))
+        };
+
+        const OFFSET0: Offset<u32, WoSafe> = Offset::new(0);
+        let reg0 = unsafe { bank.at(OFFSET0) }; // Safety: ordinary memory
+        reg0.write(100u32);
+
+        const OFFSET4: Offset<u32, WoSafe> = Offset::new(4);
+        let reg4 = unsafe { bank.at(OFFSET4) }; // Safety: ordinary memory
+        reg4.write(200u32);
+
+        assert_eq!(data, [100, 200]);
+    }
+
+    #[test]
+    fn mmio_bank_wo_unsafe() {
+        let mut data = [10u32, 20u32];
+
+        // Safety: obviously a valid span of memory.
+        let bank = unsafe {
+            MmioBank::<u32>::new(data.as_mut_ptr().expose_provenance(), size_of_val(&data))
+        };
+
+        const OFFSET0: Offset<u32, WoUnsafe> = Offset::new(0);
+        let reg0 = unsafe { bank.at(OFFSET0) }; // Safety: ordinary memory
+        unsafe { reg0.write(100u32) }; // Unsafe required: WAI!
+
+        const OFFSET4: Offset<u32, WoUnsafe> = Offset::new(4);
+        let reg4 = unsafe { bank.at(OFFSET4) }; // Safety: ordinary memory
+        unsafe { reg4.write(200u32) }; // Unsafe required: WAI!
+
+        assert_eq!(data, [100, 200]);
+    }
+
+    #[test]
+    fn mmio_bank_rw_safe() {
+        let mut data = [10u32, 20u32];
+
+        // Safety: obviously a valid span of memory.
+        let bank = unsafe {
+            MmioBank::<u32>::new(data.as_mut_ptr().expose_provenance(), size_of_val(&data))
+        };
 
         const OFFSET0: Offset<u32, RwSafe> = Offset::new(0);
-        let reg0 = unsafe { bank.at(OFFSET0) }; // Within bounds
+        let reg0 = unsafe { bank.at(OFFSET0) }; // Safety: ordinary memory
         assert_eq!(reg0.read(), 10);
         reg0.write(100u32);
         assert_eq!(reg0.read(), 100);
-        assert_eq!(data[0], 100);
 
         const OFFSET4: Offset<u32, RwSafe> = Offset::new(4);
-        let reg4 = unsafe { bank.at(OFFSET4) }; // Within bounds
+        let reg4 = unsafe { bank.at(OFFSET4) }; // Safety: ordinary memory
         assert_eq!(reg4.read(), 20);
         reg4.write(200u32);
         assert_eq!(reg4.read(), 200);
-        assert_eq!(data[1], 200);
 
         reg4.modify(|val| {
             assert_eq!(*val, 200);
             *val = 300;
         });
         assert_eq!(reg4.read(), 300);
-        assert_eq!(data[1], 300);
+
+        assert_eq!(data, [100, 300]);
     }
 
     #[test]
-    fn mmio_ptr_rw_unsafe() {
+    fn mmio_bank_rw_unsafe() {
         let mut data = [10u32, 20u32];
 
-        // Safety: obviously a valid pointer.
-        let ptr = unsafe { MmioPtr::<u32, RwUnsafe>::new(data.as_mut_ptr()) };
-        let bank = MmioBank::new(ptr, size_of_val(&data));
+        // Safety: obviously a valid span of memory.
+        let bank = unsafe {
+            MmioBank::<u32>::new(data.as_mut_ptr().expose_provenance(), size_of_val(&data))
+        };
 
         const OFFSET0: Offset<u32, RwUnsafe> = Offset::new(0);
-        let reg0 = unsafe { bank.at(OFFSET0) }; // Within bounds
+        let reg0 = unsafe { bank.at(OFFSET0) }; // Safety: ordinary memory
         assert_eq!(reg0.read(), 10);
         unsafe { reg0.write(100u32) }; // Unsafe required: WAI!
         assert_eq!(reg0.read(), 100);
-        assert_eq!(data[0], 100);
 
         const OFFSET4: Offset<u32, RwUnsafe> = Offset::new(4);
-        let reg4 = unsafe { bank.at(OFFSET4) }; // Within bounds
+        let reg4 = unsafe { bank.at(OFFSET4) }; // Safety: ordinary memory
         assert_eq!(reg4.read(), 20);
         unsafe { reg4.write(200u32) }; // Unsafe required: WAI!
         assert_eq!(reg4.read(), 200);
-        assert_eq!(data[1], 200);
 
         // Unsafe required: WAI!
         unsafe {
@@ -389,55 +543,64 @@ mod tests {
             });
         }
         assert_eq!(reg4.read(), 300);
-        assert_eq!(data[1], 300);
+
+        assert_eq!(data, [100, 300]);
+    }
+
+    //
+    // In the panic tests below, the bank's construction or the register
+    // lookup panics before any memory could be accessed.
+    //
+
+    #[test]
+    #[should_panic]
+    fn mmio_bank_new_null_base() {
+        let _ = unsafe { MmioBank::<u32>::new(0, 8) };
     }
 
     #[test]
-    fn mmio_bank_at_access_restrictions() {
-        let mut data = [0u32; 1];
-        let raw = data.as_mut_ptr();
-        let size = size_of_val(&data);
+    #[should_panic]
+    fn mmio_bank_new_misaligned_base() {
+        let _ = unsafe { MmioBank::<u32>::new(0x1002, 8) };
+    }
 
-        // Ro allows Ro
-        {
-            let base = unsafe { MmioPtr::<u32, Ro>::new(raw) };
-            let bank = MmioBank::new(base, size);
-            let _ = unsafe { bank.at(Offset::<u32, Ro>::new(0)) };
-        }
+    #[test]
+    #[should_panic]
+    fn mmio_bank_new_too_small() {
+        let _ = unsafe { MmioBank::<u32>::new(0x1000, 2) };
+    }
 
-        // WoSafe allows WoSafe, WoUnsafe
-        {
-            let base = unsafe { MmioPtr::<u32, WoSafe>::new(raw) };
-            let bank = MmioBank::new(base, size);
-            let _ = unsafe { bank.at(Offset::<u32, WoSafe>::new(0)) };
-            let _ = unsafe { bank.at(Offset::<u32, WoUnsafe>::new(0)) };
-        }
+    #[test]
+    #[should_panic]
+    fn mmio_bank_new_size_not_multiple_of_base() {
+        let _ = unsafe { MmioBank::<u32>::new(0x1000, 6) };
+    }
 
-        // WoUnsafe allows WoUnsafe
-        {
-            let base = unsafe { MmioPtr::<u32, WoUnsafe>::new(raw) };
-            let bank = MmioBank::new(base, size);
-            let _ = unsafe { bank.at(Offset::<u32, WoUnsafe>::new(0)) };
-        }
+    #[test]
+    #[should_panic]
+    fn mmio_bank_new_wraparound() {
+        let _ = unsafe { MmioBank::<u32>::new(usize::MAX - 3, 8) };
+    }
 
-        // RwSafe allows RwSafe, RwUnsafe, WoSafe, WoUnsafe, Ro
-        {
-            let base = unsafe { MmioPtr::<u32, RwSafe>::new(raw) };
-            let bank = MmioBank::new(base, size);
-            let _ = unsafe { bank.at(Offset::<u32, RwSafe>::new(0)) };
-            let _ = unsafe { bank.at(Offset::<u32, RwUnsafe>::new(0)) };
-            let _ = unsafe { bank.at(Offset::<u32, WoSafe>::new(0)) };
-            let _ = unsafe { bank.at(Offset::<u32, WoUnsafe>::new(0)) };
-            let _ = unsafe { bank.at(Offset::<u32, Ro>::new(0)) };
-        }
+    #[test]
+    #[should_panic]
+    fn mmio_bank_at_misaligned_offset() {
+        let data = [10u32, 20u32];
 
-        // RwUnsafe allows RwUnsafe, WoUnsafe, Ro
-        {
-            let base = unsafe { MmioPtr::<u32, RwUnsafe>::new(raw) };
-            let bank = MmioBank::new(base, size);
-            let _ = unsafe { bank.at(Offset::<u32, RwUnsafe>::new(0)) };
-            let _ = unsafe { bank.at(Offset::<u32, WoUnsafe>::new(0)) };
-            let _ = unsafe { bank.at(Offset::<u32, Ro>::new(0)) };
-        }
+        // Safety: obviously a valid span of memory.
+        let bank =
+            unsafe { MmioBank::<u32>::new(data.as_ptr().expose_provenance(), size_of_val(&data)) };
+        let _ = unsafe { bank.at(Offset::<u32, Ro>::new(2)) };
+    }
+
+    #[test]
+    #[should_panic]
+    fn mmio_bank_at_out_of_bounds() {
+        let data = [10u32, 20u32];
+
+        // Safety: obviously a valid span of memory.
+        let bank =
+            unsafe { MmioBank::<u32>::new(data.as_ptr().expose_provenance(), size_of_val(&data)) };
+        let _ = unsafe { bank.at(Offset::<u32, Ro>::new(8)) };
     }
 }

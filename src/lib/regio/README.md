@@ -75,10 +75,8 @@ names.
 The following is example logic for driving a SiFive UART.
 
 ```rust
-use core::ptr;
-
 use bitrs::layout;
-use regio::{MmioBank, MmioPtr, Offset, RwSafe};
+use regio::{MmioBank, Offset, RwSafe};
 
 layout!({
     struct TransmitDataRegister(u32);
@@ -118,18 +116,24 @@ const IE: Offset<InterruptEnableRegister, RwSafe> = Offset::new(0x10);
 const BANK_SIZE = 0x1c; // The highest documented offset is 0x18.
 
 // Could be made const in this case, but in practice it may not be.
-let uart_base = unsafe {
-    MmioPtr::<u32, RwSafe>::new(ptr::with_exposed_provenance_mut(0x1001_3000))
-};
-let uart = MmioBank::new(uart_base, BANK_SIZE);
+//
+// Safety: The UART's registers are mapped at this address, and remain so for
+// as long as `uart` and the registers obtained from it are in use.
+let uart = unsafe { MmioBank::<u32>::new(0x1001_3000, BANK_SIZE) };
 
 // Can access the MmioBank to get an Mmio.
+//
+// Safety: Accesses to `IE` never trap, and no value written to it can result
+// in undefined behaviour (as `RwSafe` claims).
 unsafe { uart.at(IE) }.write(0u32.into());  // Disable all interrupts.
 
 let data = TransmitDataRegister::from(0).set_data(0xab);
+// Safety: As with `IE` above.
 unsafe { uart.at(TXDATA) }.write(data);
 
-// Simple reads can fluidly chain from MmioPtr -> Mmio -> Layout.
+// Simple reads can fluidly chain from MmioBank -> Mmio -> Layout.
+//
+// Safety: As with `IE` above.
 let _: u8 = unsafe { uart.at(RXDATA) }.read().data();
 ```
 
