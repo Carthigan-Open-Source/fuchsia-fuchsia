@@ -32,7 +32,7 @@ Filter by device name.
 ###### `-u, --uuid-filter UUID`
 Filter by UUID.
 #### `connect <peer-id>`
-Connect to a peer using its ID.
+Connect to a peer using its full 16-character hex ID or a unique prefix of a known LE peer ID (with an optional `0x` prefix).
 ### GATT REPL
 The GATT REPL will start when a peripheral has connected. The following commands
 can be entered after the `GATT>` prompt.
