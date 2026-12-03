@@ -1552,7 +1552,7 @@ def _group_dylib_renames(diffs: list[Diff]) -> list[Diff]:
 # Normalizations
 # ---------------------------------------------------------------------------
 
-NORMALIZATION_FIELDS = ("category", "key", "item", "gn", "bazel")
+NORMALIZATION_FIELDS = ("category", "key", "item", "gn", "bazel", "section")
 
 
 def load_normalizations(path: str) -> list[dict[str, T.Any]]:
@@ -1570,8 +1570,8 @@ def load_normalizations(path: str) -> list[dict[str, T.Any]]:
 def normalization_matches(entry: dict[str, T.Any], diff: Diff) -> bool:
     """True if `diff` matches every regex in `entry["match"]`.
 
-    `category`, `key` and `item` must match fully; `gn` and `bazel` match
-    anywhere. Entries matching on `code` describe rules applied inside
+    `category`, `key`, `item` and `section` must match fully; `gn` and `bazel`
+    match anywhere. Entries matching on `code` describe rules applied inside
     `normalize_clang_args.py` / `normalize_rustc_args.py` and never match here.
     """
     match = entry["match"]
@@ -1591,19 +1591,170 @@ def normalization_matches(entry: dict[str, T.Any], diff: Diff) -> bool:
     return True
 
 
+def _blob_referenced_in_cm(
+    path: str,
+    gn: T.Optional[dict[str, T.Any]],
+    bazel: T.Optional[dict[str, T.Any]],
+) -> bool:
+    """True if any `.cm` manifest references `path`, or could not be decoded."""
+    for facts in (gn, bazel):
+        if not facts:
+            continue
+        for text in facts.get("cm", {}).values():
+            if not isinstance(text, str):
+                continue
+            if text.startswith("sha256:") or path in text:
+                return True
+    return False
+
+
+def _lib_names(path: str, elf: dict[str, T.Any]) -> set[str]:
+    names = {os.path.basename(path)}
+    soname = elf.get("soname")
+    if isinstance(soname, str) and soname:
+        names.add(soname)
+    return names
+
+
+def _drop_orphan_needed_shlibs(
+    kept: list[Diff],
+    dropped_missing_elf: dict[str, str],
+    applied: dict[str, int],
+    gn: T.Optional[dict[str, T.Any]],
+    bazel: T.Optional[dict[str, T.Any]],
+) -> list[Diff]:
+    """Drops missing `lib/` shlibs needed only by normalized-away missing ELFs."""
+    if not dropped_missing_elf or gn is None or bazel is None:
+        return kept
+    gn_blobs: dict[str, dict[str, T.Any]] = gn.get("blobs", {})
+    bazel_blobs: dict[str, dict[str, T.Any]] = bazel.get("blobs", {})
+    # Fail closed: without llvm-readelf, ELF entries are recorded as `{}` and
+    # carry no DT_NEEDED, so no library can be proven orphaned.
+    for entry in (*gn_blobs.values(), *bazel_blobs.values()):
+        if "elf" in entry and (
+            not isinstance(entry["elf"], dict) or "needed" not in entry["elf"]
+        ):
+            return kept
+
+    lib_paths_by_name: dict[str, list[str]] = {}
+    for path, entry in sorted(gn_blobs.items()):
+        elf = entry.get("elf")
+        if path.startswith("lib/") and isinstance(elf, dict):
+            for name in _lib_names(path, elf):
+                lib_paths_by_name.setdefault(name, []).append(path)
+
+    def _closure(seeds: T.Iterable[str]) -> set[str]:
+        queue = list(seeds)
+        visited = set(queue)
+        needed: set[str] = set()
+        while queue:
+            p = queue.pop(0)
+            elf = gn_blobs.get(p, {}).get("elf")
+            if not isinstance(elf, dict):
+                continue
+            for dep in elf.get("needed", ()):
+                needed.add(dep)
+                for dep_path in lib_paths_by_name.get(dep, ()):
+                    if dep_path not in visited:
+                        visited.add(dep_path)
+                        queue.append(dep_path)
+        return needed
+
+    dropped_owner: dict[str, str] = {}
+    for dropped_path in sorted(dropped_missing_elf):
+        norm_id = dropped_missing_elf[dropped_path]
+        for dep in _closure([dropped_path]):
+            dropped_owner.setdefault(dep, norm_id)
+    if not dropped_owner:
+        return kept
+
+    needed_by_dropped = set(dropped_owner)
+    candidate_lib_paths: set[str] = set()
+    for d in kept:
+        if d.kind != "missing_blob" or not d.key.startswith("lib/"):
+            continue
+        elf = gn_blobs.get(d.key, {}).get("elf")
+        if not isinstance(elf, dict):
+            continue
+        if _lib_names(
+            d.key, elf
+        ) & needed_by_dropped and not _blob_referenced_in_cm(d.key, gn, bazel):
+            candidate_lib_paths.add(d.key)
+    if not candidate_lib_paths:
+        return kept
+
+    kept_seeds = {
+        path
+        for path, entry in gn_blobs.items()
+        if isinstance(entry.get("elf"), dict)
+        and path not in dropped_missing_elf
+        and path not in candidate_lib_paths
+    }
+    # Also retain any library needed directly (or transitively via GN) by a
+    # surviving Bazel ELF, even if its DT_NEEDED differs from GN.
+    bazel_direct_needed: set[str] = set()
+    for entry in bazel_blobs.values():
+        elf = entry.get("elf")
+        if not isinstance(elf, dict):
+            continue
+        for dep in elf.get("needed", ()):
+            bazel_direct_needed.add(dep)
+            kept_seeds.update(lib_paths_by_name.get(dep, ()))
+    needed_by_kept = _closure(kept_seeds) | bazel_direct_needed
+
+    remaining_diffs: list[Diff] = []
+    for d in kept:
+        if d.kind == "missing_blob" and d.key in candidate_lib_paths:
+            elf = gn_blobs[d.key]["elf"]
+            names = _lib_names(d.key, elf)
+            if not (names & needed_by_kept):
+                owner_name = next(
+                    n for n in sorted(names) if n in dropped_owner
+                )
+                norm_id = dropped_owner[owner_name]
+                applied[norm_id] = applied.get(norm_id, 0) + 1
+                continue
+        remaining_diffs.append(d)
+    return remaining_diffs
+
+
 def apply_normalizations(
-    diffs: list[Diff], entries: list[dict[str, T.Any]]
+    diffs: list[Diff],
+    entries: list[dict[str, T.Any]],
+    gn: T.Optional[dict[str, T.Any]] = None,
+    bazel: T.Optional[dict[str, T.Any]] = None,
 ) -> tuple[list[Diff], dict[str, int]]:
-    """Drops normalized diffs. Returns (remaining diffs, {id: count})."""
+    """Drops normalized diffs. Returns (remaining diffs, {id: count}).
+
+    When `gn` and `bazel` package facts are passed:
+      * A `missing_blob` diff whose blob path is referenced in any `.cm`
+        manifest (or when `.cm` could not be decoded) is never normalized away.
+      * A missing `lib/` shared library whose only GN `DT_NEEDED` parents are
+        normalized-away missing ELF blobs is dropped under the parent rule.
+    """
     kept: list[Diff] = []
     applied: dict[str, int] = {}
+    dropped_missing_elf: dict[str, str] = {}
+    gn_blobs = gn.get("blobs", {}) if gn else {}
     for d in diffs:
+        if d.kind == "missing_blob" and _blob_referenced_in_cm(
+            d.key, gn, bazel
+        ):
+            kept.append(d)
+            continue
         for e in entries:
             if e["comparison"] == d.comparison and normalization_matches(e, d):
                 applied[e["id"]] = applied.get(e["id"], 0) + 1
+                if d.kind == "missing_blob" and isinstance(
+                    gn_blobs.get(d.key, {}).get("elf"), dict
+                ):
+                    dropped_missing_elf[d.key] = e["id"]
                 break
         else:
             kept.append(d)
+    kept = _drop_orphan_needed_shlibs(
+        kept, dropped_missing_elf, applied, gn, bazel
+    )
     return kept, applied
 
 

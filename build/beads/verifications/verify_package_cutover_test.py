@@ -88,13 +88,26 @@ class NormalizationRegistryTest(unittest.TestCase):
                     fx.get("bazel", ""),
                     item=fx.get("item", ""),
                     comparison=e["comparison"],
+                    section=fx.get("section", ""),
                 )
                 self.assertIn(d.kind, cu.DIFF_KINDS)
                 self.assertTrue(cu.normalization_matches(e, d))
 
     def test_generated_manifest_path_normalization(self) -> None:
-        g = 'C {\n    sources: [\n        "obj/a/x_component_generated_manifest.cml",\n    ],\n}'
-        b = 'C {\n    sources: [\n        "bazel-out/k8/bin/a/x.component.generated_manifest.cml",\n    ],\n}'
+        g = (
+            "ComponentDecl {\n"
+            "    debug_info: Some(\n"
+            '        "obj/a/x_component_generated_manifest.cml",\n'
+            "    ),\n"
+            "}"
+        )
+        b = (
+            "ComponentDecl {\n"
+            "    debug_info: Some(\n"
+            '        "bazel-out/k8/bin/a/x.component.generated_manifest.cml",\n'
+            "    ),\n"
+            "}"
+        )
         diffs = cu.compare_facts(
             facts(cm={"meta/x.cm": g}), facts(cm={"meta/x.cm": b})
         )
@@ -102,6 +115,167 @@ class NormalizationRegistryTest(unittest.TestCase):
         self.assertEqual(
             (kept, applied), ([], {"pkg_cm_generated_manifest_path": 2})
         )
+
+        # DML-generated .cml paths in debug_info are also normalized.
+        g_dml = (
+            "ComponentDecl {\n"
+            "    debug_info: Some(\n"
+            '        "gen/src/devices/serial/drivers/serial/serial.cml",\n'
+            "    ),\n"
+            "}"
+        )
+        b_dml = (
+            "ComponentDecl {\n"
+            "    debug_info: Some(\n"
+            '        "bazel-out/fuchsia_platform_x64-opt/bin/src/devices/serial/drivers/serial/serial.cml",\n'
+            "    ),\n"
+            "}"
+        )
+        dml_diffs = cu.compare_facts(
+            facts(cm={"meta/serial.cm": g_dml}),
+            facts(cm={"meta/serial.cm": b_dml}),
+        )
+        self.assertEqual(
+            cu.apply_normalizations(dml_diffs, self.entries),
+            ([], {"pkg_cm_generated_manifest_path": 2}),
+        )
+
+        # A .cml path outside debug_info (e.g. in program) is NOT normalized.
+        g_prog = 'ComponentDecl {\n    program: Some(\n        "gen/a/x.cml",\n    ),\n}'
+        b_prog = 'ComponentDecl {\n    program: Some(\n        "bazel-out/k8/bin/a/x.cml",\n    ),\n}'
+        prog_diffs = cu.compare_facts(
+            facts(cm={"meta/x.cm": g_prog}), facts(cm={"meta/x.cm": b_prog})
+        )
+        kept_prog, applied_prog = cu.apply_normalizations(
+            prog_diffs, self.entries
+        )
+        self.assertEqual(len(kept_prog), 2)
+        self.assertEqual(applied_prog, {})
+
+    def test_dfv2_driver_compat_and_orphan_shlib_normalization(self) -> None:
+        serial_elf = dict(ELF, needed=["libc.so"])
+        spi_elf = dict(ELF, needed=["libtrace-engine.so", "libc.so"])
+        compat_elf = dict(ELF, needed=["libtrace-engine.so", "libc.so"])
+        trace_elf = dict(ELF, soname="libtrace-engine.so", needed=["libc.so"])
+        libc_elf = dict(ELF, soname="libc.so", needed=[])
+        dfv2_gn_cm = (
+            "ComponentDecl {\n"
+            '    program: Some(Program { binary: "driver/serial.so" }),\n'
+            "    debug_info: Some(\n"
+            '        "gen/src/devices/serial/drivers/serial/serial.cml",\n'
+            "    ),\n"
+            "}"
+        )
+        dfv2_bz_cm = (
+            "ComponentDecl {\n"
+            '    program: Some(Program { binary: "driver/serial.so" }),\n'
+            "    debug_info: Some(\n"
+            '        "bazel-out/fuchsia_platform_x64-opt/bin/src/devices/serial/drivers/serial/serial.cml",\n'
+            "    ),\n"
+            "}"
+        )
+        gn_serial = facts(
+            blobs={
+                "driver/serial.so": {
+                    "merkle": "s",
+                    "size": 10,
+                    "elf": serial_elf,
+                },
+                "driver/compat.so": {
+                    "merkle": "c",
+                    "size": 10,
+                    "elf": compat_elf,
+                },
+                "lib/libtrace-engine.so": {
+                    "merkle": "t",
+                    "size": 10,
+                    "elf": trace_elf,
+                },
+                "lib/libc.so": {"merkle": "l", "size": 10, "elf": libc_elf},
+            },
+            cm={"meta/serial.cm": dfv2_gn_cm},
+        )
+        bz_serial = facts(
+            blobs={
+                "driver/serial.so": {
+                    "merkle": "s",
+                    "size": 10,
+                    "elf": serial_elf,
+                },
+                "lib/libc.so": {"merkle": "l", "size": 10, "elf": libc_elf},
+            },
+            cm={"meta/serial.cm": dfv2_bz_cm},
+        )
+        findings, applied, counts = vpc.compare(
+            gn_serial, bz_serial, self.entries, "f", "serial"
+        )
+        self.assertEqual(findings, [])
+        self.assertEqual(
+            applied,
+            {
+                "pkg_cm_generated_manifest_path": 2,
+                "pkg_dfv2_driver_gn_compat_so": 2,
+            },
+        )
+        self.assertEqual(counts["package_contents"], 0)
+
+        # When the driver itself links libtrace-engine.so (SPI shape), missing
+        # libtrace-engine.so is still reported.
+        gn_spi = facts(
+            blobs={
+                "driver/spi.so": {"merkle": "s", "size": 10, "elf": spi_elf},
+                "driver/compat.so": {
+                    "merkle": "c",
+                    "size": 10,
+                    "elf": compat_elf,
+                },
+                "lib/libtrace-engine.so": {
+                    "merkle": "t",
+                    "size": 10,
+                    "elf": trace_elf,
+                },
+                "lib/libc.so": {"merkle": "l", "size": 10, "elf": libc_elf},
+            },
+            cm={"meta/spi.cm": dfv2_gn_cm},
+        )
+        bz_spi = facts(
+            blobs={
+                "driver/spi.so": {"merkle": "s", "size": 10, "elf": spi_elf},
+                "lib/libc.so": {"merkle": "l", "size": 10, "elf": libc_elf},
+            },
+            cm={"meta/spi.cm": dfv2_bz_cm},
+        )
+        spi_findings, spi_applied, _ = vpc.compare(
+            gn_spi, bz_spi, self.entries, "f", "spi"
+        )
+        self.assertEqual(len(spi_findings), 1)
+        self.assertIn("lib/libtrace-engine.so", spi_findings[0]["message"])
+        self.assertEqual(
+            spi_applied,
+            {
+                "pkg_cm_generated_manifest_path": 2,
+                "pkg_dfv2_driver_gn_compat_so": 1,
+            },
+        )
+
+        # DFv1 driver referencing driver/compat.so in .cm: neither compat.so
+        # nor libtrace-engine.so is dropped.
+        dfv1_cm = (
+            "ComponentDecl {\n"
+            '    program: Some(Program { binary: "driver/compat.so" }),\n'
+            "}"
+        )
+        gn_dfv1 = facts(
+            blobs=gn_serial["blobs"], cm={"meta/legacy.cm": dfv1_cm}
+        )
+        bz_dfv1 = facts(
+            blobs=bz_serial["blobs"], cm={"meta/legacy.cm": dfv1_cm}
+        )
+        dfv1_findings, dfv1_applied, _ = vpc.compare(
+            gn_dfv1, bz_dfv1, self.entries, "f", "legacy"
+        )
+        self.assertEqual(len(dfv1_findings), 2)
+        self.assertEqual(dfv1_applied, {})
 
     def test_rustc_link_flags_use_their_own_normalization(self) -> None:
         def norm(item: str, key: str) -> dict[str, int]:
@@ -262,6 +436,38 @@ class CompareTest(unittest.TestCase):
             ],
         )
 
+    def test_coverage_reports_unmatched_elfs_when_own_binaries_empty(
+        self,
+    ) -> None:
+        blobs = {
+            "driver/serial.so": {"merkle": "s", "size": 10, "elf": ELF},
+            "lib/libc.so": {"merkle": "l", "size": 10, "elf": ELF},
+        }
+        gn = facts(blobs=blobs, own_binaries=[], commands={})
+        bazel = facts(blobs=blobs, own_binaries=[], commands={})
+        self.assertEqual(
+            vpc.command_coverage_gaps(gn, bazel),
+            [
+                "arm64 build commands for driver/serial.so",
+                "x64 build commands for driver/serial.so",
+            ],
+        )
+        not_cov = vpc.not_covered_findings(gn, bazel, "f", "quick")
+        self.assertEqual(len(not_cov), 2)
+        self.assertIn("driver/serial.so", not_cov[0]["message"])
+
+        # Fallback to lib/ ELFs only when a package has no non-lib ELFs.
+        lib_only = {"lib/libfoo.so": {"merkle": "f", "size": 10, "elf": ELF}}
+        gn_lib = facts(blobs=lib_only, own_binaries=[], commands={})
+        bz_lib = facts(blobs=lib_only, own_binaries=[], commands={})
+        self.assertEqual(
+            vpc.command_coverage_gaps(gn_lib, bz_lib),
+            [
+                "arm64 build commands for lib/libfoo.so",
+                "x64 build commands for lib/libfoo.so",
+            ],
+        )
+
     def test_both_cpus_covered_means_no_not_covered_finding(self) -> None:
         both = {
             "bin/snapshot cpp_compile": {"label": "x", "args": ["-O2"]},
@@ -371,6 +577,160 @@ class AnchorTest(unittest.TestCase):
                 ),
                 (file, 0, ""),
             )
+
+    def test_driver_anchors(self) -> None:
+        driver_build = """dml_outputs(
+    name = "serial-dml",
+    driver_name = "serial",
+)
+
+fx_component_manifest(
+    name = "serial_manifest",
+    component_name = "serial",
+    manifest = "meta/serial.cml",
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["serial.cc"],
+)
+
+cc_driver(
+    name = "serial-driver",
+    output_name = "serial",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "serial",
+    dml = ":serial-dml",
+    deps = [":serial-driver"],
+)
+
+driver_component(
+    name = "foo_bar",
+    manifest = "meta/foo_bar.cml",
+    deps = [":ramdisk-driver"],
+)
+
+rust_driver(
+    name = "ramdisk-driver",
+    output_name = "ramdisk",
+    srcs = ["src/lib.rs"],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "serial",
+    components = [":serial", ":foo_bar"],
+)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src/drv"))
+            with open(os.path.join(tmp, "src/drv/BUILD.bazel"), "w") as f:
+                f.write(driver_build)
+            c = cu.Cutover(
+                "serial", "//src/drv:pkg", "//src/drv:pkg", gn_state="gone"
+            )
+            anchor = vpc.make_anchor(tmp, c)
+            file = "src/drv/BUILD.bazel"
+            # DML target takes precedence over unrelated fx_component_manifest.
+            self.assertEqual(
+                anchor(cu.Diff("cm", "meta/serial.cm", "", "")),
+                (file, 1, "//src/drv:serial-dml"),
+            )
+            # driver_component with '_' matches '-' component name.
+            self.assertEqual(
+                anchor(cu.Diff("cm", "meta/foo-bar.cm", "", "")),
+                (file, 29, "//src/drv:foo_bar"),
+            )
+            # cc_driver cpp_link anchors on cc_driver; cpp_compile on :common.
+            self.assertEqual(
+                anchor(
+                    cu.Diff(
+                        "cmd_flags",
+                        "driver/serial.so cpp_link",
+                        "",
+                        "",
+                        comparison="build_commands",
+                    )
+                ),
+                (file, 17, "//src/drv:serial-driver"),
+            )
+            self.assertEqual(
+                anchor(
+                    cu.Diff(
+                        "cmd_flags",
+                        "driver/serial.so cpp_compile arm64",
+                        "",
+                        "",
+                        comparison="build_commands",
+                    )
+                ),
+                (file, 12, "//src/drv:common"),
+            )
+            # rust_driver anchors on rust_driver, not synthetic _cdylib.
+            self.assertEqual(
+                anchor(
+                    cu.Diff(
+                        "cmd_flags",
+                        "driver/ramdisk.so rustc",
+                        "",
+                        "",
+                        comparison="build_commands",
+                    )
+                ),
+                (file, 35, "//src/drv:ramdisk-driver"),
+            )
+            # dml_outputs with component_name override does not claim driver_name.
+            override_build = """dml_outputs(
+    name = "custom-dml",
+    driver_name = "serial",
+    component_name = "custom-serial",
+)
+fx_package(name = "pkg", package_name = "serial")
+"""
+            with open(os.path.join(tmp, "src/drv/BUILD.bazel"), "w") as f:
+                f.write(override_build)
+            override_anchor = vpc.make_anchor(tmp, c)
+            self.assertEqual(
+                override_anchor(cu.Diff("cm", "meta/custom-serial.cm", "", "")),
+                (file, 1, "//src/drv:custom-dml"),
+            )
+            self.assertEqual(
+                override_anchor(cu.Diff("cm", "meta/serial.cm", "", "")),
+                (file, 6, "//src/drv:pkg"),
+            )
+            # Target names never match unless the rule emits that manifest:
+            # dml_outputs emits `driver_name`, and a driver_component with
+            # `component_name` emits only that name.
+            names_build = """dml_outputs(
+    name = "foo",
+    driver_name = "foo-v2",
+)
+driver_component(
+    name = "bar_baz",
+    component_name = "qux",
+    manifest = "meta/qux.cml",
+)
+fx_package(name = "pkg", package_name = "serial")
+"""
+            with open(os.path.join(tmp, "src/drv/BUILD.bazel"), "w") as f:
+                f.write(names_build)
+            names_anchor = vpc.make_anchor(tmp, c)
+            package_anchor = (file, 10, "//src/drv:pkg")
+            for stem, want in (
+                ("foo", package_anchor),
+                ("foo-v2", (file, 1, "//src/drv:foo")),
+                ("bar_baz", package_anchor),
+                ("bar-baz", package_anchor),
+                ("qux", (file, 5, "//src/drv:bar_baz")),
+            ):
+                with self.subTest(stem):
+                    self.assertEqual(
+                        names_anchor(cu.Diff("cm", f"meta/{stem}.cm", "", "")),
+                        want,
+                    )
 
 
 class ReplayMainTest(unittest.TestCase):
@@ -709,6 +1069,333 @@ class BazelBinariesTest(unittest.TestCase):
                 },
             },
         )
+
+    def test_driver_mapping(self) -> None:
+        driver_build = """fx_cc_library(name = "common", srcs = ["serial.cc"])
+cc_driver(name = "serial-driver", output_name = "serial", deps = [":common"])
+cc_driver(name = "inline-driver", srcs = ["inline.cc"])
+deprecated_do_not_use_legacy_dfv1_cc_driver(name = "legacy", output_name = "old", srcs = ["old.cc"])
+rust_driver(name = "ramdisk-driver", output_name = "ramdisk", srcs = ["src/lib.rs"])
+fx_cc_static_library_zx(name = "zx_common", srcs = ["zx.cc"])
+cc_driver(name = "zx-driver", implementation_deps = [":zx_common"])
+fx_package(name = "pkg", package_name = "drivers")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src/drv"))
+            with open(os.path.join(tmp, "src/drv/BUILD.bazel"), "w") as f:
+                f.write(driver_build)
+            bins = vpc.bazel_binaries(tmp, "//src/drv:pkg")
+        self.assertEqual(
+            bins,
+            {
+                "serial.so": {
+                    "label": "//src/drv:serial-driver",
+                    "actions": ["cpp_link", "cpp_compile"],
+                    "source": "serial.cc",
+                    "action_labels": {
+                        "cpp_link": "//src/drv:serial-driver.shlib",
+                        "cpp_compile": "//src/drv:common",
+                    },
+                    "use_pic": True,
+                    "action_anchor_labels": {"cpp_compile": "//src/drv:common"},
+                    "compile_gn_label": "//src/drv:common",
+                },
+                "inline-driver.so": {
+                    "label": "//src/drv:inline-driver",
+                    "actions": ["cpp_link", "cpp_compile"],
+                    "source": "inline.cc",
+                    "action_labels": {
+                        "cpp_link": "//src/drv:inline-driver.shlib",
+                        "cpp_compile": "//src/drv:inline-driver.impl",
+                    },
+                    "use_pic": True,
+                },
+                "old.so": {
+                    "label": "//src/drv:legacy",
+                    "actions": ["cpp_link", "cpp_compile"],
+                    "source": "old.cc",
+                    "action_labels": {
+                        "cpp_link": "//src/drv:legacy.shlib",
+                        "cpp_compile": "//src/drv:legacy.impl",
+                    },
+                    "use_pic": True,
+                },
+                "ramdisk.so": {
+                    "label": "//src/drv:ramdisk-driver",
+                    "actions": ["rustc"],
+                    "source": None,
+                    "action_labels": {
+                        "rustc": "//src/drv:ramdisk-driver_cdylib",
+                    },
+                },
+                # The local library is found in `implementation_deps`, and
+                # the Bazel `_zx` library macros count as C++ libraries.
+                "zx-driver.so": {
+                    "label": "//src/drv:zx-driver",
+                    "actions": ["cpp_link", "cpp_compile"],
+                    "source": "zx.cc",
+                    "action_labels": {
+                        "cpp_link": "//src/drv:zx-driver.shlib",
+                        "cpp_compile": "//src/drv:zx_common",
+                    },
+                    "use_pic": True,
+                    "action_anchor_labels": {
+                        "cpp_compile": "//src/drv:zx_common"
+                    },
+                    "compile_gn_label": "//src/drv:zx_common",
+                },
+            },
+        )
+
+    @mock.patch.object(
+        vpc.Checkout,
+        "cpu_dir",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        gn_ninja_outputs,
+        "load_from_build_dir",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        compare_utils,
+        "query_ninja_commands",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        compare_utils,
+        "query_bazel_commands",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_capture_commands_for_cc_driver_uses_pic_and_lib_gn_target(
+        self,
+        mock_query_bazel: mock.MagicMock,
+        mock_query_ninja: mock.MagicMock,
+        mock_load_db: mock.MagicMock,
+        mock_cpu_dir: mock.MagicMock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fuchsia_dir = os.path.join(tmp, "fuchsia")
+            build_dir = os.path.join(fuchsia_dir, "out", "default")
+            arm64_dir = os.path.join(
+                fuchsia_dir, "out", "default.cutover-arm64"
+            )
+            os.makedirs(os.path.join(fuchsia_dir, "build/bazel/config"))
+            os.makedirs(build_dir)
+            os.makedirs(arm64_dir)
+            with open(os.path.join(fuchsia_dir, ".jiri_manifest"), "w") as f:
+                f.write("")
+            with open(
+                os.path.join(fuchsia_dir, "build/bazel/config/bazel_top_dir"),
+                "w",
+            ) as f:
+                f.write("gen/build/bazel\n")
+            with open(os.path.join(build_dir, "args.json"), "w") as f:
+                json.dump({"target_cpu": "x64"}, f)
+
+            checkout = vpc.Checkout(fuchsia_dir, build_dir)
+            checkout.execroot = os.path.join(tmp, "execroot")
+            mock_cpu_dir.return_value = arm64_dir
+
+            bins = {
+                "serial.so": {
+                    "label": "//src/drv:serial-driver",
+                    "actions": ["cpp_link", "cpp_compile"],
+                    "source": "serial.cc",
+                    "action_labels": {
+                        "cpp_link": "//src/drv:serial-driver.shlib",
+                        "cpp_compile": "//src/drv:common",
+                    },
+                    "use_pic": True,
+                    "compile_gn_label": "//src/drv:common",
+                }
+            }
+            pkg_facts = {
+                "blobs": {"driver/serial.so": {"elf": ELF}},
+                "sources": {
+                    "driver/serial.so": os.path.join(
+                        build_dir, "x64-shared/serial.so"
+                    )
+                },
+            }
+
+            gn_queries: list[compare_utils.CompareCommandsQuery] = []
+            bz_queries: list[compare_utils.CompareCommandsQuery] = []
+
+            def fake_ninja(
+                _runner: T.Any,
+                qs: list[compare_utils.CompareCommandsQuery],
+                **_kwargs: T.Any,
+            ) -> dict[str, str]:
+                gn_queries.extend(qs)
+                return {qs[0].gn: "clang++ -Os -fPIC"}
+
+            def fake_bazel(
+                _launcher: T.Any,
+                _execroot: T.Any,
+                qs: list[compare_utils.CompareCommandsQuery],
+                **_kwargs: T.Any,
+            ) -> dict[T.Any, str]:
+                bz_queries.extend(qs)
+                return {qs[0].bazel: "clang++ -Os -fPIC"}
+
+            fake_db = mock.create_autospec(
+                gn_ninja_outputs.NinjaOutputsTabular,
+                instance=True,
+                spec_set=True,
+            )
+            fake_db.path_to_gn_label.return_value = (
+                "//src/drv:serial-driver(//build/toolchain/fuchsia:x64-shared)"
+            )
+            mock_load_db.return_value = fake_db
+            mock_query_ninja.side_effect = fake_ninja
+            mock_query_bazel.side_effect = fake_bazel
+
+            gn_cmds, gn_errs = vpc.capture_commands(
+                "gn", checkout, pkg_facts, bins, "arm64"
+            )
+            bz_cmds, bz_errs = vpc.capture_commands(
+                "bazel", checkout, pkg_facts, bins, "arm64"
+            )
+
+            self.assertEqual(gn_errs, [])
+            self.assertEqual(bz_errs, [])
+            self.assertEqual(
+                sorted(gn_cmds),
+                [
+                    "driver/serial.so cpp_compile arm64",
+                    "driver/serial.so cpp_link arm64",
+                ],
+            )
+            self.assertEqual(sorted(bz_cmds), sorted(gn_cmds))
+            self.assertEqual(
+                [(q.action_type, q.gn) for q in gn_queries],
+                [
+                    (
+                        "cpp_link",
+                        "//src/drv:serial-driver(//build/toolchain/fuchsia:arm64-shared)",
+                    ),
+                    (
+                        "cpp_compile",
+                        "//src/drv:common(//build/toolchain/fuchsia:arm64-shared)",
+                    ),
+                ],
+            )
+            self.assertEqual(
+                [
+                    (q.action_type, q.bazel.label, q.bazel.cpu, q.bazel.use_pic)
+                    for q in bz_queries
+                ],
+                [
+                    (
+                        "cpp_link",
+                        "//src/drv:serial-driver.shlib",
+                        "arm64",
+                        False,
+                    ),
+                    ("cpp_compile", "//src/drv:common", "arm64", True),
+                ],
+            )
+
+    @mock.patch.object(
+        gn_ninja_outputs,
+        "load_from_build_dir",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        compare_utils,
+        "query_ninja_commands",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_capture_commands_falls_back_to_driver_gn_label(
+        self,
+        mock_query_ninja: mock.MagicMock,
+        mock_load_db: mock.MagicMock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fuchsia_dir = os.path.join(tmp, "fuchsia")
+            build_dir = os.path.join(fuchsia_dir, "out", "default")
+            os.makedirs(os.path.join(fuchsia_dir, "build/bazel/config"))
+            os.makedirs(build_dir)
+            with open(os.path.join(fuchsia_dir, ".jiri_manifest"), "w") as f:
+                f.write("")
+            with open(
+                os.path.join(fuchsia_dir, "build/bazel/config/bazel_top_dir"),
+                "w",
+            ) as f:
+                f.write("gen/build/bazel\n")
+            with open(os.path.join(build_dir, "args.json"), "w") as f:
+                json.dump({"target_cpu": "x64"}, f)
+            checkout = vpc.Checkout(fuchsia_dir, build_dir)
+
+            driver = (
+                "//src/drv:serial-driver(//build/toolchain/fuchsia:x64-shared)"
+            )
+            bins = {
+                "serial.so": {
+                    "label": "//src/drv:serial-driver",
+                    "actions": ["cpp_compile"],
+                    "source": "serial.cc",
+                    "compile_gn_label": "//src/drv:common",
+                }
+            }
+            pkg_facts = {
+                "blobs": {"driver/serial.so": {"elf": ELF}},
+                "sources": {
+                    "driver/serial.so": os.path.join(
+                        build_dir, "x64-shared/serial.so"
+                    )
+                },
+            }
+            fake_db = mock.create_autospec(
+                gn_ninja_outputs.NinjaOutputsTabular,
+                instance=True,
+                spec_set=True,
+            )
+            fake_db.path_to_gn_label.return_value = driver
+            mock_load_db.return_value = fake_db
+            tried: list[str] = []
+
+            def fake_ninja(
+                _runner: T.Any,
+                qs: list[compare_utils.CompareCommandsQuery],
+                **_kwargs: T.Any,
+            ) -> dict[str, str]:
+                tried.append(qs[0].gn)
+                if qs[0].gn != driver:
+                    # GN names its source_set differently from Bazel.
+                    raise ValueError(f"Could not find outputs for {qs[0].gn}")
+                return {qs[0].gn: "clang++ -Os -fPIC -c serial.cc"}
+
+            mock_query_ninja.side_effect = fake_ninja
+            cmds, errs = vpc.capture_commands("gn", checkout, pkg_facts, bins)
+
+            self.assertEqual(
+                tried,
+                [
+                    "//src/drv:common(//build/toolchain/fuchsia:x64-shared)",
+                    driver,
+                ],
+            )
+            self.assertEqual(errs, [])
+            self.assertEqual(
+                cmds["driver/serial.so cpp_compile"]["label"], driver
+            )
+
+            # When every candidate fails, one error names all the failures.
+            mock_query_ninja.side_effect = ValueError("no outputs")
+            cmds, errs = vpc.capture_commands("gn", checkout, pkg_facts, bins)
+            self.assertEqual(cmds, {})
+            self.assertEqual(
+                errs,
+                ["driver/serial.so cpp_compile: no outputs; no outputs"],
+            )
 
 
 GN_BUILD = 'fuchsia_package("pkg") {\n  package_name = "snapshot"\n}\n'

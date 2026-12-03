@@ -83,6 +83,22 @@ NORMALIZATIONS_JSON = (
 )
 BAZEL_CONFIG = "fuchsia_platform"
 MANIFEST_RULES = ("fx_component_manifest", "fx_unittest_component")
+DRIVER_COMPONENT_RULES = (
+    "driver_component",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+CC_DRIVER_RULES = (
+    "cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+)
+RUST_DRIVER_RULES = ("rust_driver",)
+DRIVER_RULES = CC_DRIVER_RULES + RUST_DRIVER_RULES
+CC_LIBRARY_RULES = (
+    "fx_cc_library",
+    "cc_library",
+    "fx_cc_source_library_zx",
+    "fx_cc_static_library_zx",
+)
 BINARY_RULES = (
     "fx_cc_binary",
     "fx_cc_test_binary",
@@ -325,32 +341,97 @@ def bazel_binaries(
 ) -> dict[str, dict[str, T.Any]]:
     """Maps blob basenames to the Bazel binaries in a package's BUILD.bazel."""
 
+    cache: dict[str, dict[str, dict[str, T.Any]]] = {}
+
     def targets(d: str) -> dict[str, dict[str, T.Any]]:
-        path = f"{d}/BUILD.bazel"
-        text = (
-            cu.git_show(workdir, rev, path)
-            if rev
-            else cu.read_text(os.path.join(workdir, path))
-        )
-        return cu.bazel_targets(text)
+        if d not in cache:
+            path = f"{d}/BUILD.bazel"
+            text = (
+                cu.git_show(workdir, rev, path)
+                if rev
+                else cu.read_text(os.path.join(workdir, path))
+            )
+            cache[d] = cu.bazel_targets(text)
+        return cache[d]
 
     pkg_dir = cu.label_dir(bazel_label)
     local = targets(pkg_dir)
     out: dict[str, dict[str, T.Any]] = {}
 
+    def _cc_srcs(attrs: dict[str, T.Any]) -> list[str]:
+        return [s for s in attrs.get("srcs", []) if s.endswith((".cc", ".cpp"))]
+
+    def _find_local_cc_lib(
+        target_dir: str, deps: list[str]
+    ) -> tuple[T.Optional[str], T.Optional[str]]:
+        """Finds a 1-hop same-package C++ library dep with `.cc`/`.cpp` srcs."""
+        dir_targets = targets(target_dir)
+        for dep in deps:
+            dep_label = cu.resolve_label(dep, target_dir)
+            if cu.label_dir(dep_label) != target_dir:
+                continue
+            dep_name = dep_label.split(":")[-1]
+            dep_attrs = dir_targets.get(dep_name)
+            if not dep_attrs or dep_attrs["rule"] not in CC_LIBRARY_RULES:
+                continue
+            dep_srcs = _cc_srcs(dep_attrs)
+            if dep_srcs:
+                return dep_label, dep_srcs[0]
+        return None, None
+
     def add(blob_name: str, label: str) -> None:
-        attrs = targets(cu.label_dir(label)).get(label.split(":")[-1])
-        if not attrs or attrs["rule"] not in BINARY_RULES:
+        target_dir = cu.label_dir(label)
+        target_name = label.split(":")[-1]
+        attrs = targets(target_dir).get(target_name)
+        if not attrs:
             return
-        rust = "rust" in attrs["rule"]
-        srcs = [s for s in attrs.get("srcs", []) if s.endswith((".cc", ".cpp"))]
-        out[blob_name] = {
-            "label": label,
-            "actions": ["rustc"]
-            if rust
-            else ["cpp_link"] + (["cpp_compile"] if srcs else []),
-            "source": srcs[0] if srcs and not rust else None,
-        }
+        rule = attrs["rule"]
+        if rule in BINARY_RULES:
+            rust = "rust" in rule
+            srcs = _cc_srcs(attrs)
+            out[blob_name] = {
+                "label": label,
+                "actions": ["rustc"]
+                if rust
+                else ["cpp_link"] + (["cpp_compile"] if srcs else []),
+                "source": srcs[0] if srcs and not rust else None,
+            }
+            return
+        if rule in CC_DRIVER_RULES:
+            srcs = _cc_srcs(attrs)
+            action_labels: dict[str, str] = {"cpp_link": f"{label}.shlib"}
+            entry: dict[str, T.Any] = {
+                "label": label,
+                "actions": ["cpp_link"],
+                "source": None,
+                "action_labels": action_labels,
+                "use_pic": True,
+            }
+            if srcs:
+                entry["actions"].append("cpp_compile")
+                entry["source"] = srcs[0]
+                action_labels["cpp_compile"] = f"{label}.impl"
+            else:
+                lib_label, lib_src = _find_local_cc_lib(
+                    target_dir,
+                    attrs.get("deps", [])
+                    + attrs.get("implementation_deps", []),
+                )
+                if lib_label is not None and lib_src is not None:
+                    entry["actions"].append("cpp_compile")
+                    entry["source"] = lib_src
+                    action_labels["cpp_compile"] = lib_label
+                    entry["action_anchor_labels"] = {"cpp_compile": lib_label}
+                    entry["compile_gn_label"] = lib_label
+            out[blob_name] = entry
+            return
+        if rule in RUST_DRIVER_RULES:
+            out[blob_name] = {
+                "label": label,
+                "actions": ["rustc"],
+                "source": None,
+                "action_labels": {"rustc": f"{label}_cdylib"},
+            }
 
     for name, attrs in local.items():
         if attrs["rule"] == "fx_packaged_binary" and isinstance(
@@ -358,10 +439,32 @@ def bazel_binaries(
         ):
             label = cu.resolve_label(attrs["binary"], pkg_dir)
             add(attrs.get("binary_name") or label.split(":")[-1], label)
+        elif attrs["rule"] in DRIVER_COMPONENT_RULES:
+            for dep in attrs.get("deps", []):
+                dep_label = cu.resolve_label(dep, pkg_dir)
+                dep_attrs = targets(cu.label_dir(dep_label)).get(
+                    dep_label.split(":")[-1]
+                )
+                if dep_attrs and dep_attrs["rule"] in DRIVER_RULES:
+                    base = (
+                        dep_attrs.get("output_name") or dep_label.split(":")[-1]
+                    )
+                    add(f"{base}.so", dep_label)
     for name, attrs in local.items():
         if attrs["rule"] in BINARY_RULES:
             add(attrs.get("output_name") or name, f"//{pkg_dir}:{name}")
+        elif attrs["rule"] in DRIVER_RULES:
+            base = attrs.get("output_name") or name
+            add(f"{base}.so", f"//{pkg_dir}:{name}")
     return out
+
+
+def _replace_gn_target(gn_label: str, new_base_label: str) -> str:
+    """Replaces the target part of `gn_label` while preserving its toolchain."""
+    if "(" in gn_label:
+        _, tc = gn_label.split("(", 1)
+        return f"{new_base_label}({tc}"
+    return new_base_label
 
 
 def capture_commands(
@@ -423,40 +526,72 @@ def capture_commands(
                 continue
             label = swap_toolchain_cpu(label, checkout.package_cpu, cpu)
         for action in b["actions"]:
+            candidates: list[T.Any] = []
             if side == "gn":
-                q = compare_utils.CompareCommandsQuery(
-                    gn=label, action_type=action, source=b["source"]
+                # A `cc_driver` without `srcs` compiles in a local library;
+                # GN may name it differently or compile on the driver itself,
+                # so fall back to the driver's own GN label.
+                if action == "cpp_compile" and (
+                    lib := b.get("compile_gn_label")
+                ):
+                    candidates.append(
+                        compare_utils.CompareCommandsQuery(
+                            gn=_replace_gn_target(label, lib),
+                            action_type=action,
+                            source=b["source"],
+                        )
+                    )
+                candidates.append(
+                    compare_utils.CompareCommandsQuery(
+                        gn=label, action_type=action, source=b["source"]
+                    )
                 )
             else:
-                q = compare_utils.CompareCommandsQuery(
-                    bazel=compare_utils.ConfiguredBazelLabel(
-                        b["label"],
-                        BAZEL_CONFIG,
-                        cpu="" if cpu == checkout.build_cpu else cpu,
-                    ),
-                    action_type=action,
-                    source=b["source"],
+                bazel_target = b.get("action_labels", {}).get(
+                    action, b["label"]
                 )
-            queries.append((f"{blob} {action}{suffix}", q))
+                candidates.append(
+                    compare_utils.CompareCommandsQuery(
+                        bazel=compare_utils.ConfiguredBazelLabel(
+                            bazel_target,
+                            BAZEL_CONFIG,
+                            cpu="" if cpu == checkout.build_cpu else cpu,
+                            use_pic=bool(b.get("use_pic"))
+                            and action == "cpp_compile",
+                        ),
+                        action_type=action,
+                        source=b["source"],
+                    )
+                )
+            queries.append((f"{blob} {action}{suffix}", candidates))
     commands: dict[str, dict[str, T.Any]] = {}
-    for key, q in queries:
-        try:
-            if side == "gn":
-                runner = build_utils.NinjaRunner(paths.ninja_path, cmd_dir)
-                raw = compare_utils.query_ninja_commands(runner, [q]).get(
-                    q.gn, ""
-                )
-            else:
-                raw = compare_utils.query_bazel_commands(
-                    build_utils.BazelLauncher(paths.launcher),
-                    paths.execroot,
-                    [q],
-                ).get(q.bazel, "")
-        except Exception as e:  # compare_utils raises ValueError/RuntimeError
-            errors.append(f"{key}: {e}")
-            continue
+    for key, candidates in queries:
+        raw = ""
+        failures: list[str] = []
+        for q in candidates:
+            try:
+                if side == "gn":
+                    runner = build_utils.NinjaRunner(paths.ninja_path, cmd_dir)
+                    raw = compare_utils.query_ninja_commands(runner, [q]).get(
+                        q.gn, ""
+                    )
+                else:
+                    raw = compare_utils.query_bazel_commands(
+                        build_utils.BazelLauncher(paths.launcher),
+                        paths.execroot,
+                        [q],
+                    ).get(q.bazel, "")
+            except (
+                Exception
+            ) as e:  # compare_utils raises ValueError/RuntimeError
+                failures.append(str(e))
+                raw = ""
+                continue
+            if raw:
+                break
+            failures.append(f"no {side} command found")
         if not raw:
-            errors.append(f"{key}: no {side} command found")
+            errors.append(f"{key}: " + "; ".join(failures))
             continue
         action = key.split(" ")[1]
         cmd = shell_utils.ShellCommand(raw)
@@ -738,7 +873,9 @@ def compare(
     """Returns (findings, normalizations applied, {comparison: count or reason})."""
     diffs = cu.compare_facts(gn, bazel)
     diffs += compare_commands(gn.get("commands", {}), bazel.get("commands", {}))
-    kept, applied = cu.apply_normalizations(diffs, normalizations)
+    kept, applied = cu.apply_normalizations(
+        diffs, normalizations, gn=gn, bazel=bazel
+    )
     findings = cu.findings_from_diffs(
         kept, SOURCE, file, package_name, flag_category, anchor
     )
@@ -802,19 +939,39 @@ def make_anchor(
         if diff.kind == "cm":
             stem = os.path.basename(diff.key).removesuffix(".cm")
             for name, attrs in pkg_targets.items():
+                # Match only the manifest name each rule emits:
+                # `dml_outputs()` names it `component_name or driver_name`,
+                # `driver_component()` `component_name or name` with `_` -> `-`.
+                if attrs["rule"] == "dml_outputs" and stem == (
+                    attrs.get("component_name") or attrs.get("driver_name")
+                ):
+                    return at(f"//{pkg_dir}:{name}")
+            for name, attrs in pkg_targets.items():
                 if attrs["rule"] in MANIFEST_RULES and stem in (
                     attrs.get("component_name"),
                     name,
                 ):
                     return at(f"//{pkg_dir}:{name}")
+            for name, attrs in pkg_targets.items():
+                if attrs["rule"] in DRIVER_COMPONENT_RULES and stem == (
+                    attrs.get("component_name") or name.replace("_", "-")
+                ):
+                    if isinstance(dml := attrs.get("dml"), str):
+                        return at(cu.resolve_label(dml, pkg_dir))
+                    return at(f"//{pkg_dir}:{name}")
             return package
         if diff.kind == "cmd_flags":
-            blob = diff.key.split(" ")[0]
+            parts = diff.key.split(" ")
+            blob = parts[0]
+            action = parts[1] if len(parts) > 1 else ""
             b = bazel_binaries(workdir, c.bazel_label, rev).get(
                 os.path.basename(blob)
             )
             if b:
-                return at(b["label"])
+                target = b.get("action_anchor_labels", {}).get(
+                    action, b["label"]
+                )
+                return at(target)
             # Binary not found: anchor at the file, without a line or target.
             return (package[0], 0, "")
         return package
@@ -845,6 +1002,12 @@ def _uncovered_binaries(
         for p in bazel.get("own_binaries", [])
         if "elf" in bazel.get("blobs", {}).get(p, {})
     )
+    if not own and has_elf(bazel) and ("commands" in gn or "commands" in bazel):
+        all_elfs = sorted(
+            p for p, e in bazel.get("blobs", {}).items() if "elf" in e
+        )
+        non_lib = [p for p in all_elfs if not p.startswith("lib/")]
+        own = non_lib or all_elfs
     gaps = {cpu: [p for p in own if (p, cpu) not in covered] for cpu in cpus}
     return {cpu: blobs for cpu, blobs in gaps.items() if blobs}
 

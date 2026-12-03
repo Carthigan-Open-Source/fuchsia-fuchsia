@@ -629,6 +629,206 @@ class NormalizationTest(unittest.TestCase):
             )
         )
 
+    def test_section_field_matching(self) -> None:
+        e = dict(
+            self.ENTRY,
+            match={
+                "category": "cutover_diff_cm",
+                "section": "debug_info",
+                "item": r'"(obj|gen|bazel-out)/.*\.cml",?',
+            },
+        )
+        debug_diff = cu.Diff(
+            "cm",
+            "meta/x.cm",
+            '"gen/a/x.cml",',
+            "",
+            item='"gen/a/x.cml",',
+            section="debug_info",
+        )
+        program_diff = cu.Diff(
+            "cm",
+            "meta/x.cm",
+            '"gen/a/x.cml",',
+            "",
+            item='"gen/a/x.cml",',
+            section="program",
+        )
+        self.assertTrue(cu.normalization_matches(e, debug_diff))
+        self.assertFalse(cu.normalization_matches(e, program_diff))
+
+    def test_missing_blob_referenced_in_cm_not_dropped(self) -> None:
+        compat_rule = {
+            "id": "pkg_dfv2_driver_gn_compat_so",
+            "comparison": "package_contents",
+            "match": {
+                "category": "cutover_diff_missing_blob",
+                "key": r"driver/compat\.so",
+                "gn": "present",
+                "bazel": "absent",
+            },
+            "reason": "r",
+            "source": "s",
+        }
+        diff = cu.Diff("missing_blob", "driver/compat.so", "present", "absent")
+        dfv1_cm = 'ComponentDecl { program: Some(Program { binary: "driver/compat.so" }) }'
+        dfv2_cm = 'ComponentDecl { program: Some(Program { binary: "driver/serial.so" }) }'
+
+        # Referenced in Bazel or GN .cm -> never dropped.
+        for gn_cm, bz_cm in (
+            (dfv1_cm, dfv2_cm),
+            (dfv2_cm, dfv1_cm),
+            ("sha256:deadbeef", dfv2_cm),
+        ):
+            kept, applied = cu.apply_normalizations(
+                [diff],
+                [compat_rule],
+                gn={"cm": {"meta/d.cm": gn_cm}, "blobs": {}},
+                bazel={"cm": {"meta/d.cm": bz_cm}, "blobs": {}},
+            )
+            self.assertEqual((kept, applied), ([diff], {}))
+
+        # Decoded DFv2 manifests without driver/compat.so -> dropped.
+        kept, applied = cu.apply_normalizations(
+            [diff],
+            [compat_rule],
+            gn={"cm": {"meta/d.cm": dfv2_cm}, "blobs": {}},
+            bazel={"cm": {"meta/d.cm": dfv2_cm}, "blobs": {}},
+        )
+        self.assertEqual(
+            (kept, applied), ([], {"pkg_dfv2_driver_gn_compat_so": 1})
+        )
+
+    def test_orphan_needed_shlibs_dropped_transitively_and_kept_when_needed(
+        self,
+    ) -> None:
+        compat_rule = {
+            "id": "pkg_dfv2_driver_gn_compat_so",
+            "comparison": "package_contents",
+            "match": {
+                "category": "cutover_diff_missing_blob",
+                "key": r"driver/compat\.so",
+                "gn": "present",
+                "bazel": "absent",
+            },
+            "reason": "r",
+            "source": "s",
+        }
+        dfv2_cm = 'ComponentDecl { program: Some(Program { binary: "driver/serial.so" }) }'
+
+        # Multi-hop chain: compat.so -> libfoo.so -> libbar.so (both dropped),
+        # while libshared.so is also needed by serial.so (kept if missing),
+        # and libcm.so is referenced in .cm (kept).
+        gn_blobs: dict[str, T.Any] = {
+            "driver/serial.so": {
+                "elf": {"needed": ["libshared.so", "libc.so"]}
+            },
+            "driver/compat.so": {
+                "elf": {"needed": ["libfoo.so", "libcm.so", "libshared.so"]}
+            },
+            "lib/libfoo.so": {
+                "elf": {"soname": "libfoo.so", "needed": ["libbar.so"]}
+            },
+            "lib/libbar.so": {"elf": {"soname": "libbar.so", "needed": []}},
+            "lib/libshared.so": {
+                "elf": {"soname": "libshared.so", "needed": []}
+            },
+            "lib/libcm.so": {"elf": {"soname": "libcm.so", "needed": []}},
+            "lib/libc.so": {"elf": {"soname": "libc.so", "needed": []}},
+        }
+        gn: dict[str, T.Any] = {
+            "cm": {"meta/d.cm": dfv2_cm + ' "lib/libcm.so"'},
+            "blobs": gn_blobs,
+        }
+        bazel: dict[str, T.Any] = {
+            "cm": {"meta/d.cm": dfv2_cm + ' "lib/libcm.so"'},
+            "blobs": {
+                "driver/serial.so": {
+                    "elf": {"needed": ["libshared.so", "libc.so"]}
+                },
+                "lib/libc.so": {"elf": {"soname": "libc.so", "needed": []}},
+            },
+        }
+        diffs = [
+            cu.Diff("missing_blob", p, "present", "absent")
+            for p in (
+                "driver/compat.so",
+                "lib/libfoo.so",
+                "lib/libbar.so",
+                "lib/libshared.so",
+                "lib/libcm.so",
+            )
+        ]
+        kept, applied = cu.apply_normalizations(
+            diffs, [compat_rule], gn=gn, bazel=bazel
+        )
+        self.assertEqual(
+            [d.key for d in kept], ["lib/libshared.so", "lib/libcm.so"]
+        )
+        self.assertEqual(applied, {"pkg_dfv2_driver_gn_compat_so": 3})
+
+        # Un-normalized missing binary needing libfoo.so keeps libfoo.so and
+        # its transitive dep libbar.so.
+        gn_extra: dict[str, T.Any] = {
+            "cm": {"meta/d.cm": dfv2_cm},
+            "blobs": {
+                **gn_blobs,
+                "driver/other.so": {"elf": {"needed": ["libfoo.so"]}},
+            },
+        }
+        diffs_extra = diffs + [
+            cu.Diff("missing_blob", "driver/other.so", "present", "absent")
+        ]
+        kept_extra, applied_extra = cu.apply_normalizations(
+            diffs_extra,
+            [compat_rule],
+            gn=gn_extra,
+            bazel={"cm": {"meta/d.cm": dfv2_cm}, "blobs": bazel["blobs"]},
+        )
+        self.assertEqual(
+            sorted(d.key for d in kept_extra),
+            [
+                "driver/other.so",
+                "lib/libbar.so",
+                "lib/libfoo.so",
+                "lib/libshared.so",
+            ],
+        )
+        self.assertEqual(applied_extra, {"pkg_dfv2_driver_gn_compat_so": 2})
+
+        # Without llvm-readelf, a surviving ELF has no DT_NEEDED facts (`{}`),
+        # so no library can be proven orphaned: fail closed on either side.
+        for side in ("gn", "bazel"):
+            with self.subTest(side):
+                gn_no_readelf: dict[str, T.Any] = {
+                    "cm": gn["cm"],
+                    "blobs": dict(gn_blobs),
+                }
+                bazel_no_readelf: dict[str, T.Any] = {
+                    "cm": bazel["cm"],
+                    "blobs": dict(bazel["blobs"]),
+                }
+                target = gn_no_readelf if side == "gn" else bazel_no_readelf
+                target["blobs"]["driver/serial.so"] = {"elf": {}}
+                kept_closed, applied_closed = cu.apply_normalizations(
+                    diffs,
+                    [compat_rule],
+                    gn=gn_no_readelf,
+                    bazel=bazel_no_readelf,
+                )
+                self.assertEqual(
+                    [d.key for d in kept_closed],
+                    [
+                        "lib/libfoo.so",
+                        "lib/libbar.so",
+                        "lib/libshared.so",
+                        "lib/libcm.so",
+                    ],
+                )
+                self.assertEqual(
+                    applied_closed, {"pkg_dfv2_driver_gn_compat_so": 1}
+                )
+
 
 class FindingsTest(unittest.TestCase):
     def test_grouping_and_format(self) -> None:

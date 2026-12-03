@@ -258,16 +258,36 @@
         "comparison": "package_contents",
         "match": {
             "category": "cutover_diff_cm",
-            "item": "\\\"(obj|bazel-out)/.*generated_manifest\\.cml\\\",?"
+            "section": "debug_info",
+            "item": "\\\"(obj|gen|bazel-out)/.*\\.cml\\\",?"
         },
-        "reason": "GN fuchsia_unittest_component and Bazel fx_unittest_component write generated .cml manifests under obj/ vs bazel-out/; cmc records the input path without affecting runtime component declarations.",
-        "source": "live pilot of src/connectivity/policy/reachability (coder proposal)",
+        "reason": "GN (fuchsia_unittest_component, fuchsia_driver_dml) and Bazel (fx_unittest_component, dml_outputs) write generated .cml manifests under obj/ or gen/ vs bazel-out/; cmc records the input path in debug_info without affecting runtime component declarations.",
+        "source": "live pilot of src/connectivity/policy/reachability; fxr/2005543 (serial) and fxr/2002181 (spi)",
         "fixture": {
             "category": "cutover_diff_cm",
             "key": "meta/reachability-bin-test.cm",
+            "section": "debug_info",
             "item": "\"obj/src/connectivity/policy/reachability/reachability-bin-test_component_generated_manifest.cml\",",
             "gn": "\"obj/src/connectivity/policy/reachability/reachability-bin-test_component_generated_manifest.cml\",",
             "bazel": ""
+        }
+    },
+    {
+        "id": "pkg_dfv2_driver_gn_compat_so",
+        "comparison": "package_contents",
+        "match": {
+            "category": "cutover_diff_missing_blob",
+            "key": "driver/compat\\.so",
+            "gn": "present",
+            "bazel": "absent"
+        },
+        "reason": "GN fuchsia_driver_component() unconditionally adds //src/devices/misc/drivers/compat:driver to every driver package, whereas Bazel driver_component() (DFv2) omits driver/compat.so because only legacy DFv1 drivers load it. Guarded in apply_normalizations() so a missing driver/compat.so referenced by any .cm manifest is never dropped; shared libraries needed only by driver/compat.so (such as lib/libtrace-engine.so) are dropped transitively.",
+        "source": "fxr/2005543 (src/devices/serial/drivers/serial) and fxr/2002181 (src/devices/spi/drivers/spi)",
+        "fixture": {
+            "category": "cutover_diff_missing_blob",
+            "key": "driver/compat.so",
+            "gn": "present",
+            "bazel": "absent"
         }
     },
     {
