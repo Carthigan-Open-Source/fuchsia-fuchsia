@@ -958,7 +958,7 @@ mod tests {
                     primary: true,
                     bind: {
                         pci: {
-                            vid: "fuchsia.pci.BIND_PCI_VID.GOOGLE",
+                            vid: "fuchsia.pci.VID.GOOGLE",
                             did: "0x0042",
                         },
                     },
@@ -988,7 +988,7 @@ mod tests {
         compile_driver(&args, "2026").unwrap();
 
         let bind_content = std::fs::read_to_string(&bind_path).unwrap();
-        assert!(bind_content.contains("primary parent \"pci\" {\n  fuchsia.Service == \"fuchsia.hardware.pci.Service\";\n  fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.GOOGLE;\n  fuchsia.BIND_PCI_DID == 0x0042;\n}"));
+        assert!(bind_content.contains("primary parent \"pci\" {\n  fuchsia.Service == \"fuchsia.hardware.pci.Service\";\n  fuchsia.pci.VID == fuchsia.pci.VID.GOOGLE;\n  fuchsia.pci.DID == 0x0042;\n}"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -1900,12 +1900,12 @@ mod tests {
             "fuchsia.ALT_DID == 39612;\n",
             "fuchsia.BIND_AUTOBIND == true;\n",
             "fuchsia.CUSTOM_TAG == \"rev2\";\n",
-            "if fuchsia.BIND_PCI_VID == 32902 {\n",
-            "    accept fuchsia.BIND_PCI_DID {\n",
+            "if fuchsia.pci.VID == 32902 {\n",
+            "    accept fuchsia.pci.DID {\n",
             "      4660,\n",
             "      22136,\n",
             "    }\n",
-            "    fuchsia.BIND_PCI_SUBCLASS == 5;\n",
+            "    fuchsia.pci.SUBCLASS == 5;\n",
             "} else {\n",
             "    fuchsia.usb.VID == 6353;\n",
             "    fuchsia.usb.PID == 20193;\n",
@@ -2001,7 +2001,7 @@ mod tests {
 
         let cases = [
             (
-                r#"{ name: "bad", program: { bind: { rules: { "fuchsia.BIND_PCI_VID": "0x8086" } } } }"#,
+                r#"{ name: "bad", program: { bind: { rules: { "fuchsia.pci.VID": "0x8086" } } } }"#,
                 "pci: { vid: ... }",
             ),
             (

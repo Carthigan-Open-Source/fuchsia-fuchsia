@@ -9,7 +9,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             protocol: "3",
-            pci: { vid: "bindlib.codegen.testlib.BIND_PCI_VID.PIE" },
+            pci: { vid: "bindlib.codegen.testlib.VID.PIE" },
             rules: {
                 "bindlib.codegen.testlib.kinglet": "firecrest",
                 "bindlib.codegen.testlib.bobolink": 10,

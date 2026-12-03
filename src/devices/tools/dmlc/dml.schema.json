@@ -210,27 +210,27 @@
             "properties": {
                 "vid": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "PCI Vendor ID (e.g. '0x1234' or 'fuchsia.pci.BIND_PCI_VID.INTEL'). Matches fuchsia.BIND_PCI_VID."
+                    "description": "PCI Vendor ID (e.g. '0x1234' or 'fuchsia.pci.VID.INTEL'). Matches fuchsia.pci.VID."
                 },
                 "did": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "PCI Device ID (e.g. '0x0042'). Matches fuchsia.BIND_PCI_DID."
+                    "description": "PCI Device ID (e.g. '0x0042'). Matches fuchsia.pci.DID."
                 },
                 "class": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "PCI Base Class Code (e.g. 'fuchsia.pci.BIND_PCI_CLASS.GENERIC_SYSTEM_PERIPHERAL' or '0x01'). Matches fuchsia.BIND_PCI_CLASS."
+                    "description": "PCI Base Class Code (e.g. 'fuchsia.pci.CLASS.GENERIC_SYSTEM_PERIPHERAL' or '0x01'). Matches fuchsia.pci.CLASS."
                 },
                 "subclass": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "PCI Subclass Code (e.g. '0x05'). Matches fuchsia.BIND_PCI_SUBCLASS."
+                    "description": "PCI Subclass Code (e.g. '0x05'). Matches fuchsia.pci.SUBCLASS."
                 },
                 "interface": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "PCI Programming Interface Code (e.g. '0x01'). Matches fuchsia.BIND_PCI_INTERFACE."
+                    "description": "PCI Programming Interface Code (e.g. '0x01'). Matches fuchsia.pci.INTERFACE."
                 },
                 "topo": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "PCI Bus Topology (e.g. '0x05'). Matches fuchsia.BIND_PCI_TOPO."
+                    "description": "PCI Bus Topology (e.g. '0x05'). Matches fuchsia.pci.TOPO."
                 }
             },
             "additionalProperties": false

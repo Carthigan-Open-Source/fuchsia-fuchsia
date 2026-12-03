@@ -30,7 +30,7 @@ constexpr char kPciDomainProp[] = "fuchsia,pci-domain";
 // single PCI domain may omit `fuchsia,pci-domain` entirely.
 constexpr uint16_t kDefaultPciDomain = 0;
 
-// Packs a bus/device/function into the value used for the bind_fuchsia::PCI_TOPO
+// Packs a bus/device/function into the value used for the bind_fuchsia_pci::TOPO
 // property. Mirrors BIND_PCI_TOPO_PACK() in <lib/ddk/binding_priv.h>, which the
 // PCI bus driver uses to label the fragment it publishes for each device.
 constexpr uint32_t PackPciTopo(uint32_t bus, uint32_t device, uint32_t function) {
@@ -201,7 +201,7 @@ void PciChildVisitor::AddChildNodeSpec(fdf_devicetree::ChildNode& child, uint32_
   // The PCI bus driver publishes exactly one such fragment per discovered device.
   std::vector<fuchsia_driver_framework::BindRule2> bind_rules = {
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.pci.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PCI_TOPO, pci_topo),
+      fdf::MakeAcceptBindRule(bind_fuchsia_pci::TOPO, pci_topo),
       fdf::MakeAcceptBindRule(bind_fuchsia_pci::SEGMENT, domain),
   };
 
@@ -213,10 +213,10 @@ void PciChildVisitor::AddChildNodeSpec(fdf_devicetree::ChildNode& child, uint32_
   // the BDF already identifies the device uniquely, and the id here is a
   // devicetree-supplied override rather than a fact read from the hardware.
   if (vendor_id.has_value()) {
-    properties.push_back(fdf::MakeProperty2(bind_fuchsia::PCI_VID, *vendor_id));
+    properties.push_back(fdf::MakeProperty2(bind_fuchsia_pci::VID, *vendor_id));
   }
   if (device_id.has_value()) {
-    properties.push_back(fdf::MakeProperty2(bind_fuchsia::PCI_DID, *device_id));
+    properties.push_back(fdf::MakeProperty2(bind_fuchsia_pci::DID, *device_id));
   }
 
   child.AddNodeSpec(fuchsia_driver_framework::ParentSpec2{{

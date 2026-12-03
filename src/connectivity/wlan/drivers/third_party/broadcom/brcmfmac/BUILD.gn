@@ -205,6 +205,7 @@ source_set("driver_sources") {
 
 bind_library("fuchsia.brcmfmac") {
   source = "fuchsia.brcmfmac.bind"
+  public_deps = [ "//src/devices/bind/fuchsia.pci" ]
 }
 
 fuchsia_driver_dml("brcmfmac-dml") {

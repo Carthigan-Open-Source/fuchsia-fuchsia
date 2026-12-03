@@ -7,9 +7,9 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_CLASS": "fuchsia.pci.BIND_PCI_CLASS.MASS_STORAGE",
-                    "fuchsia.BIND_PCI_INTERFACE": "0x01",
-                    "fuchsia.BIND_PCI_SUBCLASS": "0x06"
+                    "fuchsia.pci.CLASS": "fuchsia.pci.CLASS.MASS_STORAGE",
+                    "fuchsia.pci.INTERFACE": "0x01",
+                    "fuchsia.pci.SUBCLASS": "0x06"
                 }
             }
         ]

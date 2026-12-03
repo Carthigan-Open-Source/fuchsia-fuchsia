@@ -142,9 +142,8 @@ acpi::status<> DeviceBuilder::GatherResources(acpi::Acpi* acpi, acpi::Manager* m
       uint32_t bus_id = parent_->GetBusId();
       uint32_t device = (info->Address & (0xffff0000)) >> 16;
       uint32_t func = info->Address & 0x0000ffff;
-      uint32_t pci_topo = PackPciBindTopo(bus_id, device, func);
-      str_props_.emplace_back(OwnedStringProp(bind_fuchsia::PCI_TOPO, pci_topo));
-      str_props_.emplace_back(OwnedStringProp(bind_fuchsia_pci::TOPO, pci_topo));
+      str_props_.emplace_back(
+          OwnedStringProp(bind_fuchsia_pci::TOPO, PackPciBindTopo(bus_id, device, func)));
       // Should we buses_.emplace_back() here? The PCI bus driver currently publishes PCI
       // composites, so having a device on a PCI bus that uses other buses resources can't be
       // represented. Such devices don't seem to exist, but if we ever encounter one, it will need

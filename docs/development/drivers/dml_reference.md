@@ -514,9 +514,9 @@ Note: Legacy flat PCI fields (`pci_class`, `pci_subclass`, `pci_interface`) are 
 bind: {
   service: "fuchsia.hardware.pci.Service",
   pci: {
-    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+    vid: "fuchsia.pci.VID.INTEL",
     did: "0x1234",
-    class: "fuchsia.pci.BIND_PCI_CLASS.GENERIC_SYSTEM_PERIPHERAL",
+    class: "fuchsia.pci.CLASS.GENERIC_SYSTEM_PERIPHERAL",
     subclass: "0x05",
     interface: "0x01",
     topo: "0x05"
@@ -528,12 +528,12 @@ Generated bind rules:
 
 ```bind
 fuchsia.Service == "fuchsia.hardware.pci.Service";
-fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;
-fuchsia.BIND_PCI_DID == 0x1234;
-fuchsia.BIND_PCI_CLASS == fuchsia.pci.BIND_PCI_CLASS.GENERIC_SYSTEM_PERIPHERAL;
-fuchsia.BIND_PCI_SUBCLASS == 0x05;
-fuchsia.BIND_PCI_INTERFACE == 0x01;
-fuchsia.BIND_PCI_TOPO == 0x05;
+fuchsia.pci.VID == fuchsia.pci.VID.INTEL;
+fuchsia.pci.DID == 0x1234;
+fuchsia.pci.CLASS == fuchsia.pci.CLASS.GENERIC_SYSTEM_PERIPHERAL;
+fuchsia.pci.SUBCLASS == 0x05;
+fuchsia.pci.INTERFACE == 0x01;
+fuchsia.pci.TOPO == 0x05;
 ```
 
 ### 4.3 USB bus
@@ -738,7 +738,7 @@ To match against any one of multiple acceptable values, pass an array instead of
 ```json5
 bind: {
   pci: {
-    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+    vid: "fuchsia.pci.VID.INTEL",
     did: [ "0x1234", "0x5678" ]
   }
 }
@@ -747,8 +747,8 @@ bind: {
 Generated bind rules:
 
 ```bind
-fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;
-accept fuchsia.BIND_PCI_DID {
+fuchsia.pci.VID == fuchsia.pci.VID.INTEL;
+accept fuchsia.pci.DID {
   0x1234,
   0x5678,
 }
@@ -765,7 +765,7 @@ bind: {
   one_of: [
     {
       pci: {
-        vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+        vid: "fuchsia.pci.VID.INTEL",
         did: "0x1234"
       }
     },
@@ -782,10 +782,10 @@ bind: {
 Generated bind rules:
 
 ```bind
-if fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL {
-    fuchsia.BIND_PCI_DID == 0x1234;
-} else if fuchsia.BIND_PCI_CLASS == 0x02 {
-    fuchsia.BIND_PCI_SUBCLASS == 0x00;
+if fuchsia.pci.VID == fuchsia.pci.VID.INTEL {
+    fuchsia.pci.DID == 0x1234;
+} else if fuchsia.pci.CLASS == 0x02 {
+    fuchsia.pci.SUBCLASS == 0x00;
 } else {
     false;
 }
@@ -845,7 +845,7 @@ if fuchsia.Service == "fuchsia.hardware.pci.Service" {
 
 To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`, `sdio.*`, `id`, `nand`) or in `rules`. A non-empty list emits one `!=` constraint per value.
 
-Note: `rules` is strictly for bind properties that do not have a first-class shorthand. `dmlc` rejects any key in `rules` that has a dedicated shorthand field (for example, `fuchsia.BIND_PCI_VID` must use `pci: { vid: ... }` and `fuchsia.NAME` must use `node_name` or `match_name`).
+Note: `rules` is strictly for bind properties that do not have a first-class shorthand. `dmlc` rejects any key in `rules` that has a dedicated shorthand field (for example, `fuchsia.pci.VID` must use `pci: { vid: ... }` and `fuchsia.NAME` must use `node_name` or `match_name`).
 
 ```json5
 bind: {

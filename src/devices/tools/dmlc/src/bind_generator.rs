@@ -17,13 +17,12 @@ fn shorthand_for_rule_key(key: &str) -> Option<&'static str> {
         "fuchsia.BIND_PLATFORM_DEV_DID" => Some("did: ..."),
         "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID" => Some("instance_id: ..."),
         "fuchsia.COMPATIBLE" => Some("compat: ..."),
-        "fuchsia.BIND_PCI_VID" => Some("pci: { vid: ... }"),
-        "fuchsia.BIND_PCI_DID" => Some("pci: { did: ... }"),
-        "fuchsia.BIND_PCI_CLASS" => Some("pci: { class: ... }"),
-        "fuchsia.BIND_PCI_SUBCLASS" => Some("pci: { subclass: ... }"),
-        "fuchsia.BIND_PCI_INTERFACE" => Some("pci: { interface: ... }"),
-        "fuchsia.BIND_PCI_REVISION" => Some("pci: { revision: ... }"),
-        "fuchsia.BIND_PCI_TOPO" => Some("pci: { topo: ... }"),
+        "fuchsia.pci.VID" => Some("pci: { vid: ... }"),
+        "fuchsia.pci.DID" => Some("pci: { did: ... }"),
+        "fuchsia.pci.CLASS" => Some("pci: { class: ... }"),
+        "fuchsia.pci.SUBCLASS" => Some("pci: { subclass: ... }"),
+        "fuchsia.pci.INTERFACE" => Some("pci: { interface: ... }"),
+        "fuchsia.pci.TOPO" => Some("pci: { topo: ... }"),
         "fuchsia.usb.VID" => Some("usb: { vid: ... }"),
         "fuchsia.usb.PID" => Some("usb: { pid: ... }"),
         "fuchsia.usb.CLASS" => Some("usb: { class: ... }"),
@@ -215,27 +214,27 @@ fn generate_simple_bind_statements_excluding(
     if let Some(pci) = &bind.pci {
         if !matches!(trigger, Some(TriggerKind::PciVid(_))) {
             if let Some(vid) = &pci.vid {
-                emit_property_rule(&mut content, "fuchsia.BIND_PCI_VID", vid)?;
+                emit_property_rule(&mut content, "fuchsia.pci.VID", vid)?;
             }
         }
         if !matches!(trigger, Some(TriggerKind::PciDid(_))) {
             if let Some(did) = &pci.did {
-                emit_property_rule(&mut content, "fuchsia.BIND_PCI_DID", did)?;
+                emit_property_rule(&mut content, "fuchsia.pci.DID", did)?;
             }
         }
         if !matches!(trigger, Some(TriggerKind::PciClass(_))) {
             if let Some(class) = &pci.class {
-                emit_property_rule(&mut content, "fuchsia.BIND_PCI_CLASS", class)?;
+                emit_property_rule(&mut content, "fuchsia.pci.CLASS", class)?;
             }
         }
         if let Some(subclass) = &pci.subclass {
-            emit_property_rule(&mut content, "fuchsia.BIND_PCI_SUBCLASS", subclass)?;
+            emit_property_rule(&mut content, "fuchsia.pci.SUBCLASS", subclass)?;
         }
         if let Some(interface) = &pci.interface {
-            emit_property_rule(&mut content, "fuchsia.BIND_PCI_INTERFACE", interface)?;
+            emit_property_rule(&mut content, "fuchsia.pci.INTERFACE", interface)?;
         }
         if let Some(topo) = &pci.topo {
-            emit_property_rule(&mut content, "fuchsia.BIND_PCI_TOPO", topo)?;
+            emit_property_rule(&mut content, "fuchsia.pci.TOPO", topo)?;
         }
     }
     if let Some(usb) = &bind.usb {
@@ -428,7 +427,7 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
             && is_single_bind_value(vid)
         {
             return Ok(Some(TriggerKind::PciVid(format!(
-                "fuchsia.BIND_PCI_VID == {}",
+                "fuchsia.pci.VID == {}",
                 format_bind_val(vid)?
             ))));
         }
@@ -436,7 +435,7 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
             && is_single_bind_value(did)
         {
             return Ok(Some(TriggerKind::PciDid(format!(
-                "fuchsia.BIND_PCI_DID == {}",
+                "fuchsia.pci.DID == {}",
                 format_bind_val(did)?
             ))));
         }
@@ -444,7 +443,7 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
             && is_single_bind_value(class)
         {
             return Ok(Some(TriggerKind::PciClass(format!(
-                "fuchsia.BIND_PCI_CLASS == {}",
+                "fuchsia.pci.CLASS == {}",
                 format_bind_val(class)?
             ))));
         }
@@ -952,7 +951,7 @@ mod tests {
     fn test_generate_bind_file_pci_block() {
         let bind = DmlBind {
             pci: Some(crate::parser::PciBind {
-                vid: Some(Value::String("fuchsia.pci.BIND_PCI_VID.INTEL".to_string())),
+                vid: Some(Value::String("fuchsia.pci.VID.INTEL".to_string())),
                 did: Some(Value::String("0x1234".to_string())),
                 class: Some(Value::String("0x01".to_string())),
                 subclass: Some(Value::String("0x02".to_string())),
@@ -962,19 +961,19 @@ mod tests {
             ..Default::default()
         };
         let content = generate_bind_file("pci_driver", &bind, &[], "2026").unwrap();
-        assert!(content.contains("fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;\n"));
-        assert!(content.contains("fuchsia.BIND_PCI_DID == 0x1234;\n"));
-        assert!(content.contains("fuchsia.BIND_PCI_CLASS == 0x01;\n"));
-        assert!(content.contains("fuchsia.BIND_PCI_SUBCLASS == 0x02;\n"));
-        assert!(content.contains("fuchsia.BIND_PCI_INTERFACE == 0x03;\n"));
-        assert!(content.contains("fuchsia.BIND_PCI_TOPO == 0x05;\n"));
+        assert!(content.contains("fuchsia.pci.VID == fuchsia.pci.VID.INTEL;\n"));
+        assert!(content.contains("fuchsia.pci.DID == 0x1234;\n"));
+        assert!(content.contains("fuchsia.pci.CLASS == 0x01;\n"));
+        assert!(content.contains("fuchsia.pci.SUBCLASS == 0x02;\n"));
+        assert!(content.contains("fuchsia.pci.INTERFACE == 0x03;\n"));
+        assert!(content.contains("fuchsia.pci.TOPO == 0x05;\n"));
     }
 
     #[test]
     fn test_generate_bind_file_pci_accept_array() {
         let bind = DmlBind {
             pci: Some(crate::parser::PciBind {
-                vid: Some(Value::String("fuchsia.pci.BIND_PCI_VID.INTEL".to_string())),
+                vid: Some(Value::String("fuchsia.pci.VID.INTEL".to_string())),
                 did: Some(Value::Array(vec![
                     Value::String("0x1234".to_string()),
                     Value::String("0x5678".to_string()),
@@ -984,8 +983,8 @@ mod tests {
             ..Default::default()
         };
         let content = generate_bind_file("pci_driver", &bind, &[], "2026").unwrap();
-        assert!(content.contains("fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;\n"));
-        assert!(content.contains("accept fuchsia.BIND_PCI_DID {\n  0x1234,\n  0x5678,\n}\n"));
+        assert!(content.contains("fuchsia.pci.VID == fuchsia.pci.VID.INTEL;\n"));
+        assert!(content.contains("accept fuchsia.pci.DID {\n  0x1234,\n  0x5678,\n}\n"));
     }
 
     #[test]
@@ -1033,7 +1032,7 @@ mod tests {
             one_of: Some(vec![
                 DmlBind {
                     pci: Some(crate::parser::PciBind {
-                        vid: Some(Value::String("fuchsia.pci.BIND_PCI_VID.INTEL".to_string())),
+                        vid: Some(Value::String("fuchsia.pci.VID.INTEL".to_string())),
                         did: Some(Value::String("0x1234".to_string())),
                         ..Default::default()
                     }),
@@ -1051,7 +1050,7 @@ mod tests {
             ..Default::default()
         };
         let content = generate_bind_file("pci_driver", &bind, &[], "2026").unwrap();
-        assert!(content.contains("if fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL {\n    fuchsia.BIND_PCI_DID == 0x1234;\n} else {\n    fuchsia.BIND_PCI_CLASS == 0x02;\n    fuchsia.BIND_PCI_SUBCLASS == 0x00;\n}"));
+        assert!(content.contains("if fuchsia.pci.VID == fuchsia.pci.VID.INTEL {\n    fuchsia.pci.DID == 0x1234;\n} else {\n    fuchsia.pci.CLASS == 0x02;\n    fuchsia.pci.SUBCLASS == 0x00;\n}"));
     }
 
     #[test]
@@ -1199,7 +1198,7 @@ mod tests {
         );
         let bind = DmlBind {
             pci: Some(crate::parser::PciBind {
-                vid: Some(Value::String("fuchsia.pci.BIND_PCI_VID.INTEL".to_string())),
+                vid: Some(Value::String("fuchsia.pci.VID.INTEL".to_string())),
                 ..Default::default()
             }),
             rules: Some(rules),
@@ -1207,7 +1206,7 @@ mod tests {
         };
 
         let content = generate_bind_file("display", &bind, &[], "2026").unwrap();
-        let expected = "fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;\nfuchsia.test.CUSTOM_PROP != 0x191b;\nfuchsia.test.CUSTOM_PROP != 0x1912;\nfuchsia.test.CUSTOM_PROP != 7;\n";
+        let expected = "fuchsia.pci.VID == fuchsia.pci.VID.INTEL;\nfuchsia.test.CUSTOM_PROP != 0x191b;\nfuchsia.test.CUSTOM_PROP != 0x1912;\nfuchsia.test.CUSTOM_PROP != 7;\n";
         assert!(content.ends_with(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
     }
 
@@ -1445,7 +1444,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             "protocol": { "neq": "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
             "compat": { "neq": ["vendor.a,dev", "vendor.b,dev"] },
             "pci": {
-                "vid": "fuchsia.pci.BIND_PCI_VID.INTEL",
+                "vid": "fuchsia.pci.VID.INTEL",
                 "did": { "neq": ["0x191b", "0x1912"] },
             },
             "node_name": { "neq": "excluded-node" },
@@ -1457,9 +1456,9 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             "fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
             "fuchsia.COMPATIBLE != \"vendor.a,dev\";\n",
             "fuchsia.COMPATIBLE != \"vendor.b,dev\";\n",
-            "fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;\n",
-            "fuchsia.BIND_PCI_DID != 0x191b;\n",
-            "fuchsia.BIND_PCI_DID != 0x1912;\n",
+            "fuchsia.pci.VID == fuchsia.pci.VID.INTEL;\n",
+            "fuchsia.pci.DID != 0x191b;\n",
+            "fuchsia.pci.DID != 0x1912;\n",
             "fuchsia.NAME != \"excluded-node\";\n",
             "fuchsia.ID != 0;\n",
             "fuchsia.ID != 1;\n",
@@ -1502,7 +1501,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             "if fuchsia.ID == 42 {\n",
             "    fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
             "    fuchsia.COMPATIBLE != \"vendor.skip,dev\";\n",
-            "    fuchsia.BIND_PCI_VID != 0x1234;\n",
+            "    fuchsia.pci.VID != 0x1234;\n",
             "    fuchsia.NAME != \"skip\";\n",
             "} else {\n",
             "    fuchsia.BIND_PROTOCOL == 1;\n",
@@ -1567,13 +1566,12 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             ("fuchsia.BIND_PLATFORM_DEV_DID", "did: ..."),
             ("fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID", "instance_id: ..."),
             ("fuchsia.COMPATIBLE", "compat: ..."),
-            ("fuchsia.BIND_PCI_VID", "pci: { vid: ... }"),
-            ("fuchsia.BIND_PCI_DID", "pci: { did: ... }"),
-            ("fuchsia.BIND_PCI_CLASS", "pci: { class: ... }"),
-            ("fuchsia.BIND_PCI_SUBCLASS", "pci: { subclass: ... }"),
-            ("fuchsia.BIND_PCI_INTERFACE", "pci: { interface: ... }"),
-            ("fuchsia.BIND_PCI_REVISION", "pci: { revision: ... }"),
-            ("fuchsia.BIND_PCI_TOPO", "pci: { topo: ... }"),
+            ("fuchsia.pci.VID", "pci: { vid: ... }"),
+            ("fuchsia.pci.DID", "pci: { did: ... }"),
+            ("fuchsia.pci.CLASS", "pci: { class: ... }"),
+            ("fuchsia.pci.SUBCLASS", "pci: { subclass: ... }"),
+            ("fuchsia.pci.INTERFACE", "pci: { interface: ... }"),
+            ("fuchsia.pci.TOPO", "pci: { topo: ... }"),
             ("fuchsia.usb.VID", "usb: { vid: ... }"),
             ("fuchsia.usb.PID", "usb: { pid: ... }"),
             ("fuchsia.usb.CLASS", "usb: { class: ... }"),
@@ -1610,7 +1608,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         let primary_rules: DmlBind = serde_json::from_value(serde_json::json!({
             "primary": {
                 "node": "pci",
-                "rules": { "fuchsia.BIND_PCI_VID": "0x8086" },
+                "rules": { "fuchsia.pci.VID": "0x8086" },
             }
         }))
         .unwrap();

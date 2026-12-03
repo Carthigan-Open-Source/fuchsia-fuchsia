@@ -19,6 +19,6 @@ bool Flag {
   DISABLE = false,
 };
 
-extend uint fuchsia.BIND_PCI_VID {
+extend uint fuchsia.pci.VID {
   GIZMOTRONICS = 0x314159,
 };

@@ -458,10 +458,6 @@ TEST_F(PciBusTests, ChildNodeProperties) {
       EXPECT_EQ(prop->value().int_value().value(), expected_value);
     };
 
-    assert_int_property(bind_fuchsia::PCI_VID, 0x8086u);
-    assert_int_property(bind_fuchsia::PCI_DID, 1u);
-    assert_int_property(bind_fuchsia::PCI_CLASS, 0u);
-    assert_int_property(bind_fuchsia::PCI_TOPO, PackPciBindTopo(0, 0, 0));
     assert_int_property(bind_fuchsia_pci::VID, 0x8086u);
     assert_int_property(bind_fuchsia_pci::DID, 1u);
     assert_int_property(bind_fuchsia_pci::CLASS, 0u);

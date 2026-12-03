@@ -17,7 +17,7 @@ bool flag {
   DISABLE = false,
 };
 
-extend uint fuchsia.BIND_PCI_VID {
+extend uint fuchsia.pci.VID {
   PIE = 0x314,
 };
 

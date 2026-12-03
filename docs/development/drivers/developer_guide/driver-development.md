@@ -67,9 +67,9 @@ using fuchsia;
 using fuchsia.pci;
 
 fuchsia.Service == "fuchsia.hardware.pci.Service";
-fuchsia.BIND_PCI_CLASS == fuchsia.pci.BIND_PCI_CLASS.MASS_STORAGE;
-fuchsia.BIND_PCI_SUBCLASS == 0x06; // SATA
-fuchsia.BIND_PCI_INTERFACE == 0x01;
+fuchsia.pci.CLASS == fuchsia.pci.CLASS.MASS_STORAGE;
+fuchsia.pci.SUBCLASS == 0x06; // SATA
+fuchsia.pci.INTERFACE == 0x01;
 ```
 
 In `BUILD.gn`, declare the bind target:
@@ -110,8 +110,8 @@ properties using `fuchsia_driver_framework::NodeProperty2` and `fdf::MakePropert
 
 ```cpp
 std::vector<fuchsia_driver_framework::NodeProperty2> properties = {
-    fdf::MakeProperty2(bind_fuchsia::PCI_VID, device_info.vendor_id),
-    fdf::MakeProperty2(bind_fuchsia::PCI_DID, device_info.device_id),
+    fdf::MakeProperty2(bind_fuchsia_pci::VID, device_info.vendor_id),
+    fdf::MakeProperty2(bind_fuchsia_pci::DID, device_info.device_id),
 };
 
 zx::result child = AddChild("sata-child", properties, offers);

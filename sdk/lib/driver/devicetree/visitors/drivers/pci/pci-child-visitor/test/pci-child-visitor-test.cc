@@ -53,7 +53,7 @@ TEST(PciChildVisitorTest, TestPciChildren) {
     EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
         {{
             fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.pci.Service"),
-            fdf::MakeAcceptBindRule(bind_fuchsia::PCI_TOPO, 0x08u),
+            fdf::MakeAcceptBindRule(bind_fuchsia_pci::TOPO, 0x08u),
             fdf::MakeAcceptBindRule(bind_fuchsia_pci::SEGMENT, 0u),
         }},
         (*spec.parents2())[1].bind_rules(), false));
@@ -77,7 +77,7 @@ TEST(PciChildVisitorTest, TestPciChildren) {
     EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
         {{
             fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.pci.Service"),
-            fdf::MakeAcceptBindRule(bind_fuchsia::PCI_TOPO, 0x10u),
+            fdf::MakeAcceptBindRule(bind_fuchsia_pci::TOPO, 0x10u),
             fdf::MakeAcceptBindRule(bind_fuchsia_pci::SEGMENT, 0u),
         }},
         (*spec.parents2())[1].bind_rules(), false));
@@ -87,8 +87,8 @@ TEST(PciChildVisitorTest, TestPciChildren) {
     EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
         {{
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.pci.Service"),
-            fdf::MakeProperty2(bind_fuchsia::PCI_VID, 0x8086u),
-            fdf::MakeProperty2(bind_fuchsia::PCI_DID, 0x15f2u),
+            fdf::MakeProperty2(bind_fuchsia_pci::VID, 0x8086u),
+            fdf::MakeProperty2(bind_fuchsia_pci::DID, 0x15f2u),
         }},
         (*spec.parents2())[1].properties(), false));
   }
@@ -109,7 +109,7 @@ TEST(PciChildVisitorTest, TestPciChildren) {
     EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
         {{
             fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.pci.Service"),
-            fdf::MakeAcceptBindRule(bind_fuchsia::PCI_TOPO, 0x18u),
+            fdf::MakeAcceptBindRule(bind_fuchsia_pci::TOPO, 0x18u),
             fdf::MakeAcceptBindRule(bind_fuchsia_pci::SEGMENT, 1u),
         }},
         (*spec.parents2())[1].bind_rules(), false));
@@ -128,7 +128,7 @@ TEST(PciChildVisitorTest, TestPciChildren) {
     EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
         {{
             fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.pci.Service"),
-            fdf::MakeAcceptBindRule(bind_fuchsia::PCI_TOPO, 0x100u),
+            fdf::MakeAcceptBindRule(bind_fuchsia_pci::TOPO, 0x100u),
             fdf::MakeAcceptBindRule(bind_fuchsia_pci::SEGMENT, 1u),
         }},
         (*spec.parents2())[1].bind_rules(), false));

@@ -4,11 +4,11 @@
 
 library fuchsia.brcmfmac;
 
-extend uint fuchsia.BIND_PCI_VID {
+extend uint fuchsia.pci.VID {
   BROADCOM = 0x14e4,
 };
 
-extend uint fuchsia.BIND_PCI_DID {
+extend uint fuchsia.pci.DID {
   BCM4350 = 0x43a3,
   BCM4354 = 0x43df,
   BCM4356 = 0x43ec,

@@ -21,23 +21,17 @@ fuchsia_driver_framework::CompositeNodeSpec CreateCompositeNodeSpec(const Compos
 
   const std::vector<fuchsia_driver_framework::BindRule2> kPciBindRules = {
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.pci.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PCI_VID, info.vendor_id),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PCI_DID, info.device_id),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PCI_CLASS, info.class_id),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PCI_SUBCLASS, info.subclass),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PCI_INTERFACE, info.program_interface),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PCI_TOPO, kPciBindTopo),
+      fdf::MakeAcceptBindRule(bind_fuchsia_pci::VID, info.vendor_id),
+      fdf::MakeAcceptBindRule(bind_fuchsia_pci::DID, info.device_id),
+      fdf::MakeAcceptBindRule(bind_fuchsia_pci::CLASS, info.class_id),
+      fdf::MakeAcceptBindRule(bind_fuchsia_pci::SUBCLASS, info.subclass),
+      fdf::MakeAcceptBindRule(bind_fuchsia_pci::INTERFACE, info.program_interface),
+      fdf::MakeAcceptBindRule(bind_fuchsia_pci::TOPO, kPciBindTopo),
       fdf::MakeAcceptBindRule(bind_fuchsia_pci::SEGMENT, info.segment_group),
   };
 
   const std::vector<fuchsia_driver_framework::NodeProperty2> kPciBindProperties = {
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.pci.Service"),
-      fdf::MakeProperty2(bind_fuchsia::PCI_VID, info.vendor_id),
-      fdf::MakeProperty2(bind_fuchsia::PCI_DID, info.device_id),
-      fdf::MakeProperty2(bind_fuchsia::PCI_CLASS, info.class_id),
-      fdf::MakeProperty2(bind_fuchsia::PCI_SUBCLASS, info.subclass),
-      fdf::MakeProperty2(bind_fuchsia::PCI_INTERFACE, info.program_interface),
-      fdf::MakeProperty2(bind_fuchsia::PCI_TOPO, kPciBindTopo),
       fdf::MakeProperty2(bind_fuchsia_pci::VID, info.vendor_id),
       fdf::MakeProperty2(bind_fuchsia_pci::DID, info.device_id),
       fdf::MakeProperty2(bind_fuchsia_pci::CLASS, info.class_id),
@@ -59,13 +53,12 @@ fuchsia_driver_framework::CompositeNodeSpec CreateCompositeNodeSpec(const Compos
     const std::vector<fuchsia_driver_framework::BindRule2> kAcpiBindRules = {
         fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.acpi.Service"),
         fdf::MakeAcceptBindRule(bind_fuchsia_acpi::BUS_TYPE, bind_fuchsia_acpi::BUS_TYPE_PCI),
-        fdf::MakeAcceptBindRule(bind_fuchsia::PCI_TOPO, kPciBindTopo),
+        fdf::MakeAcceptBindRule(bind_fuchsia_pci::TOPO, kPciBindTopo),
     };
 
     const std::vector<fuchsia_driver_framework::NodeProperty2> kAcpiBindProperties = {
         fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.acpi.Service"),
         fdf::MakeProperty2(bind_fuchsia_acpi::BUS_TYPE, bind_fuchsia_acpi::BUS_TYPE_PCI),
-        fdf::MakeProperty2(bind_fuchsia::PCI_TOPO, kPciBindTopo),
         fdf::MakeProperty2(bind_fuchsia_pci::TOPO, kPciBindTopo),
     };
 

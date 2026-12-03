@@ -14,8 +14,8 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
-                    "fuchsia.BIND_PCI_DID": "0x191e"
+                    "fuchsia.pci.VID": "fuchsia.pci.VID.INTEL",
+                    "fuchsia.pci.DID": "0x191e"
                 }
             },
             {
@@ -23,8 +23,8 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
-                    "fuchsia.BIND_PCI_DID": "0x5916"
+                    "fuchsia.pci.VID": "fuchsia.pci.VID.INTEL",
+                    "fuchsia.pci.DID": "0x5916"
                 }
             },
             {
@@ -32,8 +32,8 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
-                    "fuchsia.BIND_PCI_DID": "0x591c"
+                    "fuchsia.pci.VID": "fuchsia.pci.VID.INTEL",
+                    "fuchsia.pci.DID": "0x591c"
                 }
             },
             {
@@ -41,8 +41,8 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
-                    "fuchsia.BIND_PCI_DID": "0x9a49"
+                    "fuchsia.pci.VID": "fuchsia.pci.VID.INTEL",
+                    "fuchsia.pci.DID": "0x9a49"
                 }
             }
         ]

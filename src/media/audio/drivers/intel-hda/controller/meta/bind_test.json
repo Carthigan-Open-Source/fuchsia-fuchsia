@@ -7,8 +7,8 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_VID": "0x8086",
-                    "fuchsia.BIND_PCI_DID": "0x2668"
+                    "fuchsia.pci.VID": "0x8086",
+                    "fuchsia.pci.DID": "0x2668"
                 }
             },
             {
@@ -16,8 +16,8 @@
                 "expected": "abort",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_VID": "0xffff",
-                    "fuchsia.BIND_PCI_DID": "0xffff"
+                    "fuchsia.pci.VID": "0xffff",
+                    "fuchsia.pci.DID": "0xffff"
                 }
             }
         ]

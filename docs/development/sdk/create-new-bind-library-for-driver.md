@@ -130,7 +130,7 @@ static const std::string GIZMOTYPE_MEM_64K = "fuchsia.examples.gizmo.bind.GizmoT
 static const std::string GIZMOTYPE_MEM_128K = "fuchsia.examples.gizmo.bind.GizmoType.MEM_128K";
 static const std::string GIZMOTYPE_MEM_256K = "fuchsia.examples.gizmo.bind.GizmoType.MEM_256K";
 
-static constexpr uint32_t BIND_PCI_VID_GIZMOTRONICS = 3227993;
+static constexpr uint32_t VID_GIZMOTRONICS = 3227993;
 
 }  // namespace bind_fuchsia_examples_gizmo_bind
 

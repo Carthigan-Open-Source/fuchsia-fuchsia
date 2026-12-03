@@ -16,6 +16,7 @@
 #include <bind/bindlib/codegen/testlib/cpp/bind.h>
 #include <bind/bindlibparent/codegen/testlib/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/pci/cpp/bind.h>
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
@@ -75,11 +76,11 @@ TEST_F(BindLibToFidlCodeGenTest, DeviceProperties) {
   ASSERT_TRUE(props[0].value.is_int_value());
   ASSERT_EQ(3u, props[0].value.int_value());
 
-  ASSERT_EQ(bind_fuchsia::PCI_VID, props[1].key);
+  ASSERT_EQ(bind_fuchsia_pci::VID, props[1].key);
   ASSERT_TRUE(props[1].value.is_int_value());
-  ASSERT_EQ(lib::BIND_PCI_VID_PIE, props[1].value.int_value());
+  ASSERT_EQ(lib::VID_PIE, props[1].value.int_value());
 
-  ASSERT_EQ(bind_fuchsia::PCI_DID, props[2].key);
+  ASSERT_EQ(bind_fuchsia_pci::DID, props[2].key);
   ASSERT_TRUE(props[2].value.is_int_value());
   ASSERT_EQ(1234u, props[2].value.int_value());
 

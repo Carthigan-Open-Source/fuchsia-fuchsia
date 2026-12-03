@@ -182,7 +182,7 @@ Moniker : root.sys.platform.pt.acpi.I2C2
 Driver : None
 5 Properties
 [ 1/ 5] : Key fuchsia.BIND_ACPI_ID Value 0x000034
-[ 2/ 5] : Key fuchsia.BIND_PCI_TOPO Value 0x0000aa
+[ 2/ 5] : Key fuchsia.pci.TOPO Value 0x0000aa
 [ 3/ 5] : Key fuchsia.acpi.BUS_TYPE Value 0x000001
 [ 4/ 5] : Key "fuchsia.hardware.acpi.Device" Value true
 [ 5/ 5] : Key fuchsia.BIND_PROTOCOL Value 0x00001e
@@ -192,13 +192,13 @@ Moniker : root.sys.platform.pt.pci.00_15_2
 Driver : None
 8 Properties
 [ 1/ 8] : Key fuchsia.BIND_PROTOCOL Value 0x00001f
-[ 2/ 8] : Key fuchsia.BIND_PCI_VID Value 0x008086
-[ 3/ 8] : Key fuchsia.BIND_PCI_DID Value 0x009d62
-[ 4/ 8] : Key fuchsia.BIND_PCI_CLASS Value 0x000011
-[ 5/ 8] : Key fuchsia.BIND_PCI_SUBCLASS Value 0x000080
-[ 6/ 8] : Key fuchsia.BIND_PCI_INTERFACE Value 0x000000
+[ 2/ 8] : Key fuchsia.pci.VID Value 0x008086
+[ 3/ 8] : Key fuchsia.pci.DID Value 0x009d62
+[ 4/ 8] : Key fuchsia.pci.CLASS Value 0x000011
+[ 5/ 8] : Key fuchsia.pci.SUBCLASS Value 0x000080
+[ 6/ 8] : Key fuchsia.pci.INTERFACE Value 0x000000
 [ 7/ 8] : Key fuchsia.BIND_PCI_REVISION Value 0x000021
-[ 8/ 8] : Key fuchsia.BIND_PCI_TOPO Value 0x0000aa
+[ 8/ 8] : Key fuchsia.pci.TOPO Value 0x0000aa
 ...
 ```
 
@@ -215,8 +215,8 @@ primary parent "pci" {
     fuchsia.driver.framework.dfv2 == true;
 
     fuchsia.BIND_PROTOCOL == fuchsia.pci.BIND_PROTOCOL.DEVICE;
-    fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;
-    accept fuchsia.BIND_PCI_DID {
+    fuchsia.pci.VID == fuchsia.pci.VID.INTEL;
+    accept fuchsia.pci.DID {
         // For now we only add the DID for the touchpad (SUNRISE_POINT_SERIALIO_I2C2).
         0x9d62,
     }
@@ -226,7 +226,7 @@ parent "acpi" {
     fuchsia.driver.framework.dfv2 == true;
 
     fuchsia.BIND_ACPI_ID == 0x000034;
-    fuchsia.BIND_PCI_TOPO == 0x0000aa;
+    fuchsia.pci.TOPO == 0x0000aa;
     fuchsia.acpi.BUS_TYPE == 0x000001;
 }
 ```

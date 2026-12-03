@@ -276,13 +276,13 @@ Moniker  : root.sys.platform.pt.PCI0.bus.00_06_0_.pci-00_06.0-fidl
 {{ '<strong>' }}Driver   : fuchsia-pkg://bazel.pkg.component/qemu_edu#meta/qemu_edu.cm{{ '</strong>' }}
 10 Properties
 [ 1/ 10] : Key fuchsia.BIND_FIDL_PROTOCOL     Value 0x000004
-[ 2/ 10] : Key fuchsia.BIND_PCI_VID           Value 0x001234
-[ 3/ 10] : Key fuchsia.BIND_PCI_DID           Value 0x0011e8
-[ 4/ 10] : Key fuchsia.BIND_PCI_CLASS         Value 0x000000
-[ 5/ 10] : Key fuchsia.BIND_PCI_SUBCLASS      Value 0x0000ff
-[ 6/ 10] : Key fuchsia.BIND_PCI_INTERFACE     Value 0x000000
+[ 2/ 10] : Key fuchsia.pci.VID                Value 0x001234
+[ 3/ 10] : Key fuchsia.pci.DID                Value 0x0011e8
+[ 4/ 10] : Key fuchsia.pci.CLASS              Value 0x000000
+[ 5/ 10] : Key fuchsia.pci.SUBCLASS           Value 0x0000ff
+[ 6/ 10] : Key fuchsia.pci.INTERFACE          Value 0x000000
 [ 7/ 10] : Key fuchsia.BIND_PCI_REVISION      Value 0x000010
-[ 8/ 10] : Key fuchsia.BIND_PCI_TOPO          Value 0x000030
+[ 8/ 10] : Key fuchsia.pci.TOPO               Value 0x000030
 [ 9/ 10] : Key "fuchsia.hardware.pci.Device"  Value true
 [10/ 10] : Key fuchsia.BIND_PROTOCOL          Value 0x000000
 ```

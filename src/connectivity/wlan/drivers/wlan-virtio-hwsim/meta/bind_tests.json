@@ -7,8 +7,8 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.VIRTIO",
-                    "fuchsia.BIND_PCI_DID": "4189"
+                    "fuchsia.pci.VID": "fuchsia.pci.VID.VIRTIO",
+                    "fuchsia.pci.DID": "4189"
                 }
             },
             {
@@ -16,8 +16,8 @@
                 "expected": "abort",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.VIRTIO",
-                    "fuchsia.BIND_PCI_DID": "4125"
+                    "fuchsia.pci.VID": "fuchsia.pci.VID.VIRTIO",
+                    "fuchsia.pci.DID": "4125"
                 }
             },
             {
@@ -25,8 +25,8 @@
                 "expected": "abort",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.VIRTIO",
-                    "fuchsia.BIND_PCI_DID": "4660"
+                    "fuchsia.pci.VID": "fuchsia.pci.VID.VIRTIO",
+                    "fuchsia.pci.DID": "4660"
                 }
             }
         ]

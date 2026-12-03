@@ -22,18 +22,6 @@ static const char ID[] = "fuchsia.ID";
 
 static const char AUTOBIND[] = "fuchsia.BIND_AUTOBIND";
 
-static const char PCI_VID[] = "fuchsia.BIND_PCI_VID";
-
-static const char PCI_DID[] = "fuchsia.BIND_PCI_DID";
-
-static const char PCI_CLASS[] = "fuchsia.BIND_PCI_CLASS";
-
-static const char PCI_SUBCLASS[] = "fuchsia.BIND_PCI_SUBCLASS";
-
-static const char PCI_INTERFACE[] = "fuchsia.BIND_PCI_INTERFACE";
-
-static const char PCI_TOPO[] = "fuchsia.BIND_PCI_TOPO";
-
 static const char SDIO_VID[] = "fuchsia.BIND_SDIO_VID";
 
 static const char SDIO_PID[] = "fuchsia.BIND_SDIO_PID";

@@ -315,14 +315,6 @@ fn deprecated_keys() -> Vec<(String, u32)> {
 
     keys.push(("BIND_AUTOBIND".to_string(), 0x0002));
 
-    keys.push(("BIND_PCI_VID".to_string(), 0x0100));
-
-    keys.push(("BIND_PCI_DID".to_string(), 0x0101));
-    keys.push(("BIND_PCI_CLASS".to_string(), 0x0102));
-    keys.push(("BIND_PCI_SUBCLASS".to_string(), 0x0103));
-    keys.push(("BIND_PCI_INTERFACE".to_string(), 0x0104));
-    keys.push(("BIND_PCI_TOPO".to_string(), 0x0107));
-
     // SDIO binding variables at 0x09XX
     keys.push(("BIND_SDIO_VID".to_string(), 0x0900));
     keys.push(("BIND_SDIO_PID".to_string(), 0x0901));
@@ -356,14 +348,6 @@ pub fn get_deprecated_key_identifier_str(key: u32) -> Option<&'static str> {
         0x0001 => Some("fuchsia.BIND_PROTOCOL"),
         0x0002 => Some("fuchsia.BIND_AUTOBIND"),
 
-        // PCI binding variables at 0x01XX.
-        0x0100 => Some("fuchsia.BIND_PCI_VID"),
-        0x0101 => Some("fuchsia.BIND_PCI_DID"),
-        0x0102 => Some("fuchsia.BIND_PCI_CLASS"),
-        0x0103 => Some("fuchsia.BIND_PCI_SUBCLASS"),
-        0x0104 => Some("fuchsia.BIND_PCI_INTERFACE"),
-        0x0107 => Some("fuchsia.BIND_PCI_TOPO"),
-
         // SDIO binding variables at 0x09XX.
         0x0900 => Some("fuchsia.BIND_SDIO_VID"),
         0x0901 => Some("fuchsia.BIND_SDIO_PID"),
@@ -377,14 +361,6 @@ pub fn get_deprecated_key_value(key: &str) -> Option<u32> {
     match key {
         "fuchsia.BIND_PROTOCOL" => Some(0x0001),
         "fuchsia.BIND_AUTOBIND" => Some(0x0002),
-
-        // PCI binding variables at 0x01XX.
-        "fuchsia.BIND_PCI_VID" => Some(0x0100),
-        "fuchsia.BIND_PCI_DID" => Some(0x0101),
-        "fuchsia.BIND_PCI_CLASS" => Some(0x0102),
-        "fuchsia.BIND_PCI_SUBCLASS" => Some(0x0103),
-        "fuchsia.BIND_PCI_INTERFACE" => Some(0x0104),
-        "fuchsia.BIND_PCI_TOPO" => Some(0x0107),
 
         // SDIO binding variables at 0x09XX
         "fuchsia.BIND_SDIO_VID" => Some(0x0900),
@@ -694,7 +670,7 @@ mod test {
                 name: make_identifier!("lib_a"),
                 using: vec![],
                 declarations: vec![bind_library::Declaration {
-                    identifier: make_identifier!["fuchsia", "BIND_PCI_DID"],
+                    identifier: make_identifier!["fuchsia", "BIND_PROTOCOL"],
                     value_type: bind_library::ValueType::Number,
                     extends: true,
                     values: vec![(bind_library::Value::Number("x".to_string(), 0x1234))],
@@ -703,7 +679,7 @@ mod test {
 
             let st = construct_symbol_table(libraries.iter(), HashMap::new()).unwrap();
             assert_eq!(
-                st.get(&make_identifier!("lib_a", "BIND_PCI_DID", "x")),
+                st.get(&make_identifier!("lib_a", "BIND_PROTOCOL", "x")),
                 Some(&Symbol::NumberValue(0x1234))
             );
         }

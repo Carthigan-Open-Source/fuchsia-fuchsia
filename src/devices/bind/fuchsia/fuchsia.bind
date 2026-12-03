@@ -19,14 +19,6 @@ uint ID;
 // Property that indicates if it's an automated bind/load.
 uint BIND_AUTOBIND;
 
-// PCI bind properties.
-uint BIND_PCI_VID;
-uint BIND_PCI_DID;
-uint BIND_PCI_CLASS;
-uint BIND_PCI_SUBCLASS;
-uint BIND_PCI_INTERFACE;
-uint BIND_PCI_TOPO;
-
 // SDIO bind properties.
 uint BIND_SDIO_VID;
 uint BIND_SDIO_PID;

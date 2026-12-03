@@ -6,7 +6,7 @@
 
 #include <lib/ddk/binding_driver.h>
 
-#include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/pci/cpp/bind.h>
 
 namespace auto_bind {
 
@@ -23,7 +23,7 @@ zx_status_t AutoBind::Bind(void* ctx, zx_device_t* dev) {
 zx_status_t AutoBind::Bind() {
   is_bound.Set(true);
   zx_device_str_prop_t props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::PCI_VID, 3u),
+      ddk::MakeStrProperty(bind_fuchsia_pci::VID, 3u),
   };
   uint32_t flags = DEVICE_ADD_NON_BINDABLE;
   return DdkAdd(ddk::DeviceAddArgs("autobind")

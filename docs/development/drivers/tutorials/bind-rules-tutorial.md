@@ -31,8 +31,8 @@ Moniker  : root.sys.platform.pt.acpi._TZ_
 Driver   : None
 5 Properties
 [ 1/  5] : Key fuchsia.BIND_PROTOCOL Value 0x1F
-[ 2/  5] : Key fuchsia.BIND_PCI_VID Value 0x1AF4
-[ 3/  5] : Key fuchsia.BIND_PCI_DID Value 0x1052
+[ 2/  5] : Key fuchsia.pci.VID Value 0x1AF4
+[ 3/  5] : Key fuchsia.pci.DID Value 0x1052
 [ 4/  5] : Key fuchsia.COMPOSITE_BIND Value 1
 [ 5/  5] : Key "fuchsia.acpi.HID" Value "GFSH0005"
 ```
@@ -105,8 +105,8 @@ using fuchsia.acpi;
 using fuchsia.pci;
 
 fuchsia.BIND_PROTOCOL == fuchsia.pci.BIND_PROTOCOL.DEVICE;
-fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.VIRTIO;
-fuchsia.BIND_PCI_DID == fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_INPUT;
+fuchsia.pci.VID == fuchsia.pci.VID.VIRTIO;
+fuchsia.pci.DID == fuchsia.pci.DID.VIRTIO_DEV_TYPE_INPUT;
 fuchsia.BIND_COMPOSITE == 1;
 fuchsia.acpi.HID == "GFSH0005";
 ```
@@ -123,10 +123,10 @@ The integer key names are defined in `binding_priv.h` and are prefixed with “f
 ```
 
 ### Property values
-Since the properties are associated with PCI, the matching values are found in the [fuchsia.pci.bind](/src/devices/bind/fuchsia.pci/fuchsia.pci.bind) library. `fuchsia.pci.BIND_PCI_VID.VIRTIO` is found by matching `0x001af4` to a value in `fuchsia.BIND_PCI_VID`.
+Since the properties are associated with PCI, the matching values are found in the [fuchsia.pci.bind](/src/devices/bind/fuchsia.pci/fuchsia.pci.bind) library. `fuchsia.pci.VID.VIRTIO` is found by matching `0x001af4` to a value in `fuchsia.pci.VID`.
 
 ```
-extend uint fuchsia.BIND_PCI_VID {
+uint VID {
   TEST = 0x0eff,
   AMD = 0x1002,
   REALTEK = 0x10ec,
@@ -141,7 +141,7 @@ extend uint fuchsia.BIND_PCI_VID {
 If a value is missing from the bind libraries, you will need to add the missing definition in a new or existing bind library. Alternatively, you can just write a bind rule for the value directly:
 
 ```
-fuchsia.BIND_PCI_VID == 0x1af4;
+fuchsia.pci.VID == 0x1af4;
 ```
 
 However, it’s preferable to define a value in the bind library.
@@ -157,7 +157,7 @@ Moniker  : root.sys.platform.pt.acpi.I2C2
 Driver   : None
 5 Properties
 [ 1/  5] : Key fuchsia.BIND_ACPI_ID           Value 0x000034
-[ 2/  5] : Key fuchsia.BIND_PCI_TOPO          Value 0x0000aa
+[ 2/  5] : Key fuchsia.pci.TOPO               Value 0x0000aa
 [ 3/  5] : Key fuchsia.acpi.BUS_TYPE          Value 0x000001
 [ 4/  5] : Key "fuchsia.hardware.acpi.Device" Value true
 [ 5/  5] : Key fuchsia.BIND_PROTOCOL          Value 0x00001e
@@ -171,8 +171,8 @@ using fuchsia.pci;
 
 primary parent "pci_sample" {
   fuchsia.BIND_PROTOCOL == fuchsia.pci.BIND_PROTOCOL.DEVICE;
-  fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.VIRTIO;
-  fuchsia.BIND_PCI_DID == fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_INPUT;
+  fuchsia.pci.VID == fuchsia.pci.VID.VIRTIO;
+  fuchsia.pci.DID == fuchsia.pci.DID.VIRTIO_DEV_TYPE_INPUT;
   fuchsia.BIND_COMPOSITE == 1;
   fuchsia.acpi.HID == "GFSH0005";
 }
@@ -180,7 +180,7 @@ primary parent "pci_sample" {
 parent "acpi" {
   fuchsia.driver.framework.dfv2 == true;
   fuchsia.BIND_ACPI_ID == 0x000034;
-  fuchsia.BIND_PCI_TOPO == 0x0000aa;
+  fuchsia.pci.TOPO == 0x0000aa;
   fuchsia.acpi.BUS_TYPE == 0x000001;
 }
 ```
@@ -233,13 +233,13 @@ if fuchsia.driver.framework.dfv2 == true {
 
 ### Excluding multiple properties values
 
-To reject multiple property values for a key, you can chain inequality condition statements together. For example, if you need to reject multiple fuchsia.BIND_PCI_DID values, you can do the following:
+To reject multiple property values for a key, you can chain inequality condition statements together. For example, if you need to reject multiple fuchsia.pci.DID values, you can do the following:
 
 ```
-fuchsia.BIND_PCI_DID != 0x191b;
-fuchsia.BIND_PCI_DID != 0x1912;
-fuchsia.BIND_PCI_DID != 0x191d;
-fuchsia.BIND_PCI_DID != 0x1902;
-fuchsia.BIND_PCI_DID != 0x1916;
-fuchsia.BIND_PCI_DID != 0x191e;
+fuchsia.pci.DID != 0x191b;
+fuchsia.pci.DID != 0x1912;
+fuchsia.pci.DID != 0x191d;
+fuchsia.pci.DID != 0x1902;
+fuchsia.pci.DID != 0x1916;
+fuchsia.pci.DID != 0x191e;
 ```

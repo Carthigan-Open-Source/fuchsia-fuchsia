@@ -70,12 +70,12 @@ DF Version: 2
 Device Categories: [misc]
 Bind rules bytecode:
   fuchsia.BIND_FIDL_PROTOCOL == 4
-  fuchsia.BIND_PCI_VID == 32902
-  Jump if fuchsia.BIND_PCI_DID == 2394 to ??
-  Jump if fuchsia.BIND_PCI_DID == 2395 to ??
-  Jump if fuchsia.BIND_PCI_DID == 9469 to ??
-  Jump if fuchsia.BIND_PCI_DID == 9510 to ??
-  Jump if fuchsia.BIND_PCI_DID == 41200 to ??
+  fuchsia.pci.VID == 32902
+  Jump if fuchsia.pci.DID == 2394 to ??
+  Jump if fuchsia.pci.DID == 2395 to ??
+  Jump if fuchsia.pci.DID == 9469 to ??
+  Jump if fuchsia.pci.DID == 9510 to ??
+  Jump if fuchsia.pci.DID == 41200 to ??
   Abort
   Label ??
 
@@ -85,9 +85,9 @@ Device Categories: [misc]
 Bind rules bytecode:
 Node (primary): pci
   fuchsia.BIND_FIDL_PROTOCOL == 4
-  fuchsia.BIND_PCI_VID == 6900
-  Jump if fuchsia.BIND_PCI_DID == 4164 to ??
-  Jump if fuchsia.BIND_PCI_DID == 4101 to ??
+  fuchsia.pci.VID == 6900
+  Jump if fuchsia.pci.DID == 4164 to ??
+  Jump if fuchsia.pci.DID == 4101 to ??
 ...
 ```
 

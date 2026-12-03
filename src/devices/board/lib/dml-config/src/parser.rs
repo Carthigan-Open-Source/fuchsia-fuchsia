@@ -247,19 +247,19 @@ pub static STANDARD_SERVICE_CONFIGS: phf::Map<&'static str, ServiceBindConfig> =
     "fuchsia.hardware.pci.Service" => ServiceBindConfig {
         rules: &[
             PropertyRule {
-                bind_key: "fuchsia.BIND_PCI_VID",
+                bind_key: "fuchsia.pci.VID",
                 sources: &[ValueSource::ConstraintKey("vid")],
                 value_type: RuleValueType::Integer,
                 destination: Destination::Both,
             },
             PropertyRule {
-                bind_key: "fuchsia.BIND_PCI_DID",
+                bind_key: "fuchsia.pci.DID",
                 sources: &[ValueSource::ConstraintKey("did")],
                 value_type: RuleValueType::Integer,
                 destination: Destination::Both,
             },
             PropertyRule {
-                bind_key: "fuchsia.BIND_PCI_TOPO",
+                bind_key: "fuchsia.pci.TOPO",
                 sources: &[ValueSource::ConstraintKey("topo")],
                 value_type: RuleValueType::Integer,
                 destination: Destination::BindRules,
@@ -1041,17 +1041,17 @@ mod tests {
                 .expect("should return parent spec");
 
         assert_eq!(key, "pci");
-        assert!(parent.bind_rules.iter().any(|r| r.key == "fuchsia.BIND_PCI_VID"
+        assert!(parent.bind_rules.iter().any(|r| r.key == "fuchsia.pci.VID"
             && r.values == vec![fdf_framework::NodePropertyValue::IntValue(0x13b5)]));
-        assert!(parent.bind_rules.iter().any(|r| r.key == "fuchsia.BIND_PCI_DID"
+        assert!(parent.bind_rules.iter().any(|r| r.key == "fuchsia.pci.DID"
             && r.values == vec![fdf_framework::NodePropertyValue::IntValue(0x7212)]));
-        assert!(parent.bind_rules.iter().any(|r| r.key == "fuchsia.BIND_PCI_TOPO"
+        assert!(parent.bind_rules.iter().any(|r| r.key == "fuchsia.pci.TOPO"
             && r.values == vec![fdf_framework::NodePropertyValue::IntValue(256)]));
-        assert!(parent.properties.iter().any(|p| p.key == "fuchsia.BIND_PCI_VID"
+        assert!(parent.properties.iter().any(|p| p.key == "fuchsia.pci.VID"
             && p.value == fdf_framework::NodePropertyValue::IntValue(0x13b5)));
-        assert!(parent.properties.iter().any(|p| p.key == "fuchsia.BIND_PCI_DID"
+        assert!(parent.properties.iter().any(|p| p.key == "fuchsia.pci.DID"
             && p.value == fdf_framework::NodePropertyValue::IntValue(0x7212)));
-        assert!(!parent.properties.iter().any(|p| p.key == "fuchsia.BIND_PCI_TOPO"));
+        assert!(!parent.properties.iter().any(|p| p.key == "fuchsia.pci.TOPO"));
     }
 
     #[test]

@@ -11,6 +11,7 @@
 #include <bind/bindlib/codegen/testlib/cpp/bind.h>
 #include <bind/bindlibparent/codegen/testlib/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/pci/cpp/bind.h>
 
 namespace lib = bind_bindlib_codegen_testlib;
 namespace parent = bind_bindlibparent_codegen_testlib;
@@ -34,9 +35,9 @@ static zx_status_t bind_func(void* ctx, zx_device_t* parent) {
 
   zx_device_str_prop_t str_props[] = {
       zx_device_str_prop_t{.key = bind_fuchsia::PROTOCOL, .property_value = str_prop_int_val(3)},
-      zx_device_str_prop_t{.key = bind_fuchsia::PCI_VID,
-                           .property_value = str_prop_int_val(lib::BIND_PCI_VID_PIE)},
-      zx_device_str_prop_t{.key = bind_fuchsia::PCI_DID, .property_value = str_prop_int_val(1234)},
+      zx_device_str_prop_t{.key = bind_fuchsia_pci::VID,
+                           .property_value = str_prop_int_val(lib::VID_PIE)},
+      zx_device_str_prop_t{.key = bind_fuchsia_pci::DID, .property_value = str_prop_int_val(1234)},
       zx_device_str_prop_t{.key = lib::KINGLET, .property_value = str_prop_str_val("firecrest")},
       zx_device_str_prop_t{.key = lib::MOON, .property_value = str_prop_enum_val(lib::MOON_HALF)},
       zx_device_str_prop_t{.key = lib::BOBOLINK, .property_value = str_prop_int_val(10)},

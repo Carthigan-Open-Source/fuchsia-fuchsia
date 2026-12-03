@@ -24,4 +24,4 @@ pub const FLAG: &str = "fuchsia.example.library.Flag";
 pub const FLAG_ENABLE: bool = true;
 pub const FLAG_DISABLE: bool = false;
 
-pub const BIND_PCI_VID_GIZMOTRONICS: u32 = 3227993;
+pub const VID_GIZMOTRONICS: u32 = 3227993;

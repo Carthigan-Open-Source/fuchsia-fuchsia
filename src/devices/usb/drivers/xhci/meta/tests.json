@@ -5,9 +5,9 @@
             {
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_CLASS": "fuchsia.pci.BIND_PCI_CLASS.SERIAL_BUS_CONTROLLER",
-                    "fuchsia.BIND_PCI_SUBCLASS": "0x03",
-                    "fuchsia.BIND_PCI_INTERFACE": "0x30"
+                    "fuchsia.pci.CLASS": "fuchsia.pci.CLASS.SERIAL_BUS_CONTROLLER",
+                    "fuchsia.pci.SUBCLASS": "0x03",
+                    "fuchsia.pci.INTERFACE": "0x30"
                 },
                 "expected": "match",
                 "name": "MatchPCIDevice"

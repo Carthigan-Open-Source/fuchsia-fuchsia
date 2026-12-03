@@ -273,32 +273,32 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
             ShorthandLocation::Top("compat"),
             ShorthandValueKind::StringRuleValue,
         )),
-        "fuchsia.BIND_PCI_VID" => Some(ShorthandSpec::new(
+        "fuchsia.pci.VID" => Some(ShorthandSpec::new(
             "pci: { vid: ... }",
             ShorthandLocation::Nested("pci", "vid"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_PCI_DID" => Some(ShorthandSpec::new(
+        "fuchsia.pci.DID" => Some(ShorthandSpec::new(
             "pci: { did: ... }",
             ShorthandLocation::Nested("pci", "did"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_PCI_CLASS" => Some(ShorthandSpec::new(
+        "fuchsia.pci.CLASS" => Some(ShorthandSpec::new(
             "pci: { class: ... }",
             ShorthandLocation::Nested("pci", "class"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_PCI_SUBCLASS" => Some(ShorthandSpec::new(
+        "fuchsia.pci.SUBCLASS" => Some(ShorthandSpec::new(
             "pci: { subclass: ... }",
             ShorthandLocation::Nested("pci", "subclass"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_PCI_INTERFACE" => Some(ShorthandSpec::new(
+        "fuchsia.pci.INTERFACE" => Some(ShorthandSpec::new(
             "pci: { interface: ... }",
             ShorthandLocation::Nested("pci", "interface"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_PCI_TOPO" => Some(ShorthandSpec::new(
+        "fuchsia.pci.TOPO" => Some(ShorthandSpec::new(
             "pci: { topo: ... }",
             ShorthandLocation::Nested("pci", "topo"),
             ShorthandValueKind::RuleValue,
@@ -2131,12 +2131,12 @@ mod tests {
             "fuchsia.BIND_PROTOCOL",
             "fuchsia.Service",
             "fuchsia.COMPATIBLE",
-            "fuchsia.BIND_PCI_VID",
-            "fuchsia.BIND_PCI_DID",
-            "fuchsia.BIND_PCI_CLASS",
-            "fuchsia.BIND_PCI_SUBCLASS",
-            "fuchsia.BIND_PCI_INTERFACE",
-            "fuchsia.BIND_PCI_TOPO",
+            "fuchsia.pci.VID",
+            "fuchsia.pci.DID",
+            "fuchsia.pci.CLASS",
+            "fuchsia.pci.SUBCLASS",
+            "fuchsia.pci.INTERFACE",
+            "fuchsia.pci.TOPO",
             "fuchsia.usb.VID",
             "fuchsia.usb.PID",
             "fuchsia.usb.CLASS",
@@ -2271,24 +2271,24 @@ mod tests {
             );
         }
 
-        // Nested bus shorthand: populated `pci.vid` skips `BIND_PCI_VID`, while unset `pci.did`
-        // still flags `BIND_PCI_DID`.
+        // Nested bus shorthand: populated `pci.vid` skips `fuchsia.pci.VID`, while unset `pci.did`
+        // still flags `fuchsia.pci.DID`.
         let nested_bus = r#"{
     name: "d",
     program: {
         bind: {
             pci: { vid: "0x8086" },
             rules: {
-                "fuchsia.BIND_PCI_VID": { neq: "0x1234" },
-                "fuchsia.BIND_PCI_DID": "0x5678",
+                "fuchsia.pci.VID": { neq: "0x1234" },
+                "fuchsia.pci.DID": "0x5678",
             },
         },
     },
 }"#;
         let bus_findings = lint_str("meta/d.dml", nested_bus);
         let bus_hits = find_by_rule(&bus_findings, "shorthand-in-rules");
-        assert_eq!(bus_hits.len(), 1, "Expected only BIND_PCI_DID to be flagged: {bus_hits:?}");
-        assert!(bus_hits[0].message.contains("fuchsia.BIND_PCI_DID"));
+        assert_eq!(bus_hits.len(), 1, "Expected only fuchsia.pci.DID to be flagged: {bus_hits:?}");
+        assert!(bus_hits[0].message.contains("fuchsia.pci.DID"));
 
         // Populated `usb.vid` suppresses `fuchsia.usb.VID`, and
         // `match_name: true` / `node_name` suppress `fuchsia.NAME`.

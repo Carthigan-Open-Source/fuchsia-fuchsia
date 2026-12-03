@@ -6,8 +6,8 @@
                 "name": "Protocol",
                 "expected": "abort",
                 "device": {
-                    "fuchsia.BIND_PCI_VID": "0x607D",
-                    "fuchsia.BIND_PCI_DID": "0xF153"
+                    "fuchsia.pci.VID": "0x607D",
+                    "fuchsia.pci.DID": "0xF153"
                 }
             },
             {
@@ -15,8 +15,8 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_PCI_VID": "0x607D",
-                    "fuchsia.BIND_PCI_DID": "0xF153"
+                    "fuchsia.pci.VID": "0x607D",
+                    "fuchsia.pci.DID": "0xF153"
                 }
             }
         ]

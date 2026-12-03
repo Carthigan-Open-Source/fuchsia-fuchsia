@@ -17,7 +17,10 @@ driver_bind_rules("framebuffer-bochs-display-bind") {
   dml_label = ":framebuffer-bochs-display-dml"
   tests = "meta/framebuffer-bochs-display-bind-tests.json"
 
-  deps = [ "//src/devices/bind/fuchsia" ]
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.pci",
+  ]
 }
 
 fuchsia_cc_driver("driver") {

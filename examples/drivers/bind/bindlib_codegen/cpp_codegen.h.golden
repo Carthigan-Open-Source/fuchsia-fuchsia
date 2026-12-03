@@ -29,7 +29,7 @@ static const char FLAG[] = "fuchsia.example.library.Flag";
 static constexpr bool FLAG_ENABLE = true;
 static constexpr bool FLAG_DISABLE = false;
 
-static constexpr uint32_t BIND_PCI_VID_GIZMOTRONICS = 3227993;
+static constexpr uint32_t VID_GIZMOTRONICS = 3227993;
 
 }  // namespace bind_fuchsia_example_library
 

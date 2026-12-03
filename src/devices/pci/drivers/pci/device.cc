@@ -238,12 +238,6 @@ zx_status_t Device::Publish() {
   auto pci_bind_topo = PackPciBindTopo(bus_id(), dev_id(), func_id());
 
   const std::vector<fuchsia_driver_framework::NodeProperty2> pci_device_props = {
-      fdf::MakeProperty2(bind_fuchsia::PCI_VID, static_cast<uint32_t>(vendor_id())),
-      fdf::MakeProperty2(bind_fuchsia::PCI_DID, static_cast<uint32_t>(device_id())),
-      fdf::MakeProperty2(bind_fuchsia::PCI_CLASS, static_cast<uint32_t>(class_id())),
-      fdf::MakeProperty2(bind_fuchsia::PCI_SUBCLASS, static_cast<uint32_t>(subclass())),
-      fdf::MakeProperty2(bind_fuchsia::PCI_INTERFACE, static_cast<uint32_t>(prog_if())),
-      fdf::MakeProperty2(bind_fuchsia::PCI_TOPO, pci_bind_topo),
       fdf::MakeProperty2(bind_fuchsia_pci::VID, static_cast<uint32_t>(vendor_id())),
       fdf::MakeProperty2(bind_fuchsia_pci::DID, static_cast<uint32_t>(device_id())),
       fdf::MakeProperty2(bind_fuchsia_pci::CLASS, static_cast<uint32_t>(class_id())),

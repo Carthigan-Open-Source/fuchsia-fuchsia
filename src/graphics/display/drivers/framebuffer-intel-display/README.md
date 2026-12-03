@@ -22,7 +22,7 @@ Start with a [supported Intel device][fuchsia-hardware-support].
        primary: true,
        bind: {
            pci: {
-               vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+               vid: "fuchsia.pci.VID.INTEL",
                did: [
                    // Only keep a placeholder. No Intel display device will bind to this driver.
                    "0xFFFF",
@@ -43,10 +43,10 @@ Start with a [supported Intel device][fuchsia-hardware-support].
            // The shard above uses the PCI service.
            service: "fuchsia.hardware.pci.Service",
            pci: {
-               vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
-               class: "fuchsia.pci.BIND_PCI_CLASS.DISPLAY",
+               vid: "fuchsia.pci.VID.INTEL",
+               class: "fuchsia.pci.CLASS.DISPLAY",
            },
-           // The rejected PCI device list (`rules`) is removed.
+           // The rejected PCI device list (`did`) is removed.
        },
    }
    ```

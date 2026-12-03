@@ -26,7 +26,10 @@ fuchsia_driver_dml("autobind-dml") {
 driver_bind_rules("bind") {
   dml_label = ":autobind-dml"
   bind_output = "autobind.bindbc"
-  deps = [ "//src/devices/bind/fuchsia" ]
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.pci",
+  ]
 }
 
 fuchsia_cc_driver("driver") {
@@ -35,7 +38,7 @@ fuchsia_cc_driver("driver") {
   sources = [ "autobind.cc" ]
   deps = [
     ":bind",
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
+    "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
     "//src/devices/lib/driver",
     "//src/lib/ddktl",
     "//zircon/system/ulib/fbl",
