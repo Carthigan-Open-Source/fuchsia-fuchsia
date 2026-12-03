@@ -1,3 +1,5 @@
+fuchsia.microbenchmarks.starnix: CloneWithDistinctFileMappings/256.fork
+fuchsia.microbenchmarks.starnix: CloneWithDistinctFileMappings/256.wait
 fuchsia.microbenchmarks.starnix: CloneWithMappings/1024.sys_clone
 fuchsia.microbenchmarks.starnix: CloneWithMappings/1024.wait
 fuchsia.microbenchmarks.starnix: CloneWithMappings/128.sys_clone
@@ -55,6 +57,10 @@ fuchsia.microbenchmarks.starnix: Prctl/SetName/Unchanged
 fuchsia.microbenchmarks.starnix: Prctl/SetName/Worker
 fuchsia.microbenchmarks.starnix: Prctl/SetVmaAnonName
 fuchsia.microbenchmarks.starnix: Prctl/SetVmaAnonName/Unchanged
+fuchsia.microbenchmarks.starnix: ProcChildStatusAfterFork/5000mappings.fork
+fuchsia.microbenchmarks.starnix: ProcChildStatusAfterFork/5000mappings.read_child_status
+fuchsia.microbenchmarks.starnix: ProcChildStatusAfterFork/5000mappings.wait
+fuchsia.microbenchmarks.starnix: ProcSelfStatm/5000mappings
 fuchsia.microbenchmarks.starnix: RandomMemcpy/16Kbytes/128Mbytes
 fuchsia.microbenchmarks.starnix: RandomMemcpy/16Mbytes/128Mbytes
 fuchsia.microbenchmarks.starnix: RandomMemcpy/16bytes/128Mbytes
