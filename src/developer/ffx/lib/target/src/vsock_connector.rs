@@ -4,8 +4,7 @@
 
 use crate::Resolution;
 use crate::transport_connector::{
-    BUFFER_SIZE, FDomainConnection, OvernetConnection, TargetConnection, TargetConnectionError,
-    TransportConnector,
+    BUFFER_SIZE, FDomainConnection, TargetConnection, TargetConnectionError, TransportConnector,
 };
 use anyhow::Result;
 use ffx_config::{EnvironmentContext, TryFromEnvContext};
@@ -24,7 +23,6 @@ use thiserror::Error;
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, Ready};
 
-const OVERNET_VSOCK_PORT: u32 = 202;
 const FDOMAIN_VSOCK_PORT: u32 = 203;
 
 #[derive(Debug, Error)]
@@ -129,19 +127,6 @@ impl From<ConnectError> for TargetConnectionError {
 }
 
 impl VSockConnector {
-    async fn connect_overnet(&mut self) -> Result<OvernetConnection, TargetConnectionError> {
-        let conn = self.do_connect(OVERNET_VSOCK_PORT).await?;
-        let (output, input) = tokio::io::split(conn);
-        let output = BufReader::with_capacity(BUFFER_SIZE, output);
-        let (_sender, errors) = async_channel::unbounded();
-        Ok(OvernetConnection {
-            output: Box::new(output),
-            input: Box::new(input),
-            errors,
-            main_task: None,
-        })
-    }
-
     async fn connect_fdomain(&mut self) -> Result<FDomainConnection, TargetConnectionError> {
         let conn = self.do_connect(FDOMAIN_VSOCK_PORT).await?;
         let (output, input) = tokio::io::split(conn);
@@ -177,18 +162,7 @@ impl TransportConnector for VSockConnector {
     const CONNECTION_TYPE: &'static str = "VSOCK";
 
     async fn connect(&mut self) -> Result<TargetConnection, TargetConnectionError> {
-        match self.connect_fdomain().await {
-            Ok(fdomain) => Ok(TargetConnection::FDomain(fdomain)),
-            Err(TargetConnectionError::Fatal(e)) => Err(TargetConnectionError::Fatal(e)),
-            Err(TargetConnectionError::NonFatal(e)) => {
-                // Eventually we should just return the error here, making
-                // FDomain authoritative about whether the device is
-                // connectable. For now we'll fall through because it's less
-                // likely to cause breakages prior to migration.
-                log::warn!("Connecting with FDomain encountered error {e:?}");
-                self.connect_overnet().await.map(TargetConnection::Overnet)
-            }
-        }
+        self.connect_fdomain().await.map(TargetConnection::FDomain)
     }
 }
 

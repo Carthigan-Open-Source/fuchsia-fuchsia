@@ -4,8 +4,7 @@
 
 use crate::Resolution;
 use crate::transport_connector::{
-    BUFFER_SIZE, FDomainConnection, OvernetConnection, TargetConnection, TargetConnectionError,
-    TransportConnector,
+    BUFFER_SIZE, FDomainConnection, TargetConnection, TargetConnectionError, TransportConnector,
 };
 use anyhow::Result;
 use ffx_command_error::FfxContext as _;
@@ -17,7 +16,6 @@ use std::process::Stdio;
 use tokio::io::BufReader;
 use usb_driver_api::{ConnectError, Driver, ProtocolError};
 
-const OVERNET_VSOCK_PORT: u32 = 202;
 const FDOMAIN_VSOCK_PORT: u32 = 203;
 
 const CONFIG_START_DRIVER: &str = "connectivity.usb_driver_autostart";
@@ -70,22 +68,6 @@ impl From<ConnectError> for TargetConnectionError {
 }
 
 impl UsbConnector {
-    async fn connect_overnet(
-        &self,
-        driver: &Driver,
-    ) -> Result<OvernetConnection, TargetConnectionError> {
-        let conn = driver.connect(self.cid, OVERNET_VSOCK_PORT).await?;
-        let (output, input) = conn.into_split();
-        let output = BufReader::with_capacity(BUFFER_SIZE, output);
-        let (_sender, errors) = async_channel::unbounded();
-        Ok(OvernetConnection {
-            output: Box::new(output),
-            input: Box::new(input),
-            errors,
-            main_task: None,
-        })
-    }
-
     async fn connect_fdomain(
         &self,
         driver: &Driver,
@@ -132,18 +114,7 @@ impl TransportConnector for UsbConnector {
             }
             Err(e) => return Err(e.into()),
         };
-        match self.connect_fdomain(&driver).await {
-            Ok(fdomain) => Ok(TargetConnection::FDomain(fdomain)),
-            Err(TargetConnectionError::Fatal(e)) => Err(TargetConnectionError::Fatal(e)),
-            Err(TargetConnectionError::NonFatal(e)) => {
-                // Eventually we should just return the error here, making
-                // FDomain authoritative about whether the device is
-                // connectable. For now we'll fall through because it's less
-                // likely to cause breakages prior to migration.
-                log::warn!("Connecting with FDomain encountered error {e:?}");
-                self.connect_overnet(&driver).await.map(TargetConnection::Overnet)
-            }
-        }
+        self.connect_fdomain(&driver).await.map(TargetConnection::FDomain)
     }
 }
 
