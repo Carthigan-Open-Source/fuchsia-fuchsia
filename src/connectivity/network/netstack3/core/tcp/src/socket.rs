@@ -1354,15 +1354,14 @@ impl<S: SpecSocketId> SocketMapAddrStateUpdateSharingSpec for ListenerAddrState<
                     }
                     match new_sharing {
                         SharingState::Exclusive => {
-                            if bound.len() > 1 {
+                            if bound.len() > 1 || listener.is_some() {
                                 return Err(IncompatibleError);
-                            } else {
-                                *self = match new_listening {
-                                    true => Self::ExclusiveListener(id),
-                                    false => Self::ExclusiveBound(id),
-                                };
-                                Ok(())
                             }
+                            *self = match new_listening {
+                                true => Self::ExclusiveListener(id),
+                                false => Self::ExclusiveBound(id),
+                            };
+                            Ok(())
                         }
                         SharingState::ReuseAddress => {
                             match new_listening {
@@ -9102,7 +9101,9 @@ mod tests {
     }
 
     #[ip_test(I)]
-    fn clear_reuseaddr_listener<I: TcpTestIpExt>()
+    #[test_case(true; "clear_listener")]
+    #[test_case(false; "clear_bound")]
+    fn clear_reuseaddr_listener<I: TcpTestIpExt>(clear_listener: bool)
     where
         TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>:
             TcpContext<I, TcpBindingsCtx<FakeDeviceId>>,
@@ -9129,15 +9130,26 @@ mod tests {
             socket
         };
 
-        // We can't clear SO_REUSEADDR on the listener because it's sharing with
-        // the bound socket.
+        // We can't clear SO_REUSEADDR on either the listener or the bound
+        // socket while they share the address.
         assert_matches!(api.set_reuseaddr(&listener, false), Err(SetReuseAddrError::AddrInUse));
+        assert_matches!(api.set_reuseaddr(&bound, false), Err(SetReuseAddrError::AddrInUse));
 
-        // We can, however, connect to the listener with the bound socket. Then
-        // the unencumbered listener can clear SO_REUSEADDR.
-        api.connect(&bound, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)), PORT_1)
-            .expect("can connect");
-        api.set_reuseaddr(&listener, false).expect("can unset")
+        if clear_listener {
+            // We can, however, connect to the listener with the bound socket.
+            // Then the unencumbered listener can clear SO_REUSEADDR.
+            api.connect(&bound, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)), PORT_1)
+                .expect("can connect");
+            api.set_reuseaddr(&listener, false).expect("can unset");
+            api.close(listener);
+            api.close(bound);
+        } else {
+            // Closing the listener leaves the bound socket unencumbered so it
+            // can clear SO_REUSEADDR without corrupting the socketmap.
+            api.close(listener);
+            api.set_reuseaddr(&bound, false).expect("can unset");
+            api.close(bound);
+        }
     }
 
     fn deliver_icmp_error<
