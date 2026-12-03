@@ -98,6 +98,7 @@ fx_cc_library(
     name = "empty_coefficient_tables",
     srcs = ["coefficient_table_data_empty.cc"],
     implementation_deps = [":coefficient_table"],
+    visibility = ["//src/media/audio/audio_core:__pkg__"],
 )
 
 # This executable is run automatically as part of the build deps for
