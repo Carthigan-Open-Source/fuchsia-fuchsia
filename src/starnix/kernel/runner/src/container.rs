@@ -10,8 +10,7 @@ use crate::{
 use anyhow::{Context, Error, anyhow, bail};
 use bootreason::{get_bootloader_file_bootreason, get_or_init_android_bootreason};
 use bstr::{BString, ByteSlice};
-use devicetree::parser::parse_devicetree;
-use devicetree::types::{Devicetree, Node, Property};
+use devicetree::RawDevicetree;
 use fidl::endpoints::{RequestStream, ServerEnd};
 use fidl_fuchsia_boot as fboot;
 use fidl_fuchsia_component as fcomponent;
@@ -727,42 +726,18 @@ pub async fn create_component_from_stream(
     bail!("did not receive Start request");
 }
 
-async fn get_bootargs(device_tree: &Devicetree) -> Result<String, Error> {
-    device_tree
-        .find_path("/chosen")
-        .and_then(|n| {
-            n.get_property("bootargs").map(|p| {
-                let end =
-                    if p.value.last() == Some(&0) { p.value.len() - 1 } else { p.value.len() };
-                match std::str::from_utf8(&p.value[..end]) {
-                    Ok(s) => Ok(s.to_owned()),
-                    Err(e) => {
-                        log_warn!("Bootargs are not valid UTF-8: {e}");
-                        Err(anyhow!("Bootargs are not valid UTF-8"))
-                    }
-                }
-            })
-        })
-        .context("Couldn't find bootargs")?
-}
-
-async fn get_bootitems(items: &fboot::ItemsProxy) -> Result<std::vec::Vec<u8>, Error> {
+async fn fetch_boot_devicetree_vmo(items: &fboot::ItemsProxy) -> Result<(zx::Vmo, usize), Error> {
     let items_response = items
         .get2(zbi::Type::DEVICETREE.into(), None)
         .await
         .context("FIDL: Failed to get devicetree item")?
         .map_err(|e| anyhow!("Failed to get devicetree item {:?}", e))?;
 
-    let Some(item) = items_response.last() else {
+    let Some(item) = items_response.into_iter().last() else {
         return Err(anyhow!("Failed to get items"));
     };
 
-    let devicetree_vmo = &item.payload;
-    let bytes = devicetree_vmo
-        .read_to_vec(0, item.length as u64)
-        .context("Failed to read devicetree vmo")?;
-
-    Ok(bytes)
+    Ok((item.payload, item.length as usize))
 }
 
 async fn get_serial_number() -> Result<String, Error> {
@@ -811,8 +786,10 @@ async fn get_bootloader_file_hardware_ddr(
     Ok(Some(String::from_utf8(bytes).context("Bootloader file is not valid UTF-8")?))
 }
 
-/// Returns the bootloader devicetree's `/chosen/plat` node, if the boot shim forwarded it.
-async fn get_bootloader_file_chosen_plat(items: &fboot::ItemsProxy) -> Result<Option<Node>, Error> {
+/// Returns the bootloader devicetree's `/chosen/plat` properties, if the boot shim forwarded it.
+async fn get_bootloader_file_chosen_plat(
+    items: &fboot::ItemsProxy,
+) -> Result<Option<Vec<(String, Vec<u8>)>>, Error> {
     let Some(index) = read_bootloader_file(items, CHOSEN_PLAT_BOOTLOADER_FILE).await? else {
         return Ok(None);
     };
@@ -835,54 +812,41 @@ async fn get_bootloader_file_chosen_plat(items: &fboot::ItemsProxy) -> Result<Op
         let value = read_bootloader_file(items, &format!("{CHOSEN_PLAT_BOOTLOADER_FILE}/{name}"))
             .await?
             .ok_or_else(|| anyhow!("No bootloader file for /chosen/plat property {name:?}"))?;
-        properties.push(Property { name: name.to_string(), value });
+        properties.push((name.to_string(), value));
     }
 
-    Ok(Some(Node { name: "plat".to_string(), properties, children: vec![] }))
+    Ok(Some(properties))
 }
 
-/// Attaches the bootloader-forwarded `/chosen/plat` node onto `device_tree`, synthesizing an empty
-/// [`Devicetree`] first on pure-DML boards that do not carry a `ZBI_TYPE_DEVICETREE` item.
-fn insert_chosen_plat(device_tree: &mut Option<Devicetree>, plat: Node) {
-    let dt = device_tree.get_or_insert_with(Devicetree::default);
-    match dt.insert_node("/chosen", plat) {
-        Ok(()) => {
-            if let Some(inserted) = dt.find_path("/chosen/plat") {
-                let property_names: Vec<&str> =
-                    inserted.properties.iter().map(|p| p.name.as_str()).collect();
+/// Attaches the bootloader-forwarded `/chosen/plat` overlay onto `device_tree`, creating a minimal
+/// overlay-only [`RawDevicetree`] on pure-DML boards that do not carry a `ZBI_TYPE_DEVICETREE`.
+fn insert_chosen_plat(device_tree: &mut Option<RawDevicetree>, properties: Vec<(String, Vec<u8>)>) {
+    const CHOSEN_PLAT_PATH: &[&str] = &["chosen", "plat"];
+    let summary =
+        format!("{:?}", properties.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>());
+    match device_tree {
+        Some(dt) => {
+            if dt.attach_overlay(CHOSEN_PLAT_PATH, properties) {
                 log_info!(
-                    "Added bootloader devicetree node /chosen/plat with properties: {property_names:?}"
+                    "Added bootloader devicetree node /chosen/plat with properties: {summary}"
                 );
+            } else {
+                log_warn!("Devicetree already has /chosen/plat; ignoring the bootloader's");
             }
         }
-        Err(_) => {
-            log_warn!("Devicetree already has /chosen/plat; ignoring the bootloader's");
-        }
-    }
-}
-
-/// Left-pads a short `/chosen/plat/product` property value with zeros to a full 32-bit cell,
-/// matching the 4-byte format expected by userspace for both ZBI and bootloader-forwarded nodes.
-fn normalize_chosen_plat_product(device_tree: &mut Devicetree) {
-    const CELL_SIZE: usize = 4;
-    let Some(plat) = device_tree.find_path_mut("/chosen/plat") else {
-        return;
-    };
-    for property in &mut plat.properties {
-        if property.name == "product" && property.value.len() < CELL_SIZE {
-            let mut padded = vec![0; CELL_SIZE];
-            padded[CELL_SIZE - property.value.len()..].copy_from_slice(&property.value);
-            property.value = padded;
+        None => {
+            *device_tree = Some(RawDevicetree::from_overlay(CHOSEN_PLAT_PATH, properties));
+            log_info!("Added bootloader devicetree node /chosen/plat with properties: {summary}");
         }
     }
 }
 
 /// Loads the container's devicetree from `fuchsia.boot.Items`, attaching any bootloader-forwarded
-/// `/chosen/plat` node (synthesizing a minimal devicetree when `ZBI_TYPE_DEVICETREE` is absent)
-/// and normalizing `/chosen/plat/product` to a 4-byte cell.
-async fn load_devicetree(items: &fboot::ItemsProxy) -> Option<Devicetree> {
-    let mut device_tree = match get_bootitems(items).await {
-        Ok(dtb_bytes) => match parse_devicetree(&dtb_bytes) {
+/// `/chosen/plat` overlay (creating a minimal overlay devicetree when `ZBI_TYPE_DEVICETREE` is
+/// absent).
+async fn load_devicetree(items: &fboot::ItemsProxy) -> Option<RawDevicetree> {
+    let mut device_tree = match fetch_boot_devicetree_vmo(items).await {
+        Ok((vmo, len)) => match RawDevicetree::from_vmo(&vmo, len) {
             Ok(device_tree) => Some(device_tree),
             Err(e) => {
                 log_warn!("Failed to parse devicetree: {e:?}");
@@ -895,12 +859,9 @@ async fn load_devicetree(items: &fboot::ItemsProxy) -> Option<Devicetree> {
         }
     };
     match get_bootloader_file_chosen_plat(items).await {
-        Ok(Some(plat)) => insert_chosen_plat(&mut device_tree, plat),
+        Ok(Some(props)) => insert_chosen_plat(&mut device_tree, props),
         Ok(None) => {}
         Err(e) => log_warn!("Failed to get bootloader devicetree node /chosen/plat: {e:?}"),
-    }
-    if let Some(device_tree) = &mut device_tree {
-        normalize_chosen_plat_product(device_tree);
     }
     device_tree
 }
@@ -925,7 +886,7 @@ async fn create_container(
         }
     };
     let device_tree = match &boot_items {
-        Some(items) => load_devicetree(items).await,
+        Some(items) => load_devicetree(items).await.map(Arc::new),
         None => None,
     };
     let (mut features, modules) = parse_features(&start_info, kernel_extra_features)?;
@@ -943,9 +904,9 @@ async fn create_container(
     // to manage 'androidboot.*' parameters here.
     if features.android_serialno {
         if let Some(device_tree) = &device_tree {
-            match get_bootargs(device_tree).await {
-                Ok(args) => {
-                    for item in parse_cmdline(&args) {
+            match device_tree.bootargs() {
+                Ok(Some(args)) => {
+                    for item in parse_cmdline(args) {
                         if item.starts_with("androidboot.force_normal_boot") {
                             // TODO(https://fxbug.dev/424152964): Support force_normal_boot.
                             continue;
@@ -974,7 +935,8 @@ async fn create_container(
                         kernel_cmdline.extend(item.bytes());
                     }
                 }
-                Err(err) => log_warn!("could not get bootargs: {err:?}"),
+                Ok(None) => log_warn!("could not get bootargs: Couldn't find bootargs"),
+                Err(err) => log_warn!("Bootargs are not valid UTF-8: {err}"),
             }
         } else {
             log_warn!("No devicetree available to get bootargs for android.serialno");
@@ -1488,11 +1450,10 @@ async fn serve_task_provider(mut job_requests: TaskProviderRequestStream) -> Res
 mod test {
     use super::{
         CHOSEN_PLAT_BOOTLOADER_FILE, ContainerProgram, TaskSchedulerMapping, UclampRange,
-        get_bootargs, get_bootloader_file_chosen_plat, init_remote_block_devices,
-        insert_chosen_plat, load_devicetree, normalize_chosen_plat_product, parse_rlimits,
-        wait_for_init_file,
+        get_bootloader_file_chosen_plat, init_remote_block_devices, insert_chosen_plat,
+        load_devicetree, parse_rlimits, wait_for_init_file,
     };
-    use devicetree::types::{Devicetree, Node, Property};
+    use devicetree::{Entry, RawDevicetree};
     use fidl::endpoints::{
         DiscoverableProtocolMarker as _, RequestStream as _, ServerEnd, create_proxy_and_stream,
     };
@@ -2225,35 +2186,19 @@ mod test {
         (proxy, task)
     }
 
-    #[fuchsia::test]
-    async fn get_bootargs_matches_exact_chosen_node() {
-        let tree = Devicetree {
-            root_node: Node {
-                name: String::new(),
-                properties: vec![],
-                children: vec![
-                    Node {
-                        name: "chosen_other".to_string(),
-                        properties: vec![Property {
-                            name: "bootargs".to_string(),
-                            value: b"wrong=1\0".to_vec(),
-                        }],
-                        children: vec![],
-                    },
-                    Node {
-                        name: "chosen".to_string(),
-                        properties: vec![Property {
-                            name: "bootargs".to_string(),
-                            value: b"console=ttyS0\0".to_vec(),
-                        }],
-                        children: vec![],
-                    },
-                ],
-            },
-            ..Default::default()
+    fn read_overlay_prop(dt: &RawDevicetree, path: &[&str]) -> Vec<u8> {
+        let mut cur = dt.root_node();
+        let (leaf, dirs) = path.split_last().expect("non-empty path");
+        for dir in dirs {
+            let Some(Entry::Directory(next)) = dt.lookup_entry(cur, dir.as_bytes()) else {
+                panic!("missing directory {dir} in {path:?}");
+            };
+            cur = next;
+        }
+        let Some(Entry::File { range, .. }) = dt.lookup_entry(cur, leaf.as_bytes()) else {
+            panic!("missing file {leaf} in {path:?}");
         };
-
-        assert_eq!(get_bootargs(&tree).await.expect("get_bootargs"), "console=ttyS0");
+        range.read(dt).into_owned()
     }
 
     #[fuchsia::test]
@@ -2275,18 +2220,20 @@ mod test {
             ("devicetree/chosen/plat/variant", vec![]),
         ]));
 
-        let plat = get_bootloader_file_chosen_plat(&items)
+        let props = get_bootloader_file_chosen_plat(&items)
             .await
             .expect("read chosen/plat")
             .expect("node should be present");
         drop(items);
         let _ = server.await;
-        assert_eq!(plat.name, "plat");
-        assert!(plat.children.is_empty());
-        assert_eq!(plat.properties.len(), 3);
-        assert_eq!(plat.get_property("product").unwrap().value, vec![0x80]);
-        assert_eq!(plat.get_property("stage").unwrap().value, vec![0, 0, 0, 7]);
-        assert_eq!(plat.get_property("variant").unwrap().value, Vec::<u8>::new());
+        assert_eq!(
+            props,
+            vec![
+                ("product".to_string(), vec![0x80]),
+                ("stage".to_string(), vec![0, 0, 0, 7]),
+                ("variant".to_string(), vec![]),
+            ]
+        );
     }
 
     #[fuchsia::test]
@@ -2344,105 +2291,29 @@ mod test {
 
     #[fuchsia::test]
     fn insert_chosen_plat_creates_devicetree_when_absent() {
-        let mut device_tree: Option<Devicetree> = None;
-        let plat = Node {
-            name: "plat".to_string(),
-            properties: vec![Property { name: "product".to_string(), value: vec![5] }],
-            children: vec![],
-        };
+        let mut device_tree: Option<RawDevicetree> = None;
 
-        insert_chosen_plat(&mut device_tree, plat);
+        insert_chosen_plat(&mut device_tree, vec![("product".to_string(), vec![5])]);
 
         let dt = device_tree.expect("synthetic devicetree should be created");
-        let found = dt.find_path("/chosen/plat").expect("/chosen/plat should exist");
-        assert_eq!(found.get_property("product").unwrap().value, vec![5]);
+        assert_eq!(read_overlay_prop(&dt, &["chosen", "plat", "product"]), vec![5]);
     }
 
     #[fuchsia::test]
     fn insert_chosen_plat_preserves_existing_chosen_plat() {
-        let mut dt = Devicetree::default();
-        dt.insert_node(
-            "/chosen",
-            Node {
-                name: "plat".to_string(),
-                properties: vec![Property { name: "product".to_string(), value: vec![1] }],
-                children: vec![],
-            },
-        )
-        .expect("initial insert");
-        let mut device_tree = Some(dt);
+        let mut device_tree = Some(RawDevicetree::from_overlay(
+            &["chosen", "plat"],
+            vec![("product".to_string(), vec![1])],
+        ));
 
-        insert_chosen_plat(
-            &mut device_tree,
-            Node {
-                name: "plat".to_string(),
-                properties: vec![Property { name: "product".to_string(), value: vec![5] }],
-                children: vec![],
-            },
-        );
+        insert_chosen_plat(&mut device_tree, vec![("product".to_string(), vec![5])]);
 
-        let found =
-            device_tree.as_ref().unwrap().find_path("/chosen/plat").expect("/chosen/plat exists");
-        assert_eq!(found.get_property("product").unwrap().value, vec![1]);
+        let dt = device_tree.as_ref().unwrap();
+        assert_eq!(read_overlay_prop(dt, &["chosen", "plat", "product"]), vec![1]);
     }
 
     #[fuchsia::test]
-    fn normalize_chosen_plat_product_pads_short_values_only() {
-        let make_dt = |plat_props: Vec<Property>| Devicetree {
-            root_node: Node {
-                name: String::new(),
-                properties: vec![],
-                children: vec![
-                    Node {
-                        name: "platform@0".to_string(),
-                        properties: vec![Property {
-                            name: "product".to_string(),
-                            value: vec![0x99],
-                        }],
-                        children: vec![],
-                    },
-                    Node {
-                        name: "chosen".to_string(),
-                        properties: vec![],
-                        children: vec![Node {
-                            name: "plat".to_string(),
-                            properties: plat_props,
-                            children: vec![],
-                        }],
-                    },
-                ],
-            },
-            ..Default::default()
-        };
-
-        for (raw, expected) in [
-            (vec![0x80], vec![0, 0, 0, 0x80]),
-            (vec![], vec![0, 0, 0, 0]),
-            (vec![0, 0, 0, 0x80], vec![0, 0, 0, 0x80]),
-            (vec![1, 2, 3, 4, 5], vec![1, 2, 3, 4, 5]),
-        ] {
-            let mut dt = make_dt(vec![
-                Property { name: "product".to_string(), value: raw },
-                Property { name: "stage".to_string(), value: vec![0, 0, 0, 7] },
-                Property { name: "variant".to_string(), value: vec![1] },
-                Property { name: "major".to_string(), value: vec![] },
-            ]);
-            normalize_chosen_plat_product(&mut dt);
-
-            let plat = dt.find_path("/chosen/plat").unwrap();
-            assert_eq!(plat.get_property("product").unwrap().value, expected);
-            assert_eq!(plat.get_property("stage").unwrap().value, vec![0, 0, 0, 7]);
-            assert_eq!(plat.get_property("variant").unwrap().value, vec![1]);
-            assert_eq!(plat.get_property("major").unwrap().value, Vec::<u8>::new());
-            assert_eq!(
-                dt.find_path("/platform@0").unwrap().get_property("product").unwrap().value,
-                vec![0x99]
-            );
-        }
-    }
-
-    #[fuchsia::test]
-    async fn load_devicetree_synthesizes_pure_dml_tree_with_padded_product() {
+    async fn load_devicetree_synthesizes_pure_dml_tree() {
         let (items, server) = serve_fake_boot_items(HashMap::from([
             (CHOSEN_PLAT_BOOTLOADER_FILE, b"product\0stage\0security-secret\0".to_vec()),
             ("devicetree/chosen/plat/product", vec![0x80]),
@@ -2456,11 +2327,10 @@ mod test {
         drop(items);
         let _ = server.await;
 
-        let plat = dt.find_path("/chosen/plat").expect("/chosen/plat should exist");
-        assert_eq!(plat.get_property("product").unwrap().value, vec![0, 0, 0, 0x80]);
-        assert_eq!(plat.get_property("stage").unwrap().value, vec![0, 0, 0, 7]);
-        assert_eq!(plat.get_property("security-secret").unwrap().value, b"hidden");
-        assert!(get_bootargs(&dt).await.is_err());
+        assert_eq!(read_overlay_prop(&dt, &["chosen", "plat", "product"]), vec![0x80]);
+        assert_eq!(read_overlay_prop(&dt, &["chosen", "plat", "stage"]), vec![0, 0, 0, 7]);
+        assert_eq!(read_overlay_prop(&dt, &["chosen", "plat", "security-secret"]), b"hidden");
+        assert_eq!(dt.bootargs(), Ok(None));
     }
 
     #[fuchsia::test]

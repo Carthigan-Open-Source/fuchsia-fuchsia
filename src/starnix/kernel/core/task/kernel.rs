@@ -31,7 +31,7 @@ use crate::vfs::socket::{
 };
 use crate::vfs::{CacheConfig, FileOps, FsNodeHandle, FsString, Mounts, NamespaceNode};
 use bstr::{BString, ByteSlice};
-use devicetree::types::Devicetree;
+use devicetree::RawDevicetree;
 use expando::Expando;
 use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker, ProtocolMarker, create_endpoints};
 use fidl_fuchsia_component_runner::{ComponentControllerControlHandle, ComponentStopInfo};
@@ -336,7 +336,7 @@ pub struct Kernel {
     /// The kernel command line. Shows up in /proc/cmdline.
     pub cmdline: BString,
 
-    pub device_tree: Option<Devicetree>,
+    pub device_tree: Option<Arc<RawDevicetree>>,
 
     // Global state held by the Linux Security Modules subsystem.
     pub security_state: security::KernelState,
@@ -577,7 +577,7 @@ impl Kernel {
         inspect_node: fuchsia_inspect::Node,
         security_state: security::KernelState,
         time_adjustment_proxy: Option<AdjustSynchronousProxy>,
-        device_tree: Option<Devicetree>,
+        device_tree: Option<Arc<RawDevicetree>>,
     ) -> Result<Arc<Kernel>, zx::Status> {
         let unix_address_maker =
             Box::new(|x: FsString| -> SocketAddress { SocketAddress::Unix(x) });

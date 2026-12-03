@@ -11,11 +11,7 @@ package(
 
 rustc_library(
     name = "devicetree",
-    srcs = [
-        "src/lib.rs",
-        "src/parser.rs",
-        "src/types.rs",
-    ],
+    srcs = ["src/lib.rs"],
     crate_name = "devicetree",
     edition = "2024",
     version = "0.1.0",

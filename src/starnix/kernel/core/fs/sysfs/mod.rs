@@ -4,6 +4,7 @@
 
 mod cpu_class_directory;
 mod device_directory;
+mod device_tree;
 mod fs;
 mod kernel_directory;
 mod power_directory;

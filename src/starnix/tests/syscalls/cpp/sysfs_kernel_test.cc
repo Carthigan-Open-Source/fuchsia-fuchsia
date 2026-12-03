@@ -1,6 +1,7 @@
 // Copyright 2023 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
+#include <dirent.h>
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <limits.h>
@@ -104,6 +105,35 @@ TEST(SysfsHierarchyTest, DevicetreeNodes) {
   EXPECT_EQ(proc_st.st_dev, base_st.st_dev);
   EXPECT_EQ(proc_st.st_ino, base_st.st_ino);
 
+  DIR* dir = opendir("/sys/firmware/devicetree/base");
+  ASSERT_NE(dir, nullptr) << strerror(errno);
+  auto close_dir = fit::defer([dir] { closedir(dir); });
+  size_t non_dot_entries = 0;
+  for (;;) {
+    errno = 0;
+    struct dirent* entry = readdir(dir);
+    if (entry == nullptr) {
+      ASSERT_EQ(errno, 0) << strerror(errno);
+      break;
+    }
+    std::string_view name(entry->d_name);
+    if (name == "." || name == "..") {
+      continue;
+    }
+    ++non_dot_entries;
+    std::string entry_path = "/sys/firmware/devicetree/base/" + std::string(name);
+    struct stat entry_st{};
+    ASSERT_THAT(fstatat(AT_FDCWD, entry_path.c_str(), &entry_st, AT_SYMLINK_NOFOLLOW),
+                SyscallSucceeds())
+        << entry_path;
+    EXPECT_EQ(entry_st.st_ino, entry->d_ino) << entry_path;
+    if (entry->d_type != DT_UNKNOWN) {
+      EXPECT_EQ(entry->d_type == DT_DIR, S_ISDIR(entry_st.st_mode)) << entry_path;
+      EXPECT_EQ(entry->d_type == DT_REG, S_ISREG(entry_st.st_mode)) << entry_path;
+    }
+  }
+  EXPECT_GT(non_dot_entries, 0u);
+
   if (test_helper::IsStarnix()) {
     std::string root_name;
     ASSERT_TRUE(files::ReadFileToString("/sys/firmware/devicetree/base/name", &root_name));
@@ -182,17 +212,33 @@ TEST(SysfsHierarchyTest, DevicetreeNodes) {
     ASSERT_TRUE(files::ReadFileToString("/proc/device-tree/chosen/plat/product", &proc_product));
     EXPECT_EQ(proc_product, std::string_view("\x00\x00\x00\x80", 4));
 
-    struct stat secret_st{};
-    ASSERT_THAT(stat("/sys/firmware/devicetree/base/chosen/plat/security-secret", &secret_st),
-                SyscallSucceeds());
-    EXPECT_TRUE(S_ISREG(secret_st.st_mode));
-    EXPECT_EQ(secret_st.st_mode & 0777u, static_cast<mode_t>(0400));
-    EXPECT_EQ(secret_st.st_size, 0);
-    if (geteuid() == 0) {
-      std::string secret;
-      ASSERT_TRUE(files::ReadFileToString(
-          "/sys/firmware/devicetree/base/chosen/plat/security-secret", &secret));
-      EXPECT_EQ(secret, "hidden");
+    // Security-prefixed properties are root-only with zero reported size (`st_size` / `SEEK_END`).
+    for (const auto& [path, expected] : {
+             DevicetreePropCase{
+                 .path = "/sys/firmware/devicetree/base/chosen/plat/security-secret",
+                 .expected = "hidden",
+             },
+             DevicetreePropCase{
+                 .path = "/sys/firmware/devicetree/base/security-password",
+                 .expected = std::string_view("secret\0", 7),
+             },
+         }) {
+      SCOPED_TRACE(path);
+      struct stat secret_st{};
+      ASSERT_THAT(stat(path, &secret_st), SyscallSucceeds());
+      EXPECT_TRUE(S_ISREG(secret_st.st_mode));
+      EXPECT_EQ(secret_st.st_mode & 0777u, static_cast<mode_t>(0400));
+      EXPECT_EQ(secret_st.st_size, 0);
+      if (geteuid() == 0) {
+        fbl::unique_fd fd(open(path, O_RDONLY | O_CLOEXEC));
+        ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+        char buf[16]{};
+        ASSERT_LT(expected.size(), sizeof(buf));
+        ASSERT_THAT(read(fd.get(), buf, sizeof(buf)),
+                    SyscallSucceedsWithValue(static_cast<ssize_t>(expected.size())));
+        EXPECT_EQ(std::string_view(buf, expected.size()), expected);
+        EXPECT_THAT(lseek(fd.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+      }
     }
   }
 }

@@ -2,9 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-pub mod parser;
-pub mod types;
-
 use mapped_vmo::{ImmutableMapping, ImmutableMappingError};
 use std::borrow::Cow;
 use std::collections::HashSet;
