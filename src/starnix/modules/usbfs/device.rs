@@ -23,7 +23,7 @@ use starnix_sync::{
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_uapi::errors::{ECONNRESET, EINTR, ENODEV, ENOENT, ESHUTDOWN, ETIMEDOUT, Errno};
 use starnix_uapi::signals::SigSet;
-use starnix_uapi::user_address::{ArchSpecific, MultiArchUserRef, UserAddress, UserRef};
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
     _IOC_DIRSHIFT, _IOC_SIZEMASK, _IOC_SIZESHIFT, _IOC_WRITE, USB_CLASS_PRINTER, USB_DIR_IN,
@@ -60,24 +60,101 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-type UsbdevfsCtrltransferPtr =
-    MultiArchUserRef<usbdevfs_ctrltransfer, uapi::arch32::usbdevfs_ctrltransfer>;
-type UsbdevfsBulktransferPtr =
-    MultiArchUserRef<usbdevfs_bulktransfer, uapi::arch32::usbdevfs_bulktransfer>;
-type UsbdevfsIoctlPtr = MultiArchUserRef<usbdevfs_ioctl, uapi::arch32::usbdevfs_ioctl>;
+/// 32-bit compat `struct usbdevfs_ctrltransfer`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, IntoBytes, KnownLayout, Immutable)]
+#[allow(non_snake_case)]
+pub(crate) struct UsbdevfsCtrltransfer32 {
+    pub(crate) bRequestType: u8,
+    pub(crate) bRequest: u8,
+    pub(crate) wValue: u16,
+    pub(crate) wIndex: u16,
+    pub(crate) wLength: u16,
+    pub(crate) timeout: u32,
+    pub(crate) data: u32,
+}
 
-/// 32-bit compat USBDEVFS ioctl request numbers and their native equivalents. On architectures
-/// without 32-bit support (e.g. x86_64), `uapi::arch32` aliases the native definitions, so each
-/// entry maps a request number to itself.
-const ARCH32_IOCTL_REQUESTS: [(u32, u32); 7] = [
-    (uapi::arch32::USBDEVFS_CONTROL, uapi::USBDEVFS_CONTROL),
-    (uapi::arch32::USBDEVFS_BULK, uapi::USBDEVFS_BULK),
-    (uapi::arch32::USBDEVFS_DISCSIGNAL, uapi::USBDEVFS_DISCSIGNAL),
-    (uapi::arch32::USBDEVFS_SUBMITURB, uapi::USBDEVFS_SUBMITURB),
-    (uapi::arch32::USBDEVFS_REAPURB, uapi::USBDEVFS_REAPURB),
-    (uapi::arch32::USBDEVFS_REAPURBNDELAY, uapi::USBDEVFS_REAPURBNDELAY),
-    (uapi::arch32::USBDEVFS_IOCTL, uapi::USBDEVFS_IOCTL),
-];
+impl From<UsbdevfsCtrltransfer32> for usbdevfs_ctrltransfer {
+    fn from(ctrl: UsbdevfsCtrltransfer32) -> Self {
+        Self {
+            bRequestType: ctrl.bRequestType,
+            bRequest: ctrl.bRequest,
+            wValue: ctrl.wValue,
+            wIndex: ctrl.wIndex,
+            wLength: ctrl.wLength,
+            timeout: ctrl.timeout,
+            data: UserAddress::from(u64::from(ctrl.data)).into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// 32-bit compat `struct usbdevfs_bulktransfer`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub(crate) struct UsbdevfsBulktransfer32 {
+    pub(crate) ep: u32,
+    pub(crate) len: u32,
+    pub(crate) timeout: u32,
+    pub(crate) data: u32,
+}
+
+impl From<UsbdevfsBulktransfer32> for usbdevfs_bulktransfer {
+    fn from(bulk: UsbdevfsBulktransfer32) -> Self {
+        Self {
+            ep: bulk.ep,
+            len: bulk.len,
+            timeout: bulk.timeout,
+            data: UserAddress::from(u64::from(bulk.data)).into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// 32-bit compat `struct usbdevfs_ioctl`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub(crate) struct UsbdevfsIoctl32 {
+    pub(crate) ifno: i32,
+    pub(crate) ioctl_code: i32,
+    pub(crate) data: u32,
+}
+
+impl From<UsbdevfsIoctl32> for usbdevfs_ioctl {
+    fn from(ctl: UsbdevfsIoctl32) -> Self {
+        Self {
+            ifno: ctl.ifno,
+            ioctl_code: ctl.ioctl_code,
+            data: UserAddress::from(u64::from(ctl.data)).into(),
+        }
+    }
+}
+
+/// 32-bit compat USBDEVFS ioctl request numbers, encoded with the sizes of the 32-bit compat
+/// structs.
+pub(crate) const USBDEVFS_CONTROL32: u32 = 0xC010_5500;
+pub(crate) const USBDEVFS_BULK32: u32 = 0xC010_5502;
+pub(crate) const USBDEVFS_SUBMITURB32: u32 = 0x802C_550A;
+pub(crate) const USBDEVFS_REAPURB32: u32 = 0x4004_550C;
+pub(crate) const USBDEVFS_REAPURBNDELAY32: u32 = 0x4004_550D;
+pub(crate) const USBDEVFS_DISCSIGNAL32: u32 = 0x8008_550E;
+pub(crate) const USBDEVFS_IOCTL32: u32 = 0xC00C_5512;
+
+/// 32-bit compat USBDEVFS ioctl request numbers and their native equivalents. Only architectures
+/// with a 32-bit compat ABI (aarch64) have compat request numbers.
+const ARCH32_IOCTL_REQUESTS: &[(u32, u32)] = if cfg!(target_arch = "aarch64") {
+    &[
+        (USBDEVFS_CONTROL32, uapi::USBDEVFS_CONTROL),
+        (USBDEVFS_BULK32, uapi::USBDEVFS_BULK),
+        (USBDEVFS_DISCSIGNAL32, uapi::USBDEVFS_DISCSIGNAL),
+        (USBDEVFS_SUBMITURB32, uapi::USBDEVFS_SUBMITURB),
+        (USBDEVFS_REAPURB32, uapi::USBDEVFS_REAPURB),
+        (USBDEVFS_REAPURBNDELAY32, uapi::USBDEVFS_REAPURBNDELAY),
+        (USBDEVFS_IOCTL32, uapi::USBDEVFS_IOCTL),
+    ]
+} else {
+    &[]
+};
 
 /// Returns the native request number of `request`, which is a 32-bit compat request number if
 /// `is_arch32` is set.
@@ -92,11 +169,27 @@ pub(crate) fn canonicalize_ioctl_request(is_arch32: bool, request: u32) -> u32 {
 }
 
 /// Returns whether `request` is the number of a 32-bit compat USBDEVFS ioctl. Like Linux, these
-/// are honored for 64-bit tasks too. On architectures without 32-bit support (e.g. x86_64),
-/// `uapi::arch32` aliases the native definitions, so no request number is a compat request number
-/// there.
+/// are honored for 64-bit tasks. On architectures without a 32-bit compat ABI (e.g. x86_64), no
+/// request number is a compat request number.
 pub(crate) fn is_arch32_ioctl_request(request: u32) -> bool {
     canonicalize_ioctl_request(true, request) != request
+}
+
+/// Reads a `T` from `addr`, in the 32-bit compat layout `T32` if `is_32bit`.
+fn read_compat_object<T, T32>(
+    current_task: &CurrentTask,
+    addr: UserAddress,
+    is_32bit: bool,
+) -> Result<T, Errno>
+where
+    T: FromBytes,
+    T32: FromBytes + Into<T>,
+{
+    Ok(if is_32bit {
+        current_task.read_object::<T32>(UserRef::new(addr))?.into()
+    } else {
+        current_task.read_object::<T>(UserRef::new(addr))?
+    })
 }
 
 /// Header of the 64-bit `struct usbdevfs_urb`, without the trailing isochronous packet
@@ -3269,12 +3362,8 @@ impl UsbDeviceFile {
         is_arch32: bool,
     ) -> Result<SyscallResult, Errno> {
         let user_addr = UserAddress::from(arg);
-        let ctrl_ref = if is_arch32 {
-            UsbdevfsCtrltransferPtr::from_32(UserRef::new(user_addr))
-        } else {
-            UsbdevfsCtrltransferPtr::new(current_task, user_addr)
-        };
-        let ctrl: usbdevfs_ctrltransfer = current_task.read_multi_arch_object(ctrl_ref)?;
+        let ctrl: usbdevfs_ctrltransfer =
+            read_compat_object::<_, UsbdevfsCtrltransfer32>(current_task, user_addr, is_arch32)?;
         self.check_control_recipient(
             &mut self.device.state.lock(),
             ctrl.bRequestType,
@@ -3328,12 +3417,8 @@ impl UsbDeviceFile {
         is_arch32: bool,
     ) -> Result<SyscallResult, Errno> {
         let user_addr = UserAddress::from(arg);
-        let bulk_ref = if is_arch32 {
-            UsbdevfsBulktransferPtr::from_32(UserRef::new(user_addr))
-        } else {
-            UsbdevfsBulktransferPtr::new(current_task, user_addr)
-        };
-        let bulk: usbdevfs_bulktransfer = current_task.read_multi_arch_object(bulk_ref)?;
+        let bulk: usbdevfs_bulktransfer =
+            read_compat_object::<_, UsbdevfsBulktransfer32>(current_task, user_addr, is_arch32)?;
         let len = bulk.len as usize;
         let data_addr = UserAddress::from(bulk.data);
 
@@ -3574,12 +3659,8 @@ impl UsbDeviceFile {
         is_arch32: bool,
     ) -> Result<SyscallResult, Errno> {
         let user_addr = UserAddress::from(arg);
-        let ctl_ref = if is_arch32 {
-            UsbdevfsIoctlPtr::from_32(UserRef::new(user_addr))
-        } else {
-            UsbdevfsIoctlPtr::new(current_task, user_addr)
-        };
-        let ctl: usbdevfs_ioctl = current_task.read_multi_arch_object(ctl_ref)?;
+        let ctl: usbdevfs_ioctl =
+            read_compat_object::<_, UsbdevfsIoctl32>(current_task, user_addr, is_arch32)?;
         let code = ctl.ioctl_code as u32;
         let size = ((code >> _IOC_SIZESHIFT) & _IOC_SIZEMASK) as usize;
         if size > 0 && ((code >> _IOC_DIRSHIFT) & _IOC_WRITE) != 0 {
@@ -3703,7 +3784,7 @@ impl FileOps for UsbDeviceFile {
             return error!(EPERM);
         }
 
-        let is_arch32_call = current_task.is_arch32() || is_arch32_ioctl_request(request);
+        let is_arch32_call = is_arch32_ioctl_request(request);
         let request = canonicalize_ioctl_request(is_arch32_call, request);
 
         // Completed URBs can still be reaped after the device is disconnected.

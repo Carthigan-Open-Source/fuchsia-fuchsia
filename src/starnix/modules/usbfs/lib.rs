@@ -449,6 +449,12 @@ mod tests {
         MAX_USBDEVFS_BULK_SIZE, MAX_USBDEVFS_CONTROL_SIZE, USBFS_XFER_MAX, UsbdevfsUrb32Header,
         UsbdevfsUrbHeader, canonicalize_ioctl_request, is_arch32_ioctl_request,
     };
+    #[cfg(target_arch = "aarch64")]
+    use crate::device::{
+        USBDEVFS_BULK32, USBDEVFS_CONTROL32, USBDEVFS_DISCSIGNAL32, USBDEVFS_IOCTL32,
+        USBDEVFS_REAPURB32, USBDEVFS_REAPURBNDELAY32, USBDEVFS_SUBMITURB32, UsbdevfsBulktransfer32,
+        UsbdevfsCtrltransfer32, UsbdevfsIoctl32,
+    };
     use fidl::endpoints::{ControlHandle, Responder, ServerEnd, create_endpoints};
     use fidl_fuchsia_driver_test as fdt;
     use fidl_fuchsia_hardware_usb_endpoint as fusb_endpoint;
@@ -474,10 +480,6 @@ mod tests {
     use starnix_syscalls::{SUCCESS, SyscallResult};
     use starnix_uapi::errors::Errno;
     use starnix_uapi::signals::{SIGKILL, SIGUSR1};
-    #[cfg(target_arch = "aarch64")]
-    use starnix_uapi::uaddr32;
-    #[cfg(target_arch = "aarch64")]
-    use starnix_uapi::uapi::arch32;
     use starnix_uapi::user_address::{UserAddress, UserRef};
     use starnix_uapi::vfs::FdEvents;
     use starnix_uapi::{
@@ -1853,25 +1855,17 @@ mod tests {
     fn test_compat32_control_and_bulk_struct_layout() {
         #[cfg(target_arch = "aarch64")]
         {
-            assert_eq!(std::mem::size_of::<arch32::usbdevfs_ctrltransfer>(), 16);
-            assert_eq!(std::mem::size_of::<arch32::usbdevfs_bulktransfer>(), 16);
-            assert_eq!(std::mem::size_of::<arch32::usbdevfs_ioctl>(), 12);
+            assert_eq!(std::mem::size_of::<UsbdevfsCtrltransfer32>(), 16);
+            assert_eq!(std::mem::size_of::<UsbdevfsBulktransfer32>(), 16);
+            assert_eq!(std::mem::size_of::<UsbdevfsIoctl32>(), 12);
 
             for (arch32_request, expected) in [
-                (arch32::USBDEVFS_CONTROL, USBDEVFS_CONTROL),
-                (arch32::USBDEVFS_BULK, USBDEVFS_BULK),
-                (arch32::USBDEVFS_SETINTERFACE, USBDEVFS_SETINTERFACE),
-                (arch32::USBDEVFS_SETCONFIGURATION, USBDEVFS_SETCONFIGURATION),
-                (arch32::USBDEVFS_GETDRIVER, USBDEVFS_GETDRIVER),
-                (arch32::USBDEVFS_CONNECTINFO, USBDEVFS_CONNECTINFO),
-                (arch32::USBDEVFS_RESET, USBDEVFS_RESET),
-                (arch32::USBDEVFS_CLEAR_HALT, USBDEVFS_CLEAR_HALT),
-                (arch32::USBDEVFS_RELEASEINTERFACE, USBDEVFS_RELEASEINTERFACE),
-                (arch32::USBDEVFS_CLAIMINTERFACE, USBDEVFS_CLAIMINTERFACE),
-                (arch32::USBDEVFS_GET_CAPABILITIES, USBDEVFS_GET_CAPABILITIES),
-                (arch32::USBDEVFS_DISCONNECT_CLAIM, USBDEVFS_DISCONNECT_CLAIM),
-                (arch32::USBDEVFS_GET_SPEED, USBDEVFS_GET_SPEED),
-                (arch32::USBDEVFS_IOCTL, USBDEVFS_IOCTL),
+                (USBDEVFS_CONTROL32, USBDEVFS_CONTROL),
+                (USBDEVFS_BULK32, USBDEVFS_BULK),
+                (USBDEVFS_IOCTL32, USBDEVFS_IOCTL),
+                // Requests whose argument has the same layout in both ABIs share their number.
+                (USBDEVFS_SETINTERFACE, USBDEVFS_SETINTERFACE),
+                (USBDEVFS_CLAIMINTERFACE, USBDEVFS_CLAIMINTERFACE),
             ] {
                 assert_eq!(
                     canonicalize_ioctl_request(true, arch32_request),
@@ -1879,40 +1873,37 @@ mod tests {
                     "request {arch32_request:#x}"
                 );
             }
-            assert_eq!(
-                canonicalize_ioctl_request(false, arch32::USBDEVFS_CONTROL),
-                arch32::USBDEVFS_CONTROL
-            );
+            assert_eq!(canonicalize_ioctl_request(false, USBDEVFS_CONTROL32), USBDEVFS_CONTROL32);
 
-            let ctrl32 = arch32::usbdevfs_ctrltransfer {
+            let ctrl32 = UsbdevfsCtrltransfer32 {
                 bRequestType: USB_DIR_IN as u8,
                 bRequest: USB_REQ_GET_DESCRIPTOR as u8,
                 wValue: (USB_DT_DEVICE as u16) << 8,
                 wIndex: 0,
                 wLength: 18,
                 timeout: 500,
-                data: uaddr32 { addr: 0x1234_5678 },
+                data: 0x1234_5678,
             };
             let converted_ctrl = usbdevfs_ctrltransfer::from(ctrl32);
             assert_eq!(converted_ctrl.bRequestType, USB_DIR_IN as u8);
             assert_eq!(converted_ctrl.wLength, 18);
             assert_eq!(converted_ctrl.data.addr, 0x1234_5678);
 
-            let bulk32 = arch32::usbdevfs_bulktransfer {
+            let bulk32 = UsbdevfsBulktransfer32 {
                 ep: u32::from(EP1_IN),
                 len: 64,
                 timeout: 250,
-                data: uaddr32 { addr: 0x8765_4321 },
+                data: 0x8765_4321,
             };
             let converted_bulk = usbdevfs_bulktransfer::from(bulk32);
             assert_eq!(converted_bulk.ep, u32::from(EP1_IN));
             assert_eq!(converted_bulk.len, 64);
             assert_eq!(converted_bulk.data.addr, 0x8765_4321);
 
-            let ioctl32 = arch32::usbdevfs_ioctl {
+            let ioctl32 = UsbdevfsIoctl32 {
                 ifno: 1,
                 ioctl_code: USBDEVFS_DISCONNECT as i32,
-                data: uaddr32 { addr: 0xdead_beef },
+                data: 0xdead_beef,
             };
             let converted_ioctl = usbdevfs_ioctl::from(ioctl32);
             assert_eq!(converted_ioctl.ifno, 1);
@@ -1927,8 +1918,7 @@ mod tests {
 
     #[::fuchsia::test]
     fn test_native_requests_are_not_arch32_requests() {
-        // On x86_64, `uapi::arch32` aliases the native definitions, so a native request number
-        // must not be mistaken for a 32-bit compat one.
+        // A native request number must not be mistaken for a 32-bit compat one.
         for request in [
             USBDEVFS_CONTROL,
             USBDEVFS_BULK,
@@ -1943,13 +1933,13 @@ mod tests {
         }
         #[cfg(target_arch = "aarch64")]
         for request in [
-            arch32::USBDEVFS_CONTROL,
-            arch32::USBDEVFS_BULK,
-            arch32::USBDEVFS_DISCSIGNAL,
-            arch32::USBDEVFS_SUBMITURB,
-            arch32::USBDEVFS_REAPURB,
-            arch32::USBDEVFS_REAPURBNDELAY,
-            arch32::USBDEVFS_IOCTL,
+            USBDEVFS_CONTROL32,
+            USBDEVFS_BULK32,
+            USBDEVFS_DISCSIGNAL32,
+            USBDEVFS_SUBMITURB32,
+            USBDEVFS_REAPURB32,
+            USBDEVFS_REAPURBNDELAY32,
+            USBDEVFS_IOCTL32,
         ] {
             assert!(is_arch32_ioctl_request(request), "request {request:#x}");
         }
@@ -3900,8 +3890,7 @@ mod tests {
         }
     }
 
-    // Only architectures with 32-bit support have compat request numbers distinct from the native
-    // ones; on x86_64 `uapi::arch32` aliases the native definitions.
+    // Only architectures with a 32-bit compat ABI have compat request numbers.
     #[cfg(target_arch = "aarch64")]
     #[::fuchsia::test]
     async fn test_compat32_urb_ioctls() {
@@ -3922,7 +3911,7 @@ mod tests {
             let reap =
                 |request| file.ops().ioctl(&file, current_task, request, buffers.reap_arg.into());
 
-            assert_eq!(reap(arch32::USBDEVFS_REAPURBNDELAY), error!(EAGAIN));
+            assert_eq!(reap(USBDEVFS_REAPURBNDELAY32), error!(EAGAIN));
 
             let setup = test_setup_packet(USB_DIR_IN | USB_TYPE_VENDOR, 0, 3);
             current_task.write_object(UserRef::new(buffers.data), &setup).unwrap();
@@ -3934,11 +3923,11 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                ioctl_with(current_task, &file, arch32::USBDEVFS_SUBMITURB, buffers.urb, &urb32),
+                ioctl_with(current_task, &file, USBDEVFS_SUBMITURB32, buffers.urb, &urb32),
                 Ok(SUCCESS)
             );
 
-            assert_eq!(reap(arch32::USBDEVFS_REAPURB), Ok(SUCCESS));
+            assert_eq!(reap(USBDEVFS_REAPURB32), Ok(SUCCESS));
             let reaped: u32 = current_task.read_object(UserRef::new(buffers.reap_arg)).unwrap();
             assert_eq!(reaped, buffers.urb.ptr() as u32);
             let urb32: UsbdevfsUrb32Header =

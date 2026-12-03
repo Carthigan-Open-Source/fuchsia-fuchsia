@@ -8,6 +8,12 @@ use crate::device::{
     USB_SPEED_FULL, USB_SPEED_HIGH, USB_SPEED_LOW, USB_SPEED_SUPER, USB_SPEED_SUPER_PLUS,
     USB_SPEED_UNKNOWN, UsbDevice, UsbdevfsUrb32Header, UsbdevfsUrbHeader,
 };
+#[cfg(target_arch = "aarch64")]
+use crate::device::{
+    USBDEVFS_BULK32, USBDEVFS_CONTROL32, USBDEVFS_IOCTL32, USBDEVFS_REAPURB32,
+    USBDEVFS_REAPURBNDELAY32, USBDEVFS_SUBMITURB32, UsbdevfsBulktransfer32, UsbdevfsCtrltransfer32,
+    UsbdevfsIoctl32,
+};
 use crate::{UsbDeviceManager, usbfs_init};
 use fidl::endpoints::{ServerEnd, create_endpoints};
 use fidl_fuchsia_hardware_usb as fhardware_usb;
@@ -30,10 +36,6 @@ use starnix_sync::Mutex;
 use starnix_syscalls::SyscallResult;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
-#[cfg(target_arch = "aarch64")]
-use starnix_uapi::uaddr32;
-#[cfg(target_arch = "aarch64")]
-use starnix_uapi::uapi::arch32;
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
@@ -1439,16 +1441,13 @@ fn execute_step_outcome(
                 #[cfg(target_arch = "aarch64")]
                 {
                     if arg_mode.unwrap_or("valid") == "valid" {
-                        let ctl32 = arch32::usbdevfs_ioctl {
-                            ifno,
-                            ioctl_code,
-                            data: uaddr32 { addr: data_addr.ptr() as u32 },
-                        };
+                        let ctl32 =
+                            UsbdevfsIoctl32 { ifno, ioctl_code, data: data_addr.ptr() as u32 };
                         current_task
                             .write_object(UserRef::new(addr), &ctl32)
                             .expect("write ioctl32");
                     }
-                    arch32::USBDEVFS_IOCTL
+                    USBDEVFS_IOCTL32
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 {
@@ -1507,20 +1506,20 @@ fn execute_step_outcome(
                 #[cfg(target_arch = "aarch64")]
                 {
                     if arg_mode.unwrap_or("valid") == "valid" {
-                        let ctrl32 = arch32::usbdevfs_ctrltransfer {
+                        let ctrl32 = UsbdevfsCtrltransfer32 {
                             bRequestType: bm_request_type,
                             bRequest: b_request,
                             wValue: w_value,
                             wIndex: w_index,
                             wLength: w_length,
                             timeout: timeout_ms,
-                            data: uaddr32 { addr: data_addr.ptr() as u32 },
+                            data: data_addr.ptr() as u32,
                         };
                         current_task
                             .write_object(UserRef::new(arg_addr), &ctrl32)
                             .expect("write ctrl32");
                     }
-                    arch32::USBDEVFS_CONTROL
+                    USBDEVFS_CONTROL32
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 {
@@ -1603,17 +1602,17 @@ fn execute_step_outcome(
                 #[cfg(target_arch = "aarch64")]
                 {
                     if arg_mode.unwrap_or("valid") == "valid" {
-                        let bulk32 = arch32::usbdevfs_bulktransfer {
+                        let bulk32 = UsbdevfsBulktransfer32 {
                             ep,
                             len,
                             timeout: timeout_ms,
-                            data: uaddr32 { addr: data_addr.ptr() as u32 },
+                            data: data_addr.ptr() as u32,
                         };
                         current_task
                             .write_object(UserRef::new(arg_addr), &bulk32)
                             .expect("write bulk32");
                     }
-                    arch32::USBDEVFS_BULK
+                    USBDEVFS_BULK32
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 {
@@ -1791,7 +1790,7 @@ fn execute_step_outcome(
                             .write_object(UserRef::new(urb_addr), &urb32)
                             .expect("write urb32");
                     }
-                    arch32::USBDEVFS_SUBMITURB
+                    USBDEVFS_SUBMITURB32
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 {
@@ -1877,7 +1876,7 @@ fn execute_step_outcome(
             let ioctl_req = if arch32 {
                 #[cfg(target_arch = "aarch64")]
                 {
-                    if blocking { arch32::USBDEVFS_REAPURB } else { arch32::USBDEVFS_REAPURBNDELAY }
+                    if blocking { USBDEVFS_REAPURB32 } else { USBDEVFS_REAPURBNDELAY32 }
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 {
