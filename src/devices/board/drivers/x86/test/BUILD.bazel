@@ -1,0 +1,28 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# GN's bootfs_test() expects the binary at test/x86-board via distribution_entries metadata, which cc_test_executable() omits.
+# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/x86-board", root_build_dir) destination = "test/x86-board" label = get_label_info(":x86-board", "label_with_toolchain") } ] }
+fx_cc_test_binary(
+    name = "x86-board",
+    srcs = ["main.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//third_party/acpica",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_bootfs_test(
+    name = "x86-board-bootfs-test",
+    binary = ":x86-board",
+    test_name = "x86-board",
+)

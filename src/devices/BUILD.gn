@@ -64,6 +64,10 @@ group("tests") {
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/devices/..." ]
   exclude_tests = [
+    # Bootfs test packaged only in //products/bringup via
+    # //src/bringup/tests:bootfs-tests (x64).
+    "//src/devices/board/drivers/x86/test:x86-board-bootfs-test",
+
     # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
     # not core/minimal images.
     "//src/devices/usb/tests/usb:usb-bootfs-test",
