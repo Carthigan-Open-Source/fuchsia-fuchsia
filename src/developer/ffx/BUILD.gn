@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_inputs.gni")
-import("//build/bazel/bazel_test_suite.gni")
 import("//build/host.gni")
 import("//build/images/paths.gni")
 import("//build/sdk/sdk_host_tool.gni")
@@ -358,10 +357,4 @@ group("e2e_tests") {
     "frontends/ffx:e2e_tests($host_toolchain)",
     "tests:e2e_tests($host_toolchain)",
   ]
-}
-
-# Run by //src/diagnostics:tests. It lives here because
-# plugins/inspect/BUILD.gn only loads in the host toolchain.
-bazel_test_suite("bazel_inspect_tests") {
-  tests = [ "//src/developer/ffx/plugins/inspect/..." ]
 }

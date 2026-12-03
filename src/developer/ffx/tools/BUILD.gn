@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
 # The list of tools under this directory
 _tools = [
   "//src/developer/ffx/plugins/assembly",
@@ -102,10 +100,4 @@ group("tests") {
 group("host_tests") {
   testonly = true
   deps = [ "power:host_tests" ]
-}
-
-# Run by //src/diagnostics:tests. It lives here because triage/BUILD.gn only
-# loads in the host toolchain.
-bazel_test_suite("bazel_triage_tests") {
-  tests = [ "//src/developer/ffx/tools/triage/..." ]
 }

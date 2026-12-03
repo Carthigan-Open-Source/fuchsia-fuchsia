@@ -44,9 +44,9 @@ group("tests") {
     "//sdk/lib/diagnostics:tests",
     "//sdk/lib/inspect:tests",
     "//sdk/lib/syslog:tests",
-    "//src/developer/ffx:bazel_inspect_tests",
+    "//src/developer/ffx/plugins/inspect:bazel_tests($host_toolchain)",
     "//src/developer/ffx/plugins/log:tests($host_toolchain)",
-    "//src/developer/ffx/tools:bazel_triage_tests",
+    "//src/developer/ffx/tools/triage:bazel_tests($host_toolchain)",
     "//src/lib/diagnostics:tests",
   ]
 }

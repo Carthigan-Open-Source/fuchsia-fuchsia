@@ -65,13 +65,7 @@ group("host_tools") {
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/storage/..." ]
   exclude_tests = [
-    # These need Fxfs, so :bazel_fxfs_required_tests runs them.
+    # These need Fxfs, so io_stress's own suite runs them on Fxfs builds.
     "//src/storage/io_stress/...",
   ]
-}
-
-# Storage Bazel tests that require Fxfs (cannot run on minfs).
-# Included in //bundles/buildbot/target_tests.gni (fxfs_required_target_tests).
-bazel_test_suite("bazel_fxfs_required_tests") {
-  tests = [ "//src/storage/io_stress/..." ]
 }

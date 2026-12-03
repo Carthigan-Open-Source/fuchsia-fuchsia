@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/testing/perf/test.gni")
 
 if (target_cpu == "riscv64") {
@@ -23,9 +24,13 @@ if (target_cpu == "riscv64") {
   }
 }
 
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/storage/io_stress/..." ]
+}
+
 group("tests") {
   testonly = true
-  deps = []
+  deps = [ ":bazel_tests" ]
 
   # Disabled on riscv64 due to QEMU timeouts, mirroring the build_only guard on
   # io-stress-unittests and io-stress-test_test in BUILD.bazel.
