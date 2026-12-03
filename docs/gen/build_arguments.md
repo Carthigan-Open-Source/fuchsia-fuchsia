@@ -610,18 +610,6 @@ https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-fexpe
 
 From //build/config/clang/call_graph_section.gni:8
 
-### camera_debug
-
-**Current value (from the default):** `false`
-
-From //src/camera/debug.gni:6
-
-### camera_gym_configuration_cycle_interval_ms
-
-**Current value (from the default):** `10000`
-
-From //src/camera/bin/camera-gym/BUILD.gn:13
-
 ### carnelian_static_images_extras
 
 Point this to the location of external image files to be included as extras
@@ -1688,11 +1676,10 @@ From //build/rust/config.gni:83
 
 Enable cmpctmalloc debug fills (free fill 0x77, alloc fill 0x99, padding
 fill 0x55) to detect use-after-free and heap corruption.
-Force-enabled on riscv64 to track https://fxbug.dev/404291515.
 
 **Current value (from the default):** `false`
 
-From //zircon/kernel/switch/BUILD.gn:33
+From //zircon/kernel/switch/BUILD.gn:32
 
 ### cobalt_environment
 
@@ -3876,6 +3863,16 @@ From //third_party/perfetto/gn/perfetto.gni:390
 
 From //third_party/perfetto/gn/perfetto.gni:404
 
+### enable_python_forkserver
+
+Run Python build actions through the per-build Python forkserver.
+Defaults to the checkout-wide setting in //.fx/config/python_forkserver
+(managed by `fx build-forkserver`), and can be overridden per build dir.
+
+**Current value (from the default):** `false`
+
+From //build/scripts/python_forkserver/python_forkserver.gni:36
+
 ### enable_sestarnix_userspace_tests_on_linux
 
 Enable SEStarnix userspace tests on Linux. On CI/CQ this requires internal
@@ -3991,7 +3988,7 @@ configuration / Rust custom target definition.
 
 **Current value (from the default):** `["//build/config:cpu_baseline"]`
 
-From //zircon/kernel/switch/BUILD.gn:38
+From //zircon/kernel/switch/BUILD.gn:37
 
 ### experimental_libc_opt_in
 
@@ -4387,7 +4384,7 @@ From //BUILD.gn:68
 
 **Current value (from the default):** `"//third_party/android/platform/vendor/google/security/adb"`
 
-From //src/testing/end_to_end/honeydew/BUILD.gn:19
+From //src/testing/end_to_end/honeydew/args.gni:14
 
 ### host_byteorder
 
@@ -4569,9 +4566,9 @@ From //third_party/icu/default/version.gni:13
 
 ### icu_tzres_path
 
-**Current value (from the default):** `"//prebuilt/third_party/tzres"`
+**Current value (from the default):** `"//out/not-default/gen/prebuilt/third_party/tzres"`
 
-From //src/lib/icu/tzdata/icu_tzres_source.gni:27
+From //src/lib/icu/tzdata/icu_tzres_source.gni:30
 
 ### icu_tzres_source
 
@@ -4586,7 +4583,7 @@ and may be newer than what's available in the ICU data monolith.
 
 **Current value (from the default):** `"prebuilt"`
 
-From //src/lib/icu/tzdata/icu_tzres_source.gni:16
+From //src/lib/icu/tzdata/icu_tzres_source.gni:17
 
 ### icu_use_data_file
 
