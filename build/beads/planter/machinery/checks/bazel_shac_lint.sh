@@ -52,13 +52,13 @@ REMEDIATION_BY_RULE = {
         "BUILD.bazel with exports_files([...], visibility = [...]) or a filegroup there\n"
         "(in a separate CL below the migration when the directory is outside its scope)."
     ),
+    "bazel_no_test_suite_rollups": (
+        "Delete the test_suite() and any references to it; the area's\n"
+        "bazel_test_suite() pattern in BUILD.gn finds the tests instead."
+    ),
     "bazel_target_visibility": (
         "Replace \"//visibility:public\" with the visibility find_rdeps recommends\n"
         "(per_target_recommended_visibility); test entry points need no visibility."
-    ),
-    "bazel_test_suite_target_compatible_with": (
-        "Remove target_compatible_with from the test_suite() and set it on its leaf\n"
-        "tests instead (host_*_test macros already default to HOST_OS_CONSTRAINTS)."
     ),
 }
 DEFAULT_REMEDIATION = (
@@ -173,9 +173,9 @@ def get_top_level_starlark_spans(rel_path):
 # 1. `unchanged_lines_warning_only` rules when `main.py` emits `error` on
 #    unchanged lines (shac downgrades them to non-blocking warnings).
 # 2. Rules that directly emit `warning` (such as
-#    `bazel_test_suite_target_compatible_with`, `bazel_package_default_visibility`,
-#    or `bazel_load_visibility`) when neither the finding's span nor its enclosing
-#    top-level Starlark statement was modified.
+#    `bazel_package_default_visibility` or `bazel_load_visibility`) when
+#    neither the finding's span nor its enclosing top-level Starlark statement
+#    was modified.
 def should_downgrade_to_info(rule, level, filepath, raw_line, end_line):
     if not raw_line or not filepath:
         return False

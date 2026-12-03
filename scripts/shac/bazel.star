@@ -510,6 +510,16 @@ _bazel_migration_bazel2gn_overwrites = _make_bazel_lint_check(
     applies_to_globs = _BUILD_AND_BZL_FILES,
 )
 
+# Reports an error when a BUILD.bazel file defines a rollup `test_suite()`.
+# Unchanged lines only get warnings until test suites added by changes that
+# raced with this check are gone.
+# TODO(https://fxbug.dev/585649932): Switch to "all".
+_bazel_no_test_suite_rollups = _make_bazel_lint_check(
+    "bazel_no_test_suite_rollups",
+    applies_to_globs = _BUILD_FILES,
+    enforcement = "unchanged_lines_warning_only",
+)
+
 # Reports an error when default_visibility in package() uses broad visibility
 # and a warning when it uses narrower visibility.
 _bazel_package_default_visibility = _make_bazel_lint_check(
@@ -528,12 +538,6 @@ _bazel_repository_paths = _make_bazel_lint_check(
 # exempted directories.
 _bazel_target_visibility = _make_bazel_lint_check(
     "bazel_target_visibility",
-    applies_to_globs = _BUILD_AND_BZL_FILES,
-)
-
-# Reports an error when a `test_suite()` sets `target_compatible_with`.
-_bazel_test_suite_target_compatible_with = _make_bazel_lint_check(
-    "bazel_test_suite_target_compatible_with",
     applies_to_globs = _BUILD_AND_BZL_FILES,
 )
 
@@ -678,10 +682,10 @@ def register_bazel_checks():
     shac.register_check(_bazel_host_constraints)
     shac.register_check(_bazel_load_visibility)
     shac.register_check(_bazel_migration_bazel2gn_overwrites)
+    shac.register_check(_bazel_no_test_suite_rollups)
     shac.register_check(_bazel_package_default_visibility)
     shac.register_check(_bazel_repository_paths)
     shac.register_check(_bazel_target_visibility)
-    shac.register_check(_bazel_test_suite_target_compatible_with)
     shac.register_check(_bazel_vendor_paths)
     shac.register_check(_bazel_visibility_for_public_by_default_types)
     # LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)

@@ -22,11 +22,11 @@ filegroup(
         "host_constraints.py",
         "load_visibility.py",
         "migration_bazel2gn_overwrites.py",
+        "no_test_suite_rollups.py",
         "package_default_visibility.py",
         "repository_paths.py",
         "root_package_labels.py",
         "target_visibility.py",
-        "test_suite_target_compatible_with.py",
         "vendor_paths.py",
         "visibility_for_public_by_default_types.py",
         # LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)

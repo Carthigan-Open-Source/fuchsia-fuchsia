@@ -85,10 +85,36 @@ group("tests") {
   top-level targets, so they don't need to be visible to the `BUILD.gn` file
   or to any other package.
 
-* **No rollup `test_suite()` targets**: Don't define package or area
-  `test_suite()` targets to get tests into `tests.json`, and don't put tests in
-  a `filegroup()` or similar. `bazel_test_suite()` rejects `test_suite()`
-  labels in its `tests` list.
+### Don't define rollup test_suite() targets {:#no-rollup-test-suites}
+
+Don't define package or area `test_suite()` targets to get tests into
+`tests.json`, and don't put tests in a `filegroup()` or similar.
+`bazel_test_suite()` rejects `test_suite()` labels in its `tests` list, so a
+rollup `test_suite()` does nothing. The `bazel_no_test_suite_rollups` `shac`
+check enforces this in `BUILD.bazel` files.
+
+You can still define a `test_suite()` that groups tests for running by hand
+with `fx bazel test`, such as stress tests or benchmarks that are tagged
+`"manual"`. Tag the suite itself `"manual"` too, which tells readers that
+nothing runs it automatically and keeps it out of `//...` wildcards. Nothing
+builds such a suite in presubmit, so it can break silently when its tests are
+renamed or deleted.
+
+```bazel
+test_suite(
+    name = "stress_tests",
+    tests = [
+        ":foo_stress_test",
+        ":bar_stress_test",
+    ],
+    tags = ["manual"],
+)
+```
+
+The check also exempts tests of the build's own Bazel rules under
+`//build/bazel` and `//build/bazel_sdk`, and build-only test suites elsewhere
+whose only `visibility` is `//build/bazel/rules/tests:__pkg__`. Those suites
+are built by `//build/bazel/rules/tests` rather than run from `tests.json`.
 
 ### Give each fx_test() its own fx_package() {:#one-fx-test-per-fx-package}
 
@@ -121,15 +147,6 @@ configuration based on their rule kind, not on `target_compatible_with`.
 
 Note: **TODO([https://fxbug.dev/540003943][fxbug-540003943]{:.external}):**
 Formalize this.
-
-#### Do not set target_compatible_with on test_suite() {:#test-suite-target-compatible-with}
-
-Do not set `target_compatible_with` on `test_suite()` targets; set it on leaf
-test targets instead (for example, `fx_test()`, `fx_unittest_package()`,
-`host_*_test()`, or `host_test()`). Bazel silently drops an incompatible
-`test_suite()` from `cquery tests(...)`, which hides misplaced tests during
-`tests.json` generation. The `bazel_test_suite_target_compatible_with` `shac`
-check enforces this.
 
 #### CPU architecture {:#cpu-architecture}
 

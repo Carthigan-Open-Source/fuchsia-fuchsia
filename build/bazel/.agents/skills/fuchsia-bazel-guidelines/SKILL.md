@@ -204,7 +204,7 @@ and documented SHAC exemptions:
     `boards/**` and driver trees), `cc_*`/`rust_*` instead of
     `fx_cc_*`/`rustc_*` (outside files loading `@fuchsia_sdk//` or
     `@rules_fuchsia//fuchsia`), `HOST_CONSTRAINTS`, workspace-root `//:dir/foo`
-    labels, and `target_compatible_with` on `test_suite()`.
+    labels, and rollup `test_suite()` targets.
   - Prohibited `//pkg:subdir/name` colon-slash labels and test-wiring bugs that
     silently drop tests (`bazel_test_suite()` not wired into a reachable GN
     `group("tests")`, a needed test left out by `exclude_tests` or a forwarded
