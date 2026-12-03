@@ -39,6 +39,11 @@ CPU_MAP = {
     fuchsia_platforms.riscv64: "riscv64",
 }
 
+_PLATFORM_LABEL_TO_PLATFORM = {
+    Label(platform): platform
+    for platform in ALL_SUPPORTED_PLATFORMS
+}
+
 def _fuchsia_api_level_in_effect(settings, attr):
     # The logic for determining what API level to use.
     # The effective precedence is specified below.
@@ -84,8 +89,14 @@ def _package_supplied_platform(attr):
 
     return None
 
+def _cli_supplied_platform(settings):
+    input_platforms = settings["//command_line_option:platforms"]
+    if len(input_platforms) == 1:
+        return _PLATFORM_LABEL_TO_PLATFORM.get(input_platforms[0], None)
+    return None
+
 def _fuchsia_transition_impl(settings, attr):
-    fuchsia_platform = _package_supplied_platform(attr)
+    fuchsia_platform = _package_supplied_platform(attr) or _cli_supplied_platform(settings)
 
     if fuchsia_platform == None:
         input_cpu = settings["//command_line_option:cpu"]
@@ -125,6 +136,7 @@ fuchsia_transition = transition(
         REPOSITORY_DEFAULT_FUCHSIA_API_LEVEL_TARGET,
         "//command_line_option:cpu",
         "//command_line_option:copt",
+        "//command_line_option:platforms",
     ],
     outputs = [
         FUCHSIA_API_LEVEL_TARGET,
