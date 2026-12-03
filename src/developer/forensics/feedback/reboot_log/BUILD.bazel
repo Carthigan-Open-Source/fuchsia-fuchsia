@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "reboot_log",
+    srcs = [
+        "final_shutdown_info.cc",
+        "graceful_shutdown_info.cc",
+        "reboot_log.cc",
+    ],
+    hdrs = [
+        "final_shutdown_info.h",
+        "graceful_shutdown_info.h",
+        "hw_shutdown_reason.h",
+        "reboot_log.h",
+        "zircon_shutdown_reason.h",
+    ],
+    implementation_deps = [
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/lib/files",
+        "//src/lib/fxl",
+        "//third_party/rapidjson",
+    ],
+    # final_shutdown_info.h, graceful_shutdown_info.h, and reboot_log.h unguardedly include
+    # <lib/zx/time.h> and FIDL C++ headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback:config",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils:time",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/developer/forensics/utils/redact",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
