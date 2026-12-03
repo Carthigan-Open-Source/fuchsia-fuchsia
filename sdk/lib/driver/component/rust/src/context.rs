@@ -95,11 +95,7 @@ impl DriverContext {
     /// arguments.
     pub fn take_node(&mut self) -> Result<Node, Status> {
         let node_client = self.start_args.node.take().ok_or(Status::INVALID_ARGS)?;
-        let node_client =
-            fidl::endpoints::ClientEnd::<fidl_fuchsia_driver_framework::NodeMarker>::new(
-                node_client.into_untyped(),
-            );
-        Ok(Node::from(node_client.into_proxy()))
+        Ok(Node::from(node_client))
     }
 
     /// Returns the component config.

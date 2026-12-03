@@ -36,7 +36,6 @@ fuchsia_rust_driver("wlanif_driver-driver") {
     "//third_party/rust_crates:log",
   ]
   test_deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_rust",
     "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_rust",
     "//src/lib/fuchsia",

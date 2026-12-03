@@ -22,7 +22,6 @@ use fdf_component::{
 };
 use fdf_fidl;
 use fidl::Serializable;
-use fidl_fuchsia_driver_framework as fdf;
 use fidl_fuchsia_driver_metadata as fmetadata;
 use fidl_fuchsia_hardware_spi_businfo as fspi_businfo;
 use fidl_next::{Request, Responder};
@@ -1278,7 +1277,7 @@ impl TestClock {
         service_fs: &mut ServiceFs<O>,
         scope: fasync::ScopeHandle,
         instance_name: &str,
-    ) -> fdf::Offer {
+    ) -> fdf_component::Offer {
         fdf_component::ServiceOffer::<fclock::Service>::new_next()
             .add_default_named_next(
                 service_fs,
@@ -1407,7 +1406,7 @@ impl LoggedPowerDomain {
         service_fs: &mut ServiceFs<O>,
         scope: fasync::ScopeHandle,
         instance_name: &str,
-    ) -> fdf::Offer {
+    ) -> fdf_component::Offer {
         fdf_component::ServiceOffer::<fpowerdomain::Service>::new_next()
             .add_default_named_next(
                 service_fs,

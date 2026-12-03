@@ -105,7 +105,6 @@ rustc_test(
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
-        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
         "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
         "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust_next",
         "//sdk/lib/driver/fake-clock/rust",

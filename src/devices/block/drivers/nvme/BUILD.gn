@@ -76,7 +76,6 @@ fuchsia_rust_driver("nvme-driver") {
   lint_config = "//build/config/rust/lints:clippy_warn_all"
   output_name = "nvme"
   deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_rust",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
     "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust_next",
@@ -138,7 +137,6 @@ if (is_fuchsia) {
     ]
     edition = "2024"
     deps = [
-             "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
              "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_rust",
              "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
              "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust_next",

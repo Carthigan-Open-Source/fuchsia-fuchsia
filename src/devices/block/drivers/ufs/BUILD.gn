@@ -317,7 +317,6 @@ fuchsia_rust_driver("ufs_rust") {
   deps = [
     ":ufs_rust_config",
     "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
     "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust",
     "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
@@ -352,9 +351,11 @@ fuchsia_rust_driver("ufs_rust") {
     "//third_party/rust_crates:zerocopy",
   ]
   test_deps = [
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
     "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
     "//sdk/lib/driver/fake-bti/rust",
     "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+    "//src/lib/fidl/rust_next/fidl_next",
     "//src/lib/fuchsia",
   ]
 }

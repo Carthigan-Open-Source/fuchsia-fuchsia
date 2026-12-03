@@ -101,13 +101,10 @@ mod tests {
         assert_eq!(children.len(), 1);
         assert!(children.contains_key("transport-child"));
         let child_node = children.get("transport-child").unwrap();
-        let properties = child_node.properties();
+        let properties = child_node.node_properties();
         assert_eq!(properties.len(), 1);
         assert_eq!(properties[0].key, bind_fuchsia::NAME);
-        assert_eq!(
-            properties[0].value,
-            fidl_fuchsia_driver_framework::NodePropertyValue::StringValue(TEST_NAME.to_string())
-        );
+        assert_eq!(properties[0].value.as_str(), Some(TEST_NAME));
 
         started_driver.stop_driver().await;
     }

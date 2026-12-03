@@ -153,13 +153,10 @@ mod tests {
         assert_eq!(children.len(), 1);
         assert!(children.contains_key("transport-child"));
         let child_node = children.get("transport-child").unwrap();
-        let properties = child_node.properties();
+        let properties = child_node.node_properties();
         assert_eq!(properties.len(), 1);
         assert_eq!(properties[0].key, bind_fuchsia::ID);
-        assert_eq!(
-            properties[0].value,
-            fidl_fuchsia_driver_framework::NodePropertyValue::IntValue(MAX_TRANSFER_SIZE)
-        );
+        assert_eq!(properties[0].value.as_int(), Some(MAX_TRANSFER_SIZE));
 
         // Check that the driver set the bitrate to the one we expect.
         assert_eq!(*bitrate.lock().await, BITRATE);

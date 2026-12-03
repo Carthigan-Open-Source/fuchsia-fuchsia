@@ -7,12 +7,11 @@
 pub use crate::testing::dut::DriverUnderTest;
 use crate::testing::logsink_connector;
 use crate::testing::node::NodeManager;
-use crate::{Driver, Incoming, PropertyValue};
+use crate::{Driver, Incoming, IntoOffer, PropertyValue};
 use anyhow::Result;
 use fdf::{AsyncDispatcher, DispatcherBuilder};
 use fdf_env::Environment;
 use fidl::endpoints::{ClientEnd, Proxy};
-use fidl_fuchsia_driver_framework::Offer;
 use fidl_fuchsia_io as fio;
 use fidl_next::{ClientEnd as NextClientEnd, ServerEnd as NextServerEnd};
 use fidl_next_fuchsia_component_runner::natural::ComponentNamespaceEntry;
@@ -137,8 +136,8 @@ impl<D: Driver> TestHarness<D> {
     }
 
     /// Adds an offer to the driver's start args. Consumes and returns self to allow chaining.
-    pub fn add_offer(mut self, offer: Offer) -> Self {
-        self.offers.get_or_insert_default().push(convert::convert_df_offer(offer));
+    pub fn add_offer(mut self, offer: impl IntoOffer) -> Self {
+        self.offers.get_or_insert_default().push(offer.into_offer());
         self
     }
 
@@ -175,10 +174,7 @@ impl<D: Driver> TestHarness<D> {
         key: impl Into<String>,
         value: impl Into<PropertyValue>,
     ) -> Self {
-        let property = df_next::NodeProperty2 {
-            key: key.into(),
-            value: convert::convert_property_value(value.into()),
-        };
+        let property = df_next::NodeProperty2 { key: key.into(), value: value.into().0 };
         match self.node_properties.iter_mut().find(|entry| entry.name == parent) {
             Some(entry) => entry.properties.push(property),
             None => self.node_properties.push(df_next::NodePropertyEntry2 {
@@ -200,8 +196,8 @@ impl<D: Driver> TestHarness<D> {
 
     /// Starts the driver under test.
     pub async fn start_driver(&mut self) -> Result<DriverUnderTest<'_, D>, Status> {
-        let (node_client, node_server) = zx::Channel::create();
-        let node_id = self.node_manager.create_root_node(node_server.into());
+        let (node_client, node_server) = fidl_next::fuchsia::create_channel::<df_next::Node>();
+        let node_id = self.node_manager.create_root_node(node_server);
 
         let (driver_outgoing_dir_client, driver_outgoing_dir_server) =
             fidl::endpoints::create_endpoints();
@@ -211,7 +207,7 @@ impl<D: Driver> TestHarness<D> {
             open_directory_async(&self.driver_incoming_dir, ".", fio::R_STAR_DIR).unwrap();
 
         let start_args = DriverStartArgs {
-            node: Some(NextClientEnd::from_untyped(node_client)),
+            node: Some(node_client),
             incoming: Some(vec![ComponentNamespaceEntry {
                 path: Some("/".to_string()),
                 directory: Some(NextClientEnd::from_untyped(
@@ -294,21 +290,85 @@ impl IntoPowerElementArgs for fidl_fuchsia_driver_framework::PowerElementArgs {
     }
 }
 
-mod convert {
+pub(crate) mod convert {
     use fidl_fuchsia_component_decl as decl;
+    use fidl_fuchsia_device_fs as devfs;
     use fidl_fuchsia_driver_framework as df;
     use fidl_next_fuchsia_component_decl as decl_next;
+    use fidl_next_fuchsia_device_fs as devfs_next;
     use fidl_next_fuchsia_driver_framework as df_next;
 
-    pub fn convert_property_value(value: crate::PropertyValue) -> df_next::NodePropertyValue {
-        match value.0 {
-            df::NodePropertyValue::IntValue(v) => df_next::NodePropertyValue::IntValue(v),
-            df::NodePropertyValue::StringValue(v) => df_next::NodePropertyValue::StringValue(v),
-            df::NodePropertyValue::BoolValue(v) => df_next::NodePropertyValue::BoolValue(v),
-            df::NodePropertyValue::EnumValue(v) => df_next::NodePropertyValue::EnumValue(v),
-            df::NodePropertyValue::__SourceBreaking { unknown_ordinal } => {
-                df_next::NodePropertyValue::UnknownOrdinal_(unknown_ordinal)
-            }
+    pub fn convert_node_add_args(args: df::NodeAddArgs) -> df_next::NodeAddArgs {
+        df_next::NodeAddArgs {
+            name: args.name,
+            symbols: args.symbols.map(|syms| {
+                syms.into_iter()
+                    .map(|s| df_next::NodeSymbol {
+                        name: s.name,
+                        address: s.address,
+                        module_name: s.module_name,
+                    })
+                    .collect()
+            }),
+            devfs_args: args.devfs_args.map(|d| df_next::DevfsAddArgs {
+                connector: d
+                    .connector
+                    .map(|c| fidl_next::ClientEnd::from_untyped(c.into_channel())),
+                class_name: d.class_name,
+                inspect: d.inspect,
+                connector_supports: d
+                    .connector_supports
+                    .map(|s| devfs_next::ConnectionType::from_bits_retain(s.bits())),
+                controller_connector: d
+                    .controller_connector
+                    .map(|c| fidl_next::ClientEnd::from_untyped(c.into_channel())),
+            }),
+            offers2: args.offers2.map(|v| v.into_iter().map(convert_df_offer).collect()),
+            bus_info: args.bus_info.map(|b| df_next::BusInfo {
+                bus: b.bus.map(|bus| df_next::BusType::from(bus.into_primitive())),
+                address: b.address.map(|addr| match addr {
+                    df::DeviceAddress::IntValue(v) => df_next::DeviceAddress::IntValue(v),
+                    df::DeviceAddress::ArrayIntValue(v) => df_next::DeviceAddress::ArrayIntValue(v),
+                    df::DeviceAddress::CharIntValue(v) => df_next::DeviceAddress::CharIntValue(v),
+                    df::DeviceAddress::ArrayCharIntValue(v) => {
+                        df_next::DeviceAddress::ArrayCharIntValue(v)
+                    }
+                    df::DeviceAddress::StringValue(v) => df_next::DeviceAddress::StringValue(v),
+                    df::DeviceAddress::__SourceBreaking { unknown_ordinal } => {
+                        df_next::DeviceAddress::UnknownOrdinal_(unknown_ordinal)
+                    }
+                }),
+                address_stability: b
+                    .address_stability
+                    .map(|s| df_next::DeviceAddressStability::from(s.into_primitive())),
+            }),
+            properties2: args.properties2.map(|props| {
+                props
+                    .into_iter()
+                    .map(|p| df_next::NodeProperty2 {
+                        key: p.key,
+                        value: match p.value {
+                            df::NodePropertyValue::IntValue(v) => {
+                                df_next::NodePropertyValue::IntValue(v)
+                            }
+                            df::NodePropertyValue::StringValue(v) => {
+                                df_next::NodePropertyValue::StringValue(v)
+                            }
+                            df::NodePropertyValue::BoolValue(v) => {
+                                df_next::NodePropertyValue::BoolValue(v)
+                            }
+                            df::NodePropertyValue::EnumValue(v) => {
+                                df_next::NodePropertyValue::EnumValue(v)
+                            }
+                            df::NodePropertyValue::__SourceBreaking { unknown_ordinal } => {
+                                df_next::NodePropertyValue::UnknownOrdinal_(unknown_ordinal)
+                            }
+                        },
+                    })
+                    .collect()
+            }),
+            offers_dictionary: args.offers_dictionary,
+            driver_host: args.driver_host,
         }
     }
 
@@ -463,6 +523,203 @@ mod convert {
 
     fn convert_rights(rights: fidl_fuchsia_io::Operations) -> fidl_next_fuchsia_io::Operations {
         fidl_next_fuchsia_io::Operations::from_bits_retain(rights.bits())
+    }
+
+    pub fn convert_property_value_to_legacy(
+        value: df_next::NodePropertyValue,
+    ) -> df::NodePropertyValue {
+        match value {
+            df_next::NodePropertyValue::IntValue(v) => df::NodePropertyValue::IntValue(v),
+            df_next::NodePropertyValue::StringValue(v) => df::NodePropertyValue::StringValue(v),
+            df_next::NodePropertyValue::BoolValue(v) => df::NodePropertyValue::BoolValue(v),
+            df_next::NodePropertyValue::EnumValue(v) => df::NodePropertyValue::EnumValue(v),
+            df_next::NodePropertyValue::UnknownOrdinal_(unknown_ordinal) => {
+                df::NodePropertyValue::__SourceBreaking { unknown_ordinal }
+            }
+        }
+    }
+
+    pub fn convert_devfs_add_args_to_legacy(d: df_next::DevfsAddArgs) -> df::DevfsAddArgs {
+        df::DevfsAddArgs {
+            connector: d.connector.map(|c| fidl::endpoints::ClientEnd::new(c.into_untyped())),
+            class_name: d.class_name,
+            inspect: d.inspect,
+            connector_supports: d
+                .connector_supports
+                .map(|s| devfs::ConnectionType::from_bits_retain(s.bits())),
+            controller_connector: d
+                .controller_connector
+                .map(|c| fidl::endpoints::ClientEnd::new(c.into_untyped())),
+            ..Default::default()
+        }
+    }
+
+    pub fn convert_df_offer_to_legacy(offer: df_next::Offer) -> df::Offer {
+        match offer {
+            df_next::Offer::DictionaryOffer(o) => {
+                df::Offer::DictionaryOffer(convert_offer_to_legacy(o))
+            }
+            df_next::Offer::ZirconTransport(o) => {
+                df::Offer::ZirconTransport(convert_offer_to_legacy(o))
+            }
+            df_next::Offer::DriverTransport(o) => {
+                df::Offer::DriverTransport(convert_offer_to_legacy(o))
+            }
+            df_next::Offer::UnknownOrdinal_(unknown_ordinal) => {
+                df::Offer::__SourceBreaking { unknown_ordinal }
+            }
+        }
+    }
+
+    fn convert_offer_to_legacy(offer: decl_next::Offer) -> decl::Offer {
+        match offer {
+            decl_next::Offer::Service(o) => decl::Offer::Service(decl::OfferService {
+                source: o.source.map(convert_ref_to_legacy),
+                source_name: o.source_name,
+                target: o.target.map(convert_ref_to_legacy),
+                target_name: o.target_name,
+                source_instance_filter: o.source_instance_filter,
+                renamed_instances: o
+                    .renamed_instances
+                    .map(|v| v.into_iter().map(convert_name_mapping_to_legacy).collect()),
+                availability: o.availability.map(convert_availability_to_legacy),
+                source_dictionary: o.source_dictionary,
+                dependency_type: o.dependency_type.map(convert_dependency_type_to_legacy),
+                ..Default::default()
+            }),
+            decl_next::Offer::Protocol(o) => decl::Offer::Protocol(decl::OfferProtocol {
+                source: o.source.map(convert_ref_to_legacy),
+                source_name: o.source_name,
+                target: o.target.map(convert_ref_to_legacy),
+                target_name: o.target_name,
+                dependency_type: o.dependency_type.map(convert_dependency_type_to_legacy),
+                availability: o.availability.map(convert_availability_to_legacy),
+                source_dictionary: o.source_dictionary,
+                ..Default::default()
+            }),
+            decl_next::Offer::Directory(o) => decl::Offer::Directory(decl::OfferDirectory {
+                source: o.source.map(convert_ref_to_legacy),
+                source_name: o.source_name,
+                target: o.target.map(convert_ref_to_legacy),
+                target_name: o.target_name,
+                availability: o.availability.map(convert_availability_to_legacy),
+                source_dictionary: o.source_dictionary,
+                dependency_type: o.dependency_type.map(convert_dependency_type_to_legacy),
+                rights: o.rights.map(convert_rights_to_legacy),
+                subdir: o.subdir,
+                ..Default::default()
+            }),
+            decl_next::Offer::Storage(o) => decl::Offer::Storage(decl::OfferStorage {
+                source_name: o.source_name,
+                source: o.source.map(convert_ref_to_legacy),
+                target: o.target.map(convert_ref_to_legacy),
+                target_name: o.target_name,
+                availability: o.availability.map(convert_availability_to_legacy),
+                ..Default::default()
+            }),
+            decl_next::Offer::Runner(o) => decl::Offer::Runner(decl::OfferRunner {
+                source: o.source.map(convert_ref_to_legacy),
+                source_name: o.source_name,
+                target: o.target.map(convert_ref_to_legacy),
+                target_name: o.target_name,
+                source_dictionary: o.source_dictionary,
+                ..Default::default()
+            }),
+            decl_next::Offer::Resolver(o) => decl::Offer::Resolver(decl::OfferResolver {
+                source: o.source.map(convert_ref_to_legacy),
+                source_name: o.source_name,
+                target: o.target.map(convert_ref_to_legacy),
+                target_name: o.target_name,
+                source_dictionary: o.source_dictionary,
+                ..Default::default()
+            }),
+            decl_next::Offer::EventStream(o) => decl::Offer::EventStream(decl::OfferEventStream {
+                source: o.source.map(convert_ref_to_legacy),
+                source_name: o.source_name,
+                scope: o.scope.map(|v| v.into_iter().map(convert_ref_to_legacy).collect()),
+                target: o.target.map(convert_ref_to_legacy),
+                target_name: o.target_name,
+                availability: o.availability.map(convert_availability_to_legacy),
+                ..Default::default()
+            }),
+            decl_next::Offer::Dictionary(o) => decl::Offer::Dictionary(decl::OfferDictionary {
+                source: o.source.map(convert_ref_to_legacy),
+                source_name: o.source_name,
+                target: o.target.map(convert_ref_to_legacy),
+                target_name: o.target_name,
+                dependency_type: o.dependency_type.map(convert_dependency_type_to_legacy),
+                availability: o.availability.map(convert_availability_to_legacy),
+                source_dictionary: o.source_dictionary,
+                ..Default::default()
+            }),
+            decl_next::Offer::Config(o) => decl::Offer::Config(decl::OfferConfiguration {
+                source: o.source.map(convert_ref_to_legacy),
+                source_name: o.source_name,
+                target: o.target.map(convert_ref_to_legacy),
+                target_name: o.target_name,
+                availability: o.availability.map(convert_availability_to_legacy),
+                source_dictionary: o.source_dictionary,
+                ..Default::default()
+            }),
+            decl_next::Offer::UnknownOrdinal_(unknown_ordinal) => {
+                decl::Offer::__SourceBreaking { unknown_ordinal }
+            }
+        }
+    }
+
+    fn convert_ref_to_legacy(ref_: decl_next::Ref) -> decl::Ref {
+        match ref_ {
+            decl_next::Ref::Parent(()) => decl::Ref::Parent(decl::ParentRef {}),
+            decl_next::Ref::Self_(()) => decl::Ref::Self_(decl::SelfRef {}),
+            decl_next::Ref::Child(child_ref) => decl::Ref::Child(decl::ChildRef {
+                name: child_ref.name,
+                collection: child_ref.collection,
+            }),
+            decl_next::Ref::Collection(collection_ref) => {
+                decl::Ref::Collection(decl::CollectionRef { name: collection_ref.name })
+            }
+            decl_next::Ref::Framework(()) => decl::Ref::Framework(decl::FrameworkRef {}),
+            decl_next::Ref::Capability(capability_ref) => {
+                decl::Ref::Capability(decl::CapabilityRef { name: capability_ref.name })
+            }
+            decl_next::Ref::Debug(()) => decl::Ref::Debug(decl::DebugRef {}),
+            decl_next::Ref::VoidType(()) => decl::Ref::VoidType(decl::VoidRef {}),
+            decl_next::Ref::Environment(()) => decl::Ref::Environment(decl::EnvironmentRef {}),
+            decl_next::Ref::UnknownOrdinal_(unknown_ordinal) => {
+                decl::Ref::__SourceBreaking { unknown_ordinal }
+            }
+        }
+    }
+
+    fn convert_name_mapping_to_legacy(name_mapping: decl_next::NameMapping) -> decl::NameMapping {
+        decl::NameMapping {
+            source_name: name_mapping.source_name,
+            target_name: name_mapping.target_name,
+        }
+    }
+
+    fn convert_availability_to_legacy(availability: decl_next::Availability) -> decl::Availability {
+        match availability {
+            decl_next::Availability::Required => decl::Availability::Required,
+            decl_next::Availability::Optional => decl::Availability::Optional,
+            decl_next::Availability::SameAsTarget => decl::Availability::SameAsTarget,
+            decl_next::Availability::Transitional => decl::Availability::Transitional,
+        }
+    }
+
+    fn convert_dependency_type_to_legacy(
+        dependency_type: decl_next::DependencyType,
+    ) -> decl::DependencyType {
+        match dependency_type {
+            decl_next::DependencyType::Strong => decl::DependencyType::Strong,
+            decl_next::DependencyType::Weak => decl::DependencyType::Weak,
+        }
+    }
+
+    fn convert_rights_to_legacy(
+        rights: fidl_next_fuchsia_io::Operations,
+    ) -> fidl_fuchsia_io::Operations {
+        fidl_fuchsia_io::Operations::from_bits_retain(rights.bits())
     }
 }
 
@@ -717,9 +974,7 @@ mod tests {
             .add_node_property(
                 "other-parent",
                 "kind",
-                crate::PropertyValue(fidl_fuchsia_driver_framework::NodePropertyValue::EnumValue(
-                    "Kind.A".into(),
-                )),
+                crate::PropertyValue(df_next::NodePropertyValue::EnumValue("Kind.A".into())),
             );
 
         let started_driver = harness.start_driver().await.expect("driver starts");

@@ -6,9 +6,9 @@ mod ramdisk;
 
 use fdf_component::{Driver, DriverContext, DriverError, Node, driver_register};
 use fidl::endpoints::{RequestStream, ServiceMarker};
-use fidl_fuchsia_driver_framework as fdf;
 use fidl_fuchsia_hardware_ramdisk as framdisk;
 use fidl_fuchsia_io as fio;
+use fidl_next_fuchsia_driver_framework as fdf;
 use fuchsia_async as fasync;
 use fuchsia_component::server::ServiceFs;
 use futures::{StreamExt, TryStreamExt};
@@ -92,7 +92,8 @@ impl RamdiskControllerInner {
         let node_name = format!("ramdisk-{}", id);
 
         let (node_controller, node_controller_server) =
-            fidl::endpoints::create_proxy::<fdf::NodeControllerMarker>();
+            fidl_next::fuchsia::create_channel::<fdf::NodeController>();
+        let node_controller = node_controller.spawn();
 
         let (ramdisk_client, ramdisk_server) =
             fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
@@ -135,11 +136,11 @@ impl RamdiskControllerInner {
 
         match self
             .node
-            .proxy()
+            .client()
             .add_child(
                 fdf::NodeAddArgs { name: Some(node_name), ..Default::default() },
                 node_controller_server,
-                None,
+                None::<fidl_next::ServerEnd<fdf::Node>>,
             )
             .await
         {
@@ -154,7 +155,7 @@ impl RamdiskControllerInner {
             }
         }
         let guard = scopeguard::guard(node_controller, move |nc| {
-            let _ = nc.remove();
+            let _ = nc.remove().send_immediately();
             scope.shutdown();
         });
 

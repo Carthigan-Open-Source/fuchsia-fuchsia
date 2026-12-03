@@ -33,7 +33,6 @@ fuchsia_rust_driver("driver") {
     "//third_party/rust_crates:log",
   ]
   test_deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",

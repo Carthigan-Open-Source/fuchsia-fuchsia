@@ -3,10 +3,9 @@
 // found in the LICENSE file.
 
 use fdf_component::{
-    Driver, DriverContext, DriverError, Node, NodeBuilder, ServiceOffer, driver_register,
+    Driver, DriverContext, DriverError, Node, NodeBuilder, NodeControllerClientEnd, ServiceOffer,
+    driver_register,
 };
-use fidl::endpoints::ClientEnd;
-use fidl_fuchsia_driver_framework::NodeControllerMarker;
 use fidl_fuchsia_hardware_interconnect as icc;
 use fidl_fuchsia_interconnect_test as ft;
 use fuchsia_component::server::ServiceFs;
@@ -19,7 +18,7 @@ driver_register!(FakeInterconnectDriver);
 #[allow(unused)]
 struct FakeInterconnectDriver {
     node: Node,
-    child_controller: ClientEnd<NodeControllerMarker>,
+    child_controller: NodeControllerClientEnd,
     scope: fuchsia_async::Scope,
 }
 

@@ -19,9 +19,9 @@ use crate::hardware_units::i2c::MessageInterfaceUnitI2c;
 use crate::registers::product_info::ProductIdentification;
 use crate::registers::status::FirmwareStatus;
 use fdf_component::{
-    Driver, DriverContext, DriverError, Node, NodeBuilder, ServiceOffer, driver_register,
+    Driver, DriverContext, DriverError, Node, NodeBuilder, NodeControllerClientEnd, ServiceOffer,
+    driver_register,
 };
-use fidl_fuchsia_driver_framework::NodeControllerMarker;
 use fidl_next_fuchsia_hardware_gpio as fidl_gpio;
 use fidl_next_fuchsia_hardware_i2c as fidl_i2c;
 use fidl_next_fuchsia_input_report as fidl_input_report;
@@ -33,7 +33,7 @@ struct GoodixGt6853Driver {
     #[expect(unused)]
     parent_node: Node,
     #[expect(unused)]
-    child_node: fidl::endpoints::ClientEnd<NodeControllerMarker>,
+    child_node: NodeControllerClientEnd,
     #[expect(unused)]
     fidl_input_device: FidlInputDevice,
     controller_task: fuchsia_async::Task<()>,

@@ -2,13 +2,24 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fidl_fuchsia_driver_framework::NodePropertyValue;
+use fidl_next_fuchsia_driver_framework::NodePropertyValue;
 
 /// A newtype wrapper that can be used to construct [`NodePropertyValue`]-compatible values
 /// for [`crate::NodeBuilder::add_property`], and to read the values of the properties reported
-/// by [`crate::DriverContext::node_properties`].
+/// by [`crate::DriverContext::node_properties`] and
+/// [`crate::testing::node::NodeHandle::node_properties`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct PropertyValue(pub(crate) NodePropertyValue);
+
+/// A property of a child node, as reported by
+/// [`crate::testing::node::NodeHandle::node_properties`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeProperty {
+    /// The property key.
+    pub key: String,
+    /// The property value.
+    pub value: PropertyValue,
+}
 
 /// A property of one of the driver's parent nodes, as reported by
 /// [`crate::DriverContext::node_properties`].
@@ -48,18 +59,15 @@ impl From<bool> for PropertyValue {
     }
 }
 
-impl From<&fidl_next_fuchsia_driver_framework::NodePropertyValue> for PropertyValue {
-    fn from(value: &fidl_next_fuchsia_driver_framework::NodePropertyValue) -> Self {
-        use fidl_next_fuchsia_driver_framework::NodePropertyValue as Next;
-        Self(match value {
-            Next::IntValue(v) => NodePropertyValue::IntValue(*v),
-            Next::StringValue(v) => NodePropertyValue::StringValue(v.clone()),
-            Next::BoolValue(v) => NodePropertyValue::BoolValue(*v),
-            Next::EnumValue(v) => NodePropertyValue::EnumValue(v.clone()),
-            Next::UnknownOrdinal_(unknown_ordinal) => {
-                NodePropertyValue::__SourceBreaking { unknown_ordinal: *unknown_ordinal }
-            }
-        })
+impl From<NodePropertyValue> for PropertyValue {
+    fn from(value: NodePropertyValue) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&NodePropertyValue> for PropertyValue {
+    fn from(value: &NodePropertyValue) -> Self {
+        Self(value.clone())
     }
 }
 
@@ -77,6 +85,11 @@ impl PropertyValue {
     /// Creates a value from something that is bool-like
     pub fn from_bool(value: impl Into<bool>) -> Self {
         bool::into(value.into())
+    }
+
+    /// Creates an enum property value.
+    pub fn from_enum(value: impl Into<String>) -> Self {
+        Self(NodePropertyValue::EnumValue(value.into()))
     }
 
     /// Returns the value if it is an integer property.

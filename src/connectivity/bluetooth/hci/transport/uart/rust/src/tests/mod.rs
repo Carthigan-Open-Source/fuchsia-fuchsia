@@ -5,8 +5,7 @@
 pub(crate) mod fake_serial;
 
 use fdf_component::testing::harness::TestHarness;
-use fdf_component::{ServiceInstance, ServiceOffer};
-use fidl_fuchsia_driver_framework::{NodeProperty2, NodePropertyValue};
+use fdf_component::{NodeProperty, PropertyValue, ServiceInstance, ServiceOffer};
 use fidl_next_fuchsia_hardware_serial as serial;
 use fidl_next_fuchsia_hardware_serialimpl as serialimpl;
 use fuchsia_component::server::ServiceFs;
@@ -110,10 +109,10 @@ async fn test_child_nodes_and_properties() {
 
     let transport_child = children.get(CHILD_NODE_NAME).expect("bt-transport-uart child node");
     assert_eq!(
-        transport_child.properties(),
-        vec![NodeProperty2 {
+        transport_child.node_properties(),
+        vec![NodeProperty {
             key: bind_fuchsia::SERVICE.to_string(),
-            value: NodePropertyValue::StringValue(HCI_SERVICE_NAME.to_string()),
+            value: PropertyValue::from(HCI_SERVICE_NAME),
         }]
     );
 

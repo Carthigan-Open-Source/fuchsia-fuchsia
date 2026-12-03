@@ -96,11 +96,9 @@ fuchsia_rust_driver("fake_driver") {
   sources = [ "fake/lib.rs" ]
   deps = [
     ":fuchsia.interconnect.test_rust",
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust",
     "//sdk/lib/driver/component/rust",
     "//sdk/rust/zx",
-    "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//third_party/rust_crates:futures",

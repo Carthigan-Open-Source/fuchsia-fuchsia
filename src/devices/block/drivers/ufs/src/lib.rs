@@ -146,11 +146,13 @@ use crate::registers::HostControllerIdentificationReg;
 use crate::rpmb::UfsRpmbServer;
 use crate::server::UfsServer;
 use crate::transfer_request_processor::TransferRequestProcessor;
-use fdf_component::{Driver, DriverContext, DriverError, Node, ServiceOffer, driver_register};
+use fdf_component::{
+    Driver, DriverContext, DriverError, Node, NodeBuilder, NodeClientEnd, NodeControllerClientEnd,
+    ServiceOffer, driver_register,
+};
 use fdf_power::{Suspendable, SuspendableDriver};
-use fidl::endpoints::{ClientEnd, RequestStream, ServerEnd, create_endpoints};
+use fidl::endpoints::{RequestStream, ServerEnd, create_endpoints};
 use fidl_fuchsia_device_fs as fdevfs;
-use fidl_fuchsia_driver_framework::{DevfsAddArgs, NodeAddArgs, NodeControllerMarker, NodeMarker};
 use fidl_fuchsia_hardware_block_volume as fvolume;
 use fidl_fuchsia_hardware_interconnect as finterconnect;
 use fidl_fuchsia_hardware_pci as fpci;
@@ -197,16 +199,16 @@ pub enum OutgoingService {
 struct LogicalUnit {
     /// Intermediate `scsi-block-device-0-<lun>` node offering the block volume service.
     _scsi_node: Node,
-    _scsi_controller: ClientEnd<NodeControllerMarker>,
+    _scsi_controller: NodeControllerClientEnd,
     /// Leaf `block` node exported to devfs.
-    _block_node: ClientEnd<NodeMarker>,
-    _block_controller: ClientEnd<NodeControllerMarker>,
+    _block_node: NodeClientEnd,
+    _block_controller: NodeControllerClientEnd,
 }
 
 /// Client ends of the `ufs.rpmb` child node, kept alive while the driver runs.
 struct RpmbNode {
-    _node: ClientEnd<NodeMarker>,
-    _controller: ClientEnd<NodeControllerMarker>,
+    _node: NodeClientEnd,
+    _controller: NodeControllerClientEnd,
 }
 
 /// Per-LUN state created during bring-up before FIDL service registration.
@@ -755,11 +757,7 @@ impl UfsDriver {
                 })
                 .build_zircon_offer();
 
-            let scsi_args = NodeAddArgs {
-                name: Some(device_name),
-                offers2: Some(vec![offer]),
-                ..Default::default()
-            };
+            let scsi_args = NodeBuilder::new(device_name).add_offer(offer).build();
             let (scsi_node, scsi_controller) =
                 parent_node.add_owned_child(scsi_args).await.map_err(|status| {
                     error!(lun, status:%; "Failed to add scsi node");
@@ -768,18 +766,11 @@ impl UfsDriver {
 
             let (connector, connector_server) = create_endpoints::<fdevfs::ConnectorMarker>();
 
-            let devfs_args = DevfsAddArgs {
-                connector: Some(connector),
-                class_name: Some("block".to_string()),
-                ..Default::default()
-            };
-            let block_args = NodeAddArgs {
-                name: Some("block".to_string()),
-                devfs_args: Some(devfs_args),
-                ..Default::default()
-            };
+            let block_args = NodeBuilder::new("block")
+                .add_devfs_connector("block", connector.into_channel())
+                .build();
 
-            let scsi_node = Node::from(scsi_node.into_proxy());
+            let scsi_node = Node::from(scsi_node);
             let (block_node, block_controller) =
                 scsi_node.add_owned_child(block_args).await.map_err(|status| {
                     error!(lun, status:%; "Failed to add block node");
@@ -832,11 +823,7 @@ impl UfsDriver {
         let rpmb_offer = ServiceOffer::<frpmb::ServiceMarker>::new()
             .add_default_named(service_fs, "default", OutgoingService::Rpmb)
             .build_zircon_offer();
-        let rpmb_args = NodeAddArgs {
-            name: Some("ufs.rpmb".to_string()),
-            offers2: Some(vec![rpmb_offer]),
-            ..Default::default()
-        };
+        let rpmb_args = NodeBuilder::new("ufs.rpmb").add_offer(rpmb_offer).build();
         let rpmb_node = match parent_node.add_owned_child(rpmb_args).await {
             Ok((node, controller)) => {
                 info!("Registered ufs.rpmb child node and fuchsia.hardware.rpmb.Service");
@@ -2342,7 +2329,8 @@ mod tests {
                 runtime_sleep_timeout: RUNTIME_SLEEP_TIMEOUT,
             },
         );
-        let (node_proxy, _node_server) = fidl::endpoints::create_proxy::<NodeMarker>();
+        let (node_client, _node_server) =
+            fidl_next::fuchsia::create_channel::<fidl_next_fuchsia_driver_framework::Node>();
         let driver = UfsDriver {
             framework_suspend_enabled: true,
             system_suspend_enabled: false,
@@ -2350,7 +2338,7 @@ mod tests {
             interrupt_workers: InterruptWorkers::default(),
             scope,
             _inspector: Inspector::default(),
-            _parent_node: Node::from(node_proxy),
+            _parent_node: Node::from(node_client),
             _logical_units: Vec::new(),
             _rpmb_node: None,
             processor: Arc::clone(&processor),

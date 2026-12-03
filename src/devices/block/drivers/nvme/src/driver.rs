@@ -8,10 +8,10 @@ use crate::controller::{AcquiredResources, DriverMmio, NVME_PCI_BAR, NvmeControl
 use crate::io_processor::{IoProcessorDropGuard, map_fidl_err};
 use crate::namespace::{Namespace, NamespaceServer};
 use fdf_component::{
-    Driver, DriverContext, DriverError, Node, NodeBuilder, ServiceInstance, ServiceOffer,
+    Driver, DriverContext, DriverError, Node, NodeBuilder, NodeControllerClientEnd,
+    ServiceInstance, ServiceOffer,
 };
 use fidl::endpoints::{ClientEnd, RequestStream as _, ServerEnd, ServiceMarker as _};
-use fidl_fuchsia_driver_framework::NodeControllerMarker;
 use fidl_fuchsia_driver_token::NodeTokenRequestStream;
 use fidl_fuchsia_hardware_block_volume as fvolume;
 use fidl_fuchsia_inspect::InspectSinkMarker;
@@ -94,8 +94,8 @@ pub struct NvmeDriver {
     _inspect_scope: Scope,
     _parent_node: Node,
     _root_node: Node,
-    _root_controller: ClientEnd<NodeControllerMarker>,
-    _namespace_controllers: Vec<ClientEnd<NodeControllerMarker>>,
+    _root_controller: NodeControllerClientEnd,
+    _namespace_controllers: Vec<NodeControllerClientEnd>,
 }
 
 impl NvmeDriver {
@@ -172,7 +172,7 @@ impl Driver for NvmeDriver {
                 error!("Failed to add nvme root child node: {status}");
                 DriverError::from(status)
             })?;
-        let root_node = Node::from(root_node_client.into_proxy());
+        let root_node = Node::from(root_node_client);
 
         let controller = NvmeController::init(resources).await?;
 

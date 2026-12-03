@@ -2,20 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fdf_component::{Driver, DriverContext, DriverError, Node, NodeBuilder, driver_register};
-use fidl::endpoints::ClientEnd;
-use fidl_fuchsia_driver_framework::NodeMarker;
+use fdf_component::{
+    Driver, DriverContext, DriverError, Node, NodeBuilder, NodeClientEnd, driver_register,
+};
 use log::info;
 
 /// The implementation of our driver will live in this object, which implements [`Driver`].
 #[allow(unused)]
 struct SimpleRustDriver {
-    /// The [`NodeProxy`] is our handle to the node we bound to. We need to keep this handle
+    /// The [`Node`] is our handle to the node we bound to. We need to keep this handle
     /// open to keep the node around.
     node: Node,
-    /// After creating a child node, we need to keep a handle to its [`ClientEnd`] so the
+    /// After creating a child node, we need to keep a handle to its client end so the
     /// node isn't removed.
-    child_node: ClientEnd<NodeMarker>,
+    child_node: NodeClientEnd,
 }
 
 // This creates the exported driver registration structures that allow the driver host to
@@ -64,13 +64,10 @@ mod tests {
         assert_eq!(children.len(), 1);
         assert!(children.contains_key("simple_child"));
         let child_node = children.get("simple_child").unwrap();
-        let properties = child_node.properties();
+        let properties = child_node.node_properties();
         assert_eq!(properties.len(), 1);
         assert_eq!(properties[0].key, bind_fuchsia::NAME);
-        assert_eq!(
-            properties[0].value,
-            fidl_fuchsia_driver_framework::NodePropertyValue::StringValue("simple".to_string())
-        );
+        assert_eq!(properties[0].value.as_str(), Some("simple"));
 
         started_driver.stop_driver().await;
     }

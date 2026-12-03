@@ -144,7 +144,7 @@ mod tests {
     impl MockFullmacImpl {
         fn create_and_offer(
             service_fs: &mut ServiceFs<fuchsia_component::server::ServiceObj<'static, ()>>,
-        ) -> (Self, fidl_fuchsia_driver_framework::Offer) {
+        ) -> (Self, fdf_component::Offer) {
             let mock = Self {
                 state: Arc::new(Mutex::new(MockState {
                     calls: vec![],

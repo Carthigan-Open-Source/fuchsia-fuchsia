@@ -59,7 +59,6 @@ fuchsia_rust_driver("bt-transport-uart-rust-driver") {
   ]
 
   test_deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/lib/driver/runtime/rust",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-sync",
