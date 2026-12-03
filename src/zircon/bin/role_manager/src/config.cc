@@ -23,8 +23,9 @@
 #include <fbl/unique_fd.h>
 #include <rapidjson/document.h>
 #include <rapidjson/error/en.h>
-#include <src/lib/files/directory.h>
-#include <src/lib/files/file.h>
+
+#include "src/lib/files/directory.h"
+#include "src/lib/files/file.h"
 
 using fuchsia_scheduler::Parameter;
 using fuchsia_scheduler::ParameterValue;

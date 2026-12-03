@@ -25,10 +25,6 @@ fx_cc_library(
     name = "config",
     srcs = ["src/config.cc"],
     hdrs = ["src/config.h"],
-    # src/config.cc uses angled `#include <src/lib/files/...>`, which GN resolves
-    # via root `-I.` while Bazel only adds `-iquote .`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     visibility = [":__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",

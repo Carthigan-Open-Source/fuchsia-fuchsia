@@ -8,9 +8,8 @@
 
 #include <algorithm>
 
-#include <src/lib/files/file.h>
-
 #include "bootfs-tests.h"
+#include "src/lib/files/file.h"
 #include "tests.h"
 
 namespace {

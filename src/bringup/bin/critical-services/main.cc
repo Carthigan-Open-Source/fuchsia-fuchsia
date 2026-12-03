@@ -43,13 +43,13 @@
 #include <fbl/array.h>
 #include <fbl/string.h>
 #include <fbl/unique_fd.h>
-#include <src/sys/lib/stdout-to-debuglog/cpp/stdout-to-debuglog.h>
 
 #include "src/bringup/bin/critical-services/crashsvc/crashsvc.h"
 #include "src/bringup/bin/critical-services/monitor.h"
 #include "src/bringup/bin/critical-services/oom_watcher.h"
 #include "src/bringup/bin/critical-services/pwrbtn_monitor_config.h"
 #include "src/bringup/bin/critical-services/storage-watchdog/storage_watchdog.h"
+#include "src/sys/lib/stdout-to-debuglog/cpp/stdout-to-debuglog.h"
 
 #define INPUT_PATH "/input"
 
