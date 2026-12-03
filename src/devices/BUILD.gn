@@ -72,6 +72,10 @@ bazel_test_suite("bazel_tests") {
     # bringup; not yet packaged into bootfs from Bazel.
     "//src/devices/lib/iommu:iommu-bootfs-test",
 
+    # Bringup-only BootFS test packaged via //src/bringup/tests:bootfs-tests;
+    # not present in core/minimal BootFS.
+    "//src/devices/tests/devcoordinator-namespace:devcoordinator-namespace-bootfs-test",
+
     # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
     # not core/minimal images.
     "//src/devices/usb/tests/usb:usb-bootfs-test",
