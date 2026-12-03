@@ -3014,14 +3014,14 @@ alias(
 )
 
 alias(
-    name = "smallvec-1.16.5",
-    actual = "//third_party/rust_crates/vendor/smallvec-1.16.5:smallvec",
+    name = "smallvec-1.16.6",
+    actual = "//third_party/rust_crates/vendor/smallvec-1.16.6:smallvec",
     tags = ["manual"],
 )
 
 alias(
     name = "smallvec",
-    actual = "//third_party/rust_crates/vendor/smallvec-1.16.5:smallvec",
+    actual = "//third_party/rust_crates/vendor/smallvec-1.16.6:smallvec",
     tags = ["manual"],
 )
 
