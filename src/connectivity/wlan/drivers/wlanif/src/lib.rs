@@ -391,12 +391,11 @@ mod tests {
             TestHarness::<WlanifDriver>::new().set_driver_incoming(service_fs).add_offer(offer);
 
         let started_driver = harness.start_driver().await.expect("failed to start driver");
-        let driver = started_driver.get_driver().expect("expected driver");
 
         let ifc = mock.take_ifc().expect("expected ifc channel");
         std::mem::drop(ifc);
 
-        wait_for_dropped_node(driver).await;
+        started_driver.run_on_driver(async |driver| wait_for_dropped_node(driver).await).await;
 
         started_driver.stop_driver().await;
     }
@@ -410,12 +409,11 @@ mod tests {
             TestHarness::<WlanifDriver>::new().set_driver_incoming(service_fs).add_offer(offer);
 
         let started_driver = harness.start_driver().await.expect("failed to start driver");
-        let driver = started_driver.get_driver().expect("expected driver");
 
         let sme = mock.take_sme().expect("expected sme channel");
         std::mem::drop(sme);
 
-        wait_for_dropped_node(driver).await;
+        started_driver.run_on_driver(async |driver| wait_for_dropped_node(driver).await).await;
 
         started_driver.stop_driver().await;
     }
