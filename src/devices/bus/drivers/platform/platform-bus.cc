@@ -30,7 +30,6 @@
 #include <string_view>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <fbl/algorithm.h>
 
 #include "src/devices/bus/drivers/platform/node-util.h"
@@ -480,7 +479,6 @@ void PlatformBus::AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request, 
     }
   }
   std::vector<fuchsia_driver_framework::NodeProperty2> pdev_properties = {
-      fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
   };
   if (const auto& node_props = natural.properties(); node_props.has_value()) {
@@ -489,8 +487,8 @@ void PlatformBus::AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request, 
   composite_node_spec.parents2()->push_back(fuchsia_driver_framework::ParentSpec2{{
       .bind_rules =
           {
-              fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                                      bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
+              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
+                                      "fuchsia.hardware.platform.device.Service"),
               fdf::MakeAcceptBindRule(bind_fuchsia::NAME, *natural.name()),
           },
       .properties = std::move(pdev_properties),

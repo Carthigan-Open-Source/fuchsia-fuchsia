@@ -19,7 +19,6 @@
 #include <algorithm>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <ddk/metadata/test.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -826,13 +825,12 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecForwardsProperties) {
     const auto& pdev_parent = specs[0].parents2()->at(0);
     EXPECT_THAT(
         pdev_parent.bind_rules(),
-        ::testing::ElementsAre(fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                                                       bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
+        ::testing::ElementsAre(fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
+                                                       "fuchsia.hardware.platform.device.Service"),
                                fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "test-composite-pdev")));
     EXPECT_THAT(
         pdev_parent.properties(),
         ::testing::ElementsAre(
-            fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
             fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "test,compat")));
     for (const auto& prop : pdev_parent.properties()) {
@@ -851,7 +849,6 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecForwardsProperties) {
         props,
         ::testing::IsSupersetOf({
             fdf::MakeProperty2(bind_fuchsia::NAME, "test-composite-pdev"),
-            fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
             fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "test,compat"),
         }));
@@ -882,14 +879,12 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecSanitizesColonInName) {
     const auto& pdev_parent = specs[0].parents2()->at(0);
     EXPECT_THAT(
         pdev_parent.bind_rules(),
-        ::testing::ElementsAre(fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                                                       bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
+        ::testing::ElementsAre(fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
+                                                       "fuchsia.hardware.platform.device.Service"),
                                fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "test_colon_name")));
-    EXPECT_THAT(
-        pdev_parent.properties(),
-        ::testing::ElementsAre(
-            fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-            fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service")));
+    EXPECT_THAT(pdev_parent.properties(),
+                ::testing::ElementsAre(fdf::MakeProperty2(
+                    bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service")));
     for (const auto& prop : pdev_parent.properties()) {
       EXPECT_NE(prop.key(), bind_fuchsia::NAME);
     }
@@ -906,7 +901,6 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecSanitizesColonInName) {
         props,
         ::testing::IsSupersetOf({
             fdf::MakeProperty2(bind_fuchsia::NAME, "test_colon_name"),
-            fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
         }));
   });

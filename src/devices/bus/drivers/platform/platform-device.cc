@@ -14,14 +14,13 @@
 #include <lib/zbi-format/partition.h>
 #include <lib/zircon-internal/align.h>
 #include <zircon/errors.h>
-#include <zircon/syscalls/resource.h>
 #include <zircon/syscalls-next.h>
+#include <zircon/syscalls/resource.h>
 
 #include <algorithm>
 #include <unordered_set>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <fbl/algorithm.h>
 
 #include "src/devices/bus/drivers/platform/node-util.h"
@@ -326,7 +325,6 @@ zx::result<> PlatformDevice::CreateNode() {
 
   std::vector props{
       fdf::MakeProperty2(bind_fuchsia::NAME, name_),
-      fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
   };
   if (const auto& node_props = node_.properties(); node_props.has_value()) {
