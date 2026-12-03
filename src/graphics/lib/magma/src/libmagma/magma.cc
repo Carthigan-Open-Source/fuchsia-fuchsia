@@ -19,15 +19,11 @@
 #include <lib/magma/util/macros.h>
 #include <lib/magma/util/short_macros.h>
 #include <lib/magma/util/utils.h>
+#include <lib/trace-engine/instrumentation.h>
 #include <lib/zx/time.h>
 #include <zircon/syscalls.h>
-#include <zircon/types.h>
-#if defined(MAGMA_ENABLE_TRACING)
-#include <lib/trace-engine/instrumentation.h>
 #include <zircon/threads.h>
-#else
-#error MAGMA_ENABLE_TRACING required
-#endif
+#include <zircon/types.h>
 
 #include <algorithm>
 #include <atomic>

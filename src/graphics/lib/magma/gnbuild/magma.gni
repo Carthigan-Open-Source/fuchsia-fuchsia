@@ -7,11 +7,6 @@ import("//build/cpp/verify_imported_symbols.gni")
 import("//build/dist/resource.gni")
 import("//build/testing/environments.gni")
 
-declare_args() {
-  # Enable this to include fuchsia tracing capability
-  magma_enable_tracing = true
-}
-
 # Target environments with an Intel GPU.
 magma_intel_gpu_envs = [ nuc11_env ]
 

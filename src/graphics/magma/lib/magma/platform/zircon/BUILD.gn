@@ -197,10 +197,7 @@ source_set("semaphore") {
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace_header migrate
 source_set("trace") {
-  configs += [
-    "..:platform_include_config",
-    "..:tracing",
-  ]
+  configs += [ "..:platform_include_config" ]
 
   sources = [ "zircon_platform_trace.cc" ]
 
@@ -209,10 +206,7 @@ source_set("trace") {
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace_provider_header, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
 source_set("trace_provider") {
-  configs += [
-    "..:platform_include_config",
-    "..:tracing",
-  ]
+  configs += [ "..:platform_include_config" ]
 
   sources = [
     "zircon_platform_trace_provider.cc",
@@ -245,10 +239,7 @@ source_set("trace_provider") {
 source_set("trace_provider_shared_engine") {
   visibility = [ "..:trace_provider_shared_engine" ]
 
-  configs += [
-    "..:platform_include_config",
-    "..:tracing",
-  ]
+  configs += [ "..:platform_include_config" ]
 
   sources = [
     "zircon_platform_trace_provider.cc",
@@ -271,10 +262,7 @@ source_set("trace_provider_shared_engine") {
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace_provider_header, //src/graphics/magma/lib/magma/platform:trace_provider_with_fdio_header, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
 source_set("trace_provider_with_fdio") {
-  configs += [
-    "..:platform_include_config",
-    "..:tracing",
-  ]
+  configs += [ "..:platform_include_config" ]
 
   sources = [ "zircon_platform_trace_provider_with_fdio.cc" ]
 

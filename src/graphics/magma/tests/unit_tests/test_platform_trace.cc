@@ -7,8 +7,6 @@
 
 #include <gtest/gtest.h>
 
-#if MAGMA_ENABLE_TRACING
-
 TEST(Tracing, Teardown) {
   auto platform_trace = magma::PlatformTraceProvider::CreateForTesting();
   EXPECT_TRUE(platform_trace);
@@ -16,5 +14,3 @@ TEST(Tracing, Teardown) {
   EXPECT_TRUE(platform_trace->IsInitialized());
   platform_trace.reset();
 }
-
-#endif

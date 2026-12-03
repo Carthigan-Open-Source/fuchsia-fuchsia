@@ -12,7 +12,6 @@
 
 namespace magma {
 
-#if MAGMA_ENABLE_TRACING
 bool InitializeTraceProviderWithFdio(PlatformTraceProvider* provider) {
   DASSERT(provider);
   zx::channel client_channel, server_channel;
@@ -24,11 +23,5 @@ bool InitializeTraceProviderWithFdio(PlatformTraceProvider* provider) {
     return DRETF(false, "Could not connect to tracing provider register: %d", status);
   return provider->Initialize(client_channel.release());
 }
-
-#else
-
-bool InitializeTraceProviderWithFdio(PlatformTraceProvider* provider) { return false; }
-
-#endif
 
 }  // namespace magma

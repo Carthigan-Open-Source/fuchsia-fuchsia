@@ -2,19 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//src/graphics/lib/magma/gnbuild/magma.gni")
-
 config("platform_include_config") {
   configs = [ "../../..:src_config" ]
-}
-
-config("tracing") {
-  if (magma_enable_tracing) {
-    defines = [
-      "MAGMA_ENABLE_TRACING",
-      "MAGMA_ENABLE_TRACE_VTHREAD",
-    ]
-  }
 }
 
 source_set("buffer_header") {
@@ -209,42 +198,30 @@ source_set("semaphore") {
 }
 
 source_set("trace_header") {
-  public_configs = [
-    ":platform_include_config",
-    ":tracing",
-  ]
+  public_configs = [ ":platform_include_config" ]
 
   sources = [ "platform_trace.h" ]
 
   if (is_fuchsia) {
-    if (magma_enable_tracing) {
-      public_deps = [
-        # Magma can be built either shared or static, so we include the header
-        # only version so we can later select the library implementation
-        "//zircon/system/ulib/trace:trace-headersonly",
-        "//zircon/system/ulib/trace-vthread:trace-vthread-headersonly",
-      ]
-    }
+    public_deps = [
+      # Magma can be built either shared or static, so we include the header
+      # only version so we can later select the library implementation
+      "//zircon/system/ulib/trace:trace-headersonly",
+      "//zircon/system/ulib/trace-vthread:trace-vthread-headersonly",
+    ]
   }
 }
 
 source_set("trace") {
   public_deps = [ ":trace_header" ]
 
-  if (magma_enable_tracing) {
-    if (is_fuchsia) {
-      deps = [ "zircon:trace" ]
-    }
-  } else {
-    sources = [ "platform_trace_stubs.cc" ]
+  if (is_fuchsia) {
+    deps = [ "zircon:trace" ]
   }
 }
 
 source_set("trace_provider_header") {
-  public_configs = [
-    ":platform_include_config",
-    ":tracing",
-  ]
+  public_configs = [ ":platform_include_config" ]
 
   sources = [ "platform_trace_provider.h" ]
 
@@ -254,12 +231,8 @@ source_set("trace_provider_header") {
 source_set("trace_provider") {
   public_deps = [ ":trace_provider_header" ]
 
-  if (magma_enable_tracing) {
-    if (is_fuchsia) {
-      deps = [ "zircon:trace_provider" ]
-    }
-  } else {
-    sources = [ "platform_trace_provider_stubs.cc" ]
+  if (is_fuchsia) {
+    deps = [ "zircon:trace_provider" ]
   }
 }
 
@@ -270,18 +243,11 @@ source_set("trace_provider_shared_engine") {
 
   public_deps = [ ":trace_provider_header" ]
 
-  if (magma_enable_tracing) {
-    deps = [ "zircon:trace_provider_shared_engine" ]
-  } else {
-    sources = [ "platform_trace_provider_stubs.cc" ]
-  }
+  deps = [ "zircon:trace_provider_shared_engine" ]
 }
 
 source_set("trace_provider_with_fdio_header") {
-  public_configs = [
-    ":platform_include_config",
-    ":tracing",
-  ]
+  public_configs = [ ":platform_include_config" ]
 
   sources = [ "platform_trace_provider_with_fdio.h" ]
 
@@ -294,12 +260,8 @@ source_set("trace_provider_with_fdio_header") {
 source_set("trace_provider_with_fdio") {
   public_deps = [ ":trace_provider_with_fdio_header" ]
 
-  if (magma_enable_tracing) {
-    if (is_fuchsia) {
-      deps = [ "zircon:trace_provider_with_fdio" ]
-    }
-  } else {
-    sources = [ "platform_trace_provider_with_fdio_stubs.cc" ]
+  if (is_fuchsia) {
+    deps = [ "zircon:trace_provider_with_fdio" ]
   }
 }
 
