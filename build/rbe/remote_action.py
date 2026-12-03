@@ -2603,10 +2603,30 @@ exec "${{cmd[@]}}"
         came from remote or local execution.
         """
         p = Path(path)
-        if p.is_absolute() and self.exec_root in p.parents:
-            new_path = str(cl_utils.relpath(p, start=self.working_dir))
-            self.vmsg(f"transformed dep path: {path} -> {new_path}")
-            return new_path
+        if p.is_absolute():
+            norm_p = Path(posixpath.normpath(str(p)))
+            if self.exec_root in norm_p.parents:
+                # When the local checkout is at the same path as the remote
+                # exec root, check for a canonical working dir anchored at
+                # self.exec_root before falling back to local relativization.
+                rel_to_root = (
+                    p.relative_to(self.exec_root)
+                    if self.exec_root in p.parents
+                    else norm_p.relative_to(self.exec_root)
+                )
+                if self.canonicalize_working_dir and (
+                    (
+                        rel := reclient.relativize_canonical_path(
+                            rel_to_root, self.build_subdir
+                        )
+                    )
+                    is not None
+                ):
+                    self.vmsg(f"transformed dep path: {path} -> {rel}")
+                    return str(rel)
+                new_path = str(cl_utils.relpath(norm_p, start=self.working_dir))
+                self.vmsg(f"transformed dep path: {path} -> {new_path}")
+                return new_path
 
         return self._relativize_remote_deps(path)
 

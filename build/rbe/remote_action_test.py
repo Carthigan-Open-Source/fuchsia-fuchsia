@@ -2823,6 +2823,65 @@ class RemoteActionConstructionTests(unittest.TestCase):
                 "/usr/include/stdio.h",
             )
 
+    def test_relativize_canonical_paths_when_exec_root_matches_remote(
+        self,
+    ) -> None:
+        # The local checkout lives at the same path as the remote exec root.
+        exec_root = Path("/fake/exec/root")
+        working_dir = exec_root / "out" / "default"
+        action = self._make_remote_action(
+            command=["cat"],
+            options=["--canonicalize_working_dir=true"],
+            exec_root=exec_root,
+            working_dir=working_dir,
+        )
+        self.assertEqual(action.remote_exec_root, exec_root)
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                f"{exec_root}/set_by_reclient/a/host_x64/obj/libfoo.rlib"
+            ),
+            "host_x64/obj/libfoo.rlib",
+        )
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                f"{exec_root}/out/default/host_x64/obj/libfoo.rlib"
+            ),
+            "host_x64/obj/libfoo.rlib",
+        )
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                f"{exec_root}/src/lib/foo/src/lib.rs"
+            ),
+            "../../src/lib/foo/src/lib.rs",
+        )
+        # Local path containing a literal set_by_reclient subdirectory stays local.
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                f"{working_dir}/obj/set_by_reclient/a/foo.h"
+            ),
+            "obj/set_by_reclient/a/foo.h",
+        )
+        # Escaping canonical path is left untouched when exec_root == remote_exec_root.
+        escaping = f"{exec_root}/set_by_reclient/a/../../../usr/include/stdio.h"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                action._relativize_remote_or_local_deps(escaping),
+                escaping,
+            )
+        # Same for a 1-level build_subdir with a literal set_by_reclient dir.
+        one_level_action = self._make_remote_action(
+            command=["cat"],
+            options=["--canonicalize_working_dir=true"],
+            exec_root=exec_root,
+            working_dir=exec_root / "out",
+        )
+        self.assertEqual(
+            one_level_action._relativize_remote_or_local_deps(
+                f"{exec_root}/src/set_by_reclient/foo.h"
+            ),
+            "../src/set_by_reclient/foo.h",
+        )
+
     def test_relativize_reclient_canonical_paths(self) -> None:
         exec_root = Path("/exec/root")
         working_dir = exec_root / "out" / "default"
