@@ -140,10 +140,8 @@ bazel_test_suite("bazel_tests") {
     # Run by //build:tests instead.
     "//src/lib/fostr/build/tests/...",
 
-    # Run by their own suites.
-    "//src/lib/analytics/...",
+    # Host tests, run by //src/lib/assembly's own suite through
+    # //bundles/buildbot/host instead.
     "//src/lib/assembly/...",
-    "//src/lib/diagnostics/...",
-    "//src/lib/testing/expectation/...",
   ]
 }
