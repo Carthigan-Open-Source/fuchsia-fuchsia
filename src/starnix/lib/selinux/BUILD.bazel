@@ -22,6 +22,7 @@ exports_files(
 exports_files(
     [
         "testdata/micro_policies/hooks_tests_policy",
+        "testdata/policies/aosp_sepolicy",
         "testdata/policies/prebuilt/bounded_transition_policy",
     ],
     visibility = [

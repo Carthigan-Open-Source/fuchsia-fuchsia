@@ -905,7 +905,7 @@ impl DirEntry {
         let mut maybe_replaced = None;
         let mut peer_handles = SmallVec::<[DirEntryHandle; 2]>::new();
         let mut evicted_peer_entries = SmallVec::<[DirEntryHandle; 2]>::new();
-        let is_cross_handle_casefold_self_rename;
+        let mut is_case_only_rename = false;
         let mut register_replaced_in_dcache = false;
         let mut evict_replaced_from_dcache = false;
         let mut evict_replaced_subtree = false;
@@ -979,11 +979,6 @@ impl DirEntry {
                 return error!(EINVAL);
             }
 
-            is_cross_handle_casefold_self_rename = !same_parent_entry
-                && same_parent_node
-                && state.old_parent_info().casefold
-                && canonicalize_name(old_basename) == canonicalize_name(new_basename);
-
             // Check whether the sticky bit on the old parent prevents us from
             // removing this child.
             {
@@ -1032,22 +1027,16 @@ impl DirEntry {
                     }
 
                     if Arc::ptr_eq(&renamed.node, &replaced.node) {
-                        if !Arc::ptr_eq(&renamed, &replaced)
-                            && !is_cross_handle_casefold_self_rename
-                        {
-                            // From <https://man7.org/linux/man-pages/man2/rename.2.html>:
-                            //
-                            // "If oldpath and newpath are existing hard links referring to the
-                            // same file, then rename() does nothing, and returns a success
-                            // status."
-                            return Ok(());
-                        }
-
-                        // Same directory entry (e.g. case-only rename in a casefolded directory).
-                        // With EXCHANGE, swapping an entry with itself is a no-op that succeeds.
-                        // Without EXCHANGE, we must proceed to rename on the underlying filesystem
-                        // to update the on-disk casing.
-                        if flags.contains(RenameFlags::EXCHANGE) {
+                        // Proceed to `fs.rename` only for non-EXCHANGE case-only renames in the
+                        // same casefolded directory (to update on-disk casing). Every other
+                        // same-node pair (EXCHANGE, hard links, or a directory spliced in place
+                        // across a concurrent fscrypt unlock/relock) is a no-op matching Linux
+                        // `vfs_rename`.
+                        is_case_only_rename = !flags.contains(RenameFlags::EXCHANGE)
+                            && same_parent_node
+                            && state.old_parent_info().casefold
+                            && names_equal_casefold(old_basename, new_basename);
+                        if !is_case_only_rename {
                             return Ok(());
                         }
                     }
@@ -1096,17 +1085,24 @@ impl DirEntry {
                 Err(e) => return Err(e.clone()),
             }
 
+            // For a case-only rename, no distinct entry is overwritten or unlinked, so clear
+            // `state.replaced` before security, sticky-bit, and filesystem checks. `maybe_replaced`
+            // stays intact for `has_nokey_name()`, dcache updates, and `will_destroy_dir_entry()`.
+            if is_case_only_rename {
+                state.replaced = None;
+            }
+
             security::check_fs_node_rename_access(
                 current_task,
                 &old_parent.node,
                 &renamed.node,
                 &new_parent.node,
-                maybe_replaced.as_ref().map(|dir_entry| dir_entry.node.deref().as_ref()),
+                state.replaced.map(|dir_entry| dir_entry.node.deref().as_ref()),
                 old_basename,
                 new_basename,
             )?;
 
-            if let Some(replaced) = maybe_replaced.as_ref() {
+            if let Some(replaced) = state.replaced {
                 // Safe because the parent is locked first, and then we check the
                 // sticky bit of the child. This parent -> child acquisition
                 // follows the hierarchical lock ordering.
@@ -1120,18 +1116,6 @@ impl DirEntry {
 
             let renamed_is_dir = state.renamed_is_dir();
             let replaced_is_dir = state.replaced_is_dir();
-
-            // In a casefolded directory, renaming an entry to a case variant of itself resolves
-            // `lookup_replaced` to the same directory entry (`renamed` or its peer handle on the
-            // same parent `FsNode`). At the filesystem level, no distinct directory entry is being
-            // overwritten or replaced, so clear `state.replaced` to `None` before invoking the
-            // filesystem operation.
-            if state
-                .replaced
-                .is_some_and(|r| Arc::ptr_eq(&renamed, r) || is_cross_handle_casefold_self_rename)
-            {
-                state.replaced = None;
-            }
 
             // Match Linux `__fscrypt_prepare_rename`: renaming into or out of a locked encrypted
             // directory, or using a source/target lookup that ran while its parent lacked its
@@ -1292,7 +1276,7 @@ impl DirEntry {
 
         if let Some(replaced) = maybe_replaced {
             if !flags.contains(RenameFlags::EXCHANGE) && !Arc::ptr_eq(&renamed, &replaced) {
-                if is_cross_handle_casefold_self_rename {
+                if is_case_only_rename {
                     fs.will_destroy_dir_entry(&replaced);
                 } else {
                     replaced.destroy(&current_task.kernel().mounts);
@@ -1591,6 +1575,16 @@ impl DirEntry {
             return error!(EBUSY);
         }
         Ok(())
+    }
+}
+
+/// Returns whether two filenames are equal under Unicode casefolding + NFD normalization
+/// (matching `canonicalize_name`), without allocating intermediate buffers.
+fn names_equal_casefold(a: &FsStr, b: &FsStr) -> bool {
+    match (std::str::from_utf8(a), std::str::from_utf8(b)) {
+        (Ok(a), Ok(b)) => CasefoldStr::new(a) == CasefoldStr::new(b),
+        (Err(_), Err(_)) => a == b,
+        _ => false,
     }
 }
 
@@ -2164,7 +2158,9 @@ impl Drop for DirEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{PanickingFile, spawn_kernel_and_run};
+    use crate::fs::tmpfs::TmpFs;
+    use crate::testing::{PanickingFile, spawn_kernel_and_run, spawn_kernel_with_selinux_and_run};
+    use crate::vfs::fs_args::MountParams;
     use crate::vfs::inotify_hook::{InotifyWatchers, NotifyHook};
     use crate::vfs::pseudo::simple_directory::SimpleDirectory;
     use crate::vfs::{
@@ -2177,7 +2173,7 @@ mod tests {
     use starnix_sync::Mutex;
     use starnix_types::vfs::default_statfs;
     use starnix_uapi::arc_key::WeakKey;
-    use starnix_uapi::auth::FsCred;
+    use starnix_uapi::auth::{Credentials, FsCred};
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::mount_flags::MountpointFlags;
@@ -2236,6 +2232,19 @@ mod tests {
         // Non-UTF-8 preserved as-is
         let non_utf8 = canonicalize_name(b"foo\x80bar");
         assert_eq!(non_utf8.as_slice(), b"foo\x80bar");
+    }
+
+    #[test]
+    fn test_names_equal_casefold() {
+        assert!(names_equal_casefold("FooBar.TXT".into(), "foobar.txt".into()));
+        assert!(!names_equal_casefold("FooBar.TXT".into(), "other.txt".into()));
+        assert!(names_equal_casefold("\u{03AA}".into(), "\u{0399}\u{0308}".into()));
+        assert!(names_equal_casefold("e\u{0301}".into(), "\u{00c9}".into()));
+        assert!(names_equal_casefold("straße".into(), "STRASSE".into()));
+        assert!(names_equal_casefold("foo".into(), "foo\u{00ad}".into()));
+        assert!(names_equal_casefold(b"foo\x80bar".into(), b"foo\x80bar".into()));
+        assert!(!names_equal_casefold(b"foo\x80bar".into(), b"FOO\x80bar".into()));
+        assert!(!names_equal_casefold("foo".into(), b"foo\x80".into()));
     }
 
     #[test]
@@ -4060,6 +4069,283 @@ mod tests {
                     .readdir(&current_task, &mut sink)
                     .expect("readdir on moved open dir should succeed");
             }
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_casefold_case_only_rename() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fs, _lookup_count) = create_counting_fs(&current_task);
+            let root = Namespace::new(fs.clone()).root();
+            let cf = root
+                .create_node(&current_task, "cf".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create cf");
+            cf.entry.set_casefold(&current_task, true).expect("enable casefold");
+
+            let foo = cf
+                .create_node(&current_task, "Foo".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create Foo");
+            let sub = cf
+                .create_node(&current_task, "Sub".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create Sub");
+            sub.create_node(&current_task, "nested".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create nested");
+
+            let rename = |old_dir: &NamespaceNode,
+                          old: &str,
+                          new_dir: &NamespaceNode,
+                          new: &str,
+                          flags: RenameFlags| {
+                NamespaceNode::rename(
+                    &current_task,
+                    old_dir,
+                    old.into(),
+                    new_dir,
+                    new.into(),
+                    flags,
+                )
+            };
+
+            // NOREPLACE fails with EEXIST; EXCHANGE with itself is a no-op.
+            let renames = counting_fs(&fs).rename_count.load(Ordering::SeqCst);
+            assert_eq!(
+                rename(&cf, "Foo", &cf, "foo", RenameFlags::NOREPLACE).unwrap_err(),
+                errno!(EEXIST),
+            );
+            rename(&cf, "Foo", &cf, "foo", RenameFlags::EXCHANGE).expect("exchange self");
+            assert_eq!(counting_fs(&fs).rename_count.load(Ordering::SeqCst), renames);
+
+            // Single-handle case-only file and non-empty dir renames invoke fs.rename with
+            // `state.replaced == None` (otherwise `CountingTestFs::rename` returns ENOTEMPTY) and
+            // keep the entry alive.
+            rename(&cf, "Foo", &cf, "foo", RenameFlags::empty()).expect("rename Foo -> foo");
+            assert_eq!(counting_fs(&fs).rename_count.load(Ordering::SeqCst), renames + 1);
+            assert!(!foo.entry.is_dead());
+
+            rename(&cf, "Sub", &cf, "sub", RenameFlags::empty()).expect("rename Sub -> sub");
+            assert_eq!(counting_fs(&fs).rename_count.load(Ordering::SeqCst), renames + 2);
+            assert!(!sub.entry.is_dead());
+
+            // Cross-handle case-only rename of a non-empty directory clears `state.replaced` and
+            // does not destroy the peer handle.
+            let cf_alias = NamespaceNode {
+                mount: root.mount.clone(),
+                entry: DirEntry::new_uncached(
+                    cf.entry.node.clone(),
+                    Some(root.entry.clone()),
+                    "cf_alias".into(),
+                ),
+            };
+            let peer_sub = cf_alias
+                .lookup_child(&current_task, &mut LookupContext::default(), "sub".into())
+                .expect("lookup peer_sub");
+            rename(&cf_alias, "sub", &cf, "SUB", RenameFlags::empty())
+                .expect("cross-handle rename sub -> SUB");
+            assert_eq!(counting_fs(&fs).rename_count.load(Ordering::SeqCst), renames + 3);
+            assert!(!sub.entry.is_dead());
+            assert!(!peer_sub.entry.is_dead());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_casefold_rename_distinct_nodes_matching_casefold() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fs, _lookup_count) = create_counting_fs(&current_task);
+            let root = Namespace::new(fs.clone()).root();
+            let cf = root
+                .create_node(&current_task, "cf".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create cf");
+            cf.entry.set_casefold(&current_task, true).expect("enable casefold");
+
+            let cf_alias = NamespaceNode {
+                mount: root.mount.clone(),
+                entry: DirEntry::new_uncached(
+                    cf.entry.node.clone(),
+                    Some(root.entry.clone()),
+                    "cf_alias".into(),
+                ),
+            };
+            // `CountingTestFs` only folds ASCII, so NFC and NFD variants resolve to distinct
+            // `FsNode`s even though `names_equal_casefold` treats them as equal.
+            let nfc_dir = cf_alias
+                .create_node(&current_task, "\u{00e4}".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create nfc_dir");
+            let nfd_dir = cf
+                .create_node(&current_task, "a\u{0308}".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create nfd_dir");
+            nfd_dir
+                .create_node(&current_task, "inside".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create inside");
+
+            let rename = |flags: RenameFlags| {
+                NamespaceNode::rename(
+                    &current_task,
+                    &cf_alias,
+                    "\u{00e4}".into(),
+                    &cf,
+                    "a\u{0308}".into(),
+                    flags,
+                )
+            };
+
+            // Distinct nodes must not be treated as a case-only rename: `EXCHANGE` keeps
+            // `state.replaced` and swaps them, non-empty overwrite fails with `ENOTEMPTY`, and
+            // overwriting the emptied target destroys it.
+            rename(RenameFlags::EXCHANGE).expect("exchange distinct NFC/NFD dirs");
+            {
+                let entries = dir_entries(&cf.entry.node).lock();
+                assert!(Arc::ptr_eq(&entries[FsStr::new("\u{00e4}")], &nfd_dir.entry.node));
+                assert!(Arc::ptr_eq(&entries[FsStr::new("a\u{0308}")], &nfc_dir.entry.node));
+            }
+            rename(RenameFlags::EXCHANGE).expect("exchange back distinct NFC/NFD dirs");
+
+            assert_eq!(rename(RenameFlags::empty()).unwrap_err(), errno!(ENOTEMPTY));
+
+            nfd_dir
+                .unlink(
+                    &current_task,
+                    "inside".into(),
+                    UnlinkKind::NonDirectory,
+                    DirectoryMode::AllowAny,
+                )
+                .expect("unlink inside");
+            rename(RenameFlags::empty()).expect("overwrite empty NFD dir");
+            assert!(nfd_dir.entry.is_dead());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_rename_concurrent_unlock_dir_splice_is_noop() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fs, lookup_count) = create_counting_fs(&current_task);
+            let root = Namespace::new(fs.clone()).root();
+
+            let locked = root
+                .create_node(&current_task, "locked".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create locked");
+            let sub = locked
+                .create_node(&current_task, "plain_sub".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create plain_sub");
+            // Map a simulated ciphertext alias to the same directory FsNode on the backend.
+            dir_entries(&locked.entry.node)
+                .lock()
+                .insert("cipher_sub".into(), sub.entry.node.clone());
+            locked.entry.remove_child("plain_sub".into(), &current_task.kernel().mounts);
+            drop(sub);
+
+            // Lock `locked` and trigger unlock mid-source-lookup so `renamed` ("cipher_sub") is
+            // stamped `NO_KEY`, then target lookup ("plain_sub") splices `renamed` in place via
+            // `reusable_dir` so `renamed` and `replaced` are the same `DirEntry`.
+            let renames = counting_fs(&fs).rename_count.load(Ordering::SeqCst);
+            locked.entry.node.update_info(|info| {
+                info.encryption_policy = Some(FscryptNodePolicy::default());
+            });
+            *counting_fs(&fs).unlock_node_on_lookup.lock() = Some(locked.entry.node.clone());
+            NamespaceNode::rename(
+                &current_task,
+                &locked,
+                "cipher_sub".into(),
+                &locked,
+                "plain_sub".into(),
+                RenameFlags::empty(),
+            )
+            .expect("concurrent-unlock splice rename is a no-op");
+            assert_eq!(counting_fs(&fs).rename_count.load(Ordering::SeqCst), renames);
+            assert_eq!(locked.entry.copy_child_names(), vec![FsString::from("plain_sub")]);
+
+            let lookups_before = lookup_count.load(Ordering::SeqCst);
+            let post_splice = locked
+                .lookup_child(&current_task, &mut LookupContext::default(), "plain_sub".into())
+                .expect("lookup plain_sub after splice");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), lookups_before);
+            assert!(!post_splice.entry.has_nokey_name());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_casefold_case_only_rename_selinux_skips_unlink() {
+        spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
+            let policy_bytes =
+                include_bytes!("../../../lib/selinux/testdata/policies/aosp_sepolicy").to_vec();
+            security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
+
+            let fs = TmpFs::new_fs_with_options(
+                current_task.kernel(),
+                FileSystemOptions {
+                    params: MountParams::parse("casefold".into()).expect("parse casefold"),
+                    ..Default::default()
+                },
+            )
+            .expect("create casefold tmpfs");
+            security::file_system_resolve_security(current_task, &fs).expect("resolve fs security");
+            let root = Namespace::new(fs).root();
+
+            // Under `aosp_sepolicy`, `system_server` has `dir:{search,remove_name,add_name}` on
+            // `system_data_file` and `file:rename` (without `file:unlink`) on `fscklogs`.
+            let create_with_context =
+                |parent: &NamespaceNode, name: &str, mode: FileMode, context: &[u8]| {
+                    let fscreate_sid = security_server
+                        .security_context_to_sid(context.into())
+                        .expect("resolve fscreate context");
+                    let mut creds = Credentials::clone(&current_task.current_creds());
+                    creds.security_state.fscreate_sid = Some(fscreate_sid);
+                    current_task.override_creds(creds.into(), || {
+                        parent
+                            .create_node(current_task, name.into(), mode, DeviceId::NONE)
+                            .expect("create labeled node")
+                    })
+                };
+
+            let cf = create_with_context(
+                &root,
+                "cf",
+                mode!(IFDIR, 0o755),
+                b"u:object_r:system_data_file:s0",
+            );
+            cf.entry.set_casefold(current_task, true).expect("enable casefold");
+            create_with_context(&cf, "Foo", mode!(IFREG, 0o644), b"u:object_r:fscklogs:s0");
+            create_with_context(&cf, "bar", mode!(IFREG, 0o644), b"u:object_r:fscklogs:s0");
+
+            security_server.set_enforcing(true);
+            let domain_sid = security_server
+                .security_context_to_sid(b"u:r:system_server:s0".into())
+                .expect("resolve domain context");
+            let mut creds = Credentials::clone(&current_task.current_creds());
+            creds.security_state.current_sid = domain_sid;
+            creds.security_state.fscreate_sid = None;
+            current_task.set_creds(creds);
+
+            // Replacing a distinct file requires `file:unlink` and is denied.
+            assert_eq!(
+                NamespaceNode::rename(
+                    current_task,
+                    &cf,
+                    "Foo".into(),
+                    &cf,
+                    "bar".into(),
+                    RenameFlags::empty(),
+                )
+                .unwrap_err(),
+                errno!(EACCES),
+            );
+
+            // A case-only rename does not remove any entry and must not require `file:unlink`.
+            NamespaceNode::rename(
+                current_task,
+                &cf,
+                "Foo".into(),
+                &cf,
+                "foo".into(),
+                RenameFlags::empty(),
+            )
+            .expect("case-only rename should not check file:unlink");
+            let mut names = cf.entry.copy_child_names();
+            names.sort();
+            assert_eq!(names, vec![FsString::from("bar"), FsString::from("foo")]);
         })
         .await;
     }

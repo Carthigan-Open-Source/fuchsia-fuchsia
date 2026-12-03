@@ -449,6 +449,9 @@ rustc_library(
 # @bazel2gn:skip
 rustc_test(
     name = "starnix_core_test",
+    compile_data = [
+        "//src/starnix/lib/selinux:testdata/policies/aosp_sepolicy",
+    ],
     crate = ":core",
     crate_features = ["debug_and_trace_logs_enabled"] if (
         compilation_mode != "release" or
