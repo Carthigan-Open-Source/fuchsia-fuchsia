@@ -4,17 +4,12 @@
 
 #include "src/developer/debug/zxdb/symbols/lazy_symbol.h"
 
+#include <fbl/no_destructor.h>
+
 #include "src/developer/debug/zxdb/symbols/symbol.h"
 #include "src/developer/debug/zxdb/symbols/symbol_factory.h"
 
 namespace zxdb {
-
-namespace {
-
-// Singleton null symbol to return when a LazySymbol is invalid.
-fxl::RefPtr<Symbol> null_symbol;
-
-}  // namespace
 
 LazySymbolBase::LazySymbolBase() = default;
 
@@ -42,9 +37,9 @@ fxl::RefPtr<Symbol> LazySymbolBase::Construct() const {
 
 // static
 fxl::RefPtr<Symbol> LazySymbolBase::GetNullSymbol() {
-  if (!null_symbol)
-    null_symbol = fxl::MakeRefCounted<Symbol>();
-  return null_symbol;
+  // Singleton null symbol to return when a LazySymbol is invalid.
+  static const fbl::NoDestructor<fxl::RefPtr<Symbol>> null_symbol(fxl::MakeRefCounted<Symbol>());
+  return *null_symbol;
 }
 
 const fxl::RefPtr<const SymbolFactory>& LazySymbolBase::factory() const { return factory_; }

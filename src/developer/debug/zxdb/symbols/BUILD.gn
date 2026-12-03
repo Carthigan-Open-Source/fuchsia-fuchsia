@@ -266,6 +266,7 @@ static_library("symbols") {
   ]
   deps = [
     "//src/lib/files",
+    "//zircon/system/ulib/fbl",
     "//zircon/third_party/ulib/safemath",
   ]
   visibility = [
