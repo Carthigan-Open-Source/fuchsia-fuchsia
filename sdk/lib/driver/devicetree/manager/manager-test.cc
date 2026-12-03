@@ -530,9 +530,6 @@ TEST_F(ManagerTest, TestPbusCompositeSpec) {
       pdev_parent.properties(), true));
   for (const auto& prop : pdev_parent.properties()) {
     EXPECT_NE(prop.key(), bind_fuchsia::PROTOCOL);
-    EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_VID);
-    EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_PID);
-    EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_DID);
     EXPECT_NE(prop.key(), "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID");
     EXPECT_NE(prop.key(), bind_fuchsia::NAME);
   }

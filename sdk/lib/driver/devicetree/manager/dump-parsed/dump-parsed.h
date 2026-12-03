@@ -7,7 +7,6 @@
 
 #include <fcntl.h>
 #include <fidl/fuchsia.driver.framework/cpp/fidl.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/devicetree/manager/node.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -105,180 +104,12 @@ inline std::string StringifyProtocol(uint64_t val) {
   return name + " (" + std::to_string(val) + ")";
 }
 
-inline std::string StringifyVid(uint64_t val) {
-  std::string name;
-  switch (val) {
-    case PDEV_VID_GENERIC:
-      name = "GENERIC";
-      break;
-    case PDEV_VID_QEMU:
-      name = "QEMU";
-      break;
-    case PDEV_VID_GOOGLE:
-      name = "GOOGLE";
-      break;
-    case PDEV_VID_AMLOGIC:
-      name = "AMLOGIC";
-      break;
-    case PDEV_VID_BROADCOM:
-      name = "BROADCOM";
-      break;
-    case PDEV_VID_NXP:
-      name = "NXP";
-      break;
-    case PDEV_VID_QUALCOMM:
-      name = "QUALCOMM";
-      break;
-    default:
-      return std::to_string(val);
-  }
-  return name + " (" + std::to_string(val) + ")";
-}
-
-inline std::string StringifyPid(uint64_t vid, uint64_t val) {
-  std::string name;
-  if (vid == PDEV_VID_GOOGLE) {
-    switch (val) {
-      case PDEV_PID_GAUSS:
-        name = "GAUSS";
-        break;
-      case PDEV_PID_MACHINA:
-        name = "MACHINA";
-        break;
-      case PDEV_PID_ASTRO:
-        name = "ASTRO";
-        break;
-      case PDEV_PID_SHERLOCK:
-        name = "SHERLOCK";
-        break;
-      case PDEV_PID_CLEO:
-        name = "CLEO";
-        break;
-      case PDEV_PID_EAGLE:
-        name = "EAGLE";
-        break;
-      case PDEV_PID_VISALIA:
-        name = "VISALIA";
-        break;
-      case PDEV_PID_C18:
-        name = "C18";
-        break;
-      case PDEV_PID_NELSON:
-        name = "NELSON";
-        break;
-      case PDEV_PID_VS680_EVK:
-        name = "VS680_EVK";
-        break;
-      case PDEV_PID_LUIS:
-        name = "LUIS";
-        break;
-      case PDEV_PID_GOLDFISH:
-        name = "GOLDFISH";
-        break;
-      case PDEV_PID_MOTMOT:
-        name = "MOTMOT";
-        break;
-      case PDEV_PID_AV400:
-        name = "AV400";
-        break;
-      case PDEV_PID_PINECREST:
-        name = "PINECREST";
-        break;
-      case PDEV_PID_CLOVER:
-        name = "CLOVER";
-        break;
-      case PDEV_PID_VIOLET:
-        name = "VIOLET";
-        break;
-      case PDEV_PID_KOLA:
-        name = "KOLA";
-        break;
-      case PDEV_PID_IRIS:
-        name = "IRIS";
-        break;
-      default:
-        break;
-    }
-  }
-  return name.empty() ? std::to_string(val) : name + " (" + std::to_string(val) + ")";
-}
-
-inline std::string StringifyDid(uint64_t vid, uint64_t pid, uint64_t val) {
-  std::string name;
-  if (vid == PDEV_VID_GENERIC && pid == PDEV_PID_GENERIC) {
-    switch (val) {
-      case PDEV_DID_DEVICETREE_NODE:
-        name = "DEVICETREE";
-        break;
-      default:
-        break;
-    }
-  }
-  return name.empty() ? std::to_string(val) : name + " (" + std::to_string(val) + ")";
-}
-
-inline uint32_t GetVid(const std::vector<fuchsia_driver_framework::NodeProperty2>& props) {
-  for (const auto& prop : props) {
-    if (prop.key() == "fuchsia.BIND_PLATFORM_DEV_VID" &&
-        prop.value().Which() == fuchsia_driver_framework::NodePropertyValue::Tag::kIntValue) {
-      return prop.value().int_value().value();
-    }
-  }
-  return 0;
-}
-
-inline uint32_t GetPid(const std::vector<fuchsia_driver_framework::NodeProperty2>& props) {
-  for (const auto& prop : props) {
-    if (prop.key() == "fuchsia.BIND_PLATFORM_DEV_PID" &&
-        prop.value().Which() == fuchsia_driver_framework::NodePropertyValue::Tag::kIntValue) {
-      return prop.value().int_value().value();
-    }
-  }
-  return 0;
-}
-
-inline uint32_t GetVid(const std::vector<fuchsia_driver_framework::BindRule2>& rules) {
-  for (const auto& rule : rules) {
-    if (rule.key() == "fuchsia.BIND_PLATFORM_DEV_VID") {
-      for (const auto& val : rule.values()) {
-        if (val.Which() == fuchsia_driver_framework::NodePropertyValue::Tag::kIntValue) {
-          return val.int_value().value();
-        }
-      }
-    }
-  }
-  return 0;
-}
-
-inline uint32_t GetPid(const std::vector<fuchsia_driver_framework::BindRule2>& rules) {
-  for (const auto& rule : rules) {
-    if (rule.key() == "fuchsia.BIND_PLATFORM_DEV_PID") {
-      for (const auto& val : rule.values()) {
-        if (val.Which() == fuchsia_driver_framework::NodePropertyValue::Tag::kIntValue) {
-          return val.int_value().value();
-        }
-      }
-    }
-  }
-  return 0;
-}
-
 inline std::string StringifyPropertyValue(const fuchsia_driver_framework::NodePropertyValue& value,
-                                          const std::string& key = "", uint32_t vid = 0,
-                                          uint32_t pid = 0) {
+                                          const std::string& key = "") {
   if (value.Which() == fuchsia_driver_framework::NodePropertyValue::Tag::kIntValue) {
     uint64_t val = value.int_value().value();
     if (key == "fuchsia.BIND_PROTOCOL") {
       return StringifyProtocol(val);
-    }
-    if (key == "fuchsia.BIND_PLATFORM_DEV_VID") {
-      return StringifyVid(val);
-    }
-    if (key == "fuchsia.BIND_PLATFORM_DEV_PID") {
-      return StringifyPid(vid, val);
-    }
-    if (key == "fuchsia.BIND_PLATFORM_DEV_DID") {
-      return StringifyDid(vid, pid, val);
     }
   }
 
@@ -298,12 +129,9 @@ inline std::string StringifyPropertyValue(const fuchsia_driver_framework::NodePr
 
 inline void StringifyProperties(const std::vector<fuchsia_driver_framework::NodeProperty2>& props,
                                 std::ostream& os, const std::string& indent) {
-  uint32_t vid = GetVid(props);
-  uint32_t pid = GetPid(props);
-
   for (const auto& prop : props) {
     os << indent << "property { " << prop.key() << " = ";
-    os << StringifyPropertyValue(prop.value(), prop.key(), vid, pid) << " }\n";
+    os << StringifyPropertyValue(prop.value(), prop.key()) << " }\n";
   }
 }
 
@@ -311,15 +139,6 @@ inline void StringifyParentSpec(const fuchsia_driver_framework::ParentSpec2& spe
                                 const std::string& indent) {
   if (spec.bind_rules().empty() && spec.properties().empty()) {
     return;
-  }
-
-  uint32_t vid = GetVid(spec.bind_rules());
-  if (vid == 0) {
-    vid = GetVid(spec.properties());
-  }
-  uint32_t pid = GetPid(spec.bind_rules());
-  if (pid == 0) {
-    pid = GetPid(spec.properties());
   }
 
   os << indent << "bind_rules {\n";
@@ -337,7 +156,7 @@ inline void StringifyParentSpec(const fuchsia_driver_framework::ParentSpec2& spe
     }
     os << "(" << rule.key() << ", [";
     for (size_t i = 0; i < rule.values().size(); ++i) {
-      os << StringifyPropertyValue(rule.values()[i], rule.key(), vid, pid)
+      os << StringifyPropertyValue(rule.values()[i], rule.key())
          << (i == rule.values().size() - 1 ? "" : ", ");
     }
     os << "])\n";

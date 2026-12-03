@@ -1408,11 +1408,7 @@ mod tests {
         assert!(!parents1[0].bind_rules.iter().any(|r| {
             matches!(
                 r.key.as_str(),
-                "fuchsia.BIND_PROTOCOL"
-                    | "fuchsia.BIND_PLATFORM_DEV_VID"
-                    | "fuchsia.BIND_PLATFORM_DEV_PID"
-                    | "fuchsia.BIND_PLATFORM_DEV_DID"
-                    | "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
+                "fuchsia.BIND_PROTOCOL" | "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
             )
         }));
         assert!(parents1[0].properties.iter().any(|p| {
@@ -1425,12 +1421,7 @@ mod tests {
         assert!(!parents1[0].properties.iter().any(|p| {
             matches!(
                 p.key.as_str(),
-                "fuchsia.BIND_PROTOCOL"
-                    | "fuchsia.BIND_PLATFORM_DEV_VID"
-                    | "fuchsia.BIND_PLATFORM_DEV_PID"
-                    | "fuchsia.BIND_PLATFORM_DEV_DID"
-                    | "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
-                    | "fuchsia.NAME"
+                "fuchsia.BIND_PROTOCOL" | "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID" | "fuchsia.NAME"
             )
         }));
         assert!(parents1[1].properties.iter().any(|p| {

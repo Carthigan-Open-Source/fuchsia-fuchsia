@@ -616,22 +616,11 @@ sdk_molecule("core_bindlib") {
     "//src/devices/bind/fuchsia:fuchsia_sdk",
     "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_sdk",
     "//src/devices/bind/fuchsia.amlogic.platform:fuchsia.amlogic.platform_sdk",
-    "//src/devices/bind/fuchsia.arm.platform:fuchsia.arm.platform_sdk",
-    "//src/devices/bind/fuchsia.broadcom.platform:fuchsia.broadcom.platform_sdk",
     "//src/devices/bind/fuchsia.broadcom.platform.sdio:fuchsia.broadcom.platform.sdio_sdk",
-    "//src/devices/bind/fuchsia.designware.platform:fuchsia.designware.platform_sdk",
-    "//src/devices/bind/fuchsia.focaltech.platform:fuchsia.focaltech.platform_sdk",
-    "//src/devices/bind/fuchsia.google.platform:fuchsia.google.platform_sdk",
-    "//src/devices/bind/fuchsia.khadas.platform:fuchsia.khadas.platform_sdk",
-    "//src/devices/bind/fuchsia.nxp.platform:fuchsia.nxp.platform_sdk",
     "//src/devices/bind/fuchsia.pci:fuchsia.pci_sdk",
     "//src/devices/bind/fuchsia.platform:fuchsia.platform_sdk",
-    "//src/devices/bind/fuchsia.realtek.platform:fuchsia.realtek.platform_sdk",
     "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_sdk",
     "//src/devices/bind/fuchsia.serial:fuchsia.serial_sdk",
-    "//src/devices/bind/fuchsia.test.platform:fuchsia.test.platform_sdk",
-    "//src/devices/bind/fuchsia.ti.platform:fuchsia.ti.platform_sdk",
-    "//src/devices/bind/fuchsia.verisilicon.platform:fuchsia.verisilicon.platform_sdk",
   ]
 }
 

@@ -17,7 +17,6 @@ if (is_host) {
       "//sdk/lib/driver/devicetree/visitors:registry",
       "//sdk/lib/driver/devicetree/visitors/default",
       "//sdk/lib/driver/logging/cpp",
-      "//zircon/system/ulib/ddk-platform-defs",
       "//zircon/system/ulib/fbl",
     ]
     libs = [ "dl" ]

@@ -841,9 +841,6 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecForwardsProperties) {
             fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "test,compat")));
     for (const auto& prop : pdev_parent.properties()) {
       EXPECT_NE(prop.key(), bind_fuchsia::NAME);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_VID);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_PID);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_DID);
     }
   });
 
@@ -863,11 +860,6 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecForwardsProperties) {
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
             fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "test,compat"),
         }));
-    for (const auto& prop : props) {
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_VID);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_PID);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_DID);
-    }
   });
 }
 
@@ -906,9 +898,6 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecSanitizesColonInName) {
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service")));
     for (const auto& prop : pdev_parent.properties()) {
       EXPECT_NE(prop.key(), bind_fuchsia::NAME);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_VID);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_PID);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_DID);
     }
   });
 
@@ -927,11 +916,6 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecSanitizesColonInName) {
             fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
         }));
-    for (const auto& prop : props) {
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_VID);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_PID);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_DID);
-    }
   });
 }
 
@@ -1210,10 +1194,6 @@ TEST_F(PlatformBusTest, BoardNodeEmitsCompatible) {
     const auto props = platform_node.children().at("pt").GetProperties();
     EXPECT_THAT(props, ::testing::Contains(
                            fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,pbus-unit-test")));
-    for (const auto& prop : props) {
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_VID);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_PID);
-    }
   });
 }
 
@@ -1287,10 +1267,6 @@ TEST(PlatformBusBoardNodeTest, MissingPlatformIdEmitsX64Compatible) {
     const auto props = platform_node.children().at("pt").GetProperties();
     EXPECT_THAT(props,
                 ::testing::Contains(fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,x64")));
-    for (const auto& prop : props) {
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_VID);
-      EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_PID);
-    }
   });
 
   zx::result pbus_client =

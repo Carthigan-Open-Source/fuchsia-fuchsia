@@ -61,120 +61,11 @@ fn stringify_protocol(val: u32) -> String {
     format!("{name} ({val})")
 }
 
-fn stringify_vid(val: u32) -> String {
-    let name = match val {
-        0 => "GENERIC",
-        1 => "QEMU",
-        3 => "GOOGLE",
-        5 => "AMLOGIC",
-        6 => "BROADCOM",
-        9 => "NXP",
-        19 => "QUALCOMM",
-        _ => return val.to_string(),
-    };
-    format!("{name} ({val})")
-}
-
-fn stringify_pid(vid: u32, val: u32) -> String {
-    if vid == 3 {
-        let name = match val {
-            1 => Some("GAUSS"),
-            2 => Some("MACHINA"),
-            3 => Some("ASTRO"),
-            5 => Some("SHERLOCK"),
-            6 => Some("CLEO"),
-            7 => Some("EAGLE"),
-            8 => Some("VISALIA"),
-            9 => Some("C18"),
-            10 => Some("NELSON"),
-            11 => Some("VS680_EVK"),
-            12 => Some("LUIS"),
-            13 => Some("GOLDFISH"),
-            14 => Some("MOTMOT"),
-            15 => Some("AV400"),
-            16 => Some("PINECREST"),
-            17 => Some("CLOVER"),
-            18 => Some("VIOLET"),
-            19 => Some("KOLA"),
-            20 => Some("IRIS"),
-            _ => None,
-        };
-        if let Some(name) = name {
-            return format!("{name} ({val})");
-        }
-    }
-    val.to_string()
-}
-
-fn stringify_did(vid: u32, pid: u32, val: u32) -> String {
-    if vid == 0 && pid == 0 && val == 50 {
-        return format!("DEVICETREE ({val})");
-    }
-    val.to_string()
-}
-
-fn get_vid_from_props(props: &[fdf_framework::NodeProperty2]) -> u32 {
-    for prop in props {
-        if prop.key == "fuchsia.BIND_PLATFORM_DEV_VID"
-            && let fdf_framework::NodePropertyValue::IntValue(v) = prop.value
-        {
-            return v;
-        }
-    }
-    0
-}
-
-fn get_pid_from_props(props: &[fdf_framework::NodeProperty2]) -> u32 {
-    for prop in props {
-        if prop.key == "fuchsia.BIND_PLATFORM_DEV_PID"
-            && let fdf_framework::NodePropertyValue::IntValue(v) = prop.value
-        {
-            return v;
-        }
-    }
-    0
-}
-
-fn get_vid_from_rules(rules: &[fdf_framework::BindRule2]) -> u32 {
-    for rule in rules {
-        if rule.key == "fuchsia.BIND_PLATFORM_DEV_VID" {
-            for val in &rule.values {
-                if let fdf_framework::NodePropertyValue::IntValue(v) = val {
-                    return *v;
-                }
-            }
-        }
-    }
-    0
-}
-
-fn get_pid_from_rules(rules: &[fdf_framework::BindRule2]) -> u32 {
-    for rule in rules {
-        if rule.key == "fuchsia.BIND_PLATFORM_DEV_PID" {
-            for val in &rule.values {
-                if let fdf_framework::NodePropertyValue::IntValue(v) = val {
-                    return *v;
-                }
-            }
-        }
-    }
-    0
-}
-
-fn stringify_property_value(
-    value: &fdf_framework::NodePropertyValue,
-    key: &str,
-    vid: u32,
-    pid: u32,
-) -> String {
-    if let fdf_framework::NodePropertyValue::IntValue(val) = value {
-        match key {
-            "fuchsia.BIND_PROTOCOL" => return stringify_protocol(*val),
-            "fuchsia.BIND_PLATFORM_DEV_VID" => return stringify_vid(*val),
-            "fuchsia.BIND_PLATFORM_DEV_PID" => return stringify_pid(vid, *val),
-            "fuchsia.BIND_PLATFORM_DEV_DID" => return stringify_did(vid, pid, *val),
-            _ => {}
-        }
+fn stringify_property_value(value: &fdf_framework::NodePropertyValue, key: &str) -> String {
+    if let fdf_framework::NodePropertyValue::IntValue(val) = value
+        && key == "fuchsia.BIND_PROTOCOL"
+    {
+        return stringify_protocol(*val);
     }
 
     match value {
@@ -189,11 +80,8 @@ fn stringify_property_value(
 }
 
 fn stringify_properties(props: &[fdf_framework::NodeProperty2], out: &mut String, indent: &str) {
-    let vid = get_vid_from_props(props);
-    let pid = get_pid_from_props(props);
-
     for prop in props {
-        let val = stringify_property_value(&prop.value, &prop.key, vid, pid);
+        let val = stringify_property_value(&prop.value, &prop.key);
         let _ = writeln!(out, "{indent}property {{ {} = {val} }}", prop.key);
     }
 }
@@ -201,15 +89,6 @@ fn stringify_properties(props: &[fdf_framework::NodeProperty2], out: &mut String
 fn stringify_parent_spec(spec: &fdf_framework::ParentSpec2, out: &mut String, indent: &str) {
     if spec.bind_rules.is_empty() && spec.properties.is_empty() {
         return;
-    }
-
-    let mut vid = get_vid_from_rules(&spec.bind_rules);
-    if vid == 0 {
-        vid = get_vid_from_props(&spec.properties);
-    }
-    let mut pid = get_pid_from_rules(&spec.bind_rules);
-    if pid == 0 {
-        pid = get_pid_from_props(&spec.properties);
     }
 
     let _ = writeln!(out, "{indent}bind_rules {{");
@@ -220,7 +99,7 @@ fn stringify_parent_spec(spec: &fdf_framework::ParentSpec2, out: &mut String, in
             _ => "Unknown",
         };
         let values: Vec<String> =
-            rule.values.iter().map(|v| stringify_property_value(v, &rule.key, vid, pid)).collect();
+            rule.values.iter().map(|v| stringify_property_value(v, &rule.key)).collect();
         let _ = writeln!(out, "{indent}  {cond}({}, [{}])", rule.key, values.join(", "));
     }
     let _ = writeln!(out, "{indent}}}");
