@@ -63,6 +63,11 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/devices/..." ]
+  exclude_tests = [
+    # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
+    # not core/minimal images.
+    "//src/devices/usb/tests/usb:usb-bootfs-test",
+  ]
 }
 
 group("e2e_tests") {
