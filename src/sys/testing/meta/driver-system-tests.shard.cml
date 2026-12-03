@@ -21,6 +21,7 @@
                 "fuchsia.driver.development.Manager",
                 "fuchsia.driver.registrar.DriverRegistrar",
                 "fuchsia.driver.token.NodeBusTopology",
+                "fuchsia.sysmem2.Allocator",
             ],
             from: "parent",
             to: "#driver-system-tests",
