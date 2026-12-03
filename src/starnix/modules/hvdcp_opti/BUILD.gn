@@ -59,6 +59,7 @@ rustc_library("hvdcp_opti_module") {
     "//src/starnix/lib/starnix_sync",
     "//src/starnix/lib/starnix_syscalls",
     "//src/starnix/lib/starnix_uapi",
+    "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:futures-util",
     "//third_party/rust_crates:zerocopy",
@@ -86,12 +87,14 @@ rustc_test("hvdcp_opti_module_test") {
            "//src/starnix/lib/starnix_sync",
            "//src/starnix/lib/starnix_syscalls",
            "//src/starnix/lib/starnix_uapi",
+           "//third_party/rust_crates:anyhow",
            "//third_party/rust_crates:futures",
            "//third_party/rust_crates:futures-util",
            "//third_party/rust_crates:zerocopy",
          ] +
          [
            "//src/lib/fuchsia",
+           "//src/lib/fuchsia-async",
            "//src/storage/lib/vfs/rust:vfs",
          ]
   output_name = "starnix_modules_hvdcp_opti_lib_test"

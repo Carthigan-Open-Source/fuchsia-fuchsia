@@ -61,17 +61,21 @@ impl ServiceBinding {
 
 /// Registration scope passed to a driver's `bind` callback for a discovered FIDL service instance.
 ///
-/// Devices registered through [`Self::add_scoped_device`] and cleanup callbacks registered via
-/// [`Self::on_disconnect`] are tied to the lifetime of the service instance and any channel
-/// passed to [`Self::monitor_channel`] (later calls overwrite any previously monitored channel).
-/// When a monitored channel observes `ZX_CHANNEL_PEER_CLOSED`, or when the service instance
-/// directory entry is removed or replaced in `/svc/<S::SERVICE_NAME>`, the watcher runs all
-/// registered teardown hooks and device removals in reverse registration order on the kernel's
-/// main async executor.
+/// If `bind` returns `Err(...)`, all hooks and scoped devices registered so far run immediately
+/// in reverse registration order and nothing is retained. If `bind` returns `Ok(())` with at least
+/// one registered disconnect hook or scoped device, devices registered through
+/// [`Self::add_scoped_device`] and cleanup callbacks registered via [`Self::on_disconnect`] remain
+/// tied to the lifetime of the service instance and any channel passed to
+/// [`Self::monitor_channel`] or [`Self::monitor_async_channel`] (later calls overwrite any
+/// previously monitored channel). If `bind` returns `Ok(())` without registering any hooks or
+/// scoped devices, the scope (and any monitored channel) is dropped immediately.
+///
+/// Reverse registration order ensures child [`Device`]s registered after their parent [`Device`]
+/// are removed child-before-parent, as required by
+/// [`DeviceRegistry::remove_device`](crate::device::DeviceRegistry::remove_device).
 #[derive(Default)]
 pub struct ServiceBindingScope {
     binding: ServiceBinding,
-    torn_down: bool,
 }
 
 impl ServiceBindingScope {
@@ -79,33 +83,27 @@ impl ServiceBindingScope {
     /// channel for `ZX_CHANNEL_PEER_CLOSED`, running all registered teardown hooks when the
     /// remote peer closes its endpoint.
     pub fn monitor_channel<P: SynchronousProxy + Send + Sync + 'static>(&mut self, proxy: Arc<P>) {
-        if !self.torn_down {
-            self.binding.monitored_channel = Some(proxy);
-        }
+        self.binding.monitored_channel = Some(proxy);
     }
 
     /// Retains an async FIDL `proxy` for the duration of the binding and monitors its underlying
     /// Zircon channel for `ZX_CHANNEL_PEER_CLOSED`, running all registered teardown hooks when the
     /// remote peer closes its endpoint.
     pub fn monitor_async_channel<P: Proxy + Send + Sync + 'static>(&mut self, proxy: P) {
-        if !self.torn_down {
-            self.binding.monitored_channel = Some(Arc::new(AsyncProxyChannel(proxy)));
-        }
+        self.binding.monitored_channel = Some(Arc::new(AsyncProxyChannel(proxy)));
     }
 
     /// Registers `hook` to be invoked on the kernel's main async executor with
     /// [`KernelThreads::system_task`](crate::task::KernelThreads::system_task) when the binding
-    /// disconnects, executing in reverse registration order relative to other hooks and scoped
-    /// devices.
+    /// disconnects (or rolls back if `bind` returns `Err`), executing in reverse registration
+    /// order relative to other hooks and scoped devices.
     pub fn on_disconnect(&mut self, hook: impl FnOnce(&CurrentTask) + Send + 'static) {
-        if !self.torn_down {
-            self.binding.teardown_hooks.push(Box::new(hook));
-        }
+        self.binding.teardown_hooks.push(Box::new(hook));
     }
 
     /// Registers a disconnect hook that removes `device` via
     /// [`DeviceRegistry::remove_device`](crate::device::DeviceRegistry::remove_device) when the
-    /// binding disconnects, returning `device`.
+    /// binding disconnects (or rolls back if `bind` returns `Err`), returning `device`.
     pub fn add_scoped_device(&mut self, device: Device) -> Device {
         let device_to_remove = device.clone();
         self.on_disconnect(move |current_task| {
@@ -114,11 +112,7 @@ impl ServiceBindingScope {
         device
     }
 
-    /// Runs all registered disconnect hooks and device removals immediately in reverse
-    /// registration order, clears any monitored channel, and marks the scope as torn down so no
-    /// active binding is recorded.
-    pub fn teardown(&mut self, current_task: &CurrentTask) {
-        self.torn_down = true;
+    fn teardown(mut self, current_task: &CurrentTask) {
         self.binding.teardown(current_task);
     }
 
@@ -129,7 +123,9 @@ impl ServiceBindingScope {
         ActiveBinding,
         Option<(Arc<dyn MonitoredChannel>, futures::channel::oneshot::Receiver<()>)>,
     )> {
-        if self.torn_down {
+        if self.binding.teardown_hooks.is_empty() {
+            // Drop any monitored channel immediately when the driver attached nothing to tear
+            // down so ignored instances retain no open channels or monitor tasks.
             return None;
         }
         let (cancel_tx, monitored) = match self.binding.monitored_channel.clone() {
@@ -153,7 +149,6 @@ impl std::fmt::Debug for ServiceBindingScope {
         f.debug_struct("ServiceBindingScope")
             .field("has_monitored_channel", &self.binding.monitored_channel.is_some())
             .field("teardown_hooks_len", &self.binding.teardown_hooks.len())
-            .field("torn_down", &self.torn_down)
             .finish()
     }
 }
@@ -211,8 +206,8 @@ trait ServiceDriver<S: ServiceMarker>: Send + Sync {
     ) -> BoxFuture<'a, ()>;
 }
 
-struct DriverEntry<S: ServiceMarker, P, Probe, ProbeFut, Bind> {
-    probe: Probe,
+struct DriverEntry<S: ServiceMarker, P, Prepare, PrepareFut, Bind> {
+    prepare: Prepare,
     /// Protects `bind` and `active_bindings`, serializing all `teardown` and `bind` calls for
     /// this driver so an old binding's teardown always completes before a replacement or
     /// restarted instance's `bind` closure runs.
@@ -221,20 +216,22 @@ struct DriverEntry<S: ServiceMarker, P, Probe, ProbeFut, Bind> {
     /// never lock `ServiceWatcherState::inner`; instance liveness and channel closure are checked
     /// via lock-free atomics (`InstanceEntry::active`) and kernel handle signals.
     state: LockDepMutex<DriverState<Bind>, ServiceWatcherDriverStateLock>,
-    _marker: PhantomData<fn(S, P, ProbeFut)>,
+    _marker: PhantomData<fn(S, P, PrepareFut)>,
 }
 
-impl<S, P, Probe, ProbeFut, Bind> DriverEntry<S, P, Probe, ProbeFut, Bind>
+impl<S, P, Prepare, PrepareFut, Bind> DriverEntry<S, P, Prepare, PrepareFut, Bind>
 where
     S: ServiceMarker<Proxy: Send + Sync + 'static>,
     P: Send + 'static,
-    Probe: Fn(Arc<S::Proxy>) -> ProbeFut + Send + Sync + 'static,
-    ProbeFut: Future<Output = Option<P>> + Send + 'static,
-    Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) + Send + 'static,
+    Prepare: Fn(Arc<S::Proxy>) -> PrepareFut + Send + Sync + 'static,
+    PrepareFut: Future<Output = Option<P>> + Send + 'static,
+    Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) -> Result<(), anyhow::Error>
+        + Send
+        + 'static,
 {
-    fn new(probe: Probe, bind: Bind) -> Arc<Self> {
+    fn new(prepare: Prepare, bind: Bind) -> Arc<Self> {
         Arc::new(Self {
-            probe,
+            prepare,
             state: LockDepMutex::new(DriverState { bind, active_bindings: Vec::new() }),
             _marker: PhantomData,
         })
@@ -263,34 +260,40 @@ where
                 return;
             };
             let system_task = kernel.kthreads.system_task();
-            let mut state = self.state.lock();
-            Self::cleanup_stale_bindings_locked(&mut state, system_task);
+            {
+                let mut state = self.state.lock();
+                Self::cleanup_stale_bindings_locked(&mut state, system_task);
+            }
+            // Service tasks run inside `fasync::Task::local` on `kthreads`, whose outer
+            // `WrappedMainFuture` only cleans up when the loop exits, so flush any
+            // `FsNode`/`FileObject` drops queued by teardown hooks now.
+            system_task.trigger_delayed_releaser();
         }
         watcher_state.prune_inactive_instances();
     }
 
-    async fn probe_and_bind_instance(
+    async fn prepare_and_bind_instance(
         &self,
         watcher_state: &Arc<ServiceWatcherState<S>>,
         weak_kernel: &Weak<Kernel>,
         instance: InstanceEntry<S::Proxy>,
     ) {
-        let Some(probed) = (self.probe)(instance.proxy.clone()).await else {
+        let Some(prepared) = (self.prepare)(instance.proxy.clone()).await else {
             return;
         };
         if let Some(kernel) = weak_kernel.upgrade()
             && instance.active.load(Ordering::Acquire)
         {
-            self.bind_probed(kernel.kthreads.system_task(), watcher_state, &instance, probed);
+            self.bind_prepared(kernel.kthreads.system_task(), watcher_state, &instance, prepared);
         }
     }
 
-    fn bind_probed(
+    fn bind_prepared(
         &self,
         system_task: &CurrentTask,
         watcher_state: &Arc<ServiceWatcherState<S>>,
         instance: &InstanceEntry<S::Proxy>,
-        probed: P,
+        prepared: P,
     ) {
         let monitored_channel = {
             let mut state = self.state.lock();
@@ -309,8 +312,15 @@ where
                 None
             } else {
                 let mut scope = ServiceBindingScope::default();
-                (state.bind)(system_task, probed, &mut scope);
-                if let Some((active, monitored)) =
+                if let Err(e) = (state.bind)(system_task, prepared, &mut scope) {
+                    log_warn!(
+                        "{}: failed to bind instance {}: {e:#}",
+                        S::SERVICE_NAME,
+                        instance.name
+                    );
+                    scope.teardown(system_task);
+                    None
+                } else if let Some((active, monitored)) =
                     scope.into_active_binding(instance.active.clone())
                 {
                     state.active_bindings.push(active);
@@ -321,6 +331,7 @@ where
             }
         };
 
+        system_task.trigger_delayed_releaser();
         watcher_state.prune_inactive_instances();
 
         if let Some((monitored_channel, cancel_rx)) = monitored_channel {
@@ -359,13 +370,16 @@ where
     }
 }
 
-impl<S, P, Probe, ProbeFut, Bind> ServiceDriver<S> for DriverEntry<S, P, Probe, ProbeFut, Bind>
+impl<S, P, Prepare, PrepareFut, Bind> ServiceDriver<S>
+    for DriverEntry<S, P, Prepare, PrepareFut, Bind>
 where
     S: ServiceMarker<Proxy: Send + Sync + 'static>,
     P: Send + 'static,
-    Probe: Fn(Arc<S::Proxy>) -> ProbeFut + Send + Sync + 'static,
-    ProbeFut: Future<Output = Option<P>> + Send + 'static,
-    Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) + Send + 'static,
+    Prepare: Fn(Arc<S::Proxy>) -> PrepareFut + Send + Sync + 'static,
+    PrepareFut: Future<Output = Option<P>> + Send + 'static,
+    Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) -> Result<(), anyhow::Error>
+        + Send
+        + 'static,
 {
     fn handle_instance<'a>(
         &'a self,
@@ -374,7 +388,7 @@ where
         instance: InstanceEntry<S::Proxy>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.probe_and_bind_instance(state, weak_kernel, instance).await;
+            self.prepare_and_bind_instance(state, weak_kernel, instance).await;
             DriverEntry::cleanup_stale_bindings(self, state, weak_kernel).await;
         })
     }
@@ -545,38 +559,54 @@ impl<S: ServiceMarker<Proxy: Send + Sync + 'static>> ServiceWatcherState<S> {
 pub struct ServiceWatcher<S: ServiceMarker>(PhantomData<S>);
 
 impl<S: ServiceMarker<Proxy: Send + Sync + 'static>> ServiceWatcher<S> {
-    /// Registers a driver that binds each discovered service instance on the kernel's main async
-    /// executor.
+    /// Registers a subscriber whose synchronous `bind` callback is invoked for each discovered
+    /// instance of service `S`.
+    ///
+    /// Equivalent to [`Self::register_with_prepare`] with a no-op `prepare` that forwards
+    /// `Arc<S::Proxy>` directly to `bind`. Already-live instances are replayed asynchronously on
+    /// the kernel's main async executor.
+    ///
+    /// Returning `Err` from `bind` logs a warning and automatically rolls back any hooks or scoped
+    /// devices already attached to `scope`.
     pub fn register<Bind>(kernel: &Kernel, marker: S, bind: Bind)
     where
-        Bind: FnMut(&CurrentTask, Arc<S::Proxy>, &mut ServiceBindingScope) + Send + 'static,
+        Bind: FnMut(
+                &CurrentTask,
+                Arc<S::Proxy>,
+                &mut ServiceBindingScope,
+            ) -> Result<(), anyhow::Error>
+            + Send
+            + 'static,
     {
-        Self::register_with_probe(kernel, marker, async |proxy| Some(proxy), bind);
+        Self::register_with_prepare(kernel, marker, async |proxy| Some(proxy), bind);
     }
 
-    /// Registers a driver that probes each discovered service instance asynchronously (without
-    /// holding kernel locks) and, when `probe` returns `Some(probed)`, invokes `bind` on the
-    /// kernel's main async executor with
+    /// Registers a subscriber that asynchronously prepares each discovered instance of service `S`
+    /// (without holding kernel locks) and, when `prepare` returns `Some(prepared)`, invokes `bind`
+    /// on the kernel's main async executor with
     /// [`KernelThreads::system_task`](crate::task::KernelThreads::system_task) and a
     /// [`ServiceBindingScope`].
     ///
-    /// `probe` futures may run concurrently across instances, whereas `bind` and teardown
+    /// `prepare` futures may run concurrently across instances, whereas `bind` and teardown
     /// invocations are serialized per driver after synchronously tearing down any stale bindings.
-    /// Any active service instances discovered before this call are replayed to the driver on the
-    /// kernel's main async executor.
-    pub fn register_with_probe<P, Probe, ProbeFut, Bind>(
+    /// Returning `Err` from `bind` logs a warning and automatically rolls back `scope`. Any active
+    /// service instances discovered before this call are replayed to the driver on the kernel's
+    /// main async executor.
+    pub fn register_with_prepare<P, Prepare, PrepareFut, Bind>(
         kernel: &Kernel,
         _marker: S,
-        probe: Probe,
+        prepare: Prepare,
         bind: Bind,
     ) where
         P: Send + 'static,
-        Probe: Fn(Arc<S::Proxy>) -> ProbeFut + Send + Sync + 'static,
-        ProbeFut: Future<Output = Option<P>> + Send + 'static,
-        Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) + Send + 'static,
+        Prepare: Fn(Arc<S::Proxy>) -> PrepareFut + Send + Sync + 'static,
+        PrepareFut: Future<Output = Option<P>> + Send + 'static,
+        Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) -> Result<(), anyhow::Error>
+            + Send
+            + 'static,
     {
         let state = Self::ensure_watcher_started(kernel);
-        let driver: Arc<dyn ServiceDriver<S>> = DriverEntry::new(probe, bind);
+        let driver: Arc<dyn ServiceDriver<S>> = DriverEntry::new(prepare, bind);
         let existing_instances = {
             let mut inner = state.inner.lock();
             inner.instances.retain(|entry| entry.active.load(Ordering::Acquire));
@@ -633,7 +663,7 @@ impl<S: ServiceMarker<Proxy: Send + Sync + 'static>> ServiceWatcher<S> {
     /// # Panics
     ///
     /// Panics if called more than once or after any [`Self::register`] or
-    /// [`Self::register_with_probe`] call for `S` on `kernel`.
+    /// [`Self::register_with_prepare`] call for `S` on `kernel`.
     pub fn watch_dir_for_testing(kernel: &Kernel, _marker: S, service_dir: Arc<Simple>) {
         let state = kernel.expando.get::<ServiceWatcherState<S>>();
         assert!(
@@ -688,7 +718,7 @@ mod tests {
     use fidl_fuchsia_hardware_power_stats as fpowerstats;
     use futures::channel::{mpsc, oneshot};
     use starnix_sync::Mutex;
-    use starnix_uapi::error;
+    use starnix_uapi::{errno, error};
     use std::collections::HashSet;
     use vfs::directory::helper::DirectlyMutable as _;
 
@@ -712,6 +742,19 @@ mod tests {
             .expect("add service instance");
     }
 
+    /// Adds a service instance whose `device` endpoint forwards each opened server channel to the
+    /// returned receiver.
+    fn add_instance_with_channels(
+        dir: &Arc<Simple>,
+        name: &str,
+    ) -> mpsc::UnboundedReceiver<zx::Channel> {
+        let (tx, rx) = mpsc::unbounded();
+        add_instance(dir, name, move |ch| {
+            let _ = tx.unbounded_send(ch);
+        });
+        rx
+    }
+
     #[::fuchsia::test]
     async fn watches_multiple_instances_concurrently() {
         spawn_kernel_and_run(async |current_task| {
@@ -728,7 +771,7 @@ mod tests {
             let done_tx = Arc::new(Mutex::new(Some(done_tx)));
             let seen = Arc::new(Mutex::new(HashSet::new()));
 
-            ServiceWatcher::register_with_probe(
+            ServiceWatcher::register_with_prepare(
                 kernel,
                 fpowerstats::ServiceMarker,
                 move |instance| {
@@ -737,8 +780,8 @@ mod tests {
                     async move {
                         let name = instance.instance_name().to_string();
                         if name == "first" {
-                            // Wait for `"second"` to enter `probe` before completing `"first"`,
-                            // verifying that `probe` runs concurrently across instances.
+                            // Wait for `"second"` to enter `prepare` before completing `"first"`,
+                            // verifying that `prepare` runs concurrently across instances.
                             let rx = second_rx.lock().take().expect("second_rx taken once");
                             let _ = rx.await;
                         } else if name == "second" {
@@ -757,6 +800,7 @@ mod tests {
                     {
                         let _ = tx.send(std::mem::take(&mut *seen));
                     }
+                    Ok(())
                 },
             );
 
@@ -781,6 +825,7 @@ mod tests {
                 fpowerstats::ServiceMarker,
                 move |_current_task, instance, _scope| {
                     let _ = early_tx.unbounded_send(instance.instance_name().to_string());
+                    Ok(())
                 },
             );
 
@@ -794,6 +839,7 @@ mod tests {
                 fpowerstats::ServiceMarker,
                 move |_current_task, instance, _scope| {
                     let _ = late_tx.unbounded_send(instance.instance_name().to_string());
+                    Ok(())
                 },
             );
             assert_eq!(late_rx.next().await.as_deref(), Some("first"));
@@ -809,7 +855,7 @@ mod tests {
     fn register_recording_driver(
         kernel: &Arc<Kernel>,
         device_name: &'static str,
-        teardown_instance: Option<&'static str>,
+        fail_instance: Option<&'static str>,
     ) -> (mpsc::UnboundedReceiver<String>, Arc<Mutex<Vec<starnix_uapi::device_id::DeviceId>>>) {
         let (event_tx, event_rx) = mpsc::unbounded();
         let devts = Arc::new(Mutex::new(Vec::new()));
@@ -819,7 +865,8 @@ mod tests {
             fpowerstats::ServiceMarker,
             move |current_task, instance, scope| {
                 let name = instance.instance_name().to_string();
-                let proxy = Arc::new(instance.connect_to_device_sync().expect("connect to device"));
+                let proxy =
+                    Arc::new(instance.connect_to_device_sync().expect("connect_to_device_sync"));
                 scope.monitor_channel(proxy);
 
                 for hook in ["hook1", "hook2"] {
@@ -835,16 +882,15 @@ mod tests {
                     kernel
                         .device_registry
                         .add_misc_device(kernel, device_name.into(), simple_device_ops::<DevNull>)
-                        .expect("add misc device"),
+                        .expect("add_misc_device"),
                 );
                 devts_for_bind.lock().push(misc_dev.metadata().expect("metadata").devt);
 
-                if teardown_instance == Some(name.as_str()) {
-                    scope.teardown(current_task);
-                    let _ = event_tx.unbounded_send(format!("teardown:{name}"));
-                } else {
-                    let _ = event_tx.unbounded_send(format!("bind:{name}"));
+                if fail_instance == Some(name.as_str()) {
+                    return Err(errno!(EIO).into());
                 }
+                let _ = event_tx.unbounded_send(format!("bind:{name}"));
+                Ok(())
             },
         );
         (event_rx, devts)
@@ -855,16 +901,10 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             let dir = start_test_service_dir(kernel);
-            let (mut event_rx, devts) = register_recording_driver(
-                kernel,
-                "watcher_misc",
-                /* teardown_instance = */ None,
-            );
+            let (mut event_rx, devts) =
+                register_recording_driver(kernel, "watcher_misc", /* fail_instance = */ None);
 
-            let (first_srv_tx, mut first_srv_rx) = mpsc::unbounded();
-            add_instance(&dir, "first", move |ch| {
-                let _ = first_srv_tx.unbounded_send(ch);
-            });
+            let mut first_srv_rx = add_instance_with_channels(&dir, "first");
             assert_eq!(event_rx.next().await.as_deref(), Some("bind:first"));
             let first_server = first_srv_rx.next().await.expect("first server channel");
 
@@ -888,10 +928,7 @@ mod tests {
                 error!(ENODEV)
             );
 
-            let (second_srv_tx, mut second_srv_rx) = mpsc::unbounded();
-            add_instance(&dir, "second", move |ch| {
-                let _ = second_srv_tx.unbounded_send(ch);
-            });
+            let mut second_srv_rx = add_instance_with_channels(&dir, "second");
             assert_eq!(event_rx.next().await.as_deref(), Some("bind:second"));
             let second_server = second_srv_rx.next().await.expect("second server channel");
             assert_eq!(devts.lock()[1], first_devt);
@@ -937,9 +974,10 @@ mod tests {
                                 "watcher_replace_misc".into(),
                                 simple_device_ops::<DevNull>,
                             )
-                            .expect("add misc device"),
+                            .expect("add_misc_device"),
                     );
                     let _ = event_tx.unbounded_send(format!("bind:{current_gen}"));
+                    Ok(())
                 },
             );
 
@@ -965,42 +1003,71 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn teardown_during_bind_allows_subsequent_instance() {
+    async fn rolls_back_scope_when_bind_returns_err() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             let dir = start_test_service_dir(kernel);
             let (mut event_rx, devts) = register_recording_driver(
                 kernel,
-                "teardown_misc",
-                /* teardown_instance = */ Some("failing"),
+                "rollback_misc",
+                /* fail_instance = */ Some("failing"),
             );
 
-            let (_failing_srv_tx, _failing_srv_rx) = mpsc::unbounded();
-            add_instance(&dir, "failing", move |ch| {
-                let _ = _failing_srv_tx.unbounded_send(ch);
-            });
+            let mut failing_srv_rx = add_instance_with_channels(&dir, "failing");
             assert_eq!(event_rx.next().await.as_deref(), Some("hook2:failing"));
             assert_eq!(event_rx.next().await.as_deref(), Some("hook1:failing"));
-            assert_eq!(event_rx.next().await.as_deref(), Some("teardown:failing"));
+            let failing_server = failing_srv_rx.next().await.expect("failing server channel");
+            fasync::OnSignals::new(&failing_server, zx::Signals::CHANNEL_PEER_CLOSED)
+                .await
+                .expect("monitored channel closed on rollback");
 
             let registry = &kernel.device_registry;
             assert!(
-                registry.objects.root.lookup("devices/virtual/misc/teardown_misc".into()).is_none()
+                registry.objects.root.lookup("devices/virtual/misc/rollback_misc".into()).is_none()
             );
 
-            // Adding `"healthy"` while `"failing"` is still in `/svc` must bind immediately and
-            // reuse the freed misc minor number.
-            let (healthy_srv_tx, mut healthy_srv_rx) = mpsc::unbounded();
-            add_instance(&dir, "healthy", move |ch| {
-                let _ = healthy_srv_tx.unbounded_send(ch);
-            });
+            // Adding `"healthy"` while `"failing"` is still in `/svc` must bind cleanly and reuse
+            // the freed misc minor number.
+            let mut healthy_srv_rx = add_instance_with_channels(&dir, "healthy");
             assert_eq!(event_rx.next().await.as_deref(), Some("bind:healthy"));
             let _healthy_server = healthy_srv_rx.next().await.expect("healthy server channel");
             let recorded_devts = devts.lock().clone();
             assert_eq!(recorded_devts[1], recorded_devts[0]);
             assert!(
-                registry.objects.root.lookup("devices/virtual/misc/teardown_misc".into()).is_some()
+                registry.objects.root.lookup("devices/virtual/misc/rollback_misc".into()).is_some()
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn empty_scope_is_released_immediately() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+            let (bound_tx, mut bound_rx) = mpsc::unbounded();
+
+            ServiceWatcher::register(
+                kernel,
+                fpowerstats::ServiceMarker,
+                move |_current_task, instance, scope| {
+                    let proxy = Arc::new(
+                        instance.connect_to_device_sync().expect("connect_to_device_sync"),
+                    );
+                    scope.monitor_channel(proxy);
+                    let _ = bound_tx.unbounded_send(());
+                    // Register no disconnect hooks or scoped devices; `scope` must drop
+                    // immediately and close the monitored channel.
+                    Ok(())
+                },
+            );
+
+            let mut srv_rx = add_instance_with_channels(&dir, "ignored");
+            bound_rx.next().await.expect("bind ran");
+            let server_ch = srv_rx.next().await.expect("server channel opened");
+            fasync::OnSignals::new(&server_ch, zx::Signals::CHANNEL_PEER_CLOSED)
+                .await
+                .expect("empty scope should drop monitored channel immediately");
         })
         .await;
     }
@@ -1012,13 +1079,13 @@ mod tests {
         let service_dir = vfs::directory::serve_read_only(dir, vfs::ExecutionScope::new());
         let state = Arc::new(ServiceWatcherState::<fpowerstats::ServiceMarker>::default());
         let called = Arc::new(AtomicBool::new(false));
-        let called_for_probe = called.clone();
+        let called_for_prepare = called.clone();
         state.inner.lock().drivers.push(DriverEntry::new(
             move |_| {
-                called_for_probe.store(true, Ordering::SeqCst);
+                called_for_prepare.store(true, Ordering::SeqCst);
                 async { Some(()) }
             },
-            |_, (), _| {},
+            |_, (), _| Ok(()),
         ));
 
         state

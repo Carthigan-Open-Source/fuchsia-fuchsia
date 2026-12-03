@@ -553,20 +553,11 @@ fn register_fcc_device(
     ServiceWatcher::register(
         kernel,
         fbattery::ChargerServiceMarker,
-        move |current_task, instance, scope| {
+        move |_current_task, instance, scope| {
             if bound.load(Ordering::Acquire) {
-                log_warn!("fcc cooling device already bound to a ChargerService");
-                scope.teardown(current_task);
-                return;
+                return Err(anyhow!("fcc cooling device already bound to a ChargerService"));
             }
-            let proxy = match instance.connect_to_device() {
-                Ok(proxy) => proxy,
-                Err(e) => {
-                    log_error!("Failed to connect to battery Charger: {e:?}");
-                    scope.teardown(current_task);
-                    return;
-                }
-            };
+            let proxy = instance.connect_to_device()?;
             bound.store(true, Ordering::Release);
             scope.monitor_async_channel(proxy.clone());
             let id = ops.connect(proxy);
@@ -576,6 +567,7 @@ fn register_fcc_device(
                 ops_for_disconnect.disconnect(id);
                 bound_for_disconnect.store(false, Ordering::Release);
             });
+            Ok(())
         },
     );
     Ok(())
@@ -956,9 +948,36 @@ mod tests {
             );
             cooling_device_init(kernel, vec!["fcc=8".to_string()]).expect("cooling_device_init");
 
+            // Trailing observer provides deterministic dispatch/teardown barriers.
+            let (observer_tx, mut observer_rx) = mpsc::unbounded();
+            ServiceWatcher::register(
+                kernel,
+                fbattery::ChargerServiceMarker,
+                move |_current_task, instance, scope| {
+                    let name = instance.instance_name().to_string();
+                    let _ = observer_tx.unbounded_send(format!("bind:{name}"));
+                    if name == "extra" {
+                        let disconnect_tx = observer_tx.clone();
+                        scope.on_disconnect(move |_| {
+                            let _ = disconnect_tx.unbounded_send("disconnect:extra".to_string());
+                        });
+                    }
+                    Ok(())
+                },
+            );
+
             // First instance binds and opens its `Charger` channel.
             let mut first_channels = add_charger_instance(&dir, "first");
             let first_channel = first_channels.next().await.expect("first charger connected");
+            assert_eq!(observer_rx.next().await.as_deref(), Some("bind:first"));
+
+            // A coexisting duplicate instance is rejected by `bound` before connecting.
+            let mut extra_channels = add_charger_instance(&dir, "extra");
+            assert_eq!(observer_rx.next().await.as_deref(), Some("bind:extra"));
+            assert!(extra_channels.try_recv().is_err());
+            dir.remove_entry("extra", /* must_be_directory = */ false)
+                .expect("remove extra charger");
+            assert_eq!(observer_rx.next().await.as_deref(), Some("disconnect:extra"));
 
             // Peer closure on the active `Charger` channel clears the singleton guard so a
             // replacement binds cleanly.
@@ -966,6 +985,8 @@ mod tests {
             let mut restarted_channels = add_charger_instance(&dir, "restarted");
             let restarted_channel =
                 restarted_channels.next().await.expect("restarted charger connected");
+            assert_eq!(observer_rx.next().await.as_deref(), Some("bind:restarted"));
+            assert!(extra_channels.try_recv().is_err());
 
             // Tear down the final async `ChargerProxy` binding before returning so no
             // `fuchsia_async::Channel` remains stored in `Kernel::expando` if the user thread
