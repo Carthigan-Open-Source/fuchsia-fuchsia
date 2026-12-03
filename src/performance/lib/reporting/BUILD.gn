@@ -31,7 +31,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_host) {
   python_library("reporting") {
-    testonly = true
     sources = [
       "__init__.py",
       "metrics.py",

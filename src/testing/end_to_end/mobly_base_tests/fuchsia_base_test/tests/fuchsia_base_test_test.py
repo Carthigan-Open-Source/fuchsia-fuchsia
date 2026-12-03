@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 """Unit tests for fuchsia_base_test."""
 
+import pathlib
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -331,6 +333,35 @@ class FuchsiaBaseTestTests(unittest.IsolatedAsyncioTestCase):
                             )
                         else:
                             save_bugreport.assert_not_called()
+
+    def test_class_artifact_path(self) -> None:
+        """Test class_artifact_path() returns the teardown_class artifacts
+        directory, or a file in it, and creates the directory."""
+        with tempfile.TemporaryDirectory() as log_path:
+            config = config_parser.TestRunConfig()
+            config.testbed_name = "FakeTestbed"
+            config.log_path = log_path
+            test_obj = fuchsia_base_test.FuchsiaBaseTest(config)
+            class_dir = pathlib.Path(test_obj.log_path) / "teardown_class"
+
+            self.assertFalse(class_dir.exists())
+            self.assertEqual(test_obj.class_artifact_path(), class_dir)
+            self.assertTrue(class_dir.is_dir())
+            self.assertEqual(
+                test_obj.class_artifact_path("summary.json"),
+                class_dir / "summary.json",
+            )
+
+    def test_suite_description(self) -> None:
+        """Test suite_description() describes the test class."""
+        desc = fuchsia_base_test.FuchsiaBaseTest.suite_description(
+            "fuchsia.example"
+        )
+
+        self.assertEqual(desc["test_suite"], "fuchsia.example")
+        self.assertEqual(desc["test_class"], "FuchsiaBaseTest")
+        self.assertEqual(desc["code_path"], fuchsia_base_test.__file__)
+        self.assertIn("Fuchsia-specific base test class", desc["doc"])
 
     def _mock_power_switch_and_usb_power_hub(
         self,

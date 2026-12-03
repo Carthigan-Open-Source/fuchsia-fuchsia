@@ -6,7 +6,10 @@ import("//build/python/python_library.gni")
 
 group("tests") {
   testonly = true
-  deps = [ "tests" ]
+  deps = [
+    "performance:tests",
+    "tests",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

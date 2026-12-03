@@ -5,6 +5,7 @@
 
 import asyncio
 import enum
+import inspect
 import logging
 import os
 import pathlib
@@ -23,6 +24,7 @@ from mobly import config_parser as mobly_config_parser
 from mobly import signals
 from mobly.records import TestResultRecord
 from mobly_controller import fuchsia_device as fuchsia_device_mobly_controller
+from reporting import metrics
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -371,6 +373,17 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         if self.adb_bugreport_on == AdbBugreportOn.TEARDOWN_TEST_ON_FAIL:
             await self._collect_adb_bugreports(directory=self.test_case_path)
 
+    def class_artifact_path(self, file_name: str = "") -> pathlib.Path:
+        """Returns `file_name` in the directory in which `teardown_class()`
+        saves artifacts, or the directory itself, creating it.
+
+        For artifacts of the whole test class, rather than of the current test
+        case (`output_file_path()`).
+        """
+        class_dir = pathlib.Path(self._teardown_class_artifacts)
+        class_dir.mkdir(parents=True, exist_ok=True)
+        return class_dir / file_name
+
     def output_dir(self) -> pathlib.Path:
         if getattr(self, "test_case_path", None):
             return pathlib.Path(self.test_case_path)
@@ -383,6 +396,17 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
 
     def output_file_path(self, file_name: str) -> pathlib.Path:
         return self.output_dir().joinpath(file_name)
+
+    @classmethod
+    def suite_description(cls, test_suite: str) -> metrics.SuiteDescription:
+        """Describes this test class in metrics docs."""
+        return metrics.SuiteDescription(
+            test_suite=test_suite,
+            test_class=cls.__name__,
+            doc=inspect.getdoc(cls) or "",
+            code_path=inspect.getfile(cls),
+            line_no=inspect.getsourcelines(cls)[1],
+        )
 
     async def on_pass(self, record: TestResultRecord) -> None:
         pass

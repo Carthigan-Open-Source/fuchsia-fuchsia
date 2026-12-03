@@ -12,7 +12,6 @@ package(default_applicable_licenses = ["//:license"])
 # @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "reporting",
-    testonly = True,
     srcs = [
         "__init__.py",
         "metrics.py",
