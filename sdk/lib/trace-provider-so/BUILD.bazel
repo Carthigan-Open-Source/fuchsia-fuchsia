@@ -1,0 +1,16 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+# Expose the .api and .ifs files to the definition of the library.
+exports_files(
+    [
+        "libtrace-provider-so.ifs",
+        "trace-provider-so.api",
+    ],
+    visibility = [
+        "//zircon/system/ulib/trace-provider:__pkg__",
+    ],
+)

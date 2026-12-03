@@ -118,6 +118,7 @@ CC_PREBUILT_SHARED_LIBRARY_ATOMS = [
     "//src/memory/heapdump/instrumentation:instrumentation_idk",
     "//src/memory/sampler/instrumentation:instrumentation_idk",
     "//zircon/system/ulib/trace-engine:trace-engine_idk",
+    "//zircon/system/ulib/trace-provider:trace-provider-so_idk",
 ]
 
 CC_PREBUILT_STATIC_LIBRARY_ATOMS = [

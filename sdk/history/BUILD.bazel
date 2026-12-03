@@ -22,5 +22,6 @@ package_group(
         "//src/memory/heapdump/instrumentation",
         "//src/memory/sampler/instrumentation",
         "//zircon/system/ulib/trace-engine",
+        "//zircon/system/ulib/trace-provider",
     ],
 )
