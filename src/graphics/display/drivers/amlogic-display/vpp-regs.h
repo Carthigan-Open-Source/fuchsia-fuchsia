@@ -75,12 +75,28 @@
 
 namespace amlogic_display {
 
+constexpr uint32_t kVppPostBlendBlendDummyData = 0x3968u << 2;
+
 class VppClipMisc1Reg : public hwreg::RegisterBase<VppClipMisc1Reg, uint32_t> {
  public:
   DEF_FIELD(29, 20, r_clamp);
   DEF_FIELD(19, 10, g_clamp);
   DEF_FIELD(9, 0, b_clamp);
   static auto Get() { return hwreg::RegisterAddr<VppClipMisc1Reg>(VPP_CLIP_MISC1); }
+};
+
+class Osd1BlendSrcCtrlReg : public hwreg::RegisterBase<Osd1BlendSrcCtrlReg, uint32_t> {
+ public:
+  static constexpr uint32_t kPostBlendSourceNone = 0;
+  static constexpr uint32_t kPostBlendSourceOsd1 = 3;
+
+  DEF_BIT(20, path_sel_enable);
+  DEF_BIT(16, postbld_osd1_premult);
+  DEF_FIELD(11, 8, postbld_src3_sel);
+  DEF_BIT(4, prebld_osd1_premult);
+  DEF_FIELD(3, 0, prebld_src3_sel);
+
+  static auto Get() { return hwreg::RegisterAddr<Osd1BlendSrcCtrlReg>(OSD1_BLEND_SRC_CTRL); }
 };
 
 }  // namespace amlogic_display

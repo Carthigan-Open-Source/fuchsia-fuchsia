@@ -189,6 +189,77 @@ void VideoInputUnit::DisableLayer(display::DriverConfigStamp config_stamp) {
   rdma_->ResetConfigStamp(config_stamp);
 }
 
+bool VideoInputUnit::DisableLayerOnVsync(const display::Mode& display_mode,
+                                         const display::ColorConversion& color_conversion,
+                                         display::DriverConfigStamp config_stamp) {
+  const int next_table_idx = rdma_->GetNextAvailableRdmaTableIndex();
+  if (next_table_idx < 0) {
+    fdf::error("No table available!");
+    return false;
+  }
+
+  fdf::trace("Table index {} used (disable layer)", next_table_idx);
+
+  PixelGridSize2D display_contents_size = {
+      .width = display_mode.active_area().width(),
+      .height = display_mode.active_area().height(),
+  };
+
+  // TODO(https://fxbug.dev/317922128): Use the (unscaled) layer source frame size.
+  PixelGridSize2D layer_image_size = display_contents_size;
+
+  if (ConfigNeededForSingleNonscaledLayer(layer_image_size, display_contents_size)) {
+    fdf::info("Mode change ({} x {}) to ({} x {})", display_contents_size_.width,
+              display_contents_size_.height, display_contents_size.width,
+              display_contents_size.height);
+    ConfigForSingleNonscaledLayer(layer_image_size, display_contents_size,
+                                  /*enable_osd1_block=*/false);
+  }
+
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_BLK0_CFG_W0, 0);
+
+  auto osd_ctrl_stat_val =
+      osd1_registers.ctrl_stat.ReadFrom(&vpu_mmio_).set_blk_en(0).set_osd_mem_mode(0);
+  auto osd_ctrl_stat2_val =
+      osd1_registers.ctrl_stat2.ReadFrom(&vpu_mmio_).set_pending_status_cleanup(1);
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_CTRL_STAT, osd_ctrl_stat_val.reg_value());
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_CTRL_STAT2, osd_ctrl_stat2_val.reg_value());
+
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_BLK2_CFG_W4, 0);
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_AFBC_HEAD_BUF_ADDR_LOW, 0);
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_AFBC_HEAD_BUF_ADDR_HIGH, 0);
+
+  auto unpack_reg = osd1_registers.mali_unpack_ctrl.ReadFrom(&vpu_mmio_).set_mali_unpack_en(0);
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_MALI_UNPACK_CTRL, unpack_reg.reg_value());
+
+  auto misc_ctrl =
+      OsdPathMiscCtrlReg::Get(VPU_OSD_PATH_MISC_CTRL).ReadFrom(&vpu_mmio_).set_osd1_mali_sel(0);
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_PATH_MISC_CTRL, misc_ctrl.reg_value());
+
+  rdma_->SetRdmaTableValue(
+      next_table_idx, IDX_AFBC_SURFACE_CFG,
+      AfbcSurfaceCfgReg::Get(VPU_MAFBC_SURFACE_CFG).ReadFrom(&vpu_mmio_).set_s0_en(0).reg_value());
+  rdma_->SetAfbcRdmaTableValue(
+      AfbcCommandReg::Get(VPU_MAFBC_COMMAND).FromValue(0).set_direct_swap(0).reg_value());
+
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_OSD1_BLEND_SRC_CTRL,
+                           Osd1BlendSrcCtrlReg::Get()
+                               .FromValue(0)
+                               .set_postbld_src3_sel(Osd1BlendSrcCtrlReg::kPostBlendSourceNone)
+                               .set_path_sel_enable(1)
+                               .reg_value());
+
+  SetColorCorrection(next_table_idx, color_conversion);
+
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_RDMA_CFG_STAMP_HIGH, (config_stamp.value() >> 32));
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_RDMA_CFG_STAMP_LOW,
+                           (config_stamp.value() & 0xFFFFFFFF));
+
+  rdma_->FlushRdmaTable(next_table_idx);
+  rdma_->ExecRdmaTable(next_table_idx, config_stamp, /*use_afbc=*/false);
+  return true;
+}
+
 void VideoInputUnit::EnableLayer() {
   osd1_registers.ctrl_stat.ReadFrom(&vpu_mmio_).set_blk_en(1).WriteTo(&vpu_mmio_);
 }
@@ -423,6 +494,13 @@ void VideoInputUnit::FlipOnVsync(const display::DriverLayer& layer, const ImageI
         AfbcCommandReg::Get(VPU_MAFBC_COMMAND).FromValue(0).set_direct_swap(0).reg_value());
   }
 
+  rdma_->SetRdmaTableValue(next_table_idx, IDX_OSD1_BLEND_SRC_CTRL,
+                           Osd1BlendSrcCtrlReg::Get()
+                               .FromValue(0)
+                               .set_postbld_src3_sel(Osd1BlendSrcCtrlReg::kPostBlendSourceOsd1)
+                               .set_path_sel_enable(1)
+                               .reg_value());
+
   SetColorCorrection(next_table_idx, color_conversion);
 
   // update last element of table which will be used to indicate whether RDMA operation was
@@ -440,7 +518,8 @@ void VideoInputUnit::FlipOnVsync(const display::DriverLayer& layer, const ImageI
 }
 
 void VideoInputUnit::ConfigOsdLayers(PixelGridSize2D layer_image_size,
-                                     PixelGridSize2D display_contents_size) {
+                                     PixelGridSize2D display_contents_size,
+                                     bool enable_osd1_block) {
   // init osd fifo control and set DDR request priority to be urgent
   uint32_t reg_val = 1;
   reg_val |= 4 << 5;   // hold_fifo_lines
@@ -453,7 +532,7 @@ void VideoInputUnit::ConfigOsdLayers(PixelGridSize2D layer_image_size,
   vpu_mmio_.Write32(reg_val, VPU_VIU_OSD2_FIFO_CTRL_STAT);
 
   osd1_registers.ctrl_stat.FromValue(0)
-      .set_blk_en(1)
+      .set_blk_en(enable_osd1_block ? 1 : 0)
       .set_global_alpha(kMaximumAlpha)
       .set_osd_mem_mode(0)
       .set_premult_en(0)
@@ -482,7 +561,8 @@ void VideoInputUnit::ConfigOsdLayers(PixelGridSize2D layer_image_size,
 }
 
 void VideoInputUnit::ConfigSingleLayerBlending(PixelGridSize2D layer_size,
-                                               PixelGridSize2D display_contents_size) {
+                                               PixelGridSize2D display_contents_size,
+                                               bool enable_osd1_block) {
   // TODO(https://fxbug.dev/317961333): The documentation below needs to be
   // re-organized. Move the descriptions of the blenders and the blender muxes
   // to the blender register definitions; at this function we should only keep
@@ -531,10 +611,12 @@ void VideoInputUnit::ConfigSingleLayerBlending(PixelGridSize2D layer_size,
                     VIU_OSD_BLEND_CTRL);
 
   // vpp osd1 blend ctrl
-  vpu_mmio_.Write32((0 & 0xf) << 0 | (0 & 0x1) << 4 | (3 & 0xf) << 8 |  // postbld_src3_sel
-                        (0 & 0x1) << 16 |                               // postbld_osd1_premult
-                        (1 & 0x1) << 20,
-                    OSD1_BLEND_SRC_CTRL);
+  Osd1BlendSrcCtrlReg::Get()
+      .FromValue(0)
+      .set_postbld_src3_sel(enable_osd1_block ? Osd1BlendSrcCtrlReg::kPostBlendSourceOsd1
+                                              : Osd1BlendSrcCtrlReg::kPostBlendSourceNone)
+      .set_path_sel_enable(1)
+      .WriteTo(&vpu_mmio_);
   // vpp osd2 blend ctrl
   vpu_mmio_.Write32((0 & 0xf) << 0 | (0 & 0x1) << 4 | (0 & 0xf) << 8 |  // postbld_src4_sel
                         (0 & 0x1) << 16 |                               // postbld_osd2_premult
@@ -690,7 +772,8 @@ bool VideoInputUnit::ConfigNeededForSingleNonscaledLayer(
 }
 
 void VideoInputUnit::ConfigForSingleNonscaledLayer(PixelGridSize2D layer_image_size,
-                                                   PixelGridSize2D display_contents_size) {
+                                                   PixelGridSize2D display_contents_size,
+                                                   bool enable_osd1_block) {
   ZX_DEBUG_ASSERT_MSG(display_contents_size.IsValid(), "Invalid display size (%d x %d)",
                       display_contents_size.width, display_contents_size.height);
   ZX_DEBUG_ASSERT_MSG(layer_image_size.IsValid(), "Invalid framebuffer size (%d x %d)",
@@ -707,9 +790,10 @@ void VideoInputUnit::ConfigForSingleNonscaledLayer(PixelGridSize2D layer_image_s
   reg_val |= (0xfff + 1);
   vpu_mmio_.Write32(reg_val, VPP_OFIFO_SIZE);
 
-  ConfigOsdLayers(layer_image_size, display_contents_size);
+  ConfigOsdLayers(layer_image_size, display_contents_size, enable_osd1_block);
   DisableScaling();
-  ConfigSingleLayerBlending(/*layer_size=*/layer_image_size, display_contents_size);
+  ConfigSingleLayerBlending(/*layer_size=*/layer_image_size, display_contents_size,
+                            enable_osd1_block);
   ConfigAfbcDecoder(layer_image_size);
 
   display_contents_size_ = display_contents_size;

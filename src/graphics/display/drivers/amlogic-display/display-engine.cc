@@ -59,6 +59,7 @@
 #include "src/graphics/display/drivers/amlogic-display/vsync-receiver.h"
 #include "src/graphics/display/lib/api-types/cpp/alpha-mode.h"
 #include "src/graphics/display/lib/api-types/cpp/color-conversion.h"
+#include "src/graphics/display/lib/api-types/cpp/color.h"
 #include "src/graphics/display/lib/api-types/cpp/config-check-result.h"
 #include "src/graphics/display/lib/api-types/cpp/coordinate-transformation.h"
 #include "src/graphics/display/lib/api-types/cpp/display-id.h"
@@ -99,6 +100,19 @@ constexpr display::EngineInfo kEngineInfo({
 
 bool IsFormatSupported(display::PixelFormat format) {
   return std::ranges::find(kSupportedPixelFormats, format) != kSupportedPixelFormats.end();
+}
+
+// Precondition: `color.format()` must be supported (`IsFormatSupported()`).
+bool IsOpaqueBlackColor(const display::Color& color) {
+  const std::span<const uint8_t> bytes = color.bytes();
+  switch (color.format().ToFidl()) {
+    case fuchsia_images2::wire::PixelFormat::kB8G8R8A8:
+    case fuchsia_images2::wire::PixelFormat::kR8G8B8A8:
+      return bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0xff;
+    default:
+      ZX_ASSERT_MSG(false, "Unsupported color format: %u",
+                    static_cast<uint32_t>(color.format().ToFidl()));
+  }
 }
 
 void SetDefaultImageFormatConstraints(fuchsia_images2::wire::PixelFormat format, uint64_t modifier,
@@ -486,6 +500,32 @@ display::ConfigCheckResult DisplayEngine::CheckConfiguration(
       fdf::warn("CheckConfig failure: coordinate transformation not supported");
       return display::ConfigCheckResult::kUnsupportedConfig;
     }
+    if (layer.display_destination() != display_area) {
+      fdf::warn(
+          "CheckConfig failure: layer output {}x{} at ({}, {}) does not cover entire display {}",
+          layer.display_destination().width(), layer.display_destination().height(),
+          layer.display_destination().x(), layer.display_destination().y(), target_display_mode);
+      return display::ConfigCheckResult::kUnsupportedConfig;
+    }
+    if (layer.image_source().dimensions().IsEmpty()) {
+      // Only a fullscreen opaque black solid-color layer can be displayed by
+      // disabling OSD1.
+      // TODO(https://fxbug.dev/401286733): Support arbitrary color layers.
+      if (layer.alpha_mode() != display::AlphaMode::kDisable) {
+        fdf::warn("CheckConfig failure: translucent color layers not supported");
+        return display::ConfigCheckResult::kUnsupportedConfig;
+      }
+      if (!IsFormatSupported(layer.fallback_color().format())) {
+        fdf::warn("CheckConfig failure: color layer format {} not supported",
+                  static_cast<uint32_t>(layer.fallback_color().format().ToFidl()));
+        return display::ConfigCheckResult::kUnsupportedConfig;
+      }
+      if (!IsOpaqueBlackColor(layer.fallback_color())) {
+        fdf::warn("CheckConfig failure: non-black color layers not supported");
+        return display::ConfigCheckResult::kUnsupportedConfig;
+      }
+      continue;
+    }
     if (layer.image_metadata().dimensions().width() != target_display_mode.active_area().width() ||
         layer.image_metadata().dimensions().height() !=
             target_display_mode.active_area().height()) {
@@ -494,18 +534,6 @@ display::ConfigCheckResult DisplayEngine::CheckConfiguration(
       fdf::debug("CheckConfig failure: image metadata dimensions {}x{} do not match display {}",
                  layer.image_metadata().dimensions().width(),
                  layer.image_metadata().dimensions().height(), target_display_mode);
-      return display::ConfigCheckResult::kUnsupportedConfig;
-    }
-    if (layer.display_destination() != display_area) {
-      fdf::warn(
-          "CheckConfig failure: layer output {}x{} at ({}, {}) does not cover entire display {}",
-          layer.display_destination().width(), layer.display_destination().height(),
-          layer.display_destination().x(), layer.display_destination().y(), target_display_mode);
-      return display::ConfigCheckResult::kUnsupportedConfig;
-    }
-    if (layer.image_source().width() == 0 || layer.image_source().height() == 0) {
-      // TODO(https://fxbug.dev/401286733): color layers not yet supported.
-      fdf::warn("CheckConfig failure: color layers not supported");
       return display::ConfigCheckResult::kUnsupportedConfig;
     }
     if (layer.image_source() != display_area) {
@@ -560,19 +588,19 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id, display::
   ZX_DEBUG_ASSERT_MSG(layers.size() == kEngineInfo.max_layer_count(), "Invalid layer size: %zu",
                       layers.size());
 
-  if (!layers.empty()) {
-    fbl::AutoLock image_lock(&image_mutex_);
-    auto image_it = imported_images_.find(layers[0].image_id());
-    if (image_it == imported_images_.end()) {
-      fdf::error("SubmitConfiguration() used unknown image ID: {}", layers[0].image_id().value());
-      return;
-    }
+  // The only way a checked configuration could now be invalid is if display was
+  // unplugged. If that's the case, then the upper layers will give a new configuration
+  // once they finish handling the unplug event. So just return.
+  if (!display_attached_ || display_id != display_id_) {
+    return;
+  }
 
-    // Perform Vout modeset first.
-    //
-    // Setting up OSD may require Vout framebuffer information, which may be
-    // changed on each SubmitConfiguration(), so we need to apply the
-    // configuration to Vout first before initializing the display and OSD.
+  const display::DriverLayer& layer = layers[0];
+  if (layer.image_source().dimensions().IsEmpty()) {
+    ZX_DEBUG_ASSERT(layer.alpha_mode() == display::AlphaMode::kDisable);
+    ZX_DEBUG_ASSERT(IsFormatSupported(layer.fallback_color().format()));
+    ZX_DEBUG_ASSERT(IsOpaqueBlackColor(layer.fallback_color()));
+
     zx::result<> vout_apply_config_result = vout_->SubmitConfiguration(mode_id);
     if (!vout_apply_config_result.is_ok()) {
       fdf::error("Failed to apply config to Vout: {}", vout_apply_config_result);
@@ -582,44 +610,50 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id, display::
     std::optional<display::Mode> get_display_mode_result = vout_->GetDisplayMode(mode_id);
     // Guaranteed to be true in `CheckConfiguration()`.
     ZX_DEBUG_ASSERT(get_display_mode_result.has_value());
-    display::Mode display_mode = std::move(get_display_mode_result).value();
+    display::Mode display_mode = get_display_mode_result.value();
 
-    // The only way a checked configuration could now be invalid is if display was
-    // unplugged. If that's the case, then the upper layers will give a new configuration
-    // once they finish handling the unplug event. So just return.
-    if (!display_attached_ || display_id != display_id_) {
+    if (video_input_unit_->DisableLayerOnVsync(display_mode, color_conversion, config_stamp)) {
+      fbl::AutoLock capture_lock(&capture_mutex_);
+      current_image_is_afbc_ = false;
+    }
+    return;
+  }
+
+  fbl::AutoLock image_lock(&image_mutex_);
+  auto image_it = imported_images_.find(layer.image_id());
+  if (image_it == imported_images_.end()) {
+    fdf::error("SubmitConfiguration() used unknown image ID: {}", layer.image_id().value());
+    return;
+  }
+
+  // Perform Vout modeset first.
+  //
+  // Setting up OSD may require Vout framebuffer information, which may be
+  // changed on each SubmitConfiguration(), so we need to apply the
+  // configuration to Vout first before initializing the display and OSD.
+  zx::result<> vout_apply_config_result = vout_->SubmitConfiguration(mode_id);
+  if (!vout_apply_config_result.is_ok()) {
+    fdf::error("Failed to apply config to Vout: {}", vout_apply_config_result);
+    return;
+  }
+
+  std::optional<display::Mode> get_display_mode_result = vout_->GetDisplayMode(mode_id);
+  // Guaranteed to be true in `CheckConfiguration()`.
+  ZX_DEBUG_ASSERT(get_display_mode_result.has_value());
+  display::Mode display_mode = get_display_mode_result.value();
+
+  const ImageInfo& image_info = *image_it;
+  {
+    fbl::AutoLock capture_lock(&capture_mutex_);
+    if (image_info.is_afbc &&
+        current_capture_target_image_id_ != display::kInvalidDriverCaptureImageId) {
+      fdf::error("Refusing to apply AFBC configuration while display capture is in progress");
       return;
     }
-    const ImageInfo& image_info = *image_it;
-    {
-      fbl::AutoLock capture_lock(&capture_mutex_);
-      if (image_info.is_afbc &&
-          current_capture_target_image_id_ != display::kInvalidDriverCaptureImageId) {
-        fdf::error("Refusing to apply AFBC configuration while display capture is in progress");
-        return;
-      }
-      current_image_is_afbc_ = image_info.is_afbc;
-    }
-
-    video_input_unit_->FlipOnVsync(layers[0], image_info, display_mode, color_conversion,
-                                   config_stamp);
-  } else {
-    if (fully_initialized()) {
-      {
-        fbl::AutoLock lock2(&capture_mutex_);
-        if (current_capture_target_image_id_ != display::kInvalidDriverCaptureImageId) {
-          // there's an active capture. stop it before disabling osd
-          vpu_->CaptureDone();
-          current_capture_target_image_id_ = display::kInvalidDriverCaptureImageId;
-        }
-      }
-      video_input_unit_->DisableLayer(config_stamp);
-      {
-        fbl::AutoLock lock2(&capture_mutex_);
-        current_image_is_afbc_ = false;
-      }
-    }
+    current_image_is_afbc_ = image_info.is_afbc;
   }
+
+  video_input_unit_->FlipOnVsync(layer, image_info, display_mode, color_conversion, config_stamp);
 }
 
 void DisplayEngine::Deinitialize() {
@@ -1251,6 +1285,7 @@ zx_status_t DisplayEngine::Initialize() {
     // `Vpu::PowerOn()` idempotent and always call it when initializing the
     // driver.
     vpu_->AfbcPower(true);
+    vpu_->SetupPostBlendBlackBackground();
   }
 
   status = InitializeSysmemAllocator();
