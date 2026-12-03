@@ -6,7 +6,6 @@ package tefmocheck
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"fmt"
 	"os/exec"
@@ -38,6 +37,15 @@ const (
 	exonerationDryRunTagKey      = "luci_exoneration_v2_dry_run"
 	exonerationFailureRateTagKey = "luci_exoneration_v2_failure_rate"
 	exonerationFlakeRateTagKey   = "luci_exoneration_v2_flake_rate"
+
+	// minFreshFailureVerdicts is the minimum number of newer source verdicts
+	// required before overriding an older ID's stability decision, preventing
+	// 1-CL dry runs or initial post-migration runs from dropping active exonerations.
+	minFreshFailureVerdicts = 5
+
+	// defaultFlakeMinWindow mirrors luci-analysis.cfg flake_rate.min_window when
+	// QueryStability responses omit criteria.
+	defaultFlakeMinWindow = 100
 
 	suiteExonerationExplanation = "Exonerated by LUCI Analysis stability check (all failing test cases were exonerated)."
 )
@@ -92,12 +100,12 @@ func ApplyStabilityExoneration(ctx context.Context, cfg *ExonerationConfig, outp
 		return nil
 	}
 
-	unstable, err := queryStability(ctx, cfg, testIDs)
+	stability, err := queryStability(ctx, cfg, testIDs)
 	if err != nil {
 		return err
 	}
 
-	applyStabilityVerdicts(cfg.DryRun, summary.Tests, failedTargets, unstable)
+	applyStabilityVerdicts(cfg.DryRun, summary.Tests, failedTargets, stability)
 	return nil
 }
 
@@ -136,24 +144,31 @@ func caseIsInScope(tc *runtests.TestCaseResult) bool {
 	return tc.SuiteName != "tefmocheck" && isExonerableStatus(tc.Status)
 }
 
-func encodeStructuredTestID(moduleName, scheme, fineName, caseName string) string {
+func encodeStructuredTestID(moduleName, scheme, coarseName, fineName, caseName string) string {
 	return pbutil.EncodeTestID(pbutil.BaseTestIdentifier{
 		ModuleName:   moduleName,
 		ModuleScheme: scheme,
+		CoarseName:   coarseName,
 		FineName:     fineName,
 		CaseName:     pbutil.EncodeCaseName(caseName),
 	})
 }
 
 func structuredDetailTestID(t *runtests.TestDetails) string {
-	scheme := resultdb.DetermineScheme(t)
-	fineName, caseName := resultdb.StructuredDetailIdentifier(scheme)
-	return encodeStructuredTestID(t.Name, scheme, fineName, caseName)
+	target := resultdb.DetermineSubInvocationTarget(t)
+	caseName, ok := resultdb.BundledStructuredDetailCaseName(target, t)
+	if !ok {
+		return ""
+	}
+	return encodeStructuredTestID(target.ModuleName, target.ModuleScheme, "", "", caseName)
 }
 
-func structuredCaseTestID(scheme string, t *runtests.TestDetails, tc *runtests.TestCaseResult) string {
-	fineName, caseName := resultdb.StructuredCaseIdentifier(scheme, t, tc)
-	return encodeStructuredTestID(t.Name, scheme, fineName, caseName)
+func structuredCaseTestID(target resultdb.SubInvocationTarget, scheme string, t *runtests.TestDetails, tc *runtests.TestCaseResult) string {
+	coarseName, fineName, caseName, ok := resultdb.BundledStructuredCaseFields(target, scheme, t, tc)
+	if !ok {
+		return ""
+	}
+	return encodeStructuredTestID(target.ModuleName, target.ModuleScheme, coarseName, fineName, caseName)
 }
 
 // collectFailedTargetsAndTestIDs returns the in-scope failing test targets and
@@ -189,10 +204,11 @@ func collectFailedTargetsAndTestIDs(tests []runtests.TestDetails) (map[string]bo
 			continue
 		}
 		scheme := resultdb.DetermineScheme(t)
+		target := resultdb.DetermineSubInvocationTarget(t)
 		for j := range t.Cases {
 			tc := &t.Cases[j]
 			if caseIsInScope(tc) {
-				addValidID(t.Name, structuredCaseTestID(scheme, t, tc))
+				addValidID(t.Name, structuredCaseTestID(target, scheme, t, tc))
 				addValidID(t.Name, resultdb.LegacyTestCaseIDForCase(t, tc))
 			}
 		}
@@ -228,7 +244,12 @@ func defaultRunRdbRPC(ctx context.Context, host string, reqBytes []byte) ([]byte
 	return stdout.Bytes(), nil
 }
 
-func queryStability(ctx context.Context, cfg *ExonerationConfig, testIDs []string) (map[string]*analysispb.TestVariantStabilityAnalysis, error) {
+type stabilityResult struct {
+	analyses map[string]*analysispb.TestVariantStabilityAnalysis
+	criteria *analysispb.TestStabilityCriteria
+}
+
+func queryStability(ctx context.Context, cfg *ExonerationConfig, testIDs []string) (*stabilityResult, error) {
 	sources := &analysispb.Sources{
 		Changelists: cfg.Changelists,
 	}
@@ -248,7 +269,9 @@ func queryStability(ctx context.Context, cfg *ExonerationConfig, testIDs []strin
 		runRPC = defaultRunRdbRPC
 	}
 
-	unstable := make(map[string]*analysispb.TestVariantStabilityAnalysis)
+	res := &stabilityResult{
+		analyses: make(map[string]*analysispb.TestVariantStabilityAnalysis, len(testIDs)),
+	}
 	for batchIDs := range slices.Chunk(testIDs, maxStabilityBatchSize) {
 		positions := make([]*analysispb.QueryTestVariantStabilityRequest_TestVariantPosition, len(batchIDs))
 		for i, id := range batchIDs {
@@ -282,13 +305,108 @@ func queryStability(ctx context.Context, cfg *ExonerationConfig, testIDs []strin
 			return nil, fmt.Errorf("unmarshaling QueryStability response: %w", err)
 		}
 
+		if res.criteria == nil && parsed.GetCriteria() != nil {
+			res.criteria = parsed.GetCriteria()
+		}
 		for _, tv := range parsed.GetTestVariants() {
-			if tv.GetFailureRate().GetIsMet() || tv.GetFlakeRate().GetIsMet() {
-				unstable[tv.GetTestId()] = tv
+			if tv.GetTestId() != "" {
+				res.analyses[tv.GetTestId()] = tv
 			}
 		}
 	}
-	return unstable, nil
+	return res, nil
+}
+
+func maxStabilityPosition(tv *analysispb.TestVariantStabilityAnalysis) int64 {
+	var maxPos int64
+	if fr := tv.GetFailureRate(); fr != nil {
+		for _, rv := range fr.GetRecentVerdicts() {
+			if rv.GetPosition() > maxPos {
+				maxPos = rv.GetPosition()
+			}
+		}
+	}
+	if fl := tv.GetFlakeRate(); fl != nil {
+		if fl.GetEndPosition() > maxPos {
+			maxPos = fl.GetEndPosition()
+		}
+		for _, ex := range fl.GetFlakeExamples() {
+			if ex.GetPosition() > maxPos {
+				maxPos = ex.GetPosition()
+			}
+		}
+	}
+	return maxPos
+}
+
+func orderByFreshness(structuredTV, legacyTV *analysispb.TestVariantStabilityAnalysis) (newer, older *analysispb.TestVariantStabilityAnalysis, olderPos int64) {
+	structPos := maxStabilityPosition(structuredTV)
+	legacyPos := maxStabilityPosition(legacyTV)
+	if structuredTV == nil || (legacyTV != nil && legacyPos > structPos) {
+		return legacyTV, structuredTV, structPos
+	}
+	return structuredTV, legacyTV, legacyPos
+}
+
+func recentVerdictsAfter(tv *analysispb.TestVariantStabilityAnalysis, minPosition int64) int32 {
+	var count int32
+	for _, rv := range tv.GetFailureRate().GetRecentVerdicts() {
+		if rv.GetPosition() > minPosition {
+			count++
+		}
+	}
+	return count
+}
+
+func pickFailureRate(newer, older *analysispb.TestVariantStabilityAnalysis, olderPos int64) *analysispb.TestVariantStabilityAnalysis_FailureRate {
+	if newer.GetFailureRate().GetIsMet() || recentVerdictsAfter(newer, olderPos) >= minFreshFailureVerdicts {
+		return newer.GetFailureRate()
+	}
+	return older.GetFailureRate()
+}
+
+func pickFlakeRate(newer, older *analysispb.TestVariantStabilityAnalysis, olderPos int64, criteria *analysispb.TestStabilityCriteria) *analysispb.TestVariantStabilityAnalysis_FlakeRate {
+	if newer.GetFlakeRate().GetIsMet() {
+		return newer.GetFlakeRate()
+	}
+	minWindow := criteria.GetFlakeRate().GetMinWindow()
+	if minWindow <= 0 {
+		minWindow = defaultFlakeMinWindow
+	}
+	if newer.GetFlakeRate().GetTotalVerdicts() >= minWindow &&
+		recentVerdictsAfter(newer, olderPos) >= minFreshFailureVerdicts {
+		return newer.GetFlakeRate()
+	}
+	return older.GetFlakeRate()
+}
+
+// selectStabilityAnalysis picks the fresher of structuredID and legacyID once
+// it has sufficient newer history, evaluated independently for FailureRate and
+// FlakeRate.
+func selectStabilityAnalysis(res *stabilityResult, structuredID, legacyID string) *analysispb.TestVariantStabilityAnalysis {
+	if res == nil || len(res.analyses) == 0 {
+		return nil
+	}
+	var structuredTV, legacyTV *analysispb.TestVariantStabilityAnalysis
+	if structuredID != "" {
+		structuredTV = res.analyses[structuredID]
+	}
+	if legacyID != "" && legacyID != structuredID {
+		legacyTV = res.analyses[legacyID]
+	}
+	if structuredTV == nil && legacyTV == nil {
+		return nil
+	}
+	newer, older, olderPos := orderByFreshness(structuredTV, legacyTV)
+	fr := pickFailureRate(newer, older, olderPos)
+	fl := pickFlakeRate(newer, older, olderPos, res.criteria)
+	if !fr.GetIsMet() && !fl.GetIsMet() {
+		return nil
+	}
+	return &analysispb.TestVariantStabilityAnalysis{
+		FailureRate: fr,
+		FlakeRate:   fl,
+	}
 }
 
 func exonerationExplanation(tv *analysispb.TestVariantStabilityAnalysis) string {
@@ -321,7 +439,7 @@ func applyVerdict(dryRun bool, status *runtests.TestStatus, explanation *string,
 	}
 }
 
-func applyStabilityVerdicts(dryRun bool, tests []runtests.TestDetails, failedTargets map[string]bool, unstable map[string]*analysispb.TestVariantStabilityAnalysis) {
+func applyStabilityVerdicts(dryRun bool, tests []runtests.TestDetails, failedTargets map[string]bool, stability *stabilityResult) {
 	for i := range tests {
 		t := &tests[i]
 		if !failedTargets[t.Name] || !isExonerableStatus(t.Status) {
@@ -329,7 +447,7 @@ func applyStabilityVerdicts(dryRun bool, tests []runtests.TestDetails, failedTar
 		}
 
 		if len(t.Cases) == 0 {
-			if tv := cmp.Or(unstable[structuredDetailTestID(t)], unstable[t.Name]); tv != nil {
+			if tv := selectStabilityAnalysis(stability, structuredDetailTestID(t), t.Name); tv != nil {
 				applyVerdict(dryRun, &t.Status, &t.ExonerationExplanation, &t.Tags, tv)
 			} else if dryRun {
 				t.Tags = insertTestTag(t.Tags, exonerationDryRunTagKey, "false")
@@ -338,6 +456,7 @@ func applyStabilityVerdicts(dryRun bool, tests []runtests.TestDetails, failedTar
 		}
 
 		scheme := resultdb.DetermineScheme(t)
+		target := resultdb.DetermineSubInvocationTarget(t)
 		matchedCases := 0
 		remainingFailedCases := 0
 		for j := range t.Cases {
@@ -351,7 +470,7 @@ func applyStabilityVerdicts(dryRun bool, tests []runtests.TestDetails, failedTar
 				continue
 			}
 			if caseIsInScope(tc) {
-				if tv := cmp.Or(unstable[structuredCaseTestID(scheme, t, tc)], unstable[resultdb.LegacyTestCaseIDForCase(t, tc)]); tv != nil {
+				if tv := selectStabilityAnalysis(stability, structuredCaseTestID(target, scheme, t, tc), resultdb.LegacyTestCaseIDForCase(t, tc)); tv != nil {
 					matchedCases++
 					applyVerdict(dryRun, &tc.Status, &tc.ExonerationExplanation, &tc.Tags, tv)
 					continue

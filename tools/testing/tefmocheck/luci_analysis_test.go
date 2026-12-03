@@ -65,7 +65,7 @@ func TestApplyStabilityExoneration(t *testing.T) {
 			},
 		},
 	}
-	structuredCase1ID := structuredCaseTestID(resultdb.DetermineScheme(&suiteDetail), &suiteDetail, &suiteDetail.Cases[0])
+	structuredCase1ID := structuredCaseTestID(resultdb.DetermineSubInvocationTarget(&suiteDetail), resultdb.DetermineScheme(&suiteDetail), &suiteDetail, &suiteDetail.Cases[0])
 
 	tests := []struct {
 		name               string
@@ -897,21 +897,1188 @@ func TestStructuredAndLegacyTestIDs(t *testing.T) {
 		t.Errorf("LegacyTestCaseID = %q, want %q", got, want)
 	}
 
-	caseless := &runtests.TestDetails{Name: "host_x64/my_test"}
-	if got, want := structuredDetailTestID(caseless), ":host_x64/my_test!single::#*fixture"; got != want {
-		t.Errorf("structuredDetailTestID = %q, want %q", got, want)
+	runnerSuite := &runtests.TestDetails{
+		Name:   "fuchsia-pkg://fuchsia.com/pkg#meta/suite.cm",
+		Runner: "test_runner",
+	}
+	runnerCase := &runtests.TestCaseResult{
+		SuiteName:   "SuiteA",
+		CaseName:    "Case1",
+		DisplayName: "SuiteA.Case1",
+	}
+	if got, want := resultdb.LegacyTestCaseIDForCase(runnerSuite, runnerCase), "fuchsia-pkg://fuchsia.com/pkg#meta/suite.cm/:SuiteA.Case1"; got != want {
+		t.Errorf("LegacyTestCaseIDForCase(runner) = %q, want %q", got, want)
+	}
+	noRunnerSuite := &runtests.TestDetails{Name: "fuchsia-pkg://fuchsia.com/pkg#meta/suite.cm"}
+	if got, want := resultdb.LegacyTestCaseIDForCase(noRunnerSuite, runnerCase), "fuchsia-pkg://fuchsia.com/pkg#meta/suite.cm/SuiteA:Case1"; got != want {
+		t.Errorf("LegacyTestCaseIDForCase(no runner) = %q, want %q", got, want)
 	}
 
-	gtestDetail := &runtests.TestDetails{
-		Name: "fuchsia-pkg://fuchsia.com/pkg#meta/my_test.cm",
+	detailCases := []struct {
+		name string
+		test *runtests.TestDetails
+		want string
+	}{
+		{
+			name: "caseless host binary",
+			test: &runtests.TestDetails{Name: "host_x64/my_test"},
+			want: `:host_x64/flat!flat::#host_x64/my_test`,
+		},
+		{
+			name: "caseless GN label",
+			test: &runtests.TestDetails{Name: "//build/api:script_commands_test"},
+			want: `:build/flat!flat::#//build/api\:script_commands_test`,
+		},
+		{
+			name: "caseless fuchsia-pkg",
+			test: &runtests.TestDetails{Name: "fuchsia-pkg://fuchsia.com/pkg#meta/my_test.cm"},
+			want: `:fuchsia-pkg/flat!flat::#fuchsia-pkg\://fuchsia.com/pkg\#meta/my_test.cm`,
+		},
+		{
+			name: "caseless fuchsia-pkg with product bundle suffix",
+			test: &runtests.TestDetails{Name: "fuchsia-pkg://fuchsia.com/pkg#meta/my_test.cm-core.x64"},
+			want: `:fuchsia-pkg/flat/core.x64!flat::#fuchsia-pkg\://fuchsia.com/pkg\#meta/my_test.cm`,
+		},
+		{
+			name: "caseless leading reserved character",
+			test: &runtests.TestDetails{Name: "!leading_bang"},
+			want: `:flat!flat::#[\!leading_bang]`,
+		},
+		{
+			name: "caseless over 512 byte name returns empty",
+			test: &runtests.TestDetails{Name: strings.Repeat("x", 513)},
+			want: ``,
+		},
+	}
+	for _, tc := range detailCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := structuredDetailTestID(tc.test); got != tc.want {
+				t.Errorf("structuredDetailTestID(%q) = %q, want %q", tc.test.Name, got, tc.want)
+			}
+		})
+	}
+
+	caseTests := []struct {
+		name string
+		test *runtests.TestDetails
+		want string
+	}{
+		{
+			name: "cased fuchsia-pkg gtest bundled under junit",
+			test: &runtests.TestDetails{
+				Name: "fuchsia-pkg://fuchsia.com/pkg#meta/my_test.cm",
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{
+						{SuiteName: "SuiteA", CaseName: "!Reserved:Name", Format: "GoogleTest"},
+					},
+				},
+			},
+			want: `:fuchsia-pkg/GoogleTest!junit:fuchsia-pkg\://fuchsia.com/pkg\#meta/my_test.cm:SuiteA#[\!Reserved\:Name]`,
+		},
+		{
+			name: "cased fuchsia-pkg gtest empty suite falls back to undefined",
+			test: &runtests.TestDetails{
+				Name: "fuchsia-pkg://fuchsia.com/pkg#meta/my_test.cm-core.x64",
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{
+						{SuiteName: "", CaseName: "CaseOnly", Format: "GoogleTest"},
+					},
+				},
+			},
+			want: `:fuchsia-pkg/GoogleTest/core.x64!junit:fuchsia-pkg\://fuchsia.com/pkg\#meta/my_test.cm:undefined#CaseOnly`,
+		},
+		{
+			name: "cased fuchsia-pkg ftf uses undefined fine name and preserves FTF token",
+			test: &runtests.TestDetails{
+				Name: "fuchsia-pkg://fuchsia.com/flatland#meta/flatland.cm",
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{
+						{CaseName: "main", Format: "FTF"},
+					},
+				},
+			},
+			want: `:fuchsia-pkg/FTF!junit:fuchsia-pkg\://fuchsia.com/flatland\#meta/flatland.cm:undefined#main`,
+		},
+		{
+			name: "cased fuchsia-pkg rust crate root",
+			test: &runtests.TestDetails{
+				Name: "fuchsia-pkg://fuchsia.com/rust_pkg#meta/rust_test.cm",
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{
+						{CaseName: "tests::it_works", Format: "Rust"},
+					},
+				},
+			},
+			want: `:fuchsia-pkg/Rust!junit:fuchsia-pkg\://fuchsia.com/rust_pkg\#meta/rust_test.cm:crate#tests\:\:it_works`,
+		},
+		{
+			name: "cased fuchsia-pkg go uses directory and DisplayName",
+			test: &runtests.TestDetails{
+				Name:    "fuchsia-pkg://fuchsia.com/go_pkg#meta/go_test.cm",
+				GNLabel: "//src/foo:foo_test($host_toolchain)",
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{
+						{CaseName: "TestBar", DisplayName: "TestBar/sub:1", Format: "Go"},
+					},
+				},
+			},
+			want: `:fuchsia-pkg/Go!junit:fuchsia-pkg\://fuchsia.com/go_pkg\#meta/go_test.cm:src/foo#TestBar/sub\:1`,
+		},
+		{
+			name: "cased host mobly bundled uniformly under junit",
+			test: &runtests.TestDetails{
+				Name: "host_x64/mobly_test",
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{
+						{SuiteName: "MySuite", CaseName: "test_foo", Format: "Mobly"},
+					},
+				},
+			},
+			want: `:host_x64/Mobly!junit:host_x64/mobly_test:MySuite#test_foo`,
+		},
+		{
+			name: "cased host gtest bundled uniformly under junit",
+			test: &runtests.TestDetails{
+				Name: "host_x64/gtest_bin",
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{
+						{SuiteName: "SuiteA", CaseName: "Case1", Format: "GoogleTest"},
+					},
+				},
+			},
+			want: `:host_x64/GoogleTest!junit:host_x64/gtest_bin:SuiteA#Case1`,
+		},
+		{
+			name: "cased leading reserved character sanitizes coarseName",
+			test: &runtests.TestDetails{
+				Name: "!leading/gtest_bin",
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{
+						{SuiteName: "SuiteA", CaseName: "Case1", Format: "GoogleTest"},
+					},
+				},
+			},
+			want: `:\!leading/GoogleTest!junit:[\!leading/gtest_bin]:SuiteA#Case1`,
+		},
+	}
+	for _, tc := range caseTests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := resultdb.DetermineScheme(tc.test)
+			target := resultdb.DetermineSubInvocationTarget(tc.test)
+			if got := structuredCaseTestID(target, scheme, tc.test, &tc.test.Cases[0]); got != tc.want {
+				t.Errorf("structuredCaseTestID = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	oversizedCoarse := &runtests.TestDetails{
+		Name: "fuchsia-pkg://fuchsia.com/" + strings.Repeat("p", 290),
+		TestResult: runtests.TestResult{
+			Cases: []runtests.TestCaseResult{{SuiteName: "S", CaseName: "C", Format: "GoogleTest"}},
+		},
+	}
+	if got := structuredCaseTestID(resultdb.DetermineSubInvocationTarget(oversizedCoarse), resultdb.DetermineScheme(oversizedCoarse), oversizedCoarse, &oversizedCoarse.Cases[0]); got != "" {
+		t.Errorf("structuredCaseTestID(oversized coarse) = %q, want empty", got)
+	}
+}
+
+func recentVerdicts(pos int64, count int) []*analysispb.TestVariantStabilityAnalysis_FailureRate_RecentVerdict {
+	verdicts := make([]*analysispb.TestVariantStabilityAnalysis_FailureRate_RecentVerdict, count)
+	for i := range count {
+		verdicts[i] = &analysispb.TestVariantStabilityAnalysis_FailureRate_RecentVerdict{Position: pos}
+	}
+	return verdicts
+}
+
+func TestDualIDFreshnessTransition(t *testing.T) {
+	caselessDetail := &runtests.TestDetails{Name: "fuchsia-pkg://fuchsia.com/pkg#meta/caseless.cm"}
+	caselessNewID := structuredDetailTestID(caselessDetail)
+	caselessLegacyID := caselessDetail.Name
+
+	moblyDetail := &runtests.TestDetails{
+		Name: "host_x64/mobly_suite",
 		TestResult: runtests.TestResult{
 			Cases: []runtests.TestCaseResult{
-				{SuiteName: "SuiteA", CaseName: "!Reserved:Name", Format: "GoogleTest"},
+				{SuiteName: "MoblySuite", CaseName: "test_case", Format: "Mobly"},
 			},
 		},
 	}
-	wantGTestID := `:fuchsia-pkg\://fuchsia.com/pkg\#meta/my_test.cm!gtest::SuiteA#[\!Reserved\:Name]`
-	if got := structuredCaseTestID(resultdb.DetermineScheme(gtestDetail), gtestDetail, &gtestDetail.Cases[0]); got != wantGTestID {
-		t.Errorf("structuredCaseTestID(gtest) = %q, want %q", got, wantGTestID)
+	moblyNewID := structuredCaseTestID(resultdb.DetermineSubInvocationTarget(moblyDetail), resultdb.DetermineScheme(moblyDetail), moblyDetail, &moblyDetail.Cases[0])
+	moblyLegacyID := resultdb.LegacyTestCaseIDForCase(moblyDetail, &moblyDetail.Cases[0])
+
+	gtestSuite := &runtests.TestDetails{
+		Name: "fuchsia-pkg://fuchsia.com/gtest_pkg#meta/suite.cm",
+		TestResult: runtests.TestResult{
+			Cases: []runtests.TestCaseResult{
+				{SuiteName: "SuiteA", CaseName: "Case1", Format: "GoogleTest"},
+				{SuiteName: "SuiteA", CaseName: "Case2", Format: "GoogleTest"},
+			},
+		},
+	}
+	gtestScheme := resultdb.DetermineScheme(gtestSuite)
+	gtestTarget := resultdb.DetermineSubInvocationTarget(gtestSuite)
+	case1NewID := structuredCaseTestID(gtestTarget, gtestScheme, gtestSuite, &gtestSuite.Cases[0])
+	case1LegacyID := resultdb.LegacyTestCaseIDForCase(gtestSuite, &gtestSuite.Cases[0])
+	case2NewID := structuredCaseTestID(gtestTarget, gtestScheme, gtestSuite, &gtestSuite.Cases[1])
+	case2LegacyID := resultdb.LegacyTestCaseIDForCase(gtestSuite, &gtestSuite.Cases[1])
+
+	longPkgName := "fuchsia-pkg://fuchsia.com/" + strings.Repeat("p", 450)
+	oversizedStructSuite := &runtests.TestDetails{
+		Name: longPkgName,
+		TestResult: runtests.TestResult{
+			Cases: []runtests.TestCaseResult{
+				{SuiteName: "S", CaseName: "C", Format: "GoogleTest"},
+			},
+		},
+	}
+	oversizedLegacyID := resultdb.LegacyTestCaseIDForCase(oversizedStructSuite, &oversizedStructSuite.Cases[0])
+
+	tests := []struct {
+		name           string
+		dryRun         bool
+		criteria       *analysispb.TestStabilityCriteria
+		inputTests     []runtests.TestDetails
+		respVariants   []*analysispb.TestVariantStabilityAnalysis
+		wantQueriedIDs []string
+		wantTests      []runtests.TestDetails
+	}{
+		{
+			name:       "pre-migration active legacy ID exonerates when new ID has no history",
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{TestId: caselessNewID},
+				{
+					TestId: caselessLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          true,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						EndPosition:   293000,
+						TotalVerdicts: 500,
+					},
+				},
+			},
+			wantQueriedIDs: []string{
+				caselessNewID,
+				caselessLegacyID,
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessLegacyID,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
+					},
+					Tags: []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+				},
+			},
+		},
+		{
+			name:       "pre-migration 1-CL try dry run on new ID at newer position does not drop active legacy exoneration",
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: caselessNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293050, 1),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293050,
+						TotalVerdicts: 1,
+					},
+				},
+				{
+					TestId: caselessLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          true,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 500,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessLegacyID,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate and flake_rate criteria).",
+					},
+					Tags: []build.TestTag{
+						{Key: exonerationFailureRateTagKey, Value: "true"},
+						{Key: exonerationFlakeRateTagKey, Value: "true"},
+					},
+				},
+			},
+		},
+		{
+			name:   "pre-migration live legacy ID overrides frozen historical structured ID",
+			dryRun: true,
+			inputTests: []runtests.TestDetails{
+				{
+					Name:   moblyDetail.Name,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "test_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: moblyNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          true,
+						RecentVerdicts: recentVerdicts(292500, 6),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   292500,
+						TotalVerdicts: 12,
+					},
+				},
+				{
+					TestId: moblyLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293000,
+						TotalVerdicts: 150,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   moblyDetail.Name,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{
+								SuiteName: "MoblySuite",
+								CaseName:  "test_case",
+								Format:    "Mobly",
+								Status:    runtests.TestFailure,
+								Tags:      []build.TestTag{{Key: exonerationDryRunTagKey, Value: "false"}},
+							},
+						},
+					},
+					Tags: []build.TestTag{{Key: exonerationDryRunTagKey, Value: "false"}},
+				},
+			},
+		},
+		{
+			name:       "post-migration new outage on new ID exonerates immediately before 5 verdicts",
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: caselessNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          true,
+						RecentVerdicts: recentVerdicts(293100, 3),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						EndPosition:   293100,
+						TotalVerdicts: 3,
+					},
+				},
+				{
+					TestId: caselessLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessLegacyID,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
+					},
+					Tags: []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+				},
+			},
+		},
+		{
+			name:       "post-migration early warmup below 5 verdicts preserves legacy FailureRate",
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: caselessNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293100, 4),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						EndPosition:   293100,
+						TotalVerdicts: 4,
+					},
+				},
+				{
+					TestId: caselessLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          true,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessLegacyID,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
+					},
+					Tags: []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+				},
+			},
+		},
+		{
+			name:       "post-migration 5 clean verdicts on new ID drops frozen legacy FailureRate",
+			dryRun:     true,
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: caselessNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293100, 5),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293100,
+						TotalVerdicts: 5,
+					},
+				},
+				{
+					TestId: caselessLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          true,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessLegacyID,
+					Status: runtests.TestFailure,
+					Tags:   []build.TestTag{{Key: exonerationDryRunTagKey, Value: "false"}},
+				},
+			},
+		},
+		{
+			name:       "post-migration FailureRate and FlakeRate resolve independently during flake warmup",
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: caselessNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293100, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293100,
+						TotalVerdicts: 20,
+					},
+				},
+				{
+					TestId: caselessLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          true,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 500,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessLegacyID,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
+					},
+					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+				},
+			},
+		},
+		{
+			name:       "post-migration new FailureRate merges with legacy FlakeRate during warmup",
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: caselessNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          true,
+						RecentVerdicts: recentVerdicts(293100, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293100,
+						TotalVerdicts: 20,
+					},
+				},
+				{
+					TestId: caselessLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 500,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessLegacyID,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate and flake_rate criteria).",
+					},
+					Tags: []build.TestTag{
+						{Key: exonerationFailureRateTagKey, Value: "true"},
+						{Key: exonerationFlakeRateTagKey, Value: "true"},
+					},
+				},
+			},
+		},
+		{
+			name: "post-migration full flake window honoring response criteria drops frozen legacy FlakeRate",
+			criteria: &analysispb.TestStabilityCriteria{
+				FlakeRate: &analysispb.TestStabilityCriteria_FlakeRateCriteria{MinWindow: 80},
+			},
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: caselessNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293200, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293200,
+						TotalVerdicts: 80,
+					},
+				},
+				{
+					TestId: caselessLegacyID,
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 500,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+		},
+		{
+			name:       "low-traffic builder keeps legacy FlakeRate until new ID reaches minWindow",
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: caselessNewID,
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293100,
+						TotalVerdicts: 25,
+					},
+				},
+				{
+					TestId: caselessLegacyID,
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 25,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessLegacyID,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
+					},
+					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+				},
+			},
+		},
+		{
+			name:       "equal position tie preserves active flake example exoneration",
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: caselessNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						TotalVerdicts: 200,
+					},
+				},
+				{
+					TestId: caselessLegacyID,
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet: true,
+						FlakeExamples: []*analysispb.TestVariantStabilityAnalysis_FlakeRate_VerdictExample{
+							{Position: 293000},
+						},
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessLegacyID,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
+					},
+					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+				},
+			},
+		},
+		{
+			name: "cased suite resolves per-case freshness independently",
+			inputTests: []runtests.TestDetails{
+				{
+					Name:   gtestSuite.Name,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "SuiteA", CaseName: "Case1", Format: "GoogleTest", Status: runtests.TestFailure},
+							{SuiteName: "SuiteA", CaseName: "Case2", Format: "GoogleTest", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: case1NewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293100, 6),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						EndPosition:   293100,
+						TotalVerdicts: 6,
+					},
+				},
+				{
+					TestId: case1LegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          true,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+				},
+				{
+					TestId: case2NewID,
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293100,
+						TotalVerdicts: 10,
+					},
+				},
+				{
+					TestId: case2LegacyID,
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 300,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   gtestSuite.Name,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "SuiteA", CaseName: "Case1", Format: "GoogleTest", Status: runtests.TestFailure},
+							{
+								SuiteName:              "SuiteA",
+								CaseName:               "Case2",
+								Format:                 "GoogleTest",
+								Status:                 runtests.TestExonerated,
+								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
+								Tags:                   []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "oversized structured ID is skipped by validation and falls back cleanly to legacy ID",
+			inputTests: []runtests.TestDetails{
+				{
+					Name:   oversizedStructSuite.Name,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "S", CaseName: "C", Format: "GoogleTest", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId:      oversizedLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{IsMet: true},
+				},
+			},
+			wantQueriedIDs: []string{oversizedLegacyID},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   oversizedStructSuite.Name,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: suiteExonerationExplanation,
+						Cases: []runtests.TestCaseResult{
+							{
+								SuiteName:              "S",
+								CaseName:               "C",
+								Format:                 "GoogleTest",
+								Status:                 runtests.TestExonerated,
+								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
+								Tags:                   []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:   "residual Dec 1 structured verdicts plus 1 fresh dry run do not drop active legacy FailureRate",
+			dryRun: false,
+			inputTests: []runtests.TestDetails{
+				{
+					Name:   moblyDetail.Name,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "test_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: moblyNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: append(recentVerdicts(293070, 1), recentVerdicts(292580, 5)...),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						EndPosition:   293070,
+						TotalVerdicts: 6,
+					},
+				},
+				{
+					TestId: moblyLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          true,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						EndPosition:   293000,
+						TotalVerdicts: 50,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   moblyDetail.Name,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: suiteExonerationExplanation,
+						Cases: []runtests.TestCaseResult{
+							{
+								SuiteName:              "MoblySuite",
+								CaseName:               "test_case",
+								Format:                 "Mobly",
+								Status:                 runtests.TestExonerated,
+								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
+								Tags:                   []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:   "residual Dec 1 high-volume structured verdicts plus 1 fresh dry run do not drop active legacy FlakeRate",
+			dryRun: false,
+			inputTests: []runtests.TestDetails{
+				{
+					Name:   moblyDetail.Name,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "test_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: moblyNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: append(recentVerdicts(293070, 1), recentVerdicts(292580, 9)...),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293070,
+						TotalVerdicts: 100,
+					},
+				},
+				{
+					TestId: moblyLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 500,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   moblyDetail.Name,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: suiteExonerationExplanation,
+						Cases: []runtests.TestCaseResult{
+							{
+								SuiteName:              "MoblySuite",
+								CaseName:               "test_case",
+								Format:                 "Mobly",
+								Status:                 runtests.TestExonerated,
+								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
+								Tags:                   []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:   "residual Dec 1 history plus 5 fresh clean verdicts cuts over both FailureRate and FlakeRate once TotalVerdicts reaches minWindow",
+			dryRun: false,
+			inputTests: []runtests.TestDetails{
+				{
+					Name:   moblyDetail.Name,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "test_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: moblyNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: append(recentVerdicts(293070, 5), recentVerdicts(292580, 5)...),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293070,
+						TotalVerdicts: 105,
+					},
+				},
+				{
+					TestId: moblyLegacyID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          true,
+						RecentVerdicts: recentVerdicts(293000, 10),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 500,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   moblyDetail.Name,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "test_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:       "post-migration new FlakeRate outage exonerates immediately before reaching minWindow",
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: caselessNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: recentVerdicts(293100, 3),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293100,
+						TotalVerdicts: 3,
+					},
+				},
+				{
+					TestId: caselessLegacyID,
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293000,
+						TotalVerdicts: 500,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessLegacyID,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
+					},
+					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+				},
+			},
+		},
+		{
+			name:       "4 fresh verdicts with high TotalVerdicts do not drop active legacy FlakeRate",
+			inputTests: []runtests.TestDetails{{Name: caselessLegacyID, Status: runtests.TestFailure}},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: caselessNewID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet:          false,
+						RecentVerdicts: append(recentVerdicts(293100, 4), recentVerdicts(292580, 6)...),
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293100,
+						TotalVerdicts: 120,
+					},
+				},
+				{
+					TestId: caselessLegacyID,
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 500,
+					},
+				},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessLegacyID,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
+					},
+					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+				},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotQueriedIDs []string
+			cfg := baseTestExonerationConfig(tc.dryRun, func(_ context.Context, _ string, reqBytes []byte) ([]byte, error) {
+				var req analysispb.QueryTestVariantStabilityRequest
+				if err := protojson.Unmarshal(reqBytes, &req); err != nil {
+					t.Fatalf("protojson.Unmarshal request: %v", err)
+				}
+				for _, tv := range req.GetTestVariants() {
+					gotQueriedIDs = append(gotQueriedIDs, tv.GetTestId())
+				}
+				return protojson.Marshal(&analysispb.QueryTestVariantStabilityResponse{
+					Criteria:     tc.criteria,
+					TestVariants: tc.respVariants,
+				})
+			})
+			summary := &runtests.TestSummary{Tests: tc.inputTests}
+			if err := ApplyStabilityExoneration(context.Background(), cfg, &TestingOutputs{TestSummary: summary}); err != nil {
+				t.Fatalf("ApplyStabilityExoneration failed: %v", err)
+			}
+			if tc.wantQueriedIDs != nil {
+				sortStrings := cmpopts.SortSlices(func(a, b string) bool { return a < b })
+				if diff := cmp.Diff(tc.wantQueriedIDs, gotQueriedIDs, sortStrings); diff != "" {
+					t.Errorf("queried IDs mismatch (-want +got):\n%s", diff)
+				}
+			}
+			if diff := cmp.Diff(tc.wantTests, summary.Tests); diff != "" {
+				t.Errorf("summary.Tests mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	// Verify defensive nil/same-ID/legacy-only edge cases of selectStabilityAnalysis directly.
+	if got := selectStabilityAnalysis(nil, "a", "b"); got != nil {
+		t.Errorf("selectStabilityAnalysis(nil) = %v, want nil", got)
+	}
+	if got := selectStabilityAnalysis(&stabilityResult{analyses: map[string]*analysispb.TestVariantStabilityAnalysis{"other": {TestId: "other"}}}, "a", "b"); got != nil {
+		t.Errorf("selectStabilityAnalysis(both missing) = %v, want nil", got)
+	}
+	sameIDRes := &stabilityResult{
+		analyses: map[string]*analysispb.TestVariantStabilityAnalysis{
+			"same": {
+				TestId:      "same",
+				FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{IsMet: true},
+			},
+		},
+	}
+	if got := selectStabilityAnalysis(sameIDRes, "same", "same"); got == nil || !got.GetFailureRate().GetIsMet() {
+		t.Errorf("selectStabilityAnalysis(sameID) = %v, want FailureRate.IsMet=true", got)
+	}
+	legacyOnlyZeroPos := &stabilityResult{
+		analyses: map[string]*analysispb.TestVariantStabilityAnalysis{
+			"legacy_only": {
+				TestId:    "legacy_only",
+				FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{IsMet: true},
+			},
+		},
+	}
+	if got := selectStabilityAnalysis(legacyOnlyZeroPos, "missing_struct", "legacy_only"); got == nil || !got.GetFlakeRate().GetIsMet() {
+		t.Errorf("selectStabilityAnalysis(legacy_only) = %v, want FlakeRate.IsMet=true", got)
+	}
+	// Equal-position ties preserve an active FailureRate decision on either ID.
+	equalPosPreservesActive := &stabilityResult{
+		analyses: map[string]*analysispb.TestVariantStabilityAnalysis{
+			"struct": {
+				TestId: "struct",
+				FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+					IsMet:          true,
+					RecentVerdicts: recentVerdicts(500, 1),
+				},
+			},
+			"legacy": {
+				TestId: "legacy",
+				FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+					IsMet:          false,
+					RecentVerdicts: recentVerdicts(500, 6),
+				},
+			},
+		},
+	}
+	if got := selectStabilityAnalysis(equalPosPreservesActive, "struct", "legacy"); got == nil || !got.GetFailureRate().GetIsMet() {
+		t.Errorf("selectStabilityAnalysis(equalPosPreservesActive) = %v, want FailureRate.IsMet=true preserved on equal position tie", got)
+	}
+
+	// Verify orderByFreshness handles nil inputs, ordering, ties, and olderPos directly.
+	structAt200 := &analysispb.TestVariantStabilityAnalysis{
+		TestId:    "struct",
+		FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{EndPosition: 200},
+	}
+	legacyAt100 := &analysispb.TestVariantStabilityAnalysis{
+		TestId:    "legacy",
+		FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{EndPosition: 100},
+	}
+	legacyAt300 := &analysispb.TestVariantStabilityAnalysis{
+		TestId:    "legacy",
+		FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{EndPosition: 300},
+	}
+	legacyAt200 := &analysispb.TestVariantStabilityAnalysis{
+		TestId:    "legacy",
+		FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{EndPosition: 200},
+	}
+	legacyAt0 := &analysispb.TestVariantStabilityAnalysis{
+		TestId: "legacy_zero_pos",
+	}
+	orderCases := []struct {
+		name         string
+		structuredTV *analysispb.TestVariantStabilityAnalysis
+		legacyTV     *analysispb.TestVariantStabilityAnalysis
+		wantNewer    *analysispb.TestVariantStabilityAnalysis
+		wantOlder    *analysispb.TestVariantStabilityAnalysis
+		wantOlderPos int64
+	}{
+		{
+			name:         "nil structured falls back to zero-position legacy",
+			structuredTV: nil,
+			legacyTV:     legacyAt0,
+			wantNewer:    legacyAt0,
+			wantOlder:    nil,
+			wantOlderPos: 0,
+		},
+		{
+			name:         "nil structured falls back to legacy",
+			structuredTV: nil,
+			legacyTV:     legacyAt100,
+			wantNewer:    legacyAt100,
+			wantOlder:    nil,
+			wantOlderPos: 0,
+		},
+		{
+			name:         "nil legacy falls back to structured",
+			structuredTV: structAt200,
+			legacyTV:     nil,
+			wantNewer:    structAt200,
+			wantOlder:    nil,
+			wantOlderPos: 0,
+		},
+		{
+			name:         "fresher legacy wins",
+			structuredTV: structAt200,
+			legacyTV:     legacyAt300,
+			wantNewer:    legacyAt300,
+			wantOlder:    structAt200,
+			wantOlderPos: 200,
+		},
+		{
+			name:         "fresher structured wins",
+			structuredTV: structAt200,
+			legacyTV:     legacyAt100,
+			wantNewer:    structAt200,
+			wantOlder:    legacyAt100,
+			wantOlderPos: 100,
+		},
+		{
+			name:         "tie prefers structured",
+			structuredTV: structAt200,
+			legacyTV:     legacyAt200,
+			wantNewer:    structAt200,
+			wantOlder:    legacyAt200,
+			wantOlderPos: 200,
+		},
+	}
+	for _, oc := range orderCases {
+		t.Run("orderByFreshness/"+oc.name, func(t *testing.T) {
+			newer, older, olderPos := orderByFreshness(oc.structuredTV, oc.legacyTV)
+			if newer != oc.wantNewer || older != oc.wantOlder || olderPos != oc.wantOlderPos {
+				t.Errorf("orderByFreshness = (%v, %v, %d), want (%v, %v, %d)", newer, older, olderPos, oc.wantNewer, oc.wantOlder, oc.wantOlderPos)
+			}
+		})
 	}
 }

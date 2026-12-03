@@ -5,6 +5,8 @@
 package resultdb
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	resultpb "go.chromium.org/luci/resultdb/proto/v1"
 	sinkpb "go.chromium.org/luci/resultdb/sink/proto/v1"
@@ -2861,5 +2864,218 @@ func TestLegacyTestCaseIDForCase(t *testing.T) {
 		if got := LegacyTestCaseIDForCase(detail, testCase); got != tc.want {
 			t.Errorf("LegacyTestCaseIDForCase(runner=%q) = %q, want %q", tc.runner, got, tc.want)
 		}
+	}
+}
+
+func TestDetermineSubInvocationTarget(t *testing.T) {
+	tests := []struct {
+		name string
+		test *runtests.TestDetails
+		want SubInvocationTarget
+	}{
+		{
+			name: "fuchsia-pkg caseless with product bundle suffix",
+			test: &runtests.TestDetails{Name: "fuchsia-pkg://fuchsia.com/pkg#meta/test.cm-core.x64"},
+			want: SubInvocationTarget{
+				ModuleName:   "fuchsia-pkg/flat/core.x64",
+				ModuleScheme: "flat",
+			},
+		},
+		{
+			name: "fuchsia-pkg caseless without pb",
+			test: &runtests.TestDetails{Name: "fuchsia-pkg://custom.repo.example/pkg#meta/test.cm"},
+			want: SubInvocationTarget{
+				ModuleName:   "fuchsia-pkg/flat",
+				ModuleScheme: "flat",
+			},
+		},
+		{
+			name: "boot path caseless",
+			test: &runtests.TestDetails{Name: "/boot/test/foo"},
+			want: SubInvocationTarget{
+				ModuleName:   "boot/flat",
+				ModuleScheme: "flat",
+			},
+		},
+		{
+			name: "double slash label with colon caseless",
+			test: &runtests.TestDetails{Name: "//build:shac_test"},
+			want: SubInvocationTarget{
+				ModuleName:   "build/flat",
+				ModuleScheme: "flat",
+			},
+		},
+		{
+			name: "bare caseless name omits segment",
+			test: &runtests.TestDetails{Name: "core-tests-ticks.eng"},
+			want: SubInvocationTarget{
+				ModuleName:   "flat",
+				ModuleScheme: "flat",
+			},
+		},
+		{
+			name: "multi-case FTF preserves casing and pb",
+			test: &runtests.TestDetails{
+				Name:       "fuchsia-pkg://fuchsia.com/pkg#meta/ftf.cm-core.x64",
+				TestResult: runtests.TestResult{Cases: []runtests.TestCaseResult{{CaseName: "c", Format: "FTF"}}},
+			},
+			want: SubInvocationTarget{
+				ModuleName:   "fuchsia-pkg/FTF/core.x64",
+				ModuleScheme: bundledJunitScheme,
+			},
+		},
+		{
+			name: "multi-case conflicting formats fall back to undefined",
+			test: &runtests.TestDetails{
+				Name: "fuchsia-pkg://fuchsia.com/pkg#meta/mixed.cm",
+				TestResult: runtests.TestResult{Cases: []runtests.TestCaseResult{
+					{CaseName: "c1", Format: "Rust"},
+					{CaseName: "c2", Format: "Go"},
+				}},
+			},
+			want: SubInvocationTarget{
+				ModuleName:   "fuchsia-pkg/undefined",
+				ModuleScheme: bundledJunitScheme,
+			},
+		},
+		{
+			name: "multi-case FLAT format falls back to undefined",
+			test: &runtests.TestDetails{
+				Name:       "host_x64/multi_flat",
+				TestResult: runtests.TestResult{Cases: []runtests.TestCaseResult{{CaseName: "C", Format: "FLAT"}}},
+			},
+			want: SubInvocationTarget{
+				ModuleName:   "host_x64/undefined",
+				ModuleScheme: bundledJunitScheme,
+			},
+		},
+		{
+			name: "multi-case empty format falls back to undefined",
+			test: &runtests.TestDetails{
+				Name:       "core-tests.eng",
+				TestResult: runtests.TestResult{Cases: []runtests.TestCaseResult{{CaseName: "C", Format: ""}}},
+			},
+			want: SubInvocationTarget{
+				ModuleName:   "undefined",
+				ModuleScheme: bundledJunitScheme,
+			},
+		},
+		{
+			name: "multi-case case-insensitive match keeps first format casing",
+			test: &runtests.TestDetails{
+				Name: "host_x64/mobly",
+				TestResult: runtests.TestResult{Cases: []runtests.TestCaseResult{
+					{CaseName: "c0", Format: ""},
+					{CaseName: "c1", Format: "Mobly"},
+					{CaseName: "c2", Format: "mobly"},
+				}},
+			},
+			want: SubInvocationTarget{
+				ModuleName:   "host_x64/Mobly",
+				ModuleScheme: bundledJunitScheme,
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DetermineSubInvocationTarget(tc.test); got != tc.want {
+				t.Errorf("DetermineSubInvocationTarget(%q) = %+v, want %+v", tc.test.Name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBundledStructuredIdentifiersAndLimits(t *testing.T) {
+	hashSuffix := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return "_" + hex.EncodeToString(sum[:4])
+	}
+
+	caselessTarget := DetermineSubInvocationTarget(&runtests.TestDetails{Name: "!pkg/test.cm-core.x64"})
+	gotCaseless, ok := BundledStructuredDetailCaseName(caselessTarget, &runtests.TestDetails{Name: "!pkg/test.cm-core.x64"})
+	if !ok || gotCaseless != "[!pkg/test.cm]" {
+		t.Errorf("BundledStructuredDetailCaseName = (%q, %v), want ([!pkg/test.cm], true)", gotCaseless, ok)
+	}
+
+	if gotTooLong, ok := BundledStructuredDetailCaseName(caselessTarget, &runtests.TestDetails{Name: strings.Repeat("a", MaxTestIDLength+1)}); ok || gotTooLong != "" {
+		t.Errorf("BundledStructuredDetailCaseName(>512B) = (%q, %v), want (\"\", false)", gotTooLong, ok)
+	}
+
+	// Valid legacy ID under 512B whose sanitized/escaped structured caseless ID exceeds 512B gets hash-truncated.
+	escapedDetail := &runtests.TestDetails{Name: "!" + strings.Repeat("x", 500)}
+	escCase, ok := BundledStructuredDetailCaseName(DetermineSubInvocationTarget(escapedDetail), escapedDetail)
+	if !ok || !strings.HasSuffix(escCase, hashSuffix("[!"+strings.Repeat("x", 500)+"]")) {
+		t.Errorf("escaped caseless truncation = (%q, %v), want hash suffix", escCase, ok)
+	}
+
+	// Cased bundled fields: .cm-<pb> stripping, empty fine -> "undefined", UTF-8 SHA-256 truncation, level limits.
+	longCase := "a" + strings.Repeat("é", 215)
+	longDetail := &runtests.TestDetails{
+		Name: "fuchsia-pkg://fuchsia.com/my-pkg#meta/my_test.cm-core.x64",
+		TestResult: runtests.TestResult{
+			Cases: []runtests.TestCaseResult{{CaseName: longCase, Format: "FTF"}},
+		},
+	}
+	target := DetermineSubInvocationTarget(longDetail)
+	coarse, fine, caseName, ok := BundledStructuredCaseFields(target, DetermineScheme(longDetail), longDetail, &longDetail.Cases[0])
+	if !ok || coarse != "fuchsia-pkg://fuchsia.com/my-pkg#meta/my_test.cm" || fine != "undefined" || !strings.HasSuffix(caseName, hashSuffix(longCase)) || !utf8.ValidString(caseName) {
+		t.Errorf("BundledStructuredCaseFields(long UTF-8) = (%q, %q, %q, %v)", coarse, fine, caseName, ok)
+	}
+
+	// Coarse > 300 bytes returns ok=false even when legacy ID <= 512 bytes.
+	longCoarseDetail := &runtests.TestDetails{
+		Name: "fuchsia-pkg://fuchsia.com/" + strings.Repeat("p", 290),
+		TestResult: runtests.TestResult{
+			Cases: []runtests.TestCaseResult{{SuiteName: "S", CaseName: "C", Format: "GoogleTest"}},
+		},
+	}
+	if _, _, _, ok := BundledStructuredCaseFields(DetermineSubInvocationTarget(longCoarseDetail), "gtest", longCoarseDetail, &longCoarseDetail.Cases[0]); ok {
+		t.Errorf("BundledStructuredCaseFields(>300B coarse) = ok=true, want false")
+	}
+
+	// Direct normalizeStructuredTestID edge cases: *fixture, multi-component cases, and tight overhead (prefixBudget < 0).
+	fixtureTarget := SubInvocationTarget{ModuleName: "fuchsia-pkg/Rust", ModuleScheme: bundledJunitScheme}
+	if id, ok := normalizeStructuredTestID(fixtureTarget, &sinkpb.TestIdentifier{
+		CoarseName:         "pkg",
+		FineName:           "mod",
+		CaseNameComponents: []string{FixtureCaseName},
+	}, "legacy"); !ok || id.GetCaseNameComponents()[0] != FixtureCaseName {
+		t.Errorf("in-limit *fixture normalizeStructuredTestID = (%+v, %v), want preserved", id, ok)
+	}
+	// Escaped delimiter bytes ('#', '!', ':', '\\') within the case name must fit <= 512 encoded bytes after truncation.
+	escapedLongCase := strings.Repeat("a:", 220)
+	if id, ok := normalizeStructuredTestID(fixtureTarget, &sinkpb.TestIdentifier{
+		CoarseName:         "pkg",
+		FineName:           "mod",
+		CaseNameComponents: []string{escapedLongCase},
+	}, "legacy"); !ok || !strings.HasSuffix(id.GetCaseNameComponents()[0], hashSuffix(escapedLongCase)) {
+		t.Errorf("escaped delimiter case truncation = (%+v, %v), want hash suffix", id, ok)
+	} else if gotLen := len(":!::#") + countEscapedBytes(fixtureTarget.ModuleName) + len(fixtureTarget.ModuleScheme) + countEscapedBytes(id.GetCoarseName()) + countEscapedBytes(id.GetFineName()) + countEscapedBytes(id.GetCaseNameComponents()[0]); gotLen > MaxTestIDLength {
+		t.Errorf("truncated escaped case encoded length = %d, want <= %d", gotLen, MaxTestIDLength)
+	}
+	if _, ok := normalizeStructuredTestID(fixtureTarget, &sinkpb.TestIdentifier{
+		CoarseName:         strings.Repeat("c", 260),
+		FineName:           strings.Repeat("f", 240),
+		CaseNameComponents: []string{FixtureCaseName},
+	}, "legacy"); ok {
+		t.Errorf("oversized *fixture should return ok=false rather than truncating")
+	}
+	if _, ok := normalizeStructuredTestID(fixtureTarget, &sinkpb.TestIdentifier{
+		CoarseName:         "c",
+		FineName:           "f",
+		CaseNameComponents: []string{strings.Repeat("a", 260), strings.Repeat("b", 260)},
+	}, "legacy"); ok {
+		t.Errorf("multi-component over-limit case should return ok=false")
+	}
+	if _, ok := normalizeStructuredTestID(fixtureTarget, &sinkpb.TestIdentifier{
+		CoarseName:         strings.Repeat("c", 250),
+		FineName:           strings.Repeat("f", 255),
+		CaseNameComponents: []string{"very_long_case_name"},
+	}, "legacy"); ok {
+		t.Errorf("overhead leaving prefixBudget < 0 should return ok=false")
+	}
+	// Exact escaped byte accounting across '#', '!', ':', '\'.
+	if got := countEscapedBytes(`a#b!c:d\e`); got != 13 {
+		t.Errorf("countEscapedBytes = %d, want 13", got)
 	}
 }

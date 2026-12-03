@@ -6,6 +6,8 @@ package resultdb
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -16,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	resultpb "go.chromium.org/luci/resultdb/proto/v1"
 	sinkpb "go.chromium.org/luci/resultdb/sink/proto/v1"
@@ -33,6 +36,9 @@ const (
 	// Test ID is limited to 512 bytes.
 	// https://source.chromium.org/chromium/infra/infra_superproject/+/main:infra/go/src/go.chromium.org/luci/resultdb/pbutil/test_id.go;l=508;drc=14e57c2183912ea2a9c93cd19dbe6eb7347283e8
 	MaxTestIDLength = 512
+	// maxStructuredLevelLength is ResultDB's 300-byte limit for module_name,
+	// coarse_name, and fine_name in structured test identifiers.
+	maxStructuredLevelLength = 300
 	// Failure reason is limited to 1024 bytes.
 	// https://source.chromium.org/chromium/infra/infra_superproject/+/main:infra/go/src/go.chromium.org/luci/resultdb/pbutil/test_result.go;l=44;drc=bfb50731e1b97d7ca771fb2d31dc7338c3db40f5
 	MaxFailureReasonLength = 1024
@@ -62,6 +68,8 @@ const (
 	// vendored test_result.proto is stale.
 	// https://source.chromium.org/chromium/infra/infra_superproject/+/main:infra/go/src/go.chromium.org/luci/resultdb/pbutil/common.go;l=53;drc=4ea817bdb4c03f2a48c98fc85a3151edf1c0cb86
 	MaxPropertiesSize = 20 * 1024
+
+	bundledJunitScheme = "junit"
 )
 
 // UploadRequest represents a serialized payload to be posted to ResultSink.
@@ -214,6 +222,80 @@ func testToResultSink(test *runtests.TestDetails, tags []*resultpb.StringPair, r
 	return r, exonerations, ts
 }
 
+// SubInvocationTarget identifies the ResultDB sub-invocation module for a test
+// target.
+type SubInvocationTarget struct {
+	ModuleName   string
+	ModuleScheme string
+}
+
+// splitProductBundleName splits a trailing "-<pb>" product-bundle suffix from
+// component names containing ".cm-", returning the canonical base name ending in
+// ".cm" and the suffix (or (name, "") if none).
+func splitProductBundleName(name string) (baseName, pb string) {
+	if idx := strings.LastIndex(name, ".cm-"); idx != -1 {
+		return name[:idx+len(".cm")], name[idx+len(".cm-"):]
+	}
+	return name, ""
+}
+
+// sharedCaseFormat inspects test.Cases and returns the first non-empty Format
+// value. If two cases specify different non-empty formats (case-insensitive),
+// it returns those two conflicting values and hasConflict=true.
+func sharedCaseFormat(test *runtests.TestDetails) (format, conflictA, conflictB string, hasConflict bool) {
+	for _, tc := range test.Cases {
+		if tc.Format == "" {
+			continue
+		}
+		if format == "" {
+			format = tc.Format
+		} else if !strings.EqualFold(tc.Format, format) {
+			return "", format, tc.Format, true
+		}
+	}
+	return format, "", "", false
+}
+
+// DetermineSubInvocationTarget returns the ResultDB sub-invocation target for
+// an executed test. ModuleName joins the non-empty parts of
+// [firstPathSegment(baseName), formatToken, pb] with "/". Caseless tests use
+// module_scheme="flat" and formatToken="flat"; multi-case tests use
+// module_scheme="junit" and the shared case format (falling back to
+// "undefined" when empty, conflicting, or "flat").
+func DetermineSubInvocationTarget(test *runtests.TestDetails) SubInvocationTarget {
+	baseName, pb := splitProductBundleName(test.Name)
+	trimmed := strings.TrimLeft(baseName, "/")
+	var seg string
+	if idx := strings.IndexAny(trimmed, "/:"); idx > 0 {
+		seg = trimmed[:idx]
+	}
+
+	var moduleScheme, formatToken string
+	if len(test.Cases) == 0 {
+		moduleScheme = "flat"
+		formatToken = "flat"
+	} else {
+		moduleScheme = bundledJunitScheme
+		format, _, _, hasConflict := sharedCaseFormat(test)
+		if hasConflict || format == "" || strings.EqualFold(format, "flat") {
+			formatToken = "undefined"
+		} else {
+			formatToken = format
+		}
+	}
+
+	parts := make([]string, 0, 3)
+	for _, part := range []string{seg, formatToken, pb} {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return SubInvocationTarget{
+		ModuleName:   strings.Join(parts, "/"),
+		ModuleScheme: moduleScheme,
+	}
+}
+
 // DetermineScheme inspects a test's test cases to determine the appropriate
 // ResultDB module scheme (e.g. "rust", "go", "mobly", "gtest", "flat", or "single").
 // Returns "single" if the test has no cases (indicating a standalone script/binary test).
@@ -223,17 +305,10 @@ func DetermineScheme(test *runtests.TestDetails) string {
 		return "single"
 	}
 
-	var format string
-	for _, tc := range test.Cases {
-		if tc.Format == "" {
-			continue
-		}
-		if format == "" {
-			format = tc.Format
-		} else if !strings.EqualFold(tc.Format, format) {
-			log.Printf("[Warn] Test %q has cases with conflicting formats (%q vs %q); falling back to default 'flat' scheme", test.Name, format, tc.Format)
-			return "flat"
-		}
+	format, conflictA, conflictB, hasConflict := sharedCaseFormat(test)
+	if hasConflict {
+		log.Printf("[Warn] Test %q has cases with conflicting formats (%q vs %q); falling back to default 'flat' scheme", test.Name, conflictA, conflictB)
+		return "flat"
 	}
 
 	switch strings.ToLower(format) {
@@ -763,6 +838,120 @@ func StructuredDetailIdentifier(scheme string) (string, string) {
 	default:
 		return "test", "case"
 	}
+}
+
+func structuredCaseFields(testDetail *runtests.TestDetails, fineName, caseName string) (string, string, string) {
+	baseName, _ := splitProductBundleName(testDetail.Name)
+	return sanitizeIdentifier(baseName), cmp.Or(fineName, "undefined"), caseName
+}
+
+func countEscapedBytes(s string) int {
+	extra := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '#', '!', ':', '\\':
+			extra++
+		}
+	}
+	return len(s) + extra
+}
+
+func hashTruncateCaseName(caseName string, budget int) (string, bool) {
+	sum := sha256.Sum256([]byte(caseName))
+	suffix := "_" + hex.EncodeToString(sum[:4])
+	prefixBudget := budget - len(suffix)
+	if prefixBudget < 0 {
+		return "", false
+	}
+	used, cut := 0, 0
+	for i := 0; i < len(caseName); {
+		r, w := utf8.DecodeRuneInString(caseName[i:])
+		escapedW := w
+		switch r {
+		case '#', '!', ':', '\\':
+			escapedW++
+		}
+		if used+escapedW > prefixBudget {
+			break
+		}
+		used += escapedW
+		cut = i + w
+		i += w
+	}
+	return caseName[:cut] + suffix, true
+}
+
+// normalizeStructuredTestID enforces ResultDB's 300-byte per-level and 512-byte
+// encoded total limits on id. When those limits are exceeded only due to a long
+// case name on a non-*fixture result, it truncates the single case component to
+// <prefix>_<8-hex-sha256> at a valid UTF-8 rune boundary.
+func normalizeStructuredTestID(target SubInvocationTarget, id *sinkpb.TestIdentifier, legacyTestID string) (*sinkpb.TestIdentifier, bool) {
+	if len(legacyTestID) > MaxTestIDLength ||
+		len(target.ModuleName) > maxStructuredLevelLength ||
+		len(id.GetCoarseName()) > maxStructuredLevelLength ||
+		len(id.GetFineName()) > maxStructuredLevelLength {
+		return nil, false
+	}
+	overhead := len(":!::#") +
+		countEscapedBytes(target.ModuleName) +
+		len(target.ModuleScheme) +
+		countEscapedBytes(id.GetCoarseName()) +
+		countEscapedBytes(id.GetFineName())
+	var caseLen int
+	comps := id.GetCaseNameComponents()
+	for i, c := range comps {
+		if i > 0 {
+			caseLen++ // ':' separator between case components
+		}
+		caseLen += countEscapedBytes(c)
+	}
+	if overhead+caseLen <= MaxTestIDLength {
+		return id, true
+	}
+	if len(comps) != 1 || comps[0] == FixtureCaseName {
+		return nil, false
+	}
+	truncated, ok := hashTruncateCaseName(comps[0], MaxTestIDLength-overhead)
+	if !ok {
+		return nil, false
+	}
+	normalized := &sinkpb.TestIdentifier{
+		CoarseName:         id.GetCoarseName(),
+		FineName:           id.GetFineName(),
+		CaseNameComponents: []string{truncated},
+	}
+	return normalized, true
+}
+
+// BundledStructuredDetailCaseName resolves and normalizes the sanitized
+// case_name for a caseless top-level test uploaded under target, reporting
+// whether it fits within ResultDB structured test ID limits.
+func BundledStructuredDetailCaseName(target SubInvocationTarget, testDetail *runtests.TestDetails) (string, bool) {
+	baseName, _ := splitProductBundleName(testDetail.Name)
+	id, ok := normalizeStructuredTestID(target, &sinkpb.TestIdentifier{
+		CaseNameComponents: []string{sanitizeIdentifier(baseName)},
+	}, testDetail.Name)
+	if !ok {
+		return "", false
+	}
+	return id.GetCaseNameComponents()[0], true
+}
+
+// BundledStructuredCaseFields resolves and normalizes the (coarse_name,
+// fine_name, case_name) tuple for testCase uploaded under target, reporting
+// whether it fits within ResultDB structured test ID limits.
+func BundledStructuredCaseFields(target SubInvocationTarget, scheme string, testDetail *runtests.TestDetails, testCase *runtests.TestCaseResult) (coarseName, fineName, caseName string, ok bool) {
+	fine, cName := StructuredCaseIdentifier(scheme, testDetail, testCase)
+	coarse, fine, cName := structuredCaseFields(testDetail, fine, cName)
+	id, ok := normalizeStructuredTestID(target, &sinkpb.TestIdentifier{
+		CoarseName:         coarse,
+		FineName:           fine,
+		CaseNameComponents: []string{cName},
+	}, LegacyTestCaseIDForCase(testDetail, testCase))
+	if !ok {
+		return "", "", "", false
+	}
+	return id.GetCoarseName(), id.GetFineName(), id.GetCaseNameComponents()[0], true
 }
 
 // LegacyTestCaseID returns the legacy flat ResultDB test_id for a test case.
