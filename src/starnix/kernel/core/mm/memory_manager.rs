@@ -1652,12 +1652,7 @@ impl MemoryManagerState {
             return Ok(Some(old_addr));
         }
 
-        if self.mappings.range(old_range.end..new_range_in_place.end).next().is_some() {
-            // There is some mapping in the growth range prevening an in-place growth.
-            return Ok(None);
-        }
-
-        // There is space to grow in-place. The old range must be one contiguous mapping.
+        // The old range must be one contiguous mapping.
         let (original_range, mapping) =
             self.mappings.get(old_addr).ok_or_else(|| errno!(EFAULT))?;
 
@@ -1668,6 +1663,11 @@ impl MemoryManagerState {
 
         if mapping.flags().contains(MappingFlags::DONT_EXPAND) {
             return error!(EFAULT);
+        }
+
+        if self.mappings.range(old_range.end..new_range_in_place.end).next().is_some() {
+            // There is some mapping in the growth range preventing an in-place growth.
+            return Ok(None);
         }
 
         if new_range_in_place.end > mm.mapping_context.max_address() {
@@ -1750,6 +1750,10 @@ impl MemoryManagerState {
         if src_length == 0 && !src_mapping.flags().contains(MappingFlags::SHARED) {
             // src_length == 0 means that the mapping is to be copied. This behavior is only valid
             // with MAP_SHARED mappings.
+            return error!(EINVAL);
+        }
+
+        if keep_source && src_mapping.flags().contains(MappingFlags::DONT_EXPAND) {
             return error!(EINVAL);
         }
 
@@ -11353,6 +11357,188 @@ mod tests {
                 assert_eq!(mm.state.read().mappings.get(addr).unwrap().1.name(), name);
                 assert_eq!(mem.as_vmo().unwrap().get_name().unwrap(), zx::Name::new_lossy(zx_name));
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_memory_mapped_clock_mremap_and_invalid_map() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let clock = fuchsia_runtime::UtcClock::create(
+                zx::ClockOpts::MAPPABLE | zx::ClockOpts::MONOTONIC,
+                None,
+            )
+            .expect("create mappable clock");
+            let clock_mem = Arc::new(MemoryObject::from(clock));
+            let clock_size = clock_mem.get_size() as usize;
+
+            // Invalid offsets and lengths must return EINVAL without panicking.
+            assert_eq!(
+                mm.map_memory(
+                    DesiredAddress::Any,
+                    clock_mem.clone(),
+                    clock_mem.get_size(),
+                    clock_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::DONT_EXPAND | MappingOptions::DONT_SPLIT,
+                    MappingName::Vvar,
+                ),
+                error!(EINVAL)
+            );
+            assert_eq!(
+                mm.map_memory(
+                    DesiredAddress::Any,
+                    clock_mem.clone(),
+                    0,
+                    2 * clock_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::DONT_EXPAND | MappingOptions::DONT_SPLIT,
+                    MappingName::Vvar,
+                ),
+                error!(EINVAL)
+            );
+
+            // Map a `DONT_EXPAND | DONT_SPLIT` clock immediately before an adjacent mapping so
+            // in-place growth has no free space.
+            let region = mm.state.read().find_next_unused_range(3 * clock_size).unwrap();
+            let clock_addr = mm
+                .map_memory(
+                    DesiredAddress::Fixed(region),
+                    clock_mem.clone(),
+                    0,
+                    clock_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::DONT_EXPAND | MappingOptions::DONT_SPLIT,
+                    MappingName::Vvar,
+                )
+                .unwrap();
+            let neighbor_addr = mm
+                .map_anonymous(
+                    DesiredAddress::Fixed((region + clock_size).unwrap()),
+                    clock_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .unwrap();
+
+            // Expanding a `DONT_EXPAND` mapping fails with EFAULT even without MREMAP_MAYMOVE and
+            // when blocked by an adjacent mapping.
+            assert_eq!(
+                mm.remap(
+                    current_task,
+                    clock_addr,
+                    clock_size,
+                    2 * clock_size,
+                    MremapFlags::empty(),
+                    UserAddress::default(),
+                ),
+                error!(EFAULT)
+            );
+            assert_eq!(
+                mm.remap(
+                    current_task,
+                    clock_addr,
+                    clock_size,
+                    2 * clock_size,
+                    MremapFlags::MAYMOVE,
+                    UserAddress::default(),
+                ),
+                error!(EFAULT)
+            );
+
+            // MREMAP_DONTUNMAP on a `DONT_EXPAND` mapping fails with EINVAL without unmapping a
+            // fixed destination range.
+            let dst_addr = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    clock_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .unwrap();
+            assert_eq!(
+                mm.remap(
+                    current_task,
+                    clock_addr,
+                    clock_size,
+                    clock_size,
+                    MremapFlags::MAYMOVE | MremapFlags::DONTUNMAP | MremapFlags::FIXED,
+                    dst_addr,
+                ),
+                error!(EINVAL)
+            );
+            assert!(mm.state.read().mappings.get(dst_addr).is_some());
+
+            // Same-size fixed move succeeds and preserves `DONT_EXPAND` / `DONT_SPLIT`.
+            assert_eq!(
+                mm.remap(
+                    current_task,
+                    clock_addr,
+                    clock_size,
+                    clock_size,
+                    MremapFlags::MAYMOVE | MremapFlags::FIXED,
+                    dst_addr,
+                ),
+                Ok(dst_addr)
+            );
+            assert!(
+                mm.state
+                    .read()
+                    .mappings
+                    .get(dst_addr)
+                    .unwrap()
+                    .1
+                    .flags()
+                    .contains(MappingFlags::DONT_EXPAND | MappingFlags::DONT_SPLIT)
+            );
+            assert_eq!(
+                mm.remap(
+                    current_task,
+                    dst_addr,
+                    clock_size,
+                    2 * clock_size,
+                    MremapFlags::MAYMOVE,
+                    UserAddress::default(),
+                ),
+                error!(EFAULT)
+            );
+            mm.unmap(dst_addr, clock_size).unwrap();
+            mm.unmap(neighbor_addr, clock_size).unwrap();
+
+            // Defense in depth: even if a `MemoryMappedClock` were mapped without `DONT_EXPAND`,
+            // attempting to expand it via `mremap` fails cleanly with EINVAL from `map_in_vmar`
+            // without expanding the VMA or panicking.
+            let raw_clock_addr = mm
+                .map_memory(
+                    DesiredAddress::Fixed(region),
+                    clock_mem,
+                    0,
+                    clock_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::empty(),
+                    MappingName::Vvar,
+                )
+                .unwrap();
+            assert_eq!(
+                mm.remap(
+                    current_task,
+                    raw_clock_addr,
+                    clock_size,
+                    2 * clock_size,
+                    MremapFlags::MAYMOVE,
+                    UserAddress::default(),
+                ),
+                error!(EINVAL)
+            );
+            {
+                let state = mm.state.read();
+                let (range, _) = state.mappings.get(raw_clock_addr).expect("clock still mapped");
+                assert_eq!(range.end - range.start, clock_size);
+            }
+            mm.unmap(raw_clock_addr, clock_size).unwrap();
         })
         .await;
     }

@@ -541,9 +541,11 @@ impl MemoryObject {
                 Ok(result)
             }
             Self::MemoryMappedClock { utc_clock, .. } => {
-                // The memory mapped clock API only allows memory offset of 0, and a page-sized
-                // length of the mapping. No offset or partial mappings are allowed.
-                assert_eq!(0, memory_offset, "memory mapped clock must be at memory offset 0");
+                // The memory mapped clock API only allows memory offset of 0 and a `CLOCK_SIZE`
+                // mapping length. No offset, partial, or expanded mappings are allowed.
+                if memory_offset != 0 || len != CLOCK_SIZE {
+                    return Err(zx::Status::INVALID_ARGS);
+                }
 
                 // We don't need to remember this, since vmar will know how to unmap it.
                 let memory_mapped_clock = MappedClock::try_new_without_unmap(
@@ -602,5 +604,55 @@ impl MemoryObject {
 
             Arc::new(cloned_memory)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::fuchsia::test]
+    fn memory_mapped_clock_map_in_vmar_validates_offset_and_len() {
+        let clock = UtcClock::create(zx::ClockOpts::MAPPABLE | zx::ClockOpts::MONOTONIC, None)
+            .expect("create mappable clock");
+        let memory = MemoryObject::from(clock);
+
+        let (vmar, vmar_base) = fuchsia_runtime::vmar_root_self()
+            .allocate(
+                0,
+                4 * CLOCK_SIZE,
+                zx::VmarFlags::CAN_MAP_READ | zx::VmarFlags::CAN_MAP_SPECIFIC,
+            )
+            .expect("allocate child VMAR");
+        let map_flags = zx::VmarFlags::PERM_READ | zx::VmarFlags::SPECIFIC;
+
+        // Non-zero memory offsets and lengths other than `CLOCK_SIZE` must return an error
+        // instead of panicking or creating a mismatched mapping.
+        assert_eq!(
+            memory.map_in_vmar(&vmar, 0, CLOCK_SIZE as u64, CLOCK_SIZE, map_flags),
+            Err(zx::Status::INVALID_ARGS)
+        );
+        assert_eq!(memory.map_in_vmar(&vmar, 0, 0, 0, map_flags), Err(zx::Status::INVALID_ARGS));
+        assert_eq!(
+            memory.map_in_vmar(&vmar, 0, 0, CLOCK_SIZE / 2, map_flags),
+            Err(zx::Status::INVALID_ARGS)
+        );
+        assert_eq!(
+            memory.map_in_vmar(&vmar, 0, 0, 2 * CLOCK_SIZE, map_flags),
+            Err(zx::Status::INVALID_ARGS)
+        );
+        assert_eq!(
+            memory.map_in_vmar(&vmar, 0, CLOCK_SIZE as u64, 2 * CLOCK_SIZE, map_flags),
+            Err(zx::Status::INVALID_ARGS)
+        );
+
+        // Mapping at offset 0 with exact `CLOCK_SIZE` succeeds.
+        assert_eq!(memory.map_in_vmar(&vmar, 0, 0, CLOCK_SIZE, map_flags), Ok(vmar_base));
+
+        // SAFETY: `vmar` is a private child VMAR created only for this test and is not referenced
+        // afterwards.
+        unsafe {
+            vmar.destroy().expect("destroy child VMAR");
+        }
     }
 }

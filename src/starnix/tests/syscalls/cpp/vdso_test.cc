@@ -9,13 +9,20 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
+
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include "src/lib/files/file.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
+
+#ifndef MREMAP_DONTUNMAP
+#define MREMAP_DONTUNMAP 4
+#endif
 
 // VdsoModificationsDontAffectOtherPrograms invokes the test suite
 // to run VdsoHasElfHeader, using gtest_filter. We need
@@ -57,12 +64,17 @@ class VdsoProcTest : public ::testing::Test {
     ASSERT_EQ(vdso_mapping->start, reinterpret_cast<uintptr_t>(vdso_base_));
     vdso_size_ = static_cast<size_t>(vdso_mapping->end - vdso_mapping->start);
 
-    auto vvar_mapping = test_helper::find_memory_mapping(
-        [](const test_helper::MemoryMapping& mapping) { return mapping.pathname == "[vvar]"; },
+    test_helper::find_memory_mapping(
+        [&](const test_helper::MemoryMapping& mapping) {
+          if (mapping.pathname == "[vvar]") {
+            vvar_mappings_.push_back(mapping);
+          }
+          return false;
+        },
         maps);
-    ASSERT_NE(vvar_mapping, std::nullopt);
-    vvar_base_ = reinterpret_cast<void*>(vvar_mapping->start);
-    vvar_size_ = static_cast<size_t>(vvar_mapping->end - vvar_mapping->start);
+    ASSERT_FALSE(vvar_mappings_.empty());
+    vvar_base_ = reinterpret_cast<void*>(vvar_mappings_.front().start);
+    vvar_size_ = static_cast<size_t>(vvar_mappings_.front().end - vvar_mappings_.front().start);
   }
 
   void* vdso_base_;
@@ -70,6 +82,7 @@ class VdsoProcTest : public ::testing::Test {
 
   void* vvar_base_;
   size_t vvar_size_;
+  std::vector<test_helper::MemoryMapping> vvar_mappings_;
 };
 }  // namespace
 
@@ -434,11 +447,6 @@ TEST_F(VdsoProcTest, VvarAndVdsoHaveCorrectPermissions) {
   ASSERT_NE(vdso_mapping, std::nullopt);
   EXPECT_EQ(vdso_mapping->perms, "r-xp");
 
-  auto vvar_mapping = test_helper::find_memory_mapping(
-      [](const test_helper::MemoryMapping& mapping) { return mapping.pathname == "[vvar]"; }, maps);
-  ASSERT_NE(vvar_mapping, std::nullopt);
-  EXPECT_EQ(vvar_mapping->perms, "r--p");
-
   std::string smaps;
   ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
 
@@ -450,12 +458,159 @@ TEST_F(VdsoProcTest, VvarAndVdsoHaveCorrectPermissions) {
   EXPECT_TRUE(vdso_smaps->ContainsFlag("mr"));
   EXPECT_TRUE(vdso_smaps->ContainsFlag("mw"));
   EXPECT_TRUE(vdso_smaps->ContainsFlag("me"));
+  EXPECT_TRUE(vdso_smaps->ContainsFlag("de"));
 
-  auto vvar_smaps =
-      test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(vvar_base_), smaps);
-  ASSERT_NE(vvar_smaps, std::nullopt);
-  EXPECT_TRUE(vvar_smaps->ContainsFlag("rd"));
-  EXPECT_TRUE(vvar_smaps->ContainsFlag("mr"));
-  EXPECT_FALSE(vvar_smaps->ContainsFlag("mw"));
-  EXPECT_FALSE(vvar_smaps->ContainsFlag("me"));
+  for (const auto& vvar : vvar_mappings_) {
+    EXPECT_EQ(vvar.perms, "r--p");
+    auto vvar_smaps = test_helper::find_memory_mapping_ext(vvar.start, smaps);
+    ASSERT_NE(vvar_smaps, std::nullopt);
+    EXPECT_TRUE(vvar_smaps->ContainsFlag("rd"));
+    EXPECT_TRUE(vvar_smaps->ContainsFlag("mr"));
+    EXPECT_TRUE(vvar_smaps->ContainsFlag("de"));
+    EXPECT_FALSE(vvar_smaps->ContainsFlag("mw"));
+    EXPECT_FALSE(vvar_smaps->ContainsFlag("me"));
+  }
+}
+
+TEST_F(VdsoProcTest, VvarAndVdsoCannotBeExpandedOrDontUnmapped) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  auto check_cannot_expand_or_dontunmap = [&] {
+    for (const auto& vvar : vvar_mappings_) {
+      void* start = reinterpret_cast<void*>(vvar.start);
+      void* last_page = reinterpret_cast<void*>(vvar.end - page_size);
+      const size_t size = static_cast<size_t>(vvar.end - vvar.start);
+
+      // Expanding the first page, last page, or full [vvar] mapping must fail with EFAULT.
+      EXPECT_THAT(reinterpret_cast<intptr_t>(mremap(start, page_size, 2 * page_size, 0)),
+                  SyscallFailsWithErrno(EFAULT));
+      EXPECT_THAT(
+          reinterpret_cast<intptr_t>(mremap(start, page_size, 2 * page_size, MREMAP_MAYMOVE)),
+          SyscallFailsWithErrno(EFAULT));
+      EXPECT_THAT(reinterpret_cast<intptr_t>(mremap(last_page, page_size, 2 * page_size, 0)),
+                  SyscallFailsWithErrno(EFAULT));
+      EXPECT_THAT(
+          reinterpret_cast<intptr_t>(mremap(last_page, page_size, 2 * page_size, MREMAP_MAYMOVE)),
+          SyscallFailsWithErrno(EFAULT));
+      EXPECT_THAT(reinterpret_cast<intptr_t>(mremap(start, size, size + page_size, 0)),
+                  SyscallFailsWithErrno(EFAULT));
+      EXPECT_THAT(reinterpret_cast<intptr_t>(mremap(start, size, size + page_size, MREMAP_MAYMOVE)),
+                  SyscallFailsWithErrno(EFAULT));
+
+      auto dst = ASSERT_RESULT_SUCCESS_AND_RETURN(
+          test_helper::ScopedMMap::MMapAnon(size + page_size, PROT_NONE));
+      EXPECT_THAT(reinterpret_cast<intptr_t>(mremap(start, size, size + page_size,
+                                                    MREMAP_MAYMOVE | MREMAP_FIXED, dst.mapping())),
+                  SyscallFailsWithErrno(EFAULT));
+      dst.Unmap();
+
+      // MREMAP_DONTUNMAP on [vvar] must fail with EINVAL.
+      EXPECT_THAT(reinterpret_cast<intptr_t>(mremap(last_page, page_size, page_size,
+                                                    MREMAP_MAYMOVE | MREMAP_DONTUNMAP, nullptr)),
+                  SyscallFailsWithErrno(EINVAL));
+      EXPECT_THAT(reinterpret_cast<intptr_t>(
+                      mremap(start, size, size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, nullptr)),
+                  SyscallFailsWithErrno(EINVAL));
+
+      auto dontunmap_dst =
+          ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(size, PROT_READ));
+      EXPECT_THAT(reinterpret_cast<intptr_t>(
+                      mremap(start, size, size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP | MREMAP_FIXED,
+                             dontunmap_dst.mapping())),
+                  SyscallFailsWithErrno(EINVAL));
+      if (test_helper::IsStarnix() || test_helper::IsKernelVersionAtLeast(6, 17)) {
+        // Starnix and Linux >= 6.17 reject MREMAP_DONTUNMAP on VM_DONTEXPAND mappings before
+        // unmapping the fixed destination; older Linux kernels (such as Machina's 6.6 guest)
+        // unmap the destination range in mremap_to() before vma_to_resize() checks VM_DONTEXPAND
+        // and returns EINVAL.
+        EXPECT_TRUE(test_helper::TryRead(dontunmap_dst.address()));
+      } else {
+        EXPECT_FALSE(test_helper::TryRead(dontunmap_dst.address()));
+      }
+    }
+
+    // Expanding or MREMAP_DONTUNMAP on [vdso] must likewise fail cleanly.
+    EXPECT_THAT(
+        reinterpret_cast<intptr_t>(mremap(vdso_base_, vdso_size_, vdso_size_ + page_size, 0)),
+        SyscallFailsWithErrno(EFAULT));
+    EXPECT_THAT(reinterpret_cast<intptr_t>(
+                    mremap(vdso_base_, vdso_size_, vdso_size_ + page_size, MREMAP_MAYMOVE)),
+                SyscallFailsWithErrno(EFAULT));
+    EXPECT_THAT(reinterpret_cast<intptr_t>(mremap(vdso_base_, vdso_size_, vdso_size_,
+                                                  MREMAP_MAYMOVE | MREMAP_DONTUNMAP, nullptr)),
+                SyscallFailsWithErrno(EINVAL));
+  };
+
+  test_helper::ForkHelper helper;
+  // Test immediately after fork (while mappings are lazily materialized in Starnix), then
+  // materialize via clock_gettime() and /proc/self/smaps and repeat.
+  helper.RunInForkedProcess([&] {
+    check_cannot_expand_or_dontunmap();
+
+    struct timespec ts = {};
+    ASSERT_THAT(clock_gettime(CLOCK_REALTIME, &ts), SyscallSucceeds());
+    std::string smaps;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
+
+    check_cannot_expand_or_dontunmap();
+
+    test_helper::ForkHelper grandchild_helper;
+    grandchild_helper.RunInForkedProcess([&] {
+      std::string grandchild_smaps;
+      ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &grandchild_smaps));
+      struct timespec grandchild_ts = {};
+      ASSERT_THAT(clock_gettime(CLOCK_REALTIME, &grandchild_ts), SyscallSucceeds());
+    });
+    EXPECT_TRUE(grandchild_helper.WaitForChildren());
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(VdsoProcTest, VvarCanBeRemappedMovedAndForked) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  // Use the last [vvar] mapping (on Starnix this is the memory-mapped UTC clock page).
+  const auto& last_vvar = vvar_mappings_.back();
+  void* vvar_start = reinterpret_cast<void*>(last_vvar.start);
+  const size_t vvar_size = static_cast<size_t>(last_vvar.end - last_vvar.start);
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    auto dst =
+        ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(vvar_size, PROT_NONE));
+    void* moved =
+        mremap(vvar_start, vvar_size, vvar_size, MREMAP_MAYMOVE | MREMAP_FIXED, dst.mapping());
+    ASSERT_EQ(moved, dst.mapping()) << strerror(errno);
+
+    // Moving [vvar] preserves DONT_EXPAND.
+    EXPECT_THAT(
+        reinterpret_cast<intptr_t>(mremap(moved, vvar_size, vvar_size + page_size, MREMAP_MAYMOVE)),
+        SyscallFailsWithErrno(EFAULT));
+    EXPECT_THAT(reinterpret_cast<intptr_t>(mremap(moved, vvar_size, vvar_size,
+                                                  MREMAP_MAYMOVE | MREMAP_DONTUNMAP, nullptr)),
+                SyscallFailsWithErrno(EINVAL));
+
+    // Forking and reading /proc/self/smaps after moving [vvar] must succeed cleanly.
+    test_helper::ForkHelper moved_child_helper;
+    moved_child_helper.RunInForkedProcess([&] {
+      std::string smaps;
+      ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
+      auto moved_smaps =
+          test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(moved), smaps);
+      ASSERT_NE(moved_smaps, std::nullopt);
+      EXPECT_TRUE(moved_smaps->ContainsFlag("de"));
+    });
+    EXPECT_TRUE(moved_child_helper.WaitForChildren());
+
+    // Unmapping the moved [vvar] and forking must also succeed cleanly.
+    dst.Unmap();
+    test_helper::ForkHelper unmapped_child_helper;
+    unmapped_child_helper.RunInForkedProcess([&] {
+      std::string smaps;
+      ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
+      EXPECT_EQ(test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(moved), smaps),
+                std::nullopt);
+    });
+    EXPECT_TRUE(unmapped_child_helper.WaitForChildren());
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
 }

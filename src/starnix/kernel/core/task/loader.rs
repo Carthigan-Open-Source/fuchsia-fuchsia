@@ -719,7 +719,9 @@ pub fn load_executable(
     let utc_clock_size = utc_clock.get_size();
 
     // Map the time values VMO used by libfasttime. We map this right behind the vvar so that
-    // userspace sees this as one big vvar block in memory.
+    // userspace sees this as one big vvar block in memory. Leave `DONT_SPLIT` unset on this
+    // initial reservation so the second and third parts can be overwritten below; the remaining
+    // time values mapping is a single page.
     let time_values_size = ZX_TIME_VALUES_MEMORY.get_size();
     let time_values_address = mm.map_memory(
         DesiredAddress::Any,
@@ -727,7 +729,7 @@ pub fn load_executable(
         0,
         (time_values_size as usize) + (utc_clock_size as usize) + (vdso_size as usize),
         VVAR_PROT_FLAGS,
-        MappingOptions::empty(),
+        MappingOptions::DONT_EXPAND,
         MappingName::Vvar,
     )?;
 
@@ -740,7 +742,7 @@ pub fn load_executable(
         /*memory_offset=*/ 0u64,
         utc_clock_size as usize,
         VVAR_PROT_FLAGS,
-        MappingOptions::empty(),
+        MappingOptions::DONT_EXPAND | MappingOptions::DONT_SPLIT,
         MappingName::Vvar,
     )?;
 
@@ -766,7 +768,7 @@ pub fn load_executable(
         0,
         vdso_size as usize,
         VDSO_PROT_FLAGS,
-        MappingOptions::DONT_SPLIT,
+        MappingOptions::DONT_SPLIT | MappingOptions::DONT_EXPAND,
         MappingName::Vdso,
     )?;
     mm.set_vdso_base(vdso_base_address);
