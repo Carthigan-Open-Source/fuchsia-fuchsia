@@ -54,9 +54,26 @@ class ComponentsSqlEndToEndTest(fuchsia_base_test.FuchsiaBaseTest):
                 ("resources",),
                 ("principals_resources",),
                 ("blob_annotations",),
+                ("claims",),
+                ("process_vmos",),
+                ("job_children",),
             ],
             tables,
         )
+
+        for populated_table in (
+            "claims",
+            "process_vmos",
+            "job_children",
+        ):
+            row_count = cursor.execute(
+                f"SELECT COUNT(*) FROM {populated_table}"
+            ).fetchone()[0]
+            asserts.assert_greater(
+                row_count,
+                0,
+                f"Expected table {populated_table} to contain at least one row",
+            )
 
         cursor.execute("SELECT * FROM principals;")
         principals = cursor.fetchall()
