@@ -56,6 +56,7 @@ cml_shard(
         "//src/lib/trace/rust/bench:__pkg__",
         "//src/lib/vulkan:__pkg__",
         "//src/media:__pkg__",
+        "//src/media/codec/factory:__pkg__",
         "//src/memory/pressure_signaler:__pkg__",
         "//src/performance/cpu_profiler:__pkg__",
         "//src/power/broker:__pkg__",

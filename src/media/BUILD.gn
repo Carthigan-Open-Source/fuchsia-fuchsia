@@ -37,4 +37,11 @@ group("tests") {
 # Media tests defined in Bazel.
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/media/..." ]
+  exclude_tests = [
+    # TODO(https://fxbug.dev/592807889): Requires the h265 hardware encoder,
+    # which is not present in all builds.
+    # //bundles/buildbot/media:hardware_encoders currently runs only the GN
+    # copy; wire up the Bazel target there.
+    "//src/media/codec/factory:codec_detect_hw_encode_test_test",
+  ]
 }
