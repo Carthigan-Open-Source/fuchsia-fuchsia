@@ -1,16 +1,16 @@
 [
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.goldfish.platform.BIND_PROTOCOL.CONTROL"
+            "fuchsia.Service": "\"fuchsia.hardware.goldfish.ControlService\""
         },
         "expected": "match",
-        "name": "Right protocol"
+        "name": "Right service"
     },
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.pci.BIND_PROTOCOL.DEVICE"
+            "fuchsia.Service": "\"fuchsia.hardware.goldfish.pipe.Service\""
         },
         "expected": "abort",
-        "name": "Wrong protocol"
+        "name": "Wrong service"
     }
 ]

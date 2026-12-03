@@ -16,7 +16,7 @@ driver_bind_rules("goldfish-display-bind") {
   bind_output = "goldfish-display.bindbc"
   dml_label = ":goldfish-display-dml"
   tests = "meta/bind-tests.json"
-  deps = [ "//src/devices/bind/fuchsia.goldfish.platform" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("goldfish-display-driver") {

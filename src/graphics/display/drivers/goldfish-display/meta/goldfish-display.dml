@@ -6,7 +6,7 @@
     include: [ "driver_component/driver.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: { banjo: "fuchsia.goldfish.platform.BIND_PROTOCOL.CONTROL" },
+        bind: { service: "fuchsia.hardware.goldfish.ControlService" },
     },
     capabilities: [
         { service: "fuchsia.hardware.display.engine.Service" },
