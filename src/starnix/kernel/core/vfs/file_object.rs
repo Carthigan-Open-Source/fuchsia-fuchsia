@@ -212,6 +212,19 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         target: SeekTarget,
     ) -> Result<off_t, Errno>;
 
+    /// Returns the EOF offset used for non-positioned `O_APPEND` writes (`write`/`writev` on files
+    /// with persistent offsets).
+    ///
+    /// Positioned `O_APPEND` writes (`write_at`/`pwrite`/`pwritev`) continue to resolve EOF via
+    /// [`default_eof_offset`]. Defaults to `self.seek(file, current_task, 0, SeekTarget::End(0))`.
+    fn append_eof_offset(
+        &self,
+        file: &FileObject,
+        current_task: &CurrentTask,
+    ) -> Result<off_t, Errno> {
+        self.seek(file, current_task, 0, SeekTarget::End(0))
+    }
+
     /// Syncs cached state associated with the file descriptor to persistent storage.
     ///
     /// The method blocks until the synchronization is complete.
@@ -535,6 +548,14 @@ impl<T: FileOps + CloseFreeSafe, P: Deref<Target = T> + Send + Sync + 'static> F
         self.deref().seek(file, current_task, current_offset, target)
     }
 
+    fn append_eof_offset(
+        &self,
+        file: &FileObject,
+        current_task: &CurrentTask,
+    ) -> Result<off_t, Errno> {
+        self.deref().append_eof_offset(file, current_task)
+    }
+
     fn sync(&self, file: &FileObject, current_task: &CurrentTask) -> Result<(), Errno> {
         self.deref().sync(file, current_task)
     }
@@ -799,6 +820,14 @@ macro_rules! fileops_impl_delegate_read_write_and_seek {
             target: $crate::vfs::SeekTarget,
         ) -> Result<starnix_uapi::off_t, starnix_uapi::errors::Errno> {
             $delegate.seek(file, current_task, current_offset, target)
+        }
+
+        fn append_eof_offset(
+            &$self,
+            file: &FileObject,
+            current_task: &$crate::task::CurrentTask,
+        ) -> Result<starnix_uapi::off_t, starnix_uapi::errors::Errno> {
+            $delegate.append_eof_offset(file, current_task)
         }
     };
 }
@@ -1600,6 +1629,13 @@ impl FileOps for ProxyFileOps {
     ) -> Result<off_t, Errno> {
         self.0.ops.seek(&self.0, current_task, offset, target)
     }
+    fn append_eof_offset(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+    ) -> Result<off_t, Errno> {
+        self.0.ops.append_eof_offset(&self.0, current_task)
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -2182,7 +2218,7 @@ impl FileObject {
                 let mut offset = self.offset.copy();
                 let bytes_written = if self.flags().contains(OpenFlags::APPEND) {
                     let _guard = self.node().ops().append_lock_write(self.node(), current_task)?;
-                    *offset = self.ops().seek(self, current_task, *offset, SeekTarget::End(0))?;
+                    *offset = self.ops().append_eof_offset(self, current_task)?;
                     write_common(*offset as usize)
                 } else {
                     let _guard = self.node().ops().append_lock_read(self.node(), current_task)?;
@@ -2711,12 +2747,13 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::{CloseFreeSafe, FileObject, FileOps, ProxyFileOps, SeekTarget};
     use crate::device::mem::{DevNull, mem_device_init, new_null_file};
     use crate::fs::tmpfs::TmpFs;
     use crate::task::CurrentTask;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
-    use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
+    use crate::vfs::buffers::{InputBuffer, OutputBuffer, VecInputBuffer, VecOutputBuffer};
     use crate::vfs::fs_registry::FsRegistry;
     use crate::vfs::memory_regular::MemoryRegularFile;
     use crate::vfs::pipe::{new_pipe, register_pipe_fs};
@@ -2725,14 +2762,16 @@ mod tests {
         VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_CAPS, vfs_cap_data,
         vfs_cap_data__bindgen_ty_1,
     };
+    use starnix_sync::Mutex;
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW};
     use starnix_uapi::device_id::DeviceId;
-    use starnix_uapi::errno;
+    use starnix_uapi::errors::Errno;
     use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::vfs::ResolveFlags;
+    use starnix_uapi::{errno, off_t};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use zerocopy::{FromBytes, IntoBytes, LE, U64};
 
     const MODE_REGULAR_UNPRIVILEGED: u32 = 0o644;
@@ -3261,6 +3300,162 @@ mod tests {
             assert_eq!(timeout_res, error!(EAGAIN));
             assert!(file_waiters.is_empty());
             assert!(op_wait_queue.is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_append_eof_offset_dispatch_and_forwarding() {
+        struct AppendOpsState {
+            seek_count: AtomicUsize,
+            append_count: AtomicUsize,
+            write_count: AtomicUsize,
+            last_write_offset: AtomicUsize,
+            append_result: Mutex<Result<off_t, Errno>>,
+        }
+
+        impl AppendOpsState {
+            fn new(append_result: Result<off_t, Errno>) -> Arc<Self> {
+                Arc::new(Self {
+                    seek_count: AtomicUsize::new(0),
+                    append_count: AtomicUsize::new(0),
+                    write_count: AtomicUsize::new(0),
+                    last_write_offset: AtomicUsize::new(0),
+                    append_result: Mutex::new(append_result),
+                })
+            }
+        }
+
+        struct RecordingAppendOps {
+            state: Arc<AppendOpsState>,
+        }
+
+        impl CloseFreeSafe for RecordingAppendOps {}
+
+        impl FileOps for RecordingAppendOps {
+            fileops_impl_noop_sync!();
+
+            fn is_seekable(&self) -> bool {
+                true
+            }
+
+            fn read(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                _offset: usize,
+                _data: &mut dyn OutputBuffer,
+            ) -> Result<usize, Errno> {
+                Ok(0)
+            }
+
+            fn write(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                offset: usize,
+                data: &mut dyn InputBuffer,
+            ) -> Result<usize, Errno> {
+                self.state.write_count.fetch_add(1, Ordering::SeqCst);
+                self.state.last_write_offset.store(offset, Ordering::SeqCst);
+                Ok(data.drain())
+            }
+
+            fn seek(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                _current_offset: off_t,
+                _target: SeekTarget,
+            ) -> Result<off_t, Errno> {
+                self.state.seek_count.fetch_add(1, Ordering::SeqCst);
+                Ok(10)
+            }
+
+            fn append_eof_offset(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+            ) -> Result<off_t, Errno> {
+                self.state.append_count.fetch_add(1, Ordering::SeqCst);
+                self.state.append_result.lock().clone()
+            }
+        }
+
+        struct DelegatingAppendOps {
+            inner: RecordingAppendOps,
+        }
+
+        impl FileOps for DelegatingAppendOps {
+            fileops_impl_delegate_read_write_and_seek!(self, self.inner);
+            fileops_impl_noop_sync!();
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let assert_append_and_seek = |ops: Box<dyn FileOps>, state: Arc<AppendOpsState>| {
+                let file = Anon::new_file(
+                    &current_task,
+                    ops,
+                    OpenFlags::RDWR | OpenFlags::APPEND,
+                    "[append_test]",
+                )
+                .expect("new_file");
+
+                let mut payload = VecInputBuffer::new(TEST_PAYLOAD);
+                assert_eq!(
+                    file.write(&current_task, &mut payload).expect("append write"),
+                    TEST_PAYLOAD.len()
+                );
+                assert_eq!(state.append_count.load(Ordering::SeqCst), 1);
+                assert_eq!(state.seek_count.load(Ordering::SeqCst), 0);
+                assert_eq!(state.write_count.load(Ordering::SeqCst), 1);
+                assert_eq!(state.last_write_offset.load(Ordering::SeqCst), 42);
+
+                assert_eq!(file.seek(&current_task, SeekTarget::End(0)).expect("seek end"), 10);
+                assert_eq!(state.seek_count.load(Ordering::SeqCst), 1);
+                assert_eq!(state.append_count.load(Ordering::SeqCst), 1);
+
+                *state.append_result.lock() = Err(errno!(EIO));
+                let mut err_payload = VecInputBuffer::new(TEST_PAYLOAD);
+                assert_eq!(file.write(&current_task, &mut err_payload).unwrap_err(), errno!(EIO));
+                assert_eq!(state.append_count.load(Ordering::SeqCst), 2);
+                assert_eq!(state.seek_count.load(Ordering::SeqCst), 1);
+                assert_eq!(state.write_count.load(Ordering::SeqCst), 1);
+            };
+
+            // Direct `FileOps` implementation.
+            let direct_state = AppendOpsState::new(Ok(42));
+            assert_append_and_seek(
+                Box::new(RecordingAppendOps { state: direct_state.clone() }),
+                direct_state,
+            );
+
+            // Blanket `Deref` forwarding (`Arc<RecordingAppendOps>`).
+            let deref_state = AppendOpsState::new(Ok(42));
+            assert_append_and_seek(
+                Box::new(Arc::new(RecordingAppendOps { state: deref_state.clone() })),
+                deref_state,
+            );
+
+            // `ProxyFileOps` forwarding.
+            let proxy_state = AppendOpsState::new(Ok(42));
+            let inner_file = Anon::new_file(
+                &current_task,
+                Box::new(RecordingAppendOps { state: proxy_state.clone() }),
+                OpenFlags::RDWR | OpenFlags::APPEND,
+                "[append_proxy_inner]",
+            )
+            .expect("new_file");
+            assert_append_and_seek(Box::new(ProxyFileOps(inner_file)), proxy_state);
+
+            // `fileops_impl_delegate_read_write_and_seek!` forwarding.
+            let delegate_state = AppendOpsState::new(Ok(42));
+            assert_append_and_seek(
+                Box::new(DelegatingAppendOps {
+                    inner: RecordingAppendOps { state: delegate_state.clone() },
+                }),
+                delegate_state,
+            );
         })
         .await;
     }

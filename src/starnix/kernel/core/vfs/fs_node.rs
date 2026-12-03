@@ -340,7 +340,7 @@ impl FsNodeInfo {
         }
     }
 
-    fn has_suid_or_sgid_bits(&self) -> bool {
+    pub fn has_suid_or_sgid_bits(&self) -> bool {
         // ISGID is only considered as setgid bit if IXGRP is present.
         self.mode.is_reg()
             && (self.mode.contains(FileMode::ISUID)
@@ -873,6 +873,14 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
         _info: &FsNodeInfo,
         _has: FsNodeAttrFlags,
     ) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    /// Pre-check invoked under the `FsNode::info` write lock before validating or applying
+    /// attribute updates in [`FsNode::update_attributes`] (for example, to reject updates on a
+    /// bad FUSE inode with `EIO` even when no cached attribute fields change or permission checks
+    /// would fail).
+    fn validate_update_attributes(&self) -> Result<(), Errno> {
         Ok(())
     }
 
@@ -2121,6 +2129,7 @@ impl FsNode {
         F: FnOnce(&mut FsNodeInfo) -> Result<(), Errno>,
     {
         let mut info = self.info.write();
+        self.ops().validate_update_attributes()?;
         let mut new_info = info.clone();
         mutator(&mut new_info)?;
 
@@ -3588,6 +3597,59 @@ mod tests {
                 assert_eq!(info.time_status_change, sentinel_ctime);
                 assert_eq!(info.time_modify, sentinel_mtime);
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_validate_update_attributes_runs_before_mutator() {
+        struct RejectingUpdateAttrsNode;
+
+        impl FsNodeOps for RejectingUpdateAttrsNode {
+            fs_node_impl_not_dir!();
+
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(EIO)
+            }
+
+            fn validate_update_attributes(&self) -> Result<(), Errno> {
+                error!(EIO)
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let root = current_task.fs().root();
+            let node = FsNode::new_uncached(
+                1,
+                RejectingUpdateAttrsNode,
+                &root.entry.node.fs(),
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+                FsNodeFlags::empty(),
+            );
+
+            let mut mutator_called = false;
+            assert_eq!(
+                node.update_attributes(&current_task, false, |_info| {
+                    mutator_called = true;
+                    error!(EPERM)
+                }),
+                error!(EIO)
+            );
+            assert!(!mutator_called);
+
+            assert_eq!(
+                node.update_attributes(&current_task, false, |_info| {
+                    mutator_called = true;
+                    Ok(())
+                }),
+                error!(EIO)
+            );
+            assert!(!mutator_called);
         })
         .await;
     }
