@@ -65,6 +65,7 @@ template("static_icu_data") {
     }
 
     tool = "//src/lib/icu/tools/extractor:icu_data_extractor"
+    deps = icu_tzres_deps
 
     icu_data_file = "${icu_root}/common/icudtl.dat"
     tz_res_dir = icu_tzres_path

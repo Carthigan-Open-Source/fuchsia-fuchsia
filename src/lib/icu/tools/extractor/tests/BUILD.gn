@@ -31,6 +31,7 @@ if (is_host) {
   }
 
   host_test_data("tzres") {
+    deps = icu_tzres_deps
     sources = [
       "${icu_tzres_path}/metaZones.res",
       "${icu_tzres_path}/timezoneTypes.res",

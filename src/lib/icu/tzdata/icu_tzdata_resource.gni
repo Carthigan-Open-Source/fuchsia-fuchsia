@@ -55,6 +55,8 @@ template("icu_tzdata_resource") {
   resource(_resources_label) {
     forward_variables_from(invoker, [ "testonly" ])
 
+    deps = icu_tzres_deps
+
     outputs =
         [ "data/tzdata/icu/${data_version}/${format}/{{source_file_part}}" ]
 

@@ -4984,9 +4984,9 @@ assembly_resources_directory(
         "//src/connectivity/policy/netcfg/config:netcfg_default.json5",
 
         # ICU resources.
-        "//:prebuilt/third_party/tzres/metaZones.res",
-        "//:prebuilt/third_party/tzres/timezoneTypes.res",
-        "//:prebuilt/third_party/tzres/zoneinfo64.res",
+        "//build/prebuilt/third_party/tzres:meta_zones",
+        "//build/prebuilt/third_party/tzres:timezone_types",
+        "//build/prebuilt/third_party/tzres:zoneinfo64",
         "@gn_targets//src/lib/icu/tzdata:revision",
 
         # Diagnostics sampler resources.
