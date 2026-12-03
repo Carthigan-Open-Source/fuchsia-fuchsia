@@ -705,12 +705,11 @@ composite_node_specs {
   \"uart-5480000\" {
     parent {
       bind_rules {
-        Accept(fuchsia.BIND_PROTOCOL, [PDEV (85)])
+        Accept(fuchsia.Service, [\"fuchsia.hardware.platform.device.Service\"])
         Accept(fuchsia.NAME, [\"uart-5480000\"])
         Accept(fuchsia.COMPATIBLE, [\"google,Steppe-uart\"])
       }
       properties {
-        property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.COMPATIBLE = \"google,Steppe-uart\" }
         property { fuchsia.Service = \"fuchsia.hardware.platform.device.Service\" }
       }

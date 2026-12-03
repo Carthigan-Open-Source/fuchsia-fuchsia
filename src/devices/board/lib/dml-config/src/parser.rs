@@ -23,8 +23,6 @@ use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "fuchsia")]
 pub use fuchsia::*;
 
-pub const BIND_PROTOCOL_DEVICE: u32 = 85; // 0x55
-
 pub fn property_int(val: u32) -> fdf_framework::NodePropertyValue {
     fdf_framework::NodePropertyValue::IntValue(val)
 }
@@ -241,15 +239,7 @@ pub static STANDARD_SERVICE_CONFIGS: phf::Map<&'static str, ServiceBindConfig> =
         transport: TransportType::Driver,
         ..DEFAULT_SERVICE_BIND_CONFIG
     },
-    "fuchsia.hardware.platform.device.Service" => ServiceBindConfig {
-        rules: &[PropertyRule {
-            bind_key: "fuchsia.BIND_PROTOCOL",
-            sources: &[ValueSource::Integer(BIND_PROTOCOL_DEVICE)],
-            value_type: RuleValueType::Integer,
-            destination: Destination::Both,
-        }],
-        ..DEFAULT_SERVICE_BIND_CONFIG
-    },
+    "fuchsia.hardware.platform.device.Service" => DEFAULT_SERVICE_BIND_CONFIG,
     "fuchsia.hardware.platform.bus.Service" => ServiceBindConfig {
         transport: TransportType::Driver,
         ..DEFAULT_SERVICE_BIND_CONFIG
@@ -794,8 +784,8 @@ pub fn prepare_dml_devices(
             let pdev_parent = fdf_framework::ParentSpec2 {
                 bind_rules: vec![
                     make_accept_bind_rule(
-                        "fuchsia.BIND_PROTOCOL",
-                        property_int(BIND_PROTOCOL_DEVICE),
+                        "fuchsia.Service",
+                        property_string("fuchsia.hardware.platform.device.Service"),
                     ),
                     make_accept_bind_rule("fuchsia.NAME", property_string(&pbus_name)),
                     make_accept_bind_rule("fuchsia.COMPATIBLE", property_string(compatible)),
@@ -805,7 +795,6 @@ pub fn prepare_dml_devices(
                     // composite drivers are migrated from `primary parent "devicetree"` to `"pdev"`
                     // (`driver-index` rejects `ParentSpec2.properties` when `fuchsia.NAME` does not
                     // equal the `.bind` primary parent symbol name).
-                    make_property2("fuchsia.BIND_PROTOCOL", property_int(BIND_PROTOCOL_DEVICE)),
                     make_property2("fuchsia.COMPATIBLE", property_string(compatible)),
                     make_property2(
                         "fuchsia.Service",
@@ -1403,6 +1392,13 @@ mod tests {
         // 2: interrupt-controller-0 parent (ID = 290)
         assert_eq!(parents1.len(), 3);
         assert!(parents1[0].bind_rules.iter().any(|r| {
+            r.key == "fuchsia.Service"
+                && r.values
+                    == vec![fdf_framework::NodePropertyValue::StringValue(
+                        "fuchsia.hardware.platform.device.Service".to_string(),
+                    )]
+        }));
+        assert!(parents1[0].bind_rules.iter().any(|r| {
             r.key == "fuchsia.NAME"
                 && r.values
                     == vec![fdf_framework::NodePropertyValue::StringValue(
@@ -1412,16 +1408,25 @@ mod tests {
         assert!(!parents1[0].bind_rules.iter().any(|r| {
             matches!(
                 r.key.as_str(),
-                "fuchsia.BIND_PLATFORM_DEV_VID"
+                "fuchsia.BIND_PROTOCOL"
+                    | "fuchsia.BIND_PLATFORM_DEV_VID"
                     | "fuchsia.BIND_PLATFORM_DEV_PID"
                     | "fuchsia.BIND_PLATFORM_DEV_DID"
                     | "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
             )
         }));
+        assert!(parents1[0].properties.iter().any(|p| {
+            p.key == "fuchsia.Service"
+                && p.value
+                    == fdf_framework::NodePropertyValue::StringValue(
+                        "fuchsia.hardware.platform.device.Service".to_string(),
+                    )
+        }));
         assert!(!parents1[0].properties.iter().any(|p| {
             matches!(
                 p.key.as_str(),
-                "fuchsia.BIND_PLATFORM_DEV_VID"
+                "fuchsia.BIND_PROTOCOL"
+                    | "fuchsia.BIND_PLATFORM_DEV_VID"
                     | "fuchsia.BIND_PLATFORM_DEV_PID"
                     | "fuchsia.BIND_PLATFORM_DEV_DID"
                     | "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"

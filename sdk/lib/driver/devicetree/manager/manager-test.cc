@@ -20,7 +20,6 @@
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <gtest/gtest.h>
 
 #include "manager-test-helper.h"
@@ -526,11 +525,11 @@ TEST_F(ManagerTest, TestPbusCompositeSpec) {
   EXPECT_TRUE(testing::CheckHasProperties(
       {
           fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, SAMPLE_DEVICE_COMPATIBILITY),
-          fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
           fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
       },
       pdev_parent.properties(), true));
   for (const auto& prop : pdev_parent.properties()) {
+    EXPECT_NE(prop.key(), bind_fuchsia::PROTOCOL);
     EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_VID);
     EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_PID);
     EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_DID);
@@ -539,8 +538,8 @@ TEST_F(ManagerTest, TestPbusCompositeSpec) {
   }
   EXPECT_TRUE(testing::CheckHasBindRules(
       {
-          fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                                  bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
+          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
+                                  "fuchsia.hardware.platform.device.Service"),
           fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "example-device"),
       },
       pdev_parent.bind_rules(), false));
@@ -610,8 +609,8 @@ TEST_F(ManagerTest, TestSanitizesColonInNodeName) {
   ASSERT_EQ(capturing_publisher.spec_parents[0].size(), 1u);
   EXPECT_TRUE(testing::CheckHasBindRules(
       {
-          fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                                  bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
+          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
+                                  "fuchsia.hardware.platform.device.Service"),
           fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "bus_dev-0-1"),
       },
       capturing_publisher.spec_parents[0][0].bind_rules(), false));

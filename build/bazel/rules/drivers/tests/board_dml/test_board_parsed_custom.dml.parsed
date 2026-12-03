@@ -18,12 +18,11 @@ composite_node_specs {
   "clock" {
     parent {
       bind_rules {
-        Accept(fuchsia.BIND_PROTOCOL, [PDEV (85)])
+        Accept(fuchsia.Service, ["fuchsia.hardware.platform.device.Service"])
         Accept(fuchsia.NAME, ["clock"])
         Accept(fuchsia.COMPATIBLE, ["fuchsia,test-clock"])
       }
       properties {
-        property { fuchsia.BIND_PROTOCOL = PDEV (85) }
         property { fuchsia.COMPATIBLE = "fuchsia,test-clock" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }

@@ -19,7 +19,6 @@
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 
 namespace fdf {
 using namespace fuchsia_driver_framework;
@@ -199,17 +198,11 @@ zx::result<> Node::Publish(PublisherInterface& publisher) {
     // Construct the platform bus node.
     fdf::ParentSpec2 platform_node;
     platform_node.properties() = node_properties_;
-    auto additional_node_properties = std::vector<fdf::NodeProperty2>{
-        fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-        fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
-    };
-    platform_node.properties().insert(platform_node.properties().end(),
-                                      additional_node_properties.begin(),
-                                      additional_node_properties.end());
+    platform_node.properties().emplace_back(
+        fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"));
 
     platform_node.bind_rules() = std::vector<fdf::BindRule2>{
-        fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                                bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
+        fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
         fdf::MakeAcceptBindRule(bind_fuchsia::NAME, fdf_name_),
     };
     parents_.insert(parents_.begin(), std::move(platform_node));
