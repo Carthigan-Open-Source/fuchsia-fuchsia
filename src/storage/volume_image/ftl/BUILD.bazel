@@ -1,0 +1,41 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/host:defs.bzl", "cc_binary_host_tool")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "raw-nand-options",
+    hdrs = ["options.h"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "raw-nand-image",
+    hdrs = ["raw_nand_image.h"],
+    visibility = ["//src/storage/bin/fvm:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ftl-test-helper",
+    testonly = True,
+    srcs = ["ftl_test_helper.cc"],
+    hdrs = ["ftl_test_helper.h"],
+    implementation_deps = ["//zircon/system/ulib/fbl"],
+    deps = [
+        ":raw-nand-options",
+        "//src/storage/lib/ftl",
+    ],
+    alwayslink = True,
+)
+
+# Host tool imported into GN via bazel_host_tool("nandoob-converter").
+# @bazel2gn:skip
+cc_binary_host_tool(
+    name = "nandoob-converter",
+    srcs = ["nandoob_converter.c"],
+)
