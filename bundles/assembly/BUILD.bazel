@@ -3901,7 +3901,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "network_tun",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/network/tun/network-tun",
+        "//src/connectivity/network/tun/network-tun",
     ],
     core_shards = [
         "//src/connectivity/network/tun/network-tun:meta/network-tun.core_shard.cml",

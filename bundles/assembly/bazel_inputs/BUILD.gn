@@ -1252,9 +1252,7 @@ group("socket_proxy_packages") {
 }
 
 group("network_tun") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/network/tun/network-tun",
-  ]
+  deps = []
 }
 
 group("thread_lowpan") {
