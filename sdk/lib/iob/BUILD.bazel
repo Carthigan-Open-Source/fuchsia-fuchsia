@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library_headers(
+    name = "headers",
+    hdrs = ["include/lib/iob/blob-id-allocator.h"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/stdcompat",
+
+        # id-allocator.h has #include <lib/fit/result.h>
+        "//sdk/lib/fit",
+
+        # blob-id-allocator.h has #include <zircon/assert.h>
+        "//sdk/lib/zircon-assert",
+    ],
+)
+
+fx_cc_library(
+    name = "iob",
+    visibility = ["//:__subpackages__"],
+    deps = [":headers"],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "iob-tests",
+    srcs = ["blob-id-allocator-tests.cc"],
+    deps = [
+        ":iob",
+        "//sdk/lib/stdcompat",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+host_test(
+    name = "iob-tests_host_test",
+    binary = ":iob-tests",
+)
