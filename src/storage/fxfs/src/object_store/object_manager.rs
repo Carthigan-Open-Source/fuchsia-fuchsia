@@ -435,10 +435,9 @@ impl Inner {
 
     // Returns the total borrowed metadata space, using the live reservation if initialized or
     // `replay_metadata_reservation` during journal replay / read-only mounts.
-    fn borrowed_metadata_space(&self, metadata_reservation: Option<&Reservation>) -> u64 {
-        let required = self.required_reservation();
-        if let Some(reservation) = metadata_reservation {
-            required.saturating_sub(reservation.amount())
+    fn borrowed_metadata_space(&self, required: u64, metadata_reservation: Option<u64>) -> u64 {
+        if let Some(reserved) = metadata_reservation {
+            required.saturating_sub(reserved)
         } else {
             match self.replay_metadata_reservation {
                 ReplayMetadataReservation::Borrowed(borrowed) => borrowed,
@@ -1340,7 +1339,11 @@ impl ObjectManager {
 
     /// Returns the total borrowed metadata space.
     pub fn borrowed_metadata_space(&self) -> u64 {
-        self.inner.read().borrowed_metadata_space(self.metadata_reservation.get())
+        let inner = self.inner.read();
+        inner.borrowed_metadata_space(
+            inner.required_reservation(),
+            self.metadata_reservation.get().map(Reservation::amount),
+        )
     }
 
     /// Returns the total borrowed metadata space for each persistent-layer tree.
@@ -1399,27 +1402,62 @@ impl ObjectManager {
             async move {
                 let inspector = fuchsia_inspect::Inspector::default();
                 if let Some(this) = this_clone.upgrade() {
-                    let (required, borrowed, earliest_checkpoint) = {
+                    let (
+                        metadata_reservation,
+                        required,
+                        borrowed,
+                        earliest_checkpoint,
+                        allocator_object_id,
+                        tree_borrowed,
+                    ) = {
                         // TODO(https://fxbug.dev/42069513): Push-back or rate-limit to prevent DoS.
                         let inner = this.inner.read();
+                        let metadata_reservation =
+                            this.metadata_reservation.get().map(Reservation::amount);
                         let required = inner.required_reservation();
                         let borrowed =
-                            inner.borrowed_metadata_space(this.metadata_reservation.get());
-                        (required, borrowed, inner.earliest_journal_offset())
+                            inner.borrowed_metadata_space(required, metadata_reservation);
+                        let tree_borrowed: Vec<(u64, u64)> = inner
+                            .tree_borrowed
+                            .keys()
+                            .filter_map(|&id| {
+                                let amount = inner.total_tree_borrowed(id);
+                                (amount > 0).then_some((id, amount))
+                            })
+                            .collect();
+                        (
+                            metadata_reservation,
+                            required,
+                            borrowed,
+                            inner.earliest_journal_offset(),
+                            inner.allocator_object_id,
+                            tree_borrowed,
+                        )
                     };
                     let root = inspector.root();
-                    if let Some(reservation) = this.metadata_reservation.get() {
-                        root.record_uint("metadata_reservation", reservation.amount());
+                    if let Some(metadata_reservation) = metadata_reservation {
+                        root.record_uint("metadata_reservation", metadata_reservation);
                     }
                     root.record_uint("required_reservation", required);
                     root.record_uint("borrowed_reservation", borrowed);
                     if let Some(earliest_checkpoint) = earliest_checkpoint {
                         root.record_uint("earliest_checkpoint", earliest_checkpoint);
                     }
+                    if !tree_borrowed.is_empty() {
+                        root.record_child("tree_borrowed", move |node| {
+                            for (id, amount) in tree_borrowed {
+                                if id == allocator_object_id {
+                                    node.record_uint("allocator", amount);
+                                } else {
+                                    node.record_uint(id.to_string(), amount);
+                                }
+                            }
+                        });
+                    }
 
                     // TODO(https://fxbug.dev/42068224): Post-compute rather than manually
                     // computing metrics.
-                    if let Some(x) = round_div(100 * borrowed, required) {
+                    if let Some(x) = round_div(100u64.saturating_mul(borrowed), required) {
                         root.record_uint("borrowed_to_required_reservation_percent", x);
                     }
                 }
@@ -1509,6 +1547,8 @@ mod tests {
         ObjectStore, ObjectValue, StoreOptions,
     };
     use event_listener::Event;
+    use fuchsia_inspect::Inspector;
+    use fuchsia_inspect::reader::{DiagnosticsHierarchy, Property, read};
     use fxfs_crypto::Crypt;
     use fxfs_insecure_crypto::new_insecure_crypt;
     use rand::rngs::SmallRng;
@@ -2698,6 +2738,164 @@ mod tests {
             allocator_borrowed
         );
         fs_replay.close().await.expect("close failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_metadata_reservation_inspect_telemetry() {
+        fn get_uint(node: &DiagnosticsHierarchy, name: &str) -> u64 {
+            match node.get_property(name) {
+                Some(Property::Uint(_, val)) => *val,
+                other => panic!("Unexpected property {name}: {other:?}"),
+            }
+        }
+
+        fn get_bool(node: &DiagnosticsHierarchy, name: &str) -> bool {
+            match node.get_property(name) {
+                Some(Property::Bool(_, val)) => *val,
+                other => panic!("Unexpected property {name}: {other:?}"),
+            }
+        }
+
+        async fn read_store_inspect(store: &Arc<ObjectStore>) -> DiagnosticsHierarchy {
+            let inspector = Inspector::default();
+            store.record_data(inspector.root());
+            read(&inspector).await.expect("read store inspect failed")
+        }
+
+        async fn read_om_inspect(om: &Arc<ObjectManager>) -> DiagnosticsHierarchy {
+            let inspector = Inspector::default();
+            om.track_statistics(inspector.root(), "object_manager");
+            let root = read(&inspector).await.expect("read object_manager inspect failed");
+            root.get_child("object_manager").expect("missing object_manager node").clone()
+        }
+
+        fn tree_borrowed_for(om_node: &DiagnosticsHierarchy, key: &str) -> Option<u64> {
+            let prop = om_node.get_child("tree_borrowed")?.get_property(key)?;
+            match prop {
+                Property::Uint(_, val) => Some(*val),
+                other => panic!("Unexpected property {key}: {other:?}"),
+            }
+        }
+
+        assert!(
+            read_om_inspect(&Arc::new(ObjectManager::new(None, 0)))
+                .await
+                .get_child("tree_borrowed")
+                .is_none()
+        );
+
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+
+        let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+        let vol = root_volume
+            .new_volume(
+                "vol",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        let vol_dir_id = vol.root_directory_object_id();
+
+        let mut txn = vol
+            .new_transaction(
+                lock_keys![LockKey::object(vol.store_object_id(), vol_dir_id)],
+                Options::default(),
+            )
+            .await
+            .unwrap();
+        txn.add(
+            vol.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(vol_dir_id, b"attr_base".to_vec()),
+                ObjectValue::inline_extended_attribute(vec![0u8; 64]),
+            ),
+        );
+        txn.commit().await.unwrap();
+
+        let root_id = fs.root_store().store_object_id();
+        let mut alloc_txn =
+            fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        let range =
+            fs.allocator().allocate(&mut alloc_txn, root_id, fs.block_size().get()).await.unwrap();
+        alloc_txn.commit().await.unwrap();
+
+        fs.journal().force_compact().await.expect("force_compact failed");
+        let om_before = read_om_inspect(fs.object_manager()).await;
+        let vol_key = vol.store_object_id().to_string();
+        let root_parent_key = fs.root_parent_store().store_object_id().to_string();
+        assert!(tree_borrowed_for(&om_before, &vol_key).is_none());
+        let alloc_borrowed_before = tree_borrowed_for(&om_before, "allocator").unwrap_or(0);
+        assert!(!get_bool(&read_store_inspect(&vol).await, "locked"));
+        assert!(!get_bool(&read_store_inspect(&fs.root_store()).await, "locked"));
+
+        fs.journal().pause_compactions().await;
+        let mut borrowed_txn = vol
+            .new_transaction(
+                lock_keys![LockKey::object(vol.store_object_id(), vol_dir_id)],
+                Options { reservation: ReservationOptions::Borrowed, ..Default::default() },
+            )
+            .await
+            .unwrap();
+        borrowed_txn.add(
+            vol.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(vol_dir_id, b"attr_borrowed".to_vec()),
+                ObjectValue::inline_extended_attribute(vec![1u8; 64]),
+            ),
+        );
+        borrowed_txn.commit().await.unwrap();
+
+        let mut dealloc_txn = fs
+            .root_store()
+            .new_transaction(
+                lock_keys![],
+                Options {
+                    skip_journal_checks: true,
+                    reservation: ReservationOptions::Borrowed,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        fs.allocator().deallocate(&mut dealloc_txn, root_id, range).await.unwrap();
+        dealloc_txn.commit().await.unwrap();
+
+        let om_node = read_om_inspect(fs.object_manager()).await;
+        let required = get_uint(&om_node, "required_reservation");
+        let metadata_res = get_uint(&om_node, "metadata_reservation");
+        let borrowed = get_uint(&om_node, "borrowed_reservation");
+        assert_eq!(borrowed, required - metadata_res);
+
+        assert!(tree_borrowed_for(&om_node, &vol_key).unwrap() > 0);
+        assert!(tree_borrowed_for(&om_node, "allocator").unwrap() > alloc_borrowed_before);
+        assert!(tree_borrowed_for(&om_node, &root_parent_key).is_none());
+
+        // Lock `vol` and force compaction: `flush_locked` keeps non-zero `tree_borrowed` for
+        // `vol`.
+        vol.lock().await.expect("lock failed");
+        fs.journal().resume_compactions();
+        fs.journal().force_compact().await.expect("force_compact failed");
+
+        assert!(get_bool(&read_store_inspect(&vol).await, "locked"));
+        let om_locked = read_om_inspect(fs.object_manager()).await;
+        assert!(tree_borrowed_for(&om_locked, &vol_key).unwrap() > 0);
+
+        // Unlocking and flushing encrypted mutations clears `vol`'s borrowed debt.
+        vol.unlock(crypt).await.expect("unlock failed");
+        vol.flush_with_reason(FlushReason::EncryptedMutations)
+            .await
+            .expect("encrypted mutations flush failed");
+        fs.journal().force_compact().await.expect("force_compact failed");
+
+        assert!(!get_bool(&read_store_inspect(&vol).await, "locked"));
+        assert!(tree_borrowed_for(&read_om_inspect(fs.object_manager()).await, &vol_key).is_none());
+
         fs.close().await.expect("close failed");
     }
 }

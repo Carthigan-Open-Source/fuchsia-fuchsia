@@ -1041,6 +1041,7 @@ impl ObjectStore {
     /// Populates an inspect node with store statistics.
     pub fn record_data(self: &Arc<Self>, root: &fuchsia_inspect::Node) {
         // TODO(https://fxbug.dev/42069513): Push-back or rate-limit to prevent DoS.
+        root.record_bool("locked", self.is_locked());
         let counters = self.counters.lock();
         if let Some(store_info) = self.store_info() {
             root.record_string("guid", Uuid::from_bytes(store_info.guid).to_string());
