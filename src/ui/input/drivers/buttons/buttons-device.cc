@@ -594,7 +594,7 @@ ButtonsDevice::ButtonsDevice(async_dispatcher_t* dispatcher,
     : dispatcher_(dispatcher),
       buttons_(std::move(buttons)),
       gpios_(std::move(gpios)),
-      wake_lease_(dispatcher, "buttons-driver-wake", std::move(sag_client), nullptr, true),
+      wake_lease_(dispatcher, "buttons-driver-wake", std::move(sag_client)),
       health_latch_(health_latch) {
   ZX_ASSERT(health_latch_ != nullptr);
   ZX_ASSERT(Init() == ZX_OK);
