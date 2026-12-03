@@ -4,9 +4,6 @@
 
 #include "src/starnix/tests/selinux/userspace/audit_utils.h"
 
-#include <fcntl.h>
-#include <lib/fit/defer.h>
-#include <lib/fit/function.h>
 #include <lib/fit/result.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -15,8 +12,9 @@
 #include <cerrno>
 #include <cstring>
 #include <deque>
-#include <fstream>
 #include <iterator>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -24,10 +22,7 @@
 #include <linux/audit.h>
 #include <linux/netlink.h>
 
-#include "src/lib/files/file.h"
-#include "src/lib/files/path.h"
-#include "src/starnix/tests/selinux/userspace/util.h"
-#include "src/starnix/tests/syscalls/cpp/test_helper.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 
 constexpr int NETLINK_BUF_SIZE = 4096;
 
@@ -60,28 +55,22 @@ fit::result<int, ssize_t> ReceiveNetlinkMessage(int fd, void* buf, size_t len, b
   return fit::ok(received);
 }
 
-fit::result<int, ssize_t> ReceiveNetlinkMessage(int fd,
-                                                std::deque<std::vector<char>>& buffered_messages,
-                                                void* buf, size_t len, bool wait) {
-  if (!buffered_messages.empty()) {
-    const auto& msg = buffered_messages.front();
-    size_t copy_len = std::min(len, msg.size());
-    if (copy_len > 0) {
-      memcpy(buf, msg.data(), copy_len);
-    }
-    buffered_messages.pop_front();
-    return fit::ok(static_cast<ssize_t>(copy_len));
-  }
-  return ReceiveNetlinkMessage(fd, buf, len, wait);
+std::string_view ExtractAuditMessage(const struct nlmsghdr* header, ssize_t recv_bytes) {
+  // Derive payload length from the received byte count rather than `NLMSG_PAYLOAD`: Linux `kauditd`
+  // sets `nlmsg_len` on audit records to the payload length rather than including `nlmsghdr`.
+  const char* data = static_cast<const char*>(NLMSG_DATA(header));
+  const size_t available = recv_bytes > static_cast<ssize_t>(NLMSG_HDRLEN)
+                               ? static_cast<size_t>(recv_bytes) - NLMSG_HDRLEN
+                               : 0;
+  return std::string_view(data, strnlen(data, available));
 }
 
-// Helper to apply `status` via `AUDIT_SET`.
-fit::result<int> SetAuditStatus(int fd, const audit_utils::audit_status& status,
-                                std::deque<std::vector<char>>* buffered_messages) {
-  audit_request req;
-  char buf[NETLINK_BUF_SIZE]{};
+namespace {
 
-  memset(&req, 0, sizeof(req));
+fit::result<int> SetAuditStatusInternal(
+    int fd, const audit_utils::audit_status& status,
+    std::deque<std::vector<char>>* buffered_messages = nullptr) {
+  audit_request req{};
   req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(req.status));
   req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
   req.nlh.nlmsg_seq = 1;
@@ -93,7 +82,8 @@ fit::result<int> SetAuditStatus(int fd, const audit_utils::audit_status& status,
     return send_res.take_error();
   }
 
-  struct nlmsghdr* nlh;
+  char buf[NETLINK_BUF_SIZE]{};
+  struct nlmsghdr nlh{};
   ssize_t bytes_received = 0;
   std::deque<std::vector<char>> pending;
   do {
@@ -101,24 +91,25 @@ fit::result<int> SetAuditStatus(int fd, const audit_utils::audit_status& status,
     if (recv_res.is_error()) {
       return recv_res.take_error();
     }
-    if (recv_res.value() < NLMSG_HDRLEN) {
+    if (recv_res.value() < static_cast<ssize_t>(NLMSG_HDRLEN)) {
       return fit::error(EINVAL);
     }
     bytes_received = recv_res.value();
-    nlh = reinterpret_cast<struct nlmsghdr*>(buf);
+    memcpy(&nlh, buf, sizeof(nlh));
     // Preserve non-ACK audit messages received on `fd` before the `NLMSG_ERROR` ACK is dequeued.
-    if (nlh->nlmsg_type != NLMSG_ERROR && buffered_messages != nullptr) {
+    if (nlh.nlmsg_type != NLMSG_ERROR && buffered_messages != nullptr) {
       size_t msg_len = std::min(static_cast<size_t>(bytes_received), sizeof(buf));
       pending.emplace_back(buf, buf + msg_len);
     }
-  } while (nlh->nlmsg_type != NLMSG_ERROR);
+  } while (nlh.nlmsg_type != NLMSG_ERROR);
 
   if (bytes_received < static_cast<ssize_t>(NLMSG_LENGTH(sizeof(struct nlmsgerr)))) {
     return fit::error(EBADMSG);
   }
-  auto* err = reinterpret_cast<struct nlmsgerr*>(NLMSG_DATA(nlh));
-  if (err->error) {
-    return fit::error(-err->error);
+  struct nlmsgerr err{};
+  memcpy(&err, buf + NLMSG_HDRLEN, sizeof(err));
+  if (err.error) {
+    return fit::error(-err.error);
   }
   if (buffered_messages != nullptr) {
     buffered_messages->insert(buffered_messages->end(), std::make_move_iterator(pending.begin()),
@@ -127,17 +118,79 @@ fit::result<int> SetAuditStatus(int fd, const audit_utils::audit_status& status,
   return fit::ok();
 }
 
+}  // namespace
+
+// Helper to apply `status` via `AUDIT_SET`.
+fit::result<int> SetAuditStatus(int fd, const audit_utils::audit_status& status) {
+  return SetAuditStatusInternal(fd, status);
+}
+
 // Helper to register the calling process as the audit daemon on a given socket.
-fit::result<int> RegisterAsAuditDaemon(int fd, pid_t pid,
-                                       std::deque<std::vector<char>>* buffered_messages) {
+fit::result<int> RegisterAsAuditDaemon(int fd, pid_t pid) {
   audit_utils::audit_status status{};
   status.mask = AUDIT_STATUS_PID;
   status.pid = pid;
-  return SetAuditStatus(fd, status, buffered_messages);
+  return SetAuditStatusInternal(fd, status);
 }
 
 // Helper to unregister the current audit daemon.
 fit::result<int> UnregisterAuditDaemon(int fd) { return RegisterAsAuditDaemon(fd, /*pid=*/0); }
+
+fit::result<int, ScopedAuditDaemon> ScopedAuditDaemon::Register(int fd) {
+  audit_utils::audit_status status{};
+  status.mask = AUDIT_STATUS_PID;
+  status.pid = getpid();
+  std::deque<std::vector<char>> buffered_messages;
+  if (auto res = SetAuditStatusInternal(fd, status, &buffered_messages); res.is_error()) {
+    return res.take_error();
+  }
+  return fit::ok(ScopedAuditDaemon(fd, std::move(buffered_messages)));
+}
+
+ScopedAuditDaemon::ScopedAuditDaemon(int fd, std::deque<std::vector<char>> buffered_messages)
+    : fd_(fd), buffered_messages_(std::move(buffered_messages)) {}
+
+ScopedAuditDaemon::ScopedAuditDaemon(ScopedAuditDaemon&& other) noexcept
+    : fd_(std::exchange(other.fd_, -1)), buffered_messages_(std::move(other.buffered_messages_)) {}
+
+ScopedAuditDaemon::~ScopedAuditDaemon() {
+  if (fd_ >= 0) {
+    EXPECT_THAT(UnregisterAuditDaemon(fd_), SyscallResultIsOk());
+  }
+}
+
+fit::result<int, ssize_t> ScopedAuditDaemon::ReceiveMessage(void* buf, size_t len, bool wait) {
+  if (!buffered_messages_.empty()) {
+    const auto& msg = buffered_messages_.front();
+    size_t copy_len = std::min(len, msg.size());
+    if (copy_len > 0) {
+      memcpy(buf, msg.data(), copy_len);
+    }
+    buffered_messages_.pop_front();
+    return fit::ok(static_cast<ssize_t>(copy_len));
+  }
+  return ReceiveNetlinkMessage(fd_, buf, len, wait);
+}
+
+fit::result<int, std::string> ScopedAuditDaemon::ReceiveUserAvcMessage() {
+  alignas(struct nlmsghdr) char buf[NETLINK_BUF_SIZE]{};
+  struct nlmsghdr nlh{};
+  ssize_t bytes_received = 0;
+  do {
+    auto recv_res = ReceiveMessage(buf, sizeof(buf));
+    if (recv_res.is_error()) {
+      return recv_res.take_error();
+    }
+    if (recv_res.value() < static_cast<ssize_t>(NLMSG_HDRLEN)) {
+      return fit::error(EINVAL);
+    }
+    bytes_received = recv_res.value();
+    memcpy(&nlh, buf, sizeof(nlh));
+  } while (nlh.nlmsg_type != AUDIT_USER_AVC);
+
+  return fit::ok(std::string(
+      ExtractAuditMessage(reinterpret_cast<const struct nlmsghdr*>(buf), bytes_received)));
+}
 
 // Helper to query the current audit status from the kernel via AUDIT_GET.
 fit::result<int, audit_utils::audit_status> GetAuditStatus(int fd) {

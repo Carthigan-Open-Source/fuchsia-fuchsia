@@ -4,16 +4,14 @@
 
 #include "src/starnix/tests/selinux/userspace/audit_checker.h"
 
-#include <lib/fit/defer.h>
-#include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstring>
-#include <deque>
 #include <regex>
 #include <set>
-#include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -114,16 +112,6 @@ void SendSentinel(const char* sentinel) {
   }
 }
 
-std::string ExtractAuditMessage(const struct nlmsghdr* header, ssize_t recv_bytes) {
-  // Derive payload length from the received byte count rather than `NLMSG_PAYLOAD`: Linux `kauditd`
-  // sets `nlmsg_len` on audit records to the payload length rather than including `nlmsghdr`.
-  const char* data = static_cast<const char*>(NLMSG_DATA(header));
-  size_t available = recv_bytes > static_cast<ssize_t>(sizeof(*header))
-                         ? static_cast<size_t>(recv_bytes) - sizeof(*header)
-                         : 0;
-  return std::string(data, strnlen(data, available));
-}
-
 void DrainAuditLog() {
   SendSentinel(kSentinelEnd);
   fbl::unique_fd fd = OpenNetlinkAuditSocket();
@@ -131,24 +119,16 @@ void DrainAuditLog() {
     ADD_FAILURE() << "audit_drainer: failed to open NETLINK_AUDIT socket: " << strerror(errno);
     return;
   }
-  std::deque<std::vector<char>> buffered_messages;
-  if (auto reg_res = RegisterAsAuditDaemon(fd.get(), getpid(), &buffered_messages);
-      reg_res.is_error()) {
+  auto daemon = ScopedAuditDaemon::Register(fd.get());
+  if (daemon.is_error()) {
     ADD_FAILURE() << "audit_drainer: failed to register audit daemon: "
-                  << strerror(reg_res.error_value());
+                  << strerror(daemon.error_value());
     return;
   }
-  auto unregister = fit::defer([&] {
-    if (auto res = UnregisterAuditDaemon(fd.get()); res.is_error()) {
-      ADD_FAILURE() << "audit_drainer: failed to unregister audit daemon: "
-                    << strerror(res.error_value());
-    }
-  });
 
-  char buf[kNetlinkBufSize];
   // Drain the audit backlog until the end sentinel is observed.
   while (true) {
-    auto recv_res = ReceiveNetlinkMessage(fd.get(), buffered_messages, buf, sizeof(buf));
+    auto recv_res = daemon->ReceiveUserAvcMessage();
     if (recv_res.is_error()) {
       if (recv_res.error_value() == EINTR) {
         continue;
@@ -156,16 +136,7 @@ void DrainAuditLog() {
       ADD_FAILURE() << "audit_drainer: recv failed: " << strerror(recv_res.error_value());
       break;
     }
-    if (recv_res.value() < NLMSG_LENGTH(0)) {
-      fprintf(stderr, "audit_drainer: message too short\n");
-      continue;
-    }
-    struct nlmsghdr* header = reinterpret_cast<struct nlmsghdr*>(buf);
-    if (header->nlmsg_type != AUDIT_USER_AVC) {
-      continue;
-    }
-    std::string message = ExtractAuditMessage(header, recv_res.value());
-    if (strstr(message.c_str(), kSentinelEnd) != nullptr) {
+    if (recv_res.value().find(kSentinelEnd) != std::string::npos) {
       break;
     }
   }
@@ -273,23 +244,16 @@ fit::result<std::string, std::vector<AuditChecker::AuditLogEntry>> AuditChecker:
   if (!fd.is_valid()) {
     return fit::error("Failed to open NETLINK_AUDIT socket");
   }
-  std::deque<std::vector<char>> buffered_messages;
-  auto register_result = RegisterAsAuditDaemon(fd.get(), getpid(), &buffered_messages);
-  if (register_result.is_error()) {
-    return fit::error("Failed to register as daemon: " +
-                      std::to_string(register_result.error_value()));
+  auto daemon = ScopedAuditDaemon::Register(fd.get());
+  if (daemon.is_error()) {
+    return fit::error("Failed to register as daemon: " + std::to_string(daemon.error_value()));
   }
-  auto unregister = fit::defer([&] {
-    if (UnregisterAuditDaemon(fd.get()).is_error()) {
-      fprintf(stderr, "Failed to unregister\n");
-    }
-  });
 
   bool checked_start = false;
-  char buf[kNetlinkBufSize];
+  alignas(struct nlmsghdr) char buf[kNetlinkBufSize];
   // Drain the audit backlog until there is no other message.
   while (true) {
-    auto recv_res = ReceiveNetlinkMessage(fd.get(), buffered_messages, buf, sizeof(buf));
+    auto recv_res = daemon->ReceiveMessage(buf, sizeof(buf));
     if (recv_res.is_error()) {
       if (recv_res.error_value() == EINTR) {
         continue;
@@ -302,21 +266,22 @@ fit::result<std::string, std::vector<AuditChecker::AuditLogEntry>> AuditChecker:
       continue;
     }
 
-    struct nlmsghdr* header = (struct nlmsghdr*)buf;
+    struct nlmsghdr* header = reinterpret_cast<struct nlmsghdr*>(buf);
     if (header->nlmsg_type != AUDIT_AVC && header->nlmsg_type != AUDIT_USER_AVC) {
       continue;
     }
-    std::string message = ExtractAuditMessage(header, recv_res.value());
+    std::string_view message_view = ExtractAuditMessage(header, recv_res.value());
     if (header->nlmsg_type == AUDIT_USER_AVC) {
-      if (!checked_start && strstr(message.c_str(), kSentinelStart)) {
+      if (!checked_start && message_view.find(kSentinelStart) != std::string_view::npos) {
         checked_start = true;
         continue;
       }
-      if (!strstr(message.c_str(), kSentinelEnd)) {
+      if (message_view.find(kSentinelEnd) == std::string_view::npos) {
         continue;
       }
       break;
     }
+    std::string message(message_view);
     // Parse the audit string
     auto parse_result = ParseAuditLogString(message);
     if (parse_result.is_ok()) {

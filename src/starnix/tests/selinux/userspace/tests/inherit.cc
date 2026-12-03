@@ -10,9 +10,7 @@
 #include <sys/time.h>
 
 #include <array>
-#include <deque>
 #include <optional>
-#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -123,21 +121,20 @@ TEST(InheritTest, UnauthorizedFdDenialLogsPostExecComm) {
   fbl::unique_fd audit_fd = OpenNetlinkAuditSocket();
   ASSERT_TRUE(audit_fd.is_valid());
   ASSERT_TRUE(SendUserAuditMessage(audit_fd.get(), 1, "COMM_TEST_END").is_ok());
-  std::deque<std::vector<char>> buffered_messages;
-  ASSERT_TRUE(RegisterAsAuditDaemon(audit_fd.get(), getpid(), &buffered_messages).is_ok());
+  auto daemon = ScopedAuditDaemon::Register(audit_fd.get());
+  ASSERT_THAT(daemon, SyscallResultIsOk());
 
   bool found_fd_denial = false;
-  char buf[4096];
+  alignas(struct nlmsghdr) char buf[4096];
   while (true) {
-    auto recv_res = ReceiveNetlinkMessage(audit_fd.get(), buffered_messages, buf, sizeof(buf));
+    auto recv_res = daemon->ReceiveMessage(buf, sizeof(buf));
     if (recv_res.is_error() && recv_res.error_value() == EINTR) {
       continue;
     }
     ASSERT_TRUE(recv_res.is_ok()) << strerror(recv_res.error_value());
     ASSERT_GE(recv_res.value(), static_cast<ssize_t>(NLMSG_LENGTH(0)));
     auto* header = reinterpret_cast<struct nlmsghdr*>(buf);
-    std::string_view message(reinterpret_cast<const char*>(NLMSG_DATA(header)),
-                             recv_res.value() - sizeof(*header));
+    std::string_view message = ExtractAuditMessage(header, recv_res.value());
     if (header->nlmsg_type == AUDIT_USER_AVC &&
         message.find("COMM_TEST_END") != std::string_view::npos) {
       break;
@@ -147,7 +144,6 @@ TEST(InheritTest, UnauthorizedFdDenialLogsPostExecComm) {
       EXPECT_NE(message.find("comm=\"true_bin\""), std::string_view::npos) << message;
     }
   }
-  EXPECT_TRUE(UnregisterAuditDaemon(audit_fd.get()).is_ok());
   EXPECT_TRUE(found_fd_denial);
 }
 

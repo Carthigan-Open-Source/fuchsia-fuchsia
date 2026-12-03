@@ -10,9 +10,11 @@
 
 #include <deque>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <fbl/unique_fd.h>
+#include <linux/netlink.h>
 
 namespace audit_utils {
 
@@ -45,22 +47,42 @@ fit::result<int, ssize_t> SendNetlinkMessage(int fd, const void* buf, size_t len
 
 fit::result<int, ssize_t> ReceiveNetlinkMessage(int fd, void* buf, size_t len, bool wait = true);
 
-/// Receives the next netlink message from `buffered_messages` if non-empty, or from `fd`.
-fit::result<int, ssize_t> ReceiveNetlinkMessage(int fd,
-                                                std::deque<std::vector<char>>& buffered_messages,
-                                                void* buf, size_t len, bool wait = true);
+/// Extracts the NUL-terminated payload from a received netlink audit message.
+/// Derives payload length from `recv_bytes` rather than `NLMSG_PAYLOAD`, because Linux `kauditd`
+/// sets `nlmsg_len` on audit records to the payload length rather than including `nlmsghdr`.
+std::string_view ExtractAuditMessage(const struct nlmsghdr* header, ssize_t recv_bytes);
 
-/// Applies `status` via `AUDIT_SET`, appending any non-ACK netlink messages received before the
-/// ACK to `buffered_messages` when non-null.
-fit::result<int> SetAuditStatus(int fd, const audit_utils::audit_status& status,
-                                std::deque<std::vector<char>>* buffered_messages = nullptr);
+/// Applies `status` via `AUDIT_SET`.
+fit::result<int> SetAuditStatus(int fd, const audit_utils::audit_status& status);
 
-/// Registers `fd` as the audit daemon for `pid`, appending any non-ACK netlink messages
-/// received before the ACK to `buffered_messages` when non-null.
-fit::result<int> RegisterAsAuditDaemon(int fd, pid_t pid = getpid(),
-                                       std::deque<std::vector<char>>* buffered_messages = nullptr);
+/// Registers `fd` as the audit daemon for `pid`.
+fit::result<int> RegisterAsAuditDaemon(int fd, pid_t pid = getpid());
 
 fit::result<int> UnregisterAuditDaemon(int fd);
+
+/// Registers `fd` as the audit daemon while in scope, and unregisters it on destruction.
+/// `fd` must remain open for the lifetime of this object.
+class ScopedAuditDaemon {
+ public:
+  static fit::result<int, ScopedAuditDaemon> Register(int fd);
+  ScopedAuditDaemon(ScopedAuditDaemon&& other) noexcept;
+  ScopedAuditDaemon& operator=(ScopedAuditDaemon&&) = delete;
+  ScopedAuditDaemon(const ScopedAuditDaemon&) = delete;
+  ScopedAuditDaemon& operator=(const ScopedAuditDaemon&) = delete;
+  ~ScopedAuditDaemon();
+
+  /// Receives the next netlink message, draining any messages buffered before the registration
+  /// ACK before reading from the socket.
+  fit::result<int, ssize_t> ReceiveMessage(void* buf, size_t len, bool wait = true);
+
+  /// Receives netlink messages until an `AUDIT_USER_AVC` record arrives and returns its payload.
+  fit::result<int, std::string> ReceiveUserAvcMessage();
+
+ private:
+  ScopedAuditDaemon(int fd, std::deque<std::vector<char>> buffered_messages);
+  int fd_ = -1;
+  std::deque<std::vector<char>> buffered_messages_;
+};
 
 fit::result<int, audit_utils::audit_status> GetAuditStatus(int fd);
 

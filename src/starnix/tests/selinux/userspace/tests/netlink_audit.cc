@@ -2,9 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fcntl.h>
 #include <lib/fit/defer.h>
-#include <lib/fit/function.h>
 #include <lib/fit/result.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
@@ -16,18 +14,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <deque>
-#include <fstream>
 #include <string_view>
-#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 #include <linux/audit.h>
 #include <linux/netlink.h>
 
-#include "src/lib/files/file.h"
-#include "src/lib/files/path.h"
 #include "src/starnix/tests/selinux/userspace/audit_utils.h"
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
@@ -56,14 +49,15 @@ TEST(NetlinkAuditTest, GetStatusReportsPid) {
   EXPECT_EQ(initial_status.value().pid, 0u);
   EXPECT_EQ(initial_status.value().rate_limit, 0u);
 
-  ASSERT_TRUE(RegisterAsAuditDaemon(fd.get()).is_ok());
+  {
+    auto daemon = ScopedAuditDaemon::Register(fd.get());
+    ASSERT_THAT(daemon, SyscallResultIsOk());
 
-  auto registered_status = GetAuditStatus(fd.get());
-  ASSERT_TRUE(registered_status.is_ok()) << strerror(registered_status.error_value());
-  EXPECT_EQ(registered_status.value().enabled, 1u);
-  EXPECT_EQ(registered_status.value().pid, static_cast<uint32_t>(getpid()));
-
-  EXPECT_TRUE(UnregisterAuditDaemon(fd.get()).is_ok());
+    auto registered_status = GetAuditStatus(fd.get());
+    ASSERT_TRUE(registered_status.is_ok()) << strerror(registered_status.error_value());
+    EXPECT_EQ(registered_status.value().enabled, 1u);
+    EXPECT_EQ(registered_status.value().pid, static_cast<uint32_t>(getpid()));
+  }
 
   auto unregistered_status = GetAuditStatus(fd.get());
   ASSERT_TRUE(unregistered_status.is_ok()) << strerror(unregistered_status.error_value());
@@ -89,10 +83,9 @@ TEST(NetlinkAuditTest, RegisterAuditDaemonTwice) {
   ASSERT_TRUE(fd1.is_valid());
   ASSERT_TRUE(fd2.is_valid());
 
-  ASSERT_TRUE(RegisterAsAuditDaemon(fd1.get()).is_ok());
+  auto daemon = ScopedAuditDaemon::Register(fd1.get());
+  ASSERT_THAT(daemon, SyscallResultIsOk());
   ASSERT_THAT(RegisterAsAuditDaemon(fd2.get()), SyscallResultIsErrno(EEXIST));
-
-  EXPECT_TRUE(UnregisterAuditDaemon(fd1.get()).is_ok());
 }
 
 TEST(NetlinkAuditTest, MessageReceivedOnlyOnDaemonSocket) {
@@ -104,25 +97,17 @@ TEST(NetlinkAuditTest, MessageReceivedOnlyOnDaemonSocket) {
   // Send a message on fd1 before registering it as the daemon.
   const std::string message = "test_message_case_1";
   ASSERT_TRUE(SendUserAuditMessage(fd1.get(), 101, message).is_ok());
-  std::deque<std::vector<char>> buffered_messages;
-  ASSERT_TRUE(RegisterAsAuditDaemon(fd1.get(), getpid(), &buffered_messages).is_ok());
+  auto daemon = ScopedAuditDaemon::Register(fd1.get());
+  ASSERT_THAT(daemon, SyscallResultIsOk());
 
   char buf[NETLINK_BUF_SIZE]{};
   EXPECT_THAT(ReceiveNetlinkMessage(fd2.get(), buf, sizeof(buf), false),
               SyscallResultIsErrno(EAGAIN));
 
   // The message should be on fd1.
-  struct nlmsghdr* nlh;
-  do {
-    auto recv_res = ReceiveNetlinkMessage(fd1.get(), buffered_messages, buf, sizeof(buf));
-    ASSERT_TRUE(recv_res.is_ok());
-    ASSERT_GE(recv_res.value(), NLMSG_HDRLEN);
-    nlh = reinterpret_cast<struct nlmsghdr*>(buf);
-  } while (nlh->nlmsg_type != AUDIT_USER_AVC);
-  char* data = static_cast<char*>(NLMSG_DATA(nlh));
-  EXPECT_NE(strstr(data, message.c_str()), nullptr);
-
-  EXPECT_TRUE(UnregisterAuditDaemon(fd1.get()).is_ok());
+  auto received = daemon->ReceiveUserAvcMessage();
+  ASSERT_THAT(received, SyscallResultIsOk());
+  EXPECT_NE(received.value().find(message), std::string::npos);
 }
 
 TEST(NetlinkAuditTest, ForkedChildReadsParentsQueuedMessage) {
@@ -132,28 +117,19 @@ TEST(NetlinkAuditTest, ForkedChildReadsParentsQueuedMessage) {
 
   const std::string message = "message_before_fork";
   ASSERT_TRUE(SendUserAuditMessage(fd.get(), 201, message).is_ok());
-  std::deque<std::vector<char>> buffered_messages;
-  ASSERT_TRUE(RegisterAsAuditDaemon(fd.get(), getpid(), &buffered_messages).is_ok());
+  auto daemon = ScopedAuditDaemon::Register(fd.get());
+  ASSERT_THAT(daemon, SyscallResultIsOk());
 
   pid_t child_pid = fork_helper.RunInForkedProcess([&] {
     // Child process: try to read the message from the fd.
-    char buf[NETLINK_BUF_SIZE]{};
-    struct nlmsghdr* nlh;
-    do {
-      auto recv_res = ReceiveNetlinkMessage(fd.get(), buffered_messages, buf, sizeof(buf));
-      ASSERT_TRUE(recv_res.is_ok());
-      ASSERT_GE(recv_res.value(), NLMSG_HDRLEN);
-      nlh = reinterpret_cast<struct nlmsghdr*>(buf);
-    } while (nlh->nlmsg_type != AUDIT_USER_AVC);
-
-    char* data = static_cast<char*>(NLMSG_DATA(nlh));
-    EXPECT_NE(strstr(data, message.c_str()), nullptr);
+    auto received = daemon->ReceiveUserAvcMessage();
+    ASSERT_THAT(received, SyscallResultIsOk());
+    EXPECT_NE(received.value().find(message), std::string::npos);
   });
   ASSERT_GE(child_pid, 0) << "fork failed: " << strerror(errno);
 
   // Parent process: wait for child and check its exit code.
   ASSERT_TRUE(fork_helper.WaitForChildren());
-  EXPECT_TRUE(UnregisterAuditDaemon(fd.get()).is_ok());
 }
 
 TEST(NetlinkAuditTest, ChildDaemonReadsParentsMessageFromNewSocket) {
@@ -164,23 +140,12 @@ TEST(NetlinkAuditTest, ChildDaemonReadsParentsMessageFromNewSocket) {
 
   pid_t child_pid = fork_helper.RunInForkedProcess([&] {
     // Register as the audit daemon on the inherited socket.
-    std::deque<std::vector<char>> buffered_messages;
-    ASSERT_TRUE(
-        RegisterAsAuditDaemon(fd_parent_initial.get(), getpid(), &buffered_messages).is_ok());
+    auto daemon = ScopedAuditDaemon::Register(fd_parent_initial.get());
+    ASSERT_THAT(daemon, SyscallResultIsOk());
     // Child process: try to read the message from the fd.
-    char buf[NETLINK_BUF_SIZE]{};
-    struct nlmsghdr* nlh;
-    do {
-      auto recv_res =
-          ReceiveNetlinkMessage(fd_parent_initial.get(), buffered_messages, buf, sizeof(buf));
-      ASSERT_TRUE(recv_res.is_ok());
-      ASSERT_GE(recv_res.value(), NLMSG_HDRLEN);
-      nlh = reinterpret_cast<struct nlmsghdr*>(buf);
-    } while (nlh->nlmsg_type != AUDIT_USER_AVC);
-
-    char* data = static_cast<char*>(NLMSG_DATA(nlh));
-    EXPECT_NE(strstr(data, message.c_str()), nullptr);
-    EXPECT_TRUE(UnregisterAuditDaemon(fd_parent_initial.get()).is_ok());
+    auto received = daemon->ReceiveUserAvcMessage();
+    ASSERT_THAT(received, SyscallResultIsOk());
+    EXPECT_NE(received.value().find(message), std::string::npos);
   });
   ASSERT_GE(child_pid, 0) << "fork failed: " << strerror(errno);
 
@@ -200,7 +165,8 @@ TEST(NetlinkAuditTest, ForkedChildUnregistersParentOnOneSocket) {
   auto fork_helper = test_helper::ForkHelper();
   ASSERT_TRUE(fd.is_valid());
 
-  ASSERT_TRUE(RegisterAsAuditDaemon(fd.get()).is_ok());
+  auto daemon = ScopedAuditDaemon::Register(fd.get());
+  ASSERT_THAT(daemon, SyscallResultIsOk());
 
   pid_t child_pid = fork_helper.RunInForkedProcess([&] {
     // Child process: try to read the message from the fd.
@@ -210,7 +176,6 @@ TEST(NetlinkAuditTest, ForkedChildUnregistersParentOnOneSocket) {
 
   // Parent process: wait for child and check its exit code.
   ASSERT_TRUE(fork_helper.WaitForChildren());
-  EXPECT_TRUE(UnregisterAuditDaemon(fd.get()).is_ok());
 }
 
 TEST(NetlinkAuditTest, SetInvalidFailureAction) {
@@ -241,9 +206,8 @@ TEST(NetlinkAuditTest, SetRateLimit) {
   ASSERT_TRUE(daemon_fd.is_valid());
   ASSERT_TRUE(sender_fd.is_valid());
 
-  ASSERT_THAT(RegisterAsAuditDaemon(daemon_fd.get()), SyscallResultIsOk());
-  auto unregister =
-      fit::defer([&] { EXPECT_THAT(UnregisterAuditDaemon(daemon_fd.get()), SyscallResultIsOk()); });
+  auto daemon = ScopedAuditDaemon::Register(daemon_fd.get());
+  ASSERT_THAT(daemon, SyscallResultIsOk());
 
   // Reset the rate limit unconditionally so subsequent tests are not throttled.
   auto reset_rate_limit = fit::defer([&] {
@@ -255,7 +219,7 @@ TEST(NetlinkAuditTest, SetRateLimit) {
 
   // Drain any queued messages before enabling rate limiting.
   char buf[NETLINK_BUF_SIZE]{};
-  while (ReceiveNetlinkMessage(daemon_fd.get(), buf, sizeof(buf), /*wait=*/false).is_ok()) {
+  while (daemon->ReceiveMessage(buf, sizeof(buf), /*wait=*/false).is_ok()) {
   }
 
   audit_utils::audit_status set_rate{};
@@ -280,7 +244,7 @@ TEST(NetlinkAuditTest, SetRateLimit) {
 
   int received_user_avc = 0;
   while (true) {
-    auto recv_res = ReceiveNetlinkMessage(daemon_fd.get(), buf, sizeof(buf), /*wait=*/false);
+    auto recv_res = daemon->ReceiveMessage(buf, sizeof(buf), /*wait=*/false);
     if (recv_res.is_error()) {
       EXPECT_THAT(recv_res, SyscallResultIsErrno(EAGAIN));
       break;
@@ -316,10 +280,10 @@ TEST(NetlinkAuditTest, SocketCreateDenied) {
   }));
 }
 
-std::string ReadNextAvcMessage(int fd) {
-  char buf[NETLINK_BUF_SIZE]{};
+std::string ReadNextAvcMessage(ScopedAuditDaemon& daemon) {
+  alignas(struct nlmsghdr) char buf[NETLINK_BUF_SIZE]{};
   while (true) {
-    auto recv_res = ReceiveNetlinkMessage(fd, buf, sizeof(buf));
+    auto recv_res = daemon.ReceiveMessage(buf, sizeof(buf));
     if (recv_res.is_error()) {
       ADD_FAILURE() << "ReceiveNetlinkMessage failed: " << strerror(recv_res.error_value());
       return "";
@@ -330,11 +294,10 @@ std::string ReadNextAvcMessage(int fd) {
     }
     auto* nlh = reinterpret_cast<struct nlmsghdr*>(buf);
     if (nlh->nlmsg_type == AUDIT_AVC) {
-      std::string msg(static_cast<char*>(NLMSG_DATA(nlh)),
-                      static_cast<char*>(NLMSG_DATA(nlh)) + (recv_res.value() - NLMSG_HDRLEN));
+      std::string_view msg = ExtractAuditMessage(nlh, recv_res.value());
       if (msg.find("scontext=test_u:test_r:audit_netlink_restricted_test_t:s0") !=
-          std::string::npos) {
-        return msg;
+          std::string_view::npos) {
+        return std::string(msg);
       }
     }
   }
@@ -434,14 +397,13 @@ TEST(NetlinkAuditTest, AuditRequestWithoutAckDoesNotNotifyEpoll) {
 TEST(NetlinkAuditTest, AuditUnderHeldKernelLocks) {
   fbl::unique_fd audit_fd = OpenNetlinkAuditSocket();
   ASSERT_TRUE(audit_fd.is_valid());
-  ASSERT_THAT(RegisterAsAuditDaemon(audit_fd.get()), SyscallResultIsOk());
-  auto unregister =
-      fit::defer([&] { EXPECT_THAT(UnregisterAuditDaemon(audit_fd.get()), SyscallResultIsOk()); });
+  auto daemon = ScopedAuditDaemon::Register(audit_fd.get());
+  ASSERT_THAT(daemon, SyscallResultIsOk());
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   // Drain any queued messages so `epoll_ctl` registers an active wait entry on `audit_fd`.
   char buf[NETLINK_BUF_SIZE]{};
-  while (ReceiveNetlinkMessage(audit_fd.get(), buf, sizeof(buf), /*wait=*/false).is_ok()) {
+  while (daemon->ReceiveMessage(buf, sizeof(buf), /*wait=*/false).is_ok()) {
   }
 
   fbl::unique_fd epfd(epoll_create1(EPOLL_CLOEXEC));
@@ -479,7 +441,7 @@ TEST(NetlinkAuditTest, AuditUnderHeldKernelLocks) {
   bool saw_execmem = false;
   bool saw_setrlimit = false;
   while (!saw_execmem || !saw_setrlimit) {
-    std::string avc = ReadNextAvcMessage(audit_fd.get());
+    std::string avc = ReadNextAvcMessage(*daemon);
     ASSERT_FALSE(avc.empty());
     if (avc.find("{ execmem }") != std::string::npos) {
       saw_execmem = true;
@@ -527,8 +489,8 @@ TEST(NetlinkAuditTest, AvcHexEscapesComm) {
 
   fbl::unique_fd audit_fd = OpenNetlinkAuditSocket();
   ASSERT_TRUE(audit_fd.is_valid());
-  ASSERT_TRUE(RegisterAsAuditDaemon(audit_fd.get()).is_ok());
-  auto unregister = fit::defer([&] { EXPECT_TRUE(UnregisterAuditDaemon(audit_fd.get()).is_ok()); });
+  auto daemon = ScopedAuditDaemon::Register(audit_fd.get());
+  ASSERT_THAT(daemon, SyscallResultIsOk());
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -538,7 +500,7 @@ TEST(NetlinkAuditTest, AvcHexEscapesComm) {
       EXPECT_THAT(socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT), SyscallFailsWithErrno(EACCES));
     }));
 
-    std::string avc = ReadNextAvcMessage(audit_fd.get());
+    std::string avc = ReadNextAvcMessage(*daemon);
     EXPECT_NE(avc.find(test_case.expected_comm_field), std::string::npos)
         << "Expected '" << test_case.expected_comm_field << "' in AVC log: " << avc;
   }
