@@ -221,6 +221,7 @@ extern "C" fn bpf_ringbuf_submit<'a, C: MapsProgramContext>(
     let flags = RingBufferWakeupPolicy::from(flags);
     let data_addr = data.as_usize();
     let map = C::ringbuf_reservations(context).remove(data_addr);
+    C::on_map_access(context, map);
     map.ringbuf_submit(data_addr, flags);
     0.into()
 }
@@ -236,6 +237,7 @@ extern "C" fn bpf_ringbuf_discard<'a, C: MapsProgramContext>(
     let flags = RingBufferWakeupPolicy::from(flags);
     let data_addr = data.as_usize();
     let map = C::ringbuf_reservations(context).remove(data_addr);
+    C::on_map_access(context, map);
     map.ringbuf_discard(data_addr, flags);
     0.into()
 }
@@ -916,7 +918,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestRunContext<'a> {
-        map_accesses: usize,
+        accessed_maps: Vec<*const Map>,
         map_refs: Vec<MapValueRef<'a>>,
         ringbuf_reservations: crate::maps::RingBufferReservations<'a>,
     }
@@ -924,8 +926,8 @@ mod tests {
         type BpfSockRef = MockSocket;
     }
     impl<'a> MapsContext<'a> for TestRunContext<'a> {
-        fn on_map_access(&mut self, _map: &Map) {
-            self.map_accesses += 1;
+        fn on_map_access(&mut self, map: &Map) {
+            self.accessed_maps.push(map as *const Map);
         }
         fn add_value_ref(&mut self, map_ref: MapValueRef<'a>) {
             self.map_refs.push(map_ref);
@@ -1136,8 +1138,10 @@ mod tests {
         };
         let map1 = Map::new(schema.clone(), "test_rb1").unwrap();
         let map2 = Map::new(schema, "test_rb2").unwrap();
-        let map1_val = BpfValue::from(&*map1 as *const Map);
-        let map2_val = BpfValue::from(&*map2 as *const Map);
+        let map1_ptr: *const Map = &*map1;
+        let map2_ptr: *const Map = &*map2;
+        let map1_val = BpfValue::from(map1_ptr);
+        let map2_val = BpfValue::from(map2_ptr);
 
         let mut context = TestRunContext::default();
 
@@ -1150,7 +1154,7 @@ mod tests {
             BpfValue::default(),
         );
         assert!(!data1.is_zero());
-        assert_eq!(context.map_accesses, 1);
+        assert_eq!(std::mem::take(&mut context.accessed_maps), [map1_ptr]);
 
         let data2 = bpf_ringbuf_reserve::<TestContext>(
             &mut context,
@@ -1161,7 +1165,7 @@ mod tests {
             BpfValue::default(),
         );
         assert!(!data2.is_zero());
-        assert_eq!(context.map_accesses, 2);
+        assert_eq!(std::mem::take(&mut context.accessed_maps), [map2_ptr]);
 
         let data3 = bpf_ringbuf_reserve::<TestContext>(
             &mut context,
@@ -1172,7 +1176,7 @@ mod tests {
             BpfValue::default(),
         );
         assert!(!data3.is_zero());
-        assert_eq!(context.map_accesses, 3);
+        assert_eq!(std::mem::take(&mut context.accessed_maps), [map1_ptr]);
 
         assert_eq!(map1.can_read(), Some(false));
         assert_eq!(map2.can_read(), Some(false));
@@ -1186,6 +1190,7 @@ mod tests {
             BpfValue::default(),
             BpfValue::default(),
         );
+        assert_eq!(std::mem::take(&mut context.accessed_maps), [map2_ptr]);
         assert_eq!(map2.can_read(), Some(true));
         let page_size = zx::system_get_page_size() as u64;
         let mut hdr_len = [0u8; 4];
@@ -1200,6 +1205,7 @@ mod tests {
             BpfValue::default(),
             BpfValue::default(),
         );
+        assert_eq!(std::mem::take(&mut context.accessed_maps), [map1_ptr]);
         assert_eq!(map1.can_read(), Some(true));
 
         bpf_ringbuf_discard::<TestContext>(
@@ -1210,6 +1216,7 @@ mod tests {
             BpfValue::default(),
             BpfValue::default(),
         );
+        assert_eq!(std::mem::take(&mut context.accessed_maps), [map1_ptr]);
         assert!(context.ringbuf_reservations.is_empty());
     }
 

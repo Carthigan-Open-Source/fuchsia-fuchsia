@@ -214,10 +214,11 @@ pub fn sys_bpf(
             // variant because all variants must be valid with all bit patterns.
             let user_value = UserAddress::from(unsafe { elem_attr.__bindgen_anon_1.value });
 
-            let _suspend_lock =
-                current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
-
-            let value = map.load(&key).ok_or_else(|| errno!(ENOENT))?;
+            let value = {
+                let _suspend_lock =
+                    current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
+                map.load(&key).ok_or_else(|| errno!(ENOENT))?
+            };
             current_task.write_memory(user_value, &value)?;
 
             Ok(SUCCESS)
@@ -300,8 +301,11 @@ pub fn sys_bpf(
                 None
             };
 
-            let next_key =
-                map.get_next_key(key.as_ref().map(|k| &k[..])).map_err(map::map_error_to_errno)?;
+            let next_key = {
+                let _suspend_lock =
+                    current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
+                map.get_next_key(key.as_ref().map(|k| &k[..])).map_err(map::map_error_to_errno)?
+            };
 
             // SAFETY: this union object was created with FromBytes so it's safe to access any
             // variant (right?)

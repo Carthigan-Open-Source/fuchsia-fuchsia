@@ -233,10 +233,12 @@ impl FileOps for BpfHandle {
     fn query_events(
         &self,
         _file: &FileObject,
-        _current_task: &CurrentTask,
+        current_task: &CurrentTask,
     ) -> Result<FdEvents, Errno> {
         match self {
             Self::Map(map) => {
+                let _suspend_lock =
+                    current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
                 let events = match map.can_read() {
                     Some(true) => FdEvents::POLLIN,
                     Some(false) => FdEvents::empty(),
@@ -432,4 +434,122 @@ pub fn resolve_pinned_bpf_object(
     }
 
     Ok(object.handle.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bpf::map::BpfMap;
+    use crate::mm::PAGE_SIZE;
+    use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::{Anon, EpollFileObject};
+    use ebpf::{MapFlags, MapSchema};
+    use starnix_uapi::bpf_map_type_BPF_MAP_TYPE_HASH;
+    use starnix_uapi::vfs::EpollEvent;
+
+    #[::fuchsia::test]
+    async fn test_query_events_and_epoll_lock_ordering() {
+        spawn_kernel_and_run(async |current_task| {
+            let ringbuf_map = BpfMap::new(
+                current_task,
+                MapSchema {
+                    map_type: bpf_map_type_BPF_MAP_TYPE_RINGBUF,
+                    key_size: 0,
+                    value_size: 0,
+                    max_entries: *PAGE_SIZE as u32,
+                    flags: MapFlags::empty(),
+                },
+                "test_ringbuf",
+                security::bpf_map_alloc(current_task),
+            )
+            .expect("create ringbuf map");
+            let ringbuf_file = Anon::new_private_file(
+                current_task,
+                Box::new(BpfHandle::from(ringbuf_map)),
+                OpenFlags::RDWR,
+                "bpf-map",
+            );
+
+            // Direct `query_events` returns empty events on an empty ringbuf map.
+            assert_eq!(ringbuf_file.query_events(current_task), Ok(FdEvents::empty()));
+
+            // `epoll_ctl` ADD and MOD invoke `query_events` under `EpollStateLock`, exercising
+            // `EpollStateLock => EbpfSuspendLock` lock ordering.
+            let epoll_handle = EpollFileObject::new_file(current_task);
+            let epoll_file = epoll_handle.downcast_file::<EpollFileObject>().unwrap();
+
+            epoll_file
+                .add(
+                    current_task,
+                    &ringbuf_file,
+                    &epoll_handle,
+                    EpollEvent::new(FdEvents::POLLIN, 1),
+                )
+                .expect("epoll add ringbuf");
+
+            epoll_file
+                .modify(current_task, &ringbuf_file, EpollEvent::new(FdEvents::POLLIN, 2))
+                .expect("epoll modify ringbuf");
+
+            // Non-ringbuf maps report POLLERR, exercising `process_triggered_events`,
+            // `recheck_list`, and nested epoll `query_events` under `EpollStateLock`.
+            let hash_map = BpfMap::new(
+                current_task,
+                MapSchema {
+                    map_type: bpf_map_type_BPF_MAP_TYPE_HASH,
+                    key_size: 4,
+                    value_size: 8,
+                    max_entries: 4,
+                    flags: MapFlags::empty(),
+                },
+                "test_hash",
+                security::bpf_map_alloc(current_task),
+            )
+            .expect("create hash map");
+            let hash_file = Anon::new_private_file(
+                current_task,
+                Box::new(BpfHandle::from(hash_map)),
+                OpenFlags::RDWR,
+                "bpf-map",
+            );
+
+            epoll_file
+                .add(current_task, &hash_file, &epoll_handle, EpollEvent::new(FdEvents::POLLIN, 3))
+                .expect("epoll add hash map");
+
+            // First wait runs `process_triggered_events` and populates `recheck_list`.
+            let events =
+                epoll_file.wait(current_task, 4, zx::MonotonicInstant::ZERO).expect("epoll wait");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data(), 3);
+            assert!(events[0].events().contains(FdEvents::POLLERR));
+
+            // Querying the epoll fd checks `recheck_list` under `EpollStateLock`.
+            assert_eq!(
+                epoll_handle.query_events(current_task),
+                Ok(FdEvents::POLLIN | FdEvents::POLLRDNORM)
+            );
+
+            // Nested epoll holds `EpollStateLock` (subclass 0 -> subclass 1) before `EbpfSuspendLock`.
+            let outer_epoll_handle = EpollFileObject::new_file(current_task);
+            let outer_epoll = outer_epoll_handle.downcast_file::<EpollFileObject>().unwrap();
+            outer_epoll
+                .add(
+                    current_task,
+                    &epoll_handle,
+                    &outer_epoll_handle,
+                    EpollEvent::new(FdEvents::POLLIN, 4),
+                )
+                .expect("add inner epoll to outer epoll");
+
+            // Second wait on inner epoll runs `do_recheck` on `recheck_list` under `EpollStateLock`.
+            let events = epoll_file
+                .wait(current_task, 4, zx::MonotonicInstant::ZERO)
+                .expect("second epoll wait");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data(), 3);
+            assert!(events[0].events().contains(FdEvents::POLLERR));
+        })
+        .await;
+    }
 }

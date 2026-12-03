@@ -92,9 +92,14 @@ impl EbpfState {
         self.maps.get(&scope, &id).and_then(|m| m.upgrade())
     }
 
-    /// Removed socket with the specified `cookie` from all `sk_storage` maps.
-    // TODO(https://fxbug.dev/496639039): Move sk_storage cleanup to Netstack.
-    pub fn remove_sk_storage_entries(&self, cookie: u64) {
+    /// Removes the socket with the specified `cookie` from all `sk_storage` maps.
+    // TODO(https://fxbug.dev/508735530): Move sk_storage cleanup to Netstack.
+    pub fn remove_sk_storage_entries(&self, current_task: &CurrentTask, cookie: u64) {
+        if self.maps.is_empty() {
+            return;
+        }
+        let _suspend_lock =
+            current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
         let scope = RcuReadScope::new();
         for weak_map in self.maps.values(&scope) {
             if let Some(map) = weak_map.upgrade()
@@ -107,7 +112,17 @@ impl EbpfState {
 
     /// Clones `sk_storage` map entries with `BPF_F_CLONE` from `parent_cookie` socket to
     /// `child_cookie` socket.
-    pub fn clone_sk_storage_entries(&self, parent_cookie: u64, child_cookie: u64) {
+    pub fn clone_sk_storage_entries(
+        &self,
+        current_task: &CurrentTask,
+        parent_cookie: u64,
+        child_cookie: u64,
+    ) {
+        if self.maps.is_empty() {
+            return;
+        }
+        let _suspend_lock =
+            current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
         let scope = RcuReadScope::new();
         for weak_map in self.maps.values(&scope) {
             if let Some(map) = weak_map.upgrade()
@@ -195,21 +210,38 @@ mod tests {
                 .update(parent_cookie.as_bytes(), (&mut val2[..]).into(), 0)
                 .expect("insert parent in non_cloneable_map");
 
-            // Hold `ebpf_state.maps.lock()` while invoking `clone_sk_storage_entries` and
-            // `remove_sk_storage_entries` to verify that neither method acquires
-            // `self.maps.lock()`.
-            {
-                let _maps_guard = ebpf_state.maps.lock();
-                ebpf_state.clone_sk_storage_entries(parent_cookie, child_cookie);
+            // Hold `ebpf_state.maps.lock()` on another thread while invoking
+            // `clone_sk_storage_entries` and `remove_sk_storage_entries` to verify that neither
+            // method acquires `self.maps.lock()` (held on a separate thread because
+            // `RcuHashMapLock` is terminal and cannot be held on the same thread while acquiring
+            // `EbpfSuspendLock`).
+            fn run_while_maps_locked(ebpf_state: &EbpfState, f: impl FnOnce()) {
+                let locked = std::sync::Barrier::new(2);
+                let done = std::sync::Barrier::new(2);
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let _maps_guard = ebpf_state.maps.lock();
+                        locked.wait();
+                        done.wait();
+                    });
+                    locked.wait();
+                    scopeguard::defer! {
+                        done.wait();
+                    }
+                    f();
+                });
             }
+
+            run_while_maps_locked(ebpf_state, || {
+                ebpf_state.clone_sk_storage_entries(current_task, parent_cookie, child_cookie);
+            });
 
             assert_eq!(cloneable_map.load(child_cookie.as_bytes()).as_deref(), Some(&val1[..]));
             assert!(non_cloneable_map.load(child_cookie.as_bytes()).is_none());
 
-            {
-                let _maps_guard = ebpf_state.maps.lock();
-                ebpf_state.remove_sk_storage_entries(parent_cookie);
-            }
+            run_while_maps_locked(ebpf_state, || {
+                ebpf_state.remove_sk_storage_entries(current_task, parent_cookie);
+            });
             assert!(cloneable_map.load(parent_cookie.as_bytes()).is_none());
             assert!(non_cloneable_map.load(parent_cookie.as_bytes()).is_none());
             assert_eq!(cloneable_map.load(child_cookie.as_bytes()).as_deref(), Some(&val1[..]));
@@ -221,6 +253,10 @@ mod tests {
             fuchsia_rcu::rcu_run_callbacks();
 
             assert!(ebpf_state.maps.is_empty());
+
+            // Calling both helpers with no registered maps is a no-op.
+            ebpf_state.clone_sk_storage_entries(current_task, parent_cookie, child_cookie);
+            ebpf_state.remove_sk_storage_entries(current_task, parent_cookie);
         })
         .await;
     }
@@ -241,8 +277,8 @@ mod tests {
                         let child_cookie = CHILD_COOKIE_BASE + reader_idx;
                         let mut iteration = 0u32;
                         while !done_clone.load(Ordering::Relaxed) {
-                            ebpf_state.clone_sk_storage_entries(parent_cookie, child_cookie);
-                            ebpf_state.remove_sk_storage_entries(child_cookie);
+                            ebpf_state.clone_sk_storage_entries(task, parent_cookie, child_cookie);
+                            ebpf_state.remove_sk_storage_entries(task, child_cookie);
                             iteration = iteration.wrapping_add(1);
                             if iteration % RELEASER_DRAIN_INTERVAL == 0 {
                                 task.trigger_delayed_releaser();

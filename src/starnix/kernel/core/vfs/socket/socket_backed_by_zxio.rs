@@ -589,7 +589,11 @@ impl SocketOps for ZxioBackedSocket {
         let parent_cookie = self.get_socket_cookie().inspect_err(log_cookie_error);
         let child_cookie = accepted.get_socket_cookie().inspect_err(log_cookie_error);
         if let (Ok(parent_cookie), Ok(child_cookie)) = (parent_cookie, child_cookie) {
-            current_task.kernel().ebpf_state.clone_sk_storage_entries(parent_cookie, child_cookie);
+            current_task.kernel().ebpf_state.clone_sk_storage_entries(
+                current_task,
+                parent_cookie,
+                child_cookie,
+            );
         }
 
         Ok(Socket::new_with_ops_and_info(
@@ -737,9 +741,9 @@ impl SocketOps for ZxioBackedSocket {
 
         let _ = self.zxio.close();
 
-        // TODO(https://fxbug.dev/496639039): Move sk_storage cleanup to Netstack.
+        // TODO(https://fxbug.dev/508735530): Move sk_storage cleanup to Netstack.
         if let Ok(cookie) = cookie {
-            current_task.kernel().ebpf_state.remove_sk_storage_entries(cookie);
+            current_task.kernel().ebpf_state.remove_sk_storage_entries(current_task, cookie);
         }
     }
 
