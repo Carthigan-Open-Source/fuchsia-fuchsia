@@ -36,7 +36,7 @@ use fuchsia_bluetooth::profile::avrcp::AvrcpService;
 pub use controller::{Controller, ControllerEvent};
 pub use handlers::ControlChannelHandler;
 pub use handlers::browse_channel::BrowseChannelHandler;
-use inspect::RemotePeerInspect;
+use inspect::{LoggedCommand, RemotePeerInspect};
 
 /// The minimum amount of time to wait before establishing an AVCTP connection.
 /// This is used during connection establishment when both devices attempt to establish
@@ -767,7 +767,12 @@ async fn send_vendor_dependent_command_internal(
     let avc_peer = peer.write().control_connection()?;
     let mut buf = vec![];
     let packet = command.encode_packet().expect("unable to encode packet");
-    let mut stream = avc_peer.send_vendor_dependent_command(command.command_type(), &packet[..])?;
+    let command_type = command.command_type();
+    let mut stream = avc_peer.send_vendor_dependent_command(command_type, &packet[..])?;
+    peer.write().inspect.record_command_sent(
+        LoggedCommand::vendor_dependent(command_type, command.pdu_id()),
+        fasync::BootInstant::now(),
+    );
 
     loop {
         let response = loop {
@@ -805,6 +810,7 @@ async fn send_vendor_dependent_command_internal(
         let command = RequestContinuingResponseCommand::new(&command.pdu_id());
         let packet = command.encode_packet().expect("unable to encode packet");
 
+        // Continuation frames are intentionally omitted from `commands` inspect history.
         stream = avc_peer.send_vendor_dependent_command(command.command_type(), &packet[..])?;
     }
     Ok(buf)
@@ -821,6 +827,9 @@ async fn send_browse_command_internal(
     let mut buf = vec![0; preamble.encoded_len()];
     let _ = preamble.encode(&mut buf[..])?;
     let mut stream = avctp_peer.send_command(&buf[..])?;
+    peer.write()
+        .inspect
+        .record_command_sent(LoggedCommand::browse_from_raw(pdu_id), fasync::BootInstant::now());
 
     // Wait for result.
     let result = stream.next().await.ok_or(Error::CommandFailed)?;
@@ -938,11 +947,20 @@ impl RemotePeerHandle {
         &self,
         payload: &'a [u8; 2],
     ) -> impl Future<Output = Result<(), Error>> + 'a {
-        let peer_id = self.peer.read().peer_id.clone();
-        let avc_peer_result = self.peer.write().control_connection();
+        let peer = self.peer.clone();
+        let (peer_id, avc_peer_result) = {
+            let mut lock = self.peer.write();
+            (lock.peer_id, lock.control_connection())
+        };
+        let logged_command = LoggedCommand::passthrough_from_byte(payload[0]);
         async move {
             let avc_peer = avc_peer_result?;
-            let response = avc_peer.send_avc_passthrough_command(payload).await;
+            let response_fut = avc_peer.start_avc_passthrough_command(payload).map_err(|e| {
+                warn!("Error sending avc command to {:?}: {:?}", peer_id, e);
+                Error::CommandFailed
+            })?;
+            peer.write().inspect.record_command_sent(logged_command, fasync::BootInstant::now());
+            let response = response_fut.await;
             match response {
                 Ok(AvcCommandResponse(AvcResponseType::Accepted, _)) => Ok(()),
                 Ok(AvcCommandResponse(AvcResponseType::Rejected, _)) => {
@@ -1062,6 +1080,7 @@ pub(crate) mod tests {
 
     use diagnostics_assertions::assert_data_tree;
     use fidl_fuchsia_bluetooth::ErrorCode;
+    use fidl_fuchsia_bluetooth_avrcp::AvcPanelCommand;
     use fidl_fuchsia_bluetooth_bredr::{ConnectParameters, L2capParameters};
     use fuchsia_async::{self as fasync, DurationExt};
     use fuchsia_inspect_derive::WithInspect;
@@ -2860,5 +2879,374 @@ pub(crate) mod tests {
             .expect("should succeed");
         let result = exec.run_until_stalled(&mut events_fut).expect("should be ready");
         assert_matches!(result, Err(Error::UnexpectedResponse));
+    }
+
+    #[fuchsia::test]
+    fn outgoing_commands_recorded_in_inspect() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+        let (mut peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(42));
+        let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
+
+        // When disconnected, commands fail and must not be recorded in `commands`.
+        let passthrough_play = [AvcPanelCommand::Play.into_primitive(), 0x00];
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(peer_handle.send_avc_passthrough(&passthrough_play))),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        let vol_cmd = SetAbsoluteVolumeCommand::new(10).expect("valid volume");
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(peer_handle.send_vendor_dependent_command(&vol_cmd))),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_browse_command(u8::from(&PduId::GetFolderItems), &[])
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                commands: {},
+            },
+            metrics: contains {},
+        });
+
+        // Connect control and browse channels (without a target descriptor so auto-setup tasks
+        // don't inject extra commands).
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_browse = set_incoming_browse_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let remote_avctp = AvctpPeer::new(remote_browse);
+        let mut avc_stream = remote_avc.take_command_stream();
+        let mut avctp_stream = remote_avctp.take_command_stream();
+
+        // 1. Passthrough press (recorded immediately upon transmission, even before peer reply).
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(2_000_000_000));
+        let mut play_press_fut = pin!(peer_handle.send_avc_passthrough(&passthrough_play));
+        exec.run_until_stalled(&mut play_press_fut).expect_pending("awaiting response");
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                commands: {
+                    "0": {
+                        "@time": 2_000_000_000i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "passthrough",
+                        command: "Play",
+                        pressed: true,
+                    },
+                },
+            },
+            metrics: contains {},
+        });
+        let cmd = get_next_avc_command(&mut exec, &mut avc_stream);
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(2_500_000_000));
+        cmd.send_response(AvcResponseType::Accepted, &passthrough_play).expect("send reply");
+        drop(cmd);
+        assert_matches!(exec.run_until_stalled(&mut play_press_fut), Poll::Ready(Ok(())));
+
+        // 2. Passthrough release (rejected by peer; still recorded since it was sent).
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(3_000_000_000));
+        let passthrough_play_release = [AvcPanelCommand::Play.into_primitive() | 0x80, 0x00];
+        let mut play_release_fut =
+            pin!(peer_handle.send_avc_passthrough(&passthrough_play_release));
+        exec.run_until_stalled(&mut play_release_fut).expect_pending("awaiting response");
+        let cmd = get_next_avc_command(&mut exec, &mut avc_stream);
+        cmd.send_response(AvcResponseType::Rejected, &passthrough_play_release)
+            .expect("send reply");
+        drop(cmd);
+        assert_matches!(
+            exec.run_until_stalled(&mut play_release_fut),
+            Poll::Ready(Err(Error::CommandNotSupported))
+        );
+
+        // 3. Unknown passthrough key that times out; still recorded at send time.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(4_000_000_000));
+        let unknown_passthrough = [0x10, 0x00];
+        let mut unknown_fut = pin!(peer_handle.send_avc_passthrough(&unknown_passthrough));
+        exec.run_until_stalled(&mut unknown_fut).expect_pending("awaiting response");
+        drop(get_next_avc_command(&mut exec, &mut avc_stream));
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(6_000_000_000));
+        let _ = exec.wake_expired_timers();
+        assert_matches!(
+            exec.run_until_stalled(&mut unknown_fut),
+            Poll::Ready(Err(Error::CommandFailed))
+        );
+
+        // 4. Vendor-dependent Control command (`SetAbsoluteVolume`), recorded before response.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(7_000_000_000));
+        let mut vol_fut = pin!(peer_handle.send_vendor_dependent_command(&vol_cmd));
+        exec.run_until_stalled(&mut vol_fut).expect_pending("awaiting response");
+        drop(get_next_avc_command(&mut exec, &mut avc_stream));
+
+        // 5. Fragmented vendor-dependent Status command (`GetElementAttributes`): peer responds with
+        // Start then Stop so `bt-avrcp` issues an internal `RequestContinuingResponse`. Only the
+        // initial `GetElementAttributes` command should be recorded.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(8_000_000_000));
+        let attr_cmd = GetElementAttributesCommand::all_attributes();
+        let mut attr_fut = pin!(peer_handle.send_vendor_dependent_command(&attr_cmd));
+        exec.run_until_stalled(&mut attr_fut).expect_pending("awaiting Start response");
+        let first_req = get_next_avc_command(&mut exec, &mut avc_stream);
+        let start_preamble = VendorDependentPreamble::new(
+            u8::from(&PduId::GetElementAttributes),
+            PacketType::Start,
+            1,
+        );
+        let mut start_resp = vec![0u8; start_preamble.encoded_len()];
+        start_preamble.encode(&mut start_resp[..]).expect("encode start preamble");
+        start_resp.push(0x00);
+        first_req
+            .send_response(AvcResponseType::ImplementedStable, &start_resp)
+            .expect("send start");
+        drop(first_req);
+        exec.run_until_stalled(&mut attr_fut).expect_pending("awaiting Stop response");
+        let cont_req = get_next_avc_command(&mut exec, &mut avc_stream);
+        let (cont_pdu, _) = decode_avc_vendor_command(&cont_req).expect("decode continuation");
+        assert_eq!(cont_pdu, PduId::RequestContinuingResponse);
+        let stop_preamble = VendorDependentPreamble::new(
+            u8::from(&PduId::GetElementAttributes),
+            PacketType::Stop,
+            0,
+        );
+        let mut stop_resp = vec![0u8; stop_preamble.encoded_len()];
+        stop_preamble.encode(&mut stop_resp[..]).expect("encode stop preamble");
+        cont_req.send_response(AvcResponseType::ImplementedStable, &stop_resp).expect("send stop");
+        drop(cont_req);
+        assert_matches!(exec.run_until_stalled(&mut attr_fut), Poll::Ready(Ok(_)));
+
+        // 6. `GetPlayStatus` is filtered out to avoid polling spam from `bt-a2dp`.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(9_000_000_000));
+        let play_status_cmd = GetPlayStatusCommand::new();
+        let mut play_status_fut = pin!(peer_handle.send_vendor_dependent_command(&play_status_cmd));
+        exec.run_until_stalled(&mut play_status_fut).expect_pending("awaiting response");
+        drop(get_next_avc_command(&mut exec, &mut avc_stream));
+
+        // 7. Browse channel commands (known and unknown PDU IDs).
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+        let mut browse_fut = pin!(
+            peer_handle.send_browse_command(u8::from(&PduId::SetBrowsedPlayer), &[0x00, 0x01],)
+        );
+        exec.run_until_stalled(&mut browse_fut).expect_pending("awaiting response");
+        drop(get_next_avctp_command(&mut exec, &mut avctp_stream));
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(11_000_000_000));
+        let mut unknown_browse_fut = pin!(peer_handle.send_browse_command(0xee, &[]));
+        exec.run_until_stalled(&mut unknown_browse_fut).expect_pending("awaiting response");
+        drop(get_next_avctp_command(&mut exec, &mut avctp_stream));
+
+        // Drop pending response streams and remote sockets so subsequent writes fail immediately
+        // with `PeerWrite(PEER_CLOSED)`. Failed writes must not be recorded.
+        drop(vol_fut);
+        drop(play_status_fut);
+        drop(browse_fut);
+        drop(unknown_browse_fut);
+        drop(avc_stream);
+        drop(remote_avc);
+        drop(avctp_stream);
+        drop(remote_avctp);
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(12_000_000_000));
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(peer_handle.send_avc_passthrough(&passthrough_play))),
+            Poll::Ready(Err(Error::CommandFailed))
+        );
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(peer_handle.send_vendor_dependent_command(&vol_cmd))),
+            Poll::Ready(Err(Error::AvctpError(_)))
+        );
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_browse_command(u8::from(&PduId::ChangePath), &[])
+            )),
+            Poll::Ready(Err(Error::AvctpError(_)))
+        );
+
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                commands: {
+                    "0": {
+                        "@time": 2_000_000_000i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "passthrough",
+                        command: "Play",
+                        pressed: true,
+                    },
+                    "1": {
+                        "@time": 3_000_000_000i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "passthrough",
+                        command: "Play",
+                        pressed: false,
+                    },
+                    "2": {
+                        "@time": 4_000_000_000i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "passthrough",
+                        command: "Unknown(0x10)",
+                        pressed: true,
+                    },
+                    "3": {
+                        "@time": 7_000_000_000i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Control",
+                        command: "SetAbsoluteVolume",
+                    },
+                    "4": {
+                        "@time": 8_000_000_000i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Status",
+                        command: "GetElementAttributes",
+                    },
+                    "5": {
+                        "@time": 10_000_000_000i64,
+                        direction: "sent",
+                        channel: "browse",
+                        command: "SetBrowsedPlayer",
+                    },
+                    "6": {
+                        "@time": 11_000_000_000i64,
+                        direction: "sent",
+                        channel: "browse",
+                        command: "Unknown(0xee)",
+                    },
+                },
+            },
+            metrics: contains {},
+        });
+    }
+
+    #[fuchsia::test]
+    fn passthrough_recorded_if_dropped_and_skipped_on_tx_label_exhaustion() {
+        const MAX_IN_FLIGHT_TX_LABELS: usize = 16;
+
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+        let (mut peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(43));
+        let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
+
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_stream = remote_avc.take_command_stream();
+
+        // A passthrough command whose future is dropped before a response arrives was already
+        // transmitted and must still remain recorded in inspect.
+        let play_payload = [AvcPanelCommand::Play.into_primitive(), 0x00];
+        {
+            let mut play_fut = pin!(peer_handle.send_avc_passthrough(&play_payload));
+            exec.run_until_stalled(&mut play_fut).expect_pending("awaiting response");
+        }
+        drop(get_next_avc_command(&mut exec, &mut avc_stream));
+
+        // Exhaust all 16 AVCTP transaction labels with pending `GetPlayStatus` commands (filtered
+        // from inspect so `commands` retains only the dropped `Play` entry).
+        let play_status_cmd = GetPlayStatusCommand::new();
+        let mut pending = Vec::with_capacity(MAX_IN_FLIGHT_TX_LABELS);
+        for _ in 0..MAX_IN_FLIGHT_TX_LABELS {
+            let mut fut = Box::pin(peer_handle.send_vendor_dependent_command(&play_status_cmd));
+            exec.run_until_stalled(&mut fut).expect_pending("holding tx label");
+            pending.push(fut);
+        }
+
+        // Next passthrough command fails immediately with TX label exhaustion (`OutOfRange`) and
+        // must NOT be recorded in `commands`.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(2_000_000_000));
+        let pause_payload = [AvcPanelCommand::Pause.into_primitive(), 0x00];
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(peer_handle.send_avc_passthrough(&pause_payload))),
+            Poll::Ready(Err(Error::CommandFailed))
+        );
+
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                commands: {
+                    "0": {
+                        "@time": 1_000_000_000i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "passthrough",
+                        command: "Play",
+                        pressed: true,
+                    },
+                },
+            },
+            metrics: contains {},
+        });
+        drop(pending);
+    }
+
+    #[fuchsia::test]
+    fn notification_stream_registrations_recorded_in_inspect() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (mut peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(77));
+        let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
+
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_stream = remote_avc.take_command_stream();
+
+        // Advance `state_watcher` so `pump_notifications` issues `GetCapabilities`.
+        let cap_cmd = get_next_avc_command(&mut exec, &mut avc_stream);
+        let (pdu_id, _) = decode_avc_vendor_command(&cap_cmd).expect("valid vendor command");
+        assert_eq!(pdu_id, PduId::GetCapabilities);
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(6_000_000_000));
+        let response = GetCapabilitiesResponse::new_events(&[
+            u8::from(&NotificationEventId::EventPlaybackStatusChanged),
+            u8::from(&NotificationEventId::EventPlaybackPosChanged),
+        ])
+        .encode_packet()
+        .expect("encode capabilities");
+        cap_cmd.send_response(AvcResponseType::ImplementedStable, &response[..]).expect("reply");
+
+        // Drain both outgoing RegisterNotification commands from `pump_notifications`.
+        let first = get_next_avc_command(&mut exec, &mut avc_stream);
+        let second = get_next_avc_command(&mut exec, &mut avc_stream);
+        let (first_pdu, _) = decode_avc_vendor_command(&first).expect("valid register cmd");
+        let (second_pdu, _) = decode_avc_vendor_command(&second).expect("valid register cmd");
+        assert_eq!(first_pdu, PduId::RegisterNotification);
+        assert_eq!(second_pdu, PduId::RegisterNotification);
+
+        // `GetCapabilities` and `EventPlaybackStatusChanged` are logged;
+        // `EventPlaybackPosChanged` is filtered out.
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                commands: {
+                    "0": {
+                        "@time": 5_000_000_000i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Status",
+                        command: "GetCapabilities",
+                    },
+                    "1": {
+                        "@time": 6_000_000_000i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Notify",
+                        command: "RegisterNotification",
+                        event_id: "EventPlaybackStatusChanged",
+                    },
+                },
+            },
+            metrics: contains {},
+        });
     }
 }

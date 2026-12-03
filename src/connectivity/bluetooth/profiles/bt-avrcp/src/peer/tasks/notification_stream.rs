@@ -4,6 +4,7 @@
 
 use anyhow::format_err;
 use bt_avctp::{AvcCommandResponse, AvcCommandType, AvcResponseType, Error as AvctpError};
+use fuchsia_async as fasync;
 use fuchsia_sync::RwLock;
 use futures::stream::{FusedStream, StreamExt};
 use futures::{Stream, ready};
@@ -15,7 +16,7 @@ use std::task::{Context, Poll};
 
 use crate::packets::PacketEncodable;
 use crate::peer::{
-    NotificationEventId, RegisterNotificationCommand, RemotePeer, StatusCode,
+    LoggedCommand, NotificationEventId, RegisterNotificationCommand, RemotePeer, StatusCode,
     VendorDependentPreamble,
 };
 use crate::types::PeerError as Error;
@@ -60,6 +61,10 @@ impl NotificationStream {
         let stream = conn
             .send_vendor_dependent_command(AvcCommandType::Notify, &packet[..])
             .map_err(|e| Error::from(e))?;
+        self.peer.write().inspect.record_command_sent(
+            LoggedCommand::register_notification(self.event_id),
+            fasync::BootInstant::now(),
+        );
         Ok(stream)
     }
 

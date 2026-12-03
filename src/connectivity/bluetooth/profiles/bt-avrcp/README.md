@@ -89,6 +89,16 @@ root:
       target_info
       controller_info
       last_connected
+      commands:
+        "0":
+          @time
+          direction = sent
+          channel = (control / browse)
+          kind = (passthrough / vendor_dependent)   # control channel only
+          command_type = (Control / Status / Notify / SpecificInquiry / GeneralInquiry) # vendor_dependent only
+          command = <AvcPanelCommand | PduId | Unknown(0xXX)>
+          pressed = (true / false)                  # passthrough only
+          event_id = <NotificationEventId>          # Notify RegisterNotification only
   metrics:
     distinct_peers
     control_connections
@@ -107,6 +117,15 @@ root:
 
 One peer child exists in the hierarchy for each peer that has been discovered regardless of its
 current connection status.
+
+`commands` is a bounded list keeping the last 20 commands sent to the peer, tagged with
+`direction = sent` and a boot-clock `@time` timestamp (nanoseconds, matching
+`target_info`/`controller_info` via `inspect_log!`; `last_connected` uses the monotonic clock).
+High-frequency polling and framing commands (`Status` `GetPlayStatus`, `Control`
+`RequestContinuingResponse` and `AbortContinuingResponse`, and `Notify` `RegisterNotification` for
+`EventPlaybackPosChanged`) are omitted so user actions remain visible. `event_id` is omitted for
+non-`Notify` `RegisterNotification` commands. No raw packet payloads or media metadata strings are
+recorded.
 
 ## Code Layout
 
