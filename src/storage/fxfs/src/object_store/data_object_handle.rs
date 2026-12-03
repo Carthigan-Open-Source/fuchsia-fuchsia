@@ -766,6 +766,11 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                 ),
             }
         }
+        let old_size = self.get_size();
+        if range.end > old_size {
+            transaction =
+                self.trim_before_grow(transaction, self.attribute_id(), Some(old_size)).await?;
+        }
         let mut to_allocate = Vec::new();
         let mut to_switch = Vec::new();
         let key_id = self.get_key(None).await?.0;
@@ -1181,6 +1186,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
             return Ok(());
         }
         ensure!((buf.len() as u32) % self.store().device.block_size() == 0, FxfsError::InvalidArgs);
+        let start_offset = offset;
         let end = offset + buf.len() as u64;
 
         let key_id = self.get_key(None).await?.0;
@@ -1188,6 +1194,15 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         // The transaction only ends up being used if allow_allocations is true
         let mut transaction =
             if options.allow_allocations { Some(self.new_transaction().await?) } else { None };
+        let old_size = self.get_size();
+        if end > old_size {
+            if let Some(txn) = transaction.take() {
+                // Trim any leftover extents beyond `old_size` before scanning or writing extents so
+                // multi-batch trimming never commits new extents past `old_size`.
+                transaction =
+                    Some(self.trim_before_grow(txn, self.attribute_id(), Some(old_size)).await?);
+            }
+        }
 
         // We build up a list of writes to perform later
         let mut writes = FuturesOrdered::new();
@@ -1225,6 +1240,21 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                     }) if *object_id == self.object_id()
                         && *attribute_id == self.attribute_id()
                         && extent.end == offset =>
+                    {
+                        iter.advance().await?;
+                        continue;
+                    }
+                    Some(ItemRef {
+                        key:
+                            ObjectKey {
+                                object_id,
+                                data:
+                                    ObjectKeyData::Attribute(attribute_id, AttributeKey::Extent(_)),
+                            },
+                        value: ObjectValue::Extent(ExtentValue::None),
+                        ..
+                    }) if *object_id == self.object_id()
+                        && *attribute_id == self.attribute_id() =>
                     {
                         iter.advance().await?;
                         continue;
@@ -1327,7 +1357,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                             let device_range_len = device_range.end - device_range.start;
                             transaction.add(
                                 store_object_id,
-                                Mutation::insert_object(
+                                Mutation::merge_object(
                                     ObjectKey::extent(
                                         self.object_id(),
                                         self.attribute_id(),
@@ -1379,10 +1409,11 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
 
         if let Some(mut transaction) = transaction {
             assert_eq!(options.allow_allocations, true);
+            if end > old_size {
+                self.zero_tail_and_update_size(&mut transaction, old_size, start_offset, end)
+                    .await?;
+            }
             if !transaction.is_empty() {
-                if end > self.get_size() {
-                    transaction = self.grow(transaction, self.get_size(), end).await?;
-                }
                 transaction.commit().await?;
             }
         }
@@ -1471,30 +1502,84 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         Ok(needs_trim)
     }
 
-    pub async fn grow<'a>(
+    /// Finishes trimming any leftover extents for `attribute_id` from a prior shrink before growing
+    /// or overwriting, committing the final trim batch (along with any `ObjectValue::Trim` removal)
+    /// and starting a fresh transaction so `store.tree` reflects the trimmed state.
+    ///
+    /// If `from_offset` is `Some(offset)`, trims extents beyond `offset`; otherwise uses the
+    /// attribute's stored size (`TrimMode::UseSize`).
+    ///
+    /// `transaction` must be empty on entry so intermediate trim commits cannot flush unrelated
+    /// mutations.
+    async fn trim_before_grow<'a>(
         &'a self,
-        mut transaction: Transaction<'a>,
-        old_size: u64,
-        size: u64,
+        transaction: Transaction<'a>,
+        attribute_id: AttributeId,
+        from_offset: Option<u64>,
     ) -> Result<Transaction<'a>, Error> {
-        // Before growing the file, we must make sure that a previous trim has completed.
+        debug_assert!(transaction.is_empty());
         let store = self.store();
-        while matches!(
-            store
-                .trim_some(
-                    &mut transaction,
-                    self.object_id(),
-                    self.attribute_id(),
-                    TrimMode::FromOffset(old_size)
-                )
-                .await?,
-            TrimResult::Incomplete
-        ) {
-            transaction = transaction.commit().await?.continue_transaction().await?;
+        let object_id = self.object_id();
+        let Some(graveyard_entry) = store.graveyard_entry(object_id).await? else {
+            return Ok(transaction);
+        };
+        // Declare `abort_guard` before `transaction` so that if this future is dropped or returns
+        // an error, `transaction` drops (releasing locks) before the guard queues a graveyard trim.
+        let mut abort_guard = None;
+        let mut transaction = transaction;
+        loop {
+            let mode = match from_offset {
+                Some(offset) => TrimMode::FromOffset(offset),
+                None => TrimMode::UseSize,
+            };
+            match store.trim_some(&mut transaction, object_id, attribute_id, mode).await? {
+                TrimResult::Incomplete => {
+                    let committed = transaction.commit().await?;
+                    abort_guard.get_or_insert_with(|| {
+                        let on_abort = self.handle.queue_trim_on_abort();
+                        scopeguard::guard((), |()| on_abort())
+                    });
+                    transaction = committed.continue_transaction().await?;
+                }
+                TrimResult::Done(_) => break,
+            }
         }
+        if matches!(graveyard_entry, ObjectValue::Trim) {
+            store
+                .remove_trim_from_graveyard_if_done(&mut transaction, object_id, attribute_id)
+                .await?;
+        }
+        if !transaction.is_empty() {
+            let committed = transaction.commit().await?;
+            if let Some(guard) = abort_guard.take() {
+                scopeguard::ScopeGuard::into_inner(guard);
+            }
+            transaction = committed.continue_transaction().await?;
+        } else if let Some(guard) = abort_guard.take() {
+            scopeguard::ScopeGuard::into_inner(guard);
+        }
+        Ok(transaction)
+    }
+
+    /// Zeroes any unwritten tail bytes in `[old_size..min(zero_end, align_up(old_size)))` of the
+    /// block containing `old_size` (if `old_size` is not block-aligned and `zero_end > old_size`)
+    /// and updates the attribute size to `size`.
+    async fn zero_tail_and_update_size<'a>(
+        &'a self,
+        transaction: &mut Transaction<'a>,
+        old_size: u64,
+        zero_end: u64,
+        size: u64,
+    ) -> Result<(), Error> {
+        let store = self.store();
         // We might need to zero out the tail of the old last block.
         let block_size = self.block_size();
-        if !block_size.is_aligned(old_size) {
+        if zero_end > old_size && !block_size.is_aligned(old_size) {
+            enum TailBlockMode {
+                Cow,
+                Overwrite,
+                Raw,
+            }
             let aligned_old_size = block_size.align_down(old_size);
             let tail_block = {
                 let layer_set = store.tree.layer_set();
@@ -1524,7 +1609,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                         && *attribute_id == self.attribute_id()
                         && extent_key.start <= aligned_old_size =>
                     {
-                        let (block_initialized, is_overwrite) = match mode {
+                        let tail_mode = match mode {
                             ExtentMode::OverwritePartial(bitmap) => {
                                 ensure!(
                                     block_size.is_aligned(extent_key.start),
@@ -1532,17 +1617,21 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                                 );
                                 let block_index =
                                     ((aligned_old_size - extent_key.start) / block_size) as usize;
-                                (bitmap.get(block_index).ok_or(FxfsError::Inconsistent)?, true)
+                                bitmap
+                                    .get(block_index)
+                                    .ok_or(FxfsError::Inconsistent)?
+                                    .then_some(TailBlockMode::Overwrite)
                             }
-                            ExtentMode::Overwrite => (true, true),
-                            ExtentMode::Raw | ExtentMode::Cow(_) => (true, false),
+                            ExtentMode::Overwrite => Some(TailBlockMode::Overwrite),
+                            ExtentMode::Raw => Some(TailBlockMode::Raw),
+                            ExtentMode::Cow(_) => Some(TailBlockMode::Cow),
                         };
-                        if block_initialized {
+                        if let Some(tail_mode) = tail_mode {
                             let device_offset = device_offset
                                 .checked_add(aligned_old_size - extent_key.start)
                                 .ok_or(FxfsError::Inconsistent)?;
                             ensure!(block_size.is_aligned(device_offset), FxfsError::Inconsistent);
-                            Some((*attribute_id, device_offset, *key_id, is_overwrite))
+                            Some((*attribute_id, device_offset, *key_id, tail_mode))
                         } else {
                             None
                         }
@@ -1550,31 +1639,81 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                     _ => None,
                 }
             };
-            if let Some((attribute_id, device_offset, key_id, is_overwrite)) = tail_block {
+            if let Some((attribute_id, device_offset, key_id, tail_mode)) = tail_block {
                 let mut buf = self.allocate_buffer(block_size.get() as usize).await;
                 self.read_and_decrypt(device_offset, aligned_old_size, buf.as_mut(), key_id)
                     .await?;
-                buf.subslice_mut((old_size % block_size) as usize..buf.len()).fill(0);
-                if is_overwrite {
-                    self.multi_overwrite(
-                        &mut transaction,
-                        attribute_id,
-                        &[aligned_old_size..aligned_old_size + block_size],
-                        buf.as_mut(),
-                    )
-                    .await?;
-                } else {
-                    self.multi_write(
-                        &mut transaction,
-                        attribute_id,
-                        &[aligned_old_size..aligned_old_size + block_size],
-                        buf.as_mut(),
-                    )
-                    .await?;
+                let zero_end_in_block =
+                    min(block_size.get(), zero_end.saturating_sub(aligned_old_size)) as usize;
+                buf.subslice_mut((old_size % block_size) as usize..zero_end_in_block).fill(0);
+                match tail_mode {
+                    TailBlockMode::Overwrite => {
+                        self.multi_overwrite(
+                            transaction,
+                            attribute_id,
+                            &[aligned_old_size..aligned_old_size + block_size],
+                            buf.as_mut(),
+                        )
+                        .await?;
+                    }
+                    TailBlockMode::Raw => {
+                        // Write back in-place so the extent stays `ExtentMode::Raw` rather than
+                        // being converted into `ExtentMode::Cow` by `multi_write`.
+                        let maybe_checksums = self
+                            .handle
+                            .write_at(
+                                attribute_id,
+                                aligned_old_size,
+                                buf.as_mut(),
+                                Some(key_id),
+                                device_offset,
+                            )
+                            .await?;
+                        if !store.filesystem().options().barriers_enabled {
+                            if let MaybeChecksums::Fletcher(checksums) = maybe_checksums {
+                                transaction.add_checksum(
+                                    store.store_object_id(),
+                                    device_offset..device_offset + block_size,
+                                    checksums,
+                                    /* first_write: */ false,
+                                );
+                            }
+                        }
+                    }
+                    TailBlockMode::Cow => {
+                        self.multi_write(
+                            transaction,
+                            attribute_id,
+                            &[aligned_old_size..aligned_old_size + block_size],
+                            buf.as_mut(),
+                        )
+                        .await?;
+                    }
                 }
             }
         }
-        self.txn_update_size(&mut transaction, size).await?;
+        self.txn_update_size(transaction, size).await?;
+        Ok(())
+    }
+
+    /// Extends the file from `old_size` to `size` in `transaction`, returning the transaction for
+    /// the caller to commit.
+    ///
+    /// Before updating the file size, finishes trimming any leftover extents beyond `old_size`
+    /// from a prior shrink (which may commit intermediate batches) and zeroes the tail of any
+    /// partial block at `old_size` so the extended region reads as zeroes.
+    ///
+    /// `transaction` must be empty on entry so intermediate trim commits cannot flush unrelated
+    /// mutations.
+    pub async fn grow<'a>(
+        &'a self,
+        mut transaction: Transaction<'a>,
+        old_size: u64,
+        size: u64,
+    ) -> Result<Transaction<'a>, Error> {
+        transaction =
+            self.trim_before_grow(transaction, self.attribute_id(), Some(old_size)).await?;
+        self.zero_tail_and_update_size(&mut transaction, old_size, u64::MAX, size).await?;
         Ok(transaction)
     }
 
@@ -1767,6 +1906,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         // Must be different attribute otherwise cached size gets out of date.
         assert_ne!(attribute_id, self.attribute_id());
         let mut transaction = self.handle.new_transaction(attribute_id).await?;
+        transaction = self.trim_before_grow(transaction, attribute_id, None).await?;
         if self.handle.write_attr(&mut transaction, attribute_id, data).await?.0 {
             return self
                 .commit_and_trim(transaction, attribute_id, data.len() as u64, "write_attr")
@@ -2211,8 +2351,13 @@ impl<S: LocalHandleOwner> LayerObject for DataObjectHandle<S> {}
 
 impl<S: LocalHandleOwner> WriteObjectHandle for DataObjectHandle<S> {
     async fn write_or_append(&self, offset: Option<u64>, buf: BufferRef<'_>) -> Result<u64, Error> {
-        let offset = offset.unwrap_or_else(|| self.get_size());
         let mut transaction = self.new_transaction().await?;
+        let old_size = self.get_size();
+        let offset = offset.unwrap_or(old_size);
+        if !buf.is_empty() && offset.saturating_add(buf.len() as u64) > old_size {
+            transaction =
+                self.trim_before_grow(transaction, self.attribute_id(), Some(old_size)).await?;
+        }
         self.txn_write(&mut transaction, offset, buf).await?;
         let new_size = self.txn_get_size(&transaction);
         transaction.commit().await?;
@@ -7260,6 +7405,697 @@ mod tests {
                 .await
                 .expect("fsck_volume_with_options failed");
         }
+        fs.close().await.expect("close failed");
+    }
+
+    // Writes 450 sparse extents starting at block 1 and commits a single `shrink(shrink_to)` batch
+    // without running `commit_and_trim`, leaving >1 batch of untrimmed extents plus
+    // `ObjectValue::Trim` in the graveyard (and nothing queued in the reaper yet).
+    async fn populate_and_defer_trim(file: &DataObjectHandle<ObjectStore>, shrink_to: u64) -> u64 {
+        let store = file.store();
+        assert_eq!(file.get_size(), 0);
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        populate_sparse_extents(file, 1..451).await;
+        let mut transaction = file.new_transaction().await.expect("new_txn");
+        let needs_trim = file.shrink(&mut transaction, shrink_to).await.expect("shrink");
+        assert!(needs_trim.0);
+        transaction.commit().await.expect("commit shrink");
+        assert_eq!(file.get_size(), shrink_to);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        file.get_properties().await.unwrap().allocated_size
+    }
+
+    #[fuchsia::test]
+    async fn test_grow_multi_batch_trim_clears_graveyard() {
+        let (fs, store, file) = trim_test_setup(None).await;
+        let initial_alloc = populate_and_defer_trim(&file, 0).await;
+        assert!(initial_alloc > 4096);
+
+        file.truncate(4096).await.expect("truncate(4096)");
+        assert_eq!(file.get_size(), 4096);
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_grow_dropped_before_commit_leaves_graveyard_untouched() {
+        let (fs, store, file) = trim_test_setup(None).await;
+        let initial_alloc = populate_and_defer_trim(&file, 0).await;
+
+        {
+            let commit_guard = fs.lock_commits().await;
+            {
+                let mut trunc_fut = std::pin::pin!(file.truncate(4096));
+                assert!(futures::poll!(trunc_fut.as_mut()).is_pending());
+            }
+            drop(commit_guard);
+        }
+        assert_eq!(file.get_size(), 0);
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, initial_alloc);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_grow_dropped_after_trim_batch_queues_graveyard_trim() {
+        let (fs, store, file, mut hooks) = trim_test_setup_with_hooks().await;
+
+        let initial_alloc = populate_and_defer_trim(&file, 0).await;
+        drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(4096)).await;
+        let after_batch0 = file.get_properties().await.unwrap().allocated_size;
+        assert!(after_batch0 > 0 && after_batch0 < initial_alloc);
+        assert_eq!(file.get_size(), 0);
+        fs.graveyard().flush().await;
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+
+        drop(hooks);
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_grow_no_space_after_trim_batch_queues_graveyard_trim() {
+        let held_reservations = fuchsia_sync::Mutex::new(Vec::new());
+        let (fs, store, file, mut hooks) = trim_test_setup_with_hooks().await;
+
+        let initial_alloc = populate_and_defer_trim(&file, 100).await;
+        let fs_ref = &fs;
+        let held_ref = &held_reservations;
+        hooks.set_post_commit(move || {
+            held_ref.lock().push(fs_ref.allocator().reserve_with(None, |limit| limit));
+        });
+        let res = file.truncate(4096).await;
+        hooks.set_post_commit(|| {});
+        held_reservations.lock().clear();
+
+        assert!(
+            matches!(&res, Err(e) if FxfsError::NoSpace.matches(e)),
+            "Expected NoSpace, got: {:?}",
+            res
+        );
+        assert_eq!(file.get_size(), 100);
+        let after_err = file.get_properties().await.unwrap().allocated_size;
+        assert!(after_err > 0 && after_err < initial_alloc);
+        fs.graveyard().flush().await;
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+
+        drop(hooks);
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_overwrite_grow_dropped_after_trim_batch_queues_graveyard_trim() {
+        let (fs, store, file, mut hooks) = trim_test_setup_with_hooks().await;
+
+        let initial_alloc = populate_and_defer_trim(&file, 0).await;
+        let mut overwrite_buf = store.device().allocate_buffer(4096).await;
+        overwrite_buf.as_mut_ptr_slice().fill(0xCC);
+        drop_at_nth_commit(
+            &mut hooks,
+            &fs,
+            2,
+            file.overwrite(
+                0,
+                overwrite_buf.as_mut(),
+                OverwriteOptions { allow_allocations: true, ..Default::default() },
+            ),
+        )
+        .await;
+        assert_eq!(file.get_size(), 0);
+        let after_batch0 = file.get_properties().await.unwrap().allocated_size;
+        assert!(after_batch0 > 0 && after_batch0 < initial_alloc);
+        fs.graveyard().flush().await;
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+
+        drop(hooks);
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_overwrite_grow_multi_batch_trim_clears_graveyard() {
+        let (fs, store, file) = trim_test_setup(None).await;
+        populate_and_defer_trim(&file, 0).await;
+
+        let mut overwrite_buf = store.device().allocate_buffer(4096).await;
+        overwrite_buf.as_mut_ptr_slice().fill(0xCC);
+        file.overwrite(
+            0,
+            overwrite_buf.as_mut(),
+            OverwriteOptions { allow_allocations: true, ..Default::default() },
+        )
+        .await
+        .expect("overwrite failed");
+        assert_eq!(file.get_size(), 4096);
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        let mut read_buf = file.allocate_buffer(4096).await;
+        file.read_aligned(0, read_buf.as_mut()).await.expect("read_aligned");
+        assert_eq!(&read_buf.to_vec()[..], &[0xCCu8; 4096]);
+
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_overwrite_existing_raw_extent_grows_size_without_clobbering() {
+        let (fs, store, file) = trim_test_setup(None).await;
+
+        // Allocate a `Raw` extent at `0..4096`, then shrink to an unaligned size `100` (which
+        // leaves the `0..4096` `Raw` extent allocated).
+        let mut buf_aa = store.device().allocate_buffer(4096).await;
+        buf_aa.as_mut_ptr_slice().fill(0xAA);
+        file.overwrite(
+            0,
+            buf_aa.as_mut(),
+            OverwriteOptions { allow_allocations: true, ..Default::default() },
+        )
+        .await
+        .expect("initial overwrite");
+        file.truncate(100).await.expect("truncate(100)");
+
+        // 1. Overwrite `0..4096` in-place (no new allocation, `start_offset <= old_size`): size
+        //    must grow to 4096 and newly written bytes `100..4096` must NOT be zeroed.
+        let mut buf_cc = store.device().allocate_buffer(4096).await;
+        buf_cc.as_mut_ptr_slice().fill(0xCC);
+        file.overwrite(
+            0,
+            buf_cc.as_mut(),
+            OverwriteOptions { allow_allocations: true, ..Default::default() },
+        )
+        .await
+        .expect("overwrite existing raw extent");
+        assert_eq!(file.get_size(), 4096);
+        assert_eq!(file.read_bytes(0..4096).await.unwrap().as_ref(), &[0xCCu8; 4096]);
+
+        // 2. Shrink back to 100 and overwrite sub-block `512..1024` (`start_offset > old_size`
+        //    within the same filesystem block): gap `100..512` must be zeroed while `512..1024`
+        //    keeps `0xDD`.
+        file.truncate(100).await.expect("truncate(100) again");
+        let mut buf_dd = store.device().allocate_buffer(512).await;
+        buf_dd.as_mut_ptr_slice().fill(0xDD);
+        file.overwrite(
+            512,
+            buf_dd.as_mut(),
+            OverwriteOptions { allow_allocations: true, ..Default::default() },
+        )
+        .await
+        .expect("sub-block overwrite past old_size");
+        assert_eq!(file.get_size(), 1024);
+        let data = file.read_bytes(0..1024).await.unwrap();
+        assert_eq!(&data[0..100], &[0xCCu8; 100]);
+        assert_eq!(&data[100..512], &[0u8; 412]);
+        assert_eq!(&data[512..1024], &[0xDDu8; 512]);
+        assert_eq!(get_modes(&file, 0..4096).await, vec![(0..4096, ExtentMode::Raw)]);
+
+        // 3. Overwrite a new block `4096..8192` past unaligned `old_size = 1024`: tail `1024..4096`
+        //    must be zeroed while `0..1024` and `4096..8192` are preserved.
+        let mut buf_ee = store.device().allocate_buffer(4096).await;
+        buf_ee.as_mut_ptr_slice().fill(0xEE);
+        file.overwrite(
+            4096,
+            buf_ee.as_mut(),
+            OverwriteOptions { allow_allocations: true, ..Default::default() },
+        )
+        .await
+        .expect("overwrite new block past partial block");
+        assert_eq!(file.get_size(), 8192);
+        let full = file.read_bytes(0..8192).await.unwrap();
+        assert_eq!(&full[0..100], &[0xCCu8; 100]);
+        assert_eq!(&full[100..512], &[0u8; 412]);
+        assert_eq!(&full[512..1024], &[0xDDu8; 512]);
+        assert_eq!(&full[1024..4096], &[0u8; 3072]);
+        assert_eq!(&full[4096..8192], &[0xEEu8; 4096]);
+
+        // 4. Zeroing the tail of block 0 above must keep `0..4096` in `ExtentMode::Raw` so a
+        //    follow-up `overwrite(0, ...)` succeeds rather than failing with wrong extent mode.
+        let mut buf_ff = store.device().allocate_buffer(4096).await;
+        buf_ff.as_mut_ptr_slice().fill(0xFF);
+        file.overwrite(
+            0,
+            buf_ff.as_mut(),
+            OverwriteOptions { allow_allocations: true, ..Default::default() },
+        )
+        .await
+        .expect("follow-up overwrite at 0");
+        assert_eq!(get_modes(&file, 0..4096).await, vec![(0..4096, ExtentMode::Raw)]);
+        assert_eq!(get_modes(&file, 4096..8192).await, vec![(4096..8192, ExtentMode::Raw)]);
+        assert_eq!(file.get_size(), 8192);
+        let after_followup = file.read_bytes(0..8192).await.unwrap();
+        assert_eq!(&after_followup[0..4096], &[0xFFu8; 4096]);
+        assert_eq!(&after_followup[4096..8192], &[0xEEu8; 4096]);
+
+        fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck");
+        fs.close().await.expect("close failed");
+    }
+
+    #[test_case(false; "unencrypted")]
+    #[test_case(true; "encrypted")]
+    #[fuchsia::test]
+    async fn test_grow_raw_extent_preserves_mode_and_zeros_tail(use_encryption: bool) {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let crypt: Option<Arc<dyn Crypt>> =
+            use_encryption.then(|| Arc::new(new_insecure_crypt()) as Arc<dyn Crypt>);
+        let object = create_object_with_key(fs.clone(), crypt, false).await;
+        let block_size = fs.block_size().get();
+        let partial_size = 100;
+
+        object.truncate(0).await.expect("truncate to 0 failed");
+        let mut write_buf = object.allocate_buffer((2 * block_size) as usize).await;
+        write_buf.fill(0xcd);
+        object
+            .overwrite(
+                0,
+                write_buf.as_mut(),
+                OverwriteOptions { allow_allocations: true, ..Default::default() },
+            )
+            .await
+            .expect("initial overwrite failed");
+
+        let expected_modes = vec![(0..2 * block_size, ExtentMode::Raw)];
+        assert_eq!(get_modes(&object, 0..2 * block_size).await, expected_modes);
+
+        let shrunk_size = block_size + partial_size;
+        let grown_size = 3 * block_size;
+        object.truncate(shrunk_size).await.expect("truncate shrink failed");
+        assert_eq!(object.get_size(), shrunk_size);
+        assert_eq!(get_modes(&object, 0..2 * block_size).await, expected_modes);
+
+        object.truncate(grown_size).await.expect("truncate grow failed");
+        assert_eq!(get_modes(&object, 0..2 * block_size).await, expected_modes);
+        assert_eq!(
+            object.is_allocated(2 * block_size).await.expect("is_allocated"),
+            (false, block_size)
+        );
+
+        let mut read_buf = object.allocate_buffer(grown_size as usize).await;
+        read_buf.fill(0xff);
+        let bytes_read =
+            object.read_aligned(0, read_buf.as_mut()).await.expect("read_aligned failed");
+        assert_eq!(bytes_read as u64, grown_size);
+        let mut expected = vec![0u8; grown_size as usize];
+        expected[..shrunk_size as usize].fill(0xcd);
+        assert_eq!(read_buf.to_vec(), expected);
+
+        // A follow-up in-place `overwrite` (without allocations) on the grown tail block must
+        // succeed because the extent remained `ExtentMode::Raw`.
+        let mut followup_buf = object.allocate_buffer(block_size as usize).await;
+        followup_buf.fill(0xef);
+        object
+            .overwrite(block_size, followup_buf.as_mut(), OverwriteOptions::default())
+            .await
+            .expect("follow-up overwrite on raw tail block failed");
+        expected[block_size as usize..(2 * block_size) as usize].fill(0xef);
+        read_buf.fill(0xff);
+        let bytes_read =
+            object.read_aligned(0, read_buf.as_mut()).await.expect("read_aligned failed");
+        assert_eq!(bytes_read as u64, grown_size);
+        assert_eq!(read_buf.to_vec(), expected);
+
+        fsck_with_options(fs.clone(), &FsckOptions { fail_on_warning: true, ..Default::default() })
+            .await
+            .expect("fsck_with_options failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_grow_skip_checksums_raw_extent_replays_cleanly() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystemBuilder::new()
+            .barriers_enabled(false)
+            .format(device)
+            .await
+            .expect("format failed");
+        let store = fs.root_store();
+        let root_directory = Directory::open(&store, store.root_directory_object_id())
+            .await
+            .expect("open root_directory failed");
+        let object = {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(
+                        store.store_object_id(),
+                        root_directory.object_id()
+                    )],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let object = ObjectStore::create_object(
+                &store,
+                &mut transaction,
+                HandleOptions { skip_checksums: true, ..Default::default() },
+                None,
+            )
+            .await
+            .expect("create_object failed");
+            root_directory
+                .add_child_file(&mut transaction, "skip_checksums_test", &object)
+                .await
+                .expect("add_child_file failed");
+            transaction.commit().await.expect("commit failed");
+            object
+        };
+
+        let block_size = fs.block_size().get();
+        let partial_size = 100;
+        let grown_size = 2 * block_size;
+        {
+            let mut buf = object.allocate_buffer(block_size as usize).await;
+            buf.fill(0xab);
+            let mut transaction = object.new_transaction().await.expect("new_transaction failed");
+            object
+                .multi_write(&mut transaction, AttributeId::DATA, &[0..block_size], buf.as_mut())
+                .await
+                .expect("multi_write failed");
+            object.txn_update_size(&mut transaction, block_size).await.expect("txn_update_size");
+            transaction.commit().await.expect("commit failed");
+        }
+        assert_eq!(get_modes(&object, 0..block_size).await, vec![(0..block_size, ExtentMode::Raw)]);
+
+        // Shrink and grow without flushing the device so the journal still carries the original
+        // `first_write: true` DataChecksums record; growing in-place must journal the updated
+        // `first_write: false` checksum so replay succeeds.
+        object.truncate(partial_size).await.expect("truncate shrink failed");
+        object.truncate(grown_size).await.expect("truncate grow failed");
+        assert_eq!(get_modes(&object, 0..block_size).await, vec![(0..block_size, ExtentMode::Raw)]);
+
+        // Sync the journal without a subsequent transaction (so no `DidFlushDevice` record is
+        // emitted yet), then replay from a snapshot so `ChecksumList::verify` checks block 0.
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+        let snapshot = fs.device().snapshot().expect("snapshot failed");
+        let replayed_fs = FxFilesystemBuilder::new()
+            .barriers_enabled(false)
+            .open(snapshot)
+            .await
+            .expect("replay open failed");
+        let replayed_store = replayed_fs.root_store();
+        let replayed_object =
+            ObjectStore::open_object(&replayed_store, object.object_id(), HandleOptions::default())
+                .await
+                .expect("open_object failed");
+        assert_eq!(replayed_object.get_size(), grown_size);
+        let mut read_buf = replayed_object.allocate_buffer(grown_size as usize).await;
+        read_buf.fill(0xff);
+        let bytes_read =
+            replayed_object.read_aligned(0, read_buf.as_mut()).await.expect("read_aligned failed");
+        assert_eq!(bytes_read as u64, grown_size);
+        let mut expected = vec![0u8; grown_size as usize];
+        expected[..partial_size as usize].fill(0xab);
+        assert_eq!(read_buf.to_vec(), expected);
+
+        fsck_with_options(
+            replayed_fs.clone(),
+            &FsckOptions { fail_on_warning: true, ..Default::default() },
+        )
+        .await
+        .expect("fsck_with_options failed");
+        replayed_fs.close().await.expect("replayed close failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_grow_clears_graveyard_at_exact_mutation_threshold() {
+        let (fs, store, file) = trim_test_setup(None).await;
+
+        // Populate exactly `TRANSACTION_MUTATION_THRESHOLD` sparse extents so a single `shrink(0)`
+        // deallocates every extent while still returning `NeedsTrim(true)` and inserting
+        // `ObjectValue::Trim`.
+        populate_sparse_extents(&file, 0..TRANSACTION_MUTATION_THRESHOLD as u64).await;
+        let mut transaction = file.new_transaction().await.expect("new_txn");
+        let needs_trim = file.shrink(&mut transaction, 0).await.expect("shrink");
+        assert!(needs_trim.0);
+        transaction.commit().await.expect("commit shrink");
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+
+        // Growing must clear the `ObjectValue::Trim` entry even though 0 extents remain to trim.
+        file.truncate(4096).await.expect("grow");
+        assert_eq!(file.get_size(), 4096);
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+
+        fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_trim_before_grow_disarms_abort_guard_after_trim() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let held_reservations = fuchsia_sync::Mutex::new(Vec::new());
+        let commits = AtomicUsize::new(0);
+        let (fs, store, file, mut hooks) = trim_test_setup_with_hooks().await;
+
+        populate_and_defer_trim(&file, 0).await;
+        // Hold `truncate_guard`: if `overwrite` spuriously queues a `Message::Trim` after the trim
+        // already finished, the graveyard worker will block on `truncate_guard` and `flush()` below
+        // will not complete.
+        let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
+
+        // Exhaust space on commit #2 (the final trim commit inside `trim_before_grow`) so
+        // `overwrite` fails with `NoSpace` *after* all trimming and graveyard cleanup committed.
+        let fs_ref = &fs;
+        let held_ref = &held_reservations;
+        let commits_ref = &commits;
+        hooks.set_post_commit(move || {
+            if commits_ref.fetch_add(1, Ordering::Relaxed) + 1 == 2 {
+                held_ref.lock().push(fs_ref.allocator().reserve_with(None, |limit| limit));
+            }
+        });
+        let mut overwrite_buf = store.device().allocate_buffer(4096).await;
+        overwrite_buf.as_mut_ptr_slice().fill(0xCC);
+        let res = file
+            .overwrite(
+                0,
+                overwrite_buf.as_mut(),
+                OverwriteOptions { allow_allocations: true, ..Default::default() },
+            )
+            .await;
+        hooks.set_post_commit(|| {});
+        held_reservations.lock().clear();
+
+        assert!(
+            matches!(&res, Err(e) if FxfsError::NoSpace.matches(e)),
+            "Expected NoSpace, got: {:?}",
+            res
+        );
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+
+        // Must complete immediately while `truncate_guard` is still held, proving no spurious
+        // `Message::Trim` was queued after `trim_before_grow` committed its final batch.
+        fs.graveyard().flush().await;
+        drop(truncate_guard);
+
+        drop(hooks);
+        fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_allocate_after_dropped_truncate_trims_and_syncs_overwrite_ranges() {
+        let (fs, store, file, mut hooks) = trim_test_setup_with_hooks().await;
+
+        // Populate CoW extents (1..210) followed by Overwrite extents (210..225) so Batch 0 of
+        // `truncate(0)` trims 1..201 and leaves both CoW and Overwrite extents untrimmed.
+        populate_sparse_extents(&file, 1..210).await;
+        for i in 210..225u64 {
+            file.allocate((i * 8192)..(i * 8192 + 4096)).await.expect("allocate");
+        }
+        let mut marker = file.allocate_buffer(4096).await;
+        marker.as_mut_ptr_slice().fill(0xBB);
+        file.write_or_append(Some(224 * 8192), marker.as_ref()).await.expect("write marker");
+
+        let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
+        drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(0)).await;
+        assert_eq!(file.get_size(), 0);
+        assert!(file.overwrite_ranges_is_empty());
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+
+        // `allocate` past `old_size` must trim all leftover extents before scanning `store.tree`,
+        // avoiding data resurrection and keeping in-memory `overwrite_ranges` in sync.
+        file.allocate(0..225 * 8192).await.expect("allocate after dropped truncate");
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(
+            file.read_bytes(205 * 8192..205 * 8192 + 4096).await.unwrap().as_ref(),
+            &[0u8; 4096]
+        );
+        assert_eq!(
+            file.read_bytes(224 * 8192..224 * 8192 + 4096).await.unwrap().as_ref(),
+            &[0u8; 4096]
+        );
+        let ranges: Vec<_> =
+            file.with_overwrite_ranges(|r| r.unwrap().overlap(0..225 * 8192).collect());
+        assert_eq!(ranges, vec![super::RangeType::Overwrite(0..225 * 8192)]);
+
+        drop(truncate_guard);
+        drop(hooks);
+        fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_allocate_reopened_after_interrupted_truncate_trims_overwrite_extents() {
+        let (fs, store, file, mut hooks) = trim_test_setup_with_hooks().await;
+
+        let last_offset = 424 * 8192;
+        for i in 0..425u64 {
+            file.allocate((i * 8192)..(i * 8192 + 4096)).await.expect("allocate");
+        }
+        {
+            let mut buf = file.allocate_buffer(4096).await;
+            buf.as_mut_ptr_slice().fill(0x55);
+            let mut transaction = file.new_transaction().await.expect("new_txn");
+            file.multi_overwrite(
+                &mut transaction,
+                AttributeId::DATA,
+                &[last_offset..last_offset + 4096],
+                buf.as_mut(),
+            )
+            .await
+            .expect("multi_overwrite");
+            transaction.commit().await.expect("commit");
+        }
+
+        let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
+        drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(0)).await;
+        assert_eq!(file.get_size(), 0);
+        assert!(file.get_properties().await.unwrap().allocated_size > 4096);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert!(has_overwrite_extents_flag(&store, file.object_id()).await);
+
+        // Reopening while the graveyard Trim entry is pending skips untrimmed overwrite extents
+        // past EOF. Calling `allocate` over a previously-written overwrite extent must trim all
+        // untrimmed extents first rather than skipping them (which would leave `overwrite_ranges`
+        // stale and expose pre-truncate data).
+        let reopened = ObjectStore::open_object(&store, file.object_id(), HandleOptions::default())
+            .await
+            .expect("open_object");
+        assert_eq!(reopened.get_size(), 0);
+        assert!(reopened.overwrite_ranges_is_empty());
+
+        let new_size = last_offset + 4096;
+        reopened
+            .allocate(last_offset..new_size)
+            .await
+            .expect("allocate after interrupted truncate");
+        assert_eq!(reopened.get_size(), new_size);
+        assert_eq!(reopened.get_properties().await.unwrap().allocated_size, 4096);
+        assert_eq!(store.graveyard_entry(reopened.object_id()).await.unwrap(), None);
+        assert_eq!(
+            reopened.with_overwrite_ranges(|r| r.unwrap().overlap(0..new_size).collect::<Vec<_>>()),
+            vec![
+                super::RangeType::Cow(0..last_offset),
+                super::RangeType::Overwrite(last_offset..new_size),
+            ]
+        );
+        assert!(has_overwrite_extents_flag(&store, reopened.object_id()).await);
+
+        {
+            let mut read_buf = reopened.allocate_buffer(4096).await;
+            read_buf.as_mut_ptr_slice().fill(0xFF);
+            assert_eq!(
+                reopened.read_aligned(last_offset, read_buf.as_mut()).await.expect("read"),
+                4096
+            );
+            assert_eq!(read_buf.to_vec(), vec![0u8; 4096]);
+        }
+        fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after allocate");
+
+        drop(reopened);
+        drop(truncate_guard);
+        drop(hooks);
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_write_or_append_write_attr_and_unlinked_grow_trim_leftover_extents() {
+        let (fs, store, file, mut hooks) = trim_test_setup_with_hooks().await;
+
+        // 1. `write_or_append` growing past `old_size` must trim leftover extents and clear
+        //    `ObjectValue::Trim`.
+        populate_and_defer_trim(&file, 0).await;
+        let mut buf = file.allocate_buffer(4096).await;
+        buf.as_mut_ptr_slice().fill(0xDD);
+        file.write_or_append(Some(450 * 8192), buf.as_ref()).await.expect("write_or_append");
+        assert_eq!(file.get_size(), 450 * 8192 + 4096);
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(
+            file.read_bytes(449 * 8192..449 * 8192 + 4096).await.unwrap().as_ref(),
+            &[0u8; 4096]
+        );
+
+        // 2. `write_attr` growing an attribute that has untrimmed extents from a prior dropped
+        //    shrink must trim the leftover extents and clear `ObjectValue::Trim`.
+        let attr_id = AttributeId(10);
+        populate_large_attr(&file, attr_id, 0xAA).await;
+        let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
+        drop_at_nth_commit(&mut hooks, &fs, 2, file.write_attr(attr_id, &[0xBBu8; 100])).await;
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+
+        file.write_attr(attr_id, &[0xCCu8; 200]).await.expect("growing write_attr");
+        assert_eq!(file.read_attr(attr_id).await.unwrap().unwrap().as_ref(), &[0xCCu8; 200]);
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 8192);
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        drop(truncate_guard);
+
+        // 3. Growing an unlinked open file (`ObjectValue::Some` in graveyard) after a deferred
+        //    shrink must still trim leftover extents while preserving `ObjectValue::Some`.
+        file.truncate(0).await.expect("truncate to 0");
+        let root_dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open root");
+        {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object(store.store_object_id(), root_dir.object_id()),
+                        LockKey::object(store.store_object_id(), file.object_id()),
+                    ],
+                    Options::default(),
+                )
+                .await
+                .expect("unlink txn");
+            replace_child(&mut transaction, None, (&root_dir, "trim_test"))
+                .await
+                .expect("replace_child");
+            store.add_to_graveyard(&mut transaction, file.object_id());
+            transaction.commit().await.expect("commit unlink");
+        }
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Some));
+
+        populate_sparse_extents(&file, 1..251).await;
+        {
+            let mut transaction = file.new_transaction().await.expect("shrink txn");
+            assert!(file.shrink(&mut transaction, 0).await.expect("shrink").0);
+            transaction.commit().await.expect("commit shrink");
+        }
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Some));
+
+        file.truncate(250 * 8192 + 4096).await.expect("grow unlinked file");
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
+        assert_eq!(
+            file.read_bytes(249 * 8192..249 * 8192 + 4096).await.unwrap().as_ref(),
+            &[0u8; 4096]
+        );
+        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Some));
+
+        drop(hooks);
+        fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck");
         fs.close().await.expect("close failed");
     }
 }
