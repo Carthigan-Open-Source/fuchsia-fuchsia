@@ -11,6 +11,8 @@ import os
 import tempfile
 import time
 import uuid
+from collections import deque
+from types import TracebackType
 from typing import Any
 
 import usb_lib
@@ -35,6 +37,76 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 _ADB_PAYLOAD_SIZE_BYTES: int = 256 * 1024
 _DEFAULT_RECONNECT_TIMEOUT_SEC: float = 60.0
+
+
+class _HoneydewRingBuffer(logging.Handler):
+    """Scopes Honeydew logger output to a ring buffer inside tight soak loops.
+
+    Suppresses Honeydew DEBUG/INFO propagation to the root logger while active
+    so passing multi-hour soak loops do not flood Mobly logs. WARNING+ records
+    still forward live, and buffered records are replayed on loop failure.
+    """
+
+    def __init__(
+        self, logger_name: str = "honeydew", maxlen: int = 200
+    ) -> None:
+        super().__init__(level=logging.DEBUG)
+        self._target_logger: logging.Logger = logging.getLogger(logger_name)
+        self._buffer: deque[logging.LogRecord] = deque(maxlen=maxlen)
+        self._prev_propagate: bool = True
+        self._prev_level: int = logging.NOTSET
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Forwards WARNING+ live and retains lower-severity records."""
+        if record.levelno >= logging.WARNING:
+            logging.getLogger().handle(record)
+            return
+        self._buffer.append(record)
+
+    def __enter__(self) -> "_HoneydewRingBuffer":
+        self._prev_propagate = self._target_logger.propagate
+        self._prev_level = self._target_logger.level
+        # Disable propagation so Mobly's root handlers skip per-iteration
+        # DEBUG/INFO chatter, while setting DEBUG level so the ring buffer
+        # still captures full context if an iteration fails.
+        self._target_logger.propagate = False
+        self._target_logger.setLevel(logging.DEBUG)
+        self._target_logger.addHandler(self)
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        try:
+            self._target_logger.removeHandler(self)
+            self._target_logger.propagate = self._prev_propagate
+            self._target_logger.setLevel(self._prev_level)
+        finally:
+            self.acquire()
+            try:
+                records = list(self._buffer)
+                self._buffer.clear()
+            finally:
+                self.release()
+
+        # Dump buffered context on any error or cancellation (e.g. timeout),
+        # skipping only process termination signals.
+        if (
+            exc_type is not None
+            and not issubclass(exc_type, (KeyboardInterrupt, SystemExit))
+            and records
+        ):
+            _LOGGER.error(
+                "Workload failed; dumping last %d buffered Honeydew log "
+                "records:",
+                len(records),
+            )
+            root_logger = logging.getLogger()
+            for record in records:
+                root_logger.handle(record)
 
 
 class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
@@ -402,12 +474,25 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
 
                 workload_start = time.monotonic()
                 total_adb_bytes = 0
-                while time.monotonic() - workload_start < epoch_duration_sec:
-                    cdc_task = self._exercise_cdc_network()
-                    adb_task = self._exercise_adb_transfer()
-                    ffx_task = self._exercise_overnet_ffx()
-                    results = await asyncio.gather(cdc_task, adb_task, ffx_task)
-                    total_adb_bytes += results[1]
+                iterations = 0
+                with _HoneydewRingBuffer():
+                    while (
+                        time.monotonic() - workload_start < epoch_duration_sec
+                    ):
+                        cdc_task = self._exercise_cdc_network()
+                        adb_task = self._exercise_adb_transfer()
+                        ffx_task = self._exercise_overnet_ffx()
+                        results = await asyncio.gather(
+                            cdc_task, adb_task, ffx_task
+                        )
+                        total_adb_bytes += results[1]
+                        iterations += 1
+                _LOGGER.info(
+                    "Epoch %d workload completed %d iterations in %.1fs",
+                    epoch,
+                    iterations,
+                    time.monotonic() - workload_start,
+                )
 
                 if reconnect_between_epochs and epoch < num_epochs:
                     _LOGGER.info(

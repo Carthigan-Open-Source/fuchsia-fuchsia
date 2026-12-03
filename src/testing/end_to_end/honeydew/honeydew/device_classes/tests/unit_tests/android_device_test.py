@@ -646,6 +646,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 ffx_transport=self.ad_obj.ffx,
                 attempts=adb_transport._DEFAULT_RUN_ATTEMPTS,
                 usb=self.ad_obj.usb,
+                adb_trace="all",
             )
         finally:
             self.ad_obj.__dict__.pop("adb", None)
@@ -676,6 +677,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 ffx_transport=self.ad_obj.ffx,
                 attempts=adb_transport._DEFAULT_RUN_ATTEMPTS,
                 usb=self.ad_obj.usb,
+                adb_trace="all",
             )
         finally:
             self.ad_obj.__dict__.pop("adb", None)
@@ -712,6 +714,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 ffx_transport=self.ad_obj.ffx,
                 attempts=adb_transport._DEFAULT_RUN_ATTEMPTS,
                 usb=self.ad_obj.usb,
+                adb_trace="all",
             )
         finally:
             self.ad_obj.__dict__.pop("adb", None)
@@ -742,6 +745,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 ffx_transport=self.ad_obj.ffx,
                 attempts=adb_transport._DEFAULT_RUN_ATTEMPTS,
                 usb=self.ad_obj.usb,
+                adb_trace="all",
             )
         finally:
             self.ad_obj.__dict__.pop("adb", None)
@@ -767,6 +771,32 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 ffx_transport=self.ad_obj.ffx,
                 attempts=1,
                 usb=self.ad_obj.usb,
+                adb_trace="all",
+            )
+        finally:
+            self.ad_obj.__dict__.pop("adb", None)
+            self.ad_obj._config = orig_config
+
+    @mock.patch.object(adb_transport, "Adb", autospec=True)
+    def test_adb_transport_custom_adb_trace_config(
+        self, mock_adb_cls: mock.Mock
+    ) -> None:
+        """Test honeydew_config.transports.adb.adb_trace is passed to Adb."""
+        orig_config = self.ad_obj._config
+        try:
+            self.ad_obj._config = {"transports": {"adb": {"adb_trace": ""}}}
+            _ = self.ad_obj.adb
+
+            mock_adb_cls.assert_called_once_with(
+                device_name=self.ad_obj.device_name,
+                serial_number=self.ad_obj._device_info.serial_number,
+                run_isolated_server=True,
+                output_dir=Path("/tmp/logs/adb"),
+                vendor_keys_path=None,
+                ffx_transport=self.ad_obj.ffx,
+                attempts=adb_transport._DEFAULT_RUN_ATTEMPTS,
+                usb=self.ad_obj.usb,
+                adb_trace="",
             )
         finally:
             self.ad_obj.__dict__.pop("adb", None)

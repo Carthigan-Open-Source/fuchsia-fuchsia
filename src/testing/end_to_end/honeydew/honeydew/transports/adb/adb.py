@@ -404,6 +404,8 @@ class Adb(transport.Transport):
         usb: Optional USB affordance object to notify before and after USB
             disconnects triggered by ADB operations (such as `adb root`,
             `adb unroot`, and `_recover_adb_server()`).
+        adb_trace: Value for the isolated ADB server's `ADB_TRACE` env var.
+            Defaults to "all"; pass "" or "off" to disable ADB server tracing.
 
     Raises:
         NotSupportedError: If ADB transport is not supported on the device.
@@ -421,6 +423,7 @@ class Adb(transport.Transport):
         vendor_keys_path: str | None = None,
         attempts: int = _DEFAULT_RUN_ATTEMPTS,
         usb: usb_affordance.USB | None = None,
+        adb_trace: str = "all",
     ) -> None:
         self._device_name: str = device_name
         self._serial_number: str = serial_number
@@ -434,6 +437,7 @@ class Adb(transport.Transport):
                 self._device_name,
             )
         self._attempts: int = attempts
+        self._adb_trace: str = adb_trace
         (
             self._vendor_keys_path,
             self._temp_vendor_keys_dir,
@@ -466,6 +470,7 @@ class Adb(transport.Transport):
                         serial_id=self._serial_number,
                         output_dir=self._output_dir,
                         vendor_keys_path=self._vendor_keys_path,
+                        adb_trace=self._adb_trace,
                     )
                     self._adb_server.start()
                 except errors.HoneydewError as err:

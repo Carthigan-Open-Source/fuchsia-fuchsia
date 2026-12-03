@@ -409,6 +409,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         vendor_keys_path = None
         enabled = True
         output_dir: Path | str | None = None
+        adb_trace = "all"
         attempts = self._adb_attempts()
         adb_config: dict[str, Any] = {}
 
@@ -418,6 +419,12 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             vendor_keys_path = adb_config.get("vendor_keys_path")
             enabled = adb_config.get("enabled", True)
             output_dir = adb_config.get("output_dir")
+            if "adb_trace" in adb_config:
+                adb_trace = (
+                    ""
+                    if adb_config["adb_trace"] is None
+                    else str(adb_config["adb_trace"])
+                )
 
         if not output_dir and self._ffx_config_data.logs_dir:
             ffx_logs_path = Path(self._ffx_config_data.logs_dir)
@@ -466,6 +473,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 ffx_transport=self.ffx,
                 attempts=attempts,
                 usb=self.usb,
+                adb_trace=adb_trace,
             )
         finally:
             self._initializing_adb = False

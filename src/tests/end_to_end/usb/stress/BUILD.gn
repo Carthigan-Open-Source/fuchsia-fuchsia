@@ -14,6 +14,18 @@ if (is_host) {
     }
   }
 
+  _soak_honeydew_config = {
+    transports = {
+      adb = {
+        attempts = 1
+        adb_trace = ""
+      }
+      ffx = {
+        logs_level = "warn"
+      }
+    }
+  }
+
   # Stratified off-time (dwell) and connected-time (settle) buckets shared by
   # the 100-iteration nightly USB disconnect/reset stress targets so iterations
   # sample short, medium, and long regimes evenly.
@@ -510,7 +522,7 @@ if (is_host) {
       }
       local_config_source = "UsbDisconnectTestbed.yaml"
       environments = [ iris_env ]
-      honeydew_config = _honeydew_config
+      honeydew_config = _soak_honeydew_config
       cleanup_period_secs = 90
     }
   }
@@ -538,6 +550,12 @@ if (is_host) {
     epoch_duration_sec = 300
     timeout_secs = 28800
   }
+
+  _usb_soak_test("usb_soak_test_24h") {
+    num_epochs = 288
+    epoch_duration_sec = 300
+    timeout_secs = 115200
+  }
 }
 
 group("zero_function_stress_test") {
@@ -549,6 +567,7 @@ group("soak_tests") {
   testonly = true
   deps = [
     ":usb_soak_test_1h($host_toolchain)",
+    ":usb_soak_test_24h($host_toolchain)",
     ":usb_soak_test_30m($host_toolchain)",
     ":usb_soak_test_6h($host_toolchain)",
   ]

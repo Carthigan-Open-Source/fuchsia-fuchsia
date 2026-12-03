@@ -81,6 +81,7 @@ class AdbServer:
         serial_id: str,
         output_dir: Path | str | None = None,
         vendor_keys_path: str | None = None,
+        adb_trace: str = "all",
     ):
         self._adb_binary_path: str = adb_binary_path
         self._serial_id: str = serial_id
@@ -89,6 +90,7 @@ class AdbServer:
         )
         self._output_dir.mkdir(parents=True, exist_ok=True)
         self._vendor_keys_path: str | None = vendor_keys_path
+        self._adb_trace: str = adb_trace
 
         # Use RLock to allow reentrant calls
         self._lock: threading.RLock = threading.RLock()
@@ -511,7 +513,10 @@ class AdbServer:
                 ]
 
                 server_env = os.environ.copy()
-                server_env["ADB_TRACE"] = "all"
+                if self._adb_trace and self._adb_trace.lower() != "off":
+                    server_env["ADB_TRACE"] = self._adb_trace
+                else:
+                    server_env.pop("ADB_TRACE", None)
                 server_env["ADB_MDNS_OPENSCREEN"] = "0"
 
                 if self._vendor_keys_path:

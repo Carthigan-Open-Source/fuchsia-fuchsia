@@ -1084,6 +1084,61 @@ class AdbServerTests(unittest.TestCase):
         self.assertFalse(self.server._server_is_ready.is_set())
 
     @mock.patch("time.sleep", autospec=True)
+    @mock.patch("subprocess.Popen", autospec=True)
+    @mock.patch("socket.socket", autospec=True)
+    def test_run_one_server_adb_trace_disabled_and_custom(
+        self,
+        mock_socket_cls: mock.Mock,
+        mock_popen_cls: mock.Mock,
+        mock_sleep: mock.Mock,
+    ) -> None:
+        """Test _run_one_server respects empty, 'off', and custom adb_trace."""
+        mock_sock = mock.MagicMock()
+        mock_sock.__enter__.return_value = mock_sock
+        mock_sock.getsockname.return_value = (mock.ANY, _EPHEMERAL_PORT)
+        mock_sock.connect_ex.return_value = 0
+        mock_socket_cls.return_value = mock_sock
+
+        mock_proc = mock.MagicMock()
+        mock_proc.poll.return_value = None
+
+        for trace_val, expected_env in (
+            ("", None),
+            ("off", None),
+            ("usb,packets", "usb,packets"),
+        ):
+            mock_popen_cls.reset_mock()
+            server = adb_server.AdbServer(
+                adb_binary_path=_ADB_BINARY,
+                serial_id=_SERIAL_ID,
+                output_dir=self.output_dir,
+                adb_trace=trace_val,
+            )
+
+            def wait_side_effect(
+                *_args: object,
+                srv: adb_server.AdbServer = server,
+                **_kwargs: object,
+            ) -> int:
+                srv._server_stop_requested.set()
+                return 0
+
+            mock_proc.wait.side_effect = wait_side_effect
+            mock_popen_cls.return_value = mock_proc
+
+            with (
+                mock.patch.dict(os.environ, {"ADB_TRACE": "all"}, clear=False),
+                mock.patch.object(server, "_check_for_conflicting_adb_servers"),
+            ):
+                server._run_one_server("adb_server_1")
+
+            _, popen_kwargs = mock_popen_cls.call_args
+            if expected_env is None:
+                self.assertNotIn("ADB_TRACE", popen_kwargs["env"])
+            else:
+                self.assertEqual(popen_kwargs["env"]["ADB_TRACE"], expected_env)
+
+    @mock.patch("time.sleep", autospec=True)
     @mock.patch("time.time", autospec=True)
     @mock.patch("subprocess.Popen", autospec=True)
     @mock.patch("socket.socket", autospec=True)
