@@ -48,15 +48,11 @@
 #include "src/graphics/display/drivers/amlogic-display/rdma.h"
 #include "src/graphics/display/drivers/amlogic-display/structured_config.h"
 #include "src/graphics/display/drivers/amlogic-display/vout-dsi.h"
-#include "src/graphics/display/drivers/amlogic-display/vpp-regs.h"
-#include "src/graphics/display/drivers/amlogic-display/vpu-regs.h"
 #include "src/graphics/display/drivers/amlogic-display/vpu.h"
 #include "src/graphics/display/lib/api-protocols/cpp/display-engine-events-fidl.h"
-#include "src/graphics/display/lib/api-types/cpp/alpha-mode.h"
 #include "src/graphics/display/lib/api-types/cpp/color-conversion.h"
 #include "src/graphics/display/lib/api-types/cpp/color.h"
 #include "src/graphics/display/lib/api-types/cpp/config-check-result.h"
-#include "src/graphics/display/lib/api-types/cpp/coordinate-transformation.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-buffer-collection-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-capture-image-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-config-stamp.h"
@@ -1028,48 +1024,6 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
         std::make_unique<Vpu>(vpu_mmio_.GetMmioBuffer(), hhi_mmio_.GetMmioBuffer(),
                               aobus_mmio_.GetMmioBuffer(), reset_mmio_.GetMmioBuffer()));
 
-    inspect_node_ = inspector_.GetRoot().CreateChild("test_viu");
-    ASSERT_NO_FATAL_FAILURE(InstallVideoInputUnit({.width = kAstroWidth, .height = kAstroHeight}));
-    display_engine_->SetDisplayAttachedForTesting(true);
-    display_engine_->SetFullyInitializedForTesting();
-    vpu_mmio_[VPU_RDMA_ACCESS_AUTO3].SetWriteCallback(
-        [this](uint64_t value) { afbc_rdma_auto3_ = value; });
-    vpu_mmio_[VPU_RDMA_STATUS].SetReadCallback([this] { return rdma_status_; });
-    vpu_mmio_[VPP_DUMMY_DATA1].SetReadCallback([this] { return vpp_dummy_data1_; });
-    vpu_mmio_[VPP_OSD_SC_DUMMY_DATA].SetReadCallback([this] { return vpp_osd_sc_dummy_data_; });
-    vpu_mmio_[VPU_VPP_OUT_H_V_SIZE].SetWriteCallback(
-        [this](uint64_t value) { vpp_out_h_v_size_ = value; });
-    vpu_mmio_[VPU_VIU_OSD1_CTRL_STAT].SetReadCallback([this] { return osd1_ctrl_stat_; });
-    vpu_mmio_[VPU_VIU_OSD1_CTRL_STAT].SetWriteCallback([this](uint64_t value) {
-      osd1_ctrl_stat_ = value;
-      if (OsdCtrlStatReg::Get(VPU_VIU_OSD1_CTRL_STAT)
-              .FromValue(static_cast<uint32_t>(value))
-              .blk_en() != 0) {
-        osd1_blk_en_ever_written_ = true;
-      }
-    });
-    vpu_mmio_[VPU_MAFBC_SURFACE_CFG].SetReadCallback([this] { return afbc_surface_cfg_; });
-    vpu_mmio_[VPU_MAFBC_SURFACE_CFG].SetWriteCallback(
-        [this](uint64_t value) { afbc_surface_cfg_ = value; });
-    vpu_mmio_[VPU_VPP_POST_MATRIX_EN_CTRL].SetReadCallback(
-        [this] { return vpp_post_matrix_en_ctrl_; });
-    vpu_mmio_[VPU_VPP_POST_MATRIX_EN_CTRL].SetWriteCallback(
-        [this](uint64_t value) { vpp_post_matrix_en_ctrl_ = value; });
-    vpu_mmio_[VPU_OSD1_BLEND_SRC_CTRL].SetReadCallback([this] { return osd1_blend_src_ctrl_; });
-    vpu_mmio_[VPU_OSD1_BLEND_SRC_CTRL].SetWriteCallback(
-        [this](uint64_t value) { osd1_blend_src_ctrl_ = value; });
-  }
-
-  void InstallVideoInputUnit(PixelGridSize2D size) {
-    if (rdma_dispatcher_->get() != nullptr) {
-      fdf_dispatcher_shutdown_async(rdma_dispatcher_->get());
-      driver_test_.runtime().RunUntil([this] { return rdma_dispatcher_shutdown_.signaled(); });
-      rdma_dispatcher_ = fdf::UnownedSynchronizedDispatcher{};
-      rdma_dispatcher_shutdown_.Reset();
-    }
-    rdma_ = nullptr;
-    video_input_unit_ = nullptr;
-
     zx::bti dma_bti;
     ASSERT_OK(display_engine_->bti_for_testing().duplicate(ZX_RIGHT_SAME_RIGHTS, &dma_bti));
     zx::interrupt rdma_irq;
@@ -1081,17 +1035,21 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
     ASSERT_OK(dispatcher_result);
     rdma_dispatcher_ = dispatcher_result->borrow();
 
+    inspect_node_ = inspector_.GetRoot().CreateChild("test_viu");
     auto rdma = std::make_unique<RdmaEngine>(vpu_mmio_.GetMmioBuffer(), std::move(dma_bti),
                                              std::move(rdma_irq),
                                              std::move(dispatcher_result).value(), &inspect_node_);
     ASSERT_OK(rdma->SetupRdma());
-    rdma_ = rdma.get();
 
+    const PixelGridSize2D size = {.width = kAstroWidth, .height = kAstroHeight};
     zx::result<std::unique_ptr<VideoInputUnit>> viu_result =
         VideoInputUnit::CreateForTesting(vpu_mmio_.GetMmioBuffer(), std::move(rdma), size, size);
     ASSERT_OK(viu_result);
-    video_input_unit_ = viu_result.value().get();
     display_engine_->SetVideoInputUnitForTesting(std::move(viu_result).value());
+    display_engine_->SetDisplayAttachedForTesting(true);
+    display_engine_->SetFullyInitializedForTesting();
+    vpu_mmio_[VPU_RDMA_ACCESS_AUTO3].SetWriteCallback(
+        [this](uint64_t value) { afbc_rdma_auto3_ = value; });
   }
 
   void TearDown() override {
@@ -1099,35 +1057,9 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
       fdf_dispatcher_shutdown_async(rdma_dispatcher_->get());
       driver_test_.runtime().RunUntil([this]() { return rdma_dispatcher_shutdown_.signaled(); });
     }
-    rdma_ = nullptr;
-    video_input_unit_ = nullptr;
     display_engine_.reset();
     vpu_mmio_[VPU_RDMA_ACCESS_AUTO3].SetWriteCallback([](uint64_t) {});
-    vpu_mmio_[VPU_RDMA_STATUS].SetReadCallback([] { return 0; });
-    vpu_mmio_[VPP_DUMMY_DATA1].SetReadCallback([] { return 0; });
-    vpu_mmio_[VPP_OSD_SC_DUMMY_DATA].SetReadCallback([] { return 0; });
-    vpu_mmio_[VPU_VPP_OUT_H_V_SIZE].SetWriteCallback([](uint64_t) {});
-    vpu_mmio_[VPU_VIU_OSD1_CTRL_STAT].SetReadCallback([] { return 0; });
-    vpu_mmio_[VPU_VIU_OSD1_CTRL_STAT].SetWriteCallback([](uint64_t) {});
-    vpu_mmio_[VPU_MAFBC_SURFACE_CFG].SetReadCallback([] { return 0; });
-    vpu_mmio_[VPU_MAFBC_SURFACE_CFG].SetWriteCallback([](uint64_t) {});
-    vpu_mmio_[VPU_VPP_POST_MATRIX_EN_CTRL].SetReadCallback([] { return 0; });
-    vpu_mmio_[VPU_VPP_POST_MATRIX_EN_CTRL].SetWriteCallback([](uint64_t) {});
-    vpu_mmio_[VPU_OSD1_BLEND_SRC_CTRL].SetReadCallback([] { return 0; });
-    vpu_mmio_[VPU_OSD1_BLEND_SRC_CTRL].SetWriteCallback([](uint64_t) {});
     FakeSysmemTest::TearDown();
-  }
-
-  // Simulates hardware completing RDMA up through `table_index` at VSync and
-  // returns the config stamp observed by `GetLastConfigStampApplied()`.
-  display::DriverConfigStamp CompletePendingRdmaOnVsync(uint32_t table_index) {
-    vpp_dummy_data1_ = rdma_->GetRdmaTableValueForTesting(table_index, IDX_RDMA_CFG_STAMP_HIGH);
-    vpp_osd_sc_dummy_data_ =
-        rdma_->GetRdmaTableValueForTesting(table_index, IDX_RDMA_CFG_STAMP_LOW);
-    rdma_status_ = RdmaStatusReg::Get().FromValue(0).set_done(1u << kRdmaChannel).reg_value();
-    const display::DriverConfigStamp applied = video_input_unit_->GetLastConfigStampApplied();
-    rdma_status_ = 0;
-    return applied;
   }
 
   // Imports one linear display image, one AFBC display image, and one capture
@@ -1218,18 +1150,7 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
   inspect::Node inspect_node_;
   fdf::UnownedSynchronizedDispatcher rdma_dispatcher_;
   libsync::Completion rdma_dispatcher_shutdown_;
-  RdmaEngine* rdma_ = nullptr;
-  VideoInputUnit* video_input_unit_ = nullptr;
   uint64_t afbc_rdma_auto3_ = 0;
-  uint64_t rdma_status_ = 0;
-  uint64_t vpp_dummy_data1_ = 0;
-  uint64_t vpp_osd_sc_dummy_data_ = 0;
-  uint64_t vpp_out_h_v_size_ = 0;
-  uint64_t osd1_ctrl_stat_ = 0;
-  bool osd1_blk_en_ever_written_ = false;
-  uint64_t afbc_surface_cfg_ = 0;
-  uint64_t vpp_post_matrix_en_ctrl_ = 0;
-  uint64_t osd1_blend_src_ctrl_ = 0;
 };
 
 TEST_F(AfbcAndCaptureEngineTest, StartCaptureRejectedWhileAfbcImageDisplayed) {
@@ -1285,361 +1206,6 @@ TEST_F(AfbcAndCaptureEngineTest, AfbcConfigRejectedWhileCaptureActive) {
             display::ConfigCheckResult::kOk);
 
   ReleaseAfbcAndCaptureImages();
-}
-
-display::DriverLayer MakeSolidColorLayer(
-    display::Rectangle display_destination, display::Color fallback_color,
-    display::AlphaMode alpha_mode = display::AlphaMode::kDisable) {
-  return display::DriverLayer({
-      .display_destination = display_destination,
-      .image_source = display::Rectangle({.x = 0, .y = 0, .width = 0, .height = 0}),
-      .image_id = display::kInvalidDriverImageId,
-      .image_metadata = display::ImageMetadata({
-          .width = 0,
-          .height = 0,
-          .tiling_type = display::ImageTilingType::kLinear,
-      }),
-      .fallback_color = fallback_color,
-      .alpha_mode = alpha_mode,
-      .alpha_coefficient = 1.0f,
-      .image_source_transformation = display::CoordinateTransformation::kIdentity,
-  });
-}
-
-TEST_F(AfbcAndCaptureEngineTest, CheckConfigurationSolidColorLayer) {
-  static constexpr display::Color kOpaqueBlackRgba({
-      .format = display::PixelFormat::kR8G8B8A8,
-      .bytes = std::initializer_list<uint8_t>{0, 0, 0, 0xff, 0, 0, 0, 0},
-  });
-  static constexpr display::Color kOpaqueBlackBgra({
-      .format = display::PixelFormat::kB8G8R8A8,
-      .bytes = std::initializer_list<uint8_t>{0, 0, 0, 0xff, 0, 0, 0, 0},
-  });
-  static constexpr display::Color kOpaqueRedRgba({
-      .format = display::PixelFormat::kR8G8B8A8,
-      .bytes = std::initializer_list<uint8_t>{0xff, 0, 0, 0xff, 0, 0, 0, 0},
-  });
-  static constexpr display::Color kTranslucentBlackRgba({
-      .format = display::PixelFormat::kR8G8B8A8,
-      .bytes = std::initializer_list<uint8_t>{0, 0, 0, 0x80, 0, 0, 0, 0},
-  });
-  static constexpr display::Color kOpaqueBlackRgb565({
-      .format = display::PixelFormat::kR5G6B5,
-      .bytes = std::initializer_list<uint8_t>{0, 0, 0, 0, 0, 0, 0, 0},
-  });
-
-  // Fullscreen opaque black in RGBA8888 or BGRA8888 is accepted.
-  const display::DriverLayer rgba_black = MakeSolidColorLayer(kFullScreenRect, kOpaqueBlackRgba);
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId,
-                                                display::ColorConversion::kIdentity,
-                                                std::span(&rgba_black, 1)),
-            display::ConfigCheckResult::kOk);
-
-  const display::DriverLayer bgra_black = MakeSolidColorLayer(kFullScreenRect, kOpaqueBlackBgra);
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId,
-                                                display::ColorConversion::kIdentity,
-                                                std::span(&bgra_black, 1)),
-            display::ConfigCheckResult::kOk);
-
-  // Color conversion (including non-zero preoffsets and postoffsets) is applied
-  // by the VPP post-processing matrix and is accepted.
-  const display::ColorConversion kMatrixOnlyConversion({
-      .preoffsets = {0.0f, 0.0f, 0.0f},
-      .coefficients =
-          {
-              std::array<float, 3>{1.0f, 0.0f, 0.0f},
-              std::array<float, 3>{0.0f, 0.85f, 0.0f},
-              std::array<float, 3>{0.0f, 0.0f, 0.7f},
-          },
-      .postoffsets = {0.0f, 0.0f, 0.0f},
-  });
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId,
-                                                kMatrixOnlyConversion, std::span(&rgba_black, 1)),
-            display::ConfigCheckResult::kOk);
-
-  const display::ColorConversion kNonZeroPreoffset({
-      .preoffsets = {0.1f, 0.0f, 0.0f},
-      .coefficients = display::ColorConversion::kIdentity.coefficients(),
-      .postoffsets = {0.0f, 0.0f, 0.0f},
-  });
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId, kNonZeroPreoffset,
-                                                std::span(&rgba_black, 1)),
-            display::ConfigCheckResult::kOk);
-
-  const display::ColorConversion kNonZeroPostoffset({
-      .preoffsets = {0.0f, 0.0f, 0.0f},
-      .coefficients = display::ColorConversion::kIdentity.coefficients(),
-      .postoffsets = {0.0f, 0.1f, 0.0f},
-  });
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId, kNonZeroPostoffset,
-                                                std::span(&rgba_black, 1)),
-            display::ConfigCheckResult::kOk);
-
-  // Non-black, translucent, unsupported format, non-disable alpha mode, and
-  // non-fullscreen destination are rejected.
-  const display::DriverLayer red_layer = MakeSolidColorLayer(kFullScreenRect, kOpaqueRedRgba);
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId,
-                                                display::ColorConversion::kIdentity,
-                                                std::span(&red_layer, 1)),
-            display::ConfigCheckResult::kUnsupportedConfig);
-
-  const display::DriverLayer translucent_layer =
-      MakeSolidColorLayer(kFullScreenRect, kTranslucentBlackRgba);
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId,
-                                                display::ColorConversion::kIdentity,
-                                                std::span(&translucent_layer, 1)),
-            display::ConfigCheckResult::kUnsupportedConfig);
-
-  const display::DriverLayer premultiplied_layer =
-      MakeSolidColorLayer(kFullScreenRect, kOpaqueBlackRgba, display::AlphaMode::kPremultiplied);
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId,
-                                                display::ColorConversion::kIdentity,
-                                                std::span(&premultiplied_layer, 1)),
-            display::ConfigCheckResult::kUnsupportedConfig);
-
-  const display::DriverLayer hw_multiply_layer =
-      MakeSolidColorLayer(kFullScreenRect, kOpaqueBlackRgba, display::AlphaMode::kHwMultiply);
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId,
-                                                display::ColorConversion::kIdentity,
-                                                std::span(&hw_multiply_layer, 1)),
-            display::ConfigCheckResult::kUnsupportedConfig);
-
-  const display::DriverLayer rgb565_layer =
-      MakeSolidColorLayer(kFullScreenRect, kOpaqueBlackRgb565);
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId,
-                                                display::ColorConversion::kIdentity,
-                                                std::span(&rgb565_layer, 1)),
-            display::ConfigCheckResult::kUnsupportedConfig);
-
-  const display::DriverLayer partial_layer = MakeSolidColorLayer(
-      display::Rectangle({.x = 0, .y = 0, .width = kAstroWidth / 2, .height = kAstroHeight}),
-      kOpaqueBlackRgba);
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId,
-                                                display::ColorConversion::kIdentity,
-                                                std::span(&partial_layer, 1)),
-            display::ConfigCheckResult::kUnsupportedConfig);
-}
-
-TEST_F(AfbcAndCaptureEngineTest,
-       SubmitOpaqueBlackColorLayerSchedulesRdmaDisableAndClearsAfbcState) {
-  ASSERT_NO_FATAL_FAILURE(ImportAfbcAndCaptureImages());
-
-  static constexpr display::Color kOpaqueBlackRgba({
-      .format = display::PixelFormat::kR8G8B8A8,
-      .bytes = std::initializer_list<uint8_t>{0, 0, 0, 0xff, 0, 0, 0, 0},
-  });
-  const display::DriverLayer black_layer = MakeSolidColorLayer(kFullScreenRect, kOpaqueBlackRgba);
-
-  // Start scanning out an AFBC image (RDMA table 0, rdma_active_ becomes true).
-  afbc_rdma_auto3_ = 0;
-  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
-                                       display::ColorConversion::kIdentity, afbc_layers_,
-                                       display::DriverConfigStamp(1));
-  EXPECT_NE(afbc_rdma_auto3_, 0u);
-  const auto image_blend_src = Osd1BlendSrcCtrlReg::Get().FromValue(
-      rdma_->GetRdmaTableValueForTesting(/*table_index=*/0, IDX_OSD1_BLEND_SRC_CTRL));
-  EXPECT_EQ(image_blend_src.postbld_src3_sel(), Osd1BlendSrcCtrlReg::kPostBlendSourceOsd1);
-  EXPECT_EQ(image_blend_src.path_sel_enable(), 1u);
-  EXPECT_STATUS(display_engine_->StartCapture(capture_image_id_), zx::error(ZX_ERR_NOT_SUPPORTED));
-
-  // Simulate active OSD1, MAFBC surface 0, post-blend source, and post-matrix
-  // hardware state, including unrelated bits that must be preserved by
-  // read-modify-write.
-  const uint32_t kInitialOsd1CtrlStat = OsdCtrlStatReg::Get(VPU_VIU_OSD1_CTRL_STAT)
-                                            .FromValue(0)
-                                            .set_osd_en(1)
-                                            .set_osd_mem_mode(1)
-                                            .set_blk_en(1)
-                                            .reg_value();
-  const uint32_t kInitialAfbcSurfaceCfg = AfbcSurfaceCfgReg::Get(VPU_MAFBC_SURFACE_CFG)
-                                              .FromValue(0)
-                                              .set_s1_en(1)
-                                              .set_s0_en(1)
-                                              .reg_value();
-  const uint32_t kInitialPostMatrixEnCtrl =
-      hwreg::RegisterAddr<MatrixEnCtrlReg>(VPU_VPP_POST_MATRIX_EN_CTRL)
-          .FromValue(0)
-          .set_enable_sync_sel(1)
-          .set_conv_en_pre(1)
-          .reg_value();
-  const uint32_t kInitialOsd1BlendSrcCtrl =
-      Osd1BlendSrcCtrlReg::Get()
-          .FromValue(0)
-          .set_postbld_src3_sel(Osd1BlendSrcCtrlReg::kPostBlendSourceOsd1)
-          .set_path_sel_enable(1)
-          .reg_value();
-  osd1_ctrl_stat_ = kInitialOsd1CtrlStat;
-  afbc_surface_cfg_ = kInitialAfbcSurfaceCfg;
-  vpp_post_matrix_en_ctrl_ = kInitialPostMatrixEnCtrl;
-  osd1_blend_src_ctrl_ = kInitialOsd1BlendSrcCtrl;
-
-  // Submitting the opaque-black solid-color layer while RDMA is already active
-  // (before VSync) schedules the disable in RDMA table 1, immediately disarms
-  // AFBC channel 7, leaves live MMIO registers untouched mid-frame, and does
-  // not prematurely report the new config stamp before RDMA completes.
-  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
-                                       display::ColorConversion::kIdentity,
-                                       std::span(&black_layer, 1), display::DriverConfigStamp(2));
-  EXPECT_EQ(afbc_rdma_auto3_, 0u);
-  EXPECT_EQ(osd1_ctrl_stat_, kInitialOsd1CtrlStat);
-  EXPECT_EQ(afbc_surface_cfg_, kInitialAfbcSurfaceCfg);
-  EXPECT_EQ(vpp_post_matrix_en_ctrl_, kInitialPostMatrixEnCtrl);
-  EXPECT_EQ(osd1_blend_src_ctrl_, kInitialOsd1BlendSrcCtrl);
-  EXPECT_EQ(video_input_unit_->GetLastConfigStampApplied(), display::kInvalidDriverConfigStamp);
-
-  // Verify the RDMA table entries disable OSD1, disconnect it from VPP
-  // post-blending, disable AFBC surface 0, and disable the post-processing
-  // matrix while preserving unrelated bits.
-  EXPECT_EQ(rdma_->GetRdmaTableValueForTesting(/*table_index=*/1, IDX_BLK0_CFG_W0), 0u);
-  const auto table_ctrl_stat =
-      OsdCtrlStatReg::Get(VPU_VIU_OSD1_CTRL_STAT)
-          .FromValue(rdma_->GetRdmaTableValueForTesting(/*table_index=*/1, IDX_CTRL_STAT));
-  EXPECT_EQ(table_ctrl_stat.blk_en(), 0u);
-  EXPECT_EQ(table_ctrl_stat.osd_mem_mode(), 0u);
-  EXPECT_EQ(table_ctrl_stat.osd_en(), 1u);
-
-  const auto table_surface_cfg =
-      AfbcSurfaceCfgReg::Get(VPU_MAFBC_SURFACE_CFG)
-          .FromValue(rdma_->GetRdmaTableValueForTesting(/*table_index=*/1, IDX_AFBC_SURFACE_CFG));
-  EXPECT_EQ(table_surface_cfg.s0_en(), 0u);
-  EXPECT_EQ(table_surface_cfg.s1_en(), 1u);
-
-  const auto table_blend_src = Osd1BlendSrcCtrlReg::Get().FromValue(
-      rdma_->GetRdmaTableValueForTesting(/*table_index=*/1, IDX_OSD1_BLEND_SRC_CTRL));
-  EXPECT_EQ(table_blend_src.postbld_src3_sel(), Osd1BlendSrcCtrlReg::kPostBlendSourceNone);
-  EXPECT_EQ(table_blend_src.path_sel_enable(), 1u);
-
-  const auto table_matrix_en =
-      hwreg::RegisterAddr<MatrixEnCtrlReg>(VPU_VPP_POST_MATRIX_EN_CTRL)
-          .FromValue(rdma_->GetRdmaTableValueForTesting(/*table_index=*/1, IDX_MATRIX_EN_CTRL));
-  EXPECT_EQ(table_matrix_en.conv_en_pre(), 0u);
-  EXPECT_EQ(table_matrix_en.enable_sync_sel(), 1u);
-
-  // Once hardware finishes RDMA at VSync, the new config stamp is reported.
-  EXPECT_EQ(CompletePendingRdmaOnVsync(/*table_index=*/1), display::DriverConfigStamp(2));
-
-  // AFBC scanout state was cleared, so capture may start.
-  ASSERT_OK(display_engine_->StartCapture(capture_image_id_));
-
-  // Submitting an opaque-black layer with non-zero color conversion offsets
-  // while capture is active leaves the capture running and programs the post
-  // color-conversion matrix in RDMA table 0 (recycled after VSync).
-  const display::ColorConversion kOffsetConversion({
-      .preoffsets = {0.1f, 0.0f, 0.0f},
-      .coefficients = display::ColorConversion::kIdentity.coefficients(),
-      .postoffsets = {0.0f, 0.2f, 0.0f},
-  });
-  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId, kOffsetConversion,
-                                       std::span(&black_layer, 1), display::DriverConfigStamp(3));
-  EXPECT_EQ(video_input_unit_->GetLastConfigStampApplied(), display::DriverConfigStamp(2));
-  const auto offset_matrix_en =
-      hwreg::RegisterAddr<MatrixEnCtrlReg>(VPU_VPP_POST_MATRIX_EN_CTRL)
-          .FromValue(rdma_->GetRdmaTableValueForTesting(/*table_index=*/0, IDX_MATRIX_EN_CTRL));
-  EXPECT_EQ(offset_matrix_en.conv_en_pre(), 1u);
-  EXPECT_EQ(offset_matrix_en.enable_sync_sel(), 1u);
-  EXPECT_NE(rdma_->GetRdmaTableValueForTesting(/*table_index=*/0, IDX_MATRIX_PRE_OFFSET0_1), 0u);
-  EXPECT_NE(rdma_->GetRdmaTableValueForTesting(/*table_index=*/0, IDX_MATRIX_OFFSET0_1), 0u);
-  EXPECT_EQ(CompletePendingRdmaOnVsync(/*table_index=*/0), display::DriverConfigStamp(3));
-
-  // The active capture must remain in progress (not silently aborted) until
-  // capture completion fires.
-  EXPECT_STATUS(display_engine_->StartCapture(capture_image_id_), zx::error(ZX_ERR_SHOULD_WAIT));
-  display_engine_->OnCaptureCompleteForTesting();
-  EXPECT_OK(display_engine_->StartCapture(capture_image_id_));
-  display_engine_->OnCaptureCompleteForTesting();
-
-  ReleaseAfbcAndCaptureImages();
-}
-
-TEST_F(AfbcAndCaptureEngineTest, SubmitOpaqueBlackColorLayerInitializesVideoInputUnitSizing) {
-  // Start with uninitialized VideoInputUnit dimensions, matching production
-  // VideoInputUnit::Create() before any image configuration has been applied.
-  ASSERT_NO_FATAL_FAILURE(InstallVideoInputUnit(kInvalidPixelGridSize2D));
-  EXPECT_FALSE(video_input_unit_->display_contents_size().IsValid());
-
-  vpp_out_h_v_size_ = 0;
-  osd1_blk_en_ever_written_ = false;
-
-  static constexpr display::Color kOpaqueBlackRgba({
-      .format = display::PixelFormat::kR8G8B8A8,
-      .bytes = std::initializer_list<uint8_t>{0, 0, 0, 0xff, 0, 0, 0, 0},
-  });
-  const display::DriverLayer black_layer = MakeSolidColorLayer(kFullScreenRect, kOpaqueBlackRgba);
-
-  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
-                                       display::ColorConversion::kIdentity,
-                                       std::span(&black_layer, 1), display::DriverConfigStamp(1));
-
-  // VPP output sizing and cached display contents dimensions must be
-  // initialized without ever turning OSD1 DMA or post-blending on.
-  EXPECT_EQ(video_input_unit_->display_contents_size(),
-            (PixelGridSize2D{.width = kAstroWidth, .height = kAstroHeight}));
-  EXPECT_EQ(vpp_out_h_v_size_,
-            (static_cast<uint64_t>(kAstroWidth) << 16) | static_cast<uint64_t>(kAstroHeight));
-  EXPECT_FALSE(osd1_blk_en_ever_written_);
-  const auto initial_blend_src =
-      Osd1BlendSrcCtrlReg::Get().FromValue(static_cast<uint32_t>(osd1_blend_src_ctrl_));
-  EXPECT_EQ(initial_blend_src.postbld_src3_sel(), Osd1BlendSrcCtrlReg::kPostBlendSourceNone);
-  EXPECT_EQ(initial_blend_src.path_sel_enable(), 1u);
-  EXPECT_EQ(CompletePendingRdmaOnVsync(/*table_index=*/0), display::DriverConfigStamp(1));
-}
-
-TEST(VpuPostBlendBackgroundTest, DummyDataMatchesInternalColorSpace) {
-  ddk_fake::FakeMmioRegRegion vpu_mmio(/*reg_size=*/4, /*reg_count=*/0x10000);
-  ddk_fake::FakeMmioRegRegion hhi_mmio(/*reg_size=*/4, /*reg_count=*/0x1000);
-  ddk_fake::FakeMmioRegRegion aobus_mmio(/*reg_size=*/4, /*reg_count=*/0x1000);
-  ddk_fake::FakeMmioRegRegion reset_mmio(/*reg_size=*/4, /*reg_count=*/0x1000);
-
-  uint64_t osd1_matrix_en = 0;
-  uint64_t dummy_data = 0x0010'8000;
-  vpu_mmio[VPP_WRAP_OSD1_MATRIX_EN_CTRL].SetReadCallback([&] { return osd1_matrix_en; });
-  vpu_mmio[VPP_WRAP_OSD1_MATRIX_EN_CTRL].SetWriteCallback(
-      [&](uint64_t value) { osd1_matrix_en = value; });
-  vpu_mmio[kVppPostBlendBlendDummyData].SetWriteCallback(
-      [&](uint64_t value) { dummy_data = value; });
-
-  Vpu vpu(vpu_mmio.GetMmioBuffer(), hhi_mmio.GetMmioBuffer(), aobus_mmio.GetMmioBuffer(),
-          reset_mmio.GetMmioBuffer());
-
-  vpu.SetupPostProcessorColorConversion(ColorSpaceConversionMode::kRgbInternalYuvOut);
-  EXPECT_EQ(dummy_data, 0x0010'8080u);
-
-  vpu.SetupPostProcessorColorConversion(ColorSpaceConversionMode::kRgbInternalRgbOut);
-  EXPECT_EQ(dummy_data, 0x0000'0000u);
-
-  // Seamless takeover (bootloader left RGB->YUV enabled): YUV limited black.
-  osd1_matrix_en = 1;
-  dummy_data = 0x0010'8000;
-  vpu.SetupPostBlendBlackBackground();
-  EXPECT_EQ(dummy_data, 0x0010'8080u);
-
-  // Seamless takeover with RGB internal path: RGB black.
-  osd1_matrix_en = 0;
-  dummy_data = 0x0010'8000;
-  vpu.SetupPostBlendBlackBackground();
-  EXPECT_EQ(dummy_data, 0x0000'0000u);
-}
-
-TEST_F(AfbcAndCaptureEngineTest, SubmitSolidColorLayerWhenDisplayDetachedIsNoOp) {
-  display_engine_->SetDisplayAttachedForTesting(false);
-
-  static constexpr display::Color kTranslucentRedRgba({
-      .format = display::PixelFormat::kR8G8B8A8,
-      .bytes = std::initializer_list<uint8_t>{0xff, 0, 0, 0x80, 0, 0, 0, 0},
-  });
-  const display::DriverLayer invalid_when_attached_layer =
-      MakeSolidColorLayer(kFullScreenRect, kTranslucentRedRgba, display::AlphaMode::kHwMultiply);
-
-  // CheckConfiguration() accepts any config when the display is detached;
-  // SubmitConfiguration() must return cleanly without hitting assertions.
-  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kAstroModeId,
-                                                display::ColorConversion::kIdentity,
-                                                std::span(&invalid_when_attached_layer, 1)),
-            display::ConfigCheckResult::kOk);
-  display_engine_->SubmitConfiguration(
-      kPanelDisplayId, kAstroModeId, display::ColorConversion::kIdentity,
-      std::span(&invalid_when_attached_layer, 1), display::DriverConfigStamp(1));
-  EXPECT_EQ(video_input_unit_->GetLastConfigStampApplied(), display::kInvalidDriverConfigStamp);
 }
 
 }  // namespace

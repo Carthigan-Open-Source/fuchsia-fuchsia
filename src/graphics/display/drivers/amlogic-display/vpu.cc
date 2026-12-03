@@ -48,12 +48,6 @@ constexpr uint32_t capture_yuv2rgb_offset[3] = {0, 0, 0};
 
 constexpr VideoInputModuleId kVideoInputModuleId = VideoInputModuleId::kVideoInputModule1;
 
-// `VPP_POST_BLEND_BLEND_DUMMY_DATA` (0x3968) packs three 8-bit channels in
-// [23:16], [15:8], and [7:0] for (R, G, B) in RGB space or (Y, Cb, Cr) in
-// limited-range YUV space.
-constexpr uint32_t kPostBlendDummyDataRgbBlack = 0x0000'0000;
-constexpr uint32_t kPostBlendDummyDataYuvLimitedBlack = 0x0010'8080;
-
 }  // namespace
 
 // EE Reset registers on the CBUS (regular power-gated config registers domain).
@@ -162,7 +156,6 @@ void Vpu::SetupPostProcessorColorConversion(ColorSpaceConversionMode mode) {
           SetFieldValue32(vpu_mmio_.Read32(VPP_WRAP_OSD1_MATRIX_EN_CTRL), /*field_begin_bit=*/0,
                           /*field_size_bits=*/1, /*field_value=*/0),
           VPP_WRAP_OSD1_MATRIX_EN_CTRL);
-      vpu_mmio_.Write32(kPostBlendDummyDataRgbBlack, kVppPostBlendBlendDummyData);
       break;
     case ColorSpaceConversionMode::kRgbInternalYuvOut: {
       // setting up os1 for rgb -> yuv limit
@@ -185,7 +178,6 @@ void Vpu::SetupPostProcessorColorConversion(ColorSpaceConversionMode mode) {
           SetFieldValue32(vpu_mmio_.Read32(VPP_WRAP_OSD1_MATRIX_EN_CTRL), /*field_begin_bit=*/0,
                           /*field_size_bits=*/1, /*field_value=*/1),
           VPP_WRAP_OSD1_MATRIX_EN_CTRL);
-      vpu_mmio_.Write32(kPostBlendDummyDataYuvLimitedBlack, kVppPostBlendBlendDummyData);
       break;
     }
     default:
@@ -199,13 +191,6 @@ void Vpu::SetupPostProcessorColorConversion(ColorSpaceConversionMode mode) {
       SetFieldValue32(vpu_mmio_.Read32(VPP_POST2_MATRIX_EN_CTRL), /*field_begin_bit=*/0,
                       /*field_size_bits=*/1, /*field_value=*/0),
       VPP_POST2_MATRIX_EN_CTRL);
-}
-
-void Vpu::SetupPostBlendBlackBackground() {
-  const bool is_yuv_internal = (vpu_mmio_.Read32(VPP_WRAP_OSD1_MATRIX_EN_CTRL) & 1u) != 0;
-  vpu_mmio_.Write32(
-      is_yuv_internal ? kPostBlendDummyDataYuvLimitedBlack : kPostBlendDummyDataRgbBlack,
-      kVppPostBlendBlendDummyData);
 }
 
 void Vpu::ConfigureClock() {

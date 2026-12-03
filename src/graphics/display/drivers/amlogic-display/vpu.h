@@ -78,11 +78,6 @@ class Vpu {
   // The hardware must be powered on.
   void SetupPostProcessorColorConversion(ColorSpaceConversionMode mode);
 
-  // Sets the VPP post-blend fallback background color to opaque black matching
-  // the currently active VPP internal color space.
-  // The hardware must be powered on.
-  void SetupPostBlendBlackBackground();
-
   // Claims the ownership of the driver by changing the hardware state.
   // The hardware state change reflects that the driver owns and drives
   // the hardware and it can survive driver reloads.

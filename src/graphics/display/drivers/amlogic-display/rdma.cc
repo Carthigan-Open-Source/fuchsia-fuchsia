@@ -233,7 +233,6 @@ void RdmaEngine::ResetRdmaTable() {
     rdma_table[IDX_AFBC_HEAD_BUF_ADDR_LOW].reg = (VPU_MAFBC_HEADER_BUF_ADDR_LOW_S0 >> 2);
     rdma_table[IDX_AFBC_HEAD_BUF_ADDR_HIGH].reg = (VPU_MAFBC_HEADER_BUF_ADDR_HIGH_S0 >> 2);
     rdma_table[IDX_AFBC_SURFACE_CFG].reg = (VPU_MAFBC_SURFACE_CFG >> 2);
-    rdma_table[IDX_OSD1_BLEND_SRC_CTRL].reg = (VPU_OSD1_BLEND_SRC_CTRL >> 2);
     rdma_table[IDX_RDMA_CFG_STAMP_HIGH].reg = (VPP_DUMMY_DATA1 >> 2);
     rdma_table[IDX_RDMA_CFG_STAMP_LOW].reg = (VPP_OSD_SC_DUMMY_DATA >> 2);
   }
@@ -246,14 +245,6 @@ void RdmaEngine::SetRdmaTableValue(uint32_t table_index, uint32_t idx, uint32_t 
   ZX_DEBUG_ASSERT(table_index < kNumberOfTables);
   auto* rdma_table = reinterpret_cast<RdmaTable*>(rdma_channels_[table_index].virt_offset);
   rdma_table[idx].val = val;
-}
-
-uint32_t RdmaEngine::GetRdmaTableValueForTesting(uint32_t table_index, uint32_t idx) const {
-  ZX_DEBUG_ASSERT(idx < IDX_MAX);
-  ZX_DEBUG_ASSERT(table_index < kNumberOfTables);
-  const auto* rdma_table =
-      reinterpret_cast<const RdmaTable*>(rdma_channels_[table_index].virt_offset);
-  return rdma_table[idx].val;
 }
 
 void RdmaEngine::FlushRdmaTable(uint32_t table_index) {
@@ -278,25 +269,26 @@ void RdmaEngine::ExecRdmaTable(uint32_t next_table_idx, display::DriverConfigSta
     vpu_mmio_.Write32(
         static_cast<uint32_t>(rdma_channels_[next_table_idx].phys_offset + kTableSize - 4),
         VPU_RDMA_AHB_END_ADDR(kRdmaChannel));
-  } else {
-    start_index_used_ = static_cast<uint8_t>(next_table_idx);
-    end_index_used_ = start_index_used_;
-
-    vpu_mmio_.Write32(static_cast<uint32_t>(rdma_channels_[next_table_idx].phys_offset),
-                      VPU_RDMA_AHB_START_ADDR(kRdmaChannel));
-    vpu_mmio_.Write32(
-        static_cast<uint32_t>(rdma_channels_[next_table_idx].phys_offset + kTableSize - 4),
-        VPU_RDMA_AHB_END_ADDR(kRdmaChannel));
-
-    // Enable Auto mode: Non-Increment, VSync Interrupt Driven, Write
-    uint32_t regVal = vpu_mmio_.Read32(VPU_RDMA_ACCESS_AUTO);
-    regVal |= RDMA_ACCESS_AUTO_INT_EN(kRdmaChannel);  // VSYNC interrupt source
-    regVal |= RDMA_ACCESS_AUTO_WRITE(kRdmaChannel);   // Write
-    vpu_mmio_.Write32(regVal, VPU_RDMA_ACCESS_AUTO);
-    rdma_usage_table_[next_table_idx] = config_stamp.value();
-    rdma_active_ = true;
-    rdma_begin_count_.Add(1);
+    return;
   }
+
+  start_index_used_ = static_cast<uint8_t>(next_table_idx);
+  end_index_used_ = start_index_used_;
+
+  vpu_mmio_.Write32(static_cast<uint32_t>(rdma_channels_[next_table_idx].phys_offset),
+                    VPU_RDMA_AHB_START_ADDR(kRdmaChannel));
+  vpu_mmio_.Write32(
+      static_cast<uint32_t>(rdma_channels_[next_table_idx].phys_offset + kTableSize - 4),
+      VPU_RDMA_AHB_END_ADDR(kRdmaChannel));
+
+  // Enable Auto mode: Non-Increment, VSync Interrupt Driven, Write
+  uint32_t regVal = vpu_mmio_.Read32(VPU_RDMA_ACCESS_AUTO);
+  regVal |= RDMA_ACCESS_AUTO_INT_EN(kRdmaChannel);  // VSYNC interrupt source
+  regVal |= RDMA_ACCESS_AUTO_WRITE(kRdmaChannel);   // Write
+  vpu_mmio_.Write32(regVal, VPU_RDMA_ACCESS_AUTO);
+  rdma_usage_table_[next_table_idx] = config_stamp.value();
+  rdma_active_ = true;
+  rdma_begin_count_.Add(1);
   if (use_afbc) {
     // Enable Auto mode: Non-Increment, VSync Interrupt Driven, Write
     RdmaAccessAuto2Reg::Get().FromValue(0).set_chn7_auto_write(1).WriteTo(&vpu_mmio_);

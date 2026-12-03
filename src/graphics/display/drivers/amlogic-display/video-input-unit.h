@@ -62,14 +62,6 @@ class VideoInputUnit {
   void DisableLayer(display::DriverConfigStamp config_stamp = display::kInvalidDriverConfigStamp);
   void EnableLayer();
 
-  // Schedules the display to output an opaque black frame with
-  // `color_conversion` applied starting at the next VSync.
-  //
-  // Returns false if the update could not be scheduled.
-  bool DisableLayerOnVsync(const display::Mode& display_mode,
-                           const display::ColorConversion& color_conversion,
-                           display::DriverConfigStamp config_stamp);
-
   // Schedules the given |config| to be applied by the RDMA engine when the next VSYNC interrupt
   // occurs.
   //
@@ -110,8 +102,7 @@ class VideoInputUnit {
   //
   // Both `layer_image_size` and `display_contents_size` must be valid.
   void ConfigForSingleNonscaledLayer(PixelGridSize2D layer_image_size,
-                                     PixelGridSize2D display_contents_size,
-                                     bool enable_osd1_block = true);
+                                     PixelGridSize2D display_contents_size);
 
   // Sets up the OSD layers before they are scaled and blended.
   //
@@ -119,16 +110,14 @@ class VideoInputUnit {
   // a display device of `display_contents_size`.
   //
   // TODO(https://fxbug.dev/42062952): Fully support multiple layers.
-  void ConfigOsdLayers(PixelGridSize2D layer_image_size, PixelGridSize2D display_contents_size,
-                       bool enable_osd1_block);
+  void ConfigOsdLayers(PixelGridSize2D layer_image_size, PixelGridSize2D display_contents_size);
 
   // Sets up the blending modules on the OSD layers and the Video Post
   // Processor (VPP) to display a single layer.
   //
   // It places the OSD1 layer (of size `layer_size`) on the top-left corner
   // of the display (of size `display_contents_size`).
-  void ConfigSingleLayerBlending(PixelGridSize2D layer_size, PixelGridSize2D display_contents_size,
-                                 bool enable_osd1_block);
+  void ConfigSingleLayerBlending(PixelGridSize2D layer_size, PixelGridSize2D display_contents_size);
 
   // Disables framebuffer scaling.
   // TODO(https://fxbug.dev/317922128): Add OSD scaler support.

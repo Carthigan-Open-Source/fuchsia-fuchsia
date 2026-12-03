@@ -62,7 +62,6 @@ enum {
   IDX_AFBC_HEAD_BUF_ADDR_LOW,
   IDX_AFBC_HEAD_BUF_ADDR_HIGH,
   IDX_AFBC_SURFACE_CFG,
-  IDX_OSD1_BLEND_SRC_CTRL,
   IDX_RDMA_CFG_STAMP_HIGH,
   IDX_RDMA_CFG_STAMP_LOW,
   IDX_MAX,
@@ -222,8 +221,6 @@ class RdmaEngine {
   void DumpLocked() __TA_REQUIRES(rdma_lock_);
   void DumpRdmaRegisters();
   void DumpRdmaState() __TA_REQUIRES(rdma_lock_);
-
-  uint32_t GetRdmaTableValueForTesting(uint32_t table_index, uint32_t idx) const;
 
  private:
   zx::result<> InitializeIrqHandler();
