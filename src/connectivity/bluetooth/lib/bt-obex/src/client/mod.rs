@@ -149,7 +149,11 @@ impl ObexClient {
         *self.max_packet_size.lock()
     }
 
-    fn handle_connect_response(&self, response: ResponsePacket) -> Result<HeaderSet, Error> {
+    fn handle_connect_response(
+        &self,
+        response: ResponsePacket,
+        is_directed: bool,
+    ) -> Result<HeaderSet, Error> {
         let request = OpCode::Connect;
         let response = response.expect_code(request, ResponseCode::Ok)?;
 
@@ -159,15 +163,27 @@ impl ObexClient {
             return Err(Error::response(request, "Invalid CONNECT data"));
         }
         let peer_max_packet_size = u16::from_be_bytes(response.data()[2..4].try_into().unwrap());
-        self.set_max_packet_size(peer_max_packet_size);
 
-        // Check to see if the response headers contains a Connection Identifier. If so, this should
-        // be included in all subsequent operations.
+        // Check to see if the response headers contain a Connection Identifier. If so, this should
+        // be included in all subsequent operations. Directed connections (those specifying a
+        // Target header) require a ConnectionId in the CONNECT response per OBEX 1.5
+        // Section 2.2.11.
         let headers: HeaderSet = response.into();
-        if let Some(Header::ConnectionId(id)) = headers.get(&HeaderIdentifier::ConnectionId) {
-            trace!(id:? = id; "Found Connection Identifier in CONNECT response");
-            self.set_connection_status(ConnectionStatus::Connected { id: Some(*id) });
-        }
+        let id = match headers.get(&HeaderIdentifier::ConnectionId) {
+            Some(Header::ConnectionId(id)) => {
+                trace!(id:? = id; "Found Connection Identifier in CONNECT response");
+                Some(*id)
+            }
+            _ if is_directed => {
+                return Err(Error::response(
+                    request,
+                    "missing ConnectionId in directed CONNECT response",
+                ));
+            }
+            _ => None,
+        };
+        self.set_max_packet_size(peer_max_packet_size);
+        self.set_connection_status(ConnectionStatus::Connected { id });
         Ok(headers)
     }
 
@@ -179,6 +195,7 @@ impl ObexClient {
             return Err(Error::operation(OpCode::Connect, "already connected"));
         }
 
+        let is_directed = headers.contains_header(&HeaderIdentifier::Target);
         let response = {
             let request = RequestPacket::new_connect(self.max_packet_size(), headers);
             let mut transport = self.transport.try_new_operation()?;
@@ -187,7 +204,7 @@ impl ObexClient {
             transport.receive_response(OpCode::Connect).await?
         };
 
-        let response_headers = self.handle_connect_response(response)?;
+        let response_headers = self.handle_connect_response(response, is_directed)?;
         Ok(response_headers)
     }
 
@@ -361,6 +378,89 @@ mod tests {
         assert!(client.is_connected());
         assert_eq!(client.max_packet_size(), 0xffff);
         assert_eq!(client.connection_id(), Some(ConnectionIdentifier(1)));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn client_connect_undirected_success(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
+
+        assert!(!client.is_connected());
+        assert_eq!(client.connection_id(), None);
+
+        {
+            let connect_fut = client.connect(HeaderSet::new());
+            let mut connect_fut = pin!(connect_fut);
+            exec.run_until_stalled(&mut connect_fut).expect_pending("waiting for response");
+
+            // Reply positively with no ConnectionId header (valid for undirected CONNECT).
+            let response_headers = HeaderSet::from_header(Header::Description("ok".into()));
+            let response = ResponsePacket::new(
+                ResponseCode::Ok,
+                vec![0x10, 0x00, 0x02, 0x00], // Version = 1.0, Flags = 0, Max packet = 512
+                response_headers.clone(),
+            );
+            expect_request_and_reply(
+                &mut exec,
+                &mut remote,
+                expect_code(OpCode::Connect),
+                response,
+            );
+
+            let connect_result = exec
+                .run_until_stalled(&mut connect_fut)
+                .expect("received response")
+                .expect("response is ok");
+            assert_eq!(connect_result, response_headers);
+        }
+
+        // Should be connected without a ConnectionId and able to start subsequent operations.
+        assert!(client.is_connected());
+        assert_eq!(client.max_packet_size(), 512);
+        assert_eq!(client.connection_id(), None);
+        let get_op = client.get().expect("can start get after undirected connect");
+        drop(get_op);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn client_connect_directed_missing_connection_id_is_error(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
+        let initial_max = client.max_packet_size();
+
+        {
+            let request_headers = HeaderSet::from_header(Header::Target(vec![0xbb, 0x58]));
+            let connect_fut = client.connect(request_headers);
+            let mut connect_fut = pin!(connect_fut);
+            exec.run_until_stalled(&mut connect_fut).expect_pending("waiting for response");
+
+            // Directed CONNECT response missing mandatory ConnectionId must fail.
+            let response = ResponsePacket::new(
+                ResponseCode::Ok,
+                vec![0x10, 0x00, 0x02, 0x00],
+                HeaderSet::new(),
+            );
+            expect_request_and_reply(
+                &mut exec,
+                &mut remote,
+                expect_code(OpCode::Connect),
+                response,
+            );
+
+            let connect_result = exec.run_until_stalled(&mut connect_fut).expect("finished");
+            assert_matches!(
+                connect_result,
+                Err(Error::PeerResponse { operation: OpCode::Connect, .. })
+            );
+        }
+
+        assert!(!client.is_connected());
+        assert_eq!(client.connection_id(), None);
+        assert_eq!(client.max_packet_size(), initial_max);
     }
 
     #[test_case(Transport::Socket ; "socket")]
