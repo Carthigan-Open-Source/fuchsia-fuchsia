@@ -33,7 +33,6 @@ pub struct SendExecutor {
     // LINT.ThenChange(//src/developer/debug/zxdb/console/commands/verb_async_backtrace.cc)
     /// Worker thread handles
     threads: Vec<thread::JoinHandle<()>>,
-    worker_init: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
 }
 
 impl fmt::Debug for SendExecutor {
@@ -60,10 +59,11 @@ impl SendExecutor {
             num_threads,
             port,
             instrument,
+            worker_init,
         ));
         let root_scope = ScopeHandle::root(inner.clone());
         Executor::set_local(root_scope.clone());
-        Self { inner, root_scope, threads: Vec::default(), worker_init }
+        Self { inner, root_scope, threads: Vec::default() }
     }
 
     /// Get a reference to the Fuchsia `zx::Port` being used to listen for events.
@@ -151,7 +151,7 @@ impl SendExecutor {
         for _ in 0..self.inner.num_threads {
             let inner = self.inner.clone();
             let root_scope = self.root_scope.clone();
-            let worker_init = self.worker_init.clone();
+            let worker_init = self.inner.worker_init().cloned();
             let thread = thread::Builder::new()
                 .name("executor_worker".to_string())
                 .spawn(move || {
@@ -204,7 +204,8 @@ impl SendExecutorBuilder {
         self
     }
 
-    /// Sets the worker initialization function.
+    /// Sets the worker initialization function for threads spawned by the executor,
+    /// including both async worker threads and [`unblock`](crate::unblock) worker threads.
     pub fn worker_init(mut self, worker_init: impl Fn() + Send + Sync + 'static) -> Self {
         self.worker_init = Some(Arc::new(worker_init));
         self

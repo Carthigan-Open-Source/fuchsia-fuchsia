@@ -5,6 +5,7 @@
 use super::super::timer::Timers;
 use super::atomic_future::hooks::HooksMap;
 use super::atomic_future::{AtomicFutureHandle, AttemptPollResult};
+use super::blocking::{BlockingPool, WorkerInit};
 use super::packets::{
     PacketReceiver, PacketReceiverMap, RawReceiverRegistration, ReceiverRegistration,
 };
@@ -112,6 +113,7 @@ pub(crate) struct Executor {
 
     // The time, in nanoseconds, that the executor was last executing a normal priority task.
     last_active: AtomicI64,
+    blocking_pool: BlockingPool,
 }
 
 impl Executor {
@@ -121,6 +123,7 @@ impl Executor {
         num_threads: u8,
         port: zx::Port,
         instrument: Option<Arc<dyn TaskInstrument>>,
+        worker_init: Option<WorkerInit>,
     ) -> Self {
         #[cfg(test)]
         ACTIVE_EXECUTORS.fetch_add(1, Ordering::Relaxed);
@@ -148,6 +151,25 @@ impl Executor {
             hooks_map: HooksMap::default(),
             first_thread_id: OnceLock::new(),
             last_active: Default::default(),
+            blocking_pool: BlockingPool::new(worker_init),
+        }
+    }
+
+    pub fn worker_init(&self) -> Option<&WorkerInit> {
+        self.blocking_pool.worker_init()
+    }
+
+    #[cfg(test)]
+    pub fn blocking_pool(&self) -> &BlockingPool {
+        &self.blocking_pool
+    }
+
+    pub fn spawn_blocking(f: impl FnOnce() + Send + 'static) {
+        let executor = EXECUTOR.with(|e| e.borrow().as_ref().map(|s| s.executor().clone()));
+        if let Some(executor) = executor {
+            executor.blocking_pool.spawn(f);
+        } else {
+            std::thread::spawn(f);
         }
     }
 
@@ -447,6 +469,8 @@ impl Executor {
         //
         // - fuchsia_async::unblock calls that move channels or FIDL objects to another thread.
         assert!(self.receivers.is_empty(), "receivers must not outlive their executor");
+
+        self.blocking_pool.shutdown();
 
         // Remove the thread-local executor set in `new`.
         EHandle::rm_local();

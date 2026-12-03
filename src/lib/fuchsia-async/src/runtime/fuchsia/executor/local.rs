@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use super::atomic_future::AtomicFutureHandle;
+use super::blocking::WorkerInit;
 use super::common::{EHandle, Executor, ExecutorTime, TaskHandle};
 use super::scope::ScopeHandle;
 use super::time::{BootInstant, MonotonicInstant};
@@ -43,16 +44,17 @@ impl fmt::Debug for LocalExecutor {
 impl Default for LocalExecutor {
     /// Create a new single-threaded executor running with actual time.
     fn default() -> Self {
-        Self::new_with_port(zx::Port::create(), None)
+        Self::new_with_port(zx::Port::create(), None, None)
     }
 }
 
 impl LocalExecutor {
-    /// Create a new single-threaded executor running with actual time, with a port
-    /// and instrumentation.
+    /// Create a new single-threaded executor running with actual time, with a port,
+    /// instrumentation, and optional worker initialization callback.
     pub(crate) fn new_with_port(
         port: zx::Port,
         instrument: Option<Arc<dyn TaskInstrument>>,
+        worker_init: Option<WorkerInit>,
     ) -> Self {
         let inner = Arc::new(Executor::new_with_port(
             ExecutorTime::RealTime,
@@ -60,6 +62,7 @@ impl LocalExecutor {
             /* num_threads */ 1,
             port,
             instrument,
+            worker_init,
         ));
         let root_scope = ScopeHandle::root(inner);
         Executor::set_local(root_scope.clone());
@@ -163,6 +166,7 @@ impl Drop for LocalExecutor {
 pub struct LocalExecutorBuilder {
     port: Option<zx::Port>,
     instrument: Option<Arc<dyn TaskInstrument>>,
+    worker_init: Option<WorkerInit>,
     allow_interrupts: bool,
 }
 
@@ -190,6 +194,13 @@ impl LocalExecutorBuilder {
         self
     }
 
+    /// Sets the worker initialization function for threads spawned by the executor
+    /// (such as [`unblock`](crate::unblock) worker threads).
+    pub fn worker_init(mut self, worker_init: impl Fn() + Send + Sync + 'static) -> Self {
+        self.worker_init = Some(Arc::new(worker_init));
+        self
+    }
+
     /// Builds the `LocalExecutor`, consuming this `LocalExecutorBuilder`.
     pub fn build(self) -> LocalExecutor {
         let port = self.port.unwrap_or_else(|| {
@@ -199,7 +210,7 @@ impl LocalExecutorBuilder {
                 zx::Port::create()
             }
         });
-        LocalExecutor::new_with_port(port, self.instrument)
+        LocalExecutor::new_with_port(port, self.instrument, self.worker_init)
     }
 }
 
@@ -528,6 +539,7 @@ impl TestExecutorBuilder {
             /* num_threads */ 1,
             port,
             self.instrument,
+            None,
         ));
         let root_scope = ScopeHandle::root(inner);
         Executor::set_local(root_scope.clone());

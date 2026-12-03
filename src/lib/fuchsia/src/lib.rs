@@ -341,6 +341,7 @@ where
     set_thread_role(_role_name);
     fuchsia_async::LocalExecutorBuilder::new()
         .instrument(instrument)
+        .worker_init(move || set_thread_role(_role_name))
         .build()
         .run_singlethreaded(f())
 }
