@@ -51,6 +51,8 @@ rustc_library(
     ],
 )
 
+# Tests are discovered via //src/storage:bazel_tests.
+# @bazel2gn:skip
 rustc_test(
     name = "remote_volume_lib_test",
     crate = ":remote_volume",
@@ -65,6 +67,7 @@ rustc_test(
     ],
 )
 
+# @bazel2gn:skip
 fx_packaged_binary(
     name = "remote_volume_lib_test_packaged_bin",
     testonly = True,
@@ -72,6 +75,7 @@ fx_packaged_binary(
     binary_name = "remote_volume_lib_test",
 )
 
+# @bazel2gn:skip
 fx_component_manifest(
     name = "fxfs-remote-volume-tests-manifest",
     testonly = True,
@@ -83,18 +87,21 @@ fx_component_manifest(
     manifest = "meta/fxfs_remote_volume_tests.cml",
 )
 
+# @bazel2gn:skip
 fx_test_component(
     name = "fxfs-remote-volume-tests-component",
     compiled_manifest = ":fxfs-remote-volume-tests-manifest",
     deps = [":remote_volume_lib_test_packaged_bin"],
 )
 
+# @bazel2gn:skip
 fx_package(
     name = "fxfs-remote-volume-tests-package",
     package_name = "fxfs-remote-volume-tests",
     test_components = [":fxfs-remote-volume-tests-component"],
 )
 
+# @bazel2gn:skip
 fx_test(
     name = "fxfs-remote-volume-tests",
     package = ":fxfs-remote-volume-tests-package",
