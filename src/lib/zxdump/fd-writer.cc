@@ -8,6 +8,7 @@
 #include <zircon/assert.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <climits>
 #include <utility>
@@ -43,7 +44,7 @@ fit::result<FdWriter::error_type, size_t> FdWriter::WriteFragments() {
   // Drain the whole vector of fragments to write, making as few writev calls
   // as possible.
   size_t written = 0;
-  for (size_t i = 0; i < fragments.iov_.size(); ++i) {
+  for (size_t i = 0; i < fragments.iov_.size();) {
     ZX_DEBUG_ASSERT(written < fragments.size_bytes_);
     size_t count = std::min(size_t{IOV_MAX}, fragments.iov_.size() - i);
     ssize_t n = writev(fd_.get(), &fragments.iov_[i], static_cast<int>(count));
@@ -114,11 +115,15 @@ fit::result<FdWriter::error_type> FdWriter::Write(size_t offset, ByteView data) 
       }
     }
     if (is_pipe_) {
-      // It's not seekable, so fill in with zero bytes.
-      auto zero = std::make_unique<const std::byte[]>(gap);
-      auto result = write_data({zero.get(), gap});
-      if (result.is_error()) {
-        return result;
+      // It's not seekable, so fill in with zero bytes in bounded chunks.
+      static constexpr std::array<std::byte, 4096> kZeros{};
+      size_t remaining = gap;
+      while (remaining > 0) {
+        const size_t chunk = std::min(remaining, kZeros.size());
+        if (auto result = write_data({kZeros.data(), chunk}); result.is_error()) {
+          return result;
+        }
+        remaining -= chunk;
       }
     } else {
       // When we write below, we will have "written" the gap bytes too.
