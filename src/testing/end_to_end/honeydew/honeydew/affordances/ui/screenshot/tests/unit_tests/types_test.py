@@ -6,7 +6,9 @@
 import pathlib
 import tempfile
 import unittest
+import zlib
 from array import array
+from unittest import mock
 
 import png
 from honeydew.affordances.ui.screenshot.types import ScreenshotImage
@@ -110,6 +112,75 @@ class ScreenshotImageTest(unittest.TestCase):
             self.assertEqual(actual_width, 3)
             self.assertEqual(actual_height, 2)
             self.assertEqual(actual_data, array("B", image.data))
+
+    def test_save_png_empty_image(self) -> None:
+        image = ScreenshotImage(size=Size(0, 0), data=b"")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaisesRegex(ValueError, "Cannot encode an empty"):
+                image.save(str(pathlib.Path(tmpdir) / "empty.png"))
+
+    def test_save_png_encode_error(self) -> None:
+        image = ScreenshotImage(size=Size(1, 1), data=rgba_data(GREEN))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.object(
+                png,
+                "from_array",
+                autospec=True,
+                side_effect=png.ProtocolError("bad rows"),
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "Cannot encode image as PNG: .*bad rows"
+                ):
+                    image.save(str(pathlib.Path(tmpdir) / "image.png"))
+
+    def test_load_from_path_invalid_png(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = pathlib.Path(tmpdir) / "invalid.png"
+            path.write_bytes(b"not a png")
+            with self.assertRaisesRegex(ValueError, "Invalid PNG data"):
+                ScreenshotImage.load_from_path(str(path))
+
+            path.write_bytes(b"\x89PNG\r\n\x1a\n")
+            for exc in [
+                png.Error("bad png"),
+                EOFError("truncated png"),
+                zlib.error("corrupt stream"),
+            ]:
+                with self.subTest(exc=type(exc).__name__):
+                    with mock.patch.object(
+                        png, "Reader", autospec=True
+                    ) as mock_reader_cls:
+                        mock_reader_cls.return_value.asRGBA.side_effect = exc
+                        with self.assertRaisesRegex(
+                            ValueError, "Invalid PNG data"
+                        ):
+                            ScreenshotImage.load_from_path(str(path))
+
+    def test_is_black(self) -> None:
+        self.assertTrue(ScreenshotImage(size=Size(0, 0), data=b"").is_black())
+        self.assertTrue(
+            ScreenshotImage(size=Size(2, 2), data=b"\x00" * 16).is_black()
+        )
+        self.assertTrue(
+            ScreenshotImage(
+                size=Size(2, 2), data=b"\x00\x00\x00\xff" * 4
+            ).is_black()
+        )
+        self.assertTrue(
+            ScreenshotImage(
+                size=Size(2, 2), data=b"\xff\x00\x00\x00" * 4
+            ).is_black()
+        )
+        self.assertFalse(
+            ScreenshotImage(
+                size=Size(2, 2), data=rgba_data(GREEN, GREEN, GREEN, GREEN)
+            ).is_black()
+        )
+        self.assertFalse(
+            ScreenshotImage(
+                size=Size(2, 1), data=rgba_data(BLACK, GREEN)
+            ).is_black()
+        )
 
     def test_save_unsupported_file_type(self) -> None:
         image = ScreenshotImage(size=Size(1, 1), data=rgba_data(GREEN))

@@ -512,16 +512,7 @@ def is_black_screenshot(screenshot: ScreenshotImage) -> bool:
         True if the image buffer is empty or consists entirely of black pixels,
         False otherwise.
     """
-    data = screenshot.data
-    data_len = len(data)
-    if data_len == 0:
-        return True
-    if not any(data):
-        return True
-    first_pixel = data[:4]
-    if first_pixel not in (b"\x00\x00\x00\xff", b"\xff\x00\x00\x00"):
-        return False
-    return all(data[i : i + 4] == first_pixel for i in range(4, data_len, 4))
+    return screenshot.is_black()
 
 
 def is_idle_screen(

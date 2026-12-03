@@ -93,6 +93,8 @@ class AndroidDiagnostics(affordance.Affordance):
         self,
         directory: pathlib.Path | str | None = None,
         file: str | None = None,
+        timeout: float | None = None,
+        attempts: int | None = None,
     ) -> pathlib.Path:
         """Dumps the current logcat buffer from the device.
 
@@ -103,6 +105,10 @@ class AndroidDiagnostics(affordance.Affordance):
             file: Name of the output logcat file. If not provided, a name using
                 "Logcat_{device_name}_{timestamp}.txt" format is used. If
                 provided without a ".txt" suffix, ".txt" is appended.
+            timeout: Maximum time in seconds to wait for each `adb logcat -d`
+                attempt, or None for no timeout.
+            attempts: Maximum number of ADB command attempts, or None to use
+                the transport's default.
 
         Returns:
             Absolute path of the logcat file.
@@ -119,7 +125,9 @@ class AndroidDiagnostics(affordance.Affordance):
                 self._device_name,
                 file_path,
             )
-            logcat_output: str = self._adb.run(["logcat", "-d"])
+            logcat_output: str = self._adb.run(
+                ["logcat", "-d"], timeout=timeout, attempts=attempts
+            )
             file_path.write_text(logcat_output, encoding="utf-8")
         except (errors.HoneydewError, OSError, UnicodeError) as err:
             raise diagnostics_errors.AndroidDiagnosticsError(
@@ -131,6 +139,8 @@ class AndroidDiagnostics(affordance.Affordance):
         self,
         args: list[str],
         file: pathlib.Path | str | None = None,
+        timeout: float | None = None,
+        attempts: int | None = None,
     ) -> str:
         """Runs `dumpsys` with the given arguments on the device.
 
@@ -138,6 +148,10 @@ class AndroidDiagnostics(affordance.Affordance):
             args: Arguments passed to `dumpsys` (e.g. ["window"]).
             file: If provided, the dumpsys output is also saved to this file on
                 the host.
+            timeout: Maximum time in seconds to wait for each `adb shell
+                dumpsys` attempt, or None for no timeout.
+            attempts: Maximum number of ADB command attempts, or None to use
+                the transport's default.
 
         Returns:
             The dumpsys output.
@@ -147,7 +161,11 @@ class AndroidDiagnostics(affordance.Affordance):
                 service is not found, or saving the output file fails.
         """
         try:
-            result: str = self._adb.run(["shell", "dumpsys", *args])
+            result: str = self._adb.run(
+                ["shell", "dumpsys", *args],
+                timeout=timeout,
+                attempts=attempts,
+            )
         except errors.HoneydewError as err:
             raise diagnostics_errors.AndroidDiagnosticsError(
                 f"Failed to run dumpsys {args} on {self._device_name}"
@@ -172,7 +190,10 @@ class AndroidDiagnostics(affordance.Affordance):
         return result
 
     def run_ui_dumpsys(
-        self, directory: pathlib.Path | str | None = None
+        self,
+        directory: pathlib.Path | str | None = None,
+        timeout: float | None = None,
+        attempts: int | None = None,
     ) -> list[pathlib.Path]:
         """Dumps UI-related services (activity, SurfaceFlinger) for triage.
 
@@ -183,6 +204,10 @@ class AndroidDiagnostics(affordance.Affordance):
             directory: Path on the host where the dumpsys files will be saved.
                 If None, a temporary directory is created. If this directory
                 does not exist, this method will create it.
+            timeout: Maximum time in seconds to wait for each dumpsys command
+                attempt, or None for no timeout.
+            attempts: Maximum number of ADB attempts per dumpsys command, or
+                None to use the transport's default.
 
         Returns:
             List of absolute paths of the saved dumpsys files.
@@ -209,7 +234,12 @@ class AndroidDiagnostics(affordance.Affordance):
         for service in _UI_DUMPSYS_SERVICES:
             file_path = out_dir / f"dumpsys_{service}.txt"
             try:
-                self.take_dumpsys([service], file=file_path)
+                self.take_dumpsys(
+                    [service],
+                    file=file_path,
+                    timeout=timeout,
+                    attempts=attempts,
+                )
                 saved_files.append(file_path)
             except diagnostics_errors.AndroidDiagnosticsError as err:
                 _LOGGER.warning(

@@ -40,12 +40,16 @@ class Screenshot(affordance.Affordance):
             NotSupportedError: Screenshot affordance is not supported by Fuchsia device.
         """
 
-    def take(self, standardize: bool = False) -> types.ScreenshotImage:
+    def take(
+        self, standardize: bool = False, timeout: float | None = None
+    ) -> types.ScreenshotImage:
         """Take a screenshot.
 
         Args:
             standardize: Whether to standardize (crop/resample to square) the
                 screenshot image. Defaults to False.
+            timeout: Maximum time in seconds to wait for `ffx target screenshot`,
+                or None for no timeout.
 
         Return:
             ScreenshotImage: the screenshot image.
@@ -54,7 +58,7 @@ class Screenshot(affordance.Affordance):
         with tempfile.TemporaryDirectory() as temp_dir:
             # ffx screenshot always outputs a file named screenshot.png
             path = os.path.join(temp_dir, "screenshot.png")
-            self._ffx.run(cmd=_FFX_SCREENSHOT_CMD + [temp_dir])
+            self._ffx.run(cmd=_FFX_SCREENSHOT_CMD + [temp_dir], timeout=timeout)
             image = types.ScreenshotImage.load_from_path(path)
             if standardize:
                 image = screenshot_utils.standardize_screenshot(image)

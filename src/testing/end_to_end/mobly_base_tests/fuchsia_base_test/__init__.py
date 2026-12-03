@@ -9,12 +9,14 @@ import inspect
 import logging
 import os
 import pathlib
+import time
 import typing
 from typing import Any, Dict, ParamSpec, TypeVar
 
 import fuchsia_async_extension
 import mobly_logger_extension
 from honeydew import errors
+from honeydew.affordances.ui_navigation import errors as ui_navigation_errors
 from honeydew.auxiliary_devices.power_switch import power_switch
 from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
 from honeydew.device_classes import android_device
@@ -43,6 +45,36 @@ HEALTH_CHECK_FAILURE_MESSAGE = (
 _DEVICE_REACHABLE_TIMEOUT_SEC: int = 10
 # Timeout of the ADB connection check before collecting an adb bugreport.
 _ADB_BUGREPORT_CHECK_TIMEOUT_SECS: float = 10.0
+# Timeout of the ADB connection check before collecting Android diagnostics.
+_ANDROID_DIAGNOSTICS_ADB_CHECK_TIMEOUT_SECS: float = 10.0
+# Per-command timeout for Android failure diagnostics (screenshot, logcat,
+# dumpsys) so a wedged binder service or compositor cannot stall `on_fail()`.
+_ANDROID_DIAGNOSTICS_COMMAND_TIMEOUT_SECS: float = 15.0
+
+
+def _is_unknown_ui_state_failure(record: TestResultRecord) -> bool:
+    """Returns whether a test failure was caused by an unknown UI state.
+
+    Checks the exception that terminated the test case, and the exceptions it
+    was raised from or while handling, for an `UnknownStateUiAutomatorError`.
+
+    Args:
+        record: Record of the failed test case.
+
+    Returns:
+        True if the failure was caused by `UnknownStateUiAutomatorError`,
+        False otherwise.
+    """
+    if record.termination_signal is None:
+        return False
+    exc: BaseException | None = record.termination_signal.exception
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, ui_navigation_errors.UnknownStateUiAutomatorError):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 class SnapshotOn(enum.StrEnum):
@@ -88,6 +120,22 @@ class AdbBugreportOn(enum.StrEnum):
     NEVER = "never"
 
 
+class AndroidDiagnosticsOn(enum.StrEnum):
+    """When to collect diagnostics from Android devices.
+
+    Only applies to devices in `fuchsia_devices` that are honeydew
+    `AndroidDevice`s. Diagnostics are a screenshot and a logcat dump of each
+    Android device, plus a UI dumpsys when the failure looks like an unknown
+    UI state.
+    """
+
+    # Once per test case on failure only.
+    TEARDOWN_TEST_ON_FAIL = "teardown_test_on_fail"
+
+    # Do not collect diagnostics.
+    NEVER = "never"
+
+
 class FuchsiaTestCases(fuchsia_async_extension.TestCases):
     TAG: str
     tests: list[str]
@@ -102,6 +150,7 @@ class FuchsiaTestCases(fuchsia_async_extension.TestCases):
     test_case_path: str
     snapshot_on: SnapshotOn
     adb_bugreport_on: AdbBugreportOn
+    android_diagnostics_on: AndroidDiagnosticsOn
 
     @property
     def test(self) -> FuchsiaBaseTest:
@@ -131,11 +180,18 @@ class FuchsiaTestCases(fuchsia_async_extension.TestCases):
         self.test_case_path = self.test.test_case_path
         self.snapshot_on = self.test.snapshot_on
         self.adb_bugreport_on = self.test.adb_bugreport_on
+        self.android_diagnostics_on = self.test.android_diagnostics_on
         self.dut = self.fuchsia_devices[0]
 
     # Copy public methods from FuchsiaBaseTest
     def output_file_path(self, file_name: str) -> pathlib.Path:
         return self.test.output_file_path(file_name)
+
+    def timestamped_output_file_path(self, name: str, ext: str) -> pathlib.Path:
+        return self.test.timestamped_output_file_path(name, ext)
+
+    def screenshot_file_path(self, screenshot_name: str) -> pathlib.Path:
+        return self.test.screenshot_file_path(screenshot_name)
 
 
 class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
@@ -148,6 +204,8 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         snapshot_on: `snapshot_on` test param value converted into SnapshotOn Enum.
         adb_bugreport_on: `adb_bugreport_on` test param value converted into
             AdbBugreportOn Enum.
+        android_diagnostics_on: `android_diagnostics_on` test param value
+            converted into AndroidDiagnosticsOn Enum.
 
     Optional Mobly Test Params:
         snapshot_on (str): One of "teardown_class", "teardown_class_on_fail",
@@ -157,6 +215,9 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             "teardown_class_on_fail", "teardown_test", "teardown_test_on_fail",
             "never". Only applies to Android devices.
             Default value is "never".
+        android_diagnostics_on (str): One of "teardown_test_on_fail", "never".
+            Only applies to Android devices.
+            Default value is "never".
     """
 
     fuchsia_devices: list[fuchsia_device.FuchsiaDevice] = []
@@ -164,6 +225,10 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
     test_case_path: str = ""
     snapshot_on: SnapshotOn = SnapshotOn.TEARDOWN_CLASS_ON_FAIL
     adb_bugreport_on: AdbBugreportOn = AdbBugreportOn.NEVER
+    # Off by default for now: product-specific base test classes already
+    # collect these diagnostics on failure. Enable once tests move to
+    # FuchsiaBaseTest.
+    android_diagnostics_on: AndroidDiagnosticsOn = AndroidDiagnosticsOn.NEVER
 
     def __init__(
         self, mobly_configs: mobly_config_parser.TestRunConfig
@@ -346,6 +411,11 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         It does the following things:
             * Aborts all remaining tests if the failure was caused by a
               FatalDeviceError.
+            * Collects a screenshot and a logcat dump of all the Android
+              devices, plus a UI dumpsys if the failure looks like an unknown
+              UI state, and stores them under test case directory if
+              `android_diagnostics_on` test param is set to
+              "teardown_test_on_fail".
             * Takes snapshot of all the fuchsia devices and stores it under
               test case directory if `snapshot_on` test param is set to
               "on_fail"
@@ -366,6 +436,14 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
                 "Aborting all remaining tests due to fatal device error: "
                 f"{record.termination_signal.exception}"
             )
+
+        # Collected first, so that the screenshot is as close as possible to
+        # the UI state at the time of the failure.
+        if (
+            self.android_diagnostics_on
+            == AndroidDiagnosticsOn.TEARDOWN_TEST_ON_FAIL
+        ):
+            self._collect_android_diagnostics(record)
 
         if self.snapshot_on == SnapshotOn.TEARDOWN_TEST_ON_FAIL:
             await self._collect_snapshot(directory=self.test_case_path)
@@ -407,6 +485,48 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             code_path=inspect.getfile(cls),
             line_no=inspect.getsourcelines(cls)[1],
         )
+
+    def timestamped_output_file_path(self, name: str, ext: str) -> pathlib.Path:
+        """Returns the path of a timestamped artifact file in `output_dir()`.
+
+        The file is named "<HH-MM-SS>_<name>.<ext>" in local time, so that the
+        artifacts of a test case sort in the order they were collected. For
+        example, `name="logcat_dut"` and `ext="txt"` give
+        "<output_dir>/12-34-56_logcat_dut.txt".
+
+        Args:
+            name: Base name of the file: a single path component, without
+                directories or the extension.
+            ext: File extension, without the leading dot.
+
+        Returns:
+            Path of the file.
+
+        Raises:
+            ValueError: If `name` contains a path separator.
+        """
+        # The time is prepended to `name`, so a `name` with directories would
+        # give a timestamped directory instead of a timestamped file.
+        if os.sep in name:
+            raise ValueError(f"name must not contain '{os.sep}': {name}")
+        return self.output_file_path(f"{self._local_time_str()}_{name}.{ext}")
+
+    def screenshot_file_path(self, screenshot_name: str) -> pathlib.Path:
+        """Returns the path of a timestamped PNG screenshot file.
+
+        Args:
+            screenshot_name: Name of the screenshot, without directories.
+
+        Returns:
+            Path of the screenshot file.
+
+        Raises:
+            ValueError: If `screenshot_name` contains a path separator.
+        """
+        return self.timestamped_output_file_path(screenshot_name, "png")
+
+    def _local_time_str(self) -> str:
+        return time.strftime("%H-%M-%S", time.localtime())
 
     async def on_pass(self, record: TestResultRecord) -> None:
         pass
@@ -512,6 +632,132 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
                 fx_device.device_name,
                 err,
             )
+
+    def _collect_android_diagnostics(self, record: TestResultRecord) -> None:
+        """Collects diagnostics from all the Android devices in
+        `fuchsia_devices` and stores them in `output_dir()`.
+
+        For each device, collects a screenshot and a logcat dump. Also collects
+        a UI dumpsys when the failure was caused by an unknown UI state, or when
+        the screenshot is all black. Devices that are not honeydew
+        `AndroidDevice`s are skipped. The logcat dump and UI dumpsys are also
+        skipped for a device whose ADB connection does not respond within
+        `_ANDROID_DIAGNOSTICS_ADB_CHECK_TIMEOUT_SECS`, and each command runs
+        with `_ANDROID_DIAGNOSTICS_COMMAND_TIMEOUT_SECS` and `attempts=1` so
+        hung services or ADB recovery retries cannot stall or mutate device
+        state before snapshot collection.
+
+        Args:
+            record: Record of the failed test case.
+        """
+        if not hasattr(self, "fuchsia_devices"):
+            return
+
+        unknown_ui_state: bool = _is_unknown_ui_state_failure(record)
+        for fx_device in self.fuchsia_devices:
+            if not isinstance(fx_device, android_device.AndroidDevice):
+                continue
+            _LOGGER.info(
+                "Collecting Android diagnostics of %s...", fx_device.device_name
+            )
+            black_screen: bool = self._save_failure_screenshot(fx_device)
+            try:
+                fx_device.adb.check_connection(
+                    timeout=_ANDROID_DIAGNOSTICS_ADB_CHECK_TIMEOUT_SECS,
+                    attempts=1,
+                )
+            except errors.HoneydewError as err:
+                _LOGGER.warning(
+                    "Skipping the logcat dump and UI dumpsys of %s, since its "
+                    "ADB connection is not responding: %s",
+                    fx_device.device_name,
+                    err,
+                )
+                continue
+            logcat_path: pathlib.Path = self.timestamped_output_file_path(
+                f"logcat_{fx_device.device_name}", "txt"
+            )
+            try:
+                fx_device.diagnostics.save_logcat_dump(
+                    directory=logcat_path.parent,
+                    file=logcat_path.name,
+                    timeout=_ANDROID_DIAGNOSTICS_COMMAND_TIMEOUT_SECS,
+                    attempts=1,
+                )
+            except (OSError, errors.HoneydewError) as err:
+                _LOGGER.exception(
+                    "Unable to save logcat dump of %s. Failed with error: %s",
+                    fx_device.device_name,
+                    err,
+                )
+            if not (unknown_ui_state or black_screen):
+                continue
+            try:
+                fx_device.diagnostics.run_ui_dumpsys(
+                    directory=self.output_file_path(
+                        f"{self._local_time_str()}_ui_dumpsys_"
+                        f"{fx_device.device_name}"
+                    ),
+                    timeout=_ANDROID_DIAGNOSTICS_COMMAND_TIMEOUT_SECS,
+                    attempts=1,
+                )
+            except (OSError, errors.HoneydewError) as err:
+                _LOGGER.exception(
+                    "Unable to capture UI dumpsys of %s. Failed with error: %s",
+                    fx_device.device_name,
+                    err,
+                )
+
+    def _save_failure_screenshot(
+        self, fx_device: android_device.AndroidDevice
+    ) -> bool:
+        """Saves a screenshot of an Android device on test failure.
+
+        Args:
+            fx_device: Android device to take the screenshot of.
+
+        Returns:
+            True if the screenshot was taken and is all black, False otherwise.
+        """
+        screenshot_path: pathlib.Path = self.screenshot_file_path(
+            f"failure_{fx_device.device_name}"
+        )
+        # Skip immediately if RCS is unreachable; bound the screenshot command
+        # itself in case the compositor is wedged.
+        try:
+            fx_device.ffx.check_connection(
+                timeout=_DEVICE_REACHABLE_TIMEOUT_SEC
+            )
+        except errors.HoneydewError as err:
+            _LOGGER.warning(
+                "Skipping the screenshot of %s, since it is not responding: %s",
+                fx_device.device_name,
+                err,
+            )
+            return False
+        try:
+            screenshot = fx_device.screenshot.take(
+                timeout=_ANDROID_DIAGNOSTICS_COMMAND_TIMEOUT_SECS
+            )
+            # teardown_test() removes the test case directory if it is empty.
+            screenshot_path.parent.mkdir(parents=True, exist_ok=True)
+            screenshot.save(str(screenshot_path))
+        except (OSError, ValueError, errors.HoneydewError) as err:
+            # `ValueError` is raised on failure to decode or encode the image.
+            _LOGGER.exception(
+                "Unable to save screenshot of %s. Failed with error: %s",
+                fx_device.device_name,
+                err,
+            )
+            return False
+
+        black_screen: bool = screenshot.is_black()
+        if black_screen:
+            _LOGGER.warning(
+                "Screenshot of %s at the time of the failure is all black.",
+                fx_device.device_name,
+            )
+        return black_screen
 
     def _get_controller_configs(
         self, controller_type: str
@@ -645,6 +891,10 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             if "adb_bugreport_on" in self.user_params:
                 self.adb_bugreport_on = AdbBugreportOn(
                     self.user_params["adb_bugreport_on"].lower()
+                )
+            if "android_diagnostics_on" in self.user_params:
+                self.android_diagnostics_on = AndroidDiagnosticsOn(
+                    self.user_params["android_diagnostics_on"].lower()
                 )
         except ValueError as e:
             raise signals.TestAbortClass("invalid metric user_param") from e

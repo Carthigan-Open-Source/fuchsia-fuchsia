@@ -4,6 +4,7 @@
 """Abstract base class for Screenshot affordance."""
 
 import enum
+import zlib
 from dataclasses import dataclass
 from importlib import resources as impresources
 
@@ -141,11 +142,14 @@ class ScreenshotImage:
                 data = ScreenshotImage._swap_rgba_and_bgra(data)
                 return ScreenshotImage(ui_types.Size(width, height), data)
             case ScreenshotImageType.PNG:
-                (width, height, rows, _) = png.Reader(bytes=data).asRGBA()
                 # Flatten 2d array in a 1d array:
                 image_data = bytearray()
-                for row in rows:
-                    image_data.extend(row)
+                try:
+                    (width, height, rows, _) = png.Reader(bytes=data).asRGBA()
+                    for row in rows:
+                        image_data.extend(row)
+                except (png.Error, EOFError, zlib.error) as err:
+                    raise ValueError(f"Invalid PNG data: {err}") from err
                 return ScreenshotImage(
                     ui_types.Size(width, height), bytes(image_data)
                 )
@@ -164,7 +168,8 @@ class ScreenshotImage:
         """Saves the image to the given path.
 
         Raises:
-            ValueError: Only .bgra and .png file output is currently supported.
+            ValueError: Only .bgra and .png file output is currently supported,
+                or the image cannot be encoded as PNG (e.g. it is empty).
 
         Args:
             path (str): Destination for file storage.
@@ -177,6 +182,10 @@ class ScreenshotImage:
                 with open(path, "wb") as f:
                     f.write(ScreenshotImage._swap_rgba_and_bgra(self.data))
             case ScreenshotImageType.PNG:
+                if self.size.width <= 0 or self.size.height <= 0:
+                    raise ValueError(
+                        f"Cannot encode an empty image ({self.size}) as PNG"
+                    )
                 # png lib needs the png data in 2d array
                 png_rows = []
                 for y in range(0, self.size.height):
@@ -186,7 +195,12 @@ class ScreenshotImage:
                     )
                     png_row = self.data[row_offset:row_end_offset]
                     png_rows.append(png_row)
-                png.from_array(png_rows, "RGBA").save(path)
+                try:
+                    png.from_array(png_rows, "RGBA").save(path)
+                except png.Error as err:
+                    raise ValueError(
+                        f"Cannot encode image as PNG: {err}"
+                    ) from err
 
     def _data_offset(self, x: int, y: int) -> int:
         """Returns the data offset for a given coordinate.
@@ -225,6 +239,25 @@ class ScreenshotImage:
 
     def _pixel_count(self) -> int:
         return self.size.width * self.size.height
+
+    def is_black(self) -> bool:
+        """Detects whether screenshot data is all black or repeating blank bytes.
+
+        Returns:
+            True if the image buffer is empty or consists entirely of black
+            pixels, False otherwise.
+        """
+        data = self.data
+        data_len = len(data)
+        if data_len == 0 or not any(data):
+            return True
+        first_pixel = data[:_BYTES_PER_PIXEL]
+        if first_pixel not in (b"\x00\x00\x00\xff", b"\xff\x00\x00\x00"):
+            return False
+        return all(
+            data[i : i + _BYTES_PER_PIXEL] == first_pixel
+            for i in range(_BYTES_PER_PIXEL, data_len, _BYTES_PER_PIXEL)
+        )
 
     def pixel_similarity(self, other: ScreenshotImage) -> float:
         """Returns the ratio of pixels that are equal in this and another images.

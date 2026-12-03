@@ -131,7 +131,19 @@ class AndroidDiagnosticsTests(unittest.TestCase):
         )
         self.assertEqual(path, self.tmp_path.absolute() / "sub" / "logcat.txt")
         self.assertEqual(path.read_text(encoding="utf-8"), "logcat_lines")
-        self.mock_adb.run.assert_called_once_with(["logcat", "-d"])
+        self.mock_adb.run.assert_called_once_with(
+            ["logcat", "-d"], timeout=None, attempts=None
+        )
+
+    def test_save_logcat_dump_with_timeout_and_attempts(self) -> None:
+        """Verifies save_logcat_dump() forwards timeout and attempts to adb.run()."""
+        self.mock_adb.run.return_value = "logcat_lines"
+        self.diagnostics.save_logcat_dump(
+            self.tmp_path, file="logcat", timeout=15.0, attempts=1
+        )
+        self.mock_adb.run.assert_called_once_with(
+            ["logcat", "-d"], timeout=15.0, attempts=1
+        )
 
     def test_save_logcat_dump_default_file_name(self) -> None:
         """Verifies save_logcat_dump() generates a default file name."""
@@ -154,13 +166,20 @@ class AndroidDiagnosticsTests(unittest.TestCase):
         self.assertEqual(
             self.diagnostics.take_dumpsys(["window"]), "dumpsys_output"
         )
-        self.mock_adb.run.assert_called_with(["shell", "dumpsys", "window"])
+        self.mock_adb.run.assert_called_with(
+            ["shell", "dumpsys", "window"], timeout=None, attempts=None
+        )
 
         dumpsys_file = self.tmp_path / "sub" / "window_dumpsys.txt"
-        res = self.diagnostics.take_dumpsys(["window"], file=dumpsys_file)
+        res = self.diagnostics.take_dumpsys(
+            ["window"], file=dumpsys_file, timeout=12.0, attempts=1
+        )
         self.assertEqual(res, "dumpsys_output")
         self.assertEqual(
             dumpsys_file.read_text(encoding="utf-8"), "dumpsys_output"
+        )
+        self.mock_adb.run.assert_called_with(
+            ["shell", "dumpsys", "window"], timeout=12.0, attempts=1
         )
 
     def test_take_dumpsys_raises_on_service_error(self) -> None:
@@ -181,13 +200,23 @@ class AndroidDiagnosticsTests(unittest.TestCase):
         """Verifies run_ui_dumpsys() saves UI dumpsys services."""
         self.mock_adb.run.return_value = "dumpsys_output"
         ui_dir = self.tmp_path / "ui_dumpsys"
-        saved = self.diagnostics.run_ui_dumpsys(ui_dir)
+        saved = self.diagnostics.run_ui_dumpsys(
+            ui_dir, timeout=15.0, attempts=1
+        )
         self.assertEqual(
             saved,
             [
                 ui_dir.absolute() / f"dumpsys_{service}.txt"
                 for service in android_diagnostics._UI_DUMPSYS_SERVICES
             ],
+        )
+        self.mock_adb.run.assert_has_calls(
+            [
+                mock.call(
+                    ["shell", "dumpsys", service], timeout=15.0, attempts=1
+                )
+                for service in android_diagnostics._UI_DUMPSYS_SERVICES
+            ]
         )
         for service in android_diagnostics._UI_DUMPSYS_SERVICES:
             self.assertEqual(
