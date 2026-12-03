@@ -10,8 +10,8 @@
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.DEVICE",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.WIRELESS",
-            "fuchsia.usb.PROTOCOL": "fuchsia.usb.wireless.PROTOCOL.MISC_RNDIS",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.wireless.SUBCLASS.MISC"
+            "fuchsia.usb.PROTOCOL": "0x03",
+            "fuchsia.usb.SUBCLASS": "0x01"
         },
         "expected": "abort",
         "name": "Incorrect_USB_Protocol"
@@ -20,8 +20,8 @@
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.WIRELESS",
-            "fuchsia.usb.PROTOCOL": "fuchsia.usb.wireless.PROTOCOL.BLUETOOTH",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.wireless.SUBCLASS.MISC"
+            "fuchsia.usb.PROTOCOL": "0x01",
+            "fuchsia.usb.SUBCLASS": "0x01"
         },
         "expected": "abort",
         "name": "Bind_Protocol_Interface"
@@ -30,8 +30,8 @@
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.DEVICE",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.WIRELESS",
-            "fuchsia.usb.PROTOCOL": "fuchsia.usb.wireless.PROTOCOL.BLUETOOTH",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.wireless.SUBCLASS.MISC"
+            "fuchsia.usb.PROTOCOL": "0x01",
+            "fuchsia.usb.SUBCLASS": "0x01"
         },
         "expected": "match",
         "name": "Correct_Protocol"

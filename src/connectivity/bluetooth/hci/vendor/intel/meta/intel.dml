@@ -3,7 +3,10 @@
 // found in the LICENSE file.
 {
     name: "intel",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         binary: "driver/bt-hci-intel.so",
         colocate: "true",
@@ -11,7 +14,7 @@
         bind: {
             service: "fuchsia.hardware.bluetooth.HciService",
             usb: {
-                vid: "fuchsia.usb.VID.INTEL",
+                vid: "usb.VID.INTEL",
                 pid: [
                     "0x0025",
                     "0x0026",

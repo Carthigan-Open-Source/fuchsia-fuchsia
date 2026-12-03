@@ -3,13 +3,14 @@
 // found in the LICENSE file.
 {
     name: "usb-ncm-function",
+    include: [ "driver/dml/usb.constants.dml" ],
     program: {
         colocate: "true",
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.CLASS.COMM",
-                subclass: "fuchsia.usb.comm.SUBCLASS.CTRL",
+                class: "usb.CLASS.COMM",
+                subclass: "usb.COMM_SUBCLASS.CTRL",
                 protocol: 0,
             },
         },

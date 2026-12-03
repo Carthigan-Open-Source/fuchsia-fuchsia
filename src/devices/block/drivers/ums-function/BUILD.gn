@@ -35,10 +35,7 @@ fuchsia_driver_dml("ums-function-dml") {
 driver_bind_rules("usb_ums_bind") {
   bind_output = "ums-function.bindbc"
   dml_label = ":ums-function-dml"
-  deps = [
-    "//src/devices/bind/fuchsia.usb",
-    "//src/devices/bind/fuchsia.usb.massstorage",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 fuchsia_cc_driver("ums-function-driver") {

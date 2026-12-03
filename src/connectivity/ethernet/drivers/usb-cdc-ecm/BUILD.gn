@@ -17,10 +17,7 @@ driver_bind_rules("ethernet_usb_cdc_ecm_bind") {
   dml_label = ":usb-cdc-ecm-dml"
   bind_output = "usb-cdc-ecm.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.usb",
-    "//src/devices/bind/fuchsia.usb.comm",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 fuchsia_cc_driver("usb-cdc-ecm-driver") {

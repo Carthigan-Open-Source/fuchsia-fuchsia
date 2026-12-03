@@ -4,7 +4,7 @@
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.COMM",
             "fuchsia.usb.PROTOCOL": "0",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.comm.SUBCLASS.CTRL"
+            "fuchsia.usb.SUBCLASS": "0x0d"
         },
         "expected": "match",
         "name": "Match CDC NCM function"
@@ -14,7 +14,7 @@
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.DEVICE",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.COMM",
             "fuchsia.usb.PROTOCOL": "0",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.comm.SUBCLASS.CTRL"
+            "fuchsia.usb.SUBCLASS": "0x0d"
         },
         "expected": "abort",
         "name": "Wrong protocol (DEVICE instead of FUNCTION)"
@@ -24,7 +24,7 @@
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.COMM",
             "fuchsia.usb.PROTOCOL": "0",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.comm.SUBCLASS.ETHERNET"
+            "fuchsia.usb.SUBCLASS": "0x06"
         },
         "expected": "abort",
         "name": "Wrong subclass (ECM ETHERNET instead of NCM CTRL)"

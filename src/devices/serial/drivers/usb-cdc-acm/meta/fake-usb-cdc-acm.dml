@@ -3,15 +3,18 @@
 // found in the LICENSE file.
 {
     name: "fake-usb-cdc-acm",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.CLASS.COMM",
-                subclass: "fuchsia.usb.comm.SUBCLASS.ABSTRACT",
+                class: "usb.CLASS.COMM",
+                subclass: "usb.COMM_SUBCLASS.ABSTRACT",
             },
         },
     },

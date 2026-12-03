@@ -116,6 +116,7 @@ The `program` section defines driver execution parameters and bind rules for sta
 #### Example: Standalone driver program block
 
 ```json5
+include: [ "driver/dml/usb.constants.dml" ],
 program: {
   binary: "driver/usb_mass_storage.so",
   colocate: "true",
@@ -123,9 +124,9 @@ program: {
   bind: {
     protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
     usb: {
-      class: "fuchsia.usb.CLASS.MASS_STORAGE",
-      subclass: "fuchsia.usb.massstorage.SUBCLASS.SCSI",
-      protocol: "fuchsia.usb.massstorage.PROTOCOL.BULK_ONLY"
+      class: "usb.CLASS.MASS_STORAGE",
+      subclass: "usb.MASS_STORAGE_SUBCLASS.SCSI",
+      protocol: "usb.MASS_STORAGE_PROTOCOL.BULK_ONLY"
     }
   }
 }
@@ -904,12 +905,11 @@ fuchsia.BIND_AUTOBIND != 0;
 
 ```bind
 using fuchsia.usb;
-using fuchsia.usb.massstorage;
 
 fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.INTERFACE;
 fuchsia.usb.CLASS == fuchsia.usb.CLASS.MASS_STORAGE;
-fuchsia.usb.SUBCLASS == fuchsia.usb.massstorage.SUBCLASS.SCSI;
-fuchsia.usb.PROTOCOL == fuchsia.usb.massstorage.PROTOCOL.BULK_ONLY;
+fuchsia.usb.SUBCLASS == 0x06; // SCSI
+fuchsia.usb.PROTOCOL == 0x50; // BULK_ONLY
 ```
 
 #### After: Unified meta/usb_mass_storage.dml
@@ -917,15 +917,16 @@ fuchsia.usb.PROTOCOL == fuchsia.usb.massstorage.PROTOCOL.BULK_ONLY;
 ```json5
 {
   name: "usb-mass-storage",
+  include: [ "driver/dml/usb.constants.dml" ],
   program: {
     colocate: "true",
     default_dispatcher_opts: [ "allow_sync_calls" ],
     bind: {
       protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
       usb: {
-        class: "fuchsia.usb.CLASS.MASS_STORAGE",
-        subclass: "fuchsia.usb.massstorage.SUBCLASS.SCSI",
-        protocol: "fuchsia.usb.massstorage.PROTOCOL.BULK_ONLY"
+        class: "usb.CLASS.MASS_STORAGE",
+        subclass: "usb.MASS_STORAGE_SUBCLASS.SCSI",
+        protocol: "usb.MASS_STORAGE_PROTOCOL.BULK_ONLY"
       }
     }
   },

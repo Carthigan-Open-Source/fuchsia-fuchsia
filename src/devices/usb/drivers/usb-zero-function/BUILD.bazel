@@ -16,6 +16,7 @@ dml_outputs(
     name = "usb-zero-function-dml",
     dml = "meta/usb-zero-function.dml",
     driver_name = "usb-zero-function",
+    includes = ["//sdk/lib/driver/dml:usb.constants.dml"],
 )
 
 driver_bind_bytecode(

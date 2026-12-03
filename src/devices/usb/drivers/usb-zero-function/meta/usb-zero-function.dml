@@ -3,12 +3,13 @@
 // found in the LICENSE file.
 {
     name: "usb-zero-function",
+    include: [ "driver/dml/usb.constants.dml" ],
     program: {
         colocate: "true",
         bind: {
             banjo: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+                class: "usb.CLASS.VENDOR_SPECIFIC",
                 subclass: 0,
                 protocol: [
                     1,

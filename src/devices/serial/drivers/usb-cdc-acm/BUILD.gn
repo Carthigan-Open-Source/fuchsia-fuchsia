@@ -21,10 +21,7 @@ driver_bind_rules("cdc_acm_bind") {
   dml_label = ":usb-cdc-acm-dml"
   bind_output = "usb-cdc-acm.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.usb",
-    "//src/devices/bind/fuchsia.usb.comm",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 source_set("common") {
@@ -80,10 +77,7 @@ driver_bind_rules("usb_cdc_acm_function_bind") {
   dml_label = ":fake-usb-cdc-acm-dml"
   bind_output = "fake-usb-cdc-acm.bindbc"
   tests = "meta/function_bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.usb",
-    "//src/devices/bind/fuchsia.usb.comm",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 fuchsia_cc_driver("fake-usb-cdc-acm-driver") {

@@ -25,10 +25,7 @@ driver_bind_rules("usb_video_bind") {
   dml_label = ":usb_video-dml"
   bind_output = "usb_video.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.usb",
-    "//src/devices/bind/fuchsia.usb.video",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 source_set("lib") {

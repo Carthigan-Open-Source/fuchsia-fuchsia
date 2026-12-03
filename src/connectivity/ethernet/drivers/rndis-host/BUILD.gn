@@ -15,10 +15,7 @@ driver_bind_rules("rndishost_bind") {
   dml_label = ":rndis-host-dml"
   bind_output = "rndis-host.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.usb",
-    "//src/devices/bind/fuchsia.usb.wireless",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 fuchsia_cc_driver("fuchsia_driver") {

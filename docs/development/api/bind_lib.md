@@ -52,10 +52,8 @@ These bind libraries are considered to be high level and generic. As such the
 properties can be extended by any vendor platform bind libraries.
 
 The hardware functionality namespace can be divided to more specific bind
-libraries through nesting. For example, the `fuchsia.usb` bind library contains
-high level properties for USB devices. If we want to define properties specific
-to USB mass storage devices, we can define them in a `fuchsia.usb.massstorage`
-bind library.
+libraries through nesting. For example, properties specific to GPT block
+partitions can be defined in a `fuchsia.block.gpt` bind library.
 
 ### Deprecated Banjo protocol
 
@@ -161,8 +159,8 @@ functionality.
 
 If the bind library is scoped by hardware functionality, then it should only
 extend from the bind libraries higher up in its namespace. For example, the
-`fuchsia.usb.audio` bind library can only extend properties from the
-`fuchsia.usb` and `fuchsia` bind library.
+`fuchsia.audio.intelhda` bind library can only extend properties from the
+`fuchsia.audio` and `fuchsia` bind libraries.
 
 Vendor platform bind libraries can extend from any hardware functionality bind
 libraries.

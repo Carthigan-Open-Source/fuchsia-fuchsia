@@ -3,7 +3,10 @@
 // found in the LICENSE file.
 {
     name: "usb-audio",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -13,18 +16,18 @@
                 {
                     protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
                     usb: {
-                        class: "fuchsia.usb.CLASS.AUDIO",
-                        subclass: "fuchsia.usb.audio.SUBCLASS.AUDIO_CONTROL",
+                        class: "usb.CLASS.AUDIO",
+                        subclass: "usb.AUDIO_SUBCLASS.AUDIO_CONTROL",
                         protocol: 0,
                     },
                 },
                 {
                     protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION",
                     usb: {
-                        class: "fuchsia.usb.CLASS.AUDIO",
+                        class: "usb.CLASS.AUDIO",
                         subclass: [
-                            "fuchsia.usb.audio.SUBCLASS.AUDIO_CONTROL",
-                            "fuchsia.usb.audio.SUBCLASS.AUDIO_STREAMING",
+                            "usb.AUDIO_SUBCLASS.AUDIO_CONTROL",
+                            "usb.AUDIO_SUBCLASS.AUDIO_STREAMING",
                         ],
                         protocol: 0,
                     },

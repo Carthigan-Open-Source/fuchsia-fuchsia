@@ -3,7 +3,10 @@
 // found in the LICENSE file.
 {
     name: "usb-cdc-ecm",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -22,16 +25,16 @@
                 {
                     protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
                     usb: {
-                        class: "fuchsia.usb.CLASS.COMM",
-                        subclass: "fuchsia.usb.comm.SUBCLASS.ETHERNET",
+                        class: "usb.CLASS.COMM",
+                        subclass: "usb.COMM_SUBCLASS.ETHERNET",
                         protocol: 0,
                     },
                 },
                 {
                     protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION",
                     usb: {
-                        class: "fuchsia.usb.CLASS.COMM",
-                        subclass: "fuchsia.usb.comm.SUBCLASS.ETHERNET",
+                        class: "usb.CLASS.COMM",
+                        subclass: "usb.COMM_SUBCLASS.ETHERNET",
                         protocol: 0,
                     },
                 },

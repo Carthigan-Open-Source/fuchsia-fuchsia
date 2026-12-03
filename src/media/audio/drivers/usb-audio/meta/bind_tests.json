@@ -11,7 +11,7 @@
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.AUDIO",
             "fuchsia.usb.PROTOCOL": "0",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.audio.SUBCLASS.AUDIO_STREAMING"
+            "fuchsia.usb.SUBCLASS": "0x02"
         },
         "expected": "match",
         "name": "StreamingAssociation"
@@ -21,7 +21,7 @@
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.AUDIO",
             "fuchsia.usb.PROTOCOL": "0",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.audio.SUBCLASS.AUDIO_CONTROL"
+            "fuchsia.usb.SUBCLASS": "0x01"
         },
         "expected": "match",
         "name": "ControlAssociation"
@@ -31,7 +31,7 @@
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.AUDIO",
             "fuchsia.usb.PROTOCOL": "0",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.audio.SUBCLASS.AUDIO_STREAMING"
+            "fuchsia.usb.SUBCLASS": "0x02"
         },
         "expected": "abort",
         "name": "StreamingInterface"
@@ -41,7 +41,7 @@
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.AUDIO",
             "fuchsia.usb.PROTOCOL": "0",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.audio.SUBCLASS.AUDIO_CONTROL"
+            "fuchsia.usb.SUBCLASS": "0x01"
         },
         "expected": "match",
         "name": "ControlInterface"

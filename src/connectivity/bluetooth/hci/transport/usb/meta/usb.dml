@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 {
     name: "bt-transport-usb",
+    include: [ "driver/dml/usb.constants.dml" ],
     program: {
         compat: "driver/bt-transport-usb.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -10,9 +11,9 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.DEVICE",
             usb: {
-                class: "fuchsia.usb.CLASS.WIRELESS",
-                subclass: "fuchsia.usb.wireless.SUBCLASS.MISC",
-                protocol: "fuchsia.usb.wireless.PROTOCOL.BLUETOOTH",
+                class: "usb.CLASS.WIRELESS",
+                subclass: "usb.WIRELESS_SUBCLASS.MISC",
+                protocol: "usb.WIRELESS_PROTOCOL.BLUETOOTH",
             },
         },
     },

@@ -3,15 +3,16 @@
 // found in the LICENSE file.
 {
     name: "usb-fastboot-function",
+    include: [ "driver/dml/usb.constants.dml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
         colocate: "true",
         bind: {
             usb: {
                 bind_protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
-                subclass: "fuchsia.google.platform.usb.SUBCLASS.FASTBOOT",
-                protocol: "fuchsia.google.platform.usb.PROTOCOL.FASTBOOT",
+                class: "usb.CLASS.VENDOR_SPECIFIC",
+                subclass: "usb.GOOGLE_SUBCLASS.FASTBOOT",
+                protocol: "usb.GOOGLE_PROTOCOL.FASTBOOT",
             },
         },
     },

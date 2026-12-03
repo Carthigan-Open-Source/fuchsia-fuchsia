@@ -16,10 +16,7 @@ driver_bind_rules("usb_adb_bind") {
   dml_label = ":usb-adb-function-dml"
   bind_output = "usb-adb-function.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.google.platform.usb",
-    "//src/devices/bind/fuchsia.usb",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 source_set("usb-adb-common") {

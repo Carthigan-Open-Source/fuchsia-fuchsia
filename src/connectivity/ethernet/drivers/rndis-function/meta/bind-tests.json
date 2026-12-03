@@ -12,8 +12,8 @@
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.MISC",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.misc.SUBCLASS.RNDIS",
-            "fuchsia.usb.PROTOCOL": "fuchsia.usb.misc.PROTOCOL.RNDIS_ETHERNET"
+            "fuchsia.usb.SUBCLASS": "0x04",
+            "fuchsia.usb.PROTOCOL": "0x01"
         }
     }
 ]

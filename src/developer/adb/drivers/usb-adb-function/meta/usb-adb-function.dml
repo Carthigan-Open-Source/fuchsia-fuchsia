@@ -3,16 +3,16 @@
 // found in the LICENSE file.
 {
     name: "usb-adb-function",
-    include: [],
+    include: [ "driver/dml/usb.constants.dml" ],
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
-                subclass: "fuchsia.google.platform.usb.SUBCLASS.ADB",
-                protocol: "fuchsia.google.platform.usb.PROTOCOL.ADB",
+                class: "usb.CLASS.VENDOR_SPECIFIC",
+                subclass: "usb.GOOGLE_SUBCLASS.ADB",
+                protocol: "usb.GOOGLE_PROTOCOL.ADB",
             },
         },
     },

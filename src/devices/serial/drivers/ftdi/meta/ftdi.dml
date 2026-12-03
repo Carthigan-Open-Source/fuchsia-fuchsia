@@ -3,6 +3,11 @@
 // found in the LICENSE file.
 {
     name: "ftdi",
+    include: [ "driver/dml/usb.constants.dml" ],
+    constants: {
+        FTDI232H_PID: 0x6014,
+        FTDI232R_PID: 0x6001,
+    },
     program: {
         colocate: "true",
         compat: "driver/ftdi.so",
@@ -10,10 +15,10 @@
         bind: {
             banjo: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             usb: {
-                vid: "fuchsia.usb.VID.FTDI",
+                vid: "usb.VID.FTDI",
                 pid: [
-                    "fuchsia.usb.PID.FTDI232H",
-                    "fuchsia.usb.PID.FTDI232R",
+                    "FTDI232H_PID",
+                    "FTDI232R_PID",
                 ],
             },
         },

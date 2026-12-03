@@ -3,14 +3,15 @@
 // found in the LICENSE file.
 {
     name: "usb-cdc-function",
+    include: [ "driver/dml/usb.constants.dml" ],
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.CLASS.COMM",
-                subclass: "fuchsia.usb.comm.SUBCLASS.ETHERNET",
+                class: "usb.CLASS.COMM",
+                subclass: "usb.COMM_SUBCLASS.ETHERNET",
                 protocol: 0,
             },
         },

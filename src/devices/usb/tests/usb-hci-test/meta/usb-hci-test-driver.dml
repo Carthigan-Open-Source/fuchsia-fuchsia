@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 {
     name: "usb_hci_test_bind",
+    include: [ "driver/dml/usb.constants.dml" ],
+    constants: { FUNCTION_TEST_PID: 0xa022 },
     program: {
         compat: "driver/usb-hci-test-driver.so",
         colocate: "true",
@@ -10,10 +12,10 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             usb: {
-                vid: "fuchsia.google.platform.usb.VID.GOOGLE",
-                pid: "fuchsia.google.platform.usb.PID.FUNCTION_TEST",
-                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
-                protocol: "fuchsia.google.platform.usb.PROTOCOL.XHCI_COMPLIANCE_TESTER",
+                vid: "usb.VID.GOOGLE",
+                pid: "FUNCTION_TEST_PID",
+                class: "usb.CLASS.VENDOR_SPECIFIC",
+                protocol: "usb.GOOGLE_PROTOCOL.XHCI_COMPLIANCE_TESTER",
             },
         },
     },

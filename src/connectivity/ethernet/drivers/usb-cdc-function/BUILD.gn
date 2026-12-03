@@ -16,10 +16,7 @@ driver_bind_rules("usb_cdc_bind") {
   dml_label = ":usb-cdc-function-dml"
   bind_output = "usb-cdc-function.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.usb",
-    "//src/devices/bind/fuchsia.usb.comm",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 source_set("usb-cdc-function-common") {

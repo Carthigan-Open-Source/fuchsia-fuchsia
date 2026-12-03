@@ -28,10 +28,7 @@ fuchsia_driver_dml("usb-fastboot-function-dml") {
 driver_bind_rules("bind") {
   dml_label = ":usb-fastboot-function-dml"
   bind_output = "usb-fastboot-function.bindbc"
-  deps = [
-    "//src/devices/bind/fuchsia.google.platform.usb",
-    "//src/devices/bind/fuchsia.usb",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 source_set("usb-fastboot-function-common") {

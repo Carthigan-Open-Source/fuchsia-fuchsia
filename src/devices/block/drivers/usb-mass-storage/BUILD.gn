@@ -16,10 +16,7 @@ driver_bind_rules("usb_mass_storage_bind") {
   dml_label = ":usb-mass-storage-dml"
   bind_output = "usb-mass-storage.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.usb",
-    "//src/devices/bind/fuchsia.usb.massstorage",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 fuchsia_cc_driver("usb-mass-storage-driver") {

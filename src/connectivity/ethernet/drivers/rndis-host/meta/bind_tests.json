@@ -3,8 +3,8 @@
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.WIRELESS",
-            "fuchsia.usb.PROTOCOL": "fuchsia.usb.wireless.PROTOCOL.MISC_RNDIS",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.wireless.SUBCLASS.MISC"
+            "fuchsia.usb.PROTOCOL": "0x03",
+            "fuchsia.usb.SUBCLASS": "0x01"
         },
         "expected": "match",
         "name": "RNDIS host"

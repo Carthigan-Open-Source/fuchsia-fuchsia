@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 {
     name: "ftdi_function_bind",
+    include: [ "driver/dml/usb.constants.dml" ],
+    constants: { TEST_FTDI_PROTOCOL: 0x01 },
     program: {
         binary: "driver/ftdi-fake-usb.so",
         colocate: "true",
@@ -10,9 +12,9 @@
         bind: {
             banjo: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
-                subclass: "fuchsia.usb.SUBCLASS.VENDOR_SPECIFIC",
-                protocol: "fuchsia.usb.PROTOCOL.TEST_FTDI",
+                class: "usb.CLASS.VENDOR_SPECIFIC",
+                subclass: "usb.SUBCLASS.VENDOR_SPECIFIC",
+                protocol: "TEST_FTDI_PROTOCOL",
             },
         },
     },

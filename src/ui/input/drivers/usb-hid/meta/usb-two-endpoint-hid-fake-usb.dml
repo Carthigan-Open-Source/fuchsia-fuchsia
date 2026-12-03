@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 {
     name: "two_endpoint_hid_bind",
+    include: [ "driver/dml/usb.constants.dml" ],
     program: {
         binary: "driver/usb-two-endpoint-hid-fake-usb.so",
         colocate: "true",
@@ -10,7 +11,7 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.CLASS.HID",
+                class: "usb.CLASS.HID",
                 protocol: "fuchsia.usb.hid.test.PROTOCOL.TWO_ENDPOINT",
             },
         },

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 {
     name: "rndis-host",
+    include: [ "driver/dml/usb.constants.dml" ],
     program: {
         colocate: "true",
         compat: "driver/rndis-host.so",
@@ -10,9 +11,9 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             usb: {
-                class: "fuchsia.usb.CLASS.WIRELESS",
-                subclass: "fuchsia.usb.wireless.SUBCLASS.MISC",
-                protocol: "fuchsia.usb.wireless.PROTOCOL.MISC_RNDIS",
+                class: "usb.CLASS.WIRELESS",
+                subclass: "usb.WIRELESS_SUBCLASS.MISC",
+                protocol: "usb.WIRELESS_PROTOCOL.MISC_RNDIS",
             },
         },
     },

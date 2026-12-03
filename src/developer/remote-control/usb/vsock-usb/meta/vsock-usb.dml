@@ -3,16 +3,19 @@
 // found in the LICENSE file.
 {
     name: "vsock-usb",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
         colocate: "true",
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
-                subclass: "fuchsia.google.platform.usb.SUBCLASS.VSOCK_BRIDGE",
-                protocol: "fuchsia.google.platform.usb.PROTOCOL.VSOCK_BRIDGE",
+                class: "usb.CLASS.VENDOR_SPECIFIC",
+                subclass: "usb.GOOGLE_SUBCLASS.VSOCK_BRIDGE",
+                protocol: "usb.GOOGLE_PROTOCOL.VSOCK_BRIDGE",
             },
         },
     },

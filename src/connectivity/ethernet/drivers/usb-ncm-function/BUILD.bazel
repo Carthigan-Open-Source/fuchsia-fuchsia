@@ -61,16 +61,14 @@ dml_outputs(
     name = "usb-ncm-function-dml",
     dml = "meta/usb-ncm-function.dml",
     driver_name = "usb-ncm-function",
+    includes = ["//sdk/lib/driver/dml:usb.constants.dml"],
 )
 
 driver_bind_bytecode(
     name = "usb-ncm-function-bind",
     bind_output = "usb-ncm-function.bindbc",
     dml = ":usb-ncm-function-dml",
-    deps = [
-        "//src/devices/bind/fuchsia.usb",
-        "//src/devices/bind/fuchsia.usb.comm",
-    ],
+    deps = ["//src/devices/bind/fuchsia.usb"],
 )
 
 driver_bind_bytecode_test(

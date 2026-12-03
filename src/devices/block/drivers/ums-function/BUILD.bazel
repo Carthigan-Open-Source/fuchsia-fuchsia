@@ -15,6 +15,7 @@ dml_outputs(
     name = "ums-function-dml",
     dml = "meta/ums-function.dml",
     driver_name = "ums-function",
+    includes = ["//sdk/lib/driver/dml:usb.constants.dml"],
 )
 
 driver_bind_bytecode(
@@ -23,7 +24,6 @@ driver_bind_bytecode(
     dml = ":ums-function-dml",
     deps = [
         "//src/devices/bind/fuchsia.usb",
-        "//src/devices/bind/fuchsia.usb.massstorage",
     ],
 )
 

@@ -43,9 +43,8 @@ if (is_host) {
       "//src/developer/ffx/*",
     ]
     deps = [
+      "//sdk/lib/driver/dml:usb_constants_rust",
       "//src/developer/lib/usb_vsock",
-      "//src/devices/bind/fuchsia.google.platform.usb:fuchsia.google.platform.usb_rust",
-      "//src/devices/bind/fuchsia.usb:fuchsia.usb_rust",
       "//src/lib/fuchsia-async",
       "//src/lib/usb_rs",
       "//third_party/rust_crates:futures",
@@ -60,9 +59,8 @@ if (is_host) {
     sources = [ "src/lib.rs" ]
     edition = "2024"
     deps = [
+             "//sdk/lib/driver/dml:usb_constants_rust",
              "//src/developer/lib/usb_vsock",
-             "//src/devices/bind/fuchsia.google.platform.usb:fuchsia.google.platform.usb_rust",
-             "//src/devices/bind/fuchsia.usb:fuchsia.usb_rust",
              "//src/lib/fuchsia-async",
              "//src/lib/usb_rs",
              "//third_party/rust_crates:futures",

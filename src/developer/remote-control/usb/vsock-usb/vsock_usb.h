@@ -32,7 +32,6 @@
 #include <variant>
 #include <vector>
 
-#include <bind/fuchsia/google/platform/usb/cpp/bind.h>
 #include <fbl/mutex.h>
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb-inspect/usb-inspect.h>

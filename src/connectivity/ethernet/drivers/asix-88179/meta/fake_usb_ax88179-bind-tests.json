@@ -6,7 +6,7 @@
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             "fuchsia.usb.VID": "fuchsia.usb.VID.ASIX",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.COMM",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.comm.SUBCLASS.ETHERNET",
+            "fuchsia.usb.SUBCLASS": "0x06",
             "fuchsia.usb.PROTOCOL": "0"
         }
     },
@@ -16,7 +16,7 @@
         "device": {
             "fuchsia.usb.VID": "fuchsia.usb.VID.ASIX",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.COMM",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.comm.SUBCLASS.ETHERNET",
+            "fuchsia.usb.SUBCLASS": "0x06",
             "fuchsia.usb.PROTOCOL": "0"
         }
     },
@@ -26,7 +26,7 @@
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.COMM",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.comm.SUBCLASS.ETHERNET",
+            "fuchsia.usb.SUBCLASS": "0x06",
             "fuchsia.usb.PROTOCOL": "0"
         }
     },
@@ -36,7 +36,7 @@
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             "fuchsia.usb.VID": "fuchsia.usb.VID.ASIX",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.comm.SUBCLASS.ETHERNET",
+            "fuchsia.usb.SUBCLASS": "0x06",
             "fuchsia.usb.PROTOCOL": "0"
         }
     },
@@ -57,7 +57,7 @@
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             "fuchsia.usb.VID": "fuchsia.usb.VID.ASIX",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.COMM",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.comm.SUBCLASS.ETHERNET"
+            "fuchsia.usb.SUBCLASS": "0x06"
         }
     }
 ]

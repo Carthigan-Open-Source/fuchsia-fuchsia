@@ -3,13 +3,16 @@
 // found in the LICENSE file.
 {
     name: "usb-hid",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
-            usb: { class: "fuchsia.usb.CLASS.HID" },
+            usb: { class: "usb.CLASS.HID" },
         },
     },
     capabilities: [

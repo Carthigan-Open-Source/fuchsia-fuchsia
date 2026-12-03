@@ -10,8 +10,8 @@
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.MASS_STORAGE",
-            "fuchsia.usb.PROTOCOL": "fuchsia.usb.massstorage.PROTOCOL.BULK_ONLY",
-            "fuchsia.usb.SUBCLASS": "fuchsia.usb.massstorage.SUBCLASS.SCSI"
+            "fuchsia.usb.PROTOCOL": "0x50",
+            "fuchsia.usb.SUBCLASS": "0x06"
         },
         "expected": "match",
         "name": "Vendor"

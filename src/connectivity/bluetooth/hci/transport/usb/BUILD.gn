@@ -17,10 +17,7 @@ driver_bind_rules("bt_transport_usb_bind") {
   dml_label = ":bt_transport_usb-dml"
   bind_output = "bt-transport-usb.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.usb",
-    "//src/devices/bind/fuchsia.usb.wireless",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 fuchsia_cc_driver("bt-transport-usb-driver") {

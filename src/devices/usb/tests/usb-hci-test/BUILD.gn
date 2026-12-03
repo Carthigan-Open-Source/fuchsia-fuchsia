@@ -15,10 +15,7 @@ fuchsia_driver_dml("usb-hci-test-driver-dml") {
 driver_bind_rules("usb_hci_test_bind") {
   dml_label = ":usb-hci-test-driver-dml"
   tests = "meta/test_bind.json"
-  deps = [
-    "//src/devices/bind/fuchsia.google.platform.usb",
-    "//src/devices/bind/fuchsia.usb",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 group("tests") {

@@ -14,10 +14,7 @@ driver_bind_rules("usb_audio_bind") {
   dml_label = ":usb-audio-dml"
   bind_output = "usb-audio.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.usb",
-    "//src/devices/bind/fuchsia.usb.audio",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 group("tests") {

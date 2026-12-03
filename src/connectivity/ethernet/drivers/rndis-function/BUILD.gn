@@ -16,10 +16,7 @@ driver_bind_rules("rndis_function_bind") {
   dml_label = ":rndis-function-dml"
   bind_output = "rndis-function.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.usb",
-    "//src/devices/bind/fuchsia.usb.misc",
-  ]
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 source_set("common") {
