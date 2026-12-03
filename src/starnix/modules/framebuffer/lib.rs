@@ -22,7 +22,6 @@ use starnix_core::mm::memory::MemoryObject;
 use starnix_core::task::{ArgNameAndValue, CurrentTask, Kernel};
 use starnix_core::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
-use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
 use starnix_core::vfs::{
     CloseFreeSafe, DEFAULT_BYTES_PER_BLOCK, FileObject, FileOps, NamespaceNode,
     fileops_impl_memory, fileops_impl_noop_sync,
@@ -410,12 +409,12 @@ fn register_display_stub_devices(registry: &DeviceRegistry) -> Result<(), Errno>
             build_device_directory(device, dir);
             dir.entry(
                 "display_power_state",
-                StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
                 mode!(IFREG, 0o644),
             );
             dir.entry(
                 "panel_power_state",
-                StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
                 mode!(IFREG, 0o644),
             );
         },
@@ -445,7 +444,7 @@ fn register_display_stub_devices(registry: &DeviceRegistry) -> Result<(), Errno>
             build_device_directory(device, dir);
             dir.entry(
                 "brightness",
-                StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
                 mode!(IFREG, 0o444),
             );
         },

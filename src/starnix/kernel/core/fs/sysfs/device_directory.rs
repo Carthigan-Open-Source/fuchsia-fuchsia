@@ -6,7 +6,7 @@ use crate::device::kobject::{Device, UEventFsNode};
 use crate::task::CurrentTask;
 use crate::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
 use crate::vfs::pseudo::simple_file::{BytesFile, BytesFileOps};
-use crate::vfs::pseudo::stub_empty_file::StubEmptyFile;
+use crate::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use crate::vfs::{DEFAULT_BYTES_PER_BLOCK, FsNodeOps};
 use starnix_logging::{bug_ref, track_stub};
 use starnix_uapi::errno;
@@ -37,7 +37,7 @@ pub fn build_block_device_directory(
         dir.entry("read_ahead_kb", BytesFile::new_node(ReadAheadKbFile), mode!(IFREG, 0o644));
         dir.entry(
             "scheduler",
-            StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/322907749")),
+            StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/322907749"), b""),
             mode!(IFREG, 0o644),
         );
     });

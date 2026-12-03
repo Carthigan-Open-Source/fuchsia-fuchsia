@@ -19,7 +19,7 @@ use starnix_core::mm::{MemoryAccessor, MemoryAccessorExt, ProtectionFlags};
 use starnix_core::security;
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::buffers::{InputBuffer, VecOutputBuffer};
-use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
+use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{
     FileHandle, FileObject, FileObjectState, FileOps, FileToken, FsString, NamespaceNode,
     OutputBuffer, fileops_impl_dataless, fileops_impl_noop_sync, fileops_impl_seekable,
@@ -89,7 +89,10 @@ pub fn device_mapper_init(kernel: &Kernel) -> Result<(), Errno> {
                 dir.subdir("parameters", dir_mode, |dir| {
                     dir.entry(
                         "max_age_seconds",
-                        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                        StubBytesFile::new_node_read_only(
+                            bug_ref!("https://fxbug.dev/452096300"),
+                            b"",
+                        ),
                         mode!(IFREG, 0o644),
                     );
                 });
@@ -98,7 +101,10 @@ pub fn device_mapper_init(kernel: &Kernel) -> Result<(), Errno> {
                 dir.subdir("parameters", dir_mode, |dir| {
                     dir.entry(
                         "prefetch_cluster",
-                        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/322893670")),
+                        StubBytesFile::new_node_read_only(
+                            bug_ref!("https://fxbug.dev/322893670"),
+                            b"",
+                        ),
                         mode!(IFREG, 0o644),
                     );
                 });

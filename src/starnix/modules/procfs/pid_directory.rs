@@ -16,7 +16,7 @@ use starnix_core::vfs::pseudo::simple_file::{
     BytesFile, BytesFileOps, SimpleFileNode, parse_i32_file, parse_unsigned_file,
     serialize_for_file,
 };
-use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
+use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::pseudo::vec_directory::{VecDirectory, VecDirectoryEntry};
 use starnix_core::vfs::{
     CallbackSymlinkNode, CheckAccessReason, CloseFreeSafe, DirEntry, DirEntryOps,
@@ -347,10 +347,14 @@ impl FsNodeOps for TaskDirectoryNode {
             }
             b"mem" => Box::new(MemFile::new_node(target)),
             b"root" => Box::new(TaskSymlinkNode::new(target, TaskSymlinkKind::Root)),
-            b"sched" => Box::new(StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/322893980"))),
-            b"schedstat" => {
-                Box::new(StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/322894256")))
-            }
+            b"sched" => Box::new(StubBytesFile::new_node_read_only(
+                bug_ref!("https://fxbug.dev/322893980"),
+                b"",
+            )),
+            b"schedstat" => Box::new(StubBytesFile::new_node_read_only(
+                bug_ref!("https://fxbug.dev/322894256"),
+                b"",
+            )),
             b"smaps" => {
                 let target_for_file = target.clone();
                 Box::new(PtraceCheckedNode::new_node(

@@ -6,7 +6,7 @@
 
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::pseudo::simple_directory::{SimpleDirectory, SimpleDirectoryMutator};
-use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
+use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{
     CacheMode, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsStr,
 };
@@ -41,27 +41,27 @@ impl DebugFs {
         dir.subdir("binder", dir_mode, |dir| {
             dir.entry(
                 "failed_transaction_log",
-                StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
                 mode!(IFREG, 0o444),
             );
             dir.entry(
                 "state",
-                StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
                 mode!(IFREG, 0o444),
             );
             dir.entry(
                 "stats",
-                StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
                 mode!(IFREG, 0o444),
             );
             dir.entry(
                 "transaction_log",
-                StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
                 mode!(IFREG, 0o444),
             );
             dir.entry(
                 "transactions",
-                StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
                 mode!(IFREG, 0o444),
             );
         });
@@ -69,7 +69,7 @@ impl DebugFs {
             dir.subdir("mmc0:0001", dir_mode, |dir| {
                 dir.entry(
                     "ext_csd",
-                    StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                    StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
                     mode!(IFREG, 0o444),
                 );
             });

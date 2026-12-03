@@ -10,7 +10,7 @@ use starnix_core::fs::sysfs::{BlockDeviceInfo, build_block_device_directory};
 use starnix_core::task::{CurrentTask, Kernel, KernelStats};
 use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
 use starnix_core::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
-use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
+use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{
     FileOps, FsNodeOps, NamespaceNode, fileops_impl_dataless, fileops_impl_noop_sync,
     fileops_impl_seekless,
@@ -78,13 +78,13 @@ fn build_zram_device_directory(
     build_block_device_directory(device, block_info, dir);
     dir.entry(
         "idle",
-        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/322892951")),
+        StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/322892951"), b""),
         mode!(IFREG, 0o664),
     );
     for name in ["backing_dev", "recomp_algorithm", "recompress"] {
         dir.entry(
             name,
-            StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+            StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
             mode!(IFREG, 0o444),
         );
     }

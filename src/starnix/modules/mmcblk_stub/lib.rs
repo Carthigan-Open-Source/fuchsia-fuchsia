@@ -10,7 +10,7 @@ use starnix_core::fs::sysfs::{
     BlockDeviceInfo, build_block_device_directory, build_device_directory,
 };
 use starnix_core::task::{CurrentTask, Kernel};
-use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
+use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{FileOps, FsString, NamespaceNode};
 use starnix_logging::{bug_ref, track_stub};
 use starnix_uapi::device_id::DeviceId;
@@ -51,7 +51,7 @@ pub fn mmcblk_stub_device_init(kernel: &Kernel) -> Result<(), Errno> {
             for name in ["fwrev", "hwrev", "life_time", "manfid", "pre_eol_info", "serial"] {
                 dir.entry(
                     name,
-                    StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                    StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
                     mode!(IFREG, 0o444),
                 );
             }

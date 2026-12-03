@@ -32,7 +32,7 @@ use starnix_core::security;
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::fs_registry::FsRegistry;
 use starnix_core::vfs::pseudo::simple_file::{BytesFile, SimpleFileNode};
-use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
+use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{
     CloseFreeSafe, DirEntry, DirectoryEntryType, DirentSink, FileObject, FileOps, FileSystemHandle,
     FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, SymlinkNode, emit_dotdot,
@@ -180,14 +180,16 @@ const KALLSYMS: &[(u64, char, &str)] = &[
 ];
 
 /// Creates a stub file that logs a message with the associated bug when it is accessed.
+#[track_caller]
 fn stub_file(fs: &FileSystemHandle, bug: BugRef) -> FsNodeHandle {
-    read_only_file(fs, StubEmptyFile::new_node(bug))
+    read_only_file(fs, StubBytesFile::new_node_read_only(bug, b""))
 }
 
 /// Creates a stub file that is only readable by root and logs a message with the associated bug
 /// when it is accessed.
+#[track_caller]
 fn root_read_only_stub_file(fs: &FileSystemHandle, bug: BugRef) -> FsNodeHandle {
-    root_read_only_file(fs, StubEmptyFile::new_node(bug))
+    root_read_only_file(fs, StubBytesFile::new_node_read_only(bug, b""))
 }
 
 /// Returns a new `BytesFile` containing the provided `bytes`.

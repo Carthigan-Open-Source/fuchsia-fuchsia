@@ -13,7 +13,6 @@ use crate::fs::sysfs::build_device_directory;
 use crate::task::{CurrentTask, Kernel, register_delayed_release};
 use crate::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
 use crate::vfs::pseudo::stub_bytes_file::StubBytesFile;
-use crate::vfs::pseudo::stub_empty_file::StubEmptyFile;
 use crate::vfs::{FileOps, FsStr, FsString, NamespaceNode};
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
 use starnix_logging::{bug_ref, log_error};
@@ -698,7 +697,7 @@ impl DeviceRegistry {
                 build_device_directory(device, dir);
                 dir.entry(
                     "address",
-                    StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                    StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
                     mode!(IFREG, 0o444),
                 );
             },
@@ -2065,7 +2064,7 @@ mod tests {
             bus_dev.edit_dir(kernel, |dir| {
                 dir.entry(
                     "extra_attr",
-                    StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/560216403")),
+                    StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/560216403"), b""),
                     mode!(IFREG, 0o444),
                 );
             });
@@ -2084,7 +2083,7 @@ mod tests {
             bus_dev_check.edit_dir(kernel, |dir| {
                 dir.entry(
                     "extra_attr",
-                    StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/560216403")),
+                    StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/560216403"), b""),
                     mode!(IFREG, 0o444),
                 );
             });

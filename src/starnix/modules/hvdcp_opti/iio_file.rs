@@ -10,7 +10,7 @@ use starnix_core::task::CurrentTask;
 use starnix_core::vfs::FsNodeOps;
 use starnix_core::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
 use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps, serialize_for_file};
-use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
+use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_logging::{bug_ref, log_error};
 use starnix_uapi::errno;
 use starnix_uapi::errors::Errno;
@@ -103,17 +103,17 @@ pub fn build_usb_power_supply_directory(
     dir.entry("voltage_now", IioFile::new_node(proxy.clone(), "voltage_now"), mode!(IFREG, 0o444));
     dir.entry(
         "capacity",
-        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+        StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
         mode!(IFREG, 0o444),
     );
     dir.entry(
         "capacity_level",
-        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+        StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
         mode!(IFREG, 0o444),
     );
     dir.entry(
         "status",
-        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+        StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
         mode!(IFREG, 0o444),
     );
 }
@@ -138,7 +138,7 @@ pub fn build_battery_power_supply_directory(
     dir.entry("status", IioFile::new_node(proxy.clone(), "battery_status"), mode!(IFREG, 0o444));
     dir.entry(
         "capacity_level",
-        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+        StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
         mode!(IFREG, 0o444),
     );
 }
@@ -147,17 +147,17 @@ pub fn build_bms_power_supply_directory(device: &Device, dir: &SimpleDirectoryMu
     build_device_directory(device, dir);
     dir.entry(
         "capacity",
-        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+        StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
         mode!(IFREG, 0o444),
     );
     dir.entry(
         "capacity_level",
-        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+        StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
         mode!(IFREG, 0o444),
     );
     dir.entry(
         "status",
-        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+        StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
         mode!(IFREG, 0o444),
     );
 }

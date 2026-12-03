@@ -9,7 +9,7 @@ use crate::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
 use crate::vfs::pseudo::simple_file::{
     BytesFile, BytesFileOps, SimpleFileNode, parse_unsigned_file,
 };
-use crate::vfs::pseudo::stub_empty_file::StubEmptyFile;
+use crate::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use crate::vfs::{FsNodeOps, FsString};
 use fidl_fuchsia_hardware_cpu_ctrl as fcpuctrl;
 use fidl_fuchsia_hardware_power_stats as fpowerstats;
@@ -257,7 +257,7 @@ fn build_cpu_directory(
 
     dir.entry(
         "cpu_capacity",
-        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+        StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
         mode!(IFREG, 0o444),
     );
     dir.subdir("cpuidle", 0o755, |dir| {
@@ -375,7 +375,7 @@ fn build_cpufreq_directory(dir: &SimpleDirectoryMutator, domain: &Arc<CpuFreqDom
         dir.entry("reset", CpuFreqStatsResetFile::new_node(), mode!(IFREG, 0o200));
         dir.entry(
             "time_in_state",
-            StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+            StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/452096300"), b""),
             mode!(IFREG, 0o444),
         );
     });

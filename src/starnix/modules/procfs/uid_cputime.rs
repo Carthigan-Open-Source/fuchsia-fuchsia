@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use starnix_core::vfs::pseudo::simple_directory::SimpleDirectory;
-use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
+use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{FileSystemHandle, FsNodeHandle};
 use starnix_logging::bug_ref;
 use starnix_uapi::file_mode::mode;
@@ -13,12 +13,12 @@ pub fn uid_cputime_directory(fs: &FileSystemHandle) -> FsNodeHandle {
     dir.edit(fs, |dir| {
         dir.entry(
             "remove_uid_range",
-            StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/322894025")),
+            StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/322894025"), b""),
             mode!(IFREG, 0o222),
         );
         dir.entry(
             "show_uid_stat",
-            StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/322893886")),
+            StubBytesFile::new_node_read_only(bug_ref!("https://fxbug.dev/322893886"), b""),
             mode!(IFREG, 0o444),
         );
     });

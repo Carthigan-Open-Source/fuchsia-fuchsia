@@ -6,7 +6,7 @@ use anyhow::{Error, bail};
 use starnix_core::fs::sysfs::build_device_directory;
 use starnix_core::task::{ArgNameAndValue, Kernel};
 use starnix_core::vfs::pseudo::simple_file::BytesFile;
-use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
+use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_logging::bug_ref;
 use starnix_uapi::file_mode::mode;
 
@@ -70,7 +70,10 @@ pub fn module_init(kernel: &Kernel, args: &[&str]) -> Result<(), Error> {
                     // configure explicit SoC identification attributes.
                     dir.entry(
                         name,
-                        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
+                        StubBytesFile::new_node_read_only(
+                            bug_ref!("https://fxbug.dev/452096300"),
+                            b"",
+                        ),
                         mode!(IFREG, 0o444),
                     );
                 }
