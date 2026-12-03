@@ -21,6 +21,7 @@ load(
 )
 load(
     "@fuchsia_rules_common//packages:providers.bzl",
+    "FuchsiaPackageInfo",
     "FuchsiaPackageResourcesInfo",
 )
 
@@ -366,6 +367,16 @@ def _fuchsia_collect_unstripped_binaries_aspect_impl(target, aspect_ctx):
     Returns:
         A `FuchsiaCollectedUnstrippedBinariesInfo` provider instance.
     """
+
+    # Do not traverse through a FuchsiaPackageInfo boundary. Each package owns
+    # its own binaries and debug symbols; targets referencing a package's
+    # outputs (for example, packaging another package's meta.far as a resource)
+    # must not pull the inner package's binaries into an outer package.
+    if FuchsiaPackageInfo in target:
+        return FuchsiaCollectedUnstrippedBinariesInfo(
+            source_search_root_to_unstripped_binaries = {},
+        )
+
     return _merge_unstripped_binaries_infos(
         target,
         _get_target_deps_from_attributes(aspect_ctx.rule.attr, aspect_ctx.rule.kind),

@@ -8,17 +8,20 @@ load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
 load(
     "@rules_fuchsia//fuchsia/private:fuchsia_debug_symbols.bzl",
     "fuchsia_debug_symbols",
+    "fuchsia_unstripped_binary",
 )
 load(
     "@rules_fuchsia//fuchsia_rules_common/debug_symbols:debug_symbols.bzl",
+    "find_and_process_unstripped_binaries",
     "fuchsia_collect_all_debug_symbols_infos_aspect",
     "transform_collected_debug_symbols_infos",
 )
 load(
     "@rules_fuchsia//fuchsia_rules_common/debug_symbols:providers.bzl",
+    "FuchsiaCollectedUnstrippedBinariesInfo",
     "FuchsiaDebugSymbolInfo",
 )
-load("//test_utils:make_file.bzl", "make_file")
+load("//test_utils:make_file.bzl", "make_fake_package", "make_file")
 
 def _top_level_target_impl(ctx):
     return transform_collected_debug_symbols_infos(
@@ -223,8 +226,76 @@ def _test_debug_symbols_collection():
         """,
     )
 
+def _unstripped_binaries_barrier_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target_under_test = analysistest.target_under_test(env)
+    asserts.true(
+        env,
+        FuchsiaCollectedUnstrippedBinariesInfo in target_under_test,
+        "target does not contain FuchsiaCollectedUnstrippedBinariesInfo",
+    )
+    collected = []
+    for bins in target_under_test[FuchsiaCollectedUnstrippedBinariesInfo].source_search_root_to_unstripped_binaries.values():
+        for b in bins.to_list():
+            collected.append(b.dest)
+    asserts.equals(
+        env,
+        ctx.attr.expected_dests,
+        sorted(collected),
+        msg = "unstripped binary collection crossed a FuchsiaPackageInfo barrier",
+    )
+    return analysistest.end(env)
+
+_unstripped_binaries_barrier_test = analysistest.make(
+    _unstripped_binaries_barrier_test_impl,
+    attrs = {
+        "expected_dests": attr.string_list(),
+    },
+)
+
+def _test_unstripped_binaries_package_barrier():
+    _make_files(["barrier_dummy.elf"])
+
+    fuchsia_unstripped_binary(
+        name = "inner_pkg_unstripped_bin",
+        dest = "bin/inner_should_not_leak",
+        unstripped_file = ":barrier_dummy.elf",
+        stripped_file = ":barrier_dummy.elf",
+        tags = ["manual"],
+    )
+
+    make_fake_package(
+        name = "inner_pkg_for_unstripped_barrier",
+        deps = [":inner_pkg_unstripped_bin"],
+        tags = ["manual"],
+    )
+
+    fuchsia_unstripped_binary(
+        name = "outer_unstripped_bin",
+        dest = "bin/outer",
+        unstripped_file = ":barrier_dummy.elf",
+        stripped_file = ":barrier_dummy.elf",
+        tags = ["manual"],
+    )
+
+    find_and_process_unstripped_binaries(
+        name = "find_unstripped_with_pkg_barrier",
+        deps = [
+            ":outer_unstripped_bin",
+            ":inner_pkg_for_unstripped_barrier",
+        ],
+        tags = ["manual"],
+    )
+
+    _unstripped_binaries_barrier_test(
+        name = "test_unstripped_binaries_package_barrier",
+        target_under_test = ":find_unstripped_with_pkg_barrier",
+        expected_dests = ["bin/outer"],
+    )
+
 def debug_symbols_test_suite(name, **kwargs):
     _test_debug_symbols_collection()
+    _test_unstripped_binaries_package_barrier()
 
     native.test_suite(
         name = name,
@@ -234,6 +305,7 @@ def debug_symbols_test_suite(name, **kwargs):
             ":test_nested_aspects_works",
             ":test_label_list_works",
             ":test_label_merge_all_attrs_works",
+            ":test_unstripped_binaries_package_barrier",
         ],
         **kwargs
     )

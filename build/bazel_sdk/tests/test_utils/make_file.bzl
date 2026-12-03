@@ -6,6 +6,7 @@
 
 # buildifier: disable=bzl-visibility
 load("@rules_fuchsia//fuchsia/private:providers.bzl", "FuchsiaComponentManifestInfo")
+load("@rules_fuchsia//fuchsia_rules_common/packages:providers.bzl", "FuchsiaPackageInfo")
 
 def _make_file_impl(ctx):
     f = ctx.actions.declare_file(ctx.attr.filename)
@@ -40,5 +41,20 @@ make_fake_component_manifest = rule(
     implementation = _make_fake_component_manifest_impl,
     attrs = {
         "component_name": attr.string(mandatory = True),
+    },
+)
+
+def _make_fake_package_impl(ctx):
+    f = ctx.actions.declare_file(ctx.label.name + "_meta.far")
+    ctx.actions.write(f, content = "")
+    return [
+        DefaultInfo(files = depset([f])),
+        FuchsiaPackageInfo(),
+    ]
+
+make_fake_package = rule(
+    implementation = _make_fake_package_impl,
+    attrs = {
+        "deps": attr.label_list(),
     },
 )

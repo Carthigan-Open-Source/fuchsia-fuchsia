@@ -6,6 +6,7 @@
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
 load("@rules_fuchsia//fuchsia:defs.bzl", "fuchsia_find_all_package_resources", "fuchsia_package_resource", "fuchsia_package_resource_collection")
 load("@rules_fuchsia//fuchsia/private:providers.bzl", "FuchsiaCollectedPackageResourcesInfo", "FuchsiaPackageResourcesInfo")
+load("//test_utils:make_file.bzl", "make_fake_package")
 
 ## Provider Tests
 
@@ -247,6 +248,39 @@ def _test_resource_collection_contents():
         expected_dests = expected_dests,
     )
 
+def _test_resource_collection_stops_at_package_barrier():
+    fuchsia_package_resource(
+        name = "inner_pkg_resource",
+        dest = "data/inner_should_not_leak",
+        src = ":text_file.txt",
+        tags = ["manual"],
+    )
+
+    make_fake_package(
+        name = "inner_pkg",
+        deps = [":inner_pkg_resource"],
+        tags = ["manual"],
+    )
+
+    fuchsia_package_resource(
+        name = "outer_meta_far_resource",
+        dest = "data/outer/meta.far",
+        src = ":inner_pkg",
+        tags = ["manual"],
+    )
+
+    fuchsia_find_all_package_resources(
+        name = "find_all_resources_with_pkg_barrier",
+        deps = [":outer_meta_far_resource"],
+        tags = ["manual"],
+    )
+
+    resource_collection_test(
+        name = "resource_collection_package_barrier_test",
+        target_under_test = ":find_all_resources_with_pkg_barrier",
+        expected_dests = ["data/outer/meta.far"],
+    )
+
 # Entry point from the BUILD file; macro for running each test case's macro and
 # declaring a test suite that wraps them together.
 # buildifier: disable=function-docstring
@@ -256,6 +290,7 @@ def fuchsia_package_resource_test_suite(name, **kwargs):
     _test_empty_dest_failure()
     _test_multiple_resources()
     _test_resource_collection_contents()
+    _test_resource_collection_stops_at_package_barrier()
 
     native.test_suite(
         name = name,
@@ -264,6 +299,7 @@ def fuchsia_package_resource_test_suite(name, **kwargs):
             ":multi_provider_contents_test",
             ":empty_dest_should_fail_test",
             ":resource_collection_test",
+            ":resource_collection_package_barrier_test",
         ],
         **kwargs
     )

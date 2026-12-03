@@ -17,6 +17,7 @@ load(
 load(
     "@fuchsia_rules_common//packages:providers.bzl",
     "FuchsiaCollectedPackageResourcesInfo",
+    "FuchsiaPackageInfo",
     "FuchsiaPackageResourcesInfo",
 )
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
@@ -383,6 +384,15 @@ def _collect_package_resources_info(deps):
     return resource_depsets
 
 def _collect_all_package_resources_aspect_impl(target, aspect_ctx):
+    # Do not traverse through a FuchsiaPackageInfo boundary (mirroring GN's
+    # distribution_entries_barrier on fuchsia_package). Targets referencing a
+    # package's outputs (for example, packaging another package's meta.far as a
+    # resource) must not absorb the inner package's resources.
+    if FuchsiaPackageInfo in target:
+        return FuchsiaCollectedPackageResourcesInfo(
+            collected_resources = depset(),
+        )
+
     direct = []
     if FuchsiaPackageResourcesInfo in target:
         direct.extend(target[FuchsiaPackageResourcesInfo].resources)
