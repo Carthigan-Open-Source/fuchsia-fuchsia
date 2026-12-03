@@ -34,8 +34,6 @@ extern std::string GetTestPolicyName() { return "mprotect_policy"; }
 
 namespace {
 
-constexpr int kReadIndex = 0;
-constexpr int kWriteIndex = 1;
 constexpr char kExecmodNoTestLabel[] = "test_u:test_r:mprotect_execmod_no_test_t:s0";
 
 void *GetCurrentStackPage() {
@@ -82,59 +80,25 @@ TEST(MProtectTest, ExecMemWorksForMapStack) {
 TEST(MProtectTest, ExecStackOfChildThread) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
-    // Create the thread that will return the address of its stack
-    struct ThreadArgs {
-      // The pipe to notify the parent thread that the child has set the stack
-      int stack_was_set_fd[2] = {-1, -1};
-      // The pipe to notify the child thread that it can exit
-      int child_can_exit_fd[2] = {-1, -1};
-      void *stack = nullptr;
-    };
+    std::barrier stack_ready(2);
+    std::barrier mprotect_done(2);
+    void *child_stack = nullptr;
 
-    ThreadArgs thread_args;
-    ASSERT_THAT(pipe(thread_args.stack_was_set_fd), SyscallSucceeds());
-    auto cleanup_stack_was_set = fit::defer([&]() {
-      SAFE_SYSCALL(close(thread_args.stack_was_set_fd[0]));
-      SAFE_SYSCALL(close(thread_args.stack_was_set_fd[1]));
+    std::thread child([&] {
+      child_stack = GetCurrentStackPage();
+      stack_ready.arrive_and_wait();
+      mprotect_done.arrive_and_wait();
     });
-    ASSERT_THAT(pipe(thread_args.child_can_exit_fd), SyscallSucceeds());
-    auto cleanup_child_can_exit = fit::defer([&]() {
-      SAFE_SYSCALL(close(thread_args.child_can_exit_fd[0]));
-      SAFE_SYSCALL(close(thread_args.child_can_exit_fd[1]));
+    auto join_child = fit::defer([&] {
+      mprotect_done.arrive_and_wait();
+      child.join();
     });
 
-    pthread_t thread;
-    auto thread_lambda = [](void *ptr) -> void * {
-      ThreadArgs *args = reinterpret_cast<ThreadArgs *>(ptr);
-      args->stack = GetCurrentStackPage();
-
-      // Signal to the parent that the stack address is set
-      char ready_signal = 'R';
-      SAFE_SYSCALL(write(args->stack_was_set_fd[kWriteIndex], &ready_signal, sizeof(ready_signal)));
-
-      // Wait for the parent to signal that it's done with mprotect
-      char exit_signal = 0;
-      SAFE_SYSCALL(read(args->child_can_exit_fd[kReadIndex], &exit_signal, sizeof(exit_signal)));
-      EXPECT_EQ(exit_signal, 'E');
-      return nullptr;
-    };
-
-    ASSERT_EQ(pthread_create(&thread, nullptr, +thread_lambda, &thread_args), 0);
-    auto join_thread = fit::defer([&]() {
-      char exit_signal = 'E';
-      SAFE_SYSCALL(
-          write(thread_args.child_can_exit_fd[kWriteIndex], &exit_signal, sizeof(exit_signal)));
-      pthread_join(thread, nullptr);
-    });
-
-    // Wait until the child thread has set the stack and signaled us
-    unsigned char ready_ack = 0;
-    SAFE_SYSCALL(read(thread_args.stack_was_set_fd[kReadIndex], &ready_ack, sizeof(ready_ack)));
-    ASSERT_EQ(ready_ack, 'R');
+    stack_ready.arrive_and_wait();
 
     long pagesize = sysconf(_SC_PAGESIZE);
-    int result = mprotect(thread_args.stack, pagesize, PROT_READ | PROT_WRITE | PROT_EXEC);
-    EXPECT_THAT(result, SyscallSucceeds());
+    EXPECT_THAT(mprotect(child_stack, pagesize, PROT_READ | PROT_WRITE | PROT_EXEC),
+                SyscallSucceeds());
   }));
 }
 
@@ -145,46 +109,33 @@ TEST(MProtectTest, ExecStackOfChildThread) {
 TEST(MProtectTest, ExecStackAfterModifyingStackpointer) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
-    pthread_t thread;
-    auto thread_lambda = [](void *ptr) -> void * {
+    std::thread thread([] {
       // Reserve an area of memory that the stack pointer will be made to point to
       const long pagesize = sysconf(_SC_PAGESIZE);
-      auto mapping = test_helper::ScopedMMap::MMap(nullptr, pagesize, PROT_NONE,
-                                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-      EXPECT_TRUE(mapping.is_ok()) << mapping.error_value();
-      void *temporary_stackpointer_value = mapping->mapping();
+      auto mapping =
+          ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(pagesize, PROT_NONE));
+      void *temporary_stackpointer_value = mapping.mapping();
 
       // Get the pointer to the stack
       void *stack = GetCurrentStackPage();
 
-      int prot = PROT_READ | PROT_WRITE | PROT_EXEC;
-      int result = -1;
+      const unsigned long prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+      long result = __NR_mprotect;
+      uintptr_t saved_rsp = 0;
 
-      // Temporarily change the stack pointer before calling `mprotect`. Pseudo code equivalent:
-      //   %%rbx = %%rsp
-      //   %%rsp = temporary_stackpointer_value
-      //   result = mprotect(stack, pagesize, prot)
-      //   %%rsp = %%rbx
+      // Temporarily change the stack pointer before calling `mprotect`.
       asm volatile(
-          "movq %1, %%rdi\n"     // arg1: addr (rdi)
-          "movq %2, %%rsi\n"     // arg2: len (rsi)
-          "movl %3, %%edx\n"     // arg3: prot (rdx)
-          "movl %4, %%eax\n"     // syscall number (eax)
-          "movq %%rsp, %%rbx\n"  // store the stack pointer into rbx
-          "movq %5, %%rsp\n"     // set the stack pointer to point to the temporary mapping
-          "syscall\n"            // execute syscall
-          "movq %%rbx, %%rsp\n"  // restore the stack pointer
-          "movl %%eax, %0\n"     // move return value from eax to result
-          : "=r"(result)
-          : "r"(stack), "r"(pagesize), "r"(prot), "i"(__NR_mprotect),
-            "r"(temporary_stackpointer_value)
-          : "rdi", "rsi", "rdx", "rax", "memory", "cc"  // Clobbered registers
-      );
+          "movq %%rsp, %[saved_rsp]\n"
+          "movq %[temporary_stackpointer_value], %%rsp\n"
+          "syscall\n"
+          "movq %[saved_rsp], %%rsp\n"
+          : "+a"(result), [saved_rsp] "=&r"(saved_rsp)
+          : [temporary_stackpointer_value] "r"(temporary_stackpointer_value), "D"(stack),
+            "S"(pagesize), "d"(prot)
+          : "rcx", "r11", "memory", "cc");
       EXPECT_EQ(result, 0);
-      return nullptr;
-    };
-    pthread_create(&thread, nullptr, +thread_lambda, nullptr);
-    pthread_join(thread, nullptr);
+    });
+    thread.join();
   }));
 }
 
@@ -197,7 +148,7 @@ TEST(MProtectTest, ExecStackInSignal) {
 
   // Static variables used by the signal handler to communicate
   // with the outside world.
-  static int fd[2];
+  static int write_fd = -1;
   static void *initial_stack = nullptr;
   static int mprotect_signal_stack_result = -2;
   static int mprotect_initial_stack_result = -2;
@@ -205,28 +156,19 @@ TEST(MProtectTest, ExecStackInSignal) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
     // Create a child thread, because the initial thread of the process is special and doesn't
     // rely on the stack pointer to determine whether execstack is required.
-    pthread_t thread;
-    auto thread_lambda = [](void *ptr) -> void * {
+    std::thread thread([] {
       initial_stack = GetCurrentStackPage();
-      if (pipe(fd) != 0) {
-        ADD_FAILURE() << "pipe failed: " << strerror(errno);
-        return nullptr;
-      }
-      auto cleanup = fit::defer([&]() {
-        SAFE_SYSCALL(close(fd[0]));
-        SAFE_SYSCALL(close(fd[1]));
-      });
+      test_helper::ScopedPipe pipe;
+      write_fd = pipe.WriteSide().get();
 
       // Configure the stack to be used by the signals
-      stack_t ss;
-      memset(&ss, 0, sizeof(ss));
-      auto mapping = test_helper::ScopedMMap::MMap(nullptr, SIGSTKSZ, PROT_READ | PROT_WRITE,
-                                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-      EXPECT_TRUE(mapping.is_ok()) << mapping.error_value();
-      ss.ss_sp = mapping->mapping();
-      ss.ss_size = SIGSTKSZ;
-      ss.ss_flags = 0;
-      EXPECT_THAT(sigaltstack(&ss, nullptr), SyscallSucceeds());
+      auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(SIGSTKSZ));
+      stack_t ss = {
+          .ss_sp = mapping.mapping(),
+          .ss_flags = 0,
+          .ss_size = SIGSTKSZ,
+      };
+      ASSERT_THAT(sigaltstack(&ss, nullptr), SyscallSucceeds());
 
       // Configure the signal handler
       auto signal_handler = [](int signum) -> void {
@@ -236,29 +178,22 @@ TEST(MProtectTest, ExecStackInSignal) {
         mprotect_signal_stack_result = mprotect(signal_stack, pagesize, prot);
         mprotect_initial_stack_result = mprotect(initial_stack, pagesize, prot);
         char c = 1;
-        write(fd[kWriteIndex], &c, 1);
+        write(write_fd, &c, 1);
       };
-      struct sigaction sa;
-      memset(&sa, 0, sizeof(sa));
-      sa.sa_handler = +signal_handler;
-      sa.sa_flags = SA_ONSTACK;
-      SAFE_SYSCALL(sigaction(SIGUSR1, &sa, nullptr));
+      test_helper::ScopedSigAction sa(SIGUSR1, +signal_handler, SA_ONSTACK);
 
       // Send the signal
       pthread_kill(pthread_self(), SIGUSR1);
 
       // Wait for the signal handler to notify us that it has finished writing the results
       char boolean_result;
-      SAFE_SYSCALL(read(fd[kReadIndex], &boolean_result, sizeof(boolean_result)));
+      SAFE_SYSCALL(read(pipe.ReadSide().get(), &boolean_result, sizeof(boolean_result)));
 
       // Check the results
       EXPECT_EQ(mprotect_signal_stack_result, -1);
       EXPECT_EQ(mprotect_initial_stack_result, 0);
-
-      return nullptr;
-    };
-    pthread_create(&thread, nullptr, +thread_lambda, nullptr);
-    pthread_join(thread, nullptr);
+    });
+    thread.join();
   }));
 }
 
@@ -596,14 +531,12 @@ TEST(ExecModTest, SecondMappingIsNotCowModified) {
 // denied with `EACCES` once the mapping has been written.
 TEST(MProtectTest, ExecmodWithConcurrentWrites) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmod_no_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs(kExecmodNoTestLabel, [&] {
+    long pagesize = sysconf(_SC_PAGESIZE);
     test_helper::ScopedTempDir temp_dir;
-    std::string file_path = temp_dir.path() + "/test_file";
-    ASSERT_TRUE(files::WriteFile(file_path, "hello"));
-    auto fd = fbl::unique_fd(open(file_path.c_str(), O_RDWR));
+    fbl::unique_fd fd = CreateExecmodTestFile(temp_dir, pagesize);
     ASSERT_TRUE(fd.is_valid());
 
-    long pagesize = sysconf(_SC_PAGESIZE);
     auto mapping = test_helper::ScopedMMap::MMap(nullptr, pagesize, PROT_READ | PROT_WRITE,
                                                  MAP_PRIVATE, fd.get(), 0);
     ASSERT_TRUE(mapping.is_ok()) << mapping.error_value();
@@ -655,29 +588,13 @@ TEST_P(MProtectExecstack, MakeInitialStackExecFromOtherThread) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   const auto [label, expect_success] = MProtectExecstack::GetParam();
   ASSERT_TRUE(RunSubprocessAs(label, [&] {
-    struct ThreadArgs {
-      // Stores a pointer to the stack of the initial thread
-      void *stack = nullptr;
-      // Stores the result of the call to the `mprotect` syscall
-      std::atomic<int> mprotect_result = 0;
-    };
-    ThreadArgs thread_args;
-    thread_args.stack = GetCurrentStackPage();
-    pthread_t thread;
-    auto thread_lambda = [](void *ptr) -> void * {
-      // The child thread will call mprotect on the stack of the initial thread.
-      ThreadArgs *args = reinterpret_cast<ThreadArgs *>(ptr);
-      long pagesize = sysconf(_SC_PAGESIZE);
-      args->mprotect_result = mprotect(args->stack, pagesize, PROT_READ | PROT_WRITE | PROT_EXEC);
-      return nullptr;
-    };
-    pthread_create(&thread, nullptr, +thread_lambda, &thread_args);
-    pthread_join(thread, nullptr);
-    if (expect_success) {
-      EXPECT_EQ(thread_args.mprotect_result, 0);
-    } else {
-      EXPECT_EQ(thread_args.mprotect_result, -1);
-    }
+    void *stack = GetCurrentStackPage();
+    long pagesize = sysconf(_SC_PAGESIZE);
+    std::thread thread([stack, pagesize, expect_success = expect_success] {
+      EXPECT_THAT(mprotect(stack, pagesize, PROT_READ | PROT_WRITE | PROT_EXEC),
+                  SyscallSucceedsOrFailsWithErrno(expect_success, EACCES));
+    });
+    thread.join();
   }));
 }
 

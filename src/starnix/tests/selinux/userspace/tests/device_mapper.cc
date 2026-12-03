@@ -100,7 +100,8 @@ class DeviceMapperTest : public ::testing::Test {
       GTEST_SKIP() << "Need CAP_SYS_ADMIN to run this test";
     }
 
-    ctrl_fd_ = fbl::unique_fd(SAFE_SYSCALL(open("/dev/mapper/control", O_RDWR)));
+    ctrl_fd_ = fbl::unique_fd(open("/dev/mapper/control", O_RDWR));
+    ASSERT_THAT(ctrl_fd_.get(), SyscallSucceeds());
   }
 
   void TearDown() override {
@@ -110,17 +111,23 @@ class DeviceMapperTest : public ::testing::Test {
     }
   }
 
+  template <typename F>
+  void RunUnprivileged(F&& body) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&]() {
+      // Drop all capabilities to become unprivileged.
+      test_helper::DropAllCapabilities();
+      ASSERT_FALSE(test_helper::HasSysAdmin());
+      body();
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
   fbl::unique_fd ctrl_fd_;
 };
 
 TEST_F(DeviceMapperTest, CreateDeviceRequiresSysAdmin) {
-  test_helper::ForkHelper helper;
-  helper.RunInForkedProcess([&]() {
-    // Drop all capabilities to become unprivileged.
-    test_helper::DropAllCapabilities();
-
-    ASSERT_FALSE(test_helper::HasSysAdmin());
-
+  RunUnprivileged([&]() {
     dm_ioctl io = InitDmIoctl("test-unprivileged-cpp");
 
     // Attempt to create the device. This must fail with EACCES because
@@ -128,19 +135,10 @@ TEST_F(DeviceMapperTest, CreateDeviceRequiresSysAdmin) {
     // (Permission denied) when it is missing, rather than the more common EPERM.
     EXPECT_THAT(ioctl(ctrl_fd_.get(), DM_DEV_CREATE, &io), SyscallFailsWithErrno(EACCES));
   });
-
-  // Assert that the child test logic passed.
-  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 TEST_F(DeviceMapperTest, VersionRequiresSysAdmin) {
-  test_helper::ForkHelper helper;
-  helper.RunInForkedProcess([&]() {
-    // Drop all capabilities to become unprivileged.
-    test_helper::DropAllCapabilities();
-
-    ASSERT_FALSE(test_helper::HasSysAdmin());
-
+  RunUnprivileged([&]() {
     dm_ioctl io = InitDmIoctl();
 
     // Attempt to get version.
@@ -148,67 +146,38 @@ TEST_F(DeviceMapperTest, VersionRequiresSysAdmin) {
     // so it fails with EACCES when run without capabilities.
     EXPECT_THAT(ioctl(ctrl_fd_.get(), DM_VERSION, &io), SyscallFailsWithErrno(EACCES));
   });
-
-  // Assert that the child test logic passed.
-  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 TEST_F(DeviceMapperTest, ListDevicesRequiresSysAdmin) {
-  test_helper::ForkHelper helper;
-  helper.RunInForkedProcess([&]() {
-    test_helper::DropAllCapabilities();
-    ASSERT_FALSE(test_helper::HasSysAdmin());
-
+  RunUnprivileged([&]() {
     dm_ioctl io = InitDmIoctl();
-
     EXPECT_THAT(ioctl(ctrl_fd_.get(), DM_LIST_DEVICES, &io), SyscallFailsWithErrno(EACCES));
   });
-
-  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 TEST_F(DeviceMapperTest, ListVersionsRequiresSysAdmin) {
-  test_helper::ForkHelper helper;
-  helper.RunInForkedProcess([&]() {
-    test_helper::DropAllCapabilities();
-    ASSERT_FALSE(test_helper::HasSysAdmin());
-
+  RunUnprivileged([&]() {
     dm_ioctl io = InitDmIoctl();
-
     EXPECT_THAT(ioctl(ctrl_fd_.get(), DM_LIST_VERSIONS, &io), SyscallFailsWithErrno(EACCES));
   });
-
-  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 TEST_F(DeviceMapperTest, VfsIoctlDoesNotRequireSysAdmin) {
-  test_helper::ForkHelper helper;
-  helper.RunInForkedProcess([&]() {
-    test_helper::DropAllCapabilities();
-    ASSERT_FALSE(test_helper::HasSysAdmin());
-
+  RunUnprivileged([&]() {
     // FIONBIO is a standard file ioctl handled by the VFS and does not require CAP_SYS_ADMIN.
     int val = 0;
     EXPECT_THAT(ioctl(ctrl_fd_.get(), FIONBIO, &val), SyscallSucceeds());
   });
-
-  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 TEST_F(DeviceMapperTest, NonDmIoctlRequiresSysAdmin) {
-  test_helper::ForkHelper helper;
-  helper.RunInForkedProcess([&]() {
-    test_helper::DropAllCapabilities();
-    ASSERT_FALSE(test_helper::HasSysAdmin());
-
+  RunUnprivileged([&]() {
     // The device mapper driver checks CAP_SYS_ADMIN at the very beginning of ioctl handling
     // before inspecting the command. Therefore, even non-DM ioctls like TCGETS that reach
     // the driver return EACCES when invoked without CAP_SYS_ADMIN.
     struct termios t;
     EXPECT_THAT(ioctl(ctrl_fd_.get(), TCGETS, &t), SyscallFailsWithErrno(EACCES));
   });
-
-  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 }  // namespace

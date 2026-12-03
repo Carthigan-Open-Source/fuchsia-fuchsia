@@ -55,41 +55,35 @@ TEST(MMapTest, MMapAllowed) {
 TEST(MMapTest, MMapCheckedBeforeOpenMode) {
   auto enforce = ScopedEnforcement::SetEnforcing();
 
-  ASSERT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_mmap_parent_t"), [&] {
-    auto test_file = ScopedTempFDWithLabel(kFileLabel);
-    ASSERT_THAT(test_file.fd(), SyscallSucceeds());
-    ASSERT_THAT(write(test_file.fd(), kTestPayload, sizeof(kTestPayload)),
-                SyscallSucceedsWithValue(sizeof(kTestPayload)));
+  auto check_mmap_before_open_mode = [](std::string_view child_domain, int open_flags, int prot,
+                                        int map_flags) {
+    SCOPED_TRACE(child_domain);
+    EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_mmap_parent_t"), [&] {
+      auto test_file = ScopedTempFDWithLabel(kFileLabel);
+      ASSERT_THAT(test_file.fd(), SyscallSucceeds());
+      ASSERT_THAT(write(test_file.fd(), kTestPayload, sizeof(kTestPayload)),
+                  SyscallSucceedsWithValue(sizeof(kTestPayload)));
 
-    // Transition to a domain lacking `file { read }`. Opening O_WRONLY succeeds, and mmap() with
-    // PROT_READ fails with EACCES in the mmap_file LSM hook (generating a `file { read }` denial
-    // audit) before VFS open-mode validation.
-    ASSERT_THAT(WriteTaskAttr("current", MakeTestSecurityContext("test_mmap_child_no_read_t")),
-                SyscallResultIsOk());
-    fbl::unique_fd write_only_fd(open(test_file.name().c_str(), O_WRONLY));
-    ASSERT_THAT(write_only_fd.get(), SyscallSucceeds());
-    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, sizeof(kTestPayload), PROT_READ, MAP_PRIVATE,
-                                              write_only_fd.get(), 0),
-                SyscallResultIsErrno(EACCES));
-  }));
+      ASSERT_THAT(WriteTaskAttr("current", MakeTestSecurityContext(child_domain)),
+                  SyscallResultIsOk());
+      fbl::unique_fd fd(open(test_file.name().c_str(), open_flags));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+      EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, sizeof(kTestPayload), prot, map_flags,
+                                                fd.get(), 0),
+                  SyscallResultIsErrno(EACCES));
+    }));
+  };
 
-  ASSERT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_mmap_parent_t"), [&] {
-    auto test_file = ScopedTempFDWithLabel(kFileLabel);
-    ASSERT_THAT(test_file.fd(), SyscallSucceeds());
-    ASSERT_THAT(write(test_file.fd(), kTestPayload, sizeof(kTestPayload)),
-                SyscallSucceedsWithValue(sizeof(kTestPayload)));
+  // Transition to a domain lacking `file { read }`. Opening O_WRONLY succeeds, and mmap() with
+  // PROT_READ fails with EACCES in the mmap_file LSM hook (generating a `file { read }` denial
+  // audit) before VFS open-mode validation.
+  check_mmap_before_open_mode("test_mmap_child_no_read_t", O_WRONLY, PROT_READ, MAP_PRIVATE);
 
-    // Transition to a domain lacking `file { write }`. Opening O_RDONLY succeeds, and mmap() with
-    // PROT_READ | PROT_WRITE and MAP_SHARED fails with EACCES in the mmap_file LSM hook
-    // (generating a `file { write }` denial audit) before VFS open-mode validation.
-    ASSERT_THAT(WriteTaskAttr("current", MakeTestSecurityContext("test_mmap_child_no_write_t")),
-                SyscallResultIsOk());
-    fbl::unique_fd read_only_fd(open(test_file.name().c_str(), O_RDONLY));
-    ASSERT_THAT(read_only_fd.get(), SyscallSucceeds());
-    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, sizeof(kTestPayload), PROT_READ | PROT_WRITE,
-                                              MAP_SHARED, read_only_fd.get(), 0),
-                SyscallResultIsErrno(EACCES));
-  }));
+  // Transition to a domain lacking `file { write }`. Opening O_RDONLY succeeds, and mmap() with
+  // PROT_READ | PROT_WRITE and MAP_SHARED fails with EACCES in the mmap_file LSM hook
+  // (generating a `file { write }` denial audit) before VFS open-mode validation.
+  check_mmap_before_open_mode("test_mmap_child_no_write_t", O_RDONLY, PROT_READ | PROT_WRITE,
+                              MAP_SHARED);
 }
 
 class MMapDeniedTest : public testing::TestWithParam<const char*> {};

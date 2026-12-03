@@ -40,17 +40,10 @@ SeLinuxApiResult CallSeLinuxApi(std::string_view api, std::string_view request) 
   }
 
   std::string result;
-  char read_buf[10];
-  while (true) {
-    ssize_t read_result = read(api_fd.get(), read_buf, sizeof(read_buf));
-    if (read_result == 0) {
-      return fit::ok(result);
-    }
-    if (read_result < 0) {
-      return fit::error(errno);
-    }
-    result.append(read_buf, read_result);
+  if (!files::ReadFileDescriptorToString(api_fd.get(), &result)) {
+    return fit::error(errno);
   }
+  return fit::ok(std::move(result));
 }
 
 /// Calls CallSeLinuxApi() and expects the result to be empty, or to have a trailing NUL, which is
@@ -162,6 +155,46 @@ fit::result<int> CommitPendingBooleans() {
   return WriteExistingFile("/sys/fs/selinux/commit_pending_bools", "1");
 }
 
+void CheckOneRequestPerInstance(const char* api_path, std::string_view valid_request) {
+  fbl::unique_fd api_fd(open(api_path, O_RDWR));
+  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
+
+  ASSERT_THAT(write(api_fd.get(), valid_request.data(), valid_request.size()),
+              SyscallSucceedsWithValue(valid_request.size()));
+
+  EXPECT_THAT(write(api_fd.get(), valid_request.data(), valid_request.size()),
+              SyscallFailsWithErrno(EBUSY));
+}
+
+std::string WriteAndReadByteByByte(const char* api_path, std::string_view valid_request) {
+  fbl::unique_fd api_fd(open(api_path, O_RDWR));
+  EXPECT_TRUE(api_fd.is_valid()) << strerror(errno);
+  if (!api_fd.is_valid()) {
+    return {};
+  }
+
+  ssize_t write_result = write(api_fd.get(), valid_request.data(), valid_request.size());
+  EXPECT_THAT(write_result, SyscallSucceedsWithValue(valid_request.size()));
+  if (write_result != static_cast<ssize_t>(valid_request.size())) {
+    return {};
+  }
+
+  // Read the result back one byte at a time.
+  std::string result;
+  for (;;) {
+    char buf;
+    auto read_result = read(api_fd.get(), &buf, sizeof(buf));
+    if (read_result <= 0) {
+      if (read_result < 0) {
+        ADD_FAILURE() << "read() failed: " << strerror(errno);
+      }
+      break;
+    }
+    result.push_back(buf);
+  }
+  return result;
+}
+
 TEST(SeLinuxFsNull, HasPolicyDevnullContext) {
   constexpr char kSeLinuxFsNull[] = "/sys/fs/selinux/null";
 
@@ -173,15 +206,9 @@ TEST(SeLinuxFs, RootNodeLabel) {
 }
 
 TEST(SeLinuxFsContext, OneRequestPerInstance) {
-  fbl::unique_fd api_fd(open("/sys/fs/selinux/context", O_RDWR));
-  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
-
   constexpr char kMinimumValidContext[] = "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
-  ASSERT_EQ(write(api_fd.get(), kMinimumValidContext, sizeof(kMinimumValidContext)),
-            (ssize_t)sizeof(kMinimumValidContext));
-
-  EXPECT_EQ(write(api_fd.get(), kMinimumValidContext, sizeof(kMinimumValidContext)), -1);
-  EXPECT_EQ(errno, EBUSY);
+  CheckOneRequestPerInstance("/sys/fs/selinux/context",
+                             std::string_view(kMinimumValidContext, sizeof(kMinimumValidContext)));
 }
 
 TEST(SeLinuxFsContext, OneRequestPerInstanceFailedWrite) {
@@ -218,26 +245,10 @@ TEST(SeLinuxFsContext, ReadAfterFailedWrite) {
 }
 
 TEST(SeLinuxFsContext, ReadUpdatesSeekPosition) {
-  fbl::unique_fd api_fd(open("/sys/fs/selinux/context", O_RDWR));
-  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
-
   constexpr char kMinimumValidContext[] = "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
-  ASSERT_EQ(write(api_fd.get(), kMinimumValidContext, sizeof(kMinimumValidContext)),
-            (ssize_t)sizeof(kMinimumValidContext));
-
-  // Read the result back one byte at a time.
-  std::string result;
-  for (;;) {
-    char buf;
-    auto read_result = read(api_fd.get(), &buf, sizeof(buf));
-    if (read_result == 0) {
-      break;
-    } else if (read_result < 0) {
-      ADD_FAILURE() << "read() failed: " << strerror(errno);
-    }
-    result.push_back(buf);
-  }
-
+  std::string result =
+      WriteAndReadByteByByte("/sys/fs/selinux/context",
+                             std::string_view(kMinimumValidContext, sizeof(kMinimumValidContext)));
   EXPECT_THAT(RemoveTrailingNul(result), SyscallResultIsOk(kMinimumValidContext));
 }
 
@@ -372,43 +383,19 @@ TEST(SeLinuxFsCreate, DefaultComputeCreateForProcess) {
 }
 
 TEST(SeLinuxFsCreate, OneRequestPerInstance) {
-  fbl::unique_fd api_fd(open("/sys/fs/selinux/create", O_RDWR));
-  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
-
   const uint32_t kTargetClassId = GetClassId("test_selinuxfs_target_class");
   const auto kValidRequest = fxl::StringPrintf(
       "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 %u",
       kTargetClassId);
-  ASSERT_EQ(write(api_fd.get(), kValidRequest.data(), kValidRequest.size()),
-            (ssize_t)kValidRequest.size());
-
-  EXPECT_EQ(write(api_fd.get(), kValidRequest.data(), kValidRequest.size()), -1);
-  EXPECT_EQ(errno, EBUSY);
+  CheckOneRequestPerInstance("/sys/fs/selinux/create", kValidRequest);
 }
 
 TEST(SeLinuxFsCreate, ReadUpdatesSeekPosition) {
-  fbl::unique_fd api_fd(open("/sys/fs/selinux/create", O_RDWR));
-  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
-
   const uint32_t kTargetClassId = GetClassId("process");
   const auto kValidRequest = fxl::StringPrintf(
       "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 %u",
       kTargetClassId);
-  ASSERT_EQ(write(api_fd.get(), kValidRequest.data(), kValidRequest.size()),
-            (ssize_t)kValidRequest.size());
-
-  // Read the result back one byte at a time.
-  std::string result;
-  for (;;) {
-    char buf;
-    auto read_result = read(api_fd.get(), &buf, sizeof(buf));
-    if (read_result == 0) {
-      break;
-    } else if (read_result < 0) {
-      ADD_FAILURE() << "read() failed: " << strerror(errno);
-    }
-    result.push_back(buf);
-  }
+  std::string result = WriteAndReadByteByByte("/sys/fs/selinux/create", kValidRequest);
 
   constexpr char kExpected[] = "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
   EXPECT_THAT(RemoveTrailingNul(result), SyscallResultIsOk(kExpected));
@@ -594,44 +581,19 @@ TEST(SeLinuxFsCreate, InvalidComputeCreateClassId) {
 }
 
 TEST(SeLinuxFsAccess, OneRequestPerInstance) {
-  fbl::unique_fd api_fd(open("/sys/fs/selinux/access", O_RDWR));
-  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
-
   const uint32_t kTargetClassId = GetClassId("test_selinuxfs_target_class");
   const auto kValidRequest = fxl::StringPrintf(
       "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:object_r:test_selinuxfs_access_myperm1234_target_t:s0 %u",
       kTargetClassId);
-  ASSERT_EQ(write(api_fd.get(), kValidRequest.data(), kValidRequest.size()),
-            (ssize_t)kValidRequest.size());
-
-  EXPECT_EQ(write(api_fd.get(), kValidRequest.data(), kValidRequest.size()), -1);
-  EXPECT_EQ(errno, EBUSY);
+  CheckOneRequestPerInstance("/sys/fs/selinux/access", kValidRequest);
 }
 
 TEST(SeLinuxFsAccess, ReadUpdatesSeekPosition) {
-  fbl::unique_fd api_fd(open("/sys/fs/selinux/access", O_RDWR));
-  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
-
   const uint32_t kTargetClassId = GetClassId("test_selinuxfs_target_class");
   const auto kValidRequest = fxl::StringPrintf(
       "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 %u",
       kTargetClassId);
-  ASSERT_EQ(write(api_fd.get(), kValidRequest.data(), kValidRequest.size()),
-            (ssize_t)kValidRequest.size());
-
-  // Read the result back one byte at a time.
-  std::string result;
-  for (;;) {
-    char buf;
-    auto read_result = read(api_fd.get(), &buf, sizeof(buf));
-    if (read_result <= 0) {
-      if (read_result < 0) {
-        ADD_FAILURE() << "read() failed: " << strerror(errno);
-      }
-      break;
-    }
-    result.push_back(buf);
-  }
+  std::string result = WriteAndReadByteByByte("/sys/fs/selinux/access", kValidRequest);
 
   constexpr char kExpected[] = "0 ffffffff 0 ffffffff 1 0";
   EXPECT_EQ(result, kExpected);

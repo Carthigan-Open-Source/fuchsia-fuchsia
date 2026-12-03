@@ -195,11 +195,8 @@ TEST(MountTest, RootContextRequiresRelabelFromAndAssociate) {
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_mount_rootcontext_allowed_t:s0", [&] {
     ASSERT_THAT(mount("tmpfs", mount_dir.path().c_str(), "tmpfs", 0, rootcontext),
                 SyscallSucceeds());
-
-    auto root_label = GetLabel(mount_dir.path());
-    ASSERT_TRUE(root_label.is_ok()) << "failed to read root label: " << root_label.error_value();
-    EXPECT_EQ(root_label.value(), "test_u:object_r:test_mount_rootcontext_t:s0");
-
+    EXPECT_THAT(GetLabel(mount_dir.path()),
+                SyscallResultIsOk("test_u:object_r:test_mount_rootcontext_t:s0"));
     EXPECT_THAT(umount(mount_dir.path().c_str()), SyscallSucceeds());
   }));
 }
@@ -237,11 +234,8 @@ TEST(MountTest, ContextWithFsContextRequiresRelabelFromAndAssociate) {
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_mount_context_and_fscontext_t:s0", [&] {
     ASSERT_THAT(mount("tmpfs", mount_dir.path().c_str(), "tmpfs", 0, options.c_str()),
                 SyscallSucceeds());
-
-    auto root_label = GetLabel(mount_dir.path());
-    ASSERT_TRUE(root_label.is_ok()) << "failed to read root label: " << root_label.error_value();
-    EXPECT_EQ(root_label.value(), "test_u:object_r:test_mount_context_t:s0");
-
+    EXPECT_THAT(GetLabel(mount_dir.path()),
+                SyscallResultIsOk("test_u:object_r:test_mount_context_t:s0"));
     EXPECT_THAT(umount(mount_dir.path().c_str()), SyscallSucceeds());
   }));
 }

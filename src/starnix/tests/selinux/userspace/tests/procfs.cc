@@ -119,13 +119,10 @@ TEST(ProcAttrTest, ContextsMustBeWrittenInASingleWrite) {
   constexpr char kFirstPart[] = "system_u:unconfined_r";
   constexpr char kSecondPart[] = ":unconfined_t:s0";
 
-  auto result = write(exec_attr.get(), kFirstPart, sizeof(kFirstPart));
-  EXPECT_EQ(result, -1);
-  EXPECT_EQ(errno, EINVAL);
-
-  result = write(exec_attr.get(), kSecondPart, sizeof(kSecondPart));
-  EXPECT_EQ(result, -1);
-  EXPECT_EQ(errno, EINVAL);
+  EXPECT_THAT(write(exec_attr.get(), kFirstPart, sizeof(kFirstPart)),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(write(exec_attr.get(), kSecondPart, sizeof(kSecondPart)),
+              SyscallFailsWithErrno(EINVAL));
 }
 
 // Writes are accepted, but only if the seek position is zero.
@@ -134,13 +131,12 @@ TEST(ProcAttrTest, WritableAttrsCanOnlyBeWrittenAtSeekPositionZero) {
   ASSERT_TRUE(exec_attr.is_valid()) << strerror(errno);
 
   // Seek to a non-zero position.
-  ASSERT_EQ(lseek(exec_attr.get(), 1, SEEK_SET), 1) << strerror(errno);
+  ASSERT_THAT(lseek(exec_attr.get(), 1, SEEK_SET), SyscallSucceedsWithValue(1));
 
   // Write a valid context into the attribute.
   constexpr char kValidContext[] = "system_u:unconfined_r:unconfined_t:s0";
-  auto result = write(exec_attr.get(), kValidContext, sizeof(kValidContext));
-  EXPECT_EQ(result, -1);
-  EXPECT_EQ(errno, EINVAL) << strerror(errno);
+  EXPECT_THAT(write(exec_attr.get(), kValidContext, sizeof(kValidContext)),
+              SyscallFailsWithErrno(EINVAL));
 }
 
 // Writes do not affect the seek position.
@@ -150,11 +146,11 @@ TEST(ProcAttrTest, WritesDoNotAffectSeekPosition) {
 
   // Write a valid context into the attribute.
   constexpr char kValidContext[] = "system_u:unconfined_r:unconfined_t:s0";
-  auto result = write(exec_attr.get(), kValidContext, sizeof(kValidContext));
-  ASSERT_EQ(result, (ssize_t)sizeof(kValidContext)) << strerror(errno);
+  ASSERT_THAT(write(exec_attr.get(), kValidContext, sizeof(kValidContext)),
+              SyscallSucceedsWithValue(sizeof(kValidContext)));
 
-  // Seek to a non-zero position.
-  EXPECT_EQ(lseek(exec_attr.get(), 0, SEEK_CUR), 0) << strerror(errno);
+  // Seek position remains zero.
+  EXPECT_THAT(lseek(exec_attr.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
 }
 
 // Multiple writes are accepted, so long as the contents are valid.
@@ -164,54 +160,41 @@ TEST(ProcAttrTest, WritableAttrsCanBeWrittenMoreThanOnce) {
 
   // Write a valid context into the attribute.
   constexpr char kValidContext[] = "system_u:unconfined_r:unconfined_t:s0";
-  auto result = write(exec_attr.get(), kValidContext, sizeof(kValidContext));
-  ASSERT_EQ(result, (ssize_t)sizeof(kValidContext)) << strerror(errno);
+  ASSERT_THAT(write(exec_attr.get(), kValidContext, sizeof(kValidContext)),
+              SyscallSucceedsWithValue(sizeof(kValidContext)));
 
   // Read back the context.
-  ASSERT_EQ(lseek(exec_attr.get(), 0, SEEK_SET), 0) << strerror(errno);
+  ASSERT_THAT(lseek(exec_attr.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
   std::string context;
   ASSERT_TRUE(files::ReadFileDescriptorToString(exec_attr.get(), &context));
   EXPECT_EQ(RemoveTrailingNul(context), kValidContext);
 
   // Seek back to position zero, so writes will be accepted, and write a NUL to
   // clear the attribute.
-  ASSERT_EQ(lseek(exec_attr.get(), 0, SEEK_SET), 0) << strerror(errno);
+  ASSERT_THAT(lseek(exec_attr.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
   constexpr char kSingleNul[] = "\0";
-  result = write(exec_attr.get(), kSingleNul, sizeof(kSingleNul));
-  ASSERT_EQ(result, (ssize_t)sizeof(kSingleNul)) << strerror(errno);
+  ASSERT_THAT(write(exec_attr.get(), kSingleNul, sizeof(kSingleNul)),
+              SyscallSucceedsWithValue(sizeof(kSingleNul)));
 
   // Read back the context, which will now be empty.
   ASSERT_TRUE(files::ReadFileDescriptorToString(exec_attr.get(), &context));
   EXPECT_EQ(context, std::string());
 }
 
-void WaitForReadFd(int fd) {
-  fd_set read_fds;
-  FD_ZERO(&read_fds);
-  FD_SET(fd, &read_fds);
-
-  SAFE_SYSCALL(TEMP_FAILURE_RETRY(select(fd + 1, &read_fds, nullptr, nullptr, nullptr)));
-  EXPECT_TRUE(FD_ISSET(fd, &read_fds));
-}
-
 TEST(ProcAttrTest, ZombieCurrentAttr) {
   ASSERT_TRUE(RunSubprocessAs("unconfined_u:unconfined_r:unconfined_t:s0:c0", []() {
-    pid_t child_pid = SAFE_SYSCALL(fork());
-    if (child_pid == 0) {
-      _exit(EXIT_SUCCESS);
-    }
+    test_helper::ForkHelper fork_helper;
+    pid_t child_pid = fork_helper.RunInForkedProcess([] {});
+    ASSERT_GT(child_pid, 0);
 
-    auto pidfd = fbl::unique_fd(test_helper::PidFdOpen(child_pid, 0));
-    WaitForReadFd(pidfd.get());
+    ASSERT_TRUE(test_helper::WaitUntilZombie(child_pid));
+
+    auto my_label = ReadTaskAttr("current");
+    ASSERT_THAT(my_label, SyscallResultIsOk());
 
     // Validate the label reported in the child's "/proc/<pid>/attr/current".
     auto current_attr_path = fxl::StringPrintf("/proc/%d/attr/current", child_pid);
-    ASSERT_EQ(access(current_attr_path.data(), F_OK), 0)
-        << "access() to " << current_attr_path << " failed:" << strerror(errno);
-
-    auto my_label = ReadTaskAttr("current");
-    ASSERT_TRUE(my_label.is_ok()) << my_label.error_value();
-
+    ASSERT_THAT(access(current_attr_path.data(), F_OK), SyscallSucceeds());
     EXPECT_THAT(ReadTaskAttr(child_pid, "current"), SyscallResultIsOk(my_label.value()));
   }));
 }

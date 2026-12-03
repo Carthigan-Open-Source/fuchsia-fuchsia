@@ -23,11 +23,11 @@
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 
-namespace {
-
 #ifndef SYS_memfd_secret
 #define SYS_memfd_secret 447
 #endif
+
+namespace {
 
 TEST(AnonInodeTest, EventFdIsUnlabeled) {
   fbl::unique_fd fd(eventfd(0, 0));
@@ -120,7 +120,7 @@ TEST(AnonInodeTest, InotifyIsUnlabeled) {
 TEST(AnonInodeTest, PidFdIsUnlabeled) {
   auto enforce = ScopedEnforcement::SetEnforcing();
 
-  fbl::unique_fd fd(static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0)));
+  fbl::unique_fd fd(test_helper::PidFdOpen(getpid(), 0));
   ASSERT_TRUE(fd.is_valid());
 
   EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsErrno(ENOTSUP));

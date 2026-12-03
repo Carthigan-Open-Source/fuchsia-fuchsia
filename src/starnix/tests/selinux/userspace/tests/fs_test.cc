@@ -384,11 +384,8 @@ TEST(FsTest, ReadWriteOnlyFileFdWithoutPermissionsReturnsEbadf) {
   fbl::unique_fd rdonly_dst_fd(open(dst_file.name().c_str(), O_RDONLY));
   ASSERT_THAT(rdonly_dst_fd.get(), SyscallSucceeds());
 
-  int pipe_fds[2];
-  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
-  fbl::unique_fd pipe_in(pipe_fds[0]);
-  fbl::unique_fd pipe_out(pipe_fds[1]);
-  ASSERT_THAT(write(pipe_out.get(), kPayload, kPayloadSize),
+  test_helper::ScopedPipe pipe;
+  ASSERT_THAT(write(pipe.WriteSide().get(), kPayload, kPayloadSize),
               SyscallSucceedsWithValue(kPayloadSize));
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
@@ -396,17 +393,19 @@ TEST(FsTest, ReadWriteOnlyFileFdWithoutPermissionsReturnsEbadf) {
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_no_read_t:s0", [&]() {
     char buf[1024] = {};
     EXPECT_THAT(read(wronly_src_fd.get(), buf, sizeof(buf)), SyscallFailsWithErrno(EBADF));
-    EXPECT_THAT(splice(wronly_src_fd.get(), nullptr, pipe_out.get(), nullptr, kPayloadSize, 0),
-                SyscallFailsWithErrno(EBADF));
-    EXPECT_THAT(splice(src_file.fd(), nullptr, pipe_in.get(), nullptr, kPayloadSize, 0),
+    EXPECT_THAT(
+        splice(wronly_src_fd.get(), nullptr, pipe.WriteSide().get(), nullptr, kPayloadSize, 0),
+        SyscallFailsWithErrno(EBADF));
+    EXPECT_THAT(splice(src_file.fd(), nullptr, pipe.ReadSide().get(), nullptr, kPayloadSize, 0),
                 SyscallFailsWithErrno(EBADF));
   }));
 
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_no_write_t:s0", [&]() {
     EXPECT_THAT(write(rdonly_dst_fd.get(), kPayload, kPayloadSize), SyscallFailsWithErrno(EBADF));
-    EXPECT_THAT(splice(pipe_in.get(), nullptr, rdonly_dst_fd.get(), nullptr, kPayloadSize, 0),
-                SyscallFailsWithErrno(EBADF));
-    EXPECT_THAT(splice(pipe_out.get(), nullptr, dst_file.fd(), nullptr, kPayloadSize, 0),
+    EXPECT_THAT(
+        splice(pipe.ReadSide().get(), nullptr, rdonly_dst_fd.get(), nullptr, kPayloadSize, 0),
+        SyscallFailsWithErrno(EBADF));
+    EXPECT_THAT(splice(pipe.WriteSide().get(), nullptr, dst_file.fd(), nullptr, kPayloadSize, 0),
                 SyscallFailsWithErrno(EBADF));
   }));
 }
@@ -469,16 +468,13 @@ TEST_P(FsSecurityTest, SpliceFromSrc) {
   ASSERT_THAT(write(src_file.fd(), kPayload, kPayloadSize), SyscallSucceedsWithValue(kPayloadSize));
   ASSERT_THAT(lseek(src_file.fd(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
 
-  int pipe_fds[2];
-  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
-  fbl::unique_fd pipe_in(pipe_fds[0]);
-  fbl::unique_fd pipe_out(pipe_fds[1]);
+  test_helper::ScopedPipe pipe;
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
   std::string context = MakeTestSecurityContext(params.test_domain);
 
   EXPECT_TRUE(RunSubprocessAs(context, [&]() {
-    EXPECT_THAT(splice(src_file.fd(), nullptr, pipe_out.get(), nullptr, kPayloadSize, 0),
+    EXPECT_THAT(splice(src_file.fd(), nullptr, pipe.WriteSide().get(), nullptr, kPayloadSize, 0),
                 SyscallSucceedsOrFailsWithErrno(params.src_readable, EACCES));
   }));
 }
@@ -489,18 +485,15 @@ TEST_P(FsSecurityTest, SpliceToDst) {
   auto dst_file = ScopedTempFDWithLabel(kSendfileDstLabel);
   ASSERT_TRUE(dst_file.is_valid());
 
-  int pipe_fds[2];
-  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
-  fbl::unique_fd pipe_in(pipe_fds[0]);
-  fbl::unique_fd pipe_out(pipe_fds[1]);
-  ASSERT_THAT(write(pipe_out.get(), kPayload, kPayloadSize),
+  test_helper::ScopedPipe pipe;
+  ASSERT_THAT(write(pipe.WriteSide().get(), kPayload, kPayloadSize),
               SyscallSucceedsWithValue(kPayloadSize));
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
   std::string context = MakeTestSecurityContext(params.test_domain);
 
   EXPECT_TRUE(RunSubprocessAs(context, [&]() {
-    EXPECT_THAT(splice(pipe_in.get(), nullptr, dst_file.fd(), nullptr, kPayloadSize, 0),
+    EXPECT_THAT(splice(pipe.ReadSide().get(), nullptr, dst_file.fd(), nullptr, kPayloadSize, 0),
                 SyscallSucceedsOrFailsWithErrno(params.dst_writable, EACCES));
   }));
 }

@@ -22,7 +22,7 @@ constexpr char kDefaultLabel[] = "system_u:object_r:unconfined_t:s0";
 constexpr char kContextLabel[] = "test_u:object_r:test_cgroupfs_context_t:s0";
 constexpr char kRootContextLabel[] = "test_u:object_r:test_cgroupfs_rootcontext_t:s0";
 
-// A cgroup v2 filesystem, mounted in its own temporary directory, holding a single child
+// Cgroup v2 filesystem, mounted in its own temporary directory, holding a single child
 // cgroup.
 struct CgroupV2 {
   ~CgroupV2() {
@@ -36,10 +36,8 @@ struct CgroupV2 {
   // Mounts a cgroup v2 filesystem with `options`, and creates a child cgroup in it.
   void Mount(const std::string& options = "") {
     root_path = temp_dir.path() + "/cgroup2_mnt";
-    ASSERT_THAT(mkdir(root_path.c_str(), 0755), SyscallSucceeds());
-
-    mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
-        test_helper::ScopedMount::Mount("none", root_path, "cgroup2", 0, options.c_str()));
+    mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::CreateDirAndMount(
+        "none", root_path, "cgroup2", 0, options.c_str()));
 
     std::string child = root_path + "/child";
     ASSERT_THAT(mkdir(child.c_str(), 0755), SyscallSucceeds());

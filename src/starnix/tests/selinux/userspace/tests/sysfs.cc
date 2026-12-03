@@ -154,7 +154,7 @@ class SysFsTest : public IsolatedMountNamespaceTest,
 };
 
 // Verify that when a parent sysfs directory has an explicit `security.selinux` xattr set,
-// `selinux_kernfs_init_security` applies the appropriate SELinux label (parent xattr inheritance,
+// the kernel applies the appropriate SELinux label (parent xattr inheritance,
 // type transition rules, or task fscreate attribute) to both newly created subdirectories and
 // their auto-populated interface files. When the parent has no xattr, the new nodes are left
 // unlabeled, and receive the `genfscon` label regardless of the task's fscreate attribute.
@@ -176,7 +176,7 @@ TEST_P(SysFsTest, SubdirectoryLabels) {
 
   auto test_child_creation = [&]() {
     // The `loop` attribute group must be created by `AttachBackingFile`, after the parent has been
-    // labeled, for `selinux_kernfs_init_security` to apply to it.
+    // labeled, for initial security labeling to apply to it.
     const std::string sub_path = device_path_ + "/loop";
     ASSERT_FALSE(std::filesystem::exists(sub_path));
     ASSERT_NO_FATAL_FAILURE(AttachBackingFile());

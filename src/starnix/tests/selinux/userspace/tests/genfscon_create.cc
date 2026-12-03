@@ -34,70 +34,55 @@ class GenfsconCreateTest : public ::testing::Test {
     ASSERT_THAT(mkdir("/fuse", 0755),
                 testing::AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EEXIST)));
   }
+
+  template <typename F>
+  void RunWithFuseMemfs(F&& body) {
+    // Pipe used to confirm that the filesystem is ready.
+    test_helper::ScopedPipe ready_pipe;
+
+    test_helper::ForkHelper fork_helper;
+    fork_helper.KillChildrenOnDestroy();
+    fork_helper.RunInForkedProcess([&] {
+      // The fuse_memfs program writes to fd 3 to signal that the fs is ready.
+      SAFE_SYSCALL(dup2(ready_pipe.WriteSide().get(), kFuseReadyFd));
+      SAFE_SYSCALL(
+          ExecTestBinary("fuse_memfs_bin", /*exec_context=*/std::nullopt, {"/dev/fuse", "/fuse"}));
+    });
+    ready_pipe.WriteSide().reset();
+
+    char buf;
+    ASSERT_THAT(read(ready_pipe.ReadSide().get(), &buf, 1), SyscallSucceedsWithValue(1));
+    auto unmounter = fit::defer([&] {
+      // The child process serving the FUSE filesystem will exit on umount.
+      ASSERT_THAT(umount("/fuse"), SyscallSucceeds());
+      EXPECT_TRUE(fork_helper.WaitForChildren());
+    });
+
+    auto enforce = ScopedEnforcement::SetEnforcing();
+    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:genfscon_create_t:s0", std::forward<F>(body)));
+  }
 };
 
 TEST_F(GenfsconCreateTest, Create) {
-  // Pipe used to confirm that the filesystem is ready.
-  int pipe_ends[2];
-  SAFE_SYSCALL(pipe(pipe_ends));
-  fbl::unique_fd pipe_in(pipe_ends[1]);
-  fbl::unique_fd pipe_out(pipe_ends[0]);
-
-  test_helper::ForkHelper fork_helper;
-  fork_helper.RunInForkedProcess([&] {
-    // The fuse_memfs program writes to fd 3 to signal that the fs is ready.
-    SAFE_SYSCALL(dup2(pipe_in.get(), kFuseReadyFd));
-    SAFE_SYSCALL(
-        ExecTestBinary("fuse_memfs_bin", /*exec_context=*/std::nullopt, {"/dev/fuse", "/fuse"}));
+  RunWithFuseMemfs([] {
+    fbl::unique_fd fd(open("/fuse/test", O_WRONLY | O_CREAT, 0755));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsOk("system_u:object_r:fuse_t:s0"));
+    fd.reset();
+    EXPECT_THAT(GetLabel("/fuse/test"), SyscallResultIsOk("system_u:object_r:fuse_t:s0"));
   });
-
-  char buf;
-  ASSERT_THAT(read(pipe_out.get(), &buf, 1), SyscallSucceedsWithValue(1));
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:genfscon_create_t:s0", [&] {
-    int fd;
-    EXPECT_THAT((fd = open("/fuse/test", O_WRONLY | O_CREAT, 0755)), SyscallSucceeds());
-    EXPECT_THAT(GetLabel(fd), "system_u:object_r:fuse_t:s0");
-    close(fd);
-    EXPECT_THAT(GetLabel("/fuse/test"), "system_u:object_r:fuse_t:s0");
-  }));
-
-  // The child process serving the FUSE filesystem will exit on umount.
-  SAFE_SYSCALL(umount("/fuse"));
 }
 
 TEST_F(GenfsconCreateTest, FsCreateCon) {
-  // Pipe used to confirm that the filesystem is ready.
-  int pipe_ends[2];
-  SAFE_SYSCALL(pipe(pipe_ends));
-  fbl::unique_fd pipe_in(pipe_ends[1]);
-  fbl::unique_fd pipe_out(pipe_ends[0]);
-
-  test_helper::ForkHelper fork_helper;
-  fork_helper.RunInForkedProcess([&] {
-    // The fuse_memfs program writes to fd 3 to signal that the fs is ready.
-    SAFE_SYSCALL(dup2(pipe_in.get(), kFuseReadyFd));
-    SAFE_SYSCALL(
-        ExecTestBinary("fuse_memfs_bin", /*exec_context=*/std::nullopt, {"/dev/fuse", "/fuse"}));
-  });
-
-  char buf;
-  ASSERT_THAT(read(pipe_out.get(), &buf, 1), SyscallSucceedsWithValue(1));
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:genfscon_create_t:s0", [&] {
+  RunWithFuseMemfs([] {
     auto fscreate = ScopedTaskAttrResetter::SetTaskAttr(
         "fscreate", "test_u:object_r:genfscon_fscreate_file_t:s0");
-    int fd;
-    EXPECT_THAT((fd = open("/fuse/test", O_WRONLY | O_CREAT, 0755)), SyscallSucceeds());
-    EXPECT_THAT(GetLabel(fd), "system_u:object_r:fuse_t:s0");
-    close(fd);
-    EXPECT_THAT(GetLabel("/fuse/test"), "system_u:object_r:fuse_t:s0");
-  }));
-
-  // The child process serving the FUSE filesystem will exit on umount.
-  SAFE_SYSCALL(umount("/fuse"));
+    fbl::unique_fd fd(open("/fuse/test", O_WRONLY | O_CREAT, 0755));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsOk("system_u:object_r:fuse_t:s0"));
+    fd.reset();
+    EXPECT_THAT(GetLabel("/fuse/test"), SyscallResultIsOk("system_u:object_r:fuse_t:s0"));
+  });
 }
 
 TEST(GenfsconRootRuleTest, ClassSpecificRootRuleLabelsSuperblock) {

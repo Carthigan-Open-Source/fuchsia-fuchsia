@@ -29,66 +29,49 @@ void WriteTestPayload(int fd) {
               SyscallSucceedsWithValue(static_cast<ssize_t>(kTestPayload.size())));
 }
 
-// Verify that open for read succeeds for a context with read and open permissions
-// when the open_perms policy capability is enabled.
-TEST(OpenPermsTest, ReadAllowed) {
+void CheckOpenPermission(std::string_view domain, int flags,
+                         testing::Matcher<int> expected_result) {
   ASSERT_TRUE(IsPolicyCapSupported(kOpenPermsPolicyCap));
   auto test_file = ScopedTempFDWithLabel(kFileLabel);
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_open_allow_read_open_t:s0", [&]() {
-    fbl::unique_fd fd(open(test_file.name().c_str(), O_RDONLY));
-    EXPECT_TRUE(fd.is_valid()) << "errno: " << errno;
+  EXPECT_TRUE(RunSubprocessAs(domain, [&]() {
+    fbl::unique_fd fd(open(test_file.name().c_str(), flags));
+    EXPECT_THAT(fd.get(), expected_result);
   }));
+}
+
+// Verify that open for read succeeds for a context with read and open permissions
+// when the open_perms policy capability is enabled.
+TEST(OpenPermsTest, ReadAllowed) {
+  CheckOpenPermission("test_u:test_r:test_open_allow_read_open_t:s0", O_RDONLY, SyscallSucceeds());
 }
 
 // Verify that open for write succeeds for a context with write and open permissions
 // when the open_perms policy capability is enabled.
 TEST(OpenPermsTest, WriteAllowed) {
-  ASSERT_TRUE(IsPolicyCapSupported(kOpenPermsPolicyCap));
-  auto test_file = ScopedTempFDWithLabel(kFileLabel);
-  auto enforcing = ScopedEnforcement::SetEnforcing();
-
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_open_allow_write_open_t:s0", [&]() {
-    fbl::unique_fd fd(open(test_file.name().c_str(), O_WRONLY));
-    EXPECT_TRUE(fd.is_valid()) << "errno: " << errno;
-  }));
+  CheckOpenPermission("test_u:test_r:test_open_allow_write_open_t:s0", O_WRONLY, SyscallSucceeds());
 }
 
 // Verify that open for read fails for a context with read permission, but without open
 // permission, when the open_perms policy capability is enabled.
 TEST(OpenPermsTest, ReadDenied) {
-  ASSERT_TRUE(IsPolicyCapSupported(kOpenPermsPolicyCap));
-  auto test_file = ScopedTempFDWithLabel(kFileLabel);
-  auto enforcing = ScopedEnforcement::SetEnforcing();
-
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_open_allow_read_deny_open_t:s0", [&]() {
-    EXPECT_THAT(open(test_file.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
-  }));
+  CheckOpenPermission("test_u:test_r:test_open_allow_read_deny_open_t:s0", O_RDONLY,
+                      SyscallFailsWithErrno(EACCES));
 }
 
 // Verify that open for write fails for a context with write permission, but without open
 // permission, when the open_perms policy capability is enabled.
 TEST(OpenPermsTest, WriteDenied) {
-  ASSERT_TRUE(IsPolicyCapSupported(kOpenPermsPolicyCap));
-  auto test_file = ScopedTempFDWithLabel(kFileLabel);
-  auto enforcing = ScopedEnforcement::SetEnforcing();
-
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_open_allow_write_deny_open_t:s0", [&]() {
-    EXPECT_THAT(open(test_file.name().c_str(), O_WRONLY), SyscallFailsWithErrno(EACCES));
-  }));
+  CheckOpenPermission("test_u:test_r:test_open_allow_write_deny_open_t:s0", O_WRONLY,
+                      SyscallFailsWithErrno(EACCES));
 }
 
 // Verify that open for read and write fails for a context with neither read nor write permission,
 // and that both permissions are reported as denied.
 TEST(OpenPermsTest, ReadWriteDenied) {
-  ASSERT_TRUE(IsPolicyCapSupported(kOpenPermsPolicyCap));
-  auto test_file = ScopedTempFDWithLabel(kFileLabel);
-  auto enforcing = ScopedEnforcement::SetEnforcing();
-
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_open_deny_read_write_t:s0", [&]() {
-    EXPECT_THAT(open(test_file.name().c_str(), O_RDWR), SyscallFailsWithErrno(EACCES));
-  }));
+  CheckOpenPermission("test_u:test_r:test_open_deny_read_write_t:s0", O_RDWR,
+                      SyscallFailsWithErrno(EACCES));
 }
 
 // Verify that open with O_TRUNC fails with EACCES and leaves file size, contents, and SUID/SGID

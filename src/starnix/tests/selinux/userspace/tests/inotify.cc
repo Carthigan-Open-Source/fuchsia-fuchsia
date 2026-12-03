@@ -21,96 +21,59 @@ namespace {
 constexpr char kFileLabel[] = "test_u:object_r:test_inotify_file_t:s0";
 constexpr char kUnreadableFileLabel[] = "test_u:object_r:test_inotify_unreadable_file_t:s0";
 
-// Verify that setting a watch is denied if the "watch" permission is not granted.
-TEST(InotifyTest, WatchDenied) {
-  auto test_file = ScopedTempFDWithLabel(kFileLabel);
+void CheckInotifyWatchOnFile(std::string_view context, uint32_t mask,
+                             testing::Matcher<int> expected_result,
+                             const char* file_label = kFileLabel) {
+  auto test_file = ScopedTempFDWithLabel(file_label);
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_inotify_no_watch_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs(context, [&]() {
     fbl::unique_fd fd(inotify_init1(IN_CLOEXEC));
     ASSERT_TRUE(fd.is_valid()) << "errno: " << errno;
-    EXPECT_THAT(inotify_add_watch(fd.get(), test_file.name().c_str(), IN_MODIFY),
-                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(inotify_add_watch(fd.get(), test_file.name().c_str(), mask), expected_result);
   }));
+}
+
+// Verify that setting a watch is denied if the "watch" permission is not granted.
+TEST(InotifyTest, WatchDenied) {
+  CheckInotifyWatchOnFile("test_u:test_r:test_inotify_no_watch_t:s0", IN_MODIFY,
+                          SyscallFailsWithErrno(EACCES));
 }
 
 // Verify that setting a watch is denied if the "read" permission is not granted on the target
 // file, even if the "watch" permission is granted.
 TEST(InotifyTest, WatchDeniedWithoutRead) {
-  auto test_file = ScopedTempFDWithLabel(kUnreadableFileLabel);
-  auto enforcing = ScopedEnforcement::SetEnforcing();
-
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_inotify_watch_t:s0", [&]() {
-    fbl::unique_fd fd(inotify_init1(IN_CLOEXEC));
-    ASSERT_TRUE(fd.is_valid()) << "errno: " << errno;
-    EXPECT_THAT(inotify_add_watch(fd.get(), test_file.name().c_str(), IN_MODIFY),
-                SyscallFailsWithErrno(EACCES));
-  }));
+  CheckInotifyWatchOnFile("test_u:test_r:test_inotify_watch_t:s0", IN_MODIFY,
+                          SyscallFailsWithErrno(EACCES), kUnreadableFileLabel);
 }
 
 // Verify that setting a watch is allowed if the "watch" permission is granted.
 TEST(InotifyTest, WatchAllowed) {
-  auto test_file = ScopedTempFDWithLabel(kFileLabel);
-  auto enforcing = ScopedEnforcement::SetEnforcing();
-
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_inotify_watch_t:s0", [&]() {
-    fbl::unique_fd fd(inotify_init1(IN_CLOEXEC));
-    ASSERT_TRUE(fd.is_valid()) << "errno: " << errno;
-    EXPECT_THAT(inotify_add_watch(fd.get(), test_file.name().c_str(), IN_MODIFY),
-                SyscallSucceeds());
-  }));
+  CheckInotifyWatchOnFile("test_u:test_r:test_inotify_watch_t:s0", IN_MODIFY, SyscallSucceeds());
 }
 
 // Verify that watching `IN_ACCESS` events is denied without the "watch_reads" permission.
 TEST(InotifyTest, WatchAccessDenied) {
-  auto test_file = ScopedTempFDWithLabel(kFileLabel);
-  auto enforcing = ScopedEnforcement::SetEnforcing();
-
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_inotify_watch_t:s0", [&]() {
-    fbl::unique_fd fd(inotify_init1(IN_CLOEXEC));
-    ASSERT_TRUE(fd.is_valid()) << "errno: " << errno;
-    EXPECT_THAT(inotify_add_watch(fd.get(), test_file.name().c_str(), IN_MODIFY | IN_ACCESS),
-                SyscallFailsWithErrno(EACCES));
-  }));
+  CheckInotifyWatchOnFile("test_u:test_r:test_inotify_watch_t:s0", IN_MODIFY | IN_ACCESS,
+                          SyscallFailsWithErrno(EACCES));
 }
 
 // Verify that watching `IN_CLOSE_NOWRITE` events is denied without the "watch_reads" permission.
 TEST(InotifyTest, WatchCloseNoWriteDenied) {
-  auto test_file = ScopedTempFDWithLabel(kFileLabel);
-  auto enforcing = ScopedEnforcement::SetEnforcing();
-
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_inotify_watch_t:s0", [&]() {
-    fbl::unique_fd fd(inotify_init1(IN_CLOEXEC));
-    ASSERT_TRUE(fd.is_valid()) << "errno: " << errno;
-    EXPECT_THAT(inotify_add_watch(fd.get(), test_file.name().c_str(), IN_CLOSE_NOWRITE),
-                SyscallFailsWithErrno(EACCES));
-  }));
+  CheckInotifyWatchOnFile("test_u:test_r:test_inotify_watch_t:s0", IN_CLOSE_NOWRITE,
+                          SyscallFailsWithErrno(EACCES));
 }
 
 // Verify that watching `IN_OPEN` events does not require the "watch_reads" permission, since
 // opening a file is not a read-exclusive event.
 TEST(InotifyTest, WatchOpenAllowedWithoutWatchReads) {
-  auto test_file = ScopedTempFDWithLabel(kFileLabel);
-  auto enforcing = ScopedEnforcement::SetEnforcing();
-
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_inotify_watch_t:s0", [&]() {
-    fbl::unique_fd fd(inotify_init1(IN_CLOEXEC));
-    ASSERT_TRUE(fd.is_valid()) << "errno: " << errno;
-    EXPECT_THAT(inotify_add_watch(fd.get(), test_file.name().c_str(), IN_OPEN), SyscallSucceeds());
-  }));
+  CheckInotifyWatchOnFile("test_u:test_r:test_inotify_watch_t:s0", IN_OPEN, SyscallSucceeds());
 }
 
 // Verify that the "watch" permission is required even if only read-like events are watched.
 TEST(InotifyTest, WatchReadsOnlyDenied) {
-  auto test_file = ScopedTempFDWithLabel(kFileLabel);
-  auto enforcing = ScopedEnforcement::SetEnforcing();
-
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_inotify_watch_reads_only_t:s0", [&]() {
-    fbl::unique_fd fd(inotify_init1(IN_CLOEXEC));
-    ASSERT_TRUE(fd.is_valid()) << "errno: " << errno;
-    EXPECT_THAT(inotify_add_watch(fd.get(), test_file.name().c_str(), IN_ACCESS),
-                SyscallFailsWithErrno(EACCES));
-  }));
+  CheckInotifyWatchOnFile("test_u:test_r:test_inotify_watch_reads_only_t:s0", IN_ACCESS,
+                          SyscallFailsWithErrno(EACCES));
 }
 
 // Verify that setting a watch on a socket node, reached via "/proc/self/fd/", is denied. The
@@ -132,16 +95,8 @@ TEST(InotifyTest, WatchSocketDenied) {
 
 // Verify that watching read-like events is allowed with the "watch_reads" permission.
 TEST(InotifyTest, WatchReadsAllowed) {
-  auto test_file = ScopedTempFDWithLabel(kFileLabel);
-  auto enforcing = ScopedEnforcement::SetEnforcing();
-
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_inotify_watch_reads_t:s0", [&]() {
-    fbl::unique_fd fd(inotify_init1(IN_CLOEXEC));
-    ASSERT_TRUE(fd.is_valid()) << "errno: " << errno;
-    EXPECT_THAT(inotify_add_watch(fd.get(), test_file.name().c_str(),
-                                  IN_MODIFY | IN_ACCESS | IN_CLOSE_NOWRITE),
-                SyscallSucceeds());
-  }));
+  CheckInotifyWatchOnFile("test_u:test_r:test_inotify_watch_reads_t:s0",
+                          IN_MODIFY | IN_ACCESS | IN_CLOSE_NOWRITE, SyscallSucceeds());
 }
 
 }  // namespace

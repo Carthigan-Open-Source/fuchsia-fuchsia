@@ -60,8 +60,7 @@ int SetXattr(const std::string& path, const char* name, const std::string& value
 }
 
 TEST(XattrTest, SetTrustedAndSecurityXattrRequiresCapSysAdminAndSetAttr) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_capsysadmin_t:s0", [&]() {
@@ -88,8 +87,7 @@ TEST(XattrTest, SetTrustedAndSecurityXattrRequiresCapSysAdminAndSetAttr) {
 }
 
 TEST(XattrTest, GetTrustedXattrRequiresCapSysAdminAndGetAttr) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   ASSERT_THAT(SetXattr(file.name(), kTestTrustedAttrName, kTestAttrValue), SyscallSucceeds());
 
@@ -118,8 +116,7 @@ TEST(XattrTest, GetTrustedXattrRequiresCapSysAdminAndGetAttr) {
 }
 
 TEST(XattrTest, GetSecurityXattrRequiresOnlyGetAttr) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   ASSERT_THAT(SetXattr(file.name(), kTestSecurityAttrName, kTestAttrValue), SyscallSucceeds());
 
@@ -149,8 +146,7 @@ TEST(XattrTest, GetSecurityXattrRequiresOnlyGetAttr) {
 }
 
 TEST(XattrTest, SetUserRequiresFileWriteAndSetAttr) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_t:s0", [&]() {
@@ -167,8 +163,7 @@ TEST(XattrTest, SetUserRequiresFileWriteAndSetAttr) {
 }
 
 TEST(XattrTest, GetUserRequiresFileReadAndGetAttr) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   ASSERT_THAT(SetXattr(file.name(), kTestUserAttrName, kTestAttrValue), SyscallSucceeds());
 
@@ -195,8 +190,7 @@ TEST(XattrTest, GetUserRequiresFileReadAndGetAttr) {
 }
 
 TEST(XattrTest, ListOmitsInaccessiblePrefixes) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   ASSERT_THAT(SetXattr(file.name(), kTestUserAttrName, kTestAttrValue), SyscallSucceeds());
   ASSERT_THAT(SetXattr(file.name(), kTestSecurityAttrName, kTestAttrValue), SyscallSucceeds());
@@ -256,8 +250,7 @@ TEST(XattrTest, ListOmitsInaccessiblePrefixes) {
 }
 
 TEST(XattrTest, RemoveRequiresSameChecksAsSet) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   ASSERT_THAT(SetXattr(file.name(), kTestUserAttrName, kTestAttrValue), SyscallSucceeds());
   ASSERT_THAT(SetXattr(file.name(), kTestSecurityAttrName, kTestAttrValue), SyscallSucceeds());
@@ -317,8 +310,7 @@ TEST(XattrTest, RemoveRequiresSameChecksAsSet) {
 }
 
 TEST(XattrTest, SetSelinuxWithRelabelFromAndTo) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
@@ -328,8 +320,7 @@ TEST(XattrTest, SetSelinuxWithRelabelFromAndTo) {
 }
 
 TEST(XattrTest, CannotSetSelinuxToSameWithoutRelabelFrom) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
@@ -341,8 +332,7 @@ TEST(XattrTest, CannotSetSelinuxToSameWithoutRelabelFrom) {
 }
 
 TEST(XattrTest, SetSelinuxNonOwnerFailsWithoutCapFOwner) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
@@ -355,8 +345,7 @@ TEST(XattrTest, SetSelinuxNonOwnerFailsWithoutCapFOwner) {
 }
 
 TEST(XattrTest, GetSelinuxRequiresNoPerms) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
@@ -369,8 +358,7 @@ TEST(XattrTest, GetSelinuxRequiresNoPerms) {
 }
 
 TEST(XattrTest, SetSelinuxMissingPermissions) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
@@ -389,8 +377,7 @@ TEST(XattrTest, SetSelinuxMissingPermissions) {
 }
 
 TEST(XattrTest, RemoveSelinuxNotPermitted) {
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
@@ -426,8 +413,7 @@ class CapabilityXattrTest : public ::testing::TestWithParam<CapabilityXattrCase>
 /// `file { setattr }` (`EACCES` if denied), without requiring `capability { sys_admin }`.
 TEST_P(CapabilityXattrTest, Set) {
   const auto& test_case = GetParam();
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
   auto enforcing = ScopedEnforcement::SetEnforcing();
   vfs_cap_data cap_data = MakeV2FileCaps(1ULL << CAP_NET_RAW, /*effective=*/true);
 
@@ -443,8 +429,7 @@ TEST_P(CapabilityXattrTest, Set) {
 /// `file { setattr }` (`EACCES` if denied), without requiring `capability { sys_admin }`.
 TEST_P(CapabilityXattrTest, Remove) {
   const auto& test_case = GetParam();
-  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
-  test_helper::ScopedTempFD file;
+  auto file = ScopedTempFDWithLabel(kTestFileLabel);
   vfs_cap_data cap_data = MakeV2FileCaps(1ULL << CAP_NET_RAW, /*effective=*/true);
   ASSERT_THAT(setxattr(file.name().c_str(), "security.capability", &cap_data, sizeof(cap_data), 0),
               SyscallSucceeds());

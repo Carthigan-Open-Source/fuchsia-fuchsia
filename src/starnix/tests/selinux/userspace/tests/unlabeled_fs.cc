@@ -42,12 +42,12 @@ extern void DoPrePolicyLoadWork() {
 namespace {
 
 TEST(UnlabeledFsTest, PreExistingFileInUnlabeledFs) {
-  EXPECT_EQ(GetLabel(kPrePolicyMountDir), kUnlabeledInitialSid);
-  EXPECT_EQ(GetLabel(kPrePolicyFilePath), kUnlabeledInitialSid);
+  EXPECT_THAT(GetLabel(kPrePolicyMountDir), SyscallResultIsOk(kUnlabeledInitialSid));
+  EXPECT_THAT(GetLabel(kPrePolicyFilePath), SyscallResultIsOk(kUnlabeledInitialSid));
 }
 
 TEST(UnlabeledFsTest, PreExistingSocketInUnlabeledSockfs) {
-  EXPECT_EQ(GetLabel(g_pre_policy_socket.get()), kKernelInitialSid);
+  EXPECT_THAT(GetLabel(g_pre_policy_socket.get()), SyscallResultIsOk(kKernelInitialSid));
 }
 
 TEST(UnlabeledFsTest, CreateFileInUnlabeledFs) {
@@ -57,14 +57,15 @@ TEST(UnlabeledFsTest, CreateFileInUnlabeledFs) {
 
   // Check that `ramfs`, which has no labeling rules in the policy, is labeled with the `unlabeled`
   // initial SID.
-  EXPECT_EQ(GetLabel(temp_dir.path()), kUnlabeledInitialSid);
+  EXPECT_THAT(GetLabel(temp_dir.path()), SyscallResultIsOk(kUnlabeledInitialSid));
 
   ASSERT_TRUE(RunSubprocessAs("unconfined_u:unconfined_r:unconfined_t:s0", [&] {
     // Check that creating a file in an unlabeled filesystem follows transition rules.
     std::string file_path = temp_dir.path() + "/test-file";
     auto fd = fbl::unique_fd(open(file_path.c_str(), O_CREAT, 0777));
     ASSERT_THAT(fd.get(), SyscallSucceeds()) << "while creating file";
-    EXPECT_EQ(GetLabel(fd.get()), "unconfined_u:object_r:unlabeled_unconfined_file_t:s0");
+    EXPECT_THAT(GetLabel(fd.get()),
+                SyscallResultIsOk("unconfined_u:object_r:unlabeled_unconfined_file_t:s0"));
   }));
 }
 
@@ -80,7 +81,8 @@ TEST(UnlabeledFsTest, IgnoresFscreate) {
     std::string file_path = temp_dir.path() + "/test-file";
     auto fd = fbl::unique_fd(open(file_path.c_str(), O_CREAT, 0777));
     ASSERT_THAT(fd.get(), SyscallSucceeds()) << "while creating file";
-    EXPECT_EQ(GetLabel(fd.get()), "unconfined_u:object_r:unlabeled_unconfined_file_t:s0");
+    EXPECT_THAT(GetLabel(fd.get()),
+                SyscallResultIsOk("unconfined_u:object_r:unlabeled_unconfined_file_t:s0"));
   }));
 }
 
@@ -89,14 +91,16 @@ TEST(UnlabeledFsTest, MountWithFsContextAndRootContext) {
     test_helper::ScopedTempDir temp_dir;
     auto mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
         "none", temp_dir.path(), "ramfs", 0, "fscontext=unconfined_u:object_r:unconfined_t:s0"));
-    EXPECT_EQ(GetLabel(temp_dir.path()), "unconfined_u:object_r:unconfined_t:s0");
+    EXPECT_THAT(GetLabel(temp_dir.path()),
+                SyscallResultIsOk("unconfined_u:object_r:unconfined_t:s0"));
   }
 
   {
     test_helper::ScopedTempDir temp_dir;
     auto mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
         "none", temp_dir.path(), "ramfs", 0, "rootcontext=unconfined_u:object_r:unconfined_t:s0"));
-    EXPECT_EQ(GetLabel(temp_dir.path()), "unconfined_u:object_r:unconfined_t:s0");
+    EXPECT_THAT(GetLabel(temp_dir.path()),
+                SyscallResultIsOk("unconfined_u:object_r:unconfined_t:s0"));
   }
 
   {
@@ -104,7 +108,8 @@ TEST(UnlabeledFsTest, MountWithFsContextAndRootContext) {
     auto mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
         "none", temp_dir.path(), "ramfs", 0,
         "fscontext=unconfined_u:object_r:file_t:s0,rootcontext=unconfined_u:object_r:unconfined_t:s0"));
-    EXPECT_EQ(GetLabel(temp_dir.path()), "unconfined_u:object_r:unconfined_t:s0");
+    EXPECT_THAT(GetLabel(temp_dir.path()),
+                SyscallResultIsOk("unconfined_u:object_r:unconfined_t:s0"));
   }
 }
 
@@ -122,7 +127,7 @@ TEST(UnlabeledFsTest, CreateSocketInUnlabeledSockfs) {
   ASSERT_TRUE(RunSubprocessAs("unconfined_u:unconfined_r:unconfined_t:s0", [&] {
     fbl::unique_fd fd(socket(AF_UNIX, SOCK_STREAM, 0));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
-    EXPECT_EQ(GetLabel(fd.get()), "unconfined_u:unconfined_r:unconfined_t:s0");
+    EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsOk("unconfined_u:unconfined_r:unconfined_t:s0"));
   }));
 }
 

@@ -11,12 +11,14 @@
 
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
+#include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 extern std::string GetTestPolicyName() { return "fcntl_policy"; }
 
 namespace {
 
 constexpr int kInvalidCmd = INT_MAX;
+constexpr char kTestFileLabel[] = "test_u:object_r:test_fcntl_file_t:s0";
 
 enum class NeedsPerm {
   kNone,
@@ -31,20 +33,16 @@ struct FcntlTestParam {
   NeedsPerm needs_perm;
 };
 
-fbl::unique_fd CreateTestFileFd() {
-  return OpenTmpFileWithLabel("test_u:object_r:test_fcntl_file_t:s0");
-}
+fbl::unique_fd CreateTestFileFd() { return OpenTmpFileWithLabel(kTestFileLabel); }
 
 class FcntlTest : public testing::TestWithParam<FcntlTestParam> {
  protected:
   fbl::unique_fd CreateTestFdFor(int cmd) {
     if (cmd == F_GETPIPE_SZ) {
-      auto attr =
-          ScopedTaskAttrResetter::SetTaskAttr("fscreate", "test_u:object_r:test_fcntl_file_t:s0");
-      int pipe_fds[2];
-      EXPECT_THAT(pipe(pipe_fds), SyscallSucceeds());
-      pipe_read_fd_.reset(pipe_fds[0]);
-      return fbl::unique_fd(pipe_fds[1]);
+      auto attr = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
+      test_helper::ScopedPipe pipe;
+      pipe_read_fd_ = std::move(pipe.ReadSide());
+      return std::move(pipe.WriteSide());
     }
     return CreateTestFileFd();
   }
@@ -78,69 +76,39 @@ class FcntlTest : public testing::TestWithParam<FcntlTestParam> {
     return SyscallFailsWithErrno(EINVAL);
   }
 
+  void RunFcntlTest(std::string_view child_label, bool should_succeed) {
+    auto enforce = ScopedEnforcement::SetEnforcing();
+    const auto param = GetParam();
+
+    // Create a temporary file within the parent domain.
+    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_fcntl_parent_t:s0", [&] {
+      auto fd = CreateTestFdFor(param.cmd);
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+      ASSERT_TRUE(RunSubprocessAs(child_label, [&] {
+        struct flock fl;
+        uintptr_t arg = GetArgForCmd(param.cmd, param.arg, fl);
+        EXPECT_THAT(fcntl(fd.get(), param.cmd, arg),
+                    should_succeed ? SyscallSucceedsIfSupported() : SyscallFailsWithErrno(EACCES));
+      }));
+    }));
+  }
+
   fbl::unique_fd pipe_read_fd_;
 };
 
 TEST_P(FcntlTest, WithFdUse) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  const auto param = GetParam();
-
-  // Create a temporary file within the parent domain.
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_fcntl_parent_t:s0", [&] {
-    auto fd = CreateTestFdFor(param.cmd);
-    ASSERT_THAT(fd.get(), SyscallSucceeds());
-
-    // Domain granted FD-use should always have access.
-    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_fcntl_child_t:s0", [&] {
-      struct flock fl;
-      uintptr_t arg = GetArgForCmd(param.cmd, param.arg, fl);
-      EXPECT_THAT(fcntl(fd.get(), param.cmd, arg), SyscallSucceedsIfSupported());
-    }));
-  }));
+  RunFcntlTest("test_u:test_r:test_fcntl_child_t:s0", /*should_succeed=*/true);
 }
 
 TEST_P(FcntlTest, WithoutFdUse) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  const auto param = GetParam();
-
-  // Create a temporary file within the parent domain.
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_fcntl_parent_t:s0", [&] {
-    auto fd = CreateTestFdFor(param.cmd);
-    ASSERT_THAT(fd.get(), SyscallSucceeds());
-
-    // Domain not granted FD-use.
-    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_fcntl_child_no_use_fd_t:s0", [&] {
-      struct flock fl;
-      uintptr_t arg = GetArgForCmd(param.cmd, param.arg, fl);
-      if (param.needs_perm == NeedsPerm::kNone) {
-        EXPECT_THAT(fcntl(fd.get(), param.cmd, arg), SyscallSucceedsIfSupported());
-      } else {
-        EXPECT_THAT(fcntl(fd.get(), param.cmd, arg), SyscallFailsWithErrno(EACCES));
-      }
-    }));
-  }));
+  RunFcntlTest("test_u:test_r:test_fcntl_child_no_use_fd_t:s0",
+               GetParam().needs_perm == NeedsPerm::kNone);
 }
 
 TEST_P(FcntlTest, WithoutFileLock) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  const auto param = GetParam();
-
-  // Create a temporary file within the parent domain.
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_fcntl_parent_t:s0", [&] {
-    auto fd = CreateTestFdFor(param.cmd);
-    ASSERT_THAT(fd.get(), SyscallSucceeds());
-
-    // Domain not granted FD-use.
-    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_fcntl_child_no_lock_t:s0", [&] {
-      struct flock fl;
-      uintptr_t arg = GetArgForCmd(param.cmd, param.arg, fl);
-      if (param.needs_perm == NeedsPerm::kFileLock) {
-        EXPECT_THAT(fcntl(fd.get(), param.cmd, arg), SyscallFailsWithErrno(EACCES));
-      } else {
-        EXPECT_THAT(fcntl(fd.get(), param.cmd, arg), SyscallSucceedsIfSupported());
-      }
-    }));
-  }));
+  RunFcntlTest("test_u:test_r:test_fcntl_child_no_lock_t:s0",
+               GetParam().needs_perm != NeedsPerm::kFileLock);
 }
 
 INSTANTIATE_TEST_SUITE_P(
