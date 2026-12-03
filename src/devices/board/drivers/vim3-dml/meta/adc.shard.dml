@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [ "a311d-hw.constants.dml" ],
     children: [
         {
             name: "adc-9000",
@@ -19,19 +20,19 @@
                 mmio: [
                     {
                         name: "adc",
-                        address: 0xff809000,
-                        size: 0x1000,
+                        address: "a311d_hw.SARADC_BASE",
+                        size: "a311d_hw.SARADC_LENGTH",
                     },
                     {
                         name: "ao",
-                        address: 0xff800000,
+                        address: "a311d_hw.AOBUS_BASE",
                         size: 0x1000,
                     },
                 ],
                 interrupts: [
                     {
                         name: "saradc",
-                        number: 232,
+                        number: "a311d_hw.SARADC_IRQ",
                         mode: "EdgeHigh",
                     },
                 ],

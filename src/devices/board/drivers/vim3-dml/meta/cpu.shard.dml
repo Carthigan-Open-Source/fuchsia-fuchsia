@@ -2,7 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
-    include: [ "g12b-clk.constants.dml" ],
+    include: [
+        "a311d-hw.constants.dml",
+        "g12b-clk.constants.dml",
+    ],
     children: [
         {
             name: "cpu-controller-0",
@@ -69,7 +72,7 @@
                 mmio: [
                     {
                         name: "control",
-                        address: 0xff800000,
+                        address: "a311d_hw.AOBUS_BASE",
                         size: 0x1000,
                     },
                 ],

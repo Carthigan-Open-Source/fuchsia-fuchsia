@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [ "a311d-gpio.constants.dml" ],
     children: [
         {
             name: "wifi",
@@ -16,7 +17,7 @@
             from: "#gpio-controller-ff634400",
             to: "#wifi",
             constraints: {
-                pin: 63,
+                pin: "a311d_gpio.GPIOX_7",
                 function: 0,
                 pull: "None",
             },

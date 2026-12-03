@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [ "a311d-gpio.constants.dml" ],
     children: [
         {
             name: "adc-buttons",
@@ -46,7 +47,7 @@
             from: "#gpio-controller-ff634400",
             to: "#gpio-buttons",
             constraints: {
-                pin: 92,
+                pin: "a311d_gpio.GPIOAO_7",
                 name: "power",
             },
         },
@@ -83,7 +84,7 @@
                         name: "default",
                         pins: [
                             {
-                                pin: 92,
+                                pin: "a311d_gpio.GPIOAO_7",
                                 call: {
                                     pin_config: {
                                         function: 0,

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::Context;
+use dml_a311d_hw_constants::a311d_hw;
 use dml_g12b_clk_constants::g12b_clk;
 use fidl_fuchsia_driver_metadata as fdr;
 use fidl_fuchsia_hardware_clockimpl as clockimpl;
@@ -47,8 +48,7 @@ pub static VIM3_DRIVER_METADATA: dml_config::parser::DriverSpecificMetadata = ph
 /// Returns the SRAM base address for the NNA.
 /// This matches the value in `src/devices/board/drivers/vim3-devicetree/visitors/vim3-nna.cc`.
 fn get_aml_nna_metadata() -> anyhow::Result<Vec<u8>> {
-    // A311D_NNA_SRAM_BASE
-    let sram_base: u64 = 0xFF000000;
+    let sram_base: u64 = u64::from(a311d_hw::NNA_SRAM_BASE);
     Ok(sram_base.to_le_bytes().to_vec())
 }
 

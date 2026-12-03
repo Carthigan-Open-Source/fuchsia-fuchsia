@@ -2,6 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+    ],
     children: [
         {
             name: "bt-uart-ffd24000",
@@ -18,14 +22,14 @@
             constraints: {
                 mmio: [
                     {
-                        address: 0xffd24000,
-                        size: 0x18,
+                        address: "a311d_hw.UART_EE_A_BASE",
+                        size: "a311d_hw.UART_EE_A_LENGTH",
                     },
                 ],
                 interrupts: [
                     {
                         name: "primary",
-                        number: 58,
+                        number: "a311d_hw.UART_EE_A_IRQ",
                         mode: "EdgeHigh",
                         wake_vector: true,
                     },
@@ -55,27 +59,27 @@
                         name: "default",
                         pins: [
                             {
-                                pin: 68,
+                                pin: "a311d_gpio.GPIOX_12",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_hw.UART_EE_A_TX_FN" },
                                 },
                             },
                             {
-                                pin: 69,
+                                pin: "a311d_gpio.GPIOX_13",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_hw.UART_EE_A_RX_FN" },
                                 },
                             },
                             {
-                                pin: 70,
+                                pin: "a311d_gpio.GPIOX_14",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_hw.UART_EE_A_CTS_FN" },
                                 },
                             },
                             {
-                                pin: 71,
+                                pin: "a311d_gpio.GPIOX_15",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_hw.UART_EE_A_RTS_FN" },
                                 },
                             },
                         ],

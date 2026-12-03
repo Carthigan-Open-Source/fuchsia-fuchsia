@@ -2,7 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
-    include: [ "g12b-clk.constants.dml" ],
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+        "g12b-clk.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
     children: [
         {
             name: "mmc-ffe03000",
@@ -33,7 +38,7 @@
             from: "#gpio-controller-ff634400",
             to: "#mmc-ffe03000",
             constraints: {
-                pin: 62,
+                pin: "a311d_gpio.GPIOX_6",
                 name: "gpio-reset",
             },
         },
@@ -46,19 +51,19 @@
                 mmio: [
                     {
                         name: "sdio",
-                        address: 0xffe03000,
-                        size: 0x2000,
+                        address: "a311d_hw.EMMC_A_BASE",
+                        size: "a311d_hw.EMMC_A_LENGTH",
                     },
                 ],
                 interrupts: [
                     {
                         name: "sdio",
-                        number: 221,
+                        number: "a311d_hw.SD_EMMC_A_IRQ",
                         mode: "EdgeHigh",
                     },
                 ],
                 btis: [
-                    { id: 7 },
+                    { id: "vim3_bti.EMMC_A" },
                 ],
             },
         },
@@ -71,19 +76,19 @@
                 mmio: [
                     {
                         name: "sdcard",
-                        address: 0xffe05000,
-                        size: 0x2000,
+                        address: "a311d_hw.EMMC_B_BASE",
+                        size: "a311d_hw.EMMC_B_LENGTH",
                     },
                 ],
                 interrupts: [
                     {
                         name: "sdcard",
-                        number: 222,
+                        number: "a311d_hw.SD_EMMC_B_IRQ",
                         mode: "EdgeHigh",
                     },
                 ],
                 btis: [
-                    { id: 8 },
+                    { id: "vim3_bti.EMMC_B" },
                 ],
             },
         },
@@ -100,7 +105,7 @@
             from: "#gpio-controller-ff634400",
             to: "#mmc-ffe07000",
             constraints: {
-                pin: 44,
+                pin: "a311d_gpio.GPIOBOOT_12",
                 name: "gpio-reset",
             },
         },
@@ -113,19 +118,19 @@
                 mmio: [
                     {
                         name: "emmc",
-                        address: 0xffe07000,
-                        size: 0x2000,
+                        address: "a311d_hw.EMMC_C_BASE",
+                        size: "a311d_hw.EMMC_C_LENGTH",
                     },
                 ],
                 interrupts: [
                     {
                         name: "emmc",
-                        number: 223,
+                        number: "a311d_hw.SD_EMMC_C_IRQ",
                         mode: "EdgeHigh",
                     },
                 ],
                 btis: [
-                    { id: 9 },
+                    { id: "vim3_bti.EMMC_C" },
                 ],
                 boot_metadata: [
                     {
@@ -146,73 +151,73 @@
                         name: "default",
                         pins: [
                             {
-                                pin: 32,
+                                pin: "a311d_gpio.GPIOBOOT_0",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOBOOT_0_EMMC_D0_FN" },
                                 },
                             },
                             {
-                                pin: 33,
+                                pin: "a311d_gpio.GPIOBOOT_1",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOBOOT_1_EMMC_D1_FN" },
                                 },
                             },
                             {
-                                pin: 34,
+                                pin: "a311d_gpio.GPIOBOOT_2",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOBOOT_2_EMMC_D2_FN" },
                                 },
                             },
                             {
-                                pin: 35,
+                                pin: "a311d_gpio.GPIOBOOT_3",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOBOOT_3_EMMC_D3_FN" },
                                 },
                             },
                             {
-                                pin: 36,
+                                pin: "a311d_gpio.GPIOBOOT_4",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOBOOT_4_EMMC_D4_FN" },
                                 },
                             },
                             {
-                                pin: 37,
+                                pin: "a311d_gpio.GPIOBOOT_5",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOBOOT_5_EMMC_D5_FN" },
                                 },
                             },
                             {
-                                pin: 38,
+                                pin: "a311d_gpio.GPIOBOOT_6",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOBOOT_6_EMMC_D6_FN" },
                                 },
                             },
                             {
-                                pin: 39,
+                                pin: "a311d_gpio.GPIOBOOT_7",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOBOOT_7_EMMC_D7_FN" },
                                 },
                             },
                             {
-                                pin: 40,
+                                pin: "a311d_gpio.GPIOBOOT_8",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOBOOT_8_EMMC_CLK_FN" },
                                 },
                             },
                             {
-                                pin: 42,
+                                pin: "a311d_gpio.GPIOBOOT_10",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOBOOT_10_EMMC_CMD_FN" },
                                 },
                             },
                             {
-                                pin: 45,
+                                pin: "a311d_gpio.GPIOBOOT_13",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOBOOT_13_EMMC_DS_FN" },
                                 },
                             },
                             {
-                                pin: 46,
+                                pin: "a311d_gpio.GPIOBOOT_14",
                                 call: { buffer_mode: "OutputHigh" },
                             },
                         ],
@@ -231,39 +236,39 @@
                         name: "default",
                         pins: [
                             {
-                                pin: 48,
+                                pin: "a311d_gpio.GPIOC_0",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOC_0_SDCARD_D0_FN" },
                                 },
                             },
                             {
-                                pin: 49,
+                                pin: "a311d_gpio.GPIOC_1",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOC_1_SDCARD_D1_FN" },
                                 },
                             },
                             {
-                                pin: 50,
+                                pin: "a311d_gpio.GPIOC_2",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOC_2_SDCARD_D2_FN" },
                                 },
                             },
                             {
-                                pin: 51,
+                                pin: "a311d_gpio.GPIOC_3",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOC_3_SDCARD_D3_FN" },
                                 },
                             },
                             {
-                                pin: 52,
+                                pin: "a311d_gpio.GPIOC_4",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOC_4_SDCARD_CLK_FN" },
                                 },
                             },
                             {
-                                pin: 53,
+                                pin: "a311d_gpio.GPIOC_5",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOC_5_SDCARD_CMD_FN" },
                                 },
                             },
                         ],
@@ -282,60 +287,60 @@
                         name: "default",
                         pins: [
                             {
-                                pin: 56,
+                                pin: "a311d_gpio.GPIOX_0",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOX_0_SDIO_D0_FN",
                                         pull: "None",
                                         drive_strength_ua: 4000,
                                     },
                                 },
                             },
                             {
-                                pin: 57,
+                                pin: "a311d_gpio.GPIOX_1",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOX_1_SDIO_D1_FN",
                                         pull: "None",
                                         drive_strength_ua: 4000,
                                     },
                                 },
                             },
                             {
-                                pin: 58,
+                                pin: "a311d_gpio.GPIOX_2",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOX_2_SDIO_D2_FN",
                                         pull: "None",
                                         drive_strength_ua: 4000,
                                     },
                                 },
                             },
                             {
-                                pin: 59,
+                                pin: "a311d_gpio.GPIOX_3",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOX_3_SDIO_D3_FN",
                                         pull: "None",
                                         drive_strength_ua: 4000,
                                     },
                                 },
                             },
                             {
-                                pin: 60,
+                                pin: "a311d_gpio.GPIOX_4",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOX_4_SDIO_CLK_FN",
                                         pull: "None",
                                         drive_strength_ua: 4000,
                                     },
                                 },
                             },
                             {
-                                pin: 61,
+                                pin: "a311d_gpio.GPIOX_5",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOX_5_SDIO_CMD_FN",
                                         pull: "None",
                                         drive_strength_ua: 4000,
                                     },

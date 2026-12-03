@@ -1,0 +1,188 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // A311D MMIO addresses/sizes, GIC IRQ numbers (SPI + 32), reset register
+    // offsets, and UART alternate functions from
+    // //src/devices/lib/amlogic/include/soc/aml-a311d/a311d-hw.h.
+    constants: {
+        a311d_hw: {
+            // HIU
+            HIU_BASE: 0xff63c000,
+            HIU_LENGTH: 0x2000,
+
+            // GPIO
+            GPIO_BASE: 0xff634400,
+            GPIO_LENGTH: 0x400,
+            GPIO_AO_BASE: 0xff800000,
+            GPIO_AO_LENGTH: 0x1000,
+            GPIO_INTERRUPT_BASE: 0xffd00000,
+            GPIO_INTERRUPT_LENGTH: 0x10000,
+
+            // Audio
+            EE_AUDIO_BASE: 0xff642000,
+            EE_AUDIO_LENGTH: 0x2000,
+
+            // I2C
+            I2C_AOBUS_BASE: 0xff805000,
+            EE_I2C_M3_BASE: 0xffd1c000,
+
+            // Video decoder/encoder bus
+            DOS_BASE: 0xff620000,
+            DOS_LENGTH: 0x10000,
+
+            // PWM
+            PWM_LENGTH: 0x1000,
+            PWM_AB_BASE: 0xffd1b000,
+            PWM_CD_BASE: 0xffd1a000,
+            PWM_EF_BASE: 0xffd19000,
+            AO_PWM_AB_BASE: 0xff807000,
+            AO_PWM_CD_BASE: 0xff802000,
+            AO_PWM_LENGTH: 0x1000,
+
+            // Peripherals
+            PERIPHERALS_BASE: 0xff634000,
+            PERIPHERALS_LENGTH: 0x1000,
+
+            // Ethernet
+            ETH_MAC_BASE: 0xff3f0000,
+            ETH_MAC_LENGTH: 0x10000,
+
+            // eMMC / SDIO / SDCard
+            EMMC_A_BASE: 0xffe03000,
+            EMMC_A_LENGTH: 0x2000,
+            EMMC_B_BASE: 0xffe05000,
+            EMMC_B_LENGTH: 0x2000,
+            EMMC_C_BASE: 0xffe07000,
+            EMMC_C_LENGTH: 0x2000,
+
+            // NNA
+            NNA_SRAM_BASE: 0xff000000,
+            NNA_SRAM_LENGTH: 0x100000,
+            NNA_BASE: 0xff100000,
+            NNA_LENGTH: 0x30000,
+
+            // Timer
+            TIMER_BASE: 0xffd00000,
+            TIMER_LENGTH: 0x10000,
+
+            // Power domain
+            POWER_DOMAIN_BASE: 0xff800000,
+            POWER_DOMAIN_LENGTH: 0x1000,
+
+            // Memory power domain
+            MEMORY_PD_BASE: 0xff63c000,
+            MEMORY_PD_LENGTH: 0x1000,
+
+            // Reset controller and register offsets
+            RESET_BASE: 0xffd01000,
+            RESET_LENGTH: 0x100,
+            RESET1_REGISTER: 0x08,
+            RESET0_MASK: 0x40,
+            RESET2_MASK: 0x48,
+            RESET0_LEVEL: 0x80,
+            RESET1_LEVEL: 0x84,
+            RESET2_LEVEL: 0x88,
+
+            // IRQs (GIC interrupt numbers including +32 SPI offset)
+            VIU1_VSYNC_IRQ: 35,
+            TIMER_C_IRQ: 38,
+            ETH_GMAC_IRQ: 40,
+            TIMER_A_IRQ: 42,
+            TIMER_B_IRQ: 43,
+            USB_IDDIG_IRQ: 48,
+            DEMUX_IRQ: 55,
+            UART_EE_A_IRQ: 58,
+            TIMER_D_IRQ: 61,
+            USB0_IRQ: 62,
+            USB1_IRQ: 63,
+            PARSER_IRQ: 64,
+            TS_PLL_IRQ: 67,
+            TS_DDR_IRQ: 68,
+            I2C_M3_IRQ: 71,
+            DOS_MBOX_0_IRQ: 75,
+            DOS_MBOX_1_IRQ: 76,
+            TIMER_F_IRQ: 92,
+            TIMER_G_IRQ: 93,
+            TIMER_H_IRQ: 94,
+            TIMER_I_IRQ: 95,
+            GPIO_IRQ_0: 96,
+            GPIO_IRQ_1: 97,
+            GPIO_IRQ_2: 98,
+            GPIO_IRQ_3: 99,
+            GPIO_IRQ_4: 100,
+            GPIO_IRQ_5: 101,
+            GPIO_IRQ_6: 102,
+            GPIO_IRQ_7: 103,
+            VID1_WR_IRQ: 118,
+            RDMA_DONE_IRQ: 121,
+            NNA_IRQ: 179,
+            MALI_IRQ_GP: 192,
+            MALI_IRQ_GPMMU: 193,
+            MALI_IRQ_PP: 194,
+            SD_EMMC_A_IRQ: 221,
+            SD_EMMC_B_IRQ: 222,
+            SD_EMMC_C_IRQ: 223,
+            I2C_AO_IRQ: 227,
+            SARADC_IRQ: 232,
+
+            // USB
+            USB0_BASE: 0xff500000,
+            USB0_LENGTH: 0x100000,
+            USB1_BASE: 0xff400000,
+            USB1_LENGTH: 0x100000,
+            USBCTRL_BASE: 0xffe09000,
+            USBCTRL_LENGTH: 0x2000,
+            USBPHY20_BASE: 0xff636000,
+            USBPHY20_LENGTH: 0x2000,
+            USBPHY21_BASE: 0xff63a000,
+            USBPHY21_LENGTH: 0x2000,
+            USB3_PCIE_PHY_BASE: 0xff646000,
+            USB3_PCIE_PHY_LENGTH: 0x2000,
+
+            // UART
+            UART_EE_A_BASE: 0xffd24000,
+            UART_EE_A_LENGTH: 0x18,
+            UART_EE_A_TX_FN: 1,
+            UART_EE_A_RX_FN: 1,
+            UART_EE_A_CTS_FN: 1,
+            UART_EE_A_RTS_FN: 1,
+
+            // Mali G52
+            MALI_BASE: 0xffe40000,
+            MALI_LENGTH: 0x40000,
+
+            // Temperature sensors
+            TEMP_SENSOR_PLL_BASE: 0xff634800,
+            TEMP_SENSOR_PLL_LENGTH: 0x80,
+            TEMP_SENSOR_DDR_BASE: 0xff634c00,
+            TEMP_SENSOR_DDR_LENGTH: 0x80,
+            TEMP_SENSOR_PLL_TRIM: 0xff800268,
+            TEMP_SENSOR_DDR_TRIM: 0xff800230,
+            TEMP_SENSOR_TRIM_LENGTH: 0x4,
+
+            // Display and buses
+            DMC_BASE: 0xff638000,
+            DMC_LENGTH: 0x2000,
+            HDMITX_CONTROLLER_IP_BASE: 0xff600000,
+            HDMITX_CONTROLLER_IP_LENGTH: 0x8000,
+            HDMITX_TOP_LEVEL_BASE: 0xff608000,
+            HDMITX_TOP_LEVEL_LENGTH: 0x8000,
+            VPU_BASE: 0xff900000,
+            VPU_LENGTH: 0x40000,
+            AOBUS_BASE: 0xff800000,
+            MIPI_DSI_BASE: 0xffd07000,
+            MIPI_DSI_LENGTH: 0x1000,
+            DSI_PHY_BASE: 0xff644000,
+            DSI_PHY_LENGTH: 0x2000,
+            TOP_MIPI_DSI_BASE: 0xffd073c0,
+            TOP_MIPI_DSI_LENGTH: 0x40,
+
+            // Clocks and SARADC
+            MSR_CLK_BASE: 0xffd18000,
+            MSR_CLK_LENGTH: 0x1000,
+            SARADC_BASE: 0xff809000,
+            SARADC_LENGTH: 0x1000,
+        },
+    },
+}

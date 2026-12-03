@@ -1,0 +1,21 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // A311D PWM channel IDs from
+    // //src/devices/lib/amlogic/include/soc/aml-a311d/a311d-pwm.h.
+    constants: {
+        a311d_pwm: {
+            A: 0,
+            B: 1,
+            C: 2,
+            D: 3,
+            E: 4,
+            F: 5,
+            AO_A: 6,
+            AO_B: 7,
+            AO_C: 8,
+            AO_D: 9,
+        },
+    },
+}

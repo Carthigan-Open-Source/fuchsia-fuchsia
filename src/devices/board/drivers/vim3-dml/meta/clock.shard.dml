@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [ "a311d-hw.constants.dml" ],
     children: [
         {
             name: "clock-controller-ff63c000",
@@ -19,18 +20,18 @@
                 mmio: [
                     {
                         name: "hhi",
-                        address: 0xff63c000,
-                        size: 0x2000,
+                        address: "a311d_hw.HIU_BASE",
+                        size: "a311d_hw.HIU_LENGTH",
                     },
                     {
                         name: "apb",
-                        address: 0xff620000,
-                        size: 0x10000,
+                        address: "a311d_hw.DOS_BASE",
+                        size: "a311d_hw.DOS_LENGTH",
                     },
                     {
                         name: "msr",
-                        address: 0xffd18000,
-                        size: 0x1000,
+                        address: "a311d_hw.MSR_CLK_BASE",
+                        size: "a311d_hw.MSR_CLK_LENGTH",
                     },
                 ],
             },

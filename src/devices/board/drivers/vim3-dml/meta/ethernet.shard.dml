@@ -2,6 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
     children: [
         {
             name: "dwmac-ff3f0000",
@@ -30,21 +35,21 @@
                 mmio: [
                     {
                         name: "dwmac",
-                        address: 0xff3f0000,
-                        size: 0x10000,
+                        address: "a311d_hw.ETH_MAC_BASE",
+                        size: "a311d_hw.ETH_MAC_LENGTH",
                     },
                 ],
                 interrupts: [
                     {
                         name: "dwmac",
-                        number: 40,
+                        number: "a311d_hw.ETH_GMAC_IRQ",
                         mode: "LevelHigh",
                     },
                 ],
                 btis: [
                     {
                         name: "dwmac",
-                        id: 1,
+                        id: "vim3_bti.DWMAC",
                     },
                 ],
                 boot_metadata: [
@@ -61,7 +66,7 @@
             from: "#gpio-controller-ff634400",
             to: "#ethernet-phy-ff634000",
             constraints: {
-                pin: 14,
+                pin: "a311d_gpio.GPIOZ_14",
                 name: "gpio-int",
             },
         },
@@ -76,127 +81,127 @@
                         name: "default",
                         pins: [
                             {
-                                pin: 0,
+                                pin: "a311d_gpio.GPIOZ_0",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_0_ETH_MDIO_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 1,
+                                pin: "a311d_gpio.GPIOZ_1",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_1_ETH_MDC_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 2,
+                                pin: "a311d_gpio.GPIOZ_2",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_2_ETH_RX_CLK_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 3,
+                                pin: "a311d_gpio.GPIOZ_3",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_3_ETH_RX_DV_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 4,
+                                pin: "a311d_gpio.GPIOZ_4",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_4_ETH_RXD0_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 5,
+                                pin: "a311d_gpio.GPIOZ_5",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_5_ETH_RXD1_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 6,
+                                pin: "a311d_gpio.GPIOZ_6",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_6_ETH_RXD2_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 7,
+                                pin: "a311d_gpio.GPIOZ_7",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_7_ETH_RXD3_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 8,
+                                pin: "a311d_gpio.GPIOZ_8",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_8_ETH_TX_CLK_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 9,
+                                pin: "a311d_gpio.GPIOZ_9",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_9_ETH_TX_EN_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 10,
+                                pin: "a311d_gpio.GPIOZ_10",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_10_ETH_TXD0_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 11,
+                                pin: "a311d_gpio.GPIOZ_11",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_11_ETH_TXD1_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 12,
+                                pin: "a311d_gpio.GPIOZ_12",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_12_ETH_TXD2_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
                             },
                             {
-                                pin: 13,
+                                pin: "a311d_gpio.GPIOZ_13",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOZ_13_ETH_TXD3_FN",
                                         drive_strength_ua: 2500,
                                     },
                                 },
@@ -215,13 +220,13 @@
                 mmio: [
                     {
                         name: "eth",
-                        address: 0xff634000,
-                        size: 0x1000,
+                        address: "a311d_hw.PERIPHERALS_BASE",
+                        size: "a311d_hw.PERIPHERALS_LENGTH",
                     },
                     {
                         name: "eth-pll",
-                        address: 0xff63c000,
-                        size: 0x2000,
+                        address: "a311d_hw.HIU_BASE",
+                        size: "a311d_hw.HIU_LENGTH",
                     },
                 ],
             },

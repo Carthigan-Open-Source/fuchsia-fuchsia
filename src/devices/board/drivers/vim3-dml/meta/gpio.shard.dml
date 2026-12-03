@@ -2,6 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+    ],
     children: [
         {
             name: "gpio-controller-ff634400",
@@ -23,60 +27,60 @@
                 mmio: [
                     {
                         name: "gpio",
-                        address: 0xff634400,
-                        size: 0x400,
+                        address: "a311d_hw.GPIO_BASE",
+                        size: "a311d_hw.GPIO_LENGTH",
                     },
                     {
                         name: "gpio-ao",
-                        address: 0xff800000,
-                        size: 0x1000,
+                        address: "a311d_hw.GPIO_AO_BASE",
+                        size: "a311d_hw.GPIO_AO_LENGTH",
                     },
                     {
                         name: "gpio-interrupt",
-                        address: 0xffd00000,
-                        size: 0x10000,
+                        address: "a311d_hw.GPIO_INTERRUPT_BASE",
+                        size: "a311d_hw.GPIO_INTERRUPT_LENGTH",
                     },
                 ],
                 interrupts: [
                     {
                         name: "0",
-                        number: 96,
+                        number: "a311d_hw.GPIO_IRQ_0",
                         mode: "EdgeHigh",
                         wake_vector: true,
                     },
                     {
                         name: "1",
-                        number: 97,
+                        number: "a311d_hw.GPIO_IRQ_1",
                         mode: "EdgeHigh",
                     },
                     {
                         name: "2",
-                        number: 98,
+                        number: "a311d_hw.GPIO_IRQ_2",
                         mode: "EdgeHigh",
                     },
                     {
                         name: "3",
-                        number: 99,
+                        number: "a311d_hw.GPIO_IRQ_3",
                         mode: "EdgeHigh",
                     },
                     {
                         name: "4",
-                        number: 100,
+                        number: "a311d_hw.GPIO_IRQ_4",
                         mode: "EdgeHigh",
                     },
                     {
                         name: "5",
-                        number: 101,
+                        number: "a311d_hw.GPIO_IRQ_5",
                         mode: "EdgeHigh",
                     },
                     {
                         name: "6",
-                        number: 102,
+                        number: "a311d_hw.GPIO_IRQ_6",
                         mode: "EdgeHigh",
                     },
                     {
                         name: "7",
-                        number: 103,
+                        number: "a311d_hw.GPIO_IRQ_7",
                         mode: "EdgeHigh",
                     },
                 ],
@@ -95,7 +99,7 @@
             from: "#gpio-controller-ff634400",
             to: "parent",
             constraints: {
-                pin: 80,
+                pin: "a311d_gpio.GPIOH_4",
                 name: "GPIO_HEADER_PIN_37",
             },
         },

@@ -2,6 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [
+        "a311d-hw.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
     children: [
         {
             name: "nna-ff100000",
@@ -19,41 +23,41 @@
                 mmio: [
                     {
                         name: "nna",
-                        address: 0xff100000,
-                        size: 0x30000,
+                        address: "a311d_hw.NNA_BASE",
+                        size: "a311d_hw.NNA_LENGTH",
                     },
                     {
                         name: "hiu",
-                        address: 0xff63c000,
-                        size: 0x2000,
+                        address: "a311d_hw.HIU_BASE",
+                        size: "a311d_hw.HIU_LENGTH",
                     },
                     {
                         name: "power",
-                        address: 0xff800000,
-                        size: 0x1000,
+                        address: "a311d_hw.POWER_DOMAIN_BASE",
+                        size: "a311d_hw.POWER_DOMAIN_LENGTH",
                     },
                     {
                         name: "memory-pd",
-                        address: 0xff63c000,
-                        size: 0x1000,
+                        address: "a311d_hw.MEMORY_PD_BASE",
+                        size: "a311d_hw.MEMORY_PD_LENGTH",
                     },
                     {
                         name: "sram",
-                        address: 0xff000000,
-                        size: 0x100000,
+                        address: "a311d_hw.NNA_SRAM_BASE",
+                        size: "a311d_hw.NNA_SRAM_LENGTH",
                     },
                 ],
                 interrupts: [
                     {
                         name: "nna",
-                        number: 179,
+                        number: "a311d_hw.NNA_IRQ",
                         mode: "LevelHigh",
                     },
                 ],
                 btis: [
                     {
                         name: "nna",
-                        id: 11,
+                        id: "vim3_bti.NNA",
                     },
                 ],
             },
@@ -67,7 +71,7 @@
                 mmio_id: 0,
                 masks: [
                     {
-                        offset: 0x88,
+                        offset: "a311d_hw.RESET2_LEVEL",
                         size: 0x4,
                         mask: 0x1000,
                     },

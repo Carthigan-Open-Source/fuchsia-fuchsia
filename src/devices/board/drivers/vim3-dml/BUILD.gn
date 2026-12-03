@@ -31,6 +31,9 @@ fuchsia_board_dml("gen-board-config") {
   board_name = "vim3-dml"
   dml = "meta/vim3.dml"
   sources = [
+    "meta/a311d-gpio.constants.dml",
+    "meta/a311d-hw.constants.dml",
+    "meta/a311d-pwm.constants.dml",
     "meta/adc.shard.dml",
     "meta/audio.shard.dml",
     "meta/bluetooth.shard.dml",
@@ -58,8 +61,13 @@ fuchsia_board_dml("gen-board-config") {
     "meta/thermal.shard.dml",
     "meta/usb.shard.dml",
     "meta/video.shard.dml",
+    "meta/vim3-bti.constants.dml",
     "meta/wifi.shard.dml",
   ]
+}
+
+dml_constants_library("a311d-hw-constants") {
+  source = "meta/a311d-hw.constants.dml"
 }
 
 dml_constants_library("g12b-clk-constants") {
@@ -75,6 +83,7 @@ dml_parsed("vim3-dml-parsed") {
     "src/dump_parsed.rs",
   ]
   deps = [
+    ":a311d-hw-constants_rust",
     ":g12b-clk-constants_rust",
     "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
     "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_rust",
@@ -114,6 +123,7 @@ fuchsia_rust_driver("vim3-dml-driver") {
     "src/lib.rs",
   ]
   deps = [
+    ":a311d-hw-constants_rust",
     ":g12b-clk-constants_rust",
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
     "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",

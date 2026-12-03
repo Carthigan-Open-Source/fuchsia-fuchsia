@@ -2,7 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
-    include: [ "g12b-clk.constants.dml" ],
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+        "g12b-clk.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
     children: [
         {
             name: "audio-controller-ff642000",
@@ -42,7 +47,7 @@
                         name: "default",
                         pins: [
                             {
-                                pin: 67,
+                                pin: "a311d_gpio.GPIOX_11",
                                 call: {
                                     pin_config: {
                                         function: 1,
@@ -51,7 +56,7 @@
                                 },
                             },
                             {
-                                pin: 66,
+                                pin: "a311d_gpio.GPIOX_10",
                                 call: {
                                     pin_config: {
                                         function: 1,
@@ -60,7 +65,7 @@
                                 },
                             },
                             {
-                                pin: 65,
+                                pin: "a311d_gpio.GPIOX_9",
                                 call: {
                                     pin_config: {
                                         function: 1,
@@ -69,40 +74,40 @@
                                 },
                             },
                             {
-                                pin: 64,
+                                pin: "a311d_gpio.GPIOX_8",
                                 call: {
                                     pin_config: { function: 2 },
                                 },
                             },
                             {
-                                pin: 17,
+                                pin: "a311d_gpio.GPIOA_1",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOA_1_TDMB_SCLK_FN",
                                         drive_strength_ua: 3000,
                                     },
                                 },
                             },
                             {
-                                pin: 18,
+                                pin: "a311d_gpio.GPIOA_2",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOA_2_TDMB_FS_FN",
                                         drive_strength_ua: 3000,
                                     },
                                 },
                             },
                             {
-                                pin: 19,
+                                pin: "a311d_gpio.GPIOA_3",
                                 call: {
                                     pin_config: {
-                                        function: 1,
+                                        function: "a311d_gpio.GPIOA_3_TDMB_D0_FN",
                                         drive_strength_ua: 3000,
                                     },
                                 },
                             },
                             {
-                                pin: 20,
+                                pin: "a311d_gpio.GPIOA_4",
                                 call: {
                                     pin_config: { function: 2 },
                                 },
@@ -118,7 +123,7 @@
             from: "#gpio-controller-ff634400",
             to: "#audio-controller-ff642000",
             constraints: {
-                pin: 67,
+                pin: "a311d_gpio.GPIOX_11",
                 name: "gpio-tdm-a-sclk",
             },
         },
@@ -128,7 +133,7 @@
             from: "#gpio-controller-ff634400",
             to: "#audio-controller-ff642000",
             constraints: {
-                pin: 17,
+                pin: "a311d_gpio.GPIOA_1",
                 name: "gpio-tdm-b-sclk",
             },
         },
@@ -141,14 +146,14 @@
                 mmio: [
                     {
                         name: "audio",
-                        address: 0xff642000,
-                        size: 0x2000,
+                        address: "a311d_hw.EE_AUDIO_BASE",
+                        size: "a311d_hw.EE_AUDIO_LENGTH",
                     },
                 ],
                 btis: [
                     {
                         name: "audio",
-                        id: 3,
+                        id: "vim3_bti.AUDIO",
                     },
                 ],
             },

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [ "a311d-hw.constants.dml" ],
     children: [
         {
             name: "hrtimer-0",
@@ -19,56 +20,56 @@
                 mmio: [
                     {
                         name: "timer",
-                        address: 0xffd00000,
-                        size: 0x10000,
+                        address: "a311d_hw.TIMER_BASE",
+                        size: "a311d_hw.TIMER_LENGTH",
                     },
                 ],
                 interrupts: [
                     {
                         name: "timer-a",
-                        number: 42,
+                        number: "a311d_hw.TIMER_A_IRQ",
                         mode: "EdgeHigh",
                         wake_vector: true,
                     },
                     {
                         name: "timer-b",
-                        number: 43,
+                        number: "a311d_hw.TIMER_B_IRQ",
                         mode: "EdgeHigh",
                         wake_vector: true,
                     },
                     {
                         name: "timer-c",
-                        number: 38,
+                        number: "a311d_hw.TIMER_C_IRQ",
                         mode: "EdgeHigh",
                         wake_vector: true,
                     },
                     {
                         name: "timer-d",
-                        number: 61,
+                        number: "a311d_hw.TIMER_D_IRQ",
                         mode: "EdgeHigh",
                         wake_vector: true,
                     },
                     {
                         name: "timer-f",
-                        number: 92,
+                        number: "a311d_hw.TIMER_F_IRQ",
                         mode: "EdgeHigh",
                         wake_vector: true,
                     },
                     {
                         name: "timer-g",
-                        number: 93,
+                        number: "a311d_hw.TIMER_G_IRQ",
                         mode: "EdgeHigh",
                         wake_vector: true,
                     },
                     {
                         name: "timer-h",
-                        number: 94,
+                        number: "a311d_hw.TIMER_H_IRQ",
                         mode: "EdgeHigh",
                         wake_vector: true,
                     },
                     {
                         name: "timer-i",
-                        number: 95,
+                        number: "a311d_hw.TIMER_I_IRQ",
                         mode: "EdgeHigh",
                         wake_vector: true,
                     },

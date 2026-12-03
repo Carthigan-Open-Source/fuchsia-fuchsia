@@ -2,6 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [
+        "a311d-hw.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
     children: [
         {
             name: "gpu-ffe40000",
@@ -24,13 +28,13 @@
                 mmio: [
                     {
                         name: "mali",
-                        address: 0xffe40000,
-                        size: 0x40000,
+                        address: "a311d_hw.MALI_BASE",
+                        size: "a311d_hw.MALI_LENGTH",
                     },
                     {
                         name: "hiu",
-                        address: 0xff63c000,
-                        size: 0x2000,
+                        address: "a311d_hw.HIU_BASE",
+                        size: "a311d_hw.HIU_LENGTH",
                     },
                 ],
             },
@@ -44,22 +48,22 @@
                 mmio_id: 0,
                 masks: [
                     {
-                        offset: 0x40,
+                        offset: "a311d_hw.RESET0_MASK",
                         size: 0x4,
                         mask: 0x100000,
                     },
                     {
-                        offset: 0x80,
+                        offset: "a311d_hw.RESET0_LEVEL",
                         size: 0x4,
                         mask: 0x100000,
                     },
                     {
-                        offset: 0x48,
+                        offset: "a311d_hw.RESET2_MASK",
                         size: 0x4,
                         mask: 0x4000,
                     },
                     {
-                        offset: 0x88,
+                        offset: "a311d_hw.RESET2_LEVEL",
                         size: 0x4,
                         mask: 0x4000,
                     },
@@ -81,31 +85,31 @@
                 mmio: [
                     {
                         name: "mali",
-                        address: 0xffe40000,
-                        size: 0x40000,
+                        address: "a311d_hw.MALI_BASE",
+                        size: "a311d_hw.MALI_LENGTH",
                     },
                 ],
                 interrupts: [
                     {
                         name: "gpu",
-                        number: 194,
+                        number: "a311d_hw.MALI_IRQ_PP",
                         mode: "LevelHigh",
                     },
                     {
                         name: "mmu",
-                        number: 193,
+                        number: "a311d_hw.MALI_IRQ_GPMMU",
                         mode: "LevelHigh",
                     },
                     {
                         name: "job",
-                        number: 192,
+                        number: "a311d_hw.MALI_IRQ_GP",
                         mode: "LevelHigh",
                     },
                 ],
                 btis: [
                     {
                         name: "mali",
-                        id: 10,
+                        id: "vim3_bti.MALI",
                     },
                 ],
             },

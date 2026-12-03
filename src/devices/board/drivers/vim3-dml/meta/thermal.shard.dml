@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [ "a311d-hw.constants.dml" ],
     children: [
         {
             name: "temperature-sensor-ff634800",
@@ -42,19 +43,19 @@
                 mmio: [
                     {
                         name: "pll",
-                        address: 0xff634800,
-                        size: 0x80,
+                        address: "a311d_hw.TEMP_SENSOR_PLL_BASE",
+                        size: "a311d_hw.TEMP_SENSOR_PLL_LENGTH",
                     },
                     {
                         name: "trim",
-                        address: 0xff800268,
-                        size: 0x4,
+                        address: "a311d_hw.TEMP_SENSOR_PLL_TRIM",
+                        size: "a311d_hw.TEMP_SENSOR_TRIM_LENGTH",
                     },
                 ],
                 interrupts: [
                     {
                         name: "thermal",
-                        number: 67,
+                        number: "a311d_hw.TS_PLL_IRQ",
                         mode: "EdgeHigh",
                     },
                 ],
@@ -69,19 +70,19 @@
                 mmio: [
                     {
                         name: "ddr",
-                        address: 0xff634c00,
-                        size: 0x80,
+                        address: "a311d_hw.TEMP_SENSOR_DDR_BASE",
+                        size: "a311d_hw.TEMP_SENSOR_DDR_LENGTH",
                     },
                     {
                         name: "trim",
-                        address: 0xff800230,
-                        size: 0x4,
+                        address: "a311d_hw.TEMP_SENSOR_DDR_TRIM",
+                        size: "a311d_hw.TEMP_SENSOR_TRIM_LENGTH",
                     },
                 ],
                 interrupts: [
                     {
                         name: "thermal",
-                        number: 68,
+                        number: "a311d_hw.TS_DDR_IRQ",
                         mode: "EdgeHigh",
                     },
                 ],

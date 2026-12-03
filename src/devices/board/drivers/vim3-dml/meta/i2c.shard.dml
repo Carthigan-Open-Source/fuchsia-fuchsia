@@ -2,6 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+    ],
     children: [
         {
             name: "i2c-5000",
@@ -24,14 +28,14 @@
                 mmio: [
                     {
                         name: "i2c",
-                        address: 0xff805000,
+                        address: "a311d_hw.I2C_AOBUS_BASE",
                         size: 0x20,
                     },
                 ],
                 interrupts: [
                     {
                         name: "primary",
-                        number: 227,
+                        number: "a311d_hw.I2C_AO_IRQ",
                         mode: "EdgeHigh",
                     },
                 ],
@@ -46,14 +50,14 @@
                 mmio: [
                     {
                         name: "i2c",
-                        address: 0xffd1c000,
+                        address: "a311d_hw.EE_I2C_M3_BASE",
                         size: 0x20,
                     },
                 ],
                 interrupts: [
                     {
                         name: "primary",
-                        number: 71,
+                        number: "a311d_hw.I2C_M3_IRQ",
                         mode: "EdgeHigh",
                     },
                 ],
@@ -70,15 +74,15 @@
                         name: "default",
                         pins: [
                             {
-                                pin: 87,
+                                pin: "a311d_gpio.GPIOAO_2",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOAO_2_M0_SCL_FN" },
                                 },
                             },
                             {
-                                pin: 88,
+                                pin: "a311d_gpio.GPIOAO_3",
                                 call: {
-                                    pin_config: { function: 1 },
+                                    pin_config: { function: "a311d_gpio.GPIOAO_3_M0_SDA_FN" },
                                 },
                             },
                         ],
@@ -97,15 +101,15 @@
                         name: "default",
                         pins: [
                             {
-                                pin: 31,
+                                pin: "a311d_gpio.GPIOA_15",
                                 call: {
-                                    pin_config: { function: 2 },
+                                    pin_config: { function: "a311d_gpio.GPIOA_15_I2C_EE_M3_SCL_FN" },
                                 },
                             },
                             {
-                                pin: 30,
+                                pin: "a311d_gpio.GPIOA_14",
                                 call: {
-                                    pin_config: { function: 2 },
+                                    pin_config: { function: "a311d_gpio.GPIOA_14_I2C_EE_M3_SDA_FN" },
                                 },
                             },
                         ],

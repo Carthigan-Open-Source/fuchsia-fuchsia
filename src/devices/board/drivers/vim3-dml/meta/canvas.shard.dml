@@ -2,6 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
+    include: [
+        "a311d-hw.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
     children: [
         {
             name: "canvas-ff638000",
@@ -19,14 +23,14 @@
                 mmio: [
                     {
                         name: "canvas",
-                        address: 0xff638000,
-                        size: 0x2000,
+                        address: "a311d_hw.DMC_BASE",
+                        size: "a311d_hw.DMC_LENGTH",
                     },
                 ],
                 btis: [
                     {
                         name: "canvas",
-                        id: 12,
+                        id: "vim3_bti.CANVAS",
                     },
                 ],
             },
