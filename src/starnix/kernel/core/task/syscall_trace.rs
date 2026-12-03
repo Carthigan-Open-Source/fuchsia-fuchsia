@@ -293,47 +293,6 @@ mod tests {
                 );
             }
         }
-
-        #[cfg(target_arch = "aarch64")]
-        {
-            for nr in [
-                starnix_uapi::arch32::__NR__llseek,
-                starnix_uapi::arch32::__NR_fstatat64,
-                starnix_uapi::arch32::__NR_chmod,
-                starnix_uapi::arch32::__NR_creat,
-                starnix_uapi::arch32::__NR_execve,
-                starnix_uapi::arch32::__NR_execveat,
-                starnix_uapi::arch32::__NR_inotify_add_watch,
-                starnix_uapi::arch32::__NR_io_uring_enter,
-                starnix_uapi::arch32::__NR_ioctl,
-                starnix_uapi::arch32::__NR_link,
-                starnix_uapi::arch32::__NR_mmap2,
-                starnix_uapi::arch32::__NR_readlink,
-                starnix_uapi::arch32::__NR_rename,
-                starnix_uapi::arch32::__NR_rmdir,
-                starnix_uapi::arch32::__NR_symlink,
-            ] {
-                let decl = SyscallDecl::from_number(nr as u64, ArchWidth::Arch32);
-                assert!(decl.is_fs(), "expected arch32 syscall {nr} to be is_fs()");
-                assert_ne!(decl.trace_name(), "<unknown syscall>");
-            }
-
-            for nr in [starnix_uapi::arch32::__NR_getpid, starnix_uapi::arch32::__NR_umask] {
-                let decl = SyscallDecl::from_number(nr as u64, ArchWidth::Arch32);
-                assert!(!decl.is_fs(), "expected arch32 syscall {nr} not to be is_fs()");
-            }
-
-            for num in 0..512 {
-                let decl = SyscallDecl::from_number(num, ArchWidth::Arch32);
-                if decl.is_fs() {
-                    assert_ne!(
-                        decl.trace_name(),
-                        "<unknown syscall>",
-                        "Arch32 FS syscall {num} is missing a trace_name"
-                    );
-                }
-            }
-        }
     }
 
     #[::fuchsia::test]

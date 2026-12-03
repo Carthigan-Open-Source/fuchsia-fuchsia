@@ -1636,15 +1636,6 @@ pub fn sys_perf_event_open(
         }
     }
 }
-// Syscalls for arch32 usage
-#[cfg(target_arch = "aarch64")]
-mod arch32 {
-    pub use super::sys_perf_event_open as sys_arch32_perf_event_open;
-}
-
-#[cfg(target_arch = "aarch64")]
-pub use arch32::*;
-
 use crate::mm::memory::MemoryObject;
 use crate::mm::{MemoryAccessorExt, ProtectionFlags};
 use crate::task::CurrentTask;

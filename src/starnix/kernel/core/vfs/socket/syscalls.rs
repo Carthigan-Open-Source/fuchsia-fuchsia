@@ -1059,65 +1059,6 @@ pub fn cmsg_align(current_task: &CurrentTask, value: usize) -> Result<usize, Err
     round_up_to_increment(value, alignment)
 }
 
-// Syscalls for arch32 usage
-#[cfg(target_arch = "aarch64")]
-mod arch32 {
-    use crate::task::CurrentTask;
-    use crate::vfs::FdNumber;
-    use starnix_uapi::errors::Errno;
-    use starnix_uapi::user_address::UserAddress;
-
-    pub use super::{
-        sys_accept as sys_arch32_accept, sys_accept4 as sys_arch32_accept4,
-        sys_bind as sys_arch32_bind, sys_getpeername as sys_arch32_getpeername,
-        sys_getsockname as sys_arch32_getsockname, sys_getsockopt as sys_arch32_getsockopt,
-        sys_listen as sys_arch32_listen, sys_recvfrom as sys_arch32_recvfrom,
-        sys_recvmmsg as sys_arch32_recvmmsg, sys_recvmsg as sys_arch32_recvmsg,
-        sys_sendmsg as sys_arch32_sendmsg, sys_sendto as sys_arch32_sendto,
-        sys_setsockopt as sys_arch32_setsockopt, sys_shutdown as sys_arch32_shutdown,
-        sys_socketpair as sys_arch32_socketpair,
-    };
-
-    pub fn sys_arch32_send(
-        current_task: &CurrentTask,
-        fd: FdNumber,
-        user_buffer: UserAddress,
-        user_buffer_length: usize,
-        flags: u32,
-    ) -> Result<usize, Errno> {
-        super::sys_sendto(
-            current_task,
-            fd,
-            user_buffer,
-            user_buffer_length,
-            flags,
-            Default::default(),
-            Default::default(),
-        )
-    }
-
-    pub fn sys_arch32_recv(
-        current_task: &CurrentTask,
-        fd: FdNumber,
-        user_buffer: UserAddress,
-        buffer_length: usize,
-        flags: u32,
-    ) -> Result<usize, Errno> {
-        super::sys_recvfrom(
-            current_task,
-            fd,
-            user_buffer,
-            buffer_length,
-            flags,
-            Default::default(),
-            Default::default(),
-        )
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-pub use arch32::*;
-
 #[cfg(test)]
 mod tests {
     use super::*;

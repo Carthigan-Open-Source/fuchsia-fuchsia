@@ -574,55 +574,6 @@ pub fn sys_times(current_task: &CurrentTask, buf: UserRef<tms>) -> Result<i64, E
     Ok(duration_to_scheduler_clock(zx::MonotonicInstant::get() - zx::MonotonicInstant::ZERO))
 }
 
-// Syscalls for arch32 usage
-#[cfg(target_arch = "aarch64")]
-mod arch32 {
-    use crate::task::CurrentTask;
-    use crate::time::TimerId;
-    use starnix_uapi::errors::Errno;
-    use starnix_uapi::uapi;
-    use starnix_uapi::user_address::UserRef;
-    use static_assertions::const_assert;
-
-    pub fn sys_arch32_clock_gettime64(
-        current_task: &CurrentTask,
-        which_clock: i32,
-        tp_addr: UserRef<uapi::timespec>,
-    ) -> Result<(), Errno> {
-        const_assert!(
-            std::mem::size_of::<uapi::timespec>()
-                == std::mem::size_of::<uapi::arch32::__kernel_timespec>()
-        );
-        super::sys_clock_gettime(current_task, which_clock, tp_addr.into())
-    }
-
-    pub fn sys_arch32_timer_gettime64(
-        current_task: &CurrentTask,
-        id: TimerId,
-        curr_value: UserRef<uapi::itimerspec>,
-    ) -> Result<(), Errno> {
-        const_assert!(
-            std::mem::size_of::<uapi::itimerspec>()
-                == std::mem::size_of::<uapi::arch32::__kernel_itimerspec>()
-        );
-        super::sys_timer_gettime(current_task, id, curr_value.into())
-    }
-
-    pub use super::{
-        sys_clock_getres as sys_arch32_clock_getres, sys_clock_gettime as sys_arch32_clock_gettime,
-        sys_getitimer as sys_arch32_getitimer, sys_gettimeofday as sys_arch32_gettimeofday,
-        sys_nanosleep as sys_arch32_nanosleep, sys_setitimer as sys_arch32_setitimer,
-        sys_settimeofday as sys_arch32_settimeofday, sys_timer_create as sys_arch32_timer_create,
-        sys_timer_delete as sys_arch32_timer_delete,
-        sys_timer_getoverrun as sys_arch32_timer_getoverrun,
-        sys_timer_gettime as sys_arch32_timer_gettime,
-        sys_timer_settime as sys_arch32_timer_settime,
-    };
-}
-
-#[cfg(target_arch = "aarch64")]
-pub use arch32::*;
-
 #[cfg(test)]
 mod test {
     use super::*;

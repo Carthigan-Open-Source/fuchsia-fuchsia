@@ -228,7 +228,3 @@ pub fn sys_io_uring_register(
         }
     }
 }
-
-pub use sys_io_uring_enter as sys_arch32_io_uring_enter;
-pub use sys_io_uring_register as sys_arch32_io_uring_register;
-pub use sys_io_uring_setup as sys_arch32_io_uring_setup;

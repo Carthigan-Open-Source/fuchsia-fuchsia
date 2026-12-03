@@ -243,14 +243,6 @@ fn parse_shutdown_reason(reboot_args: &[&[u8]], arg_bytes: &FsString) -> fpower:
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-mod arch32 {
-    pub use super::sys_reboot as sys_arch32_reboot;
-}
-
-#[cfg(target_arch = "aarch64")]
-pub use arch32::*;
-
 #[cfg(test)]
 mod tests {
     use super::*;

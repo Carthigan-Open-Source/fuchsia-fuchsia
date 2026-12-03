@@ -692,12 +692,3 @@ pub fn sys_bpf(
         }
     }
 }
-
-// Syscalls for arch32 usage
-#[cfg(target_arch = "aarch64")]
-mod arch32 {
-    pub use super::sys_bpf as sys_arch32_bpf;
-}
-
-#[cfg(target_arch = "aarch64")]
-pub use arch32::*;

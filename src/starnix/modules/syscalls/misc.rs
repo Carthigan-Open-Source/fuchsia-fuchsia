@@ -252,12 +252,3 @@ pub fn sys_delete_module(
     // We don't ever have any modules loaded.
     error!(ENOENT)
 }
-
-// Syscalls for arch32 usage
-#[cfg(target_arch = "aarch64")]
-mod arch32 {
-    pub use super::{sys_sysinfo as sys_arch32_sysinfo, sys_uname as sys_arch32_uname};
-}
-
-#[cfg(target_arch = "aarch64")]
-pub use arch32::*;

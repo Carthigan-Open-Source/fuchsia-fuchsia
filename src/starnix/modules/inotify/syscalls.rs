@@ -65,28 +65,3 @@ pub fn sys_inotify_rm_watch(
     let inotify_file = file.downcast_file::<InotifyFileObject>().ok_or_else(|| errno!(EINVAL))?;
     inotify_file.remove_watch(watch_id, &file)
 }
-
-pub fn sys_arch32_inotify_init1(current_task: &CurrentTask, flags: u32) -> Result<FdNumber, Errno> {
-    sys_inotify_init1(current_task, flags)
-}
-
-pub fn sys_arch32_inotify_init(current_task: &CurrentTask) -> Result<FdNumber, Errno> {
-    sys_inotify_init1(current_task, 0)
-}
-
-pub fn sys_arch32_inotify_add_watch(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    user_path: UserCString,
-    mask: u32,
-) -> Result<WdNumber, Errno> {
-    sys_inotify_add_watch(current_task, fd, user_path, mask)
-}
-
-pub fn sys_arch32_inotify_rm_watch(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    watch_id: WdNumber,
-) -> Result<(), Errno> {
-    sys_inotify_rm_watch(current_task, fd, watch_id)
-}

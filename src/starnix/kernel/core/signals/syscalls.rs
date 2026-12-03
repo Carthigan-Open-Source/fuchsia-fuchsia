@@ -40,7 +40,6 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 pub type RUsagePtr = MultiArchUserRef<uapi::rusage, uapi::arch32::rusage>;
 type SigAction64Ptr = MultiArchUserRef<uapi::sigaction_t, uapi::arch32::sigaction64_t>;
-type SigActionPtr = MultiArchUserRef<uapi::sigaction_t, uapi::arch32::sigaction_t>;
 
 /// The `rt_sigaction` syscall allows the calling process to examine and change the action
 /// associated with a specific signal.
@@ -63,12 +62,6 @@ pub fn sys_rt_sigaction(
     user_old_action: SigAction64Ptr,
     sigset_size: usize,
 ) -> Result<(), Errno> {
-    if user_action.is_arch32() && sigset_size == std::mem::size_of::<uapi::arch32::sigset_t>() {
-        let user_action = SigActionPtr::from_32(user_action.addr().into());
-        let user_old_action = SigActionPtr::from_32(user_old_action.addr().into());
-        return rt_sigaction(current_task, signum, user_action, user_old_action);
-    }
-
     if sigset_size != std::mem::size_of::<uapi::sigset_t>() {
         return error!(EINVAL);
     }
@@ -1083,52 +1076,6 @@ pub fn sys_wait4(
 fn negate_pid(pid: pid_t) -> Result<pid_t, Errno> {
     pid.checked_neg().ok_or_else(|| errno!(ESRCH))
 }
-
-// Syscalls for arch32 usage
-#[cfg(target_arch = "aarch64")]
-mod arch32 {
-    use crate::task::CurrentTask;
-    use crate::vfs::FdNumber;
-    use starnix_uapi::errors::Errno;
-    use starnix_uapi::signals::SigSet;
-    use starnix_uapi::user_address::UserRef;
-
-    /// The `signalfd` syscall creates a file descriptor that can be used to accept signals targeted
-    /// at the caller.
-    ///
-    /// This is the 32-bit compatibility version of `signalfd4`.
-    ///
-    /// # Args
-    /// * `fd`: A file descriptor. If -1, a new file descriptor is created. Otherwise, the mask of the
-    ///   existing signalfd is modified.
-    /// * `mask_addr`: A pointer to a signal set specifying the signals to handle with this signalfd.
-    /// * `mask_size`: The size of the signal set, in bytes.
-    ///
-    /// # Returns
-    /// On success, returns `Ok(FdNumber)` containing the file descriptor number. On failure, returns
-    /// an `Errno`.
-    pub fn sys_arch32_signalfd(
-        current_task: &CurrentTask,
-        fd: FdNumber,
-        mask_addr: UserRef<SigSet>,
-        mask_size: usize,
-    ) -> Result<FdNumber, Errno> {
-        super::sys_signalfd4(current_task, fd, mask_addr, mask_size, 0)
-    }
-
-    pub use super::{
-        sys_pidfd_send_signal as sys_arch32_pidfd_send_signal,
-        sys_rt_sigaction as sys_arch32_rt_sigaction,
-        sys_rt_sigqueueinfo as sys_arch32_rt_sigqueueinfo,
-        sys_rt_sigtimedwait as sys_arch32_rt_sigtimedwait,
-        sys_rt_tgsigqueueinfo as sys_arch32_rt_tgsigqueueinfo,
-        sys_sigaltstack as sys_arch32_sigaltstack, sys_signalfd4 as sys_arch32_signalfd4,
-        sys_waitid as sys_arch32_waitid,
-    };
-}
-
-#[cfg(target_arch = "aarch64")]
-pub use arch32::*;
 
 #[cfg(test)]
 mod tests {

@@ -41,5 +41,3 @@ pub fn sys_userfaultfd(current_task: &CurrentTask, raw_flags: u32) -> Result<FdN
     let uff_handle = UserFaultFile::new(current_task, open_flags, user_mode_only)?;
     current_task.add_file(uff_handle, fd_flags)
 }
-
-pub use sys_userfaultfd as sys_arch32_userfaultfd;
