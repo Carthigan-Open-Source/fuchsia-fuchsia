@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:resources.bzl", "fuchsia_package_resource_group")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
@@ -66,4 +67,28 @@ rustc_test(
         "//third_party/rust_crates/vendor:pretty_assertions",
         "//third_party/rust_crates/vendor:test-case",
     ],
+)
+
+# Note: using configs in tests requires for this path to be added to
+# network/tests/integration/common/src/realms.rs with an enum type.
+fuchsia_package_resource_group(
+    name = "netcfg-netemul-configs",
+    testonly = True,
+    srcs = [
+        "config/all_delegated.json",
+        "config/all_interface_local_delegated.json",
+        "config/dhcpv6.json",
+        "config/duplicate_names.json",
+        "config/empty.json",
+        "config/enable_socket_proxy.json",
+        "config/enable_socket_proxy_all_delegated.json",
+        "config/forwarding.json",
+        "config/iface_prefix.json",
+        "config/packet_filter_ethernet.json",
+        "config/packet_filter_wlan.json",
+        "config/with_blackhole.json",
+    ],
+    basename_only = True,
+    dest = "netcfg",
+    visibility = ["//src/connectivity/policy/netcfg:__pkg__"],
 )

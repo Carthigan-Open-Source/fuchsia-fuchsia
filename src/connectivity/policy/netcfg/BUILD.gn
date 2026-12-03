@@ -149,7 +149,7 @@ fuchsia_package("package-for-tests") {
   package_name = "netcfg"
   deps = [
     ":component",
-    "//src/connectivity/policy/tests/integration:netcfg-netemul-configs",
+    "//src/connectivity/policy/tests/integration/management:netcfg-netemul-configs",
   ]
 }
 

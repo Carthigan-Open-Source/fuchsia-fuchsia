@@ -179,30 +179,6 @@ foreach(test, tests_with_err_logs) {
   ]
 }
 
-# Note: using configs in tests requires for this path to be added to
-# network/tests/integration/common/src/realms.rs with an enum type.
-resource("netcfg-netemul-configs") {
-  testonly = true
-  visibility = [ "//src/connectivity/policy/netcfg:*" ]
-
-  sources = [
-    "management/config/all_delegated.json",
-    "management/config/all_interface_local_delegated.json",
-    "management/config/dhcpv6.json",
-    "management/config/duplicate_names.json",
-    "management/config/empty.json",
-    "management/config/enable_socket_proxy.json",
-    "management/config/enable_socket_proxy_all_delegated.json",
-    "management/config/forwarding.json",
-    "management/config/iface_prefix.json",
-    "management/config/packet_filter_ethernet.json",
-    "management/config/packet_filter_wlan.json",
-    "management/config/with_blackhole.json",
-  ]
-
-  outputs = [ "netcfg/{{source_file_part}}" ]
-}
-
 group("tests") {
   testonly = true
 
