@@ -193,6 +193,8 @@ host_py_test(
     deps = [":rbe_cli"],
 )
 
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "cas",
     srcs = ["cas.py"],
@@ -227,6 +229,8 @@ host_py_test(
     deps = [":casfs"],
 )
 
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "bbtool",
     srcs = ["bbtool.py"],
@@ -552,4 +556,40 @@ host_py_test(
     srcs = ["reproxy_wrap_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":reproxy_wrap"],
+)
+
+# Python scripts in this directory that aren't part of any other Python target
+# (most import gitignored protos generated locally by
+# build/rbe/proto/refresh.sh). Listing them here makes them subject to Pyrefly
+# type checking; built in CQ via
+# //build/bazel/rules/tests:quick_targets_to_build_in_host_configuration.
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "type_checked_scripts",
+    testonly = True,
+    srcs = [
+        "action_diff.py",
+        "action_diff_test.py",
+        "bb_fetch_rbe_cas.py",
+        "bb_fetch_rbe_cas_test.py",
+        "pb_message_util.py",
+        "pb_message_util_test.py",
+        "reproxy_logs.py",
+        "reproxy_logs_test.py",
+        "rpl_tool.py",
+        "rpl_tool_test.py",
+        "textpb_benchmark.py",
+        "upload_reproxy_logs.py",
+        "upload_reproxy_logs_test.py",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+    deps = [
+        ":bbtool",
+        ":cl_utils",
+        ":fuchsia",
+        ":remotetool",
+        ":textpb",
+    ],
 )

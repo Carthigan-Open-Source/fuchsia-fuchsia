@@ -95,13 +95,13 @@ class ActionDifferTests(unittest.TestCase):
             command=["twiddle", "dum"],
             inputs=dict(),
             platform=dict(),
-            output_files=left_digest,
+            output_files={Path(k): v for k, v in left_digest.items()},
         )
         right_action = remotetool.ShowActionResult(
             command=["twiddle", "dee"],  # different
             inputs=dict(),
             platform=dict(),
-            output_files=right_digest,
+            output_files={Path(k): v for k, v in right_digest.items()},
         )
 
         out = io.StringIO()
@@ -141,13 +141,13 @@ class ActionDifferTests(unittest.TestCase):
             command=["twiddle"],
             inputs=dict(),
             platform={"key": "value-A"},
-            output_files=left_digest,
+            output_files={Path(k): v for k, v in left_digest.items()},
         )
         right_action = remotetool.ShowActionResult(
             command=["twiddle"],
             inputs=dict(),
             platform={"key": "value-B"},  # different
-            output_files=right_digest,
+            output_files={Path(k): v for k, v in right_digest.items()},
         )
 
         out = io.StringIO()
@@ -187,13 +187,13 @@ class ActionDifferTests(unittest.TestCase):
             command=["twiddle"],
             inputs=dict(),
             platform=dict(),
-            output_files=left_digest,
+            output_files={Path(k): v for k, v in left_digest.items()},
         )
         right_action = remotetool.ShowActionResult(
             command=["twiddle"],
             inputs={Path("include/header.h"): "bb987aaad663fd/282"},  # extra
             platform=dict(),
-            output_files=right_digest,
+            output_files={Path(k): v for k, v in right_digest.items()},
         )
 
         out = io.StringIO()

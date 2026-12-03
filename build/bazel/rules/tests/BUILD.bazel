@@ -176,6 +176,7 @@ filegroup(
         "//build/bazel/rules/rust/tests/rules_rust_flags:analysis_tests",
         "//build/bazel/rules/rust/tests/rules_rust_flags:build_only_tests",
         "//build/config/sanitizers/tests:analysis_tests",
+        "//build/rbe:type_checked_scripts",
         "//src/testing/end_to_end/honeydew/build/tests:analysis_tests",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,

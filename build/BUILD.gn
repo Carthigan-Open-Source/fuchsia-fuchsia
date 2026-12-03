@@ -38,8 +38,6 @@ group("tests") {
     "packages:tests",
     "prebuilt:tests",
     "python:tests($host_toolchain)",
-    "rbe:tests",
-    "rbe:type_checked_scripts($host_toolchain)",
     "rust:tests",
     "sdk:tests",
     "toolchain:tests",
