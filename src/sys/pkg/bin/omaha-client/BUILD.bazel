@@ -39,8 +39,8 @@ exports_files(
 # The unit tests (`:lib_test`, `:omaha-client-service-bin-tests-test-driver`,
 # and `:omaha-client-service-bin-tests`) stay in BUILD.gn because
 # `:omaha-client-service-bin-tests` packages GN-only components
-# (`//src/power/shutdown-shim/tests:shutdown_shim_component`,
-# `//src/sys/pkg/bin/fake-channel-control`, and `//src/sys/stash:stash2_v2`)
+# (`//src/power/shutdown-shim/tests:shutdown_shim_component` and
+# `//src/sys/pkg/bin/fake-channel-control`)
 # and `:lib_test` transitively depends on `//src/storage/lib/vfs/rust:vfs`
 # (`rustc_dylib("vfs_dylib")`).
 rustc_library(
@@ -60,7 +60,6 @@ rustc_library(
         "src/policy.rs",
         "src/policy/rate_limiter.rs",
         "src/storage.rs",
-        "src/storage/stash.rs",
     ],
     crate_name = "omaha_client_service",
     crate_root = "src/main.rs",
@@ -71,11 +70,11 @@ rustc_library(
         ":mos_metrics_registry_rustlib",
         ":omaha-client-structured-config-lib",
         "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
         "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_rust",
         "//sdk/fidl/fuchsia.power:fuchsia.power_rust",
         "//sdk/fidl/fuchsia.power.internal:fuchsia.power.internal_rust",
-        "//sdk/fidl/fuchsia.stash:fuchsia.stash_rust",
         "//sdk/fidl/fuchsia.update.channel:fuchsia.update.channel_rust",
         "//sdk/fidl/fuchsia.update.channelcontrol:fuchsia.update.channelcontrol_rust",
         "//sdk/fidl/fuchsia.update.config:fuchsia.update.config_rust",
@@ -89,6 +88,7 @@ rustc_library(
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
         "//src/sys/pkg/fidl/fuchsia.update.verify:fuchsia.update.verify_rust",
         "//src/sys/pkg/lib/bounded-node",
         "//src/sys/pkg/lib/channel-config",

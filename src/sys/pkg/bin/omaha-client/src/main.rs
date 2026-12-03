@@ -98,8 +98,20 @@ async fn main_inner() -> Result<(), Error> {
     let installer = installer::FuchsiaInstaller::new(Rc::clone(&app_set));
 
     // Storage
-    let stash = storage::Stash::new("omaha-client").await;
-    let stash_ref = Rc::new(Mutex::new(stash));
+    let storage = match fuchsia_fs::directory::open_in_namespace(
+        "/data",
+        fuchsia_fs::PERM_READABLE | fuchsia_fs::PERM_WRITABLE,
+    ) {
+        Ok(storage_dir) => storage::AtomicStorage::new(storage_dir).await,
+        Err(e) => {
+            error!(
+                "Failed to open /data for storage, continuing without persistence: {:#}",
+                anyhow!(e)
+            );
+            storage::AtomicStorage::unavailable()
+        }
+    };
+    let storage_ref = Rc::new(Mutex::new(storage));
 
     // Policy
     let mut policy_engine_builder = policy::FuchsiaPolicyEngineBuilder::new_from_config(config)
@@ -127,7 +139,7 @@ async fn main_inner() -> Result<(), Error> {
         installer,
         timer::FuchsiaTimer,
         metrics_reporter,
-        Rc::clone(&stash_ref),
+        Rc::clone(&storage_ref),
         platform_config.clone(),
         Rc::clone(&app_set),
         cup_handler,
@@ -140,7 +152,7 @@ async fn main_inner() -> Result<(), Error> {
     // Serve FIDL API
     let fidl = fidl::FidlServer::new(
         state_machine_control,
-        stash_ref,
+        storage_ref,
         app_set,
         apps_node,
         state_node,

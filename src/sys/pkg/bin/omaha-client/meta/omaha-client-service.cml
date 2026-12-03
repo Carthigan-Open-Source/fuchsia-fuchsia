@@ -23,6 +23,10 @@
     ],
     use: [
         {
+            storage: "data",
+            path: "/data",
+        },
+        {
             protocol: [
                 "fuchsia.feedback.ComponentDataRegister",
                 "fuchsia.feedback.CrashReporter",
@@ -34,7 +38,6 @@
                 // capability.
                 "fuchsia.power.CollaborativeRebootInitiator",
                 "fuchsia.power.internal.CollaborativeRebootScheduler",
-                "fuchsia.stash.Store2",
                 "fuchsia.update.CommitStatusProvider",
                 "fuchsia.update.installer.Installer",
             ],
