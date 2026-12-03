@@ -201,7 +201,7 @@
              path="prebuilt/tools/cgpt/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64"/>
     <package name="fuchsia/tools/futility/${platform}"
-             version="git_revision:9722e9e5ad085c8d32e0541f78662c3c35da6e2c"
+             version="git_revision:3337c63ca292c3781e22440ea4a14c4047c5e734"
              path="prebuilt/tools/futility/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64"/>
     <package name="fuchsia/tools/buildstats/${platform}"
