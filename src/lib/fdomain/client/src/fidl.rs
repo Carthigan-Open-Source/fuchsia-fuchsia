@@ -7,7 +7,7 @@ use crate::{
     HandleBased, HandleInfo, MessageBuf,
 };
 use fidl::epitaph::ChannelEpitaphExt;
-use fidl_fuchsia_fdomain as proto;
+use fidl_fuchsia_fdomain_common as proto;
 use fuchsia_sync::Mutex;
 use futures::{Stream, StreamExt, TryStream};
 use std::cell::RefCell;

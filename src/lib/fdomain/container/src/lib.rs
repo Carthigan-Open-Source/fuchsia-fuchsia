@@ -4,7 +4,7 @@
 
 use fidl::AsHandleRef;
 use fidl::endpoints::ClientEnd;
-use fidl_fuchsia_fdomain as proto;
+use fidl_fuchsia_fdomain_common as proto;
 use fidl_fuchsia_io as fio;
 #[cfg(target_os = "fuchsia")]
 use fuchsia_async as fasync;

@@ -2,12 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fidl_fuchsia_fdomain as proto;
+use fidl_fuchsia_fdomain_common as proto;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::task::{Context, Poll, Waker};
 
 use proto::f_domain_ordinals as ordinals;
+
+const FDOMAIN_PROTOCOL_NAME: &str = "(anonymous) FDomain";
 
 /// Wraps an [`FDomain`] and provides an interface that operates on
 /// binary-encoded FIDL messages, as opposed to the FIDL request/response
@@ -35,8 +37,7 @@ impl FDomainCodec {
         let Some(tx_id) = NonZeroU32::new(header.tx_id) else {
             return Err(fidl::Error::UnknownOrdinal {
                 ordinal: header.ordinal,
-                protocol_name:
-                    <proto::FDomainMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME,
+                protocol_name: FDOMAIN_PROTOCOL_NAME,
             });
         };
 
@@ -225,8 +226,7 @@ impl FDomainCodec {
             _ => {
                 return Err(fidl::Error::UnknownOrdinal {
                     ordinal: header.ordinal,
-                    protocol_name:
-                        <proto::FDomainMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME,
+                    protocol_name: FDOMAIN_PROTOCOL_NAME,
                 });
             }
         }

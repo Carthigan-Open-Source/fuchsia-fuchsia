@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use fidl::{AsHandleRef, Peered, SocketOpts};
-use fidl_fuchsia_fdomain as proto;
+use fidl_fuchsia_fdomain_common as proto;
 
 /// This is implemented on the `fidl::*` objects for every type of handle FDomain
 /// supports. It essentially makes the handle object a responder to a stream of

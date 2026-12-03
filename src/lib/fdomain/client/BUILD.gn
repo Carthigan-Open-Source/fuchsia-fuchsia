@@ -57,7 +57,7 @@ rustc_library("client") {
   visibility = [ "//*" ]
   with_unit_tests = false
   deps = [
-    "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust",
+    "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_common",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/fidl/rust/fidl",
@@ -130,7 +130,7 @@ if (is_fuchsia) {
     ]
     edition = "2024"
     deps = [
-             "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust",
+             "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_common",
              "//sdk/rust/zx-status",
              "//sdk/rust/zx-types",
              "//src/lib/fidl/rust/fidl",

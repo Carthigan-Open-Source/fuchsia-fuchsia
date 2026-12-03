@@ -5,7 +5,7 @@
 use self::unowned::Unowned;
 use crate::responder::Responder;
 use crate::{Client, Error, ordinals};
-use fidl_fuchsia_fdomain as proto;
+use fidl_fuchsia_fdomain_common as proto;
 use futures::FutureExt;
 use std::future::Future;
 use std::pin::Pin;

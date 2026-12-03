@@ -9,7 +9,7 @@ use crate::{
 };
 use fdomain_container::FDomain;
 use fdomain_container::wire::FDomainCodec;
-use fidl_fuchsia_fdomain::Error as FDomainError;
+use fidl_fuchsia_fdomain_common::Error as FDomainError;
 use fuchsia_sync::Mutex;
 use futures::stream::Stream;
 use futures::{AsyncReadExt, FutureExt, StreamExt};

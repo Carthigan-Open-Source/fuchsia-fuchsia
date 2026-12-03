@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::{Error, ordinals};
-use fidl_fuchsia_fdomain as proto;
+use fidl_fuchsia_fdomain_common as proto;
 use futures::channel::oneshot::Sender;
 
 /// Sum type over oneshot senders which carry the responses to FDomain FIDL
@@ -240,13 +240,13 @@ impl Responder {
                 let (res, ret) =
                     match fidl_message::decode_response_flexible_result::<R, S>(header, body) {
                         Ok(fidl_message::MaybeUnknown::Known(x)) => (x.map_err(Into::into), Ok(())),
-                        Ok(fidl_message::MaybeUnknown::Unknown) => {
-                            (Err(Error::Protocol(fidl::Error::UnsupportedMethod {
-                            method_name,
-                            protocol_name:
-                            <proto::FDomainMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME
-                        })), Ok(()))
-                        }
+                        Ok(fidl_message::MaybeUnknown::Unknown) => (
+                            Err(Error::Protocol(fidl::Error::UnsupportedMethod {
+                                method_name,
+                                protocol_name: "(anonymous) FDomain",
+                            })),
+                            Ok(()),
+                        ),
                         Err(e) => (Err(Error::Protocol(e.clone())), Err(e)),
                     };
                 send_fn(res);

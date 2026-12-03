@@ -5,7 +5,7 @@
 use super::wire;
 use crate::responder::Responder;
 use crate::{AsHandleRef, Channel, ChannelMessageStream, ChannelWriter, Error, Handle};
-use fidl_fuchsia_fdomain as proto;
+use fidl_fuchsia_fdomain_common as proto;
 use fidl_next::AsDecoder;
 use fidl_next_codec::decoder::InternalHandleDecoder;
 use fidl_next_codec::encoder::InternalHandleEncoder;

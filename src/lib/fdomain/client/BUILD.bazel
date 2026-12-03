@@ -40,7 +40,7 @@ rustc_library(
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     with_unit_tests = False,
     deps = [
-        "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust",
+        "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_common",
         "//sdk/rust/zx-status",
         "//sdk/rust/zx-types",
         "//src/lib/fidl/rust/fidl",

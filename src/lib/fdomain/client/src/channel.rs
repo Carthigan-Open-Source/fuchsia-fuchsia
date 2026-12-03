@@ -5,7 +5,7 @@
 use crate::handle::handle_type;
 use crate::responder::Responder;
 use crate::{Error, Event, EventPair, Handle, OnFDomainSignals, Socket, Vmo, ordinals};
-use fidl_fuchsia_fdomain as proto;
+use fidl_fuchsia_fdomain_common as proto;
 use futures::future::Either;
 use futures::stream::Stream;
 use std::future::Future;

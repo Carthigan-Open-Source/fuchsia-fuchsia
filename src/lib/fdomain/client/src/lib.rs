@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fidl_fuchsia_fdomain as proto;
+use fidl_fuchsia_fdomain_common as proto;
 use fidl_message::TransactionHeader;
 use fuchsia_sync::Mutex;
 use futures::FutureExt;
@@ -594,8 +594,7 @@ impl ClientInner {
             }
             _ => Err(::fidl::Error::UnknownOrdinal {
                 ordinal: header.ordinal,
-                protocol_name:
-                    <proto::FDomainMarker as ::fidl::endpoints::ProtocolMarker>::DEBUG_NAME,
+                protocol_name: "(anonymous) FDomain",
             }
             .into()),
         }
