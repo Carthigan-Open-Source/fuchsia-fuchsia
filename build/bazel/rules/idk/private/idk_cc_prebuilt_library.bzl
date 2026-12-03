@@ -75,6 +75,7 @@ def _idk_cc_prebuilt_library_impl(
         srcs,
         deps,
         fuchsia_deps,
+        non_fuchsia_deps,
         implementation_deps,
         runtime_deps,
         include_base,
@@ -178,7 +179,10 @@ def _idk_cc_prebuilt_library_impl(
     hdrs_for_idk = hdrs + hdrs_for_internal_use
     hdrs_for_bazel_library = hdrs
     srcs_for_bazel_library = srcs + hdrs_for_internal_use
-    deps_for_bazel_library = deps + select_for_fuchsia(fuchsia_deps)
+    deps_for_bazel_library = deps + select_for_fuchsia(
+        fuchsia_deps,
+        non_fuchsia_value = non_fuchsia_deps,
+    )
 
     # Prebuilt shared libraries are eligible for inclusion in the SDK. We do not
     # want to dynamically link against libc++.so because we let clients bring
@@ -562,6 +566,14 @@ GN equivalent: `public_deps +=` inside an `if (is_fuchsia) {}` statement.
 GN note: If `bazel2gn` is run on the target, `fuchsia_deps` must come after `deps.
 This may require adding `# buildifier: leave-alone` above the target definition to
 disable reordering by the formatter.""",
+            default = [],
+            configurable = False,
+        ),
+        "non_fuchsia_deps": attr.label_list(
+            doc = """List of labels for targets this element publicly depends on at
+build time only when not targeting Fuchsia.
+These labels do not need to point to targets with corresponding `_create_idk_atom()` targets.
+GN equivalent: `public_deps +=` inside an `if (!is_fuchsia) {}` statement.""",
             default = [],
             configurable = False,
         ),

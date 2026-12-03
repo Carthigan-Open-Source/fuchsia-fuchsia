@@ -114,7 +114,7 @@ def _zx_library_utils_unit_test_impl(ctx):
     )
     asserts.equals(
         env,
-        [Label("//pkg/nf:nf")],
+        [Label("//pkg/nf:nf"), Label("//zircon/system/public")],
         single_platform_headers["non_fuchsia_deps"],
         "non_fuchsia_deps :headers should not be dropped against implementation_deps",
     )
@@ -167,6 +167,39 @@ def _zx_library_utils_unit_test_impl(ctx):
         [Label("//pkg/f_priv:f_priv")],
         platform_dedup["fuchsia_implementation_deps"],
         "fuchsia_implementation_deps should drop rewritten overlaps covered by deps + fuchsia_deps",
+    )
+
+    # 4. `//zircon/system/public` is automatically appended to `non_fuchsia_deps`
+    # unless already present in `deps` or `non_fuchsia_deps`.
+    asserts.equals(
+        env,
+        [Label("//zircon/system/public")],
+        none_attrs["non_fuchsia_deps"],
+        "non_fuchsia_deps should include //zircon/system/public when omitted",
+    )
+    explicit_non_fuchsia_public = apply_common_zx_library_modifications({
+        "deps": [],
+        "non_fuchsia_deps": [Label("//zircon/system/public")],
+        "implementation_deps": [],
+        "defines": [],
+    })
+    asserts.equals(
+        env,
+        [Label("//zircon/system/public")],
+        explicit_non_fuchsia_public["non_fuchsia_deps"],
+        "non_fuchsia_deps should not duplicate an explicit //zircon/system/public",
+    )
+    explicit_deps_public = apply_common_zx_library_modifications({
+        "deps": [Label("//zircon/system/public:headers")],
+        "non_fuchsia_deps": [],
+        "implementation_deps": [],
+        "defines": [],
+    })
+    asserts.equals(
+        env,
+        [],
+        explicit_deps_public["non_fuchsia_deps"],
+        "non_fuchsia_deps should not add //zircon/system/public when already in deps",
     )
 
     if env.failures:

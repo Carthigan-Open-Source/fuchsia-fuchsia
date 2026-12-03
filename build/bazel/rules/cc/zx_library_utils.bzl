@@ -136,8 +136,7 @@ def apply_common_zx_library_modifications(kwargs):
     )
     public_deps = kwargs["deps"] or []
 
-    # Unlike unconditional `deps`, platform-specific public deps are not
-    # supported by all of the macros.
+    # Unlike unconditional `deps`, `fuchsia_deps` is not supported by all of the macros.
     fuchsia_public_deps = []
     converted_fuchsia_public_deps = []
     if "fuchsia_deps" in kwargs:
@@ -184,8 +183,16 @@ def apply_common_zx_library_modifications(kwargs):
             converted_public_deps + converted_fuchsia_public_deps,
         )
 
-    # TODO(https://fxbug.dev/429377203): Add "//zircon/system/public" to
-    # kwargs["deps"] when not Fuchsia.
+    # When not targeting Fuchsia, add a public dependency on
+    # "//zircon/system/public" unless it is already present in `deps` or
+    # `non_fuchsia_deps`. Adding to `non_fuchsia_deps` rather than `deps` avoids
+    # breaking IDK macros' `get_idk_deps(deps + ...)` (there is no `_idk` atom
+    # for `//zircon/system/public`) and avoids an extra graph edge on Fuchsia.
+    zircon_public_label = Label("//zircon/system/public")
+    non_fuchsia_deps = list(non_fuchsia_public_deps)
+    if zircon_public_label not in public_deps and zircon_public_label not in non_fuchsia_deps:
+        non_fuchsia_deps.append(zircon_public_label)
+    kwargs["non_fuchsia_deps"] = non_fuchsia_deps
 
     if kwargs["defines"] == None:
         kwargs["defines"] = []

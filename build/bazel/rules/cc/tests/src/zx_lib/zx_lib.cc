@@ -3,7 +3,10 @@
 // found in the LICENSE file.
 
 #include <lib/stdcompat/utility.h>
+#include <zircon/types.h>
 
 #include <zx_lib/public.h>
+
+zx_handle_t zx_library_test_handle = ZX_HANDLE_INVALID;
 
 int zx_library_test_call(fit::function<int()> f) { return f(); }

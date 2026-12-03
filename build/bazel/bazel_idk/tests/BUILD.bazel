@@ -724,9 +724,6 @@ idk_cc_source_library_zx(
     ],
     non_fuchsia_deps = [
         ":test_source_set_dependency_zx",
-
-        # Necessary for the host configuration to access <zircon/availability.h>.
-        "//src/zircon/lib/zircon",
     ],
     stable = True,
     deps = [
@@ -791,11 +788,6 @@ idk_cc_static_library_zx(
     deps = [
         # Test conversion of `foo:headers` to `foo:foo` for atom IDK deps in `deps`.
         ":headers",
-
-        # Necessary for the host configuration to access <zircon/availability.h>.
-        # Include in the common deps to demonstrate that the deps is always
-        # valid and because this template does not support `non_fuchsia_deps`.
-        "//src/zircon/lib/zircon",
     ],
 )
 
