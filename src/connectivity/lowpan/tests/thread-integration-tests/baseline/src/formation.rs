@@ -9,14 +9,14 @@ use futures::StreamExt as _;
 use log::info;
 use std::pin::pin;
 use test_case::test_case;
-use thread_testing_common::{NodeKind, ThreadTestNetwork, utilities};
+use thread_testing_common::{ThreadNodeKind, ThreadTestNetwork, utilities};
 
 /// A single Thread node boots and forms a Thread network over FIDL, whether it is a Thread Border
 /// Router (with a backbone interface) or a Thread-only node (without one).
-#[test_case(NodeKind::BorderRouter; "border_router")]
-#[test_case(NodeKind::ThreadOnly; "thread_node")]
+#[test_case(ThreadNodeKind::BorderRouter; "border_router")]
+#[test_case(ThreadNodeKind::ThreadOnly; "thread_node")]
 #[fuchsia::test]
-async fn forms_network(kind: NodeKind) {
+async fn forms_network(kind: ThreadNodeKind) {
     let sandbox = netemul::TestSandbox::new().expect("create sandbox");
     let network = ThreadTestNetwork::builder().add_node("node-1", kind).build(&sandbox).await;
     let node = network.node("node-1");

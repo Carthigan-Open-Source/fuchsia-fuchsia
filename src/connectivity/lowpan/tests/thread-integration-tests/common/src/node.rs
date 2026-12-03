@@ -6,36 +6,39 @@
 //! handle tests use to control it.
 
 use crate::medium::MediumConnector;
+use crate::realm;
 use crate::test_services::{self, TestServices};
-use anyhow::Context as _;
+use anyhow::{Context as _, format_err};
 use async_utils::hanging_get::client::HangingGetStream;
 use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker};
 use fidl_fuchsia_component_decl as fdecl;
 use fidl_fuchsia_device as fdevice;
-use fidl_fuchsia_hardware_network as fhwnet;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_lowpan as flowpan;
 use fidl_fuchsia_lowpan_device as flowpan_device;
 use fidl_fuchsia_lowpan_thread as flowpan_thread;
 use fidl_fuchsia_net as fnet;
-use fidl_fuchsia_net_interfaces_ext as fnet_interfaces_ext;
+use fidl_fuchsia_net_interfaces_admin as fnet_interfaces_admin;
+use fidl_fuchsia_net_resources as fnet_resources;
+use fidl_fuchsia_net_root as fnet_root;
+use fidl_fuchsia_net_routes_admin as fnet_routes_admin;
+use fidl_fuchsia_net_routes_ext as fnet_routes_ext;
 use fidl_fuchsia_netemul as fnetemul;
-use fidl_fuchsia_netemul_network as fnetemul_network;
 use fidl_test_lowpan_rfsim as rfsim;
 use futures::{Stream, StreamExt as _};
-use net_types::ip::Subnet;
-use std::collections::HashMap;
+use net_declare::net_subnet_v6;
+use net_types::ip::{Ipv6, Subnet};
 use std::net::Ipv6Addr;
 
 /// Name of the LoWPAN interface `lowpan-ot-driver` registers (its default).
 pub const LOWPAN_INTERFACE_NAME: &str = "lowpan0";
 
-/// Name of the WLAN client interface installed in a Thread Border Router's netstack.
-pub const WLAN_INTERFACE_NAME: &str = "wlan0";
+/// The unique local addresses, which every Thread-only node routes to its LoWPAN interface: see
+/// [`ThreadNodeKind::ThreadOnly`].
+const UNIQUE_LOCAL_SUBNET: Subnet<net_types::ip::Ipv6Addr> = net_subnet_v6!("fc00::/7");
 
 /// Child names inside a node realm.
 mod child {
-    pub(super) const NETSTACK: &str = "netstack";
     pub(super) const MDNS: &str = "mdns";
     pub(super) const LOWPANSERVICE: &str = "lowpanservice";
     pub(super) const OT_RCP: &str = "ot-rcp";
@@ -44,25 +47,11 @@ mod child {
 
 /// Subpackage component URLs, relative to the test package.
 mod url {
-    pub(super) const NETSTACK: &str = "netstack-debug#meta/netstack3-debug.cm";
     pub(super) const MDNS: &str = "mdns#meta/mdns.cm";
     pub(super) const LOWPANSERVICE: &str = "lowpanservice#meta/lowpanservice.cm";
     pub(super) const OT_RCP: &str = "ot-rcp-fuchsia#meta/ot-rcp-fuchsia.cm";
     pub(super) const LOWPAN_OT_DRIVER: &str = "lowpan-ot-driver#meta/lowpan-ot-driver.cm";
 }
-
-/// What netstack exposes to the realm. A subset of what it serves: the protocols the node
-/// components and the fixture use.
-const NETSTACK_PROTOCOLS: &[&str] = &[
-    "fuchsia.net.interfaces.State",
-    "fuchsia.net.interfaces.admin.Installer",
-    "fuchsia.net.multicast.admin.Ipv6RoutingTableController",
-    "fuchsia.net.routes.State",
-    "fuchsia.net.routes.admin.RouteTableV4",
-    "fuchsia.net.routes.admin.RouteTableV6",
-    "fuchsia.posix.socket.Provider",
-    "fuchsia.posix.socket.raw.Provider",
-];
 
 /// What lowpanservice exposes to the realm, for the driver and for tests.
 const LOWPANSERVICE_PROTOCOLS: &[&str] = &[
@@ -132,13 +121,16 @@ const SPINEL_SERVICE: &str = "fuchsia.lowpan.spinel.Service";
 /// `ot-rcp-fuchsia`'s node id config capability.
 const OT_RCP_NODE_ID_CONFIG: &str = "fuchsia.openthread.rcp.NodeId";
 
-/// The kind of a node.
+/// The kind of a Thread node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NodeKind {
+pub enum ThreadNodeKind {
     /// Thread Border Router: its netstack has a WLAN client interface on the network's LAN, which
     /// `lowpan-ot-driver` picks as the backbone interface.
     BorderRouter,
-    /// Thread-only node: no interface besides the LoWPAN one, so no backbone.
+    /// Thread-only node: no interface besides the LoWPAN one, so no backbone. Stands for a Thread
+    /// end device. The fixture routes the unique local addresses (`fc00::/7`), which include e.g.
+    /// the on-link prefix a Thread Border Router advertises on the WLAN, to its LoWPAN interface,
+    /// so that its netstack hands OpenThread the packets to hosts there.
     ThreadOnly,
 }
 
@@ -157,22 +149,6 @@ fn protocol_deps<'a>(
     protocols.iter().map(move |protocol| protocol_dep(child, protocol))
 }
 
-fn log_sink() -> fnetemul::Capability {
-    fnetemul::Capability::LogSink(fnetemul::Empty {})
-}
-
-fn data_storage() -> fnetemul::Capability {
-    fnetemul::Capability::StorageDep(fnetemul::StorageDep {
-        variant: Some(fnetemul::StorageVariant::Data),
-        path: Some("/data".to_string()),
-        ..Default::default()
-    })
-}
-
-fn to_strings(names: &[&str]) -> Vec<String> {
-    names.iter().map(|name| name.to_string()).collect()
-}
-
 /// The children of a node realm.
 fn realm_children(
     node_id: rfsim::NodeId,
@@ -182,28 +158,18 @@ fn realm_children(
         fnetemul::ChildDef {
             source: Some(fnetemul::ChildSource::Mock(test_services_dir)),
             name: Some(test_services::COMPONENT_NAME.to_string()),
-            exposes: Some(to_strings(test_services::PROTOCOLS)),
+            exposes: Some(realm::to_strings(test_services::PROTOCOLS)),
             ..Default::default()
         },
-        fnetemul::ChildDef {
-            source: Some(fnetemul::ChildSource::Component(url::NETSTACK.to_string())),
-            name: Some(child::NETSTACK.to_string()),
-            exposes: Some(to_strings(NETSTACK_PROTOCOLS)),
-            uses: Some(fnetemul::ChildUses::Capabilities(vec![
-                log_sink(),
-                fnetemul::Capability::TracingProvider(fnetemul::Empty),
-                data_storage(),
-            ])),
-            ..Default::default()
-        },
+        realm::netstack_child(),
         fnetemul::ChildDef {
             source: Some(fnetemul::ChildSource::Component(url::MDNS.to_string())),
             name: Some(child::MDNS.to_string()),
             uses: Some(fnetemul::ChildUses::Capabilities(
                 [
-                    log_sink(),
-                    protocol_dep(child::NETSTACK, "fuchsia.net.interfaces.State"),
-                    protocol_dep(child::NETSTACK, "fuchsia.posix.socket.Provider"),
+                    realm::log_sink(),
+                    protocol_dep(realm::NETSTACK_CHILD, "fuchsia.net.interfaces.State"),
+                    protocol_dep(realm::NETSTACK_CHILD, "fuchsia.posix.socket.Provider"),
                     protocol_dep(
                         test_services::COMPONENT_NAME,
                         fdevice::NameProviderMarker::PROTOCOL_NAME,
@@ -216,15 +182,15 @@ fn realm_children(
         fnetemul::ChildDef {
             source: Some(fnetemul::ChildSource::Component(url::LOWPANSERVICE.to_string())),
             name: Some(child::LOWPANSERVICE.to_string()),
-            exposes: Some(to_strings(LOWPANSERVICE_PROTOCOLS)),
-            uses: Some(fnetemul::ChildUses::Capabilities(vec![log_sink()])),
+            exposes: Some(realm::to_strings(LOWPANSERVICE_PROTOCOLS)),
+            uses: Some(fnetemul::ChildUses::Capabilities(vec![realm::log_sink()])),
             ..Default::default()
         },
         fnetemul::ChildDef {
             source: Some(fnetemul::ChildSource::Component(url::OT_RCP.to_string())),
             name: Some(child::OT_RCP.to_string()),
             uses: Some(fnetemul::ChildUses::Capabilities(vec![
-                log_sink(),
+                realm::log_sink(),
                 protocol_dep(test_services::COMPONENT_NAME, rfsim::MediumMarker::PROTOCOL_NAME),
             ])),
             config_values: Some(vec![fnetemul::ChildConfigValue {
@@ -238,8 +204,8 @@ fn realm_children(
             name: Some(child::LOWPAN_OT_DRIVER.to_string()),
             uses: Some(fnetemul::ChildUses::Capabilities(
                 [
-                    log_sink(),
-                    data_storage(),
+                    realm::log_sink(),
+                    realm::data_storage(),
                     // The sandbox's network-tun, shared by every node.
                     fnetemul::Capability::NetemulNetworkTun(fnetemul::Empty),
                 ]
@@ -251,7 +217,7 @@ fn realm_children(
                     )),
                     ..Default::default()
                 })))
-                .chain(protocol_deps(child::NETSTACK, DRIVER_PROTOCOLS_FROM_NETSTACK))
+                .chain(protocol_deps(realm::NETSTACK_CHILD, DRIVER_PROTOCOLS_FROM_NETSTACK))
                 .chain(protocol_deps(child::LOWPANSERVICE, DRIVER_PROTOCOLS_FROM_LOWPANSERVICE))
                 .chain(protocol_deps(child::MDNS, DRIVER_PROTOCOLS_FROM_MDNS))
                 .chain(protocol_deps(
@@ -270,10 +236,13 @@ fn realm_children(
 /// One Thread node of a [`crate::ThreadTestNetwork`].
 pub struct Node<'a> {
     name: String,
-    kind: NodeKind,
+    kind: ThreadNodeKind,
     node_id: rfsim::NodeId,
     // Dropped first: the interface holds a clone of `realm`.
     wlan_interface: Option<netemul::TestInterface<'a>>,
+    // Held to keep a Thread-only node's route of `fc00::/7` installed: see
+    // `ThreadNodeKind::ThreadOnly`.
+    _off_mesh_route: Option<fnet_routes_admin::RouteSetV6Proxy>,
     realm: netemul::TestRealm<'a>,
     // Dropped after `realm`, so the realm's mock child is served until the realm is shut down.
     test_services: TestServices,
@@ -286,7 +255,7 @@ impl<'a> Node<'a> {
         wlan: &netemul::TestNetwork<'a>,
         medium: MediumConnector,
         name: &str,
-        kind: NodeKind,
+        kind: ThreadNodeKind,
         node_id: rfsim::NodeId,
     ) -> Result<Node<'a>, anyhow::Error> {
         let (test_services, test_services_dir) =
@@ -299,24 +268,21 @@ impl<'a> Node<'a> {
         // WLAN client interface shows up later. Installing the interface first keeps startup
         // deterministic.
         let wlan_interface = match kind {
-            NodeKind::BorderRouter => Some(
-                realm
-                    .join_network_with(
-                        wlan,
-                        format!("{name}-wlan"),
-                        fnetemul_network::EndpointConfig {
-                            port_class: fhwnet::PortClass::WlanClient,
-                            ..netemul::new_endpoint_config(netemul::DEFAULT_MTU, None)
-                        },
-                        netemul::InterfaceConfig {
-                            name: Some(WLAN_INTERFACE_NAME.into()),
-                            ..Default::default()
-                        },
-                    )
+            ThreadNodeKind::BorderRouter => {
+                let interface = realm::join_wlan(&realm, wlan, name).await?;
+                // A Thread Border Router routes between the WLAN and the Thread network. The
+                // netstack forwards what arrives on an interface with forwarding enabled:
+                // `lowpan-ot-driver` enables it on the LoWPAN interface, and netcfg on interfaces
+                // of the device classes in its `forwarded_device_classes` config, which on a
+                // Thread Border Router product lists WLAN client. Only unicast forwarding is
+                // enabled here.
+                interface
+                    .set_ipv6_forwarding_enabled(true)
                     .await
-                    .context("joining the WLAN network")?,
-            ),
-            NodeKind::ThreadOnly => None,
+                    .context("enabling IPv6 forwarding on the WLAN interface")?;
+                Some(interface)
+            }
+            ThreadNodeKind::ThreadOnly => None,
         };
 
         realm
@@ -324,7 +290,24 @@ impl<'a> Node<'a> {
             .await
             .context("starting lowpan-ot-driver")?;
 
-        Ok(Node { name: name.to_string(), kind, node_id, wlan_interface, realm, test_services })
+        let off_mesh_route = match kind {
+            ThreadNodeKind::BorderRouter => None,
+            ThreadNodeKind::ThreadOnly => Some(
+                route_off_mesh_through_thread(&realm)
+                    .await
+                    .context("routing off-mesh traffic through the Thread network")?,
+            ),
+        };
+
+        Ok(Node {
+            name: name.to_string(),
+            kind,
+            node_id,
+            wlan_interface,
+            _off_mesh_route: off_mesh_route,
+            realm,
+            test_services,
+        })
     }
 
     /// The node's name, also the name of its realm.
@@ -333,7 +316,7 @@ impl<'a> Node<'a> {
     }
 
     /// Whether the node is a Thread Border Router or a Thread-only node.
-    pub fn kind(&self) -> NodeKind {
+    pub fn kind(&self) -> ThreadNodeKind {
         self.kind
     }
 
@@ -492,7 +475,7 @@ impl<'a> Node<'a> {
                 && !addr.is_unicast_link_local()
                 && !mesh_local_prefix.contains(&net_types::ip::Ipv6Addr::from(*addr))
         };
-        wait_for_ipv6_address(&self.realm, LOWPAN_INTERFACE_NAME, is_omr)
+        realm::wait_for_ipv6_address(&self.realm, LOWPAN_INTERFACE_NAME, is_omr)
             .await
             .unwrap_or_else(|e| panic!("waiting for {:?}'s OMR address: {e:?}", self.name))
     }
@@ -529,40 +512,67 @@ impl<'a> Node<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperationalDataset(Vec<u8>);
 
-/// Waits until the netstack of `realm` has an IPv6 address `matches` accepts on the interface named
-/// `interface_name`, and returns it.
-async fn wait_for_ipv6_address(
+/// Routes the unique local addresses (`fc00::/7`) to the LoWPAN interface of the netstack of
+/// `realm`, once `lowpan-ot-driver` has installed the interface. Returns the route set holding the
+/// route: the route stays installed while it is held.
+///
+/// Stands in for the off-mesh routes a Thread Border Router publishes in the network data, which
+/// `lowpan-ot-driver` does not install in the netstack.
+// TODO(https://fxbug.dev/581061782): remove once lowpan-ot-driver installs network-data routes
+// on Thread-only nodes.
+async fn route_off_mesh_through_thread(
     realm: &netemul::TestRealm<'_>,
-    interface_name: &str,
-    matches: impl Fn(&Ipv6Addr) -> bool,
-) -> Result<Ipv6Addr, anyhow::Error> {
-    let mut interfaces = HashMap::<
-        u64,
-        fnet_interfaces_ext::PropertiesAndState<(), fnet_interfaces_ext::DefaultInterest>,
-    >::new();
-    fnet_interfaces_ext::wait_interface(
-        realm.get_interface_event_stream()?,
-        &mut interfaces,
-        |interfaces| {
-            interfaces
-                .values()
-                .filter(|interface| interface.properties.name == interface_name)
-                .flat_map(|interface| interface.properties.addresses.iter())
-                .find_map(|address| match address.addr.addr {
-                    fnet::IpAddress::Ipv6(fnet::Ipv6Address { addr }) => {
-                        Some(Ipv6Addr::from(addr)).filter(|addr| matches(addr))
-                    }
-                    fnet::IpAddress::Ipv4(_) => None,
-                })
-        },
+) -> Result<fnet_routes_admin::RouteSetV6Proxy, anyhow::Error> {
+    let interface_id = realm::wait_for_interface_id(realm, LOWPAN_INTERFACE_NAME)
+        .await
+        .context("waiting for the LoWPAN interface")?;
+    let (control, server_end) =
+        fidl::endpoints::create_proxy::<fnet_interfaces_admin::ControlMarker>();
+    realm
+        .connect_to_protocol::<fnet_root::InterfacesMarker>()?
+        .get_admin(interface_id, server_end)
+        .context("Interfaces.GetAdmin")?;
+    let fnet_resources::GrantForInterfaceAuthorization { interface_id, token } = control
+        .get_authorization_for_interface()
+        .await
+        .context("Control.GetAuthorizationForInterface")?;
+
+    let route_set = fnet_routes_ext::admin::new_route_set::<Ipv6>(
+        &realm.connect_to_protocol::<fnet_routes_admin::RouteTableV6Marker>()?,
+    )
+    .context("RouteTableV6.NewRouteSet")?;
+    fnet_routes_ext::admin::authenticate_for_interface::<Ipv6>(
+        &route_set,
+        fnet_resources::ProofOfInterfaceAuthorization { interface_id, token },
     )
     .await
-    .context("watching interfaces")
+    .context("RouteSetV6.AuthenticateForInterface")?
+    .map_err(|e| format_err!("RouteSetV6.AuthenticateForInterface: {e:?}"))?;
+    let route = fnet_routes_ext::Route::<Ipv6>::new_forward_with_inherited_metric(
+        UNIQUE_LOCAL_SUBNET,
+        interface_id,
+        None,
+    );
+    let newly_added = fnet_routes_ext::admin::add_route::<Ipv6>(&route_set, &route.try_into()?)
+        .await
+        .context("RouteSetV6.AddRoute")?
+        .map_err(|e| format_err!("RouteSetV6.AddRoute: {e:?}"))?;
+    // The route set is new, so the route cannot already be in it.
+    assert!(newly_added, "route of {UNIQUE_LOCAL_SUBNET} already in a new route set");
+    Ok(route_set)
 }
 
 impl std::fmt::Debug for Node<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { name, kind, node_id, wlan_interface: _, realm: _, test_services: _ } = self;
+        let Self {
+            name,
+            kind,
+            node_id,
+            wlan_interface: _,
+            _off_mesh_route: _,
+            realm: _,
+            test_services: _,
+        } = self;
         f.debug_struct("Node")
             .field("name", name)
             .field("kind", kind)

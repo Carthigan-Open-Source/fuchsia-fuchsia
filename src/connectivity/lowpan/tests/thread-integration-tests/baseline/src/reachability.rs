@@ -67,3 +67,42 @@ async fn thread_node_joins_border_router_network() {
 
     network.shutdown().await;
 }
+
+/// A Wi-Fi node on the Thread Border Router's WLAN reaches a Thread-only node at its off-mesh
+/// routable address, through the Thread Border Router.
+///
+/// The Thread Border Router advertises on the WLAN an on-link prefix, from which the Wi-Fi node
+/// forms an address, and a route to the OMR prefix through itself. It publishes in the Thread
+/// network data a route back to the WLAN, and forwards between the two.
+#[fuchsia::test]
+async fn wifi_node_reaches_thread_node() {
+    let sandbox = netemul::TestSandbox::new().expect("create sandbox");
+    let network = ThreadTestNetwork::builder()
+        .add_border_router_node("tbr-1")
+        .add_thread_node("node-1")
+        .add_wifi_node("wifi-1")
+        .build(&sandbox)
+        .await;
+    let tbr = network.node("tbr-1");
+    let joiner = network.node("node-1");
+    let wifi_node = network.wifi_node("wifi-1");
+    tbr.wait_for_lowpan_device().await;
+    joiner.wait_for_lowpan_device().await;
+
+    form_and_join(tbr, joiner).await;
+
+    let omr = joiner.wait_for_off_mesh_routable_address().await;
+    info!("{:?} OMR address: {omr}", joiner.name());
+    let wifi_addr = wifi_node.wait_for_routable_address().await;
+    info!("{:?} address: {wifi_addr}", wifi_node.name());
+    // The Thread-only node replies through the Thread network: see `ThreadNodeKind::ThreadOnly`.
+    assert!(
+        wifi_addr.is_unique_local(),
+        "{:?}'s address {wifi_addr} is not covered by {:?}'s fc00::/7 route",
+        wifi_node.name(),
+        joiner.name(),
+    );
+    wifi_node.realm().ping_until_answered(omr).await;
+
+    network.shutdown().await;
+}

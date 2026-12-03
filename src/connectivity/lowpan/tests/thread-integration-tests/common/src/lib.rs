@@ -7,9 +7,13 @@
 //! [`ThreadTestNetwork`] runs any number of Thread nodes, each `lowpan-ot-driver` on top of
 //! `ot-rcp-fuchsia` in its own netemul realm (with its own netstack, mdns and lowpanservice):
 //!
-//! * Thread Border Routers ([`NodeKind::BorderRouter`]) also have a WLAN client interface. All of
-//!   them are on one netemul network, standing for the home WLAN.
-//! * Thread-only nodes ([`NodeKind::ThreadOnly`]) have no interface besides the LoWPAN one.
+//! * Thread Border Routers ([`ThreadNodeKind::BorderRouter`]) also have a WLAN client interface.
+//!   All of them are on one netemul network, standing for the home WLAN, and route between it and
+//!   the Thread network.
+//! * Thread-only nodes ([`ThreadNodeKind::ThreadOnly`]) have no interface besides the LoWPAN one.
+//!
+//! It can also run Wi-Fi nodes ([`WifiNode`]): a netstack alone, with a WLAN client interface on
+//! that same network.
 //!
 //! All the Thread nodes of a network join the same `rf-medium-dispatcher` (the simulated IEEE
 //! 802.15.4 medium, in a netemul realm of its own), which determines which nodes can hear each
@@ -23,73 +27,109 @@
 
 mod medium;
 mod node;
+mod realm;
 mod test_services;
 pub mod utilities;
+mod wifi_node;
 
-pub use node::{LOWPAN_INTERFACE_NAME, Node, NodeKind, OperationalDataset, WLAN_INTERFACE_NAME};
+pub use node::{LOWPAN_INTERFACE_NAME, Node, OperationalDataset, ThreadNodeKind};
+pub use realm::WLAN_INTERFACE_NAME;
 pub use test_services::{MasqueradeInstance, TestServices};
+pub use wifi_node::WifiNode;
 
 use fidl_test_lowpan_rfsim as rfsim;
 use futures::{Stream, StreamExt as _, stream};
 use medium::MediumRealm;
+use std::collections::HashSet;
 
-/// Name of the netemul network the Thread Border Routers' WLAN client interfaces are on.
+/// Name of the netemul network the WLAN client interfaces of the Thread Border Routers and
+/// Wi-Fi nodes are on.
 ///
 /// A sandbox holds at most one [`ThreadTestNetwork`], since network names are unique in a sandbox.
 pub const WLAN_NETWORK_NAME: &str = "wlan";
 
-/// Describes a [`ThreadTestNetwork`] to build. Derive the `node_id`s from their indexes.
+/// What [`ThreadTestNetworkBuilder`] creates for a name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NodeSpec {
+    /// A Thread node, built into a [`Node`].
+    Thread(ThreadNodeKind),
+    /// A Wi-Fi node, built into a [`WifiNode`]: it runs no Thread stack, so it is not a [`Node`].
+    Wifi,
+}
+
+/// Describes a [`ThreadTestNetwork`] to build. The Thread nodes' `node_id`s follow the order they
+/// were added in.
 #[derive(Debug, Default)]
 pub struct ThreadTestNetworkBuilder {
-    nodes: Vec<(String, NodeKind)>,
+    nodes: Vec<(String, NodeSpec)>,
 }
 
 impl ThreadTestNetworkBuilder {
     /// Adds a Thread Border Router named `name`.
     pub fn add_border_router_node(self, name: impl Into<String>) -> Self {
-        self.add_node(name, NodeKind::BorderRouter)
+        self.add_node(name, ThreadNodeKind::BorderRouter)
     }
 
     /// Adds a Thread-only node named `name`.
     pub fn add_thread_node(self, name: impl Into<String>) -> Self {
-        self.add_node(name, NodeKind::ThreadOnly)
+        self.add_node(name, ThreadNodeKind::ThreadOnly)
     }
 
     /// Adds a node of `kind` named `name`. Names must be unique.
-    pub fn add_node(mut self, name: impl Into<String>, kind: NodeKind) -> Self {
-        self.nodes.push((name.into(), kind));
+    pub fn add_node(self, name: impl Into<String>, kind: ThreadNodeKind) -> Self {
+        self.add(name, NodeSpec::Thread(kind))
+    }
+
+    /// Adds a Wi-Fi node named `name`. Names must be unique.
+    pub fn add_wifi_node(self, name: impl Into<String>) -> Self {
+        self.add(name, NodeSpec::Wifi)
+    }
+
+    fn add(mut self, name: impl Into<String>, spec: NodeSpec) -> Self {
+        self.nodes.push((name.into(), spec));
         self
     }
 
-    /// Spawns the network's `rf-medium-dispatcher`, creates the network and its nodes in `sandbox`,
-    /// and starts every node's `lowpan-ot-driver`.
+    /// Spawns the network's `rf-medium-dispatcher`, creates the network, its nodes and its
+    /// Wi-Fi nodes in `sandbox`, and starts every node's `lowpan-ot-driver`.
     ///
-    /// Panics if `sandbox` already has a `ThreadTestNetwork`, on duplicate node names, or with more
-    /// than `test.lowpan.rfsim/MAX_NODES` nodes. Does not wait for the drivers to be ready: see
+    /// Panics if `sandbox` already has a `ThreadTestNetwork`, on duplicate names, or with more than
+    /// `test.lowpan.rfsim/MAX_NODES` Thread nodes. Does not wait for the drivers to be ready: see
     /// [`Node::wait_for_lowpan_device`].
     pub async fn build<'a>(self, sandbox: &'a netemul::TestSandbox) -> ThreadTestNetwork<'a> {
         let Self { nodes: specs } = self;
-        let max_nodes = usize::try_from(rfsim::MAX_NODES).expect("MAX_NODES fits in usize");
-        assert!(
-            specs.len() <= max_nodes,
-            "{} nodes, but the medium holds at most {max_nodes}",
-            specs.len()
-        );
         let medium = MediumRealm::new().expect("spawning rf-medium-dispatcher");
         let wlan =
             sandbox.create_network(WLAN_NETWORK_NAME).await.expect("creating the WLAN network");
-        let mut nodes: Vec<Node<'a>> = Vec::with_capacity(specs.len());
-        for (index, (name, kind)) in specs.into_iter().enumerate() {
-            assert!(!nodes.iter().any(|node| node.name() == name), "duplicate node name {name:?}");
-            // Ids start at 1, unique on the medium.
-            let node_id = rfsim::NodeId::try_from(index + 1)
-                .expect("node count is checked against MAX_NODES");
-            let node = Node::new(sandbox, &wlan, medium.connector(), &name, kind, node_id)
-                .await
-                .unwrap_or_else(|e| panic!("creating node {name:?}: {e:?}"));
-            nodes.push(node);
+        let mut names = HashSet::new();
+        let mut nodes = Vec::new();
+        let mut wifi_nodes = Vec::new();
+        for (name, spec) in specs {
+            assert!(names.insert(name.clone()), "duplicate name {name:?}");
+            match spec {
+                NodeSpec::Thread(kind) => {
+                    // Ids start at 1, unique on the medium.
+                    let node_id = rfsim::NodeId::try_from(nodes.len() + 1)
+                        .expect("node count fits in a NodeId");
+                    assert!(
+                        node_id <= rfsim::MAX_NODES,
+                        "more Thread nodes than the medium holds ({})",
+                        rfsim::MAX_NODES
+                    );
+                    let node = Node::new(sandbox, &wlan, medium.connector(), &name, kind, node_id)
+                        .await
+                        .unwrap_or_else(|e| panic!("creating node {name:?}: {e:?}"));
+                    nodes.push(node);
+                }
+                NodeSpec::Wifi => {
+                    let node = WifiNode::new(sandbox, &wlan, &name)
+                        .await
+                        .unwrap_or_else(|e| panic!("creating Wi-Fi node {name:?}: {e:?}"));
+                    wifi_nodes.push(node);
+                }
+            }
         }
-        ThreadTestNetwork { nodes, wlan, medium, shutdown_called: false }
+        ThreadTestNetwork { nodes, wifi_nodes, wlan, medium, shutdown_called: false }
     }
 }
 
@@ -99,6 +139,8 @@ impl ThreadTestNetworkBuilder {
 pub struct ThreadTestNetwork<'a> {
     // Dropped first: shutting down the node realms while the medium they use is still running.
     nodes: Vec<Node<'a>>,
+    // Dropped before the WLAN network their interfaces are on.
+    wifi_nodes: Vec<WifiNode<'a>>,
     wlan: netemul::TestNetwork<'a>,
     medium: MediumRealm,
     // Set by `shutdown`, checked on drop.
@@ -125,7 +167,17 @@ impl<'a> ThreadTestNetwork<'a> {
             .unwrap_or_else(|| panic!("no node named {name:?}"))
     }
 
-    /// The netemul network the Thread Border Routers' WLAN client interfaces are on.
+    /// The Wi-Fi node named `name`.
+    #[track_caller]
+    pub fn wifi_node(&self, name: &str) -> &WifiNode<'a> {
+        self.wifi_nodes
+            .iter()
+            .find(|node| node.name() == name)
+            .unwrap_or_else(|| panic!("no Wi-Fi node named {name:?}"))
+    }
+
+    /// The netemul network the WLAN client interfaces of the Thread Border Routers and Wi-Fi nodes
+    /// are on.
     pub fn wlan_network(&self) -> &netemul::TestNetwork<'a> {
         &self.wlan
     }
@@ -206,9 +258,10 @@ impl Drop for ThreadTestNetwork<'_> {
 
 impl std::fmt::Debug for ThreadTestNetwork<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { nodes, wlan, medium: _, shutdown_called: _ } = self;
+        let Self { nodes, wifi_nodes, wlan, medium: _, shutdown_called: _ } = self;
         f.debug_struct("ThreadTestNetwork")
             .field("nodes", nodes)
+            .field("wifi_nodes", wifi_nodes)
             .field("wlan", wlan)
             .finish_non_exhaustive()
     }

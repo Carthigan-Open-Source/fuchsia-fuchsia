@@ -37,6 +37,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:derivative",
     ],
     visibility = [
+        "//src/connectivity/lowpan/tests/thread-integration-tests:__subpackages__",
         "//src/connectivity/network:__subpackages__",
         "//src/connectivity/policy:__subpackages__",
         "//src/connectivity/weave/tests/weave_ip_forward:__pkg__",

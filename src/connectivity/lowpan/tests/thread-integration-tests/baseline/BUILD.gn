@@ -8,9 +8,9 @@ import(
     "//src/connectivity/lowpan/tests/thread-integration-tests/common/thread_test_package.gni")
 
 # Baseline Thread test cases: a single node forms a network, and a Thread-only
-# node joins a Thread Border Router's network and is reachable from it. They
-# come before porting the Thread test plan's manual tests to suites of their
-# own.
+# node joins a Thread Border Router's network and is reachable from it and from
+# the WLAN. They come before porting the Thread test plan's manual tests to
+# suites of their own.
 
 group("tests") {
   testonly = true

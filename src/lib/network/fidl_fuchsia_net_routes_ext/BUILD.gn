@@ -73,6 +73,7 @@ rustc_library("fidl_fuchsia_net_routes_ext") {
   proc_macro_deps = [ "//third_party/rust_crates:derivative" ]
   visibility = [
     ":*",
+    "//src/connectivity/lowpan/tests/thread-integration-tests/*",
     "//src/connectivity/network/*",
     "//src/connectivity/policy/*",
     "//src/connectivity/weave/tests/weave_ip_forward:*",
