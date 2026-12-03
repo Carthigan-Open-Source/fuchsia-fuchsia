@@ -34,27 +34,17 @@ constexpr size_t kReadBufferSize = 80;
 // then reads in an infinite loop any messages and transactions that arrive.
 // Incoming transactions are given empty replies but if future tests need more
 // sophisticated behavior that will be fine too.
-void ContextManagerLoop(std::string_view dir, fit::closure ready) {
+void ContextManagerLoop(std::string_view dir, test_helper::Poker ready) {
   auto fd_and_mapping = OpenBinderAndMap(dir);
+  ASSERT_TRUE(fd_and_mapping.fd_);
+  ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
 
   // Register itself as the context manager
   ASSERT_THAT(ioctl(fd_and_mapping.fd_.get(), BINDER_SET_CONTEXT_MGR, 0), SyscallSucceeds());
 
-  // Enter looper
-  {
-    EnterLooperWriteBuffer enter_looper_write_buffer = {
-        .command = BC_ENTER_LOOPER,
-    };
-    struct binder_write_read enter_looper_write_read = {
-        .write_size = sizeof(enter_looper_write_buffer),
-        .write_consumed = 0,
-        .write_buffer = (binder_uintptr_t)&enter_looper_write_buffer,
-    };
-    ASSERT_THAT(ioctl(fd_and_mapping.fd_.get(), BINDER_WRITE_READ, &enter_looper_write_read),
-                SyscallSucceeds());
-  }
+  ASSERT_NO_FATAL_FAILURE(EnterLooper(fd_and_mapping.fd_));
 
-  ready();
+  ready.poke();
 
   while (true) {
     std::array<uint8_t, kReadBufferSize> read_buffer = {};
@@ -115,20 +105,23 @@ void ContextManagerLoop(std::string_view dir, fit::closure ready) {
   }
 }
 
-// Starts a context manager process.
+// Starts a context manager process and waits until it enters the binder looper.
 // Returns a value that on destruction kills the process.
-auto ScopedContextManagerProcess(std::string_view dir, fit::closure ready) {
+auto ScopedContextManagerProcess(
+    std::string_view dir,
+    std::string_view label = "test_u:test_r:binder_context_manager_test_t:s0") {
+  test_helper::Rendezvous ready = test_helper::MakeRendezvous();
   auto fork_helper = std::make_unique<test_helper::ForkHelper>();
-  pid_t pid = RunInForkedProcessWithLabel(
-      *fork_helper, "test_u:test_r:binder_context_manager_test_t:s0",
-      [dir, ready = std::move(ready)]() mutable { ContextManagerLoop(dir, std::move(ready)); });
-  auto cleanup = fit::defer([pid, fork_helper = std::move(fork_helper)]() {
-    ASSERT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
-    fork_helper->ExpectSignal(SIGKILL);
-    fork_helper->OnlyWaitForForkedChildren();
-    ASSERT_TRUE(fork_helper->WaitForChildren());
-  });
-  return cleanup;
+  fork_helper->OnlyWaitForForkedChildren();
+  fork_helper->KillChildrenOnDestroy();
+  pid_t pid = RunInForkedProcessWithLabel(*fork_helper, label,
+                                          [dir, ready = std::move(ready.poker)]() mutable {
+                                            ContextManagerLoop(dir, std::move(ready));
+                                          });
+  if (pid > 0) {
+    ready.holder.hold();
+  }
+  return fork_helper;
 }
 
 class BinderTest : public ::testing::Test {
@@ -171,6 +164,8 @@ class BinderTest : public ::testing::Test {
         target_fork_helper, kTargetInitialLabel,
         [&, ready_poker = std::move(ready.poker), done_holder = std::move(done.holder)]() mutable {
           auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+          ASSERT_TRUE(fd_and_mapping.fd_);
+          ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
           struct flat_binder_object obj = {
               .flags = FLAT_BINDER_FLAG_ACCEPTS_FDS,
           };
@@ -187,6 +182,8 @@ class BinderTest : public ::testing::Test {
 
     ASSERT_TRUE(RunSubprocessAs(kClientLabel, [&] {
       auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+      ASSERT_TRUE(fd_and_mapping.fd_);
+      ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
       client_behavior(fd_and_mapping.fd_.get());
     }));
   }
@@ -237,29 +234,20 @@ TEST_P(CallPermission, DoCall) {
   std::string_view label = CallPermission::GetParam();
   bool expect_success = !cpp23::contains(label, "_no_");
 
-  test_helper::Rendezvous context_manager_ready = test_helper::MakeRendezvous();
-  auto context_manager = ScopedContextManagerProcess(
-      temp_dir_.path(),
-      [ready = std::move(context_manager_ready.poker)]() mutable { ready.poke(); });
-  context_manager_ready.holder.hold();
+  auto context_manager = ScopedContextManagerProcess(temp_dir_.path());
 
   ASSERT_TRUE(RunSubprocessAs(label, [&] {
-    fbl::unique_fd binder = OpenBinder(temp_dir_.path());
-    ASSERT_TRUE(binder) << strerror(errno);
-
-    auto mapping = test_helper::ScopedMMap::MMap(nullptr, kBinderMMapSize, PROT_READ, MAP_PRIVATE,
-                                                 binder.get(), 0);
-    ASSERT_TRUE(mapping.is_ok()) << mapping.error_value();
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
 
     TransactionWriteBuffer transaction_payload = {
         .command = BC_TRANSACTION,
-        .data =
-            {
-                .target =
-                    {
-                        .handle = kServiceManagerHandle,
-                    },
+        .data = {
+            .target = {
+                .handle = kServiceManagerHandle,
             },
+        },
     };
 
     struct binder_write_read payload = {};
@@ -273,7 +261,7 @@ TEST_P(CallPermission, DoCall) {
       payload.read_buffer = (binder_uintptr_t)read_buffer.data();
       payload.read_consumed = 0;
 
-      ASSERT_THAT(ioctl(binder.get(), BINDER_WRITE_READ, &payload), SyscallSucceeds());
+      ASSERT_THAT(ioctl(fd_and_mapping.fd_.get(), BINDER_WRITE_READ, &payload), SyscallSucceeds());
       ParsedMessage message =
           ParseMessage((binder_uintptr_t)read_buffer.data(), payload.read_consumed);
       returns.insert(returns.end(), message.returns_.begin(), message.returns_.end());
@@ -300,31 +288,13 @@ TEST_P(Impersonation, ImpersonateViaTransition) {
   bool expect_success = cpp23::contains(pretransition_label, "_allow_") &&
                         cpp23::contains(posttransition_label, "_allow_");
 
-  test_helper::Rendezvous context_manager_ready = test_helper::MakeRendezvous();
-
-  std::unique_ptr<test_helper::ForkHelper> context_manager_fork_helper =
-      std::make_unique<test_helper::ForkHelper>();
-  context_manager_fork_helper->OnlyWaitForForkedChildren();
-  pid_t context_manager_pid = RunInForkedProcessWithLabel(
-      *context_manager_fork_helper, "test_u:test_r:binder_context_manager_t:s0",
-      [&, ready = std::move(context_manager_ready.poker)]() mutable {
-        ContextManagerLoop(temp_dir_.path(),
-                           [ready = std::move(ready)]() mutable { ready.poke(); });
-      });
   auto context_manager =
-      fit::defer([context_manager_pid, fork_helper = std::move(context_manager_fork_helper)]() {
-        ASSERT_THAT(kill(context_manager_pid, SIGKILL), SyscallSucceeds());
-        fork_helper->ExpectSignal(SIGKILL);
-        ASSERT_TRUE(fork_helper->WaitForChildren());
-      });
+      ScopedContextManagerProcess(temp_dir_.path(), "test_u:test_r:binder_context_manager_t:s0");
 
-  context_manager_ready.holder.hold();
-
-  std::unique_ptr<test_helper::ForkHelper> transactor_fork_helper =
-      std::make_unique<test_helper::ForkHelper>();
-
-  RunInForkedProcessWithLabel(*transactor_fork_helper, pretransition_label, [&]() {
+  ASSERT_TRUE(RunSubprocessAs(pretransition_label, [&]() {
     auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
 
     auto transition_result = WriteTaskAttr("current", posttransition_label);
     ASSERT_TRUE(transition_result.is_ok()) << "Failed to transition to \"" << posttransition_label
@@ -333,26 +303,22 @@ TEST_P(Impersonation, ImpersonateViaTransition) {
     std::string_view hello = "Hello!";
     TransactionWriteBuffer hello_write_buffer = {
         .command = BC_TRANSACTION,
-        .data =
-            {
-                .target =
-                    {
-                        .handle = kServiceManagerHandle,
-                    },
-                .cookie = 0,
-                .code = 0,
-                .flags = 0,
-                .data_size = hello.size(),
-                .offsets_size = 0,
-                .data =
-                    {
-                        .ptr =
-                            {
-                                .buffer = (binder_uintptr_t)hello.data(),
-                                .offsets = (binder_uintptr_t) nullptr,
-                            },
-                    },
+        .data = {
+            .target = {
+                .handle = kServiceManagerHandle,
             },
+            .cookie = 0,
+            .code = 0,
+            .flags = 0,
+            .data_size = hello.size(),
+            .offsets_size = 0,
+            .data = {
+                .ptr = {
+                    .buffer = (binder_uintptr_t)hello.data(),
+                    .offsets = (binder_uintptr_t) nullptr,
+                },
+            },
+        },
     };
     struct binder_write_read hello_write_read = {
         .write_size = sizeof(hello_write_buffer),
@@ -381,30 +347,22 @@ TEST_P(Impersonation, ImpersonateViaTransition) {
       ASSERT_THAT(ioctl(fd_and_mapping.fd_.get(), BINDER_WRITE_READ, &drain_write_read),
                   SyscallSucceeds());
 
-      binder_uintptr_t cursor = (binder_uintptr_t)read_buffer.data();
-      binder_uintptr_t limit = cursor + drain_write_read.read_consumed;
-      while (cursor < limit) {
-        binder_driver_return_protocol returned = *(binder_driver_return_protocol*)(cursor);
-        cursor += sizeof(binder_driver_return_protocol);
-
+      ParsedMessage message =
+          ParseMessage((binder_uintptr_t)read_buffer.data(), drain_write_read.read_consumed);
+      for (auto returned : message.returns_) {
         switch (returned) {
           case BR_NOOP:
-            break;
-          case BR_TRANSACTION_COMPLETE:
-            br_transaction_complete_observed = true;
-            break;
           case BR_INCREFS:
           case BR_ACQUIRE:
           case BR_RELEASE:
           case BR_DECREFS:
-            cursor += sizeof(struct binder_ptr_cookie);
-            break;
           case BR_TRANSACTION:
-            cursor += sizeof(struct binder_transaction_data);
+            break;
+          case BR_TRANSACTION_COMPLETE:
+            br_transaction_complete_observed = true;
             break;
           case BR_REPLY:
             br_reply_observed = true;
-            cursor += sizeof(struct binder_transaction_data);
             break;
           case BR_FAILED_REPLY:
             br_failed_reply_observed = true;
@@ -418,8 +376,7 @@ TEST_P(Impersonation, ImpersonateViaTransition) {
       }
     }
     ASSERT_TRUE(expect_success ? br_reply_observed : br_failed_reply_observed);
-  });
-  transactor_fork_helper->OnlyWaitForForkedChildren();
+  }));
 }
 
 const auto kImpersonatePermissionValues = ::testing::Combine(
@@ -477,22 +434,20 @@ TransactionWriteBuffer MakeOneWayObjectTransaction(const T& object, binder_size_
   *offset = 0;
   return {
       .command = BC_TRANSACTION,
-      .data =
-          {
-              .target = {.handle = kServiceManagerHandle},
-              .flags = TF_ONE_WAY | TF_ACCEPT_FDS,
-              .data_size = sizeof(T),
-              .offsets_size = sizeof(binder_size_t),
-              .data = {.ptr =
-                           {
-                               .buffer = (binder_uintptr_t)&object,
-                               .offsets = (binder_uintptr_t)offset,
-                           }},
-          },
+      .data = {
+          .target = {.handle = kServiceManagerHandle},
+          .flags = TF_ONE_WAY | TF_ACCEPT_FDS,
+          .data_size = sizeof(T),
+          .offsets_size = sizeof(binder_size_t),
+          .data = {.ptr = {
+                       .buffer = (binder_uintptr_t)&object,
+                       .offsets = (binder_uintptr_t)offset,
+                   }},
+      },
   };
 }
 
-// Verifies that `security_binder_transaction` evaluates permissions against the target's
+// Verifies that binder transactions evaluate permissions against the target's
 // cached credentials recorded when `/dev/binder` was opened.
 // Even if the target process transitions to a different security domain after opening
 // `/dev/binder`, subsequent transactions to it continue to be authorized against the target's
@@ -501,11 +456,10 @@ TEST_F(BinderTest, TargetUsesCachedSid) {
   RunTargetDomainTransitionTest([&](int binder_fd) {
     TransactionWriteBuffer transaction_payload = {
         .command = BC_TRANSACTION,
-        .data =
-            {
-                .target = {.handle = kServiceManagerHandle},
-                .flags = TF_ONE_WAY,
-            },
+        .data = {
+            .target = {.handle = kServiceManagerHandle},
+            .flags = TF_ONE_WAY,
+        },
     };
     EXPECT_TRUE(SendOneWayTransaction(binder_fd, transaction_payload));
   });

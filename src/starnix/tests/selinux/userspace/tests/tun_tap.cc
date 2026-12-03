@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <fcntl.h>
+#include <lib/fit/defer.h>
 #include <net/if.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -24,11 +25,13 @@ namespace {
 const char kTunPath[] = "/dev/net/tun";
 
 template <typename T>
-class TunTapTestBase : public ::testing::TestWithParam<T> {
+class TunTapTestBase : public IsolatedMountNamespaceTest, public ::testing::WithParamInterface<T> {
  protected:
   test_helper::ScopedMount mount_;
 
-  void SetUp() {
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(IsolatedMountNamespaceTest::SetUp());
+
     mount_ = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
         "tmpfs", "/dev", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_STRICTATIME,
         "fscontext=system_u:object_r:devfs_t:s0"));
@@ -62,8 +65,7 @@ TEST_P(TunTapCreateTest, CheckCreateAccess) {
     ASSERT_TRUE(fd) << strerror(errno);
     EXPECT_THAT(GetLinkLabel(fd.get()), SyscallResultIsOk(std::string(test_case.label).c_str()));
 
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
+    struct ifreq ifr{};
     ifr.ifr_flags = test_case.tun_or_tap | IFF_NO_PI;
 
     int result = ioctl(fd.get(), TUNSETIFF, &ifr);
@@ -87,8 +89,7 @@ TEST_P(TunTapSockcreateTest, SockcreateIgnored) {
     fbl::unique_fd fd(open(kTunPath, O_RDWR));
     ASSERT_TRUE(fd) << strerror(errno);
 
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
+    struct ifreq ifr{};
     ifr.ifr_flags = (GetParam() ? IFF_TUN : IFF_TAP) | IFF_NO_PI;
 
     // Check that creating a TUN socket does not use the "sockcreate" label, leading to a denial as
@@ -107,8 +108,7 @@ TEST_P(TunTapTransitionTest, TypeTransitionIgnored) {
     fbl::unique_fd fd(open(kTunPath, O_RDWR));
     ASSERT_TRUE(fd) << strerror(errno);
 
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
+    struct ifreq ifr{};
     ifr.ifr_flags = (GetParam() ? IFF_TUN : IFF_TAP) | IFF_NO_PI;
 
     // Check that creating a TUN socket does not follow the type_transition rule from
@@ -135,8 +135,7 @@ TEST_P(TunTapAttachTest, AttachQueue) {
     fbl::unique_fd fd(open(kTunPath, O_RDWR));
     ASSERT_TRUE(fd) << strerror(errno);
 
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
+    struct ifreq ifr{};
     ifr.ifr_flags = test_case.tun_or_tap | IFF_MULTI_QUEUE;
     ASSERT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr), SyscallSucceeds());
 
@@ -178,8 +177,7 @@ TEST_P(TunTapRelabelTest, Relabel) {
     fbl::unique_fd fd(open(kTunPath, O_RDWR));
     ASSERT_TRUE(fd) << strerror(errno);
 
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
+    struct ifreq ifr{};
     ifr.ifr_flags = test_case.tun_or_tap | IFF_MULTI_QUEUE;
     ASSERT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr), SyscallSucceeds());
     char tun_name[IFNAMSIZ];
@@ -192,6 +190,8 @@ TEST_P(TunTapRelabelTest, Relabel) {
       return;
     }
     ASSERT_THAT(ioctl(fd.get(), TUNSETPERSIST, 1), SyscallSucceeds());
+    auto clear_persist =
+        fit::defer([&] { EXPECT_THAT(ioctl(fd.get(), TUNSETPERSIST, 0), SyscallSucceeds()); });
 
     ASSERT_THAT(WriteTaskAttr("current", test_case.label), SyscallResultIsOk());
     fbl::unique_fd fd2(open(kTunPath, O_RDWR));

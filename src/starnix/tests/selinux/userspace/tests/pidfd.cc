@@ -16,17 +16,13 @@
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
-extern std::string GetTestPolicyName() { return "pidfd_policy"; }
-
-namespace {
-
-#ifndef SYS_pidfd_open
-#define SYS_pidfd_open 434
-#endif
-
 #ifndef SYS_pidfd_getfd
 #define SYS_pidfd_getfd 438
 #endif
+
+extern std::string GetTestPolicyName() { return "pidfd_policy"; }
+
+namespace {
 
 constexpr char kTargetContext[] = "test_u:test_r:test_pidfd_target_t:s0";
 constexpr char kFileLabel[] = "test_u:object_r:test_pidfd_file_t:s0";
@@ -59,7 +55,7 @@ TEST_P(PidFdGetFdTest, PidFdGetFd) {
       helper, kTargetContext,
       [&, write_fd = std::move(ready_pipe.WriteSide()), holder = std::move(exit.holder)]() mutable {
         // Open the test file in the target domain so the open file description's security
-        // context (`fsec->sid`) is set to `test_pidfd_target_t`.
+        // context is set to `test_pidfd_target_t`.
         fbl::unique_fd fd(open(test_file.name().c_str(), param.open_flags));
         ASSERT_THAT(fd.get(), SyscallSucceeds());
 
@@ -84,7 +80,7 @@ TEST_P(PidFdGetFdTest, PidFdGetFd) {
 
     EXPECT_TRUE(RunSubprocessAs(param.caller_context, [&] {
       // Obtain a pidfd referring to the target process.
-      fbl::unique_fd pidfd(static_cast<int>(syscall(SYS_pidfd_open, target_pid, 0)));
+      fbl::unique_fd pidfd(test_helper::PidFdOpen(target_pid, 0));
       ASSERT_THAT(pidfd.get(), SyscallSucceeds());
 
       // Attempt to duplicate `target_fd` from the target process into the caller process.

@@ -9,6 +9,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
 #include <linux/securebits.h>
@@ -26,13 +27,8 @@ namespace {
 /// The caps are properly zeroed out.
 std::pair<__user_cap_header_struct, std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3>>
 NewCapStructs() {
-  __user_cap_header_struct header;
-  memset(&header, 0, sizeof(header));
-  header.version = _LINUX_CAPABILITY_VERSION_3;
-
-  std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> caps;
-  memset(caps.data(), 0, sizeof(caps));
-
+  __user_cap_header_struct header = {.version = _LINUX_CAPABILITY_VERSION_3};
+  std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> caps = {};
   return {header, caps};
 }
 
@@ -225,7 +221,6 @@ TEST(CapabilitiesTest, ChmodSgidSameOwnerDifferentGroup) {
     ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
     EXPECT_EQ(st.st_mode & S_ISGID, 0u);
   }));
-
   ASSERT_TRUE(RunSubprocessAs(kFownerWithFsetidContext, [&] {
     ASSERT_THAT(fchmod(test_file.fd(), S_ISGID | S_IRWXU), SyscallSucceeds());
     struct stat st;
@@ -267,9 +262,9 @@ TEST(CapabilitiesTest, ChmodSgidChecksFsgid) {
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
     // Set fsgid to 1 while egid remains 0 before transitioning to the restricted domain.
-    ASSERT_EQ(syscall(SYS_setfsgid, 1), 0);
+    ASSERT_THAT(syscall(SYS_setfsgid, 1), SyscallSucceedsWithValue(0));
     ASSERT_EQ(getegid(), 0u);
-    ASSERT_EQ(WriteTaskAttr("current", kFownerWithoutFsetidContext), fit::ok());
+    ASSERT_THAT(WriteTaskAttr("current", kFownerWithoutFsetidContext), SyscallResultIsOk());
 
     ASSERT_THAT(fchmod(test_file.fd(), S_ISGID | S_IRWXU), SyscallSucceeds());
     struct stat st;
@@ -285,9 +280,9 @@ TEST(CapabilitiesTest, ChmodSgidChecksFsgid) {
 
   helper.RunInForkedProcess([&] {
     ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
-    ASSERT_EQ(syscall(SYS_setfsgid, 1), 0);
+    ASSERT_THAT(syscall(SYS_setfsgid, 1), SyscallSucceedsWithValue(0));
     ASSERT_EQ(getegid(), 0u);
-    ASSERT_EQ(WriteTaskAttr("current", kFownerWithoutFsetidContext), fit::ok());
+    ASSERT_THAT(WriteTaskAttr("current", kFownerWithoutFsetidContext), SyscallResultIsOk());
 
     // The fchmod call succeeds, but S_ISGID is stripped. The `fsetid` denial is also confirmed by
     // the audit log expectations.
@@ -308,42 +303,28 @@ TEST(CapabilitiesTest, CreateFileInSgidDirRequiresFsetid) {
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
+  auto check_create = [&](std::string_view context, std::string_view name, mode_t mode,
+                          bool expect_sgid) {
+    SCOPED_TRACE(name);
+    ASSERT_TRUE(RunSubprocessAs(context, [&] {
+      umask(0);
+      std::string file_path = temp_dir.path() + "/" + std::string(name);
+      fbl::unique_fd fd(open(file_path.c_str(), O_CREAT | O_RDWR, mode));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+      struct stat st;
+      ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+      EXPECT_EQ(st.st_gid, 1u);
+      EXPECT_EQ(st.st_mode & S_ISGID, expect_sgid ? static_cast<mode_t>(S_ISGID) : 0u);
+    }));
+  };
+
   // Creating a file with S_ISGID but without S_IXGRP (group execute) does not require CAP_FSETID.
-  std::string file_without_ixgrp = temp_dir.path() + "/without_ixgrp";
-  ASSERT_TRUE(RunSubprocessAs(kFownerWithoutFsetidContext, [&] {
-    umask(0);
-    int fd = open(file_without_ixgrp.c_str(), O_CREAT | O_RDWR, S_ISGID | S_IRWXU);
-    ASSERT_THAT(fd, SyscallSucceeds());
-    struct stat st;
-    ASSERT_THAT(fstat(fd, &st), SyscallSucceeds());
-    EXPECT_EQ(st.st_gid, 1u);
-    EXPECT_EQ(st.st_mode & S_ISGID, static_cast<mode_t>(S_ISGID));
-    close(fd);
-  }));
-
-  std::string file_without_fsetid = temp_dir.path() + "/without_fsetid";
-  ASSERT_TRUE(RunSubprocessAs(kFownerWithoutFsetidContext, [&] {
-    umask(0);
-    int fd = open(file_without_fsetid.c_str(), O_CREAT | O_RDWR, S_ISGID | S_IRWXU | S_IXGRP);
-    ASSERT_THAT(fd, SyscallSucceeds());
-    struct stat st;
-    ASSERT_THAT(fstat(fd, &st), SyscallSucceeds());
-    EXPECT_EQ(st.st_gid, 1u);
-    EXPECT_EQ(st.st_mode & S_ISGID, 0u);
-    close(fd);
-  }));
-
-  std::string file_with_fsetid = temp_dir.path() + "/with_fsetid";
-  ASSERT_TRUE(RunSubprocessAs(kFownerWithFsetidContext, [&] {
-    umask(0);
-    int fd = open(file_with_fsetid.c_str(), O_CREAT | O_RDWR, S_ISGID | S_IRWXU | S_IXGRP);
-    ASSERT_THAT(fd, SyscallSucceeds());
-    struct stat st;
-    ASSERT_THAT(fstat(fd, &st), SyscallSucceeds());
-    EXPECT_EQ(st.st_gid, 1u);
-    EXPECT_EQ(st.st_mode & S_ISGID, static_cast<mode_t>(S_ISGID));
-    close(fd);
-  }));
+  check_create(kFownerWithoutFsetidContext, "without_ixgrp", S_ISGID | S_IRWXU,
+               /* expect_sgid = */ true);
+  check_create(kFownerWithoutFsetidContext, "without_fsetid", S_ISGID | S_IRWXU | S_IXGRP,
+               /* expect_sgid = */ false);
+  check_create(kFownerWithFsetidContext, "with_fsetid", S_ISGID | S_IRWXU | S_IXGRP,
+               /* expect_sgid = */ true);
 }
 
 /// `PR_SET_SECUREBITS` checks `CAP_SETPCAP` directly without invoking SELinux `capability { setpcap

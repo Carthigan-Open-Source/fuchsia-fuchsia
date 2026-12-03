@@ -5,6 +5,7 @@
 #include "third_party/android/platform/bionic/libc/kernel/uapi/linux/bpf.h"
 
 #include <fcntl.h>
+#include <lib/fit/defer.h>
 #include <stdlib.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -17,6 +18,7 @@
 
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
+#include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
 
@@ -246,9 +248,13 @@ TEST_P(BpfMapTest, Map) {
   std::string label = MakeLabel(short_domain);
 
   ASSERT_TRUE(RunSubprocessAs(label.c_str(), [&] {
-    intptr_t result = reinterpret_cast<intptr_t>(
-        mmap(nullptr, getpagesize(), map_flags, MAP_SHARED, mappable_map_fd.get(), 0));
-    EXPECT_THAT(result, SyscallSucceedsOrFailsWithErrno(should_succeed, EACCES));
+    auto mapping = test_helper::ScopedMMap::MMap(nullptr, getpagesize(), map_flags, MAP_SHARED,
+                                                 mappable_map_fd.get(), 0);
+    if (should_succeed) {
+      EXPECT_THAT(mapping, SyscallResultIsOk());
+    } else {
+      EXPECT_THAT(mapping, SyscallResultIsErrno(EACCES));
+    }
   }));
 }
 
@@ -290,72 +296,50 @@ struct BpfPinTestParam {
 };
 
 const char PIN_PATH[] = "/sys/fs/bpf/foo";
+
+auto ScopedBpfPin(int bpf_fd) {
+  bpf_attr attr = {
+      .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
+      .bpf_fd = static_cast<unsigned>(bpf_fd),
+  };
+  int result = bpf(BPF_OBJ_PIN, &attr);
+  EXPECT_THAT(result, SyscallSucceeds());
+  return fit::defer([pinned = (result == 0)]() {
+    if (pinned) {
+      EXPECT_THAT(unlink(PIN_PATH), SyscallSucceeds());
+    }
+  });
+}
+
+void CheckPinnedBpfObjectAccess(fbl::unique_fd object_fd, std::string_view short_domain,
+                                uint32_t flags, bool should_succeed) {
+  ASSERT_TRUE(object_fd.is_valid()) << strerror(errno);
+  std::string label = MakePinLabel(std::string(short_domain));
+
+  auto pin = ScopedBpfPin(object_fd.get());
+
+  EXPECT_TRUE(RunSubprocessAs(label.c_str(), [&] {
+    bpf_attr attr = {
+        .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
+        .file_flags = flags,
+    };
+    fbl::unique_fd result(bpf(BPF_OBJ_GET, &attr));
+    EXPECT_THAT(result.get(), SyscallSucceedsOrFailsWithErrno(should_succeed, EACCES));
+  }));
+}
+
 class BpfPinTest : public ::testing::TestWithParam<BpfPinTestParam> {};
 
 TEST_P(BpfPinTest, PinnedMap) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
   auto [short_domain, flags, map_should_succeed, prog_should_succeed] = GetParam();
-  std::string label = MakePinLabel(short_domain);
-
-  {
-    auto enforce = ScopedEnforcement::SetEnforcing();
-
-    // Create a mappable array map.
-    fbl::unique_fd mappable_map_fd = CreateArrayMap();
-    ASSERT_TRUE(mappable_map_fd.is_valid()) << strerror(errno);
-
-    bpf_attr attr = {
-        .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
-        .bpf_fd = static_cast<unsigned>(mappable_map_fd.get()),
-    };
-    EXPECT_THAT(bpf(BPF_OBJ_PIN, &attr), SyscallSucceeds());
-
-    EXPECT_TRUE(RunSubprocessAs(label.c_str(), [&] {
-      bpf_attr attr = {
-          .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
-          .file_flags = flags,
-      };
-      int result = bpf(BPF_OBJ_GET, &attr);
-      EXPECT_THAT(result, SyscallSucceedsOrFailsWithErrno(map_should_succeed, EACCES));
-      if (result >= 0) {
-        close(result);
-      }
-    }));
-  }
-
-  EXPECT_THAT(unlink(PIN_PATH), SyscallSucceeds());
+  CheckPinnedBpfObjectAccess(CreateArrayMap(), short_domain, flags, map_should_succeed);
 }
 
 TEST_P(BpfPinTest, PinnedProg) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
   auto [short_domain, flags, map_should_succeed, prog_should_succeed] = GetParam();
-  std::string label = MakePinLabel(short_domain);
-
-  {
-    auto enforce = ScopedEnforcement::SetEnforcing();
-
-    // Create a mappable array map.
-    fbl::unique_fd prog_fd = LoadProgram();
-    ASSERT_TRUE(prog_fd.is_valid()) << strerror(errno);
-
-    bpf_attr attr = {
-        .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
-        .bpf_fd = static_cast<unsigned>(prog_fd.get()),
-    };
-    EXPECT_THAT(bpf(BPF_OBJ_PIN, &attr), SyscallSucceeds());
-
-    EXPECT_TRUE(RunSubprocessAs(label.c_str(), [&] {
-      bpf_attr attr = {
-          .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
-          .file_flags = flags,
-      };
-      int result = bpf(BPF_OBJ_GET, &attr);
-      EXPECT_THAT(result, SyscallSucceedsOrFailsWithErrno(prog_should_succeed, EACCES));
-      if (result >= 0) {
-        close(result);
-      }
-    }));
-  }
-
-  EXPECT_THAT(unlink(PIN_PATH), SyscallSucceeds());
+  CheckPinnedBpfObjectAccess(LoadProgram(), short_domain, flags, prog_should_succeed);
 }
 
 // Pinned maps need map_read and read for readable access, map_write and
@@ -400,11 +384,7 @@ TEST_P(BpfFcntlLockTest, DoesNotRequireFileLock) {
   fbl::unique_fd mappable_map_fd = CreateArrayMap();
   ASSERT_TRUE(mappable_map_fd.is_valid()) << strerror(errno);
 
-  bpf_attr attr = {
-      .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
-      .bpf_fd = static_cast<unsigned>(mappable_map_fd.get()),
-  };
-  EXPECT_THAT(bpf(BPF_OBJ_PIN, &attr), SyscallSucceeds());
+  auto pin = ScopedBpfPin(mappable_map_fd.get());
 
   EXPECT_TRUE(RunSubprocessAs(kContextLackingLockPermission, [&] {
     bpf_attr attr = {
@@ -431,8 +411,6 @@ TEST_P(BpfFcntlLockTest, DoesNotRequireFileLock) {
 
     EXPECT_THAT(lock_ret, SyscallSucceedsOrFailsWithErrno(cmd != F_SETLEASE, EINVAL));
   }));
-
-  EXPECT_THAT(unlink(PIN_PATH), SyscallSucceeds());
 }
 
 std::string FcntlCmdToString(int cmd) {
@@ -462,11 +440,7 @@ TEST(BpfFlockTest, DoesNotRequireFileLock) {
   fbl::unique_fd mappable_map_fd = CreateArrayMap();
   ASSERT_TRUE(mappable_map_fd.is_valid()) << strerror(errno);
 
-  bpf_attr attr = {
-      .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
-      .bpf_fd = static_cast<unsigned>(mappable_map_fd.get()),
-  };
-  EXPECT_THAT(bpf(BPF_OBJ_PIN, &attr), SyscallSucceeds());
+  auto pin = ScopedBpfPin(mappable_map_fd.get());
 
   EXPECT_TRUE(RunSubprocessAs(kContextLackingLockPermission, [&] {
     bpf_attr attr = {
@@ -479,8 +453,6 @@ TEST(BpfFlockTest, DoesNotRequireFileLock) {
     int lock_ret = flock(fd.get(), LOCK_EX);
     EXPECT_THAT(lock_ret, SyscallSucceeds());
   }));
-
-  EXPECT_THAT(unlink(PIN_PATH), SyscallSucceeds());
 }
 
 }  // namespace

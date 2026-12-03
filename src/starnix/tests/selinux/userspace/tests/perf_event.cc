@@ -10,7 +10,6 @@
 
 #include <cerrno>
 #include <cstdint>
-#include <memory>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -58,20 +57,44 @@ uint64_t GetValidTracepointId() {
   return kValidTracepointId;
 }
 
-std::unique_ptr<struct perf_event_attr> GetPerfEventAttr(uint32_t type, uint64_t config,
-                                                         bool exclude_kernel) {
-  auto pe = std::make_unique<struct perf_event_attr>();
+struct perf_event_attr GetPerfEventAttr(uint32_t type, uint64_t config,
+                                        bool exclude_kernel = false) {
+  struct perf_event_attr pe = {};
 
   // Set parameters for the event we want to measure:
-  pe->type = type;
-  pe->size = sizeof(struct perf_event_attr);
-  pe->config = config;
+  pe.type = type;
+  pe.size = sizeof(struct perf_event_attr);
+  pe.config = config;
 
   // Include or exclude count for events that happen in kernel space.
   // When `0` the `kernel` permission is always checked.
-  pe->exclude_kernel = exclude_kernel;
+  pe.exclude_kernel = exclude_kernel;
 
   return pe;
+}
+
+struct PerfEventExpectations {
+  testing::Matcher<int> all_tasks_kernel;
+  testing::Matcher<int> all_tasks_user;
+  testing::Matcher<int> current_task_kernel;
+  testing::Matcher<int> current_task_user;
+};
+
+void CheckFourPerfEventCombinations(struct perf_event_attr pe, PerfEventExpectations expected) {
+  auto check = [&](pid_t pid, bool exclude_kernel, const testing::Matcher<int>& matcher,
+                   const char* label) {
+    pe.exclude_kernel = exclude_kernel;
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), matcher) << label;
+  };
+  check(kAllTasksPid, /*exclude_kernel=*/false, expected.all_tasks_kernel,
+        "pid=all, exclude_kernel=0");
+  check(kAllTasksPid, /*exclude_kernel=*/true, expected.all_tasks_user,
+        "pid=all, exclude_kernel=1");
+  check(kCurrentTaskPid, /*exclude_kernel=*/false, expected.current_task_kernel,
+        "pid=self, exclude_kernel=0");
+  check(kCurrentTaskPid, /*exclude_kernel=*/true, expected.current_task_user,
+        "pid=self, exclude_kernel=1");
 }
 
 uint64_t GetConfigForPerfType(uint32_t perf_type) {
@@ -90,7 +113,7 @@ TEST_P(OpenTypeHardware, OpenEventsAllPermissions) {
   auto& [config, pid] = GetParam();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
     auto pe = GetPerfEventAttr(PERF_TYPE_HARDWARE, config, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), pid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 }
@@ -104,7 +127,7 @@ TEST_P(OpenTypeHardware, OpenEventsNoKernel) {
   auto& [config, pid] = GetParam();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
     auto pe = GetPerfEventAttr(PERF_TYPE_HARDWARE, config, /*exclude_kernel=*/true);
-    fbl::unique_fd fd(perf_event_open(pe.get(), pid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 }
@@ -119,7 +142,7 @@ TEST_P(OpenTypeHardware, OpenEventsNoKernelFails) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
     auto pe = GetPerfEventAttr(PERF_TYPE_HARDWARE, config,
                                /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), pid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));
 }
@@ -143,7 +166,7 @@ TEST_P(OpenTypeSoftware, OpenEventsAllPermissions) {
   auto& [config, pid] = GetParam();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
     auto pe = GetPerfEventAttr(PERF_TYPE_SOFTWARE, config, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), pid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 }
@@ -154,7 +177,7 @@ TEST_P(OpenTypeSoftware, OpenEventsNoKernel) {
   auto& [config, pid] = GetParam();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
     auto pe = GetPerfEventAttr(PERF_TYPE_SOFTWARE, config, /*exclude_kernel=*/true);
-    fbl::unique_fd fd(perf_event_open(pe.get(), pid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 }
@@ -165,7 +188,7 @@ TEST_P(OpenTypeSoftware, OpenEventsNoKernelFails) {
   auto& [config, pid] = GetParam();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
     auto pe = GetPerfEventAttr(PERF_TYPE_SOFTWARE, config, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), pid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));
 }
@@ -188,25 +211,13 @@ TEST_P(OpenTypeHWCacheOrTracepoint, OpenEventsAllPermissions) {
 
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
-    // All `pid`s, exclude_kernel = 0.
-    auto pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // All `pid`s, exclude_kernel = 1.
-    pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/true);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 0.
-    pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/false);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 1.
-    pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/true);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    CheckFourPerfEventCombinations(GetPerfEventAttr(perf_type, config),
+                                   {
+                                       .all_tasks_kernel = SyscallSucceeds(),
+                                       .all_tasks_user = SyscallSucceeds(),
+                                       .current_task_kernel = SyscallSucceeds(),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
   }));
 }
 
@@ -220,25 +231,13 @@ TEST_P(OpenTypeHWCacheOrTracepoint, OpenEventsNoKernel) {
 
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
-    // All `pid`s, exclude_kernel = 0.
-    auto pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // All `pid`s, exclude_kernel = 1.
-    pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/true);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 0.
-    pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/false);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // Current pid, exclude_kernel = 1.
-    pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/true);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    CheckFourPerfEventCombinations(GetPerfEventAttr(perf_type, config),
+                                   {
+                                       .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                       .all_tasks_user = SyscallSucceeds(),
+                                       .current_task_kernel = SyscallFailsWithErrno(EACCES),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
   }));
 }
 
@@ -252,25 +251,13 @@ TEST_P(OpenTypeHWCacheOrTracepoint, OpenEventsNoCpu) {
 
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
-    // All `pid`s, exclude_kernel = 0.
-    auto pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // All `pid`s, exclude_kernel = 1.
-    pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/true);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // Current pid, exclude_kernel = 0.
-    pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/false);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 1.
-    pe = GetPerfEventAttr(perf_type, config, /*exclude_kernel=*/true);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    CheckFourPerfEventCombinations(GetPerfEventAttr(perf_type, config),
+                                   {
+                                       .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                       .all_tasks_user = SyscallFailsWithErrno(EACCES),
+                                       .current_task_kernel = SyscallSucceeds(),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
   }));
 }
 
@@ -284,25 +271,13 @@ TEST(PerfEventTest, OpenEventsNoTracepoint) {
   const uint64_t tracepoint_id = GetValidTracepointId();
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_tracepoint_t:s0", [&] {
-    // All `pid`s, exclude_kernel = 0.
-    auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // All `pid`s, exclude_kernel = 1.
-    pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/true);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 0.
-    pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/false);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 1.
-    pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/true);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    CheckFourPerfEventCombinations(GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id),
+                                   {
+                                       .all_tasks_kernel = SyscallSucceeds(),
+                                       .all_tasks_user = SyscallSucceeds(),
+                                       .current_task_kernel = SyscallSucceeds(),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
   }));
 }
 
@@ -311,25 +286,13 @@ TEST(PerfEventTest, OpenEventsNoTracepointNoPerfmon) {
   const uint64_t tracepoint_id = GetValidTracepointId();
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_tracepoint_no_perfmon_t:s0", [&] {
-    // All `pid`s, exclude_kernel = 0.
-    auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // All `pid`s, exclude_kernel = 1.
-    pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/true);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // Current pid, exclude_kernel = 0.
-    pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/false);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // Current pid, exclude_kernel = 1.
-    pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/true);
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    CheckFourPerfEventCombinations(GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id),
+                                   {
+                                       .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                       .all_tasks_user = SyscallFailsWithErrno(EACCES),
+                                       .current_task_kernel = SyscallFailsWithErrno(EACCES),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
   }));
 }
 
@@ -339,7 +302,7 @@ TEST(PerfEventTest, OpenEventsNoPerfmon) {
 
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_perfmon_t:s0", [&] {
     auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/true);
-    fbl::unique_fd fd(perf_event_open(pe.get(), -1 /* All tasks */, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, -1 /* All tasks */, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));
 }
@@ -350,7 +313,7 @@ TEST(PerfEventTest, OpenEventsNoPerfmonWithSysAdmin) {
 
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_perfmon_with_sys_admin_t:s0", [&] {
     auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/true);
-    fbl::unique_fd fd(perf_event_open(pe.get(), -1 /* All tasks */, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, -1 /* All tasks */, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 }
@@ -359,28 +322,16 @@ TEST(PerfEventTest, OpenEventsBreakpoint) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   int watched_variable = 0;
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
-    // All `pid`s, exclude_kernel = 0.
-    auto pe = GetPerfEventAttr(PERF_TYPE_BREAKPOINT, 1, /*exclude_kernel=*/false);
-    pe->bp_type = HW_BREAKPOINT_W;
-    pe->bp_addr = (uint64_t)&watched_variable;
-    pe->bp_len = sizeof(int);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // All `pid`s, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 0.
-    pe->exclude_kernel = 0;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    auto pe = GetPerfEventAttr(PERF_TYPE_BREAKPOINT, 1);
+    pe.bp_type = HW_BREAKPOINT_W;
+    pe.bp_addr = (uint64_t)&watched_variable;
+    pe.bp_len = sizeof(int);
+    CheckFourPerfEventCombinations(pe, {
+                                           .all_tasks_kernel = SyscallSucceeds(),
+                                           .all_tasks_user = SyscallSucceeds(),
+                                           .current_task_kernel = SyscallSucceeds(),
+                                           .current_task_user = SyscallSucceeds(),
+                                       });
   }));
 }
 
@@ -390,28 +341,16 @@ TEST(PerfEventTest, OpenEventsBreakpointNoKernel) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   int watched_variable = 0;
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
-    // All `pid`s, exclude_kernel = 0.
-    auto pe = GetPerfEventAttr(PERF_TYPE_BREAKPOINT, 1, /*exclude_kernel=*/false);
-    pe->bp_type = HW_BREAKPOINT_W;
-    pe->bp_addr = (uint64_t)&watched_variable;
-    pe->bp_len = sizeof(int);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // All `pid`s, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 0.
-    pe->exclude_kernel = 0;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // Current pid, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    auto pe = GetPerfEventAttr(PERF_TYPE_BREAKPOINT, 1);
+    pe.bp_type = HW_BREAKPOINT_W;
+    pe.bp_addr = (uint64_t)&watched_variable;
+    pe.bp_len = sizeof(int);
+    CheckFourPerfEventCombinations(pe, {
+                                           .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                           .all_tasks_user = SyscallSucceeds(),
+                                           .current_task_kernel = SyscallFailsWithErrno(EACCES),
+                                           .current_task_user = SyscallSucceeds(),
+                                       });
   }));
 }
 
@@ -421,28 +360,16 @@ TEST(PerfEventTest, OpenEventsBreakpointNoCpu) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   int watched_variable = 0;
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
-    // All `pid`s, exclude_kernel = 0.
-    auto pe = GetPerfEventAttr(PERF_TYPE_BREAKPOINT, 1, /*exclude_kernel=*/false);
-    pe->bp_type = HW_BREAKPOINT_W;
-    pe->bp_addr = (uint64_t)&watched_variable;
-    pe->bp_len = sizeof(int);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // All `pid`s, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // Current pid, exclude_kernel = 0.
-    pe->exclude_kernel = 0;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    auto pe = GetPerfEventAttr(PERF_TYPE_BREAKPOINT, 1);
+    pe.bp_type = HW_BREAKPOINT_W;
+    pe.bp_addr = (uint64_t)&watched_variable;
+    pe.bp_len = sizeof(int);
+    CheckFourPerfEventCombinations(pe, {
+                                           .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                           .all_tasks_user = SyscallFailsWithErrno(EACCES),
+                                           .current_task_kernel = SyscallSucceeds(),
+                                           .current_task_user = SyscallSucceeds(),
+                                       });
   }));
 }
 
@@ -454,25 +381,13 @@ TEST(PerfEventTest, OpenEventsRaw) {
   // Define the raw event code (Event 0x24, Umask 0x41, combined)
   auto RAW_L2_RQSTS_EVENT = 0x4124;
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
-    // All `pid`s, exclude_kernel = 0.
-    auto pe = GetPerfEventAttr(PERF_TYPE_RAW, RAW_L2_RQSTS_EVENT, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // All `pid`s, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 0.
-    pe->exclude_kernel = 0;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    CheckFourPerfEventCombinations(GetPerfEventAttr(PERF_TYPE_RAW, RAW_L2_RQSTS_EVENT),
+                                   {
+                                       .all_tasks_kernel = SyscallSucceeds(),
+                                       .all_tasks_user = SyscallSucceeds(),
+                                       .current_task_kernel = SyscallSucceeds(),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
   }));
 }
 
@@ -484,25 +399,13 @@ TEST(PerfEventTest, OpenEventsRawNoKernel) {
   // Define the raw event code (Event 0x24, Umask 0x41, combined)
   auto RAW_L2_RQSTS_EVENT = 0x4124;
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
-    // All `pid`s, exclude_kernel = 0.
-    auto pe = GetPerfEventAttr(PERF_TYPE_RAW, RAW_L2_RQSTS_EVENT, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // All `pid`s, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 0.
-    pe->exclude_kernel = 0;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // Current pid, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    CheckFourPerfEventCombinations(GetPerfEventAttr(PERF_TYPE_RAW, RAW_L2_RQSTS_EVENT),
+                                   {
+                                       .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                       .all_tasks_user = SyscallSucceeds(),
+                                       .current_task_kernel = SyscallFailsWithErrno(EACCES),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
   }));
 }
 
@@ -514,25 +417,13 @@ TEST(PerfEventTest, OpenEventsRawNoCpu) {
   // Define the raw event code (Event 0x24, Umask 0x41, combined)
   auto RAW_L2_RQSTS_EVENT = 0x4124;
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
-    // All `pid`s, exclude_kernel = 0.
-    auto pe = GetPerfEventAttr(PERF_TYPE_RAW, RAW_L2_RQSTS_EVENT, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // All `pid`s, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
-
-    // Current pid, exclude_kernel = 0.
-    pe->exclude_kernel = 0;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
-
-    // Current pid, exclude_kernel = 1.
-    pe->exclude_kernel = 1;
-    fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
-    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    CheckFourPerfEventCombinations(GetPerfEventAttr(PERF_TYPE_RAW, RAW_L2_RQSTS_EVENT),
+                                   {
+                                       .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                       .all_tasks_user = SyscallFailsWithErrno(EACCES),
+                                       .current_task_kernel = SyscallSucceeds(),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
   }));
 }
 
@@ -543,7 +434,7 @@ TEST(PerfEventTest, ReadWriteEventsAllPermissions) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
     auto pe =
         GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
 
     EXPECT_THAT(ioctl(fd.get(), PERF_EVENT_IOC_RESET, 0), SyscallSucceeds());
@@ -564,7 +455,7 @@ TEST(PerfEventTest, ReadEventsNoReadPermission) {
 
     auto pe =
         GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
 
     // There are no read checks for the ioctl syscall.
@@ -575,8 +466,9 @@ TEST(PerfEventTest, ReadEventsNoReadPermission) {
     // Both read and mmap attempts should fail due to lack of read access.
     uint64_t count;
     EXPECT_THAT(read(fd.get(), &count, sizeof(count)), SyscallFailsWithErrno(EACCES));
-    EXPECT_THAT((uint64_t)mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0),
-                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                              fd.get(), 0),
+                SyscallResultIsErrno(EACCES));
   }));
 }
 
@@ -589,7 +481,7 @@ TEST(PerfEventTest, WriteEventsNoWritePermission) {
 
     auto pe =
         GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
 
     // Write checks should fail on the ioctl syscall.
@@ -600,8 +492,9 @@ TEST(PerfEventTest, WriteEventsNoWritePermission) {
     // The read check should succeed.
     uint64_t count;
     EXPECT_THAT(read(fd.get(), &count, sizeof(count)), SyscallSucceeds());
-    EXPECT_THAT((uint64_t)mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0),
-                SyscallSucceeds());
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                              fd.get(), 0),
+                SyscallResultIsOk());
   }));
 }
 
@@ -613,15 +506,16 @@ TEST(PerfEventTest, MmapInvalidArgumentsCheckOrder) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_read_t:s0", [&] {
     auto pe =
         GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
 
     // read should fail with EACCES.
     uint64_t count;
     EXPECT_THAT(read(fd.get(), &count, sizeof(count)), SyscallFailsWithErrno(EACCES));
     // mmap fails with EINVAL, instead of EACCES.
-    EXPECT_THAT((uint64_t)mmap(nullptr, 0, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0),
-                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(
+        test_helper::ScopedMMap::MMap(nullptr, 0, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0),
+        SyscallResultIsErrno(EINVAL));
   }));
 }
 
@@ -633,7 +527,7 @@ TEST(PerfEventTest, InvalidTracepointIdAndNoPermission) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_tracepoint_t:s0", [&] {
     // Use a bogus tracepoint ID.
     auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, 0x7FFFFFFF, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
   }));
 }
@@ -646,7 +540,7 @@ TEST(PerfEventTest, OpenEventsWithSelinuxButNoCapabilityFails) {
 
     auto pe =
         GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));
 }
@@ -658,7 +552,7 @@ TEST(PerfEventTest, PermissiveOpenEventsNoPermissions) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_permissions_t:s0", [&] {
     auto pe =
         GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 }
@@ -671,7 +565,7 @@ TEST(PerfEventTest, PermissiveOpenEventsNoCapabilities) {
 
     auto pe =
         GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));
 }
@@ -699,7 +593,7 @@ TEST(PerfEventTest, ParanoidMinusOneAllowsOpenWithoutCapabilities) {
         for (int pid : {kCurrentTaskPid, kAllTasksPid}) {
           for (bool exclude_kernel : {false, true}) {
             auto pe = GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, exclude_kernel);
-            fbl::unique_fd fd(perf_event_open(pe.get(), pid, 0 /* this CPU */));
+            fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
             EXPECT_THAT(fd.get(), SyscallSucceeds())
                 << "pid=" << pid << " exclude_kernel=" << exclude_kernel;
           }
@@ -715,7 +609,7 @@ TEST(PerfEventTest, ParanoidMinusOneStillRequiresOpenPermission) {
   ASSERT_TRUE(RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_no_open_t:s0", [&] {
     auto pe =
         GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/true);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));
 }
@@ -735,7 +629,7 @@ TEST(PerfEventTest, ParanoidMinusOneRequiresCpuPermission) {
   ASSERT_TRUE(RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
     auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id,
                                /*exclude_kernel=*/true);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));
 }
@@ -749,12 +643,12 @@ TEST(PerfEventTest, ParanoidTwoRequiresCapability) {
       RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
         auto pe =
             GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/true);
-        fbl::unique_fd fd(perf_event_open(pe.get(), kAllTasksPid, 0 /* this CPU */));
+        fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
         EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
 
         pe =
             GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
-        fd = fbl::unique_fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
+        fd = fbl::unique_fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
         EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
       }));
 }
@@ -769,7 +663,7 @@ TEST(PerfEventTest, ParanoidTwoTracepointOnSelfRequiresNoCpuPermission) {
 
   ASSERT_TRUE(RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
     auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/true);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 }
@@ -783,7 +677,7 @@ TEST(PerfEventTest, OpenEventsNoPermissionsChecksOpenBeforeCapabilities) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_permissions_t:s0", [&] {
     auto pe =
         GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
-    fbl::unique_fd fd(perf_event_open(pe.get(), kCurrentTaskPid, 0 /* this CPU */));
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));
 }

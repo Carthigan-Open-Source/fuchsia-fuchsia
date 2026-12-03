@@ -12,6 +12,7 @@
 
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
+#include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
 
@@ -35,13 +36,12 @@ TEST(PipeTest, LabeledFromTask) {
   auto scoped_current_task =
       ScopedTaskAttrResetter::SetTaskAttr("current", "test_u:test_r:test_pipe_t:s0");
 
-  int pipe_after_policy[2];
-  EXPECT_THAT(pipe(pipe_after_policy), SyscallSucceeds());
-
-  EXPECT_THAT(GetLabel(pipe_after_policy[0]), SyscallResultIsOk("test_u:test_r:test_pipe_t:s0"));
+  test_helper::ScopedPipe pipe_after_policy;
+  EXPECT_THAT(GetLabel(pipe_after_policy.ReadSide().get()),
+              SyscallResultIsOk("test_u:test_r:test_pipe_t:s0"));
 }
 
-int g_before_policy_pipe = -1;
+fbl::unique_fd g_before_policy_pipe;
 
 // Pipes created prior to policy load behave the same as those created after policy-load:
 // No `type_transition` rules are applied to them, and since all tasks prior to policy load have the
@@ -49,7 +49,7 @@ int g_before_policy_pipe = -1;
 TEST(PipeTest, BeforePolicyReceivesKernelContext) {
   ASSERT_THAT(ReadTaskAttr("current"), SyscallResultIsOk("system_u:unconfined_r:unconfined_t:s0"));
 
-  EXPECT_THAT(GetLabel(g_before_policy_pipe),
+  EXPECT_THAT(GetLabel(g_before_policy_pipe.get()),
               SyscallResultIsOk("system_u:unconfined_r:unconfined_t:s0"));
 }
 
@@ -58,14 +58,11 @@ TEST(PipeTest, BeforePolicyReceivesKernelContext) {
 TEST(PipeTest, ReadWriteDeniedWithoutSelfPermissions) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_pipe_t:s0", []() {
-    int pipe_fds[2];
-    ASSERT_THAT(pipe2(pipe_fds, O_NONBLOCK), SyscallSucceeds());
-    fbl::unique_fd read_fd(pipe_fds[0]);
-    fbl::unique_fd write_fd(pipe_fds[1]);
+    test_helper::ScopedPipe pipe(O_NONBLOCK);
 
     char buf = 'a';
-    EXPECT_THAT(write(write_fd.get(), &buf, sizeof(buf)), SyscallFailsWithErrno(EACCES));
-    EXPECT_THAT(read(read_fd.get(), &buf, sizeof(buf)), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(write(pipe.WriteSide().get(), &buf, sizeof(buf)), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(read(pipe.ReadSide().get(), &buf, sizeof(buf)), SyscallFailsWithErrno(EACCES));
   }));
 }
 
@@ -74,14 +71,11 @@ TEST(PipeTest, ReadWriteDeniedWithoutSelfPermissions) {
 TEST(PipeTest, WrongDirectionReturnsEbadfBeforePermissionCheck) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_pipe_t:s0", []() {
-    int pipe_fds[2];
-    ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
-    fbl::unique_fd read_fd(pipe_fds[0]);
-    fbl::unique_fd write_fd(pipe_fds[1]);
+    test_helper::ScopedPipe pipe;
 
     char buf = 'a';
-    EXPECT_THAT(read(write_fd.get(), &buf, sizeof(buf)), SyscallFailsWithErrno(EBADF));
-    EXPECT_THAT(write(read_fd.get(), &buf, sizeof(buf)), SyscallFailsWithErrno(EBADF));
+    EXPECT_THAT(read(pipe.WriteSide().get(), &buf, sizeof(buf)), SyscallFailsWithErrno(EBADF));
+    EXPECT_THAT(write(pipe.ReadSide().get(), &buf, sizeof(buf)), SyscallFailsWithErrno(EBADF));
   }));
 }
 
@@ -91,7 +85,6 @@ extern std::string GetTestPolicyName() { return "pipe_policy"; }
 
 extern void DoPrePolicyLoadWork() {
   // Create a pipe prior to policy load, to allow the test to validate the post-policy label.
-  int pipe_before_policy[2];
-  EXPECT_THAT(pipe(pipe_before_policy), SyscallSucceeds());
-  g_before_policy_pipe = pipe_before_policy[0];
+  test_helper::ScopedPipe pipe_before_policy;
+  g_before_policy_pipe = std::move(pipe_before_policy.ReadSide());
 }

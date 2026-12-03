@@ -6,6 +6,7 @@
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
 
@@ -18,51 +19,32 @@ extern std::string GetTestPolicyName() { return "ptrace_policy"; }
 
 namespace {
 
+constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
+
+void RunPtraceTraceMeTest(std::string_view parent_context, bool expect_success) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs(parent_context, [&] {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      SAFE_SYSCALL(ExecTestBinary("ptrace_traceme_bin", kChildSecurityContext,
+                                  {std::to_string(expect_success)}));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }));
+}
+
 // When the `ptrace` permission is denied to the parent for the child task, a
 // `ptrace(PTRACE_TRACEME,...)` call by the child should fail with EACCES and
 // the child program should exit normally in the absence of other errors.
 TEST(PtraceTest, PtraceTraceMeDenied) {
-  constexpr char kParentSecurityContext[] = "test_u:test_r:test_ptrace_parent_deny_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-
-  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    pid_t pid;
-    ASSERT_TRUE((pid = fork()) >= 0);
-    if (pid == 0) {
-      SAFE_SYSCALL(
-          ExecTestBinary("ptrace_traceme_bin", kChildSecurityContext, {std::to_string(false)}));
-    } else {
-      int wstatus;
-      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
-      EXPECT_TRUE(WIFEXITED(wstatus));
-      EXPECT_EQ(WEXITSTATUS(wstatus), 0);
-    }
-  }));
+  RunPtraceTraceMeTest("test_u:test_r:test_ptrace_parent_deny_t:s0", /*expect_success=*/false);
 }
 
 // When the `ptrace` permission is granted to the parent for the child task, a
 // `ptrace(PTRACE_TRACEME,...)` call by the child should succeed.
 TEST(PtraceTest, PtraceTraceMeAllowed) {
-  constexpr char kParentSecurityContext[] = "test_u:test_r:test_ptrace_parent_allow_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-
-  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    pid_t pid;
-    ASSERT_TRUE((pid = fork()) >= 0);
-    if (pid == 0) {
-      SAFE_SYSCALL(
-          ExecTestBinary("ptrace_traceme_bin", kChildSecurityContext, {std::to_string(true)}));
-    } else {
-      int wstatus;
-      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
-      EXPECT_TRUE(WIFEXITED(wstatus));
-      EXPECT_EQ(WEXITSTATUS(wstatus), 0);
-    }
-  }));
+  RunPtraceTraceMeTest("test_u:test_r:test_ptrace_parent_allow_t:s0", /*expect_success=*/true);
 }
 
 // When the `ptrace` permission is denied to the parent for the child task, a
@@ -70,7 +52,6 @@ TEST(PtraceTest, PtraceTraceMeAllowed) {
 // child program should exit normally in the absence of other errors.
 TEST(PtraceTest, PtraceAttachDenied) {
   constexpr char kParentSecurityContext[] = "test_u:test_r:test_ptrace_parent_deny_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -110,7 +91,6 @@ TEST(PtraceTest, PtraceAttachDenied) {
 // `ptrace(PTRACE_ATTACH,...)` call by the parent should succeed.
 TEST(PtraceTest, PtraceAttachAllowed) {
   constexpr char kParentSecurityContext[] = "test_u:test_r:test_ptrace_parent_allow_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -158,7 +138,6 @@ TEST(PtraceTest, PtraceAttachAllowed) {
 // in the absence of other errors.
 TEST(PtraceTest, PtraceAttachThenExecDenied) {
   constexpr char kParentSecurityContext[] = "test_u:test_r:test_ptrace_parent_deny_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -221,7 +200,6 @@ TEST(PtraceTest, PtraceAttachThenExecDenied) {
 // tracee should exit normally.
 TEST(PtraceTest, PtraceAttachThenExecAllowed) {
   constexpr char kParentSecurityContext[] = "test_u:test_r:test_ptrace_parent_allow_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -278,23 +256,21 @@ TEST(PtraceTest, PtraceAttachThenExecAllowed) {
 TEST(PtraceTest, ReadProcMaps) {
   constexpr char kParentSecurityContext[] =
       "test_u:test_r:test_ptrace_parent_deny_ptrace_allow_read_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    pid_t pid;
-    ASSERT_TRUE((pid = fork()) >= 0);
-    if (pid == 0) {
-      ASSERT_TRUE(WriteTaskAttr("current", kChildSecurityContext).is_ok());
+    test_helper::ForkHelper helper;
+    helper.KillChildrenOnDestroy();
+    pid_t pid = RunInForkedProcessWithLabel(helper, kChildSecurityContext, [] {
       raise(SIGSTOP);
       // Never resumed.
-    }
+    });
+    ASSERT_GT(pid, 0);
     int wstatus;
-    ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+    ASSERT_THAT(HANDLE_EINTR(waitpid(pid, &wstatus, WUNTRACED)), SyscallSucceeds());
     ASSERT_TRUE(WIFSTOPPED(wstatus));
-    EXPECT_THAT(open(("/proc/" + std::to_string(pid) + "/maps").c_str(), O_RDONLY),
-                SyscallSucceeds());
-    kill(pid, 9);
+    fbl::unique_fd fd(open(("/proc/" + std::to_string(pid) + "/maps").c_str(), O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 }
 
@@ -338,7 +314,6 @@ TEST(PtraceTest, PtraceAttachDeniedWithoutSelinuxCapSysPtrace) {
 TEST(PtraceTest, PtraceExecProcessCheckUsesCurrentCreds) {
   constexpr char kParentAllowSecurityContext[] = "test_u:test_r:test_ptrace_parent_allow_t:s0";
   constexpr char kParentDenySecurityContext[] = "test_u:test_r:test_ptrace_parent_deny_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -409,14 +384,13 @@ TEST(PtraceTest, PtraceExecProcessCheckUsesCurrentCreds) {
   }));
 }
 
-// Verifies that the vanilla capability (`cap_capable` / `CAP_SYS_PTRACE`) check during `execve`
-// (which determines whether a ptraced task may gain capabilities on `exec`, while SELinux
+// Verifies that the vanilla capability (`CAP_SYS_PTRACE`) check during `execve` (which determines
+// whether a ptraced task may gain capabilities on `exec`, while SELinux
 // `capability { sys_ptrace }` is allowed throughout) uses the tracer's credentials cached at
 // `ptrace` attachment time.
 TEST(PtraceTest, PtraceExecVanillaCapCheckUsesCachedCreds) {
   constexpr char kParentAllowSysPtraceContext[] =
       "test_u:test_r:test_ptrace_parent_allow_sys_ptrace_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -526,7 +500,6 @@ TEST(PtraceTest, PtraceExecSelinuxCapCheckUsesCachedCreds) {
   constexpr char kParentAllowSecurityContext[] = "test_u:test_r:test_ptrace_parent_allow_t:s0";
   constexpr char kParentAllowSysPtraceContext[] =
       "test_u:test_r:test_ptrace_parent_allow_sys_ptrace_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 

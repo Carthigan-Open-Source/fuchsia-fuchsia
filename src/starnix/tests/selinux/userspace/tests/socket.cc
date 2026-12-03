@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
+#include <lib/fit/result.h>
 #include <netinet/ip.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -31,6 +33,23 @@ extern std::string GetTestPolicyName() { return "socket_policy"; }
 namespace {
 
 constexpr int kTestBacklog = 5;
+
+fit::result<int, fbl::unique_fd> SocketWithLabel(int domain, int type, int protocol,
+                                                 std::string_view label) {
+  auto sockcreate = ScopedTaskAttrResetter::SetTaskAttr("sockcreate", label);
+  fbl::unique_fd fd(socket(domain, type, protocol));
+  if (!fd) {
+    return fit::error(errno);
+  }
+  return fit::ok(std::move(fd));
+}
+
+fit::result<int, test_helper::ScopedSocketPair> SocketPairWithLabel(int domain, int type,
+                                                                    int protocol,
+                                                                    std::string_view label) {
+  auto sockcreate = ScopedTaskAttrResetter::SetTaskAttr("sockcreate", label);
+  return test_helper::ScopedSocketPair::Create(domain, type, protocol);
+}
 
 std::string SocketFamilyToString(int family) {
   switch (family) {
@@ -165,16 +184,6 @@ struct SocketTestCase {
   int type;
 };
 
-fit::result<int, fbl::unique_fd> SocketWithLabel(int domain, int type, int protocol,
-                                                 std::string_view label) {
-  auto sockcreate = ScopedTaskAttrResetter::SetTaskAttr("sockcreate", label);
-  fbl::unique_fd fd(socket(domain, type, protocol));
-  if (!fd) {
-    return fit::error(errno);
-  }
-  return fit::ok(std::move(fd));
-}
-
 class SocketTest : public ::testing::TestWithParam<SocketTestCase> {};
 
 std::string SocketTestName(const testing::TestParamInfo<SocketTestCase>& info) {
@@ -186,7 +195,8 @@ TEST_P(SocketTest, SocketTakesProcessLabel) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_no_trans_t:s0", [&] {
     fbl::unique_fd sockfd = fbl::unique_fd(socket(test_case.domain, test_case.type, 0));
     ASSERT_TRUE(sockfd) << strerror(errno);
-    EXPECT_EQ(GetLabel(sockfd.get()), "test_u:test_r:socket_test_no_trans_t:s0");
+    EXPECT_THAT(GetLabel(sockfd.get()),
+                SyscallResultIsOk("test_u:test_r:socket_test_no_trans_t:s0"));
   }));
 }
 
@@ -207,36 +217,41 @@ struct SocketTransitionTestCase {
 
 // For AF_INET IPPROTO_ICMP sockets, update ping range to include current GID to allow creating
 // sockets.
-void MaybeUpdatePingRange(int family, int protocol) {
+fit::result<int, test_helper::ScopedSysctl> MaybeUpdatePingRange(int family, int protocol) {
   constexpr char kProcPingGroupRange[] = "/proc/sys/net/ipv4/ping_group_range";
   if (family != AF_INET || protocol != IPPROTO_ICMP) {
-    return;
+    return fit::ok(test_helper::ScopedSysctl());
   }
   std::string ping_group_range;
   if (!files::ReadFileToString(kProcPingGroupRange, &ping_group_range)) {
     fprintf(stderr, "Failed to read %s.\n", kProcPingGroupRange);
-    return;
+    return fit::ok(test_helper::ScopedSysctl());
   }
   std::stringstream ss(ping_group_range);
   gid_t min_gid = 0, max_gid = 0;
   if (!(ss >> min_gid >> max_gid)) {
     fprintf(stderr, "Failed to parse GIDs from file content: %s\n", ping_group_range.c_str());
-    return;
+    return fit::ok(test_helper::ScopedSysctl());
   }
   gid_t current_egid = getegid();
   if (current_egid < min_gid || current_egid > max_gid) {
     char buf[100] = {};
     sprintf(buf, "%d %d", current_egid, current_egid);
-    files::WriteFile(kProcPingGroupRange, buf);
+    return test_helper::ScopedSysctl::Create(kProcPingGroupRange, buf);
   }
+  return fit::ok(test_helper::ScopedSysctl());
 }
 
 class SocketTransitionTest : public ::testing::TestWithParam<SocketTransitionTestCase> {
  protected:
   void SetUp() override {
     const SocketTransitionTestCase& test_case = GetParam();
-    MaybeUpdatePingRange(test_case.domain, test_case.protocol);
+    auto sysctl = MaybeUpdatePingRange(test_case.domain, test_case.protocol);
+    ASSERT_THAT(sysctl, SyscallResultIsOk());
+    ping_range_sysctl_ = std::move(sysctl.value());
   }
+
+  test_helper::ScopedSysctl ping_range_sysctl_;
 };
 
 std::string SocketTransitionTestName(const testing::TestParamInfo<SocketTransitionTestCase>& info) {
@@ -250,7 +265,8 @@ TEST_P(SocketTransitionTest, SocketLabelingAccountsForTransitions) {
     fbl::unique_fd sockfd =
         fbl::unique_fd(socket(test_case.domain, test_case.type, test_case.protocol));
     ASSERT_TRUE(sockfd) << strerror(errno);
-    EXPECT_EQ(GetLabel(sockfd.get()), MakeTestSecurityContext(test_case.expected_label_type));
+    EXPECT_THAT(GetLabel(sockfd.get()),
+                SyscallResultIsOk(MakeTestSecurityContext(test_case.expected_label_type)));
   }));
 }
 
@@ -271,21 +287,24 @@ INSTANTIATE_TEST_SUITE_P(
     SocketTransitionTestName);
 
 TEST(SocketTest, SockFileLabelIsCorrect) {
+  constexpr char kSockPath[] = "/tmp/test_sock_file";
+  // Do not unlink after the test: `socket_policy.conf` does not grant `unconfined_t`
+  // `sock_file { unlink }` on `sock_file_test_t`, which would emit an unexpected AVC denial.
+  unlink(kSockPath);
+
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
     fbl::unique_fd sockfd = fbl::unique_fd(socket(AF_UNIX, SOCK_STREAM, 0));
     ASSERT_TRUE(sockfd) << strerror(errno);
 
-    struct sockaddr_un sock_addr;
-    const char* kSockPath = "/tmp/test_sock_file";
-    memset(&sock_addr, 0, sizeof(struct sockaddr_un));
+    struct sockaddr_un sock_addr{};
     sock_addr.sun_family = AF_UNIX;
     strncpy(sock_addr.sun_path, kSockPath, sizeof(sock_addr.sun_path) - 1);
-    unlink(kSockPath);
     ASSERT_THAT(bind(sockfd.get(), (struct sockaddr*)&sock_addr, sizeof(struct sockaddr_un)),
                 SyscallSucceeds());
 
-    EXPECT_EQ(GetLabel(sockfd.get()), "test_u:test_r:unix_stream_socket_test_t:s0");
-    EXPECT_EQ(GetLabel(kSockPath), "test_u:object_r:sock_file_test_t:s0");
+    EXPECT_THAT(GetLabel(sockfd.get()),
+                SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
+    EXPECT_THAT(GetLabel(kSockPath), SyscallResultIsOk("test_u:object_r:sock_file_test_t:s0"));
   }));
 }
 
@@ -295,8 +314,7 @@ TEST(SocketTest, ListenAllowed) {
     auto sockfd = SocketWithLabel(AF_INET, SOCK_STREAM, 0, "test_u:test_r:socket_listen_yes_t:s0");
     ASSERT_TRUE(sockfd.is_ok()) << sockfd.error_value();
 
-    sockaddr_in addr;
-    std::memset(&addr, 0, sizeof(addr));
+    sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
     ASSERT_THAT(bind(sockfd.value().get(), (struct sockaddr*)&addr, sizeof(addr)),
@@ -311,8 +329,7 @@ TEST(SocketTest, ListenDenied) {
     auto sockfd = SocketWithLabel(AF_INET, SOCK_STREAM, 0, "test_u:test_r:socket_listen_no_t:s0");
     ASSERT_TRUE(sockfd.is_ok()) << sockfd.error_value();
 
-    sockaddr_in addr;
-    std::memset(&addr, 0, sizeof(addr));
+    sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
     ASSERT_THAT(bind(sockfd.value().get(), (struct sockaddr*)&addr, sizeof(addr)),
@@ -324,69 +341,60 @@ TEST(SocketTest, ListenDenied) {
 TEST(SocketTest, SendmsgAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_sendmsg_test_t:s0", [&] {
-    auto sockcreate =
-        ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:socket_sendmsg_yes_t:s0");
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_sendmsg_yes_t:s0"));
 
-    test_helper::ScopedSocketPair fds;
-    ASSERT_TRUE(fds);
     char data[] = "y";
     struct iovec iov[] = {{
         .iov_base = data,
         .iov_len = 1,
     }};
-    struct msghdr msg = {0};
+    struct msghdr msg = {};
     msg.msg_iov = iov;
     msg.msg_iovlen = 1;
 
-    EXPECT_THAT(sendmsg(fds.client_fd(), &msg, 0), SyscallSucceeds());
+    EXPECT_THAT(sendmsg(sockets.client_fd(), &msg, 0), SyscallSucceeds());
   }));
 }
 
 TEST(SocketTest, SendmsgDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_sendmsg_test_t:s0", [&] {
-    auto sockcreate =
-        ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:socket_sendmsg_no_t:s0");
-
-    test_helper::ScopedSocketPair fds;
-    ASSERT_TRUE(fds);
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_sendmsg_no_t:s0"));
 
     char data[] = "n";
     struct iovec iov[] = {{
         .iov_base = data,
         .iov_len = 1,
     }};
-    struct msghdr msg = {0};
+    struct msghdr msg = {};
     msg.msg_iov = iov;
     msg.msg_iovlen = 1;
 
-    EXPECT_THAT(sendmsg(fds.client_fd(), &msg, 0), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(sendmsg(sockets.client_fd(), &msg, 0), SyscallFailsWithErrno(EACCES));
   }));
 }
 
 TEST(SocketTest, WriteAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_sendmsg_test_t:s0", [&] {
-    auto sockcreate =
-        ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:socket_sendmsg_yes_t:s0");
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_sendmsg_yes_t:s0"));
 
-    test_helper::ScopedSocketPair fds;
-    ASSERT_TRUE(fds);
     char data[] = "y";
-    EXPECT_THAT(write(fds.client_fd(), &data, 1), SyscallSucceeds());
+    EXPECT_THAT(write(sockets.client_fd(), &data, 1), SyscallSucceeds());
   }));
 }
 
 TEST(SocketTest, WriteDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_sendmsg_test_t:s0", [&] {
-    auto sockcreate =
-        ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:socket_sendmsg_no_t:s0");
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_sendmsg_no_t:s0"));
 
-    test_helper::ScopedSocketPair fds;
-    ASSERT_TRUE(fds);
     char data[] = "n";
-    EXPECT_THAT(write(fds.client_fd(), &data, 1), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(write(sockets.client_fd(), &data, 1), SyscallFailsWithErrno(EACCES));
   }));
 }
 
@@ -512,77 +520,72 @@ INSTANTIATE_TEST_SUITE_P(
 TEST(SocketTest, RecvmsgAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_recvmsg_test_t:s0", [&] {
-    auto sockcreate =
-        ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:socket_recvmsg_yes_t:s0");
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_recvmsg_yes_t:s0"));
 
-    test_helper::ScopedSocketPair fds;
-    ASSERT_TRUE(fds);
     char data[] = "y";
     struct iovec iov[] = {{
         .iov_base = data,
         .iov_len = 1,
     }};
-    struct msghdr msg = {0};
+    struct msghdr msg = {};
     msg.msg_iov = iov;
     msg.msg_iovlen = 1;
 
-    ASSERT_THAT(sendmsg(fds.client_fd(), &msg, 0), SyscallSucceeds());
-    EXPECT_THAT(recvmsg(fds.server_fd(), &msg, 0), SyscallSucceeds());
+    ASSERT_THAT(sendmsg(sockets.client_fd(), &msg, 0), SyscallSucceeds());
+    EXPECT_THAT(recvmsg(sockets.server_fd(), &msg, 0), SyscallSucceeds());
   }));
 }
 
 TEST(SocketTest, RecvmsgDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_recvmsg_test_t:s0", [&] {
-    auto sockcreate =
-        ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:socket_recvmsg_no_t:s0");
-
-    test_helper::ScopedSocketPair fds;
-    ASSERT_TRUE(fds);
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_recvmsg_no_t:s0"));
 
     char data[] = "n";
     struct iovec iov[] = {{
         .iov_base = data,
         .iov_len = 1,
     }};
-    struct msghdr msg = {0};
+    struct msghdr msg = {};
     msg.msg_iov = iov;
     msg.msg_iovlen = 1;
 
-    ASSERT_THAT(sendmsg(fds.client_fd(), &msg, 0), SyscallSucceeds());
-    EXPECT_THAT(recvmsg(fds.server_fd(), &msg, 0), SyscallFailsWithErrno(EACCES));
+    ASSERT_THAT(sendmsg(sockets.client_fd(), &msg, 0), SyscallSucceeds());
+    EXPECT_THAT(recvmsg(sockets.server_fd(), &msg, 0), SyscallFailsWithErrno(EACCES));
   }));
 }
 
 TEST(SocketTest, ReadAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_recvmsg_test_t:s0", [&] {
-    auto sockcreate =
-        ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:socket_recvmsg_yes_t:s0");
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_recvmsg_yes_t:s0"));
 
-    test_helper::ScopedSocketPair fds;
-    ASSERT_TRUE(fds);
     char data[] = "y";
-    ASSERT_THAT(write(fds.client_fd(), &data, 1), SyscallSucceeds());
-    EXPECT_THAT(read(fds.server_fd(), &data, 1), SyscallSucceeds());
+    ASSERT_THAT(write(sockets.client_fd(), &data, 1), SyscallSucceeds());
+    EXPECT_THAT(read(sockets.server_fd(), &data, 1), SyscallSucceeds());
   }));
 }
 
 TEST(SocketTest, ReadDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_recvmsg_test_t:s0", [&] {
-    auto sockcreate =
-        ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:socket_recvmsg_no_t:s0");
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_recvmsg_no_t:s0"));
 
-    test_helper::ScopedSocketPair fds;
-    ASSERT_TRUE(fds);
     char data[] = "y";
-    ASSERT_THAT(write(fds.client_fd(), &data, 1), SyscallSucceeds());
-    EXPECT_THAT(read(fds.server_fd(), &data, 1), SyscallFailsWithErrno(EACCES));
+    ASSERT_THAT(write(sockets.client_fd(), &data, 1), SyscallSucceeds());
+    EXPECT_THAT(read(sockets.server_fd(), &data, 1), SyscallFailsWithErrno(EACCES));
   }));
 }
 
 TEST(SocketTest, GetSocknameAndPeername) {
+  constexpr char kListenPath[] = "/tmp/getpeername_test";
+  unlink(kListenPath);
+  auto cleanup = fit::defer([&] { unlink(kListenPath); });
+
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_getname_test_t:s0", [&] {
     auto listen_fd =
@@ -592,7 +595,6 @@ TEST(SocketTest, GetSocknameAndPeername) {
         SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_getname_no_t:s0");
     ASSERT_TRUE(client_fd.is_ok()) << client_fd.error_value();
 
-    constexpr char kListenPath[] = "/tmp/getpeername_test";
     struct sockaddr_un sock_addr{.sun_family = AF_UNIX};
     strncpy(sock_addr.sun_path, kListenPath, sizeof(sock_addr.sun_path) - 1);
     ASSERT_THAT(bind(listen_fd.value().get(), (struct sockaddr*)&sock_addr, sizeof(sock_addr)),
@@ -601,12 +603,10 @@ TEST(SocketTest, GetSocknameAndPeername) {
     ASSERT_THAT(connect(client_fd.value().get(), (struct sockaddr*)&sock_addr, sizeof(sock_addr)),
                 SyscallSucceeds());
 
-    fbl::unique_fd accepted_fd;
-    ASSERT_TRUE((accepted_fd = fbl::unique_fd(accept(listen_fd.value().get(), nullptr, nullptr))))
-        << strerror(errno);
-    sockaddr_in addr;
+    fbl::unique_fd accepted_fd(accept(listen_fd.value().get(), nullptr, nullptr));
+    ASSERT_TRUE(accepted_fd) << strerror(errno);
+    sockaddr_in addr{};
     socklen_t addr_len = sizeof(addr);
-    std::memset(&addr, 0, sizeof(addr));
 
     EXPECT_THAT(getsockname(accepted_fd.get(), (struct sockaddr*)&addr, &addr_len),
                 SyscallSucceeds());
@@ -620,22 +620,23 @@ TEST(SocketTest, GetSocknameAndPeername) {
 }
 
 TEST(SocketTest, AcceptAllowed) {
+  constexpr char kListenPath[] = "/tmp/accept_test_yes";
+  unlink(kListenPath);
+  auto cleanup = fit::defer([&] { unlink(kListenPath); });
+
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_accept_test_t:s0", [&] {
-    fbl::unique_fd listen_fd, client_fd;
-    {
-      auto sockcreate =
-          ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:socket_accept_yes_t:s0");
-      ASSERT_TRUE((listen_fd = fbl::unique_fd(socket(AF_UNIX, SOCK_STREAM, 0)))) << strerror(errno);
-    }
+    auto listen_fd =
+        SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_accept_yes_t:s0");
+    ASSERT_THAT(listen_fd, SyscallResultIsOk());
 
-    ASSERT_TRUE((client_fd = fbl::unique_fd(socket(AF_UNIX, SOCK_STREAM, 0)))) << strerror(errno);
-    constexpr char kListenPath[] = "/tmp/accept_test_yes";
+    fbl::unique_fd client_fd(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_TRUE(client_fd) << strerror(errno);
     struct sockaddr_un sock_addr{.sun_family = AF_UNIX};
     strncpy(sock_addr.sun_path, kListenPath, sizeof(sock_addr.sun_path) - 1);
-    ASSERT_THAT(bind(listen_fd.get(), (struct sockaddr*)&sock_addr, sizeof(sock_addr)),
+    ASSERT_THAT(bind(listen_fd->get(), (struct sockaddr*)&sock_addr, sizeof(sock_addr)),
                 SyscallSucceeds());
-    ASSERT_THAT(listen(listen_fd.get(), kTestBacklog), SyscallSucceeds());
+    ASSERT_THAT(listen(listen_fd->get(), kTestBacklog), SyscallSucceeds());
     ASSERT_THAT(connect(client_fd.get(), (struct sockaddr*)&sock_addr, sizeof(sock_addr)),
                 SyscallSucceeds());
 
@@ -644,34 +645,34 @@ TEST(SocketTest, AcceptAllowed) {
     // to create `accepted_fd` on `accept()`.
     ASSERT_THAT(WriteTaskAttr("current", "test_u:test_r:socket_accept_only_test_t:s0"),
                 SyscallResultIsOk());
-    fbl::unique_fd accepted_fd;
-    EXPECT_TRUE((accepted_fd = fbl::unique_fd(accept(listen_fd.get(), nullptr, nullptr))))
-        << strerror(errno);
+    fbl::unique_fd accepted_fd(accept(listen_fd->get(), nullptr, nullptr));
+    EXPECT_THAT(accepted_fd.get(), SyscallSucceeds());
   }));
 }
 
 TEST(SocketTest, AcceptDenied) {
+  constexpr char kListenPath[] = "/tmp/accept_test_no";
+  unlink(kListenPath);
+  auto cleanup = fit::defer([&] { unlink(kListenPath); });
+
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_accept_test_t:s0", [&] {
-    fbl::unique_fd listen_fd, client_fd;
-    {
-      auto sockcreate =
-          ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:socket_accept_no_t:s0");
-      ASSERT_TRUE((listen_fd = fbl::unique_fd(socket(AF_UNIX, SOCK_STREAM, 0)))) << strerror(errno);
-    }
+    auto listen_fd =
+        SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_accept_no_t:s0");
+    ASSERT_THAT(listen_fd, SyscallResultIsOk());
 
-    ASSERT_TRUE((client_fd = fbl::unique_fd(socket(AF_UNIX, SOCK_STREAM, 0)))) << strerror(errno);
-    constexpr char kListenPath[] = "/tmp/accept_test_no";
+    fbl::unique_fd client_fd(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_TRUE(client_fd) << strerror(errno);
     struct sockaddr_un sock_addr{.sun_family = AF_UNIX};
     strncpy(sock_addr.sun_path, kListenPath, sizeof(sock_addr.sun_path) - 1);
-    ASSERT_THAT(bind(listen_fd.get(), (struct sockaddr*)&sock_addr, sizeof(sock_addr)),
+    ASSERT_THAT(bind(listen_fd->get(), (struct sockaddr*)&sock_addr, sizeof(sock_addr)),
                 SyscallSucceeds());
-    ASSERT_THAT(listen(listen_fd.get(), kTestBacklog), SyscallSucceeds());
+    ASSERT_THAT(listen(listen_fd->get(), kTestBacklog), SyscallSucceeds());
     ASSERT_THAT(connect(client_fd.get(), (struct sockaddr*)&sock_addr, sizeof(sock_addr)),
                 SyscallSucceeds());
 
-    fbl::unique_fd accepted_fd;
-    EXPECT_THAT(accept(listen_fd.get(), nullptr, nullptr), SyscallFailsWithErrno(EACCES));
+    fbl::unique_fd accepted_fd(accept(listen_fd->get(), nullptr, nullptr));
+    EXPECT_THAT(accepted_fd.get(), SyscallFailsWithErrno(EACCES));
   }));
 }
 
@@ -693,8 +694,8 @@ TEST_P(SocketPeerSecConnectedTest, UnixDomain) {
     EXPECT_THAT(GetPeerSec(listen_fd.value().get()),
                 SyscallResultIsOk("unlabeled_u:unlabeled_r:unlabeled_t:s0"));
 
-    fbl::unique_fd client_fd;
-    ASSERT_TRUE((client_fd = fbl::unique_fd(socket(AF_UNIX, type, 0)))) << strerror(errno);
+    fbl::unique_fd client_fd(socket(AF_UNIX, type, 0));
+    ASSERT_TRUE(client_fd) << strerror(errno);
     EXPECT_THAT(GetLabel(client_fd.get()),
                 SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
     EXPECT_THAT(GetPeerSec(client_fd.get()),
@@ -717,9 +718,8 @@ TEST_P(SocketPeerSecConnectedTest, UnixDomain) {
 
     // Accept the client connection on `listen_fd` and validate the peer label reported by the
     // accepted socket.
-    fbl::unique_fd accepted_fd;
-    ASSERT_TRUE((accepted_fd = fbl::unique_fd(accept(listen_fd.value().get(), nullptr, nullptr))))
-        << strerror(errno);
+    fbl::unique_fd accepted_fd(accept(listen_fd.value().get(), nullptr, nullptr));
+    ASSERT_TRUE(accepted_fd) << strerror(errno);
     EXPECT_THAT(GetPeerSec(accepted_fd.get()),
                 SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
   }));
@@ -728,8 +728,8 @@ TEST_P(SocketPeerSecConnectedTest, UnixDomain) {
 TEST_P(SocketPeerSecConnectedTest, SocketPairUnix) {
   const int type = GetParam();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
-    test_helper::ScopedSocketPair sockets(type);
-    ASSERT_TRUE(sockets);
+    auto sockets =
+        ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedSocketPair::Create(AF_UNIX, type));
 
     EXPECT_THAT(GetLabel(sockets.client_fd()),
                 SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
@@ -753,8 +753,8 @@ INSTANTIATE_TEST_SUITE_P(SocketPeerSecTests, SocketPeerSecConnectedTest,
 
 TEST(SocketPeerSecTest, UnixDomainDatagram) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
-    fbl::unique_fd fd;
-    ASSERT_TRUE((fd = fbl::unique_fd(socket(AF_UNIX, SOCK_DGRAM, 0)))) << strerror(errno);
+    fbl::unique_fd fd(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_TRUE(fd) << strerror(errno);
     EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
 
     // Unix datagram sockets do not support `SO_PEERSEC`.
@@ -764,8 +764,8 @@ TEST(SocketPeerSecTest, UnixDomainDatagram) {
 
 TEST(SocketPeerSecTest, SocketPairUnixDatagram) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
-    test_helper::ScopedSocketPair sockets(SOCK_DGRAM);
-    ASSERT_TRUE(sockets);
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedSocketPair::Create(AF_UNIX, SOCK_DGRAM));
 
     EXPECT_THAT(GetLabel(sockets.client_fd()),
                 SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
@@ -812,8 +812,8 @@ fit::result<int, std::string> RecvMsgSecurityContext(int fd) {
 
 TEST(SocketPassSecTest, UnixDomainDatagram) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
-    test_helper::ScopedSocketPair sockets(SOCK_DGRAM);
-    ASSERT_TRUE(sockets);
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedSocketPair::Create(AF_UNIX, SOCK_DGRAM));
 
     EXPECT_THAT(GetLabel(sockets.client_fd()),
                 SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
@@ -827,7 +827,8 @@ TEST(SocketPassSecTest, UnixDomainDatagram) {
 
     // Send message after SO_PASSSEC is enabled.
     const char kPayload[] = "hello";
-    ASSERT_EQ(send(sockets.client_fd(), kPayload, sizeof(kPayload), 0), (ssize_t)sizeof(kPayload));
+    ASSERT_THAT(send(sockets.client_fd(), kPayload, sizeof(kPayload), 0),
+                SyscallSucceedsWithValue(sizeof(kPayload)));
 
     // Receive message and verify that SCM_SECURITY contains the sender's security context.
     EXPECT_THAT(RecvMsgSecurityContext(sockets.server_fd()),
@@ -837,8 +838,8 @@ TEST(SocketPassSecTest, UnixDomainDatagram) {
 
 TEST(SocketPassSecTest, UnixDomainDatagramSendBeforePassSec) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
-    test_helper::ScopedSocketPair sockets(SOCK_DGRAM);
-    ASSERT_TRUE(sockets);
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedSocketPair::Create(AF_UNIX, SOCK_DGRAM));
 
     EXPECT_THAT(GetLabel(sockets.client_fd()),
                 SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
@@ -847,7 +848,8 @@ TEST(SocketPassSecTest, UnixDomainDatagramSendBeforePassSec) {
 
     // Send message BEFORE SO_PASSSEC is enabled on the receiver.
     const char kPayload[] = "hello";
-    ASSERT_EQ(send(sockets.client_fd(), kPayload, sizeof(kPayload), 0), (ssize_t)sizeof(kPayload));
+    ASSERT_THAT(send(sockets.client_fd(), kPayload, sizeof(kPayload), 0),
+                SyscallSucceedsWithValue(sizeof(kPayload)));
 
     // Enable SO_PASSSEC on the receiver AFTER the message has been queued.
     int one = 1;
@@ -871,9 +873,10 @@ class SocketBindTest : public ::testing::TestWithParam<SocketBindTestCase> {};
 TEST_P(SocketBindTest, Bind) {
   const SocketBindTestCase& test_case = GetParam();
 
-  const char* kSockPath = "/tmp/test_socket_bind_mknod";
-  // Clean up before switching to restricted label.
+  constexpr char kSockPath[] = "/tmp/test_socket_bind_mknod";
+  // Clean up before and after switching to restricted label.
   unlink(kSockPath);
+  auto cleanup = fit::defer([&] { unlink(kSockPath); });
 
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs(test_case.label, [&] {

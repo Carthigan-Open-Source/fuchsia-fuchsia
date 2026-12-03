@@ -176,13 +176,13 @@ TEST(IoUringTest, IoUringSetupMemlockLimit) {
   }
 
   struct rlimit old_limit;
-  ASSERT_EQ(getrlimit(RLIMIT_MEMLOCK, &old_limit), 0);
+  ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &old_limit), SyscallSucceeds());
 
   auto cleanup = fit::defer([&old_limit]() { setrlimit(RLIMIT_MEMLOCK, &old_limit); });
 
   // Set RLIMIT_MEMLOCK limit to 0.
   struct rlimit new_limit = {0, old_limit.rlim_max};
-  ASSERT_EQ(setrlimit(RLIMIT_MEMLOCK, &new_limit), 0);
+  ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &new_limit), SyscallSucceeds());
 
   test_helper::ForkHelper helper;
 
@@ -190,7 +190,7 @@ TEST(IoUringTest, IoUringSetupMemlockLimit) {
   helper.RunInForkedProcess([&] {
     struct io_uring_params params = {};
     fbl::unique_fd fd(io_uring_setup(1, &params));
-    ASSERT_TRUE(fd.is_valid());
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
   });
 
   // Setup io_uring without CAP_IPC_LOCK.
@@ -201,8 +201,7 @@ TEST(IoUringTest, IoUringSetupMemlockLimit) {
     // and we do not have CAP_IPC_LOCK privilege, this call must fail with ENOMEM.
     struct io_uring_params params = {};
     fbl::unique_fd fd(io_uring_setup(1, &params));
-    ASSERT_FALSE(fd.is_valid());
-    ASSERT_EQ(errno, ENOMEM);
+    ASSERT_THAT(fd.get(), SyscallFailsWithErrno(ENOMEM));
   });
 
   ASSERT_TRUE(helper.WaitForChildren());
@@ -215,14 +214,14 @@ TEST(IoUringTest, IoUringSetupMemlockLimitCumulative) {
   }
 
   struct rlimit old_limit;
-  ASSERT_EQ(getrlimit(RLIMIT_MEMLOCK, &old_limit), 0);
+  ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &old_limit), SyscallSucceeds());
   auto cleanup = fit::defer([&old_limit]() { setrlimit(RLIMIT_MEMLOCK, &old_limit); });
 
   // In this test, a call to `io_uring_setup` uses 2 pages of memory.
   // Set RLIMIT_MEMLOCK limit to 3 pages.
   const rlim_t limit_size = 3 * getpagesize();
   struct rlimit new_limit = {limit_size, old_limit.rlim_max};
-  ASSERT_EQ(setrlimit(RLIMIT_MEMLOCK, &new_limit), 0);
+  ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &new_limit), SyscallSucceeds());
 
   test_helper::ForkHelper helper;
 
@@ -232,13 +231,12 @@ TEST(IoUringTest, IoUringSetupMemlockLimitCumulative) {
     // First setup should succeed.
     struct io_uring_params params1 = {};
     fbl::unique_fd fd1(io_uring_setup(1, &params1));
-    ASSERT_TRUE(fd1.is_valid());
+    ASSERT_THAT(fd1.get(), SyscallSucceeds());
 
     // Second one should fail because cumulative size exceeds limit.
     struct io_uring_params params2 = {};
     fbl::unique_fd fd2(io_uring_setup(1, &params2));
-    ASSERT_FALSE(fd2.is_valid());
-    ASSERT_EQ(errno, ENOMEM);
+    ASSERT_THAT(fd2.get(), SyscallFailsWithErrno(ENOMEM));
 
     // Close the first one, which should release its accounted memory.
     fd1.reset();
@@ -249,13 +247,15 @@ TEST(IoUringTest, IoUringSetupMemlockLimitCumulative) {
     fbl::unique_fd fd3;
     constexpr int kMaxRetries = 50;
     for (int i = 0; i < kMaxRetries; i++) {
+      if (i > 0) {
+        usleep(10000);  // Wait 10ms and retry
+      }
       fd3 = fbl::unique_fd(io_uring_setup(1, &params3));
       if (fd3.is_valid() || errno != ENOMEM) {
         break;
       }
-      usleep(10000);  // Wait 10ms and retry
     }
-    ASSERT_TRUE(fd3.is_valid());
+    ASSERT_THAT(fd3.get(), SyscallSucceeds());
   });
 
   ASSERT_TRUE(helper.WaitForChildren());

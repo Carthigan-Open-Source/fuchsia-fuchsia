@@ -18,6 +18,12 @@ extern std::string GetTestPolicyName() { return "syslog_policy"; }
 
 namespace {
 
+constexpr char kDevKmsgPath[] = "/dev/kmsg";
+constexpr char kHasSyslogModLabel[] = "test_u:test_r:syslog_test_has_syslog_mod_t:s0";
+constexpr char kHasSyslogReadLabel[] = "test_u:test_r:syslog_test_has_syslog_read_t:s0";
+constexpr char kHasSyslogConsoleLabel[] = "test_u:test_r:syslog_test_has_syslog_console_t:s0";
+constexpr char kNoSyslogPermLabel[] = "test_u:test_r:syslog_test_no_syslog_perm_t:s0";
+
 // See "The symbolic names are defined in the kernel source, but are
 // not exported to user space; you will either need to use the numbers,
 // or define the names yourself" at syslog(2).
@@ -33,17 +39,34 @@ constexpr int SYSLOG_ACTION_CONSOLE_LEVEL = 8;
 constexpr int SYSLOG_ACTION_SIZE_UNREAD = 9;
 constexpr int SYSLOG_ACTION_SIZE_BUFFER = 10;
 
+void CheckKlogctlPermission(std::string_view label, int type, testing::Matcher<int> expected_result,
+                            int len = 0) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs(label, [&] {
+    char read_buf[4096];
+    char* bufp = nullptr;
+    int call_len = len;
+    if (type == SYSLOG_ACTION_READ || type == SYSLOG_ACTION_READ_ALL ||
+        type == SYSLOG_ACTION_READ_CLEAR) {
+      bufp = read_buf;
+      call_len = sizeof(read_buf);
+    }
+    EXPECT_THAT(klogctl(type, bufp, call_len), expected_result);
+  }));
+}
+
 class SyslogTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
-    ASSERT_THAT(EnsureDeviceNode("/dev/kmsg", S_IFCHR | 0600, makedev(1, 11)), SyscallResultIsOk());
+    ASSERT_THAT(EnsureDeviceNode(kDevKmsgPath, S_IFCHR | 0600, makedev(1, 11)),
+                SyscallResultIsOk());
   }
 };
 
 TEST_F(SyslogTest, ProcKmsgAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_mod_t:s0", [&] {
-    fbl::unique_fd proc_kmsg = fbl::unique_fd(open("/proc/kmsg", O_RDONLY | O_NONBLOCK));
+  ASSERT_TRUE(RunSubprocessAs(kHasSyslogModLabel, [&] {
+    fbl::unique_fd proc_kmsg(open("/proc/kmsg", O_RDONLY | O_NONBLOCK));
     ASSERT_TRUE(proc_kmsg) << strerror(errno);
     char buf;
     EXPECT_THAT(read(proc_kmsg.get(), &buf, 1),
@@ -53,18 +76,18 @@ TEST_F(SyslogTest, ProcKmsgAllowed) {
 
 TEST_F(SyslogTest, ProcKmsgDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    EXPECT_THAT(open("/proc/kmsg", O_RDONLY | O_NONBLOCK), SyscallFailsWithErrno(EACCES));
+  ASSERT_TRUE(RunSubprocessAs(kNoSyslogPermLabel, [&] {
+    fbl::unique_fd fd(open("/proc/kmsg", O_RDONLY | O_NONBLOCK));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));
 }
 
 TEST_F(SyslogTest, ProcKmsgReadDeniedIfDroppedPermission) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_mod_t:s0", [&] {
-    fbl::unique_fd proc_kmsg = fbl::unique_fd(open("/proc/kmsg", O_RDONLY | O_NONBLOCK));
+  ASSERT_TRUE(RunSubprocessAs(kHasSyslogModLabel, [&] {
+    fbl::unique_fd proc_kmsg(open("/proc/kmsg", O_RDONLY | O_NONBLOCK));
     ASSERT_TRUE(proc_kmsg) << strerror(errno);
-    ASSERT_THAT(WriteTaskAttr("current", "test_u:test_r:syslog_test_no_syslog_perm_t:s0"),
-                SyscallResultIsOk());
+    ASSERT_THAT(WriteTaskAttr("current", kNoSyslogPermLabel), SyscallResultIsOk());
     char buf;
     EXPECT_THAT(read(proc_kmsg.get(), &buf, 1), SyscallFailsWithErrno(EACCES));
   }));
@@ -72,8 +95,8 @@ TEST_F(SyslogTest, ProcKmsgReadDeniedIfDroppedPermission) {
 
 TEST_F(SyslogTest, DevKmsgReadAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_read_t:s0", [&] {
-    fbl::unique_fd dev_kmsg = fbl::unique_fd(open("/dev/kmsg", O_RDONLY | O_NONBLOCK));
+  ASSERT_TRUE(RunSubprocessAs(kHasSyslogReadLabel, [&] {
+    fbl::unique_fd dev_kmsg(open(kDevKmsgPath, O_RDONLY | O_NONBLOCK));
     ASSERT_TRUE(dev_kmsg) << strerror(errno);
     char buf[4096];
     EXPECT_THAT(read(dev_kmsg.get(), buf, sizeof(buf)),
@@ -83,20 +106,20 @@ TEST_F(SyslogTest, DevKmsgReadAllowed) {
 
 TEST_F(SyslogTest, DevKmsgReadDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    EXPECT_THAT(open("/dev/kmsg", O_RDONLY | O_NONBLOCK), SyscallFailsWithErrno(EACCES));
+  ASSERT_TRUE(RunSubprocessAs(kNoSyslogPermLabel, [&] {
+    fbl::unique_fd fd(open(kDevKmsgPath, O_RDONLY | O_NONBLOCK));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));
 }
 
 TEST_F(SyslogTest, DevKmsgReadAllowedIfDroppedPermission) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_read_t:s0", [&] {
-    fbl::unique_fd dev_kmsg = fbl::unique_fd(open("/dev/kmsg", O_RDONLY | O_NONBLOCK));
+  ASSERT_TRUE(RunSubprocessAs(kHasSyslogReadLabel, [&] {
+    fbl::unique_fd dev_kmsg(open(kDevKmsgPath, O_RDONLY | O_NONBLOCK));
     ASSERT_TRUE(dev_kmsg) << strerror(errno);
 
     // Permissions are not re-checked after opening.
-    ASSERT_THAT(WriteTaskAttr("current", "test_u:test_r:syslog_test_no_syslog_perm_t:s0"),
-                SyscallResultIsOk());
+    ASSERT_THAT(WriteTaskAttr("current", kNoSyslogPermLabel), SyscallResultIsOk());
     char buf[4096];
     EXPECT_THAT(read(dev_kmsg.get(), buf, sizeof(buf)),
                 ::testing::AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EAGAIN)));
@@ -105,8 +128,8 @@ TEST_F(SyslogTest, DevKmsgReadAllowedIfDroppedPermission) {
 
 TEST_F(SyslogTest, DevKmsgWriteAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    fbl::unique_fd dev_kmsg = fbl::unique_fd(open("/dev/kmsg", O_WRONLY | O_NONBLOCK));
+  ASSERT_TRUE(RunSubprocessAs(kNoSyslogPermLabel, [&] {
+    fbl::unique_fd dev_kmsg(open(kDevKmsgPath, O_WRONLY | O_NONBLOCK));
     ASSERT_TRUE(dev_kmsg) << strerror(errno);
     char buf[] = "hello, world\n";
     EXPECT_THAT(write(dev_kmsg.get(), buf, sizeof(buf)), SyscallSucceeds());
@@ -114,184 +137,115 @@ TEST_F(SyslogTest, DevKmsgWriteAllowed) {
 }
 
 TEST_F(SyslogTest, SyslogActionCloseDenied) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_CLOSE, 0, 0), SyscallFailsWithErrno(EACCES));
-  }));
+  CheckKlogctlPermission(kNoSyslogPermLabel, SYSLOG_ACTION_CLOSE, SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(SyslogTest, SyslogActionCloseAllowed) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_mod_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_CLOSE, 0, 0), SyscallSucceeds());
-  }));
+  CheckKlogctlPermission(kHasSyslogModLabel, SYSLOG_ACTION_CLOSE, SyscallSucceeds());
 }
 
 TEST_F(SyslogTest, SyslogActionOpenDenied) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_OPEN, 0, 0), SyscallFailsWithErrno(EACCES));
-  }));
+  CheckKlogctlPermission(kNoSyslogPermLabel, SYSLOG_ACTION_OPEN, SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(SyslogTest, SyslogActionOpenAllowed) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_mod_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_OPEN, 0, 0), SyscallSucceeds());
-  }));
+  CheckKlogctlPermission(kHasSyslogModLabel, SYSLOG_ACTION_OPEN, SyscallSucceeds());
 }
 
 TEST_F(SyslogTest, SyslogActionReadDenied) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    char read_buf[4096];
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_READ, read_buf, sizeof(read_buf)),
-                SyscallFailsWithErrno(EACCES));
-  }));
+  CheckKlogctlPermission(kNoSyslogPermLabel, SYSLOG_ACTION_READ, SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(SyslogTest, SyslogActionReadAllowed) {
-  test_helper::ForkHelper fork_helper;
-  fork_helper.ExpectSignal(SIGKILL);
-
-  fbl::unique_fd dev_kmsg = fbl::unique_fd(open("/dev/kmsg", O_WRONLY));
+  fbl::unique_fd dev_kmsg(open(kDevKmsgPath, O_WRONLY));
   ASSERT_TRUE(dev_kmsg);
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.OnlyWaitForForkedChildren();
+  fork_helper.KillChildrenOnDestroy();
 
   // In some cases, our messages get removed from the buffer before we can read them. We fork to
   // ensure we get a steady supply of log messages we can read, with at most a 100ms wait.
-  pid_t writing_child = fork_helper.RunInForkedProcess([&dev_kmsg] {
+  ASSERT_GT(fork_helper.RunInForkedProcess([&dev_kmsg] {
     do {
       char write_buf[] = "hello, world!\n";
       EXPECT_THAT(write(dev_kmsg.get(), write_buf, strlen(write_buf)), SyscallSucceeds());
     } while (usleep(100000) == 0);
-  });
+  }),
+            0);
 
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_mod_t:s0", [&] {
-    char read_buf[4096];
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_READ, read_buf, sizeof(read_buf)), SyscallSucceeds());
-  }));
-
-  EXPECT_THAT(kill(writing_child, SIGKILL), SyscallSucceeds());
-  ASSERT_TRUE(fork_helper.WaitForChildren());
+  CheckKlogctlPermission(kHasSyslogModLabel, SYSLOG_ACTION_READ, SyscallSucceeds());
 }
 
 TEST_F(SyslogTest, SyslogActionReadAllDenied) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    char read_buf[4096];
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_READ_ALL, read_buf, sizeof(read_buf)),
-                SyscallFailsWithErrno(EACCES));
-  }));
+  CheckKlogctlPermission(kNoSyslogPermLabel, SYSLOG_ACTION_READ_ALL, SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(SyslogTest, SyslogActionReadAllAllowed) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_read_t:s0", [&] {
-    char read_buf[4096];
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_READ_ALL, read_buf, sizeof(read_buf)), SyscallSucceeds());
-  }));
+  CheckKlogctlPermission(kHasSyslogReadLabel, SYSLOG_ACTION_READ_ALL, SyscallSucceeds());
 }
 
 TEST_F(SyslogTest, SyslogActionReadClearDenied) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    char read_buf[4096];
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_READ_CLEAR, read_buf, sizeof(read_buf)),
-                SyscallFailsWithErrno(EACCES));
-  }));
+  CheckKlogctlPermission(kNoSyslogPermLabel, SYSLOG_ACTION_READ_CLEAR,
+                         SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(SyslogTest, SyslogActionReadClearAllowed) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_mod_t:s0", [&] {
-    char read_buf[4096];
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_READ_CLEAR, read_buf, sizeof(read_buf)), SyscallSucceeds());
-  }));
+  CheckKlogctlPermission(kHasSyslogModLabel, SYSLOG_ACTION_READ_CLEAR, SyscallSucceeds());
 }
 
 TEST_F(SyslogTest, SyslogActionClearDenied) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_CLEAR, 0, 0), SyscallFailsWithErrno(EACCES));
-  }));
+  CheckKlogctlPermission(kNoSyslogPermLabel, SYSLOG_ACTION_CLEAR, SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(SyslogTest, SyslogActionClearAllowed) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_mod_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_CLEAR, 0, 0), SyscallSucceeds());
-  }));
+  CheckKlogctlPermission(kHasSyslogModLabel, SYSLOG_ACTION_CLEAR, SyscallSucceeds());
 }
 
 TEST_F(SyslogTest, SyslogActionConsoleOffDenied) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_CONSOLE_OFF, 0, 0), SyscallFailsWithErrno(EACCES));
-  }));
+  CheckKlogctlPermission(kNoSyslogPermLabel, SYSLOG_ACTION_CONSOLE_OFF,
+                         SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(SyslogTest, SyslogActionConsoleOffAllowed) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_console_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_CONSOLE_OFF, 0, 0), SyscallSucceeds());
-  }));
+  CheckKlogctlPermission(kHasSyslogConsoleLabel, SYSLOG_ACTION_CONSOLE_OFF, SyscallSucceeds());
 }
 
 TEST_F(SyslogTest, SyslogActionConsoleOnDenied) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_CONSOLE_ON, 0, 0), SyscallFailsWithErrno(EACCES));
-  }));
+  CheckKlogctlPermission(kNoSyslogPermLabel, SYSLOG_ACTION_CONSOLE_ON,
+                         SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(SyslogTest, SyslogActionConsoleOnAllowed) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_console_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_CONSOLE_ON, 0, 0), SyscallSucceeds());
-  }));
+  CheckKlogctlPermission(kHasSyslogConsoleLabel, SYSLOG_ACTION_CONSOLE_ON, SyscallSucceeds());
 }
 
 TEST_F(SyslogTest, SyslogActionConsoleLevelDenied) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_CONSOLE_LEVEL, 0, 7), SyscallFailsWithErrno(EACCES));
-  }));
+  CheckKlogctlPermission(kNoSyslogPermLabel, SYSLOG_ACTION_CONSOLE_LEVEL,
+                         SyscallFailsWithErrno(EACCES), /*len=*/7);
 }
 
 TEST_F(SyslogTest, SyslogActionConsoleLevelAllowed) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_console_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_CONSOLE_LEVEL, 0, 7), SyscallSucceeds());
-  }));
+  CheckKlogctlPermission(kHasSyslogConsoleLabel, SYSLOG_ACTION_CONSOLE_LEVEL, SyscallSucceeds(),
+                         /*len=*/7);
 }
 
 TEST_F(SyslogTest, SyslogActionSizeUnreadDenied) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_SIZE_UNREAD, 0, 0), SyscallFailsWithErrno(EACCES));
-  }));
+  CheckKlogctlPermission(kNoSyslogPermLabel, SYSLOG_ACTION_SIZE_UNREAD,
+                         SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(SyslogTest, SyslogActionSizeUnreadAllowed) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_mod_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_SIZE_UNREAD, 0, 0), SyscallSucceeds());
-  }));
+  CheckKlogctlPermission(kHasSyslogModLabel, SYSLOG_ACTION_SIZE_UNREAD, SyscallSucceeds());
 }
 
 TEST_F(SyslogTest, SyslogActionSizeBufferDenied) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_no_syslog_perm_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_SIZE_BUFFER, 0, 0), SyscallFailsWithErrno(EACCES));
-  }));
+  CheckKlogctlPermission(kNoSyslogPermLabel, SYSLOG_ACTION_SIZE_BUFFER,
+                         SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(SyslogTest, SyslogActionSizeBufferAllowed) {
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:syslog_test_has_syslog_read_t:s0", [&] {
-    EXPECT_THAT(klogctl(SYSLOG_ACTION_SIZE_BUFFER, 0, 0), SyscallSucceeds());
-  }));
+  CheckKlogctlPermission(kHasSyslogReadLabel, SYSLOG_ACTION_SIZE_BUFFER, SyscallSucceeds());
 }
 
 }  // namespace

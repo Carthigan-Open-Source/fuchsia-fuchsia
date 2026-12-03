@@ -47,9 +47,8 @@ class InvalidatedSidTestSuite : public ::testing::Test {
     memcpy(addr.sun_path, kAbstractSocketName, sizeof(kAbstractSocketName));
 
     // 1. Create listening abstract UNIX domain stream socket.
-    int listen_raw_fd;
-    ASSERT_THAT(listen_raw_fd = socket(AF_UNIX, SOCK_STREAM, 0), SyscallSucceeds());
-    fbl::unique_fd listen_fd(listen_raw_fd);
+    fbl::unique_fd listen_fd(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_THAT(listen_fd.get(), SyscallSucceeds());
 
     ASSERT_THAT(bind(listen_fd.get(), reinterpret_cast<const sockaddr*>(&addr),
                      kAbstractSocketAddressLength),
@@ -60,9 +59,8 @@ class InvalidatedSidTestSuite : public ::testing::Test {
     fork_helper_.OnlyWaitForForkedChildren();
     child_pid_ = RunInForkedProcessWithLabel(fork_helper_, kInitialDomainContext, [addr]() {
       // Step A: Create socket and connect to parent.
-      int client_raw_fd;
-      EXPECT_THAT(client_raw_fd = socket(AF_UNIX, SOCK_STREAM, 0), SyscallSucceeds());
-      fbl::unique_fd client_socket(client_raw_fd);
+      fbl::unique_fd client_socket(socket(AF_UNIX, SOCK_STREAM, 0));
+      EXPECT_THAT(client_socket.get(), SyscallSucceeds());
 
       EXPECT_THAT(connect(client_socket.get(), reinterpret_cast<const sockaddr*>(&addr),
                           kAbstractSocketAddressLength),
@@ -92,9 +90,8 @@ class InvalidatedSidTestSuite : public ::testing::Test {
     });
 
     // 3. Accept connection from child and verify initial peer security context.
-    int accepted_raw_fd;
-    ASSERT_THAT(accepted_raw_fd = accept(listen_fd.get(), nullptr, nullptr), SyscallSucceeds());
-    accepted_socket_.reset(accepted_raw_fd);
+    accepted_socket_.reset(accept(listen_fd.get(), nullptr, nullptr));
+    ASSERT_THAT(accepted_socket_.get(), SyscallSucceeds());
 
     HandshakeMessage msg;
     ASSERT_THAT(read(accepted_socket_.get(), &msg, sizeof(msg)),

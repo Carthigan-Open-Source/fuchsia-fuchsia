@@ -18,7 +18,7 @@ extern std::string GetTestPolicyName() { return "minimal_policy"; }
 
 namespace {
 
-TEST(SysPowerTest, WriteWakeLockRequiresCapBlockSuspend) {
+void CheckWriteRequiresCapBlockSuspend(const char* path) {
   if (!test_helper::HasCapability(CAP_BLOCK_SUSPEND)) {
     GTEST_SKIP() << "Need CAP_BLOCK_SUSPEND to run this test";
   }
@@ -27,27 +27,20 @@ TEST(SysPowerTest, WriteWakeLockRequiresCapBlockSuspend) {
   fork_helper.RunInForkedProcess([&]() {
     test_helper::UnsetCapabilityEffective(CAP_BLOCK_SUSPEND);
 
-    fbl::unique_fd fd(SAFE_SYSCALL(open("/sys/power/wake_lock", O_WRONLY)));
-    const char *val = "test_lock\n";
-    EXPECT_THAT(write(fd.get(), val, strlen(val)), SyscallFailsWithErrno(EPERM));
+    fbl::unique_fd fd(open(path, O_WRONLY));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    constexpr char kVal[] = "test_lock\n";
+    EXPECT_THAT(write(fd.get(), kVal, strlen(kVal)), SyscallFailsWithErrno(EPERM));
   });
   ASSERT_TRUE(fork_helper.WaitForChildren());
 }
 
+TEST(SysPowerTest, WriteWakeLockRequiresCapBlockSuspend) {
+  CheckWriteRequiresCapBlockSuspend("/sys/power/wake_lock");
+}
+
 TEST(SysPowerTest, WriteWakeUnlockRequiresCapBlockSuspend) {
-  if (!test_helper::HasCapability(CAP_BLOCK_SUSPEND)) {
-    GTEST_SKIP() << "Need CAP_BLOCK_SUSPEND to run this test";
-  }
-
-  test_helper::ForkHelper fork_helper;
-  fork_helper.RunInForkedProcess([&]() {
-    test_helper::UnsetCapabilityEffective(CAP_BLOCK_SUSPEND);
-
-    fbl::unique_fd fd(SAFE_SYSCALL(open("/sys/power/wake_unlock", O_WRONLY)));
-    const char *val = "test_lock\n";
-    EXPECT_THAT(write(fd.get(), val, strlen(val)), SyscallFailsWithErrno(EPERM));
-  });
-  ASSERT_TRUE(fork_helper.WaitForChildren());
+  CheckWriteRequiresCapBlockSuspend("/sys/power/wake_unlock");
 }
 
 }  // namespace

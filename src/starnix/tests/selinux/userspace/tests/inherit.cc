@@ -28,15 +28,14 @@ extern std::string GetTestPolicyName() { return "inherit_policy"; }
 
 namespace {
 
-constexpr char kTmpFilePathTemplate[] = "/tmp/inherit_test_file:XXXXXX";
-
-fit::result<int, std::string> CreateTmpFile() {
-  std::string file_path(kTmpFilePathTemplate);
-  fbl::unique_fd fd(mkstemp(file_path.data()));
-  if (!fd.is_valid()) {
-    return fit::error(errno);
+fbl::unique_fd OpenNewTmpFile(const test_helper::ScopedTempDir& temp_dir, int flags = O_RDONLY) {
+  std::string file_path = temp_dir.path() + "/inherit_test_file:XXXXXX";
+  fbl::unique_fd create_fd(mkstemp(file_path.data()));
+  if (!create_fd.is_valid()) {
+    return fbl::unique_fd();
   }
-  return fit::ok(std::move(file_path));
+  create_fd.reset();
+  return fbl::unique_fd(open(file_path.c_str(), flags));
 }
 
 // Try to execute a binary in a situation where the post-exec domain does not
@@ -81,19 +80,17 @@ TEST(InheritTest, FdUseDeniedFdRemappedToNull) {
   constexpr char kBridgeSecurityContext[] = "test_u:test_r:test_inherit_bridge_t:s0";
   constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_no_use_fd_t:s0";
 
+  test_helper::ScopedTempDir temp_dir;
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    auto tmp_file_path = CreateTmpFile();
-    ASSERT_TRUE(tmp_file_path.is_ok());
-    int no_use_fd = open(tmp_file_path.value().data(), O_RDONLY);
-    ASSERT_TRUE(no_use_fd >= 0);
-    std::string no_use_fd_str = std::to_string(no_use_fd);
+    fbl::unique_fd no_use_fd = OpenNewTmpFile(temp_dir);
+    ASSERT_THAT(no_use_fd.get(), SyscallSucceeds());
 
     ASSERT_TRUE(RunSubprocessAs(kBridgeSecurityContext, [&] {
       // Exec the `is_selinux_null_inode` binary and expect that `no_use_fd` is remapped.
       SAFE_SYSCALL(ExecTestBinary("is_selinux_null_inode_bin", kChildSecurityContext,
-                                  {no_use_fd_str, std::to_string(int(true))}));
+                                  {std::to_string(no_use_fd.get()), std::to_string(int(true))}));
     }));
   }));
 }
@@ -105,13 +102,12 @@ TEST(InheritTest, UnauthorizedFdDenialLogsPostExecComm) {
   constexpr char kBridgeSecurityContext[] = "test_u:test_r:test_inherit_bridge_t:s0";
   constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_no_use_fd_t:s0";
 
+  test_helper::ScopedTempDir temp_dir;
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    auto tmp_file_path = CreateTmpFile();
-    ASSERT_TRUE(tmp_file_path.is_ok());
-    fbl::unique_fd no_use_fd(open(tmp_file_path.value().data(), O_RDONLY));
-    ASSERT_TRUE(no_use_fd.is_valid());
+    fbl::unique_fd no_use_fd = OpenNewTmpFile(temp_dir);
+    ASSERT_THAT(no_use_fd.get(), SyscallSucceeds());
 
     ASSERT_TRUE(RunSubprocessAs(kBridgeSecurityContext, [&] {
       SAFE_SYSCALL(ExecTestBinary("true_bin", kChildSecurityContext));
@@ -147,7 +143,7 @@ TEST(InheritTest, UnauthorizedFdDenialLogsPostExecComm) {
   EXPECT_TRUE(found_fd_denial);
 }
 
-// Under the parent domain, open a test file twice such that the child domain does not have the
+// Under the parent domain, open two test files such that the child domain does not have the
 // `fd { use }` permission on the file descriptor, so that the two open file descriptors should
 // be remapped to the selinuxfs null node during exec. Then exec into the child domain via an
 // intermediate domain. The child program checks that the two file descriptors are duplicates:
@@ -157,25 +153,22 @@ TEST(InheritTest, NullFileDescriptorIsDuplicated) {
   constexpr char kBridgeSecurityContext[] = "test_u:test_r:test_inherit_bridge_t:s0";
   constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_no_use_fd_t:s0";
 
+  test_helper::ScopedTempDir temp_dir;
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    auto tmp_file_path = CreateTmpFile();
-    ASSERT_TRUE(tmp_file_path.is_ok());
+    fbl::unique_fd no_use_fd_1 = OpenNewTmpFile(temp_dir);
+    ASSERT_THAT(no_use_fd_1.get(), SyscallSucceeds());
 
-    int no_use_fd_1 = open(tmp_file_path.value().data(), O_RDONLY);
-    ASSERT_TRUE(no_use_fd_1 >= 0);
-    std::string no_use_fd_1_str = std::to_string(no_use_fd_1);
-
-    int no_use_fd_2 = open(tmp_file_path.value().data(), O_RDONLY);
-    ASSERT_TRUE(no_use_fd_2 >= 0);
-    std::string no_use_fd_2_str = std::to_string(no_use_fd_2);
+    fbl::unique_fd no_use_fd_2 = OpenNewTmpFile(temp_dir);
+    ASSERT_THAT(no_use_fd_2.get(), SyscallSucceeds());
 
     ASSERT_TRUE(RunSubprocessAs(kBridgeSecurityContext, [&] {
       // Exec the `is_duplicated_fd` binary and expect that `no_use_fd_1` and
       // `no_use_fd_2` are remapped to the same file description (for the null node).
-      SAFE_SYSCALL(ExecTestBinary("is_duplicated_fd_bin", kChildSecurityContext,
-                                  {no_use_fd_1_str, no_use_fd_2_str}));
+      SAFE_SYSCALL(
+          ExecTestBinary("is_duplicated_fd_bin", kChildSecurityContext,
+                         {std::to_string(no_use_fd_1.get()), std::to_string(no_use_fd_2.get())}));
     }));
   }));
 }
@@ -188,18 +181,16 @@ TEST(InheritTest, FsNodePermissionDeniedFdRemappedToNull) {
   constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
   constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_no_read_file_t:s0";
 
+  test_helper::ScopedTempDir temp_dir;
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    auto tmp_file_path = CreateTmpFile();
-    ASSERT_TRUE(tmp_file_path.is_ok());
-    int no_use_fd = open(tmp_file_path.value().data(), O_RDONLY);
-    ASSERT_TRUE(no_use_fd >= 0);
-    std::string no_use_fd_str = std::to_string(no_use_fd);
+    fbl::unique_fd no_use_fd = OpenNewTmpFile(temp_dir);
+    ASSERT_THAT(no_use_fd.get(), SyscallSucceeds());
 
     // Exec the `is_selinux_null_inode` binary and expect that `no_use_fd` is remapped.
     SAFE_SYSCALL(ExecTestBinary("is_selinux_null_inode_bin", kChildSecurityContext,
-                                {no_use_fd_str, std::to_string(int(true))}));
+                                {std::to_string(no_use_fd.get()), std::to_string(int(true))}));
   }));
 }
 
@@ -211,18 +202,16 @@ TEST(InheritTest, FdUseAllowed) {
   constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
   constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_allow_use_fd_t:s0";
 
+  test_helper::ScopedTempDir temp_dir;
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    auto tmp_file_path = CreateTmpFile();
-    ASSERT_TRUE(tmp_file_path.is_ok());
-    int allow_use_fd = open(tmp_file_path.value().data(), O_RDONLY);
-    ASSERT_TRUE(allow_use_fd >= 0);
-    std::string allow_use_fd_str = std::to_string(allow_use_fd);
+    fbl::unique_fd allow_use_fd = OpenNewTmpFile(temp_dir);
+    ASSERT_THAT(allow_use_fd.get(), SyscallSucceeds());
 
     // Exec the `is_selinux_null_inode` binary and expect that `allow_use_fd` is not remapped.
     SAFE_SYSCALL(ExecTestBinary("is_selinux_null_inode_bin", kChildSecurityContext,
-                                {allow_use_fd_str, std::to_string(int(false))}));
+                                {std::to_string(allow_use_fd.get()), std::to_string(int(false))}));
   }));
 }
 
@@ -230,12 +219,11 @@ TEST(InheritTest, FdUseAllowed) {
 // checks are applied, and will therefore be invalid by the time the new program executes, rather
 // than having been remapped to null, and will not have triggered any SELinux denial audit logs.
 TEST(InheritTest, CloexecProcessedBeforeSelinuxCheck) {
+  test_helper::ScopedTempDir temp_dir;
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_inherit_parent_t:s0", [&] {
-    const auto tmp_file_path = CreateTmpFile();
-    ASSERT_TRUE(tmp_file_path.is_ok());
-    const fbl::unique_fd fd(open(tmp_file_path.value().data(), O_RDONLY | O_CLOEXEC));
+    const fbl::unique_fd fd = OpenNewTmpFile(temp_dir, O_RDONLY | O_CLOEXEC);
     ASSERT_TRUE(fd.is_valid());
 
     ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_inherit_bridge_t:s0", [&] {
@@ -246,7 +234,10 @@ TEST(InheritTest, CloexecProcessedBeforeSelinuxCheck) {
         SAFE_SYSCALL(ExecTestBinary("is_fd_valid_bin",
                                     "test_u:test_r:test_inherit_child_no_use_fd_t:s0",
                                     {std::to_string(fd.get())}));
+        fflush(nullptr);
+        _exit(2);
       });
+      EXPECT_TRUE(fork_helper.WaitForChildren());
     }));
   }));
 }
@@ -254,12 +245,11 @@ TEST(InheritTest, CloexecProcessedBeforeSelinuxCheck) {
 // Verify that dynamic transitions (those made without replacing the address-space with `exec()`)
 // do not cause file-descriptors to be remapped to null if the new domain cannot use them.
 TEST(InheritTest, DynamicTransitionFdRemainsValid) {
+  test_helper::ScopedTempDir temp_dir;
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_inherit_parent_t:s0", [&] {
-    const auto tmp_file_path = CreateTmpFile();
-    ASSERT_TRUE(tmp_file_path.is_ok());
-    const fbl::unique_fd fd(open(tmp_file_path.value().data(), O_RDONLY));
+    const fbl::unique_fd fd = OpenNewTmpFile(temp_dir);
     ASSERT_TRUE(fd.is_valid());
 
     // Attempt dynamic transition to child domain.
@@ -284,95 +274,75 @@ TEST(InheritTest, DynamicTransitionFdRemainsValid) {
   }));
 }
 
-// When the `siginh` permission is denied, the parent's ITIMER_REAL is reset during `exec`.
-TEST(InheritTest, SiginhDeniedItimerRealReset) {
+void RunItimerRealTest(std::string_view child_context, bool expect_reset) {
   constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_no_siginh_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    struct itimerval parent_val;
+    struct itimerval parent_val = {};
     parent_val.it_value.tv_sec = 1000000;
-    parent_val.it_value.tv_usec = 0;
-    parent_val.it_interval.tv_sec = 0;
-    parent_val.it_interval.tv_usec = 0;
-
     ASSERT_THAT(setitimer(ITIMER_REAL, &parent_val, nullptr), SyscallSucceeds());
 
-    SAFE_SYSCALL(ExecTestBinary("is_itimer_real_reset_bin", kChildSecurityContext,
-                                {std::to_string(int(true))}));
+    SAFE_SYSCALL(ExecTestBinary("is_itimer_real_reset_bin", child_context,
+                                {std::to_string(int(expect_reset))}));
   }));
+}
+
+// When the `siginh` permission is denied, the parent's ITIMER_REAL is reset during `exec`.
+TEST(InheritTest, SiginhDeniedItimerRealReset) {
+  RunItimerRealTest("test_u:test_r:test_inherit_child_no_siginh_t:s0", /*expect_reset=*/true);
 }
 
 // When the `siginh` permission is allowed, the parent's ITIMER_REAL is preserved across `exec`.
 TEST(InheritTest, SiginhAllowedItimerRealInherited) {
+  RunItimerRealTest("test_u:test_r:test_inherit_child_allow_siginh_t:s0", /*expect_reset=*/false);
+}
+
+void RunPendingSignalsTest(std::string_view child_context, int signal, bool expect_inherited) {
   constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_allow_siginh_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    struct itimerval parent_val;
-    parent_val.it_value.tv_sec = 1000000;
-    parent_val.it_value.tv_usec = 0;
-    parent_val.it_interval.tv_sec = 0;
-    parent_val.it_interval.tv_usec = 0;
+    sigset_t blocked_signals;
+    sigemptyset(&blocked_signals);
+    ASSERT_THAT(sigaddset(&blocked_signals, signal), SyscallSucceeds());
+    ASSERT_THAT(sigprocmask(SIG_BLOCK, &blocked_signals, nullptr), SyscallSucceeds());
+    ASSERT_THAT(raise(signal), SyscallSucceeds());
 
-    ASSERT_THAT(setitimer(ITIMER_REAL, &parent_val, nullptr), SyscallSucceeds());
-
-    SAFE_SYSCALL(ExecTestBinary("is_itimer_real_reset_bin", kChildSecurityContext,
-                                {std::to_string(int(false))}));
+    if (expect_inherited) {
+      SAFE_SYSCALL(
+          ExecTestBinary("has_pending_signals_bin", child_context, {std::to_string(signal)}));
+    } else {
+      SAFE_SYSCALL(ExecTestBinary("has_pending_signals_bin", child_context));
+    }
   }));
 }
 
 // When the `siginh` permission is denied, the parent's pending non-fatal signals are cleared during
 // `exec`.
 TEST(InheritTest, SiginhDeniedPendingNonFatalSignalsCleared) {
-  constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_no_siginh_t:s0";
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-
-  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    sigset_t blocked_signals;
-    sigemptyset(&blocked_signals);
-    ASSERT_THAT(sigaddset(&blocked_signals, SIGCONT), SyscallSucceeds());
-    ASSERT_THAT(sigprocmask(SIG_BLOCK, &blocked_signals, nullptr), SyscallSucceeds());
-
-    ASSERT_THAT(raise(SIGCONT), SyscallSucceeds());
-
-    // Expect no pending signals for the child program.
-    SAFE_SYSCALL(ExecTestBinary("has_pending_signals_bin", kChildSecurityContext));
-  }));
+  RunPendingSignalsTest("test_u:test_r:test_inherit_child_no_siginh_t:s0", SIGCONT,
+                        /*expect_inherited=*/false);
 }
 
 // When the `siginh` permission is denied, the parent's pending fatal signals are cleared during
 // `exec`.
 TEST(InheritTest, SiginhDeniedPendingFatalSignalsCleared) {
-  constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_no_siginh_t:s0";
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-
-  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    sigset_t blocked_signals;
-    sigemptyset(&blocked_signals);
-    ASSERT_THAT(sigaddset(&blocked_signals, SIGABRT), SyscallSucceeds());
-    ASSERT_THAT(sigprocmask(SIG_BLOCK, &blocked_signals, nullptr), SyscallSucceeds());
-
-    ASSERT_THAT(raise(SIGABRT), SyscallSucceeds());
-
-    // Expect no pending signals for the child program.
-    SAFE_SYSCALL(ExecTestBinary("has_pending_signals_bin", kChildSecurityContext));
-  }));
+  RunPendingSignalsTest("test_u:test_r:test_inherit_child_no_siginh_t:s0", SIGABRT,
+                        /*expect_inherited=*/false);
 }
 
 // When the `siginh` permission is allowed, the parent's pending signals are preserved across
 // `exec`.
 TEST(InheritTest, SiginhAllowedPendingSignalsInherited) {
+  RunPendingSignalsTest("test_u:test_r:test_inherit_child_allow_siginh_t:s0", SIGCONT,
+                        /*expect_inherited=*/true);
+}
+
+void RunBlockedSignalsTest(std::string_view child_context, bool expect_inherited) {
   constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_allow_siginh_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -382,86 +352,80 @@ TEST(InheritTest, SiginhAllowedPendingSignalsInherited) {
     ASSERT_THAT(sigaddset(&blocked_signals, SIGCONT), SyscallSucceeds());
     ASSERT_THAT(sigprocmask(SIG_BLOCK, &blocked_signals, nullptr), SyscallSucceeds());
 
-    ASSERT_THAT(raise(SIGCONT), SyscallSucceeds());
-
-    // Expect that SIGCONT is pending for the child program.
-    SAFE_SYSCALL(ExecTestBinary("has_pending_signals_bin", kChildSecurityContext,
-                                {std::to_string(SIGCONT)}));
+    if (expect_inherited) {
+      SAFE_SYSCALL(
+          ExecTestBinary("has_blocked_signals_bin", child_context, {std::to_string(SIGCONT)}));
+    } else {
+      SAFE_SYSCALL(ExecTestBinary("has_blocked_signals_bin", child_context));
+    }
   }));
 }
 
 // When the `siginh` permission is denied, the signal mask is cleared during `exec`.
 TEST(InheritTest, SiginhDeniedSignalMaskReset) {
-  constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_no_siginh_t:s0";
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-
-  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    sigset_t blocked_signals;
-    sigemptyset(&blocked_signals);
-    ASSERT_THAT(sigaddset(&blocked_signals, SIGCONT), SyscallSucceeds());
-    ASSERT_THAT(sigprocmask(SIG_BLOCK, &blocked_signals, nullptr), SyscallSucceeds());
-
-    // Expect no blocked signals for the child program.
-    SAFE_SYSCALL(ExecTestBinary("has_blocked_signals_bin", kChildSecurityContext));
-  }));
+  RunBlockedSignalsTest("test_u:test_r:test_inherit_child_no_siginh_t:s0",
+                        /*expect_inherited=*/false);
 }
 
 // When the `siginh` permission is allowed, the signal mask is inherited during `exec`.
 TEST(InheritTest, SiginhAllowedSignalMaskInherited) {
+  RunBlockedSignalsTest("test_u:test_r:test_inherit_child_allow_siginh_t:s0",
+                        /*expect_inherited=*/true);
+}
+
+void RunIgnoredSignalsTest(std::string_view child_context, bool expect_inherited) {
   constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_allow_siginh_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    sigset_t blocked_signals;
-    sigemptyset(&blocked_signals);
-    ASSERT_THAT(sigaddset(&blocked_signals, SIGCONT), SyscallSucceeds());
-    ASSERT_THAT(sigprocmask(SIG_BLOCK, &blocked_signals, nullptr), SyscallSucceeds());
+    struct sigaction action = {};
+    action.sa_handler = SIG_IGN;
+    ASSERT_THAT(sigaction(SIGCONT, &action, nullptr), SyscallSucceeds());
 
-    // Expect that SIGCONT is blocked for the child program.
-    SAFE_SYSCALL(ExecTestBinary("has_blocked_signals_bin", kChildSecurityContext,
-                                {std::to_string(SIGCONT)}));
+    if (expect_inherited) {
+      SAFE_SYSCALL(
+          ExecTestBinary("has_ignored_signals_bin", child_context, {std::to_string(SIGCONT)}));
+    } else {
+      SAFE_SYSCALL(ExecTestBinary("has_ignored_signals_bin", child_context));
+    }
   }));
 }
 
 // When the `siginh` permission is denied, signal dispositions are reset to the default during
 // `exec`.
 TEST(InheritTest, SiginhDeniedSignalDispositionsReset) {
-  constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_no_siginh_t:s0";
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-
-  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    struct sigaction action;
-    action.sa_handler = SIG_IGN;
-    ASSERT_THAT(sigaction(SIGCONT, &action, nullptr), SyscallSucceeds());
-
-    // Expect that the child process has only default signal handlers.
-    SAFE_SYSCALL(ExecTestBinary("has_ignored_signals_bin", kChildSecurityContext));
-  }));
+  RunIgnoredSignalsTest("test_u:test_r:test_inherit_child_no_siginh_t:s0",
+                        /*expect_inherited=*/false);
 }
 
 // When the `siginh` permission is allowed, dispositions for ignored signals are inherited
 // across `exec`. (Any dispositions other than `SIG_IGN` or `SIG_DFL` are assumed to have
 // been reset to the default at an earlier point in `exec`.)
 TEST(InheritTest, SiginhAllowedIgnoredSignalDispositionsInherited) {
+  RunIgnoredSignalsTest("test_u:test_r:test_inherit_child_allow_siginh_t:s0",
+                        /*expect_inherited=*/true);
+}
+
+void RunRlimitinhTest(std::string_view child_context, bool expect_reset) {
   constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_allow_siginh_t:s0";
+  constexpr rlim_t kParentSoftRlimitValue = 12345;
+  constexpr rlim_t kParentHardRlimitValue = 67890;
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    struct sigaction action;
-    action.sa_handler = SIG_IGN;
-    ASSERT_THAT(sigaction(SIGCONT, &action, nullptr), SyscallSucceeds());
+    struct rlimit prev_rlim = {};
+    ASSERT_THAT(getrlimit(RLIMIT_FSIZE, &prev_rlim), SyscallSucceeds());
+    ASSERT_GE(prev_rlim.rlim_max, kParentHardRlimitValue);
 
-    // Expect that the child process ignores SIGCONT.
-    SAFE_SYSCALL(ExecTestBinary("has_ignored_signals_bin", kChildSecurityContext,
-                                {std::to_string(SIGCONT)}));
+    struct rlimit rlim = {.rlim_cur = kParentSoftRlimitValue, .rlim_max = kParentHardRlimitValue};
+    ASSERT_THAT(setrlimit(RLIMIT_FSIZE, &rlim), SyscallSucceeds());
+
+    SAFE_SYSCALL(
+        ExecTestBinary("is_soft_rlimit_reset_bin", child_context,
+                       {std::to_string(int(expect_reset)), std::to_string(kParentSoftRlimitValue),
+                        std::to_string(kParentHardRlimitValue)}));
   }));
 }
 
@@ -471,25 +435,7 @@ TEST(InheritTest, SiginhAllowedIgnoredSignalDispositionsInherited) {
 // Check this for `RLIMIT_FSIZE` as a representative example where there is some leeway to
 // change the limits for testing purposes without interfering with the child program's execution.
 TEST(InheritTest, RlimitinhDeniedSoftRlimitReset) {
-  constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_no_rlimitinh_t:s0";
-  constexpr rlim_t kParentSoftRlimitValue = 12345;
-  constexpr rlim_t kParentHardRlimitValue = 67890;
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-
-  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    struct rlimit prev_rlim = {};
-    ASSERT_THAT(getrlimit(RLIMIT_FSIZE, &prev_rlim), SyscallSucceeds());
-    ASSERT_GE(prev_rlim.rlim_max, kParentHardRlimitValue);
-
-    struct rlimit rlim = {.rlim_cur = kParentSoftRlimitValue, .rlim_max = kParentHardRlimitValue};
-    ASSERT_THAT(setrlimit(RLIMIT_FSIZE, &rlim), SyscallSucceeds());
-
-    SAFE_SYSCALL(ExecTestBinary("is_soft_rlimit_reset_bin", kChildSecurityContext,
-                                {std::to_string(int(true)), std::to_string(kParentSoftRlimitValue),
-                                 std::to_string(kParentHardRlimitValue)}));
-  }));
+  RunRlimitinhTest("test_u:test_r:test_inherit_child_no_rlimitinh_t:s0", /*expect_reset=*/true);
 }
 
 // When the `rlimitinh` permission is allowed, the parent's resource limits are preserved across
@@ -498,25 +444,8 @@ TEST(InheritTest, RlimitinhDeniedSoftRlimitReset) {
 // Check this for `RLIMIT_FSIZE` as a representative example where there is some leeway to
 // change the limits for testing purposes without interfering with the child program's execution.
 TEST(InheritTest, RlimitinhAllowedRlimitsInherited) {
-  constexpr char kParentSecurityContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_child_allow_rlimitinh_t:s0";
-  constexpr rlim_t kParentSoftRlimitValue = 12345;
-  constexpr rlim_t kParentHardRlimitValue = 67890;
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-
-  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    struct rlimit prev_rlim = {};
-    ASSERT_THAT(getrlimit(RLIMIT_FSIZE, &prev_rlim), SyscallSucceeds());
-    ASSERT_GE(prev_rlim.rlim_max, kParentHardRlimitValue);
-
-    struct rlimit rlim = {.rlim_cur = kParentSoftRlimitValue, .rlim_max = kParentHardRlimitValue};
-    ASSERT_THAT(setrlimit(RLIMIT_FSIZE, &rlim), SyscallSucceeds());
-
-    SAFE_SYSCALL(ExecTestBinary("is_soft_rlimit_reset_bin", kChildSecurityContext,
-                                {std::to_string(int(false)), std::to_string(kParentSoftRlimitValue),
-                                 std::to_string(kParentHardRlimitValue)}));
-  }));
+  RunRlimitinhTest("test_u:test_r:test_inherit_child_allow_rlimitinh_t:s0",
+                   /*expect_reset=*/false);
 }
 
 // When the `noatsecure` permission is denied and the security domain is changing
@@ -530,7 +459,6 @@ TEST(InheritTest, NoAtSecureDenied) {
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
     ASSERT_THAT(prctl(PR_SET_PDEATHSIG, SIGUSR1), SyscallSucceeds());
-
     SAFE_SYSCALL(ExecTestBinary("is_at_secure_set_bin", kChildSecurityContext,
                                 {std::to_string(int(true)), std::to_string(0)}));
   }));
@@ -571,7 +499,6 @@ TEST(InheritTest, NoAtSecureDeniedSameDomain) {
 
   ASSERT_TRUE(RunSubprocessAs(kConstantSecurityContext, [&] {
     ASSERT_THAT(prctl(PR_SET_PDEATHSIG, SIGUSR1), SyscallSucceeds());
-
     SAFE_SYSCALL(ExecTestBinary("is_at_secure_set_bin", /*exec_context=*/std::nullopt,
                                 {std::to_string(int(false)), std::to_string(SIGUSR1)}));
   }));
@@ -588,7 +515,6 @@ TEST(InheritTest, NoAtSecureAllowed) {
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
     ASSERT_THAT(prctl(PR_SET_PDEATHSIG, SIGUSR1), SyscallSucceeds());
-
     SAFE_SYSCALL(ExecTestBinary("is_at_secure_set_bin", kChildSecurityContext,
                                 {std::to_string(int(false)), std::to_string(0)}));
   }));
@@ -665,82 +591,50 @@ TEST(InheritTest, ExecveScriptTransition) {
   }));
 }
 
-// Verifies that denying the target domain `file { execute }` on the script interpreter terminates
-// the process with `SIGSEGV`.
-TEST(InheritTest, ExecveScriptInterpreterExecuteDenied) {
+void ExpectExecDeniedWithSigsegv(void (*prepare)(const test_helper::ScopedTempDir&, std::string*),
+                                 std::string_view child_context) {
   constexpr char kInitialTaskContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_script_no_interp_exec_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
   test_helper::ScopedTempDir temp_dir;
 
-  std::string script_path;
-  ASSERT_NO_FATAL_FAILURE(PrepareScriptTest(temp_dir, &script_path));
+  std::string executable_path;
+  ASSERT_NO_FATAL_FAILURE(prepare(temp_dir, &executable_path));
 
   test_helper::ForkHelper fork_helper;
   fork_helper.ExpectSignal(SIGSEGV);
 
   RunInForkedProcessWithLabel(fork_helper, kInitialTaskContext, [&] {
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    char* const argv[] = {const_cast<char*>(script_path.c_str()), nullptr};
+    SAFE_SYSCALL(chdir(temp_dir.path().c_str()));
+    ASSERT_THAT(WriteTaskAttr("exec", child_context), SyscallResultIsOk());
+    char* const argv[] = {const_cast<char*>(executable_path.c_str()), nullptr};
     char* const envp[] = {nullptr};
 
-    SAFE_SYSCALL(execve(script_path.c_str(), argv, envp));
+    SAFE_SYSCALL(execve(executable_path.c_str(), argv, envp));
   });
 
   ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
+// Verifies that denying the target domain `file { execute }` on the script interpreter terminates
+// the process with `SIGSEGV`.
+TEST(InheritTest, ExecveScriptInterpreterExecuteDenied) {
+  ExpectExecDeniedWithSigsegv(PrepareScriptTest,
+                              "test_u:test_r:test_inherit_script_no_interp_exec_t:s0");
 }
 
 // Verifies that denying the target domain `file { read }` on the script interpreter terminates
 // the process with `SIGSEGV`.
 TEST(InheritTest, ExecveScriptInterpreterReadDenied) {
-  constexpr char kInitialTaskContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_script_no_interp_read_t:s0";
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  test_helper::ScopedTempDir temp_dir;
-
-  std::string script_path;
-  ASSERT_NO_FATAL_FAILURE(PrepareScriptTest(temp_dir, &script_path));
-
-  test_helper::ForkHelper fork_helper;
-  fork_helper.ExpectSignal(SIGSEGV);
-
-  RunInForkedProcessWithLabel(fork_helper, kInitialTaskContext, [&] {
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    char* const argv[] = {const_cast<char*>(script_path.c_str()), nullptr};
-    char* const envp[] = {nullptr};
-
-    SAFE_SYSCALL(execve(script_path.c_str(), argv, envp));
-  });
-
-  ASSERT_TRUE(fork_helper.WaitForChildren());
+  ExpectExecDeniedWithSigsegv(PrepareScriptTest,
+                              "test_u:test_r:test_inherit_script_no_interp_read_t:s0");
 }
 
 // Verifies that denying the target domain `file { map }` on the script interpreter terminates
 // the process with `SIGSEGV`.
 TEST(InheritTest, ExecveScriptInterpreterMapDenied) {
-  constexpr char kInitialTaskContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_script_no_interp_map_t:s0";
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  test_helper::ScopedTempDir temp_dir;
-
-  std::string script_path;
-  ASSERT_NO_FATAL_FAILURE(PrepareScriptTest(temp_dir, &script_path));
-
-  test_helper::ForkHelper fork_helper;
-  fork_helper.ExpectSignal(SIGSEGV);
-
-  RunInForkedProcessWithLabel(fork_helper, kInitialTaskContext, [&] {
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    char* const argv[] = {const_cast<char*>(script_path.c_str()), nullptr};
-    char* const envp[] = {nullptr};
-
-    SAFE_SYSCALL(execve(script_path.c_str(), argv, envp));
-  });
-
-  ASSERT_TRUE(fork_helper.WaitForChildren());
+  ExpectExecDeniedWithSigsegv(PrepareScriptTest,
+                              "test_u:test_r:test_inherit_script_no_interp_map_t:s0");
 }
 
 // Verifies that denying the calling domain `file { execute }` on the script interpreter causes
@@ -834,82 +728,22 @@ TEST(InheritTest, ExecvePtInterpCallerExecuteDenied) {
 // Verifies that denying the target domain `file { execute }` on `PT_INTERP` terminates the
 // process with `SIGSEGV`.
 TEST(InheritTest, ExecvePtInterpTargetExecuteDenied) {
-  constexpr char kInitialTaskContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_script_no_interp_exec_t:s0";
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  test_helper::ScopedTempDir temp_dir;
-
-  std::string executable_path;
-  ASSERT_NO_FATAL_FAILURE(PrepareCustomPtInterpTest(temp_dir, &executable_path));
-
-  test_helper::ForkHelper fork_helper;
-  fork_helper.ExpectSignal(SIGSEGV);
-
-  RunInForkedProcessWithLabel(fork_helper, kInitialTaskContext, [&] {
-    SAFE_SYSCALL(chdir(temp_dir.path().c_str()));
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    char* const argv[] = {const_cast<char*>(executable_path.c_str()), nullptr};
-    char* const envp[] = {nullptr};
-
-    SAFE_SYSCALL(execve(executable_path.c_str(), argv, envp));
-  });
-
-  ASSERT_TRUE(fork_helper.WaitForChildren());
+  ExpectExecDeniedWithSigsegv(PrepareCustomPtInterpTest,
+                              "test_u:test_r:test_inherit_script_no_interp_exec_t:s0");
 }
 
 // Verifies that denying the target domain `file { read }` on `PT_INTERP` terminates the
 // process with `SIGSEGV`.
 TEST(InheritTest, ExecvePtInterpTargetReadDenied) {
-  constexpr char kInitialTaskContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_script_no_interp_read_t:s0";
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  test_helper::ScopedTempDir temp_dir;
-
-  std::string executable_path;
-  ASSERT_NO_FATAL_FAILURE(PrepareCustomPtInterpTest(temp_dir, &executable_path));
-
-  test_helper::ForkHelper fork_helper;
-  fork_helper.ExpectSignal(SIGSEGV);
-
-  RunInForkedProcessWithLabel(fork_helper, kInitialTaskContext, [&] {
-    SAFE_SYSCALL(chdir(temp_dir.path().c_str()));
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    char* const argv[] = {const_cast<char*>(executable_path.c_str()), nullptr};
-    char* const envp[] = {nullptr};
-
-    SAFE_SYSCALL(execve(executable_path.c_str(), argv, envp));
-  });
-
-  ASSERT_TRUE(fork_helper.WaitForChildren());
+  ExpectExecDeniedWithSigsegv(PrepareCustomPtInterpTest,
+                              "test_u:test_r:test_inherit_script_no_interp_read_t:s0");
 }
 
 // Verifies that denying the target domain `file { map }` on `PT_INTERP` terminates the
 // process with `SIGSEGV`.
 TEST(InheritTest, ExecvePtInterpTargetMapDenied) {
-  constexpr char kInitialTaskContext[] = "test_u:test_r:test_inherit_parent_t:s0";
-  constexpr char kChildSecurityContext[] = "test_u:test_r:test_inherit_script_no_interp_map_t:s0";
-
-  auto enforce = ScopedEnforcement::SetEnforcing();
-  test_helper::ScopedTempDir temp_dir;
-
-  std::string executable_path;
-  ASSERT_NO_FATAL_FAILURE(PrepareCustomPtInterpTest(temp_dir, &executable_path));
-
-  test_helper::ForkHelper fork_helper;
-  fork_helper.ExpectSignal(SIGSEGV);
-
-  RunInForkedProcessWithLabel(fork_helper, kInitialTaskContext, [&] {
-    SAFE_SYSCALL(chdir(temp_dir.path().c_str()));
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    char* const argv[] = {const_cast<char*>(executable_path.c_str()), nullptr};
-    char* const envp[] = {nullptr};
-
-    SAFE_SYSCALL(execve(executable_path.c_str(), argv, envp));
-  });
-
-  ASSERT_TRUE(fork_helper.WaitForChildren());
+  ExpectExecDeniedWithSigsegv(PrepareCustomPtInterpTest,
+                              "test_u:test_r:test_inherit_script_no_interp_map_t:s0");
 }
 
 }  // namespace

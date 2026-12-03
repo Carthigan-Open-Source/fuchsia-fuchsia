@@ -35,8 +35,8 @@ constexpr int NETLINK_BUF_SIZE = 4096;
 TEST(NetlinkAuditTest, RegisterAuditDaemon) {
   fbl::unique_fd fd = OpenNetlinkAuditSocket();
   ASSERT_TRUE(fd.is_valid());
-  ASSERT_TRUE(RegisterAsAuditDaemon(fd.get()).is_ok());
-  EXPECT_TRUE(UnregisterAuditDaemon(fd.get()).is_ok());
+  ASSERT_THAT(RegisterAsAuditDaemon(fd.get()), SyscallResultIsOk());
+  EXPECT_THAT(UnregisterAuditDaemon(fd.get()), SyscallResultIsOk());
 }
 
 TEST(NetlinkAuditTest, GetStatusReportsPid) {
@@ -44,7 +44,7 @@ TEST(NetlinkAuditTest, GetStatusReportsPid) {
   ASSERT_TRUE(fd.is_valid());
 
   auto initial_status = GetAuditStatus(fd.get());
-  ASSERT_TRUE(initial_status.is_ok()) << strerror(initial_status.error_value());
+  ASSERT_THAT(initial_status, SyscallResultIsOk());
   EXPECT_EQ(initial_status.value().enabled, 1u);
   EXPECT_EQ(initial_status.value().pid, 0u);
   EXPECT_EQ(initial_status.value().rate_limit, 0u);
@@ -54,13 +54,13 @@ TEST(NetlinkAuditTest, GetStatusReportsPid) {
     ASSERT_THAT(daemon, SyscallResultIsOk());
 
     auto registered_status = GetAuditStatus(fd.get());
-    ASSERT_TRUE(registered_status.is_ok()) << strerror(registered_status.error_value());
+    ASSERT_THAT(registered_status, SyscallResultIsOk());
     EXPECT_EQ(registered_status.value().enabled, 1u);
     EXPECT_EQ(registered_status.value().pid, static_cast<uint32_t>(getpid()));
   }
 
   auto unregistered_status = GetAuditStatus(fd.get());
-  ASSERT_TRUE(unregistered_status.is_ok()) << strerror(unregistered_status.error_value());
+  ASSERT_THAT(unregistered_status, SyscallResultIsOk());
   EXPECT_EQ(unregistered_status.value().enabled, 1u);
   EXPECT_EQ(unregistered_status.value().pid, 0u);
 }
@@ -68,7 +68,7 @@ TEST(NetlinkAuditTest, GetStatusReportsPid) {
 TEST(NetlinkAuditTest, DeregisterInexistentAuditDaemon) {
   fbl::unique_fd fd = OpenNetlinkAuditSocket();
   ASSERT_TRUE(fd.is_valid());
-  ASSERT_TRUE(UnregisterAuditDaemon(fd.get()).is_ok());
+  ASSERT_THAT(UnregisterAuditDaemon(fd.get()), SyscallResultIsOk());
 }
 
 TEST(NetlinkAuditTest, RegisterAuditDaemonWithOtherPid) {
@@ -96,7 +96,7 @@ TEST(NetlinkAuditTest, MessageReceivedOnlyOnDaemonSocket) {
 
   // Send a message on fd1 before registering it as the daemon.
   const std::string message = "test_message_case_1";
-  ASSERT_TRUE(SendUserAuditMessage(fd1.get(), 101, message).is_ok());
+  ASSERT_THAT(SendUserAuditMessage(fd1.get(), 101, message), SyscallResultIsOk());
   auto daemon = ScopedAuditDaemon::Register(fd1.get());
   ASSERT_THAT(daemon, SyscallResultIsOk());
 
@@ -116,7 +116,7 @@ TEST(NetlinkAuditTest, ForkedChildReadsParentsQueuedMessage) {
   ASSERT_TRUE(fd.is_valid());
 
   const std::string message = "message_before_fork";
-  ASSERT_TRUE(SendUserAuditMessage(fd.get(), 201, message).is_ok());
+  ASSERT_THAT(SendUserAuditMessage(fd.get(), 201, message), SyscallResultIsOk());
   auto daemon = ScopedAuditDaemon::Register(fd.get());
   ASSERT_THAT(daemon, SyscallResultIsOk());
 
@@ -155,7 +155,7 @@ TEST(NetlinkAuditTest, ChildDaemonReadsParentsMessageFromNewSocket) {
   // Open a new socket and send the message.
   fbl::unique_fd fd_parent_new = OpenNetlinkAuditSocket();
   ASSERT_TRUE(fd_parent_new.is_valid());
-  ASSERT_TRUE(SendUserAuditMessage(fd_parent_new.get(), 301, message).is_ok());
+  ASSERT_THAT(SendUserAuditMessage(fd_parent_new.get(), 301, message), SyscallResultIsOk());
 
   ASSERT_TRUE(fork_helper.WaitForChildren());
 }
@@ -169,7 +169,7 @@ TEST(NetlinkAuditTest, ForkedChildUnregistersParentOnOneSocket) {
   ASSERT_THAT(daemon, SyscallResultIsOk());
 
   pid_t child_pid = fork_helper.RunInForkedProcess([&] {
-    // Child process: try to read the message from the fd.
+    // Child process: try to unregister the parent's audit daemon.
     ASSERT_FALSE(UnregisterAuditDaemon(fd.get()).is_ok());
   });
   ASSERT_GE(child_pid, 0) << "fork failed: " << strerror(errno);
@@ -267,16 +267,16 @@ TEST(NetlinkAuditTest, SetRateLimit) {
 TEST(NetlinkAuditTest, SocketCreateAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:audit_netlink_create_test_t:s0", [&] {
-    EXPECT_THAT(socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT), SyscallSucceeds())
-        << "Netlink socket open should succeed";
+    fbl::unique_fd fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT));
+    EXPECT_THAT(fd.get(), SyscallSucceeds()) << "Netlink socket open should succeed";
   }));
 }
 
 TEST(NetlinkAuditTest, SocketCreateDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:audit_netlink_restricted_test_t:s0", [&] {
-    EXPECT_THAT(socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT), SyscallFailsWithErrno(EACCES))
-        << "Netlink socket open should fail";
+    fbl::unique_fd fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES)) << "Netlink socket open should fail";
   }));
 }
 
@@ -531,7 +531,6 @@ TEST_P(NetlinkAuditSendTest, Send) {
 
     auto result = SendUserAuditMessage(
         fd.get(), 1, std::string(send_test.label) + ": GENERIC_MESSAGE", send_test.should_wait_ack);
-    // If the errno is expected to be 0, check for success.
     if (send_test.expected_errno == 0) {
       ASSERT_THAT(result, SyscallResultIsOk()) << "Netlink send should succeed";
     } else {
