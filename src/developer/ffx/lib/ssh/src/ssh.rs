@@ -5,12 +5,17 @@ use crate::config::SshConfig;
 use ffx_config::EnvironmentContext;
 use netext::ScopedSocketAddr;
 use std::collections::hash_map::DefaultHasher;
+use std::fs::{OpenOptions, TryLockError};
 use std::hash::{Hash, Hasher};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::net::UnixStream;
 use tokio::process::Command;
+use tokio::time::timeout;
 
 const SSH_PRIV: &str = "ssh.priv";
 pub const SSH_AUTH_SOCK: &str = "ssh.auth-sock";
@@ -171,6 +176,123 @@ fn get_addr_port(addr: &ScopedSocketAddr) -> (String, String) {
     (addr_arg, colon_port[1..].to_string())
 }
 
+const CONTROLMASTER_DIR_MODE: u32 = 0o700;
+const CONTROLMASTER_LOCK_MODE: u32 = 0o600;
+const CONTROLMASTER_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+const CONTROLMASTER_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROLMASTER_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Debug, PartialEq, Eq)]
+enum ControlMasterSocketState {
+    Live,
+    Stale,
+    Missing,
+}
+
+async fn probe_controlmaster_socket(path: &Path) -> std::io::Result<ControlMasterSocketState> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(ControlMasterSocketState::Missing);
+        }
+        Err(error) => return Err(error),
+    };
+
+    if !metadata.file_type().is_socket() {
+        return Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("ControlMaster path {} exists and is not a Unix domain socket", path.display()),
+        ));
+    }
+
+    match timeout(CONTROLMASTER_PROBE_TIMEOUT, UnixStream::connect(path)).await {
+        Ok(Ok(_stream)) => Ok(ControlMasterSocketState::Live),
+        // On Linux AF_UNIX stream sockets, a saturated listener accept queue makes non-blocking
+        // connect return EAGAIN / WouldBlock immediately (mio only awaits EINPROGRESS, which hits
+        // Err(_elapsed) on BSD/macOS). A dead socket returns ECONNREFUSED immediately.
+        Err(_elapsed) => Ok(ControlMasterSocketState::Live),
+        Ok(Err(error)) => match error.kind() {
+            ErrorKind::WouldBlock => Ok(ControlMasterSocketState::Live),
+            // Closing an AF_UNIX listener while an unaccepted embryonic connection is queued sets
+            // ECONNRESET (`ConnectionReset`, or `ConnectionAborted` on BSD/macOS) via SO_ERROR.
+            ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted => Ok(ControlMasterSocketState::Stale),
+            ErrorKind::NotFound => Ok(ControlMasterSocketState::Missing),
+            _ => Err(error),
+        },
+    }
+}
+
+// Advisory `flock(2)` locks belong to the kernel open file description (`struct file`) rather than
+// a single descriptor: simply closing the parent's descriptor leaves the lock held if a concurrent
+// thread's `fork()` child briefly inherited a duplicate descriptor before `execve()` closes
+// `O_CLOEXEC` files. Calling `unlock()` (`LOCK_UN`) releases the lock immediately across all
+// duplicated descriptors.
+struct LockedFile(std::fs::File);
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+enum ControlMasterLock {
+    Uncontended(LockedFile),
+    AfterWait(LockedFile),
+    TimedOut,
+}
+
+fn try_lock_nonblocking(file: &std::fs::File) -> std::io::Result<bool> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(error)) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+async fn acquire_controlmaster_lock(
+    lock_path: &Path,
+    lock_timeout: Duration,
+) -> std::io::Result<ControlMasterLock> {
+    // Open with `O_NOFOLLOW` to reject symlinks and `O_NONBLOCK` so opening a FIFO planted at
+    // `lock_path` cannot block before `is_file()` rejects it. The `.lock` file is deliberately
+    // never unlinked: removing an `flock` lockfile while other callers open the path lets
+    // concurrent callers lock distinct inodes and reintroduces the startup race.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(CONTROLMASTER_LOCK_MODE)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("ControlMaster lock path {} is not a regular file", lock_path.display()),
+        ));
+    }
+    if try_lock_nonblocking(&file)? {
+        return Ok(ControlMasterLock::Uncontended(LockedFile(file)));
+    }
+
+    let deadline = Instant::now() + lock_timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(ControlMasterLock::TimedOut);
+        }
+        tokio::time::sleep((deadline - now).min(CONTROLMASTER_LOCK_POLL_INTERVAL)).await;
+        if try_lock_nonblocking(&file)? {
+            return Ok(ControlMasterLock::AfterWait(LockedFile(file)));
+        }
+    }
+}
+
 async fn spawn_controlmaster(
     env: &EnvironmentContext,
     ssh_path: &str,
@@ -178,7 +300,8 @@ async fn spawn_controlmaster(
     ssh_keys: &[String],
     addr: &ScopedSocketAddr,
     config: &SshConfig,
-) -> Result<PathBuf, SpawnControlMasterError> {
+    lock_timeout: Duration,
+) -> Result<Option<PathBuf>, SpawnControlMasterError> {
     // Okay we need to create the socket path, but unix sockets
     // have a limit of 109 characters, which an ipv6 address will eat the
     // vast majority of. Let's go ahead and hash it
@@ -186,12 +309,6 @@ async fn spawn_controlmaster(
     addr.hash(&mut hasher);
     let hash_value = hasher.finish();
     log::info!("Checking ControlMaster for {}. Hash: {}", addr, hash_value);
-    if !std::fs::exists(&controlmaster_dir)? {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700) // Read write execute for owner ownly.
-            .create(&controlmaster_dir)?;
-    }
     let socket_path = controlmaster_dir.join(hash_value.to_string());
     if socket_path.to_string_lossy().len() > MAX_SOCKET_LEN {
         return Err(SpawnControlMasterError::SocketPathTooLong {
@@ -200,12 +317,69 @@ async fn spawn_controlmaster(
         });
     }
 
-    if std::fs::exists(&socket_path)? {
-        log::debug!("ControlMaster for {} already exists at: {}", addr, socket_path.display());
-        return Ok(socket_path);
+    if probe_controlmaster_socket(&socket_path).await? == ControlMasterSocketState::Live {
+        log::debug!("ControlMaster for {} already active at: {}", addr, socket_path.display());
+        return Ok(Some(socket_path));
+    }
+
+    // `DirBuilder::mode` applies only when creating new directories and does not revalidate the
+    // owner or permissions of an existing `controlmaster_dir` (so `O_NOFOLLOW` below only protects
+    // the final path component).
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(CONTROLMASTER_DIR_MODE) // Read, write, execute for owner only.
+        .create(&controlmaster_dir)?;
+
+    // Synchronize stale-socket unlinking and ControlMaster startup across concurrent ffx processes
+    // and tasks targeting the same address. OpenSSH only binds and atomically links `socket_path`
+    // after SSH authentication completes, so holding an exclusive advisory lock prevents both
+    // TOCTOU unlinking of a freshly spawned socket and redundant `ssh -M -fN` handshakes. Bound
+    // lock waiting so concurrent callers fall back to direct SSH (`Ok(None)`) instead of queueing
+    // behind a stalled ~60s `ssh -M -fN` attempt against an unreachable target.
+    let lock_path = controlmaster_dir.join(format!("{hash_value}.lock"));
+    let (_lock_file, waited_for_lock) =
+        match acquire_controlmaster_lock(&lock_path, lock_timeout).await? {
+            ControlMasterLock::Uncontended(file) => (file, false),
+            ControlMasterLock::AfterWait(file) => (file, true),
+            ControlMasterLock::TimedOut => {
+                log::info!(
+                    "Timed out waiting for ControlMaster lock for {}; falling back to direct SSH",
+                    addr
+                );
+                return Ok(None);
+            }
+        };
+
+    match probe_controlmaster_socket(&socket_path).await? {
+        ControlMasterSocketState::Live => {
+            log::debug!("ControlMaster for {} already active at: {}", addr, socket_path.display());
+            return Ok(Some(socket_path));
+        }
+        ControlMasterSocketState::Stale => {
+            log::info!(
+                "Removing stale ControlMaster socket for {} at: {}",
+                addr,
+                socket_path.display()
+            );
+            if let Err(error) = std::fs::remove_file(&socket_path)
+                && error.kind() != ErrorKind::NotFound
+            {
+                return Err(error.into());
+            }
+        }
+        ControlMasterSocketState::Missing => {}
+    }
+
+    if waited_for_lock {
+        log::info!(
+            "ControlMaster socket for {} still unavailable after waiting for lock; falling back to direct SSH",
+            addr
+        );
+        return Ok(None);
     }
 
     let mut c = Command::new(ssh_path);
+    c.kill_on_drop(true);
     // Avoid inheriting SSH_AUTH_SOCK from the process environment unless explicitly configured via
     // ssh.auth-sock.
     c.env_remove("SSH_AUTH_SOCK");
@@ -245,7 +419,7 @@ async fn spawn_controlmaster(
         return Err(SpawnControlMasterError::ControlMasterStartError(ssherr));
     }
 
-    Ok(socket_path)
+    Ok(Some(socket_path))
 }
 
 #[derive(Debug)]
@@ -342,16 +516,16 @@ async fn get_controlmaster_path(
             let Some(controlmaster_dir) = controlmaster_dir else {
                 return Err(ManageSshControlMasterError::ControlMasterDirNotSpecified);
             };
-            let path = Box::pin(spawn_controlmaster(
+            Ok(Box::pin(spawn_controlmaster(
                 env,
                 ssh_path,
                 controlmaster_dir.into(),
                 &ssh_keys,
                 addr,
                 config,
+                CONTROLMASTER_LOCK_TIMEOUT,
             ))
-            .await?;
-            Ok(Some(path))
+            .await?)
         }
     }
 }
@@ -510,9 +684,14 @@ pub fn build_ssh_command_with_config_file(
 mod test {
     use super::*;
     use anyhow::Result;
+    use assert_matches::assert_matches;
+    use ffx_config::TestEnv;
     use ffx_config::environment::TestEnvBuilder;
     use pretty_assertions::assert_eq;
+    use std::future::{Future, poll_fn};
     use std::io::BufRead;
+    use std::os::unix::net::{UnixListener, UnixStream as StdUnixStream};
+    use tokio::net::UnixSocket;
 
     fn init_ssh_key(mut builder: TestEnvBuilder) -> Result<(TestEnvBuilder, PathBuf)> {
         let isolate_root = builder.isolate_root();
@@ -839,10 +1018,21 @@ mod test {
         ));
     }
 
+    // Write executable scripts from a child shell so this test process never holds a writable file
+    // descriptor to them; otherwise a concurrent test's `fork()` before `execve()` can inherit the
+    // open descriptor and make `execve` fail with `ETXTBSY`.
+    fn write_executable_script(path: &Path, script: &str) {
+        let status = std::process::Command::new("sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(path)
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing {path:?}: {status}");
+    }
+
     #[fuchsia::test]
     async fn test_spawn_controlmaster_auth_sock() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let cm_dir = temp.path().join("cm");
         let recorded_sock = temp.path().join("recorded_sock");
@@ -852,8 +1042,7 @@ mod test {
             "#!/bin/sh\nprintf '%s' \"${{SSH_AUTH_SOCK:-<unset>}}\" > \"{}\"\nexit 0\n",
             recorded_sock.display()
         );
-        std::fs::write(&mock_ssh, script).unwrap();
-        std::fs::set_permissions(&mock_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_script(&mock_ssh, &script);
 
         let addr: SocketAddr = "127.0.0.1:22".parse().unwrap();
         let scoped_addr = ScopedSocketAddr::from_socket_addr(addr).unwrap();
@@ -898,5 +1087,418 @@ mod test {
             std::fs::read_to_string(&recorded_sock).unwrap(),
             expected_sock.to_string_lossy()
         );
+    }
+
+    struct ControlMasterTestFixture {
+        test_env: TestEnv,
+        root_dir: PathBuf,
+        controlmaster_dir: PathBuf,
+        scoped_address: ScopedSocketAddr,
+        socket_path: PathBuf,
+        lock_path: PathBuf,
+        ssh_keys: Vec<String>,
+        ssh_config: SshConfig,
+    }
+
+    impl ControlMasterTestFixture {
+        fn new() -> Self {
+            let mut builder = ffx_config::test_env();
+            let root_dir = builder.isolate_root().to_path_buf();
+            let controlmaster_dir = root_dir.join("controlmaster");
+            std::fs::create_dir_all(&controlmaster_dir).unwrap();
+
+            let address: SocketAddr = "127.0.0.1:22".parse().unwrap();
+            let scoped_address = ScopedSocketAddr::from_socket_addr(address).unwrap();
+            let mut hasher = DefaultHasher::new();
+            scoped_address.hash(&mut hasher);
+            let hash_value = hasher.finish();
+            let socket_path = controlmaster_dir.join(hash_value.to_string());
+            let lock_path = controlmaster_dir.join(format!("{hash_value}.lock"));
+
+            let test_env = builder
+                .user_config(SSH_CONTROLMASTER_MODE, "managed")
+                .user_config(SSH_CONTROLMASTER_DIR, controlmaster_dir.to_string_lossy().to_string())
+                .build()
+                .unwrap();
+
+            Self {
+                test_env,
+                root_dir,
+                controlmaster_dir,
+                scoped_address,
+                socket_path,
+                lock_path,
+                ssh_keys: vec!["key".to_string()],
+                ssh_config: SshConfig::default(),
+            }
+        }
+
+        fn lock_file(&self) -> LockedFile {
+            let file = std::fs::File::create(&self.lock_path).unwrap();
+            file.try_lock().unwrap();
+            LockedFile(file)
+        }
+
+        fn close_listener(&self, listener: UnixListener) {
+            drop(listener);
+            // Parallel tests in the same process that call `Command::output()` briefly duplicate
+            // open file descriptors between `fork()` and `execve()` (until `SOCK_CLOEXEC` closes
+            // them). Wait until any concurrent `fork` child has completed `execve` so the kernel
+            // has fully released `listener`.
+            loop {
+                match StdUnixStream::connect(&self.socket_path) {
+                    Ok(_stream) => std::thread::yield_now(),
+                    Err(error) => {
+                        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+                        break;
+                    }
+                }
+            }
+        }
+
+        fn create_stale_socket(&self) {
+            self.close_listener(UnixListener::bind(&self.socket_path).unwrap());
+        }
+
+        fn write_mock_ssh(&self, script: &str) -> PathBuf {
+            let mock_ssh = self.root_dir.join("mock_ssh.sh");
+            write_executable_script(&mock_ssh, script);
+            mock_ssh
+        }
+
+        async fn controlmaster_path(
+            &self,
+            ssh_path: &str,
+        ) -> Result<Option<PathBuf>, ManageSshControlMasterError> {
+            get_controlmaster_path(
+                &self.test_env.context,
+                ssh_path,
+                &self.scoped_address,
+                &self.ssh_keys,
+                &self.ssh_config,
+            )
+            .await
+        }
+    }
+
+    struct PidFileCleanup(PathBuf);
+
+    impl Drop for PidFileCleanup {
+        fn drop(&mut self) {
+            let Ok(contents) = std::fs::read_to_string(&self.0) else {
+                return;
+            };
+            for pid in contents.split_whitespace() {
+                let _ = std::process::Command::new("kill").arg(pid).status();
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_spawn_controlmaster_replaces_stale_socket() {
+        let fixture = ControlMasterTestFixture::new();
+        fixture.create_stale_socket();
+
+        let invocations_file = fixture.root_dir.join("invocations");
+        let script = format!(
+            "#!/bin/sh\nif [ -e \"{}\" ]; then\n  printf 'stale_still_exists\\n' >> \"{}\"\n  exit 1\nfi\nprintf 'spawned\\n' >> \"{}\"\nexit 0\n",
+            fixture.socket_path.display(),
+            invocations_file.display(),
+            invocations_file.display(),
+        );
+        let mock_ssh = fixture.write_mock_ssh(&script);
+
+        let result = fixture.controlmaster_path(mock_ssh.to_str().unwrap()).await.unwrap();
+
+        assert_eq!(result, Some(fixture.socket_path));
+        let invocations = std::fs::read_to_string(&invocations_file).unwrap_or_default();
+        assert_eq!(invocations, "spawned\n");
+    }
+
+    #[fuchsia::test]
+    async fn test_probe_controlmaster_socket_listener_closed_mid_connect_is_stale() {
+        let fixture = ControlMasterTestFixture::new();
+        let mut listener = Some(UnixListener::bind(&fixture.socket_path).unwrap());
+
+        // Note: On Linux, non-blocking `AF_UNIX` `connect(2)` finishes synchronously and queues an
+        // embryonic connection on `listener`; the first poll is `Pending` only because
+        // `tokio::net::UnixStream::connect` awaits its initial epoll write-readiness notification
+        // before checking `SO_ERROR`. Closing `listener` in that window makes the kernel set
+        // `SO_ERROR = ECONNRESET` (`Stale`). If a future tokio version checks readiness
+        // immediately on the first poll, `listener` is still open and `Live` is also valid.
+        let mut closed_while_pending = false;
+        let mut probe_future = std::pin::pin!(probe_controlmaster_socket(&fixture.socket_path));
+        let state = poll_fn(|context| {
+            let poll = probe_future.as_mut().poll(context);
+            if let Some(bound_listener) = listener.take()
+                && poll.is_pending()
+            {
+                closed_while_pending = true;
+                fixture.close_listener(bound_listener);
+            }
+            poll
+        })
+        .await
+        .unwrap();
+
+        let expected = if closed_while_pending {
+            ControlMasterSocketState::Stale
+        } else {
+            ControlMasterSocketState::Live
+        };
+        assert_eq!(state, expected);
+    }
+
+    #[fuchsia::test]
+    async fn test_probe_controlmaster_socket_saturated_backlog_is_live() {
+        let fixture = ControlMasterTestFixture::new();
+        let socket = UnixSocket::new_stream().unwrap();
+        socket.bind(&fixture.socket_path).unwrap();
+        let _listener = socket.listen(1).unwrap();
+
+        let mut _pending_clients = Vec::new();
+        let mut backlog_saturated = false;
+        for _ in 0..16 {
+            match timeout(CONTROLMASTER_PROBE_TIMEOUT, UnixStream::connect(&fixture.socket_path))
+                .await
+            {
+                Ok(Ok(stream)) => _pending_clients.push(stream),
+                Ok(Err(error)) if error.kind() == ErrorKind::WouldBlock => {
+                    backlog_saturated = true;
+                    break;
+                }
+                Err(_elapsed) => {
+                    backlog_saturated = true;
+                    break;
+                }
+                Ok(Err(error)) => panic!("unexpected connect error: {error}"),
+            }
+        }
+        assert!(backlog_saturated, "listener accept backlog did not saturate");
+
+        let state = probe_controlmaster_socket(&fixture.socket_path).await.unwrap();
+        assert_eq!(state, ControlMasterSocketState::Live);
+    }
+
+    #[fuchsia::test]
+    async fn test_spawn_controlmaster_keeps_live_socket() {
+        let fixture = ControlMasterTestFixture::new();
+        let _live_listener = UnixListener::bind(&fixture.socket_path).unwrap();
+
+        let nonexistent_ssh = fixture.root_dir.join("nonexistent_ssh");
+        let result = fixture.controlmaster_path(nonexistent_ssh.to_str().unwrap()).await.unwrap();
+
+        assert_eq!(result, Some(fixture.socket_path.clone()));
+        assert!(
+            StdUnixStream::connect(&fixture.socket_path).is_ok(),
+            "Live socket must remain intact"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_spawn_controlmaster_concurrent_callers_stale_socket() {
+        let fixture = ControlMasterTestFixture::new();
+        fixture.create_stale_socket();
+
+        let invocations_file = fixture.root_dir.join("invocations");
+        let bind_request_file = fixture.root_dir.join("bind_request");
+        let bind_complete_file = fixture.root_dir.join("bind_complete");
+        let daemon_pid_file = fixture.root_dir.join("daemon_pid");
+        let _pid_cleanup = PidFileCleanup(daemon_pid_file.clone());
+
+        // Also fork a background sleep with stderr closed (mimicking `ssh -fN` with
+        // ControlPersist) to verify the advisory lock fd is closed on exec (CLOEXEC) and not held
+        // by backgrounded child processes.
+        let script = format!(
+            "#!/bin/sh\nif [ -e \"{socket}\" ]; then\n  printf 'stale_still_exists\\n' >> \"{invocations}\"\n  exit 1\nfi\nprintf 'spawned\\n' >> \"{invocations}\"\n(exec >/dev/null 2>&1 </dev/null; sleep 30 & printf '%s\\n' \"$!\" >> \"{pid_file}\")\n: > \"{bind_request}\"\nwhile [ ! -e \"{bind_complete}\" ]; do\n  sleep 0.01\ndone\nexit 0\n",
+            socket = fixture.socket_path.display(),
+            invocations = invocations_file.display(),
+            pid_file = daemon_pid_file.display(),
+            bind_request = bind_request_file.display(),
+            bind_complete = bind_complete_file.display(),
+        );
+        let mock_ssh = fixture.write_mock_ssh(&script);
+        let ssh_binary = mock_ssh.to_str().unwrap();
+
+        let socket_path_for_task = fixture.socket_path.clone();
+        let binder_task = fuchsia_async::Task::spawn(async move {
+            loop {
+                if bind_request_file.exists() {
+                    // Pause briefly while the first caller holds the ControlMaster lock so the
+                    // concurrent second caller is guaranteed to contend on it.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let bind_result = UnixListener::bind(&socket_path_for_task);
+                    std::fs::write(&bind_complete_file, "ok").unwrap();
+                    return bind_result;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let (first_result, second_result) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                fixture.controlmaster_path(ssh_binary),
+                fixture.controlmaster_path(ssh_binary)
+            )
+        })
+        .await
+        .expect("concurrent controlmaster_path calls timed out");
+
+        assert_eq!(first_result.unwrap(), Some(fixture.socket_path.clone()));
+        assert_eq!(second_result.unwrap(), Some(fixture.socket_path.clone()));
+
+        let _live_listener = timeout(Duration::from_secs(5), binder_task)
+            .await
+            .expect("binder task timed out")
+            .expect("UnixListener::bind failed");
+        let invocations = std::fs::read_to_string(&invocations_file).unwrap_or_default();
+        assert_eq!(
+            invocations.lines().collect::<Vec<_>>(),
+            vec!["spawned"],
+            "Concurrent callers must spawn exactly one replacement ControlMaster"
+        );
+        assert!(
+            StdUnixStream::connect(&fixture.socket_path).is_ok(),
+            "Newly spawned ControlMaster socket must remain live and not be unlinked by second caller"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_spawn_controlmaster_rejects_non_socket_file() {
+        let fixture = ControlMasterTestFixture::new();
+        std::fs::write(&fixture.socket_path, "not a socket").unwrap();
+
+        let result = fixture.controlmaster_path("ssh").await;
+
+        assert_matches!(
+            result,
+            Err(ManageSshControlMasterError::SpawnError(SpawnControlMasterError::IOError(ref err)))
+                if err.kind() == ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.socket_path).unwrap(), "not a socket");
+
+        std::fs::remove_file(&fixture.socket_path).unwrap();
+        let target_socket = fixture.root_dir.join("target.sock");
+        let _live_listener = UnixListener::bind(&target_socket).unwrap();
+        std::os::unix::fs::symlink(&target_socket, &fixture.socket_path).unwrap();
+
+        let symlink_result = fixture.controlmaster_path("ssh").await;
+
+        assert_matches!(
+            symlink_result,
+            Err(ManageSshControlMasterError::SpawnError(SpawnControlMasterError::IOError(ref err)))
+                if err.kind() == ErrorKind::AlreadyExists
+        );
+        assert!(std::fs::symlink_metadata(&fixture.socket_path).unwrap().file_type().is_symlink());
+        assert!(StdUnixStream::connect(&target_socket).is_ok());
+
+        std::fs::remove_file(&fixture.socket_path).unwrap();
+        fixture.create_stale_socket();
+        let lock_target = fixture.root_dir.join("lock_target");
+        std::os::unix::fs::symlink(&lock_target, &fixture.lock_path).unwrap();
+
+        let symlink_lock_result = fixture.controlmaster_path("ssh").await;
+
+        assert_matches!(
+            symlink_lock_result,
+            Err(ManageSshControlMasterError::SpawnError(SpawnControlMasterError::IOError(_)))
+        );
+        assert!(!lock_target.exists());
+        assert!(std::fs::symlink_metadata(&fixture.socket_path).unwrap().file_type().is_socket());
+
+        std::fs::remove_file(&fixture.lock_path).unwrap();
+        let mkfifo_status =
+            std::process::Command::new("mkfifo").arg(&fixture.lock_path).status().unwrap();
+        assert!(mkfifo_status.success(), "mkfifo failed: {mkfifo_status}");
+
+        let fifo_lock_result = timeout(Duration::from_secs(5), fixture.controlmaster_path("ssh"))
+            .await
+            .expect("FIFO lock path blocked");
+
+        assert_matches!(
+            fifo_lock_result,
+            Err(ManageSshControlMasterError::SpawnError(SpawnControlMasterError::IOError(ref err)))
+                if !cfg!(target_os = "linux") || err.kind() == ErrorKind::AlreadyExists
+        );
+        assert!(std::fs::symlink_metadata(&fixture.socket_path).unwrap().file_type().is_socket());
+    }
+
+    #[fuchsia::test]
+    async fn test_spawn_controlmaster_lock_timeout_falls_back_to_direct_ssh() {
+        let fixture = ControlMasterTestFixture::new();
+        let _held_lock = fixture.lock_file();
+        let nonexistent_ssh = fixture.root_dir.join("nonexistent_ssh");
+
+        let result = timeout(
+            Duration::from_secs(5),
+            spawn_controlmaster(
+                &fixture.test_env.context,
+                nonexistent_ssh.to_str().unwrap(),
+                fixture.controlmaster_dir.clone(),
+                &fixture.ssh_keys,
+                &fixture.scoped_address,
+                &fixture.ssh_config,
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("spawn_controlmaster timed out")
+        .unwrap();
+
+        assert_eq!(result, None);
+    }
+
+    #[fuchsia::test]
+    async fn test_spawn_controlmaster_contended_lock_without_socket_skips_retry() {
+        let fixture = ControlMasterTestFixture::new();
+        let mut held_lock = Some(fixture.lock_file());
+        let nonexistent_ssh = fixture.root_dir.join("nonexistent_ssh");
+
+        // Release `held_lock` after the first poll (once `acquire_controlmaster_lock` has observed
+        // `WouldBlock` synchronously) without creating `socket_path`, simulating a failed prior
+        // spawn.
+        let mut controlmaster_future =
+            std::pin::pin!(fixture.controlmaster_path(nonexistent_ssh.to_str().unwrap()));
+        let result = timeout(
+            Duration::from_secs(5),
+            poll_fn(|context| {
+                let poll = controlmaster_future.as_mut().poll(context);
+                held_lock.take();
+                poll
+            }),
+        )
+        .await
+        .expect("controlmaster_path timed out")
+        .unwrap();
+
+        assert_eq!(result, None);
+    }
+
+    #[fuchsia::test]
+    async fn test_locked_file_drop_releases_flock_across_duplicated_fd() {
+        let fixture = ControlMasterTestFixture::new();
+        let ControlMasterLock::Uncontended(locked_file) =
+            acquire_controlmaster_lock(&fixture.lock_path, CONTROLMASTER_LOCK_TIMEOUT)
+                .await
+                .unwrap()
+        else {
+            panic!("expected uncontended lock");
+        };
+
+        // `File::try_clone` duplicates (`dup(2)`) the descriptor onto the same kernel open file
+        // description (`struct file`), matching a concurrent sibling thread's `fork()` child
+        // before `execve()` closes `O_CLOEXEC` descriptors.
+        let duplicated_fd = locked_file.0.try_clone().unwrap();
+        assert_matches!(
+            std::fs::File::open(&fixture.lock_path).unwrap().try_lock(),
+            Err(TryLockError::WouldBlock)
+        );
+        drop(locked_file);
+
+        assert!(matches!(
+            acquire_controlmaster_lock(&fixture.lock_path, Duration::ZERO).await.unwrap(),
+            ControlMasterLock::Uncontended(_)
+        ));
+        drop(duplicated_fd);
     }
 }
