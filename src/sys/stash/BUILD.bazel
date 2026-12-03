@@ -131,6 +131,17 @@ fx_component(
     deps = [":stash_packaged_bin"],
 )
 
+fx_package(
+    name = "pkg",
+    package_name = "stash",
+    components = [
+        ":stash2_v2",
+        ":stash_secure_v2",
+        ":stash_v2",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_test(
     name = "bin_test",
     crate = ":bin",
