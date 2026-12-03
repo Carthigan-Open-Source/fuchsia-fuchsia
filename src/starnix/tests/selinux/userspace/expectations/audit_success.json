@@ -1150,6 +1150,12 @@
             ]
         },
         {
+            "name": "MProtectTest.ExecHeapDenied",
+            "audit_expectations": [
+                "avc:  denied  { execheap } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
+            ]
+        },
+        {
             "name": "MProtectTest.ExecStackInSignal",
             "audit_expectations": [
                 "avc:  denied  { execstack } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
@@ -1159,6 +1165,30 @@
             "name": "MProtectTest.ExecmodWithConcurrentWrites",
             "audit_expectations": [
                 "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:mprotect_execmod_no_test_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "MProtectTest/VmaRename.ExecHeapDenied/ClearName",
+            "audit_expectations": [
+                "avc:  denied  { execheap } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
+            ]
+        },
+        {
+            "name": "MProtectTest/VmaRename.ExecHeapDenied/SetName",
+            "audit_expectations": [
+                "avc:  denied  { execheap } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
+            ]
+        },
+        {
+            "name": "MProtectTest/VmaRename.ExecStackDenied/ClearName",
+            "audit_expectations": [
+                "avc:  denied  { execstack } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
+            ]
+        },
+        {
+            "name": "MProtectTest/VmaRename.ExecStackDenied/SetName",
+            "audit_expectations": [
+                "avc:  denied  { execstack } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
             ]
         },
         {

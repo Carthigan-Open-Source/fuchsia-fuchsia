@@ -26,6 +26,13 @@
                 // policy is loaded.
                 "MountTests/MountOptionValidationTest.RejectedBeforePolicyLoad/*",
 
+                // TODO: https://fxbug.dev/591938262 - Do not derive `execheap` and `execstack`
+                // checks in `file_mprotect` from mutable `MappingName`.
+                "MProtectTest/VmaRename.ExecHeapDenied/ClearName",
+                "MProtectTest/VmaRename.ExecHeapDenied/SetName",
+                "MProtectTest/VmaRename.ExecStackDenied/ClearName",
+                "MProtectTest/VmaRename.ExecStackDenied/SetName",
+
                 // TODO: https://fxbug.dev/591938350 - Enforce `file { open }` before truncating
                 // in `open(O_TRUNC)` and path-based `truncate()`.
                 "OpenPermsTest.OpenTruncDenied",

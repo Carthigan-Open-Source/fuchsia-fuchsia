@@ -5,11 +5,13 @@
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <barrier>
+#include <ostream>
 #include <string>
 #include <thread>
 
@@ -20,6 +22,13 @@
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
+
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
 
 extern std::string GetTestPolicyName() { return "mprotect_policy"; }
 
@@ -676,3 +685,96 @@ const auto kExecstackSuccessFailureValues =
     ::testing::Values(std::make_pair("test_u:test_r:mprotect_execstack_test_t:s0", true),
                       std::make_pair("test_u:test_r:mprotect_execmem_test_t:s0", false));
 INSTANTIATE_TEST_SUITE_P(MProtectExecstack, MProtectExecstack, kExecstackSuccessFailureValues);
+
+// Checks that making `[heap]` executable requires the `execheap` permission.
+TEST(MProtectTest, ExecHeapDenied) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
+    const size_t pagesize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t cur_brk = static_cast<uintptr_t>(syscall(SYS_brk, 0));
+    const uintptr_t heap_page = (cur_brk + pagesize - 1) & ~(pagesize - 1);
+    ASSERT_GE(static_cast<uintptr_t>(syscall(SYS_brk, heap_page + pagesize)), heap_page + pagesize);
+
+    EXPECT_THAT(
+        mprotect(reinterpret_cast<void *>(heap_page), pagesize, PROT_READ | PROT_WRITE | PROT_EXEC),
+        SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+namespace {
+
+struct VmaNameParam {
+  const char *test_name;
+  // Passed to `prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, ...)`; `nullptr` clears the VMA name.
+  const char *vma_name;
+};
+
+void PrintTo(const VmaNameParam &param, std::ostream *os) {
+  *os << param.test_name << " (vma_name=";
+  if (param.vma_name != nullptr) {
+    *os << "\"" << param.vma_name << "\"";
+  } else {
+    *os << "nullptr";
+  }
+  *os << ")";
+}
+
+class VmaRename : public testing::TestWithParam<VmaNameParam> {};
+
+// Checks that renaming or clearing the VMA name of `[heap]` via `PR_SET_VMA_ANON_NAME` does not
+// bypass the `execheap` permission check on `mprotect(..., PROT_EXEC)`.
+TEST_P(VmaRename, ExecHeapDenied) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  const auto param = GetParam();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
+    const size_t pagesize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t cur_brk = static_cast<uintptr_t>(syscall(SYS_brk, 0));
+    const uintptr_t heap_page = (cur_brk + pagesize - 1) & ~(pagesize - 1);
+    ASSERT_GE(static_cast<uintptr_t>(syscall(SYS_brk, heap_page + pagesize)), heap_page + pagesize);
+
+    ASSERT_THAT(prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, heap_page, pagesize, param.vma_name),
+                SyscallSucceeds());
+
+    EXPECT_THAT(
+        mprotect(reinterpret_cast<void *>(heap_page), pagesize, PROT_READ | PROT_WRITE | PROT_EXEC),
+        SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// Checks that renaming or clearing the VMA name of `[stack]` via `PR_SET_VMA_ANON_NAME` does not
+// bypass the `execstack` permission check on `mprotect(..., PROT_EXEC)`.
+TEST_P(VmaRename, ExecStackDenied) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  const auto param = GetParam();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
+    const size_t pagesize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    void *stack_page = GetCurrentStackPage();
+
+    std::string maps;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/maps", &maps));
+    auto stack_mapping =
+        test_helper::find_memory_mapping(reinterpret_cast<uintptr_t>(stack_page), maps);
+    ASSERT_TRUE(stack_mapping.has_value());
+    ASSERT_EQ(stack_mapping->pathname, "[stack]");
+    ASSERT_THAT(prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, stack_mapping->start,
+                      stack_mapping->end - stack_mapping->start, param.vma_name),
+                SyscallSucceeds());
+
+    // Run `mprotect` on a worker thread so `execstack` is checked against the initial stack VMA
+    // rather than the caller's own stack pointer.
+    std::thread worker([stack_page, pagesize] {
+      EXPECT_THAT(mprotect(stack_page, pagesize, PROT_READ | PROT_WRITE | PROT_EXEC),
+                  SyscallFailsWithErrno(EACCES));
+    });
+    worker.join();
+  }));
+}
+
+INSTANTIATE_TEST_SUITE_P(MProtectTest, VmaRename,
+                         testing::Values(VmaNameParam{"SetName", "renamed"},
+                                         VmaNameParam{"ClearName", nullptr}),
+                         [](const testing::TestParamInfo<VmaNameParam> &info) {
+                           return info.param.test_name;
+                         });
+
+}  // namespace
