@@ -506,15 +506,6 @@ pub struct SeccompState {
 }
 
 impl SeccompState {
-    pub fn from(state: &SeccompState) -> SeccompState {
-        SeccompState {
-            filter_state: AtomicU8::new(state.filter_state.load(Ordering::Acquire)),
-            always_allow: std::array::from_fn(|i| {
-                AtomicU64::new(state.always_allow[i].load(Ordering::Relaxed))
-            }),
-        }
-    }
-
     pub fn set_always_allow(&self, mask: &[u64; NATIVE_ALWAYS_ALLOW_WORDS]) {
         for i in 0..NATIVE_ALWAYS_ALLOW_WORDS {
             self.always_allow[i].store(mask[i], Ordering::Relaxed);

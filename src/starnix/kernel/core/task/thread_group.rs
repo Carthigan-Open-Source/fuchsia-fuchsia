@@ -663,7 +663,7 @@ impl ThreadGroup {
             let process_group = parent.map(|(tg, _)| tg.pgid()).unwrap_or_else(|| leader.clone());
             let session =
                 parent.map(|(_, state)| state.session.clone()).unwrap_or_else(|| leader.clone());
-            let mut thread_group = ThreadGroup {
+            ThreadGroup {
                 weak_self: weak_self.clone(),
                 kernel,
                 process,
@@ -721,12 +721,7 @@ impl ThreadGroup {
                 .into(),
                 log_syscalls_as_info: LockGuarded::new(AtomicBool::new(false)),
                 created_during_shutdown: AtomicBool::new(false),
-            };
-
-            if let Some((parent_tg, _)) = parent {
-                thread_group.next_seccomp_filter_id.reset(parent_tg.next_seccomp_filter_id.get());
             }
-            thread_group
         })
     }
 

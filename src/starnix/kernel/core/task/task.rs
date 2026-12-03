@@ -14,8 +14,8 @@ use crate::task::tracing::ZirconIdentity;
 use crate::task::{
     AbstractUnixSocketNamespace, AbstractVsockSocketNamespace, CurrentTask, EventHandler,
     ExitStatus, Kernel, NormalPriority, Pid, SchedulerState, SeccompFilterContainer, SeccompState,
-    SeccompStateValue, TaskRunningState, ThreadGroup, ThreadState, UtsNamespaceHandle,
-    WaitCanceler, Waiter, ZombieProcess, ZombieState,
+    SeccompStateValue, TaskRunningState, ThreadGroup, ThreadGroupStateRef, ThreadState,
+    UtsNamespaceHandle, WaitCanceler, Waiter, ZombieProcess, ZombieState,
 };
 use crate::vfs::rw_queue::{RwQueueReadGuard, RwQueueWriteGuard};
 use crate::vfs::{FdTable, FsContext, FsString, SharedFdTable, SharedFsContext};
@@ -1233,9 +1233,6 @@ impl Task {
         vfork_event: Option<Arc<zx::Event>>,
         scheduler_state: SchedulerState,
         uts_ns: UtsNamespaceHandle,
-        no_new_privs: bool,
-        seccomp_filter_state: SeccompState,
-        seccomp_filters: SeccompFilterContainer,
         robust_list_head: RobustListHeadPtr,
         timerslack_ns: u64,
         personality: PersonalityFlags,
@@ -1273,10 +1270,10 @@ impl Task {
                     kernel_signals,
                     core_dump_signal: None,
                     uts_ns,
-                    no_new_privs,
+                    no_new_privs: false,
                     oom_score_adj: Default::default(),
                     personality,
-                    seccomp_filters,
+                    seccomp_filters: SeccompFilterContainer::default(),
                     robust_list_head,
                     timerslack_ns,
                     // The default timerslack is set to the current timerslack of the creating thread.
@@ -1288,7 +1285,7 @@ impl Task {
                 .into(),
                 scheduler_state: LockDepMutex::new(scheduler_state),
                 persistent_info: TaskPersistentInfoState::new(tid, pid, command, creds),
-                seccomp_filter_state,
+                seccomp_filter_state: SeccompState::default(),
                 trace_syscalls: LockGuarded::new(AtomicBool::new(false)),
                 stop_in_delivery: AtomicBool::new(false),
                 has_explicit_command: LockGuarded::new(AtomicBool::new(false)),
@@ -1697,6 +1694,35 @@ impl Task {
 
     pub fn set_seccomp_state(&self, state: SeccompStateValue) -> Result<(), Errno> {
         self.seccomp_filter_state.set(&state)
+    }
+
+    /// Copies `no_new_privs`, seccomp filters, and seccomp filter state from `src`.
+    ///
+    /// `self` must be a newly created task whose seccomp state is still `SeccompStateValue::None`.
+    /// `src_tg` proves that `src`'s thread group lock is held during this call. For sibling threads,
+    /// callers must also hold the write lock across this call and adding `self` to the thread group
+    /// so the copy stays atomic with `SECCOMP_FILTER_FLAG_TSYNC`.
+    pub(super) fn sync_seccomp_from(&self, src: &Task, src_tg: ThreadGroupStateRef<'_>) {
+        debug_assert!(std::ptr::eq(src.thread_group().as_ref(), src_tg.base));
+        let (no_new_privs, seccomp_filters, seccomp_state_value) = {
+            let src_state = src.read();
+            (
+                src_state.no_new_privs(),
+                src_state.seccomp_filters.clone(),
+                src.seccomp_filter_state.get(),
+            )
+        };
+        let mut dst_state = self.write();
+        if no_new_privs {
+            dst_state.enable_no_new_privs();
+        }
+        if seccomp_state_value == SeccompStateValue::UserDefined {
+            self.seccomp_filter_state.set_always_allow(&seccomp_filters.always_allow);
+        }
+        dst_state.seccomp_filters = seccomp_filters;
+        self.seccomp_filter_state
+            .set(&seccomp_state_value)
+            .expect("newly created task starts in SeccompStateValue::None");
     }
 
     pub fn state_code(&self) -> TaskStateCode {

@@ -13,10 +13,12 @@
 #include <time.h>
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <fstream>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -62,7 +64,7 @@ void exit_with_failure_code() {
 }
 
 // Installs a filter that blocks the given syscall.
-void install_filter_block(uint32_t syscall_nr, uint32_t action) {
+void install_filter_block(uint32_t syscall_nr, uint32_t action, uint32_t flags = 0) {
   EXPECT_GE(0, prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
 
   sock_filter filter[] = {
@@ -76,7 +78,7 @@ void install_filter_block(uint32_t syscall_nr, uint32_t action) {
       BPF_STMT(BPF_RET | BPF_K, action),
   };
   sock_fprog prog = {.len = ARRAY_SIZE(filter), .filter = filter};
-  EXPECT_EQ(0, syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog))
+  EXPECT_EQ(0, syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, flags, &prog))
       << "syscall failed with errno " << errno;
 }
 
@@ -568,6 +570,82 @@ TEST(SeccompTest, TsyncEsrch) {
     cv.notify_all();
     t.join();
   });
+}
+
+// Test that threads created concurrently with a TSYNC from a sibling thread are filtered once TSYNC
+// returns: a new thread either joins the thread group before TSYNC and is updated by it, or
+// inherits the new filter from the thread that created it.
+TEST(SeccompTest, TsyncConcurrentWithThreadCreation) {
+  constexpr int kIterations = 20;
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  for (int i = 0; i < kIterations; i++) {
+    helper.RunInForkedProcess([] {
+      constexpr size_t kMaxThreads = 64;
+      constexpr size_t kThreadsBeforeTsync = 4;
+      // An arbitrary errno that differs from the ENOSYS returned for unfiltered calls.
+      constexpr int kFilterErrno = EXDEV;
+
+      std::mutex m;
+      std::condition_variable ready_cv;
+      std::condition_variable done_cv;
+      bool spawner_ready = false;
+      bool tsync_done = false;
+      std::atomic<bool> stop_spawning = false;
+      std::atomic<int> unfiltered_threads = 0;
+
+      // Each thread waits for TSYNC to return before checking that `no_new_privs` and the filter
+      // apply to it.
+      auto check_filtered = [&] {
+        {
+          std::unique_lock l(m);
+          done_cv.wait(l, [&] { return tsync_done; });
+        }
+        if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 || syscall(kFilteredSyscall) != -1 ||
+            errno != kFilterErrno) {
+          unfiltered_threads++;
+        }
+      };
+
+      // Keep creating threads until TSYNC returns, so that TSYNC races with thread creation.
+      std::thread spawner([&] {
+        std::vector<std::thread> threads;
+        threads.reserve(kMaxThreads);
+        while (threads.size() < kMaxThreads && !stop_spawning.load(std::memory_order_acquire)) {
+          threads.emplace_back(check_filtered);
+          if (threads.size() == kThreadsBeforeTsync) {
+            {
+              std::scoped_lock l(m);
+              spawner_ready = true;
+            }
+            ready_cv.notify_one();
+          }
+        }
+        for (auto &t : threads) {
+          t.join();
+        }
+      });
+
+      {
+        std::unique_lock l(m);
+        ready_cv.wait(l, [&] { return spawner_ready; });
+      }
+
+      install_filter_block(kFilteredSyscall,
+                           SECCOMP_RET_ERRNO | static_cast<uint32_t>(kFilterErrno),
+                           SECCOMP_FILTER_FLAG_TSYNC);
+      stop_spawning.store(true, std::memory_order_release);
+      {
+        std::scoped_lock l(m);
+        tsync_done = true;
+      }
+      done_cv.notify_all();
+      spawner.join();
+
+      EXPECT_EQ(0, unfiltered_threads.load());
+    });
+    ASSERT_TRUE(helper.WaitForChildren()) << "iteration " << i;
+  }
 }
 
 TEST(SeccompTest, UserNotifMissingListener) {

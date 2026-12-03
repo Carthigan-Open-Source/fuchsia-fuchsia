@@ -1918,9 +1918,6 @@ impl CurrentTask {
         let command;
         let creds;
         let scheduler_state;
-        let no_new_privs;
-        let seccomp_filters;
-        let seccomp_state;
         let robust_list_head = RobustListHeadPtr::null(self);
         let child_signal_mask;
         let timerslack_ns;
@@ -1950,12 +1947,6 @@ impl CurrentTask {
             scheduler_state = self.scheduler_state.lock().fork();
             let state = self.read();
 
-            no_new_privs = state.no_new_privs();
-            seccomp_filters = state.seccomp_filters.clone();
-            // Capture the seccomp state while holding the task lock so that it stays consistent
-            // with `seccomp_filters`. A concurrent `SECCOMP_FILTER_FLAG_TSYNC` from a sibling
-            // thread updates both under this task's write lock.
-            seccomp_state = SeccompState::from(&self.seccomp_filter_state);
             child_signal_mask = state.signal_mask();
 
             pid = pids.allocate_pid()?;
@@ -2047,9 +2038,6 @@ impl CurrentTask {
             vfork_event,
             scheduler_state,
             uts_ns,
-            no_new_privs,
-            seccomp_state,
-            seccomp_filters,
             robust_list_head,
             timerslack_ns,
             personality,
@@ -2060,19 +2048,45 @@ impl CurrentTask {
         child.task.write().cpuset_path = parent_cpuset_path;
 
         release_on_error!(child, {
-            // Drop the pids lock as soon as possible after creating the child. Destroying the child
-            // and removing it from the pids table itself requires the pids lock, so an early exit
-            // would cause a self deadlock.
-            pids.add_task(pid, Arc::clone(&child.task));
+            // Sync seccomp before `pids.add_task()` in both branches so lock-free readers (like
+            // `/proc/<pid>/status`) never see `child` without its inherited `no_new_privs` and
+            // seccomp state.
+            //
+            // Drop the pids lock as soon as possible after publishing the child. Destroying the
+            // child and removing it from the pids table itself requires the pids lock, so an early
+            // exit would cause a self deadlock.
+            if clone_thread {
+                // Hold the thread group write lock across syncing seccomp and adding `child` to the
+                // thread group, so a concurrent `SECCOMP_FILTER_FLAG_TSYNC` either runs before the
+                // sync (and `child` inherits its filter) or sees `child` in the thread group.
+                let mut tg_state = self.thread_group().write();
+                child.sync_seccomp_from(&self.task, tg_state.as_ref());
+                pids.add_task(pid, Arc::clone(&child.task));
+                tg_state.add_task(&child.task)?;
+                std::mem::drop(tg_state);
+                std::mem::drop(pids);
+            } else {
+                {
+                    let caller_state = self.thread_group().read();
+                    child.sync_seccomp_from(&self.task, caller_state.as_ref());
+                    // Copy `next_seccomp_filter_id` here under `caller_state` rather than in
+                    // `ThreadGroup::new()`. `add_seccomp_filter()` allocates filter IDs before
+                    // taking the thread group write lock, so reading it after `sync_seccomp_from()`
+                    // keeps the child's counter ahead of any filter installed by a concurrent
+                    // `TSYNC`.
+                    child
+                        .thread_group()
+                        .next_seccomp_filter_id
+                        .add(self.thread_group().next_seccomp_filter_id.get());
+                }
 
-            // Child lock must be taken before this lock. Drop the lock on the task, take a writable
-            // lock on the child and take the current state back.
+                pids.add_task(pid, Arc::clone(&child.task));
 
-            #[cfg(any(test, debug_assertions))]
-            {
-                // Take the lock on the thread group and its child in the correct order to ensure
-                // any wrong ordering will trigger the tracing-mutex at the right call site.
-                if !clone_thread {
+                #[cfg(any(test, debug_assertions))]
+                {
+                    // Take the lock on the thread group and its child in the correct order to
+                    // ensure any wrong ordering will trigger the tracing-mutex at the right call
+                    // site.
                     let _l1 = self.thread_group().read();
                     // This allow_subclass is safe because locking parent then child strictly
                     // follows the top-down traversal of the thread group tree, which cannot form
@@ -2080,12 +2094,7 @@ impl CurrentTask {
                     let _token = starnix_sync::allow_subclass();
                     let _l2 = child.thread_group().read();
                 }
-            }
 
-            if clone_thread {
-                self.thread_group().add(Arc::clone(&child.task))?;
-                std::mem::drop(pids);
-            } else {
                 child.thread_group().add(Arc::clone(&child.task))?;
                 pids.attach_pgid(&child.thread_group().pgid(), child.thread_group());
                 pids.attach_sid(&sid_pid, child.thread_group());
@@ -2599,6 +2608,7 @@ mod tests {
     use super::*;
     use crate::ptrace::{PtraceAttachType, ptrace_attach};
     use crate::testing::{create_task, spawn_kernel_and_run};
+    use linux_uapi::{BPF_K, BPF_RET, SECCOMP_RET_ALLOW};
     use starnix_uapi::CLONE_FS;
     use starnix_uapi::auth::{Credentials, PTRACE_MODE_READ_FSCREDS};
     use std::sync::Arc;
@@ -2830,6 +2840,44 @@ mod tests {
             assert_eq!(grandchild.thread_group().pgid(), child.thread_group().pgid());
             let child_session = child.thread_group().read().session.clone();
             assert_eq!(grandchild.thread_group().read().session, child_session);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_clone_inherits_seccomp_state() {
+        spawn_kernel_and_run(async move |current_task| {
+            current_task.write().enable_no_new_privs();
+            let code = vec![sock_filter {
+                code: (BPF_RET | BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            }];
+            current_task.add_seccomp_filter(code, 0).expect("add_seccomp_filter should succeed");
+
+            let cloned_thread = current_task
+                .clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+            let cloned_proc = current_task.clone_task_for_test(0, Some(SIGCHLD));
+
+            let (expected_instructions, expected_always_allow) = {
+                let state = current_task.read();
+                (state.seccomp_filters.provided_instructions, state.seccomp_filters.always_allow)
+            };
+            for task in [&cloned_thread.task, &cloned_proc.task] {
+                assert!(task.read().no_new_privs());
+                assert_eq!(task.seccomp_filter_state.get(), SeccompStateValue::UserDefined);
+                assert!(task.seccomp_filter_state.is_syscall_always_allowed(0));
+                assert_eq!(
+                    task.read().seccomp_filters.provided_instructions,
+                    expected_instructions
+                );
+                assert_eq!(task.read().seccomp_filters.always_allow, expected_always_allow);
+            }
+            assert_eq!(
+                cloned_proc.thread_group().next_seccomp_filter_id.get(),
+                current_task.thread_group().next_seccomp_filter_id.get()
+            );
         })
         .await;
     }

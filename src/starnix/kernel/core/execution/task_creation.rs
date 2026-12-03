@@ -7,9 +7,8 @@ use crate::mm::MemoryManager;
 use crate::security;
 use crate::signals::SignalActions;
 use crate::task::{
-    CurrentTask, Kernel, Pid, PidTableGuard, ReservedPid, RobustListHeadPtr,
-    SeccompFilterContainer, SeccompState, Task, TaskBuilder, ThreadGroup, ThreadGroupParent,
-    ThreadGroupReadGuard, UnpublishedTask,
+    CurrentTask, Kernel, Pid, PidTableGuard, ReservedPid, RobustListHeadPtr, Task, TaskBuilder,
+    ThreadGroup, ThreadGroupParent, ThreadGroupReadGuard, UnpublishedTask,
 };
 use crate::vfs::{FsContext, Namespace, SharedFdTable};
 use starnix_sync::allow_subclass;
@@ -390,9 +389,6 @@ where
             None,
             Default::default(),
             kernel.root_uts_ns.clone(),
-            false,
-            SeccompState::default(),
-            SeccompFilterContainer::default(),
             RobustListHeadPtr::null(&ArchWidth::Arch64),
             default_timerslack,
             PersonalityFlags::default(),
@@ -449,9 +445,6 @@ pub fn create_kernel_thread(
         None,
         scheduler_state,
         uts_ns,
-        false,
-        SeccompState::default(),
-        SeccompFilterContainer::default(),
         RobustListHeadPtr::null(&ArchWidth::Arch64),
         default_timerslack_ns,
         PersonalityFlags::default(),
