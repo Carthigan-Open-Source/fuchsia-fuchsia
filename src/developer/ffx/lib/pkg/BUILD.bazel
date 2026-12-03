@@ -23,6 +23,7 @@ host_test_data_files(
     visibility = [
         "//src/developer/ffx:__subpackages__",
         "//src/sys/pkg/lib/fuchsia-repo:__pkg__",
+        "//src/sys/pkg/lib/package-tool:__pkg__",
         "//tools/pbtool:__pkg__",
     ],
 )
@@ -45,6 +46,7 @@ host_test_data_files(
         "//src/developer/ffx/plugins/repository/server/start:__pkg__",
         "//src/developer/ffx/plugins/target/update:__pkg__",
         "//src/sys/pkg/lib/fuchsia-repo:__pkg__",
+        "//src/sys/pkg/lib/package-tool:__pkg__",
         "//tools/pbtool:__pkg__",
     ],
 )

@@ -42,6 +42,7 @@ bazel_test_suite("bazel_tests") {
 
     # Host tests, run by :bazel_host_tests instead.
     "//src/sys/pkg/lib/fuchsia-repo/...",
+    "//src/sys/pkg/lib/package-tool/...",
   ]
 }
 
@@ -74,6 +75,7 @@ if (is_host) {
       "//src/sys/pkg/lib/fuchsia-merkle:fuchsia-merkle_host_test",
       "//src/sys/pkg/lib/fuchsia-merkle/verification/...",
       "//src/sys/pkg/lib/fuchsia-repo/...",
+      "//src/sys/pkg/lib/package-tool/...",
       "//src/sys/pkg/lib/sse/...",
       "//src/sys/pkg/scripts/gen_eager_package_config/...",
     ]

@@ -3,14 +3,12 @@
 # found in the LICENSE file.
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# The unit tests of this library stay in BUILD.gn for now, because they
-# depend on //src/developer/ffx/lib/pkg:empty-repo-keys and
-# //src/developer/ffx/lib/pkg:empty-repo-metadata, which are not in Bazel yet.
-# LINT.IfChange(package_tool)
 rustc_library(
     name = "package-tool",
     srcs = [
@@ -53,4 +51,33 @@ rustc_library(
         "//third_party/rust_crates/vendor:tempfile",
     ],
 )
-# LINT.ThenChange(BUILD.gn:package_tool_test)
+
+rustc_test(
+    name = "package-tool_test",
+    crate = ":package-tool",
+    # Matches GN output_name.
+    crate_name = "package_tool_lib_test",
+    data = [
+        "//src/developer/ffx/lib/pkg:empty-repo-keys",
+        "//src/developer/ffx/lib/pkg:empty-repo-metadata",
+    ],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//src/lib/assembly/partitions_config",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-url",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:pretty_assertions",
+        "//third_party/rust_crates/vendor:walkdir",
+    ],
+)
+
+wrap_host_rust_test(
+    name = "package-tool_host_test",
+    binary_name = "package-tool_test",
+    test_data = [
+        "//src/developer/ffx/lib/pkg:empty-repo-keys",
+        "//src/developer/ffx/lib/pkg:empty-repo-metadata",
+    ],
+)
