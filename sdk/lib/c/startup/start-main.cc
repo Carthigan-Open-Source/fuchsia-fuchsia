@@ -15,7 +15,7 @@
 
 #include "../threads/thread-list.h"
 #include "../threads/thread-storage.h"
-#include "asan_impl.h"
+#include "libc.h"
 #include "src/stdlib/exit.h"
 #include "threads_impl.h"
 #include "zircon_impl.h"
@@ -56,20 +56,18 @@ void BeforeCtors(zx::channel deferred, zx_startup_arguments_t args) {
   // This code itself is instrumented and access to any normal global variable
   // will compare the variable's tag bits to the shadow--which hasn't been set
   // up yet.  So the hwasan runtime must be initialized before even this code
-  // does any such access.  The runtime's own initialization code will call
+  // does any such access.  SanitizerStartup invokes __sanitizer_module_loaded
+  // and __sanitizer_startup_hook, and the latter calls __hwasan_init() via
+  // EarlySanitizerInit().  The runtime's own initialization code will call
   // back into libc, but not for anything where the pre-ctor initialization not
   // yet completed here will matter.  Eventually StartupCtors() will indirectly
   // call __hwasan_init() again (which just harmlessly returns quickly since
-  // it's already been called here).  But that would be too late.
+  // it's already been called via __sanitizer_startup_hook).  But that would be
+  // too late.
   //
-  // The hwasan runtime expects to have already received the callbacks to
-  // __sanitizer_module_loaded and __sanitizer_startup_hook before its
-  // constructor runs.  We know that __hwasan_init() doesn't interact with
-  // other libc facilities that depend on the rest of libc initialization.
-  // However, in the general case, the __sanitizer_* callbacks should only
-  // be made after libc is fully initialized and entirely safe to use.
+  // In the general case, the __sanitizer_* callbacks should only be made after
+  // libc is fully initialized and entirely safe to use.
   SanitizerStartup(args);
-  __hwasan_init();
 #endif
 
   __environ = args.envp;
