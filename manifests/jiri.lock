@@ -933,5 +933,10 @@
         "package": "perfetto/trace_processor_shell/linux-amd64",
         "version": "git_tag:v59.1",
         "instance_id": "Ky3w07NURyL4FLbkRXAf23BRIgvxusn5Jqy0DunttH8C"
+    },
+    {
+        "package": "pigweed/ghish/linux-amd64",
+        "version": "git_revision:e8553e04e7ef5879a795fde3937f5f95c0197699",
+        "instance_id": "NY1N3dBE72FWqPYRBakMe2WMAyYGx8GMwZ0oD299VAQC"
     }
 ]

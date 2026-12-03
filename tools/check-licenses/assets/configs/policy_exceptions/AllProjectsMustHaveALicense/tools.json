@@ -20,6 +20,13 @@
                     "prebuilt/tools/shac",
                     "prebuilt/tools/zedmon"
                 ]
+            },
+            {
+                "bug": "b/592689950",
+                "description": "pigweed/ghish CIPD package does not bundle a LICENSE file",
+                "paths": [
+                    "prebuilt/tools/ghish"
+                ]
             }
         ]
     }

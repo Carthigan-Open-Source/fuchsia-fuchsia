@@ -73,6 +73,7 @@ per-file .ignore = *
 
 per-file AGENTS.md = file:.agents/OWNERS
 per-file CIDER_AGENT.md = file:.agents/OWNERS
+per-file .ghish.toml = file:.agents/OWNERS
 
 # Testing team can update metadata files.
 per-file **TESTING.json5 = file:/src/testing/OWNERS
