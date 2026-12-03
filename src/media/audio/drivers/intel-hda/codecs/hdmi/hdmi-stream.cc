@@ -16,9 +16,9 @@
 #include <intel-hda/utils/codec-commands.h>
 #include <intel-hda/utils/codec-state.h>
 #include <intel-hda/utils/utils.h>
-#include <src/lib/eld/eld.h>
 
 #include "src/graphics/display/lib/edid/edid.h"
+#include "src/lib/eld/eld.h"
 
 DECLARE_STATIC_SLAB_ALLOCATOR_STORAGE(audio::intel_hda::codecs::HdmiStream::PCAT, 16);
 #define THUNK(_method) (&HdmiStream::_method)

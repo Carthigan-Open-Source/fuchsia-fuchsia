@@ -8,11 +8,10 @@
 
 #include <unordered_set>
 
-#include <src/devices/lib/log/log.h>
-
 #include "src/devices/bin/driver_manager/bind/bind_manager.h"
 #include "src/devices/bin/driver_manager/driver_host.h"
 #include "src/devices/bin/driver_manager/node.h"
+#include "src/devices/lib/log/log.h"
 
 namespace driver_manager {
 

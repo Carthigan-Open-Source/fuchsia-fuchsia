@@ -31,11 +31,11 @@
 #include <vector>
 
 #include <fbl/algorithm.h>
-#include <src/media/lib/raw_video_writer/raw_video_writer.h>
 #include <tee-client-api/tee-client-types.h>
 
 #include "in_stream_peeker.h"
 #include "input_copier.h"
+#include "src/media/lib/raw_video_writer/raw_video_writer.h"
 #include "util.h"
 
 namespace {

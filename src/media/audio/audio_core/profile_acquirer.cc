@@ -5,14 +5,13 @@
 #include "src/media/audio/audio_core/profile_acquirer.h"
 
 #include <fidl/fuchsia.scheduler/cpp/fidl.h>
+#include <lib/component/incoming/cpp/protocol.h>
 #include <lib/fdio/directory.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace/event.h>
 #include <lib/zx/channel.h>
 
 #include <cstdlib>
-
-#include <sdk/lib/component/incoming/cpp/protocol.h>
 
 #include "src/media/audio/audio_core/mix_profile_config.h"
 #include "src/media/audio/audio_core/reporter.h"

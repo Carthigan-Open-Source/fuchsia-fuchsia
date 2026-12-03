@@ -13,11 +13,11 @@
 #include <lib/zx/clock.h>
 
 #include <gtest/gtest.h>
-#include <src/storage/lib/block_protocol/block-fifo.h>
 
 #include "../controller.h"
 #include "fake-bus.h"
 #include "src/lib/testing/predicates/status.h"
+#include "src/storage/lib/block_protocol/block-fifo.h"
 
 namespace ahci {
 namespace {

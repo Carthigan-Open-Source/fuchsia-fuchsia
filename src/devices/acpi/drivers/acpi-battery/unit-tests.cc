@@ -5,9 +5,9 @@
 #include <fidl/fuchsia.hardware.acpi/cpp/markers.h>
 #include <fidl/fuchsia.hardware.powersource/cpp/wire_types.h>
 #include <lib/fidl/cpp/wire/connect_service.h>
+#include <lib/inspect/testing/cpp/zxtest/inspect.h>
 #include <zircon/types.h>
 
-#include <sdk/lib/inspect/testing/cpp/zxtest/inspect.h>
 #include <zxtest/zxtest.h>
 
 #include "lib/async-loop/cpp/loop.h"

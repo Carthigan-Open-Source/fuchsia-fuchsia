@@ -9,12 +9,12 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
+#include <lib/driver/component/cpp/composite_node_spec.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <sdk/lib/driver/component/cpp/composite_node_spec.h>
-#include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-s905d2/s905d2-pwm.h>
 
 #include "astro-gpios.h"

@@ -14,11 +14,11 @@
 #include <type_traits>
 
 #include <safemath/safe_math.h>
-#include <src/lib/fxl/macros.h>
 #include <va/va.h>
 #include <va/va_magma.h>
 
 #include "geometry.h"
+#include "src/lib/fxl/macros.h"
 
 template <typename T>
 constexpr safemath::CheckedNumeric<T> CheckedRoundUp(T value, T alignment) {

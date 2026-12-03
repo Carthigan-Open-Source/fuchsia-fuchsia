@@ -7,10 +7,10 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
+#include <lib/driver/component/cpp/composite_node_spec.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <sdk/lib/driver/component/cpp/composite_node_spec.h>
-#include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-s905d2/s905d2-gpio.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
 
@@ -189,10 +189,9 @@ zx_status_t Astro::CreateGpioPlatformDevice() {
       .mmio = kGpioMmios,
       .irq = kGpioIrqs,
       .metadata = std::move(gpio_metadata),
-      .properties =
-          std::vector{
-              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-g12a-gpio"),
-          },
+      .properties = std::vector{
+          fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-g12a-gpio"),
+      },
   }};
 
   fidl::Arena<> fidl_arena;

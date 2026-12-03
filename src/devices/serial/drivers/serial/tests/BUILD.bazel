@@ -15,12 +15,8 @@ exports_files(
 fx_cc_test_binary(
     name = "serial-unittest-bin",
     srcs = ["serial-test.cc"],
-    # Required for angled workspace-root #include <sdk/lib/...> and #include <src/...>,
-    # and parent directory #include "serial.h".
-    copts = [
-        "-I.",
-        "-Isrc/devices/serial/drivers/serial",
-    ],
+    # Required for parent directory #include "serial.h".
+    copts = ["-Isrc/devices/serial/drivers/serial"],
     tags = ["manual"],
     deps = [
         "//sdk/lib/async_patterns/testing/cpp",

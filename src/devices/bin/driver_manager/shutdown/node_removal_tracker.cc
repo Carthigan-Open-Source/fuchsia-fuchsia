@@ -7,9 +7,8 @@
 #include <zircon/errors.h>
 #include <zircon/status.h>
 
-#include <src/devices/lib/log/log.h>
-
 #include "src/devices/bin/driver_manager/node.h"
+#include "src/devices/lib/log/log.h"
 
 namespace driver_manager {
 

@@ -23,7 +23,6 @@
 
 #include <fbl/algorithm.h>
 #include <hwreg/bitfields.h>
-#include <sdk/lib/driver/logging/cpp/logger.h>
 
 namespace sdhci {
 

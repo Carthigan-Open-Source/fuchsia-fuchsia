@@ -18,7 +18,7 @@
 
 #include <string>
 
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 namespace {
 using driver_integration_test::IsolatedDevmgr;

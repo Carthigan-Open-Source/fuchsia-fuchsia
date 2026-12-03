@@ -8,9 +8,8 @@
 #include <lib/async-loop/default.h>
 #include <lib/driver/power/cpp/testing/fake_element_control.h>
 #include <lib/driver/power/cpp/testing/fidl_bound_server.h>
+#include <lib/sys/cpp/outgoing_directory.h>
 #include <lib/syslog/cpp/macros.h>
-
-#include <sdk/lib/sys/cpp/outgoing_directory.h>
 
 #include "lib/async/dispatcher.h"
 #include "lib/fit/internal/result.h"

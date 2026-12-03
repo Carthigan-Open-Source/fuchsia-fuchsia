@@ -9,10 +9,10 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
+#include <lib/driver/component/cpp/composite_node_spec.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <sdk/lib/driver/component/cpp/composite_node_spec.h>
-#include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-t931/t931-pwm.h>
 
 #include "sherlock-gpios.h"

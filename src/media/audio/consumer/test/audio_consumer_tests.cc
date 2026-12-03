@@ -11,8 +11,8 @@
 #include <iterator>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
 
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 #include "src/media/audio/consumer/consumer.h"
 #include "src/media/audio/consumer/test/fake_audio_core.h"
 #include "src/media/audio/consumer/test/fake_audio_renderer.h"

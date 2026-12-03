@@ -11,7 +11,7 @@
 #include <zircon/processargs.h>  // PA_LIFECYCLE
 #include <zircon/syscalls/system.h>
 
-#include <src/devices/lib/log/log.h>
+#include "src/devices/lib/log/log.h"
 
 namespace driver_manager {
 

@@ -13,9 +13,8 @@
 #include <algorithm>
 #include <cmath>
 
-#include <src/devices/temperature/drivers/aml-trip/util.h>
-
 #include "aml-tsensor-regs.h"
+#include "src/devices/temperature/drivers/aml-trip/util.h"
 
 namespace temperature {
 

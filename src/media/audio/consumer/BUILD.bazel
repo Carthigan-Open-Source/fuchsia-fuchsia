@@ -81,11 +81,6 @@ fx_cc_test_binary(
         "test/get_koid.cc",
         "test/get_koid.h",
     ],
-    # TODO(https://fxbug.dev/570694755): test/audio_consumer_tests.cc uses an
-    # angled workspace-root `#include <src/...>`, which GN resolves via root
-    # `-I.` while Bazel only adds `-iquote .`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     gn_output_name = "audio_consumer_tests",
     deps = [
         "//sdk/fidl/fuchsia.media:fuchsia.media_cpp",

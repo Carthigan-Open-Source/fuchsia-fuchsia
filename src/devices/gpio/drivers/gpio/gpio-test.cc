@@ -10,6 +10,7 @@
 #include <fidl/fuchsia.scheduler/cpp/fidl.h>
 #include <lib/ddk/metadata.h>
 #include <lib/driver/metadata/cpp/metadata_server.h>
+#include <lib/driver/testing/cpp/driver_runtime.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 
 #include <format>
@@ -17,10 +18,9 @@
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <gtest/gtest.h>
-#include <sdk/lib/driver/testing/cpp/driver_runtime.h>
-#include <src/lib/testing/predicates/status.h>
 
 #include "src/devices/gpio/drivers/gpio/gpio_config.h"
+#include "src/lib/testing/predicates/status.h"
 
 #define DECL_GPIO_PIN(x)     \
   {                          \
@@ -81,12 +81,11 @@ class MockPinImpl : public fdf::WireServer<fuchsia_hardware_pinimpl::PinImpl> {
 
   zx_status_t Serve(fdf::OutgoingDirectory& to_driver_vfs) {
     fuchsia_hardware_pinimpl::Service::InstanceHandler instance_handler({
-        .device =
-            [this](fdf::ServerEnd<fuchsia_hardware_pinimpl::PinImpl> server) {
-              EXPECT_FALSE(binding_);
-              binding_.emplace(fdf::Dispatcher::GetCurrent()->get(), std::move(server), this,
-                               fidl::kIgnoreBindingClosure);
-            },
+        .device = [this](fdf::ServerEnd<fuchsia_hardware_pinimpl::PinImpl> server) {
+          EXPECT_FALSE(binding_);
+          binding_.emplace(fdf::Dispatcher::GetCurrent()->get(), std::move(server), this,
+                           fidl::kIgnoreBindingClosure);
+        },
     });
     return to_driver_vfs.AddService<fuchsia_hardware_pinimpl::Service>(std::move(instance_handler))
         .status_value();

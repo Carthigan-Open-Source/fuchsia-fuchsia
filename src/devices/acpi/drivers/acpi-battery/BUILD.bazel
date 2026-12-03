@@ -69,10 +69,6 @@ fx_cc_test_binary(
         "acpi_battery.h",
         "unit-tests.cc",
     ],
-    # unit-tests.cc includes <sdk/lib/inspect/testing/cpp/zxtest/inspect.h>
-    # relative to the workspace root.
-    # @bazel2gn:skip
-    copts = ["-I."],
     deps = [
         "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
         "//sdk/fidl/fuchsia.hardware.powersource:fuchsia.hardware.powersource_cpp",

@@ -17,7 +17,7 @@
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/time.h>
-#include <zircon/system/public/zircon/compiler.h>
+#include <zircon/compiler.h>
 
 #include <filesystem>
 #include <format>

@@ -7,6 +7,7 @@
 
 #include <fidl/fuchsia.hardware.sdmmc/cpp/driver/fidl.h>
 #include <fuchsia/hardware/sdmmc/cpp/banjo.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/sdmmc/hw.h>
 #include <lib/stdcompat/span.h>
 #include <lib/zx/eventpair.h>
@@ -14,8 +15,6 @@
 #include <lib/zx/time.h>
 
 #include <array>
-
-#include <sdk/lib/driver/logging/cpp/logger.h>
 
 namespace sdmmc {
 

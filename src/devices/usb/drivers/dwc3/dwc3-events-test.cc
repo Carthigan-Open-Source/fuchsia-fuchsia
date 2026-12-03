@@ -9,11 +9,11 @@
 #include <atomic>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/predicates/status.h>
 
 #include "src/devices/usb/drivers/dwc3/dwc3-regs.h"
 #include "src/devices/usb/drivers/dwc3/dwc3-test-fixture.h"
 #include "src/devices/usb/drivers/dwc3/dwc3.h"
+#include "src/lib/testing/predicates/status.h"
 
 namespace dwc3 {
 

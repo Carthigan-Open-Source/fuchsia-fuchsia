@@ -13,11 +13,11 @@
 #include <lib/inspect/cpp/reader.h>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/predicates/status.h>
 
 #include "src/devices/hrtimer/drivers/aml-hrtimer/aml-hrtimer-regs.h"
 #include "src/devices/hrtimer/drivers/aml-hrtimer/aml-hrtimer.h"
 #include "src/devices/hrtimer/drivers/aml-hrtimer/aml_hrtimer_config.h"
+#include "src/lib/testing/predicates/status.h"
 
 namespace hrtimer {
 

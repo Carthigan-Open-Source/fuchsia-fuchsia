@@ -7,10 +7,9 @@
 
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/devfs/cpp/connector.h>
+#include <lib/driver/outgoing/cpp/outgoing_directory.h>
 #include <lib/inspect/component/cpp/component.h>
 #include <lib/inspect/cpp/inspect.h>
-
-#include <sdk/lib/driver/outgoing/cpp/outgoing_directory.h>
 
 #include "src/devices/suspend/drivers/generic-suspend/generic-suspend.h"
 #include "src/devices/testing/syscall-intercept/syscall-intercept.h"

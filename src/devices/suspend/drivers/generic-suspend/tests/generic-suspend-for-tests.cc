@@ -5,11 +5,10 @@
 #include "generic-suspend-for-tests.h"
 
 #include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/outgoing/cpp/outgoing_directory.h>
 #include <lib/fdf/cpp/dispatcher.h>
 
 #include <memory>
-
-#include <sdk/lib/driver/outgoing/cpp/outgoing_directory.h>
 
 #include "src/devices/testing/syscall-intercept/syscall-intercept.h"
 

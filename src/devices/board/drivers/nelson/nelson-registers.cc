@@ -9,11 +9,11 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
+#include <lib/driver/component/cpp/composite_node_spec.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
-#include <sdk/lib/driver/component/cpp/composite_node_spec.h>
-#include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-common/aml-registers.h>
 #include <soc/aml-s905d3/s905d3-hw.h>
 
@@ -42,80 +42,75 @@ static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
     {
         .name = aml_registers::REGISTER_NNA_RESET_LEVEL2,
         .mmio_id = RESET_MMIO,
-        .masks =
+        .masks = {
             {
-                {
-                    .value = aml_registers::NNA_RESET2_LEVEL_MASK,
-                    .mmio_offset = S905D3_RESET2_LEVEL,
-                },
+                .value = aml_registers::NNA_RESET2_LEVEL_MASK,
+                .mmio_offset = S905D3_RESET2_LEVEL,
             },
+        },
     },
 
     {
         .name = aml_registers::REGISTER_MALI_RESET,
         .mmio_id = RESET_MMIO,
-        .masks =
+        .masks = {
             {
-                {
-                    .value = aml_registers::MALI_RESET0_MASK,
-                    .mmio_offset = S905D3_RESET0_MASK,
-                },
-                {
-                    .value = aml_registers::MALI_RESET0_MASK,
-                    .mmio_offset = S905D3_RESET0_LEVEL,
-                },
-                {
-                    .value = aml_registers::MALI_RESET2_MASK,
-                    .mmio_offset = S905D3_RESET2_MASK,
-                },
-                {
-                    .value = aml_registers::MALI_RESET2_MASK,
-                    .mmio_offset = S905D3_RESET2_LEVEL,
-                },
+                .value = aml_registers::MALI_RESET0_MASK,
+                .mmio_offset = S905D3_RESET0_MASK,
             },
+            {
+                .value = aml_registers::MALI_RESET0_MASK,
+                .mmio_offset = S905D3_RESET0_LEVEL,
+            },
+            {
+                .value = aml_registers::MALI_RESET2_MASK,
+                .mmio_offset = S905D3_RESET2_MASK,
+            },
+            {
+                .value = aml_registers::MALI_RESET2_MASK,
+                .mmio_offset = S905D3_RESET2_LEVEL,
+            },
+        },
     },
 
     {
         .name = aml_registers::REGISTER_SPICC0_RESET,
         .mmio_id = RESET_MMIO,
-        .masks =
+        .masks = {
             {
-                {
-                    .value = aml_registers::SPICC0_RESET_MASK,
-                    .mmio_offset = S905D3_RESET6_REGISTER,
-                },
+                .value = aml_registers::SPICC0_RESET_MASK,
+                .mmio_offset = S905D3_RESET6_REGISTER,
             },
+        },
     },
 
     {
         .name = aml_registers::REGISTER_SPICC1_RESET,
         .mmio_id = RESET_MMIO,
-        .masks =
+        .masks = {
             {
-                {
-                    .value = aml_registers::SPICC1_RESET_MASK,
-                    .mmio_offset = S905D3_RESET6_REGISTER,
-                },
+                .value = aml_registers::SPICC1_RESET_MASK,
+                .mmio_offset = S905D3_RESET6_REGISTER,
             },
+        },
     },
 
     {
         .name = aml_registers::REGISTER_USB_PHY_V2_RESET,
         .mmio_id = RESET_MMIO,
-        .masks =
+        .masks = {
             {
-                {
-                    .value = aml_registers::USB_RESET1_REGISTER_UNKNOWN_1_MASK |
-                             aml_registers::USB_RESET1_REGISTER_UNKNOWN_2_MASK,
-                    .mmio_offset = S905D3_RESET1_REGISTER,
-                },
-                {
-                    .value = aml_registers::USB_RESET1_REGISTER_UNKNOWN_1_MASK |
-                             aml_registers::USB_RESET1_LEVEL_UNKNOWN_MASK |
-                             aml_registers::USB_RESET1_LEVEL_MASK,
-                    .mmio_offset = S905D3_RESET1_LEVEL,
-                },
+                .value = aml_registers::USB_RESET1_REGISTER_UNKNOWN_1_MASK |
+                         aml_registers::USB_RESET1_REGISTER_UNKNOWN_2_MASK,
+                .mmio_offset = S905D3_RESET1_REGISTER,
             },
+            {
+                .value = aml_registers::USB_RESET1_REGISTER_UNKNOWN_1_MASK |
+                         aml_registers::USB_RESET1_LEVEL_UNKNOWN_MASK |
+                         aml_registers::USB_RESET1_LEVEL_MASK,
+                .mmio_offset = S905D3_RESET1_LEVEL,
+            },
+        },
     },
 };
 

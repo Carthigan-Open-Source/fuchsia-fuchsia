@@ -11,6 +11,7 @@
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
+#include <lib/inspect/testing/cpp/zxtest/inspect.h>
 
 #include <algorithm>
 #include <memory>
@@ -19,7 +20,6 @@
 #include <ddktl/device.h>
 #include <ddktl/fidl.h>
 #include <fbl/array.h>
-#include <sdk/lib/inspect/testing/cpp/zxtest/inspect.h>
 #include <soc/aml-common/aml-cpu-metadata.h>
 #include <zxtest/zxtest.h>
 
@@ -267,10 +267,9 @@ class AmlCpuBindingTest : public zxtest::Test {
       ASSERT_OK(infra->pdev_outgoing.Serve(std::move(pdev_server)));
 
       fuchsia_thermal::Service::InstanceHandler handler({
-          .device =
-              [infra](fidl::ServerEnd<fuchsia_thermal::Device> server_end) {
-                EXPECT_OK(infra->thermal_server.Init(std::move(server_end)));
-              },
+          .device = [infra](fidl::ServerEnd<fuchsia_thermal::Device> server_end) {
+            EXPECT_OK(infra->thermal_server.Init(std::move(server_end)));
+          },
       });
       ASSERT_OK(infra->thermal_outgoing.AddService<fuchsia_thermal::Service>(std::move(handler)));
       ASSERT_OK(infra->thermal_outgoing.Serve(std::move(thermal_server)));

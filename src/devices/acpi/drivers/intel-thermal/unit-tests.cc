@@ -6,10 +6,10 @@
 #include <fidl/fuchsia.hardware.thermal/cpp/wire_types.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/ddk/debug.h>
+#include <lib/inspect/testing/cpp/zxtest/inspect.h>
 
 #include <memory>
 
-#include <sdk/lib/inspect/testing/cpp/zxtest/inspect.h>
 #include <zxtest/zxtest.h>
 
 #include "src/devices/acpi/drivers/intel-thermal/intel_thermal.h"

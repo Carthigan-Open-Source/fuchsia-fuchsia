@@ -18,7 +18,7 @@
 #include <lib/zx/pmt.h>
 #include <lib/zx/vmo.h>
 #include <zircon/errors.h>
-#include <zircon/system/public/zircon/syscalls.h>
+#include <zircon/syscalls.h>
 
 #include <zxtest/zxtest.h>
 

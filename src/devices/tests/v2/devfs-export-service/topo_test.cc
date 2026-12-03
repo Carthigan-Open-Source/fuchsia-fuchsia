@@ -15,7 +15,8 @@
 #include <zircon/status.h>
 
 #include <gtest/gtest.h>
-#include <src/devices/lib/client/device_topology.h>
+
+#include "src/devices/lib/client/device_topology.h"
 
 namespace devfs {
 namespace {

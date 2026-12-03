@@ -36,9 +36,8 @@
 #include "macros.h"
 #include "pts_manager.h"
 #include "registers.h"
+#include "src/media/lib/metrics/metrics.cb.h"
 #include "video_frame.h"
-
-#include <src/media/lib/metrics/metrics.cb.h>
 
 // From codec_impl
 class CodecPacket;

@@ -5,12 +5,12 @@
 #include <fidl/fuchsia.hardware.clock/cpp/wire_test_base.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/driver/testing/cpp/driver_test.h>
+#include <lib/inspect/testing/cpp/inspect.h>
 
 #include <optional>
 
 #include <fake-mmio-reg/fake-mmio-reg.h>
 #include <gtest/gtest.h>
-#include <sdk/lib/inspect/testing/cpp/inspect.h>
 
 #include "src/devices/cpu/drivers/aml-cpu/aml-cpu-driver.h"
 #include "src/lib/testing/predicates/status.h"

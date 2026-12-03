@@ -14,11 +14,6 @@ fx_cc_binary(
         "simple_adr.cc",
         "simple_adr.h",
     ],
-    # TODO(https://fxbug.dev/543568916): simple_adr.cc uses angled #include
-    # <src/lib/fxl/strings/string_printf.h>, which GN resolves via its root -I
-    # flag while Bazel only adds -iquote .
-    # @bazel2gn:skip
-    copts = ["-I."],
     deps = [
         "//sdk/fidl/fuchsia.audio.device:fuchsia.audio.device_cpp",
         "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",

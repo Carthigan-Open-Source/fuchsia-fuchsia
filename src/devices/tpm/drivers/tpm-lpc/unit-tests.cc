@@ -8,6 +8,7 @@
 #include <lib/component/incoming/cpp/service.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/driver/mmio/cpp/mmio.h>
+#include <lib/inspect/testing/cpp/zxtest/inspect.h>
 #include <lib/zx/vmo.h>
 #include <zircon/assert.h>
 #include <zircon/errors.h>
@@ -17,7 +18,6 @@
 #include <optional>
 
 #include <fake-mmio-reg/fake-mmio-reg.h>
-#include <sdk/lib/inspect/testing/cpp/zxtest/inspect.h>
 #include <zxtest/zxtest.h>
 
 #include "src/devices/lib/acpi/mock/mock-acpi.h"

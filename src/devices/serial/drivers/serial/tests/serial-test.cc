@@ -5,14 +5,14 @@
 #include "serial.h"
 
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
+#include <lib/driver/testing/cpp/driver_runtime.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fit/function.h>
 
 #include <gtest/gtest.h>
-#include <sdk/lib/driver/testing/cpp/driver_runtime.h>
-#include <src/lib/testing/predicates/status.h>
 
 #include "src/devices/serial/drivers/serial/serial_config.h"
+#include "src/lib/testing/predicates/status.h"
 
 namespace {
 
@@ -116,10 +116,9 @@ class FakeSerialImpl : public fdf::WireServer<fuchsia_hardware_serialimpl::Devic
 struct SerialTestEnvironment : public fdf_testing::Environment {
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     fuchsia_hardware_serialimpl::Service::InstanceHandler instance_handler({
-        .device =
-            [this](fdf::ServerEnd<fuchsia_hardware_serialimpl::Device> server) {
-              serial_impl.Bind(std::move(server));
-            },
+        .device = [this](fdf::ServerEnd<fuchsia_hardware_serialimpl::Device> server) {
+          serial_impl.Bind(std::move(server));
+        },
     });
     return to_driver_vfs.AddService<fuchsia_hardware_serialimpl::Service>(
         std::move(instance_handler));

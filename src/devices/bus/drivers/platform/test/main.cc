@@ -23,8 +23,9 @@
 
 #include <format>
 
-#include <src/lib/files/directory.h>
 #include <zxtest/zxtest.h>
+
+#include "src/lib/files/directory.h"
 
 namespace {
 

@@ -14,6 +14,7 @@
 #include <lib/driver/testing/cpp/driver_runtime.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/inspect/cpp/reader.h>
+#include <lib/inspect/testing/cpp/inspect.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/interrupt.h>
@@ -31,7 +32,6 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <sdk/lib/inspect/testing/cpp/inspect.h>
 #include <usb-inspect/usb-inspect-test-helper.h>
 #include <usb/peripheral.h>
 #include <usb/request-cpp.h>

@@ -16,7 +16,7 @@
 #include <lib/zx/time.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <zircon/system/public/zircon/syscalls.h>
+#include <zircon/syscalls.h>
 
 #include <map>
 #include <mutex>

@@ -122,10 +122,6 @@ fx_cc_test_binary(
         "test/main.cc",
     ],
     build_flags = ["//build/config:all_source"],
-    # test/main.cc includes <src/storage/lib/block_protocol/block-fifo.h>
-    # relative to the workspace root.
-    # @bazel2gn:skip
-    copts = ["-I."],
     gn_output_name = "ahci-unittest",
     tags = ["manual"],
     deps = [

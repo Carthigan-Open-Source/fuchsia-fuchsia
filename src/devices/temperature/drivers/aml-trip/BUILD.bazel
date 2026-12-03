@@ -49,11 +49,6 @@ fx_cc_library(
         "aml-tsensor-regs.h",
         "util.h",
     ],
-    # Sources use angled workspace-root #include <src/...> paths (including generated DML parser).
-    copts = [
-        "-I.",
-        "-I$(BINDIR)",
-    ],  # @bazel2gn:skip
     implementation_deps = [
         ":aml-trip-metadata",
         "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",

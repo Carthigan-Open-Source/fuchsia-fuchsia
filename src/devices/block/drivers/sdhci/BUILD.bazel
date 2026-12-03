@@ -69,9 +69,6 @@ fx_cc_library(
         "//build/config:all_source",
         "//build/config/fuchsia:enable_zircon_asserts",
     ],
-    # dma-descriptor-builder.h includes <sdk/lib/driver/logging/cpp/logger.h> relative to workspace root.
-    # @bazel2gn:skip
-    copts = ["-I."],
     implementation_deps = [
         "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
@@ -104,9 +101,6 @@ fx_cc_library(
 cc_driver(
     name = "sdhci-driver",
     srcs = ["export.cc"],
-    # dma-descriptor-builder.h includes <sdk/lib/driver/logging/cpp/logger.h> relative to workspace root.
-    # @bazel2gn:skip
-    copts = ["-I."],
     output_name = "sdhci",
     deps = [":sdhci-driver-source"],
 )
@@ -131,9 +125,6 @@ fx_package(
 fx_cc_test_binary(
     name = "sdhci-test-bin",
     srcs = ["sdhci-test.cc"],
-    # dma-descriptor-builder.h includes <sdk/lib/driver/logging/cpp/logger.h> relative to workspace root.
-    # @bazel2gn:skip
-    copts = ["-I."],
     gn_output_name = "sdhci-test",
     deps = [
         ":sdhci-driver-source",

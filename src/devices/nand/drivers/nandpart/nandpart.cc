@@ -31,9 +31,9 @@
 #include <lib/zx/result.h>
 #include <stdio.h>
 #include <string.h>
+#include <zircon/errors.h>
 #include <zircon/hw/gpt.h>
 #include <zircon/status.h>
-#include <zircon/system/public/zircon/errors.h>
 #include <zircon/types.h>
 
 #include <algorithm>

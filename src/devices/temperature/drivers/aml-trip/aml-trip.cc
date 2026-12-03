@@ -28,10 +28,9 @@
 #include <memory>
 #include <optional>
 
-#include <src/devices/temperature/drivers/aml-trip/aml-trip-device.h>
-#include <src/devices/temperature/drivers/aml-trip/aml-trip_parser.h>
-
 #include "lib/driver/compat/cpp/metadata.h"
+#include "src/devices/temperature/drivers/aml-trip/aml-trip-device.h"
+#include "src/devices/temperature/drivers/aml-trip/aml-trip_parser.h"
 #include "src/devices/temperature/drivers/aml-trip/util.h"
 
 namespace temperature {

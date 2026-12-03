@@ -13,7 +13,8 @@
 #include <string>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <src/devices/power/drivers/aml-pwm-regulator/aml-pwm-regulator_parser.h>
+
+#include "src/devices/power/drivers/aml-pwm-regulator/aml-pwm-regulator_parser.h"
 
 namespace aml_pwm_regulator {
 

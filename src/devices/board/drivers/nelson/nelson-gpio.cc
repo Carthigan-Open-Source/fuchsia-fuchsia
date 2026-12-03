@@ -8,10 +8,10 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
+#include <lib/driver/component/cpp/composite_node_spec.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <sdk/lib/driver/component/cpp/composite_node_spec.h>
-#include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-s905d3/s905d3-gpio.h>
 #include <soc/aml-s905d3/s905d3-hw.h>
 
@@ -127,10 +127,9 @@ zx_status_t CreateGpioHPlatformDevice(
       .instance_id = 1,
       .mmio = kGpioMmios,
       .metadata = std::move(gpio_h_metadata),
-      .properties =
-          std::vector{
-              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-g12a-gpio"),
-          },
+      .properties = std::vector{
+          fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-g12a-gpio"),
+      },
   }};
 
   fidl::Arena<> fidl_arena;
@@ -184,10 +183,9 @@ zx_status_t CreateGpioCPlatformDevice(
       .instance_id = 2,
       .mmio = kGpioMmios,
       .metadata = std::move(gpio_c_metadata),
-      .properties =
-          std::vector{
-              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-g12a-gpio"),
-          },
+      .properties = std::vector{
+          fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-g12a-gpio"),
+      },
   }};
 
   fidl::Arena<> fidl_arena;

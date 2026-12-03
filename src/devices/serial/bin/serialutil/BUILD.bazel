@@ -39,13 +39,9 @@ fx_cc_binary(
 fx_cc_test_binary(
     name = "serialutil-test-bin",
     srcs = ["serialutil-test.cc"],
-    # Required in Bazel for angled workspace-root `#include <sdk/lib/...>` and
-    # `#include <src/...>`, and `#include "serial.h"` from `//src/devices/serial/drivers/serial`.
+    # Required in Bazel for `#include "serial.h"` from `//src/devices/serial/drivers/serial`.
     # @bazel2gn:skip
-    copts = [
-        "-I.",
-        "-Isrc/devices/serial/drivers/serial",
-    ],
+    copts = ["-Isrc/devices/serial/drivers/serial"],
     gn_output_name = "serialutil-test",
     deps = [
         ":common",

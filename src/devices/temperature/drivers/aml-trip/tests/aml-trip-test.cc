@@ -19,9 +19,8 @@
 #include <limits>
 
 #include <gtest/gtest.h>
-#include <src/devices/temperature/drivers/aml-trip/aml-trip-device.h>
 
-#include "../aml-trip-device.h"
+#include "src/devices/temperature/drivers/aml-trip/aml-trip-device.h"
 #include "src/lib/testing/predicates/status.h"
 
 namespace temperature::test {
