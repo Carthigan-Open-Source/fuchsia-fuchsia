@@ -88,6 +88,7 @@ const TASK_ENTRIES: &[(&[u8], FileMode)] = &[
     (b"wchan", mode!(IFREG, 0o444)),
     (b"clear_refs", mode!(IFREG, 0o200)),
     (b"pagemap", mode!(IFREG, 0o400)),
+    (b"personality", mode!(IFREG, 0o400)),
     // "task" must be last so we can dynamically include it for ThreadGroups.
     (b"task", mode!(IFDIR, 0o555)),
 ];
@@ -393,6 +394,7 @@ impl FsNodeOps for TaskDirectoryNode {
                 PTRACE_MODE_READ_FSCREDS,
                 |current_task, task| Ok(ProcPagemapFile::new(current_task, &task)),
             )),
+            b"personality" => Box::new(PersonalityFile::new_node(target)),
             b"task" => Box::new(TaskListDirectory::new_node(target.pid)),
             name => unreachable!(
                 "entry \"{:?}\" should be supported to keep in sync with task_entries()",
@@ -2316,6 +2318,30 @@ impl BytesFileOps for ClearRefsFile {
         Ok(())
     }
 }
+
+#[derive(Clone)]
+struct PersonalityFile {
+    target: TaskContainer,
+}
+
+impl PersonalityFile {
+    fn new_node(target: TaskContainer) -> impl FsNodeOps {
+        DynamicFile::new_node(Self { target })
+    }
+}
+
+impl DynamicFileSource for PersonalityFile {
+    fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
+        let task = self.target.get_task()?;
+        current_task
+            .check_ptrace_access_mode(PTRACE_MODE_ATTACH_FSCREDS, &task)
+            .map_err(|_| errno!(EPERM))?;
+        let personality = task.read().personality.bits();
+        writeln!(sink, "{personality:08x}")?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
