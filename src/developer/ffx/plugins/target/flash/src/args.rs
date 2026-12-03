@@ -13,6 +13,8 @@ const FLASH_TIMEOUT_RATE_KEY: &str = "fastboot.flash.timeout_rate";
 const DEFAULT_FLASH_TIMEOUT_RATE_MB_PER_SEC: f64 = 2.0;
 const FLASH_MIN_TIMEOUT_SECS_KEY: &str = "fastboot.flash.min_timeout_secs";
 const DEFAULT_FLASH_MIN_TIMEOUT_SECS: u64 = 60;
+/// `ffx_config` key overriding the adaptive streaming `Flash` chunk cap in bytes (`0` = uncapped).
+pub const FLASH_STREAM_MAX_CHUNK_BYTES_KEY: &str = "fastboot.flash.stream_max_chunk_bytes";
 
 #[ffx_command()]
 #[derive(ArgsInfo, FromArgs, Default, Clone, Debug, PartialEq)]
@@ -148,7 +150,29 @@ impl FlashCommand {
         }
     }
 
+    pub fn stream_max_chunk_bytes(
+        context: &EnvironmentContext,
+    ) -> Result<Option<u64>, ffx_config::api::ConfigError> {
+        match context.get::<u64, _>(FLASH_STREAM_MAX_CHUNK_BYTES_KEY) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(
+                ffx_config::api::ConfigError::NoValueSet(_)
+                | ffx_config::api::ConfigError::KeyNotFound,
+            ) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn to_manifest(self, context: &EnvironmentContext) -> ManifestParams {
+        let stream_max_chunk_bytes = Self::stream_max_chunk_bytes(context).ok().flatten();
+        self.to_manifest_with_stream_max_chunk_bytes(context, stream_max_chunk_bytes)
+    }
+
+    pub fn to_manifest_with_stream_max_chunk_bytes(
+        self,
+        context: &EnvironmentContext,
+        stream_max_chunk_bytes: Option<u64>,
+    ) -> ManifestParams {
         let flash_min_timeout_seconds = self.min_timeout_secs(context).ok().unwrap();
         let flash_timeout_rate_mb_per_second = self.timeout_rate(context).ok().unwrap();
         let manifest = self.manifest.or(self.manifest_path);
@@ -164,6 +188,7 @@ impl FlashCommand {
             flash_timeout_rate_mb_per_second,
             ssh_key: self.authorized_keys,
             streaming_flash: self.streaming_flash,
+            stream_max_chunk_bytes,
             skip_partitions: self.skip_partition,
         }
     }
@@ -329,5 +354,61 @@ mod test {
         let params = cmd.to_manifest(&env.context);
         assert_eq!(params.flash_min_timeout_seconds, 120);
         assert_eq!(params.flash_timeout_rate_mb_per_second, 8.0);
+    }
+
+    #[fuchsia::test]
+    fn test_flash_stream_max_chunk_bytes_config() {
+        assert_eq!(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, "fastboot.flash.stream_max_chunk_bytes");
+        let manifest_cap = |ctx: &EnvironmentContext| {
+            FlashCommand::default().to_manifest(ctx).stream_max_chunk_bytes
+        };
+
+        let env_unset = ffx_config::test_env().build().expect("test env");
+        assert_eq!(FlashCommand::stream_max_chunk_bytes(&env_unset.context).expect("unset"), None);
+        assert_eq!(manifest_cap(&env_unset.context), None);
+
+        let env_zero = ffx_config::test_env()
+            .runtime_config(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, 0)
+            .build()
+            .expect("test env");
+        assert_eq!(FlashCommand::stream_max_chunk_bytes(&env_zero.context).expect("zero"), Some(0));
+        assert_eq!(manifest_cap(&env_zero.context), Some(0));
+
+        let env_str = ffx_config::test_env()
+            .runtime_config(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, "16777216")
+            .build()
+            .expect("test env");
+        assert_eq!(
+            FlashCommand::stream_max_chunk_bytes(&env_str.context).expect("string u64"),
+            Some(16_777_216)
+        );
+        assert_eq!(manifest_cap(&env_str.context), Some(16_777_216));
+
+        let strict_ctx = EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            ffx_config::ConfigMap::new(),
+        )
+        .expect("strict context");
+        assert_eq!(FlashCommand::stream_max_chunk_bytes(&strict_ctx).expect("strict unset"), None);
+        assert_eq!(manifest_cap(&strict_ctx), None);
+
+        let env_invalid = ffx_config::test_env()
+            .runtime_config(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, "16M")
+            .build()
+            .expect("test env");
+        assert!(FlashCommand::stream_max_chunk_bytes(&env_invalid.context).is_err());
+        assert_eq!(manifest_cap(&env_invalid.context), None);
+        assert_eq!(
+            FlashCommand::default()
+                .to_manifest_with_stream_max_chunk_bytes(&env_invalid.context, Some(8_388_608))
+                .stream_max_chunk_bytes,
+            Some(8_388_608)
+        );
+        assert_eq!(
+            FlashCommand::default()
+                .to_manifest_with_stream_max_chunk_bytes(&env_str.context, None)
+                .stream_max_chunk_bytes,
+            None
+        );
     }
 }

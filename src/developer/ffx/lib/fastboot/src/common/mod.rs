@@ -21,7 +21,9 @@ use ffx_config::EnvironmentContext;
 use ffx_fastboot_interface::fastboot_interface::{
     FastbootError, FastbootInterface, FlashError, RebootEvent, StageError, UploadProgress,
 };
-use ffx_fastboot_interface::stream::{RawStreamIterator, SparseStreamIterator, StreamCommand};
+use ffx_fastboot_interface::stream::{
+    RawStreamIterator, SparseStreamIterator, StreamChunkSchedule, StreamCommand, StreamOp,
+};
 use ffx_fastboot_interface::util::U32_SIZE;
 use ffx_flash_manifest::{ManifestParams, OemFile, SSH_OEM_COMMAND};
 use futures::prelude::*;
@@ -484,9 +486,10 @@ fn create_streaming_iter(
     segment_size_bytes: u64,
     partition_start_byte: u64,
     partition_size_bytes: u64,
+    schedule: StreamChunkSchedule,
 ) -> std::result::Result<(StreamCommands, u64), StreamInitError> {
     log::info!(
-        "Fastboot streaming download segment limit: {} bytes ({:.2} MiB)",
+        "Fastboot streaming max-download-size limit: {} bytes ({:.2} MiB)",
         max_download_bytes,
         max_download_bytes as f64 / (1024.0 * 1024.0)
     );
@@ -546,7 +549,12 @@ fn create_streaming_iter(
 
     let (commands, expanded_file_size): (StreamCommands, u64) = if is_sparse {
         let sparse_reader = SparseReader::new(reader).map_err(StreamInitError::fatal)?;
-        let iter = SparseStreamIterator::new(max_download_bytes, sparse_reader);
+        let iter = SparseStreamIterator::with_schedule(
+            max_download_bytes,
+            segment_size_bytes,
+            sparse_reader,
+            schedule,
+        );
         let expanded_size = iter.get_expanded_size();
 
         (Box::new(iter), expanded_size)
@@ -557,12 +565,13 @@ fn create_streaming_iter(
                 "File size is not a multiple of {U32_SIZE}: {expected}"
             )));
         }
-        let iter = RawStreamIterator::new(
+        let iter = RawStreamIterator::with_schedule(
             reader,
             expected,
             max_download_bytes,
             segment_size_bytes,
             partition_start_byte,
+            schedule,
         )
         .map_err(StreamInitError::fatal)?;
 
@@ -584,6 +593,7 @@ struct StreamerTask<'a> {
     init_rx: Option<oneshot::Receiver<std::result::Result<u64, StreamInitError>>>,
     expanded_file_size: Option<u64>,
     cmd_rx: Receiver<std::io::Result<StreamCommand>>,
+    schedule: StreamChunkSchedule,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -595,7 +605,9 @@ impl<'a> StreamerTask<'a> {
         segment_size_bytes: u64,
         partition_start_byte: u64,
         partition_size_bytes: u64,
+        schedule: StreamChunkSchedule,
     ) -> Self {
+        let producer_schedule = schedule.clone();
         let (init_tx, init_rx) = oneshot::channel();
         // Capacity 1 keeps one pre-hashed command ready while the active command uploads over the
         // wire; reserving the slot before advancing `commands` bounds host RAM to at most two
@@ -608,6 +620,7 @@ impl<'a> StreamerTask<'a> {
                 segment_size_bytes,
                 partition_start_byte,
                 partition_size_bytes,
+                producer_schedule,
             ) {
                 Ok(streamer) => streamer,
                 Err(e) => {
@@ -631,7 +644,14 @@ impl<'a> StreamerTask<'a> {
             }
         });
 
-        Self { partition_name, init_rx: Some(init_rx), expanded_file_size: None, cmd_rx, handle }
+        Self {
+            partition_name,
+            init_rx: Some(init_rx),
+            expanded_file_size: None,
+            cmd_rx,
+            schedule,
+            handle,
+        }
     }
 
     async fn wait_initialized(&mut self) -> std::result::Result<u64, StreamInitError> {
@@ -662,15 +682,9 @@ async fn stream_partition_task<'a, T: FastbootInterface>(
     mut streamer_task: StreamerTask<'a>,
     fastboot_interface: &mut T,
     timeouts: FlashTimeouts,
-    manage_gbl_async: bool,
 ) -> Result<u64> {
     let expanded_file_size = streamer_task.wait_initialized().await?;
-    let StreamerTask { partition_name, cmd_rx, handle, .. } = streamer_task;
-    let gbl_async_enabled = if manage_gbl_async {
-        try_enable_gbl_async_tasks(fastboot_interface).await?
-    } else {
-        false
-    };
+    let StreamerTask { partition_name, cmd_rx, schedule, handle, .. } = streamer_task;
 
     let (prog_client, prog_server) = mpsc::channel(3);
     let server_task = async |mut prog_server: Receiver<UploadProgress>| -> Result<()> {
@@ -695,9 +709,17 @@ async fn stream_partition_task<'a, T: FastbootInterface>(
             let command = command.map_err(|e| {
                 std::io::Error::new(e.kind(), format!("reading the {partition_name} image: {e}"))
             })?;
+            let flash_len = match &command.op {
+                StreamOp::Flash { data, .. } => Some(data.len_u64().get()),
+                StreamOp::Fill { .. } => None,
+            };
             // Large commands, e.g. long fills, take a while to write.
             let timeout = timeouts.for_bytes(command.length_bytes().get());
+            let started = std::time::Instant::now();
             fastboot_interface.stream(partition_name, command, &prog_client, timeout).await?;
+            if let Some(bytes) = flash_len {
+                schedule.observe_flash_transfer(bytes, started.elapsed());
+            }
         }
         prog_client
             .send(UploadProgress::OnFinished)
@@ -723,17 +745,7 @@ async fn stream_partition_task<'a, T: FastbootInterface>(
         async { try_join!(producer_task, stream_task(prog_client, cmd_rx)) },
         server_task(prog_server),
     );
-    let flash_res = stream_res.map(|_| ()).and(server_res);
-    if gbl_async_enabled {
-        finish_gbl_async_tasks(
-            fastboot_interface,
-            timeouts.for_bytes(expanded_file_size),
-            flash_res,
-        )
-        .await?;
-    } else {
-        flash_res?;
-    }
+    stream_res.map(|_| ()).and(server_res)?;
     let duration = Utc::now().signed_duration_since(start_time);
     messenger
         .send(Event::FlashPartitionFinished { partition_name: partition_name.to_owned(), duration })
@@ -907,6 +919,7 @@ pub async fn flash_partition_impl<T: FastbootInterface>(
     flash_timeout_rate_mb_per_second: f64,
     override_max_download_size: Option<NonZeroU64>,
     streaming_flash: bool,
+    stream_max_chunk_bytes: Option<u64>,
 ) -> Result<()> {
     if streaming_flash
         && let Some(segment_size) = probe_streaming_var::<u32>(STREAM_SEGMENT_SIZE, fb_intf).await?
@@ -922,6 +935,9 @@ pub async fn flash_partition_impl<T: FastbootInterface>(
             None => get_hex_int::<u32>(MAX_DOWNLOAD_SIZE_VAR, fb_intf).await?.into(),
         };
         if let Some(max_download_bytes) = NonZeroU64::new(max_download_bytes) {
+            let gbl_async_enabled = try_enable_gbl_async_tasks(fb_intf).await?;
+            let schedule =
+                StreamChunkSchedule::for_session(stream_max_chunk_bytes, gbl_async_enabled);
             let mut streamer_task = StreamerTask::spawn(
                 name,
                 file_to_upload.to_owned(),
@@ -929,30 +945,33 @@ pub async fn flash_partition_impl<T: FastbootInterface>(
                 segment_size.into(),
                 partition_start,
                 partition_size,
+                schedule,
             );
+            let timeouts = FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second);
+            let finish_async = async |fb: &mut T, bytes: u64, res: Result<()>| -> Result<()> {
+                if gbl_async_enabled {
+                    finish_gbl_async_tasks(fb, timeouts.for_bytes(bytes), res).await
+                } else {
+                    res
+                }
+            };
             match streamer_task.wait_initialized().await {
-                Ok(_) => {
-                    let timeouts =
-                        FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second);
-                    return stream_partition_task(
-                        &messenger,
-                        streamer_task,
-                        fb_intf,
-                        timeouts,
-                        true,
-                    )
-                    .await
-                    .map(|_| ());
+                Ok(expanded_size) => {
+                    let res = stream_partition_task(&messenger, streamer_task, fb_intf, timeouts)
+                        .await
+                        .map(|_| ());
+                    return finish_async(fb_intf, expanded_size, res).await;
                 }
                 Err(StreamInitError::Ineligible(reason)) => {
                     let _ = streamer_task.handle.await;
+                    finish_async(fb_intf, 0, Ok(())).await?;
                     log::info!(
                         "Partition {name} ineligible for streaming flash ({reason}); falling back to standard flash"
                     );
                 }
                 Err(StreamInitError::Fatal(err)) => {
                     let _ = streamer_task.handle.await;
-                    return Err(*err);
+                    return finish_async(fb_intf, 0, Err(*err)).await;
                 }
             }
         }
@@ -1174,6 +1193,7 @@ pub async fn flash_partitions<
     min_timeout_secs: u64,
     flash_timeout_rate_mb_per_second: f64,
     streaming_flash: bool,
+    stream_max_chunk_bytes: Option<u64>,
 ) -> Result<()> {
     if streaming_flash
         && let Ok(segment_size) =
@@ -1187,6 +1207,7 @@ pub async fn flash_partitions<
             segment_size,
             min_timeout_secs,
             flash_timeout_rate_mb_per_second,
+            stream_max_chunk_bytes,
         )
         .await
     } else {
@@ -1271,6 +1292,35 @@ pub async fn flash_partitions_stream<
     stream_segment_size: u64,
     min_timeout_secs: u64,
     flash_timeout_rate_mb_per_second: f64,
+    stream_max_chunk_bytes: Option<u64>,
+) -> Result<()> {
+    flash_partitions_stream_with_schedule(
+        messenger,
+        file_resolver,
+        partitions,
+        fastboot_interface,
+        stream_segment_size,
+        FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second),
+        stream_max_chunk_bytes,
+        None,
+    )
+    .await
+}
+
+async fn flash_partitions_stream_with_schedule<
+    'a,
+    F: FileResolver + Sync,
+    P: Partition + 'a,
+    T: FastbootInterface,
+>(
+    messenger: &Sender<Event>,
+    file_resolver: &mut F,
+    partitions: impl IntoIterator<Item = &'a P>,
+    fastboot_interface: &mut T,
+    stream_segment_size: u64,
+    timeouts: FlashTimeouts,
+    stream_max_chunk_bytes: Option<u64>,
+    schedule_override: Option<StreamChunkSchedule>,
 ) -> Result<()> {
     let resolved_partitions =
         resolve_partitions(partitions, file_resolver, fastboot_interface).await?;
@@ -1281,9 +1331,8 @@ pub async fn flash_partitions_stream<
     let max_download_bytes: u64 = NonZeroU64::new(
         get_hex_int::<u32>(MAX_DOWNLOAD_SIZE_VAR, fastboot_interface).await?.into(),
     )
-    .ok_or_else(|| streaming_err_helper(format!("Max download size of 0")))?
+    .ok_or_else(|| streaming_err_helper("Max download size of 0".to_string()))?
     .into();
-    let timeouts = FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second);
 
     let mut partition_ranges = Vec::new();
     for (name, file_to_upload) in resolved_partitions {
@@ -1301,6 +1350,9 @@ pub async fn flash_partitions_stream<
     }
 
     let gbl_async_enabled = try_enable_gbl_async_tasks(fastboot_interface).await?;
+    let schedule = schedule_override.unwrap_or_else(|| {
+        StreamChunkSchedule::for_session(stream_max_chunk_bytes, gbl_async_enabled)
+    });
     let mut attempted_bytes = 0u64;
     let mut flash_res = Ok(());
 
@@ -1313,6 +1365,7 @@ pub async fn flash_partitions_stream<
                 stream_segment_size,
                 partition_start,
                 partition_size,
+                schedule.clone(),
             )
         },
     );
@@ -1325,14 +1378,9 @@ pub async fn flash_partitions_stream<
         match streamer_task.wait_initialized().await {
             Ok(expanded_size) => {
                 attempted_bytes = attempted_bytes.saturating_add(expanded_size);
-                if let Err(err) = stream_partition_task(
-                    messenger,
-                    streamer_task,
-                    fastboot_interface,
-                    timeouts,
-                    false,
-                )
-                .await
+                if let Err(err) =
+                    stream_partition_task(messenger, streamer_task, fastboot_interface, timeouts)
+                        .await
                 {
                     flash_res = Err(err);
                     break;
@@ -1451,6 +1499,7 @@ where
         cmd.flash_min_timeout_seconds,
         cmd.flash_timeout_rate_mb_per_second,
         cmd.streaming_flash,
+        cmd.stream_max_chunk_bytes,
     )
     .await?;
     if flashing_any
@@ -1487,6 +1536,7 @@ where
         cmd.flash_min_timeout_seconds,
         cmd.flash_timeout_rate_mb_per_second,
         cmd.streaming_flash,
+        cmd.stream_max_chunk_bytes,
     )
     .await?;
     if !cmd.no_bootloader_reboot && is_userspace_fastboot(fastboot_interface).await? {
@@ -1607,6 +1657,7 @@ mod test {
     use ffx_fastboot_interface::interface_factory::{
         InterfaceFactory, InterfaceFactoryBase, InterfaceFactoryError,
     };
+    use ffx_fastboot_interface::stream::STREAM_INITIAL_CHUNK_BYTES;
     use ffx_fastboot_interface::test::setup;
     use ffx_fastboot_interface::util::multi_chain;
     use ffx_flash_manifest::v2::FlashManifest;
@@ -1665,8 +1716,9 @@ mod test {
             segment_size_bytes,
             partition_start_byte,
             partition_size_bytes,
+            StreamChunkSchedule::uncapped(),
         );
-        stream_partition_task(messenger, streamer_task, fastboot_interface, timeouts, false)
+        stream_partition_task(messenger, streamer_task, fastboot_interface, timeouts)
             .await
             .map(|_| ())
     }
@@ -1691,6 +1743,7 @@ mod test {
             flash_timeout_rate_mb_per_second,
             None,
             true,
+            None,
         )
         .await
     }
@@ -2262,6 +2315,7 @@ mod test {
             4096,
             360,
             1000.0,
+            None,
         )
         .await?;
         drop(var_client);
@@ -2340,6 +2394,7 @@ mod test {
                 0x1000,
                 0,
                 0x1000000,
+                StreamChunkSchedule::default_adaptive(),
             )
             .is_err()
         );
@@ -2397,6 +2452,7 @@ mod test {
             4096,
             360,
             1000.0,
+            None,
         )
         .await?;
 
@@ -2423,8 +2479,10 @@ mod test {
         }
 
         let (messenger, mut rx) = mpsc::channel(20);
-        flash_partition_impl(messenger, "zircon_a", path_str, &mut mock, 360, 1000.0, None, false)
-            .await?;
+        flash_partition_impl(
+            messenger, "zircon_a", path_str, &mut mock, 360, 1000.0, None, false, None,
+        )
+        .await?;
 
         assert_eq!(state.lock().unwrap().get_var_call_count(STREAM_SEGMENT_SIZE), (true, 0));
 
@@ -2494,8 +2552,17 @@ mod test {
 
         let (messenger, mut rx) = mpsc::channel(50);
         let mut resolver = TestResolver::new();
-        flash_partitions(&messenger, &mut resolver, &partitions, &mut mock, 360, 1000.0, false)
-            .await?;
+        flash_partitions(
+            &messenger,
+            &mut resolver,
+            &partitions,
+            &mut mock,
+            360,
+            1000.0,
+            false,
+            None,
+        )
+        .await?;
         drop(messenger);
 
         assert_eq!(state.lock().unwrap().get_var_call_count(STREAM_SEGMENT_SIZE), (true, 0));
@@ -2553,9 +2620,17 @@ mod test {
 
         let (messenger, _rx) = mpsc::channel(20);
         let mut resolver = TestResolver::new();
-        let res =
-            flash_partitions(&messenger, &mut resolver, &partitions, &mut mock, 360, 1000.0, true)
-                .await;
+        let res = flash_partitions(
+            &messenger,
+            &mut resolver,
+            &partitions,
+            &mut mock,
+            360,
+            1000.0,
+            true,
+            None,
+        )
+        .await;
         assert!(res.is_err());
         Ok(())
     }
@@ -2591,6 +2666,7 @@ mod test {
             1000.0,
             None,
             true,
+            None,
         )
         .await;
 
@@ -2629,6 +2705,7 @@ mod test {
             1000.0,
             None,
             true,
+            None,
         )
         .await;
 
@@ -2663,6 +2740,7 @@ mod test {
             1000.0,
             None,
             true,
+            None,
         )
         .await?;
 
@@ -2696,7 +2774,14 @@ mod test {
         file.write_all(&sparse_bytes).unwrap();
         file.flush().unwrap();
 
-        let res = create_streaming_iter(tmp_path.to_str().unwrap(), 0x4000, 0x1000, 0, 0x10000);
+        let res = create_streaming_iter(
+            tmp_path.to_str().unwrap(),
+            0x4000,
+            0x1000,
+            0,
+            0x10000,
+            StreamChunkSchedule::default_adaptive(),
+        );
         assert!(
             matches!(res, Err(StreamInitError::Fatal(err)) if matches!(*err, FfxFastbootError::Sparse(_))),
             "corrupt sparse image must fail with SparseError rather than raw fallback"
@@ -2818,6 +2903,7 @@ mod test {
             1000.0,
             None,
             true,
+            None,
         )
         .await
     }
@@ -2842,6 +2928,7 @@ mod test {
             10.0,
             None,
             false,
+            None,
         )
         .await?;
         flash_partition_impl(
@@ -2853,6 +2940,7 @@ mod test {
             10.0,
             None,
             false,
+            None,
         )
         .await?;
 
@@ -2888,6 +2976,7 @@ mod test {
             10.0,
             None,
             false,
+            None,
         )
         .await?;
 
@@ -2932,6 +3021,7 @@ mod test {
             10.0,
             None,
             true,
+            None,
         )
         .await
         .unwrap_err();
@@ -2969,6 +3059,7 @@ mod test {
             10.0,
             None,
             true,
+            None,
         )
         .await
         .unwrap_err();
@@ -3030,6 +3121,7 @@ mod test {
                 10.0,
                 None,
                 true,
+                None,
             )
             .await
             .is_err()
@@ -3048,8 +3140,10 @@ mod test {
         let mut resolver = TestResolver::new();
         let empty: Vec<ffx_flash_manifest::v1::Partition> = vec![];
 
-        flash_partitions(&messenger, &mut resolver, &empty, &mut mock, 120, 10.0, false).await?;
-        flash_partitions(&messenger, &mut resolver, &empty, &mut mock, 120, 10.0, true).await?;
+        flash_partitions(&messenger, &mut resolver, &empty, &mut mock, 120, 10.0, false, None)
+            .await?;
+        flash_partitions(&messenger, &mut resolver, &empty, &mut mock, 120, 10.0, true, None)
+            .await?;
 
         let state = state.lock().unwrap();
         assert_eq!(state.get_var_call_count(VERSION_GBL_VAR), (true, 0));
@@ -3104,6 +3198,7 @@ mod test {
             10.0,
             None,
             true,
+            None,
         )
         .await?;
 
@@ -3126,14 +3221,322 @@ mod test {
             None,
             None,
         )];
-        flash_partitions(&messenger, &mut resolver, &parts, &mut cached_mock, 120, 10.0, true)
-            .await?;
-        flash_partitions(&messenger, &mut resolver, &parts, &mut cached_mock, 120, 10.0, false)
-            .await?;
+        flash_partitions(
+            &messenger,
+            &mut resolver,
+            &parts,
+            &mut cached_mock,
+            120,
+            10.0,
+            true,
+            None,
+        )
+        .await?;
+        flash_partitions(
+            &messenger,
+            &mut resolver,
+            &parts,
+            &mut cached_mock,
+            120,
+            10.0,
+            false,
+            None,
+        )
+        .await?;
 
         let state = state.lock().unwrap();
         assert_eq!(state.get_var_call_count(VERSION_GBL_VAR), (true, 0));
         assert!(state.oem_commands.is_empty());
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_partitions_stream_adaptive_async_vs_uncapped_sync() -> Result<()> {
+        let (mut fa, pa) = NamedTempFile::new().unwrap().into_parts();
+        fa.write_all(&(0..16_384usize).map(|i| ((i * 5 + 1) & 0xff) as u8).collect::<Vec<_>>())
+            .unwrap();
+        fa.flush().unwrap();
+        let (mut fb, pb) = NamedTempFile::new().unwrap().into_parts();
+        SparseImageBuilder::new()
+            .add_source(DataSource::Buffer(
+                (0..16_384usize).map(|i| ((i * 11 + 9) & 0xff) as u8).collect(),
+            ))
+            .build(&mut fb)
+            .expect("sparse build");
+        fb.flush().unwrap();
+
+        let mk = |n: &str, p: &std::path::Path| {
+            ffx_flash_manifest::v1::Partition::new(n.into(), p.to_str().unwrap().into(), None, None)
+        };
+        let parts = vec![mk("zircon_a", &pa), mk("fvm", &pb)];
+        let mut resolver = TestResolver::new();
+        let expected_oem = vec![
+            format!("oem {GBL_ENABLE_ASYNC_TASK_COMMAND}"),
+            format!("oem {GBL_SYNC_TASKS_COMMAND}"),
+            format!("oem {GBL_DISABLE_ASYNC_TASK_COMMAND}"),
+        ];
+
+        // 1. Async GBL: feeds adaptive ramp feedback across partitions.
+        let (state, mut mock) = setup();
+        state.lock().unwrap().set_multiple_vars([
+            (MAX_DOWNLOAD_SIZE_VAR, "0x0fc00000"),
+            (VERSION_GBL_VAR, "gbl.2026"),
+            ("partition-size:zircon_a", "0x100000"),
+            ("partition-start:zircon_a", "0x0"),
+            ("partition-size:fvm", "0x100000"),
+            ("partition-start:fvm", "0x100000"),
+        ]);
+        let sched = StreamChunkSchedule::with_adaptive_bounds(
+            4096,
+            16_384,
+            std::time::Duration::from_secs(60),
+        );
+        let (tx, _rx) = mpsc::channel(64);
+        flash_partitions_stream_with_schedule(
+            &tx,
+            &mut resolver,
+            &parts,
+            &mut mock,
+            4096,
+            FlashTimeouts::new(360, 1000.0),
+            None,
+            Some(sched.clone()),
+        )
+        .await?;
+        assert!(sched.current_cap_bytes().unwrap() >= 8192, "fast uploads must ramp shared cap");
+        assert_eq!(state.lock().unwrap().oem_commands, expected_oem);
+
+        // 2. Legacy sync target stays uncapped (single 16 KiB chunk).
+        let ok = |s: &str| Reply::Okay(s.to_owned());
+        let mut sync_t = TestTransport::new();
+        sync_t.extend([
+            ok("0x0fc00000"),
+            ok("0x100000"),
+            ok("0x0"),
+            Reply::Fail("no gbl".into()),
+            Reply::Data(16_384),
+            ok(""),
+            ok(""),
+        ]);
+        let mut sync_client = FastbootProxy::new("y".into(), sync_t, TestTransportFactory {});
+        let (stx, mut srx) = mpsc::channel(32);
+        flash_partitions_stream(
+            &stx,
+            &mut resolver,
+            &parts[..1],
+            &mut sync_client,
+            4096,
+            360,
+            1000.0,
+            None,
+        )
+        .await?;
+        drop(stx);
+        let mut sync_sizes = Vec::new();
+        while let Some(ev) = srx.recv().await {
+            if let Event::Upload(UploadProgress::OnProgress { bytes_written }) = ev {
+                sync_sizes.push(bytes_written);
+            }
+        }
+        assert_eq!(sync_sizes, vec![16_384]);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_partition_impl_gbl_async_init_errors() -> Result<()> {
+        let expected_cycle = vec![
+            format!("oem {GBL_ENABLE_ASYNC_TASK_COMMAND}"),
+            format!("oem {GBL_SYNC_TASKS_COMMAND}"),
+            format!("oem {GBL_DISABLE_ASYNC_TASK_COMMAND}"),
+        ];
+
+        // Case 1: `StreamInitError::Ineligible` (raw size not a multiple of 4) must sync and
+        // disable GBL async tasks before falling back to standard flash.
+        let (mut unaligned_file, unaligned_path) = NamedTempFile::new().unwrap().into_parts();
+        unaligned_file.write_all(&[1u8; 10]).unwrap();
+        unaligned_file.flush().unwrap();
+
+        let (state, mut mock) = setup();
+        state.lock().unwrap().set_multiple_vars([
+            (STREAM_SEGMENT_SIZE, "0x1000"),
+            (MAX_DOWNLOAD_SIZE_VAR, "0x4000"),
+            (VERSION_GBL_VAR, "gbl.2026"),
+            ("partition-start:zircon_a", "0x2000"),
+            ("partition-size:zircon_a", "0x10000"),
+        ]);
+        let (tx, mut rx) = mpsc::channel(20);
+        flash_partition_impl(
+            tx,
+            "zircon_a",
+            unaligned_path.to_str().unwrap(),
+            &mut mock,
+            360,
+            1000.0,
+            None,
+            true,
+            None,
+        )
+        .await?;
+        let mut basic_flashed = false;
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, Event::FlashPartition { ref partition_name } if partition_name == "zircon_a")
+            {
+                basic_flashed = true;
+            }
+        }
+        assert!(basic_flashed, "ineligible image must fall back to basic flash");
+        let mut expected_fallback_oems = expected_cycle.clone();
+        expected_fallback_oems.extend(expected_cycle.clone());
+        assert_eq!(state.lock().unwrap().oem_commands, expected_fallback_oems);
+
+        // Case 2: `StreamInitError::Fatal` (image larger than partition) must sync and disable
+        // GBL async tasks and return the fatal error without falling back.
+        let (mut oversized_file, oversized_path) = NamedTempFile::new().unwrap().into_parts();
+        oversized_file.write_all(&[0xabu8; 0x4000]).unwrap();
+        oversized_file.flush().unwrap();
+
+        let (fatal_state, mut fatal_mock) = setup();
+        fatal_state.lock().unwrap().set_multiple_vars([
+            (STREAM_SEGMENT_SIZE, "0x1000"),
+            (MAX_DOWNLOAD_SIZE_VAR, "0x4000"),
+            (VERSION_GBL_VAR, "gbl.2026"),
+            ("partition-start:zircon_a", "0x2000"),
+            ("partition-size:zircon_a", "0x2000"),
+        ]);
+        let (fatal_tx, _fatal_rx) = mpsc::channel(20);
+        let err = flash_partition_impl(
+            fatal_tx,
+            "zircon_a",
+            oversized_path.to_str().unwrap(),
+            &mut fatal_mock,
+            360,
+            1000.0,
+            None,
+            true,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FfxFastbootError::StreamingFlash { .. }));
+        assert_eq!(fatal_state.lock().unwrap().oem_commands, expected_cycle);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_stream_wires_for_session_cap_and_async_default() -> Result<()> {
+        let build_client = |prologue: &[&str], chunks: &[u32], sentinel: &str| {
+            let ok = |reply: &str| Reply::Okay(reply.to_owned());
+            let mut transport = TestTransport::new();
+            transport.extend(prologue.iter().map(|reply| ok(reply)));
+            for &chunk_size in chunks {
+                transport.extend([Reply::Data(chunk_size), ok(""), ok("")]);
+            }
+            transport.extend([ok(""), ok(""), ok(sentinel)]);
+            FastbootProxy::new(sentinel.into(), transport, TestTransportFactory {})
+        };
+        let collect_progress = async |mut receiver: mpsc::Receiver<Event>| {
+            let mut sizes = Vec::new();
+            while let Some(event) = receiver.recv().await {
+                if let Event::Upload(UploadProgress::OnProgress { bytes_written }) = event {
+                    sizes.push(bytes_written);
+                }
+            }
+            sizes
+        };
+        let run_single =
+            async |path, part_size, cap, chunks: &[u32], sentinel| -> Result<Vec<u64>> {
+                let mut client = build_client(
+                    &["0x1000", "0x0", part_size, "0x0fc00000", "gbl.2026", ""],
+                    chunks,
+                    sentinel,
+                );
+                let (sender, receiver) = mpsc::channel(32);
+                let (result, sizes) = tokio::join!(
+                    flash_partition_impl(
+                        sender,
+                        "zircon_a",
+                        path,
+                        &mut client,
+                        360,
+                        1000.0,
+                        None,
+                        true,
+                        cap,
+                    ),
+                    collect_progress(receiver),
+                );
+                result?;
+                assert!(verify_variable_value("product", sentinel, &mut client).await?);
+                Ok(sizes)
+            };
+
+        let (mut raw_file, raw_path) = NamedTempFile::new().unwrap().into_parts();
+        let raw_payload: Vec<u8> = (0..16_384usize).map(|i| ((i * 5 + 1) & 0xff) as u8).collect();
+        raw_file.write_all(&raw_payload).unwrap();
+        raw_file.flush().unwrap();
+        let raw_path_str = raw_path.to_str().unwrap();
+
+        // 1. `flash_partition_impl` with `Some(4096)` caps 16 KiB into four 4 KiB chunks.
+        let single_sizes =
+            run_single(raw_path_str, "0x100000", Some(4096), &[4096; 4], "after-single-cap")
+                .await?;
+        assert_eq!(single_sizes, vec![4096, 4096, 4096, 4096]);
+
+        // 2. `flash_partitions_stream` (no `schedule_override`) with `Some(4096)` caps end-to-end.
+        let parts = [ffx_flash_manifest::v1::Partition::new(
+            "zircon_a".into(),
+            raw_path_str.into(),
+            None,
+            None,
+        )];
+        let mut resolver = TestResolver::new();
+        let mut multi_client = build_client(
+            &["0x0fc00000", "0x100000", "0x0", "gbl.2026", ""],
+            &[4096; 4],
+            "after-multi-cap",
+        );
+        let (sender, receiver) = mpsc::channel(32);
+        let (multi_res, multi_sizes) = tokio::join!(
+            async {
+                let res = flash_partitions_stream(
+                    &sender,
+                    &mut resolver,
+                    &parts,
+                    &mut multi_client,
+                    4096,
+                    360,
+                    1000.0,
+                    Some(4096),
+                )
+                .await;
+                drop(sender);
+                res
+            },
+            collect_progress(receiver),
+        );
+        multi_res?;
+        assert_eq!(multi_sizes, vec![4096, 4096, 4096, 4096]);
+        assert!(verify_variable_value("product", "after-multi-cap", &mut multi_client).await?);
+
+        // 3. `flash_partition_impl` with `None` on async GBL wires `for_session(None, true)`,
+        // capping chunk 0 at `STREAM_INITIAL_CHUNK_BYTES` (4 MiB) before the trailing 4 KiB chunk.
+        let (mut large_file, large_path) = NamedTempFile::new().unwrap().into_parts();
+        let page: Vec<u8> = (0..4096usize).map(|i| (i % 8 + 1) as u8).collect();
+        let initial_cap = usize::try_from(STREAM_INITIAL_CHUNK_BYTES).unwrap();
+        for _ in 0..(initial_cap / page.len() + 1) {
+            large_file.write_all(&page).unwrap();
+        }
+        large_file.flush().unwrap();
+        let initial_u32 = u32::try_from(STREAM_INITIAL_CHUNK_BYTES).unwrap();
+        let async_sizes = run_single(
+            large_path.to_str().unwrap(),
+            "0x1000000",
+            None,
+            &[initial_u32, 4096],
+            "after-async-default",
+        )
+        .await?;
+        assert_eq!(async_sizes.into_iter().sum::<u64>(), STREAM_INITIAL_CHUNK_BYTES + 4096);
         Ok(())
     }
 }

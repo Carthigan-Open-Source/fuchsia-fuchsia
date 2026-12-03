@@ -69,6 +69,9 @@ pub struct ManifestParams {
     pub flash_min_timeout_seconds: u64,
     pub ssh_key: Option<String>,
     pub streaming_flash: bool,
+    /// Optional override for the maximum adaptive streaming `Flash` chunk size in bytes
+    /// (`Some(0)` disables capping; `None` uses the session default).
+    pub stream_max_chunk_bytes: Option<u64>,
     /// Base names (without any slot suffix) of partitions not to flash.
     pub skip_partitions: Vec<String>,
 }
@@ -87,6 +90,7 @@ impl Default for ManifestParams {
             flash_min_timeout_seconds: 200,
             ssh_key: None,
             streaming_flash: true,
+            stream_max_chunk_bytes: None,
             skip_partitions: vec![],
         }
     }

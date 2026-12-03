@@ -144,6 +144,12 @@ ffx config env get
     | `fastboot.flash.min_timeout_secs`       | The minimum flash timeout (in      |
     |                                         | seconds) for flashing to a target  |
     |                                         | device. Defaults to `60` seconds   |
+    | `fastboot.flash.stream_max_chunk_bytes` | Maximum byte size for adaptive     |
+    |                                         | streaming fastboot `Flash` chunks  |
+    |                                         | (`0` disables capping). When       |
+    |                                         | unset, async GBL sessions ramp     |
+    |                                         | from 4 MiB to 64 MiB and sync      |
+    |                                         | sessions are uncapped.             |
     | `fastboot.flash.timeout_rate`           | The timeout rate in mb/s when      |
     |                                         | communicating with the target      |
     |                                         | device. Defaults to `2` MB/sec     |

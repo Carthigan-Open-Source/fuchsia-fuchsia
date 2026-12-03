@@ -27,6 +27,9 @@ use std::io::Write;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::Receiver;
 
+/// `ffx_config` key overriding the adaptive streaming `Flash` chunk cap in bytes (`0` = uncapped).
+const FLASH_STREAM_MAX_CHUNK_BYTES_KEY: &str = "fastboot.flash.stream_max_chunk_bytes";
+
 #[derive(FfxTool)]
 pub struct FastbootTool {
     #[command]
@@ -72,6 +75,31 @@ where
     Ok(())
 }
 
+fn stream_max_chunk_bytes_config(
+    ctx: &EnvironmentContext,
+) -> Result<Option<u64>, ffx_config::api::ConfigError> {
+    match ctx.get::<u64, _>(FLASH_STREAM_MAX_CHUNK_BYTES_KEY) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(
+            ffx_config::api::ConfigError::NoValueSet(_) | ffx_config::api::ConfigError::KeyNotFound,
+        ) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn stream_max_chunk_bytes(ctx: &EnvironmentContext) -> Option<u64> {
+    match stream_max_chunk_bytes_config(ctx) {
+        Ok(val) => val,
+        Err(err) => {
+            log::warn!(
+                "Ignoring invalid config value for {FLASH_STREAM_MAX_CHUNK_BYTES_KEY}: \
+                 {err}; using default streaming schedule"
+            );
+            None
+        }
+    }
+}
+
 async fn fastboot_impl<F>(
     ctx: &EnvironmentContext,
     writer: &mut VerifiedMachineWriter<FastbootMessage>,
@@ -85,6 +113,7 @@ where
         FastbootSubcommand::Flash(cmd) => {
             let flash_timeout_rate_mb_per_second: f64 = 5000.0;
             let flash_min_timeout_seconds: u64 = 200;
+            let stream_max_chunk_bytes = stream_max_chunk_bytes(ctx);
             let (client, server) = mpsc::channel(1);
             try_join!(
                 flash_partition_impl(
@@ -96,6 +125,7 @@ where
                     flash_timeout_rate_mb_per_second,
                     cmd.max_download_size,
                     cmd.streaming_flash,
+                    stream_max_chunk_bytes,
                 )
                 .map_err(anyhow::Error::from),
                 sink(server)
@@ -511,5 +541,49 @@ mod test {
         assert_eq!(cmds[1].len(), 64);
         assert!(*interface.continue_boot_called.lock().unwrap());
         Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_stream_max_chunk_bytes_config() {
+        assert_eq!(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, "fastboot.flash.stream_max_chunk_bytes");
+
+        let env_unset = ffx_config::test_env().build().expect("test env");
+        assert_eq!(stream_max_chunk_bytes_config(&env_unset.context).expect("unset"), None);
+        assert_eq!(stream_max_chunk_bytes(&env_unset.context), None);
+
+        let env_zero = ffx_config::test_env()
+            .runtime_config(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, 0)
+            .build()
+            .expect("test env");
+        assert_eq!(stream_max_chunk_bytes_config(&env_zero.context).expect("zero"), Some(0));
+        assert_eq!(stream_max_chunk_bytes(&env_zero.context), Some(0));
+
+        let env_str = ffx_config::test_env()
+            .runtime_config(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, "16777216")
+            .build()
+            .expect("test env");
+        assert_eq!(
+            stream_max_chunk_bytes_config(&env_str.context).expect("string u64"),
+            Some(16_777_216)
+        );
+        assert_eq!(stream_max_chunk_bytes(&env_str.context), Some(16_777_216));
+
+        let strict_ctx = EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            ffx_config::ConfigMap::new(),
+        )
+        .expect("strict context");
+        assert_eq!(stream_max_chunk_bytes_config(&strict_ctx).expect("strict unset"), None);
+        assert_eq!(stream_max_chunk_bytes(&strict_ctx), None);
+
+        let env_invalid = ffx_config::test_env()
+            .runtime_config(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, "16M")
+            .build()
+            .expect("test env");
+        assert!(matches!(
+            stream_max_chunk_bytes_config(&env_invalid.context),
+            Err(ffx_config::api::ConfigError::ConversionFailed { .. })
+        ));
+        assert_eq!(stream_max_chunk_bytes(&env_invalid.context), None);
     }
 }

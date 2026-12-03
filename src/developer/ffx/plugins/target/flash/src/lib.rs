@@ -15,7 +15,7 @@ use ffx_fastboot::common::from_manifest;
 use ffx_fastboot::util::{Event, UnlockEvent};
 use ffx_fastboot_connection_factory::{RetryLimit, get_fastboot_interface, rediscovery_query};
 use ffx_fastboot_interface::fastboot_interface::UploadProgress;
-use ffx_flash_args::FlashCommand;
+use ffx_flash_args::{FLASH_STREAM_MAX_CHUNK_BYTES_KEY, FlashCommand};
 use ffx_flash_manifest::SSH_OEM_COMMAND;
 use ffx_ssh::SshKeyFiles;
 use ffx_writer::{ToolIO, VerifiedMachineWriter};
@@ -580,13 +580,27 @@ Reboot the Target to the bootloader and re-run this command."
                     } else {
                         futures::future::Either::Right(handle_event_text(writer, event_rx))
                     };
+                    let stream_max_chunk_bytes =
+                        match FlashCommand::stream_max_chunk_bytes(&self.ctx) {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                log::warn!(
+                                    "Ignoring invalid config value for \
+                                     {FLASH_STREAM_MAX_CHUNK_BYTES_KEY}: {err}"
+                                );
+                                None
+                            }
+                        };
                     let (flash_res, handler_res) = futures::join!(
                         async {
                             // Boxed to keep this future under clippy's `large_futures` limit.
                             Box::pin(from_manifest(
                                 &self.ctx,
                                 event_tx,
-                                cmd.to_manifest(&self.ctx),
+                                cmd.to_manifest_with_stream_max_chunk_bytes(
+                                    &self.ctx,
+                                    stream_max_chunk_bytes,
+                                ),
                                 &mut proxy,
                             ))
                             .await
