@@ -10,7 +10,9 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 
+#include <fbl/auto_lock.h>
 #include <fbl/mutex.h>
 #include <usb/request-cpp.h>
 #include <usb/request-fidl.h>
@@ -35,7 +37,13 @@ class UsbEpServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint>
 
   fbl::Mutex& lock() __TA_RETURN_CAPABILITY(lock_) { return lock_; }
 
-  void Connect(fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end);
+  zx_status_t Connect(fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end);
+  void Disconnect();
+
+  uint64_t connection_generation() {
+    fbl::AutoLock lock(&lock_);
+    return connection_generation_;
+  }
 
   void QueueRequest(RequestVariant req);
   void CommonCancelAll();
@@ -87,6 +95,10 @@ class UsbEpServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint>
                      QueueRequestsCompleter::Sync& completer) override;
   void CancelAll(CancelAllCompleter::Sync& completer) override;
 
+  std::vector<RequestVariant> DrainRequestsLocked() __TA_REQUIRES(lock_);
+  std::shared_ptr<fidl::ServerBinding<fuchsia_hardware_usb_endpoint::Endpoint>> RetireConnection(
+      std::optional<uint64_t> expected_generation);
+
   UsbVirtualEp* ep_;
   std::shared_ptr<fidl::ServerBinding<fuchsia_hardware_usb_endpoint::Endpoint>> binding_
       __TA_GUARDED(lock_);
@@ -98,6 +110,7 @@ class UsbEpServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint>
   // registered_vmos_: All pre-registered VMOs registered through RegisterVmos(). Mapping from
   // vmo_id to RegisteredVmo.
   std::map<uint64_t, std::shared_ptr<RegisteredVmo>> registered_vmos_ __TA_GUARDED(lock_);
+  uint64_t connection_generation_ __TA_GUARDED(lock_) = 0;
 
   fbl::Mutex lock_;
 };

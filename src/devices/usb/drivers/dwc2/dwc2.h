@@ -68,6 +68,9 @@ class Dwc2 : public fdf::DriverBase2, public fidl::Server<fuchsia_hardware_usb_d
   void ConnectToEndpoint(ConnectToEndpointRequest& request,
                          ConnectToEndpointCompleter::Sync& completer) override;
 
+  void DisconnectEndpoint(DisconnectEndpointRequest& request,
+                          DisconnectEndpointCompleter::Sync& completer) override;
+
   void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override;
 
   void StartController(StartControllerCompleter::Sync& completer) override;
@@ -232,6 +235,9 @@ class Dwc2 : public fdf::DriverBase2, public fidl::Server<fuchsia_hardware_usb_d
   }
 
   inline fdf::MmioBuffer* get_mmio() { return &*mmio_; }
+
+  // Unpins deferred VMOs on |ep| if no requests are active, queued, or quarantined.
+  void TryUnpinDeferredVmos(Endpoint& ep);
 
   // Halts any active transfer on |ep|, drains queued requests, and unpins deferred VMOs when idle.
   void CancelAndUnpinEndpoint(Endpoint& ep);

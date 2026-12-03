@@ -834,33 +834,30 @@ TEST_F(UsbPeripheralFunctionTest, AllocResources) {
     usb_endpoint_descriptor_t ep1;
     usb_endpoint_descriptor_t ep2;
   } __PACKED combined_descriptors = {
-      .intf =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = response->interface_nums[0],
-              .b_num_endpoints = 2,
-              .b_interface_class = 8,
-              .b_interface_sub_class = 6,
-              .b_interface_protocol = 80,
-              .i_interface = response->string_indices[0],
-          },
-      .ep1 =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = ep1_addr,
-              .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = 512,
-          },
-      .ep2 =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = ep2_addr,
-              .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = 512,
-          },
+      .intf = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = response->interface_nums[0],
+          .b_num_endpoints = 2,
+          .b_interface_class = 8,
+          .b_interface_sub_class = 6,
+          .b_interface_protocol = 80,
+          .i_interface = response->string_indices[0],
+      },
+      .ep1 = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = ep1_addr,
+          .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = 512,
+      },
+      .ep2 = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = ep2_addr,
+          .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = 512,
+      },
   };
 
   std::vector<uint8_t> descriptors_vec(sizeof(combined_descriptors));
@@ -2822,6 +2819,128 @@ TEST_F(UsbPeripheralDualFunctionTest, ControlRequestsBeforeConfigVsDuringTeardow
   cleanup.call();
   dut().runtime().RunUntil([&]() { return deconfigure_completed; });
   ExpectState(UsbPeripheral::DeviceState::kWaitForFunctionBind);
+}
+
+TEST_F(UsbPeripheralFunctionTest, DisconnectEndpointFailsIfEpNotAllocated) {
+  ExpectControllerStarted(false);
+
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::WireResult disconnect_res = function_client->DisconnectEndpoint(1);
+  ASSERT_TRUE(disconnect_res.ok()) << disconnect_res.FormatDescription();
+  EXPECT_STATUS(disconnect_res.value(), ZX_ERR_NOT_FOUND);
+}
+
+TEST_F(UsbPeripheralFunctionTest, DisconnectEndpointForwardsToDciAndIsIdempotent) {
+  ExpectControllerStarted(false);
+
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  zx::result<uint8_t> ep_addr_result = ConfigureDefaultFunction(function_client, arena);
+  ASSERT_OK(ep_addr_result);
+  uint8_t ep_addr = ep_addr_result.value();
+
+  auto ep_endpoints = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  fidl::WireResult connect_res =
+      function_client->ConnectToEndpoint(ep_addr, std::move(ep_endpoints.server));
+  ASSERT_TRUE(connect_res.ok()) << connect_res.FormatDescription();
+  ASSERT_OK(connect_res.value());
+
+  // Addresses with reserved bits (4..6) set must not alias allocated endpoints.
+  {
+    fidl::WireResult reserved_res =
+        function_client->DisconnectEndpoint(static_cast<uint8_t>(ep_addr | 0x10u));
+    ASSERT_TRUE(reserved_res.ok()) << reserved_res.FormatDescription();
+    EXPECT_STATUS(reserved_res.value(), ZX_ERR_NOT_FOUND);
+  }
+
+  fidl::WireResult disconnect_res = function_client->DisconnectEndpoint(ep_addr);
+  ASSERT_TRUE(disconnect_res.ok()) << disconnect_res.FormatDescription();
+  ASSERT_OK(disconnect_res.value());
+
+  dut().RunInEnvironmentTypeContext([ep_addr](UsbPeripheralTestEnvironment& env) {
+    auto disconnected = env.dci().disconnected_endpoints();
+    ASSERT_EQ(disconnected.size(), 1u);
+    EXPECT_EQ(disconnected[0], ep_addr);
+    EXPECT_FALSE(env.dci().has_endpoint(ep_addr));
+  });
+
+  zx_signals_t observed = 0;
+  EXPECT_OK(ep_endpoints.client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(),
+                                                   &observed));
+  EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
+
+  // Calling DisconnectEndpoint again when unbound is idempotent.
+  fidl::WireResult second_res = function_client->DisconnectEndpoint(ep_addr);
+  ASSERT_TRUE(second_res.ok()) << second_res.FormatDescription();
+  ASSERT_OK(second_res.value());
+}
+
+TEST_F(UsbPeripheralFunctionTest, DisconnectEndpointPropagatesDciNotSupported) {
+  ExpectControllerStarted(false);
+
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  zx::result<uint8_t> ep_addr_result = ConfigureDefaultFunction(function_client, arena);
+  ASSERT_OK(ep_addr_result);
+  uint8_t ep_addr = ep_addr_result.value();
+
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_fail_disconnect_status(ZX_ERR_NOT_SUPPORTED);
+  });
+
+  fidl::WireResult disconnect_res = function_client->DisconnectEndpoint(ep_addr);
+  ASSERT_TRUE(disconnect_res.ok()) << disconnect_res.FormatDescription();
+  EXPECT_STATUS(disconnect_res.value(), ZX_ERR_NOT_SUPPORTED);
+}
+
+TEST_F(UsbPeripheralFunctionTest, AllocResourcesOmitsEndpointAndConnectsLater) {
+  ExpectControllerStarted(false);
+
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  auto endpoints = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  endpoints[0].direction = fdescriptor::wire::EndpointDirection::kOut;
+  endpoints[0].ep_info = BulkEpInfo(arena);
+  endpoints[0].max_packet_size = 512;
+  // Leave endpoints[0].endpoint unset (invalid handle) to defer channel binding.
+
+  fidl::WireResult alloc_res =
+      function_client->AllocResources(1, endpoints, fidl::VectorView<fidl::StringView>());
+  ASSERT_TRUE(alloc_res.ok()) << alloc_res.FormatDescription();
+  ASSERT_TRUE(alloc_res->is_ok());
+  ASSERT_EQ(alloc_res->value()->endpoint_addrs.size(), 1u);
+  const uint8_t ep_addr = alloc_res->value()->endpoint_addrs[0];
+
+  dut().RunInEnvironmentTypeContext([ep_addr](UsbPeripheralTestEnvironment& env) {
+    EXPECT_FALSE(env.dci().has_endpoint(ep_addr));
+  });
+
+  // Bind the endpoint channel later via ConnectToEndpoint.
+  auto ep_endpoints = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  fidl::WireResult connect_res =
+      function_client->ConnectToEndpoint(ep_addr, std::move(ep_endpoints.server));
+  ASSERT_TRUE(connect_res.ok()) << connect_res.FormatDescription();
+  ASSERT_OK(connect_res.value());
+
+  dut().RunInEnvironmentTypeContext([ep_addr](UsbPeripheralTestEnvironment& env) {
+    EXPECT_TRUE(env.dci().has_endpoint(ep_addr));
+  });
 }
 
 }  // namespace

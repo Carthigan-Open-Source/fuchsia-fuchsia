@@ -29,7 +29,45 @@ class FidlTestFunction : public TestFunction,
       fidl::UnknownMethodMetadata<fuchsia_hardware_usb_function::UsbFunctionInterface> metadata,
       fidl::UnknownMethodCompleter::Sync& completer) override;
 
+  // ExpectBusTest
+  void DisconnectEndpoint(DisconnectEndpointRequest& request,
+                          DisconnectEndpointCompleter::Sync& completer) override;
+  void ConnectEndpoint(ConnectEndpointRequest& request,
+                       ConnectEndpointCompleter::Sync& completer) override;
+
  private:
+  class RebindableEndpointClient : public usb::EndpointClient<FidlTestFunction> {
+   public:
+    enum class State : uint8_t {
+      kUnbound,
+      kBound,
+      kDisconnecting,
+    };
+
+    using usb::EndpointClient<FidlTestFunction>::EndpointClient;
+
+    void on_fidl_error(fidl::UnbindInfo error) override {
+      if (on_error_) {
+        auto cb = std::move(on_error_);
+        cb(error.status());
+      }
+      usb::EndpointClient<FidlTestFunction>::on_fidl_error(error);
+    }
+
+    State state() const { return state_; }
+    void set_state(State state) { state_ = state; }
+    void SetOnError(fit::callback<void(zx_status_t)> cb) { on_error_ = std::move(cb); }
+    void ResetClient() {
+      on_error_ = nullptr;
+      Close();
+      client_ = {};
+    }
+
+   private:
+    State state_ = State::kUnbound;
+    fit::callback<void(zx_status_t)> on_error_;
+  };
+
   zx::result<> SetFunctionInterface(bool connect) override;
   void QueueOut() override;
   void QueueIn(std::vector<uint8_t> data) override;
@@ -44,10 +82,10 @@ class FidlTestFunction : public TestFunction,
   fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> ep_out_client_;
   fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> ep_in_client_;
 
-  usb::EndpointClient<FidlTestFunction> bulk_out_ep_{usb::EndpointType::BULK, this,
-                                                     std::mem_fn(&FidlTestFunction::OutComplete)};
-  usb::EndpointClient<FidlTestFunction> bulk_in_ep_{usb::EndpointType::BULK, this,
-                                                    std::mem_fn(&FidlTestFunction::InComplete)};
+  RebindableEndpointClient bulk_out_ep_{usb::EndpointType::BULK, this,
+                                        std::mem_fn(&FidlTestFunction::OutComplete)};
+  RebindableEndpointClient bulk_in_ep_{usb::EndpointType::BULK, this,
+                                       std::mem_fn(&FidlTestFunction::InComplete)};
 };
 
 }  // namespace virtualbus

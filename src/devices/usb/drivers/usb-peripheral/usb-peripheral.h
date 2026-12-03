@@ -306,6 +306,7 @@ class UsbPeripheral : public fdf::DriverBase2,
 
   zx_status_t ConnectToEndpoint(uint8_t ep_address,
                                 fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> ep);
+  zx_status_t DisconnectEndpoint(uint8_t ep_address);
 
   const usb_device_descriptor_t& device_desc() { return device_desc_; }
   void SetBcdUsbForTesting(uint16_t bcd_usb) { device_desc_.bcd_usb = htole16(bcd_usb); }

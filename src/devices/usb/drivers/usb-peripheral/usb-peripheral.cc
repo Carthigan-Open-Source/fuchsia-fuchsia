@@ -164,6 +164,23 @@ zx_status_t UsbPeripheral::ConnectToEndpoint(uint8_t ep_address,
   return ZX_OK;
 }
 
+zx_status_t UsbPeripheral::DisconnectEndpoint(uint8_t ep_address) {
+  TRACE_DURATION("usb-peripheral", __func__, "ep_address", ep_address);
+
+  auto result = dci_->DisconnectEndpoint(ep_address);
+  if (!result.ok()) {
+    if (result.status() == ZX_ERR_NOT_SUPPORTED) {
+      return ZX_ERR_NOT_SUPPORTED;
+    }
+    fdf::error("Failed to send DisconnectEndpoint request: {}", result.status_string());
+    return result.status();
+  }
+  if (result->is_error()) {
+    return result->error_value();
+  }
+  return ZX_OK;
+}
+
 zx::result<> UsbPeripheral::Start(fdf::DriverContext context) {
   TRACE_DURATION("usb-peripheral", __func__);
   inspector_ = context.CreateInspector(this);
@@ -1430,6 +1447,9 @@ zx_status_t UsbPeripheral::InitializeDci(
 }
 
 bool UsbPeripheral::ValidateEndpoint(size_t function_index, uint8_t ep_address) const {
+  if ((ep_address & ~0x8Fu) != 0) {
+    return false;
+  }
   uint8_t index = EpAddressToIndex(ep_address);
   return index != 0 && index < std::size(endpoint_map_) && endpoint_map_[index] == function_index;
 }

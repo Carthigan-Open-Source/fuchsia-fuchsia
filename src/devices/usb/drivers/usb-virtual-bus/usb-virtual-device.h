@@ -47,6 +47,8 @@ class UsbVirtualDevice
   // fuchsia_hardware_usb.UsbDci protocol implementation.
   void ConnectToEndpoint(ConnectToEndpointRequest& request,
                          ConnectToEndpointCompleter::Sync& completer) override;
+  void DisconnectEndpoint(DisconnectEndpointRequest& request,
+                          DisconnectEndpointCompleter::Sync& completer) override;
   void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override;
   void StartController(StartControllerCompleter::Sync& completer) override;
   void StopController(StopControllerCompleter::Sync& completer) override;

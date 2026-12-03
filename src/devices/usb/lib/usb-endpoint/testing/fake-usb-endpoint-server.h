@@ -45,6 +45,21 @@ class FakeEndpoint : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint
     binding_ref_.emplace(fidl::BindServer(dispatcher, std::move(server), this));
   }
 
+  virtual void Disconnect() {
+    std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint>> local_binding;
+    {
+      std::scoped_lock _(lock_);
+      local_binding = std::move(binding_ref_);
+      binding_ref_.reset();
+      requests_.clear();
+      completions_ = {};
+      vmos_.clear();
+    }
+    if (local_binding.has_value()) {
+      local_binding->Close(ZX_ERR_CANCELED);
+    }
+  }
+
   // RequestComplete: responds to the next request. If there are any requests in the request queue,
   // respond to that. If not, save this response and respond with the next incoming request.
   void RequestComplete(zx_status_t status, size_t actual) {
@@ -545,6 +560,15 @@ class FakeUsbFidlProvider<fuchsia_hardware_usb_function::UsbFunction, FakeEndpoi
   void Deconfigure(
       fidl::internal::NaturalCompleter<
           fuchsia_hardware_usb_function::UsbFunction::Deconfigure>::Sync& completer) override {
+    completer.Reply(fit::ok());
+  }
+
+  void DisconnectEndpoint(
+      fidl::Request<fuchsia_hardware_usb_function::UsbFunction::DisconnectEndpoint>& request,
+      fidl::internal::NaturalCompleter<
+          fuchsia_hardware_usb_function::UsbFunction::DisconnectEndpoint>::Sync& completer)
+      override {
+    this->fake_endpoint(request.endpoint_address()).Disconnect();
     completer.Reply(fit::ok());
   }
 };

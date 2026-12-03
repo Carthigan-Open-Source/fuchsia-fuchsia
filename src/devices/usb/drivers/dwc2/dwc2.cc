@@ -181,6 +181,11 @@ zx::result<> Dwc2::ResetCore() {
   }
 
   quarantined_reqs_.clear();
+  for (auto& ep : endpoints_) {
+    if (ep.has_value()) {
+      ep->UnpinDeferredVmos();
+    }
+  }
 
   return zx::ok();
 }
@@ -1410,16 +1415,21 @@ zx_status_t Dwc2::DoControl(size_t write_size, size_t read_size, size_t* out_rea
   return ZX_OK;
 }
 
-void Dwc2::CancelAndUnpinEndpoint(Endpoint& ep) {
-  const bool halted = ep.CancelAll();
+void Dwc2::TryUnpinDeferredVmos(Endpoint& ep) {
   bool can_unpin = false;
-  if (halted) {
+  {
     std::scoped_lock ep_guard(ep.lock);
     std::scoped_lock dwc2_guard(lock_);
     can_unpin = !ep.current_req.has_value() && ep.queued_reqs.empty() && quarantined_reqs_.empty();
   }
   if (can_unpin) {
     ep.UnpinDeferredVmos();
+  }
+}
+
+void Dwc2::CancelAndUnpinEndpoint(Endpoint& ep) {
+  if (ep.CancelAll()) {
+    TryUnpinDeferredVmos(ep);
   }
 }
 
@@ -1454,21 +1464,32 @@ void Dwc2::ConnectToEndpoint(ConnectToEndpointRequest& request,
     if (has_transfers) {
       CancelAndUnpinEndpoint(*ep);
     } else {
-      bool can_unpin = false;
-      {
-        std::scoped_lock ep_guard(ep->lock);
-        std::scoped_lock dwc2_guard(lock_);
-        can_unpin =
-            !ep->current_req.has_value() && ep->queued_reqs.empty() && quarantined_reqs_.empty();
-      }
-      if (can_unpin) {
-        ep->UnpinDeferredVmos();
-      }
+      TryUnpinDeferredVmos(*ep);
     }
   }
 
   zx_status_t status = ep->TryConnect(dispatcher(), std::move(request.ep()));
   completer.Reply(zx::make_result(status));
+}
+
+void Dwc2::DisconnectEndpoint(DisconnectEndpointRequest& request,
+                              DisconnectEndpointCompleter::Sync& completer) {
+  if ((request.ep_address() & ~0x8Fu) != 0) {
+    fdf::warn("Dwc2::DisconnectEndpoint: bad ep address 0x{:02X}", request.ep_address());
+    completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+  uint8_t ep_num = DWC_ADDR_TO_INDEX(request.ep_address());
+  if (ep_num == DWC_EP0_IN || ep_num == DWC_EP0_OUT || ep_num >= std::size(endpoints_)) {
+    fdf::warn("Dwc2::DisconnectEndpoint: bad ep address 0x{:02X}", request.ep_address());
+    completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  auto& ep = endpoints_[ep_num];
+  ep->Disconnect();
+  CancelAndUnpinEndpoint(*ep);
+  completer.Reply(zx::ok());
 }
 
 void Dwc2::SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) {

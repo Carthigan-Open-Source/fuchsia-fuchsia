@@ -72,8 +72,8 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
   void Disconnect(zx_status_t close_epitaph = ZX_ERR_CANCELED);
 
   // Unpins only VMOs that were retired by a previous session or deferred during UnregisterVmos()
-  // until hardware DMA is idle. Must be serialized on the same synchronized dispatcher as
-  // RegisterVmos(), UnregisterVmos(), and OnUnbound(), and called only after hardware DMA for
+  // until hardware DMA is idle. Synchronized internally by |lock_| and safe to call from any
+  // thread while this EndpointServer remains alive, provided hardware DMA for all
   // retired/unregistered VMOs has drained.
   void UnpinDeferredVmos();
 

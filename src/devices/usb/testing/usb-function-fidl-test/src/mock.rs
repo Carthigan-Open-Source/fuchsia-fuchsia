@@ -11,7 +11,7 @@ use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
 use futures::channel::{mpsc, oneshot};
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use zx::{Status, Vmo};
 
@@ -23,6 +23,7 @@ pub enum MockEvent {
     ConfigureEndpoint { ep_addr: u8 },
     DisableEndpoint { ep_addr: u8 },
     EndpointClearStall { ep_addr: u8 },
+    DisconnectEndpoint { ep_addr: u8 },
     SetConfiguredSend { configured: bool },
     SetConfiguredReply { configured: bool },
     SetInterfaceSend { interface: u8, alt_setting: u8 },
@@ -139,6 +140,7 @@ pub struct MockEndpoint {
     pub state: Arc<Mutex<MockEndpointState>>,
     completion_tx: mpsc::UnboundedSender<Vec<fusb_endpoint::Completion>>,
     completion_rx: Option<mpsc::UnboundedReceiver<Vec<fusb_endpoint::Completion>>>,
+    control_handle: Option<fusb_endpoint::EndpointControlHandle>,
     scope: fasync::Scope,
 }
 
@@ -157,6 +159,7 @@ impl MockEndpoint {
             })),
             completion_tx,
             completion_rx: Some(completion_rx),
+            control_handle: None,
             scope: fasync::Scope::new_with_name("mock_endpoint"),
         }
     }
@@ -170,6 +173,7 @@ impl MockEndpoint {
         let mut completion_rx = self.completion_rx.take().expect("Already started");
         let mut stream = server_end.into_stream();
         let control_handle = stream.control_handle();
+        self.control_handle = Some(control_handle.clone());
         let ep_addr = self.addr;
 
         // Spawn completion forwarder on the endpoint's Scope so dropping MockEndpoint cancels it
@@ -367,6 +371,19 @@ impl MockEndpoint {
         self.complete_all_with_status(status);
     }
 
+    pub fn disconnect(&self) {
+        {
+            let mut state_lock = self.state.lock();
+            state_lock.requests.clear();
+            state_lock.vmos.clear();
+            state_lock.vmo_sizes.clear();
+            state_lock.queue_requests_notifiers.clear();
+        }
+        if let Some(ch) = &self.control_handle {
+            ch.shutdown_with_epitaph(Status::CANCELED);
+        }
+    }
+
     fn complete_all_with_status(&self, status: Status) {
         let mut state_lock = self.state.lock();
         let requests = std::mem::take(&mut state_lock.requests);
@@ -389,6 +406,7 @@ impl MockEndpoint {
 pub struct MockUsbFunctionState {
     pub interface_client: Option<fusb_function::UsbFunctionInterfaceProxy>,
     interface_ready_notifiers: Vec<oneshot::Sender<fusb_function::UsbFunctionInterfaceProxy>>,
+    pub allocated_endpoints: HashSet<u8>,
     pub endpoints: HashMap<u8, MockEndpoint>,
     pub configured_endpoints: HashMap<u8, fusb_function::EndpointConfiguration>,
     endpoints_configured_notifiers: Vec<oneshot::Sender<()>>,
@@ -424,6 +442,7 @@ impl MockUsbFunction {
             state: Arc::new(Mutex::new(MockUsbFunctionState {
                 interface_client: None,
                 interface_ready_notifiers: Vec::new(),
+                allocated_endpoints: HashSet::new(),
                 endpoints: HashMap::new(),
                 configured_endpoints: HashMap::new(),
                 endpoints_configured_notifiers: Vec::new(),
@@ -707,10 +726,13 @@ impl MockUsbFunction {
                                 }
                             };
                             endpoint_addrs.push(addr);
+                            state_lock.allocated_endpoints.insert(addr);
 
-                            let mut ep = MockEndpoint::new(addr, dir);
-                            ep.start(ep_res.endpoint, Some(state.clone()));
-                            state_lock.endpoints.insert(addr, ep);
+                            if let Some(endpoint) = ep_res.endpoint {
+                                let mut ep = MockEndpoint::new(addr, dir);
+                                ep.start(endpoint, Some(state.clone()));
+                                state_lock.endpoints.insert(addr, ep);
+                            }
                         }
 
                         state_lock.events.push(MockEvent::AllocResources {
@@ -726,7 +748,9 @@ impl MockUsbFunction {
                         responder,
                     } => {
                         let mut state_lock = state.lock();
-                        if state_lock.endpoints.contains_key(&ep_addr) {
+                        if !state_lock.allocated_endpoints.contains(&ep_addr) {
+                            let _ = responder.send(Err(Status::NOT_FOUND.into_raw()));
+                        } else if state_lock.endpoints.contains_key(&ep_addr) {
                             let _ = responder.send(Err(Status::ALREADY_BOUND.into_raw()));
                         } else {
                             // Determine direction from address (MSB is IN)
@@ -837,6 +861,23 @@ impl MockUsbFunction {
                             .lock()
                             .events
                             .push(MockEvent::EndpointClearStall { ep_addr: endpoint_address });
+                        let _ = responder.send(Ok(()));
+                    }
+                    fusb_function::UsbFunctionRequest::DisconnectEndpoint {
+                        endpoint_address,
+                        responder,
+                    } => {
+                        let mut state_lock = state.lock();
+                        if !state_lock.allocated_endpoints.contains(&endpoint_address) {
+                            let _ = responder.send(Err(Status::NOT_FOUND.into_raw()));
+                            continue;
+                        }
+                        if let Some(ep) = state_lock.endpoints.remove(&endpoint_address) {
+                            ep.disconnect();
+                        }
+                        state_lock
+                            .events
+                            .push(MockEvent::DisconnectEndpoint { ep_addr: endpoint_address });
                         let _ = responder.send(Ok(()));
                     }
                 }
@@ -1012,5 +1053,78 @@ mod tests {
             .await
             .expect("second register_vmos");
         assert!(second.is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn alloc_resources_tracks_deferred_endpoints_and_rejects_unallocated() {
+        let mock = MockUsbFunction::new();
+        let (proxy, server_end) = create_proxy::<fusb_function::UsbFunctionMarker>();
+        mock.start(server_end);
+
+        let unallocated_ep = 0x85;
+        let (_client, unallocated_server) = create_proxy::<fusb_endpoint::EndpointMarker>();
+        assert_eq!(
+            proxy
+                .connect_to_endpoint(unallocated_ep, unallocated_server)
+                .await
+                .expect("connect unallocated FIDL"),
+            Err(Status::NOT_FOUND.into_raw())
+        );
+        assert_eq!(
+            proxy.disconnect_endpoint(unallocated_ep).await.expect("disconnect unallocated FIDL"),
+            Err(Status::NOT_FOUND.into_raw())
+        );
+
+        let (_ifaces, ep_addrs, _strings) = proxy
+            .alloc_resources(
+                1,
+                vec![fusb_function::EndpointResource {
+                    direction: fusb_descriptor::EndpointDirection::In,
+                    endpoint: None,
+                    ep_info: fusb_endpoint::EndpointInfo::Bulk(fusb_endpoint::BulkEndpointInfo {
+                        ..Default::default()
+                    }),
+                    max_packet_size: 512,
+                }],
+                &[],
+            )
+            .await
+            .expect("alloc_resources FIDL")
+            .expect("alloc_resources ok");
+        assert_eq!(ep_addrs.len(), 1);
+        let ep_addr = ep_addrs[0];
+
+        // Disconnecting an allocated but unbound endpoint is idempotent.
+        proxy
+            .disconnect_endpoint(ep_addr)
+            .await
+            .expect("disconnect unbound FIDL")
+            .expect("disconnect unbound ok");
+
+        // Binding a deferred endpoint succeeds, and a duplicate bind returns ALREADY_BOUND.
+        let (_ep_client1, ep_server1) = create_proxy::<fusb_endpoint::EndpointMarker>();
+        proxy
+            .connect_to_endpoint(ep_addr, ep_server1)
+            .await
+            .expect("connect1 FIDL")
+            .expect("connect1 ok");
+        let (_ep_client2, ep_server2) = create_proxy::<fusb_endpoint::EndpointMarker>();
+        assert_eq!(
+            proxy.connect_to_endpoint(ep_addr, ep_server2).await.expect("connect2 FIDL"),
+            Err(Status::ALREADY_BOUND.into_raw())
+        );
+
+        // Disconnecting unbinds the channel and allows rebinding.
+        proxy
+            .disconnect_endpoint(ep_addr)
+            .await
+            .expect("disconnect bound FIDL")
+            .expect("disconnect bound ok");
+        let (_ep_client3, ep_server3) = create_proxy::<fusb_endpoint::EndpointMarker>();
+        proxy
+            .connect_to_endpoint(ep_addr, ep_server3)
+            .await
+            .expect("connect3 FIDL")
+            .expect("connect3 ok");
     }
 }

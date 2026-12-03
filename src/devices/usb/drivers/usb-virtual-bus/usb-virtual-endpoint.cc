@@ -122,25 +122,68 @@ zx::result<void*> UsbEpServer::GetBuffer(RequestVariant& req, size_t min_size) {
   }
 }
 
-void UsbEpServer::Connect(fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end) {
+std::vector<RequestVariant> UsbEpServer::DrainRequestsLocked() {
+  std::vector<RequestVariant> reqs;
+  if (current_req_) {
+    reqs.push_back(std::move(current_req_->req));
+    current_req_.reset();
+  }
+  while (!pending_reqs_.empty()) {
+    reqs.push_back(std::move(pending_reqs_.front()));
+    pending_reqs_.pop();
+  }
+  return reqs;
+}
+
+std::shared_ptr<fidl::ServerBinding<fuchsia_hardware_usb_endpoint::Endpoint>>
+UsbEpServer::RetireConnection(std::optional<uint64_t> expected_generation) {
+  std::map<uint64_t, std::shared_ptr<RegisteredVmo>> vmos_to_unmap;
+  std::shared_ptr<fidl::ServerBinding<fuchsia_hardware_usb_endpoint::Endpoint>> old_binding;
+  std::vector<RequestVariant> reqs_to_drop;
+  {
+    fbl::AutoLock lock(&lock_);
+    if (expected_generation.has_value() && connection_generation_ != *expected_generation) {
+      return nullptr;
+    }
+    ++connection_generation_;
+    reqs_to_drop = DrainRequestsLocked();
+    vmos_to_unmap = std::move(registered_vmos_);
+    completions_.clear();
+    old_binding = std::move(binding_);
+  }
+  for (auto& req : reqs_to_drop) {
+    if (std::holds_alternative<Request>(req)) {
+      std::get<Request>(req).Complete(ZX_ERR_IO_NOT_PRESENT, 0);
+    }
+  }
+  reqs_to_drop.clear();
+  vmos_to_unmap.clear();
+  return old_binding;
+}
+
+zx_status_t UsbEpServer::Connect(
+    fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end) {
   fbl::AutoLock lock(&lock_);
   if (binding_) {
     fdf::error("Endpoint already bound");
-    return;
+    return ZX_ERR_ALREADY_BOUND;
   }
+  const uint64_t generation = ++connection_generation_;
   binding_ = std::make_shared<fidl::ServerBinding<fuchsia_hardware_usb_endpoint::Endpoint>>(
-      ep_->bus_->async_dispatcher(), std::move(server_end), this, [this](fidl::UnbindInfo) {
-        std::map<uint64_t, std::shared_ptr<RegisteredVmo>> vmos_to_unmap;
-        {
-          fbl::AutoLock lock(&lock_);
-          vmos_to_unmap = std::move(registered_vmos_);
+      ep_->bus_->async_dispatcher(), std::move(server_end), this,
+      [this, generation](fidl::UnbindInfo) {
+        if (auto old_binding = RetireConnection(generation)) {
+          async::PostTask(ep_->bus_->async_dispatcher(),
+                          [old_binding = std::move(old_binding)] mutable { old_binding.reset(); });
         }
-        vmos_to_unmap.clear();
-        async::PostTask(ep_->bus_->async_dispatcher(), [this]() {
-          fbl::AutoLock lock(&lock_);
-          binding_.reset();
-        });
       });
+  return ZX_OK;
+}
+
+void UsbEpServer::Disconnect() {
+  if (auto old_binding = RetireConnection(std::nullopt)) {
+    old_binding->Close(ZX_ERR_CANCELED);
+  }
 }
 
 void UsbEpServer::QueueRequest(RequestVariant req) {
@@ -165,14 +208,7 @@ void UsbEpServer::CommonCancelAll() {
   std::vector<RequestVariant> reqs_to_complete;
   {
     fbl::AutoLock lock(&lock_);
-    if (current_req_) {
-      reqs_to_complete.push_back(std::move(current_req_->req));
-      current_req_.reset();
-    }
-    while (!pending_reqs_.empty()) {
-      reqs_to_complete.push_back(std::move(pending_reqs_.front()));
-      pending_reqs_.pop();
-    }
+    reqs_to_complete = DrainRequestsLocked();
   }
   for (auto& req : reqs_to_complete) {
     RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, req);
@@ -539,9 +575,18 @@ void UsbVirtualEp::HandleControl(RequestVariant req) {
                                  reinterpret_cast<uint8_t*>(*result) + setup.w_length());
   }
 
+  const std::optional<uint64_t> expected_generation =
+      std::holds_alternative<usb::FidlRequest>(req)
+          ? std::optional<uint64_t>(host_.connection_generation())
+          : std::nullopt;
+
   bus_->dci_intf_->Control({setup, std::move(write)})
-      .Then([this, req = std::move(req), length = setup.w_length()](
+      .Then([this, req = std::move(req), length = setup.w_length(), expected_generation](
                 fidl::Result<fuchsia_hardware_usb_dci::UsbDciInterface::Control>& result) mutable {
+        if (expected_generation.has_value() &&
+            host_.connection_generation() != *expected_generation) {
+          return;
+        }
         if (result.is_error()) {
           host_.RequestComplete(result.error_value().is_framework_error()
                                     ? ZX_ERR_IO_NOT_PRESENT

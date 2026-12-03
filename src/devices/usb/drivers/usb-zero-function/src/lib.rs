@@ -413,7 +413,7 @@ async fn alloc_resources(
         ep_clients.push(client);
         ep_resources.push(fusb_function::EndpointResource {
             direction,
-            endpoint: server,
+            endpoint: Some(server),
             ep_info,
             max_packet_size: USB_ZERO_DEFAULT_MAX_PACKET_SIZE.into(),
         });

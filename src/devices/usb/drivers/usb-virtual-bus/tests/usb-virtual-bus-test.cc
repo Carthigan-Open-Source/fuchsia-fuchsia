@@ -79,7 +79,7 @@ class VirtualBusTest : public testing::Test {
 
  protected:
   void InitUsbVirtualBus();
-  void VerifyBulkOutTransfer();
+  void VerifyBulkOutTransfer(uint8_t base_byte = 0);
   fdf_testing::DriverRuntime& runtime() { return runtime_; }
 
   fdf_testing::DriverRuntime runtime_;
@@ -188,7 +188,7 @@ TEST_F(VirtualBusTest, ControlInTransfer) {
   runtime().RunUntilIdle();
 }
 
-void VirtualBusTest::VerifyBulkOutTransfer() {
+void VirtualBusTest::VerifyBulkOutTransfer(uint8_t base_byte) {
   static constexpr size_t kExpectedDataSize = 8;
 
   bool expect_completed = false;
@@ -198,7 +198,7 @@ void VirtualBusTest::VerifyBulkOutTransfer() {
     if (result.is_ok()) {
       EXPECT_EQ(result->data().size(), kExpectedDataSize);
       for (size_t i = 0; i < result->data().size(); i++) {
-        EXPECT_EQ(result->data()[i], static_cast<uint8_t>(i));
+        EXPECT_EQ(result->data()[i], static_cast<uint8_t>(base_byte + i));
       }
     }
     expect_completed = true;
@@ -213,10 +213,10 @@ void VirtualBusTest::VerifyBulkOutTransfer() {
 
   std::vector<uint8_t> data(kExpectedDataSize);
   for (size_t i = 0; i < data.size(); i++) {
-    data[i] = static_cast<uint8_t>(i);
+    data[i] = static_cast<uint8_t>(base_byte + i);
   }
   auto result = bus_test_->Out(std::move(data));
-  ASSERT_TRUE(result.is_ok());
+  ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
   EXPECT_EQ(result->actual(), kExpectedDataSize);
 
   runtime().RunUntil([&]() { return expect_completed; });
@@ -498,6 +498,79 @@ TEST_F(VirtualBusTest, RandomConnectDisconnect) {
   ASSERT_FALSE(HasFailure());
   ASSERT_FALSE(bus_connected);
   ASSERT_FALSE(current_device.is_valid());
+}
+
+TEST_F(VirtualBusTest, DisconnectAndRebindEndpointWhileConfigured) {
+  // 1. Verify a bulk OUT transfer succeeds through UsbFunction + usb-peripheral + usb-virtual-bus.
+  ASSERT_NO_FATAL_FAILURE(VerifyBulkOutTransfer(0x10));
+
+  // 2. Verify ConnectToEndpoint while already bound fails with ZX_ERR_ALREADY_BOUND.
+  {
+    bool connect_done = false;
+    expect_bus_test_->ConnectEndpoint({false}).Then([&](auto& result) {
+      auto done = fit::defer([&] { connect_done = true; });
+      ASSERT_TRUE(result.is_error());
+      ASSERT_TRUE(result.error_value().is_domain_error())
+          << result.error_value().FormatDescription();
+      EXPECT_EQ(result.error_value().domain_error(), ZX_ERR_ALREADY_BOUND);
+    });
+    runtime().RunUntil([&] { return connect_done; });
+  }
+
+  // 3. Queue a pending bulk OUT request on the active endpoint.
+  bool pending_out_completed = false;
+  zx_status_t pending_out_error = ZX_OK;
+  expect_bus_test_->ExpectOut().Then([&](auto& result) {
+    auto done = fit::defer([&] { pending_out_completed = true; });
+    ASSERT_TRUE(result.is_error());
+    ASSERT_TRUE(result.error_value().is_domain_error()) << result.error_value().FormatDescription();
+    pending_out_error = result.error_value().domain_error();
+  });
+
+  bool sync_completed = false;
+  expect_bus_test_->Sync().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    sync_completed = true;
+  });
+  runtime().RunUntil([&] { return sync_completed; });
+  ASSERT_FALSE(pending_out_completed);
+
+  // 4. Call UsbFunction.DisconnectEndpoint while configured: the old Endpoint channel closes with
+  // ZX_ERR_CANCELED without sending final completion events, canceling the pending OUT request.
+  bool disconnect_completed = false;
+  zx_status_t old_channel_epitaph = ZX_OK;
+  expect_bus_test_->DisconnectEndpoint({false}).Then([&](auto& result) {
+    auto done = fit::defer([&] { disconnect_completed = true; });
+    ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+    old_channel_epitaph = result->old_channel_epitaph();
+  });
+  runtime().RunUntil([&] { return disconnect_completed && pending_out_completed; });
+  EXPECT_EQ(old_channel_epitaph, ZX_ERR_CANCELED);
+  EXPECT_EQ(pending_out_error, ZX_ERR_CANCELED);
+
+  // 5. DisconnectEndpoint when already unbound is idempotent.
+  {
+    bool second_disconnect_completed = false;
+    expect_bus_test_->DisconnectEndpoint({false}).Then([&](auto& result) {
+      auto done = fit::defer([&] { second_disconnect_completed = true; });
+      ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+      EXPECT_EQ(result->old_channel_epitaph(), ZX_OK);
+    });
+    runtime().RunUntil([&] { return second_disconnect_completed; });
+  }
+
+  // 6. Rebind via UsbFunction.ConnectToEndpoint while still configured.
+  {
+    bool rebind_completed = false;
+    expect_bus_test_->ConnectEndpoint({false}).Then([&](auto& result) {
+      auto done = fit::defer([&] { rebind_completed = true; });
+      ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+    });
+    runtime().RunUntil([&] { return rebind_completed; });
+  }
+
+  // 7. Verify bulk OUT transfers succeed again afterward on the rebound endpoint.
+  ASSERT_NO_FATAL_FAILURE(VerifyBulkOutTransfer(0xA0));
 }
 
 }  // namespace

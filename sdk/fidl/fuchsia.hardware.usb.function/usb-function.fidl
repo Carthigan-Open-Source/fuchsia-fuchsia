@@ -50,13 +50,38 @@ closed protocol UsbFunction {
     /// * error:
     ///     * `ZX_ERR_NOT_FOUND` if endpoint address does not exist (e.g. not allocated).
     ///     * `ZX_ERR_ALREADY_BOUND` if the endpoint is already bound to an active channel. To
-    ///       connect a new channel, the existing channel must be closed first. Note that channel
-    ///       closure detection is asynchronous; if the protocol client closes the existing channel
-    ///       and immediately calls `ConnectToEndpoint`, it may still fail with
-    ///       `ZX_ERR_ALREADY_BOUND` if the protocol server has not yet processed the closure.
+    ///       connect a new channel, the existing channel must be disconnected via
+    ///       [`DisconnectEndpoint`] or closed first. Note that channel closure detection is
+    ///       asynchronous; if the protocol client closes the existing channel and immediately
+    ///       calls `ConnectToEndpoint`, it may still fail with `ZX_ERR_ALREADY_BOUND` if the
+    ///       protocol server has not yet processed the closure.
+    ///     * `ZX_ERR_CANCELED` if canceled by a concurrent [`DisconnectEndpoint`] or driver
+    ///       teardown while waiting for hardware idle.
     strict ConnectToEndpoint(resource struct {
         ep_addr uint8;
         ep server_end:fuchsia.hardware.usb.endpoint.Endpoint;
+    }) -> () error zx.Status;
+
+    /// Disconnect any active [`fuchsia.hardware.usb.endpoint/Endpoint`] channel bound to
+    /// `endpoint_address`, cancel and drain in-flight DMA transfers, and unpin deferred VMOs
+    /// once the endpoint is idle.
+    ///
+    /// Any active `Endpoint` channel is closed with a `ZX_ERR_CANCELED` epitaph without
+    /// guaranteeing delivery of final `OnCompletion` events for canceled in-flight transfers.
+    /// Clients must treat channel closure as canceling all outstanding requests.
+    ///
+    /// Returns `ZX_OK` if no endpoint channel is currently bound (idempotent), once any
+    /// in-flight transfer cancellation has drained. If hardware fails to halt or DMA quiescence
+    /// is uncertain, `DisconnectEndpoint` still closes the channel and returns `ZX_OK` while
+    /// keeping deferred VMOs pinned until the next controller reset or power-down.
+    ///
+    /// * error:
+    ///     * `ZX_ERR_NOT_FOUND` if `endpoint_address` is not allocated to this function.
+    ///     * `ZX_ERR_NOT_SUPPORTED` if the underlying DCI driver does not support disconnecting
+    ///       endpoints.
+    ///     * `ZX_ERR_CANCELED` if the underlying DCI driver stops while waiting for hardware idle.
+    strict DisconnectEndpoint(struct {
+        endpoint_address uint8;
     }) -> () error zx.Status;
 
     /// Configure the function with the given descriptors.
@@ -135,13 +160,14 @@ closed protocol UsbFunction {
     /// `interface_count` informs how many interfaces to create. `interface_nums` returns a vector
     /// of length `interface_count` containing the allocated interface numbers.
     ///
-    /// `endpoints` is a vector of endpoints to allocate. The direction and endpoint server end are
-    /// provided. The protocol client can optionally provide endpoint channels in `endpoints`
-    /// to connect them immediately. If an endpoint channel is not provided, the protocol client
-    /// must call [`ConnectToEndpoint`] later to use it. `endpoint_addrs` returns a vector of the
-    /// same size containing the allocated endpoint addresses, where element `i` corresponds 1:1
-    /// to element `i` of `endpoints`. All endpoint channels provided here or connected later via
-    /// [`ConnectToEndpoint`] persist across [`Configure`] and [`Deconfigure`] calls.
+    /// `endpoints` is a vector of endpoints to allocate. Each entry specifies the direction,
+    /// `ep_info`, `max_packet_size`, and an optional endpoint server end. The protocol client can
+    /// optionally provide endpoint channels in `endpoints` to connect them immediately. If an
+    /// endpoint channel is not provided, the protocol client must call [`ConnectToEndpoint`] later
+    /// to use it. `endpoint_addrs` returns a vector of the same size containing the allocated
+    /// endpoint addresses, where element `i` corresponds 1:1 to element `i` of `endpoints`. All
+    /// endpoint channels provided here or connected later via [`ConnectToEndpoint`] persist across
+    /// [`Configure`] and [`Deconfigure`] calls.
     ///
     /// `strings` is a vector of strings to allocate. `string_indices` returns a vector of the
     /// same size containing the allocated string indices, where element `i` corresponds 1:1 to
@@ -161,7 +187,10 @@ closed protocol UsbFunction {
         interface_count uint8;
         endpoints vector<@generated_name("EndpointResource") resource struct {
             direction fuchsia.hardware.usb.descriptor.EndpointDirection;
-            endpoint server_end:fuchsia.hardware.usb.endpoint.Endpoint;
+            /// Optional server end to bind immediately during `AllocResources`. If omitted, the
+            /// endpoint address is allocated without connecting an `Endpoint` channel so the
+            /// client can bind later via [`ConnectToEndpoint`].
+            endpoint server_end:<fuchsia.hardware.usb.endpoint.Endpoint, optional>;
             /// Information about the endpoint (e.g. Bulk, Interrupt).
             ep_info fuchsia.hardware.usb.endpoint.EndpointInfo;
             /// The maximum packet size the endpoint supports.

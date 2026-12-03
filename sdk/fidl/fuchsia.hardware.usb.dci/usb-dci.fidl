@@ -101,9 +101,31 @@ open protocol UsbDci {
     ///     * `ZX_ERR_ALREADY_BOUND` if the endpoint is already connected to another active
     ///       channel.
     ///     * `ZX_ERR_BAD_STATE` if called before `SetInterface`.
+    ///     * `ZX_ERR_CANCELED` if canceled by a concurrent `DisconnectEndpoint` or driver teardown
+    ///       while waiting for hardware idle.
     flexible ConnectToEndpoint(resource struct {
         ep_addr uint8;
         ep server_end:fuchsia.hardware.usb.endpoint.Endpoint;
+    }) -> () error zx.Status;
+
+    /// Disconnect any active [`fuchsia.hardware.usb.endpoint/Endpoint`] channel bound to
+    /// `ep_address`, cancel and drain in-flight DMA transfers, and unpin deferred VMOs
+    /// once the endpoint is idle.
+    ///
+    /// Any active `Endpoint` channel is closed with a `ZX_ERR_CANCELED` epitaph without
+    /// guaranteeing delivery of final `OnCompletion` events for canceled in-flight transfers.
+    /// Clients must treat channel closure as canceling all outstanding requests.
+    ///
+    /// Returns `ZX_OK` if no endpoint channel is currently bound (idempotent), once any
+    /// in-flight transfer cancellation has drained. If hardware fails to halt or DMA quiescence
+    /// is uncertain, `DisconnectEndpoint` still closes the channel and returns `ZX_OK` while
+    /// keeping deferred VMOs pinned until the next controller reset or power-down.
+    ///
+    /// * error:
+    ///     * `ZX_ERR_INVALID_ARGS` if `ep_address` is not a valid user endpoint address.
+    ///     * `ZX_ERR_CANCELED` if the driver stops while waiting for hardware idle.
+    flexible DisconnectEndpoint(struct {
+        ep_address uint8;
     }) -> () error zx.Status;
 
     /// Bind to the callback interface (`UsbDciInterface`) implemented by `usb-peripheral`.

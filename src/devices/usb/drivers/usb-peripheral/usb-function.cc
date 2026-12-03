@@ -200,6 +200,27 @@ void UsbFunction::ConnectToEndpoint(ConnectToEndpointRequest& request,
   completer.Reply(fit::ok());
 }
 
+void UsbFunction::DisconnectEndpoint(DisconnectEndpointRequest& request,
+                                     DisconnectEndpointCompleter::Sync& completer) {
+  TRACE_DURATION("usb-peripheral", __func__, "ep_address", request.endpoint_address());
+  const uint8_t ep_address = request.endpoint_address();
+  if (!peripheral_->ValidateEndpoint(index_, ep_address)) {
+    completer.Reply(fit::as_error(ZX_ERR_NOT_FOUND));
+    return;
+  }
+  zx_status_t status = peripheral_->DisconnectEndpoint(ep_address);
+  if (status != ZX_OK) {
+    if (status != ZX_ERR_NOT_SUPPORTED) {
+      fdf::error("Failed to disconnect endpoint 0x{:02x}: {}", ep_address,
+                 zx_status_get_string(status));
+    }
+    completer.Reply(fit::as_error(status));
+    return;
+  }
+  peripheral_->dci_inspect().RecordEvent(std::format("endpoint 0x{:02x} disconnected", ep_address));
+  completer.Reply(fit::ok());
+}
+
 void UsbFunction::AllocResources(AllocResourcesRequest& request,
                                  AllocResourcesCompleter::Sync& completer) {
   TRACE_DURATION("usb-peripheral", __func__);

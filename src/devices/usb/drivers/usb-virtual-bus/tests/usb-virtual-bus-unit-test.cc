@@ -150,6 +150,13 @@ class FakeDci : public fidl::testing::TestBase<fdci::UsbDciInterface> {
   libsync::Completion& wait_for_control() { return wait_for_control_; }
   std::vector<uint8_t> last_control_write() const { return last_control_write_; }
 
+  void ReplyStoredControl(std::vector<uint8_t> data) {
+    ASSERT_TRUE(store_completer_.has_value());
+    auto completer = std::move(*store_completer_);
+    store_completer_.reset();
+    completer.Reply(zx::ok(std::move(data)));
+  }
+
   void set_set_connected_status(zx_status_t status) { set_connected_status_ = status; }
 
   void Control(ControlRequest& request, ControlCompleter::Sync& completer) override {
@@ -349,6 +356,26 @@ class UsbVirtualBusTest : public testing::Test {
     }
     mapped_vmos_.emplace_back(mapped_addr, data_size);
     return zx::ok(reinterpret_cast<uint8_t*>(mapped_addr));
+  }
+
+  static void QueueBulkVmoRequest(fidl::SyncClient<fendpoint::Endpoint>& client, uint64_t vmo_id,
+                                  size_t size) {
+    std::vector<frequest::BufferRegion> buffer;
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(vmo_id)).offset(0).size(size);
+    std::vector<frequest::Request> requests;
+    requests.emplace_back(
+        std::move(frequest::Request()
+                      .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
+                      .data(std::move(buffer))));
+    ASSERT_TRUE(client->QueueRequests(std::move(requests)).is_ok());
+  }
+
+  static void FenceEndpoint(fidl::SyncClient<fendpoint::Endpoint>& client) {
+    auto info_res = client->GetInfo();
+    ASSERT_TRUE(info_res.is_error());
+    ASSERT_TRUE(info_res.error_value().is_domain_error())
+        << info_res.error_value().FormatDescription();
+    EXPECT_EQ(info_res.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
   }
 
   fdf_testing::BackgroundDriverTest<UsbVirtualBusTestConfig>& driver_test() { return driver_test_; }
@@ -1432,7 +1459,7 @@ TEST_F(UsbVirtualBusTest, GetHardwareInfo) {
 TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
   EnableAndConnect();
 
-  const uint8_t kOutEp = 1 | fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut);
+  const uint8_t kOutEp = 1u | fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut);
   fidl::SyncClient<fendpoint::Endpoint> dev_ep(ConnectToEndpoint<fdci::UsbDciService>(kOutEp));
   fidl::SyncClient<fendpoint::Endpoint> host_ep(ConnectToEndpoint<fhci::UsbHciService>(kOutEp));
   EndpointHandler dev_handler;
@@ -1828,17 +1855,16 @@ TEST_F(UsbVirtualBusTest, BanjoBufferValidationTest) {
     configure(raw);
 
     usb_request_complete_callback_t cb = {
-        .callback =
-            [](void* ctx_ptr, usb_request_t* req_ptr) {
-              auto* c = static_cast<CallbackCtx*>(ctx_ptr);
-              c->status = req_ptr->response.status;
-              c->actual = req_ptr->response.actual;
-              req_ptr->virt = c->orig_virt;
-              req_ptr->size = c->orig_size;
-              req_ptr->offset = c->orig_offset;
-              usb::Request<void> owned(req_ptr, c->parent_req_size);
-              c->done.Signal();
-            },
+        .callback = [](void* ctx_ptr, usb_request_t* req_ptr) {
+          auto* c = static_cast<CallbackCtx*>(ctx_ptr);
+          c->status = req_ptr->response.status;
+          c->actual = req_ptr->response.actual;
+          req_ptr->virt = c->orig_virt;
+          req_ptr->size = c->orig_size;
+          req_ptr->offset = c->orig_offset;
+          usb::Request<void> owned(req_ptr, c->parent_req_size);
+          c->done.Signal();
+        },
         .ctx = &ctx,
     };
 
@@ -2122,6 +2148,228 @@ TEST_F(UsbVirtualBusTest, RegisterClientProvidedVmoSharedLoopbackTest) {
   auto unreg_in = device_in->UnregisterVmos({{42}});
   ASSERT_TRUE(unreg_in.is_ok()) << unreg_in.error_value().FormatDescription();
   EXPECT_TRUE(unreg_in->failed_vmo_ids().empty());
+}
+
+TEST_F(UsbVirtualBusTest, DisconnectEndpointAndRebindTest) {
+  EnableAndConnect();
+
+  auto dci_client = driver_test().Connect<fdci::UsbDciService::Device>();
+  ASSERT_TRUE(dci_client.is_ok());
+  fidl::SyncClient dci(std::move(*dci_client));
+
+  // Invalid endpoint addresses (EP0 and reserved bits) fail with ZX_ERR_INVALID_ARGS.
+  for (uint8_t bad_addr : {uint8_t{0x00}, uint8_t{0x80}, uint8_t{0x11}, uint8_t{0x7F}}) {
+    auto res = dci->DisconnectEndpoint({bad_addr});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+
+  const uint8_t kOutEp = 1u | fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut);
+  fidl::SyncClient<fendpoint::Endpoint> host_ep(ConnectToEndpoint<fhci::UsbHciService>(kOutEp));
+  fidl::SyncClient<fendpoint::Endpoint> dev_ep1(ConnectToEndpoint<fdci::UsbDciService>(kOutEp));
+  EndpointHandler host_handler;
+  EndpointHandler dev_handler;
+
+  // Connecting a second channel while bound returns ZX_ERR_ALREADY_BOUND without disturbing
+  // the existing connection.
+  {
+    auto [dup_client, dup_server] = fidl::Endpoints<fendpoint::Endpoint>::Create();
+    auto dup_res = dci->ConnectToEndpoint({kOutEp, std::move(dup_server)});
+    ASSERT_TRUE(dup_res.is_error());
+    ASSERT_TRUE(dup_res.error_value().is_domain_error());
+    EXPECT_EQ(dup_res.error_value().domain_error(), ZX_ERR_ALREADY_BOUND);
+  }
+
+  // Queue a pending bulk request on dev_ep1 and fence before disconnecting.
+  constexpr size_t kDataSize = 16;
+  {
+    auto dev_ptr1 = RegisterVmo(dev_ep1, kDataSize, 1);
+    ASSERT_TRUE(dev_ptr1.is_ok());
+    ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep1, 1, kDataSize));
+  }
+
+  // Verify dev_ep1 is still alive and serving requests, which also fences the queued request above.
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep1));
+
+  // Disconnect the active endpoint and confirm the previous channel closes with ZX_ERR_CANCELED
+  // without sending final OnCompletion events.
+  {
+    auto disconnect_res = dci->DisconnectEndpoint({kOutEp});
+    ASSERT_TRUE(disconnect_res.is_ok()) << disconnect_res.error_value().FormatDescription();
+  }
+  {
+    fidl::Status event_status = dev_ep1.HandleOneEvent(dev_handler);
+    ASSERT_FALSE(event_status.ok());
+    EXPECT_EQ(event_status.status(), ZX_ERR_CANCELED);
+  }
+
+  // Calling DisconnectEndpoint when already unbound is idempotent.
+  {
+    auto disconnect_res = dci->DisconnectEndpoint({kOutEp});
+    ASSERT_TRUE(disconnect_res.is_ok()) << disconnect_res.error_value().FormatDescription();
+  }
+
+  // Rebind via ConnectToEndpoint and verify bulk transfers succeed on the new channel.
+  auto [dev_ep2_client, dev_ep2_server] = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  {
+    auto rebind_res = dci->ConnectToEndpoint({kOutEp, std::move(dev_ep2_server)});
+    ASSERT_TRUE(rebind_res.is_ok()) << rebind_res.error_value().FormatDescription();
+  }
+  fidl::SyncClient<fendpoint::Endpoint> dev_ep2(std::move(dev_ep2_client));
+
+  auto host_ptr = RegisterVmo(host_ep, kDataSize);
+  ASSERT_TRUE(host_ptr.is_ok());
+  auto dev_ptr = RegisterVmo(dev_ep2, kDataSize);
+  ASSERT_TRUE(dev_ptr.is_ok());
+  for (size_t i = 0; i < kDataSize; ++i) {
+    (*host_ptr)[i] = static_cast<uint8_t>(i);
+    (*dev_ptr)[i] = 0;
+  }
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep2, 1, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(host_ep, 1, kDataSize));
+
+  host_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionVmo(kDataSize));
+  dev_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionVmo(kDataSize, *dev_ptr));
+  ASSERT_TRUE(host_ep.HandleOneEvent(host_handler).ok());
+  ASSERT_TRUE(dev_ep2.HandleOneEvent(dev_handler).ok());
+}
+
+TEST_F(UsbVirtualBusTest, PeerCloseDrainsPendingRequestsBeforeRebindTest) {
+  EnableAndConnect();
+
+  auto dci_client = driver_test().Connect<fdci::UsbDciService::Device>();
+  ASSERT_TRUE(dci_client.is_ok());
+  fidl::SyncClient dci(std::move(*dci_client));
+
+  const uint8_t kOutEp = 1u | fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut);
+  fidl::SyncClient<fendpoint::Endpoint> host_ep(ConnectToEndpoint<fhci::UsbHciService>(kOutEp));
+  fidl::SyncClient<fendpoint::Endpoint> dev_ep1(ConnectToEndpoint<fdci::UsbDciService>(kOutEp));
+  EndpointHandler host_handler;
+  EndpointHandler dev_handler;
+
+  constexpr size_t kDataSize = 16;
+  auto dev_ptr1 = RegisterVmo(dev_ep1, kDataSize, 1);
+  ASSERT_TRUE(dev_ptr1.is_ok());
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep1, 1, kDataSize));
+  // Fence QueueRequests before closing the channel.
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep1));
+
+  // Close dev_ep1 without calling DisconnectEndpoint and wait until dev_ep2 can bind.
+  dev_ep1 = {};
+  fidl::SyncClient<fendpoint::Endpoint> dev_ep2;
+  driver_test().runtime().RunUntil([&] {
+    auto [client_end, server_end] = fidl::Endpoints<fendpoint::Endpoint>::Create();
+    auto res = dci->ConnectToEndpoint({kOutEp, std::move(server_end)});
+    if (res.is_ok()) {
+      dev_ep2.Bind(std::move(client_end));
+      return true;
+    }
+    return false;
+  });
+
+  // Register VMO ID 1 on dev_ep2 with a sentinel pattern without queueing any request yet.
+  auto dev_ptr2 = RegisterVmo(dev_ep2, kDataSize, 1);
+  ASSERT_TRUE(dev_ptr2.is_ok());
+  memset(*dev_ptr2, 0xCC, kDataSize);
+
+  // Queue host OUT data. Because dev_ep1's pending request was drained on unbind, host data must
+  // not be consumed into dev_ep2's VMO ID 1 or produce a completion on dev_ep2.
+  auto host_ptr = RegisterVmo(host_ep, kDataSize, 1);
+  ASSERT_TRUE(host_ptr.is_ok());
+  for (size_t i = 0; i < kDataSize; ++i) {
+    (*host_ptr)[i] = static_cast<uint8_t>(i);
+  }
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(host_ep, 1, kDataSize));
+  // Fence both channels so ProcessRequests runs on the bus dispatcher.
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(host_ep));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep2));
+
+  for (size_t i = 0; i < kDataSize; ++i) {
+    EXPECT_EQ((*dev_ptr2)[i], 0xCC);
+  }
+  zx_signals_t observed = 0;
+  EXPECT_EQ(dev_ep2.client_end().channel().wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(),
+                                                    &observed),
+            ZX_ERR_TIMED_OUT);
+
+  // Now queue dev_ep2's own bulk request and verify the host transfer completes into dev_ep2.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep2, 1, kDataSize));
+
+  host_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionVmo(kDataSize));
+  dev_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionVmo(kDataSize, *dev_ptr2));
+  ASSERT_TRUE(host_ep.HandleOneEvent(host_handler).ok());
+  ASSERT_TRUE(dev_ep2.HandleOneEvent(dev_handler).ok());
+}
+
+TEST_F(UsbVirtualBusTest, StaleEp0ControlCompletionDoesNotAffectReboundClientTest) {
+  EnableAndConnect();
+
+  fidl::SyncClient<fendpoint::Endpoint> ep0_1(
+      ConnectToEndpoint<fhci::UsbHciService>(static_cast<uint8_t>(0)));
+  constexpr size_t kDataSize = sizeof(usb_device_descriptor_t);
+  auto ptr1 = RegisterVmo(ep0_1, kDataSize, 1);
+  ASSERT_TRUE(ptr1.is_ok());
+
+  {
+    std::vector<frequest::BufferRegion> buffer;
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
+    std::vector<frequest::Request> requests;
+    requests.emplace_back(std::move(
+        frequest::Request()
+            .information(frequest::RequestInfo::WithControl(frequest::ControlRequestInfo().setup(
+                fdescriptor::UsbSetup()
+                    .bm_request_type(kStandardDeviceIn)
+                    .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                    .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                    .w_index(0)
+                    .w_length(kDataSize))))
+            .data(std::move(buffer))));
+    ASSERT_TRUE(ep0_1->QueueRequests(std::move(requests)).is_ok());
+  }
+
+  // Wait for the control request to arrive at FakeDci and pause there.
+  libsync::Completion* wait = nullptr;
+  driver_test().RunInEnvironmentTypeContext(
+      [&wait](TestEnvironment& env) { wait = &env.dci_.wait_for_control(); });
+  wait->Wait();
+
+  // Close the first EP0 client and wait until a new client can bind to EP0.
+  ep0_1 = {};
+  auto hci_client = driver_test().Connect<fhci::UsbHciService::Device>();
+  ASSERT_TRUE(hci_client.is_ok());
+  fidl::SyncClient<fendpoint::Endpoint> ep0_2;
+  driver_test().runtime().RunUntil([&] {
+    auto [client_end, server_end] = fidl::Endpoints<fendpoint::Endpoint>::Create();
+    auto res = fidl::WireCall(*hci_client)->ConnectToEndpoint(0, 0, std::move(server_end));
+    if (res.ok() && res->is_ok()) {
+      ep0_2.Bind(std::move(client_end));
+      return true;
+    }
+    return false;
+  });
+
+  // Register VMO ID 1 on the new client and initialize it with a sentinel pattern.
+  auto ptr2 = RegisterVmo(ep0_2, kDataSize, 1);
+  ASSERT_TRUE(ptr2.is_ok());
+  memset(*ptr2, 0xCC, kDataSize);
+
+  // Now complete the stale control transfer from ep0_1 with distinct bytes.
+  driver_test().RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    env.dci_.ReplyStoredControl(std::vector<uint8_t>(kDataSize, 0xAB));
+  });
+
+  // Fence ep0_2 with a two-way call to ensure the Control callback has run on the bus dispatcher.
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(ep0_2));
+
+  // Neither the new client's VMO nor its event stream may be touched by the stale completion.
+  for (size_t i = 0; i < kDataSize; ++i) {
+    EXPECT_EQ((*ptr2)[i], 0xCC);
+  }
+  zx_signals_t observed = 0;
+  EXPECT_EQ(ep0_2.client_end().channel().wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(),
+                                                  &observed),
+            ZX_ERR_TIMED_OUT);
 }
 
 }  // namespace

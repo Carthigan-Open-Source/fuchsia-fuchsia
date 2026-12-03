@@ -119,6 +119,20 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
     completer.ReplySuccess();
   }
 
+  void DisconnectEndpoint(DisconnectEndpointRequestView req,
+                          DisconnectEndpointCompleter::Sync& completer) override {
+    if (zx_status_t status = fail_disconnect_status_.load(); status != ZX_OK) {
+      completer.ReplyError(status);
+      return;
+    }
+    {
+      std::scoped_lock lock(lock_);
+      disconnected_endpoints_.push_back(req->ep_address);
+      endpoints_.erase(req->ep_address);
+    }
+    completer.ReplySuccess();
+  }
+
   void SetInterface(SetInterfaceRequestView req, SetInterfaceCompleter::Sync& completer) override {
     fidl::Arena arena;
     client_.emplace(std::move(req->interface));
@@ -407,6 +421,15 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
     std::lock_guard lock(lock_);
     cancelled_endpoints_.clear();
   }
+  std::vector<uint8_t> disconnected_endpoints() const {
+    std::scoped_lock lock(lock_);
+    return disconnected_endpoints_;
+  }
+  bool has_endpoint(uint8_t addr) const {
+    std::scoped_lock lock(lock_);
+    return endpoints_.contains(addr);
+  }
+  void set_fail_disconnect_status(zx_status_t status) { fail_disconnect_status_.store(status); }
 
   std::atomic<bool> fail_already_bound_{false};
   std::atomic<bool> fail_stall_{false};
@@ -426,6 +449,7 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   }
 
  private:
+  std::atomic<zx_status_t> fail_disconnect_status_{ZX_OK};
   mutable std::mutex lock_;
   bool controller_started_ = false;
   libsync::Completion set_interface_called_;
@@ -440,6 +464,7 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   std::vector<fdescriptor::wire::UsbEndpointDescriptor> configured_endpoints_;
   std::vector<fdescriptor::wire::UsbSsEpCompDescriptor> configured_endpoints_ss_companion_;
   std::vector<uint8_t> disabled_endpoints_;
+  std::vector<uint8_t> disconnected_endpoints_;
 
   std::vector<EndpointCaps> caps_;
   bool supports_dynamic_ = false;

@@ -90,6 +90,21 @@ closed protocol ExpectBusTest {
         /// Connection status (true for connected).
         connect bool;
     }) -> ();
+
+    /// Disconnects the device's bulk endpoint via `UsbFunction.DisconnectEndpoint`,
+    /// returning the `zx_status_t` unbind status observed on the previous `Endpoint`
+    /// channel (or `ZX_OK` if the endpoint was already unbound).
+    strict DisconnectEndpoint(struct {
+        is_in bool;
+    }) -> (struct {
+        old_channel_epitaph int32;
+    }) error zx.Status;
+
+    /// Connects a fresh `Endpoint` channel to the device's bulk endpoint via
+    /// `UsbFunction.ConnectToEndpoint`.
+    strict ConnectEndpoint(struct {
+        is_in bool;
+    }) -> () error zx.Status;
 };
 
 /// Service exposing the BusTest interface.

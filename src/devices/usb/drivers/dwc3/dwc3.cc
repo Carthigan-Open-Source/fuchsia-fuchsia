@@ -1508,10 +1508,13 @@ void Dwc3::ConnectToEndpoint(ConnectToEndpointRequest& request,
   }
 
   uep->connect_pending = true;
+  const uint64_t connect_gen = ++uep->connect_generation;
   WaitForEndpointHardwareIdle(*uep, [this, uep, dispatcher, ep = std::move(request.ep()),
-                                     async_completer = completer.ToAsync()] mutable {
-    uep->connect_pending = false;
-    if (stopping_) {
+                                     connect_gen, async_completer = completer.ToAsync()] mutable {
+    if (uep->connect_generation == connect_gen) {
+      uep->connect_pending = false;
+    }
+    if (stopping_ || uep->connect_generation != connect_gen) {
       async_completer.Reply(fit::as_error(ZX_ERR_CANCELED));
       return;
     }
@@ -1521,6 +1524,44 @@ void Dwc3::ConnectToEndpoint(ConnectToEndpointRequest& request,
     }
     zx_status_t status = uep->server->TryConnect(dispatcher, std::move(ep));
     async_completer.Reply(zx::make_result(status));
+  });
+}
+
+void Dwc3::DisconnectEndpoint(DisconnectEndpointRequest& request,
+                              DisconnectEndpointCompleter::Sync& completer) {
+  TRACE_DURATION("dwc3", "Dwc3::DisconnectEndpoint");
+  if ((request.ep_address() & ~0x8Fu) != 0) {
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+  UserEndpoint* const uep{get_user_endpoint(UsbAddressToEpNum(request.ep_address()))};
+  if (uep == nullptr || !uep->server.has_value()) {
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  ++uep->connect_generation;
+  uep->connect_pending = false;
+  uep->server->Disconnect();
+  uep->server->CancelAll(ZX_ERR_IO_NOT_PRESENT);
+  uep->server->FlushCancelCompleters(ZX_ERR_CANCELED);
+  uep->server->OnEndpointIdle();
+
+  if (IsEndpointHardwareIdle(*uep)) {
+    if (stopping_) {
+      completer.Reply(fit::as_error(ZX_ERR_CANCELED));
+      return;
+    }
+    completer.Reply(zx::ok());
+    return;
+  }
+
+  WaitForEndpointHardwareIdle(*uep, [this, async_completer = completer.ToAsync()] mutable {
+    if (stopping_) {
+      async_completer.Reply(fit::as_error(ZX_ERR_CANCELED));
+      return;
+    }
+    async_completer.Reply(zx::ok());
   });
 }
 

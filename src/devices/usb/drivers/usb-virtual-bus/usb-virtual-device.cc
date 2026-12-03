@@ -28,7 +28,23 @@ void UsbVirtualDevice::ConnectToEndpoint(ConnectToEndpointRequest& request,
     return;
   }
 
-  bus_->ep(index).device_.Connect(std::move(request.ep()));
+  zx_status_t status = bus_->ep(index).device_.Connect(std::move(request.ep()));
+  completer.Reply(zx::make_result(status));
+}
+
+void UsbVirtualDevice::DisconnectEndpoint(DisconnectEndpointRequest& request,
+                                          DisconnectEndpointCompleter::Sync& completer) {
+  if ((request.ep_address() & ~0x8Fu) != 0) {
+    completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+  uint8_t index = EpAddressToIndex(request.ep_address());
+  if (index == 0 || index == 16 || index >= USB_MAX_EPS) {
+    completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  bus_->ep(index).device_.Disconnect();
   completer.Reply(zx::ok());
 }
 

@@ -167,8 +167,8 @@ void UsbVirtualHost::ConnectToEndpoint(ConnectToEndpointRequest& request,
     return;
   }
 
-  bus_->ep(index).host_.Connect(std::move(request.ep()));
-  completer.Reply(zx::ok());
+  zx_status_t status = bus_->ep(index).host_.Connect(std::move(request.ep()));
+  completer.Reply(zx::make_result(status));
 }
 
 }  // namespace usb_virtual_bus

@@ -1507,4 +1507,294 @@ TEST_F(Dwc2Test, HaltTimeoutQuarantinesInFlightRequestUntilResetCore) {
   }
 }
 
+TEST_F(Dwc2Test, DisconnectEndpointUnpinsVmoAndAllowsRebind) {
+  fidl::SyncClient dci_client = ConnectDciClient();
+  ASSERT_TRUE(dci_client.is_valid());
+
+  // Invalid addresses (EP0 and reserved bits) are rejected with ZX_ERR_INVALID_ARGS.
+  for (uint8_t bad_addr : {uint8_t{0x00}, uint8_t{0x80}, uint8_t{0x11}, uint8_t{0x7F}}) {
+    auto res = dci_client->DisconnectEndpoint({bad_addr});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error()) << res.error_value().FormatDescription();
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+
+  constexpr uint8_t kEpAddr = 0x81;
+  const uint8_t ep_num = DWC_ADDR_TO_INDEX(kEpAddr);
+
+  // Disconnecting an unbound endpoint is idempotent.
+  {
+    auto res = dci_client->DisconnectEndpoint({kEpAddr});
+    ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+  }
+
+  uint64_t base_pmo_count = 0;
+  dut_.RunInDriverContext([&](Dwc2& driver) { base_pmo_count = GetBtiPmoCount(driver); });
+
+  auto ep_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+  ASSERT_TRUE(ep_endpoints.is_ok());
+  ASSERT_TRUE(dci_client->ConnectToEndpoint({kEpAddr, std::move(ep_endpoints->server)}).is_ok());
+  fidl::SyncClient ep_client(std::move(ep_endpoints->client));
+
+  // Connecting a second channel while bound returns ZX_ERR_ALREADY_BOUND.
+  {
+    auto dup_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+    ASSERT_TRUE(dup_endpoints.is_ok());
+    auto dup_res = dci_client->ConnectToEndpoint({kEpAddr, std::move(dup_endpoints->server)});
+    ASSERT_TRUE(dup_res.is_error());
+    ASSERT_TRUE(dup_res.error_value().is_domain_error());
+    EXPECT_EQ(dup_res.error_value().domain_error(), ZX_ERR_ALREADY_BOUND);
+  }
+
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmos;
+  vmos.emplace_back().id(1).size(4096);
+  auto reg_res = ep_client->RegisterVmos({std::move(vmos)});
+  ASSERT_TRUE(reg_res.is_ok()) << reg_res.error_value().FormatDescription();
+  ASSERT_EQ(reg_res->vmos().size(), 1u);
+
+  dut_.RunInDriverContext(
+      [&](Dwc2& driver) { EXPECT_EQ(GetBtiPmoCount(driver), base_pmo_count + 1); });
+
+  {
+    ScopedEndpointHaltMmio hw(dut_, ep_num);
+    ASSERT_NO_FATAL_FAILURE(ConfigureBulkEndpoint(dci_client, kEpAddr));
+
+    dut_.RunInDriverContext([&](Dwc2& driver) { SetConfiguredState(driver, true); });
+
+    usb::FidlRequest req(usb::EndpointType::BULK);
+    req->defer_completion(false);
+    req.add_vmo_id(1, 64, 0);
+    std::vector<fuchsia_hardware_usb_request::Request> reqs;
+    reqs.push_back(req.take_request());
+    ASSERT_TRUE(ep_client->QueueRequests({std::move(reqs)}).is_ok());
+
+    // Fence the one-way QueueRequests call on the Endpoint channel.
+    auto info_res = ep_client->GetInfo();
+    ASSERT_TRUE(info_res.is_error());
+    ASSERT_TRUE(info_res.error_value().is_domain_error());
+
+    dut_.RunInDriverContext([&](Dwc2& driver) {
+      auto* ep = GetEndpoint(driver, ep_num);
+      ASSERT_NE(ep, nullptr);
+      std::scoped_lock lock(ep->lock);
+      EXPECT_TRUE(ep->current_req.has_value());
+    });
+
+    auto disconnect_res = dci_client->DisconnectEndpoint({kEpAddr});
+    ASSERT_TRUE(disconnect_res.is_ok()) << disconnect_res.error_value().FormatDescription();
+    EXPECT_TRUE(hw.saw_epdis.load());
+  }
+
+  // The previous client channel is closed with ZX_ERR_CANCELED (without final OnCompletion events)
+  // and the registered VMO is unpinned.
+  struct NoOpEventHandler : public fidl::SyncEventHandler<fuchsia_hardware_usb_endpoint::Endpoint> {
+    void OnCompletion(
+        fidl::Event<fuchsia_hardware_usb_endpoint::Endpoint::OnCompletion>&) override {
+      ADD_FAILURE() << "Unexpected OnCompletion event during DisconnectEndpoint";
+    }
+  } sync_handler;
+  fidl::Status event_status = ep_client.HandleOneEvent(sync_handler);
+  ASSERT_FALSE(event_status.ok());
+  EXPECT_EQ(event_status.status(), ZX_ERR_CANCELED);
+
+  dut_.RunInDriverContext([&](Dwc2& driver) {
+    auto* ep = GetEndpoint(driver, ep_num);
+    ASSERT_NE(ep, nullptr);
+    EXPECT_FALSE(ep->IsBound());
+    EXPECT_FALSE(ep->HasDeferredUnpinVmos());
+    EXPECT_EQ(GetBtiPmoCount(driver), base_pmo_count);
+  });
+
+  // Calling DisconnectEndpoint again when unbound is idempotent.
+  {
+    auto res = dci_client->DisconnectEndpoint({kEpAddr});
+    ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+  }
+
+  // Rebinding succeeds immediately after DisconnectEndpoint.
+  auto new_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+  ASSERT_TRUE(new_endpoints.is_ok());
+  auto rebind_res = dci_client->ConnectToEndpoint({kEpAddr, std::move(new_endpoints->server)});
+  ASSERT_TRUE(rebind_res.is_ok()) << rebind_res.error_value().FormatDescription();
+}
+
+TEST_F(Dwc2Test, DisconnectEndpointHaltTimeoutRetainsVmoUntilResetCore) {
+  fidl::SyncClient dci_client = ConnectDciClient();
+  ASSERT_TRUE(dci_client.is_valid());
+
+  constexpr uint8_t kEpAddr = 0x81;
+  const uint8_t ep_num = DWC_ADDR_TO_INDEX(kEpAddr);
+
+  uint64_t base_pmo_count = 0;
+  dut_.RunInDriverContext([&](Dwc2& driver) { base_pmo_count = GetBtiPmoCount(driver); });
+
+  auto ep_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+  ASSERT_TRUE(ep_endpoints.is_ok());
+  ASSERT_TRUE(dci_client->ConnectToEndpoint({kEpAddr, std::move(ep_endpoints->server)}).is_ok());
+  fidl::SyncClient ep_client(std::move(ep_endpoints->client));
+
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmos;
+  vmos.emplace_back().id(1).size(4096);
+  auto reg_res = ep_client->RegisterVmos({std::move(vmos)});
+  ASSERT_TRUE(reg_res.is_ok()) << reg_res.error_value().FormatDescription();
+  ASSERT_EQ(reg_res->vmos().size(), 1u);
+
+  dut_.RunInDriverContext(
+      [&](Dwc2& driver) { EXPECT_EQ(GetBtiPmoCount(driver), base_pmo_count + 1); });
+
+  {
+    ScopedEndpointHaltMmio hw(dut_, ep_num);
+    hw.fail_nakeff.store(true);
+    hw.fail_epdis.store(true);
+
+    ASSERT_NO_FATAL_FAILURE(ConfigureBulkEndpoint(dci_client, kEpAddr));
+    dut_.RunInDriverContext([&](Dwc2& driver) { SetConfiguredState(driver, true); });
+
+    usb::FidlRequest req(usb::EndpointType::BULK);
+    req->defer_completion(false);
+    req.add_vmo_id(1, 64, 0);
+    std::vector<fuchsia_hardware_usb_request::Request> reqs;
+    reqs.push_back(req.take_request());
+    ASSERT_TRUE(ep_client->QueueRequests({std::move(reqs)}).is_ok());
+
+    auto info_res = ep_client->GetInfo();
+    ASSERT_TRUE(info_res.is_error());
+    ASSERT_TRUE(info_res.error_value().is_domain_error());
+
+    auto disconnect_res = dci_client->DisconnectEndpoint({kEpAddr});
+    ASSERT_TRUE(disconnect_res.is_ok()) << disconnect_res.error_value().FormatDescription();
+    EXPECT_TRUE(hw.saw_epdis.load());
+
+    dut_.RunInDriverContext([&](Dwc2& driver) {
+      auto* ep = GetEndpoint(driver, ep_num);
+      ASSERT_NE(ep, nullptr);
+      EXPECT_FALSE(ep->IsBound());
+      EXPECT_TRUE(ep->HasDeferredUnpinVmos());
+      EXPECT_EQ(GetQuarantinedRequestCount(driver), 1u);
+      EXPECT_EQ(GetBtiPmoCount(driver), base_pmo_count + 1);
+    });
+  }
+
+  struct NoOpEventHandler : public fidl::SyncEventHandler<fuchsia_hardware_usb_endpoint::Endpoint> {
+    void OnCompletion(
+        fidl::Event<fuchsia_hardware_usb_endpoint::Endpoint::OnCompletion>&) override {
+      ADD_FAILURE() << "Unexpected OnCompletion event during DisconnectEndpoint";
+    }
+  } sync_handler;
+  fidl::Status event_status = ep_client.HandleOneEvent(sync_handler);
+  ASSERT_FALSE(event_status.ok());
+  EXPECT_EQ(event_status.status(), ZX_ERR_CANCELED);
+
+  // StartController() invokes InitController() -> ResetCore(), which halts core DMA and releases
+  // both quarantined requests and deferred VMO pins.
+  auto start_res = dci_client->StartController();
+  ASSERT_TRUE(start_res.is_ok()) << start_res.error_value().FormatDescription();
+
+  dut_.RunInDriverContext([&](Dwc2& driver) {
+    auto* ep = GetEndpoint(driver, ep_num);
+    ASSERT_NE(ep, nullptr);
+    EXPECT_FALSE(ep->HasDeferredUnpinVmos());
+    EXPECT_EQ(GetQuarantinedRequestCount(driver), 0u);
+    EXPECT_EQ(GetBtiPmoCount(driver), base_pmo_count);
+  });
+}
+
+TEST_F(Dwc2Test, PeerCloseWithActiveAndQueuedTransfersRebindsCleanly) {
+  fidl::SyncClient dci_client = ConnectDciClient();
+  ASSERT_TRUE(dci_client.is_valid());
+
+  constexpr uint8_t kEpAddr = 0x81;
+  const uint8_t ep_num = DWC_ADDR_TO_INDEX(kEpAddr);
+
+  uint64_t base_pmo_count = 0;
+  dut_.RunInDriverContext([&](Dwc2& driver) { base_pmo_count = GetBtiPmoCount(driver); });
+
+  ScopedEndpointHaltMmio hw(dut_, ep_num);
+  ASSERT_NO_FATAL_FAILURE(ConfigureBulkEndpoint(dci_client, kEpAddr));
+  dut_.RunInDriverContext([&](Dwc2& driver) { SetConfiguredState(driver, true); });
+
+  // Client 1 binds, registers VMO ID 1, queues an active + queued transfer, and closes its channel
+  // without calling DisconnectEndpoint.
+  {
+    auto ep1_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+    ASSERT_TRUE(ep1_endpoints.is_ok());
+    ASSERT_TRUE(dci_client->ConnectToEndpoint({kEpAddr, std::move(ep1_endpoints->server)}).is_ok());
+    fidl::SyncClient ep1_client(std::move(ep1_endpoints->client));
+
+    std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmos;
+    vmos.emplace_back().id(1).size(4096);
+    auto reg_res = ep1_client->RegisterVmos({std::move(vmos)});
+    ASSERT_TRUE(reg_res.is_ok()) << reg_res.error_value().FormatDescription();
+    ASSERT_EQ(reg_res->vmos().size(), 1u);
+
+    usb::FidlRequest active_req(usb::EndpointType::BULK);
+    active_req->defer_completion(false);
+    active_req.add_vmo_id(1, 64, 0);
+
+    usb::FidlRequest queued_req(usb::EndpointType::BULK);
+    queued_req->defer_completion(false);
+    queued_req.add_vmo_id(1, 128, 64);
+
+    std::vector<fuchsia_hardware_usb_request::Request> reqs;
+    reqs.push_back(active_req.take_request());
+    reqs.push_back(queued_req.take_request());
+    ASSERT_TRUE(ep1_client->QueueRequests({std::move(reqs)}).is_ok());
+
+    auto info_res = ep1_client->GetInfo();
+    ASSERT_TRUE(info_res.is_error());
+    ASSERT_TRUE(info_res.error_value().is_domain_error());
+
+    dut_.RunInDriverContext([&](Dwc2& driver) {
+      auto* ep = GetEndpoint(driver, ep_num);
+      ASSERT_NE(ep, nullptr);
+      std::scoped_lock lock(ep->lock);
+      EXPECT_TRUE(ep->current_req.has_value());
+      EXPECT_EQ(ep->queued_reqs.size(), 1u);
+      EXPECT_EQ(GetBtiPmoCount(driver), base_pmo_count + 1);
+    });
+  }
+
+  // Wait for peer-close unbind to run on the driver dispatcher.
+  dut_.runtime().RunUntil([&] {
+    return dut_.RunInDriverContext<bool>([&](Dwc2& driver) {
+      auto* ep = GetEndpoint(driver, ep_num);
+      return ep != nullptr && !ep->IsBound();
+    });
+  });
+
+  // Client 2 rebinds the same endpoint: Dwc2 must halt and drain Client 1's active and queued
+  // transfers and unpin Client 1's VMO before binding Client 2.
+  auto ep2_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+  ASSERT_TRUE(ep2_endpoints.is_ok());
+  auto rebind_res = dci_client->ConnectToEndpoint({kEpAddr, std::move(ep2_endpoints->server)});
+  ASSERT_TRUE(rebind_res.is_ok()) << rebind_res.error_value().FormatDescription();
+  fidl::SyncClient ep2_client(std::move(ep2_endpoints->client));
+
+  EXPECT_TRUE(hw.saw_epdis.load());
+  dut_.RunInDriverContext([&](Dwc2& driver) {
+    auto* ep = GetEndpoint(driver, ep_num);
+    ASSERT_NE(ep, nullptr);
+    {
+      std::scoped_lock lock(ep->lock);
+      EXPECT_FALSE(ep->current_req.has_value());
+      EXPECT_TRUE(ep->queued_reqs.empty());
+    }
+    EXPECT_TRUE(ep->IsBound());
+    EXPECT_FALSE(ep->HasDeferredUnpinVmos());
+    EXPECT_EQ(GetBtiPmoCount(driver), base_pmo_count);
+  });
+
+  // Client 2 can cleanly reuse VMO ID 1 without receiving stale completions from Client 1.
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmos2;
+  vmos2.emplace_back().id(1).size(4096);
+  auto reg2_res = ep2_client->RegisterVmos({std::move(vmos2)});
+  ASSERT_TRUE(reg2_res.is_ok()) << reg2_res.error_value().FormatDescription();
+  ASSERT_EQ(reg2_res->vmos().size(), 1u);
+
+  zx_signals_t observed = 0;
+  EXPECT_EQ(ep2_client.client_end().channel().wait_one(ZX_CHANNEL_READABLE,
+                                                       zx::time::infinite_past(), &observed),
+            ZX_ERR_TIMED_OUT);
+}
+
 }  // namespace dwc2

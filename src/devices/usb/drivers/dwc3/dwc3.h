@@ -99,6 +99,9 @@ class Dwc3 : public fdf::DriverBase2,
   void ConnectToEndpoint(ConnectToEndpointRequest& request,
                          ConnectToEndpointCompleter::Sync& completer) override;
 
+  void DisconnectEndpoint(DisconnectEndpointRequest& request,
+                          DisconnectEndpointCompleter::Sync& completer) override;
+
   void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override;
 
   void StartController(StartControllerCompleter::Sync& completer) override;
@@ -332,6 +335,7 @@ class Dwc3 : public fdf::DriverBase2,
     std::vector<fit::callback<void(bool)>> on_idle_callbacks;
     std::vector<fit::callback<void()>> on_hardware_idle_callbacks;
     uint64_t configure_generation{0};
+    uint64_t connect_generation{0};
     bool connect_pending{false};
   };
 

@@ -110,6 +110,7 @@ zx::result<> FidlTestFunction::Start(fdf::DriverContext context) {
     fdf::error("Failed to add requests for bulk_out_ep_");
     return zx::error(ZX_ERR_INTERNAL);
   }
+  bulk_out_ep_.set_state(RebindableEndpointClient::State::kBound);
 
   status = bulk_in_ep_.Init(std::move(ep_in_client_), dispatcher());
   if (status != ZX_OK) {
@@ -121,6 +122,7 @@ zx::result<> FidlTestFunction::Start(fdf::DriverContext context) {
     fdf::error("Failed to add requests for bulk_in_ep_");
     return zx::error(ZX_ERR_INTERNAL);
   }
+  bulk_in_ep_.set_state(RebindableEndpointClient::State::kBound);
 
   zx::result<> start_result = TestFunction::Start(std::move(context));
   if (start_result.is_error()) {
@@ -342,6 +344,121 @@ void FidlTestFunction::InComplete(std::vector<fendpoint::Completion> completions
                                   : expect_in_->Reply(zx::error(*completion.status()));
     expect_in_.reset();
   }
+}
+
+namespace {
+
+template <typename Error>
+zx_status_t FidlErrorStatus(const Error& error) {
+  return error.is_framework_error() ? error.framework_error().status() : error.domain_error();
+}
+
+}  // namespace
+
+void FidlTestFunction::DisconnectEndpoint(DisconnectEndpointRequest& request,
+                                          DisconnectEndpointCompleter::Sync& completer) {
+  using State = RebindableEndpointClient::State;
+  const bool is_in = request.is_in();
+  const uint8_t ep_addr =
+      is_in ? descriptor_.bulk_in.b_endpoint_address : descriptor_.bulk_out.b_endpoint_address;
+  RebindableEndpointClient& ep = is_in ? bulk_in_ep_ : bulk_out_ep_;
+
+  if (ep.state() == State::kDisconnecting) {
+    completer.Reply(zx::error(ZX_ERR_SHOULD_WAIT));
+    return;
+  }
+
+  if (ep.state() == State::kUnbound) {
+    fidl::Result res = function_->DisconnectEndpoint({ep_addr});
+    if (res.is_error()) {
+      completer.Reply(zx::error(FidlErrorStatus(res.error_value())));
+      return;
+    }
+    completer.Reply(zx::ok(ZX_OK));
+    return;
+  }
+
+  ep.set_state(State::kDisconnecting);
+  // Fence any prior one-way QueueRequests on the Endpoint channel before disconnecting via
+  // UsbFunction so pending requests are guaranteed to be queued in the DCI driver.
+  ep->GetInfo().ThenExactlyOnce([this, &ep, is_in, ep_addr, completer = completer.ToAsync()](
+                                    fidl::Result<fendpoint::Endpoint::GetInfo>& result) mutable {
+    if (result.is_error() && result.error_value().is_framework_error() &&
+        (result.error_value().framework_error().is_canceled() ||
+         result.error_value().framework_error().is_dispatcher_shutdown())) {
+      completer.Reply(zx::error(ZX_ERR_CANCELED));
+      return;
+    }
+
+    if (result.is_error() && result.error_value().is_framework_error()) {
+      const zx_status_t err = result.error_value().framework_error().status();
+      ep.set_state(State::kUnbound);
+      completer.Reply(zx::error(err));
+      return;
+    }
+
+    fidl::Result res = function_->DisconnectEndpoint({ep_addr});
+    if (res.is_error()) {
+      ep.set_state(State::kBound);
+      completer.Reply(zx::error(FidlErrorStatus(res.error_value())));
+      return;
+    }
+
+    ep.SetOnError([this, &ep, is_in, completer = std::move(completer)](zx_status_t status) mutable {
+      ep.set_state(State::kUnbound);
+      if (is_in) {
+        if (expect_in_.has_value()) {
+          expect_in_->Reply(zx::error(status));
+          expect_in_.reset();
+        }
+      } else {
+        if (expect_out_.has_value()) {
+          expect_out_->Reply(zx::error(status));
+          expect_out_.reset();
+        }
+      }
+      completer.Reply(zx::ok(status));
+    });
+  });
+}
+
+void FidlTestFunction::ConnectEndpoint(ConnectEndpointRequest& request,
+                                       ConnectEndpointCompleter::Sync& completer) {
+  using State = RebindableEndpointClient::State;
+  const bool is_in = request.is_in();
+  const uint8_t ep_addr =
+      is_in ? descriptor_.bulk_in.b_endpoint_address : descriptor_.bulk_out.b_endpoint_address;
+  RebindableEndpointClient& ep = is_in ? bulk_in_ep_ : bulk_out_ep_;
+
+  if (ep.state() == State::kDisconnecting) {
+    completer.Reply(zx::error(ZX_ERR_SHOULD_WAIT));
+    return;
+  }
+
+  zx::result endpoints = fidl::CreateEndpoints<fendpoint::Endpoint>();
+  if (endpoints.is_error()) {
+    completer.Reply(zx::error(endpoints.status_value()));
+    return;
+  }
+
+  fidl::Result res = function_->ConnectToEndpoint({ep_addr, std::move(endpoints->server)});
+  if (res.is_error()) {
+    completer.Reply(zx::error(FidlErrorStatus(res.error_value())));
+    return;
+  }
+
+  ep.ResetClient();
+  zx_status_t status = ep.Init(std::move(endpoints->client), dispatcher());
+  if (status != ZX_OK) {
+    completer.Reply(zx::error(status));
+    return;
+  }
+  if (ep.AddRequests(1, kMaxPacketSize, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 1) {
+    completer.Reply(zx::error(ZX_ERR_INTERNAL));
+    return;
+  }
+  ep.set_state(State::kBound);
+  completer.Reply(zx::ok());
 }
 
 }  // namespace virtualbus

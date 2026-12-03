@@ -124,6 +124,8 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
   // fuchsia_hardware_usb_function.UsbFunction protocol implementation.
   void ConnectToEndpoint(ConnectToEndpointRequest& request,
                          ConnectToEndpointCompleter::Sync& completer) override;
+  void DisconnectEndpoint(DisconnectEndpointRequest& request,
+                          DisconnectEndpointCompleter::Sync& completer) override;
   void Configure(ConfigureRequest& request, ConfigureCompleter::Sync& completer) override;
   void AllocResources(AllocResourcesRequest& request,
                       AllocResourcesCompleter::Sync& completer) override;

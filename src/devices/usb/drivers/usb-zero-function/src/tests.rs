@@ -131,6 +131,9 @@ async fn run_mock_function(mut stream: fusb_function::UsbFunctionRequestStream) 
             fusb_function::UsbFunctionRequest::ConnectToEndpoint { responder, .. } => {
                 let _ = responder.send(Ok(()));
             }
+            fusb_function::UsbFunctionRequest::DisconnectEndpoint { responder, .. } => {
+                let _ = responder.send(Ok(()));
+            }
             fusb_function::UsbFunctionRequest::Deconfigure { responder } => {
                 let _ = responder.send(Ok(()));
             }
