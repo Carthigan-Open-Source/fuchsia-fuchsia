@@ -1,0 +1,39 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    children: [
+        {
+            name: "bt-le-device-info-service",
+            url: "fuchsia-pkg://fuchsia.com/bt-le-device-info-service#meta/bt-le-device-info-service.cm",
+            startup: "eager",
+            environment: "#core-env",
+        },
+    ],
+    offer: [
+        {
+            protocol: [ "fuchsia.bluetooth.gatt2.Server" ],
+            from: "#bluetooth-core",
+            to: [ "#bt-le-device-info-service" ],
+        },
+        {
+            dictionary: "diagnostics",
+            from: "parent",
+            to: [ "#bt-le-device-info-service" ],
+        },
+        {
+            config: [
+                "fuchsia.bluetooth.le.deviceinfo.FirmwareRevision",
+                "fuchsia.bluetooth.le.deviceinfo.HardwareRevision",
+                "fuchsia.bluetooth.le.deviceinfo.ManufacturerName",
+                "fuchsia.bluetooth.le.deviceinfo.ModelNumber",
+                "fuchsia.bluetooth.le.deviceinfo.Security",
+                "fuchsia.bluetooth.le.deviceinfo.SerialNumber",
+                "fuchsia.bluetooth.le.deviceinfo.SoftwareRevision",
+            ],
+            from: "void",
+            to: [ "#bt-le-device-info-service" ],
+            availability: "optional",
+        },
+    ],
+}
