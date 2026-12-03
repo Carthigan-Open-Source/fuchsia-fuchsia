@@ -249,7 +249,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/clock/drivers/clock:package",
+            "package_target": "//src/devices/clock/drivers/clock:package",
             "driver_components": ["meta/clock.cm"],
         },
         {

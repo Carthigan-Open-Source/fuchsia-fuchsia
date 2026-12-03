@@ -153,7 +153,6 @@ group("bootstrap") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/bringup/bin/device-name-provider:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
-    "//bundles/assembly/bazel_inputs/src/devices/clock/drivers/clock:package",
     "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-bus:package",
     "//bundles/assembly/bazel_inputs/src/sysmem/server:pkg",
     "//bundles/assembly/bazel_inputs/src/zircon/bin/role_manager:package",
