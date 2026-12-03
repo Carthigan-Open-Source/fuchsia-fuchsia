@@ -36,6 +36,8 @@ bind_library("fuchsia.serial") {
     "//sdk:*",
     "//src/connectivity/bluetooth/hci/transport/uart/cpp:*",
     "//src/connectivity/bluetooth/hci/transport/uart/rust:*",
+    "//src/devices/serial/drivers/aml-uart:*",
+    "//src/devices/serial/drivers/serial:*",
     "//vendor/google/*",
   ]
 }

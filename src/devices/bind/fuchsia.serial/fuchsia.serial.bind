@@ -15,3 +15,15 @@ extend uint fuchsia.BIND_SERIAL_CLASS {
   // MCU serial connection
   MCU = 0x05,
 };
+
+uint CLASS {
+  GENERIC = 0x01,
+  // A Bluetooth host controller
+  BLUETOOTH_HCI = 0x02,
+  // An interactive console
+  CONSOLE = 0x03,
+  // Kernel debug serial
+  KERNEL_DEBUG = 0x04,
+  // MCU serial connection
+  MCU = 0x05,
+};
