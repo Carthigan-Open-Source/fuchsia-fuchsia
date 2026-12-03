@@ -162,29 +162,29 @@ class DynamicInfoObserver : public DynamicTagObserver<Observer, Tags...> {
               ElfDynTag CountTag = ElfDynTag::kNull, class DiagnosticsType, class Memory>
     constexpr bool Finish(DiagnosticsType&& diagnostics, Memory&& memory, Info& info,
                           Elf::size_type count = 0) {
-      if (!address_ && !size_bytes_) {
+      if (!has_address_ && !has_size_bytes_) {
         // No corresponding entries were found.
         return true;
       }
       // Check invariants.
       using Error = internal::DynamicTagError<AddressTag, SizeBytesTag, CountTag>;
-      if (!address_) [[unlikely]] {
+      if (!has_address_) [[unlikely]] {
         return diagnostics.FormatError(Error::kMissingAddress);
       }
-      if (!size_bytes_) [[unlikely]] {
+      if (!has_size_bytes_) [[unlikely]] {
         return diagnostics.FormatError(Error::kMissingSize);
       }
-      if (*address_ % alignof(T) != 0) [[unlikely]] {
+      if (address_ % alignof(T) != 0) [[unlikely]] {
         // Don't store the bad address so that no misaligned fetches will be
         // attempted later if we keep going to look for more errors.
-        *address_ = 0;
+        address_ = 0;
         return diagnostics.FormatError(Error::kMisalignedAddress);
       }
-      if (*size_bytes_ % sizeof(T) != 0) [[unlikely]] {
+      if (size_bytes_ % sizeof(T) != 0) [[unlikely]] {
         return diagnostics.FormatError(Error::kMisalignedSize);
       }
       // Fetch the table.
-      if (auto table = memory.template ReadArray<T>(*address_, *size_bytes_ / sizeof(T))) {
+      if (auto table = memory.template ReadArray<T>(address_, size_bytes_ / sizeof(T))) {
         if constexpr (CountTag != ElfDynTag::kNull) {
           if (count > table->size()) [[unlikely]] {
             return diagnostics.FormatError(Error::kInvalidCount);
@@ -198,14 +198,26 @@ class DynamicInfoObserver : public DynamicTagObserver<Observer, Tags...> {
       return diagnostics.FormatError(Error::kRead);
     }
 
-    constexpr explicit operator bool() const { return address_ || size_bytes_; }
+    constexpr explicit operator bool() const { return has_address_ || has_size_bytes_; }
 
-    constexpr void set_address(Elf::size_type val) { address_ = val; }
+    constexpr void set_address(Elf::size_type val) {
+      address_ = val;
+      has_address_ = true;
+    }
 
-    constexpr void set_size_bytes(Elf::size_type val) { size_bytes_ = val; }
+    constexpr void set_size_bytes(Elf::size_type val) {
+      size_bytes_ = val;
+      has_size_bytes_ = true;
+    }
 
    private:
-    std::optional<typename Elf::size_type> address_, size_bytes_;
+    // Store separate presence flags rather than std::optional<size_type> so
+    // the flags pack together without padding per field, minimizing stack
+    // footprint for observer instances.
+    Elf::size_type address_ = 0;
+    Elf::size_type size_bytes_ = 0;
+    bool has_address_ = false;
+    bool has_size_bytes_ = false;
   };
 
  private:
@@ -416,9 +428,11 @@ class DynamicSymbolInfoObserver : public DynamicSymbolInfoObserverBase<Elf> {
       // Mark that it was present so we don't diagnose a second error.
       // But don't use a bogus value so no misaligned fetches will be tried.
       symtab_ = 0;
+      has_symtab_ = true;
       return diagnostics.FormatError("DT_SYMTAB has misaligned address"sv);
     }
     symtab_ = val;
+    has_symtab_ = true;
     return true;
   }
 
@@ -429,6 +443,7 @@ class DynamicSymbolInfoObserver : public DynamicSymbolInfoObserverBase<Elf> {
       return diagnostics.FormatError("DT_HASH has misaligned address"sv);
     }
     hash_ = val;
+    has_hash_ = true;
     return true;
   }
 
@@ -439,6 +454,7 @@ class DynamicSymbolInfoObserver : public DynamicSymbolInfoObserverBase<Elf> {
       return diagnostics.FormatError("DT_GNU_HASH has misaligned address"sv);
     }
     gnu_hash_ = val;
+    has_gnu_hash_ = true;
     return true;
   }
 
@@ -446,6 +462,7 @@ class DynamicSymbolInfoObserver : public DynamicSymbolInfoObserverBase<Elf> {
   constexpr bool Observe(DiagnosticsType& diagnostics, Memory& memory,
                          DynamicTagMatch<ElfDynTag::kSoname> tag, size_type val) {
     soname_ = val;
+    has_soname_ = true;
     return true;
   }
 
@@ -473,24 +490,24 @@ class DynamicSymbolInfoObserver : public DynamicSymbolInfoObserverBase<Elf> {
   // Check and finalize what's been observed.
   template <class DiagnosticsType, class Memory>
   constexpr bool Finish(DiagnosticsType& diagnostics, Memory& memory) {
-    if (hash_) {
-      if (auto table = memory.template ReadArray<typename Elf::Word>(*hash_)) {
+    if (has_hash_) {
+      if (auto table = memory.template ReadArray<typename Elf::Word>(hash_)) {
         this->info().set_compat_hash(*table);
       } else {
         return false;
       }
     }
-    if (gnu_hash_) {
-      if (auto table = memory.template ReadArray<typename Elf::Addr>(*gnu_hash_)) {
+    if (has_gnu_hash_) {
+      if (auto table = memory.template ReadArray<typename Elf::Addr>(gnu_hash_)) {
         this->info().set_gnu_hash(*table);
       } else {
         return false;
       }
     }
-    if (!symtab_) {
+    if (!has_symtab_) {
       return !strtab_ || diagnostics.FormatError("DT_STRTAB with no DT_SYMTAB"sv);
     }
-    if (auto symtab = memory.template ReadArray<typename Elf::Sym>(*symtab_)) {
+    if (auto symtab = memory.template ReadArray<typename Elf::Sym>(symtab_)) {
       this->info().set_symtab(*symtab);
     } else {
       return false;
@@ -499,8 +516,8 @@ class DynamicSymbolInfoObserver : public DynamicSymbolInfoObserverBase<Elf> {
                                  ElfDynTag::kStrSz>(diagnostics, memory, this->info())) {
       return false;
     }
-    if (soname_) {
-      this->info().set_soname(*soname_);
+    if (has_soname_) {
+      this->info().set_soname(soname_);
       if (this->info().soname().empty()) [[unlikely]] {
         return diagnostics.FormatError("DT_SONAME does not fit in DT_STRTAB"sv);
       }
@@ -510,7 +527,17 @@ class DynamicSymbolInfoObserver : public DynamicSymbolInfoObserverBase<Elf> {
 
  private:
   Base::SizedArray strtab_;
-  std::optional<typename Elf::size_type> symtab_, hash_, gnu_hash_, soname_;
+  // Store separate presence flags rather than std::optional<size_type> so
+  // the flags pack together without padding per field, minimizing stack
+  // footprint for observer instances.
+  size_type symtab_ = 0;
+  size_type hash_ = 0;
+  size_type gnu_hash_ = 0;
+  size_type soname_ = 0;
+  bool has_symtab_ = false;
+  bool has_hash_ = false;
+  bool has_gnu_hash_ = false;
+  bool has_soname_ = false;
 };
 
 // Deduction guide.

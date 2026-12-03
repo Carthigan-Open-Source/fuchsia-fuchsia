@@ -52,17 +52,20 @@ constexpr auto LoadEhdrFromFile(Diagnostics& diagnostics,
 
   using Ehdr = Elf::Ehdr;
 
-  if (auto read_ehdr = file.template ReadFromFile<Ehdr>(0)) [[likely]] {
-    const Ehdr& ehdr = *read_ehdr;
-    if (check_loadable ? ehdr.Loadable(diagnostics, machine) : ehdr.Valid(diagnostics, machine))
-        [[likely]] {
-      return read_ehdr;
-    }
-  } else {
+  auto read_ehdr = file.template ReadFromFile<Ehdr>(0);
+  if (!read_ehdr) [[unlikely]] {
     diagnostics.FormatError("cannot read ELF file header"sv);
+  } else {
+    const Ehdr& ehdr = *read_ehdr;
+    if (!(check_loadable ? ehdr.Loadable(diagnostics, machine) : ehdr.Valid(diagnostics, machine)))
+        [[unlikely]] {
+      read_ehdr.reset();
+    }
   }
 
-  return {};
+  // All return paths return the single named `read_ehdr` object so NRVO
+  // constructs it directly in the caller's slot without copying the Ehdr.
+  return read_ehdr;
 }
 
 // Read the ELF file header (Ehdr) and program headers (Phdr) from an ELF file
@@ -85,18 +88,20 @@ template <ElfApi Elf, class Diagnostics, class File,
   requires FileApiForLoad<File, Elf, PhdrAllocator>
 constexpr auto LoadHeadersFromFile(Diagnostics& diagnostics, File& file,
                                    PhdrAllocator&& phdr_allocator,
-                                   std::optional<ElfMachine> machine = ElfMachine::kNative)
-    -> decltype(std::make_optional(std::make_pair(
-        *file.template ReadFromFile<typename Elf::Ehdr>(0),
-        *file.template ReadArrayFromFile<typename Elf::Phdr>(0, phdr_allocator, 0)))) {
+                                   std::optional<ElfMachine> machine = ElfMachine::kNative) {
+  // Declare the return value upfront and return it by name on all paths so
+  // NRVO constructs it directly in the caller's slot without copying the Ehdr.
+  decltype(std::make_optional(std::make_pair(
+      *file.template ReadFromFile<typename Elf::Ehdr>(0),
+      *file.template ReadArrayFromFile<typename Elf::Phdr>(0, phdr_allocator, 0)))) result;
   if (auto read_ehdr = LoadEhdrFromFile<Elf>(diagnostics, file, machine)) [[likely]] {
     const typename Elf::Ehdr& ehdr = *read_ehdr;
     if (auto read_phdrs = ReadPhdrsFromFile(diagnostics, file,
                                             std::forward<PhdrAllocator>(phdr_allocator), ehdr)) {
-      return std::make_pair(*std::move(read_ehdr), *std::move(read_phdrs));
+      result.emplace(*std::move(read_ehdr), *std::move(read_phdrs));
     }
   }
-  return std::nullopt;
+  return result;
 }
 
 // This does the same work as LoadHeadersFromFile, but handles different

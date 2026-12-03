@@ -588,6 +588,88 @@ TYPED_TEST(ElfldltlPhdrTests, StackObserverNonWritable) {
   EXPECT_EQ(errors.front(), "stack is not writable: PF_W is not set");
 }
 
+// Duplicate PT_GNU_STACK headers warn and keep the last header; stopping on
+// warning aborts decoding early.
+TYPED_TEST(ElfldltlPhdrTests, StackObserverDuplicate) {
+  using Elf = typename TestFixture::Elf;
+  using size_type = typename Elf::size_type;
+  using Phdr = typename Elf::Phdr;
+
+  constexpr Phdr kTwoPageStack = [] {
+    Phdr phdr = OnePageStack<Phdr>(Phdr::kRead | Phdr::kWrite);
+    phdr.memsz = 0x2000;
+    return phdr;
+  }();
+  constexpr Phdr kZeroSizeStack = [] {
+    Phdr phdr = OnePageStack<Phdr>(Phdr::kRead | Phdr::kWrite);
+    phdr.memsz = 0;
+    return phdr;
+  }();
+
+  {
+    constexpr Phdr kPhdrs[] = {
+        kTwoPageStack,
+        OnePageStack<Phdr>(Phdr::kRead | Phdr::kWrite),
+    };
+    std::vector<std::string> errors;
+    auto diag = elfldltl::CollectStringsDiagnostics(errors, kFlags);
+
+    std::optional<size_type> size;
+    EXPECT_TRUE(
+        elfldltl::DecodePhdrs(diag, std::span(kPhdrs), elfldltl::PhdrStackObserver<Elf>(size)));
+
+    EXPECT_EQ(0u, diag.errors());
+    EXPECT_EQ(1u, diag.warnings());
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_EQ(errors.front(), "too many PT_GNU_STACK headers; expected at most one");
+    ASSERT_TRUE(size);
+    EXPECT_EQ(0x1000u, *size);
+  }
+
+  {
+    constexpr Phdr kPhdrs[] = {
+        kTwoPageStack,
+        kZeroSizeStack,
+    };
+    std::vector<std::string> errors;
+    auto diag = elfldltl::CollectStringsDiagnostics(errors, kFlags);
+
+    std::optional<size_type> size;
+    EXPECT_TRUE(
+        elfldltl::DecodePhdrs(diag, std::span(kPhdrs), elfldltl::PhdrStackObserver<Elf>(size)));
+
+    EXPECT_EQ(0u, diag.errors());
+    EXPECT_EQ(1u, diag.warnings());
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_EQ(errors.front(), "too many PT_GNU_STACK headers; expected at most one");
+    EXPECT_FALSE(size);
+  }
+
+  {
+    constexpr Phdr kPhdrs[] = {
+        kTwoPageStack,
+        OnePageStack<Phdr>(Phdr::kRead | Phdr::kWrite),
+    };
+    constexpr elfldltl::DiagnosticsFlags kFailFastFlags = {
+        .multiple_errors = false,
+        .warnings_are_errors = true,
+    };
+    std::vector<std::string> errors;
+    auto diag = elfldltl::CollectStringsDiagnostics(errors, kFailFastFlags);
+
+    std::optional<size_type> size;
+    EXPECT_FALSE(
+        elfldltl::DecodePhdrs(diag, std::span(kPhdrs), elfldltl::PhdrStackObserver<Elf>(size)));
+
+    EXPECT_EQ(0u, diag.errors());
+    EXPECT_EQ(1u, diag.warnings());
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_EQ(errors.front(), "too many PT_GNU_STACK headers; expected at most one");
+    ASSERT_TRUE(size);
+    EXPECT_EQ(0x2000u, *size);
+  }
+}
+
 TYPED_TEST(ElfldltlPhdrTests, MetadataObserverNoPhdr) {
   using Elf = typename TestFixture::Elf;
   using Phdr = typename Elf::Phdr;

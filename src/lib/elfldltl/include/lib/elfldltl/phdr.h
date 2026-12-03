@@ -279,13 +279,17 @@ class PhdrSingletonObserver : public PhdrObserver<PhdrSingletonObserver<Elf, Typ
 
 // Observes PT_GNU_STACK metadata. If CanBeExecutable is true, then the absence
 // of any PT_GNU_STACK header is conventionally taken to mean that the stack is
-// executable; if CanBeExecutable is false, then Finish() gives an error if no
+// executable; if CanBeExecutable is false, then an error is reported if no
 // header is found or if it reports that the stack is executable (i.e., if
 // PF_X is set).
+//
+// This inherits directly from PhdrObserver rather than PhdrSingletonObserver
+// and validates in Observe() so it keeps only a bool rather than a full
+// std::optional<Phdr> on the caller's stack.
 template <ElfApi Elf, bool CanBeExecutable = false>
-class PhdrStackObserver : public PhdrSingletonObserver<Elf, ElfPhdrType::kStack> {
+class PhdrStackObserver
+    : public PhdrObserver<PhdrStackObserver<Elf, CanBeExecutable>, ElfPhdrType::kStack> {
  private:
-  using Base = PhdrSingletonObserver<Elf, ElfPhdrType::kStack>;
   using size_type = Elf::size_type;
   using Phdr = Elf::Phdr;
 
@@ -294,27 +298,24 @@ class PhdrStackObserver : public PhdrSingletonObserver<Elf, ElfPhdrType::kStack>
   // `CanBeExecutable`.
 
   template <bool E = CanBeExecutable, typename = std::enable_if_t<!E>>
-  explicit PhdrStackObserver(std::optional<size_type>& size) : Base(phdr_), size_(size) {}
+  explicit PhdrStackObserver(std::optional<size_type>& size) : size_(size) {}
 
   template <bool E = CanBeExecutable, typename = std::enable_if_t<E>>
   PhdrStackObserver(std::optional<size_type>& size, bool& executable)
-      : Base(phdr_), size_(size), executable_(executable) {}
+      : size_(size), executable_(executable) {}
 
   template <class Diagnostics>
-  constexpr bool Finish(Diagnostics& diagnostics) {
+  constexpr bool Observe(Diagnostics& diagnostics, PhdrTypeMatch<ElfPhdrType::kStack> type,
+                         const Phdr& phdr) {
     using namespace std::literals::string_view_literals;
 
-    if (!phdr_) {
-      if constexpr (CanBeExecutable) {
-        executable_ = true;
-        return true;
-      } else {
-        return diagnostics.FormatError(
-            "executable stack not supported: PT_GNU_STACK header required"sv);
-      }
+    if (seen_ &&
+        !diagnostics.FormatWarning(internal::PhdrError<ElfPhdrType::kStack>::kDuplicateHeader)) {
+      return false;
     }
+    seen_ = true;
 
-    const auto flags = phdr_->flags();
+    const uint32_t flags = phdr.flags();
     if ((flags & Phdr::kRead) == 0 &&
         !diagnostics.FormatError("stack is not readable: PF_R is not set"sv)) {
       return false;
@@ -333,8 +334,26 @@ class PhdrStackObserver : public PhdrSingletonObserver<Elf, ElfPhdrType::kStack>
       }
     }
 
-    if (phdr_->memsz != size_type{0}) {
-      size_ = phdr_->memsz;
+    if (phdr.memsz != size_type{0}) {
+      size_ = phdr.memsz;
+    } else {
+      size_.reset();
+    }
+
+    return true;
+  }
+
+  template <class Diagnostics>
+  constexpr bool Finish(Diagnostics& diagnostics) {
+    using namespace std::literals::string_view_literals;
+
+    if (!seen_) {
+      if constexpr (CanBeExecutable) {
+        executable_ = true;
+      } else {
+        return diagnostics.FormatError(
+            "executable stack not supported: PT_GNU_STACK header required"sv);
+      }
     }
 
     return true;
@@ -343,9 +362,9 @@ class PhdrStackObserver : public PhdrSingletonObserver<Elf, ElfPhdrType::kStack>
  private:
   struct Empty {};
 
-  std::optional<Phdr> phdr_;
   std::optional<size_type>& size_;
   ELFLDLTL_NO_UNIQUE_ADDRESS std::conditional_t<CanBeExecutable, bool&, Empty> executable_;
+  bool seen_ = false;
 };
 
 // A generic metadata, singleton observer that validates constraints around
