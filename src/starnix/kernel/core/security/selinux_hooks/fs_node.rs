@@ -1133,12 +1133,12 @@ pub(in crate::security) fn check_fs_node_setxattr_access(
         let audit_context = &[current_task.into(), fs_node.into()];
         let audit_context = audit_context.into();
 
-        let new_sid =
-            security_server.security_context_to_sid(value.into()).map_err(|_| errno!(EINVAL))?;
         let task_sid = current_task_state(current_task).current_sid;
         let FsNodeSidAndClass { sid: old_sid, class: fs_node_class } =
             fs_node_effective_sid_and_class(fs_node);
 
+        // Verify `relabelfrom` before parsing or minting a SID for `value` so denied callers fail
+        // with `EACCES` and cannot allocate entries in the SID table.
         let permission_check = build_permission_check(current_task, security_server);
         check_permission(
             &permission_check,
@@ -1148,6 +1148,8 @@ pub(in crate::security) fn check_fs_node_setxattr_access(
             CommonFsNodePermission::RelabelFrom.for_class(fs_node_class),
             audit_context,
         )?;
+        let new_sid =
+            security_server.security_context_to_sid(value.into()).map_err(|_| errno!(EINVAL))?;
         check_permission(
             &permission_check,
             current_task,
@@ -1782,6 +1784,60 @@ mod tests {
             let counter_file = new_remote_file(current_task, counter.into(), OpenFlags::RDONLY)
                 .expect("counter file");
             assert!(counter_file.node().is_private());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn setxattr_relabelfrom_denied_does_not_allocate_sid() {
+        const UNALLOCATED_VALID_CONTEXT: &[u8] = b"u:object_r:test_different_valid_t:s0:c0";
+
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            let dir_entry = &testing::create_test_file(current_task).entry;
+            let node = NonPrivateFsNode::new(&dir_entry.node).expect("non-private test file");
+
+            let entries_before = security_server.sid_table_hash_stats().entries;
+            // `kernel_t` holds `file:relabelfrom`, so invalid contexts fail with `EINVAL` after
+            // passing `relabelfrom`.
+            assert_eq!(
+                check_fs_node_setxattr_access(
+                    &security_server,
+                    current_task,
+                    node,
+                    XATTR_NAME_SELINUX.to_bytes().into(),
+                    b"u:object_r:invalid_context_t:s0",
+                    XattrOp::Set,
+                ),
+                error!(EINVAL)
+            );
+            assert_eq!(security_server.sid_table_hash_stats().entries, entries_before);
+
+            // Switch to a domain lacking `file:relabelfrom` on `unlabeled_file_t`.
+            testing::mutate_attrs_for_test(current_task, |attrs| {
+                attrs.current_sid = security_server
+                    .security_context_to_sid(b"u:object_r:fork_no_t:s0".into())
+                    .expect("valid test domain context");
+            });
+
+            let entries_before = security_server.sid_table_hash_stats().entries;
+            assert_eq!(
+                check_fs_node_setxattr_access(
+                    &security_server,
+                    current_task,
+                    node,
+                    XATTR_NAME_SELINUX.to_bytes().into(),
+                    UNALLOCATED_VALID_CONTEXT,
+                    XattrOp::Set,
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(security_server.sid_table_hash_stats().entries, entries_before);
+
+            // Confirm `UNALLOCATED_VALID_CONTEXT` is valid and was not already in the SID table.
+            security_server
+                .security_context_to_sid(UNALLOCATED_VALID_CONTEXT.into())
+                .expect("unallocated test context should be valid");
+            assert_eq!(security_server.sid_table_hash_stats().entries, entries_before + 1);
         })
         .await;
     }

@@ -93,6 +93,20 @@ TEST(ProcAttrTest, WritableAttrsValidateContexts) {
   EXPECT_THAT(ReadTaskAttr("exec"), SyscallResultIsOk("system_u:unconfined_r:unconfined_t:s0"));
 }
 
+// Writes to `/proc/self/attr/*` check `process:set*` permissions before parsing the context
+// string, so a denied domain receives `EACCES` rather than `EINVAL`.
+TEST(ProcAttrTest, DeniedSetAttrChecksPermissionBeforeContextValidation) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  constexpr std::string_view kInvalidContext = "test_u:invalid_r:invalid_t:s0";
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_procfs_no_setprocattr_t:s0", [&] {
+    for (std::string_view attr : {"current", "exec", "fscreate", "keycreate", "sockcreate"}) {
+      EXPECT_THAT(WriteTaskAttr(attr, kInvalidContext), SyscallResultIsErrno(EACCES))
+          << "attr=" << attr;
+    }
+  }));
+}
+
 // Writing a single NUL clears the attribute.
 TEST(ProcAttrTest, WritableAttrsClearedByNul) {
   // Set a valid context, then clear it with NUL.

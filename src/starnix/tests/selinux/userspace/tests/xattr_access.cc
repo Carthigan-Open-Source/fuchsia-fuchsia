@@ -376,6 +376,19 @@ TEST(XattrTest, SetSelinuxMissingPermissions) {
   }));
 }
 
+TEST(XattrTest, SetSelinuxInvalidContextChecksRelabelFromFirst) {
+  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
+  test_helper::ScopedTempFD file;
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+  constexpr char kInvalidLabel[] = "test_u:object_r:invalid_context_t:s0";
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_relabel_norelabelfrom_t:s0", [&]() {
+    EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kInvalidLabel),
+                SyscallFailsWithErrno(EACCES));
+  }));
+}
+
 TEST(XattrTest, RemoveSelinuxNotPermitted) {
   auto file = ScopedTempFDWithLabel(kTestFileLabel);
 

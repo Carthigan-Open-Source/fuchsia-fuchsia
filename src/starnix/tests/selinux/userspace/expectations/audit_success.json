@@ -2324,6 +2324,16 @@
             ]
         },
         {
+            "name": "ProcAttrTest.DeniedSetAttrChecksPermissionBeforeContextValidation",
+            "audit_expectations": [
+                "avc:  denied  { setcurrent } for scontext=test_u:test_r:test_procfs_no_setprocattr_t:s0 tcontext=test_u:test_r:test_procfs_no_setprocattr_t:s0 tclass=process permissive=0",
+                "avc:  denied  { setexec } for scontext=test_u:test_r:test_procfs_no_setprocattr_t:s0 tcontext=test_u:test_r:test_procfs_no_setprocattr_t:s0 tclass=process permissive=0",
+                "avc:  denied  { setfscreate } for scontext=test_u:test_r:test_procfs_no_setprocattr_t:s0 tcontext=test_u:test_r:test_procfs_no_setprocattr_t:s0 tclass=process permissive=0",
+                "avc:  denied  { setkeycreate } for scontext=test_u:test_r:test_procfs_no_setprocattr_t:s0 tcontext=test_u:test_r:test_procfs_no_setprocattr_t:s0 tclass=process permissive=0",
+                "avc:  denied  { setsockcreate } for scontext=test_u:test_r:test_procfs_no_setprocattr_t:s0 tcontext=test_u:test_r:test_procfs_no_setprocattr_t:s0 tclass=process permissive=0"
+            ]
+        },
+        {
             "name": "ProcFs/ProcTaskTransitionTest.UpdatesAndRetainsLabelsAcrossLifecycle/Dynamic",
             "audit_expectations": [
                 "avc:  denied  { read } for path=\"/proc/status\" dev=\"proc\" ino=1 scontext=test_u:test_r:test_procfs_initial_t:s0 tcontext=test_u:test_r:test_procfs_dyntransition_t:s0 tclass=file permissive=0"
@@ -2924,6 +2934,12 @@
                 "avc:  denied  { setattr } for name=\"proc_test_file_VMPXrx\" dev=\"tmpfs\" ino=8 scontext=test_u:test_r:test_xattr_user_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
                 "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_user_nosetattr_t:s0 tcontext=test_u:test_r:test_xattr_user_nosetattr_t:s0 tclass=capability permissive=0",
                 "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_user_nosetattr_t:s0 tcontext=test_u:test_r:test_xattr_user_nosetattr_t:s0 tclass=capability permissive=0"
+            ]
+        },
+        {
+            "name": "XattrTest.SetSelinuxInvalidContextChecksRelabelFromFirst",
+            "audit_expectations": [
+                "avc:  denied  { relabelfrom } for name=\"proc_test_file_2QZDDG\" dev=\"tmpfs\" ino=14 scontext=test_u:test_r:test_xattr_relabel_norelabelfrom_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
             ]
         },
         {

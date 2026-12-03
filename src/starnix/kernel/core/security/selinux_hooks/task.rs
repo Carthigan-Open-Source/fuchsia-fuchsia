@@ -930,6 +930,29 @@ pub(in crate::security) fn set_procattr(
     attr: ProcAttr,
     context: &[u8],
 ) -> Result<(), Errno> {
+    let required_permission = match attr {
+        ProcAttr::Current => ProcessPermission::SetCurrent,
+        ProcAttr::Previous => return error!(EINVAL),
+        ProcAttr::Exec => ProcessPermission::SetExec,
+        ProcAttr::FsCreate => ProcessPermission::SetFsCreate,
+        ProcAttr::KeyCreate => ProcessPermission::SetKeyCreate,
+        ProcAttr::SockCreate => ProcessPermission::SetSockCreate,
+    };
+
+    let audit_context = current_task.into();
+    let permission_check = build_permission_check(&current_task, security_server);
+    let current_sid = task_consistent_attrs(current_task).current_sid;
+
+    // Verify permission to modify the attribute before parsing or minting a SID for `context` so
+    // denied callers fail with `EACCES` and cannot allocate entries in the SID table.
+    check_self_permission(
+        &permission_check,
+        current_task,
+        current_sid,
+        required_permission,
+        audit_context,
+    )?;
+
     // Attempt to convert the Security Context string to a SID.
     let context = NullessByteStr::from(context);
     let sid = match context.as_bytes() {
@@ -937,21 +960,9 @@ pub(in crate::security) fn set_procattr(
         _ => Some(security_server.security_context_to_sid(context).map_err(|_| errno!(EINVAL))?),
     };
 
-    let audit_context = current_task.into();
-    let permission_check = build_permission_check(&current_task, security_server);
-    let current_sid = task_consistent_attrs(current_task).current_sid;
     let mut creds = Credentials::clone(&current_task.current_creds());
-
     match attr {
         ProcAttr::Current => {
-            check_self_permission(
-                &permission_check,
-                current_task,
-                current_sid,
-                ProcessPermission::SetCurrent,
-                audit_context,
-            )?;
-
             // Permission to dynamically transition to the new Context is also required.
             let new_sid = sid.ok_or_else(|| errno!(EINVAL))?;
             check_permission(
@@ -989,38 +1000,14 @@ pub(in crate::security) fn set_procattr(
 
             creds.security_state.current_sid = new_sid;
         }
-        ProcAttr::Previous => {
-            return error!(EINVAL);
-        }
+        ProcAttr::Previous => unreachable!(),
         ProcAttr::Exec => {
-            check_self_permission(
-                &permission_check,
-                current_task,
-                current_sid,
-                ProcessPermission::SetExec,
-                audit_context,
-            )?;
             creds.security_state.exec_sid = sid;
         }
         ProcAttr::FsCreate => {
-            check_self_permission(
-                &permission_check,
-                current_task,
-                current_sid,
-                ProcessPermission::SetFsCreate,
-                audit_context,
-            )?;
             creds.security_state.fscreate_sid = sid;
         }
         ProcAttr::KeyCreate => {
-            check_self_permission(
-                &permission_check,
-                current_task,
-                current_sid,
-                ProcessPermission::SetKeyCreate,
-                audit_context,
-            )?;
-
             // Permission to create keys with the new Context is also required.
             if let Some(new_sid) = sid {
                 check_permission(
@@ -1035,13 +1022,6 @@ pub(in crate::security) fn set_procattr(
             creds.security_state.keycreate_sid = sid;
         }
         ProcAttr::SockCreate => {
-            check_self_permission(
-                &permission_check,
-                current_task,
-                current_sid,
-                ProcessPermission::SetSockCreate,
-                audit_context,
-            )?;
             creds.security_state.sockcreate_sid = sid;
         }
     };
@@ -1957,6 +1937,63 @@ mod tests {
                 error!(EPERM),
                 "Bounded_t->unbounded_t multi-threaded"
             );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn set_procattr_denied_does_not_allocate_sid() {
+        const UNALLOCATED_VALID_CONTEXT: &[u8] = b"u:object_r:test_different_valid_t:s0:c0";
+
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            // `kernel_t` holds `setcurrent`, so clearing `current` rejects empty/newline with
+            // `EINVAL` after passing the permission check.
+            assert_eq!(
+                set_procattr(&security_server, current_task, ProcAttr::Current, b""),
+                error!(EINVAL)
+            );
+            assert_eq!(
+                set_procattr(&security_server, current_task, ProcAttr::Current, b"\x0a"),
+                error!(EINVAL)
+            );
+
+            // Switch to a domain lacking all `process:set*` permissions.
+            mutate_attrs_for_test(current_task, |attrs| {
+                attrs.current_sid = security_server
+                    .security_context_to_sid(b"u:object_r:fork_no_t:s0".into())
+                    .expect("valid test domain context");
+            });
+
+            let entries_before = security_server.sid_table_hash_stats().entries;
+            for attr in [
+                ProcAttr::Current,
+                ProcAttr::Exec,
+                ProcAttr::FsCreate,
+                ProcAttr::KeyCreate,
+                ProcAttr::SockCreate,
+            ] {
+                assert_eq!(
+                    set_procattr(&security_server, current_task, attr, UNALLOCATED_VALID_CONTEXT),
+                    error!(EACCES),
+                    "expected EACCES on {attr:?}"
+                );
+            }
+            assert_eq!(
+                set_procattr(
+                    &security_server,
+                    current_task,
+                    ProcAttr::Previous,
+                    UNALLOCATED_VALID_CONTEXT,
+                ),
+                error!(EINVAL)
+            );
+            assert_eq!(security_server.sid_table_hash_stats().entries, entries_before);
+
+            // Confirm `UNALLOCATED_VALID_CONTEXT` is valid and was not already in the SID table.
+            security_server
+                .security_context_to_sid(UNALLOCATED_VALID_CONTEXT.into())
+                .expect("unallocated test context should be valid");
+            assert_eq!(security_server.sid_table_hash_stats().entries, entries_before + 1);
         })
         .await;
     }
