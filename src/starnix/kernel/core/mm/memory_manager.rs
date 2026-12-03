@@ -5467,19 +5467,34 @@ impl MemoryManager {
             debug_assert_eq!(source_mm.mapping_context.user_vmar_info, user_vmar_info);
 
             let mut target_mappings = Mappings::new(true);
-            let mut wipe_on_fork = Vec::new();
             let mut has_aio_contexts = false;
+            let mut wipe_on_fork: Vec<Range<UserAddress>> = Vec::new();
+            let push_wipe_on_fork =
+                |wipe_on_fork: &mut Vec<Range<UserAddress>>, range: &Range<UserAddress>| {
+                    if let Some(prev) = wipe_on_fork.last_mut()
+                        && prev.end == range.start
+                    {
+                        prev.end = range.end;
+                    } else {
+                        wipe_on_fork.push(range.clone());
+                    }
+                };
 
             // The target's memory for the source's private memory, by koid of the source's memory.
             let mut clone_cache = HashMap::<zx::Koid, ForkedMemory>::with_capacity(64);
 
             for (range, mapping) in state.mappings.iter() {
                 if mapping.flags().contains(MappingFlags::DONTFORK) {
+                    // `private_anonymous` is snapshotted across the full user address space, and
+                    // `map_private_anonymous` assumes unmapped offsets are zero-filled. Zero
+                    // omitted `DONTFORK` private-anonymous ranges in the child snapshot so
+                    // subsequent anonymous allocations cannot observe parent data and COW
+                    // references to those pages are dropped.
                     if matches!(
                         state.get_mapping_backing(mapping),
                         MappingBacking::PrivateAnonymous
                     ) {
-                        wipe_on_fork.push(range.clone());
+                        push_wipe_on_fork(&mut wipe_on_fork, range);
                     }
                     continue;
                 }
@@ -5546,7 +5561,7 @@ impl MemoryManager {
                             "private_anonymous_backing_clone"
                         );
                         if mapping.flags().contains(MappingFlags::WIPEONFORK) {
-                            wipe_on_fork.push(range.clone());
+                            push_wipe_on_fork(&mut wipe_on_fork, range);
                         }
 
                         let mapping = Mapping::new_private_anonymous(

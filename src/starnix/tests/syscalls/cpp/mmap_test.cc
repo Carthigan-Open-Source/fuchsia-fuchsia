@@ -2993,6 +2993,167 @@ TEST(Madvise, SetDontForkThenRemap) {
   munmap(remapped, 2 * page_size);
 }
 
+void ExpectBytesEqual(const void* addr, size_t length, uint8_t expected) {
+  const auto* bytes = static_cast<const uint8_t*>(addr);
+  for (size_t i = 0; i < length; ++i) {
+    if (bytes[i] != expected) {
+      ADD_FAILURE() << "Byte mismatch at offset " << i << ": expected 0x" << std::hex
+                    << static_cast<unsigned>(expected) << ", got 0x"
+                    << static_cast<unsigned>(bytes[i]) << std::dec;
+      return;
+    }
+  }
+}
+
+TEST(Madvise, DontForkChildRemapIsZeroed) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  constexpr size_t kPages = 6;
+  auto mapping = test_helper::ScopedMMap::MMapAnon(kPages * page_size);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  for (size_t i = 0; i < kPages; ++i) {
+    memset(mapping->at(i * page_size), static_cast<int>(0x11 * (i + 1)), page_size);
+  }
+
+  // Mark pages 1-3 DONTFORK, split across a committed PROT_NONE page (page 2) and a page carrying
+  // both DONTFORK and WIPEONFORK (page 3), adjacent to a WIPEONFORK-only inherited page (page 4).
+  ASSERT_THAT(madvise(mapping->at(page_size), 3 * page_size, MADV_DONTFORK), SyscallSucceeds());
+  ASSERT_THAT(mprotect(mapping->at(2 * page_size), page_size, PROT_NONE), SyscallSucceeds());
+  ASSERT_THAT(madvise(mapping->at(3 * page_size), 2 * page_size, MADV_WIPEONFORK),
+              SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    EXPECT_TRUE(IsMapped(mapping->address()));
+    EXPECT_FALSE(IsMapped(mapping->address() + page_size));
+    EXPECT_FALSE(IsMapped(mapping->address() + (2 * page_size)));
+    EXPECT_FALSE(IsMapped(mapping->address() + (3 * page_size)));
+    EXPECT_TRUE(IsMapped(mapping->address() + (4 * page_size)));
+    EXPECT_TRUE(IsMapped(mapping->address() + (5 * page_size)));
+
+    ExpectBytesEqual(mapping->at(0), page_size, 0x11);
+    ExpectBytesEqual(mapping->at(4 * page_size), page_size, 0);
+    ExpectBytesEqual(mapping->at(5 * page_size), page_size, 0x66);
+
+    auto page1 =
+        test_helper::ScopedMMap::MMap(mapping->at(page_size), page_size, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    ASSERT_THAT(page1, SyscallResultIsOk());
+    ASSERT_EQ(page1->mapping(), mapping->at(page_size));
+
+    auto pages23 = test_helper::ScopedMMap::MMap(mapping->at(2 * page_size), 2 * page_size,
+                                                 PROT_READ | PROT_WRITE,
+                                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    ASSERT_THAT(pages23, SyscallResultIsOk());
+    ASSERT_EQ(pages23->mapping(), mapping->at(2 * page_size));
+
+    ExpectBytesEqual(page1->mapping(), page_size, 0);
+    ExpectBytesEqual(pages23->mapping(), 2 * page_size, 0);
+
+    // Writing to the child's fresh and wiped pages must not affect the parent.
+    memset(page1->mapping(), 0x99, page_size);
+    memset(pages23->mapping(), 0x99, 2 * page_size);
+    memset(mapping->at(4 * page_size), 0x99, page_size);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  ASSERT_THAT(mprotect(mapping->at(2 * page_size), page_size, PROT_READ | PROT_WRITE),
+              SyscallSucceeds());
+  for (size_t i = 0; i < kPages; ++i) {
+    ExpectBytesEqual(mapping->at(i * page_size), page_size, static_cast<uint8_t>(0x11 * (i + 1)));
+  }
+}
+
+TEST(Madvise, DontForkChildMmapAnyIsZeroed) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const size_t length = 2 * page_size;
+  auto mapping = test_helper::ScopedMMap::MMapAnon(length);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  memset(mapping->mapping(), 0xaa, length);
+  ASSERT_THAT(madvise(mapping->mapping(), length, MADV_DONTFORK), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    EXPECT_FALSE(IsMapped(mapping->address()));
+    // Pass the omitted address as a non-fixed hint so the allocator deterministically reuses the
+    // DONTFORK hole and exercises zeroing there.
+    auto child_mapping = test_helper::ScopedMMap::MMap(
+        mapping->mapping(), length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_THAT(child_mapping, SyscallResultIsOk());
+    ASSERT_EQ(child_mapping->address(), mapping->address());
+    ExpectBytesEqual(child_mapping->mapping(), length, 0);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  ExpectBytesEqual(mapping->mapping(), length, 0xaa);
+}
+
+TEST(Madvise, DontForkChildMremapGrowthIsZeroed) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  // Region for in-place growth from page 0 into DONTFORK page 1.
+  auto grow_region = test_helper::ScopedMMap::MMapAnon(2 * page_size);
+  ASSERT_THAT(grow_region, SyscallResultIsOk());
+  memset(grow_region->at(0), 0xaa, page_size);
+  memset(grow_region->at(page_size), 0xbb, page_size);
+  ASSERT_THAT(madvise(grow_region->at(page_size), page_size, MADV_DONTFORK), SyscallSucceeds());
+
+  // Source page and 2-page DONTFORK hole for MREMAP_FIXED move-and-grow.
+  auto move_src = test_helper::ScopedMMap::MMapAnon(page_size);
+  ASSERT_THAT(move_src, SyscallResultIsOk());
+  memset(move_src->mapping(), 0xcc, page_size);
+
+  auto move_hole = test_helper::ScopedMMap::MMapAnon(2 * page_size);
+  ASSERT_THAT(move_hole, SyscallResultIsOk());
+  memset(move_hole->at(0), 0xdd, page_size);
+  memset(move_hole->at(page_size), 0xee, page_size);
+  ASSERT_THAT(madvise(move_hole->mapping(), 2 * page_size, MADV_DONTFORK), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    EXPECT_FALSE(IsMapped(grow_region->address() + page_size));
+    void* grown = mremap(grow_region->mapping(), page_size, 2 * page_size, 0);
+    ASSERT_EQ(grown, grow_region->mapping()) << strerror(errno);
+    auto unmap_grown = fit::defer([&] { munmap(grown, 2 * page_size); });
+    ExpectBytesEqual(grown, page_size, 0xaa);
+    ExpectBytesEqual(static_cast<uint8_t*>(grown) + page_size, page_size, 0);
+
+    EXPECT_FALSE(IsMapped(move_hole->address()));
+    EXPECT_FALSE(IsMapped(move_hole->address() + page_size));
+    void* moved = mremap(move_src->mapping(), page_size, 2 * page_size,
+                         MREMAP_MAYMOVE | MREMAP_FIXED, move_hole->mapping());
+    ASSERT_EQ(moved, move_hole->mapping()) << strerror(errno);
+    auto unmap_moved = fit::defer([&] { munmap(moved, 2 * page_size); });
+    ExpectBytesEqual(moved, page_size, 0xcc);
+    ExpectBytesEqual(static_cast<uint8_t*>(moved) + page_size, page_size, 0);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  ExpectBytesEqual(grow_region->at(0), page_size, 0xaa);
+  ExpectBytesEqual(grow_region->at(page_size), page_size, 0xbb);
+  ExpectBytesEqual(move_src->mapping(), page_size, 0xcc);
+  ExpectBytesEqual(move_hole->at(0), page_size, 0xdd);
+  ExpectBytesEqual(move_hole->at(page_size), page_size, 0xee);
+}
+
+TEST(Madvise, DontForkThenDoForkPreservesData) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  auto mapping = test_helper::ScopedMMap::MMapAnon(page_size);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  memset(mapping->mapping(), 0x77, page_size);
+  ASSERT_THAT(madvise(mapping->mapping(), page_size, MADV_DONTFORK), SyscallSucceeds());
+  ASSERT_THAT(madvise(mapping->mapping(), page_size, MADV_DOFORK), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    EXPECT_TRUE(IsMapped(mapping->address()));
+    ExpectBytesEqual(mapping->mapping(), page_size, 0x77);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 TEST(Mremap, RemapMayMoveSpanningMappings) {
   if (test_helper::IsKernelVersionAtLeast(6, 17)) {
     GTEST_SKIP() << "Moving multiple mappings is supported in Linux 6.17 and newer, skipping.";
