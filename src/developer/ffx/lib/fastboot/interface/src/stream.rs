@@ -1,7 +1,7 @@
 // Copyright 2026 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-use crate::util::{U32_SIZE, convert_log_err};
+use crate::util::{U32_SIZE, checked_lcm, convert_log_err};
 use bytes::Bytes;
 use core::iter::Iterator;
 use sparse::reader::SparseReader;
@@ -9,17 +9,20 @@ use std::cmp::min;
 use std::io::{Read, Seek, SeekFrom};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::{Deref, Range};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-struct BytesBox<T>(Box<[T]>);
+struct BytesVec<T>(Vec<T>);
 
-impl<T> AsRef<[u8]> for BytesBox<T>
+impl<T> AsRef<[u8]> for BytesVec<T>
 where
     T: IntoBytes,
     [T]: Immutable,
 {
     fn as_ref(&self) -> &[u8] {
-        self.0.as_bytes()
+        self.0.as_slice().as_bytes()
     }
 }
 
@@ -69,6 +72,138 @@ impl Deref for NonEmptyBytes {
 impl AsRef<[u8]> for NonEmptyBytes {
     fn as_ref(&self) -> &[u8] {
         self.as_bytes()
+    }
+}
+
+/// Initial adaptive `Flash` chunk cap (`4 MiB`) for fast target storage startup.
+pub const STREAM_INITIAL_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bound (`64 MiB`) for adaptive `Flash` chunk growth on high-speed links.
+pub const STREAM_MAX_ADAPTIVE_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+/// Transfer duration below which the adaptive schedule doubles the chunk cap.
+pub const STREAM_TARGET_CHUNK_DURATION: Duration = Duration::from_millis(400);
+
+/// Extra spare capacity for `Take::read_to_end`'s 32-byte EOF probe to avoid reallocation.
+const READ_TO_END_PROBE_SLACK: usize = 32;
+
+/// Clamps `raw_cap` to `max_download_bytes` and rounds down to a non-zero multiple of `align_bytes`.
+#[must_use]
+pub const fn align_chunk_cap(
+    raw_cap: u64,
+    max_download_bytes: u64,
+    align_bytes: u64,
+) -> NonZeroU64 {
+    let align = if align_bytes == 0 { 1 } else { align_bytes };
+    let result = if max_download_bytes < align {
+        let bounded = if raw_cap < max_download_bytes { raw_cap } else { max_download_bytes };
+        if bounded == 0 { 1 } else { bounded }
+    } else {
+        let max_aligned = max_download_bytes - (max_download_bytes % align);
+        let clamped = if raw_cap < max_aligned { raw_cap } else { max_aligned };
+        if clamped < align { align } else { clamped - (clamped % align) }
+    };
+    NonZeroU64::new(result).expect("align_chunk_cap always produces a non-zero value")
+}
+
+#[derive(Debug)]
+enum ScheduleMode {
+    Uncapped,
+    Adaptive { current_cap_bytes: AtomicU64, max_cap_bytes: u64, target_chunk_duration: Duration },
+}
+
+/// Shared, thread-safe `StreamOp::Flash` chunk size schedule across a streaming flash session.
+/// Cloning shares the atomic ramp state across partitions and uploader feedback.
+#[derive(Clone, Debug)]
+pub struct StreamChunkSchedule(Arc<ScheduleMode>);
+
+impl Default for StreamChunkSchedule {
+    fn default() -> Self {
+        Self::default_adaptive()
+    }
+}
+
+impl StreamChunkSchedule {
+    /// Duration-adaptive schedule ramping from `4 MiB` up to `64 MiB` (`< 400 ms` per chunk).
+    #[must_use]
+    pub fn default_adaptive() -> Self {
+        Self::with_adaptive_bounds(
+            STREAM_INITIAL_CHUNK_BYTES,
+            STREAM_MAX_ADAPTIVE_CHUNK_BYTES,
+            STREAM_TARGET_CHUNK_DURATION,
+        )
+    }
+
+    /// Disables chunk capping so `Flash` chunks may grow up to `max_download_bytes`.
+    #[must_use]
+    pub fn uncapped() -> Self {
+        Self(Arc::new(ScheduleMode::Uncapped))
+    }
+
+    /// Custom adaptive schedule starting at `initial_bytes` and doubling up to `max_bytes`.
+    #[must_use]
+    pub fn with_adaptive_bounds(
+        initial_bytes: u64,
+        max_bytes: u64,
+        target_chunk_duration: Duration,
+    ) -> Self {
+        let max_cap_bytes = max_bytes.max(1);
+        let initial_cap = initial_bytes.clamp(1, max_cap_bytes);
+        Self(Arc::new(ScheduleMode::Adaptive {
+            current_cap_bytes: AtomicU64::new(initial_cap),
+            max_cap_bytes,
+            target_chunk_duration,
+        }))
+    }
+
+    /// Adaptive schedule capped at `max_chunk_bytes` (`0` selects [`Self::uncapped`]).
+    #[must_use]
+    pub fn with_max_chunk_bytes(max_chunk_bytes: u64) -> Self {
+        if max_chunk_bytes == 0 {
+            return Self::uncapped();
+        }
+        Self::with_adaptive_bounds(
+            STREAM_INITIAL_CHUNK_BYTES.min(max_chunk_bytes),
+            max_chunk_bytes,
+            STREAM_TARGET_CHUNK_DURATION,
+        )
+    }
+
+    /// Constructs a session schedule from an optional max chunk cap override (`Some(0)` disables
+    /// capping; `None` defaults to adaptive when `async_enabled` is true, or uncapped otherwise).
+    #[must_use]
+    pub fn for_session(max_chunk_bytes: Option<u64>, async_enabled: bool) -> Self {
+        match max_chunk_bytes {
+            Some(max_bytes) => Self::with_max_chunk_bytes(max_bytes),
+            None if async_enabled => Self::default_adaptive(),
+            None => Self::uncapped(),
+        }
+    }
+
+    /// Returns the current unaligned adaptive cap in bytes, or `None` when uncapped.
+    #[must_use]
+    pub fn current_cap_bytes(&self) -> Option<u64> {
+        match self.0.as_ref() {
+            ScheduleMode::Uncapped => None,
+            ScheduleMode::Adaptive { current_cap_bytes, .. } => {
+                Some(current_cap_bytes.load(Ordering::Relaxed))
+            }
+        }
+    }
+
+    /// Records a completed `Flash` upload; doubles the shared cap when `elapsed < target`.
+    pub fn observe_flash_transfer(&self, chunk_bytes: u64, elapsed: Duration) {
+        if let ScheduleMode::Adaptive { current_cap_bytes, max_cap_bytes, target_chunk_duration } =
+            self.0.as_ref()
+            && elapsed < *target_chunk_duration
+        {
+            let candidate = chunk_bytes.saturating_mul(2).min(*max_cap_bytes);
+            current_cap_bytes.fetch_max(candidate, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the aligned byte limit for the next `StreamOp::Flash` chunk.
+    pub fn next_flash_chunk_bytes(&self, max_download_bytes: u64, align_bytes: u64) -> NonZeroU64 {
+        let raw_cap = self.current_cap_bytes().unwrap_or(max_download_bytes);
+        align_chunk_cap(raw_cap, max_download_bytes, align_bytes)
     }
 }
 
@@ -285,11 +420,34 @@ pub struct SparseStreamIterator<R> {
     // and the offset in the expanded image.
     remaining_bytes_and_offset: Option<(NonZeroU64, u64)>,
     max_download_bytes: u64,
+    align_bytes: u64,
+    schedule: StreamChunkSchedule,
 }
 
 impl<R: Read + Seek> SparseStreamIterator<R> {
     pub fn new(max_download_bytes: u64, sparse_reader: SparseReader<R>) -> Self {
-        let (reader, _, expanded_size, chunks, _) = sparse_reader.destruct();
+        Self::with_schedule(
+            max_download_bytes,
+            U32_SIZE,
+            sparse_reader,
+            StreamChunkSchedule::uncapped(),
+        )
+    }
+
+    pub fn with_schedule(
+        max_download_bytes: u64,
+        segment_size_bytes: u64,
+        sparse_reader: SparseReader<R>,
+        schedule: StreamChunkSchedule,
+    ) -> Self {
+        let (reader, _, expanded_size, chunks, block_size) = sparse_reader.destruct();
+        let seg_align = segment_size_bytes.max(U32_SIZE);
+        let blk_align = u64::from(block_size).max(U32_SIZE);
+        let align_bytes = checked_lcm(seg_align, blk_align)
+            .filter(|&combined| max_download_bytes >= combined)
+            .or_else(|| (max_download_bytes >= seg_align).then_some(seg_align))
+            .unwrap_or(U32_SIZE);
+
         let mut merged_chunks: Vec<(Chunk, Option<u64>)> = vec![];
         for (chunk, idx) in chunks
             .into_iter()
@@ -314,6 +472,8 @@ impl<R: Read + Seek> SparseStreamIterator<R> {
             chunks: merged_chunks.into_iter(),
             remaining_bytes_and_offset: None,
             max_download_bytes,
+            align_bytes,
+            schedule,
         }
     }
 
@@ -321,7 +481,20 @@ impl<R: Read + Seek> SparseStreamIterator<R> {
         self.expanded_size
     }
 
-    // Generate a stream flash command to handle a max_download_bytes sized chunk of
+    pub fn schedule(&self) -> &StreamChunkSchedule {
+        &self.schedule
+    }
+
+    /// Returns `true` if the next `next()` call may allocate a `StreamOp::Flash` payload buffer.
+    pub fn next_may_allocate_flash(&self) -> bool {
+        self.remaining_bytes_and_offset.is_some()
+            || matches!(
+                self.chunks.as_slice().first(),
+                Some((Chunk { payload: Payload::Flash, .. }, _))
+            )
+    }
+
+    // Generate a stream flash command to handle a schedule-capped subchunk of
     // the current Flash segment or the remainder of the segment, whichever is smaller.
     // Stores metadata if there is any remaining data that needs to be handled.
     //
@@ -333,14 +506,25 @@ impl<R: Read + Seek> SparseStreamIterator<R> {
         bytes_remaining: NonZeroU64,
         offset: u64,
     ) -> std::io::Result<StreamCommand> {
-        let buf_len = min(self.max_download_bytes, bytes_remaining.get());
-        let mut buf = vec![0u8; usize::try_from(buf_len).map_err(std::io::Error::other)?];
-        self.reader.read_exact(&mut buf)?;
+        let chunk_cap =
+            self.schedule.next_flash_chunk_bytes(self.max_download_bytes, self.align_bytes);
+        let buf_len = min(chunk_cap.get(), bytes_remaining.get());
+        let buf_len_usize = usize::try_from(buf_len).map_err(std::io::Error::other)?;
+        let mut buf = Vec::with_capacity(buf_len_usize.saturating_add(READ_TO_END_PROBE_SLACK));
+        let bytes_read = (&mut self.reader).take(buf_len).read_to_end(&mut buf)?;
+        if bytes_read != buf_len_usize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated sparse raw chunk: expected {buf_len_usize} bytes, got {bytes_read}"
+                ),
+            ));
+        }
 
         self.remaining_bytes_and_offset =
             NonZeroU64::new(bytes_remaining.get() - buf_len).map(|s| (s, offset + buf_len));
 
-        let data = NonEmptyBytes::new(Bytes::from_owner(buf.into_boxed_slice()))
+        let data = NonEmptyBytes::new(Bytes::from(buf))
             .expect("sparse raw subchunk length is guaranteed non-zero");
         Ok(StreamCommand::from_data(data, offset))
     }
@@ -392,7 +576,7 @@ const INITIAL_FLASH_CAP_WORDS: usize = 16 * 1024;
 
 enum PendingRawOp {
     Fill { val: u32, offset_bytes: u64, length_bytes: NonZeroU64 },
-    Flash { offset_bytes: u64, words: Vec<u32> },
+    Flash { offset_bytes: u64, max_words: usize, words: Vec<u32> },
 }
 
 impl PendingRawOp {
@@ -401,10 +585,9 @@ impl PendingRawOp {
             Self::Fill { val, offset_bytes, length_bytes } => {
                 StreamCommand::from_fill(val, offset_bytes, length_bytes)
             }
-            Self::Flash { offset_bytes, words } => {
-                let data =
-                    NonEmptyBytes::new(Bytes::from_owner(BytesBox(words.into_boxed_slice())))
-                        .expect("pending Flash words are guaranteed non-empty");
+            Self::Flash { offset_bytes, words, .. } => {
+                let data = NonEmptyBytes::new(Bytes::from_owner(BytesVec(words)))
+                    .expect("pending Flash words are guaranteed non-empty");
                 StreamCommand::from_data(data, offset_bytes)
             }
         }
@@ -423,12 +606,12 @@ fn push_flash_words(words: &mut Vec<u32>, seg: &[u32], max_words: usize) {
 
 fn new_flash_words(seg: &[u32], max_words: usize) -> Vec<u32> {
     let mut words = Vec::new();
-    push_flash_words(&mut words, seg, max_words);
+    push_flash_words(&mut words, seg, max_words.max(seg.len()));
     words
 }
 
 /// Incrementally generates [`StreamCommand`]s from a raw (non-sparse) partition image reader,
-/// bounding memory use to at most one `max_download_bytes` command buffer plus a small read buffer.
+/// bounding memory use to at most one scheduled chunk buffer plus a small read buffer.
 pub struct RawStreamIterator<R> {
     reader: R,
     image_size_bytes: u64,
@@ -437,6 +620,7 @@ pub struct RawStreamIterator<R> {
     max_download_words: usize,
     segment_size_bytes: u64,
     first_segment_bytes: u64,
+    schedule: StreamChunkSchedule,
     io_buf: Vec<u32>,
     io_pos_words: usize,
     io_len_words: usize,
@@ -451,6 +635,24 @@ impl<R: Read> RawStreamIterator<R> {
         max_download_bytes: u64,
         segment_size_bytes: u64,
         partition_start_byte: u64,
+    ) -> std::io::Result<Self> {
+        Self::with_schedule(
+            reader,
+            image_size_bytes,
+            max_download_bytes,
+            segment_size_bytes,
+            partition_start_byte,
+            StreamChunkSchedule::uncapped(),
+        )
+    }
+
+    pub fn with_schedule(
+        reader: R,
+        image_size_bytes: u64,
+        max_download_bytes: u64,
+        segment_size_bytes: u64,
+        partition_start_byte: u64,
+        schedule: StreamChunkSchedule,
     ) -> std::io::Result<Self> {
         if image_size_bytes % U32_SIZE != 0 {
             return Err(std::io::Error::new(
@@ -499,12 +701,32 @@ impl<R: Read> RawStreamIterator<R> {
             max_download_words,
             segment_size_bytes,
             first_segment_bytes,
+            schedule,
             io_buf: vec![0u32; io_words],
             io_pos_words: 0,
             io_len_words: 0,
             pending: None,
             done: image_size_bytes == 0,
         })
+    }
+
+    pub fn schedule(&self) -> &StreamChunkSchedule {
+        &self.schedule
+    }
+
+    /// Returns `true` when the next `next()` call may accumulate a full `StreamOp::Flash` buffer
+    /// (both on cold start before reading segment 0 and whenever a `Flash` chunk is pending).
+    pub fn next_may_allocate_flash(&self) -> bool {
+        !self.done && !matches!(self.pending, Some(PendingRawOp::Fill { .. }))
+    }
+
+    fn next_flash_max_words(&self) -> usize {
+        let chunk_bytes =
+            self.schedule.next_flash_chunk_bytes(self.max_download_bytes, self.segment_size_bytes);
+        usize::try_from(chunk_bytes.get() / U32_SIZE)
+            .unwrap_or(self.max_download_words)
+            .min(self.max_download_words)
+            .max(1)
     }
 
     fn ensure_buffered_words(&mut self, seg_words: usize) -> std::io::Result<()> {
@@ -584,9 +806,11 @@ impl<R: Read> Iterator for RawStreamIterator<R> {
                     });
                 }
                 (None, Payload::Flash) => {
+                    let max_words = self.next_flash_max_words();
                     self.pending = Some(PendingRawOp::Flash {
                         offset_bytes: seg_offset,
-                        words: new_flash_words(seg_words, self.max_download_words),
+                        max_words,
+                        words: new_flash_words(seg_words, max_words),
                     });
                 }
                 (
@@ -610,9 +834,11 @@ impl<R: Read> Iterator for RawStreamIterator<R> {
                     return Some(Ok(prev.into_command()));
                 }
                 (Some(prev @ PendingRawOp::Fill { .. }), Payload::Flash) => {
+                    let max_words = self.next_flash_max_words();
                     self.pending = Some(PendingRawOp::Flash {
                         offset_bytes: seg_offset,
-                        words: new_flash_words(seg_words, self.max_download_words),
+                        max_words,
+                        words: new_flash_words(seg_words, max_words),
                     });
                     return Some(Ok(prev.into_command()));
                 }
@@ -624,20 +850,25 @@ impl<R: Read> Iterator for RawStreamIterator<R> {
                     });
                     return Some(Ok(prev.into_command()));
                 }
-                (Some(PendingRawOp::Flash { offset_bytes, mut words }), Payload::Flash) => {
-                    let cur_bytes = (words.len() as u64) * U32_SIZE;
-                    if cur_bytes.checked_add(seg_len_bytes.get()).expect("Integer overflow")
-                        > self.max_download_bytes
+                (
+                    Some(PendingRawOp::Flash { offset_bytes, max_words, mut words }),
+                    Payload::Flash,
+                ) => {
+                    if words.len().checked_add(seg_words.len()).expect("Integer overflow")
+                        > max_words
                     {
-                        let emitted = PendingRawOp::Flash { offset_bytes, words }.into_command();
+                        let emitted =
+                            PendingRawOp::Flash { offset_bytes, max_words, words }.into_command();
+                        let next_max_words = self.next_flash_max_words();
                         self.pending = Some(PendingRawOp::Flash {
                             offset_bytes: seg_offset,
-                            words: new_flash_words(seg_words, self.max_download_words),
+                            max_words: next_max_words,
+                            words: new_flash_words(seg_words, next_max_words),
                         });
                         return Some(Ok(emitted));
                     }
-                    push_flash_words(&mut words, seg_words, self.max_download_words);
-                    self.pending = Some(PendingRawOp::Flash { offset_bytes, words });
+                    push_flash_words(&mut words, seg_words, max_words);
+                    self.pending = Some(PendingRawOp::Flash { offset_bytes, max_words, words });
                 }
             }
         }
@@ -666,7 +897,7 @@ pub fn generate_command_list(
     if data.is_empty() {
         return vec![];
     }
-    let data = Bytes::from_owner(BytesBox(data));
+    let data = Bytes::from_owner(BytesVec(data.into_vec()));
     let prefix_bytes =
         partition_start_byte.next_multiple_of(segment_size_bytes) - partition_start_byte;
 
@@ -719,6 +950,18 @@ mod test {
 
     use super::*;
     use crate::util::{U32_SIZE, multi_chain};
+
+    struct BytesBox<T>(Box<[T]>);
+
+    impl<T> AsRef<[u8]> for BytesBox<T>
+    where
+        T: IntoBytes,
+        [T]: Immutable,
+    {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_bytes()
+        }
+    }
 
     fn non_empty(bytes: Bytes) -> NonEmptyBytes {
         NonEmptyBytes::new(bytes).expect("test bytes must be non-empty")
@@ -1272,5 +1515,200 @@ mod test {
             RawStreamIterator::new(MemFile::new(&data[..]), 8192, 8192, 4096, 0).unwrap();
         assert!(iter.next().unwrap().is_err(), "truncated raw image must return an error");
         assert!(iter.next().is_none(), "iterator must terminate after an error");
+    }
+
+    #[fuchsia::test]
+    fn test_stream_chunk_schedule_adaptive_uncapped_for_session_and_sharing() {
+        const MIB: u64 = 1024 * 1024;
+        const MAX_DL: u64 = 252 * MIB;
+
+        // Slow link: 4 MiB (175ms) -> 8 MiB (350ms) -> 16 MiB (400ms holds); tiny/stale chunks
+        // never bump or shrink the cap.
+        let slow = StreamChunkSchedule::default_adaptive();
+        assert_eq!(slow.next_flash_chunk_bytes(MAX_DL, 4096).get(), 4 * MIB);
+        slow.observe_flash_transfer(4096, Duration::from_millis(1));
+        assert_eq!(slow.current_cap_bytes(), Some(4 * MIB));
+        slow.observe_flash_transfer(4 * MIB, Duration::from_millis(175));
+        assert_eq!(slow.next_flash_chunk_bytes(MAX_DL, 4096).get(), 8 * MIB);
+        slow.observe_flash_transfer(8 * MIB, Duration::from_millis(350));
+        assert_eq!(slow.next_flash_chunk_bytes(MAX_DL, 4096).get(), 16 * MIB);
+        slow.observe_flash_transfer(16 * MIB, Duration::from_millis(400));
+        slow.observe_flash_transfer(4 * MIB, Duration::from_millis(50));
+        assert_eq!(slow.next_flash_chunk_bytes(MAX_DL, 4096).get(), 16 * MIB);
+
+        // Fast link: ramps 4 -> 8 -> 16 -> 32 -> 64 MiB and clamps at 64 MiB.
+        let fast = StreamChunkSchedule::default_adaptive();
+        for expected in [4 * MIB, 8 * MIB, 16 * MIB, 32 * MIB, 64 * MIB, 64 * MIB] {
+            assert_eq!(fast.next_flash_chunk_bytes(MAX_DL, 4096).get(), expected);
+            fast.observe_flash_transfer(expected, Duration::from_millis(50));
+        }
+
+        // Uncapped & `for_session` overrides (sync defaults uncapped, async defaults adaptive).
+        let uncapped = StreamChunkSchedule::uncapped();
+        assert_eq!(uncapped.current_cap_bytes(), None);
+        uncapped.observe_flash_transfer(4 * MIB, Duration::from_millis(1));
+        assert_eq!(uncapped.next_flash_chunk_bytes(MAX_DL, 4096).get(), MAX_DL);
+        assert_eq!(StreamChunkSchedule::for_session(None, false).current_cap_bytes(), None);
+        assert_eq!(StreamChunkSchedule::for_session(None, true).current_cap_bytes(), Some(4 * MIB));
+        assert_eq!(StreamChunkSchedule::for_session(Some(0), true).current_cap_bytes(), None);
+        let custom_32m = StreamChunkSchedule::for_session(Some(32 * MIB), false);
+        for expected in [4 * MIB, 8 * MIB, 16 * MIB, 32 * MIB, 32 * MIB] {
+            assert_eq!(custom_32m.next_flash_chunk_bytes(MAX_DL, 4096).get(), expected);
+            custom_32m.observe_flash_transfer(expected, Duration::from_millis(10));
+        }
+        assert_eq!(
+            StreamChunkSchedule::for_session(Some(2 * MIB), true)
+                .next_flash_chunk_bytes(MAX_DL, 4096)
+                .get(),
+            2 * MIB
+        );
+
+        // Alignment & shared cross-partition state.
+        assert_eq!(align_chunk_cap(4096, 65_536, 16_384).get(), 16_384);
+        let odd = StreamChunkSchedule::default_adaptive();
+        let c0 = odd.next_flash_chunk_bytes(MAX_DL, 12_288).get();
+        odd.observe_flash_transfer(c0, Duration::from_millis(50));
+        assert_eq!((c0, odd.next_flash_chunk_bytes(MAX_DL, 12_288).get()), (4_190_208, 8_380_416));
+
+        let part_a =
+            StreamChunkSchedule::with_adaptive_bounds(4096, 16_384, Duration::from_millis(400));
+        let part_b = part_a.clone();
+        part_a.observe_flash_transfer(4096, Duration::from_millis(10));
+        assert_eq!(part_b.next_flash_chunk_bytes(MAX_DL, 4096).get(), 8192);
+        part_b.observe_flash_transfer(8192, Duration::from_millis(10));
+        assert_eq!(part_a.next_flash_chunk_bytes(MAX_DL, 4096).get(), 16_384);
+    }
+
+    #[fuchsia::test]
+    fn test_stream_iterators_default_uncapped_and_adaptive_with_schedule() {
+        const MIB: u64 = 1024 * 1024;
+        const SIX_MIB_WORDS: usize = (6 * MIB as usize) / 4;
+
+        let raw_words: Vec<u32> = (0..SIX_MIB_WORDS as u32).collect();
+        let raw_bytes = raw_words.as_bytes();
+        let raw_uncapped = RawStreamIterator::new(
+            MemFile::new(raw_bytes),
+            raw_bytes.len() as u64,
+            16 * MIB,
+            4096,
+            0,
+        )
+        .unwrap();
+        assert_eq!(raw_uncapped.schedule().current_cap_bytes(), None);
+        let uncapped_cmds = raw_uncapped.collect::<std::io::Result<Vec<_>>>().unwrap();
+        assert_eq!(uncapped_cmds.len(), 1);
+        assert_eq!(uncapped_cmds[0].length_bytes().get(), 6 * MIB);
+
+        let raw_adaptive = RawStreamIterator::with_schedule(
+            MemFile::new(raw_bytes),
+            raw_bytes.len() as u64,
+            16 * MIB,
+            4096,
+            0,
+            StreamChunkSchedule::default_adaptive(),
+        )
+        .unwrap();
+        assert_eq!(raw_adaptive.schedule().current_cap_bytes(), Some(4 * MIB));
+        let adaptive_cmds = raw_adaptive.collect::<std::io::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            adaptive_cmds.iter().map(|c| c.length_bytes().get()).collect::<Vec<_>>(),
+            vec![4 * MIB, 2 * MIB]
+        );
+
+        let sparse_buf: Box<[u8]> = vec![0x5au8; 6 * MIB as usize].into_boxed_slice();
+        let sparse_uncapped = SparseStreamIterator::new(
+            16 * MIB,
+            sparse_image(vec![DataSource::Buffer(sparse_buf.clone())]),
+        );
+        assert_eq!(sparse_uncapped.schedule().current_cap_bytes(), None);
+        let sparse_uncapped_cmds = sparse_uncapped.collect::<std::io::Result<Vec<_>>>().unwrap();
+        assert_eq!(sparse_uncapped_cmds.len(), 1);
+        assert_eq!(sparse_uncapped_cmds[0].length_bytes().get(), 6 * MIB);
+
+        let sparse_adaptive = SparseStreamIterator::with_schedule(
+            16 * MIB,
+            4096,
+            sparse_image(vec![DataSource::Buffer(sparse_buf)]),
+            StreamChunkSchedule::default_adaptive(),
+        );
+        assert_eq!(sparse_adaptive.schedule().current_cap_bytes(), Some(4 * MIB));
+        let sparse_adaptive_cmds = sparse_adaptive.collect::<std::io::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            sparse_adaptive_cmds.iter().map(|c| c.length_bytes().get()).collect::<Vec<_>>(),
+            vec![4 * MIB, 2 * MIB]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_stream_iterators_adaptive_ramp_lcm_alignment_and_flash_hint() {
+        const MAX_DL: u64 = 252 * 1024 * 1024;
+
+        // RawStreamIterator: cold-start hint == true, Fill doesn't consume ramp, adaptive growth.
+        let mut raw_words = vec![0u32; 512]; // 2 KiB leading Fill(0)
+        raw_words.extend((0..10_240u32).map(|i| i.wrapping_mul(2_654_435_761) + 1));
+        let raw_sched =
+            StreamChunkSchedule::with_adaptive_bounds(4096, 16_384, Duration::from_millis(400));
+        let mut raw_iter = RawStreamIterator::with_schedule(
+            MemFile::new(raw_words.as_bytes()),
+            (raw_words.len() * 4) as u64,
+            MAX_DL,
+            1024,
+            0,
+            raw_sched.clone(),
+        )
+        .unwrap();
+        assert!(raw_iter.next_may_allocate_flash());
+        assert_eq!(raw_iter.next().unwrap().unwrap(), StreamCommand::from_fill(0, 0, nz(2048)));
+        assert!(raw_iter.next_may_allocate_flash());
+        let (mut raw_sizes, mut rebuilt_raw) = (Vec::new(), Vec::new());
+        for cmd in &mut raw_iter {
+            let StreamOp::Flash { data, crc32 } = cmd.unwrap().op else { panic!("expected Flash") };
+            assert_eq!(crc32, crc32fast::hash(&data));
+            raw_sizes.push(data.len_u64().get());
+            rebuilt_raw.extend_from_slice(&data);
+            raw_sched.observe_flash_transfer(data.len_u64().get(), Duration::from_millis(10));
+        }
+        assert!(!raw_iter.next_may_allocate_flash());
+        assert_eq!(raw_sizes, vec![4096, 4096, 8192, 8192, 16_384]);
+        assert_eq!(rebuilt_raw.as_slice(), raw_words[512..].as_bytes());
+
+        // SparseStreamIterator: uninit Vec reads, Fill hint, and lcm(6144, 4096) == 12_288.
+        let raw_32k: Box<[u8]> =
+            (0..32_768usize).map(|i| ((i * 7 + (i >> 8)) & 0xff) as u8).collect();
+        let reader =
+            sparse_image(vec![DataSource::Fill(0, 1024), DataSource::Buffer(raw_32k.clone())]);
+        let sched =
+            StreamChunkSchedule::with_adaptive_bounds(16_384, 16_384, Duration::from_millis(400));
+        let mut sparse_iter = SparseStreamIterator::with_schedule(MAX_DL, 6144, reader, sched);
+        assert!(!sparse_iter.next_may_allocate_flash());
+        assert_eq!(sparse_iter.next().unwrap().unwrap(), StreamCommand::from_fill(0, 0, nz(4096)));
+        assert!(sparse_iter.next_may_allocate_flash());
+        let cmds = (&mut sparse_iter).collect::<std::io::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            cmds.iter().map(|c| c.length_bytes().get()).collect::<Vec<_>>(),
+            vec![12_288, 12_288, 8192]
+        );
+        let rebuilt: Vec<u8> = cmds
+            .iter()
+            .flat_map(|c| match &c.op {
+                StreamOp::Flash { data, crc32 } => {
+                    assert_eq!(*crc32, crc32fast::hash(data));
+                    data.as_ref()
+                }
+                _ => panic!("expected Flash"),
+            })
+            .copied()
+            .collect();
+        assert_eq!(rebuilt.as_slice(), &raw_32k[..]);
+
+        // Overflowing LCM must fall back cleanly to `seg_align` (never saturating to `u64::MAX`).
+        let huge_seg = u64::MAX - 3;
+        let overflow_iter = SparseStreamIterator::with_schedule(
+            u64::MAX,
+            huge_seg,
+            sparse_image(vec![DataSource::Skip(4096)]),
+            StreamChunkSchedule::uncapped(),
+        );
+        assert_eq!(overflow_iter.align_bytes, huge_seg);
     }
 }
