@@ -24,7 +24,11 @@ use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
 use futures::{FutureExt as _, StreamExt as _};
-use sdmmc_spec::{CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT, SdhciInterruptStatusRegister};
+use mapping::reader::MAX_READ_BUFFER_SIZE;
+use sdmmc_spec::{
+    CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT, CommandQueueTransferDescriptor, MMC_BLOCK_SIZE,
+    SdhciInterruptStatusRegister,
+};
 use std::collections::HashSet;
 use std::pin::pin;
 use std::sync::{Arc, Weak};
@@ -1851,4 +1855,115 @@ async fn test_inline_crypto_stop_during_active_io_defers_eviction() {
     assert_eq!(fixture.closed_inline_crypto_connections(), 2);
     let evicted: HashSet<u8> = fixture.evicted_crypto_slots().into_iter().collect();
     assert_eq!(evicted, HashSet::from([0, 1]));
+}
+
+#[fuchsia::test]
+async fn test_max_transfer_unaligned_vmo_offset() {
+    let (_fixture, mut harness) = FakeCqhci::new(None);
+    let started_driver = harness.start_driver().await.expect("failed to start driver");
+
+    let proxy = connect_block_proxy(&started_driver, "user");
+    let info = proxy
+        .get_info()
+        .await
+        .expect("FIDL get_info failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_info failed");
+    let page_size = zx::system_get_page_size() as usize;
+    let expected_max_descriptors =
+        (page_size / std::mem::size_of::<CommandQueueTransferDescriptor>()) - 1;
+    assert_eq!(info.max_transfer_size, (expected_max_descriptors * page_size) as u32);
+
+    let block_client = RemoteBlockClient::new(proxy).await.expect("failed to create block client");
+    let transfer_len = 1024 * 1024usize;
+    let vmo_size = (transfer_len + page_size) as u64;
+    let write_vmo = zx::Vmo::create(vmo_size).unwrap();
+    let read_vmo = zx::Vmo::create(vmo_size).unwrap();
+    // SAFETY: Both VMOs outlive all requests and are detached before stopping the driver.
+    let write_vmo_id =
+        unsafe { block_client.attach_vmo(&write_vmo) }.await.expect("attach write_vmo failed");
+    // SAFETY: Both VMOs outlive all requests and are detached before stopping the driver.
+    let read_vmo_id =
+        unsafe { block_client.attach_vmo(&read_vmo) }.await.expect("attach read_vmo failed");
+
+    let pattern: Vec<u8> = (0..transfer_len).map(|i| ((i / 512) ^ (i & 0xFF)) as u8).collect();
+    for vmo_offset in [MMC_BLOCK_SIZE, page_size as u64 - MMC_BLOCK_SIZE] {
+        write_vmo.write(&pattern, vmo_offset).unwrap();
+        read_vmo.write(&vec![0u8; transfer_len], vmo_offset).unwrap();
+
+        block_client
+            .write_at(
+                BufferSlice::new_with_vmo_id(&write_vmo_id, vmo_offset, transfer_len as u64),
+                0,
+            )
+            .await
+            .expect("unaligned 1 MiB write failed");
+        block_client
+            .read_at(
+                MutableBufferSlice::new_with_vmo_id(&read_vmo_id, vmo_offset, transfer_len as u64),
+                0,
+            )
+            .await
+            .expect("unaligned 1 MiB read failed");
+
+        let read_back = read_vmo.read_to_vec::<u8>(vmo_offset, transfer_len as u64).unwrap();
+        assert_eq!(read_back, pattern, "data mismatch at vmo_offset={vmo_offset}");
+    }
+
+    block_client.detach_vmo(write_vmo_id).await.expect("detach write_vmo failed");
+    block_client.detach_vmo(read_vmo_id).await.expect("detach read_vmo failed");
+    drop(block_client);
+    started_driver.stop_driver().await;
+}
+
+#[fuchsia::test]
+async fn test_partition_block_service_max_transfer_size() {
+    let (_fixture, mut harness) = FakeCqhci::new(None);
+    let started_driver = harness.start_driver().await.expect("failed to start driver");
+
+    {
+        let cq = started_driver.run_on_driver(async |driver| driver.command_queue.clone()).await;
+        let max_transfer_bytes = cq.max_transfer_blocks() as usize * MMC_BLOCK_SIZE as usize;
+        let block_count = 4096u64;
+        let block_client = connect_block_client(&started_driver, "user").await;
+
+        let write_buf: Vec<u8> = (0..max_transfer_bytes)
+            .map(|i| ((i / 512).wrapping_mul(13) ^ (i & 0xFF)) as u8)
+            .collect();
+        block_client.write_at(BufferSlice::from(&write_buf[..]), 0).await.expect("write failed");
+
+        let partition = Arc::new(crate::partition::EmmcPartition::new(
+            EmmcPartitionId::UserDataPartition,
+            Arc::downgrade(&cq),
+            fblock::BlockInfo {
+                block_count,
+                block_size: MMC_BLOCK_SIZE as u32,
+                max_transfer_size: max_transfer_bytes as u32,
+                flags: fblock::DeviceFlag::empty(),
+            },
+        ));
+        let session_manager = Arc::new(SessionManager::new(partition, MMC_BLOCK_SIZE as u32));
+        let block_service = session_manager.into_block_service(&session_manager);
+
+        let dest_buffer = block_service.allocate_buffer(MAX_READ_BUFFER_SIZE).unwrap();
+        assert_eq!(dest_buffer.len(), max_transfer_bytes);
+
+        let (tx, rx) = oneshot::channel();
+        block_service
+            .read_blocks(
+                0,
+                dest_buffer,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            )
+            .expect("read_blocks failed");
+
+        let res = rx.await.expect("channel dropped").expect("read failed");
+        let mut read_buf = vec![0u8; max_transfer_bytes];
+        res.as_ref().copy_to_slice(&mut read_buf);
+        assert_eq!(read_buf, write_buf);
+    }
+
+    started_driver.stop_driver().await;
 }

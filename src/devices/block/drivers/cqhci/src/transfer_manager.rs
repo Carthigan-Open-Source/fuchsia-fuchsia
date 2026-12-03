@@ -44,14 +44,18 @@ impl TransferManager {
     /// Returns (descriptor_buffer_size, max_transfer_blocks).
     pub fn extra_descriptors_dimensions() -> (usize, u32) {
         let page_size = zx::system_get_page_size() as usize;
+        assert!(page_size <= TransferBytes::MAX_BYTES);
         // With worst-case fragmentation, each transfer descriptor will point to just a single page.
-        // We reserve one page for extra descriptors for each slot, so the maximum transfer size is
-        // based on the number of single-page transfer descriptors which can fit into a page.
+        // We reserve one page for extra descriptors for each slot, and reserve one descriptor in
+        // that page to account for a non-page-aligned `vmo_offset`, so an unaligned transfer can
+        // span at most `max_descriptors_per_page` pages.
         let buffer_size = CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT as usize * page_size;
         let max_descriptors_per_page =
             page_size / std::mem::size_of::<CommandQueueTransferDescriptor>();
-        let max_transfer_size = max_descriptors_per_page * page_size;
-        let max_transfer_blocks = (max_transfer_size / MMC_BLOCK_SIZE as usize) as u32;
+        assert!(max_descriptors_per_page > 1);
+        let max_transfer_size = (max_descriptors_per_page - 1) * page_size;
+        let max_transfer_blocks =
+            (max_transfer_size / MMC_BLOCK_SIZE as usize).min(u16::MAX as usize) as u32;
         (buffer_size, max_transfer_blocks)
     }
 
@@ -74,6 +78,10 @@ impl TransferManager {
 
     pub fn minimum_contiguity(&self) -> u64 {
         self.minimum_contiguity
+    }
+
+    pub fn max_transfer_blocks(&self) -> u32 {
+        self.max_transfer_blocks
     }
 
     pub fn bti(&self) -> &zx::Bti {
@@ -131,7 +139,8 @@ impl TransferManager {
         // arbitrarily aligned addresses.  This is consistent with the legacy SDHCI stack, and
         // generally with other block driver implementations (see blkdev_test_fifo_basic in
         // blktest.cc).
-        if !vmo_offset.is_multiple_of(MMC_BLOCK_SIZE)
+        if slot >= CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT
+            || !vmo_offset.is_multiple_of(MMC_BLOCK_SIZE)
             || block_count > self.max_transfer_blocks
             || block_count > u16::MAX as u32
         {
@@ -140,6 +149,15 @@ impl TransferManager {
         let block_count =
             NonZeroU16::try_from(block_count as u16).map_err(|_| zx::Status::INVALID_ARGS)?;
         let length = block_count.get() as u64 * MMC_BLOCK_SIZE;
+        let page_size = zx::system_get_page_size() as u64;
+        // `zx_bti_pin` requires the pinned region's offset and length to be page-aligned.
+        let contiguity = self.minimum_contiguity;
+        let aligned_vmo_offset = round_down(vmo_offset, page_size);
+        let end = vmo_offset
+            .checked_add(length)
+            .and_then(|end| end.checked_next_multiple_of(page_size))
+            .ok_or(zx::Status::INVALID_ARGS)?;
+        let aligned_length = end - aligned_vmo_offset;
         let mut transfer = Transfer {
             tdl_slot: slot,
             vmo: vmo.clone(),
@@ -150,12 +168,6 @@ impl TransferManager {
             buffers: TransferBuffers::None,
             data_direction,
         };
-        let page_size = zx::system_get_page_size() as u64;
-        // `zx_bti_pin` requires the pinned region's offset and length to be page-aligned.
-        let contiguity = self.minimum_contiguity;
-        let aligned_vmo_offset = round_down(vmo_offset, page_size);
-        let end = (vmo_offset + length).next_multiple_of(page_size);
-        let aligned_length = end - aligned_vmo_offset;
 
         let mut paddrs = vec![0; aligned_length.div_ceil(contiguity) as usize];
         let options =
@@ -228,7 +240,10 @@ impl TransferManager {
         let length = buffer.len();
         let vmo_offset = buffer.range().start;
         let block_size = MMC_BLOCK_SIZE as usize;
-        if !vmo_offset.is_multiple_of(block_size) || !length.is_multiple_of(block_size) {
+        if slot >= CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT
+            || !vmo_offset.is_multiple_of(block_size)
+            || !length.is_multiple_of(block_size)
+        {
             return Err(zx::Status::INVALID_ARGS);
         }
         let block_count = u16::try_from(length / block_size)
@@ -253,7 +268,11 @@ impl TransferManager {
         let vmo = buffer.vmo().ok_or(zx::Status::INVALID_ARGS)?;
         let contiguity = contiguity as usize;
         let offset = vmo_offset % contiguity;
-        if paddrs.len() < (offset + length).div_ceil(contiguity) {
+        let required_paddrs = offset
+            .checked_add(length)
+            .map(|total| total.div_ceil(contiguity))
+            .ok_or(zx::Status::INVALID_ARGS)?;
+        if paddrs.len() < required_paddrs {
             return Err(zx::Status::INVALID_ARGS);
         }
 
@@ -302,6 +321,9 @@ impl TransferManager {
     ) -> Result<(), zx::Status> {
         let page_size = zx::system_get_page_size() as usize;
         let slot = transfer.tdl_slot() as usize;
+        if slot >= CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT as usize {
+            return Err(zx::Status::INVALID_ARGS);
+        }
         let offset = slot * page_size;
         let max_descriptors = page_size / std::mem::size_of::<CommandQueueTransferDescriptor>();
         let mut contig_regions = contig_regions.peekable();
@@ -326,22 +348,29 @@ impl TransferManager {
             .unwrap() // Unwrap OK, we already checked `block_count` is valid in the caller
         } else {
             let base_index = slot * max_descriptors;
-            let write_desc = |idx: usize, (addr, len): (zx_paddr_t, usize), end: bool| {
-                // Unwrap is OK since PhysIter ensured that the ranges are not too big and
-                // `base_index + idx` stays within `extra_descriptors_buffer`.
-                let length = TransferBytes::try_from(len).unwrap();
+            let write_desc = |idx: usize,
+                              (addr, len): (zx_paddr_t, usize),
+                              end: bool|
+             -> Result<(), zx::Status> {
+                if idx >= max_descriptors {
+                    warn!(slot, max_descriptors; "Transfer exceeded maximum descriptor count");
+                    return Err(zx::Status::INVALID_ARGS);
+                }
+                // `PhysIter` bounds segment lengths to `TransferBytes::MAX_BYTES`, and
+                // `idx < max_descriptors` ensures `base_index + idx` stays within `slot`'s page in
+                // `extra_descriptors_buffer`.
+                let length = TransferBytes::try_from(len).map_err(|_| zx::Status::INVALID_ARGS)?;
                 let desc = CommandQueueTransferDescriptor::transfer(addr as u64, length, end);
-                self.extra_descriptors_buffer.write_at(base_index + idx, &desc).unwrap();
+                self.extra_descriptors_buffer.write_at(base_index + idx, &desc)
             };
             let mut i = 0;
             let mut region = (first_addr, first_len);
             for next in contig_regions {
-                debug_assert!(i < max_descriptors);
-                write_desc(i, region, false);
+                write_desc(i, region, false)?;
                 i += 1;
                 region = next;
             }
-            write_desc(i, region, true);
+            write_desc(i, region, true)?;
             let num_descriptors = i + 1;
             self.extra_descriptors_buffer.cache_flush(
                 offset,
@@ -523,6 +552,7 @@ mod tests {
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use storage_device::pinned_buffer_allocator::PinnedBufferAllocator;
     use storage_units::BlockSize;
+    use zerocopy::FromZeros as _;
 
     const TDL_BASE: zx_paddr_t = 2 * 1024 * 1024;
     const EXTRA_DESCRIPTORS_BASE: zx_paddr_t = 3 * 1024 * 1024;
@@ -716,19 +746,60 @@ mod tests {
         // used.
         let page_size = zx::system_get_page_size() as usize;
         let num_descriptors = page_size / std::mem::size_of::<CommandQueueTransferDescriptor>();
+        let (_, max_transfer_blocks) = TransferManager::extra_descriptors_dimensions();
+        let max_descriptors = num_descriptors - 1;
+        assert_eq!(
+            max_transfer_blocks,
+            ((max_descriptors * page_size) / MMC_BLOCK_SIZE as usize) as u32
+        );
+        assert_eq!(manager.max_transfer_blocks(), max_transfer_blocks);
         for i in 0..num_descriptors {
             paddrs.push(0x20000 + (2 * i * page_size));
         }
         fake_bti.set_paddrs(&paddrs[..]);
         let vmo = Arc::new(zx::Vmo::create((num_descriptors * page_size) as u64).unwrap());
-        let block_count = ((page_size * num_descriptors) / MMC_BLOCK_SIZE as usize) as u32;
+
+        // Transfers larger than `max_transfer_blocks` (including a full `num_descriptors` pages)
+        // must be rejected.
+        let full_page_table_blocks =
+            ((page_size * num_descriptors) / MMC_BLOCK_SIZE as usize) as u32;
+        assert_eq!(
+            manager
+                .prepare_transfer(
+                    0,
+                    vmo.clone(),
+                    0,
+                    0,
+                    max_transfer_blocks + 1,
+                    Direction::Read,
+                    TransferOptions::default(),
+                )
+                .err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+        assert_eq!(
+            manager
+                .prepare_transfer(
+                    0,
+                    vmo.clone(),
+                    0,
+                    0,
+                    full_page_table_blocks,
+                    Direction::Read,
+                    TransferOptions::default(),
+                )
+                .err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+
+        fake_bti.set_paddrs(&paddrs[..max_descriptors]);
         let transfer = manager
             .prepare_transfer(
                 0,
                 vmo.clone(),
                 0,
                 0,
-                block_count,
+                max_transfer_blocks,
                 Direction::Read,
                 TransferOptions::default(),
             )
@@ -740,18 +811,18 @@ mod tests {
             CommandQueueTDLEntry::scatter_gather_buffers(
                 Direction::Read,
                 0,
-                NonZeroU16::try_from(block_count as u16).unwrap(),
+                NonZeroU16::try_from(max_transfer_blocks as u16).unwrap(),
                 EXTRA_DESCRIPTORS_BASE as u64,
                 false,
                 None,
             ),
         );
         let mut expected_descriptors = vec![];
-        for i in 0..num_descriptors {
+        for i in 0..max_descriptors {
             expected_descriptors.push(CommandQueueTransferDescriptor::transfer(
                 paddrs[i] as u64,
                 TransferBytes::try_from(page_size).unwrap(),
-                i == num_descriptors - 1,
+                i == max_descriptors - 1,
             ))
         }
         validate_extra_transfer_descriptors(&manager, 0, &expected_descriptors[..]);
@@ -759,8 +830,10 @@ mod tests {
             panic!("No s/g list");
         };
         assert_eq!(addr, EXTRA_DESCRIPTORS_BASE);
-        assert_eq!(len, num_descriptors);
+        assert_eq!(len, max_descriptors);
+        // SAFETY: Test never submits transfer to hardware.
         unsafe { transfer.unpin() };
+        // SAFETY: Test never enables CQE.
         unsafe { Arc::try_unwrap(manager).unwrap().unpin_buffers() };
     }
 
@@ -1261,8 +1334,350 @@ mod tests {
             )
             .unwrap(),
         );
+        // SAFETY: Test never enables CQE.
         unsafe {
             Arc::try_unwrap(manager).unwrap().unpin_buffers();
         }
+    }
+
+    fn prepare_sentinel_slot1(
+        manager: &Arc<TransferManager>,
+        fake_bti: &FakeBti,
+    ) -> (Transfer, [CommandQueueTransferDescriptor; 2]) {
+        let page_size = zx::system_get_page_size() as usize;
+        let sentinel_vmo = Arc::new(zx::Vmo::create((2 * page_size) as u64).unwrap());
+        let sentinel_paddrs = [0x8000, 0x10000];
+        let sentinel_expected = [
+            CommandQueueTransferDescriptor::transfer(
+                sentinel_paddrs[0] as u64,
+                TransferBytes::try_from(page_size).unwrap(),
+                false,
+            ),
+            CommandQueueTransferDescriptor::transfer(
+                sentinel_paddrs[1] as u64,
+                TransferBytes::try_from(page_size).unwrap(),
+                true,
+            ),
+        ];
+        fake_bti.set_paddrs(&sentinel_paddrs);
+        let sentinel_transfer = manager
+            .prepare_transfer(
+                1,
+                sentinel_vmo,
+                0,
+                99,
+                ((2 * page_size) / MMC_BLOCK_SIZE as usize) as u32,
+                Direction::Write,
+                TransferOptions::default(),
+            )
+            .expect("sentinel prepare_transfer failed");
+        (sentinel_transfer, sentinel_expected)
+    }
+
+    #[fuchsia::test]
+    fn max_size_transfer_unaligned_vmo_offset() {
+        let (manager, fake_bti) = setup();
+        let page_size = zx::system_get_page_size() as usize;
+        let num_descriptors = page_size / std::mem::size_of::<CommandQueueTransferDescriptor>();
+        let max_transfer_blocks = manager.max_transfer_blocks();
+        let paddrs: Vec<zx_paddr_t> =
+            (0..num_descriptors).map(|i| 0x20000 + (2 * i * page_size)).collect();
+        let vmo = Arc::new(zx::Vmo::create((num_descriptors * page_size) as u64).unwrap());
+
+        let expected_descriptors_for_offset = |vmo_offset: u64| {
+            let mut expected = Vec::with_capacity(num_descriptors);
+            expected.push(CommandQueueTransferDescriptor::transfer(
+                paddrs[0] as u64 + vmo_offset,
+                TransferBytes::try_from(page_size - vmo_offset as usize).unwrap(),
+                false,
+            ));
+            for &paddr in &paddrs[1..num_descriptors - 1] {
+                expected.push(CommandQueueTransferDescriptor::transfer(
+                    paddr as u64,
+                    TransferBytes::try_from(page_size).unwrap(),
+                    false,
+                ));
+            }
+            expected.push(CommandQueueTransferDescriptor::transfer(
+                paddrs[num_descriptors - 1] as u64,
+                TransferBytes::try_from(vmo_offset as usize).unwrap(),
+                true,
+            ));
+            expected
+        };
+
+        // Install a sentinel transfer in slot 1 so we verify slot 0's 256-descriptor transfer does
+        // not overwrite slot 1.
+        let (sentinel_transfer, sentinel_expected) = prepare_sentinel_slot1(&manager, &fake_bti);
+
+        let last_slot = CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT - 1;
+        for vmo_offset in [MMC_BLOCK_SIZE, page_size as u64 - MMC_BLOCK_SIZE] {
+            for slot in [0u8, last_slot] {
+                fake_bti.set_paddrs(&paddrs[..]);
+                let transfer = manager
+                    .prepare_transfer(
+                        slot,
+                        vmo.clone(),
+                        vmo_offset,
+                        10,
+                        max_transfer_blocks,
+                        Direction::Read,
+                        TransferOptions::default(),
+                    )
+                    .expect("unaligned max_size prepare_transfer failed");
+                assert!(transfer.pmt.is_some());
+
+                let expected_sg_phys =
+                    EXTRA_DESCRIPTORS_BASE as u64 + (slot as u64 * page_size as u64);
+                validate_tdl_entry(
+                    &manager,
+                    slot,
+                    CommandQueueTDLEntry::scatter_gather_buffers(
+                        Direction::Read,
+                        10,
+                        NonZeroU16::try_from(max_transfer_blocks as u16).unwrap(),
+                        expected_sg_phys,
+                        false,
+                        None,
+                    ),
+                );
+                let expected = expected_descriptors_for_offset(vmo_offset);
+                validate_extra_transfer_descriptors(
+                    &manager,
+                    slot as usize * num_descriptors,
+                    &expected,
+                );
+                let TransferBuffers::ScatterGatherList(addr, len) = transfer.buffers else {
+                    panic!("No s/g list");
+                };
+                assert_eq!(addr, expected_sg_phys as usize);
+                assert_eq!(len, num_descriptors);
+
+                if slot == 0 {
+                    validate_extra_transfer_descriptors(
+                        &manager,
+                        num_descriptors,
+                        &sentinel_expected,
+                    );
+                }
+
+                // SAFETY: Test never submits transfer to hardware.
+                unsafe { transfer.unpin() };
+            }
+        }
+
+        // SAFETY: Test never submits transfer to hardware.
+        unsafe { sentinel_transfer.unpin() };
+        // SAFETY: Test never enables CQE.
+        unsafe { Arc::try_unwrap(manager).unwrap().unpin_buffers() };
+    }
+
+    #[fuchsia::test]
+    fn pre_pinned_max_size_transfer_unaligned_offset() {
+        let (manager, fake_bti) = setup();
+        let page_size = zx::system_get_page_size() as usize;
+        let num_descriptors = page_size / std::mem::size_of::<CommandQueueTransferDescriptor>();
+        let max_transfer_blocks = manager.max_transfer_blocks();
+        let paddrs: Vec<zx_paddr_t> =
+            (0..num_descriptors).map(|i| 0x40000 + (2 * i * page_size)).collect();
+        let allocator = test_pinned_allocator(&fake_bti, &paddrs);
+
+        // A full `num_descriptors * page_size` buffer exceeds `max_transfer_blocks` and must be
+        // rejected.
+        let full_buf = allocator.allocate_buffer_sync_owned(num_descriptors * page_size).unwrap();
+        assert_eq!(
+            manager
+                .prepare_read_transfer_pre_pinned(0, &full_buf, 0, TransferOptions::default())
+                .err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+
+        // Carve out a max-transfer-sized child buffer starting at a non-page-aligned offset (512).
+        let (unaligned_buf, pad_buf, pad_handle, unaligned_handle) = full_buf
+            .split(
+                |splittable| {
+                    let (pad_buf, pad_handle) = splittable.take_prefix(MMC_BLOCK_SIZE as usize);
+                    let (unaligned_buf, unaligned_handle) =
+                        splittable.take_prefix((num_descriptors - 1) * page_size);
+                    splittable.fill_zeros(page_size - MMC_BLOCK_SIZE as usize);
+                    Ok((unaligned_buf, pad_buf, pad_handle, unaligned_handle))
+                },
+                |res| {
+                    res.unwrap();
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            unaligned_buf.range(),
+            (MMC_BLOCK_SIZE as usize)
+                ..(MMC_BLOCK_SIZE as usize + (num_descriptors - 1) * page_size)
+        );
+
+        // Install a sentinel transfer in slot 1 to confirm slot 0 stays within its page.
+        let (sentinel_transfer, sentinel_expected) = prepare_sentinel_slot1(&manager, &fake_bti);
+
+        let mut expected_descriptors = Vec::with_capacity(num_descriptors);
+        expected_descriptors.push(CommandQueueTransferDescriptor::transfer(
+            paddrs[0] as u64 + MMC_BLOCK_SIZE,
+            TransferBytes::try_from(page_size - MMC_BLOCK_SIZE as usize).unwrap(),
+            false,
+        ));
+        for &paddr in &paddrs[1..num_descriptors - 1] {
+            expected_descriptors.push(CommandQueueTransferDescriptor::transfer(
+                paddr as u64,
+                TransferBytes::try_from(page_size).unwrap(),
+                false,
+            ));
+        }
+        expected_descriptors.push(CommandQueueTransferDescriptor::transfer(
+            paddrs[num_descriptors - 1] as u64,
+            TransferBytes::try_from(MMC_BLOCK_SIZE as usize).unwrap(),
+            true,
+        ));
+
+        let last_slot = CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT - 1;
+        for slot in [0u8, last_slot] {
+            let transfer = manager
+                .prepare_read_transfer_pre_pinned(
+                    slot,
+                    &unaligned_buf,
+                    20,
+                    TransferOptions::default(),
+                )
+                .expect("pre_pinned unaligned max_size failed");
+            assert!(transfer.pmt.is_none());
+
+            let expected_sg_phys = EXTRA_DESCRIPTORS_BASE as u64 + (slot as u64 * page_size as u64);
+            validate_tdl_entry(
+                &manager,
+                slot,
+                CommandQueueTDLEntry::scatter_gather_buffers(
+                    Direction::Read,
+                    20,
+                    NonZeroU16::try_from(max_transfer_blocks as u16).unwrap(),
+                    expected_sg_phys,
+                    false,
+                    None,
+                ),
+            );
+            validate_extra_transfer_descriptors(
+                &manager,
+                slot as usize * num_descriptors,
+                &expected_descriptors,
+            );
+            let TransferBuffers::ScatterGatherList(addr, len) = transfer.buffers else {
+                panic!("No s/g list");
+            };
+            assert_eq!(addr, expected_sg_phys as usize);
+            assert_eq!(len, num_descriptors);
+
+            if slot == 0 {
+                validate_extra_transfer_descriptors(&manager, num_descriptors, &sentinel_expected);
+            }
+        }
+
+        // SAFETY: Test never submits transfer to hardware.
+        unsafe { sentinel_transfer.unpin() };
+        pad_handle.merge(|| Ok(()));
+        unaligned_handle.merge(|| Ok(()));
+        drop(pad_buf);
+        drop(unaligned_buf);
+        drop(allocator);
+        // SAFETY: Test never enables CQE.
+        unsafe { Arc::try_unwrap(manager).unwrap().unpin_buffers() };
+    }
+
+    #[fuchsia::test]
+    fn commit_transfer_task_rejects_excess_descriptors() {
+        let (manager, fake_bti) = setup();
+        let page_size = zx::system_get_page_size() as usize;
+        let num_descriptors = page_size / std::mem::size_of::<CommandQueueTransferDescriptor>();
+
+        // Verify overflowing `vmo_offset + length` and DCMD slot are rejected cleanly.
+        let small_vmo = Arc::new(zx::Vmo::create(page_size as u64).unwrap());
+        assert_eq!(
+            manager
+                .prepare_transfer(
+                    0,
+                    small_vmo.clone(),
+                    u64::MAX - MMC_BLOCK_SIZE + 1,
+                    0,
+                    1,
+                    Direction::Read,
+                    TransferOptions::default(),
+                )
+                .err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+        assert_eq!(
+            manager
+                .prepare_transfer(
+                    CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT,
+                    small_vmo.clone(),
+                    0,
+                    0,
+                    1,
+                    Direction::Read,
+                    TransferOptions::default(),
+                )
+                .err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+
+        // Install a sentinel transfer in slot 1 so we verify slot 0's failure does not clobber
+        // slot 1's extra descriptors.
+        let (sentinel_transfer, sentinel_expected) = prepare_sentinel_slot1(&manager, &fake_bti);
+
+        // Build a 257-region PhysIter (1 more than fits in a single slot's descriptor page).
+        let excess_paddrs: Vec<zx_paddr_t> =
+            (0..=num_descriptors).map(|i| 0x20000 + (2 * i * page_size)).collect();
+        let full_length = num_descriptors * page_size;
+        let full_blocks =
+            NonZeroU16::try_from((full_length / MMC_BLOCK_SIZE as usize) as u16).unwrap();
+
+        let last_slot = CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT - 1;
+        for slot in [0u8, last_slot, CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT] {
+            let contig_regions = PhysIter::new_with_options(
+                &excess_paddrs[..],
+                page_size,
+                MMC_BLOCK_SIZE as usize,
+                full_length,
+                TransferBytes::MAX_BYTES,
+                true,
+            );
+            let mut transfer = Transfer {
+                tdl_slot: slot,
+                vmo: small_vmo.clone(),
+                vmo_offset: MMC_BLOCK_SIZE,
+                offset: 0,
+                length: full_length as u64,
+                pmt: None,
+                buffers: TransferBuffers::None,
+                data_direction: Direction::Read,
+            };
+            assert_eq!(
+                manager
+                    .commit_transfer_task(
+                        &mut transfer,
+                        0,
+                        full_blocks,
+                        contig_regions,
+                        TransferOptions::default(),
+                    )
+                    .err(),
+                Some(zx::Status::INVALID_ARGS)
+            );
+            if slot < CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT {
+                validate_tdl_entry(&manager, slot, CommandQueueTDLEntry::new_zeroed());
+            }
+            if slot == 0 {
+                validate_extra_transfer_descriptors(&manager, num_descriptors, &sentinel_expected);
+            }
+        }
+
+        // SAFETY: Test never submits transfer to hardware.
+        unsafe { sentinel_transfer.unpin() };
+        // SAFETY: Test never enables CQE.
+        unsafe { Arc::try_unwrap(manager).unwrap().unpin_buffers() };
     }
 }

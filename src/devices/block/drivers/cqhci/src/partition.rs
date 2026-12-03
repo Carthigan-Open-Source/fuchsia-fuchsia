@@ -158,6 +158,7 @@ pub struct PartitionBlockService {
     command_queue: Weak<CommandQueue>,
     partition: EmmcPartitionId,
     allocator: Arc<PinnedBufferAllocator>,
+    max_transfer_bytes: usize,
 }
 
 impl PartitionBlockService {
@@ -166,6 +167,11 @@ impl PartitionBlockService {
         partition: EmmcPartitionId,
     ) -> Result<Self, anyhow::Error> {
         let contiguity = command_queue.minimum_contiguity();
+        let max_transfer_bytes = {
+            let bytes = (command_queue.max_transfer_blocks() as usize)
+                .saturating_mul(MMC_BLOCK_SIZE as usize);
+            std::cmp::max(bytes & !(mapping::BLOCK_SIZE as usize - 1), mapping::BLOCK_SIZE as usize)
+        };
         let bti = command_queue
             .bti()
             .duplicate_handle(zx::Rights::SAME_RIGHTS)
@@ -177,16 +183,21 @@ impl PartitionBlockService {
             bti,
             contiguity,
         ));
-        Ok(Self { command_queue: Arc::downgrade(&command_queue), partition, allocator })
+        Ok(Self {
+            command_queue: Arc::downgrade(&command_queue),
+            partition,
+            allocator,
+            max_transfer_bytes,
+        })
     }
 }
 
 impl BlockService for PartitionBlockService {
     fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, anyhow::Error> {
-        let max_len = std::cmp::min(
-            std::cmp::min(max_len, mapping::reader::MAX_READ_BUFFER_SIZE),
-            self.allocator.buffer_source().size(),
-        );
+        let max_len = max_len
+            .min(mapping::reader::MAX_READ_BUFFER_SIZE)
+            .min(self.max_transfer_bytes)
+            .min(self.allocator.buffer_source().size());
         self.allocator.allocate_buffer_sync_owned(max_len).map_err(Into::into)
     }
 

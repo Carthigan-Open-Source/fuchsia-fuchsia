@@ -1766,6 +1766,10 @@ impl CommandQueue {
         self.transfer_manager.minimum_contiguity()
     }
 
+    pub fn max_transfer_blocks(&self) -> u32 {
+        self.transfer_manager.max_transfer_blocks()
+    }
+
     pub fn bti(&self) -> &zx::Bti {
         self.transfer_manager.bti()
     }

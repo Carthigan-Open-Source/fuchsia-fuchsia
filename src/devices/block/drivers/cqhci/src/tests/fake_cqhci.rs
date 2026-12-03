@@ -460,7 +460,7 @@ impl CommandQueueHost for TestCommandQueueHost {
             partitions: vec![
                 cqhci::EmmcPartition {
                     id: EmmcPartitionId::UserDataPartition,
-                    block_count: 1024,
+                    block_count: 4096,
                     block_size: 512,
                 },
                 cqhci::EmmcPartition {
