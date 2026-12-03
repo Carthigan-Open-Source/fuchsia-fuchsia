@@ -27,6 +27,7 @@ TEST(AbortTest, AbortFromChildThread) {
   helper.RunInForkedProcess([] {
     volatile bool done = false;
     std::thread child_thread([] { abort(); });
+    child_thread.detach();
     // Spin in userspace forever to verify that we can kick out of restricted
     // mode even when not executing any syscalls.
     while (!done) {

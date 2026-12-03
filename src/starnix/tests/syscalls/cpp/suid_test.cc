@@ -16,7 +16,6 @@
 
 #include <atomic>
 #include <filesystem>
-#include <optional>
 #include <thread>
 
 #include <linux/capability.h>
@@ -65,8 +64,8 @@ void ReadExecCreds(int fd, ExecCreds *out) {
 }
 
 void ExecAsUser1AndReadCreds(const std::string &path, ExecCreds *creds) {
-  fbl::unique_fd fd(SAFE_SYSCALL(test_helper::MemFdCreate("creds", O_RDWR)));
-  ASSERT_TRUE(fd.is_valid());
+  fbl::unique_fd fd(test_helper::MemFdCreate("creds", O_RDWR));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&]() {
@@ -127,100 +126,32 @@ class SuidTestBase : public ::testing::Test {
 class SuidTest : public SuidTestBase, public ::testing::WithParamInterface<unsigned long> {
  public:
   unsigned long mount_flags() const override { return GetParam(); }
-
-  std::optional<std::string> MountTmpFs(const std::string &temp_dir) {
-    std::string temp = temp_dir + "/tmp";
-    EXPECT_THAT(mkdir(temp.c_str(), S_IRWXU), SyscallSucceeds());
-
-    int res = mount(nullptr, temp.c_str(), "tmpfs", mount_flags(), "");
-    EXPECT_EQ(res, 0) << "mount: " << std::strerror(errno);
-
-    if (res != 0) {
-      return std::nullopt;
-    }
-
-    return temp;
-  }
 };
 
 TEST_P(SuidTest, SuidBinaryBecomesRoot) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
+  std::string suid_binary_path = StageCredsBinary("suid_binary_becomes_root", S_ISUID | S_IXOTH);
+
+  ExecCreds creds;
+  ASSERT_NO_FATAL_FAILURE(ExecAsUser1AndReadCreds(suid_binary_path, &creds));
+  EXPECT_EQ(creds.ruid, kUser1Uid);
+  if (mount_flags() & MS_NOSUID) {
+    EXPECT_EQ(creds.euid, kUser1Uid);
+    EXPECT_EQ(creds.suid, kUser1Uid);
+  } else {
+    EXPECT_EQ(creds.euid, kRootUid);
+    EXPECT_EQ(creds.suid, kRootUid);
   }
-  std::string creds_binary = GetCredsBinaryPath();
-
-  test_helper::ScopedTempDir temp_dir;
-  auto mounted = MountTmpFs(temp_dir.path());
-  ASSERT_TRUE(mounted.has_value()) << "failed to mount fs";
-  auto mount_path = mounted.value();
-
-  // Directory Permissions: owner can do everything, user and other can search.
-  constexpr int kDirPerms = S_IRWXU | S_IXGRP | S_IXOTH;
-
-  SAFE_SYSCALL(chmod(mount_path.c_str(), kDirPerms));
-  SAFE_SYSCALL(chmod(temp_dir.path().c_str(), kDirPerms));
-
-  std::string suid_binary_path = files::JoinPath(mount_path, "suid_binary_becomes_root");
-  std::filesystem::copy_file(creds_binary, suid_binary_path);
-
-  // File permissions: A set-user-ID binary that can be executed by Others.
-  constexpr int kBinaryPerms = S_ISUID | S_IXOTH;
-  SAFE_SYSCALL(chown(suid_binary_path.c_str(), kRootUid, kRootGid));
-  SAFE_SYSCALL(chmod(suid_binary_path.c_str(), kBinaryPerms));
-
-  // Binary will output a string to this memfd.
-  int fd = SAFE_SYSCALL(test_helper::MemFdCreate("creds", O_RDWR));
-  pid_t pid = SAFE_SYSCALL(fork());
-  if (pid == 0) {
-    ASSERT_TRUE(fcntl(kOutputFd, F_GETFD) == -1 && errno == EBADF);
-    SAFE_SYSCALL(dup2(fd, kOutputFd));
-
-    SAFE_SYSCALL(setgroups(0, nullptr));  // drop all supplementary groups.
-    ASSERT_TRUE(change_ids(kUser1Uid, kUser1Gid));
-
-    char *const argv[] = {const_cast<char *>(suid_binary_path.c_str()), nullptr};
-
-    SAFE_SYSCALL(execve(suid_binary_path.c_str(), argv, nullptr));
-    _exit(EXIT_FAILURE);
-  }
-
-  int status = 0;
-  SAFE_SYSCALL(waitpid(pid, &status, 0));
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-
-  SAFE_SYSCALL(lseek(fd, 0, SEEK_SET));
-  FILE *fp = fdopen(fd, "r");
-
-  {
-    uid_t ruid, euid, suid;
-    EXPECT_EQ(fscanf(fp, "ruid: %u euid: %u suid: %u\n", &ruid, &euid, &suid), 3);
-    EXPECT_EQ(ruid, kUser1Uid);
-    if (mount_flags() & MS_NOSUID) {
-      EXPECT_EQ(euid, kUser1Uid);
-      EXPECT_EQ(suid, kUser1Uid);
-    } else {
-      EXPECT_EQ(euid, kRootUid);
-      EXPECT_EQ(suid, kRootUid);
-    }
-  }
-
-  {
-    gid_t rgid, egid, sgid;
-    EXPECT_EQ(fscanf(fp, "rgid: %u egid: %u sgid: %u\n", &rgid, &egid, &sgid), 3);
-    EXPECT_EQ(rgid, kUser1Gid);
-    EXPECT_EQ(egid, kUser1Gid);
-    EXPECT_EQ(sgid, kUser1Gid);
-  }
-
-  fclose(fp);
+  EXPECT_EQ(creds.rgid, kUser1Gid);
+  EXPECT_EQ(creds.egid, kUser1Gid);
+  EXPECT_EQ(creds.sgid, kUser1Gid);
 }
 
 TEST_P(SuidTest, CloneFsSuppressesSuidAndSgid) {
   std::string suid_binary_path =
       StageCredsBinary("suid_sgid_binary", S_ISUID | S_ISGID | S_IXGRP | S_IXOTH);
 
-  fbl::unique_fd fd(SAFE_SYSCALL(test_helper::MemFdCreate("creds", O_RDWR)));
-  ASSERT_TRUE(fd.is_valid());
+  fbl::unique_fd fd(test_helper::MemFdCreate("creds", O_RDWR));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&]() {
@@ -230,24 +161,21 @@ TEST_P(SuidTest, CloneFsSuppressesSuidAndSgid) {
     ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
     ASSERT_TRUE(change_ids(kUser1Uid, kUser1Gid));
 
-    int pipe_fds[2];
-    ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
-    fbl::unique_fd read_end(pipe_fds[0]);
-    fbl::unique_fd write_end(pipe_fds[1]);
-    ASSERT_THAT(fcntl(write_end.get(), F_SETFD, FD_CLOEXEC), SyscallSucceeds());
+    test_helper::ScopedPipe pipe;
+    ASSERT_THAT(fcntl(pipe.WriteSide().get(), F_SETFD, FD_CLOEXEC), SyscallSucceeds());
 
     test_helper::CloneHelper clone_helper;
     clone_helper.runInClonedChild(CLONE_FS | SIGCHLD, [&]() {
-      write_end.reset();
+      pipe.WriteSide().reset();
       char c;
-      EXPECT_THAT(HANDLE_EINTR(read(read_end.get(), &c, 1)), SyscallSucceedsWithValue(0));
+      EXPECT_THAT(HANDLE_EINTR(read(pipe.ReadSide().get(), &c, 1)), SyscallSucceedsWithValue(0));
     });
 
-    read_end.reset();
+    pipe.ReadSide().reset();
     // Keep write_end open until execve(2) closes FD_CLOEXEC descriptors (after
     // bprm_creds_from_file) so the peer process shares the filesystem context
     // during credential calculation.
-    std::ignore = write_end.release();
+    std::ignore = pipe.WriteSide().release();
 
     char *const argv[] = {const_cast<char *>(suid_binary_path.c_str()), nullptr};
     ASSERT_THAT(execve(suid_binary_path.c_str(), argv, nullptr), SyscallSucceeds());
@@ -265,78 +193,68 @@ TEST_P(SuidTest, CloneFsSuppressesSuidAndSgid) {
 }
 
 TEST_P(SuidTest, FileModificationsRemoveSuid) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_FSETID)) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
+  if (!test_helper::HasCapability(CAP_FSETID)) {
+    GTEST_SKIP() << "Not running with CAP_FSETID capability, skipping.";
   }
-  test_helper::ScopedTempDir temp_dir;
-  auto mounted = MountTmpFs(temp_dir.path());
-  ASSERT_TRUE(mounted.has_value()) << "failed to mount fs";
-  auto mount_path = mounted.value();
 
   test_helper::ForkHelper helper;
 
   // We will drop capabilities, so let's do that inside a new process.
   helper.RunInForkedProcess([&] {
-    std::string test_suid_file = files::JoinPath(mount_path, "file_modification_drops_suid");
-    int fd = SAFE_SYSCALL(creat(test_suid_file.c_str(), S_ISUID | S_ISGID | S_IRWXU));
+    std::string test_suid_file = files::JoinPath(temp_dir_.path(), "file_modification_drops_suid");
+    fbl::unique_fd fd(creat(test_suid_file.c_str(), S_ISUID | S_ISGID | S_IRWXU));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
 
     struct stat file_stat;
-    SAFE_SYSCALL(fstat(fd, &file_stat));
+    ASSERT_THAT(fstat(fd.get(), &file_stat), SyscallSucceeds());
     EXPECT_NE((file_stat.st_mode & S_ISUID), 0U);
 
     uint8_t data = 'x';
 
     // Because we have CAP_FSETID, modifying the file doesn't remove the
     // set-user-ID bit.
-    SAFE_SYSCALL(write(fd, &data, sizeof(data)));
-    SAFE_SYSCALL(fstat(fd, &file_stat));
+    ASSERT_THAT(write(fd.get(), &data, sizeof(data)), SyscallSucceeds());
+    ASSERT_THAT(fstat(fd.get(), &file_stat), SyscallSucceeds());
     EXPECT_NE((file_stat.st_mode & S_ISUID), 0U);
 
     // After dropping CAP_FSETID, modifications to the file should remove the
     // set-user-ID bit.
     test_helper::UnsetCapability(CAP_FSETID);
-    SAFE_SYSCALL(write(fd, &data, sizeof(data)));
-    SAFE_SYSCALL(fstat(fd, &file_stat));
+    ASSERT_THAT(write(fd.get(), &data, sizeof(data)), SyscallSucceeds());
+    ASSERT_THAT(fstat(fd.get(), &file_stat), SyscallSucceeds());
     EXPECT_EQ((file_stat.st_mode & S_ISUID), 0U);
 
     // Setting the file as set-user-ID again works.
-    SAFE_SYSCALL(fchmod(fd, S_ISUID | S_IRWXU));
-    SAFE_SYSCALL(fstat(fd, &file_stat));
+    ASSERT_THAT(fchmod(fd.get(), S_ISUID | S_IRWXU), SyscallSucceeds());
+    ASSERT_THAT(fstat(fd.get(), &file_stat), SyscallSucceeds());
     EXPECT_NE((file_stat.st_mode & S_ISUID), 0U);
 
-    close(fd);
+    fd.reset();
 
     // But can be removed again by truncating the file.
-    SAFE_SYSCALL(truncate(test_suid_file.c_str(), 0));
-    SAFE_SYSCALL(stat(test_suid_file.c_str(), &file_stat));
+    ASSERT_THAT(truncate(test_suid_file.c_str(), 0), SyscallSucceeds());
+    ASSERT_THAT(stat(test_suid_file.c_str(), &file_stat), SyscallSucceeds());
     EXPECT_EQ((file_stat.st_mode & S_ISUID), 0U);
 
-    SAFE_SYSCALL(unlink(test_suid_file.c_str()));
+    ASSERT_THAT(unlink(test_suid_file.c_str()), SyscallSucceeds());
   });
+  EXPECT_TRUE(helper.WaitForChildren());
 }
 
 TEST_P(SuidTest, OwnershipChangesRemoveSuid) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
-
-  test_helper::ScopedTempDir temp_dir;
-  auto mounted = MountTmpFs(temp_dir.path());
-  ASSERT_TRUE(mounted.has_value()) << "failed to mount fs";
-  auto mount_path = mounted.value();
-
-  std::string test_suid_file = files::JoinPath(mount_path, "ownership_change_drops_suid");
-  int fd = SAFE_SYSCALL(creat(test_suid_file.c_str(), S_ISUID | S_IRWXU));
+  std::string test_suid_file = files::JoinPath(temp_dir_.path(), "ownership_change_drops_suid");
+  fbl::unique_fd fd(creat(test_suid_file.c_str(), S_ISUID | S_IRWXU));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
 
   struct stat file_stat;
-  SAFE_SYSCALL(fstat(fd, &file_stat));
+  ASSERT_THAT(fstat(fd.get(), &file_stat), SyscallSucceeds());
   EXPECT_NE((file_stat.st_mode & S_ISUID), 0U);
 
-  SAFE_SYSCALL(fchown(fd, kUser1Uid, kRootGid));
-  SAFE_SYSCALL(fstat(fd, &file_stat));
+  ASSERT_THAT(fchown(fd.get(), kUser1Uid, kRootGid), SyscallSucceeds());
+  ASSERT_THAT(fstat(fd.get(), &file_stat), SyscallSucceeds());
   EXPECT_EQ((file_stat.st_mode & S_ISUID), 0U);
-  close(fd);
-  SAFE_SYSCALL(unlink(test_suid_file.c_str()));
+  fd.reset();
+  ASSERT_THAT(unlink(test_suid_file.c_str()), SyscallSucceeds());
 }
 
 // Per execve(2): "Linux ignores the set-user-ID and set-group-ID bits on scripts."
@@ -357,9 +275,10 @@ TEST_F(SuidTestBase, SuidAndSgidOnScriptAreIgnored) {
   EXPECT_EQ(creds.sgid, kUser1Gid);
 }
 
-// Executing a non-SUID/SGID `#!` script whose interpreter has S_ISUID and
-// S_ISGID set elevates effective and saved-set IDs to the interpreter's owner
-// and group (unless the interpreter's mount has MS_NOSUID).
+// When executing a `#!` script whose interpreter has SUID/SGID bits set, the
+// interpreter's execute bits are checked using caller credentials, and those bits elevate
+// effective and saved-set IDs to the interpreter's owner and group (unless the interpreter's mount
+// has MS_NOSUID).
 TEST_P(SuidTest, SuidAndSgidOnScriptInterpreterAreHonored) {
   // Make the interpreter execute-only (no read bits for group/other) with SUID and SGID set.
   std::string interpreter_path =

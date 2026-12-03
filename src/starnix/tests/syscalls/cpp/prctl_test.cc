@@ -47,13 +47,6 @@
 #define PR_SET_VMA_ANON_NAME 0
 #endif
 
-// These are missing from our sys/prctl.h.
-#define PR_CAP_AMBIENT 47
-#define PR_CAP_AMBIENT_IS_SET 1
-#define PR_CAP_AMBIENT_RAISE 2
-#define PR_CAP_AMBIENT_LOWER 3
-#define PR_CAP_AMBIENT_CLEAR_ALL 4
-
 namespace {
 
 TEST(PrctlTest, SubReaperTest) {
@@ -65,7 +58,7 @@ TEST(PrctlTest, SubReaperTest) {
   test_helper::ForkHelper helper;
 
   // Reap children.
-  prctl(PR_SET_CHILD_SUBREAPER, 1);
+  ASSERT_THAT(prctl(PR_SET_CHILD_SUBREAPER, 1), SyscallSucceeds());
 
   pid_t ancestor_pid = SAFE_SYSCALL(getpid());
   ASSERT_NE(1, ancestor_pid);
@@ -80,12 +73,12 @@ TEST(PrctlTest, SubReaperTest) {
       while (SAFE_SYSCALL(getppid()) != ancestor_pid) {
       }
     });
-    // Parent return and makes the child an orphan.
+    // Parent returns and makes the child an orphan.
   });
 
-  // Expect that both child ends up being reaped to this process.
+  // Expect that both children end up being reaped by this process.
   for (size_t i = 0; i < 2; ++i) {
-    EXPECT_GT(wait(nullptr), 0);
+    EXPECT_THAT(wait(nullptr), SyscallSucceeds());
   }
 }
 
@@ -94,9 +87,9 @@ TEST(PrctlTest, SecureBits) {
 
   helper.RunInForkedProcess([&] {
     SAFE_SYSCALL_SKIP_ON_EPERM(prctl(PR_SET_SECUREBITS, SECBIT_NOROOT));
-    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_GET_SECUREBITS)), SECBIT_NOROOT);
-    SAFE_SYSCALL(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS));
-    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_GET_SECUREBITS)), SECBIT_KEEP_CAPS);
+    ASSERT_THAT(prctl(PR_GET_SECUREBITS), SyscallSucceedsWithValue(SECBIT_NOROOT));
+    ASSERT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS), SyscallSucceeds());
+    ASSERT_THAT(prctl(PR_GET_SECUREBITS), SyscallSucceedsWithValue(SECBIT_KEEP_CAPS));
   });
 }
 
@@ -112,11 +105,11 @@ TEST(PrctlTest, SetreuidNoopDoesNotCorruptSavedUid) {
 
   helper.RunInForkedProcess([&] {
     // Setup: uid=1000, euid=0, saved_uid=1000 (like a setuid-root binary)
-    ASSERT_EQ(setresuid(1000, 0, 1000), 0);
+    ASSERT_THAT(setresuid(1000, 0, 1000), SyscallSucceeds());
     ASSERT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u));
 
     // setreuid(-1, -1) should be a complete no-op
-    ASSERT_EQ(setreuid(-1, -1), 0);
+    ASSERT_THAT(setreuid(-1, -1), SyscallSucceeds());
     EXPECT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u))
         << "setreuid(-1,-1) should not change credentials";
   });
@@ -133,15 +126,15 @@ TEST(PrctlTest, SetreuidNoopToPrivilegeEscalation) {
 
   helper.RunInForkedProcess([&] {
     // Step 1: Setuid-root binary state
-    ASSERT_EQ(setresuid(1000, 0, 1000), 0);
+    ASSERT_THAT(setresuid(1000, 0, 1000), SyscallSucceeds());
     ASSERT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u));
 
     // Step 2: No-op call - should NOT corrupt saved_uid
-    ASSERT_EQ(setreuid(-1, -1), 0);
+    ASSERT_THAT(setreuid(-1, -1), SyscallSucceeds());
     ASSERT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u));
 
     // Step 3: Drop euid
-    ASSERT_EQ(seteuid(1000), 0);
+    ASSERT_THAT(seteuid(1000), SyscallSucceeds());
     ASSERT_TRUE(test_helper::CheckResUid(1000u, 1000u, 1000u));
 
     // Step 4: Try to regain root - must fail
@@ -152,9 +145,9 @@ TEST(PrctlTest, SetreuidNoopToPrivilegeEscalation) {
 }
 
 // Test that setreuid() does not allow ruid=saved_uid.
-// Linux's __sys_setreuid() only accepts ruid={current_uid, current_euid},
-// deliberately excluding saved_uid. This prevents a process that dropped
-// privileges from regaining root via setreuid when setresuid would be required.
+// Per setreuid(2), unprivileged callers may only set the real user ID to the real user ID or the
+// effective user ID, deliberately excluding the saved set-user-ID. This prevents a process that
+// dropped privileges from regaining root via setreuid when setresuid would be required.
 TEST(PrctlTest, SetreuidRuidCannotUseSavedUid) {
   if (!test_helper::HasSysAdmin()) {
     GTEST_SKIP() << "Not running as root";
@@ -164,15 +157,11 @@ TEST(PrctlTest, SetreuidRuidCannotUseSavedUid) {
   helper.RunInForkedProcess([&] {
     // Setup: uid=1000, euid=1000, saved_uid=0
     // Standard state after a setuid-root binary drops privileges
-    ASSERT_EQ(setresuid(1000, 1000, 0), 0);
+    ASSERT_THAT(setresuid(1000, 1000, 0), SyscallSucceeds());
     ASSERT_TRUE(test_helper::CheckResUid(1000u, 1000u, 0u));
 
     // setreuid(0, -1) - ruid=saved_uid. Linux denies this with EPERM.
-    int ret = setreuid(0, -1);
-    EXPECT_EQ(ret, -1) << "setreuid(saved_uid, -1) should be denied";
-    if (ret == -1) {
-      EXPECT_EQ(errno, EPERM);
-    }
+    EXPECT_THAT(setreuid(0, -1), SyscallFailsWithErrno(EPERM));
 
     // Verify credentials are unchanged
     EXPECT_TRUE(test_helper::CheckResUid(1000u, 1000u, 0u));
@@ -188,21 +177,17 @@ TEST(PrctlTest, SetregidRgidCannotUseSavedGid) {
 
   helper.RunInForkedProcess([&] {
     // Set up GID state first while still privileged: gid=1000, egid=1000, saved_gid=0.
-    ASSERT_EQ(setresgid(1000, 1000, 0), 0);
+    ASSERT_THAT(setresgid(1000, 1000, 0), SyscallSucceeds());
 
     // Drop effective capabilities by transitioning euid from 0 to non-zero.
     // This mirrors a setuid-root binary that has dropped privileges, and in
     // particular clears CAP_SETGID so the setregid check below actually
     // exercises the saved_gid rule rather than being short-circuited by caps.
-    ASSERT_EQ(setresuid(1000, 1000, 0), 0);
+    ASSERT_THAT(setresuid(1000, 1000, 0), SyscallSucceeds());
     ASSERT_TRUE(test_helper::CheckResGid(1000u, 1000u, 0u));
 
     // setregid(0, -1) - rgid=saved_gid. Linux denies this with EPERM.
-    int ret = setregid(0, -1);
-    EXPECT_EQ(ret, -1) << "setregid(saved_gid, -1) should be denied";
-    if (ret == -1) {
-      EXPECT_EQ(errno, EPERM);
-    }
+    EXPECT_THAT(setregid(0, -1), SyscallFailsWithErrno(EPERM));
 
     // Verify credentials are unchanged
     EXPECT_TRUE(test_helper::CheckResGid(1000u, 1000u, 0u));
@@ -1335,12 +1320,11 @@ TEST(ArchPrctlTest, GetSetGs) {
     uintptr_t orig_gs = 0;
     ASSERT_THAT(syscall(SYS_arch_prctl, ARCH_GET_GS, &orig_gs), SyscallSucceeds());
 
-    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
-        nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    auto *data = static_cast<uint64_t *>(mapping.mapping());
-    *data = kMagicValue;
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(getpagesize(), PROT_READ | PROT_WRITE));
+    *mapping.as<uint64_t>() = kMagicValue;
 
-    uintptr_t new_gs = reinterpret_cast<uintptr_t>(mapping.mapping());
+    uintptr_t new_gs = mapping.address();
     ASSERT_THAT(syscall(SYS_arch_prctl, ARCH_SET_GS, new_gs), SyscallSucceeds());
 
     uintptr_t read_gs = 0;

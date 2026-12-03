@@ -55,14 +55,15 @@ TEST(KcmpTest, SysvsemUnsupported) {
               SyscallFailsWithErrno(EOPNOTSUPP));
 
   test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
   pid_t child_pid = helper.RunInForkedProcess([] { pause(); });
+  ASSERT_GT(child_pid, 0);
   EXPECT_THAT(syscall(SYS_kcmp, pid, child_pid, KCMP_SYSVSEM, 0, 0),
               SyscallFailsWithErrno(EOPNOTSUPP));
   EXPECT_THAT(syscall(SYS_kcmp, child_pid, pid, KCMP_SYSVSEM, 0, 0),
               SyscallFailsWithErrno(EOPNOTSUPP));
-  ASSERT_EQ(0, kill(child_pid, SIGKILL)) << strerror(errno);
-  helper.ExpectSignal(SIGKILL);
-  ASSERT_TRUE(helper.WaitForChildren());
+  ASSERT_TRUE(helper.KillChildren());
 }
 
 TEST(KcmpTest, InvalidResourceType) {

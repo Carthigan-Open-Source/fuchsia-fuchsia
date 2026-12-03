@@ -9,25 +9,21 @@
 #include <gtest/gtest.h>
 #include <linux/sched.h>
 
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 TEST(ThreadGroupLifeCycleTest, ErroneousClone) {
   if (!test_helper::IsStarnix()) {
-    // This is testing for a starnix bug. The behavior is different on Linux
-    return;
+    GTEST_SKIP() << "This is testing for a starnix bug. The behavior is different on Linux.";
   }
-  struct clone_args ca;
-  memset(&ca, 0, sizeof(ca));
+  struct clone_args ca = {};
   ca.flags = CLONE_CHILD_SETTID;
-  ASSERT_EQ(-1, syscall(__NR_clone3, &ca, sizeof(struct clone_args)));
-  ASSERT_EQ(EFAULT, errno);
+  ASSERT_THAT(syscall(__NR_clone3, &ca, sizeof(struct clone_args)), SyscallFailsWithErrno(EFAULT));
 
-  // Fork to ensure starnix iterate over current children.
-  pid_t fork_result = fork();
-  ASSERT_GE(fork_result, 0);
-  if (fork_result == 0) {
-    _Exit(0);
-  }
+  // Fork to ensure starnix iterates over current children.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {});
+  EXPECT_TRUE(helper.WaitForChildren());
 }
 
 TEST(ThreadGroupLifeCycleTest, EndMainThreadFirst) {
@@ -41,7 +37,7 @@ TEST(ThreadGroupLifeCycleTest, EndMainThreadFirst) {
           auto tid = gettid();
           auto pid = getpid();
           EXPECT_NE(tid, pid);
-          usleep(100000);
+          EXPECT_TRUE(test_helper::WaitUntilZombie(pid));
           EXPECT_EQ(tid, gettid());
           // Test that the task for the leader is still alive even after the
           // leader task called SYS_exit
@@ -66,4 +62,5 @@ TEST(ThreadGroupLifeCycleTest, EndMainThreadFirst) {
         nullptr);
     syscall(SYS_exit, 1);
   });
+  EXPECT_TRUE(helper.WaitForChildren());
 }

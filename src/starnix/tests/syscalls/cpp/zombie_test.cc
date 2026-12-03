@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <fcntl.h>
+#include <string.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -85,9 +86,11 @@ class ZombieProcTest : public ProcTestBase {
       return testing::AssertionFailure()
              << "Opening " << path << " succeeded, expected failure, but could not read contents";
     }
-    if (errno != expected_errno) {
-      return testing::AssertionFailure() << "Expected open(" << path << ") to fail with "
-                                         << expected_errno << ", but got " << errno;
+    const int err = errno;
+    if (err != expected_errno) {
+      return testing::AssertionFailure()
+             << "Expected open(" << path << ") to fail with " << strerror(expected_errno) << " ("
+             << expected_errno << "), but got " << strerror(err) << " (" << err << ")";
     }
     return testing::AssertionSuccess();
   }
@@ -97,7 +100,9 @@ class ZombieProcTest : public ProcTestBase {
     std::string path = ProcFilePath(leader_pid_, name);
     fbl::unique_fd fd(open(path.c_str(), O_RDONLY));
     if (!fd) {
-      return testing::AssertionFailure() << "Failed to open " << path << ": " << errno;
+      const int err = errno;
+      return testing::AssertionFailure()
+             << "Failed to open " << path << ": " << strerror(err) << " (" << err << ")";
     }
 
     char buf[1];
@@ -105,9 +110,11 @@ class ZombieProcTest : public ProcTestBase {
     if (res >= 0) {
       return testing::AssertionFailure() << "Read from " << path << " succeeded, expected failure";
     }
-    if (errno != expected_errno) {
-      return testing::AssertionFailure() << "Expected read(" << path << ") to fail with "
-                                         << expected_errno << ", but got " << errno;
+    const int err = errno;
+    if (err != expected_errno) {
+      return testing::AssertionFailure()
+             << "Expected read(" << path << ") to fail with " << strerror(expected_errno) << " ("
+             << expected_errno << "), but got " << strerror(err) << " (" << err << ")";
     }
     return testing::AssertionSuccess();
   }

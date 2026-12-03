@@ -94,16 +94,9 @@ std::optional<std::string> GetMappingPerms(const void* addr) {
 // Sets the `READ_IMPLIES_EXEC` personality flag until the returned object is destroyed.
 auto ScopedReadImpliesExec() {
   int orig_pers = personality(0xffffffff);
-  EXPECT_NE(orig_pers, -1);
-  EXPECT_NE(personality(orig_pers | READ_IMPLIES_EXEC), -1);
-  return fit::defer([orig_pers]() { personality(orig_pers); });
-}
-
-// Mounts a tmpfs with `MS_NOEXEC` on `temp_dir`, until the returned object is destroyed.
-auto ScopedNoexecMount(const test_helper::ScopedTempDir& temp_dir) {
-  EXPECT_EQ(mount(nullptr, temp_dir.path().c_str(), "tmpfs", MS_NOEXEC, nullptr), 0)
-      << strerror(errno);
-  return fit::defer([&temp_dir]() { umount2(temp_dir.path().c_str(), MNT_DETACH); });
+  EXPECT_THAT(orig_pers, SyscallSucceeds());
+  EXPECT_THAT(personality(orig_pers | READ_IMPLIES_EXEC), SyscallSucceeds());
+  return fit::defer([orig_pers]() { EXPECT_THAT(personality(orig_pers), SyscallSucceeds()); });
 }
 
 // Creates a file of one page in `temp_dir`.
@@ -111,7 +104,7 @@ fbl::unique_fd CreateFile(const test_helper::ScopedTempDir& temp_dir) {
   std::string path = temp_dir.path() + "/file";
   fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_CREAT, 0755));
   EXPECT_TRUE(fd.is_valid()) << strerror(errno);
-  EXPECT_EQ(ftruncate(fd.get(), sysconf(_SC_PAGE_SIZE)), 0) << strerror(errno);
+  EXPECT_THAT(ftruncate(fd.get(), sysconf(_SC_PAGE_SIZE)), SyscallSucceeds());
   return fd;
 }
 
@@ -122,29 +115,25 @@ TEST(PersonalityTest, ReadImpliesExecMmap) {
   {
     auto restore = ScopedReadImpliesExec();
 
-    auto mapping = test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ,
-                                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto mapping = test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ);
     ASSERT_THAT(mapping, SyscallResultIsOk());
     EXPECT_EQ(GetMappingPerms(mapping->mapping()), "r-xp");
 
     // `PROT_EXEC` is only implied by `PROT_READ`.
-    auto none_mapping = test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_NONE,
-                                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto none_mapping = test_helper::ScopedMMap::MMapAnon(page_size, PROT_NONE);
     ASSERT_THAT(none_mapping, SyscallResultIsOk());
     EXPECT_EQ(GetMappingPerms(none_mapping->mapping()), "---p");
   }
 
   // Without the flag, `PROT_READ` doesn't imply `PROT_EXEC`.
-  auto mapping = test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ,
-                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto mapping = test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ);
   ASSERT_THAT(mapping, SyscallResultIsOk());
   EXPECT_EQ(GetMappingPerms(mapping->mapping()), "r--p");
 }
 
 TEST(PersonalityTest, ReadImpliesExecMprotect) {
   const size_t page_size = sysconf(_SC_PAGE_SIZE);
-  auto mapping = test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_NONE,
-                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto mapping = test_helper::ScopedMMap::MMapAnon(page_size, PROT_NONE);
   ASSERT_THAT(mapping, SyscallResultIsOk());
 
   {
@@ -184,7 +173,8 @@ TEST(PersonalityTest, ReadImpliesExecMmapNoexecFile) {
   }
   const size_t page_size = sysconf(_SC_PAGE_SIZE);
   test_helper::ScopedTempDir temp_dir;
-  auto unmount = ScopedNoexecMount(temp_dir);
+  auto mount = test_helper::ScopedMount::Mount("", temp_dir.path(), "tmpfs", MS_NOEXEC);
+  ASSERT_THAT(mount, SyscallResultIsOk());
   fbl::unique_fd fd = CreateFile(temp_dir);
   ASSERT_TRUE(fd.is_valid());
 
@@ -225,7 +215,8 @@ TEST(PersonalityTest, ReadImpliesExecMprotectNoexecFile) {
   }
   const size_t page_size = sysconf(_SC_PAGE_SIZE);
   test_helper::ScopedTempDir temp_dir;
-  auto unmount = ScopedNoexecMount(temp_dir);
+  auto mount = test_helper::ScopedMount::Mount("", temp_dir.path(), "tmpfs", MS_NOEXEC);
+  ASSERT_THAT(mount, SyscallResultIsOk());
   fbl::unique_fd fd = CreateFile(temp_dir);
   ASSERT_TRUE(fd.is_valid());
 
@@ -241,8 +232,7 @@ TEST(PersonalityTest, ReadImpliesExecMprotectNoexecFile) {
 
 TEST(PersonalityTest, ReadImpliesExecMprotectAfterFork) {
   const size_t page_size = sysconf(_SC_PAGE_SIZE);
-  auto mapping = test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ,
-                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto mapping = test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ);
   ASSERT_THAT(mapping, SyscallResultIsOk());
 
   // The mappings of a forked child may not be mapped yet when it changes their protection.
@@ -261,15 +251,15 @@ TEST(PersonalityTest, ReadImpliesExecMprotectMixedMappings) {
   }
   const size_t page_size = sysconf(_SC_PAGE_SIZE);
   test_helper::ScopedTempDir temp_dir;
-  auto unmount = ScopedNoexecMount(temp_dir);
+  auto mount = test_helper::ScopedMount::Mount("", temp_dir.path(), "tmpfs", MS_NOEXEC);
+  ASSERT_THAT(mount, SyscallResultIsOk());
   fbl::unique_fd fd = CreateFile(temp_dir);
   ASSERT_TRUE(fd.is_valid());
 
   // An anonymous mapping followed by a mapping of a file that can't be executed.
-  auto mapping = test_helper::ScopedMMap::MMap(nullptr, page_size * 2, PROT_NONE,
-                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto mapping = test_helper::ScopedMMap::MMapAnon(page_size * 2, PROT_NONE);
   ASSERT_THAT(mapping, SyscallResultIsOk());
-  char* anonymous_page = static_cast<char*>(mapping->mapping());
+  char* anonymous_page = mapping->as<char>();
   char* file_page = anonymous_page + page_size;
   ASSERT_NE(mmap(file_page, page_size, PROT_NONE, MAP_PRIVATE | MAP_FIXED, fd.get(), 0), MAP_FAILED)
       << strerror(errno);

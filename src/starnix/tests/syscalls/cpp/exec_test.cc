@@ -88,11 +88,12 @@ TEST(ExecTest, FsuidFsgidResetOnExec) {
 
   std::string creds_binary = GetCredsBinaryPath();
 
-  int fd = SAFE_SYSCALL(test_helper::MemFdCreate("creds", O_RDWR));
+  fbl::unique_fd fd(test_helper::MemFdCreate("creds", O_RDWR));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
-    SAFE_SYSCALL(dup2(fd, kOutputFd));
+    SAFE_SYSCALL(dup2(fd.get(), kOutputFd));
 
     // We start as root (ruid=0, euid=0, fsuid=0).
     // We want to set euid to kTestUid, but keep fsuid as 0.
@@ -130,9 +131,10 @@ TEST(ExecTest, FsuidFsgidResetOnExec) {
 
   ASSERT_TRUE(helper.WaitForChildren());
 
-  SAFE_SYSCALL(lseek(fd, 0, SEEK_SET));
-  FILE *fp = fdopen(fd, "r");
+  SAFE_SYSCALL(lseek(fd.get(), 0, SEEK_SET));
+  FILE *fp = fdopen(fd.get(), "r");
   ASSERT_NE(fp, nullptr);
+  (void)fd.release();
 
   uid_t ruid, euid, suid;
   EXPECT_EQ(fscanf(fp, "ruid: %u euid: %u suid: %u\n", &ruid, &euid, &suid), 3);

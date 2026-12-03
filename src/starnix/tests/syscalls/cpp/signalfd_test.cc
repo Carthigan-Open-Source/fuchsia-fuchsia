@@ -5,72 +5,61 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/signalfd.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
+
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
+#include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
 
 TEST(Signalfd, SignalDoesNotTriggerSpuriousWakeup) {
-  // Block SIGCHLD to ensure it is caught by the signalfd.
-  sigset_t block_mask;
-  sigemptyset(&block_mask);
-  sigaddset(&block_mask, SIGCHLD);
-  sigaddset(&block_mask, SIGTERM);
-  sigaddset(&block_mask, SIGINT);
-  ASSERT_NE(sigprocmask(SIG_BLOCK, &block_mask, nullptr), -1);
+  // Block SIGCHLD, SIGTERM, and SIGINT to ensure they are caught by the signalfd.
+  test_helper::SignalMaskHelper sigmask_helper;
+  sigmask_helper.blockSignal(SIGCHLD);
+  sigmask_helper.blockSignal(SIGTERM);
+  sigmask_helper.blockSignal(SIGINT);
 
   // Create a signalfd for termination signals (SIGTERM, SIGINT).
   sigset_t term_mask;
   sigemptyset(&term_mask);
   sigaddset(&term_mask, SIGTERM);
   sigaddset(&term_mask, SIGINT);
-  int sfd_term = signalfd(-1, &term_mask, 0);
-  ASSERT_NE(sfd_term, -1);
+  fbl::unique_fd sfd_term(signalfd(-1, &term_mask, 0));
+  ASSERT_THAT(sfd_term.get(), SyscallSucceeds());
 
   // Create a signalfd for the child signal (SIGCHLD).
   sigset_t chld_mask;
   sigemptyset(&chld_mask);
   sigaddset(&chld_mask, SIGCHLD);
-  int sfd_chld = signalfd(-1, &chld_mask, 0);
-  ASSERT_NE(sfd_chld, -1);
+  fbl::unique_fd sfd_chld(signalfd(-1, &chld_mask, 0));
+  ASSERT_THAT(sfd_chld.get(), SyscallSucceeds());
 
   // Create a simple child process that exits immediately and therefore generates a SIGCHLD.
-  pid_t pid = fork();
-  ASSERT_NE(pid, -1);
-
-  if (pid == 0) {
-    // Child process.
-    _exit(0);
-  }
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {});
 
   // Parent process can poll both fds for events using an arbitrary timeout.
-  struct pollfd fds[2];
-  fds[0].fd = sfd_term;
-  fds[0].events = POLLIN;
-  fds[1].fd = sfd_chld;
-  fds[1].events = POLLIN;
-  int num_events = poll(fds, 2, 1000);
+  struct pollfd fds[2] = {
+      {.fd = sfd_term.get(), .events = POLLIN, .revents = 0},
+      {.fd = sfd_chld.get(), .events = POLLIN, .revents = 0},
+  };
+  ASSERT_THAT(poll(fds, 2, 1000), SyscallSucceedsWithValue(1));
 
-  // Expect only one wakeup as only one signalfd cares about SIGCHLD.
-  ASSERT_EQ(num_events, 1);
   // The SIGTERM/SIGINT signalfd should have no `revents`.
   EXPECT_EQ(fds[0].revents, 0);
   // The SIGCHLD should have `revents` for POLLIN as the signal was received.
   EXPECT_EQ(fds[1].revents, POLLIN);
 
   // Read from the signalfd to confirm it was SIGCHLD.
-  struct signalfd_siginfo ssi;
-  ssize_t bytes_read = read(sfd_chld, &ssi, sizeof(ssi));
-  ASSERT_EQ(static_cast<size_t>(bytes_read), sizeof(ssi));
+  struct signalfd_siginfo ssi = {};
+  ASSERT_THAT(read(sfd_chld.get(), &ssi, sizeof(ssi)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(ssi))));
   EXPECT_EQ(ssi.ssi_signo, static_cast<uint32_t>(SIGCHLD));
 
-  // Clean up resources and child.
-  close(sfd_term);
-  close(sfd_chld);
-  waitpid(pid, nullptr, 0);
-  ASSERT_NE(sigprocmask(SIG_UNBLOCK, &block_mask, nullptr), -1);
+  EXPECT_TRUE(helper.WaitForChildren());
 }
 
 }  // namespace
