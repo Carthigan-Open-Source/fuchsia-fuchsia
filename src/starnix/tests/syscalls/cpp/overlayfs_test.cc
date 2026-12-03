@@ -7,12 +7,18 @@
 #include <grp.h>
 #include <lib/fit/defer.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <tuple>
@@ -1915,5 +1921,323 @@ TEST_F(OverlayFsAccessTest, FileCapabilitiesExecOnOverlay) {
   ASSERT_NO_FATAL_FAILURE(run_and_expect_cap_net_raw("/upper_caps", /* expected_has_cap = */ true));
   ASSERT_NO_FATAL_FAILURE(
       run_and_expect_cap_net_raw("/modified_caps", /* expected_has_cap = */ false));
+}
+
+// Verify that an already-open writable file descriptor on a sibling hardlink clears S_ISUID,
+// S_ISGID, and `security.capability` on `write()`, `fallocate()`, and `ftruncate()` even when
+// those privileges are added via the other hardlink after the descriptor was opened.
+// Regression test for https://fxbug.dev/591937871.
+TEST_F(OverlayFsAccessTest, HardlinkModifyClearsPrivilegesOnOpenFd) {
+  enum class ModifyOp : uint8_t { Write, Fallocate, Ftruncate };
+  struct TestCase {
+    const char* name;
+    bool in_lower;
+    ModifyOp op;
+  };
+  const std::vector<TestCase> kCases = {
+      {.name = "/lower_write", .in_lower = true, .op = ModifyOp::Write},
+      {.name = "/lower_falloc", .in_lower = true, .op = ModifyOp::Fallocate},
+      {.name = "/lower_ftrunc", .in_lower = true, .op = ModifyOp::Ftruncate},
+      {.name = "/upper_write", .in_lower = false, .op = ModifyOp::Write},
+  };
+
+  for (const auto& tc : kCases) {
+    const std::string path = (tc.in_lower ? lower_ : upper_) + tc.name;
+    ASSERT_TRUE(files::WriteFile(path, "initial"));
+    ASSERT_THAT(chown(path.c_str(), 0, kOtherGid), SyscallSucceeds());
+    ASSERT_THAT(chmod(path.c_str(), 0666), SyscallSucceeds());
+  }
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+  ASSERT_THAT(chmod(overlay_.c_str(), 0777), SyscallSucceeds());
+
+  auto fds_opened = test_helper::MakeRendezvous();
+  auto privs_applied = test_helper::MakeRendezvous();
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  helper.RunInForkedProcess([&, opened_poker = std::move(fds_opened.poker),
+                             privs_holder = std::move(privs_applied.holder)] mutable {
+    ASSERT_NO_FATAL_FAILURE(DropToOtherUser());
+
+    std::vector<fbl::unique_fd> fds;
+    fds.reserve(kCases.size());
+    for (const auto& tc : kCases) {
+      const std::string src = overlay_ + tc.name;
+      const std::string hardlink = src + "_link";
+      ASSERT_THAT(link(src.c_str(), hardlink.c_str()), SyscallSucceeds()) << tc.name;
+      fbl::unique_fd fd(open(hardlink.c_str(), O_WRONLY));
+      ASSERT_THAT(fd.get(), SyscallSucceeds()) << tc.name;
+      // Prime `HAS_NO_PRIVILEGES` / `S_NOSEC` on the sibling hardlink's node before privileges are
+      // added via the original path.
+      ASSERT_THAT(write(fd.get(), "a", 1), SyscallSucceedsWithValue(1)) << tc.name;
+      fds.push_back(std::move(fd));
+    }
+
+    opened_poker.poke();
+    privs_holder.hold();
+
+    for (size_t i = 0; i < kCases.size(); ++i) {
+      const auto& tc = kCases[i];
+      const int fd = fds[i].get();
+      switch (tc.op) {
+        case ModifyOp::Write:
+          EXPECT_THAT(write(fd, "b", 1), SyscallSucceedsWithValue(1)) << tc.name;
+          break;
+        case ModifyOp::Fallocate:
+          EXPECT_THAT(fallocate(fd, 0, 0, 16), SyscallSucceeds()) << tc.name;
+          break;
+        case ModifyOp::Ftruncate:
+          EXPECT_THAT(ftruncate(fd, 3), SyscallSucceeds()) << tc.name;
+          break;
+      }
+    }
+  });
+
+  {
+    auto release_child = fit::defer([&] { privs_applied.poker.poke(); });
+    fds_opened.holder.hold();
+
+    for (const auto& tc : kCases) {
+      const std::string path = overlay_ + tc.name;
+      ASSERT_THAT(chmod(path.c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds()) << tc.name;
+      ASSERT_THAT(test_helper::SetFileCapabilitiesV2(path, 1ULL << CAP_NET_RAW), SyscallSucceeds())
+          << tc.name;
+    }
+  }
+
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  for (const auto& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    for (const std::string& base : {overlay_, upper_}) {
+      const std::string path = base + tc.name;
+      struct stat st{};
+      ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds()) << path;
+      EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID), 0u) << path;
+      EXPECT_THAT(getxattr(path.c_str(), "security.capability", nullptr, 0),
+                  SyscallFailsWithErrno(ENODATA))
+          << path;
+    }
+  }
+}
+
+// Verify that `ETXTBSY` is enforced bidirectionally across overlay hardlinks and on lower-only
+// binaries.
+// Regression test for https://fxbug.dev/591937871.
+TEST_F(OverlayFsAccessTest, HardlinkAndLowerExecEtxtbsy) {
+  const std::string exit_zero_path = test_helper::GetTestResourcePath("exit_zero");
+  ASSERT_NO_FATAL_FAILURE(StageExecutable(exit_zero_path, lower_ + "/lower_exec", 0755));
+  ASSERT_NO_FATAL_FAILURE(StageExecutable(exit_zero_path, lower_ + "/hl_exec_a", 0755));
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  const std::string hl_a = overlay_ + "/hl_exec_a";
+  const std::string hl_b = overlay_ + "/hl_exec_b";
+  ASSERT_THAT(link(hl_a.c_str(), hl_b.c_str()), SyscallSucceeds());
+
+  auto exec_and_check_busy = [&](const std::string& exec_path, const std::string& check_path) {
+    SCOPED_TRACE(exec_path + " -> " + check_path);
+    struct stat st{};
+    ASSERT_THAT(stat(check_path.c_str(), &st), SyscallSucceeds());
+
+    test_helper::ForkHelper helper;
+    helper.KillChildrenOnDestroy();
+    pid_t pid = helper.RunInForkedProcess([&] {
+      ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+      char* const argv[] = {const_cast<char*>(exec_path.c_str()), nullptr};
+      execve(exec_path.c_str(), argv, nullptr);
+      _exit(EXIT_FAILURE);
+    });
+
+    int status = 0;
+    ASSERT_THAT(HANDLE_EINTR(waitpid(pid, &status, 0)), SyscallSucceedsWithValue(pid));
+    ASSERT_TRUE(WIFSTOPPED(status)) << "status=" << status;
+    ASSERT_EQ(WSTOPSIG(status), SIGTRAP);
+
+    {
+      fbl::unique_fd fd(open(check_path.c_str(), O_WRONLY));
+      EXPECT_THAT(fd.get(), SyscallFailsWithErrno(ETXTBSY));
+    }
+    // Truncate to the existing size so the binary remains intact even if `ETXTBSY` is missed.
+    EXPECT_THAT(truncate(check_path.c_str(), st.st_size), SyscallFailsWithErrno(ETXTBSY));
+
+    ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, nullptr), SyscallSucceeds());
+    ASSERT_TRUE(helper.WaitForChildren());
+
+    // After the executable exits, opening for write should succeed.
+    fbl::unique_fd fd(open(check_path.c_str(), O_WRONLY));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  };
+
+  // 1. Exec on link A blocks write/truncate on sibling link B.
+  ASSERT_NO_FATAL_FAILURE(exec_and_check_busy(hl_a, hl_b));
+
+  // 2. Open for write on link B blocks exec on sibling link A.
+  {
+    fbl::unique_fd write_fd(open(hl_b.c_str(), O_WRONLY));
+    ASSERT_THAT(write_fd.get(), SyscallSucceeds());
+
+    // Use a distinct exit code for the expected `ETXTBSY` failure so an unexpected `execve()`
+    // success running `exit_zero` (exit 0) still fails the test.
+    constexpr int kExpectedEtxtbsyExitCode = 42;
+    test_helper::ForkHelper helper;
+    helper.ExpectExitValue(kExpectedEtxtbsyExitCode);
+    helper.RunInForkedProcess([&] {
+      char* const argv[] = {const_cast<char*>(hl_a.c_str()), nullptr};
+      if (execve(hl_a.c_str(), argv, nullptr) == -1 && errno == ETXTBSY) {
+        _exit(kExpectedEtxtbsyExitCode);
+      }
+      _exit(EXIT_FAILURE);
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+  }
+  {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      char* const argv[] = {const_cast<char*>(hl_a.c_str()), nullptr};
+      ASSERT_THAT(execve(hl_a.c_str(), argv, nullptr), SyscallSucceeds());
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  // 3. Exec on a lower-only binary blocks write/truncate on the same overlay path.
+  const std::string lower_exec = overlay_ + "/lower_exec";
+  ASSERT_NO_FATAL_FAILURE(exec_and_check_busy(lower_exec, lower_exec));
+}
+
+// Verify that `flock()`, `F_OFD_SETLK`, and POSIX `F_SETLK` locks are shared across overlay
+// hardlinks and persist across lower-to-upper copy-up (including when opened before `link()`).
+// Regression test for https://fxbug.dev/591937871.
+TEST_F(OverlayFsTest, HardlinkAndCopyUpFileLocks) {
+  auto set_ofd_lock = [](int fd, int16_t type) {
+    struct flock64 fl = {
+        .l_type = type,
+        .l_whence = SEEK_SET,
+        .l_start = 0,
+        .l_len = 0,
+    };
+#ifdef __LP64__
+    constexpr int kFcntlSyscall = __NR_fcntl;
+#else
+    constexpr int kFcntlSyscall = __NR_fcntl64;
+#endif
+    return static_cast<int>(syscall(kFcntlSyscall, fd, F_OFD_SETLK, &fl));
+  };
+
+  ASSERT_TRUE(files::WriteFile(lower_ + "/copyup_lock", "lower"));
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  // 1. Upper hardlinks share `flock`, `F_OFD_SETLK`, and cross-process POSIX `F_SETLK` locks.
+  const std::string lock_a = overlay_ + "/lock_a";
+  const std::string lock_b = overlay_ + "/lock_b";
+  ASSERT_TRUE(files::WriteFile(lock_a, "upper"));
+  ASSERT_THAT(link(lock_a.c_str(), lock_b.c_str()), SyscallSucceeds());
+
+  {
+    fbl::unique_fd fd_a(open(lock_a.c_str(), O_RDWR));
+    ASSERT_THAT(fd_a.get(), SyscallSucceeds());
+    fbl::unique_fd fd_b(open(lock_b.c_str(), O_RDWR));
+    ASSERT_THAT(fd_b.get(), SyscallSucceeds());
+
+    ASSERT_THAT(flock(fd_a.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
+    EXPECT_THAT(flock(fd_b.get(), LOCK_EX | LOCK_NB), SyscallFailsWithErrno(EAGAIN));
+    ASSERT_THAT(flock(fd_a.get(), LOCK_UN), SyscallSucceeds());
+    EXPECT_THAT(flock(fd_b.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
+    ASSERT_THAT(flock(fd_b.get(), LOCK_UN), SyscallSucceeds());
+
+    ASSERT_THAT(set_ofd_lock(fd_a.get(), F_WRLCK), SyscallSucceeds());
+    EXPECT_THAT(set_ofd_lock(fd_b.get(), F_WRLCK), SyscallFailsWithErrno(EAGAIN));
+    ASSERT_THAT(set_ofd_lock(fd_a.get(), F_UNLCK), SyscallSucceeds());
+    EXPECT_THAT(set_ofd_lock(fd_b.get(), F_WRLCK), SyscallSucceeds());
+    ASSERT_THAT(set_ofd_lock(fd_b.get(), F_UNLCK), SyscallSucceeds());
+
+    const struct flock kWriteLock = {
+        .l_type = F_WRLCK,
+        .l_whence = SEEK_SET,
+        .l_start = 0,
+        .l_len = 0,
+    };
+    auto locked = test_helper::MakeRendezvous();
+    auto release = test_helper::MakeRendezvous();
+    test_helper::ForkHelper helper;
+    helper.KillChildrenOnDestroy();
+    helper.RunInForkedProcess([&, locked_poker = std::move(locked.poker),
+                               release_holder = std::move(release.holder)] mutable {
+      fbl::unique_fd child_fd(open(lock_a.c_str(), O_RDWR));
+      if (!child_fd.is_valid()) {
+        _exit(EXIT_FAILURE);
+      }
+      struct flock fl = kWriteLock;
+      if (fcntl(child_fd.get(), F_SETLK, &fl) != 0) {
+        _exit(EXIT_FAILURE);
+      }
+      locked_poker.poke();
+      release_holder.hold();
+      // Exit explicitly so prior non-fatal parent failures don't mask this child's result.
+      _exit(EXIT_SUCCESS);
+    });
+
+    {
+      auto release_child = fit::defer([&] { release.poker.poke(); });
+      locked.holder.hold();
+
+      struct flock fl = kWriteLock;
+      EXPECT_THAT(fcntl(fd_b.get(), F_SETLK, &fl), SyscallFailsWithErrno(EAGAIN));
+    }
+    ASSERT_TRUE(helper.WaitForChildren());
+
+    struct flock fl = kWriteLock;
+    EXPECT_THAT(fcntl(fd_b.get(), F_SETLK, &fl), SyscallSucceeds());
+  }
+
+  // 2. Locks held on a lower-only file persist across copy-up via `link()` and are visible on both
+  // the original path and the new hardlink.
+  const std::string copyup_a = overlay_ + "/copyup_lock";
+  const std::string copyup_b = overlay_ + "/copyup_lock_link";
+  {
+    fbl::unique_fd fd_r(open(copyup_a.c_str(), O_RDONLY));
+    ASSERT_THAT(fd_r.get(), SyscallSucceeds());
+    ASSERT_THAT(flock(fd_r.get(), LOCK_SH | LOCK_NB), SyscallSucceeds());
+    ASSERT_THAT(set_ofd_lock(fd_r.get(), F_RDLCK), SyscallSucceeds());
+
+    ASSERT_THAT(link(copyup_a.c_str(), copyup_b.c_str()), SyscallSucceeds());
+
+    fbl::unique_fd fd_w_same(open(copyup_a.c_str(), O_RDWR));
+    ASSERT_THAT(fd_w_same.get(), SyscallSucceeds());
+    fbl::unique_fd fd_w_link(open(copyup_b.c_str(), O_RDWR));
+    ASSERT_THAT(fd_w_link.get(), SyscallSucceeds());
+
+    EXPECT_THAT(flock(fd_w_same.get(), LOCK_EX | LOCK_NB), SyscallFailsWithErrno(EAGAIN));
+    EXPECT_THAT(flock(fd_w_link.get(), LOCK_EX | LOCK_NB), SyscallFailsWithErrno(EAGAIN));
+    EXPECT_THAT(set_ofd_lock(fd_w_same.get(), F_WRLCK), SyscallFailsWithErrno(EAGAIN));
+    EXPECT_THAT(set_ofd_lock(fd_w_link.get(), F_WRLCK), SyscallFailsWithErrno(EAGAIN));
+
+    fd_r.reset();
+    EXPECT_THAT(flock(fd_w_link.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
+    EXPECT_THAT(set_ofd_lock(fd_w_link.get(), F_WRLCK), SyscallSucceeds());
+  }
+}
+
+// Verify Linux default `index=off` semantics: pre-existing lower hardlinks break on copy-up and do
+// not share data or overlay inode lock state with their lower sibling.
+TEST_F(OverlayFsTest, PreexistingLowerHardlinksBreakOnCopyUp) {
+  const std::string lower_a = lower_ + "/lower_hl_a";
+  const std::string lower_b = lower_ + "/lower_hl_b";
+  ASSERT_TRUE(files::WriteFile(lower_a, "lower"));
+  ASSERT_THAT(link(lower_a.c_str(), lower_b.c_str()), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  fbl::unique_fd fd_b(open((overlay_ + "/lower_hl_b").c_str(), O_RDONLY));
+  ASSERT_THAT(fd_b.get(), SyscallSucceeds());
+  fbl::unique_fd fd_a(open((overlay_ + "/lower_hl_a").c_str(), O_RDWR | O_TRUNC));
+  ASSERT_THAT(fd_a.get(), SyscallSucceeds());
+  ASSERT_THAT(write(fd_a.get(), "upper", 5), SyscallSucceedsWithValue(5));
+  ASSERT_THAT(flock(fd_a.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
+
+  EXPECT_EQ(ReadOverlayFileContent("/lower_hl_a"), "upper");
+  EXPECT_EQ(ReadOverlayFileContent("/lower_hl_b"), "lower");
+  EXPECT_THAT(flock(fd_b.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
 }
 }  // namespace

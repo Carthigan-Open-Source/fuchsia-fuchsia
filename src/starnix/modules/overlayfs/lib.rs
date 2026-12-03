@@ -19,24 +19,25 @@ use starnix_core::vfs::{
     DirectoryEntryType, DirectoryMode, DirentSink, FILESYSTEM_MAX_STACK_DEPTH, FallocMode,
     FileHandle, FileObject, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
     FileSystemOptions, FsLockDepType, FsNode, FsNodeAttrFlags, FsNodeFlags, FsNodeHandle,
-    FsNodeInfo, FsNodeOps, FsStr, FsString, InputBuffer, MountInfo, OutputBuffer, RenameContext,
-    RenameFlags, SeekTarget, StatxFlags, SymlinkTarget, UnlinkKind, ValueOrSize, VecInputBuffer,
-    VecOutputBuffer, XattrOp, default_seek, emit_dotdot, fileops_impl_directory,
-    fileops_impl_seekable,
+    FsNodeInfo, FsNodeOps, FsNodeReleaser, FsStr, FsString, InputBuffer, MountInfo, OutputBuffer,
+    RenameContext, RenameFlags, SeekTarget, StatxFlags, SymlinkTarget, UnlinkKind, ValueOrSize,
+    VecInputBuffer, VecOutputBuffer, WeakFsNodeHandle, XattrOp, default_seek, emit_dotdot,
+    fileops_impl_directory, fileops_impl_seekable,
 };
 use starnix_logging::{log_error, log_warn, track_stub};
 use starnix_sync::{
-    DynamicLockDepRwLock, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
-    OverlayFsDirEntriesLock, OverlayFsStateLock,
+    DynamicLockDepRwLock, LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
+    OverlayFsDirEntriesLock, OverlayFsNodeCacheLock, OverlayFsStateLock,
 };
+use starnix_uapi::arc_key::{PtrKey, WeakKey};
 use starnix_uapi::auth::{Credentials, FsCred};
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::{EEXIST, ENODATA, ENOENT, ENOSYS, ENOTSUP, Errno};
 use starnix_uapi::file_mode::{FileMode, mode};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{XATTR_NAME_CAPS, errno, error, ino_t, off_t, statfs};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Weak};
 
 // Name and value for the xattr used to mark opaque directories in the upper FS.
 // See https://docs.kernel.org/filesystems/overlayfs.html#whiteouts-and-opaque-directories
@@ -223,6 +224,10 @@ struct OverlayNode {
     // with `lower` in `readdir()`.
     upper_is_opaque: OnceCell<()>,
 
+    // Weak handle to the outer `FsNode` owning this `OverlayNode`, populated upon creation in
+    // `init_fs_node_for_child()` so copy-up promotion and `forget()` can update `stack.node_cache`.
+    fs_node: OnceCell<WeakFsNodeHandle>,
+
     parent: Option<Arc<OverlayNode>>,
 }
 
@@ -240,7 +245,14 @@ impl OverlayNode {
             None => OnceCell::new(),
         };
 
-        Arc::new(OverlayNode { stack, upper, lower, upper_is_opaque: OnceCell::new(), parent })
+        Arc::new(OverlayNode {
+            stack,
+            upper,
+            lower,
+            upper_is_opaque: OnceCell::new(),
+            fs_node: OnceCell::new(),
+            parent,
+        })
     }
 
     fn from_fs_node(node: &FsNodeHandle) -> Result<&Arc<Self>, Errno> {
@@ -258,20 +270,42 @@ impl OverlayNode {
         upper: Option<ActiveEntry>,
     ) -> FsNodeHandle {
         let entry = upper.as_ref().or(lower.as_ref()).expect("expect either lower or upper node");
-        let ino = entry.entry().node.ino;
-        let info = entry.entry().node.info().clone();
-        let flags = if entry.entry().node.has_no_privileges() {
+        let underlying_node = &entry.entry().node;
+        let ino = underlying_node.ino;
+        let info = underlying_node.info().clone();
+        let flags = if underlying_node.has_no_privileges() {
             FsNodeFlags::HAS_NO_PRIVILEGES
         } else {
             FsNodeFlags::empty()
         };
 
-        // Parent may be needed to initialize `upper`. We don't need to pass it if we have `upper`.
-        let parent = if upper.is_some() { None } else { Some(self.clone()) };
+        // Deduplicate non-directory nodes backed by an upper inode or a single-link lower inode.
+        // Directories cannot be hardlinked and may merge lower and upper state, while pre-existing
+        // multi-link lower files follow Linux's default `index=off` behavior and break on copy-up.
+        let cache_key_node = (!info.mode.is_dir() && (upper.is_some() || info.link_count == 1))
+            .then(|| underlying_node.clone());
 
-        let overlay_node =
-            OverlayNodeOps { node: OverlayNode::new(self.stack.clone(), lower, upper, parent) };
-        FsNode::new_uncached(ino, overlay_node, &node.fs(), info, flags)
+        let create_fs_node = || {
+            // Parent may be needed to initialize `upper`. We don't need to pass it if we have
+            // `upper`.
+            let parent = if upper.is_some() { None } else { Some(self.clone()) };
+            let overlay_node = OverlayNode::new(self.stack.clone(), lower, upper, parent);
+            let fs_node = FsNode::new_uncached(
+                ino,
+                OverlayNodeOps { node: overlay_node.clone() },
+                &node.fs(),
+                info,
+                flags,
+            );
+            let _ = overlay_node.fs_node.set(Arc::downgrade(&fs_node));
+            fs_node
+        };
+
+        if let Some(key_node) = cache_key_node {
+            self.stack.node_cache.get_or_create(&key_node, create_fs_node)
+        } else {
+            create_fs_node()
+        }
     }
 
     /// If the file is currently in the lower FS, then promote it to the upper FS. No-op if the
@@ -316,6 +350,7 @@ impl OverlayNode {
             let mut copy_up_creds = self.mounter_creds_with_fscred(cred);
             security::fs_node_copy_up(current_task, &lower.entry.node, fs, &mut copy_up_creds);
             let copy_up_creds = Arc::new(copy_up_creds);
+            let mut staged_upper_node = None;
             let res = self.as_mounter(current_task, || {
                 self.stack.create_upper_entry(
                     current_task,
@@ -343,46 +378,54 @@ impl OverlayNode {
                         })
                     },
                     |entry| {
-                        if link_path.is_some() {
-                            return Ok(());
-                        }
-                        if info.mode.is_reg() && copy_mode == UpperCopyMode::CopyAll {
-                            copy_file_content(current_task, lower, entry)?;
-                            if info.mode.intersects(FileMode::ISUID | FileMode::ISGID) {
-                                entry.entry().node.fetch_and_refresh_info(current_task)?;
+                        if link_path.is_none() {
+                            if info.mode.is_reg() && copy_mode == UpperCopyMode::CopyAll {
+                                copy_file_content(current_task, lower, entry)?;
+                                if info.mode.intersects(FileMode::ISUID | FileMode::ISGID) {
+                                    entry.entry().node.fetch_and_refresh_info(current_task)?;
+                                }
                             }
-                        }
-                        entry.entry().node.update_attributes(
-                            current_task,
-                            /* force = */ false,
-                            |node_info| {
-                                node_info.uid = cred.uid;
-                                node_info.gid = cred.gid;
-                                node_info.mode = info.mode;
-                                Ok(())
-                            },
-                        )?;
-                        if info.mode.is_reg() {
-                            match lower.entry.node.get_xattr(
+                            entry.entry().node.update_attributes(
                                 current_task,
-                                &lower.mount,
-                                XATTR_NAME_CAPS.to_bytes().into(),
-                                usize::MAX,
-                            ) {
-                                Ok(ValueOrSize::Value(caps)) => entry.entry().node.set_xattr(
+                                /* force = */ false,
+                                |node_info| {
+                                    node_info.uid = cred.uid;
+                                    node_info.gid = cred.gid;
+                                    node_info.mode = info.mode;
+                                    Ok(())
+                                },
+                            )?;
+                            if info.mode.is_reg() {
+                                match lower.entry.node.get_xattr(
                                     current_task,
-                                    entry.mount(),
+                                    &lower.mount,
                                     XATTR_NAME_CAPS.to_bytes().into(),
-                                    &caps,
-                                    XattrOp::Set,
-                                )?,
-                                Ok(ValueOrSize::Size(_)) => return error!(EINVAL),
-                                // Nothing to copy if the attribute is not set on the lower
-                                // node, or if the lower filesystem does not support extended
-                                // attributes.
-                                Err(err) if matches!(err.code, ENODATA | ENOTSUP | ENOSYS) => {}
-                                Err(err) => return Err(err),
+                                    usize::MAX,
+                                ) {
+                                    Ok(ValueOrSize::Value(caps)) => entry.entry().node.set_xattr(
+                                        current_task,
+                                        entry.mount(),
+                                        XATTR_NAME_CAPS.to_bytes().into(),
+                                        &caps,
+                                        XattrOp::Set,
+                                    )?,
+                                    Ok(ValueOrSize::Size(_)) => return error!(EINVAL),
+                                    // Nothing to copy if the attribute is not set on the lower
+                                    // node, or if the lower filesystem does not support extended
+                                    // attributes.
+                                    Err(err) if matches!(err.code, ENODATA | ENOTSUP | ENOSYS) => {}
+                                    Err(err) => return Err(err),
+                                }
                             }
+                        }
+                        if !info.mode.is_dir()
+                            && let Some(outer) = self.fs_node.get()
+                        {
+                            // Register the upper node before `DirEntry::rename` publishes it in
+                            // `upper`, preventing a concurrent `lookup()` from creating a second
+                            // outer `FsNode`.
+                            self.stack.node_cache.insert(&entry.entry().node, outer);
+                            staged_upper_node = Some(entry.entry().node.clone());
                         }
                         Ok(())
                     },
@@ -390,7 +433,24 @@ impl OverlayNode {
             });
 
             track_stub!(TODO("https://fxbug.dev/322874151"), "overlayfs copy xattrs");
-            res
+            match res {
+                Ok(entry) => {
+                    if let Some(outer) = self.fs_node.get()
+                        && !info.mode.is_dir()
+                    {
+                        self.stack.node_cache.remove_entry(&lower.entry.node, outer);
+                    }
+                    Ok(entry)
+                }
+                Err(err) => {
+                    if let Some(upper_node) = staged_upper_node
+                        && let Some(outer) = self.fs_node.get()
+                    {
+                        self.stack.node_cache.remove_entry(&upper_node, outer);
+                    }
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -1046,6 +1106,13 @@ impl FsNodeOps for OverlayNodeOps {
             entry.entry().node.list_xattrs(current_task, max_size)
         })
     }
+
+    fn forget(self: Box<Self>, _current_task: &CurrentTask, info: FsNodeInfo) -> Result<(), Errno> {
+        if !info.mode.is_dir() {
+            self.node.stack.node_cache.remove(&self.node);
+        }
+        Ok(())
+    }
 }
 struct OverlayDirectory {
     node: Arc<OverlayNode>,
@@ -1280,6 +1347,69 @@ pub fn new_overlay_fs(
     OverlayStack::new_fs(current_task, options)
 }
 
+/// Cache that deduplicates live outer overlay `FsNode`s by underlying `FsNode` identity.
+///
+/// Keyed by `WeakKey<FsNodeReleaser>` rather than `ino` because `lower_fs` and `upper_fs` have
+/// independent `ino` namespaces, and copy-up changes the underlying inode. `WeakKey` keeps the
+/// underlying `Arc` allocation pinned until removal, preventing pointer-reuse ABA collisions.
+#[derive(Default)]
+struct OverlayNodeCache {
+    nodes: LockDepMutex<HashMap<WeakKey<FsNodeReleaser>, WeakFsNodeHandle>, OverlayFsNodeCacheLock>,
+}
+
+impl OverlayNodeCache {
+    fn get_or_create(
+        &self,
+        underlying: &FsNodeHandle,
+        create_fn: impl FnOnce() -> FsNodeHandle,
+    ) -> FsNodeHandle {
+        let mut nodes = self.nodes.lock();
+        if let Some(outer) = nodes.get(&PtrKey::from(underlying)).and_then(Weak::upgrade) {
+            return outer;
+        }
+        let outer = create_fn();
+        nodes.insert(WeakKey::from(underlying), Arc::downgrade(&outer));
+        outer
+    }
+
+    fn remove_if_matches(
+        nodes: &mut HashMap<WeakKey<FsNodeReleaser>, WeakFsNodeHandle>,
+        underlying: &FsNodeHandle,
+        outer: &WeakFsNodeHandle,
+    ) {
+        let key = PtrKey::from(underlying);
+        if let Some(entry_outer) = nodes.get(&key)
+            && (Weak::ptr_eq(entry_outer, outer) || entry_outer.strong_count() == 0)
+        {
+            nodes.remove(&key);
+        }
+    }
+
+    fn insert(&self, underlying: &FsNodeHandle, outer: &WeakFsNodeHandle) {
+        self.nodes.lock().insert(WeakKey::from(underlying), outer.clone());
+    }
+
+    fn remove_entry(&self, underlying: &FsNodeHandle, outer: &WeakFsNodeHandle) {
+        let mut nodes = self.nodes.lock();
+        Self::remove_if_matches(&mut nodes, underlying, outer);
+    }
+
+    fn remove(&self, node: &OverlayNode) {
+        let Some(outer) = node.fs_node.get() else {
+            return;
+        };
+        let mut nodes = self.nodes.lock();
+        for underlying in [node.upper.get(), node.lower.as_ref()].into_iter().flatten() {
+            Self::remove_if_matches(&mut nodes, &underlying.entry().node, outer);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.nodes.lock().len()
+    }
+}
+
 pub struct OverlayStack {
     // Keep references to the underlying file systems to ensure they outlive `overlayfs` since
     // they may be unmounted before overlayfs.
@@ -1291,6 +1421,8 @@ pub struct OverlayStack {
 
     // Used when interacting with the `upper_fs`, `lower_fs` or `work` directories.
     mounter: Arc<Credentials>,
+
+    node_cache: OverlayNodeCache,
 }
 
 impl OverlayStack {
@@ -1329,7 +1461,13 @@ impl OverlayStack {
         }
 
         let work = prepare_work()?;
-        let stack = Arc::new(OverlayStack { lower_fs, upper_fs, work, mounter });
+        let stack = Arc::new(OverlayStack {
+            lower_fs,
+            upper_fs,
+            work,
+            mounter,
+            node_cache: Default::default(),
+        });
 
         let root_node = OverlayNode::new(stack.clone(), Some(lower), Some(upper), None);
         let root_info = root_node.main_entry().entry().node.info().clone();
@@ -2019,6 +2157,127 @@ mod test {
                 .collect();
             assert_eq!(names, vec![FsString::from("a"), FsString::from("b"), FsString::from("c")]);
             assert_eq!(calls.load(Ordering::SeqCst), 5);
+        })
+        .await;
+    }
+
+    fn mount_tmpfs_overlay(
+        current_task: &CurrentTask,
+    ) -> (NamespaceNode, NamespaceNode, FileSystemHandle) {
+        let lower_fs = TmpFs::new_fs(current_task.kernel());
+        let stack_fs = OverlayStack::wrap_fs_in_writable_layer(current_task, lower_fs.clone())
+            .expect("wrap_fs_in_writable_layer");
+        let lower_root = Namespace::new(lower_fs).root();
+        let overlay_root = Namespace::new(stack_fs.clone()).root();
+        (lower_root, overlay_root, stack_fs)
+    }
+
+    #[::fuchsia::test]
+    async fn test_node_cache_cleanup_and_stale_forget() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (_lower_root, overlay_root, overlay_fs) = mount_tmpfs_overlay(current_task);
+            let stack = &overlay_fs.downcast_ops::<OverlayFs>().expect("OverlayFs").stack;
+
+            let first_link = overlay_root
+                .create_node(current_task, "a".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create a");
+            overlay_root.link(current_task, "b".into(), &first_link.entry.node).expect("link b");
+            // Look up `"b"` fresh through `OverlayNodeOps::lookup` to verify cache deduplication.
+            let second_link = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "b".into())
+                .expect("lookup b");
+            assert_eq!(stack.node_cache.len(), 1);
+            assert!(Arc::ptr_eq(&first_link.entry.node, &second_link.entry.node));
+
+            drop(first_link);
+            drop(second_link);
+            current_task.trigger_delayed_releaser();
+            assert_eq!(stack.node_cache.len(), 0);
+
+            // Verify a stale `forget()` / `remove()` for an evicted outer `FsNode` does not evict
+            // a newer replacement registered for the same underlying `FsNode`.
+            let first_entry = overlay_root
+                .create_node(current_task, "first".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create first");
+            let second_entry = overlay_root
+                .create_node(current_task, "second".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create second");
+            let first_underlying = OverlayNode::from_fs_node(&first_entry.entry.node)
+                .expect("overlay")
+                .main_entry()
+                .entry
+                .node
+                .clone();
+
+            stack.node_cache.insert(&first_underlying, &Arc::downgrade(&second_entry.entry.node));
+            drop(first_entry);
+            current_task.trigger_delayed_releaser();
+
+            let cached = stack
+                .node_cache
+                .get_or_create(&first_underlying, || panic!("replacement should remain cached"));
+            assert!(Arc::ptr_eq(&cached, &second_entry.entry.node));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_node_cache_copy_up_promotion_and_exclusion() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (lower_root, overlay_root, overlay_fs) = mount_tmpfs_overlay(current_task);
+            let stack = &overlay_fs.downcast_ops::<OverlayFs>().expect("OverlayFs").stack;
+
+            // Directories are not cached.
+            lower_root
+                .create_node(current_task, "dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            let overlay_dir = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "dir".into())
+                .expect("lookup dir");
+            assert_eq!(stack.node_cache.len(), 0);
+            drop(overlay_dir);
+
+            // Pre-existing multi-link lower files (`link_count > 1`) are not cached.
+            let lower_hardlink_a = lower_root
+                .create_node(current_task, "hardlink_a".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create hardlink_a");
+            lower_root
+                .link(current_task, "hardlink_b".into(), &lower_hardlink_a.entry.node)
+                .expect("link hardlink_b");
+            let overlay_hardlink_a = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "hardlink_a".into())
+                .expect("lookup hardlink_a");
+            let overlay_hardlink_b = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "hardlink_b".into())
+                .expect("lookup hardlink_b");
+            assert!(!Arc::ptr_eq(&overlay_hardlink_a.entry.node, &overlay_hardlink_b.entry.node));
+            assert_eq!(stack.node_cache.len(), 0);
+            drop(overlay_hardlink_a);
+            drop(overlay_hardlink_b);
+
+            // Single-link lower files are cached under `lower` and promoted to `upper` on `link()`.
+            lower_root
+                .create_node(current_task, "single".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create single");
+            let overlay_single = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "single".into())
+                .expect("lookup single");
+            assert_eq!(stack.node_cache.len(), 1);
+
+            overlay_root
+                .link(current_task, "single_link".into(), &overlay_single.entry.node)
+                .expect("link single");
+            let linked = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "single_link".into())
+                .expect("lookup single_link");
+            assert!(Arc::ptr_eq(&overlay_single.entry.node, &linked.entry.node));
+            // Lower key was replaced by upper key rather than leaving two entries.
+            assert_eq!(stack.node_cache.len(), 1);
+
+            drop(overlay_single);
+            drop(linked);
+            current_task.trigger_delayed_releaser();
+            assert_eq!(stack.node_cache.len(), 0);
         })
         .await;
     }

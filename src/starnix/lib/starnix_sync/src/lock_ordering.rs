@@ -428,6 +428,7 @@ lock_ordering! {
     Terminal(NsMountRegistryLock),
     Terminal(OdpmProxyLock),
     Terminal(OdpmRailLastReadingLock),
+    Terminal(OverlayFsNodeCacheLock),
     Terminal(PagerFilesByInodeLock),
     Terminal(PagerFilesystemsLock),
     Terminal(PerfFormatIdLookupTableLock),
