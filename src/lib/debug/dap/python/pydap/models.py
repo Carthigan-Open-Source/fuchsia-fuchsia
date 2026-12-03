@@ -8,7 +8,13 @@ from collections.abc import Sequence
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import ConfigDict, Field, SerializeAsAny, model_serializer
+from pydantic import (
+    ConfigDict,
+    Field,
+    SerializeAsAny,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
 from .dap_types import (
     Breakpoint,
@@ -396,9 +402,15 @@ class AttachRequestArguments(DapBaseModel):
     )
 
     @model_serializer(mode="wrap")
-    def _serialize(self, handler: Any) -> dict[str, Any]:
+    def _serialize(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
         """Flattens `extra_fields` into the top-level serialized payload."""
         data = handler(self)
+        if not isinstance(data, dict):
+            raise TypeError(
+                f"Expected dict from serializer, got {type(data).__name__}"
+            )
         extra_fields = data.pop("extra_fields", None)
         if extra_fields:
             data.update(extra_fields)
