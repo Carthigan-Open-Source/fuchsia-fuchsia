@@ -4,7 +4,7 @@
 
 #![cfg(test)]
 
-use anyhow::{format_err, Error};
+use anyhow::{Error, format_err};
 use char_set::CharSet;
 use font_info::{FontAssetSource, FontInfo, FontInfoLoaderImpl};
 use std::path::Path;
@@ -17,6 +17,13 @@ fn font_path() -> Result<String, Error> {
     assert!(!Path::new("/pkg/data").exists(), "/pkg/data should not exist on host");
 
     let relative_font_path = "test_data/font_info/SampleFont-Regular.ttf";
+
+    // Bazel host tests find their host_test_data() in the current directory,
+    // while their binary lives elsewhere in the output tree.
+    if Path::new(relative_font_path).exists() {
+        return Ok(relative_font_path.to_string());
+    }
+
     let mut path = env::current_exe().unwrap();
 
     // We don't know exactly where the binary is in the out directory (varies by target platform and

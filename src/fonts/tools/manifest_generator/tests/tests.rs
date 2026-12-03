@@ -15,11 +15,17 @@ use tempfile::NamedTempFile;
 fn test_path() -> PathBuf {
     let mut path = env::current_exe().unwrap();
     path.pop();
-    if !path.join("test_data").exists() {
-        // We're inside exe.unstripped.
-        path.pop();
+    if path.join("test_data").exists() {
+        return path;
     }
-    path
+    // We're inside exe.unstripped.
+    path.pop();
+    if path.join("test_data").exists() {
+        return path;
+    }
+    // Bazel host tests find their host_test_data() in the current directory,
+    // while their binary lives elsewhere in the output tree.
+    env::current_dir().unwrap()
 }
 
 fn resolve_path(suffix: impl AsRef<str>) -> Result<String, Error> {
