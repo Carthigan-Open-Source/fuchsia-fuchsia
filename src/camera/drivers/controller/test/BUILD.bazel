@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "constants",
+    testonly = True,
+    hdrs = ["constants.h"],
+    visibility = ["//src/camera/drivers/controller/sherlock:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.camera2:fuchsia.camera2_hlcpp",
+        "//sdk/fidl/fuchsia.camera2.hal:fuchsia.camera2.hal_hlcpp",
+    ],
+    alwayslink = True,
+)
