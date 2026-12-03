@@ -23,21 +23,33 @@ use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::open_flags::OpenFlags;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub fn hvdcp_opti_init(kernel: &Kernel) {
     let qbg_class = kernel.device_registry.objects.class_with_dir("qbg".into(), |dir| {
         dir.entry("qbg_context", ReadWriteBytesFile::new_node(), mode!(IFREG, 0o666));
     });
-    ServiceWatcher::register_singleton(
+    let bound = Arc::new(AtomicBool::new(false));
+    ServiceWatcher::register(
         kernel,
         fhvdcpopti::ServiceMarker,
         move |current_task, service_proxy, scope| {
+            if bound.load(Ordering::Acquire) {
+                log_warn!("hvdcp_opti: ignoring extra instance; devices already bound");
+                return;
+            }
             if let Err(e) =
                 register_hvdcp_opti_devices(current_task, &qbg_class, service_proxy, scope)
             {
                 log_warn!("Failed to initialize hvdcp_opti devices: {e:?}");
                 scope.teardown(current_task);
+                return;
             }
+            bound.store(true, Ordering::Release);
+            let bound_for_disconnect = bound.clone();
+            scope.on_disconnect(move |_| {
+                bound_for_disconnect.store(false, Ordering::Release);
+            });
         },
     );
 }
@@ -174,9 +186,14 @@ fn register_hvdcp_opti_devices(
 mod tests {
     use super::*;
     use fidl::endpoints::{MemberOpener, ServiceProxy as _};
+    use futures::StreamExt as _;
+    use futures::channel::mpsc;
     use starnix_core::device::kobject::{Device, UEventAction, UEventContext};
     use starnix_core::testing::spawn_kernel_and_run;
     use starnix_sync::Mutex;
+    use starnix_uapi::error;
+    use vfs::directory::helper::DirectlyMutable as _;
+    use vfs::directory::immutable::Simple;
 
     struct NoopMemberOpener;
 
@@ -254,6 +271,70 @@ mod tests {
                     (UEventAction::Add, "devices/virtual/qbg_battery/qbg_battery".into()),
                 ]
             );
+        })
+        .await;
+    }
+
+    fn add_hvdcp_opti_instance(dir: &Simple, name: &str) -> mpsc::UnboundedReceiver<zx::Channel> {
+        let (tx, rx) = mpsc::unbounded();
+        let instance_dir = vfs::pseudo_directory! {
+            "iio" => vfs::service::endpoint(move |_scope, server_end| {
+                let _ = tx.unbounded_send(server_end.into_zx_channel());
+            }),
+        };
+        dir.add_entry_may_overwrite(name, instance_dir, /* overwrite = */ true)
+            .expect("add hvdcp_opti service instance");
+        rx
+    }
+
+    #[::fuchsia::test]
+    async fn hvdcp_opti_service_watcher_rebinds_after_disconnect() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = vfs::directory::immutable::simple();
+            ServiceWatcher::watch_dir_for_testing(kernel, fhvdcpopti::ServiceMarker, dir.clone());
+
+            let (spmi_removed_tx, mut spmi_removed_rx) = mpsc::unbounded();
+            let listener_key = kernel.device_registry.register_listener(
+                move |action: UEventAction, device: Device, _context: UEventContext| {
+                    if action == UEventAction::Remove
+                        && device.path_from_depth(0) == "devices/platform/soc/1c40000.qcom,spmi"
+                    {
+                        let _ = spmi_removed_tx.unbounded_send(());
+                    }
+                },
+            );
+
+            hvdcp_opti_init(kernel);
+
+            let registry = &kernel.device_registry;
+            let spmi_path = "devices/platform/soc/1c40000.qcom,spmi";
+            let qbg_devt = DeviceId::new(484, 0);
+
+            // First instance binds, opens its `iio` channel, and registers the sysfs and `/dev`
+            // hierarchy.
+            let mut first_channels = add_hvdcp_opti_instance(&dir, "first");
+            let first_channel = first_channels.next().await.expect("first iio connected");
+            assert!(registry.objects.root.lookup(spmi_path.into()).is_some());
+            assert!(registry.get_device(qbg_devt, DeviceMode::Char).is_ok());
+
+            // Closing the active `iio` channel tears down all scoped devices and clears the
+            // singleton guard so a replacement instance can bind cleanly.
+            drop(first_channel);
+            spmi_removed_rx.next().await.expect("spmi removed on peer close");
+            assert!(registry.objects.root.lookup(spmi_path.into()).is_none());
+            assert_eq!(registry.get_device(qbg_devt, DeviceMode::Char).map(|_| ()), error!(ENODEV));
+
+            let mut restarted_channels = add_hvdcp_opti_instance(&dir, "restarted");
+            let _restarted_channel =
+                restarted_channels.next().await.expect("restarted iio connected");
+            assert!(registry.objects.root.lookup(spmi_path.into()).is_some());
+            assert!(registry.get_device(qbg_devt, DeviceMode::Char).is_ok());
+
+            dir.remove_entry("restarted", /* must_be_directory = */ false)
+                .expect("remove restarted hvdcp_opti instance");
+            spmi_removed_rx.next().await.expect("spmi removed on dir remove");
+            registry.unregister_listener(&listener_key);
         })
         .await;
     }

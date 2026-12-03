@@ -123,7 +123,11 @@ rustc_test("thermal_test") {
            "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils",
            "//third_party/rust_crates:anyhow",
            "//third_party/rust_crates:futures",
-         ] + [ "//src/lib/fuchsia" ]
+         ] +
+         [
+           "//src/lib/fuchsia",
+           "//src/storage/lib/vfs/rust:vfs",
+         ]
   lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   exclude_toolchain_tags = [
     "asan",

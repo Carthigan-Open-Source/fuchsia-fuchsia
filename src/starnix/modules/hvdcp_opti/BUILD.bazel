@@ -93,7 +93,10 @@ rustc_test(
         "exclude_toolchain_tags=asan",
         "exclude_toolchain_tags=hwasan",
     ],
-    deps = ["//src/lib/fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/storage/lib/vfs/rust:vfs",
+    ],
 )
 
 fx_packaged_binary(

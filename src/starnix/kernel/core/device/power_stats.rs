@@ -249,7 +249,6 @@ impl PowerStatsProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::service_watcher::watch_service_dir_for_testing;
     use crate::testing::spawn_kernel_and_run;
     use fidl::endpoints::{create_sync_proxy, create_sync_proxy_and_stream};
     use fuchsia_async as fasync;
@@ -310,7 +309,7 @@ mod tests {
 
     fn start_test_service_dir(kernel: &Kernel) -> Arc<Simple> {
         let dir = vfs::directory::immutable::simple();
-        watch_service_dir_for_testing::<fpowerstats::ServiceMarker>(kernel, dir.clone());
+        ServiceWatcher::watch_dir_for_testing(kernel, fpowerstats::ServiceMarker, dir.clone());
         dir
     }
 

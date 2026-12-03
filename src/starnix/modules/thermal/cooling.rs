@@ -21,7 +21,7 @@ use starnix_uapi::file_mode::mode;
 use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 trait CoolingOps: Send + Sync + 'static {
     fn get_max_state(&self) -> u32;
@@ -549,10 +549,16 @@ fn register_fcc_device(
     registrar.register(kernel, "fcc".to_string(), ops.clone())?;
     kernel.kthreads.spawn_future(move || worker, "fcc_charger_worker");
 
-    ServiceWatcher::register_singleton(
+    let bound = Arc::new(AtomicBool::new(false));
+    ServiceWatcher::register(
         kernel,
         fbattery::ChargerServiceMarker,
         move |current_task, instance, scope| {
+            if bound.load(Ordering::Acquire) {
+                log_warn!("fcc cooling device already bound to a ChargerService");
+                scope.teardown(current_task);
+                return;
+            }
             let proxy = match instance.connect_to_device() {
                 Ok(proxy) => proxy,
                 Err(e) => {
@@ -561,11 +567,14 @@ fn register_fcc_device(
                     return;
                 }
             };
+            bound.store(true, Ordering::Release);
             scope.monitor_async_channel(proxy.clone());
             let id = ops.connect(proxy);
+            let bound_for_disconnect = bound.clone();
             let ops_for_disconnect = ops.clone();
             scope.on_disconnect(move |_current_task| {
                 ops_for_disconnect.disconnect(id);
+                bound_for_disconnect.store(false, Ordering::Release);
             });
         },
     );
@@ -577,6 +586,8 @@ mod tests {
     use super::*;
     use starnix_core::testing::spawn_kernel_and_run;
     use starnix_uapi::error;
+    use vfs::directory::helper::DirectlyMutable as _;
+    use vfs::directory::immutable::Simple;
 
     async fn collect_enable_requests(
         stream: &mut fbattery::ChargerRequestStream,
@@ -919,5 +930,52 @@ mod tests {
         assert_eq!(caller_6.try_recv(), Ok(Ok(())));
         assert_eq!(caller_2.try_recv(), Ok(Ok(())));
         assert_eq!(ops.get_state().expect("get_state"), 2);
+    }
+
+    fn add_charger_instance(dir: &Simple, name: &str) -> mpsc::UnboundedReceiver<zx::Channel> {
+        let (tx, rx) = mpsc::unbounded();
+        let instance_dir = vfs::pseudo_directory! {
+            "device" => vfs::service::endpoint(move |_scope, server_end| {
+                let _ = tx.unbounded_send(server_end.into_zx_channel());
+            }),
+        };
+        dir.add_entry_may_overwrite(name, instance_dir, /* overwrite = */ true)
+            .expect("add charger service instance");
+        rx
+    }
+
+    #[::fuchsia::test]
+    async fn fcc_service_watcher_rebinds_after_disconnect() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = vfs::directory::immutable::simple();
+            ServiceWatcher::watch_dir_for_testing(
+                kernel,
+                fbattery::ChargerServiceMarker,
+                dir.clone(),
+            );
+            cooling_device_init(kernel, vec!["fcc=8".to_string()]).expect("cooling_device_init");
+
+            // First instance binds and opens its `Charger` channel.
+            let mut first_channels = add_charger_instance(&dir, "first");
+            let first_channel = first_channels.next().await.expect("first charger connected");
+
+            // Peer closure on the active `Charger` channel clears the singleton guard so a
+            // replacement binds cleanly.
+            drop(first_channel);
+            let mut restarted_channels = add_charger_instance(&dir, "restarted");
+            let restarted_channel =
+                restarted_channels.next().await.expect("restarted charger connected");
+
+            // Tear down the final async `ChargerProxy` binding before returning so no
+            // `fuchsia_async::Channel` remains stored in `Kernel::expando` if the user thread
+            // finishes dropping `Kernel` after the test's `LocalExecutor` exits.
+            dir.remove_entry("restarted", /* must_be_directory = */ false)
+                .expect("remove restarted charger");
+            fasync::OnSignals::new(&restarted_channel, zx::Signals::CHANNEL_PEER_CLOSED)
+                .await
+                .expect("restarted charger channel closed before exit");
+        })
+        .await;
     }
 }

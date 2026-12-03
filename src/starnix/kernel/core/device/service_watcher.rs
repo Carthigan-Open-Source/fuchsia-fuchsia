@@ -21,7 +21,6 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-#[cfg(test)]
 use vfs::directory::immutable::Simple;
 use zx::Peered as _;
 
@@ -195,16 +194,6 @@ impl ActiveBinding {
 struct DriverState<Bind> {
     bind: Bind,
     active_bindings: Vec<ActiveBinding>,
-    rejected_instances: Vec<Weak<AtomicBool>>,
-}
-
-impl<Bind> DriverState<Bind> {
-    fn is_rejected(&mut self, instance_active: &Arc<AtomicBool>) -> bool {
-        self.rejected_instances.retain(|weak| weak.strong_count() > 0);
-        self.rejected_instances
-            .iter()
-            .any(|weak| weak.upgrade().is_some_and(|active| Arc::ptr_eq(&active, instance_active)))
-    }
 }
 
 trait ServiceDriver<S: ServiceMarker>: Send + Sync {
@@ -223,7 +212,6 @@ trait ServiceDriver<S: ServiceMarker>: Send + Sync {
 }
 
 struct DriverEntry<S: ServiceMarker, P, Probe, ProbeFut, Bind> {
-    singleton: bool,
     probe: Probe,
     /// Protects `bind` and `active_bindings`, serializing all `teardown` and `bind` calls for
     /// this driver so an old binding's teardown always completes before a replacement or
@@ -244,37 +232,25 @@ where
     ProbeFut: Future<Output = Option<P>> + Send + 'static,
     Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) + Send + 'static,
 {
-    fn new(singleton: bool, probe: Probe, bind: Bind) -> Arc<Self> {
+    fn new(probe: Probe, bind: Bind) -> Arc<Self> {
         Arc::new(Self {
-            singleton,
             probe,
-            state: LockDepMutex::new(DriverState {
-                bind,
-                active_bindings: Vec::new(),
-                rejected_instances: Vec::new(),
-            }),
+            state: LockDepMutex::new(DriverState { bind, active_bindings: Vec::new() }),
             _marker: PhantomData,
         })
     }
 
-    fn cleanup_stale_bindings_locked(
-        state: &mut DriverState<Bind>,
-        current_task: &CurrentTask,
-    ) -> bool {
-        state.rejected_instances.retain(|weak| weak.strong_count() > 0);
-        let mut removed_any = false;
+    fn cleanup_stale_bindings_locked(state: &mut DriverState<Bind>, current_task: &CurrentTask) {
         let mut i = 0;
         while i < state.active_bindings.len() {
             if state.active_bindings[i].is_stale() {
                 let binding = state.active_bindings.swap_remove(i);
                 binding.instance_active.store(false, Ordering::Release);
                 binding.teardown(current_task);
-                removed_any = true;
             } else {
                 i += 1;
             }
         }
-        removed_any
     }
 
     async fn cleanup_stale_bindings(
@@ -282,42 +258,15 @@ where
         watcher_state: &Arc<ServiceWatcherState<S>>,
         weak_kernel: &Weak<Kernel>,
     ) {
-        let should_promote = {
+        {
             let Some(kernel) = weak_kernel.upgrade() else {
                 return;
             };
             let system_task = kernel.kthreads.system_task();
             let mut state = self.state.lock();
-            let removed = Self::cleanup_stale_bindings_locked(&mut state, system_task);
-            self.singleton && removed && state.active_bindings.is_empty()
-        };
+            Self::cleanup_stale_bindings_locked(&mut state, system_task);
+        }
         watcher_state.prune_inactive_instances();
-        if should_promote {
-            self.promote_singleton_instance(watcher_state, weak_kernel, None).await;
-        }
-    }
-
-    async fn promote_singleton_instance(
-        &self,
-        watcher_state: &Arc<ServiceWatcherState<S>>,
-        weak_kernel: &Weak<Kernel>,
-        skip_instance: Option<&Arc<AtomicBool>>,
-    ) {
-        for candidate in watcher_state.active_instances() {
-            if skip_instance.is_some_and(|skip| Arc::ptr_eq(&candidate.active, skip)) {
-                continue;
-            }
-            {
-                let mut state = self.state.lock();
-                if !state.active_bindings.is_empty() {
-                    break;
-                }
-                if state.is_rejected(&candidate.active) {
-                    continue;
-                }
-            }
-            self.probe_and_bind_instance(watcher_state, weak_kernel, candidate).await;
-        }
     }
 
     async fn probe_and_bind_instance(
@@ -329,20 +278,10 @@ where
         let Some(probed) = (self.probe)(instance.proxy.clone()).await else {
             return;
         };
-        let should_promote = if let Some(kernel) = weak_kernel.upgrade()
+        if let Some(kernel) = weak_kernel.upgrade()
             && instance.active.load(Ordering::Acquire)
         {
-            self.bind_probed(kernel.kthreads.system_task(), watcher_state, &instance, probed)
-        } else {
-            false
-        };
-        if should_promote {
-            Box::pin(self.promote_singleton_instance(
-                watcher_state,
-                weak_kernel,
-                Some(&instance.active),
-            ))
-            .await;
+            self.bind_probed(kernel.kthreads.system_task(), watcher_state, &instance, probed);
         }
     }
 
@@ -352,28 +291,21 @@ where
         watcher_state: &Arc<ServiceWatcherState<S>>,
         instance: &InstanceEntry<S::Proxy>,
         probed: P,
-    ) -> bool {
-        let (monitored_channel, should_promote) = {
+    ) {
+        let monitored_channel = {
             let mut state = self.state.lock();
 
             // Synchronously tear down any bindings whose channels have already closed or whose
             // service directory entries have been removed or replaced so a restarted provider
             // instance never races against a pending `OnSignals` or `REMOVE_FILE` wakeup.
-            let removed_stale = Self::cleanup_stale_bindings_locked(&mut state, system_task);
+            Self::cleanup_stale_bindings_locked(&mut state, system_task);
 
-            let monitored = if !instance.active.load(Ordering::Acquire)
+            if !instance.active.load(Ordering::Acquire)
                 || state
                     .active_bindings
                     .iter()
                     .any(|binding| Arc::ptr_eq(&binding.instance_active, &instance.active))
-                || state.is_rejected(&instance.active)
             {
-                None
-            } else if self.singleton && !state.active_bindings.is_empty() {
-                log_warn!(
-                    "{}: ignoring additional service instance while singleton driver is bound",
-                    S::SERVICE_NAME
-                );
                 None
             } else {
                 let mut scope = ServiceBindingScope::default();
@@ -384,11 +316,9 @@ where
                     state.active_bindings.push(active);
                     monitored
                 } else {
-                    state.rejected_instances.push(Arc::downgrade(&instance.active));
                     None
                 }
-            };
-            (monitored, self.singleton && removed_stale && state.active_bindings.is_empty())
+            }
         };
 
         watcher_state.prune_inactive_instances();
@@ -426,7 +356,6 @@ where
                 "service_watcher_disconnect_monitor",
             );
         }
-        should_promote
     }
 }
 
@@ -502,12 +431,6 @@ impl<S: ServiceMarker<Proxy: Send + Sync + 'static>> ServiceWatcherState<S> {
 
     fn prune_inactive_instances(&self) {
         self.inner.lock().instances.retain(|entry| entry.active.load(Ordering::Acquire));
-    }
-
-    fn active_instances(&self) -> Vec<InstanceEntry<S::Proxy>> {
-        let mut inner = self.inner.lock();
-        inner.instances.retain(|entry| entry.active.load(Ordering::Acquire));
-        inner.instances.clone()
     }
 
     fn record_instance(
@@ -628,29 +551,7 @@ impl<S: ServiceMarker<Proxy: Send + Sync + 'static>> ServiceWatcher<S> {
     where
         Bind: FnMut(&CurrentTask, Arc<S::Proxy>, &mut ServiceBindingScope) + Send + 'static,
     {
-        Self::register_driver(
-            kernel,
-            marker,
-            /* singleton = */ false,
-            async |proxy| Some(proxy),
-            bind,
-        );
-    }
-
-    /// Registers a singleton driver that binds at most one service instance at a time on the
-    /// kernel's main async executor, ignoring additional instances while bound and promoting a
-    /// remaining active instance if the bound instance disconnects.
-    pub fn register_singleton<Bind>(kernel: &Kernel, marker: S, bind: Bind)
-    where
-        Bind: FnMut(&CurrentTask, Arc<S::Proxy>, &mut ServiceBindingScope) + Send + 'static,
-    {
-        Self::register_driver(
-            kernel,
-            marker,
-            /* singleton = */ true,
-            async |proxy| Some(proxy),
-            bind,
-        );
+        Self::register_with_probe(kernel, marker, async |proxy| Some(proxy), bind);
     }
 
     /// Registers a driver that probes each discovered service instance asynchronously (without
@@ -665,7 +566,7 @@ impl<S: ServiceMarker<Proxy: Send + Sync + 'static>> ServiceWatcher<S> {
     /// kernel's main async executor.
     pub fn register_with_probe<P, Probe, ProbeFut, Bind>(
         kernel: &Kernel,
-        marker: S,
+        _marker: S,
         probe: Probe,
         bind: Bind,
     ) where
@@ -674,7 +575,29 @@ impl<S: ServiceMarker<Proxy: Send + Sync + 'static>> ServiceWatcher<S> {
         ProbeFut: Future<Output = Option<P>> + Send + 'static,
         Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) + Send + 'static,
     {
-        Self::register_driver(kernel, marker, /* singleton = */ false, probe, bind);
+        let state = Self::ensure_watcher_started(kernel);
+        let driver: Arc<dyn ServiceDriver<S>> = DriverEntry::new(probe, bind);
+        let existing_instances = {
+            let mut inner = state.inner.lock();
+            inner.instances.retain(|entry| entry.active.load(Ordering::Acquire));
+            let instances = inner.instances.clone();
+            inner.drivers.push(driver.clone());
+            instances
+        };
+        if !existing_instances.is_empty() {
+            let weak_kernel = kernel.weak_self.clone();
+            kernel.kthreads.spawn_future(
+                move || async move {
+                    futures::future::join_all(
+                        existing_instances
+                            .into_iter()
+                            .map(|instance| driver.handle_instance(&state, &weak_kernel, instance)),
+                    )
+                    .await;
+                },
+                "service_watcher_replay",
+            );
+        }
     }
 
     fn ensure_watcher_started(kernel: &Kernel) -> Arc<ServiceWatcherState<S>> {
@@ -703,41 +626,35 @@ impl<S: ServiceMarker<Proxy: Send + Sync + 'static>> ServiceWatcher<S> {
         state
     }
 
-    fn register_driver<P, Probe, ProbeFut, Bind>(
-        kernel: &Kernel,
-        _marker: S,
-        singleton: bool,
-        probe: Probe,
-        bind: Bind,
-    ) where
-        P: Send + 'static,
-        Probe: Fn(Arc<S::Proxy>) -> ProbeFut + Send + Sync + 'static,
-        ProbeFut: Future<Output = Option<P>> + Send + 'static,
-        Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) + Send + 'static,
-    {
-        let state = Self::ensure_watcher_started(kernel);
-        let driver: Arc<dyn ServiceDriver<S>> = DriverEntry::new(singleton, probe, bind);
-        let existing_instances = {
-            let mut inner = state.inner.lock();
-            inner.instances.retain(|entry| entry.active.load(Ordering::Acquire));
-            let instances = inner.instances.clone();
-            inner.drivers.push(driver.clone());
-            instances
-        };
-        if !existing_instances.is_empty() {
-            let weak_kernel = kernel.weak_self.clone();
-            kernel.kthreads.spawn_future(
-                move || async move {
-                    futures::future::join_all(
-                        existing_instances
-                            .into_iter()
-                            .map(|instance| driver.handle_instance(&state, &weak_kernel, instance)),
-                    )
-                    .await;
-                },
-                "service_watcher_replay",
-            );
-        }
+    /// Serves `service_dir` and connects it to the per-[`Kernel`] [`ServiceWatcher`] for `S` on
+    /// the kernel's main async executor while suppressing the default `/svc/<S::SERVICE_NAME>`
+    /// lookup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called more than once or after any [`Self::register`] or
+    /// [`Self::register_with_probe`] call for `S` on `kernel`.
+    pub fn watch_dir_for_testing(kernel: &Kernel, _marker: S, service_dir: Arc<Simple>) {
+        let state = kernel.expando.get::<ServiceWatcherState<S>>();
+        assert!(
+            !state.watch_started.swap(true, Ordering::AcqRel),
+            "ServiceWatcher::watch_dir_for_testing must be called before registering drivers for {}",
+            S::SERVICE_NAME
+        );
+        let weak_kernel = kernel.weak_self.clone();
+        kernel.kthreads.spawn_future(
+            move || async move {
+                // Serve the test directory inside the future so its `ExecutionScope` and proxy
+                // receiver bind to the `kthreads` executor rather than the caller's thread-local
+                // executor.
+                let proxy =
+                    vfs::directory::serve_read_only(service_dir, vfs::ExecutionScope::new());
+                if let Err(e) = state.watch_service_dir(&weak_kernel, proxy).await {
+                    log_warn!("{}: test service watcher failed: {e:#}", S::SERVICE_NAME);
+                }
+            },
+            "service_watcher_test_dir",
+        );
     }
 }
 
@@ -762,30 +679,6 @@ impl MemberOpener for SyncServiceInstanceOpener {
     }
 }
 
-/// Serves `service_dir` and connects it to the per-[`Kernel`] [`ServiceWatcher`] for `S` on the
-/// kernel's main async executor while suppressing the default `/svc/<S::SERVICE_NAME>` lookup.
-#[cfg(test)]
-pub(crate) fn watch_service_dir_for_testing<S>(kernel: &Kernel, service_dir: Arc<Simple>)
-where
-    S: ServiceMarker<Proxy: Send + Sync + 'static>,
-{
-    let state = kernel.expando.get::<ServiceWatcherState<S>>();
-    state.watch_started.store(true, Ordering::Release);
-    let weak_kernel = kernel.weak_self.clone();
-    kernel.kthreads.spawn_future(
-        move || async move {
-            // Serve the test directory inside the future so its `ExecutionScope` and proxy
-            // receiver bind to the `kthreads` executor rather than the caller's thread-local
-            // executor.
-            let proxy = vfs::directory::serve_read_only(service_dir, vfs::ExecutionScope::new());
-            if let Err(e) = state.watch_service_dir(&weak_kernel, proxy).await {
-                log_warn!("{}: test service watcher failed: {e:#}", S::SERVICE_NAME);
-            }
-        },
-        "service_watcher_test_dir",
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,7 +694,7 @@ mod tests {
 
     fn start_test_service_dir(kernel: &Kernel) -> Arc<Simple> {
         let dir = vfs::directory::immutable::simple();
-        watch_service_dir_for_testing::<fpowerstats::ServiceMarker>(kernel, dir.clone());
+        ServiceWatcher::watch_dir_for_testing(kernel, fpowerstats::ServiceMarker, dir.clone());
         dir
     }
 
@@ -823,9 +716,10 @@ mod tests {
     async fn watches_multiple_instances_concurrently() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let dir = vfs::directory::immutable::simple();
-            add_instance(&dir, "first", |_| {});
-            add_instance(&dir, "second", |_| {});
+            // Start with an empty directory and add both instances after registering so
+            // `watch_service_dir`'s `try_for_each_concurrent` (rather than `service_watcher_replay`)
+            // deterministically dispatches both entries concurrently.
+            let dir = start_test_service_dir(kernel);
 
             let (second_tx, second_rx) = oneshot::channel();
             let second_tx = Arc::new(Mutex::new(Some(second_tx)));
@@ -866,7 +760,8 @@ mod tests {
                 },
             );
 
-            watch_service_dir_for_testing::<fpowerstats::ServiceMarker>(kernel, dir);
+            add_instance(&dir, "first", |_| {});
+            add_instance(&dir, "second", |_| {});
 
             let seen = done_rx.await.expect("both instances discovered concurrently");
             assert_eq!(seen, HashSet::from(["first".to_string(), "second".to_string()]));
@@ -911,7 +806,7 @@ mod tests {
         .await;
     }
 
-    fn register_recording_singleton(
+    fn register_recording_driver(
         kernel: &Arc<Kernel>,
         device_name: &'static str,
         teardown_instance: Option<&'static str>,
@@ -919,7 +814,7 @@ mod tests {
         let (event_tx, event_rx) = mpsc::unbounded();
         let devts = Arc::new(Mutex::new(Vec::new()));
         let devts_for_bind = devts.clone();
-        ServiceWatcher::register_singleton(
+        ServiceWatcher::register(
             kernel,
             fpowerstats::ServiceMarker,
             move |current_task, instance, scope| {
@@ -960,19 +855,10 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             let dir = start_test_service_dir(kernel);
-            let (mut event_rx, devts) = register_recording_singleton(
+            let (mut event_rx, devts) = register_recording_driver(
                 kernel,
                 "watcher_misc",
                 /* teardown_instance = */ None,
-            );
-            let (all_seen_tx, mut all_seen_rx) = mpsc::unbounded();
-
-            ServiceWatcher::register(
-                kernel,
-                fpowerstats::ServiceMarker,
-                move |_current_task, instance, _scope| {
-                    let _ = all_seen_tx.unbounded_send(instance.instance_name().to_string());
-                },
             );
 
             let (first_srv_tx, mut first_srv_rx) = mpsc::unbounded();
@@ -980,7 +866,6 @@ mod tests {
                 let _ = first_srv_tx.unbounded_send(ch);
             });
             assert_eq!(event_rx.next().await.as_deref(), Some("bind:first"));
-            assert_eq!(all_seen_rx.next().await.as_deref(), Some("first"));
             let first_server = first_srv_rx.next().await.expect("first server channel");
 
             let registry = &kernel.device_registry;
@@ -990,24 +875,27 @@ mod tests {
             );
             assert!(registry.get_device(first_devt, DeviceMode::Char).is_ok());
 
-            // Adding `"second"` while `"first"` is active is ignored by the singleton driver.
+            // Closing `"first"` runs teardown hooks in reverse registration order and frees the
+            // misc device ID so a restarted instance can bind cleanly.
+            drop(first_server);
+            assert_eq!(event_rx.next().await.as_deref(), Some("hook2:first"));
+            assert_eq!(event_rx.next().await.as_deref(), Some("hook1:first"));
+            assert!(
+                registry.objects.root.lookup("devices/virtual/misc/watcher_misc".into()).is_none()
+            );
+            assert_eq!(
+                registry.get_device(first_devt, DeviceMode::Char).map(|_| ()),
+                error!(ENODEV)
+            );
+
             let (second_srv_tx, mut second_srv_rx) = mpsc::unbounded();
             add_instance(&dir, "second", move |ch| {
                 let _ = second_srv_tx.unbounded_send(ch);
             });
-            assert_eq!(all_seen_rx.next().await.as_deref(), Some("second"));
-            assert!(event_rx.try_recv().is_err());
-
-            // Closing `"first"` runs teardown hooks in reverse registration order, frees the misc
-            // device ID, and promotes `"second"`.
-            drop(first_server);
-            assert_eq!(event_rx.next().await.as_deref(), Some("hook2:first"));
-            assert_eq!(event_rx.next().await.as_deref(), Some("hook1:first"));
             assert_eq!(event_rx.next().await.as_deref(), Some("bind:second"));
             let second_server = second_srv_rx.next().await.expect("second server channel");
             assert_eq!(devts.lock()[1], first_devt);
 
-            // Closing `"second"` tears down the promoted binding and removes the misc device.
             drop(second_server);
             assert_eq!(event_rx.next().await.as_deref(), Some("hook2:second"));
             assert_eq!(event_rx.next().await.as_deref(), Some("hook1:second"));
@@ -1077,11 +965,11 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn singleton_teardown_during_bind_allows_subsequent_instance() {
+    async fn teardown_during_bind_allows_subsequent_instance() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             let dir = start_test_service_dir(kernel);
-            let (mut event_rx, devts) = register_recording_singleton(
+            let (mut event_rx, devts) = register_recording_driver(
                 kernel,
                 "teardown_misc",
                 /* teardown_instance = */ Some("failing"),
@@ -1107,20 +995,12 @@ mod tests {
                 let _ = healthy_srv_tx.unbounded_send(ch);
             });
             assert_eq!(event_rx.next().await.as_deref(), Some("bind:healthy"));
-            let healthy_server = healthy_srv_rx.next().await.expect("healthy server channel");
+            let _healthy_server = healthy_srv_rx.next().await.expect("healthy server channel");
             let recorded_devts = devts.lock().clone();
             assert_eq!(recorded_devts[1], recorded_devts[0]);
             assert!(
                 registry.objects.root.lookup("devices/virtual/misc/teardown_misc".into()).is_some()
             );
-
-            drop(healthy_server);
-            assert_eq!(event_rx.next().await.as_deref(), Some("hook2:healthy"));
-            assert_eq!(event_rx.next().await.as_deref(), Some("hook1:healthy"));
-            assert!(
-                registry.objects.root.lookup("devices/virtual/misc/teardown_misc".into()).is_none()
-            );
-            assert!(event_rx.try_recv().is_err());
         })
         .await;
     }
@@ -1132,13 +1012,13 @@ mod tests {
         let service_dir = vfs::directory::serve_read_only(dir, vfs::ExecutionScope::new());
         let state = Arc::new(ServiceWatcherState::<fpowerstats::ServiceMarker>::default());
         let called = Arc::new(AtomicBool::new(false));
-        let called_for_bind = called.clone();
+        let called_for_probe = called.clone();
         state.inner.lock().drivers.push(DriverEntry::new(
-            /* singleton = */ false,
-            async |_| Some(()),
-            move |_, (), _| {
-                called_for_bind.store(true, Ordering::SeqCst);
+            move |_| {
+                called_for_probe.store(true, Ordering::SeqCst);
+                async { Some(()) }
             },
+            |_, (), _| {},
         ));
 
         state

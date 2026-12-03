@@ -89,7 +89,11 @@ rustc_test("hvdcp_opti_module_test") {
            "//third_party/rust_crates:futures",
            "//third_party/rust_crates:futures-util",
            "//third_party/rust_crates:zerocopy",
-         ] + [ "//src/lib/fuchsia" ]
+         ] +
+         [
+           "//src/lib/fuchsia",
+           "//src/storage/lib/vfs/rust:vfs",
+         ]
   output_name = "starnix_modules_hvdcp_opti_lib_test"
   lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   exclude_toolchain_tags = [
