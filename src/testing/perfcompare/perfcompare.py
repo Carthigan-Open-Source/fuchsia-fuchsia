@@ -214,7 +214,7 @@ class MultiBootDataset(object):
 
 
 def FormatTestName(results: dict[str, Any]) -> str:
-    return "%s: %s" % (results["test_suite"], results["label"])
+    return f"{results['test_suite']}: {results['label']}"
 
 
 UNIT_ABBREVIATIONS = {"milliseconds": "ms", "nanoseconds": "ns"}

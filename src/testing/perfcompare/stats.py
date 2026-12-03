@@ -22,7 +22,9 @@ def t_pdf(x: float, df: float) -> float:
     """Probability Density Function of Student's t-distribution."""
     coeff = math.exp(math.lgamma((df + 1) / 2) - math.lgamma(df / 2))
     coeff /= math.sqrt(df * math.pi)
-    return coeff * (1 + (x**2) / df) ** (-(df + 1) / 2)
+    # Use math.pow() so type checkers infer float instead of Any
+    # (float ** float can return complex).
+    return coeff * math.pow(1 + (x**2) / df, -(df + 1) / 2)
 
 
 def _beta_cf(

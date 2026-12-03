@@ -692,9 +692,9 @@ class LocalWorkflowTest(TempDirTestCase):
         self.assertEqual(os.listdir(out_dir), [])
 
     def test_extract_task_outputs_from_steps(self):
-        steps = [
+        steps: list[local_workflow._BuildStep] = [
             {"summaryMarkdown": "No url here"},
-            {"otherField": "No summaryMarkdown"},
+            {},  # No summaryMarkdown
             {
                 "summaryMarkdown": (
                     "* [task outputs](https://cas-viewer.appspot.com/projects/p2/instances/i2/blobs/5678/20/tree)\n"

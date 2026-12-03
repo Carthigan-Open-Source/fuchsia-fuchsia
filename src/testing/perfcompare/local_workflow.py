@@ -19,9 +19,10 @@ import shlex
 import statistics
 import subprocess
 import tempfile
+import typing
 import urllib.parse
 from collections.abc import Collection, Sequence, Set
-from typing import Any, Callable, TextIO, TypedDict, TypeVar
+from typing import Any, Callable, NotRequired, TextIO, TypedDict, TypeVar
 
 import perfcompare
 
@@ -55,6 +56,30 @@ class _SampleBuildInfo(TypedDict):
     build_id: str
     rev_info: dict[str, Any]
     date: str
+
+
+class _BuildOutputProperties(TypedDict, total=False):
+    perf_dataset_digest: str
+    perfcompare_dataset_digest: str
+    cas_instance: str
+    failed_test_names: Sequence[str]
+
+
+class _BuildOutput(TypedDict):
+    properties: _BuildOutputProperties
+
+
+class _BuildStep(TypedDict, total=False):
+    summaryMarkdown: str
+
+
+class _BuildInfo(TypedDict):
+    output: _BuildOutput
+    steps: NotRequired[Sequence[_BuildStep]]
+
+
+class _BuildStatusInfo(TypedDict, total=False):
+    status: str
 
 
 def _normalize_build_id(build_id: str) -> str:
@@ -610,7 +635,7 @@ def _process_files(
 
 def _get_build_info(
     bb_tool: pathlib.Path, build_id: str, out_fh: TextIO
-) -> dict[str, Any]:
+) -> _BuildInfo:
     """Uses the `bb` tool to get a build's output properties and steps."""
     cmd = [
         bb_tool,
@@ -624,12 +649,14 @@ def _get_build_info(
     result = subprocess.run(cmd, capture_output=True, text=True, check=True)
 
     try:
-        return json.loads(result.stdout)
+        return typing.cast(_BuildInfo, json.loads(result.stdout))
     except json.JSONDecodeError as e:
         raise RuntimeError(f"Failed to parse bb output as JSON: {e}") from e
 
 
-def _get_perf_dataset(properties: dict[str, Any]) -> tuple[str, str] | None:
+def _get_perf_dataset(
+    properties: _BuildOutputProperties,
+) -> tuple[str, str] | None:
     """Returns the (CAS instance, digest) of a build's aggregated perf dataset.
 
     Returns None if the build did not publish an aggregated dataset.
@@ -665,7 +692,7 @@ def _download_from_cas(
 
 
 def _extract_task_outputs_from_steps(
-    steps: Collection[dict[str, Any]],
+    steps: Collection[_BuildStep],
 ) -> list[tuple[str, str]]:
     """Extracts CAS (instance, digest) pairs of test task outputs.
 
@@ -687,7 +714,7 @@ def _extract_task_outputs_from_steps(
 def _download_task_results(
     cas_tool: pathlib.Path,
     build_id: str,
-    steps: Collection[dict[str, Any]],
+    steps: Collection[_BuildStep],
     failed_tests: Set[str],
     out_dir: str,
     out_fh: TextIO,
@@ -832,7 +859,7 @@ def _get_build_status(bb_tool: pathlib.Path, build_id: str) -> str:
     cmd = [bb_tool, "get", "-json", build_id]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        build_info = json.loads(result.stdout)
+        build_info = typing.cast(_BuildStatusInfo, json.loads(result.stdout))
         return build_info.get("status", "UNKNOWN")
     except (subprocess.CalledProcessError, json.JSONDecodeError):
         return "ERROR"
