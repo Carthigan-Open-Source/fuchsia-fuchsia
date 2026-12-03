@@ -78,6 +78,10 @@ class ThreadHandle {
 
   virtual State GetState() const = 0;
 
+  // Returns true if the thread is currently blocked in a kernel thread-starting exception
+  // (ZX_EXCP_THREAD_STARTING on Zircon).
+  virtual bool IsInThreadStartingException() const { return false; }
+
   // Fills in everything but the stack into the returned thread record. Since the process koid
   // isn't known by the thread handle, it is passed in.
   virtual debug_ipc::ThreadRecord GetThreadRecord(zx_koid_t process_koid) const = 0;
@@ -86,14 +90,18 @@ class ThreadHandle {
   // handle is alive. Returns nullptr on failure. See also WaitForSuspension().
   virtual std::unique_ptr<SuspendHandle> Suspend() = 0;
 
-  // Waits for a previous suspend call to take effect. Does nothing if the thread is already
-  // suspended. Returns true if we could find a valid suspension condition (either suspended or on
-  // an exception). False if timeout or error.
+  // Waits for a previous suspend call to take effect up to |deadline|. Returns true immediately if
+  // the thread is already suspended or blocked on an exception (a thread in an exception cannot
+  // enter kSuspended until the exception is released). Returns false if the thread is dying/dead,
+  // terminates mid-wait, |deadline| expires, or the wait fails.
+  //
+  // Compare with WaitForSuspensionSignal(), which does not treat an exception block as settled.
   virtual bool WaitForSuspension(TickTimePoint deadline) const = 0;
 
-  // Waits strictly for the OS suspended signal (or thread termination) up to |deadline|, without
-  // polling GetState().is_blocked_on_exception(). Returns true only if the thread reached the
-  // suspended state without terminating.
+  // Waits specifically for the kernel ZX_THREAD_SUSPENDED / kSuspended state (or thread
+  // termination) up to |deadline|, returning false while the thread remains blocked on an
+  // exception. Used after releasing ZX_EXCP_THREAD_STARTING in OnThreadStarting() so the thread
+  // settles into kSuspended rather than being treated as stopped on the transient start exception.
   virtual bool WaitForSuspensionSignal(TickTimePoint deadline) const = 0;
 
   // Registers -------------------------------------------------------------------------------------

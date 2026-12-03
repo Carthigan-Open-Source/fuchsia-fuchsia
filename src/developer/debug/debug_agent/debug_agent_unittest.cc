@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include "src/developer/debug/debug_agent/arch.h"
+#include "src/developer/debug/debug_agent/failing_write_stream.h"
 #include "src/developer/debug/debug_agent/mock_debug_agent_harness.h"
 #include "src/developer/debug/debug_agent/mock_exception_handle.h"
 #include "src/developer/debug/debug_agent/mock_job_handle.h"
@@ -33,6 +34,7 @@
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/ipc/records.h"
 #include "src/developer/debug/shared/logging/debug.h"
+#include "src/developer/debug/shared/logging/logging.h"
 #include "src/developer/debug/shared/message_loop.h"
 #include "src/developer/debug/shared/test_with_loop.h"
 #include "src/lib/fxl/strings/string_printf.h"
@@ -516,17 +518,16 @@ TEST_F(DebugAgentTests, OnUpdateGlobalSettings) {
 
   {
     const debug_ipc::UpdateGlobalSettingsRequest request = {
-        .exception_strategies =
+        .exception_strategies = {
             {
-                {
-                    .type = debug_ipc::ExceptionType::kGeneral,
-                    .value = debug_ipc::ExceptionStrategy::kSecondChance,
-                },
-                {
-                    .type = debug_ipc::ExceptionType::kPageFault,
-                    .value = debug_ipc::ExceptionStrategy::kSecondChance,
-                },
+                .type = debug_ipc::ExceptionType::kGeneral,
+                .value = debug_ipc::ExceptionStrategy::kSecondChance,
             },
+            {
+                .type = debug_ipc::ExceptionType::kPageFault,
+                .value = debug_ipc::ExceptionStrategy::kSecondChance,
+            },
+        },
     };
     debug_ipc::UpdateGlobalSettingsReply reply;
     remote_api->OnUpdateGlobalSettings(request, &reply);
@@ -540,13 +541,12 @@ TEST_F(DebugAgentTests, OnUpdateGlobalSettings) {
 
   {
     const debug_ipc::UpdateGlobalSettingsRequest request = {
-        .exception_strategies =
+        .exception_strategies = {
             {
-                {
-                    .type = debug_ipc::ExceptionType::kGeneral,
-                    .value = debug_ipc::ExceptionStrategy::kFirstChance,
-                },
+                .type = debug_ipc::ExceptionType::kGeneral,
+                .value = debug_ipc::ExceptionStrategy::kFirstChance,
             },
+        },
     };
     debug_ipc::UpdateGlobalSettingsReply reply;
     remote_api->OnUpdateGlobalSettings(request, &reply);
@@ -1301,6 +1301,66 @@ TEST_F(DebugAgentTests, JobOnlyAttachEmitsRunningThreadStartOnZircon) {
   filter_config.job_only = true;
   ASSERT_NO_FATAL_FAILURE(
       RunZirconJobStartupTest(loop(), filter_config, /*expect_process_attached=*/false));
+}
+
+TEST_F(DebugAgentTests, ClientSuspendAllDefersClearStateOnWriteError) {
+  for (bool fail_process_suspend : {false, true}) {
+    constexpr zx_koid_t kProcess1Koid = 9001;
+    constexpr zx_koid_t kProcess2Koid = 9002;
+    constexpr zx_koid_t kThread1Koid = 9011;
+    constexpr zx_koid_t kThread2Koid = 9012;
+
+    FailingWriteAgentSetup setup;
+    ASSERT_TRUE(setup.agent->is_connected());
+
+    MockProcess* proc1 = setup.AddProcess(kProcess1Koid);
+    proc1->mock_process_handle().set_suspend_fails(fail_process_suspend);
+    proc1->mock_process_handle().set_threads({MockThreadHandle(kThread1Koid, "t1")});
+
+    MockProcess* proc2 = setup.AddProcess(kProcess2Koid);
+    proc2->mock_process_handle().set_suspend_fails(fail_process_suspend);
+    proc2->mock_process_handle().set_threads({MockThreadHandle(kThread2Koid, "t2")});
+
+    // ClientSuspendAll triggers NotifyThreadStarting on the first thread, which fails to write on
+    // the stream. Disconnect() runs synchronously so subsequent notifications become no-ops, while
+    // ClearState() and QuitNow() are deferred to the message loop so in-flight suspension
+    // completes.
+    std::vector<debug_ipc::ProcessThreadId> suspended = setup.agent->ClientSuspendAll();
+    EXPECT_FALSE(setup.agent->is_connected());
+    EXPECT_EQ(setup.stream->write_calls(), 1u);
+    EXPECT_EQ(suspended.size(), 2u);
+    EXPECT_NE(setup.agent->GetDebuggedProcess(kProcess1Koid), nullptr);
+    EXPECT_NE(setup.agent->GetDebuggedProcess(kProcess2Koid), nullptr);
+
+    ExpectDeferredQuitNow(loop());
+    EXPECT_EQ(setup.agent->GetDebuggedProcess(kProcess1Koid), nullptr);
+    EXPECT_EQ(setup.agent->GetDebuggedProcess(kProcess2Koid), nullptr);
+  }
+}
+
+TEST_F(DebugAgentTests, StreamErrorDoesNotQuitLoopAfterAgentDestroyed) {
+  constexpr zx_koid_t kProcessKoid = 9003;
+  constexpr zx_koid_t kThreadKoid = 9013;
+
+  FailingWriteAgentSetup setup;
+  ASSERT_TRUE(setup.agent->is_connected());
+  MockProcess* proc = setup.AddProcess(kProcessKoid);
+  proc->mock_process_handle().set_threads({MockThreadHandle(kThreadKoid, "t1")});
+
+  std::ignore = setup.agent->ClientSuspendAll();
+  EXPECT_FALSE(setup.agent->is_connected());
+  EXPECT_EQ(setup.stream->write_calls(), 1u);
+
+  debug::LogBackend::Unset();
+  setup.agent.reset();
+
+  bool sentinel_ran = false;
+  loop().PostTask(FROM_HERE, [&] {
+    sentinel_ran = true;
+    loop().QuitNow();
+  });
+  loop().Run();
+  EXPECT_TRUE(sentinel_ran);
 }
 
 }  // namespace

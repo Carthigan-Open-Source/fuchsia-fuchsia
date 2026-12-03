@@ -99,16 +99,16 @@ bool MockThreadHandle::is_process_suspended() const {
   }
   const int count = *process_suspend_count_;
   FX_DCHECK(count >= 0);
-  return count > 0 && CanSuspendState(state_);
+  return count > 0 && CanSuspendState(*state_);
 }
 
 ThreadHandle::State MockThreadHandle::GetState() const {
   const int thread_count = suspend_count();
   FX_DCHECK(thread_count >= 0);
-  if ((thread_count > 0 && CanSuspendState(state_)) || is_process_suspended()) {
+  if ((thread_count > 0 && CanSuspendState(*state_)) || is_process_suspended()) {
     return State(debug_ipc::ThreadRecord::State::kSuspended);
   }
-  return state_;
+  return *state_;
 }
 
 debug_ipc::ThreadRecord MockThreadHandle::GetThreadRecord(zx_koid_t process_koid) const {
@@ -122,12 +122,28 @@ debug_ipc::ThreadRecord MockThreadHandle::GetThreadRecord(zx_koid_t process_koid
 }
 
 std::unique_ptr<SuspendHandle> MockThreadHandle::Suspend() {
+  ++(*suspend_calls_);
+  if (*suspend_fails_) {
+    return nullptr;
+  }
   return std::make_unique<MockSuspendHandle>(suspend_count_);
 }
 
-bool MockThreadHandle::WaitForSuspension(TickTimePoint deadline) const { return true; }
+bool MockThreadHandle::WaitForSuspension(TickTimePoint deadline) const {
+  ++(*wait_for_suspension_calls_);
+  if (*on_wait_for_suspension_) {
+    return (*on_wait_for_suspension_)();
+  }
+  // Existing mock callers assume WaitForSuspension succeeds immediately without explicitly
+  // requiring an active suspend handle or exception state, whereas WaitForSuspensionSignal checks
+  // GetState() == kSuspended so tests exercising exception-release transitions (e.g.,
+  // OnThreadStarting) observe false until the thread actually leaves the exception.
+  return true;
+}
 
-bool MockThreadHandle::WaitForSuspensionSignal(TickTimePoint) const { return is_suspended(); }
+bool MockThreadHandle::WaitForSuspensionSignal(TickTimePoint) const {
+  return GetState().state == debug_ipc::ThreadRecord::State::kSuspended;
+}
 
 std::optional<GeneralRegisters> MockThreadHandle::GetGeneralRegisters() const {
   return general_registers_;

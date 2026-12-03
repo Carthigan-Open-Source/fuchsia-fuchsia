@@ -9,10 +9,13 @@
 #include <lib/fit/result.h>
 #include <zircon/types.h>
 
+#include <cstddef>
 #include <memory>
+#include <set>
 #include <vector>
 
 #include "src/developer/debug/debug_agent/suspend_handle.h"
+#include "src/developer/debug/debug_agent/time.h"
 #include "src/developer/debug/shared/status.h"
 
 // TODO(https://fxbug.dev/581892793): Switch to #ifdef and #elifdef once reclient's C++ include
@@ -100,9 +103,35 @@ class ProcessHandle {
 
   virtual std::vector<std::unique_ptr<ThreadHandle>> GetChildThreads() const = 0;
 
+  // Returns true if GetChildThreads() returns suspendable thread handles for untracked threads
+  // discovered while pausing the process. False on Linux because GetChildThreads() returns
+  // unattached LinuxTasks for non-main threads, which must arrive through OnThreadStarting.
+  virtual bool SupportsSuspendTimeThreadDiscovery() const { return true; }
+
   // Asynchronously suspends all threads in the process. As long as the returned handle is alive,
   // the process will remain suspended. Returns nullptr on failure or if unsupported.
   virtual std::unique_ptr<SuspendHandle> Suspend() = 0;
+
+  // Maximum number of enumeration passes used when coalescing newly spawned threads during process
+  // suspension. Bounds repeated discovery under sustained thread churn while giving burst spawns
+  // enough passes to settle.
+  static constexpr size_t kMaxThreadCoalescePasses = 8;
+
+  struct WaitForThreadsSuspendedResult {
+    std::set<zx_koid_t> waited_koids;
+    bool settled = false;
+  };
+
+  // Waits for all live threads of a suspended process to settle against |deadline|, re-enumerating
+  // across a bounded number of passes to catch threads created while the suspend landed.
+  //
+  // |waited_koids| contains all observed thread KOIDs, including dying/dead threads skipped from
+  // waiting and any threads that did not settle. |settled| is true only when a pass observes no
+  // new live threads and every observed live thread either settled (WaitForSuspension returned
+  // true) or became kDying/kDead before |deadline|.
+  //
+  // This is not virtual because it can be implemented entirely in terms of the virtual interface.
+  WaitForThreadsSuspendedResult WaitForThreadsSuspended(TickTimePoint deadline) const;
 
   // Get the Koid of the enclosing job.
   virtual zx_koid_t GetJobKoid() const = 0;
@@ -177,6 +206,11 @@ class ProcessHandle {
   virtual debug::Status SaveMinidump(const std::vector<DebuggedThread*>& threads,
                                      std::vector<uint8_t>* core_data) = 0;
 };
+
+// Waits for |handle| to settle before |deadline|. Returns false if |deadline| has already passed,
+// true if WaitForSuspension(|deadline|) returns true, and otherwise re-checks |handle.GetState()|
+// and returns true only if the thread is kDying or kDead.
+bool WaitForThreadSuspensionBeforeDeadline(const ThreadHandle& handle, TickTimePoint deadline);
 
 }  // namespace debug_agent
 

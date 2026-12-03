@@ -24,6 +24,7 @@ class ZirconThreadHandle final : public ThreadHandle {
   zx_koid_t GetKoid() const override { return thread_koid_; }
   std::string GetName() const override;
   State GetState() const override;
+  bool IsInThreadStartingException() const override;
   debug_ipc::ThreadRecord GetThreadRecord(zx_koid_t process_koid) const override;
   std::unique_ptr<SuspendHandle> Suspend() override;
   bool WaitForSuspension(TickTimePoint deadline) const override;
@@ -44,6 +45,8 @@ class ZirconThreadHandle final : public ThreadHandle {
   bool UninstallWatchpoint(const debug::AddressRange& range) override;
 
  private:
+  bool WaitForSuspensionState(TickTimePoint deadline, bool accept_exception) const;
+
   zx_koid_t thread_koid_;
   zx::thread thread_;
 };

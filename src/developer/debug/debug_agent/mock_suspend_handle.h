@@ -5,6 +5,7 @@
 #ifndef SRC_DEVELOPER_DEBUG_DEBUG_AGENT_MOCK_SUSPEND_HANDLE_H_
 #define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_MOCK_SUSPEND_HANDLE_H_
 
+#include <lib/fit/function.h>
 #include <lib/syslog/cpp/macros.h>
 
 #include <memory>
@@ -17,7 +18,8 @@ namespace debug_agent {
 // indicate suspension.
 class MockSuspendHandle : public SuspendHandle {
  public:
-  explicit MockSuspendHandle(std::shared_ptr<int> count) : count_(std::move(count)) {
+  explicit MockSuspendHandle(std::shared_ptr<int> count, fit::closure on_destroy = {})
+      : count_(std::move(count)), on_destroy_(std::move(on_destroy)) {
     FX_DCHECK(*count_ >= 0);
     ++(*count_);
   }
@@ -25,10 +27,14 @@ class MockSuspendHandle : public SuspendHandle {
   ~MockSuspendHandle() override {
     FX_CHECK(*count_ > 0);
     --(*count_);
+    if (on_destroy_) {
+      on_destroy_();
+    }
   }
 
  private:
   std::shared_ptr<int> count_;
+  fit::closure on_destroy_;
 };
 
 }  // namespace debug_agent

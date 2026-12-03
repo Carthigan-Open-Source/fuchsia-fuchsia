@@ -10,7 +10,9 @@
 #include <zircon/syscalls/exception.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
+#include <set>
 #include <utility>
 
 #include "src/developer/debug/debug_agent/align.h"
@@ -22,6 +24,7 @@
 #include "src/developer/debug/debug_agent/hardware_breakpoint.h"
 #include "src/developer/debug/debug_agent/process_breakpoint.h"
 #include "src/developer/debug/debug_agent/software_breakpoint.h"
+#include "src/developer/debug/debug_agent/suspend_handle.h"
 #include "src/developer/debug/debug_agent/thread_handle.h"
 #include "src/developer/debug/debug_agent/time.h"
 #include "src/developer/debug/debug_agent/watchpoint.h"
@@ -78,6 +81,17 @@ void LogRegisterBreakpoint(debug::FileLineFunction location, DebuggedProcess* pr
     ss << " (one shot)";
 
   DEBUG_LOG_WITH_LOCATION(Process, location) << ss.str();
+}
+
+void TryClientSuspendThread(DebuggedThread* thread, zx_koid_t process_koid,
+                            std::vector<debug_ipc::ProcessThreadId>* suspended) {
+  if (!thread || thread->is_client_suspended()) {
+    return;
+  }
+  thread->ClientSuspend(false);
+  if (thread->is_client_suspended()) {
+    suspended->push_back({.process = process_koid, .thread = thread->koid()});
+  }
 }
 
 }  // namespace
@@ -683,32 +697,132 @@ void DebuggedProcess::InjectThreadForTest(std::unique_ptr<DebuggedThread> thread
   threads_[koid] = std::move(thread);
 }
 
-std::vector<debug_ipc::ProcessThreadId> DebuggedProcess::ClientSuspendAllThreads(
+std::vector<zx_koid_t> DebuggedProcess::DiscoverSuspendableThreads() {
+  FX_DCHECK(process_handle_->SupportsSuspendTimeThreadDiscovery());
+  std::vector<zx_koid_t> newly_discovered_koids;
+  for (auto& thread : process_handle_->GetChildThreads()) {
+    zx_koid_t thread_koid = thread->GetKoid();
+    if (threads_.contains(thread_koid)) {
+      continue;
+    }
+    ThreadHandle::State state = thread->GetState();
+    // Skip threads that are already dying or dead (for example, after OnThreadExiting erased
+    // them but before the kernel finishes removing the thread from the process) so they are not
+    // re-adopted or announced via NotifyThreadStarting.
+    if (state.state == debug_ipc::ThreadRecord::State::kDying ||
+        state.state == debug_ipc::ThreadRecord::State::kDead) {
+      continue;
+    }
+    // On an attached process, an untracked thread blocked specifically in ZX_EXCP_THREAD_STARTING
+    // will be delivered to OnThreadStarting. Defer it so it transitions to kSuspended after the
+    // start exception closes instead of reporting State::kBlocked here, while still discovering
+    // pre-existing untracked threads blocked in non-start exceptions.
+    if (IsAttached() && state.is_blocked_on_exception() && thread->IsInThreadStartingException()) {
+      continue;
+    }
+    threads_.emplace(thread_koid,
+                     std::make_unique<DebuggedThread>(debug_agent_, this, std::move(thread)));
+    newly_discovered_koids.push_back(thread_koid);
+  }
+  return newly_discovered_koids;
+}
+
+std::vector<debug_ipc::ProcessThreadId> DebuggedProcess::SuspendAllTrackedThreads(
     zx_koid_t except_thread) {
+  const zx_koid_t process_koid = koid();
+  std::vector<debug_ipc::ProcessThreadId> suspended;
+  for (const auto& [thread_koid, thread] : threads_) {
+    if (thread_koid != except_thread) {
+      TryClientSuspendThread(thread.get(), process_koid, &suspended);
+    }
+  }
+  return suspended;
+}
+
+std::vector<debug_ipc::ProcessThreadId> DebuggedProcess::SuspendThreads(
+    const std::vector<zx_koid_t>& thread_koids) const {
+  const zx_koid_t process_koid = koid();
+  std::vector<debug_ipc::ProcessThreadId> suspended;
+  for (zx_koid_t thread_koid : thread_koids) {
+    TryClientSuspendThread(GetThread(thread_koid), process_koid, &suspended);
+  }
+  return suspended;
+}
+
+void DebuggedProcess::WaitForThreadsSuspension(
+    const std::vector<debug_ipc::ProcessThreadId>& thread_ids, TickTimePoint deadline,
+    const std::set<zx_koid_t>* already_waited_koids) const {
+  for (const debug_ipc::ProcessThreadId& id : thread_ids) {
+    if (already_waited_koids && already_waited_koids->contains(id.thread)) {
+      continue;
+    }
+    if (DebuggedThread* thread = GetThread(id.thread)) {
+      WaitForThreadSuspensionBeforeDeadline(thread->thread_handle(), deadline);
+    }
+  }
+}
+
+void DebuggedProcess::NotifyNewThreads(const std::vector<zx_koid_t>& thread_koids) const {
+  for (zx_koid_t thread_koid : thread_koids) {
+    if (DebuggedThread* thread = GetThread(thread_koid)) {
+      thread->SendThreadNotification();
+    }
+  }
+}
+
+std::vector<debug_ipc::ProcessThreadId> DebuggedProcess::ClientSuspendAllThreads(
+    zx_koid_t except_thread, TickTimePoint deadline) {
   DEBUG_LOG(Process) << LogPreamble(this) << "DebuggedProcess::ClientSuspendAllThreads";
-  // Also suspend new threads.
   suspend_new_threads_ = true;
 
-  std::vector<debug_ipc::ProcessThreadId> suspended_thread_ids;
+  if (except_thread == ZX_KOID_INVALID) {
+    // Acquiring a temporary process-level token suspends all existing threads atomically in the
+    // kernel and ensures newly created threads start suspended until we hand off to per-thread
+    // client suspend tokens.
+    if (std::unique_ptr<SuspendHandle> process_suspend = process_handle_->Suspend()) {
+      std::set<zx_koid_t> waited_koids;
+      std::vector<zx_koid_t> newly_discovered_koids;
+      if (process_handle_->SupportsSuspendTimeThreadDiscovery()) {
+        waited_koids = process_handle_->WaitForThreadsSuspended(deadline).waited_koids;
+        newly_discovered_koids = DiscoverSuspendableThreads();
+      }
 
-  // Issue the suspension order for all the threads.
-  for (auto& [thread_koid, thread] : threads_) {
-    // Do an asynchronous suspend. We'll wait for the suspension at the bottom. If there is more
-    // than one thread this allows waiting for each to complete in parallel instead of series.
-    //
-    // Here we explitly check for something already suspended, even if re-suspending it is a no-op,
-    // because we don't want to report its state as changed.
-    if (thread_koid != except_thread && !thread->is_client_suspended()) {
-      suspended_thread_ids.push_back({.process = koid(), .thread = thread_koid});
-      thread->ClientSuspend(false);
+      // Hand off suspension to per-thread client suspend handles before releasing the temporary
+      // process token so individual threads can still be resumed or stepped over breakpoints.
+      std::vector<debug_ipc::ProcessThreadId> suspended_thread_ids =
+          SuspendAllTrackedThreads(ZX_KOID_INVALID);
+      WaitForThreadsSuspension(suspended_thread_ids, deadline, &waited_koids);
+
+      process_suspend.reset();
+      NotifyNewThreads(newly_discovered_koids);
+      return suspended_thread_ids;
     }
   }
 
-  // Wait on the notification for each thread.
-  auto deadline = DebuggedThread::DefaultSuspendDeadline();
-  for (const debug_ipc::ProcessThreadId& id : suspended_thread_ids) {
-    if (DebuggedThread* thread = GetThread(id.thread))
-      thread->thread_handle().WaitForSuspension(deadline);
+  std::vector<debug_ipc::ProcessThreadId> suspended_thread_ids =
+      SuspendAllTrackedThreads(except_thread);
+  WaitForThreadsSuspension(suspended_thread_ids, deadline);
+
+  if (!process_handle_->SupportsSuspendTimeThreadDiscovery()) {
+    return suspended_thread_ids;
+  }
+
+  // Without a process-level suspend token, re-enumerate and suspend any threads spawned while the
+  // initial threads were stopping. Defer NotifyThreadStarting until newly discovered threads have
+  // suspended and settled so the client receives their suspended state and minimal stacks.
+  for (size_t pass = 0; pass < ProcessHandle::kMaxThreadCoalescePasses; ++pass) {
+    std::vector<zx_koid_t> newly_discovered_koids = DiscoverSuspendableThreads();
+    if (newly_discovered_koids.empty()) {
+      break;
+    }
+    std::vector<debug_ipc::ProcessThreadId> pass_suspended = SuspendThreads(newly_discovered_koids);
+    WaitForThreadsSuspension(pass_suspended, deadline);
+    suspended_thread_ids.insert(suspended_thread_ids.end(), pass_suspended.begin(),
+                                pass_suspended.end());
+    NotifyNewThreads(newly_discovered_koids);
+    if (std::chrono::steady_clock::now() >= deadline) {
+      break;
+    }
   }
 
   return suspended_thread_ids;

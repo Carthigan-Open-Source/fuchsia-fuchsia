@@ -86,6 +86,11 @@ Callers and implementations must preserve these invariants:
   Fuchsia) on the current thread before constructing `DebugAgent`. The
   `debug::StreamBuffer` passed to `DebugAgent::Connect` or `RemoteAPIAdapter`
   must outlive the adapter.
+- Stream write/close error callbacks in
+  `DebugAgent::TakeAndConnectRemoteAPIStream` must call `Disconnect()`
+  synchronously so `is_connected()` clears immediately, then post `ClearState()`
+  and `QuitNow()` to `debug::MessageLoop::Current()` (via a `WeakPtr` captured
+  before `Disconnect()`) so in-flight callers are not torn down re-entrantly.
 - `DebugAgent::SendNotification` requires `ipc_version_ > 0` (negotiated via the
   IPC `Hello` handshake) before serializing notifications to a stream.
 - Call `Init()` and check for an OK `debug::Status` before using any
@@ -133,6 +138,13 @@ Callers and implementations must preserve these invariants:
   `ClientSuspend(false)` before `exception.reset()`, then call
   `WaitForSuspensionSignal` to wait for the suspended signal without accepting a
   blocked exception state.
+- `DebuggedProcess::ClientSuspendAllThreads` discovers untracked threads during
+  suspension only when `ProcessHandle::SupportsSuspendTimeThreadDiscovery` is
+  true (true on Zircon; false on Linux, where `GetChildThreads` returns
+  unattached non-main `LinuxTask`s and cloned threads arrive through
+  `OnThreadStarting`). When discovering untracked threads, it skips dying or
+  dead threads and, on attached processes, defers threads still blocked in
+  `ZX_EXCP_THREAD_STARTING` to `OnThreadStarting`.
 - On deferred-module attaches where `ShouldDeferModules` is true,
   `DebugAgent::OnProcessChanged` must not send transient `State::kBlocked`
   notifications for the thread held in a job exception. On `kWeak` process

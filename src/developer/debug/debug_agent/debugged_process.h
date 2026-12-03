@@ -9,6 +9,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -18,9 +19,11 @@
 #include "src/developer/debug/debug_agent/process_handle.h"
 #include "src/developer/debug/debug_agent/process_handle_observer.h"
 #include "src/developer/debug/debug_agent/stdio_handles.h"
+#include "src/developer/debug/debug_agent/time.h"
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/shared/message_loop.h"
 #include "src/lib/fxl/macros.h"
+#include "src/lib/fxl/memory/weak_ptr.h"
 
 namespace debug_agent {
 
@@ -99,16 +102,20 @@ class DebuggedProcess : public ProcessHandleObserver {
 
   void InjectThreadForTest(std::unique_ptr<DebuggedThread> thread);
 
-  // Synchronously pauses all threads in the process from the perspective of the client. This issues
-  // ClientSuspend() on all threads (see that for more on what "client" means).
+  // Synchronously pauses all threads in the process from the perspective of the client, waiting up
+  // to |deadline| for each thread to settle. When |except_thread| is ZX_KOID_INVALID and the
+  // process handle supports process-level suspension, acquires a temporary process suspend token to
+  // coalesce newly spawned threads before handing off to per-thread client suspend tokens;
+  // otherwise falls back to bounded per-thread coalescing passes.
   //
-  // The except_thread can be passed which indicates a thread to ship when suspending. This is for
-  // certain operations that want to do something to all other threads.
+  // Newly discovered untracked threads are adopted and reported via NotifyThreadStarting (unless
+  // attached and held in ZX_EXCP_THREAD_STARTING, which is deferred to OnThreadStarting).
   //
-  // The affected threads are returned. If a thread is already in a client suspend, it will not be
-  // affected and it will not be returned in the result.
+  // The affected threads are returned. Threads already in a client suspend or whose suspend fails
+  // are omitted.
   std::vector<debug_ipc::ProcessThreadId> ClientSuspendAllThreads(
-      zx_koid_t except_thread = ZX_KOID_INVALID);
+      zx_koid_t except_thread = ZX_KOID_INVALID,
+      TickTimePoint deadline = DebuggedThread::DefaultSuspendDeadline());
 
   // Returns the thread or null if there is no known thread for this koid.
   DebuggedThread* GetThread(zx_koid_t thread_koid) const;
@@ -211,6 +218,30 @@ class DebuggedProcess : public ProcessHandleObserver {
   bool from_limbo() const { return from_limbo_; }
 
  private:
+  // Enumerates untracked suspendable threads from process_handle_, adopts them into threads_, and
+  // returns their KOIDs. Skips dying/dead threads and, when attached, untracked threads blocked in
+  // ZX_EXCP_THREAD_STARTING (which will arrive via OnThreadStarting). Requires
+  // process_handle_->SupportsSuspendTimeThreadDiscovery() to be true.
+  std::vector<zx_koid_t> DiscoverSuspendableThreads();
+
+  // Issues asynchronous ClientSuspend(false) for tracked threads (excluding |except_thread| and
+  // already client-suspended threads) and returns those that acquired a client suspend token.
+  std::vector<debug_ipc::ProcessThreadId> SuspendAllTrackedThreads(zx_koid_t except_thread);
+
+  // Issues asynchronous ClientSuspend(false) for each tracked thread in |thread_koids| that is not
+  // already client-suspended and returns those that acquired a client suspend token.
+  std::vector<debug_ipc::ProcessThreadId> SuspendThreads(
+      const std::vector<zx_koid_t>& thread_koids) const;
+
+  // Waits up to |deadline| for each thread in |thread_ids| not present in |already_waited_koids|
+  // to settle into a suspended state.
+  void WaitForThreadsSuspension(const std::vector<debug_ipc::ProcessThreadId>& thread_ids,
+                                TickTimePoint deadline,
+                                const std::set<zx_koid_t>* already_waited_koids = nullptr) const;
+
+  // Sends NotifyThreadStarting for each tracked thread in |thread_koids|.
+  void NotifyNewThreads(const std::vector<zx_koid_t>& thread_koids) const;
+
   void OnStdout(bool close);
   void OnStderr(bool close);
 

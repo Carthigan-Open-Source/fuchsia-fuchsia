@@ -5,6 +5,8 @@
 #ifndef SRC_DEVELOPER_DEBUG_DEBUG_AGENT_MOCK_THREAD_HANDLE_H_
 #define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_MOCK_THREAD_HANDLE_H_
 
+#include <lib/fit/function.h>
+
 #include <map>
 #include <memory>
 #include <utility>
@@ -24,7 +26,8 @@ class MockThreadHandle final : public ThreadHandle {
 
   // Sets the underlying thread state. Active thread-level or process-level suspension overrides
   // GetState to kSuspended unless the thread is blocked on an exception, dying, or dead.
-  void set_state(State s) { state_ = s; }
+  void set_state(State s) { *state_ = s; }
+  void set_in_thread_starting_exception(bool value) { in_thread_starting_exception_ = value; }
 
   // Sets the values to be returned for the given register category query.
   void SetRegisterCategory(debug::RegisterCategory cat, std::vector<debug::RegisterValue> values);
@@ -60,6 +63,13 @@ class MockThreadHandle final : public ThreadHandle {
     process_suspend_count_ = std::move(count);
   }
 
+  void set_suspend_fails(bool fails) { *suspend_fails_ = fails; }
+  void set_on_wait_for_suspension(fit::function<bool()> cb) {
+    *on_wait_for_suspension_ = std::move(cb);
+  }
+  int suspend_calls() const { return *suspend_calls_; }
+  int wait_for_suspension_calls() const { return *wait_for_suspension_calls_; }
+
   bool single_step() const { return single_step_; }
 
   // ThreadHandle implementation.
@@ -68,6 +78,7 @@ class MockThreadHandle final : public ThreadHandle {
   zx_koid_t GetKoid() const override { return thread_koid_; }
   std::string GetName() const override { return name_; }
   State GetState() const override;
+  bool IsInThreadStartingException() const override { return in_thread_starting_exception_; }
   debug_ipc::ThreadRecord GetThreadRecord(zx_koid_t process_koid) const override;
   std::unique_ptr<SuspendHandle> Suspend() override;
   bool WaitForSuspension(TickTimePoint deadline) const override;
@@ -97,7 +108,8 @@ class MockThreadHandle final : public ThreadHandle {
 
   std::vector<debug::RegisterValue> registers_[std::to_underlying(debug::RegisterCategory::kLast)];
 
-  State state_;
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+  bool in_thread_starting_exception_ = false;
   bool single_step_ = false;
   GeneralRegisters general_registers_;
   DebugRegisters debug_registers_;
@@ -118,6 +130,11 @@ class MockThreadHandle final : public ThreadHandle {
   std::shared_ptr<int> suspend_count_;
   // Optional shared count owned by MockProcessHandle.
   std::shared_ptr<int> process_suspend_count_;
+  std::shared_ptr<bool> suspend_fails_ = std::make_shared<bool>(false);
+  std::shared_ptr<int> suspend_calls_ = std::make_shared<int>(0);
+  std::shared_ptr<int> wait_for_suspension_calls_ = std::make_shared<int>(0);
+  std::shared_ptr<fit::function<bool()>> on_wait_for_suspension_ =
+      std::make_shared<fit::function<bool()>>();
 };
 
 }  // namespace debug_agent

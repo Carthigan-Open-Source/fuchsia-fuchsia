@@ -5,6 +5,7 @@
 #include "src/developer/debug/debug_agent/zircon_thread_handle.h"
 
 #include <lib/zx/clock.h>
+#include <zircon/syscalls/exception.h>
 
 #include <algorithm>
 #include <chrono>
@@ -97,6 +98,15 @@ ThreadHandle::State ZirconThreadHandle::GetState() const {
   return State(debug_ipc::ThreadRecord::State::kDead);  // Assume failures mean the thread is dead.
 }
 
+bool ZirconThreadHandle::IsInThreadStartingException() const {
+  zx_exception_report_t report = {};
+  if (thread_.get_info(ZX_INFO_THREAD_EXCEPTION_REPORT,  // NOLINT(bugprone-signed-bitwise)
+                       &report, sizeof(report), nullptr, nullptr) != ZX_OK) {
+    return false;
+  }
+  return report.header.type == ZX_EXCP_THREAD_STARTING;
+}
+
 std::unique_ptr<SuspendHandle> ZirconThreadHandle::Suspend() {
   zx::suspend_token token;
   if (thread_.suspend(&token) != ZX_OK) {
@@ -107,58 +117,38 @@ std::unique_ptr<SuspendHandle> ZirconThreadHandle::Suspend() {
 }
 
 bool ZirconThreadHandle::WaitForSuspension(TickTimePoint deadline) const {
-  // The thread could already be suspended. This bypasses a wait cycle in that case.
-  if (GetState().state == debug_ipc::ThreadRecord::State::kSuspended)
-    return true;  // Already suspended, success.
-
-  // This function is complex because a thread in an exception state can't be suspended (bug 33562).
-  // Delivery of exceptions are queued on the exception port so our cached state may be stale, and
-  // exceptions can also race with our suspend call.
-  //
-  // To manually stress-test this code, write a one-line infinite loop:
-  //   volatile bool done = false;
-  //   while (!done) {}
-  // and step over it with "next". This will cause an infinite flood of single-step exceptions as
-  // fast as the debugger can process them. Pausing after doing the "next" will trigger a
-  // suspension and is more likely to race with an exception.
-
-  // If an exception happens before the suspend does, we'll never get the suspend signal and we'll
-  // end up waiting for the entire timeout just to be able to tell the difference between
-  // suspended and exception. To avoid waiting for a long timeout to tell the difference, wait for
-  // short timeouts multiple times.
-  auto poll_time = zx::msec(10);
-  zx_status_t status = ZX_OK;
-  do {
-    // Before waiting, check the thread state from the kernel because of queue described above.
-    if (GetState().is_blocked_on_exception())
-      return true;
-
-    zx_signals_t observed;
-    status = thread_.wait_one(ZX_THREAD_SUSPENDED,  // NOLINT(bugprone-signed-bitwise)
-                              zx::deadline_after(poll_time), &observed);
-    if (status == ZX_OK && (observed & ZX_THREAD_SUSPENDED))  // NOLINT(bugprone-signed-bitwise)
-      return true;
-
-  } while (status == ZX_ERR_TIMED_OUT && std::chrono::steady_clock::now() < deadline);
-  return false;
+  return WaitForSuspensionState(deadline, /*accept_exception=*/true);
 }
 
 bool ZirconThreadHandle::WaitForSuspensionSignal(TickTimePoint deadline) const {
+  return WaitForSuspensionState(deadline, /*accept_exception=*/false);
+}
+
+bool ZirconThreadHandle::WaitForSuspensionState(TickTimePoint deadline,
+                                                bool accept_exception) const {
+  auto is_desired_state = [accept_exception](const State& state) {
+    return state.state == debug_ipc::ThreadRecord::State::kSuspended ||
+           (accept_exception && state.is_blocked_on_exception());
+  };
+
   // TickTimePoint uses steady_clock, which matches zircon's monotonic nanosecond timeline. Poll in
-  // short slices so a killed thread stuck in ZX_EXCP_THREAD_EXITING doesn't stall the message loop
-  // for the full deadline, and re-verify GetState() because dying threads keep ZX_THREAD_SUSPENDED
+  // short slices so a thread stuck in an exception or exit state doesn't stall the message loop for
+  // the full deadline, and re-verify GetState() because dying threads keep ZX_THREAD_SUSPENDED
   // asserted until ZX_THREAD_TERMINATED.
   const zx::time final_deadline(
       std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()).count());
   constexpr zx::duration kPollInterval = zx::msec(10);
 
   while (true) {
-    debug_ipc::ThreadRecord::State state = GetState().state;
-    if (state == debug_ipc::ThreadRecord::State::kSuspended) {
+    State state = GetState();
+    if (is_desired_state(state)) {
       return true;
     }
-    if (state == debug_ipc::ThreadRecord::State::kDying ||
-        state == debug_ipc::ThreadRecord::State::kDead) {
+    if (state.state == debug_ipc::ThreadRecord::State::kDying ||
+        state.state == debug_ipc::ThreadRecord::State::kDead) {
+      return false;
+    }
+    if (zx::clock::get_monotonic() >= final_deadline) {
       return false;
     }
 
@@ -167,16 +157,11 @@ bool ZirconThreadHandle::WaitForSuspensionSignal(TickTimePoint deadline) const {
     zx_status_t status = thread_.wait_one(
         ZX_THREAD_SUSPENDED | ZX_THREAD_TERMINATED,  // NOLINT(bugprone-signed-bitwise)
         slice_deadline, &observed);
-    if (status == ZX_OK) {
-      if (observed & ZX_THREAD_TERMINATED) {  // NOLINT(bugprone-signed-bitwise)
-        return false;
-      }
-      if (observed & ZX_THREAD_SUSPENDED) {  // NOLINT(bugprone-signed-bitwise)
-        return GetState().state == debug_ipc::ThreadRecord::State::kSuspended;
-      }
+    if (status == ZX_OK && (observed & ZX_THREAD_TERMINATED)) {  // NOLINT(bugprone-signed-bitwise)
+      return false;
     }
     if (status != ZX_ERR_TIMED_OUT || zx::clock::get_monotonic() >= final_deadline) {
-      return GetState().state == debug_ipc::ThreadRecord::State::kSuspended;
+      return is_desired_state(GetState());
     }
   }
 }

@@ -42,6 +42,12 @@ void MockProcessHandle::AddThreadAndSendEvent(MockThreadHandle thread) {
 }
 
 std::vector<std::unique_ptr<ThreadHandle>> MockProcessHandle::GetChildThreads() const {
+  if (*on_get_child_threads_) {
+    (*on_get_child_threads_)(threads_);
+    for (auto& thread : threads_) {
+      thread.set_process_suspend_count(suspend_count_);
+    }
+  }
   // Need to return a unique set of objects every time so make copies.
   std::vector<std::unique_ptr<ThreadHandle>> result;
   for (auto& thread : threads_)
@@ -50,7 +56,22 @@ std::vector<std::unique_ptr<ThreadHandle>> MockProcessHandle::GetChildThreads() 
 }
 
 std::unique_ptr<SuspendHandle> MockProcessHandle::Suspend() {
-  return std::make_unique<MockSuspendHandle>(suspend_count_);
+  if (*suspend_fails_) {
+    return nullptr;
+  }
+  fit::closure on_destroy;
+  if (*on_resume_) {
+    on_destroy = [on_resume = on_resume_, koid = process_koid_] {
+      if (*on_resume) {
+        (*on_resume)(koid);
+      }
+    };
+  }
+  auto handle = std::make_unique<MockSuspendHandle>(suspend_count_, std::move(on_destroy));
+  if (*on_suspend_) {
+    (*on_suspend_)(process_koid_);
+  }
+  return handle;
 }
 
 debug::Status MockProcessHandle::Kill() { return kill_status_; }

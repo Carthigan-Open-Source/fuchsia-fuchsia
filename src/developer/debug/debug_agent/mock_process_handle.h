@@ -5,11 +5,13 @@
 #ifndef SRC_DEVELOPER_DEBUG_DEBUG_AGENT_MOCK_PROCESS_HANDLE_H_
 #define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_MOCK_PROCESS_HANDLE_H_
 
+#include <lib/fit/function.h>
 #include <zircon/status.h>
 #include <zircon/types.h>
 
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "src/developer/debug/debug_agent/mock_thread_handle.h"
 #include "src/developer/debug/debug_agent/process_handle.h"
@@ -52,12 +54,28 @@ class MockProcessHandle : public ProcessHandle {
   // Value to return from Kill().
   void set_kill_status(debug::Status s) { kill_status_ = std::move(s); }
 
+  int suspend_count() const { return *suspend_count_; }
+
+  // Optional test hooks shared across copies of this handle.
+  void set_on_get_child_threads(fit::function<void(std::vector<MockThreadHandle>&)> cb) {
+    *on_get_child_threads_ = std::move(cb);
+  }
+  void set_on_suspend(fit::function<void(zx_koid_t)> cb) { *on_suspend_ = std::move(cb); }
+  void set_on_resume(fit::function<void(zx_koid_t)> cb) { *on_resume_ = std::move(cb); }
+  void set_suspend_fails(bool fails) { *suspend_fails_ = fails; }
+  void set_supports_suspend_time_thread_discovery(bool supports) {
+    *supports_suspend_time_thread_discovery_ = supports;
+  }
+
   // ProcessHandle implementation.
   const NativeProcessHandle& GetNativeHandle() const override { return null_handle_; }
   NativeProcessHandle& GetNativeHandle() override { return null_handle_; }
   zx_koid_t GetKoid() const override { return process_koid_; }
   std::string GetName() const override { return name_; }
   std::vector<std::unique_ptr<ThreadHandle>> GetChildThreads() const override;
+  bool SupportsSuspendTimeThreadDiscovery() const override {
+    return *supports_suspend_time_thread_discovery_;
+  }
   std::unique_ptr<SuspendHandle> Suspend() override;
   zx_koid_t GetJobKoid() const override { return job_koid_; }
   debug::Status Kill() override;
@@ -91,13 +109,21 @@ class MockProcessHandle : public ProcessHandle {
   bool is_attached_ = false;
 
   ProcessHandleObserver* observer_ = nullptr;
-  std::vector<MockThreadHandle> threads_;
+  mutable std::vector<MockThreadHandle> threads_;
 
   debug::MockMemory mock_memory_;
   std::vector<MemoryWrite> memory_writes_;
 
   debug::Status kill_status_;
   std::shared_ptr<int> suspend_count_ = std::make_shared<int>(0);
+  std::shared_ptr<fit::function<void(std::vector<MockThreadHandle>&)>> on_get_child_threads_ =
+      std::make_shared<fit::function<void(std::vector<MockThreadHandle>&)>>();
+  std::shared_ptr<fit::function<void(zx_koid_t)>> on_suspend_ =
+      std::make_shared<fit::function<void(zx_koid_t)>>();
+  std::shared_ptr<fit::function<void(zx_koid_t)>> on_resume_ =
+      std::make_shared<fit::function<void(zx_koid_t)>>();
+  std::shared_ptr<bool> suspend_fails_ = std::make_shared<bool>(false);
+  std::shared_ptr<bool> supports_suspend_time_thread_discovery_ = std::make_shared<bool>(true);
 };
 
 }  // namespace debug_agent

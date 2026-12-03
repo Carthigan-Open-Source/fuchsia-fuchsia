@@ -112,10 +112,23 @@ void DebugAgent::TakeAndConnectRemoteAPIStream(std::unique_ptr<debug::BufferedSt
   adapter_->set_stream(&stream->stream());
   stream->set_data_available_callback([this] { adapter_->OnStreamReadable(); });
   stream->set_error_callback([this] {
-    // Unconditionally quit when the debug_ipc socket is closed.
+    // Unconditionally quit when the debug_ipc socket is closed. Disconnect synchronously so
+    // is_connected() becomes false immediately and subsequent SendNotification() calls on the
+    // current stack become no-ops, then defer ClearState() and QuitNow() so in-flight callers on
+    // DebuggedProcess/DebuggedThread are not torn down re-entrantly mid-call.
+    //
+    // Capture weak_this before Disconnect() because Disconnect() calls buffered_stream_->Reset(),
+    // which resets error_callback_ and destroys this lambda's captures.
+    fxl::WeakPtr<DebugAgent> weak_this = GetWeakPtr();
     Disconnect();
-    ClearState();
-    debug::MessageLoop::Current()->QuitNow();
+    debug::MessageLoop* loop = debug::MessageLoop::Current();
+    FX_DCHECK(loop);
+    loop->PostTask(FROM_HERE, [weak_this] {
+      if (weak_this) {
+        weak_this->ClearState();
+        debug::MessageLoop::Current()->QuitNow();
+      }
+    });
   });
 
   // Start listening.

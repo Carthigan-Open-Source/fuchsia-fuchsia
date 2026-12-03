@@ -48,6 +48,7 @@ static_library("lib") {
     "module_list.h",
     "process_breakpoint.cc",
     "process_breakpoint.h",
+    "process_handle.cc",
     "process_handle.h",
     "process_handle_observer.h",
     "remote_api.h",
@@ -329,6 +330,8 @@ if (current_cpu == "riscv64") {
 source_set("test_lib") {
   testonly = true
   sources = [
+    "failing_write_stream.cc",
+    "failing_write_stream.h",
     "local_stream_backend.cc",
     "local_stream_backend.h",
     "mock_component_manager.cc",
@@ -454,6 +457,7 @@ test("unit_tests") {
     sources += [
       "aligned_chunk_unittest.cc",
       "elf_utils_unittest.cc",
+      "linux_process_handle_unittest.cc",
       "linux_utils_unittest.cc",
       "posix/file_descriptor_shuffle_unittest.cc",
     ]
