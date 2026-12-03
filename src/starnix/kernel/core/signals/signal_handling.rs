@@ -327,7 +327,7 @@ pub fn dequeue_signal(current_task: &mut CurrentTask) {
         &mut current_task.thread_state,
         siginfo
             .as_ref()
-            .map(|siginfo| current_task.task.thread_group().signal_actions.get(siginfo.signal)),
+            .map(|siginfo| current_task.task.thread_group().signal_actions().get(siginfo.signal)),
     );
 
     if let Some(ref siginfo) = siginfo {
@@ -432,7 +432,7 @@ fn deliver_signal(
                         sa_flags: sigaction.sa_flags & !(SA_RESETHAND as u64),
                         ..sigaction
                     };
-                    task.thread_group().signal_actions.set(signal, new_sigaction);
+                    task.thread_group().signal_actions().set(signal, new_sigaction);
                 }
                 let core_dump_during_shutdown = task.kernel().is_shutting_down()
                     && action_for_signal(&siginfo, sigaction_t::default())
@@ -447,7 +447,9 @@ fn deliver_signal(
                     Err(err) => {
                         log_warn!("failed to deliver signal {:?}: {:?}", signal, err);
                         if signal == SIGSEGV {
-                            task.thread_group().signal_actions.set(SIGSEGV, sigaction_t::default());
+                            task.thread_group()
+                                .signal_actions()
+                                .set(SIGSEGV, sigaction_t::default());
                         }
                         siginfo = SignalInfo::forced(SIGSEGV);
                         continue;
@@ -523,12 +525,13 @@ fn prepare_forced_signal(
     siginfo: &SignalInfo,
 ) -> sigaction_t {
     let signal = siginfo.signal;
-    let mut sigaction = task.thread_group().signal_actions.get(signal);
+    let signal_actions = task.thread_group().signal_actions();
+    let mut sigaction = signal_actions.get(signal);
     let masked_signals = task_state.signal_mask();
     if siginfo.force && (masked_signals.has_signal(signal) || sigaction.sa_handler == SIG_IGN) {
         task_state.set_signal_mask(masked_signals & !SigSet::from(signal));
         sigaction.sa_handler = SIG_DFL;
-        task.thread_group().signal_actions.set(signal, sigaction);
+        signal_actions.set(signal, sigaction);
     }
     sigaction
 }
@@ -786,7 +789,7 @@ mod tests {
                 .write_memory(stack_base, &[0u8; STACK_SIZE])
                 .expect("failed to pre-fault stack");
 
-            current_task.thread_group().signal_actions.set(
+            current_task.thread_group().signal_actions().set(
                 SIGUSR1,
                 sigaction_t {
                     sa_flags: SA_SIGINFO as u64,

@@ -779,7 +779,7 @@ impl TaskMutableState<Base = Task> {
         self.has_any_signal_where(|siginfo| {
             (!signal_mask.has_signal(siginfo.signal) || siginfo.force)
                 && !thread_group.ignores_signal(siginfo)
-                && action_for_signal(siginfo, thread_group.signal_actions.get(siginfo.signal))
+                && action_for_signal(siginfo, thread_group.signal_actions().get(siginfo.signal))
                     == DeliveryAction::Terminate
         })
     }
@@ -1756,7 +1756,7 @@ impl Task {
     }
 
     pub fn get_signal_action(&self, signal: Signal) -> sigaction_t {
-        self.thread_group().signal_actions.get(signal)
+        self.thread_group().signal_actions().get(signal)
     }
 
     pub fn should_check_for_pending_signals(&self) -> bool {

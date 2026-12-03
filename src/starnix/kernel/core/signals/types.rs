@@ -5,6 +5,7 @@
 use crate::mm::{MemoryAccessor, MemoryAccessorExt};
 use crate::task::{CurrentTask, Pid, Task, ThreadGroupReadGuard, WaitQueue, Waiter};
 use crate::time::IntervalTimerHandle;
+use fuchsia_rcu::RcuDroppable;
 use fuchsia_trace::{TraceCategoryContext, trace_site_t};
 
 use starnix_sync::{LockDepRwLock, SignalActionsLock};
@@ -58,11 +59,15 @@ impl From<SignalInfo> for KernelSignalInfo {
     }
 }
 
-/// `SignalActions` contains a `sigaction_t` for each valid signal.
+/// Table of `sigaction_t` dispositions for each valid signal.
 #[derive(Debug)]
 pub struct SignalActions {
     actions: LockDepRwLock<[sigaction_t; Signal::NUM_SIGNALS as usize + 1], SignalActionsLock>,
 }
+
+// SAFETY: `LockDepRwLock` is `RcuDroppable` and `[sigaction_t; ...]` contains plain `Copy` values
+// with no drop logic.
+unsafe impl RcuDroppable for SignalActions {}
 
 impl SignalActions {
     /// Returns a collection of `sigaction_t`s that contains default values for each signal.
@@ -107,20 +112,24 @@ impl SignalActions {
         (ignored, caught)
     }
 
+    /// Creates an independent copy of this signal actions table.
     pub fn fork(&self) -> Arc<SignalActions> {
         Arc::new(SignalActions { actions: (*self.actions.read()).into() })
     }
 
-    /// Resets all signal actions to the default, except that ignored
-    /// signals remain ignored.
-    pub fn reset_for_exec(&self) {
-        for action in self.actions.write().iter_mut() {
+    /// Returns an independent copy of this table with caught signals reset to `SIG_DFL` and
+    /// ignored signals preserved with all other fields cleared, matching `execve(2)` and
+    /// `CLONE_CLEAR_SIGHAND`.
+    pub fn fork_for_exec(&self) -> Arc<SignalActions> {
+        let mut actions = *self.actions.read();
+        for action in actions.iter_mut() {
             let handler = action.sa_handler;
             *action = sigaction_t::default();
             if handler == SIG_IGN {
                 action.sa_handler = SIG_IGN;
             }
         }
+        Arc::new(SignalActions { actions: actions.into() })
     }
 
     /// Resets all signal actions to the default.
@@ -1079,8 +1088,8 @@ impl SignalSource {
 mod test {
     use super::*;
     use crate::task::PidEntry;
-    use starnix_uapi::CLD_EXITED;
-    use starnix_uapi::signals::{SIGCHLD, SIGPWR, SIGUSR1};
+    use starnix_uapi::signals::{SIGCHLD, SIGPWR, SIGUSR1, SIGUSR2};
+    use starnix_uapi::{CLD_EXITED, SA_NOCLDWAIT, SA_RESTART};
 
     #[test]
     fn test_signal_event_value_conversion() {
@@ -1130,6 +1139,57 @@ mod test {
         // Signal N maps to bit N - 1, as in the `SigIgn` and `SigCgt` lines of Linux procfs.
         assert_eq!(ignored, SigSet((1 << (SIGPWR.number() - 1)) | (1 << 63)));
         assert_eq!(caught, SigSet(1 << (SIGCHLD.number() - 1)));
+    }
+
+    #[::fuchsia::test]
+    fn test_fork_for_exec() {
+        let actions = SignalActions::default();
+        let caught = sigaction_t {
+            sa_handler: uaddr { addr: 0x1234 },
+            sa_flags: SA_RESTART as u64,
+            sa_mask: SigSet::from(SIGUSR2).into(),
+            #[cfg(not(target_arch = "riscv64"))]
+            sa_restorer: uaddr { addr: 0x5678 },
+            ..sigaction_t::default()
+        };
+        let ignored = sigaction_t {
+            sa_handler: SIG_IGN,
+            sa_flags: SA_RESTART as u64,
+            sa_mask: SigSet::from(SIGUSR1).into(),
+            #[cfg(not(target_arch = "riscv64"))]
+            sa_restorer: uaddr { addr: 0x9abc },
+            ..sigaction_t::default()
+        };
+        let default_with_flags = sigaction_t {
+            sa_handler: SIG_DFL,
+            sa_flags: SA_NOCLDWAIT as u64,
+            sa_mask: SigSet::from(SIGUSR1).into(),
+            ..sigaction_t::default()
+        };
+        actions.set(SIGUSR1, caught);
+        actions.set(SIGUSR2, ignored);
+        actions.set(SIGCHLD, default_with_flags);
+
+        let forked = actions.fork_for_exec();
+        assert!(!Arc::ptr_eq(&actions, &forked));
+
+        // Original table must remain untouched.
+        assert_eq!(actions.get(SIGUSR1).as_bytes(), caught.as_bytes());
+        assert_eq!(actions.get(SIGUSR2).as_bytes(), ignored.as_bytes());
+        assert_eq!(actions.get(SIGCHLD).as_bytes(), default_with_flags.as_bytes());
+
+        // Caught and default signals reset to default with all other fields cleared; `SIG_IGN` is
+        // preserved with all other fields cleared.
+        assert_eq!(forked.get(SIGUSR1).as_bytes(), sigaction_t::default().as_bytes());
+        assert_eq!(
+            forked.get(SIGUSR2).as_bytes(),
+            sigaction_t { sa_handler: SIG_IGN, ..sigaction_t::default() }.as_bytes()
+        );
+        assert_eq!(forked.get(SIGCHLD).as_bytes(), sigaction_t::default().as_bytes());
+
+        // Subsequent mutations to either table must remain isolated.
+        actions.set(SIGUSR1, sigaction_t { sa_handler: SIG_IGN, ..sigaction_t::default() });
+        assert_eq!(forked.get(SIGUSR1).sa_handler, SIG_DFL);
     }
 
     #[::fuchsia::test]

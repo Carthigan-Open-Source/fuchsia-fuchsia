@@ -101,11 +101,13 @@ where
         None
     };
 
-    let signal_actions = &current_task.thread_group().signal_actions;
-    let old_action = if let Some(new_signal_action) = new_signal_action {
-        signal_actions.set(signal, new_signal_action)
-    } else {
-        signal_actions.get(signal)
+    let old_action = {
+        let signal_actions = current_task.thread_group().signal_actions();
+        if let Some(new_signal_action) = new_signal_action {
+            signal_actions.set(signal, new_signal_action)
+        } else {
+            signal_actions.get(signal)
+        }
     };
 
     if !user_old_action.is_null() {
@@ -1657,7 +1659,7 @@ mod tests {
                 sigaction_t { sa_mask: org_mask.into(), ..sigaction_t::default() };
 
             {
-                current_task.thread_group().signal_actions.set(SIGHUP, original_action);
+                current_task.thread_group().signal_actions().set(SIGHUP, original_action);
             }
 
             let old_action_ref = UserRef::<sigaction_t>::new(addr);
@@ -1707,7 +1709,7 @@ mod tests {
             );
 
             assert_eq!(
-                current_task.thread_group().signal_actions.get(SIGINT).as_bytes(),
+                current_task.thread_group().signal_actions().get(SIGINT).as_bytes(),
                 original_action.as_bytes()
             );
         })
@@ -2095,7 +2097,7 @@ mod tests {
     async fn test_waiting_for_child_with_signal_pending() {
         spawn_kernel_and_run(async |task| {
             // Register a signal action to ensure that the `SIGUSR1` signal interrupts the task.
-            task.thread_group().signal_actions.set(
+            task.thread_group().signal_actions().set(
                 SIGUSR1,
                 sigaction_t { sa_handler: uaddr { addr: 0xDEADBEEF }, ..sigaction_t::default() },
             );

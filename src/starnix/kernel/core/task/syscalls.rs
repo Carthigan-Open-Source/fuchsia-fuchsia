@@ -2018,10 +2018,13 @@ pub fn sys_kcmp(
             let fs2 = task2.fs()?;
             Ok(encode_ordering(obfuscate_arc(&fs1).cmp(&obfuscate_arc(&fs2))))
         }
-        KcmpResource::SIGHAND => Ok(encode_ordering(
-            obfuscate_arc(&task1.thread_group().signal_actions)
-                .cmp(&obfuscate_arc(&task2.thread_group().signal_actions)),
-        )),
+        KcmpResource::SIGHAND => {
+            let sighand1 = task1.thread_group().signal_actions();
+            let sighand2 = task2.thread_group().signal_actions();
+            Ok(encode_ordering(
+                obfuscate_ptr(sighand1.as_ptr()).cmp(&obfuscate_ptr(sighand2.as_ptr())),
+            ))
+        }
         KcmpResource::VM => {
             Ok(encode_ordering(obfuscate_arc(&task1.mm()?).cmp(&obfuscate_arc(&task2.mm()?))))
         }

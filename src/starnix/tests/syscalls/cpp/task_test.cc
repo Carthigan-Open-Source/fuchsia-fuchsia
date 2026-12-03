@@ -31,6 +31,7 @@
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
+#include <linux/kcmp.h>
 #include <linux/sched.h>
 #include <linux/securebits.h>
 
@@ -1369,6 +1370,129 @@ TEST_F(CloneAndExecTest, ExecUnsharesCloneFiles) {
     EXPECT_THAT(fcntl(fd.fd(), F_GETFD), SyscallSucceeds());
 
     _exit(testing::Test::HasFailure());
+  });
+
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(CloneAndExecTest, ExecUnsharesCloneSighand) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    sighandler_t parent_handler = [](int) {};
+    test_helper::ScopedSigAction scoped_sigusr1(SIGUSR1, parent_handler);
+
+    test_helper::ScopedPipe ready_pipe;
+
+    std::string ready_fd_str = std::to_string(ready_pipe.WriteSide().get());
+    char* const argv[] = {
+        clone_exec_helper_.data(),
+        const_cast<char*>("catch_sigusr1"),
+        ready_fd_str.data(),
+        nullptr,
+    };
+    char* const envp[] = {nullptr};
+
+    // Declare `clone_helper` before `reap_child` so the child is guaranteed to be reaped before
+    // `CloneHelper`'s destructor unmaps the cloned stack.
+    test_helper::CloneHelper clone_helper;
+    const char* helper_path = clone_exec_helper_.c_str();
+    // Use `CLONE_VFORK` so the parent stays suspended until `execve` replaces the child's address
+    // space (or the child exits), avoiding races over shared TLS and PLT state.
+    pid_t child_pid =
+        clone_helper.runInClonedChild(CLONE_VM | CLONE_VFORK | CLONE_SIGHAND | SIGCHLD, [&] {
+          syscall(SYS_execve, helper_path, argv, envp);
+          syscall(SYS_exit_group, 127);
+        });
+    ASSERT_THAT(child_pid, SyscallSucceeds());
+
+    auto reap_child = fit::defer([&] {
+      kill(child_pid, SIGKILL);
+      HANDLE_EINTR(waitpid(child_pid, nullptr, 0));
+    });
+
+    ready_pipe.WriteSide().reset();
+
+    // Wait until the child has completed `execve`, verified `SIGUSR1` was reset to `SIG_DFL`, and
+    // installed its own `SIGUSR1` handler.
+    char ready_byte = 0;
+    ASSERT_THAT(HANDLE_EINTR(read(ready_pipe.ReadSide().get(), &ready_byte, 1)),
+                SyscallSucceedsWithValue(1));
+    ASSERT_EQ(ready_byte, 'R');
+
+    // Verify that the child's `execve` did not reset the parent's handler and that the child's
+    // post-exec `sigaction` did not leak into the parent's table.
+    struct sigaction act = {};
+    ASSERT_THAT(sigaction(SIGUSR1, nullptr, &act), SyscallSucceeds());
+    EXPECT_EQ(act.sa_handler, parent_handler);
+
+    // Verify that `kcmp(KCMP_SIGHAND)` reports distinct tables after `execve`.
+    int64_t kcmp_res = syscall(SYS_kcmp, getpid(), child_pid, KCMP_SIGHAND, 0, 0);
+    ASSERT_THAT(kcmp_res, SyscallSucceeds());
+    EXPECT_NE(kcmp_res, 0);
+
+    // Overwrite `SIGUSR1` to `SIG_DFL` in the parent and signal the child. If the tables were
+    // still shared, `SIGUSR1` would terminate the child instead of running its handler.
+    struct sigaction dfl = {};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    ASSERT_THAT(sigaction(SIGUSR1, &dfl, nullptr), SyscallSucceeds());
+    ASSERT_THAT(kill(child_pid, SIGUSR1), SyscallSucceeds());
+
+    int wstatus = 0;
+    ASSERT_THAT(HANDLE_EINTR(waitpid(child_pid, &wstatus, 0)), SyscallSucceedsWithValue(child_pid));
+    reap_child.cancel();
+    EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) << "wstatus=" << wstatus;
+  });
+
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(CloneAndExecTest, FailedExecDoesNotUnshareCloneSighand) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    test_helper::ScopedTempDir temp_dir;
+    const std::string non_elf_path = temp_dir.path() + "/not_an_elf";
+    ASSERT_TRUE(files::WriteFile(non_elf_path, "not an elf\n"));
+    ASSERT_THAT(chmod(non_elf_path.c_str(), 0755), SyscallSucceeds());
+
+    sighandler_t parent_handler = [](int) {};
+    test_helper::ScopedSigAction scoped_sigusr1(SIGUSR1, parent_handler);
+
+    pid_t parent_pid = getpid();
+    const char* bad_path = non_elf_path.c_str();
+    char* const bad_argv[] = {const_cast<char*>(bad_path), nullptr};
+    char* const bad_envp[] = {nullptr};
+
+    test_helper::CloneHelper clone_helper;
+    // Use `CLONE_VFORK` so the parent stays suspended across the failing `execve` and `kcmp` until
+    // the child exits, avoiding races over shared TLS, `errno`, and PLT state. Report results via
+    // exit status rather than parent stack memory because Starnix snapshots `CLONE_VM` without
+    // `CLONE_THREAD` copy-on-write.
+    pid_t child_pid =
+        clone_helper.runInClonedChild(CLONE_VM | CLONE_VFORK | CLONE_SIGHAND | SIGCHLD, [&] {
+          if (syscall(SYS_execve, bad_path, bad_argv, bad_envp) != -1 || errno != ENOEXEC) {
+            syscall(SYS_exit_group, 1);
+          }
+          pid_t self_pid = static_cast<pid_t>(syscall(SYS_getpid));
+          int64_t kcmp_res = syscall(SYS_kcmp, parent_pid, self_pid, KCMP_SIGHAND, 0, 0);
+          if (kcmp_res < 0) {
+            syscall(SYS_exit_group, 2);
+          }
+          if (kcmp_res != 0) {
+            syscall(SYS_exit_group, 3);
+          }
+          syscall(SYS_exit_group, 0);
+        });
+    ASSERT_THAT(child_pid, SyscallSucceeds());
+
+    int wstatus = 0;
+    ASSERT_THAT(HANDLE_EINTR(waitpid(child_pid, &wstatus, 0)), SyscallSucceedsWithValue(child_pid));
+    EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) << "wstatus=" << wstatus;
+
+    // A failed `execve` must neither reset signal actions nor unshare the table from the peer.
+    struct sigaction act = {};
+    ASSERT_THAT(sigaction(SIGUSR1, nullptr, &act), SyscallSucceeds());
+    EXPECT_EQ(act.sa_handler, parent_handler);
   });
 
   ASSERT_TRUE(helper.WaitForChildren());

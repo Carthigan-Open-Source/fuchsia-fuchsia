@@ -297,8 +297,10 @@ pub struct ThreadGroup {
     /// Current node in `PidEntry::sid_thread_groups`. Protected by `PidTableLock`.
     pub(super) session_node: RcuPtr<ThreadGroupLinkNode>,
 
-    /// The signal actions that are registered for this process.
-    pub signal_actions: Arc<SignalActions>,
+    /// Signal actions registered for this process.
+    ///
+    /// Reads are lock-free via RCU; replacement on `execve(2)` is serialized under `mutable_state`.
+    signal_actions: LockGuarded<RcuDroppableArc<SignalActions>, ThreadGroupMutableState>,
 
     /// The timers for this thread group (from timer_create(), etc.).
     pub timers: TimerTable,
@@ -670,7 +672,7 @@ impl ThreadGroup {
                 process_group: ProcessGroup::new(process_group),
                 pgrp_node: RcuPtr::null(),
                 session_node: RcuPtr::null(),
-                signal_actions,
+                signal_actions: LockGuarded::new(RcuDroppableArc::new(signal_actions)),
                 timers: Default::default(),
                 drop_notifier: Default::default(),
                 // A child process created via fork(2) inherits its parent's
@@ -729,6 +731,30 @@ impl ThreadGroup {
     }
 
     state_accessor!(ThreadGroup, mutable_state);
+
+    /// Returns a short-lived RCU-guarded reference to this thread group's active
+    /// [`SignalActions`] table.
+    ///
+    /// # Thread Safety
+    ///
+    /// The returned guard holds an RCU read lock and must not be held across blocking operations.
+    pub fn signal_actions(&self) -> RcuReadGuard<SignalActions> {
+        self.signal_actions.read()
+    }
+
+    /// Returns a cloned [`Arc<SignalActions>`] for callers that need shared ownership (such as
+    /// `CLONE_SIGHAND`).
+    pub fn clone_signal_actions(&self) -> Arc<SignalActions> {
+        self.signal_actions.to_arc()
+    }
+
+    /// Replaces this thread group's signal actions with a fresh table reset for `execve(2)`,
+    /// leaving any `CLONE_SIGHAND` peers unaffected.
+    pub fn reset_signal_actions_for_exec(&self) {
+        let state = self.write();
+        let replacement = self.signal_actions.read().fork_for_exec();
+        self.signal_actions.write(&state).update(replacement);
+    }
 
     /// Returns a snapshot of the thread group's current [`ThreadGroupLifecycleState`].
     ///
@@ -1182,7 +1208,7 @@ impl ThreadGroup {
         // >     SIGCHLD, or when setting that signal's disposition to
         // >     SIG_DFL.
         let should_make_zombie = if exit_signal == Some(SIGCHLD) {
-            let action = self.signal_actions.get(SIGCHLD);
+            let action = self.signal_actions().get(SIGCHLD);
             action.sa_handler != SIG_IGN && (action.sa_flags & SA_NOCLDWAIT as u64) == 0
         } else {
             true
@@ -1575,7 +1601,7 @@ impl ThreadGroup {
             // SIGTTOU signal is sent to all members of this background process group.
             send_ttou = process_group.id != controlling_session.foreground_pgid()
                 && !current_task.read().signal_mask().has_signal(SIGTTOU)
-                && self.signal_actions.get(SIGTTOU).sa_handler != SIG_IGN;
+                && self.signal_actions().get(SIGTTOU).sa_handler != SIG_IGN;
 
             if !send_ttou {
                 controlling_session.set_foreground_process_group(pgid.clone());
@@ -2708,7 +2734,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
             }
         }
 
-        let sigaction = self.base.signal_actions.get(signal_info.signal);
+        let sigaction = self.base.signal_actions().get(signal_info.signal);
         let action = action_for_signal(&signal_info, sigaction);
 
         // Like `send_signal_prio` does for a single task, discard an ignored signal instead of

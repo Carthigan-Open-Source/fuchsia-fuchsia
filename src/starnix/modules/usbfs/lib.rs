@@ -2113,7 +2113,7 @@ mod tests {
             let file = open_device(current_task, DEV_NUM);
             let (arg, _) = map_test_buffers(current_task);
 
-            current_task.thread_group.signal_actions.set(
+            current_task.thread_group.signal_actions().set(
                 SIGUSR1,
                 sigaction_t { sa_handler: uaddr { addr: 0x1000 }, ..sigaction_t::default() },
             );
@@ -3335,7 +3335,7 @@ mod tests {
             let file = open_device(current_task, DEV_NUM);
             let (arg, data) = map_test_buffers(current_task);
 
-            current_task.thread_group.signal_actions.set(
+            current_task.thread_group.signal_actions().set(
                 SIGUSR1,
                 sigaction_t { sa_handler: uaddr { addr: 0x1000 }, ..sigaction_t::default() },
             );

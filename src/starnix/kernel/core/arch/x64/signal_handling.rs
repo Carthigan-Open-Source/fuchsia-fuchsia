@@ -296,7 +296,7 @@ mod tests {
     async fn syscall_restart_adjusts_instruction_pointer_and_rax() {
         spawn_kernel_and_run_with_stack(|current_task| {
             // Register the signal action.
-            current_task.thread_group().signal_actions.set(
+            current_task.thread_group().signal_actions().set(
                 SIGUSR1,
                 sigaction_t {
                     sa_flags: (SA_RESTORER | SA_RESTART | SA_SIGINFO) as u64,
@@ -370,7 +370,7 @@ mod tests {
     async fn syscall_nested_restart() {
         spawn_kernel_and_run_with_stack(|current_task| {
             // Register the signal actions.
-            current_task.thread_group().signal_actions.set(
+            current_task.thread_group().signal_actions().set(
                 SIGUSR1,
                 sigaction_t {
                     sa_flags: (SA_RESTORER | SA_RESTART | SA_SIGINFO) as u64,
@@ -379,7 +379,7 @@ mod tests {
                     ..sigaction_t::default()
                 },
             );
-            current_task.thread_group().signal_actions.set(
+            current_task.thread_group().signal_actions().set(
                 SIGUSR2,
                 sigaction_t {
                     sa_flags: (SA_RESTORER | SA_RESTART | SA_SIGINFO) as u64,
@@ -506,7 +506,7 @@ mod tests {
     async fn syscall_does_not_restart_if_signal_action_has_no_sa_restart_flag() {
         spawn_kernel_and_run_with_stack(|current_task| {
             // Register the signal action.
-            current_task.thread_group().signal_actions.set(
+            current_task.thread_group().signal_actions().set(
                 SIGUSR1,
                 sigaction_t {
                     sa_flags: (SA_RESTORER | SA_SIGINFO) as u64,

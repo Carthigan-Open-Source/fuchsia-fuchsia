@@ -209,7 +209,7 @@ fn maybe_reset_signal_state(
     thread_group_signal_queue.clear();
 
     // Reset signal dispositions.
-    current_task.thread_group().signal_actions.reset_to_default();
+    current_task.thread_group().signal_actions().reset_to_default();
 }
 
 /// Returns `TaskAttrs` for a new `Task` that will run in the specified `context`.

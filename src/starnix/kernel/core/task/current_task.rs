@@ -1369,6 +1369,18 @@ impl CurrentTask {
         writable_creds: RwQueueWriteGuard<'_>,
         old_mappings: &mut Option<ExecOldMappings>,
     ) -> Result<(), Errno> {
+        // From <https://man7.org/linux/man-pages/man2/execve.2.html>:
+        //
+        //   The dispositions of any signals that are being caught are reset to the
+        //   default (signal(7)).
+        //
+        // Unshare and reset signal actions before fallible steps and before committing new
+        // credentials so that neither this reset, a subsequent SELinux `siginh` reset, nor a
+        // forced `SIGSEGV` on unrecoverable exec failure can mutate a peer's table (when cloned
+        // with `CLONE_SIGHAND` without `CLONE_THREAD`), and so signal actions are never shared
+        // across `execve(2)`.
+        self.thread_group().reset_signal_actions_for_exec();
+
         let elf_arch_width = resolved_program.arch_width().ok_or_else(|| errno!(EINVAL))?;
 
         // Now that the exec will definitely finish (or crash), notify owners of
@@ -1456,7 +1468,6 @@ impl CurrentTask {
         //   POSIX timers (timer_create(2)) are not preserved.
         self.thread_group().timers.reset_for_exec(self);
 
-        self.thread_group().signal_actions.reset_for_exec();
         security::bprm_committed_creds(self)?;
 
         let start_info = load_executable(self, resolved_program)?;
@@ -1971,13 +1982,11 @@ impl CurrentTask {
                 // priority than locks on the task in the thread group.
                 std::mem::drop(state);
                 let signal_actions = if clone_sighand {
-                    self.thread_group().signal_actions.clone()
+                    self.thread_group().clone_signal_actions()
                 } else if clone_clear_sighand {
-                    let actions = self.thread_group().signal_actions.fork();
-                    actions.reset_for_exec();
-                    actions
+                    self.thread_group().signal_actions().fork_for_exec()
                 } else {
-                    self.thread_group().signal_actions.fork()
+                    self.thread_group().signal_actions().fork()
                 };
                 let exit_signal =
                     if clone_parent { caller_state.exit_signal } else { child_exit_signal };

@@ -2071,7 +2071,7 @@ impl DynamicFileSource for StatusFile {
 
         let thread_group = task.thread_group();
         let shdpnd = thread_group.pending_signals.lock().pending().0;
-        let (sigign, sigcgt) = thread_group.signal_actions.ignored_and_caught();
+        let (sigign, sigcgt) = thread_group.signal_actions().ignored_and_caught();
         let (ppid, threads) = {
             let tg_state = thread_group.read();
             (tg_state.get_ppid(), tg_state.tasks_count())
@@ -2949,7 +2949,7 @@ mod tests {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
             current_task
                 .thread_group()
-                .signal_actions
+                .signal_actions()
                 .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
             let (ns_dir, _held) = {
                 let target_task = create_task(current_task.kernel(), "ns_target");
@@ -3115,7 +3115,7 @@ mod tests {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
             current_task
                 .thread_group()
-                .signal_actions
+                .signal_actions()
                 .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
             // Hold only the `attr` directory, not any of its entries, while the task is reaped.
             let attr_dir = {
@@ -3139,7 +3139,7 @@ mod tests {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
             current_task
                 .thread_group()
-                .signal_actions
+                .signal_actions()
                 .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
             // Hold the open `attr` directory while the task is reaped.
             let attr_file = {
@@ -3373,7 +3373,7 @@ mod tests {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
             current_task
                 .thread_group()
-                .signal_actions
+                .signal_actions()
                 .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
             let fd_file = {
                 let target_task = create_task(current_task.kernel(), "fd_reaped_target");
@@ -3494,7 +3494,7 @@ mod tests {
         if reap {
             current_task
                 .thread_group()
-                .signal_actions
+                .signal_actions()
                 .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
         }
         let target_task = create_task(current_task.kernel(), "exited_target");
@@ -3755,7 +3755,7 @@ mod tests {
             // Auto-reap child tasks when they exit so dropping AutoReleasableTask reaps them.
             current_task
                 .thread_group()
-                .signal_actions
+                .signal_actions()
                 .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
             let target_task = create_task(current_task.kernel(), "exit_target");
             let path = format!("/proc/{}", target_task.get_pid());
