@@ -82,7 +82,7 @@ closed protocol Pipe {
     /// Return value `actual` is the total bytes read from and written to
     /// the IO buffer.
     ///
-    /// The name "DoCall" (instead of "Call") is to avoid collision with LLCPP
+    /// The name "DoCall" (instead of "Call") is to avoid collision with C++ wire
     /// generated code "class Call" (generated per protocol).  We don't want
     /// this method attempting to compile as if it were a constructor.
     strict DoCall(struct {

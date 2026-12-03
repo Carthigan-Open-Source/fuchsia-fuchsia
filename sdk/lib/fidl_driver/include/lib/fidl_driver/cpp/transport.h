@@ -266,7 +266,7 @@ struct Endpoints {
 };
 
 // Creates a pair of fdf channel endpoints speaking the |Protocol| protocol.
-// Whenever interacting with LLCPP, using this method should be encouraged over
+// Whenever interacting with C++ wire bindings, using this method should be encouraged over
 // |fdf::ChannelPair::Create|, because this method encodes the precise protocol
 // type into its results at compile time.
 //
@@ -297,7 +297,7 @@ zx::result<fdf::Endpoints<Protocol>> CreateEndpoints() {
 }
 
 // Creates a pair of fdf channel endpoints speaking the |Protocol| protocol.
-// Whenever interacting with LLCPP, using this method should be encouraged over
+// Whenever interacting with C++ wire bindings, using this method should be encouraged over
 // |fdf::ChannelPair::Create|, because this method encodes the precise protocol
 // type into its results at compile time.
 //
@@ -320,7 +320,7 @@ zx::result<fdf::ServerEnd<Protocol>> CreateEndpoints(fdf::ClientEnd<Protocol>* o
 }
 
 // Creates a pair of fdf channel endpoints speaking the |Protocol| protocol.
-// Whenever interacting with LLCPP, using this method should be encouraged over
+// Whenever interacting with C++ wire bindings, using this method should be encouraged over
 // |fdf::ChannelPair::Create|, because this method encodes the precise protocol
 // type into its results at compile time.
 //

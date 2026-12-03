@@ -242,7 +242,7 @@ class WireClient {
 // - Destroying the |WireSharedClient| variable.
 //
 // See
-// https://fuchsia.dev/fuchsia-src/development/languages/fidl/guides/llcpp-threading
+// https://fuchsia.dev/fuchsia-src/development/languages/fidl/tutorials/cpp/topics/threading
 // for thread safety notes on |fidl::WireSharedClient|, which also largely apply
 // to |fdf::WireSharedClient|.
 template <typename Protocol>

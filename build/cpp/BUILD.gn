@@ -29,10 +29,6 @@ config("fidl-wire-deprecated-mutable-tables") {
 
     #------------------
     #------------------
-    "//sdk/lib/driver/component/cpp:driver2_llcpp_test",
-
-    #------------------
-    #------------------
     "//sdk/lib/driver_test_realm/platform:bin",
 
     #------------------

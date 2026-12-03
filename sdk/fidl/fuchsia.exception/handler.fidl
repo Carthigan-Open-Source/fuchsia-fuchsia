@@ -41,9 +41,9 @@ closed protocol Handler {
 
 /// Basic exception information associated with a particular exception.
 /// Maps to `zx_exception_info_t`.
-// TODO(https://fxbug.dev/42157577): Currently there is no good support for tables within the
-//                 llcpp bindings, which would make this API very cumbersome to
-//                 use. When better support lands, move this to a table.
+// TODO(https://fxbug.dev/42157577): Currently there is no good support for
+// tables within the wire bindings, which would make this API very cumbersome to
+// use. When better support lands, move this to a table.
 type ExceptionInfo = struct {
     // Process ID or pid.
     process_koid zx.Koid;

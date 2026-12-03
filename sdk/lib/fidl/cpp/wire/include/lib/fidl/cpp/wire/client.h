@@ -286,8 +286,8 @@ class WireClient {
 };
 
 template <typename Protocol, typename AsyncEventHandlerReference>
-WireClient(fidl::ClientEnd<Protocol>, async_dispatcher_t*,
-           AsyncEventHandlerReference&&) -> WireClient<Protocol>;
+WireClient(fidl::ClientEnd<Protocol>, async_dispatcher_t*, AsyncEventHandlerReference&&)
+    -> WireClient<Protocol>;
 
 template <typename Protocol>
 WireClient(fidl::ClientEnd<Protocol>, async_dispatcher_t*) -> WireClient<Protocol>;
@@ -352,7 +352,7 @@ fidl::AnyTeardownObserver ShareUntilTeardown(std::shared_ptr<T> object) {
 //   the bindings. The observer will be notified when teardown is complete.
 //
 // See
-// https://fuchsia.dev/fuchsia-src/development/languages/fidl/guides/llcpp-threading
+// https://fuchsia.dev/fuchsia-src/development/languages/fidl/tutorials/cpp/topics/threading
 // for detailed examples.
 //
 // A |WireSharedClient| may be |Clone|d, with the clone referencing the same
@@ -579,8 +579,8 @@ WireSharedClient(fidl::ClientEnd<Protocol>, async_dispatcher_t*, AsyncEventHandl
                  fidl::AnyTeardownObserver) -> WireSharedClient<Protocol>;
 
 template <typename Protocol, typename AsyncEventHandlerReference>
-WireSharedClient(fidl::ClientEnd<Protocol>, async_dispatcher_t*,
-                 AsyncEventHandlerReference&&) -> WireSharedClient<Protocol>;
+WireSharedClient(fidl::ClientEnd<Protocol>, async_dispatcher_t*, AsyncEventHandlerReference&&)
+    -> WireSharedClient<Protocol>;
 
 template <typename Protocol>
 WireSharedClient(fidl::ClientEnd<Protocol>, async_dispatcher_t*) -> WireSharedClient<Protocol>;

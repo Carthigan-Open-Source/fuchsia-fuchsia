@@ -334,7 +334,7 @@ enum class MessageDirection {
   kSending
 };
 
-// Utilities used internally by the llcpp binding.
+// Utilities used internally by the wire bindings.
 namespace internal {
 
 // Whether a FIDL transactional message is used as a request or a response.

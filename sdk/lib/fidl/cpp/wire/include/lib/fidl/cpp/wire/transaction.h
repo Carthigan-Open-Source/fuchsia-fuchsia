@@ -71,7 +71,7 @@ class OutgoingMessage;
 //     fuchsia::device::driver::Dispatch(server_impl, &msg, &txn);
 //     /* Inspect |txn| */
 //
-// The LLCPP runtime provides strong invariants around each method in the interface. It is possible
+// The wire runtime provides strong invariants around each method in the interface. It is possible
 // to implement a variety of dispatching behaviors by relying on them.
 //
 class Transaction {

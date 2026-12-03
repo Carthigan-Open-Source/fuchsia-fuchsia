@@ -93,7 +93,7 @@ using EnableIfWireType =
     std::enable_if_t<static_cast<bool>(internal::TopLevelCodingTraits<FidlType>::kInlineSize)>*;
 
 // The wire format version used when encoding.
-constexpr WireFormatVersion kLLCPPWireFormatVersion = WireFormatVersion::kV2;
+constexpr WireFormatVersion kWireFormatVersion = WireFormatVersion::kV2;
 
 // Marker to allow references/pointers to the unowned input objects in OwnedEncodedMessage.
 // This enables iovec optimizations but requires the input objects to stay in scope until the
@@ -193,13 +193,13 @@ class UnownedEncodedMessage final
                               backing_buffer_size, response) {}
   UnownedEncodedMessage(uint32_t iovec_capacity, uint8_t* backing_buffer,
                         uint32_t backing_buffer_size, FidlType* response)
-      : UnownedEncodedMessage(fidl::internal::kLLCPPWireFormatVersion, iovec_capacity,
-                              backing_buffer, backing_buffer_size, response) {}
+      : UnownedEncodedMessage(fidl::internal::kWireFormatVersion, iovec_capacity, backing_buffer,
+                              backing_buffer_size, response) {}
 
   // Encodes |value| by allocating a backing buffer from |backing_buffer_allocator|.
   UnownedEncodedMessage(fidl::internal::AnyBufferAllocator& backing_buffer_allocator,
                         uint32_t backing_buffer_size, FidlType* value)
-      : UnownedEncodedMessage(::fidl::internal::kLLCPPWireFormatVersion, Transport::kNumIovecs,
+      : UnownedEncodedMessage(::fidl::internal::kWireFormatVersion, Transport::kNumIovecs,
                               backing_buffer_allocator.TryAllocate(backing_buffer_size), value) {}
 
   // Encodes |value| using an existing |backing_buffer|.

@@ -9,7 +9,7 @@
         "syslog/client.shard.cml",
     ],
     program: {
-        binary: "bin/inspect_service_llcpp_unittests_bin",
+        binary: "bin/inspect_service_wire_unittests_bin",
     },
     children: [
         {

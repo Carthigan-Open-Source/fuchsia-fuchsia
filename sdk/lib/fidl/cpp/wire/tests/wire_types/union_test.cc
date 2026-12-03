@@ -16,82 +16,82 @@
 
 #include "sdk/lib/fidl/cpp/wire/tests/types_test_utils.h"
 
-namespace llcpp_test = ::test_types;
+namespace wire_test = ::test_types;
 
 TEST(UnionPayload, Primitive) {
   {
-    llcpp_test::wire::TestUnion test_union;
+    wire_test::wire::TestUnion test_union;
     EXPECT_TRUE(test_union.has_invalid_tag());
     int32_t primitive = 5;
-    test_union = llcpp_test::wire::TestUnion::WithPrimitive(primitive);
-    EXPECT_EQ(llcpp_test::wire::TestUnion::Tag::kPrimitive, test_union.Which());
+    test_union = wire_test::wire::TestUnion::WithPrimitive(primitive);
+    EXPECT_EQ(wire_test::wire::TestUnion::Tag::kPrimitive, test_union.Which());
     EXPECT_EQ(5, test_union.primitive());
   }
   {
-    llcpp_test::wire::TestUnion test_union;
+    wire_test::wire::TestUnion test_union;
     EXPECT_TRUE(test_union.has_invalid_tag());
-    test_union = llcpp_test::wire::TestUnion::WithPrimitive(5);
-    EXPECT_EQ(llcpp_test::wire::TestUnion::Tag::kPrimitive, test_union.Which());
+    test_union = wire_test::wire::TestUnion::WithPrimitive(5);
+    EXPECT_EQ(wire_test::wire::TestUnion::Tag::kPrimitive, test_union.Which());
     EXPECT_EQ(5, test_union.primitive());
   }
   {
     int32_t primitive = 5;
-    auto test_union = llcpp_test::wire::TestUnion::WithPrimitive(primitive);
-    EXPECT_EQ(llcpp_test::wire::TestUnion::Tag::kPrimitive, test_union.Which());
+    auto test_union = wire_test::wire::TestUnion::WithPrimitive(primitive);
+    EXPECT_EQ(wire_test::wire::TestUnion::Tag::kPrimitive, test_union.Which());
     EXPECT_EQ(5, test_union.primitive());
   }
 }
 
 TEST(UnionPayload, WhichDisallowedWhenUninitialized) {
-  llcpp_test::wire::TestUnion test_union;
+  wire_test::wire::TestUnion test_union;
   ASSERT_DEATH({ test_union.Which(); }, "!has_invalid_tag()");
 }
 
 TEST(UnionPayload, Struct) {
-  llcpp_test::wire::CopyableStruct copyable{.x = 5};
-  auto test_flexible_union = llcpp_test::wire::TestFlexibleUnion::WithCopyable(copyable);
-  EXPECT_EQ(llcpp_test::wire::TestFlexibleUnion::Tag::kCopyable, test_flexible_union.Which());
+  wire_test::wire::CopyableStruct copyable{.x = 5};
+  auto test_flexible_union = wire_test::wire::TestFlexibleUnion::WithCopyable(copyable);
+  EXPECT_EQ(wire_test::wire::TestFlexibleUnion::Tag::kCopyable, test_flexible_union.Which());
 }
 
 TEST(UnionPayload, CopyableStruct) {
   {
-    llcpp_test::wire::TestUnion test_union;
+    wire_test::wire::TestUnion test_union;
     EXPECT_TRUE(test_union.has_invalid_tag());
-    llcpp_test::wire::CopyableStruct copyable_struct{.x = 5};
-    test_union = llcpp_test::wire::TestUnion::WithCopyable(copyable_struct);
-    EXPECT_EQ(llcpp_test::wire::TestUnion::Tag::kCopyable, test_union.Which());
+    wire_test::wire::CopyableStruct copyable_struct{.x = 5};
+    test_union = wire_test::wire::TestUnion::WithCopyable(copyable_struct);
+    EXPECT_EQ(wire_test::wire::TestUnion::Tag::kCopyable, test_union.Which());
   }
   {
-    llcpp_test::wire::CopyableStruct copyable_struct{.x = 5};
-    auto test_union = llcpp_test::wire::TestUnion::WithCopyable(copyable_struct);
-    EXPECT_EQ(llcpp_test::wire::TestUnion::Tag::kCopyable, test_union.Which());
+    wire_test::wire::CopyableStruct copyable_struct{.x = 5};
+    auto test_union = wire_test::wire::TestUnion::WithCopyable(copyable_struct);
+    EXPECT_EQ(wire_test::wire::TestUnion::Tag::kCopyable, test_union.Which());
   }
 }
 
 TEST(UnionPayload, MoveOnlyStruct) {
   {
-    llcpp_test::wire::TestUnion test_union;
+    wire_test::wire::TestUnion test_union;
     EXPECT_TRUE(test_union.has_invalid_tag());
-    llcpp_test::wire::MoveOnlyStruct move_only_struct{.h = zx::handle()};
-    test_union = llcpp_test::wire::TestUnion::WithMoveOnly(std::move(move_only_struct));
-    EXPECT_EQ(llcpp_test::wire::TestUnion::Tag::kMoveOnly, test_union.Which());
+    wire_test::wire::MoveOnlyStruct move_only_struct{.h = zx::handle()};
+    test_union = wire_test::wire::TestUnion::WithMoveOnly(std::move(move_only_struct));
+    EXPECT_EQ(wire_test::wire::TestUnion::Tag::kMoveOnly, test_union.Which());
   }
   {
-    llcpp_test::wire::TestUnion test_union;
+    wire_test::wire::TestUnion test_union;
     EXPECT_TRUE(test_union.has_invalid_tag());
     zx::event event;
     ASSERT_EQ(ZX_OK, zx::event::create(0, &event));
-    llcpp_test::wire::MoveOnlyStruct move_only_struct{.h = std::move(event)};
+    wire_test::wire::MoveOnlyStruct move_only_struct{.h = std::move(event)};
     EXPECT_NE(ZX_HANDLE_INVALID, move_only_struct.h.get());
-    test_union = llcpp_test::wire::TestUnion::WithMoveOnly(std::move(move_only_struct));
-    EXPECT_EQ(llcpp_test::wire::TestUnion::Tag::kMoveOnly, test_union.Which());
+    test_union = wire_test::wire::TestUnion::WithMoveOnly(std::move(move_only_struct));
+    EXPECT_EQ(wire_test::wire::TestUnion::Tag::kMoveOnly, test_union.Which());
     EXPECT_EQ(ZX_HANDLE_INVALID, move_only_struct.h.get());
     EXPECT_NE(ZX_HANDLE_INVALID, test_union.move_only().h.get());
   }
   {
-    llcpp_test::wire::MoveOnlyStruct move_only_struct{.h = zx::handle()};
-    auto test_union = llcpp_test::wire::TestUnion::WithMoveOnly(std::move(move_only_struct));
-    EXPECT_EQ(llcpp_test::wire::TestUnion::Tag::kMoveOnly, test_union.Which());
+    wire_test::wire::MoveOnlyStruct move_only_struct{.h = zx::handle()};
+    auto test_union = wire_test::wire::TestUnion::WithMoveOnly(std::move(move_only_struct));
+    EXPECT_EQ(wire_test::wire::TestUnion::Tag::kMoveOnly, test_union.Which());
   }
 }
 
@@ -116,18 +116,18 @@ TEST(MoveUnion, NoDoubleDestructPayload) {
   // Initialize the union such that the handle |h| within the |MoveOnlyStruct|
   // payload overlaps with the eventpair.
   zx_handle_t h = canary_b.release();
-  static_assert(sizeof(llcpp_test::wire::TestUnion) == sizeof(fidl_union_t));
-  uint8_t dangerous_buffer[sizeof(llcpp_test::wire::TestUnion)] = {};
+  static_assert(sizeof(wire_test::wire::TestUnion) == sizeof(fidl_union_t));
+  uint8_t dangerous_buffer[sizeof(wire_test::wire::TestUnion)] = {};
   memcpy(&dangerous_buffer[4], &h, sizeof(h));
   {
-    llcpp_test::wire::TestUnion* test_union =
-        reinterpret_cast<llcpp_test::wire::TestUnion*>(dangerous_buffer);
-    llcpp_test::wire::TestUnion union_with_absent_handle;
-    llcpp_test::wire::MoveOnlyStruct move_only_struct{.h = zx::handle()};
+    wire_test::wire::TestUnion* test_union =
+        reinterpret_cast<wire_test::wire::TestUnion*>(dangerous_buffer);
+    wire_test::wire::TestUnion union_with_absent_handle;
+    wire_test::wire::MoveOnlyStruct move_only_struct{.h = zx::handle()};
     union_with_absent_handle =
-        llcpp_test::wire::TestUnion::WithMoveOnly(std::move(move_only_struct));
+        wire_test::wire::TestUnion::WithMoveOnly(std::move(move_only_struct));
     // Manually running the move constructor.
-    new (test_union) llcpp_test::wire::TestUnion(std::move(union_with_absent_handle));
+    new (test_union) wire_test::wire::TestUnion(std::move(union_with_absent_handle));
   }
   // |canary_b| should not be closed.
   EXPECT_TRUE(IsPeerValid(zx::unowned_eventpair(canary_a)));
@@ -135,9 +135,9 @@ TEST(MoveUnion, NoDoubleDestructPayload) {
 }
 
 TEST(Union, InitialTag) {
-  llcpp_test::wire::TestFlexibleUnion flexible_union;
+  wire_test::wire::TestFlexibleUnion flexible_union;
   EXPECT_TRUE(flexible_union.has_invalid_tag());
 
-  llcpp_test::wire::TestStrictUnion strict_union;
+  wire_test::wire::TestStrictUnion strict_union;
   EXPECT_TRUE(strict_union.has_invalid_tag());
 }

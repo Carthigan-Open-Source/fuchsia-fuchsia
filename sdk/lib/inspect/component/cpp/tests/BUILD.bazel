@@ -25,7 +25,7 @@ package(default_applicable_licenses = ["//:license"])
 
 # Service tests (ie only FIDL)
 fx_cc_test_binary(
-    name = "inspect_service_llcpp_unittests_bin",
+    name = "inspect_service_wire_unittests_bin",
     srcs = ["service_unittests.cc"],
     deps = [
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
@@ -46,10 +46,10 @@ fx_cc_test_binary(
 )
 
 fx_packaged_binary(
-    name = "inspect_service_llcpp_unittests_bin_packaged",
+    name = "inspect_service_wire_unittests_bin_packaged",
     testonly = True,
-    binary = ":inspect_service_llcpp_unittests_bin",
-    binary_name = "inspect_service_llcpp_unittests_bin",
+    binary = ":inspect_service_wire_unittests_bin",
+    binary_name = "inspect_service_wire_unittests_bin",
 )
 
 fx_cc_binary(
@@ -106,18 +106,18 @@ fx_component_manifest(
 fx_test_component(
     name = "service_tests",
     compiled_manifest = ":service_tests_manifest",
-    deps = [":inspect_service_llcpp_unittests_bin_packaged"],
+    deps = [":inspect_service_wire_unittests_bin_packaged"],
 )
 
 fx_package(
-    name = "inspect_service_llcpp_tests_package",
-    package_name = "inspect_service_llcpp_tests",
+    name = "inspect_service_wire_tests_package",
+    package_name = "inspect_service_wire_tests",
     testonly = True,
     components = [":program_writing_inspect"],
     test_components = [":service_tests"],
 )
 
 fx_test(
-    name = "inspect_service_llcpp_tests",
-    package = ":inspect_service_llcpp_tests_package",
+    name = "inspect_service_wire_tests",
+    package = ":inspect_service_wire_tests_package",
 )

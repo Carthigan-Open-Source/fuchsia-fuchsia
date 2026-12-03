@@ -94,13 +94,13 @@ class Service final : public Node {
   // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
   //
   // TODO(https://fxbug.dev/336617685): Mark the following signatures as deprecated once all callers
-  // have migrated to the above LLCPP signatures. This might be difficult since these signatures
+  // have migrated to the above wire signatures. This might be difficult since these signatures
   // are still relied upon by //sdk/lib/sys/cpp.
 
  public:
   explicit Service(Connector connector) : Node(MakeServiceDeprecated(std::move(connector))) {}
 
-  // TOOD(https://fxbug.dev/336617685): Deprecate and provide LLCPP replacement.
+  // TOOD(https://fxbug.dev/336617685): Deprecate and provide wire replacement.
   template <typename Interface>
   explicit Service(fidl::InterfaceRequestHandler<Interface> handler)
       : Service(

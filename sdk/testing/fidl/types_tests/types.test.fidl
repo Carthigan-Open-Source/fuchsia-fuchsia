@@ -192,7 +192,7 @@ type TableMaxOrdinal3WithReserved2 = table {
 };
 
 /// Certain traits are only implemented for top level (i.e. request/response struct)
-/// types, since LLCPP only calls encode/decode on those top level types.
+/// types, since C++ wire only calls encode/decode on those top level types.
 /// Types used in tests that exercise these codepaths (e.g. involving HasFlexibleEnvelope)
 /// should be put in a request/response struct instead of a regular struct in order
 /// to reflect the actual paths exercised within a protocol.

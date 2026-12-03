@@ -373,7 +373,7 @@ class FidlDecoder final : public BaseVisitor<WireFormatVersion, Byte> {
   const char** const out_error_msg_;
   // HLCPP first uses FidlDecoder to do an in-place decode, then extracts data
   // out into domain objects. Since HLCPP stores unknown handles
-  // (and LLCPP does not), this field allows HLCPP to use the decoder while
+  // (and wire types do not), this field allows HLCPP to use the decoder while
   // keeping unknown handles in flexible resource unions intact.
   bool hlcpp_mode_;
 

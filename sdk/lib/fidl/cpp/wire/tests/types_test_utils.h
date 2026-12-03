@@ -102,7 +102,7 @@ void CannotProxyUnknownEnvelope(std::vector<uint8_t> bytes, std::vector<zx_handl
   FIDL_ALIGNDECL
   uint8_t encoded_bytes[ZX_CHANNEL_MAX_MSG_BYTES];
   fidl::internal::UnownedEncodedMessage<FidlType> encoded(
-      fidl::internal::kLLCPPWireFormatVersion, encoded_bytes, ZX_CHANNEL_MAX_MSG_BYTES, result);
+      fidl::internal::kWireFormatVersion, encoded_bytes, ZX_CHANNEL_MAX_MSG_BYTES, result);
   ASSERT_EQ(encoded.status(), ZX_ERR_INVALID_ARGS) << encoded.status_string();
 
   // TODO(https://fxbug.dev/42110793): Test a reason enum instead of comparing strings.

@@ -131,7 +131,7 @@ class Visitor {
   // Visit a null/absent pointer in a collection that is normally non-nullable.
   //
   // The original intent of this method is to handle linearization of null data portions of
-  // empty LLCPP vectors and strings.
+  // empty wire vectors and strings.
   //
   // |object_ptr_ptr| Pointer to the data pointer, obtained from |ptr_position.Get(start)|.
   //                  It can be used to patch the pointer.

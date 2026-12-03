@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 // channel.h is the "entrypoint header" that should be included when using the
-// channel transport with LLCPP.
+// channel transport with C++ wire bindings.
 
 #ifndef LIB_FIDL_CPP_WIRE_CHANNEL_H_
 #define LIB_FIDL_CPP_WIRE_CHANNEL_H_
@@ -91,7 +91,7 @@ struct Endpoints {
 };
 
 // Creates a pair of Zircon channel endpoints speaking the |Protocol| protocol.
-// Whenever interacting with LLCPP, using this method should be encouraged over
+// Whenever interacting with C++ wire bindings, using this method should be encouraged over
 // |zx::channel::create|, because this method encodes the precise protocol type
 // into its results at compile time.
 //
@@ -123,7 +123,7 @@ zx::result<Endpoints<Protocol>> CreateEndpoints() {
 }
 
 // Creates a pair of Zircon channel endpoints speaking the |Protocol| protocol.
-// Whenever interacting with LLCPP, using this method should be encouraged over
+// Whenever interacting with C++ wire bindings, using this method should be encouraged over
 // |zx::channel::create|, because this method encodes the precise protocol type
 // into its results at compile time.
 //
@@ -146,7 +146,7 @@ zx::result<fidl::ServerEnd<Protocol>> CreateEndpoints(fidl::ClientEnd<Protocol>*
 }
 
 // Creates a pair of Zircon channel endpoints speaking the |Protocol| protocol.
-// Whenever interacting with LLCPP, using this method should be encouraged over
+// Whenever interacting with C++ wire bindings, using this method should be encouraged over
 // |zx::channel::create|, because this method encodes the precise protocol type
 // into its results at compile time.
 //

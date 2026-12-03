@@ -4,7 +4,7 @@
   "pkg/vfs_cpp/include/lib/vfs/cpp/node.h": "a41bdbd2035a5c31fa712f632947515d",
   "pkg/vfs_cpp/include/lib/vfs/cpp/pseudo_dir.h": "c82be321f553e054ac225317f713195a",
   "pkg/vfs_cpp/include/lib/vfs/cpp/pseudo_file.h": "d7a8ea8cea2cc20b1df1dfb84a26b2c3",
-  "pkg/vfs_cpp/include/lib/vfs/cpp/remote_dir.h": "d2127e91cb0eea9c2db9b3d3b56925ef",
-  "pkg/vfs_cpp/include/lib/vfs/cpp/service.h": "f4e4391b2cab539ab48628ac921e35af",
+  "pkg/vfs_cpp/include/lib/vfs/cpp/remote_dir.h": "43766c82c148f95de98707aa85bf33ec",
+  "pkg/vfs_cpp/include/lib/vfs/cpp/service.h": "084369486c26766b74fa98bbb6eb0a46",
   "pkg/vfs_cpp/include/lib/vfs/cpp/vmo_file.h": "1da48fff9cf8d34f286994d3330d9484"
 }

@@ -65,7 +65,7 @@ fit::result<fidl::Error, cpp20::span<uint8_t>> PersistToBuffer(size_t inline_siz
   }
 
   const fidl_opaque_wire_format_metadata_t opaque =
-      WireFormatMetadataForVersion(kLLCPPWireFormatVersion).ToOpaque();
+      WireFormatMetadataForVersion(kWireFormatVersion).ToOpaque();
   static_assert(sizeof(opaque.metadata) == kMetadataSize);
   std::memcpy(buffer.data(), &opaque.metadata, kMetadataSize);
 

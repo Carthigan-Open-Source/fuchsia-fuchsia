@@ -317,7 +317,7 @@ Client(fidl::ClientEnd<Protocol>, async_dispatcher_t*) -> Client<Protocol>;
 //   the bindings. The observer will be notified when teardown is complete.
 //
 // See
-// https://fuchsia.dev/fuchsia-src/development/languages/fidl/guides/llcpp-threading
+// https://fuchsia.dev/fuchsia-src/development/languages/fidl/tutorials/cpp/topics/threading
 // for detailed examples.
 //
 // A |SharedClient| may be |Clone|d, with the clone referencing the same

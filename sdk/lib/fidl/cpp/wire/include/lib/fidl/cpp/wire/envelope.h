@@ -11,7 +11,7 @@
 namespace fidl {
 
 // Envelope is a typed version of fidl_envelope_t and represents the in-memory
-// structure of LLCPP envelopes.
+// structure of wire envelopes.
 // Envelope has three template specializations:
 // - sizeof(T) > 4 - Out-of-line - envelope is a pointer to out-of-line data.
 // - sizeof(T) <= 4 - Inline - envelope contains the value within its body.
