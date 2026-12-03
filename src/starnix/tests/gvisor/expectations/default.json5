@@ -1421,11 +1421,6 @@
                 "FPSigTest.Fork",
                 "FPSigTest.ForkWithZeroMxcsr",
                 "ProcPidCmdline.SubprocessForkSameCmdline",
-
-                // TODO(https://fxbug.dev/570221669): Fix intermittent crash and re-enable.
-                "ProcPidStatTest.ReapedTaskNeverReportsPIDZero",
-                "ProcTask.VerifyTaskChildrenNeverReportsZeroTID",
-                "ProcTask.ProcRootNeverListsZeroTID",
                 "SigaltstackTest.SetCurrentStack",
                 "Signalfd.KillStillKills",
                 "TimeTest.VsyscallTime_InvalidAddressSIGSEGV",
