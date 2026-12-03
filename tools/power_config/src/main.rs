@@ -4,7 +4,7 @@
 
 use anyhow::{Context as _, Error};
 use argh::FromArgs;
-use fidl_fuchsia_hardware_power as fidl_power;
+use fidl_fuchsia_hardware_power_common as fidl_power;
 use serde::Deserialize;
 use std::fs;
 use std::io::Write;
