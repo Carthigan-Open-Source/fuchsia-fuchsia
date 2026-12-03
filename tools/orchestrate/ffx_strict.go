@@ -92,9 +92,7 @@ func NewFFXStrictClient(ctx context.Context, ffxPath, outputsDir, repoName strin
 		Settings: map[string]any{
 			"fastboot.flash.timeout_rate":     "1",
 			"fastboot.flash.min_timeout_secs": "600",
-			"fastboot.usb.disabled":           true,
 			"proactive_log.enabled":           false,
-			"discovery.mdns.enabled":          false,
 			"overnet.cso":                     "only",
 			"repository.default":              repoName,
 			"repository.server.enabled":       false,

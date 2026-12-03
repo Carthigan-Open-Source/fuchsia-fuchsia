@@ -196,15 +196,11 @@ impl Isolate {
         let sdk_config = search.sdk_config();
         let log_dir = get_log_dir(&tmpdir);
         create_directories(&log_dir, &tmpdir)?;
-        let mut mdns_discovery = true;
         let mut target_addr = None;
         if let Some(addr) =
             std::env::var("FUCHSIA_DEVICE_ADDR").ok().filter(|addr| !addr.is_empty())
         {
-            // When run in infra, disable mdns discovery.
-            // TODO(b/272081962): Remove when we have proper network isolation.
             target_addr = Option::Some(Cow::Owned(addr + ":0"));
-            mdns_discovery = false;
         }
         let mut log_config: Value = env_context
             .get::<Value, _>("log")
@@ -216,8 +212,7 @@ impl Isolate {
             obj.insert("enabled".to_string(), Value::Bool(true));
         }
 
-        let user_config =
-            UserConfig::for_test(log_config, target_addr, mdns_discovery, search_paths, sdk_config);
+        let user_config = UserConfig::for_test(log_config, target_addr, search_paths, sdk_config);
         let user_config_str = serde_json::to_string(&user_config)?;
         std::fs::write(tmpdir.path().join(".ffx_user_config.json"), user_config_str)
             .map_err(|e| IsolateError::WriteFile(tmpdir.path().join(".ffx_user_config.json"), e))?;
@@ -359,7 +354,6 @@ struct UserConfig<'a> {
     log: Value,
     test: UserConfigTest,
     targets: UserConfigTargets<'a>,
-    discovery: UserConfigDiscovery,
     ffx: UserConfigFfx<'a>,
     sdk: Option<FfxSdkConfig>,
 }
@@ -381,21 +375,10 @@ struct UserConfigTargets<'a> {
     manual: HashMap<Cow<'a, str>, Option<SystemTime>>,
 }
 
-#[derive(Serialize, Debug)]
-struct UserConfigDiscovery {
-    mdns: UserConfigMdns,
-}
-
-#[derive(Serialize, Debug)]
-struct UserConfigMdns {
-    enabled: bool,
-}
-
 impl<'a> UserConfig<'a> {
     fn for_test(
         log: Value,
         target: Option<Cow<'a, str>>,
-        discovery: bool,
         subtool_search_paths: Vec<Cow<'a, Path>>,
         sdk: Option<FfxSdkConfig>,
     ) -> Self {
@@ -407,7 +390,6 @@ impl<'a> UserConfig<'a> {
             log,
             test: UserConfigTest { is_isolated: true },
             targets: UserConfigTargets { manual: manual_targets },
-            discovery: UserConfigDiscovery { mdns: UserConfigMdns { enabled: discovery } },
             ffx: UserConfigFfx { subtool_search_paths },
             sdk,
         }

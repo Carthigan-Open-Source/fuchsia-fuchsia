@@ -232,7 +232,6 @@ mod tests {
         let env_failure = test_env()
             .user_config(NETWORK_ENABLED, serde_json::json!(false))
             .user_config(USB_ENABLED, serde_json::json!(false))
-            .user_config("discovery.mdns.enabled", serde_json::json!(false))
             .build()
             .unwrap();
 

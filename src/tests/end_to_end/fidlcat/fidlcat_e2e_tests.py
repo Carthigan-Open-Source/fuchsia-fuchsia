@@ -39,10 +39,6 @@ class Ffx:
         "ffx.subtool-search-paths=" + os.getcwd() + "/host-tools",
         "--config",
         "log.level=DEBUG,log.dir=" + os.environ["FUCHSIA_TEST_OUTDIR"],
-        "--config",
-        "fastboot.usb.disabled=true",
-        "--config",
-        "discovery.mdns.enabled=false",
     ]
     # The target address will be in environment variables and determined at initialization.
     _target = ["--target"]

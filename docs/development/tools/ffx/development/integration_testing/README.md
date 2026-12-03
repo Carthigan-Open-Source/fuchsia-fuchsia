@@ -1,10 +1,9 @@
 # Integration testing
 
 Since `ffx` is primarily designed for developers, it inspects the current environment
-for configuration and starts a daemon in the background to coordinate communication
-with Fuchsia devices. This makes it more complex to write automated tests that use
-`ffx` since the configuration and daemon should be isolated in order to avoid side
-effects between tests, or interference from the global environment.
+for configuration when communicating with Fuchsia devices. This makes it more complex
+to write automated tests that use `ffx` since the configuration should be isolated in
+order to avoid side effects between tests, or interference from the global environment.
 
 To remedy this, `ffx` can run in an isolated environment for usage within
 integration tests.
@@ -15,8 +14,7 @@ integration tests.
 
 To achieve this isolation, `ffx` supports using _isolation directories_. This feature
 specifies a new isolated environment for `ffx` to run in, including a user level
-configuration. The `ascendd` socket, which is the connection to the `ffx` daemon, is
-also created in this directory.
+configuration.
 
 All `ffx` invocations which use an isolate must specify it on the `ffx` commandline with
 the `--isolate-dir` option. This can also be specified by setting the `__FFX_ISOLATE_DIR__`
@@ -32,11 +30,6 @@ export FFX_ISOLATE_DIR = ...
 
 # Disable analytics:
 ffx config set ffx.analytics.disabled true
-# Don't discover devices via mDNS:
-ffx config set discovery.mdns.enabled false
-# Don't discover fastboot devices connected via USB:
-ffx config set fastboot.usb.disabled true
-# Require manual process management for the daemon:
 # If interacting with a device:
 ffx target add "$FUCHSIA_DEVICE_ADDR"
 export FUCHSIA_NODENAME="$FUCHSIA_DEVICE_ADDR"
@@ -145,9 +138,6 @@ let log_dir = isolate.log_dir();
 Some test frameworks may allocate a device for a test to run. The isolate reads the
 `__FUCHSIA_DEVICE_ADDR__` environment variable and sets it as the default target in the
 configuration.
-
-Note: A side effect of providing the `FUCHSIA_DEVICE_ADDR` value is that `mdns` discovery
-of devices is disabled in `ffx` to improve isolation.
 
 ### Analytics configuration
 

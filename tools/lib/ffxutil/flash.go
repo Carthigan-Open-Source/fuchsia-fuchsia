@@ -18,8 +18,6 @@ import (
 // should not flash, leaving the images already on the device in place.
 func (f *FFXInstance) Flash(ctx context.Context, target, sshKey, productBundle string, tcp bool, skipPartitions []string) error {
 	configs := map[string]any{
-		"discovery.mdns.enabled":          false,
-		"fastboot.usb.disabled":           true,
 		"discovery.timeout":               30000,
 		"fastboot.flash.timeout_rate":     "1",
 		"fastboot.flash.min_timeout_secs": "600",

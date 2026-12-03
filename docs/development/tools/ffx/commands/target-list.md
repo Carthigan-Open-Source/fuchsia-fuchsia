@@ -9,25 +9,10 @@
 
 ## Discovery
 
-The fundamental behavior of `ffx target list` is to discover targets. Depending
-on configuration options, it gathers the information about targets in one of two
-ways, via the daemon, and directly:
-
-### Daemon-based Discovery
-
-When `mDNS` and/or `USB` discovery is enabled (via the
-`discovery.mdns.autoconnect` and `fastboot.usb.disabled` configuration options,
-respectively), `ffx target list` will ask the `ffx` daemon what targets it has
-discovered, and report that information. Whatever is cached by the daemon will
-be reported to the user.
-
-### Local Discovery
-
-When both the above discovery options are disabled, `ffx target list` will
-perform _local_ discovery: it will do its own `mDNS`, `USB`, emulator, and
-manual target discovery. It will actively broadcast `mDNS` requests, and
-scan `USB` devices.  Because targets don't always respond to `mDNS` requests
-immediately, in this mode `ffx target list` waits for a period (by default, 2000
+`ffx target list` performs _local_ discovery: it does its own `mDNS`, `USB`,
+emulator, and manual target discovery. It actively broadcasts `mDNS` requests,
+and scans `USB` devices. Because targets don't always respond to `mDNS` requests
+immediately, `ffx target list` waits for a period (by default, 2000
 milliseconds, configurable via `discovery.timeout`), in order to give time for
 targets to respond.
 
@@ -45,25 +30,23 @@ target, including:
 
 Depending on the information available, any of these may be listed as "unknown".
 
-### Local Discovery and State Information
+### Target Probing and State Information
 
-When performing local discovery, `ffx target list` must actively probe each
-discovered target to determine its state and remote control status. Depending
-on various factors, this probe may take multiple seconds, but see below for
-controlling this behavior.
+`ffx target list` must actively probe each discovered target to determine its
+state and remote control status. Depending on various factors, this probe may
+take multiple seconds, but see below for controlling this behavior.
 
 ## Options
 
 ### Nodename
 
 If a nodename is provided, the information given will be restricted to that
-device. Note that when local discovery is used, a full `mDNS` query and `USB`
-scan is performed to find the named device, but see below for controlling this
-behavior.
+device. Note that a full `mDNS` query and `USB` scan is performed to find the
+named device, but see below for controlling this behavior.
 
-### Local Discovery Options
+### Discovery Options
 
-The following options only have an effect when performing local discovery:
+The following options control discovery and probing:
 
 * `--no-mdns`: do not do an `mDNS` broadcast
 * `--no-usb`: do not do a `USB` scan

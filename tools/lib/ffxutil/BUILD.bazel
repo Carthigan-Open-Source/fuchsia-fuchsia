@@ -29,7 +29,6 @@ go_library(
     ],
     deps = [
         ":constants",
-        "//tools/botanist:constants",
         "//tools/build",
         "//tools/lib/jsonutil",
         "//tools/lib/logger",

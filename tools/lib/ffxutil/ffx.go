@@ -23,7 +23,6 @@ import (
 	"sync"
 	"time"
 
-	botanistconstants "go.fuchsia.dev/fuchsia/tools/botanist/constants"
 	"go.fuchsia.dev/fuchsia/tools/build"
 	"go.fuchsia.dev/fuchsia/tools/lib/ffxutil/constants"
 	"go.fuchsia.dev/fuchsia/tools/lib/jsonutil"
@@ -575,8 +574,7 @@ func buildConfigs(absOutputDir string, absFFXPath string, sshInfo SSHInfo, extra
 	// Set these fields in the global config for tests that don't use this library
 	// and don't set their own isolated env config.
 	globalConfigSettings := map[string]any{
-		// This is a config "alias" for various other config values -- disabling
-		// metrics, device discovery, device auto-connection, etc.
+		// Aliases `ffx.analytics.disabled` to disable metrics in tests.
 		"ffx.isolated": true,
 	}
 	userConfigSettings := map[string]any{
@@ -600,9 +598,6 @@ func buildConfigs(absOutputDir string, absFFXPath string, sshInfo SSHInfo, extra
 				userConfigSettings[key] = val
 			}
 		}
-	}
-	if deviceAddr := os.Getenv(botanistconstants.DeviceAddrEnvKey); deviceAddr != "" {
-		globalConfigSettings["discovery.mdns.enabled"] = false
 	}
 	return userConfigSettings, globalConfigSettings
 }
@@ -1196,9 +1191,7 @@ func (f *FFXInstance) Doctor(ctx context.Context) error {
 func (f *FFXInstance) BootloaderBoot(ctx context.Context, target, productBundle string, tcpFlash bool) error {
 	logger.Infof(ctx, "running bootloader boot with tcp flash: %t ", tcpFlash)
 	configs := map[string]any{
-		"discovery.mdns.enabled": false,
-		"fastboot.usb.disabled":  true,
-		"discovery.timeout":      30000,
+		"discovery.timeout": 30000,
 	}
 
 	return f.invoker([]string{"target", "bootloader", "--product-bundle", productBundle, "boot"}).setTarget(target).setMachineFormat(MachineJson).setCaptureOutput().setTimeout(0).setConfigs(configs).run(ctx)

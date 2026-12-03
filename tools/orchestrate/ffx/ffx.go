@@ -531,8 +531,6 @@ func (f *Ffx) SetupFfx(ctx context.Context, repoName string) error {
 		{"config", "set", "test.experimental_json_input", "true"},
 		{"config", "set", "fastboot.flash.timeout_rate", "1"},
 		{"config", "set", "fastboot.flash.min_timeout_secs", "600"},
-		{"config", "set", "discovery.mdns.enabled", "false"},
-		{"config", "set", "fastboot.usb.disabled", "true"},
 		{"config", "set", "proactive_log.enabled", "false"},
 		{"config", "set", "overnet.cso", "only"},
 		{"config", "set", "repository.default", repoName},

@@ -70,13 +70,6 @@ ffx config env get
     |                                         | `$CACHE/discovery`.                |
     | `discovery.expire_targets`              | Determines if targets discovered   |
     |                                         | should expire. Defaults to `true`  |
-    | `discovery.mdns.autoconnect`            | Determines whether to connect      |
-    |                                         | automatically to targets           |
-    |                                         | discovered through mDNS. Defaults  |
-    |                                         | to `false`                         |
-    | `discovery.mdns.enabled`                | Determines whether mDNS broadcasts |
-    |                                         | are used to discover targets.      |
-    |                                         | Default: `true`                    |
     | `discovery.mdns.interfaces`             | List of host network interface     |
     |                                         | names (as a JSON array or          |
     |                                         | comma-separated string) on which   |
@@ -163,18 +156,13 @@ ffx config env get
     | `fastboot.tcp.open.retry.wait`          | Time to wait for a response when   |
     |                                         | connecting to a target in fastboot |
     |                                         | over TCP                           |
-    | `fastboot.usb.disabled`                 | Disables fastboot usb discovery if |
-    |                                         | set to true. Defaults to `false`   |
     | `fidl.ir.path`                          | The path for looking up FIDL IR    |
     |                                         | encoding/decoding FIDL messages.   |
     |                                         | Default is unset                   |
     | `ffx.isolated`                          | "Alias" for encapsulation of       |
     |                                         | config options used to request     |
     |                                         | isolation. Currently affects:      |
-    |                                         | `fastboot.usb.disabled`,           |
-    |                                         | `ffx.analytics.disabled`,          |
-    |                                         | `discovery.mdns.enabled`,          |
-    |                                         | `discovery.mdns.autoconnect`       |
+    |                                         | `ffx.analytics.disabled`           |
     |                                         | Defaults to `false`                |
     | `ffx.subtool-search-paths`              | A list of paths to search for non- |
     |                                         | SDK subtool binaries. Defaults to  |

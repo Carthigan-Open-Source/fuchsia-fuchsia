@@ -90,17 +90,12 @@ async def create(
     # This is okay for in-tree use cases but may not work for OOT cases where
     # each fuchsia device may be running different build that require different
     # FFX version.
-    # This will also not work if you have 2 devices in testbed with one uses
-    # device_ip and one uses device_name for FFX commands. This should not
-    # happen in our setups though as we will either have mdns enabled or
-    # disabled on host.
     # Right fix for all such cases is to use separate ffx config per device.
     # This support will be added when needed in future.
     _FFX_CONFIG_OBJ.setup(
         binary_path=ffx_config_dict["path"],
         logs_dir=f"{test_logs_dir}/ffx/",
         logs_level=ffx_config_dict["logs_level"],
-        enable_mdns=ffx_config_dict.get("enable_mdns", True),
         subtools_search_path=ffx_config_dict.get("subtools_search_path"),
         proxy_timeout_secs=ffx_config_dict["proxy_timeout_secs"],
         ssh_keepalive_timeout=ffx_config_dict.get("ssh_keepalive_timeout"),

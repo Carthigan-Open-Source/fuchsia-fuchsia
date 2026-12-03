@@ -162,19 +162,12 @@ func (r *RunCommand) setupFFX(ctx context.Context, invokeMode ffxutil.FFXInvokeM
 	}
 	ffxOutputsDir := filepath.Join(os.Getenv(testrunnerconstants.TestOutDirEnvKey), "ffx_outputs")
 
-	extraConfigs := ffxutil.ConfigSettings{
-		Level: "global",
-		Settings: map[string]any{
-			"discovery.mdns.enabled": false,
-		},
-	}
-
 	// By default, the ssh.priv and ssh.pub values are in $HOME, which had earlier been configured to be a tmpdir.
 	// But in case we're in strict mode, let's be explicit about the path. If there is no pub key, when we will
 	// let the FFXInstance specify the default
 	sshPriv := filepath.Join(os.Getenv("HOME"), ".ssh", "fuchsia_ed25519")
 	sshKeys := ffxutil.SSHInfo{SshPriv: sshPriv}
-	ffx, err := ffxutil.NewFFXInstance(ctx, r.ffxPath, "", []string{}, "", &sshKeys, ffxOutputsDir, invokeMode, extraConfigs)
+	ffx, err := ffxutil.NewFFXInstance(ctx, r.ffxPath, "", []string{}, "", &sshKeys, ffxOutputsDir, invokeMode)
 	if err != nil {
 		return nil, nil, err
 	}

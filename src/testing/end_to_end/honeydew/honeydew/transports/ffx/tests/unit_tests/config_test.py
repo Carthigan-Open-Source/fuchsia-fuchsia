@@ -19,7 +19,6 @@ _TARGET_NAME: str = "fuchsia-emulator"
 _LOGS_DIR: str = "/tmp/logs"
 _BINARY_PATH: str = "ffx"
 _LOGS_LEVEL: str = "debug"
-_MDNS_ENABLED: bool = False
 _ENABLE_USB: bool = False
 _USB_SOCKET_PATH: str | None = None
 _USB_DRIVER_AUTOSTART: bool = False
@@ -71,7 +70,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
             usb_socket_path=_USB_SOCKET_PATH,
             usb_driver_autostart=_USB_DRIVER_AUTOSTART,
@@ -88,7 +86,6 @@ class FfxConfigTests(unittest.TestCase):
                 binary_path=_BINARY_PATH,
                 logs_dir=_LOGS_DIR,
                 logs_level=_LOGS_LEVEL,
-                enable_mdns=_MDNS_ENABLED,
                 enable_usb=_ENABLE_USB,
                 usb_socket_path=_USB_SOCKET_PATH,
                 usb_driver_autostart=_USB_DRIVER_AUTOSTART,
@@ -107,7 +104,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
             usb_socket_path=_USB_SOCKET_PATH,
             usb_driver_autostart=_USB_DRIVER_AUTOSTART,
@@ -144,7 +140,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
             usb_socket_path=_USB_SOCKET_PATH,
             usb_driver_autostart=_USB_DRIVER_AUTOSTART,
@@ -178,7 +173,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
             ssh_private_keys=["/path/to/key1", "/path/to/key2"],
         )
@@ -196,7 +190,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
             ssh_private_keys=["/path/to/key1"],
             ssh_public_keys=["/path/to/pub1", "/path/to/pub2"],
@@ -214,7 +207,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
             ssh_auth_sock="/tmp/custom_auth_sock",
         )
@@ -232,7 +224,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
         )
         config = ffx_config_obj.get_config()
@@ -245,7 +236,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
             identities_only=True,
         )
@@ -260,7 +250,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
         )
         config = ffx_config_obj.get_config()
@@ -321,7 +310,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
             shared_data="/custom/shared_data",
         )
@@ -340,7 +328,6 @@ class FfxConfigTests(unittest.TestCase):
                 binary_path=_BINARY_PATH,
                 logs_dir=_LOGS_DIR,
                 logs_level=_LOGS_LEVEL,
-                enable_mdns=_MDNS_ENABLED,
                 enable_usb=_ENABLE_USB,
                 shared_data="/custom/shared_data",
             )
@@ -364,7 +351,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
         )
         config = ffx_config_obj.get_config()
@@ -386,7 +372,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
         )
         config = ffx_config_obj.get_config()
@@ -411,7 +396,6 @@ class FfxConfigTests(unittest.TestCase):
             binary_path=_BINARY_PATH,
             logs_dir=_LOGS_DIR,
             logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
             enable_usb=_ENABLE_USB,
             shared_data="",
         )

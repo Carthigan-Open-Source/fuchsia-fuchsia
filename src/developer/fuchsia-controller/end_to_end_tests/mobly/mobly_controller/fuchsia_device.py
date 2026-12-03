@@ -55,22 +55,11 @@ class FuchsiaDevice(object):
         )
         try:
             ip = ipaddress.ip_address(self.target)
-            logging.info(
-                f"Target '{self.target}' is an IP address. Disabling mDNS discovery."
-            )
             if isinstance(ip, ipaddress.IPv6Address):
                 self.target = f"[{self.target}]"
-            ctx_config["discovery.mdns.enabled"] = "false"
-
         except ValueError:
-            logging.info(
-                f"Target '{self.target}' determined to be nodename. Enabling mDNS discovery."
-            )
-            # It is likely necessary to set mDNS discovery to the underlying
-            # config (after context creation) in order for this to function
-            # properly. This, for the time being, is the same as what
-            # Lacewing does.
-            ctx_config["discovery.mdns.enabled"] = "true"
+            # Target is a nodename rather than an IP address.
+            pass
         self.ctx = Context.isolated(
             isolate_dir=self.isolate, target=self.target, config=ctx_config
         )

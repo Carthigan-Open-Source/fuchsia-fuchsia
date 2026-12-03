@@ -72,8 +72,6 @@ class FfxConfigData:
             arg of FFX
         logs_level: logs level that will be passed to `--config log.level`
             arg of FFX
-        enable_mdns: Whether or not mdns need to be enabled. This will be
-            passed to `--config discovery.mdns.enabled` arg of FFX
         subtools_search_path: A path of where ffx should
             look for plugins.
         proxy_timeout_secs: Proxy timeout in secs.
@@ -182,7 +180,6 @@ class FfxConfig:
         binary_path: str | None,
         logs_dir: str,
         logs_level: str | None,
-        enable_mdns: bool,  # pylint: disable=unused-argument
         enable_usb: bool,
         subtools_search_path: str | None = None,
         proxy_timeout_secs: int | None = None,
@@ -203,8 +200,6 @@ class FfxConfig:
                 arg of FFX
             logs_level: logs level that will be passed to `--config log.level`
                 arg of FFX
-            enable_mdns: Whether or not mdns need to be enabled. This will be
-                passed to `--config discovery.mdns.enabled` arg of FFX
             enable_usb: Whether to use FFX's USB protocol to communicate.
             subtools_search_path: A path of where ffx should look for plugins.
                 Default value is None which means, it will not update

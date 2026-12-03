@@ -67,14 +67,6 @@ pub use transport_connector::{
 
 pub use target_errors::{UNKNOWN_TARGET_NAME, UNSPECIFIED_TARGET_NAME};
 
-pub fn is_discovery_enabled(ctx: &EnvironmentContext) -> bool {
-    // TODO (b/355292969): put back the discovery check after we've addressed the flakes associated
-    // with client-side discovery. (Currently re-enabled, but I want to validate the flake before resolving
-    // this bug -slgrady 8/7/24)
-    // true
-    !ffx_config::is_usb_discovery_disabled(ctx) || !ffx_config::is_mdns_discovery_disabled(ctx)
-}
-
 /// Returns whether at least one non-empty `ssh.priv` path is configured.
 pub fn has_ssh_priv_key(ctx: &EnvironmentContext) -> bool {
     let keys: std::result::Result<Vec<std::path::PathBuf>, _> =

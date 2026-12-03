@@ -227,8 +227,6 @@ class DapTestFramework:
         ffx_config = (
             "log.level=debug,"
             "ffx.isolated=true,"
-            "fastboot.usb.disabled=true,"
-            "discovery.mdns.enabled=false,"
             f"ffx.subtool-search-paths={ffx_test_data_dir}"
         )
 

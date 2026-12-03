@@ -30,8 +30,7 @@ constexpr std::string_view kFuchsiaDeviceSshPort = "FUCHSIA_SSH_PORT";
 constexpr std::string_view kFuchsiaSshKey = "FUCHSIA_SSH_KEY";
 constexpr std::string_view kTestOutDir = "FUCHSIA_TEST_OUTDIR";
 constexpr std::string_view kFfxIsolateDir = "zxdb_e2e_tests_ffx_isolate_dir";
-constexpr std::string_view kFfxCommonConfig =
-    "log.level=debug,ffx.isolated=true,fastboot.usb.disabled=true,discovery.mdns.enabled=false";
+constexpr std::string_view kFfxCommonConfig = "log.level=debug,ffx.isolated=true";
 
 // This is atomic so it can be used in the signal handler below.
 std::atomic<FfxDebugAgentBridge*> global_instance = nullptr;
