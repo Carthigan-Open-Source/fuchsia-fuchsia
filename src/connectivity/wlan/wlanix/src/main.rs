@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #![deny(clippy::let_underscore_future)]
+#![deny(clippy::let_underscore_must_use)]
+#![cfg_attr(test, allow(clippy::let_underscore_must_use))]
 #![warn(clippy::indexing_slicing)]
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 #![warn(clippy::unwrap_used)]
@@ -357,7 +359,7 @@ async fn serve_wifi_sta_iface<I: IfaceManager, P: PowerManager>(
 ) {
     let (abort_handle, abort_registration) = future::AbortHandle::new_pair();
     state.lock().sta_iface_abort_handles.push(abort_handle);
-    let _ = future::Abortable::new(
+    future::Abortable::new(
         reqs.for_each_concurrent(None, |req| async {
             match req {
                 Ok(req) => {
@@ -379,7 +381,8 @@ async fn serve_wifi_sta_iface<I: IfaceManager, P: PowerManager>(
         }),
         abort_registration,
     )
-    .await;
+    .await
+    .unwrap_or(());
 }
 
 async fn handle_wifi_chip_request<I: IfaceManager, P: PowerManager>(

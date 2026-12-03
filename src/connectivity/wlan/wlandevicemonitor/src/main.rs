@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #![deny(clippy::let_underscore_future)]
+#![deny(clippy::let_underscore_must_use)]
+#![cfg_attr(test, allow(clippy::let_underscore_must_use))]
 #![warn(clippy::indexing_slicing)]
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 #![warn(clippy::unwrap_used)]

@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #![deny(clippy::let_underscore_future)]
+#![deny(clippy::let_underscore_must_use)]
+#![cfg_attr(test, allow(clippy::let_underscore_must_use))]
 
 //! Crate wlan-common hosts common libraries
 //! to be used for WLAN SME, MLME, and binaries written in Rust.

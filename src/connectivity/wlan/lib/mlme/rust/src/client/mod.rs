@@ -354,7 +354,7 @@ impl<D: DeviceOps> ClientMlme<D> {
 
     async fn on_sme_scan(&mut self, req: fidl_mlme::ScanRequest) {
         let txn_id = req.txn_id;
-        let _ = self.scanner.bind(&mut self.ctx).on_sme_scan(req).await.map_err(|e| {
+        if let Err(e) = self.scanner.bind(&mut self.ctx).on_sme_scan(req).await {
             error!("Scan failed in MLME: {:?}", e);
             let code = match e {
                 Error::ScanError(scan_error) => scan_error.into(),
@@ -366,7 +366,7 @@ impl<D: DeviceOps> ClientMlme<D> {
                     end: fidl_mlme::ScanEnd { txn_id, code },
                 })
                 .unwrap_or_else(|e| error!("error sending MLME ScanEnd: {}", e));
-        });
+        }
     }
 
     async fn on_sme_connect(&mut self, req: fidl_mlme::ConnectRequest) -> Result<(), Error> {

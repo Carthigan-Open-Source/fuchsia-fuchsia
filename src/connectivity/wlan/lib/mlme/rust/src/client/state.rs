@@ -84,18 +84,18 @@ impl Joined {
             Ok(algorithm) => Ok(algorithm),
             Err(status_code) => {
                 sta.send_connect_conf_failure(status_code);
-                let _ = sta
-                    .clear_association()
-                    .await
-                    .map_err(|e| error!("Failed to clear association: {}", e));
+                if let Err(e) = sta.clear_association().await {
+                    error!("Failed to clear association: {}", e);
+                }
                 Err(())
             }
         }
     }
 
     async fn on_sme_deauthenticate<D: DeviceOps>(&mut self, sta: &mut BoundClient<'_, D>) {
-        let _ =
-            sta.clear_association().await.map_err(|e| warn!("Failed to clear association: {}", e));
+        if let Err(e) = sta.clear_association().await {
+            warn!("Failed to clear association: {}", e);
+        }
     }
 }
 
@@ -134,20 +134,18 @@ impl Authenticating {
                 error!("authentication with BSS failed");
                 // TODO(https://fxbug.dev/42164548): pass the status code from the original auth frame
                 sta.send_connect_conf_failure(fidl_ieee80211::StatusCode::RefusedReasonUnspecified);
-                let _ = sta
-                    .clear_association()
-                    .await
-                    .map_err(|e| error!("Failed to clear association: {}", e));
+                if let Err(e) = sta.clear_association().await {
+                    error!("Failed to clear association: {}", e);
+                }
                 AuthProgress::Failed
             }
             Err(e) => {
                 error!("Internal error while authenticating: {}", e);
                 // TODO(https://fxbug.dev/42164548): pass the status code from the original auth frame
                 sta.send_connect_conf_failure(fidl_ieee80211::StatusCode::RefusedReasonUnspecified);
-                let _ = sta
-                    .clear_association()
-                    .await
-                    .map_err(|e| error!("Failed to clear association: {}", e));
+                if let Err(e) = sta.clear_association().await {
+                    error!("Failed to clear association: {}", e);
+                }
                 AuthProgress::Failed
             }
         }
@@ -221,14 +219,16 @@ impl Authenticating {
 
         sta.sta.connect_timeout.take();
         sta.send_connect_conf_failure(fidl_ieee80211::StatusCode::SpuriousDeauthOrDisassoc);
-        let _ =
-            sta.clear_association().await.map_err(|e| error!("Failed to clear association: {}", e));
+        if let Err(e) = sta.clear_association().await {
+            error!("Failed to clear association: {}", e);
+        }
     }
 
     async fn on_sme_deauthenticate<D: DeviceOps>(&mut self, sta: &mut BoundClient<'_, D>) {
         sta.sta.connect_timeout.take();
-        let _ =
-            sta.clear_association().await.map_err(|e| error!("Failed to clear association: {}", e));
+        if let Err(e) = sta.clear_association().await {
+            error!("Failed to clear association: {}", e);
+        }
     }
 }
 
@@ -440,14 +440,16 @@ impl Associating {
             { deauth_hdr.reason_code }
         );
         sta.send_connect_conf_failure(fidl_ieee80211::StatusCode::SpuriousDeauthOrDisassoc);
-        let _ =
-            sta.clear_association().await.map_err(|e| error!("Failed to clear association: {}", e));
+        if let Err(e) = sta.clear_association().await {
+            error!("Failed to clear association: {}", e);
+        }
     }
 
     async fn on_sme_deauthenticate<D: DeviceOps>(&mut self, sta: &mut BoundClient<'_, D>) {
         sta.sta.connect_timeout.take();
-        let _ =
-            sta.clear_association().await.map_err(|e| error!("Failed to clear association: {}", e));
+        if let Err(e) = sta.clear_association().await {
+            error!("Failed to clear association: {}", e);
+        }
     }
 }
 
@@ -579,8 +581,9 @@ impl Associated {
         let reason_code = fidl_ieee80211::ReasonCode::from_primitive(deauth_hdr.reason_code.0)
             .unwrap_or(fidl_ieee80211::ReasonCode::UnspecifiedReason);
         sta.send_deauthenticate_ind(reason_code, LocallyInitiated(false));
-        let _ =
-            sta.clear_association().await.map_err(|e| error!("Failed to clear association: {}", e));
+        if let Err(e) = sta.clear_association().await {
+            error!("Failed to clear association: {}", e);
+        }
     }
 
     /// Process every inbound management frame before its being handed off to a more specific
@@ -879,8 +882,9 @@ impl Associated {
         }
 
         self.pre_leaving_associated_state(sta).await;
-        let _ =
-            sta.clear_association().await.map_err(|e| error!("Failed to clear association: {}", e));
+        if let Err(e) = sta.clear_association().await {
+            error!("Failed to clear association: {}", e);
+        }
 
         if let Err(e) = sta.ctx.device.send_mlme_event(fidl_mlme::MlmeEvent::DeauthenticateConf {
             resp: fidl_mlme::DeauthenticateConfirm { peer_sta_address: sta.sta.bssid().to_array() },
@@ -1198,10 +1202,9 @@ impl States {
             TimedEvent::Connecting => {
                 sta.sta.connect_timeout.take();
                 sta.send_connect_conf_failure(fidl_ieee80211::StatusCode::RejectedSequenceTimeout);
-                let _ = sta
-                    .clear_association()
-                    .await
-                    .map_err(|e| error!("Failed to clear association: {}", e));
+                if let Err(e) = sta.clear_association().await {
+                    error!("Failed to clear association: {}", e);
+                }
                 match self {
                     States::Authenticating(state) => state.transition_to(Joined).into(),
                     States::Associating(state) => state.transition_to(Joined).into(),

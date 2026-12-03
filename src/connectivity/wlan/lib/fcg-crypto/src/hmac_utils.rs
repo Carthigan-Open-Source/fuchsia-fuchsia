@@ -82,7 +82,7 @@ where
         };
         result.extend_from_slice(&digest.bytes().as_ref()[..to_copy]);
         copied += to_copy;
-        let _ = prev_digest.insert(digest);
+        prev_digest = Some(digest);
     }
     result
 }

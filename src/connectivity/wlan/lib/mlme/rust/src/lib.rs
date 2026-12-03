@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #![deny(clippy::let_underscore_future)]
+#![deny(clippy::let_underscore_must_use)]
+#![cfg_attr(test, allow(clippy::let_underscore_must_use))]
 
 //! This crate implements IEEE Std 802.11-2016 MLME as a library for hardware that supports
 //! SoftMAC. This is distinct from FullMAC, which is implemented by drivers and firmware. The

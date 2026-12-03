@@ -233,9 +233,12 @@ impl ScheduledScanController {
         let stopped = self.states.lock().remove(&iface_id).is_some();
         if stopped {
             let wake_lease = self.power_manager.take_wake_lease("wlanix-sched-scan-stopped").await;
-            let _ = self
+            if let Err(e) = self
                 .event_sender
-                .unbounded_send(ScheduledScanEvent::Stopped { iface_id, wake_lease });
+                .unbounded_send(ScheduledScanEvent::Stopped { iface_id, wake_lease })
+            {
+                warn!("Failed to send scheduled scan event: {}", e);
+            }
         }
     }
 
@@ -265,9 +268,12 @@ impl ScheduledScanController {
                     self.telemetry_sender.send(TelemetryEvent::PnoScanFailure);
                 }
             }
-            let _ = self
+            if let Err(e) = self
                 .event_sender
-                .unbounded_send(ScheduledScanEvent::Stopped { iface_id, wake_lease });
+                .unbounded_send(ScheduledScanEvent::Stopped { iface_id, wake_lease })
+            {
+                warn!("Failed to send scheduled scan event: {}", e);
+            }
             states.remove(&iface_id);
         }
     }
@@ -275,10 +281,12 @@ impl ScheduledScanController {
     /// Updates state when software scheduled scanning terminates.
     async fn on_software_scan_ended(&self, iface_id: u32, wake_lease: Option<WakeLease>) {
         let mut states = self.states.lock();
-        if let Some(ScheduledScanState::SoftwareScansActive { .. }) = states.remove(&iface_id) {
-            let _ = self
+        if let Some(ScheduledScanState::SoftwareScansActive { .. }) = states.remove(&iface_id)
+            && let Err(e) = self
                 .event_sender
-                .unbounded_send(ScheduledScanEvent::Stopped { iface_id, wake_lease });
+                .unbounded_send(ScheduledScanEvent::Stopped { iface_id, wake_lease })
+        {
+            warn!("Failed to send scheduled scan event: {}", e);
         }
     }
 
@@ -378,10 +386,14 @@ async fn software_scheduled_scan_loop(
                         iface_id
                     );
                     telemetry_sender.send(TelemetryEvent::PnoScanResultsReceived);
-                    let _ = event_sender.unbounded_send(ScheduledScanEvent::ResultsAvailable {
-                        iface_id,
-                        wake_lease,
-                    });
+                    if let Err(e) =
+                        event_sender.unbounded_send(ScheduledScanEvent::ResultsAvailable {
+                            iface_id,
+                            wake_lease,
+                        })
+                    {
+                        warn!("Failed to send scheduled scan event: {}", e);
+                    }
                 }
             }
             Ok(ifaces::ScanEnd::Cancelled) => {
@@ -435,8 +447,11 @@ async fn handle_scheduled_scan_transactions(
                 iface.update_last_scan_results(results);
 
                 telemetry_sender.send(TelemetryEvent::PnoScanResultsReceived);
-                let _ = event_sender
-                    .unbounded_send(ScheduledScanEvent::ResultsAvailable { iface_id, wake_lease });
+                if let Err(e) = event_sender
+                    .unbounded_send(ScheduledScanEvent::ResultsAvailable { iface_id, wake_lease })
+                {
+                    warn!("Failed to send scheduled scan event: {}", e);
+                }
             }
             Err(fidl::Error::ClientChannelClosed { .. }) => {
                 info!("Scheduled scan transaction channel closed by SME for iface {}", iface_id);

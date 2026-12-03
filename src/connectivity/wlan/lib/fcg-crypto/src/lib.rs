@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #![deny(clippy::let_underscore_future)]
+#![deny(clippy::let_underscore_must_use)]
+#![cfg_attr(test, allow(clippy::let_underscore_must_use))]
 
 //! Library containing:
 //! - Finite Cyclic Group (FCG) cryptographic operations.
