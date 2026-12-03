@@ -544,13 +544,29 @@
                             },
                             "enable_cpu_thermal_state_connector": {
                                 "type": "boolean"
+                            },
+                            "cpu_thermal_load_sensor": {
+                                "type": "string"
+                            },
+                            "cpu_thermal_load_sensors": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "string"
+                                }
                             }
                         },
                         "additionalProperties": false,
                         "required": [
                             "enable_client_state_connector",
                             "enable_cpu_thermal_state_connector"
-                        ]
+                        ],
+                        "not": {
+                            "required": [
+                                "cpu_thermal_load_sensor",
+                                "cpu_thermal_load_sensors"
+                            ]
+                        }
                     },
                     "dependencies": {
                         "type": "object",

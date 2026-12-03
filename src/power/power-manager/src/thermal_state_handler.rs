@@ -63,6 +63,7 @@ pub struct ThermalStateHandlerBuilder<'a, 'b> {
     enable_cpu_thermal_state_connector: bool,
     enable_client_state_connector: bool,
     cpu_thermal_load_sensor: Option<String>,
+    cpu_thermal_load_sensors: Option<Vec<String>>,
 }
 
 impl<'a, 'b> ThermalStateHandlerBuilder<'a, 'b> {
@@ -82,16 +83,20 @@ impl<'a, 'b> ThermalStateHandlerBuilder<'a, 'b> {
             enable_cpu_thermal_state_connector: bool,
             /// Enable FIDL `fuchsia.thermal.ClientStateConnector` service only if true (required).
             enable_client_state_connector: bool,
-            /// If true, thermal load for the "CPU" client is provided via UpdateThermalLoad,
-            /// sent by ThermalLoadDriver.
-            /// Otherwise, load for this client is provided by UpdateCpuThermalLoad, sent by
-            /// ThermalPolicy.
+            /// If set, thermal load for the "CPU" client is provided via UpdateThermalLoad,
+            /// sent by ThermalLoadDriver for this sensor. Mutually exclusive with
+            /// `cpu_thermal_load_sensors`.
+            /// If neither `cpu_thermal_load_sensor` nor `cpu_thermal_load_sensors` is set,
+            /// load for this client is provided by UpdateCpuThermalLoad, sent by ThermalPolicy.
             // TODO(https://fxbug.dev/412468901): In some ideal sense, it would be nice to replace
             // the ThermalPolicy node with a generalization of ThermalLoadDriver that can handle
             // integral error, and allow a thermal client to specify how it should be throttled
             // according to different (sensor, load calculation) combinations, rather than just
             // different sensors.
             cpu_thermal_load_sensor: Option<String>,
+            /// If set, thermal load for the "CPU" client is the maximum UpdateThermalLoad across
+            /// these sensors. Mutually exclusive with `cpu_thermal_load_sensor`.
+            cpu_thermal_load_sensors: Option<Vec<String>>,
         }
 
         #[derive(Deserialize)]
@@ -115,6 +120,7 @@ impl<'a, 'b> ThermalStateHandlerBuilder<'a, 'b> {
         let enable_cpu_thermal_state_connector = data.config.enable_cpu_thermal_state_connector;
         let enable_client_state_connector = data.config.enable_client_state_connector;
         let cpu_thermal_load_sensor = data.config.cpu_thermal_load_sensor;
+        let cpu_thermal_load_sensors = data.config.cpu_thermal_load_sensors;
 
         // Use `thermal_config_path` if it was provided, otherwise default to `THERMAL_CONFIG_PATH`
         let config_path =
@@ -140,6 +146,7 @@ impl<'a, 'b> ThermalStateHandlerBuilder<'a, 'b> {
             enable_cpu_thermal_state_connector,
             enable_client_state_connector,
             cpu_thermal_load_sensor,
+            cpu_thermal_load_sensors,
         }
     }
 
@@ -148,6 +155,22 @@ impl<'a, 'b> ThermalStateHandlerBuilder<'a, 'b> {
             .thermal_config
             .map_err(|e| format_err!("Thermal config is missing: {:?}", e))
             .or_debug_panic()?;
+
+        let cpu_sensors = match (self.cpu_thermal_load_sensor, self.cpu_thermal_load_sensors) {
+            (Some(_), Some(_)) => {
+                return Err(format_err!(
+                    "cpu_thermal_load_sensor and cpu_thermal_load_sensors are mutually exclusive"
+                ));
+            }
+            (Some(sensor), None) => vec![sensor],
+            (None, Some(sensors)) => {
+                if sensors.is_empty() {
+                    return Err(format_err!("cpu_thermal_load_sensors must not be empty"));
+                }
+                sensors
+            }
+            (None, None) => vec![],
+        };
 
         // Create the root Inspect node for the ThermalStateHandler node. Allow inspect_root
         // override for tests.
@@ -164,7 +187,7 @@ impl<'a, 'b> ThermalStateHandlerBuilder<'a, 'b> {
                 thermal_config,
                 &inspect,
                 self.enable_cpu_thermal_state_connector,
-                self.cpu_thermal_load_sensor,
+                cpu_sensors,
             ),
             metrics_tracker: RefCell::new(metrics_tracker),
             _inspect: inspect,
@@ -204,10 +227,10 @@ struct ClientStates {
     /// Maps client type strings to corresponding `ClientState` entries.
     client_types_to_states: RefCell<HashMap<String, ClientState>>,
 
-    /// If specified, thermal load for the CPU client is based on UpdateThermalLoad messages
-    /// corresponding to this sensor. Otherwise, the CPU client's thermal load is based on
-    /// UpdateCpuThermalLoad messages.
-    cpu_thermal_load_sensor: Option<String>,
+    /// If non-empty, thermal load for the CPU client is the maximum across UpdateThermalLoad
+    /// messages corresponding to these sensors. Otherwise, the CPU client's thermal load is based
+    /// on UpdateCpuThermalLoad messages.
+    cpu_thermal_loads: RefCell<HashMap<String, ThermalLoad>>,
 }
 
 impl ClientStates {
@@ -222,7 +245,7 @@ impl ClientStates {
         thermal_config: ThermalConfig,
         inspect_parent: &inspect::Node,
         enable_cpu_thermal_state_connector: bool,
-        cpu_thermal_load_sensor: Option<String>,
+        cpu_thermal_load_sensors: Vec<String>,
     ) -> Self {
         let mut client_types_to_states =
             HashMap::from_iter(thermal_config.into_iter().map(|(client_type, client_config)| {
@@ -245,10 +268,11 @@ impl ClientStates {
             );
         }
 
-        Self {
-            client_types_to_states: RefCell::new(client_types_to_states),
-            cpu_thermal_load_sensor,
-        }
+        let cpu_thermal_loads = RefCell::new(
+            cpu_thermal_load_sensors.into_iter().map(|s| (s, ThermalLoad(0))).collect(),
+        );
+
+        Self { client_types_to_states: RefCell::new(client_types_to_states), cpu_thermal_loads }
     }
 
     /// Processes a new thermal load for the given sensor.
@@ -263,13 +287,21 @@ impl ClientStates {
             "sensor" => sensor
         );
 
+        let max_cpu_load = {
+            let mut loads = self.cpu_thermal_loads.borrow_mut();
+            if let Some(slot) = loads.get_mut(sensor) {
+                *slot = thermal_load;
+                loads.values().map(|l| l.0).max().map(ThermalLoad)
+            } else {
+                None
+            }
+        };
+
         for (client_type, client_state) in self.client_types_to_states.borrow_mut().iter_mut() {
             if client_type != Self::CPU_CLIENT_TYPE {
                 client_state.process_new_thermal_load(thermal_load, sensor);
-            } else if let Some(cpu_sensor) = self.cpu_thermal_load_sensor.as_ref() {
-                if sensor == cpu_sensor {
-                    client_state.process_new_cpu_thermal_load(thermal_load);
-                }
+            } else if let Some(cpu_load) = max_cpu_load {
+                client_state.process_new_cpu_thermal_load(cpu_load);
             }
         }
     }
@@ -285,9 +317,9 @@ impl ClientStates {
             "thermal_load" => thermal_load.0
         );
 
-        if self.cpu_thermal_load_sensor.is_some() {
+        if !self.cpu_thermal_loads.borrow().is_empty() {
             log::error!(
-                "This code path shouldn't be exercised when cpu_thermal_load_sensor is specified"
+                "This code path shouldn't be exercised when cpu_thermal_load_sensor(s) is specified"
             );
         }
 
@@ -880,10 +912,30 @@ mod tests {
 
         let mut nodes: HashMap<String, Rc<dyn Node>> = HashMap::new();
         nodes.insert("platform_metrics".to_string(), create_dummy_node());
-        let _ = ThermalStateHandlerBuilder::new_from_json(
-            json_data,
+        let mut service_fs = ServiceFs::new_local();
+        let builder = ThermalStateHandlerBuilder::new_from_json(json_data, &nodes, &mut service_fs);
+        assert!(builder.cpu_thermal_load_sensor.is_none());
+        assert!(builder.cpu_thermal_load_sensors.is_none());
+
+        let json_data_multi = json::json!({
+            "type": "ThermalStateHandler",
+            "name": "thermal_state_handler",
+            "config": {
+              "enable_cpu_thermal_state_connector": true,
+              "enable_client_state_connector": true,
+              "cpu_thermal_load_sensors": ["BIG", "quiet_therm"],
+            },
+        });
+        let mut service_fs_multi = ServiceFs::new_local();
+        let builder_multi = ThermalStateHandlerBuilder::new_from_json(
+            json_data_multi,
             &nodes,
-            &mut ServiceFs::new_local(),
+            &mut service_fs_multi,
+        );
+        assert!(builder_multi.cpu_thermal_load_sensor.is_none());
+        assert_eq!(
+            builder_multi.cpu_thermal_load_sensors,
+            Some(vec!["BIG".to_string(), "quiet_therm".to_string()])
         );
     }
 
@@ -935,6 +987,7 @@ mod tests {
             enable_cpu_thermal_state_connector: false,
             enable_client_state_connector: true,
             cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: None,
         }
         .build()
         .unwrap();
@@ -1029,6 +1082,7 @@ mod tests {
             enable_cpu_thermal_state_connector: true,
             enable_client_state_connector: true,
             cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: None,
         }
         .build()
         .unwrap();
@@ -1119,6 +1173,7 @@ mod tests {
             enable_cpu_thermal_state_connector: false,
             enable_client_state_connector: true,
             cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: None,
         }
         .build()
         .unwrap();
@@ -1164,6 +1219,7 @@ mod tests {
             enable_cpu_thermal_state_connector: false,
             enable_client_state_connector: true,
             cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: None,
         }
         .build()
         .unwrap();
@@ -1195,6 +1251,7 @@ mod tests {
             enable_cpu_thermal_state_connector: false,
             enable_client_state_connector: false,
             cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: None,
         }
         .build()
         .unwrap();
@@ -1223,6 +1280,7 @@ mod tests {
             enable_cpu_thermal_state_connector: false,
             enable_client_state_connector: false,
             cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: None,
         }
         .build()
         .unwrap();
@@ -1258,6 +1316,7 @@ mod tests {
             enable_cpu_thermal_state_connector: false,
             enable_client_state_connector: true,
             cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: None,
         }
         .build()
         .unwrap();
@@ -1297,6 +1356,7 @@ mod tests {
             enable_cpu_thermal_state_connector: true,
             enable_client_state_connector: true,
             cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: None,
         }
         .build()
         .unwrap();
@@ -1348,6 +1408,7 @@ mod tests {
             enable_cpu_thermal_state_connector: true,
             enable_client_state_connector: true,
             cpu_thermal_load_sensor: Some("sensor1".to_string()),
+            cpu_thermal_load_sensors: None,
         }
         .build()
         .unwrap();
@@ -1367,6 +1428,111 @@ mod tests {
             .unwrap();
         assert_matches!(client1.get_thermal_state(&mut executor), Ok(Some(ThermalState(2))));
         assert_matches!(client2.get_thermal_state(&mut executor), Ok(Some(ThermalState(19))));
+    }
+
+    /// Tests that `cpu_thermal_load_sensors` drives the CPU thermal state with the maximum load
+    /// across all configured sensors and only steps down once every configured sensor drops.
+    #[fuchsia::test]
+    fn test_multiple_cpu_thermal_load_sensors() {
+        let mut executor = fasync::TestExecutor::new();
+        let mut service_fs = ServiceFs::new_local();
+
+        let node = ThermalStateHandlerBuilder {
+            node_name: "thermal_state_handler".to_string(),
+            inspect_root: None,
+            thermal_config: Ok(ThermalConfig::new()),
+            outgoing_svc_dir: Some(service_fs.root_dir()),
+            platform_metrics: None,
+            enable_cpu_thermal_state_connector: true,
+            enable_client_state_connector: true,
+            cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: Some(vec![
+                "BIG".to_string(),
+                "quiet_therm".to_string(),
+                "disp0_therm".to_string(),
+            ]),
+        }
+        .build()
+        .unwrap();
+
+        let test_env = TestEnv::new(service_fs);
+        let cpu_client = test_env.connect_client("CPU");
+        assert_matches!(cpu_client.get_thermal_state(&mut executor), Ok(Some(ThermalState(0))));
+
+        // Skin NTC rises while BIG is 0: CPU receives the skin thermal load.
+        executor
+            .run_singlethreaded(node.handle_update_thermal_load(ThermalLoad(25), "quiet_therm"))
+            .unwrap();
+        assert_matches!(cpu_client.get_thermal_state(&mut executor), Ok(Some(ThermalState(25))));
+
+        // Unconfigured sensor is ignored for CPU state.
+        executor
+            .run_singlethreaded(node.handle_update_thermal_load(ThermalLoad(90), "other_sensor"))
+            .unwrap();
+        assert_matches!(cpu_client.get_thermal_state(&mut executor), Ok(None));
+
+        // BIG rises higher: CPU advances to 40.
+        executor
+            .run_singlethreaded(node.handle_update_thermal_load(ThermalLoad(40), "BIG"))
+            .unwrap();
+        assert_matches!(cpu_client.get_thermal_state(&mut executor), Ok(Some(ThermalState(40))));
+
+        // Third configured sensor updates below the current max: no spurious notification,
+        // and the value is retained when higher sensors drop.
+        executor
+            .run_singlethreaded(node.handle_update_thermal_load(ThermalLoad(15), "disp0_therm"))
+            .unwrap();
+        assert_matches!(cpu_client.get_thermal_state(&mut executor), Ok(None));
+
+        // BIG drops to 10 while quiet_therm is still 25: CPU steps down to 25, not 10.
+        executor
+            .run_singlethreaded(node.handle_update_thermal_load(ThermalLoad(10), "BIG"))
+            .unwrap();
+        assert_matches!(cpu_client.get_thermal_state(&mut executor), Ok(Some(ThermalState(25))));
+
+        // quiet_therm drops to 0 while disp0_therm is still 15: CPU steps down to 15.
+        executor
+            .run_singlethreaded(node.handle_update_thermal_load(ThermalLoad(0), "quiet_therm"))
+            .unwrap();
+        assert_matches!(cpu_client.get_thermal_state(&mut executor), Ok(Some(ThermalState(15))));
+
+        // disp0_therm drops to 0: CPU steps down to BIG's 10.
+        executor
+            .run_singlethreaded(node.handle_update_thermal_load(ThermalLoad(0), "disp0_therm"))
+            .unwrap();
+        assert_matches!(cpu_client.get_thermal_state(&mut executor), Ok(Some(ThermalState(10))));
+    }
+
+    /// Tests that `build()` rejects invalid `cpu_thermal_load_sensor(s)` combinations.
+    #[fuchsia::test]
+    fn test_invalid_cpu_thermal_load_sensor_config() {
+        let both_set = ThermalStateHandlerBuilder {
+            node_name: "thermal_state_handler".to_string(),
+            inspect_root: None,
+            thermal_config: Ok(ThermalConfig::new()),
+            outgoing_svc_dir: None,
+            platform_metrics: None,
+            enable_cpu_thermal_state_connector: true,
+            enable_client_state_connector: true,
+            cpu_thermal_load_sensor: Some("BIG".to_string()),
+            cpu_thermal_load_sensors: Some(vec!["quiet_therm".to_string()]),
+        }
+        .build();
+        assert!(both_set.is_err());
+
+        let empty_list = ThermalStateHandlerBuilder {
+            node_name: "thermal_state_handler".to_string(),
+            inspect_root: None,
+            thermal_config: Ok(ThermalConfig::new()),
+            outgoing_svc_dir: None,
+            platform_metrics: None,
+            enable_cpu_thermal_state_connector: true,
+            enable_client_state_connector: true,
+            cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: Some(vec![]),
+        }
+        .build();
+        assert!(empty_list.is_err());
     }
 
     /// Tests that multiple clients connected simultaneously receive their appropriate thermal state
@@ -1399,6 +1565,7 @@ mod tests {
             enable_cpu_thermal_state_connector: false,
             enable_client_state_connector: true,
             cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: None,
         }
         .build()
         .unwrap();
@@ -1445,6 +1612,7 @@ mod tests {
             enable_cpu_thermal_state_connector: false,
             enable_client_state_connector: false,
             cpu_thermal_load_sensor: None,
+            cpu_thermal_load_sensors: None,
         }
         .build()
         .unwrap();
