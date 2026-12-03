@@ -14,7 +14,6 @@
 #include <string>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <soc/aml-s905d2/s905d2-gpio.h>
 
 #include "src/devices/board/drivers/astro/post-init/post-init.h"

@@ -13,7 +13,6 @@
 #include <cstdint>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 
 #include "nelson.h"
 

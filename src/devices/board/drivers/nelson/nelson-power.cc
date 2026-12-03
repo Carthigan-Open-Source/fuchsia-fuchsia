@@ -12,7 +12,6 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <ddktl/device.h>
 
 #include "nelson-gpios.h"

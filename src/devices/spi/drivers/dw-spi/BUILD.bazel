@@ -28,10 +28,7 @@ driver_bind_bytecode(
     name = "bind_rules",
     bind_output = "dw-spi.bindbc",
     dml = ":dw-spi-dml",
-    deps = [
-        "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.platform",
-    ],
+    deps = ["//src/devices/bind/fuchsia"],
 )
 
 rust_driver(

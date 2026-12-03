@@ -15,7 +15,6 @@
 #include <zircon/syscalls/smc.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <fbl/algorithm.h>
 
 #include "sherlock.h"

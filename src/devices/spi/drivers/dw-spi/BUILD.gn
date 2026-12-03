@@ -62,10 +62,7 @@ fuchsia_driver_dml_rust_parser("dw-spi-metadata") {
 driver_bind_rules("bind_rules") {
   bind_output = "dw-spi.bindbc"
   dml_label = ":dw-spi-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_rust_driver("dw-spi-driver") {
