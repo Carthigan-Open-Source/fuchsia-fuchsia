@@ -132,6 +132,10 @@ _partner_idk_unstable_source_sets_list = [
   "//sdk/lib/driver/fake-resource/cpp",
   "//sdk/lib/driver/fake-vreg/cpp",
   "//sdk/lib/driver/metadata/cpp",
+
+  # TODO(https://fxbug.dev/444519345): Stabilize or remove
+  # `driver_mmio_testing_cpp`.
+  "//sdk/lib/driver/mmio/testing/cpp",
   "//sdk/lib/driver/pci/cpp",
   "//sdk/lib/driver/power/cpp",
   "//sdk/lib/driver/platform-device/cpp",
@@ -225,7 +229,6 @@ _internal_source_sets_list = [
   "//sdk/lib/driver_test_realm/realm_builder/cpp:cpp",
 
   # TODO(https://fxbug.dev/444519345): Promote these to "partner".
-  "//sdk/lib/driver/mmio/testing/cpp",
   "//src/devices/registers/testing/mock-registers:mock-registers",
   "//src/devices/testing/mock-mmio-reg:mock-mmio-reg",
 

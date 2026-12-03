@@ -99,9 +99,9 @@ fuchsia_cc_test(
         "@fuchsia_sdk//pkg/driver_fake_mmio_reg_cpp",
         "@fuchsia_sdk//pkg/driver_fake_platform_device_cpp",
         "@fuchsia_sdk//pkg/driver_mmio_cpp",
+        "@fuchsia_sdk//pkg/driver_mmio_testing_cpp",
         "@fuchsia_sdk//pkg/driver_platform_device_cpp",
         "@fuchsia_sdk//pkg/driver_testing_cpp",
-        "@internal_sdk//pkg/driver_mmio_testing_cpp",
     ],
 )
 

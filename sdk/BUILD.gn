@@ -740,6 +740,10 @@ sdk_molecule("core_cc_source_libraries") {
     "//sdk/lib/driver/fake-vreg/cpp:cpp_sdk",
     "//sdk/lib/driver/metadata/cpp:cpp_sdk",
     "//sdk/lib/driver/mmio/cpp:cpp_sdk",
+
+    # TODO(https://fxbug.dev/444519345): Stabilize or remove
+    # `driver_mmio_testing_cpp`.
+    "//sdk/lib/driver/mmio/testing/cpp:cpp_sdk",
     "//sdk/lib/driver/mock-mmio/cpp:cpp_sdk",
     "//sdk/lib/driver/pci/cpp:cpp_sdk",
     "//sdk/lib/driver/platform-device/cpp:cpp_sdk",
@@ -954,7 +958,6 @@ if (current_toolchain == default_toolchain) {
 
       # TODO(https://fxbug.dev/444519345): Promote these to "partner".
       # Remove the `fbl` dependency from `mock-mmio-reg`.
-      "//sdk/lib/driver/mmio/testing/cpp:cpp_sdk",
       "//src/devices/registers/testing/mock-registers:mock-registers_sdk",
       "//src/devices/testing/mock-mmio-reg:mock-mmio-reg_sdk",
     ]

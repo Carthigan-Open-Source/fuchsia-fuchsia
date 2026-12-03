@@ -6,17 +6,19 @@ import("//build/components.gni")
 import("//build/cpp/sdk_source_set.gni")
 import("//build/test.gni")
 
+# TODO(https://fxbug.dev/444519345): Stabilize or remove from the IDK.
 sdk_source_set("cpp") {
-  category = "internal"
+  category = "partner"
+  stable = false
+  sdk_area = "Driver SDK"
   sdk_name = "driver_mmio_testing_cpp"
 
-  #sources = [ "test-helper.h" ]
   public = [ "test-helper.h" ]
   public_configs = [ "//sdk/config" ]
-  public_deps = [ "//sdk/lib/driver/mmio/cpp" ]
+  public_deps = [
+    "//sdk/lib/driver/mmio/cpp",
+    "//zircon/system/ulib/zx",
+  ]
 
-  # We want internal SDK elements to have their include path similar when
-  # used through an SDK (eg Bazel SDk) or directly (GN/Ninja), so that source
-  # code doesn't need to be changed when switching from one to the other.
   include_base = "//sdk"
 }
