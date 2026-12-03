@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import contextlib
 import dataclasses
 import ipaddress
+import json
 import math
 import os
 import tempfile
@@ -455,6 +456,25 @@ class TestExecution:
             if timeout is not None:
                 extra_args += [
                     "--timeout=" + str(math.ceil(timeout)),
+                ]
+
+            if self._exec_env.usb_socket_path:
+                # test-pilot invokes `ffx --strict`, which rejects the default
+                # `$XDG_RUNTIME_DIR/ffx_usb.sock` variable mapping when
+                # connecting to a USB target. Pass the resolved socket path via
+                # `--ffx-config` and enable `--strict` so test-pilot keeps CLI
+                # overrides when it subsequently processes `--include`.
+                ffx_config = json.dumps(
+                    {
+                        "connectivity": {
+                            "usb_socket_path": self._exec_env.usb_socket_path,
+                        }
+                    },
+                    separators=(",", ":"),
+                )
+                extra_args += [
+                    "--ffx-config=" + ffx_config,
+                    "--strict",
                 ]
 
             return [

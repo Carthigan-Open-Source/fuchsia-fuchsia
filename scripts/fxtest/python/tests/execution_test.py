@@ -510,6 +510,62 @@ class TestExecution(unittest.IsolatedAsyncioTestCase):
         }
         self.assertTrue(expected_env_subset.items() <= env.items())
 
+    async def test_test_execution_pure_device_test_with_usb_socket_path(
+        self,
+    ) -> None:
+        """Test that pure device tests forward usb_socket_path via --ffx-config."""
+
+        exec_env = environment.ExecutionEnvironment(
+            fuchsia_dir="/fuchsia",
+            out_dir="/out/fuchsia",
+            test_json_file="",
+            disabled_ctf_tests_file="",
+            log_file=None,
+            test_list_file="",
+            usb_socket_path="/run/user/1234/ffx,usb.sock",
+        )
+        device_env = environment.DeviceEnvironment(
+            address="usb:cid",
+            port="4",
+            name="fuchsia-iris",
+            private_key_path="/path/to/fuchsia_ed25519",
+        )
+        test = execution.TestExecution(
+            test_list_file.Test(
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo",
+                        "//foo",
+                        "linux",
+                        package_url="fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                        path="bin/test_component_wrapper.sh",
+                    )
+                ),
+                test_list_file.TestListEntry(
+                    "foo",
+                    [],
+                    test_list_file.TestListExecutionEntry(
+                        "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                        max_severity_logs="WARN",
+                    ),
+                ),
+            ),
+            exec_env,
+            args.parse_args([]),
+            device_env=device_env,
+        )
+
+        self.assertSequenceEqual(
+            test.command_line(),
+            (
+                "/out/fuchsia/bin/test_component_wrapper.sh",
+                "--max-severity-logs=WARN",
+                "--timeout=300",
+                '--ffx-config={"connectivity":{"usb_socket_path":"/run/user/1234/ffx,usb.sock"}}',
+                "--strict",
+            ),
+        )
+
     @parameterized.expand(
         (
             (
