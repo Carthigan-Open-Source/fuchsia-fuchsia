@@ -661,18 +661,21 @@ fn file_lacking_executable_memory(mapping: &Mapping) -> Option<(&FileHandle, &Ar
     Some((file.file(), memory))
 }
 
-/// Whether the files of the mappings that `mprotect()` may need to make executable provide
-/// executable memory.
+/// Executable memory handles probed from the files of mappings that `mprotect()` may need to make
+/// executable.
 ///
 /// Probing a file may make a synchronous FIDL call (e.g. for remote files), so it is done without
-/// holding the memory manager's lock (see `MemoryManager::protect()`).
+/// holding the memory manager's lock (see `MemoryManager::protect()`). Retaining the probed handle
+/// lets `executable_memory_for_mapping()` reuse it when its KOID and rights match, avoiding a
+/// redundant duplication and keeping cached executable handles alive across the mapping swap.
 #[derive(Default)]
-struct ExecutableMemoryProbes(Vec<(FileHandle, bool)>);
+struct ExecutableMemoryProbes(Vec<(FileHandle, Option<Arc<MemoryObject>>)>);
 
 impl ExecutableMemoryProbes {
-    /// Returns whether `file` provides executable memory, or `None` if it wasn't probed.
-    fn provides_executable_memory(&self, file: &FileHandle) -> Option<bool> {
-        self.0.iter().find(|(probed, _)| Arc::ptr_eq(probed, file)).map(|(_, provides)| *provides)
+    /// Returns the probed executable memory for `file`, or `None` if `file` wasn't probed or
+    /// doesn't provide executable memory.
+    fn probed_memory(&self, file: &FileHandle) -> Option<&Arc<MemoryObject>> {
+        self.0.iter().find(|(probed, _)| Arc::ptr_eq(probed, file))?.1.as_ref()
     }
 
     /// Returns the files of the mappings in `range` of `state` that may need to be made
@@ -686,9 +689,9 @@ impl ExecutableMemoryProbes {
             .mappings
             .range(range)
             .filter_map(|(_, mapping)| file_lacking_executable_memory(mapping))
+            .filter(|(file, _)| !self.0.iter().any(|(probed, _)| Arc::ptr_eq(probed, file)))
             .map(|(file, _)| file.clone())
             .collect();
-        files.retain(|file| self.provides_executable_memory(file).is_none());
         files.dedup_by(|a, b| Arc::ptr_eq(a, b));
         files
     }
@@ -696,14 +699,14 @@ impl ExecutableMemoryProbes {
     /// Probes `files`. Must not be called while holding the memory manager's lock.
     fn probe(&mut self, current_task: &CurrentTask, files: Vec<FileHandle>) {
         for file in files {
-            let provides_executable_memory = file
+            let probed_memory = file
                 .get_memory(
                     current_task,
                     /* length = */ None,
                     ProtectionFlags::READ | ProtectionFlags::EXEC,
                 )
-                .is_ok();
-            self.0.push((file, provides_executable_memory));
+                .ok();
+            self.0.push((file, probed_memory));
         }
     }
 }
@@ -731,8 +734,16 @@ fn executable_memory_for_mapping(
         return Ok(None);
     };
     // `MemoryManager::protect()` probes all the files before calling this.
-    if probes.provides_executable_memory(file) != Some(true) {
+    let Some(probed) = probes.probed_memory(file) else {
         return error!(EACCES);
+    };
+    // Reuse the probed handle directly when it backs the same VMO and adds only
+    // `zx::Rights::EXECUTE`. This avoids a redundant duplication and keeps cached executable
+    // handles alive across the mapping swap.
+    if probed.get_koid() == memory.get_koid()
+        && probed.get_rights() == (memory.get_rights() | zx::Rights::EXECUTE)
+    {
+        return Ok(Some(Arc::clone(probed)));
     }
     // Only `zx::Rights::EXECUTE` is added: the other rights of the handle (e.g. the lack of
     // `zx::Rights::WRITE` for shared mappings of read-only files) are preserved.
@@ -802,7 +813,7 @@ fn can_become_executable(mapping: &Mapping, probes: &ExecutableMemoryProbes) -> 
         MappingBacking::Memory(backing) => {
             backing.memory().get_rights().contains(zx::Rights::EXECUTE)
                 || file_lacking_executable_memory(mapping)
-                    .is_some_and(|(file, _)| probes.provides_executable_memory(file) == Some(true))
+                    .is_some_and(|(file, _)| probes.probed_memory(file).is_some())
         }
     }
 }
@@ -7064,7 +7075,8 @@ mod tests {
     use crate::testing::*;
     use crate::vfs::pseudo::dynamic_file::DynamicFileBuf;
     use crate::vfs::{
-        FdFlags, FdNumber, FileOps, fileops_impl_memory, fileops_impl_noop_sync, new_memfd,
+        FdFlags, FdNumber, FileObject, FileOps, fileops_impl_dataless, fileops_impl_memory,
+        fileops_impl_noop_sync, fileops_impl_seekless, new_memfd,
     };
     use assert_matches::assert_matches;
     use itertools::assert_equal;
@@ -9439,6 +9451,203 @@ mod tests {
                 panic!("mapping should be backed by memory");
             };
             assert!(backing.memory().get_rights().contains(zx::Rights::EXECUTE));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mprotect_exec_reuses_probed_handle() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let file =
+                new_memfd(current_task, b"test_memfd".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .unwrap();
+            file.node().truncate(current_task, &file.name.mount, *PAGE_SIZE).unwrap();
+            let fd = current_task.add_file(file.clone(), FdFlags::empty()).unwrap();
+            let addr = do_mmap(
+                current_task,
+                UserAddress::default(),
+                page_size,
+                PROT_READ,
+                MAP_PRIVATE,
+                fd,
+                0,
+            )
+            .expect("mmap failed");
+
+            let mm = current_task.mm().unwrap();
+            mm.protect(
+                current_task,
+                addr,
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::EXEC,
+            )
+            .expect("mprotect(PROT_READ | PROT_EXEC) failed");
+
+            let expected_exec = file
+                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                .expect("get_memory failed");
+            let state = mm.state.read();
+            let (_, mapping) = state.mappings.get(addr).expect("mapping");
+            let MappingBacking::Memory(backing) = mapping.get_backing_internal() else {
+                panic!("mapping should be backed by memory");
+            };
+            assert!(Arc::ptr_eq(backing.memory(), &expected_exec));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mprotect_exec_preserves_write_right_on_rw_shared_mapping() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let file =
+                new_memfd(current_task, b"test_memfd".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .unwrap();
+            file.node().truncate(current_task, &file.name.mount, *PAGE_SIZE).unwrap();
+            let fd = current_task.add_file(file.clone(), FdFlags::empty()).unwrap();
+            let addr = do_mmap(
+                current_task,
+                UserAddress::default(),
+                page_size,
+                PROT_READ,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+            .expect("mmap failed");
+
+            let mm = current_task.mm().unwrap();
+            mm.protect(
+                current_task,
+                addr,
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::EXEC,
+            )
+            .expect("mprotect(PROT_READ | PROT_EXEC) failed");
+
+            // Probing READ | EXEC on a MemoryRegularNode returns a non-writable handle with the
+            // same KOID. Because the O_RDWR shared mapping already held zx::Rights::WRITE,
+            // executable_memory_for_mapping must not swap in the non-writable probed handle.
+            let probed_exec = file
+                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                .expect("get_memory failed");
+            {
+                let state = mm.state.read();
+                let (_, mapping) = state.mappings.get(addr).expect("mapping");
+                let MappingBacking::Memory(backing) = mapping.get_backing_internal() else {
+                    panic!("mapping should be backed by memory");
+                };
+                assert!(!Arc::ptr_eq(backing.memory(), &probed_exec));
+                assert_eq!(backing.memory().get_koid(), probed_exec.get_koid());
+                assert!(
+                    backing.memory().get_rights().contains(zx::Rights::EXECUTE | zx::Rights::WRITE)
+                );
+            }
+
+            mm.protect(
+                current_task,
+                addr,
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+            )
+            .expect("mprotect(PROT_READ | PROT_WRITE) failed");
+            current_task.write_memory(addr, b"writable").expect("write_memory failed");
+            assert_eq!(current_task.read_memory_to_vec(addr, 8).unwrap(), b"writable");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mprotect_exec_does_not_reuse_probed_handle_with_different_koid() {
+        struct SplitMemoryTestFile {
+            read_memory: Arc<MemoryObject>,
+            exec_memory: Arc<MemoryObject>,
+        }
+
+        impl FileOps for SplitMemoryTestFile {
+            fileops_impl_dataless!();
+            fileops_impl_seekless!();
+            fileops_impl_noop_sync!();
+
+            fn get_memory(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                _length: Option<usize>,
+                prot: ProtectionFlags,
+            ) -> Result<Arc<MemoryObject>, Errno> {
+                Ok(if prot.contains(ProtectionFlags::EXEC) {
+                    Arc::clone(&self.exec_memory)
+                } else {
+                    Arc::clone(&self.read_memory)
+                })
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let read_rights = zx::Rights::VMO_DEFAULT - zx::Rights::WRITE;
+
+            let read_vmo = zx::Vmo::create(*PAGE_SIZE).unwrap();
+            read_vmo.write(b"mapped!", 0).unwrap();
+            let read_memory =
+                Arc::new(MemoryObject::from(read_vmo.replace_handle(read_rights).unwrap()));
+
+            let exec_vmo = zx::Vmo::create(*PAGE_SIZE).unwrap();
+            exec_vmo.write(b"probed!", 0).unwrap();
+            let exec_memory = Arc::new(MemoryObject::from(
+                exec_vmo
+                    .replace_handle(read_rights)
+                    .unwrap()
+                    .replace_as_executable(&VMEX_RESOURCE)
+                    .unwrap(),
+            ));
+
+            // Probed handle has the exact rights expected for reuse, but a distinct KOID.
+            assert_ne!(read_memory.get_koid(), exec_memory.get_koid());
+            assert_eq!(exec_memory.get_rights(), read_memory.get_rights() | zx::Rights::EXECUTE);
+
+            let file = anon_test_file(
+                current_task,
+                Box::new(SplitMemoryTestFile {
+                    read_memory: Arc::clone(&read_memory),
+                    exec_memory: Arc::clone(&exec_memory),
+                }),
+                OpenFlags::RDONLY,
+            );
+            let fd = current_task.add_file(file, FdFlags::empty()).unwrap();
+            let addr = do_mmap(
+                current_task,
+                UserAddress::default(),
+                page_size,
+                PROT_READ,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+            .expect("mmap failed");
+
+            let mm = current_task.mm().unwrap();
+            mm.protect(
+                current_task,
+                addr,
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::EXEC,
+            )
+            .expect("mprotect(PROT_READ | PROT_EXEC) failed");
+
+            let state = mm.state.read();
+            let (_, mapping) = state.mappings.get(addr).expect("mapping");
+            let MappingBacking::Memory(backing) = mapping.get_backing_internal() else {
+                panic!("mapping should be backed by memory");
+            };
+            assert!(!Arc::ptr_eq(backing.memory(), &exec_memory));
+            assert_eq!(backing.memory().get_koid(), read_memory.get_koid());
+            assert!(backing.memory().get_rights().contains(zx::Rights::EXECUTE));
+            drop(state);
+
+            assert_eq!(current_task.read_memory_to_vec(addr, 7).unwrap(), b"mapped!");
         })
         .await;
     }
