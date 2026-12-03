@@ -32,6 +32,7 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/botanist/targets"
 	"go.fuchsia.dev/fuchsia/tools/lib/color"
 	"go.fuchsia.dev/fuchsia/tools/lib/ffxutil"
+	"go.fuchsia.dev/fuchsia/tools/lib/jsonutil"
 	"go.fuchsia.dev/fuchsia/tools/lib/logger"
 	"go.fuchsia.dev/fuchsia/tools/net/sshutil"
 	"go.fuchsia.dev/fuchsia/tools/testing/runtests"
@@ -1360,5 +1361,118 @@ exit 1
 	checkRegisteredTargets(t, base.ffx.FFXInstance, []ffxutil.RegisteredTarget{
 		{Nodename: "fuchsia-dev-1", ID: "SER001", Address: "192.168.42.10"},
 		{Nodename: "fuchsia-gce-1", ID: "GC-998877", Address: "192.168.42.12"},
+	})
+}
+
+func setupExecuteTestEnv(t *testing.T) (ffxPath, configPath string) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv(testrunnerconstants.TestOutDirEnvKey, filepath.Join(tmpDir, "out"))
+	t.Setenv("SWARMING_BOT_FILE", "")
+
+	sshDir := filepath.Join(tmpDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	privPath, pubPath := writeTestEd25519Key(t, sshDir)
+	if err := os.Rename(privPath, filepath.Join(sshDir, "fuchsia_ed25519")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(pubPath, filepath.Join(sshDir, "fuchsia_ed25519.pub")); err != nil {
+		t.Fatal(err)
+	}
+
+	ffxPath = filepath.Join(tmpDir, "ffx")
+	if err := os.WriteFile(ffxPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	configPath = filepath.Join(tmpDir, "config.json")
+	if err := os.WriteFile(configPath, []byte(`[{"type": "device", "network": {"nodename": "test-dut"}}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return ffxPath, configPath
+}
+
+func TestExecuteTimeoutLogging(t *testing.T) {
+	runAndCheckTimeoutLog := func(t *testing.T, baseCtx context.Context, cmd *RunCommand, wantTimeoutLogged bool) error {
+		t.Helper()
+		var errBuf bytes.Buffer
+		logCtx := logger.WithLogger(baseCtx, logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorNever), io.Discard, &errBuf, "botanist "))
+		err := cmd.execute(logCtx, []string{filepath.Join(t.TempDir(), "nonexistent-tests.json")})
+		if err == nil {
+			t.Fatal("expected execute() to return an error")
+		}
+		gotErrLog := errBuf.String()
+		if wantTimeoutLogged {
+			wantMsg := fmt.Sprintf("botanist ERROR: %s (%s)", constants.CommandExceededTimeoutMsg, cmd.timeout)
+			if got := strings.Count(gotErrLog, wantMsg); got != 1 {
+				t.Errorf("error log count for %q = %d, want 1; full error log:\n%s", wantMsg, got, gotErrLog)
+			}
+		} else if strings.Contains(gotErrLog, constants.CommandExceededTimeoutMsg) {
+			t.Errorf("unexpected timeout log:\n%s", gotErrLog)
+		}
+		return err
+	}
+
+	t.Run("logs timeout without data race after errgroup reassigns ctx", func(t *testing.T) {
+		ffxPath, configPath := setupExecuteTestEnv(t)
+		tmpDir := t.TempDir()
+		preflightMarker := filepath.Join(tmpDir, "preflight_started")
+		botfilePath := filepath.Join(tmpDir, "botfile.json")
+		if err := jsonutil.WriteToFile(botfilePath, map[string][][]string{
+			"commands": {
+				{"touch", preflightMarker},
+				{"sleep", "60"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SWARMING_BOT_FILE", botfilePath)
+
+		err := runAndCheckTimeoutLog(t, t.Context(), &RunCommand{
+			ffxPath:    ffxPath,
+			configFile: configPath,
+			timeout:    2 * time.Second,
+		}, true)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("execute() error = %v, want context.DeadlineExceeded", err)
+		}
+		if _, err := os.Stat(preflightMarker); err != nil {
+			t.Fatalf("expected execute() to reach runPreflights after errgroup.WithContext: %v", err)
+		}
+	})
+
+	t.Run("logs timeout before execute returns on immediate timeout", func(t *testing.T) {
+		// An already-expired duration makes context.WithTimeout start in the
+		// DeadlineExceeded state so execute() returns before the AfterFunc watcher
+		// necessarily runs, exercising the deferred maybeLogTimeout path.
+		_ = runAndCheckTimeoutLog(t, t.Context(), &RunCommand{
+			skipSetup: true,
+			timeout:   -1 * time.Nanosecond,
+		}, true)
+	})
+
+	t.Run("does not log timeout when canceled before deadline", func(t *testing.T) {
+		ffxPath, configPath := setupExecuteTestEnv(t)
+		// Leave productBundles empty so dispatchTests cancels ctx and returns early.
+		err := runAndCheckTimeoutLog(t, t.Context(), &RunCommand{
+			ffxPath:    ffxPath,
+			configFile: configPath,
+			timeout:    time.Minute,
+		}, false)
+		if !strings.Contains(err.Error(), "-product-bundles is required") {
+			t.Fatalf("execute() error = %v, want -product-bundles validation error", err)
+		}
+	})
+
+	t.Run("does not log timeout when timeout is zero", func(t *testing.T) {
+		expiredCtx, cancel := context.WithTimeout(t.Context(), -1*time.Nanosecond)
+		defer cancel()
+		_ = runAndCheckTimeoutLog(t, expiredCtx, &RunCommand{
+			skipSetup: true,
+			timeout:   0,
+		}, false)
 	})
 }

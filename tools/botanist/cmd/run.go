@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.fuchsia.dev/fuchsia/tools/botanist"
@@ -668,19 +669,30 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 }
 
 func (r *RunCommand) execute(ctx context.Context, args []string) error {
-	ctx, cancel := context.WithCancel(ctx)
+	var cancel context.CancelFunc
 	if r.timeout != 0 {
-		ctx, cancel = context.WithTimeout(ctx, r.timeout)
-	}
+		timeoutCtx, cancelTimeout := context.WithTimeout(ctx, r.timeout)
+		ctx, cancel = timeoutCtx, cancelTimeout
+		defer cancel()
 
-	go func() {
-		<-ctx.Done()
-		// Log the timeout for tefmocheck to detect it.
-		if ctx.Err() == context.DeadlineExceeded {
-			logger.Errorf(ctx, "%s (%s)", constants.CommandExceededTimeoutMsg, r.timeout)
+		var logTimeoutOnce sync.Once
+		maybeLogTimeout := func() {
+			logTimeoutOnce.Do(func() {
+				// Log the timeout for tefmocheck to detect it.
+				if timeoutCtx.Err() == context.DeadlineExceeded {
+					logger.Errorf(timeoutCtx, "%s (%s)", constants.CommandExceededTimeoutMsg, r.timeout)
+				}
+			})
 		}
-	}()
-	defer cancel()
+		// Registered after `defer cancel()` so LIFO order unregisters the
+		// watcher and checks for deadline expiration before canceling `timeoutCtx`.
+		defer maybeLogTimeout()
+		stopTimeoutWatcher := context.AfterFunc(timeoutCtx, maybeLogTimeout)
+		defer stopTimeoutWatcher()
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+	}
 
 	testsPath := args[0]
 
