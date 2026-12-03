@@ -182,6 +182,9 @@ impl FileOps for BpfHandle {
             &bpf_map.security_state,
             PermissionFlags::READ | PermissionFlags::WRITE,
         )?;
+        if !options.contains(MappingOptions::SHARED) {
+            return error!(EINVAL);
+        }
         let options = options | MappingOptions::DONT_EXPAND;
         default_mmap(file, current_task, addr, memory_offset, length, prot_flags, options)
     }

@@ -242,11 +242,7 @@ impl MemoryObject {
     ) -> Result<Self, zx::Status> {
         match self {
             Self::Vmo(info) => info.vmo.create_child(option, offset, size).map(Self::from),
-            Self::RingBuf(info) => info
-                .vmo
-                .create_child(option, offset, size)
-                .map(|vmo| Self::RingBuf(VmoAndBasicInfo::from(vmo))),
-            Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
+            Self::RingBuf(_) | Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
         }
     }
 
@@ -439,28 +435,35 @@ impl MemoryObject {
         self
     }
 
-    pub fn op_range(
-        &self,
-        op: zx::VmoOp,
+    /// Validates `[offset, offset + len)` against a ring buffer's mirrored logical size and
+    /// normalizes `offset` into `[0, vmo_size]` (`[0, vmo_size)` when `len > 0`). Returns
+    /// `(vmo_size, normalized_offset)`.
+    fn ringbuf_normalize_range(
+        info: &VmoAndBasicInfo,
         mut offset: u64,
-        mut size: u64,
-    ) -> Result<(), zx::Status> {
+        len: u64,
+    ) -> Result<(u64, u64), zx::Status> {
+        let vmo_size = info.vmo.get_size().map_err(impossible_error).unwrap();
+        let data_size = vmo_size - (2 * *PAGE_SIZE);
+        let memory_size = vmo_size + data_size;
+        if offset.checked_add(len).ok_or(zx::Status::OUT_OF_RANGE)? > memory_size {
+            return Err(zx::Status::OUT_OF_RANGE);
+        }
+        // If `offset` is in the mirrored data tail (`offset >= vmo_size`), the operation is
+        // equivalent to the one done on the first copy of the data range.
+        if offset >= vmo_size {
+            offset -= data_size;
+        }
+        Ok((vmo_size, offset))
+    }
+
+    pub fn op_range(&self, op: zx::VmoOp, offset: u64, mut size: u64) -> Result<(), zx::Status> {
         match self {
             Self::Vmo(info) => info.vmo.op_range(op, offset, size),
             Self::RingBuf(info) => {
-                let vmo_size = info.vmo.get_size().map_err(impossible_error).unwrap();
-                let data_size = vmo_size - (2 * *PAGE_SIZE);
-                let memory_size = vmo_size + data_size;
-                if offset + size > memory_size {
-                    return Err(zx::Status::OUT_OF_RANGE);
-                }
-                // If `offset` is greater than `vmo_size`, the operation is equivalent to the one
-                // done on the first part of the memory range.
-                if offset >= vmo_size {
-                    offset -= data_size;
-                }
-                // If the operation spill over the end if the vmo, it must be done on the start of
-                // the data part of the vmo.
+                let (vmo_size, offset) = Self::ringbuf_normalize_range(info, offset, size)?;
+                // If the operation spills over the end of the vmo, it must also be done on the
+                // start of the data part of the vmo.
                 if offset + size > vmo_size {
                     info.vmo.op_range(op, 2 * *PAGE_SIZE, offset + size - vmo_size)?;
                     size = vmo_size - offset;
@@ -488,26 +491,20 @@ impl MemoryObject {
         &self,
         vmar: &zx::Vmar,
         vmar_offset: usize,
-        mut memory_offset: u64,
+        memory_offset: u64,
         len: usize,
         flags: zx::VmarFlags,
     ) -> Result<usize, zx::Status> {
         match self {
             Self::Vmo(info) => vmar.map(vmar_offset, &info.vmo, memory_offset, len, flags),
             Self::RingBuf(info) => {
-                let vmo_size = info.vmo.get_size().map_err(impossible_error).unwrap();
-                let data_size = vmo_size - (2 * *PAGE_SIZE);
-                let memory_size = vmo_size + data_size;
-                if memory_offset.checked_add(len as u64).ok_or(zx::Status::OUT_OF_RANGE)?
-                    > memory_size
-                {
-                    return Err(zx::Status::OUT_OF_RANGE);
-                }
-                // If `memory_offset` is greater than `vmo_size`, the operation is equivalent to
-                // the one done on the first part of the memory range.
-                if memory_offset >= vmo_size {
-                    memory_offset -= data_size;
-                }
+                let (vmo_size, memory_offset) =
+                    Self::ringbuf_normalize_range(info, memory_offset, len as u64)?;
+                // The maximal amount of data that can have been mapped from the vmo with the
+                // first operation.
+                let max_mapped_len = (vmo_size - memory_offset) as usize;
+                let base_address =
+                    if len > max_mapped_len { Some(vmar.info()?.base) } else { None };
                 // Map the vmo for the full length. This ensures the kernel will choose a range
                 // that can accommodate the full length so that the second mapping will not erase
                 // another mapping.
@@ -518,25 +515,54 @@ impl MemoryObject {
                     len,
                     flags | zx::VmarFlags::ALLOW_FAULTS,
                 )?;
-                // The maximal amount of data that can have been mapped from the vmo with the
-                // previous operation.
-                let max_mapped_len = (vmo_size - memory_offset) as usize;
                 // If more data is needed, the data part of the vmo must be mapped again, replacing
                 // the part of the previous mapping that contained no data.
-                if len > max_mapped_len {
-                    let vmar_info = vmar.info().map_err(|_| errno!(EIO))?;
-                    let base_address = vmar_info.base;
-                    // The request should map the data part of the vmo a second time
-                    let second_mapping_address = vmar
-                        .map(
-                            result + max_mapped_len - base_address,
-                            &info.vmo,
-                            2 * *PAGE_SIZE,
-                            len - max_mapped_len,
-                            flags | ZX_VM_SPECIFIC_OVERWRITE,
-                        )
-                        .expect("Mapping should not fail as the space has been reserved");
+                if let Some(base_address) = base_address {
+                    // Keep only permission and fault-handling flags for the second mapping:
+                    // `ZX_VM_SPECIFIC_OVERWRITE` replaces placement flags (`ZX_VM_SPECIFIC`,
+                    // `ZX_VM_OFFSET_IS_UPPER_LIMIT`, alignment) and is incompatible with
+                    // `ZX_VM_MAP_RANGE`.
+                    let second_flags = flags.intersection(
+                        zx::VmarFlags::PERM_READ
+                            | zx::VmarFlags::PERM_WRITE
+                            | zx::VmarFlags::PERM_EXECUTE
+                            | zx::VmarFlags::PERM_READ_IF_XOM_UNSUPPORTED
+                            | zx::VmarFlags::REQUIRE_NON_RESIZABLE
+                            | zx::VmarFlags::FAULT_BEYOND_STREAM_SIZE,
+                    ) | zx::VmarFlags::ALLOW_FAULTS
+                        | ZX_VM_SPECIFIC_OVERWRITE;
+                    let second_len = len - max_mapped_len;
+                    // The request should map the data part of the vmo a second time.
+                    let second_mapping_address = match vmar.map(
+                        result + max_mapped_len - base_address,
+                        &info.vmo,
+                        2 * *PAGE_SIZE,
+                        second_len,
+                        second_flags,
+                    ) {
+                        Ok(addr) => addr,
+                        Err(e) => {
+                            // SAFETY: `vmar` is a user-space VMAR with no live Rust references
+                            // into `[result, result + len)`.
+                            // Note: when `flags` includes `ZX_VM_SPECIFIC_OVERWRITE` (e.g. from
+                            // `MAP_FIXED`), the first `vmar.map` call has already overwritten any
+                            // existing mapping in `vmar`, so `vmar.unmap` removes the partial
+                            // mapping but cannot restore what was previously mapped there (which
+                            // would also leave `MemoryManagerState::mappings` out of sync).
+                            let _ = unsafe { vmar.unmap(result, len) };
+                            return Err(e);
+                        }
+                    };
                     debug_assert_eq!(second_mapping_address, result + max_mapped_len);
+                    if flags.contains(zx::VmarFlags::MAP_RANGE) {
+                        // Best-effort page table population: `ZX_VMAR_OP_MAP_RANGE` requires
+                        // `ZX_RIGHT_READ`, which may be absent for `PROT_NONE` mappings.
+                        let _ = vmar.op_range(
+                            zx::VmarOp::MAP_RANGE,
+                            second_mapping_address,
+                            second_len,
+                        );
+                    }
                 }
                 Ok(result)
             }
@@ -654,5 +680,294 @@ mod tests {
         unsafe {
             vmar.destroy().expect("destroy child VMAR");
         }
+    }
+
+    fn create_test_ringbuf(data_pages: u64) -> (zx::Vmo, MemoryObject) {
+        let page_size = *PAGE_SIZE;
+        let vmo_size = (2 + data_pages) * page_size;
+        let backing_vmo = zx::Vmo::create(vmo_size).expect("create ringbuf backing vmo");
+        let ro_slice = backing_vmo
+            .create_child(zx::VmoChildOptions::SLICE | zx::VmoChildOptions::NO_WRITE, 0, vmo_size)
+            .expect("create ringbuf read-only slice");
+        (backing_vmo, MemoryObject::RingBuf(VmoAndBasicInfo::from(ro_slice)))
+    }
+
+    /// Reads the first byte of each of `page_count` consecutive pages starting at `addr`.
+    ///
+    /// # Safety
+    ///
+    /// `addr..addr + page_count * *PAGE_SIZE as usize` must be validly mapped readable for the
+    /// duration of this call.
+    unsafe fn read_mapped_page_bytes(addr: usize, page_count: usize) -> Vec<u8> {
+        let page_size = *PAGE_SIZE as usize;
+        (0..page_count)
+            .map(|page| {
+                // SAFETY: The caller guarantees `addr..addr + page_count * page_size` is validly
+                // mapped readable for the duration of this call.
+                unsafe { std::ptr::read_volatile((addr + page * page_size) as *const u8) }
+            })
+            .collect()
+    }
+
+    #[::fuchsia::test]
+    fn test_ringbuf_map_in_vmar_with_map_range() {
+        let page_size = *PAGE_SIZE as usize;
+        let (backing_vmo, ringbuf) = create_test_ringbuf(1);
+        backing_vmo.write(&[0x11], 0).unwrap();
+        backing_vmo.write(&[0x22], *PAGE_SIZE).unwrap();
+        backing_vmo.write(&[0x33], 2 * *PAGE_SIZE).unwrap();
+
+        let (vmar, vmar_base) = fuchsia_runtime::vmar_root_self()
+            .allocate(
+                0,
+                64 * page_size,
+                zx::VmarFlags::CAN_MAP_SPECIFIC | zx::VmarFlags::CAN_MAP_READ,
+            )
+            .expect("allocate child vmar");
+
+        // Map producer + two mirrored data pages with SPECIFIC | MAP_RANGE.
+        let addr = ringbuf
+            .map_in_vmar(
+                &vmar,
+                0,
+                *PAGE_SIZE,
+                3 * page_size,
+                zx::VmarFlags::PERM_READ
+                    | zx::VmarFlags::SPECIFIC
+                    | zx::VmarFlags::MAP_RANGE
+                    | zx::VmarFlags::ALLOW_FAULTS,
+            )
+            .expect("map_in_vmar with MAP_RANGE across mirrored pages should succeed");
+
+        // SAFETY: `addr..addr + 3 * page_size` is validly mapped readable.
+        assert_eq!(unsafe { read_mapped_page_bytes(addr, 3) }, [0x22, 0x33, 0x33]);
+
+        // Writes to the backing VMO's data page must be visible through both mirrored pages.
+        backing_vmo.write(&[0x44], 2 * *PAGE_SIZE).unwrap();
+        // SAFETY: Same valid readable mapping.
+        assert_eq!(unsafe { read_mapped_page_bytes(addr, 3) }, [0x22, 0x44, 0x44]);
+
+        // SAFETY: No references into `addr..addr + 3 * page_size` are live.
+        unsafe { vmar.unmap(addr, 3 * page_size) }.unwrap();
+
+        // Map all 4 pages from offset 0 with MAP_RANGE and without ALLOW_FAULTS or SPECIFIC.
+        let full_addr = ringbuf
+            .map_in_vmar(
+                &vmar,
+                0,
+                0,
+                4 * page_size,
+                zx::VmarFlags::PERM_READ | zx::VmarFlags::MAP_RANGE,
+            )
+            .expect("full ringbuf map_in_vmar with MAP_RANGE should succeed");
+        // SAFETY: `full_addr..full_addr + 4 * page_size` is validly mapped readable.
+        assert_eq!(unsafe { read_mapped_page_bytes(full_addr, 4) }, [0x11, 0x22, 0x44, 0x44]);
+        // SAFETY: No references into `full_addr..full_addr + 4 * page_size` are live.
+        unsafe { vmar.unmap(full_addr, 4 * page_size) }.unwrap();
+
+        // Map all 4 pages from offset 0 with OFFSET_IS_UPPER_LIMIT, verifying it is stripped for
+        // the second SPECIFIC_OVERWRITE mapping.
+        let upper_limit = 16 * page_size;
+        let upper_addr = ringbuf
+            .map_in_vmar(
+                &vmar,
+                upper_limit,
+                0,
+                4 * page_size,
+                zx::VmarFlags::PERM_READ
+                    | zx::VmarFlags::OFFSET_IS_UPPER_LIMIT
+                    | zx::VmarFlags::MAP_RANGE,
+            )
+            .expect("map_in_vmar with OFFSET_IS_UPPER_LIMIT across mirrored pages should succeed");
+        assert!(upper_addr >= vmar_base);
+        assert!(upper_addr + 4 * page_size <= vmar_base + upper_limit);
+        // SAFETY: `upper_addr..upper_addr + 4 * page_size` is validly mapped readable.
+        assert_eq!(unsafe { read_mapped_page_bytes(upper_addr, 4) }, [0x11, 0x22, 0x44, 0x44]);
+        // SAFETY: No references into `upper_addr..upper_addr + 4 * page_size` are live.
+        unsafe { vmar.unmap(upper_addr, 4 * page_size) }.unwrap();
+
+        // Map across mirrored pages with ALIGN_64KB where `result + max_mapped_len` (at +2 pages)
+        // is not 64KB-aligned, verifying alignment bits are stripped for the second mapping.
+        let align = 64 * 1024;
+        let aligned_addr = ringbuf
+            .map_in_vmar(
+                &vmar,
+                0,
+                *PAGE_SIZE,
+                3 * page_size,
+                zx::VmarFlags::PERM_READ | zx::VmarFlags::ALIGN_64KB | zx::VmarFlags::MAP_RANGE,
+            )
+            .expect("map_in_vmar with ALIGN_64KB across mirrored pages should succeed");
+        assert_eq!(aligned_addr % align, 0);
+        if 2 * page_size < align {
+            assert_ne!((aligned_addr + 2 * page_size) % align, 0);
+        }
+        // SAFETY: `aligned_addr..aligned_addr + 3 * page_size` is validly mapped readable.
+        assert_eq!(unsafe { read_mapped_page_bytes(aligned_addr, 3) }, [0x22, 0x44, 0x44]);
+
+        // SAFETY: `vmar` is exclusively owned by this test and no references into it are live.
+        unsafe { vmar.destroy() }.unwrap();
+
+        // A VMAR without CAN_MAP_SPECIFIC cannot create the mirrored overwrite mapping; verify it
+        // returns an error cleanly and rolls back the first mapping rather than panicking.
+        let (no_specific_vmar, _) = fuchsia_runtime::vmar_root_self()
+            .allocate(0, 4 * page_size, zx::VmarFlags::CAN_MAP_READ)
+            .expect("allocate non-specific vmar");
+        assert_eq!(
+            ringbuf.map_in_vmar(
+                &no_specific_vmar,
+                0,
+                0,
+                4 * page_size,
+                zx::VmarFlags::PERM_READ | zx::VmarFlags::MAP_RANGE,
+            ),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+        assert!(
+            no_specific_vmar
+                .maps_vec()
+                .unwrap()
+                .iter()
+                .all(|info| info.details().as_mapping().is_none())
+        );
+        // SAFETY: `no_specific_vmar` is exclusively owned by this test and has no mappings.
+        unsafe { no_specific_vmar.destroy() }.unwrap();
+    }
+
+    #[::fuchsia::test]
+    fn test_ringbuf_multipage_map_and_op_range() {
+        let page_size = *PAGE_SIZE as usize;
+        // 2 data pages: backing VMO has 4 pages (C | P | D0 | D1), logical layout has 6 pages
+        // (C | P | D0 | D1 | D0 | D1).
+        let (backing_vmo, ringbuf) = create_test_ringbuf(2);
+        assert_eq!(ringbuf.get_size(), 6 * *PAGE_SIZE);
+        backing_vmo.write(&[0x11], 0).unwrap();
+        backing_vmo.write(&[0x22], *PAGE_SIZE).unwrap();
+        backing_vmo.write(&[0x33], 2 * *PAGE_SIZE).unwrap();
+        backing_vmo.write(&[0x44], 3 * *PAGE_SIZE).unwrap();
+
+        let (vmar, _) = fuchsia_runtime::vmar_root_self()
+            .allocate(
+                0,
+                16 * page_size,
+                zx::VmarFlags::CAN_MAP_SPECIFIC | zx::VmarFlags::CAN_MAP_READ,
+            )
+            .expect("allocate child vmar");
+
+        // Full 6-page mapping across both data pages and their mirrored copies.
+        let full_addr = ringbuf
+            .map_in_vmar(
+                &vmar,
+                0,
+                0,
+                6 * page_size,
+                zx::VmarFlags::PERM_READ | zx::VmarFlags::MAP_RANGE,
+            )
+            .expect("full multi-page ringbuf map should succeed");
+        // SAFETY: `full_addr..full_addr + 6 * page_size` is validly mapped readable.
+        assert_eq!(
+            unsafe { read_mapped_page_bytes(full_addr, 6) },
+            [0x11, 0x22, 0x33, 0x44, 0x33, 0x44]
+        );
+
+        // Updates to both data pages appear in both the primary and mirrored regions.
+        backing_vmo.write(&[0x55], 2 * *PAGE_SIZE).unwrap();
+        backing_vmo.write(&[0x66], 3 * *PAGE_SIZE).unwrap();
+        // SAFETY: Same valid readable mapping.
+        assert_eq!(
+            unsafe { read_mapped_page_bytes(full_addr, 6) },
+            [0x11, 0x22, 0x55, 0x66, 0x55, 0x66]
+        );
+        // SAFETY: No references into `full_addr..full_addr + 6 * page_size` are live.
+        unsafe { vmar.unmap(full_addr, 6 * page_size) }.unwrap();
+
+        // Mapping straddling the wrap boundary (D1 followed by mirrored D0).
+        let wrap_addr = ringbuf
+            .map_in_vmar(
+                &vmar,
+                0,
+                3 * *PAGE_SIZE,
+                2 * page_size,
+                zx::VmarFlags::PERM_READ | zx::VmarFlags::SPECIFIC | zx::VmarFlags::MAP_RANGE,
+            )
+            .expect("wrap-boundary multi-page ringbuf map should succeed");
+        // SAFETY: `wrap_addr..wrap_addr + 2 * page_size` is validly mapped readable.
+        assert_eq!(unsafe { read_mapped_page_bytes(wrap_addr, 2) }, [0x66, 0x55]);
+        // SAFETY: No references into `wrap_addr..wrap_addr + 2 * page_size` are live.
+        unsafe { vmar.unmap(wrap_addr, 2 * page_size) }.unwrap();
+
+        // Mapping starting inside the mirrored tail (`offset >= vmo_size`).
+        let tail_addr = ringbuf
+            .map_in_vmar(
+                &vmar,
+                0,
+                4 * *PAGE_SIZE,
+                2 * page_size,
+                zx::VmarFlags::PERM_READ | zx::VmarFlags::MAP_RANGE,
+            )
+            .expect("mirrored-tail ringbuf map should succeed");
+        // SAFETY: `tail_addr..tail_addr + 2 * page_size` is validly mapped readable.
+        assert_eq!(unsafe { read_mapped_page_bytes(tail_addr, 2) }, [0x55, 0x66]);
+        // SAFETY: No references into `tail_addr..tail_addr + 2 * page_size` are live.
+        unsafe { vmar.unmap(tail_addr, 2 * page_size) }.unwrap();
+
+        let second_tail_page = ringbuf
+            .map_in_vmar(
+                &vmar,
+                0,
+                5 * *PAGE_SIZE,
+                page_size,
+                zx::VmarFlags::PERM_READ | zx::VmarFlags::MAP_RANGE,
+            )
+            .expect("second mirrored-tail page ringbuf map should succeed");
+        // SAFETY: `second_tail_page..second_tail_page + page_size` is validly mapped readable.
+        assert_eq!(unsafe { read_mapped_page_bytes(second_tail_page, 1) }, [0x66]);
+        assert_eq!(
+            ringbuf.map_in_vmar(&vmar, 0, 5 * *PAGE_SIZE, 2 * page_size, zx::VmarFlags::PERM_READ),
+            Err(zx::Status::OUT_OF_RANGE)
+        );
+        // SAFETY: `vmar` is exclusively owned by this test and no references into it are live.
+        unsafe { vmar.destroy() }.unwrap();
+
+        // `op_range` across wrap boundary and starting inside the mirrored tail (`offset >= vmo_size`).
+        assert_eq!(ringbuf.op_range(zx::VmoOp::PREFETCH, 3 * *PAGE_SIZE, 2 * *PAGE_SIZE), Ok(()));
+        assert_eq!(ringbuf.op_range(zx::VmoOp::PREFETCH, 4 * *PAGE_SIZE, 2 * *PAGE_SIZE), Ok(()));
+        assert_eq!(ringbuf.op_range(zx::VmoOp::PREFETCH, 5 * *PAGE_SIZE, *PAGE_SIZE), Ok(()));
+        assert_eq!(
+            ringbuf.op_range(zx::VmoOp::PREFETCH, 5 * *PAGE_SIZE, 2 * *PAGE_SIZE),
+            Err(zx::Status::OUT_OF_RANGE)
+        );
+    }
+
+    #[::fuchsia::test]
+    fn test_ringbuf_op_range_and_create_child() {
+        let (_backing_vmo, ringbuf) = create_test_ringbuf(1);
+        assert_eq!(ringbuf.get_size(), 4 * *PAGE_SIZE);
+
+        assert_eq!(ringbuf.op_range(zx::VmoOp::PREFETCH, *PAGE_SIZE, 3 * *PAGE_SIZE), Ok(()));
+        assert_eq!(ringbuf.op_range(zx::VmoOp::PREFETCH, 0, 4 * *PAGE_SIZE), Ok(()));
+        assert_eq!(ringbuf.op_range(zx::VmoOp::PREFETCH, 3 * *PAGE_SIZE, *PAGE_SIZE), Ok(()));
+        assert_eq!(
+            ringbuf.op_range(zx::VmoOp::PREFETCH, 3 * *PAGE_SIZE, 2 * *PAGE_SIZE),
+            Err(zx::Status::OUT_OF_RANGE)
+        );
+        assert_eq!(
+            ringbuf.op_range(zx::VmoOp::PREFETCH, 0, 5 * *PAGE_SIZE),
+            Err(zx::Status::OUT_OF_RANGE)
+        );
+        assert_eq!(
+            ringbuf.op_range(zx::VmoOp::PREFETCH, u64::MAX, *PAGE_SIZE),
+            Err(zx::Status::OUT_OF_RANGE)
+        );
+
+        assert_eq!(
+            ringbuf.create_child(
+                zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE,
+                0,
+                ringbuf.get_size(),
+            ),
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(ringbuf.create_private_child(), Err(zx::Status::NOT_SUPPORTED));
     }
 }

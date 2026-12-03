@@ -47,6 +47,10 @@
 #define CAP_BPF 39
 #endif
 
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
 #define BPF_LOAD_MAP(reg, value)                               \
   bpf_insn{                                                    \
       .code = BPF_LD | BPF_DW,                                 \
@@ -398,12 +402,11 @@ class BpfMapTest : public BpfTestBase {
   void CheckMapInfo(int map_fd) {
     struct bpf_map_info map_info;
     bpf_attr attr = {
-        .info =
-            {
-                .bpf_fd = (unsigned)map_fd,
-                .info_len = sizeof(map_info),
-                .info = (uintptr_t)&map_info,
-            },
+        .info = {
+            .bpf_fd = (unsigned)map_fd,
+            .info_len = sizeof(map_info),
+            .info = (uintptr_t)&map_info,
+        },
     };
     EXPECT_EQ(bpf(BPF_OBJ_GET_INFO_BY_FD, &attr), 0) << strerror(errno);
     EXPECT_EQ(map_info.type, BPF_MAP_TYPE_HASH);
@@ -1034,6 +1037,157 @@ TEST_F(BpfMapTest, MMapRingBufTest) {
   ASSERT_THAT(mmap_5_pages_ro_result, SyscallResultIsErrno(EINVAL));
 }
 
+TEST_F(BpfMapTest, MMapRingBufPopulate) {
+  const size_t page_size = static_cast<size_t>(getpagesize());
+  const off_t page_offset = static_cast<off_t>(page_size);
+
+  // Map consumer page R/W with MAP_POPULATE.
+  auto pagewr = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ringbuf_fd(), 0));
+  // Map producer page + mirrored data pages (3 pages at offset page_size) with MAP_POPULATE.
+  auto pagero = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 3 * page_size, PROT_READ, MAP_SHARED | MAP_POPULATE, ringbuf_fd(), page_offset));
+  // Map full ring buffer (4 pages at offset 0) with MAP_POPULATE.
+  auto full_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 4 * page_size, PROT_READ, MAP_SHARED | MAP_POPULATE, ringbuf_fd(), 0));
+  // Map just the two mirrored data pages (2 pages at offset 2 * page_size) with MAP_POPULATE.
+  auto data_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 2 * page_size, PROT_READ, MAP_SHARED | MAP_POPULATE, ringbuf_fd(), 2 * page_offset));
+
+  // Map producer + mirrored data pages with MAP_FIXED | MAP_POPULATE overwriting an existing
+  // anonymous mapping (`SelectedAddress::FixedOverwrite` path).
+  auto fixed_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMapAnon(3 * page_size, PROT_READ | PROT_WRITE));
+  memset(fixed_ro.mapping(), 0xAA, 3 * page_size);
+  void* fixed_addr = mmap(fixed_ro.mapping(), 3 * page_size, PROT_READ,
+                          MAP_SHARED | MAP_FIXED | MAP_POPULATE, ringbuf_fd(), page_offset);
+  ASSERT_EQ(fixed_addr, fixed_ro.mapping()) << strerror(errno);
+
+  // MAP_FIXED_NOREPLACE | MAP_POPULATE at an occupied range must fail with EEXIST.
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(fixed_ro.mapping(), 3 * page_size, PROT_READ,
+                                            MAP_SHARED | MAP_FIXED_NOREPLACE | MAP_POPULATE,
+                                            ringbuf_fd(), page_offset),
+              SyscallResultIsErrno(EEXIST));
+
+  // Map producer + mirrored data pages with MAP_FIXED_NOREPLACE | MAP_POPULATE at an unoccupied
+  // address (`SelectedAddress::Fixed` path).
+  auto noreplace_slot =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(3 * page_size, PROT_NONE));
+  void* noreplace_target = noreplace_slot.mapping();
+  noreplace_slot.Unmap();
+  auto noreplace_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      noreplace_target, 3 * page_size, PROT_READ, MAP_SHARED | MAP_FIXED_NOREPLACE | MAP_POPULATE,
+      ringbuf_fd(), page_offset));
+  ASSERT_EQ(noreplace_ro.mapping(), noreplace_target);
+
+  auto* consumer_pos = pagewr.as<std::atomic<size_t>>();
+  auto* full_consumer_pos = full_ro.as<std::atomic<size_t>>();
+  auto* producer_pos = pagero.as<std::atomic<size_t>>();
+  auto* full_producer_pos = full_ro.at<std::atomic<size_t>>(page_size);
+  auto* fixed_producer_pos = fixed_ro.as<std::atomic<size_t>>();
+  auto* noreplace_producer_pos = noreplace_ro.as<std::atomic<size_t>>();
+
+  auto* pagero_data1 = pagero.at<uint8_t>(page_size);
+  auto* pagero_data2 = pagero.at<uint8_t>(2 * page_size);
+  auto* full_data1 = full_ro.at<uint8_t>(2 * page_size);
+  auto* full_data2 = full_ro.at<uint8_t>(3 * page_size);
+  auto* data_page1 = data_ro.as<uint8_t>();
+  auto* data_page2 = data_ro.at<uint8_t>(page_size);
+  auto* fixed_data1 = fixed_ro.at<uint8_t>(page_size);
+  auto* fixed_data2 = fixed_ro.at<uint8_t>(2 * page_size);
+  auto* noreplace_data1 = noreplace_ro.at<uint8_t>(page_size);
+  auto* noreplace_data2 = noreplace_ro.at<uint8_t>(2 * page_size);
+
+  ASSERT_EQ(0u, consumer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(0u, producer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(0u, full_producer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(0u, fixed_producer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(0u, noreplace_producer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(memcmp(pagero_data1, pagero_data2, page_size), 0);
+  ASSERT_EQ(memcmp(full_data1, full_data2, page_size), 0);
+  ASSERT_EQ(memcmp(data_page1, data_page2, page_size), 0);
+  ASSERT_EQ(memcmp(fixed_data1, fixed_data2, page_size), 0);
+  ASSERT_EQ(memcmp(noreplace_data1, noreplace_data2, page_size), 0);
+
+  WriteToRingBuffer(42);
+
+  ASSERT_EQ(16u, producer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(16u, full_producer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(16u, fixed_producer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(16u, noreplace_producer_pos->load(std::memory_order_acquire));
+
+  uint8_t* const data_pages[] = {
+      pagero_data1, pagero_data2, full_data1,  full_data2,      data_page1,
+      data_page2,   fixed_data1,  fixed_data2, noreplace_data1, noreplace_data2,
+  };
+
+  for (uint8_t* data : data_pages) {
+    uint32_t record_length = *reinterpret_cast<uint32_t*>(data);
+    EXPECT_EQ(0u, record_length & BPF_RINGBUF_BUSY_BIT);
+    EXPECT_EQ(0u, record_length & BPF_RINGBUF_DISCARD_BIT);
+    EXPECT_EQ(1u, record_length);
+    EXPECT_EQ(42u, *(data + 8));
+  }
+
+  // Update consumer_pos through the populated R/W mapping and observe it through the 4-page RO map.
+  consumer_pos->store(16u, std::memory_order_release);
+  EXPECT_EQ(16u, full_consumer_pos->load(std::memory_order_acquire));
+
+  WriteToRingBuffer(99);
+  ASSERT_EQ(32u, producer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(32u, full_producer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(32u, fixed_producer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(32u, noreplace_producer_pos->load(std::memory_order_acquire));
+  for (uint8_t* data : data_pages) {
+    uint32_t record_length = *reinterpret_cast<uint32_t*>(data + 16);
+    EXPECT_EQ(1u, record_length);
+    EXPECT_EQ(99u, *(data + 24));
+  }
+  EXPECT_EQ(memcmp(pagero_data1, pagero_data2, page_size), 0);
+  EXPECT_EQ(memcmp(full_data1, full_data2, page_size), 0);
+  EXPECT_EQ(memcmp(data_page1, data_page2, page_size), 0);
+  EXPECT_EQ(memcmp(fixed_data1, fixed_data2, page_size), 0);
+  EXPECT_EQ(memcmp(noreplace_data1, noreplace_data2, page_size), 0);
+}
+
+TEST_F(BpfMapTest, MMapPrivateRejected) {
+  const size_t page_size = static_cast<size_t>(getpagesize());
+
+  // BPF_MAP_TYPE_RINGBUF rejects MAP_PRIVATE at offset 0 and across mirrored ranges.
+  EXPECT_THAT(
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_PRIVATE, ringbuf_fd(), 0),
+      SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE,
+                                            ringbuf_fd(), 0),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ,
+                                            MAP_PRIVATE | MAP_POPULATE, ringbuf_fd(), 0),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, 3 * page_size, PROT_READ, MAP_PRIVATE,
+                                            ringbuf_fd(), page_size),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, 3 * page_size, PROT_READ,
+                                            MAP_PRIVATE | MAP_POPULATE, ringbuf_fd(), page_size),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, 4 * page_size, PROT_READ, MAP_PRIVATE,
+                                            ringbuf_fd(), 0),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, 4 * page_size, PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE, ringbuf_fd(), 0),
+              SyscallResultIsErrno(EINVAL));
+
+  // BPF_MAP_TYPE_ARRAY with BPF_F_MMAPABLE also rejects MAP_PRIVATE.
+  fbl::unique_fd mappable_array_fd = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int),
+                                               static_cast<uint32_t>(page_size), 1, BPF_F_MMAPABLE);
+  ASSERT_TRUE(mappable_array_fd.is_valid());
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_PRIVATE,
+                                            mappable_array_fd.get(), 0),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE,
+                                            mappable_array_fd.get(), 0),
+              SyscallResultIsErrno(EINVAL));
+}
+
 TEST_F(BpfMapTest, MMapRingBufMremapNoWriteEscalation) {
   // 1. Map the consumer page (offset 0, 1 page) with PROT_READ | PROT_WRITE.
   auto consumer_mmap = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
@@ -1262,28 +1416,25 @@ TEST_F(BpfMapTest, LpmTrie) {
 
   KeyValue entries[3] = {
       {
-          .key =
-              {
-                  .prefix_len = 8,
-                  .data = 0x0000000a,
-              },
+          .key = {
+              .prefix_len = 8,
+              .data = 0x0000000a,
+          },
           .value = 1,
       },
       {
-          .key =
-              {
-                  .prefix_len = 24,
-                  .data = 0x000a000a,
-              },
+          .key = {
+              .prefix_len = 24,
+              .data = 0x000a000a,
+          },
           .value = 2,
       },
 
       {
-          .key =
-              {
-                  .prefix_len = 32,
-                  .data = 0x7b0a000a,
-              },
+          .key = {
+              .prefix_len = 32,
+              .data = 0x7b0a000a,
+          },
           .value = 3,
       },
   };
@@ -1299,27 +1450,24 @@ TEST_F(BpfMapTest, LpmTrie) {
 
   KeyValue tests[3] = {
       {
-          .key =
-              {
-                  .prefix_len = 32,
-                  .data = 0x7b0a000a,
-              },
+          .key = {
+              .prefix_len = 32,
+              .data = 0x7b0a000a,
+          },
           .value = 3,
       },
       {
-          .key =
-              {
-                  .prefix_len = 32,
-                  .data = 0xc80a000a,
-              },
+          .key = {
+              .prefix_len = 32,
+              .data = 0xc80a000a,
+          },
           .value = 2,
       },
       {
-          .key =
-              {
-                  .prefix_len = 32,
-                  .data = 0x01000c0a,
-              },
+          .key = {
+              .prefix_len = 32,
+              .data = 0x01000c0a,
+          },
           .value = 1,
       },
   };
@@ -1952,23 +2100,21 @@ TEST_F(BpfTestBase, SchedClsAndActSkStorageGet) {
   } __attribute__((packed));
 
   constexpr SkStorageBtf kSkStorageBtf = {
-      .header =
-          {
-              .magic = BTF_MAGIC,
-              .version = BTF_VERSION,
-              .flags = 0,
-              .hdr_len = sizeof(btf_header),
-              .type_off = 0,
-              .type_len = sizeof(btf_type) + sizeof(uint32_t),
-              .str_off = sizeof(btf_type) + sizeof(uint32_t),
-              .str_len = sizeof(kSkStorageBtf.str_section),
-          },
-      .int_type =
-          {
-              .name_off = 1,
-              .info = static_cast<uint32_t>(BTF_KIND_INT) << 24,
-              .size = sizeof(int),
-          },
+      .header = {
+          .magic = BTF_MAGIC,
+          .version = BTF_VERSION,
+          .flags = 0,
+          .hdr_len = sizeof(btf_header),
+          .type_off = 0,
+          .type_len = sizeof(btf_type) + sizeof(uint32_t),
+          .str_off = sizeof(btf_type) + sizeof(uint32_t),
+          .str_len = sizeof(kSkStorageBtf.str_section),
+      },
+      .int_type = {
+          .name_off = 1,
+          .info = static_cast<uint32_t>(BTF_KIND_INT) << 24,
+          .size = sizeof(int),
+      },
       .int_encoding = (static_cast<uint32_t>(BTF_INT_SIGNED) << 24) | 32u,
       .str_section = {'\0', 'i', 'n', 't', '\0'},
   };
@@ -2314,23 +2460,21 @@ TEST_F(BpfTestBase, BtfLoadRequiresCapBpfOrSysAdmin) {
   } __attribute__((packed));
 
   constexpr MinimalBtf kMinimalBtf = {
-      .header =
-          {
-              .magic = BTF_MAGIC,
-              .version = BTF_VERSION,
-              .flags = 0,
-              .hdr_len = sizeof(btf_header),
-              .type_off = 0,
-              .type_len = sizeof(btf_type),
-              .str_off = sizeof(btf_type),
-              .str_len = sizeof(kMinimalBtf.str_section),
-          },
-      .ptr_type =
-          {
-              .name_off = 0,
-              .info = static_cast<uint32_t>(BTF_KIND_PTR) << 24,
-              .type = 0,
-          },
+      .header = {
+          .magic = BTF_MAGIC,
+          .version = BTF_VERSION,
+          .flags = 0,
+          .hdr_len = sizeof(btf_header),
+          .type_off = 0,
+          .type_len = sizeof(btf_type),
+          .str_off = sizeof(btf_type),
+          .str_len = sizeof(kMinimalBtf.str_section),
+      },
+      .ptr_type = {
+          .name_off = 0,
+          .info = static_cast<uint32_t>(BTF_KIND_PTR) << 24,
+          .type = 0,
+      },
       .str_section = {'\0'},
   };
 
@@ -2564,10 +2708,9 @@ class BpfCgroupTest : public BpfTestBase {
     sockaddr_in addr4 = {
         .sin_family = AF_INET,
         .sin_port = htons(port),
-        .sin_addr =
-            {
-                .s_addr = htonl(INADDR_LOOPBACK),
-            },
+        .sin_addr = {
+            .s_addr = htonl(INADDR_LOOPBACK),
+        },
     };
     sockaddr_in6 addr6 = {
         .sin6_family = AF_INET6,
@@ -2601,10 +2744,9 @@ class BpfCgroupTest : public BpfTestBase {
     sockaddr_in addr = {
         .sin_family = AF_INET,
         .sin_port = htons(port),
-        .sin_addr =
-            {
-                .s_addr = htonl(INADDR_LOOPBACK),
-            },
+        .sin_addr = {
+            .s_addr = htonl(INADDR_LOOPBACK),
+        },
     };
     int r = connect(sock.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
     if (expected_errno) {
