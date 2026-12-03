@@ -32,24 +32,42 @@ static void RemoveSessionIdFromMap(scheduling::SessionId session_id,
 // `earliest_allowed_present_time`. Wakes immediately when targeting `earliest_allowed_vsync_time`
 // because VRR display drivers hold configs submitted while the previous frame's transfer is still
 // in flight across `min_frame_interval`, preserving full render headroom (including
-// `!last_frame_is_presented_` recovery for frames taking longer than `vsync_interval`). Only when
-// a future `requested_presentation_time` skips past `earliest_allowed_vsync_time` does this pace
-// wakeup 1ms after the preceding VSync boundary instead of consulting `FramePredictor`, so
-// updates cannot be latched early and presented on an earlier tick.
+// `!last_frame_is_presented_` recovery for frames taking longer than `vsync_interval`). When an
+// earlier frame is still in flight (`in_flight_target_presentation_time <
+// earliest_allowed_vsync_time`, e.g., steady-state 120@240 where `min_frame_interval >
+// vsync_interval`), paces wakeup 1ms after `in_flight_target_presentation_time` instead of waking
+// at `now` (which would prematurely latch updates and hit `too many frames in flight`); once the
+// in-flight frame presents, `HandleFramePresented()` clears `in_flight_target_presentation_time_`
+// and promotes the wakeup to `now`. Only when a future `requested_presentation_time` skips past
+// `earliest_allowed_vsync_time` does this pace wakeup 1ms after the preceding VSync boundary
+// instead of consulting `FramePredictor`, so updates cannot be latched early and presented on an
+// earlier tick.
 std::pair<zx::time, zx::time> ComputeAsapPresentationAndWakeupTimes(
     zx::time now, zx::time requested_presentation_time, zx::time last_vsync_time,
-    zx::duration vsync_interval, zx::time earliest_allowed_present_time) {
+    zx::duration vsync_interval, zx::time earliest_allowed_present_time,
+    std::optional<zx::time> in_flight_target_presentation_time) {
+  constexpr zx::duration kPostVsyncMargin = zx::msec(1);
   const zx::time earliest_allowed_vsync_time = scheduling::FramePredictor::ComputeNextVsyncTime(
       last_vsync_time, vsync_interval,
       std::max({now, last_vsync_time + vsync_interval, earliest_allowed_present_time}));
   if (requested_presentation_time <= earliest_allowed_vsync_time) {
     // Although `earliest_allowed_vsync_time` is projected at or after `now`, kernel CPU scheduling
-    // delays or uncalibrated VSync timings might still result in it being in the past. Pick the
-    // earlier time to avoid violating the `DCHECK` invariant in `ApplyUpdates()`.
-    return std::make_pair(earliest_allowed_vsync_time, std::min(now, earliest_allowed_vsync_time));
+    // delays or uncalibrated VSync timings might still result in it being in the past. Clamp to
+    // `earliest_allowed_vsync_time` to avoid violating the `DCHECK` invariant in `ApplyUpdates()`.
+    if (now >= earliest_allowed_vsync_time) {
+      return std::make_pair(earliest_allowed_vsync_time, earliest_allowed_vsync_time);
+    }
+
+    // `now < earliest_allowed_vsync_time`.
+    if (in_flight_target_presentation_time.has_value() &&
+        *in_flight_target_presentation_time < earliest_allowed_vsync_time) {
+      const zx::time wakeup_time = std::clamp(
+          *in_flight_target_presentation_time + kPostVsyncMargin, now, earliest_allowed_vsync_time);
+      return std::make_pair(earliest_allowed_vsync_time, wakeup_time);
+    }
+    return std::make_pair(earliest_allowed_vsync_time, now);
   }
 
-  constexpr zx::duration kPostVsyncMargin = zx::msec(1);
   const zx::time target_vsync_time = scheduling::FramePredictor::ComputeNextVsyncTime(
       last_vsync_time, vsync_interval, requested_presentation_time);
   const zx::time wakeup_time =
@@ -148,7 +166,8 @@ std::pair<zx::time, zx::time> DefaultFrameScheduler::ComputePresentationAndWakeu
         FramePredictor::ComputeEarliestAllowedPresentTime(last_present_time, vsync_interval,
                                                           min_frame_interval);
     return ComputeAsapPresentationAndWakeupTimes(now, requested_presentation_time, last_vsync_time,
-                                                 vsync_interval, earliest_allowed_present_time);
+                                                 vsync_interval, earliest_allowed_present_time,
+                                                 in_flight_target_presentation_time_);
   }
 
   const PredictedTimes& times =
@@ -542,15 +561,29 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
 
   // At most one frame is ever in flight; clear unconditionally to cover dropped frames and any
   // callback invoked before `MaybeRenderFrame()` increments `frame_number_`.
+  const std::optional<zx::time> prev_in_flight_target = in_flight_target_presentation_time_;
   in_flight_target_presentation_time_.reset();
 
   if (timestamps.actual_presentation_time == kTimeDropped) {
     TRACE_INSTANT("gfx", "FrameDropped", TRACE_SCOPE_PROCESS, "frame_number", frame_number);
+    // Dropping the in-flight frame lowers `LastOrInFlightPresentTime()`, which can push a pending
+    // `in_flight + kPostVsyncMargin` wakeup onto a later future-target wakeup; cancel so
+    // `HandleNextFrameRequest()` below can re-arm it without being blocked by the earlier-only
+    // check in `RequestFrame()`.
+    frame_render_task_.Cancel();
   } else {
     // Skipped frames report `now`, which conservatively constrains the next real frame by
     // `min_frame_interval`.
     last_actual_presentation_time_ = timestamps.actual_presentation_time;
-    CancelPendingWakeupIfViolatesMinFrameInterval();
+    if (prev_in_flight_target.has_value() &&
+        timestamps.actual_presentation_time < *prev_in_flight_target) {
+      // Presenting earlier than targeted similarly lowers `LastOrInFlightPresentTime()`, so cancel
+      // any pending wakeup paced behind the higher in-flight target and let the re-request calls
+      // below re-arm it.
+      frame_render_task_.Cancel();
+    } else {
+      CancelPendingWakeupIfViolatesMinFrameInterval();
+    }
     if (TRACE_CATEGORY_ENABLED("gfx")) {
       // Log trace data..
       zx::duration target_vs_actual =

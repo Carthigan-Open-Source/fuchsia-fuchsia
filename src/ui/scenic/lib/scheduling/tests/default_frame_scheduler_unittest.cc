@@ -1696,5 +1696,177 @@ TEST_F(FrameSchedulerTest, VrrFastTeGrid_SynchronousCallbackAndDroppedFrameClear
   }
 }
 
+TEST_F(FrameSchedulerTest, VrrFastTeGrid_AsapWhileInFlightPacesWakeupUntilPresentation) {
+  constexpr SessionId kSessionId = 1;
+
+  uint32_t update_sessions_calls = 0;
+  std::vector<zx::time> rendered_targets;
+  std::optional<FramePresentedCallback> pending_present_cb;
+  vsync_timing_->set_vsync_interval(zx::msec(4));
+  vsync_timing_->set_min_vsync_multiple(2);
+  vsync_timing_->set_last_vsync_time(zx::time(0));
+
+  auto vrr_scheduler = std::make_unique<DefaultFrameScheduler>(
+      std::make_unique<ConstantFramePredictor>(/*static_vsync_offset=*/zx::msec(2)));
+  vrr_scheduler->Initialize(
+      vsync_timing_,
+      /*update_sessions=*/[&](auto&, auto) { ++update_sessions_calls; },
+      /*on_cpu_work_done=*/[]() {},
+      /*on_frame_presented=*/[](auto, auto) {},
+      /*render_scheduled_frame=*/
+      [&](auto, zx::time presentation_time, FramePresentedCallback cb) {
+        rendered_targets.push_back(presentation_time);
+        pending_present_cb = std::move(cb);
+      });
+
+  // Render Frame 1 targeting 8ms (`schedule_asap=true`), leaving it in flight.
+  RunLoopUntil(zx::time(0) + zx::msec(4));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(4));
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(8), {kSessionId, 1},
+                                          /*squashable=*/true, /*schedule_asap=*/true);
+  RunLoopUntil(zx::time(0) + zx::msec(4));
+  ASSERT_EQ(update_sessions_calls, 1u);
+  ASSERT_EQ(rendered_targets.size(), 1u);
+  EXPECT_EQ(rendered_targets[0], zx::time(0) + zx::msec(8));
+
+  // At 5ms (while Frame 1 targeting 8ms is still in flight), Frame 2 arrives targeting 16ms
+  // (`earliest_allowed_vsync_time == 16ms`). It must pace wakeup to `in_flight + 1ms` (9ms) rather
+  // than waking immediately at 5ms and prematurely latching/dropping.
+  RunLoopUntil(zx::time(0) + zx::msec(5));
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(16), {kSessionId, 2},
+                                          /*squashable=*/true, /*schedule_asap=*/true);
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(9));
+  RunLoopUntil(zx::time(0) + zx::msec(7));
+  EXPECT_EQ(update_sessions_calls, 1u);
+  EXPECT_EQ(rendered_targets.size(), 1u);
+
+  // When Frame 1 presents on time at 8ms, `HandleFramePresented()` clears the in-flight target and
+  // promotes Frame 2's wakeup to `now` (8ms), latching and rendering once with full 8ms headroom.
+  RunLoopUntil(zx::time(0) + zx::msec(8));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(8));
+  DeliverPresent(pending_present_cb, zx::time(0) + zx::msec(6), zx::time(0) + zx::msec(8));
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(8));
+  RunLoopUntil(zx::time(0) + zx::msec(8));
+  EXPECT_EQ(update_sessions_calls, 2u);
+  ASSERT_EQ(rendered_targets.size(), 2u);
+  EXPECT_EQ(rendered_targets[1], zx::time(0) + zx::msec(16));
+
+  // Frame 3 arrives at 13ms targeting 24ms while Frame 2 (16ms) is in flight -> paced to 17ms.
+  // If Frame 2 misses 16ms and presents late at 20ms, Frame 3 latches at 17ms and resumes
+  // immediately at 20ms targeting 28ms (`20ms + 8ms`).
+  RunLoopUntil(zx::time(0) + zx::msec(13));
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(24), {kSessionId, 3},
+                                          /*squashable=*/true, /*schedule_asap=*/true);
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(17));
+  RunLoopUntil(zx::time(0) + zx::msec(17));
+  EXPECT_EQ(update_sessions_calls, 3u);
+  EXPECT_EQ(rendered_targets.size(), 2u);
+
+  RunLoopUntil(zx::time(0) + zx::msec(20));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(20));
+  DeliverPresent(pending_present_cb, zx::time(0) + zx::msec(18), zx::time(0) + zx::msec(20));
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(20));
+  RunLoopUntil(zx::time(0) + zx::msec(20));
+  ASSERT_EQ(rendered_targets.size(), 3u);
+  EXPECT_EQ(rendered_targets[2], zx::time(0) + zx::msec(28));
+
+  // Boundary: `now > in_flight + kPostVsyncMargin` (Frame 3 targets 28ms, now is 30ms < 36ms)
+  // must clamp wakeup up to `now` (30ms).
+  RunLoopUntil(zx::time(0) + zx::msec(30));
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(36), {kSessionId, 4},
+                                          /*squashable=*/true, /*schedule_asap=*/true);
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(30));
+  RunLoopUntil(zx::time(0) + zx::msec(30));
+  DeliverPresent(pending_present_cb, zx::time(0) + zx::msec(29), zx::time(0) + zx::msec(30));
+  RunLoopUntil(zx::time(0) + zx::msec(30));
+  ASSERT_EQ(rendered_targets.size(), 4u);
+}
+
+TEST_F(FrameSchedulerTest, VrrFastTeGrid_AsapWhileInFlightReArmsWhenDroppedOrEarly) {
+  constexpr SessionId kSessionId = 1;
+
+  std::vector<zx::time> rendered_targets;
+  std::optional<FramePresentedCallback> pending_present_cb;
+  auto vrr_scheduler = CreateVrrFastTeScheduler(
+      vsync_timing_, [&](auto, zx::time presentation_time, FramePresentedCallback cb) {
+        rendered_targets.push_back(presentation_time);
+        pending_present_cb = std::move(cb);
+      });
+
+  // 1) In-flight frame dropped (`kTimeDropped`):
+  // Frame 1 targets 8ms (`in_flight = 8ms`). Frame 2 arrives at 5ms targeting 16ms -> paced to 9ms.
+  RunLoopUntil(zx::time(0) + zx::msec(4));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(4));
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(8), {kSessionId, 1},
+                                          /*squashable=*/true, /*schedule_asap=*/true);
+  RunLoopUntil(zx::time(0) + zx::msec(4));
+  ASSERT_EQ(rendered_targets.size(), 1u);
+
+  RunLoopUntil(zx::time(0) + zx::msec(5));
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(16), {kSessionId, 2},
+                                          /*squashable=*/true, /*schedule_asap=*/true);
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(9));
+
+  // Frame 1 is dropped at 6ms before the 9ms wakeup fires. `earliest_allowed_vsync_time` drops
+  // below 16ms, so Frame 2 must re-arm for `16ms - 4ms + 1ms = 13ms` rather than keeping stale 9ms.
+  RunLoopUntil(zx::time(0) + zx::msec(6));
+  DeliverPresent(pending_present_cb, kTimeDropped, kTimeDropped);
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(13));
+
+  RunLoopUntil(zx::time(0) + zx::msec(13));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(12));
+  ASSERT_EQ(rendered_targets.size(), 2u);
+  EXPECT_EQ(rendered_targets[1], zx::time(0) + zx::msec(16));
+
+  // 2) In-flight frame presents early (`actual < in_flight`):
+  // Frame 2 targets 16ms (`in_flight = 16ms`). Frame 3 arrives at 14ms targeting 24ms -> paced to
+  // 17ms. Frame 2 presents early at 14ms -> `earliest_allowed_vsync_time` drops to 20ms, so Frame 3
+  // must re-arm for `24ms - 4ms + 1ms = 21ms` rather than keeping stale 17ms.
+  RunLoopUntil(zx::time(0) + zx::msec(14));
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(24), {kSessionId, 3},
+                                          /*squashable=*/true, /*schedule_asap=*/true);
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(17));
+
+  DeliverPresent(pending_present_cb, zx::time(0) + zx::msec(13), zx::time(0) + zx::msec(14));
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(21));
+
+  // 3) Boundary: `vsync_interval < kPostVsyncMargin` clamps `in_flight + 1ms` down to
+  // `earliest_allowed_vsync_time` (never exceeding the target VSync).
+  vsync_timing_->set_vsync_interval(zx::usec(400));
+  vsync_timing_->set_min_vsync_multiple(2);
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(30));
+
+  std::vector<zx::time> fast_targets;
+  std::optional<FramePresentedCallback> fast_cb;
+  auto fast_scheduler = std::make_unique<DefaultFrameScheduler>(
+      std::make_unique<ConstantFramePredictor>(/*static_vsync_offset=*/zx::usec(200)));
+  fast_scheduler->Initialize(
+      vsync_timing_,
+      /*update_sessions=*/[](auto&, auto) {},
+      /*on_cpu_work_done=*/[]() {},
+      /*on_frame_presented=*/[](auto, auto) {},
+      /*render_scheduled_frame=*/
+      [&](auto, zx::time presentation_time, FramePresentedCallback cb) {
+        fast_targets.push_back(presentation_time);
+        fast_cb = std::move(cb);
+      });
+
+  RunLoopUntil(zx::time(0) + zx::msec(30));
+  fast_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(30) + zx::usec(400),
+                                           {kSessionId, 1}, /*squashable=*/true,
+                                           /*schedule_asap=*/true);
+  RunLoopUntil(zx::time(0) + zx::msec(30));
+  ASSERT_EQ(fast_targets.size(), 1u);
+  EXPECT_EQ(fast_targets[0], zx::time(0) + zx::msec(30) + zx::usec(400));
+
+  // While Frame 1 (`30.4ms`) is in flight, Frame 2 targets `earliest_allowed_vsync_time = 31.2ms`.
+  // `30.4ms + 1ms = 31.4ms > 31.2ms`, so wakeup must clamp down to `31.2ms`.
+  RunLoopUntil(zx::time(0) + zx::msec(30) + zx::usec(100));
+  fast_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(30) + zx::usec(1200),
+                                           {kSessionId, 2}, /*squashable=*/true,
+                                           /*schedule_asap=*/true);
+  EXPECT_EQ(fast_scheduler->next_wakeup(), zx::time(0) + zx::msec(30) + zx::usec(1200));
+}
+
 }  // namespace
 }  // namespace scheduling::test
