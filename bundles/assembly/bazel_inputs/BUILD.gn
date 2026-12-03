@@ -153,7 +153,6 @@ group("bootstrap") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/bringup/bin/device-name-provider:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
-    "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-bus:package",
     "//bundles/assembly/bazel_inputs/src/sysmem/server:pkg",
     "//bundles/assembly/bazel_inputs/src/zircon/bin/role_manager:package",
   ]
@@ -363,9 +362,7 @@ group("xhci_driver") {
 }
 
 group("usb_bus_driver") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-bus:package",
-  ]
+  deps = []
 }
 
 group("fake_battery_driver") {
