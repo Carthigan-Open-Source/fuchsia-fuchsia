@@ -13,6 +13,12 @@
             ]
         },
         {
+            "name": "AppendTest.FtruncateDeniedWithoutWrite",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"proc_test_file_QjKLYc\" dev=\"tmpfs\" ino=7 scontext=test_u:test_r:test_append_no_write_t:s0 tcontext=test_u:object_r:test_append_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
             "name": "AppendTest.WriteAllowedAfterPermissiveOpenAndSetEnforce",
             "audit_expectations": [
                 "avc:  denied  { write } for name=\"proc_test_file_uHbXsb\" dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_append_no_write_t:s0 tcontext=test_u:object_r:test_append_file_t:s0 tclass=file permissive=1"
@@ -705,6 +711,18 @@
             "name": "FsTest.FallocateDenied",
             "audit_expectations": [
                 "avc:  denied  { write } for path=\"/tmp/proc_test_file_MdJDk7\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_fs_no_write_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "FsTest.FtruncateDenied",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"proc_test_file_PHS8Hp\" dev=\"tmpfs\" ino=10 scontext=test_u:test_r:test_fs_no_write_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "FsTest.FtruncateDeniedAfterRelabel",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"proc_test_file_IpUvsn\" dev=\"tmpfs\" ino=11 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_test_no_write_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
@@ -1540,6 +1558,12 @@
             "name": "OverlayFsTest.FileIsInaccessibleIfMounterGetattrDenied",
             "audit_expectations": [
                 "avc:  denied  { getattr } for name=\"file\" dev=\"tmpfs\" ino=185 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_no_getattr_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "OverlayFsTest.FtruncateDeniedIfMounterLacksWrite",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"file\" dev=\"tmpfs\" ino=252 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_append_only_file_t:s0 tclass=file permissive=0"
             ]
         },
         {

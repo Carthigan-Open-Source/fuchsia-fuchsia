@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <string>
@@ -11,6 +12,7 @@
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
+#include "src/lib/files/file.h"
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
@@ -129,6 +131,52 @@ TEST(AppendTest, WriteAllowedAfterPermissiveOpenAndSetEnforce) {
     EXPECT_THAT(write(fd.get(), message, sizeof(message)),
                 SyscallSucceedsWithValue(sizeof(message)));
   }));
+}
+
+// Verifies that a domain with `append` (but not `write`) cannot truncate a file via `ftruncate()`,
+// even on a file descriptor it opened itself with `O_WRONLY | O_APPEND`.
+TEST(AppendTest, FtruncateDeniedWithoutWrite) {
+  auto temp_file = ScopedTempFDWithLabel("test_u:object_r:test_append_file_t:s0");
+  ASSERT_TRUE(temp_file.is_valid());
+  constexpr char kInitial[] = "initial";
+  ASSERT_THAT(write(temp_file.fd(), kInitial, sizeof(kInitial) - 1),
+              SyscallSucceedsWithValue(sizeof(kInitial) - 1));
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_append_no_write_t:s0", [&] {
+    fbl::unique_fd fd(open(temp_file.name().c_str(), O_WRONLY | O_APPEND));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+    EXPECT_THAT(ftruncate(fd.get(), 0), SyscallFailsWithErrno(EACCES));
+  }));
+
+  std::string content;
+  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &content));
+  EXPECT_EQ(content, kInitial);
+}
+
+// Verifies that a domain with `write` (and without `setattr`) can truncate a file opened with
+// `O_WRONLY | O_APPEND`.
+TEST(AppendTest, FtruncateAllowedWithWriteOnAppendFd) {
+  auto temp_file = ScopedTempFDWithLabel("test_u:object_r:test_append_file_t:s0");
+  ASSERT_TRUE(temp_file.is_valid());
+  constexpr char kInitial[] = "initial";
+  ASSERT_THAT(write(temp_file.fd(), kInitial, sizeof(kInitial) - 1),
+              SyscallSucceedsWithValue(sizeof(kInitial) - 1));
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_append_t:s0", [&] {
+    fbl::unique_fd fd(open(temp_file.name().c_str(), O_WRONLY | O_APPEND));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+    EXPECT_THAT(ftruncate(fd.get(), 0), SyscallSucceeds());
+  }));
+
+  struct stat st{};
+  ASSERT_THAT(fstat(temp_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 0);
 }
 
 }  // namespace

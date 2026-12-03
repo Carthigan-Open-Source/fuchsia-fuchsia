@@ -105,6 +105,7 @@ TEST(FsTest, ReadlinkOnDirectoryFailsWithoutCheck) {
 }
 
 constexpr char kFallocateFileLabel[] = "test_u:object_r:test_fs_fallocate_file_t:s0";
+constexpr char kNoWriteFileLabel[] = "test_u:object_r:test_fs_test_no_write_file_t:s0";
 
 // Verify that fallocate succeeds for a domain with write permission.
 TEST(FsTest, FallocateAllowed) {
@@ -125,6 +126,145 @@ TEST(FsTest, FallocateDenied) {
 
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_no_write_t:s0", [&]() {
     EXPECT_THAT(fallocate(test_file.fd(), 0, 0, 1024), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// Verify that ftruncate succeeds for a domain with write permission (and without setattr).
+TEST(FsTest, FtruncateAllowed) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  constexpr char kInitial[] = "initial";
+  ASSERT_THAT(write(test_file.fd(), kInitial, sizeof(kInitial) - 1),
+              SyscallSucceedsWithValue(sizeof(kInitial) - 1));
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&]() {
+    EXPECT_THAT(ftruncate(test_file.fd(), 0), SyscallSucceeds());
+  }));
+
+  struct stat file_stat{};
+  ASSERT_THAT(fstat(test_file.fd(), &file_stat), SyscallSucceeds());
+  EXPECT_EQ(file_stat.st_size, 0);
+}
+
+// Verify that ftruncate fails with EACCES for a domain without write permission, and preserves
+// file contents, SUID/SGID mode bits, and `security.capability`.
+TEST(FsTest, FtruncateDenied) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  constexpr char kInitial[] = "initial";
+  constexpr off_t kInitialSize = sizeof(kInitial) - 1;
+  ASSERT_THAT(write(test_file.fd(), kInitial, kInitialSize),
+              SyscallSucceedsWithValue(kInitialSize));
+  ASSERT_THAT(fchmod(test_file.fd(), S_ISUID | S_ISGID | S_IRWXU | S_IXGRP), SyscallSucceeds());
+
+  vfs_cap_data cap_data{};
+  cap_data.magic_etc = htole32(VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE);
+  cap_data.data[0].permitted = htole32(static_cast<uint32_t>(1ULL << CAP_NET_RAW));
+  ASSERT_THAT(fsetxattr(test_file.fd(), "security.capability", &cap_data, XATTR_CAPS_SZ_2, 0),
+              SyscallSucceeds());
+
+  test_helper::UnsetCapability(CAP_FSETID);
+  test_helper::UnsetCapability(CAP_SETFCAP);
+  auto restore_caps = fit::defer([] {
+    test_helper::SetCapabilityEffective(CAP_FSETID);
+    test_helper::SetCapabilityEffective(CAP_SETFCAP);
+  });
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_no_write_t:s0", [&]() {
+    EXPECT_THAT(ftruncate(test_file.fd(), 0), SyscallFailsWithErrno(EACCES));
+  }));
+
+  struct stat file_stat{};
+  ASSERT_THAT(fstat(test_file.fd(), &file_stat), SyscallSucceeds());
+  EXPECT_EQ(file_stat.st_size, kInitialSize);
+  EXPECT_NE(file_stat.st_mode & S_ISUID, 0u);
+  EXPECT_NE(file_stat.st_mode & S_ISGID, 0u);
+  EXPECT_THAT(fgetxattr(test_file.fd(), "security.capability", nullptr, 0), SyscallSucceeds());
+}
+
+// Verify that ftruncate re-checks write permission against the file's current label after the file
+// is relabeled, even on a writable FD opened by the calling task itself, and preserves file
+// contents, SUID/SGID mode bits, and `security.capability` on denial.
+TEST(FsTest, FtruncateDeniedAfterRelabel) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  constexpr char kInitial[] = "initial";
+  constexpr off_t kInitialSize = sizeof(kInitial) - 1;
+  ASSERT_THAT(write(test_file.fd(), kInitial, kInitialSize),
+              SyscallSucceedsWithValue(kInitialSize));
+  ASSERT_THAT(fchmod(test_file.fd(), S_ISUID | S_ISGID | S_IRWXU | S_IXGRP), SyscallSucceeds());
+
+  vfs_cap_data cap_data{};
+  cap_data.magic_etc = htole32(VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE);
+  cap_data.data[0].permitted = htole32(static_cast<uint32_t>(1ULL << CAP_NET_RAW));
+  ASSERT_THAT(fsetxattr(test_file.fd(), "security.capability", &cap_data, XATTR_CAPS_SZ_2, 0),
+              SyscallSucceeds());
+
+  test_helper::UnsetCapability(CAP_FSETID);
+  test_helper::UnsetCapability(CAP_SETFCAP);
+  auto restore_caps = fit::defer([] {
+    test_helper::SetCapabilityEffective(CAP_FSETID);
+    test_helper::SetCapabilityEffective(CAP_SETFCAP);
+  });
+
+  int opened_pipe[2];
+  int relabeled_pipe[2];
+  ASSERT_THAT(pipe(opened_pipe), SyscallSucceeds());
+  ASSERT_THAT(pipe(relabeled_pipe), SyscallSucceeds());
+  fbl::unique_fd opened_read(opened_pipe[0]);
+  fbl::unique_fd opened_write(opened_pipe[1]);
+  fbl::unique_fd relabeled_read(relabeled_pipe[0]);
+  fbl::unique_fd relabeled_write(relabeled_pipe[1]);
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.KillChildrenOnDestroy();
+  RunInForkedProcessWithLabel(fork_helper, "test_u:test_r:test_fs_t:s0", [&]() {
+    opened_read.reset();
+    relabeled_write.reset();
+
+    fbl::unique_fd fd(open(test_file.name().c_str(), O_WRONLY));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+    char token = '1';
+    ASSERT_THAT(write(opened_write.get(), &token, 1), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(read(relabeled_read.get(), &token, 1), SyscallSucceedsWithValue(1));
+
+    EXPECT_THAT(ftruncate(fd.get(), 0), SyscallFailsWithErrno(EACCES));
+  });
+
+  opened_write.reset();
+  relabeled_read.reset();
+  char token = 0;
+  ASSERT_THAT(read(opened_read.get(), &token, 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(SetLabel(test_file.name(), kNoWriteFileLabel), SyscallResultIsOk());
+  ASSERT_THAT(write(relabeled_write.get(), &token, 1), SyscallSucceedsWithValue(1));
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+
+  struct stat file_stat{};
+  ASSERT_THAT(fstat(test_file.fd(), &file_stat), SyscallSucceeds());
+  EXPECT_EQ(file_stat.st_size, kInitialSize);
+  EXPECT_NE(file_stat.st_mode & S_ISUID, 0u);
+  EXPECT_NE(file_stat.st_mode & S_ISGID, 0u);
+  EXPECT_THAT(fgetxattr(test_file.fd(), "security.capability", nullptr, 0), SyscallSucceeds());
+}
+
+// Verify that ftruncate on a read-only FD fails with EINVAL without triggering an SELinux denial.
+TEST(FsTest, FtruncateReadOnlyFdReturnsEinvalWithoutCheck) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  fbl::unique_fd rdonly_fd(open(test_file.name().c_str(), O_RDONLY));
+  ASSERT_THAT(rdonly_fd.get(), SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_no_write_t:s0", [&]() {
+    EXPECT_THAT(ftruncate(rdonly_fd.get(), 0), SyscallFailsWithErrno(EINVAL));
   }));
 }
 

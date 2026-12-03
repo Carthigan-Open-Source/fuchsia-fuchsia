@@ -513,4 +513,35 @@ TEST_F(OverlayFsTest, KillprivDeniedIfMounterLacksSetattr) {
               SyscallSucceeds());
 }
 
+// Verify that `ftruncate()` on an upper file opened with `O_WRONLY | O_APPEND` fails with `EACCES`
+// when the mounter has `append` (but not `write`) permission on the upper file, and preserves file
+// contents and `S_ISUID`/`S_ISGID`.
+TEST_F(OverlayFsTest, FtruncateDeniedIfMounterLacksWrite) {
+  ASSERT_TRUE(files::WriteFile(upper_ + "/file", "upper_data"));
+  ASSERT_THAT(chmod((upper_ + "/file").c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+  ASSERT_THAT(
+      SetLabel(upper_ + "/file", "test_u:object_r:test_overlay_mounter_append_only_file_t:s0"),
+      SyscallResultIsOk());
+
+  test_helper::UnsetCapability(CAP_FSETID);
+  auto restore_fsetid = fit::defer([] { test_helper::SetCapabilityEffective(CAP_FSETID); });
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    fbl::unique_fd fd(open((overlay_ + "/file").c_str(), O_WRONLY | O_APPEND));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(ftruncate(fd.get(), 0), SyscallFailsWithErrno(EACCES));
+  }));
+
+  std::string contents;
+  ASSERT_TRUE(files::ReadFileToString(upper_ + "/file", &contents));
+  EXPECT_EQ(contents, "upper_data");
+  struct stat st{};
+  ASSERT_THAT(stat((upper_ + "/file").c_str(), &st), SyscallSucceeds());
+  EXPECT_NE(st.st_mode & S_ISUID, 0u);
+  EXPECT_NE(st.st_mode & S_ISGID, 0u);
+}
+
 }  // namespace
