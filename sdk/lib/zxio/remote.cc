@@ -1176,33 +1176,6 @@ class File : public Remote<fio::File> {
       : Remote(std::move(client_end), kOps), event_(std::move(event)), stream_(std::move(stream)) {}
 
  private:
-  zx_status_t EnableVerity(const zxio_fsverity_descriptor_t* descriptor) {
-#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
-    fidl::WireTableFrame<fio::wire::VerificationOptions> verification_options_frame;
-    fio::wire::VerificationOptions verification_options;
-    auto builder = fio::wire::VerificationOptions::ExternalBuilder(
-        fidl::ObjectView<fidl::WireTableFrame<fio::wire::VerificationOptions>>::FromExternal(
-            &verification_options_frame));
-    builder.hash_algorithm(static_cast<fio::wire::HashAlgorithm>(descriptor->hash_algorithm));
-    fidl::VectorView<uint8_t> vec = fidl::VectorView<uint8_t>::FromExternal(
-        const_cast<uint8_t*>(std::begin(descriptor->salt)), descriptor->salt_size);
-    builder.salt(fidl::ObjectView<fidl::VectorView<uint8_t>>::FromExternal(&vec));
-    verification_options = builder.Build();
-
-    const fidl::WireResult result = client()->EnableVerity(verification_options);
-    if (!result.ok()) {
-      return result.status();
-    }
-    const auto& response = result.value();
-    if (response.is_error()) {
-      return response.error_value();
-    }
-    return ZX_OK;
-#else
-    return ZX_ERR_NOT_SUPPORTED;
-#endif  // FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
-  }
-
   void WaitBegin(zxio_signals_t zxio_signals, zx_handle_t* out_handle,
                  zx_signals_t* out_zx_signals) {
     *out_handle = event_.get();
@@ -1390,7 +1363,6 @@ constexpr zxio_ops_t File::kOps = ([]() {
   ops.seek = Adaptor::From<&File::Seek>;
   ops.truncate = Adaptor::From<&File::Truncate>;
   ops.vmo_get = Adaptor::From<&File::VmoGet>;
-  ops.enable_verity = Adaptor::From<&File::EnableVerity>;
   ops.advisory_lock = Adaptor::From<&File::AdvisoryLock>;
   ops.link_into = Adaptor::From<&File::LinkInto>;
   ops.allocate = Adaptor::From<&File::Allocate>;

@@ -309,10 +309,6 @@ zx_status_t zxio_default_allocate(zxio_t* io, uint64_t offset, uint64_t len,
   return ZX_ERR_NOT_SUPPORTED;
 }
 
-zx_status_t zxio_default_enable_verity(zxio_t* io, const zxio_fsverity_descriptor_t* descriptor) {
-  return ZX_ERR_NOT_SUPPORTED;
-}
-
 zx_status_t zxio_default_open(zxio_t* directory, const char* path, size_t path_len,
                               zxio_open_flags_t flags, const zxio_open_options_t* options,
                               zxio_storage_t* storage) {

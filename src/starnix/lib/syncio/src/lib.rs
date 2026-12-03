@@ -1263,16 +1263,6 @@ impl Zxio {
         Ok(())
     }
 
-    pub fn enable_verity(&self, descriptor: &zxio_fsverity_descriptor_t) -> Result<(), zx::Status> {
-        #[allow(
-            clippy::undocumented_unsafe_blocks,
-            reason = "Force documented unsafe blocks in Starnix"
-        )]
-        let status = unsafe { zxio::zxio_enable_verity(self.as_ptr(), descriptor) };
-        zx::ok(status)?;
-        Ok(())
-    }
-
     pub fn rename(
         &self,
         old_path: &str,

@@ -78,7 +78,6 @@ const DEFAULT_ZXIO_OPS: zxio_sys::zxio_ops = zxio_sys::zxio_ops {
     xattr_remove: Some(zxio_sys::zxio_default_xattr_remove),
     open: Some(zxio_sys::zxio_default_open),
     allocate: Some(zxio_sys::zxio_default_allocate),
-    enable_verity: Some(zxio_sys::zxio_default_enable_verity),
 };
 
 /// Bind `ops` to a specific file descriptor.

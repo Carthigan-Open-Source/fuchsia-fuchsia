@@ -14,7 +14,7 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use syncio::{
     SeekOrigin, SelinuxContextAttr, XattrSetMode, ZXIO_ROOT_HASH_LENGTH, Zxio, ZxioOpenOptions,
-    zxio, zxio_fsverity_descriptor_t, zxio_node_attr_has_t, zxio_node_attributes_t,
+    zxio, zxio_node_attr_has_t, zxio_node_attributes_t,
 };
 use vfs::directory::entry::{DirectoryEntry, EntryInfo, GetEntryInfo, OpenRequest};
 use vfs::execution_scope::ExecutionScope;
@@ -81,6 +81,14 @@ async fn test_fsverity_enabled() {
     .unwrap();
     let data = vec![0xFF; 8192];
     file.write(&data).await.expect("FIDL call failed").expect("write failed");
+    file.enable_verity(&fio::VerificationOptions {
+        hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+        salt: Some(vec![0xFF; 8]),
+        ..Default::default()
+    })
+    .await
+    .expect("FIDL call failed")
+    .expect("enable_verity failed");
 
     fuchsia_fs::file::close(file).await.unwrap();
 
@@ -97,14 +105,12 @@ async fn test_fsverity_enabled() {
             dir_zxio
                 .open(
                     "foo",
-                    fio::Flags::PROTOCOL_FILE
-                        | fio::Flags::PERM_UPDATE_ATTRIBUTES
-                        | fio::Flags::PERM_GET_ATTRIBUTES,
+                    fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_GET_ATTRIBUTES,
                     ZxioOpenOptions::new(Some(&mut attrs), None),
                 )
                 .expect("open failed"),
         );
-        assert!(!attrs.fsverity_enabled);
+        assert!(attrs.fsverity_enabled);
         let mut builder = MerkleTreeBuilder::<Sha256Hash>::new(FsVerityHasher::Sha256(
             FsVerityHasherOptions::new(vec![0xFF; 8], 4096),
         ));
@@ -113,12 +119,6 @@ async fn test_fsverity_enabled() {
         let mut expected_root: [u8; 64] = [0u8; 64];
         expected_root[0..32].copy_from_slice(tree.root());
 
-        // NOTE: The root hash will be calculated and set by the filesystem.
-        let expected_descriptor =
-            zxio_fsverity_descriptor_t { hash_algorithm: 1, salt_size: 8, salt: [0xFF; 32] };
-        let () = foo_zxio
-            .enable_verity(&expected_descriptor)
-            .expect("failed to set verified file metadata");
         let query = zxio_node_attr_has_t {
             content_size: true,
             fsverity_options: true,

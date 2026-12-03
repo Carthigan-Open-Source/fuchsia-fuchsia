@@ -106,7 +106,6 @@ zx_status_t zxio_default_xattr_set(zxio_t* io, const uint8_t* name, size_t name_
 zx_status_t zxio_default_xattr_remove(zxio_t* io, const uint8_t* name, size_t name_len);
 zx_status_t zxio_default_allocate(zxio_t* io, uint64_t offset, uint64_t len,
                                   zxio_allocate_mode_t mode);
-zx_status_t zxio_default_enable_verity(zxio_t* io, const zxio_fsverity_descriptor_t* descriptor);
 zx_status_t zxio_default_open(zxio_t* directory, const char* path, size_t path_len,
                               zxio_open_flags_t flags, const zxio_open_options_t* options,
                               zxio_storage_t* storage);
@@ -172,7 +171,6 @@ static __CONSTEXPR const zxio_ops_t zxio_default_ops = {
     .xattr_remove = zxio_default_xattr_remove,
     .open = zxio_default_open,
     .allocate = zxio_default_allocate,
-    .enable_verity = zxio_default_enable_verity,
 };
 
 // Default implementations of the ZXIO operations.

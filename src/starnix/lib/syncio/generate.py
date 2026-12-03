@@ -68,6 +68,7 @@ bindgen.type_allowlist = [
     "sockaddr.*",
     "timespec",
     "timeval",
+    "zxio_fsverity_descriptor.*",
     "zxio_socket_mark",
 ]
 
