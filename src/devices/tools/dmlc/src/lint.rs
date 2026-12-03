@@ -1314,6 +1314,18 @@ impl<'a> Linter<'a> {
             self.check_bind_protocol_in_capability(obj, &entry_path, "service");
             self.check_bind_protocol_in_capability(obj, &entry_path, "protocol");
 
+            // legacy-platform-bind-protocol on use.banjo
+            if let Some(banjo_val) = obj.get("banjo") {
+                let mut p = entry_path.clone();
+                p.push(PathSeg::Key("banjo".into()));
+                let has_compat = obj
+                    .get("bind")
+                    .or_else(|| obj.get("requirements"))
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|b| b.contains_key("compat"));
+                self.check_legacy_platform_bind_protocol_value(banjo_val, &p, has_compat);
+            }
+
             // 19. deprecated-alias: instance_name, generate_bind_rules, requirements
             if obj.contains_key("instance_name") {
                 let mut p = entry_path.clone();
@@ -1596,7 +1608,17 @@ impl<'a> Linter<'a> {
         // 5. bind-protocol-in-service (in bind.service only; bind.protocol legitimately holds BIND_PROTOCOL)
         self.check_bind_protocol_in_capability(bind_obj, bind_path, "service");
 
-        // 3. rules: empty-block, legacy-bind-property, shorthand-in-rules
+        // legacy-platform-bind-protocol on protocol and banjo
+        let has_compat = bind_obj.contains_key("compat");
+        for key in ["protocol", "banjo"] {
+            if let Some(val) = bind_obj.get(key) {
+                let mut p = bind_path.to_vec();
+                p.push(PathSeg::Key(key.into()));
+                self.check_legacy_platform_bind_protocol_value(val, &p, has_compat);
+            }
+        }
+
+        // 3. rules: empty-block, legacy-bind-property, legacy-platform-bind-protocol, shorthand-in-rules
         if let Some(rules) = bind_obj.get("rules").and_then(|v| v.as_object()) {
             let mut rules_path = bind_path.to_vec();
             rules_path.push(PathSeg::Key("rules".into()));
@@ -1613,19 +1635,26 @@ impl<'a> Linter<'a> {
                     p.push(PathSeg::Key(key.clone()));
                     if let Some((level, msg)) = legacy_bind_property(key) {
                         self.emit("legacy-bind-property", level, msg, self.spans.entry_span(&p));
-                    } else if let Some(spec) = shorthand_for_rule_key(key)
-                        && !spec.location.is_set_in(bind_obj)
-                        && spec.value_kind.accepts(val)
-                    {
-                        self.emit(
-                            "shorthand-in-rules",
-                            LintLevel::Error,
-                            format!(
-                                "Bind rule key '{key}' in 'rules' has a first-class shorthand; use '{}' instead.",
-                                spec.suggestion
-                            ),
-                            self.spans.entry_span(&p),
-                        );
+                    } else {
+                        if key == "fuchsia.BIND_PROTOCOL"
+                            && self.check_legacy_platform_bind_protocol_value(val, &p, has_compat)
+                        {
+                            continue;
+                        }
+                        if let Some(spec) = shorthand_for_rule_key(key)
+                            && !spec.location.is_set_in(bind_obj)
+                            && spec.value_kind.accepts(val)
+                        {
+                            self.emit(
+                                "shorthand-in-rules",
+                                LintLevel::Error,
+                                format!(
+                                    "Bind rule key '{key}' in 'rules' has a first-class shorthand; use '{}' instead.",
+                                    spec.suggestion
+                                ),
+                                self.spans.entry_span(&p),
+                            );
+                        }
                     }
                 }
             }
@@ -1817,6 +1846,52 @@ impl<'a> Linter<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn check_legacy_platform_bind_protocol_value(
+        &mut self,
+        val: &Value,
+        path: &[PathSeg],
+        has_compat: bool,
+    ) -> bool {
+        match val {
+            Value::String(s) if s.starts_with("fuchsia.platform.BIND_PROTOCOL.") => {
+                let msg = if s == "fuchsia.platform.BIND_PROTOCOL.DEVICE" && has_compat {
+                    "Legacy platform bind protocol 'fuchsia.platform.BIND_PROTOCOL.DEVICE' is redundant when 'compat' is present; remove it because 'compat' already uniquely identifies the platform device.".to_string()
+                } else {
+                    format!(
+                        "Legacy platform bind protocol '{s}' is no longer supported; match on 'compat' or 'service: \"fuchsia.hardware.platform.device.Service\"' instead."
+                    )
+                };
+                self.emit(
+                    "legacy-platform-bind-protocol",
+                    LintLevel::Error,
+                    msg,
+                    self.spans.entry_span(path),
+                );
+                true
+            }
+            Value::Array(items) => {
+                let mut emitted = false;
+                for (idx, item) in items.iter().enumerate() {
+                    let mut item_path = path.to_vec();
+                    item_path.push(PathSeg::Index(idx));
+                    emitted |= self
+                        .check_legacy_platform_bind_protocol_value(item, &item_path, has_compat);
+                }
+                emitted
+            }
+            Value::Object(map) => {
+                if let Some(neq_val) = map.get("neq") {
+                    let mut neq_path = path.to_vec();
+                    neq_path.push(PathSeg::Key("neq".into()));
+                    self.check_legacy_platform_bind_protocol_value(neq_val, &neq_path, has_compat)
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
     }
 
@@ -2272,9 +2347,9 @@ mod tests {
         let dml = r#"{
     name: "drv",
     use: [
-        { name: "a", service: "fuchsia.gpio.BIND_PROTOCOL.DEVICE" },
-        { name: "b", protocol: "fuchsia.clock.BIND_PROTOCOL.DEVICE" },
-        { name: "c", banjo: "fuchsia.i2c.BIND_PROTOCOL.DEVICE" },
+        { name: "a", service: "fuchsia.acpi.BIND_PROTOCOL.DEVICE" },
+        { name: "b", protocol: "fuchsia.usb.BIND_PROTOCOL.DEVICE" },
+        { name: "c", banjo: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
     ],
 }"#;
         let findings = lint_str("meta/drv.dml", dml);
@@ -2288,10 +2363,197 @@ mod tests {
         let valid_bind_proto = r#"{
     name: "drv",
     program: {
-        bind: { protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE" },
+        bind: { protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
     },
 }"#;
         assert!(lint_str("meta/drv.dml", valid_bind_proto).is_empty());
+    }
+
+    #[test]
+    fn test_legacy_platform_bind_protocol() {
+        // Scalar protocol without compat -> suggests compat or pdev Service.
+        let scalar_no_compat = r#"{
+    name: "drv",
+    program: {
+        bind: { protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE" },
+    },
+}"#;
+        let findings = lint_str("meta/drv.dml", scalar_no_compat);
+        let hits = find_by_rule(&findings, "legacy-platform-bind-protocol");
+        assert_eq!(hits.len(), 1, "Got: {findings:?}");
+        assert_eq!(hits[0].level, LintLevel::Error);
+        assert!(
+            hits[0].message.contains("fuchsia.hardware.platform.device.Service"),
+            "Unexpected message: {}",
+            hits[0].message
+        );
+
+        // Scalar protocol == DEVICE with compat -> tells author to remove it.
+        let scalar_with_compat = r#"{
+    name: "drv",
+    program: {
+        bind: {
+            compat: "vendor,dev",
+            protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+        },
+    },
+}"#;
+        let findings = lint_str("meta/drv.dml", scalar_with_compat);
+        let hits = find_by_rule(&findings, "legacy-platform-bind-protocol");
+        assert_eq!(hits.len(), 1, "Got: {findings:?}");
+        assert_eq!(hits[0].level, LintLevel::Error);
+        assert!(
+            hits[0].message.contains("already uniquely identifies"),
+            "Unexpected message: {}",
+            hits[0].message
+        );
+
+        // Non-DEVICE platform protocol even with compat -> suggests compat or pdev Service.
+        let misc_with_compat = r#"{
+    name: "drv",
+    program: {
+        bind: {
+            compat: "vendor,dev",
+            protocol: "fuchsia.platform.BIND_PROTOCOL.MISC",
+        },
+    },
+}"#;
+        let findings = lint_str("meta/drv.dml", misc_with_compat);
+        let hits = find_by_rule(&findings, "legacy-platform-bind-protocol");
+        assert_eq!(hits.len(), 1, "Got: {findings:?}");
+        assert!(hits[0].message.contains("fuchsia.hardware.platform.device.Service"));
+
+        // banjo (in bind and on use entry), rules["fuchsia.BIND_PROTOCOL"], array, neq, and one_of.
+        let complex = r#"{
+    name: "drv",
+    use: [
+        {
+            name: "p0",
+            primary: true,
+            banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+        },
+        {
+            name: "p1",
+            service: "fuchsia.hardware.platform.device.Service",
+            bind: {
+                banjo: "fuchsia.platform.BIND_PROTOCOL.BUS",
+                rules: {
+                    "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                },
+                one_of: [
+                    {
+                        protocol: [
+                            "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+                            "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                        ],
+                    },
+                    {
+                        protocol: { neq: "fuchsia.platform.BIND_PROTOCOL.DEVICE" },
+                    },
+                    {
+                        protocol: {
+                            neq: [
+                                "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+                                "fuchsia.platform.BIND_PROTOCOL.MISC",
+                            ],
+                        },
+                    },
+                ],
+            },
+        },
+    ],
+}"#;
+        let findings = lint_str("meta/drv.dml", complex);
+        let hits = find_by_rule(&findings, "legacy-platform-bind-protocol");
+        assert_eq!(hits.len(), 6, "Expected 6 findings, got: {hits:?}");
+        assert!(hits.iter().all(|f| f.level == LintLevel::Error));
+
+        // Non-platform protocols must NOT trigger legacy-platform-bind-protocol.
+        let clean = r#"{
+    name: "drv",
+    use: [
+        {
+            name: "acpi",
+            primary: true,
+            banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+        },
+    ],
+}"#;
+        assert!(
+            find_by_rule(&lint_str("meta/drv.dml", clean), "legacy-platform-bind-protocol")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_legacy_platform_bind_protocol_in_rules_skips_shorthand() {
+        // Legacy platform BIND_PROTOCOL in `rules` without `protocol:` or `banjo:` must emit
+        // `legacy-platform-bind-protocol` and NOT a contradictory `shorthand-in-rules`.
+        for dml in [
+            r#"{
+    name: "drv",
+    program: {
+        bind: {
+            rules: {
+                "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+            },
+        },
+    },
+}"#,
+            r#"{
+    name: "drv",
+    program: {
+        bind: {
+            rules: {
+                "fuchsia.BIND_PROTOCOL": [
+                    "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+                    "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                ],
+            },
+        },
+    },
+}"#,
+            r#"{
+    name: "drv",
+    program: {
+        bind: {
+            rules: {
+                "fuchsia.BIND_PROTOCOL": { neq: "fuchsia.platform.BIND_PROTOCOL.DEVICE" },
+            },
+        },
+    },
+}"#,
+        ] {
+            let findings = lint_str("meta/drv.dml", dml);
+            let legacy_hits = find_by_rule(&findings, "legacy-platform-bind-protocol");
+            assert_eq!(
+                legacy_hits.len(),
+                1,
+                "Expected legacy finding for {dml}, got: {findings:?}"
+            );
+            assert_eq!(legacy_hits[0].level, LintLevel::Error);
+            assert!(
+                find_by_rule(&findings, "shorthand-in-rules").is_empty(),
+                "Expected no shorthand-in-rules for {dml}, got: {findings:?}"
+            );
+        }
+
+        // Non-platform `fuchsia.BIND_PROTOCOL` in `rules` must still emit `shorthand-in-rules`.
+        let non_platform = r#"{
+    name: "drv",
+    program: {
+        bind: {
+            rules: {
+                "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+            },
+        },
+    },
+}"#;
+        let findings = lint_str("meta/drv.dml", non_platform);
+        assert!(find_by_rule(&findings, "legacy-platform-bind-protocol").is_empty());
+        let shorthand_hits = find_by_rule(&findings, "shorthand-in-rules");
+        assert_eq!(shorthand_hits.len(), 1, "Expected shorthand-in-rules, got: {findings:?}");
+        assert_eq!(shorthand_hits[0].level, LintLevel::Error);
     }
 
     #[test]
@@ -2630,7 +2892,7 @@ mod tests {
         },
         {
             name: "b",
-            banjo: "fuchsia.gpio.BIND_PROTOCOL.DEVICE",
+            banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
             transport: "Banjo",
         },
     ],

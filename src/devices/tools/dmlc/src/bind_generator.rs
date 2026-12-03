@@ -659,7 +659,7 @@ pub fn generate_bind_file(
             let rules_str = generate_simple_bind_rules(&dml_bind)?;
             if rules_str.trim().is_empty() {
                 content.push_str(
-                    "  fuchsia.BIND_PROTOCOL == fuchsia.platform.BIND_PROTOCOL.DEVICE;\n",
+                    "  fuchsia.Service == \"fuchsia.hardware.platform.device.Service\";\n",
                 );
             } else {
                 for line in rules_str.lines() {
@@ -905,28 +905,47 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_bind_file_banjo_capability() {
+    fn test_generate_bind_file_empty_primary_fallback() {
         let bind = DmlBind {
             primary: Some(crate::parser::BindPrimary {
                 node: "pdev".to_string(),
-                banjo: Some("fuchsia.platform.BIND_PROTOCOL.DEVICE".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let content = generate_bind_file("my_driver", &bind, &[], "2026").unwrap();
+        assert!(content.contains("using fuchsia;\n"));
+        assert!(content.contains(
+            "primary parent \"pdev\" {\n  fuchsia.Service == \"fuchsia.hardware.platform.device.Service\";\n}"
+        ));
+    }
+
+    #[test]
+    fn test_generate_bind_file_banjo_capability() {
+        let bind = DmlBind {
+            primary: Some(crate::parser::BindPrimary {
+                node: "acpi".to_string(),
+                banjo: Some("fuchsia.acpi.BIND_PROTOCOL.DEVICE".to_string()),
                 ..Default::default()
             }),
             ..Default::default()
         };
         let additional = vec![AdditionalParentInfo {
-            parent_name: "gpio".to_string(),
+            parent_name: "test".to_string(),
             service_name: None,
-            banjo_name: Some("fuchsia.gpio.BIND_PROTOCOL.DEVICE".to_string()),
+            banjo_name: Some("fuchsia.test.BIND_PROTOCOL.DEVICE".to_string()),
             transport: "Banjo".to_string(),
             optional: false,
             bind: None,
         }];
 
         let content = generate_bind_file("my_driver", &bind, &additional, "2026").unwrap();
-        assert!(content.contains("primary parent \"pdev\" {\n  fuchsia.BIND_PROTOCOL == fuchsia.platform.BIND_PROTOCOL.DEVICE;\n}"));
         assert!(content.contains(
-            "parent \"gpio\" {\n  fuchsia.BIND_PROTOCOL == fuchsia.gpio.BIND_PROTOCOL.DEVICE;\n}"
+            "primary parent \"acpi\" {\n  fuchsia.BIND_PROTOCOL == fuchsia.acpi.BIND_PROTOCOL.DEVICE;\n}"
+        ));
+        assert!(content.contains(
+            "parent \"test\" {\n  fuchsia.BIND_PROTOCOL == fuchsia.test.BIND_PROTOCOL.DEVICE;\n}"
         ));
     }
 

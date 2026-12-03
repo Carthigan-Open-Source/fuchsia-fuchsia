@@ -310,7 +310,7 @@
             "properties": {
                 "protocol": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "fuchsia.BIND_PROTOCOL match expression (e.g. 'fuchsia.platform.BIND_PROTOCOL.DEVICE', 1, an accept array, or {'neq': ...})."
+                    "description": "fuchsia.BIND_PROTOCOL match expression (e.g. 'fuchsia.usb.BIND_PROTOCOL.INTERFACE', 1, an accept array, or {'neq': ...})."
                 },
                 "service": {
                     "type": "string",
@@ -532,7 +532,7 @@
                 },
                 "banjo": {
                     "type": "string",
-                    "description": "Banjo protocol capability (e.g. 'fuchsia.gpio.BIND_PROTOCOL.DEVICE')."
+                    "description": "Banjo protocol capability (e.g. 'fuchsia.acpi.BIND_PROTOCOL.DEVICE')."
                 },
                 "name": {
                     "type": "string",

@@ -521,7 +521,7 @@ mod tests {
             name: "sample_driver",
             program: {
                 bind: {
-                    protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                    protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                 },
             },
             use: [
@@ -558,8 +558,7 @@ mod tests {
         assert!(!bind_content.contains("composite"));
         assert!(!bind_content.contains("partition_map"));
         assert!(
-            bind_content
-                .contains("fuchsia.BIND_PROTOCOL == fuchsia.platform.BIND_PROTOCOL.DEVICE;")
+            bind_content.contains("fuchsia.BIND_PROTOCOL == fuchsia.acpi.BIND_PROTOCOL.DEVICE;")
         );
 
         let cml_content = std::fs::read_to_string(&cml_path).unwrap();
@@ -757,13 +756,13 @@ mod tests {
             name: "sample_driver",
             use: [
                 {
-                    banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                    name: "pdev",
+                    banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+                    name: "acpi",
                     primary: true,
                 },
                 {
-                    banjo: "fuchsia.gpio.BIND_PROTOCOL.DEVICE",
-                    name: "gpio",
+                    banjo: "fuchsia.test.BIND_PROTOCOL.DEVICE",
+                    name: "test",
                     availability: "optional",
                 },
                 {
@@ -795,15 +794,19 @@ mod tests {
         compile_driver(&args, "2026").unwrap();
 
         let bind_content = std::fs::read_to_string(&bind_path).unwrap();
-        assert!(bind_content.contains("primary parent \"pdev\" {\n  fuchsia.BIND_PROTOCOL == fuchsia.platform.BIND_PROTOCOL.DEVICE;\n}"));
-        assert!(bind_content.contains("optional parent \"gpio\" {\n  fuchsia.BIND_PROTOCOL == fuchsia.gpio.BIND_PROTOCOL.DEVICE;\n}"));
+        assert!(bind_content.contains(
+            "primary parent \"acpi\" {\n  fuchsia.BIND_PROTOCOL == fuchsia.acpi.BIND_PROTOCOL.DEVICE;\n}"
+        ));
+        assert!(bind_content.contains(
+            "optional parent \"test\" {\n  fuchsia.BIND_PROTOCOL == fuchsia.test.BIND_PROTOCOL.DEVICE;\n}"
+        ));
         assert!(bind_content.contains(
             "parent \"i2c\" {\n  fuchsia.Service == \"fuchsia.hardware.i2c.Service\";\n}"
         ));
 
         let cml_content = std::fs::read_to_string(&cml_path).unwrap();
-        assert!(!cml_content.contains("fuchsia.platform.BIND_PROTOCOL"));
-        assert!(!cml_content.contains("fuchsia.gpio.BIND_PROTOCOL"));
+        assert!(!cml_content.contains("fuchsia.acpi.BIND_PROTOCOL"));
+        assert!(!cml_content.contains("fuchsia.test.BIND_PROTOCOL"));
         assert!(!cml_content.contains("banjo"));
         assert!(cml_content.contains("fuchsia.hardware.i2c.Service"));
 
