@@ -378,6 +378,7 @@ lock_ordering! {
     Terminal(CpuC2SuspendAccountingLock),
     Terminal(CpuFreqProxyCacheLock),
     Terminal(DeviceRegistryStateLevel),
+    Terminal(DirectInputSharedSourceDevicesLock),
     Terminal(DynamicThreadSpawnerLock),
     Terminal(EventFdInnerLock),
     Terminal(EventHandlerReadyQueueLock),

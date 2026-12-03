@@ -65,10 +65,19 @@ impl InputReportConverter {
     }
 
     pub fn from_device_descriptor(descriptor: &fir::DeviceDescriptor) -> Self {
+        Self::from_device_descriptor_with_display_size(descriptor, None)
+    }
+
+    pub fn from_device_descriptor_with_display_size(
+        descriptor: &fir::DeviceDescriptor,
+        display_size: Option<(i32, i32)>,
+    ) -> Self {
         let touch = descriptor
             .touch
             .as_ref()
-            .map(TouchReportConverter::from_touch_descriptor)
+            .map(|touch| {
+                TouchReportConverter::from_touch_descriptor_with_display_size(touch, display_size)
+            })
             .unwrap_or_default();
         Self { touch, ..Default::default() }
     }
