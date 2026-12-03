@@ -10,6 +10,8 @@ performance reasons (see go/widely-loaded-bzl-files)."""
 load(
     "//fuchsia/private:providers.bzl",
     _FuchsiaFidlLibraryInfo = "FuchsiaFidlLibraryInfo",
+    _FuchsiaUnstrippedBinaryInfo = "FuchsiaUnstrippedBinaryInfo",
 )
 
 FuchsiaFidlLibraryInfo = _FuchsiaFidlLibraryInfo
+FuchsiaUnstrippedBinaryInfo = _FuchsiaUnstrippedBinaryInfo
