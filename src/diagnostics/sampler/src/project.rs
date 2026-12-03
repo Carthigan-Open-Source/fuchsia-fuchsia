@@ -194,6 +194,13 @@ impl<'a> Project<'a> {
                     }
                     Entry::Vacant(v) => {
                         v.insert(prop[0].clone().into_owned());
+                        // Don't log Count(0) for the first sample: Cobalt AT_LEAST_ONCE
+                        // unique-device reports would count this device as active
+                        // (https://fxbug.dev/582469165). The cached 0 is the baseline for
+                        // later diffs.
+                        if new_value == 0 {
+                            return Ok(None);
+                        }
                         None
                     }
                 };
@@ -1594,6 +1601,34 @@ mod test {
         assert!(metric_event.is_none());
     }
 
+    // Verifies that an initial 0 occurrence sample is cached without emitting Count(0), and a
+    // subsequent increment reports the delta.
+    #[fuchsia::test]
+    async fn convert_to_metric_occurrence_initial_zero() {
+        let mut project = create_empty_project().await;
+        let metric_config = create_metric_config(1, MetricType::Occurrence);
+
+        let zero_prop = Property::Uint("value".to_string(), 0);
+        let item = SelectResult::Properties(vec![Cow::Borrowed(&zero_prop)]);
+        let metric_event =
+            Project::convert_to_metric(&mut project.cache, item, &metric_config).unwrap();
+        assert!(metric_event.is_none());
+
+        // Repeated 0 should still emit nothing.
+        let item = SelectResult::Properties(vec![Cow::Borrowed(&zero_prop)]);
+        let metric_event =
+            Project::convert_to_metric(&mut project.cache, item, &metric_config).unwrap();
+        assert!(metric_event.is_none());
+
+        // Subsequent increment should emit the diff from 0.
+        let updated_prop = Property::Uint("value".to_string(), 5);
+        let item = SelectResult::Properties(vec![Cow::Borrowed(&updated_prop)]);
+        let metric_event =
+            Project::convert_to_metric(&mut project.cache, item, &metric_config).unwrap().unwrap();
+        assert_eq!(metric_event.metric_id, 1);
+        assert_eq!(metric_event.payload, MetricEventPayload::Count(5));
+    }
+
     #[fuchsia::test]
     async fn convert_to_metric_integer() {
         let mut project = create_empty_project().await;
@@ -1964,10 +1999,8 @@ mod test {
         assert_eq!(metric_event.event_codes, vec![0, 0]);
 
         let metric_event =
-            Project::convert_to_metric(&mut project.cache, item2, &metric_2).unwrap().unwrap();
-        assert_eq!(metric_event.metric_id, 1);
-        assert_eq!(metric_event.payload, MetricEventPayload::Count(0));
-        assert_eq!(metric_event.event_codes, vec![0, 1]);
+            Project::convert_to_metric(&mut project.cache, item2, &metric_2).unwrap();
+        assert!(metric_event.is_none());
 
         // Second time, with a new value, should be the diff.
         let prop1 = Property::Int("value".to_string(), 15);

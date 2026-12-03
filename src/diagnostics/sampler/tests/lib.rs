@@ -221,8 +221,6 @@ async fn reboot_server_crashed_test() {
     project_5_events
         .validate_with_count(
             vec![
-                Event { id: 101, value: 0, codes: vec![0, 0] },
-                Event { id: 104, value: 0, codes: vec![0, 0] },
                 Event { id: 102, value: 10, codes: vec![0, 0] },
                 Event { id: 103, value: 20, codes: vec![0, 0] },
             ],
@@ -446,8 +444,6 @@ async fn named_tree_isolation_test() {
     project_5_events
         .validate_with_count(
             vec![
-                Event { id: 101, value: 0, codes: vec![0, 0] },
-                Event { id: 104, value: 0, codes: vec![0, 0] },
                 Event { id: 102, value: 10, codes: vec![0, 0] },
                 Event { id: 103, value: 20, codes: vec![0, 0] },
             ],
@@ -456,13 +452,7 @@ async fn named_tree_isolation_test() {
         .await;
     project_7_events
         .validate_with_count(
-            vec![
-                Event { id: 701, value: 0, codes: vec![0, 0] },
-                Event { id: 702, value: 10, codes: vec![0, 0] },
-                Event { id: 703, value: 0, codes: vec![0, 0] },
-                Event { id: 704, value: 0, codes: vec![0, 0] },
-                Event { id: 705, value: 0, codes: vec![0, 0] },
-            ],
+            vec![Event { id: 702, value: 10, codes: vec![0, 0] }],
             "initial project 7 in named_tree_isolation_test",
         )
         .await;
@@ -490,7 +480,7 @@ async fn named_tree_isolation_test() {
                     // `[name=target_tree]root/target_only:counter` is absent from the other three
                     // trees in the snapshot; their missing values must not suppress this diff.
                     Event { id: 703, value: 1, codes: vec![0, 0] },
-                    // 704 and 705 are static Occurrences and must not be re-reported.
+                    // 704 and 705 are static zero Occurrences and must not be reported.
                 ],
                 &format!("project 7 cycle {i} in named_tree_isolation_test"),
             )
