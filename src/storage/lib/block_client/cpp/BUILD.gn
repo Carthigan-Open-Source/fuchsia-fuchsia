@@ -10,57 +10,6 @@ group("tests") {
   deps = [ ":block_client_test_pkg" ]
 }
 
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/fvm:fvm migrate
-static_library("fake_device") {
-  testonly = true
-  public = [ "fake_block_device.h" ]
-  sources = [ "fake_block_device.cc" ]
-  public_deps = [
-    ":cpp",
-    "//src/storage/lib/buffer",
-    "//src/storage/lib/range",
-    "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/zx",
-  ]
-  deps = [
-    "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
-    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
-    "//sdk/lib/syslog/cpp",
-    "//src/storage/fvm",
-    "//src/storage/lib/buffer",
-    "//src/storage/lib/range",
-  ]
-}
-
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/fvm:fvm migrate
-test("block_client_unit_test") {
-  if (is_fuchsia) {
-    fdio_config = [ "//build/config/fuchsia:fdio_config" ]
-    if (configs + fdio_config - fdio_config != configs) {
-      configs -= fdio_config
-    }
-  }
-  sources = [
-    "fake_block_device_unittest.cc",
-    "reader_writer_unittest.cc",
-    "remote_block_device_unittest.cc",
-  ]
-
-  deps = [
-    ":cpp",
-    ":fake_device",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
-    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp_testing",
-    "//sdk/lib/fdio",
-    "//src/devices/lib/block",
-    "//src/lib/fxl/test:gtest_main",
-    "//src/storage/fvm",
-    "//src/storage/lib/background_loop",
-    "//src/storage/lib/range",
-    "//zircon/system/ulib/fzl",
-  ]
-}
-
 # TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/testing/driver_test_realm:driver_test_realm, //src/storage/testing:storage_driver_test_support migrate
 test("block_client_ramdisk_test") {
   sources = [ "ramdisk_test.cc" ]
@@ -72,7 +21,9 @@ test("block_client_ramdisk_test") {
   ]
 }
 
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/fvm:fvm migrate
+# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/testing/driver_test_realm:driver_test_realm, //src/storage/testing:storage_driver_test_support migrate
+# (bazel2gn only emits fuchsia_unittest_component for converted fx_package
+# test_components).
 fuchsia_unittest_component("block_client_unit_test_component") {
   component_name = "block_client_unit_test"
   deps = [ ":block_client_unit_test" ]
@@ -84,7 +35,7 @@ fuchsia_unittest_component("block_client_ramdisk_test_component") {
   deps = [ ":block_client_ramdisk_test" ]
 }
 
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/fvm:fvm, //src/storage/testing/driver_test_realm:driver_test_realm, //src/storage/testing:storage_driver_test_support migrate
+# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/testing/driver_test_realm:driver_test_realm, //src/storage/testing:storage_driver_test_support migrate
 fuchsia_test_package("block_client_test_pkg") {
   package_name = "block_client_tests"
   test_components = [
@@ -197,4 +148,61 @@ if (is_fuchsia) {
       "//zircon/system/ulib/zx",
     ]
   }
+}
+if (is_fuchsia) {
+  static_library("fake_device") {
+    testonly = true
+    sources = [ "fake_block_device.cc" ]
+    public = [ "fake_block_device.h" ]
+    deps = [
+      "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+      "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+      "//sdk/lib/syslog/cpp",
+      "//src/storage/fvm",
+    ]
+    visibility = [
+      ":*",
+      "//src/firmware/paver/test:*",
+      "//src/storage/blobfs/test/*",
+      "//src/storage/conformance/conformance_harness/minfs:*",
+      "//src/storage/f2fs/test:*",
+      "//src/storage/lib/vfs/cpp/*",
+      "//src/storage/minfs/test:*",
+    ]
+    public_deps = [
+      ":cpp",
+      "//src/storage/lib/buffer",
+      "//src/storage/lib/range",
+      "//zircon/system/ulib/fbl",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+
+cc_test_executable("block_client_unit_test") {
+  sources = [
+    "fake_block_device_unittest.cc",
+    "reader_writer_unittest.cc",
+    "remote_block_device_unittest.cc",
+  ]
+  if (is_fuchsia) {
+    configs -= [ "//build/config/fuchsia:fdio_config" ]
+  } else {
+    configs -= []
+  }
+  deps = [
+    ":cpp",
+    ":fake_device",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
+    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp_testing",
+    "//sdk/lib/fdio",
+    "//src/devices/lib/block",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/storage/fvm",
+    "//src/storage/lib/background_loop",
+    "//src/storage/lib/range",
+    "//zircon/system/ulib/fzl",
+  ]
+  testonly = true
+  emit_tool_path = false
 }
