@@ -4,7 +4,7 @@
 
 library fuchsia.usb.comm;
 
-extend uint fuchsia.BIND_USB_SUBCLASS {
+extend uint fuchsia.usb.SUBCLASS {
   LINE = 0x01,
   ABSTRACT = 0x02,
   TELEPHONE = 0x03,

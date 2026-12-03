@@ -2,10 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bind_fuchsia_google_platform_usb::{
-    BIND_USB_PROTOCOL_VSOCK_BRIDGE, BIND_USB_SUBCLASS_VSOCK_BRIDGE, BIND_USB_VID_GOOGLE,
-};
-use bind_fuchsia_usb::BIND_USB_CLASS_VENDOR_SPECIFIC;
+use bind_fuchsia_google_platform_usb::{PROTOCOL_VSOCK_BRIDGE, SUBCLASS_VSOCK_BRIDGE, VID_GOOGLE};
+use bind_fuchsia_usb::CLASS_VENDOR_SPECIFIC;
 use fuchsia_async::{self as fasync, DurationExt};
 use futures::channel::{mpsc, oneshot};
 use futures::future::{AbortHandle, Abortable, Either, select};
@@ -930,10 +928,10 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> UsbVsockHost<S> {
     /// true if the device was added (see `add_path`).
     fn add_device(self: &Arc<Self>, device: usb_rs::DeviceHandle) -> bool {
         let interface = match device.scan_interfaces(URB_POOL_SIZE, |device, interface| {
-            let subclass_match = u32::from(device.vendor) == BIND_USB_VID_GOOGLE
-                && u32::from(interface.class) == BIND_USB_CLASS_VENDOR_SPECIFIC
-                && u32::from(interface.subclass) == BIND_USB_SUBCLASS_VSOCK_BRIDGE;
-            let protocol_match = u32::from(interface.protocol) == BIND_USB_PROTOCOL_VSOCK_BRIDGE;
+            let subclass_match = u32::from(device.vendor) == VID_GOOGLE
+                && u32::from(interface.class) == CLASS_VENDOR_SPECIFIC
+                && u32::from(interface.subclass) == SUBCLASS_VSOCK_BRIDGE;
+            let protocol_match = u32::from(interface.protocol) == PROTOCOL_VSOCK_BRIDGE;
             subclass_match && protocol_match
         }) {
             Ok(dev) => dev,

@@ -10,10 +10,10 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             usb: {
-                vid: "fuchsia.google.platform.usb.BIND_USB_VID.GOOGLE",
-                pid: "fuchsia.google.platform.usb.BIND_USB_PID.FUNCTION_TEST",
-                class: "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-                protocol: "fuchsia.google.platform.usb.BIND_USB_PROTOCOL.XHCI_COMPLIANCE_TESTER",
+                vid: "fuchsia.google.platform.usb.VID.GOOGLE",
+                pid: "fuchsia.google.platform.usb.PID.FUNCTION_TEST",
+                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+                protocol: "fuchsia.google.platform.usb.PROTOCOL.XHCI_COMPLIANCE_TESTER",
             },
         },
     },

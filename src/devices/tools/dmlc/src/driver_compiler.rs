@@ -1006,7 +1006,7 @@ mod tests {
                     usb: {
                         vid: "0x1234",
                         pid: "0x5678",
-                        bind_protocol: "fuchsia.usb.BIND_USB_PROTOCOL.INTERFACE",
+                        bind_protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
                     },
                 },
             },
@@ -1034,11 +1034,10 @@ mod tests {
 
         let bind_content = std::fs::read_to_string(&bind_path).unwrap();
         assert!(
-            bind_content
-                .contains("fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_USB_PROTOCOL.INTERFACE;")
+            bind_content.contains("fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.INTERFACE;")
         );
-        assert!(bind_content.contains("fuchsia.BIND_USB_VID == 0x1234;"));
-        assert!(bind_content.contains("fuchsia.BIND_USB_PID == 0x5678;"));
+        assert!(bind_content.contains("fuchsia.usb.VID == 0x1234;"));
+        assert!(bind_content.contains("fuchsia.usb.PID == 0x5678;"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -1908,8 +1907,8 @@ mod tests {
             "    }\n",
             "    fuchsia.BIND_PCI_SUBCLASS == 5;\n",
             "} else {\n",
-            "    fuchsia.BIND_USB_VID == 6353;\n",
-            "    fuchsia.BIND_USB_PID == 20193;\n",
+            "    fuchsia.usb.VID == 6353;\n",
+            "    fuchsia.usb.PID == 20193;\n",
             "}\n",
         );
         assert!(
@@ -2006,7 +2005,7 @@ mod tests {
                 "pci: { vid: ... }",
             ),
             (
-                r#"{ name: "bad", program: { bind: { one_of: [ { rules: { "fuchsia.BIND_USB_CLASS": "0x03" } } ] } } }"#,
+                r#"{ name: "bad", program: { bind: { one_of: [ { rules: { "fuchsia.usb.CLASS": "0x03" } } ] } } }"#,
                 "usb: { class: ... }",
             ),
             (

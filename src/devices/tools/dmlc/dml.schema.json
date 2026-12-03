@@ -241,23 +241,23 @@
             "properties": {
                 "vid": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "USB Vendor ID (e.g. 'fuchsia.usb.BIND_USB_VID.GOOGLE' or '0x1234'). Matches fuchsia.BIND_USB_VID."
+                    "description": "USB Vendor ID (e.g. 'fuchsia.usb.VID.GOOGLE' or '0x1234'). Matches fuchsia.usb.VID."
                 },
                 "pid": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "USB Product ID (e.g. '0x5678'). Matches fuchsia.BIND_USB_PID."
+                    "description": "USB Product ID (e.g. '0x5678'). Matches fuchsia.usb.PID."
                 },
                 "class": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "USB Device/Interface Class Code (e.g. 'fuchsia.usb.BIND_USB_CLASS.MASS_STORAGE' or '0x01'). Matches fuchsia.BIND_USB_CLASS."
+                    "description": "USB Device/Interface Class Code (e.g. 'fuchsia.usb.CLASS.MASS_STORAGE' or '0x01'). Matches fuchsia.usb.CLASS."
                 },
                 "subclass": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "USB Subclass Code (e.g. '0x02'). Matches fuchsia.BIND_USB_SUBCLASS."
+                    "description": "USB Subclass Code (e.g. '0x02'). Matches fuchsia.usb.SUBCLASS."
                 },
                 "protocol": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "USB Protocol Code (e.g. 0). Matches fuchsia.BIND_USB_PROTOCOL."
+                    "description": "USB Protocol Code (e.g. 0). Matches fuchsia.usb.PROTOCOL."
                 },
                 "bind_protocol": {
                     "type": "string",

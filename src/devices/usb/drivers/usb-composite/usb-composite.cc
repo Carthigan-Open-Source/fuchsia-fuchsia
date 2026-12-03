@@ -164,12 +164,12 @@ zx_status_t UsbComposite::AddInterface(const usb_interface_descriptor_t* interfa
 
   std::vector<fuchsia_driver_framework::NodeProperty2> props = {
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_usb::BIND_PROTOCOL_INTERFACE),
-      fdf::MakeProperty2(bind_fuchsia::USB_VID, static_cast<uint32_t>(device_desc_.id_vendor)),
-      fdf::MakeProperty2(bind_fuchsia::USB_PID, static_cast<uint32_t>(device_desc_.id_product)),
-      fdf::MakeProperty2(bind_fuchsia::USB_CLASS, static_cast<uint32_t>((*interface)->usb_class())),
-      fdf::MakeProperty2(bind_fuchsia::USB_SUBCLASS,
+      fdf::MakeProperty2(bind_fuchsia_usb::VID, static_cast<uint32_t>(device_desc_.id_vendor)),
+      fdf::MakeProperty2(bind_fuchsia_usb::PID, static_cast<uint32_t>(device_desc_.id_product)),
+      fdf::MakeProperty2(bind_fuchsia_usb::CLASS, static_cast<uint32_t>((*interface)->usb_class())),
+      fdf::MakeProperty2(bind_fuchsia_usb::SUBCLASS,
                          static_cast<uint32_t>((*interface)->usb_subclass())),
-      fdf::MakeProperty2(bind_fuchsia::USB_PROTOCOL,
+      fdf::MakeProperty2(bind_fuchsia_usb::PROTOCOL,
                          static_cast<uint32_t>((*interface)->usb_protocol())),
   };
 
@@ -196,12 +196,12 @@ zx_status_t UsbComposite::AddInterfaceAssoc(const usb_interface_assoc_descriptor
   std::vector<fuchsia_driver_framework::NodeProperty2> props = {
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL,
                          bind_fuchsia_usb::BIND_PROTOCOL_INTERFACE_ASSOCIATION),
-      fdf::MakeProperty2(bind_fuchsia::USB_VID, static_cast<uint32_t>(device_desc_.id_vendor)),
-      fdf::MakeProperty2(bind_fuchsia::USB_PID, static_cast<uint32_t>(device_desc_.id_product)),
-      fdf::MakeProperty2(bind_fuchsia::USB_CLASS, static_cast<uint32_t>((*interface)->usb_class())),
-      fdf::MakeProperty2(bind_fuchsia::USB_SUBCLASS,
+      fdf::MakeProperty2(bind_fuchsia_usb::VID, static_cast<uint32_t>(device_desc_.id_vendor)),
+      fdf::MakeProperty2(bind_fuchsia_usb::PID, static_cast<uint32_t>(device_desc_.id_product)),
+      fdf::MakeProperty2(bind_fuchsia_usb::CLASS, static_cast<uint32_t>((*interface)->usb_class())),
+      fdf::MakeProperty2(bind_fuchsia_usb::SUBCLASS,
                          static_cast<uint32_t>((*interface)->usb_subclass())),
-      fdf::MakeProperty2(bind_fuchsia::USB_PROTOCOL,
+      fdf::MakeProperty2(bind_fuchsia_usb::PROTOCOL,
                          static_cast<uint32_t>((*interface)->usb_protocol())),
   };
 

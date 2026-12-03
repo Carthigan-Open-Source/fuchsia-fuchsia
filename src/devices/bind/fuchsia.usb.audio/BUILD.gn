@@ -34,4 +34,5 @@ bind_library("fuchsia.usb.audio") {
     ":*",
     "//src/media/audio/drivers/usb-audio:*",
   ]
+  public_deps = [ "//src/devices/bind/fuchsia.usb" ]
 }

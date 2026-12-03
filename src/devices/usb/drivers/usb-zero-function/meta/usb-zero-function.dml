@@ -8,7 +8,7 @@
         bind: {
             banjo: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
+                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
                 subclass: 0,
                 protocol: [
                     1,

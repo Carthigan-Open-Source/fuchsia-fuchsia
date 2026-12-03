@@ -9,9 +9,9 @@
         bind: {
             usb: {
                 bind_protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-                class: "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-                subclass: "fuchsia.google.platform.usb.BIND_USB_SUBCLASS.FASTBOOT",
-                protocol: "fuchsia.google.platform.usb.BIND_USB_PROTOCOL.FASTBOOT",
+                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+                subclass: "fuchsia.google.platform.usb.SUBCLASS.FASTBOOT",
+                protocol: "fuchsia.google.platform.usb.PROTOCOL.FASTBOOT",
             },
         },
     },

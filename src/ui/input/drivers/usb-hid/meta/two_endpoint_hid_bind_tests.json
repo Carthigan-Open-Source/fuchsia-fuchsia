@@ -9,8 +9,8 @@
     {
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.HID",
-            "fuchsia.BIND_USB_PROTOCOL": "fuchsia.usb.hid.test.BIND_USB_PROTOCOL.TWO_ENDPOINT"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.HID",
+            "fuchsia.usb.PROTOCOL": "fuchsia.usb.hid.test.PROTOCOL.TWO_ENDPOINT"
         },
         "expected": "match",
         "name": "two-endpoint-hid"

@@ -4,7 +4,7 @@
 
 library fuchsia.usb.audio;
 
-extend uint fuchsia.BIND_USB_SUBCLASS {
+extend uint fuchsia.usb.SUBCLASS {
   AUDIO_CONTROL = 0x01,
   AUDIO_STREAMING = 0x02,
   MIDI_STREAMING = 0x03,

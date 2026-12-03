@@ -22,7 +22,10 @@ driver_bind_bytecode(
     name = "usb_vsock_service_bind",
     bind_output = "usb-vsock-service.bindbc",
     dml = ":usb-vsock-service-dml",
-    deps = ["//src/devices/bind/fuchsia"],
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.usb",
+    ],
 )
 
 driver_bind_bytecode_test(

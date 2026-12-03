@@ -4,13 +4,13 @@
 
 library fuchsia.usb.massstorage;
 
-extend uint fuchsia.BIND_USB_SUBCLASS {
+extend uint fuchsia.usb.SUBCLASS {
   RBC = 0x01,
   MMC = 0x02,
   SFF_8070i = 0x05,
   SCSI = 0x06,
 };
 
-extend uint fuchsia.BIND_USB_PROTOCOL {
+extend uint fuchsia.usb.PROTOCOL {
   BULK_ONLY = 0x50,
 };

@@ -17,4 +17,5 @@ bind_library(
         "//src/devices/usb/tests/usb-hci-test:__pkg__",
         "//src/firmware/drivers/usb-fastboot-function:__pkg__",
     ],
+    deps = ["//src/devices/bind/fuchsia.usb"],
 )

@@ -9,9 +9,9 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.BIND_USB_CLASS.MASS_STORAGE",
-                subclass: "fuchsia.usb.massstorage.BIND_USB_SUBCLASS.SCSI",
-                protocol: "fuchsia.usb.massstorage.BIND_USB_PROTOCOL.BULK_ONLY",
+                class: "fuchsia.usb.CLASS.MASS_STORAGE",
+                subclass: "fuchsia.usb.massstorage.SUBCLASS.SCSI",
+                protocol: "fuchsia.usb.massstorage.PROTOCOL.BULK_ONLY",
             },
         },
     },

@@ -11,4 +11,5 @@ bind_library(
     src = "fuchsia.usb.misc.bind",
     category = "partner",
     visibility = ["//src/connectivity/ethernet/drivers/rndis-function:__pkg__"],
+    deps = ["//src/devices/bind/fuchsia.usb"],
 )

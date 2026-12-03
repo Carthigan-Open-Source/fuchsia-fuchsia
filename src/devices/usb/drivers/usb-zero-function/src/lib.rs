@@ -289,15 +289,13 @@ struct UsbZeroFunctionDevice {
     control_loopback_buf: Vec<u8>,
 }
 
-const BIND_USB_PROTOCOL_KEY: &str = "fuchsia.BIND_USB_PROTOCOL";
-
-/// Returns the first integer `fuchsia.BIND_USB_PROTOCOL` property among the parent node
+/// Returns the first integer `fuchsia.usb.PROTOCOL` property among the parent node
 /// properties, if any.
 pub(crate) fn get_usb_protocol<'a>(
     properties: impl IntoIterator<Item = ParentProperty<'a>>,
 ) -> Option<u32> {
     properties.into_iter().find_map(|property| {
-        if property.key == BIND_USB_PROTOCOL_KEY { property.value.as_int() } else { None }
+        if property.key == bind_fuchsia_usb::PROTOCOL { property.value.as_int() } else { None }
     })
 }
 

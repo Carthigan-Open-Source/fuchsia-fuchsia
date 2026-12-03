@@ -24,12 +24,11 @@ fn shorthand_for_rule_key(key: &str) -> Option<&'static str> {
         "fuchsia.BIND_PCI_INTERFACE" => Some("pci: { interface: ... }"),
         "fuchsia.BIND_PCI_REVISION" => Some("pci: { revision: ... }"),
         "fuchsia.BIND_PCI_TOPO" => Some("pci: { topo: ... }"),
-        "fuchsia.BIND_USB_VID" => Some("usb: { vid: ... }"),
-        "fuchsia.BIND_USB_PID" => Some("usb: { pid: ... }"),
-        "fuchsia.BIND_USB_CLASS" => Some("usb: { class: ... }"),
-        "fuchsia.BIND_USB_SUBCLASS" => Some("usb: { subclass: ... }"),
-        "fuchsia.BIND_USB_PROTOCOL" => Some("usb: { protocol: ... }"),
-        "fuchsia.BIND_USB_INTERFACE_NUMBER" => Some("usb: { interface_number: ... }"),
+        "fuchsia.usb.VID" => Some("usb: { vid: ... }"),
+        "fuchsia.usb.PID" => Some("usb: { pid: ... }"),
+        "fuchsia.usb.CLASS" => Some("usb: { class: ... }"),
+        "fuchsia.usb.SUBCLASS" => Some("usb: { subclass: ... }"),
+        "fuchsia.usb.PROTOCOL" => Some("usb: { protocol: ... }"),
         "fuchsia.BIND_SDIO_VID" => Some("sdio: { vid: ... }"),
         "fuchsia.BIND_SDIO_PID" => Some("sdio: { pid: ... }"),
         "fuchsia.BIND_SDIO_FUNCTION" => Some("sdio: { function: ... }"),
@@ -242,24 +241,24 @@ fn generate_simple_bind_statements_excluding(
     if let Some(usb) = &bind.usb {
         if !matches!(trigger, Some(TriggerKind::UsbVid(_))) {
             if let Some(vid) = &usb.vid {
-                emit_property_rule(&mut content, "fuchsia.BIND_USB_VID", vid)?;
+                emit_property_rule(&mut content, "fuchsia.usb.VID", vid)?;
             }
         }
         if !matches!(trigger, Some(TriggerKind::UsbPid(_))) {
             if let Some(pid) = &usb.pid {
-                emit_property_rule(&mut content, "fuchsia.BIND_USB_PID", pid)?;
+                emit_property_rule(&mut content, "fuchsia.usb.PID", pid)?;
             }
         }
         if !matches!(trigger, Some(TriggerKind::UsbClass(_))) {
             if let Some(class) = &usb.class {
-                emit_property_rule(&mut content, "fuchsia.BIND_USB_CLASS", class)?;
+                emit_property_rule(&mut content, "fuchsia.usb.CLASS", class)?;
             }
         }
         if let Some(subclass) = &usb.subclass {
-            emit_property_rule(&mut content, "fuchsia.BIND_USB_SUBCLASS", subclass)?;
+            emit_property_rule(&mut content, "fuchsia.usb.SUBCLASS", subclass)?;
         }
         if let Some(protocol) = &usb.protocol {
-            emit_property_rule(&mut content, "fuchsia.BIND_USB_PROTOCOL", protocol)?;
+            emit_property_rule(&mut content, "fuchsia.usb.PROTOCOL", protocol)?;
         }
     }
     if let Some(node_name) = &bind.node_name {
@@ -455,7 +454,7 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
             && is_single_bind_value(vid)
         {
             return Ok(Some(TriggerKind::UsbVid(format!(
-                "fuchsia.BIND_USB_VID == {}",
+                "fuchsia.usb.VID == {}",
                 format_bind_val(vid)?
             ))));
         }
@@ -463,7 +462,7 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
             && is_single_bind_value(pid)
         {
             return Ok(Some(TriggerKind::UsbPid(format!(
-                "fuchsia.BIND_USB_PID == {}",
+                "fuchsia.usb.PID == {}",
                 format_bind_val(pid)?
             ))));
         }
@@ -471,7 +470,7 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
             && is_single_bind_value(class)
         {
             return Ok(Some(TriggerKind::UsbClass(format!(
-                "fuchsia.BIND_USB_CLASS == {}",
+                "fuchsia.usb.CLASS == {}",
                 format_bind_val(class)?
             ))));
         }
@@ -993,7 +992,7 @@ mod tests {
     fn test_generate_bind_file_usb_block() {
         let bind = DmlBind {
             usb: Some(crate::parser::UsbBind {
-                vid: Some(Value::String("fuchsia.usb.BIND_USB_VID.GOOGLE".to_string())),
+                vid: Some(Value::String("fuchsia.usb.VID.GOOGLE".to_string())),
                 pid: Some(Value::String("0x1234".to_string())),
                 class: Some(Value::String("0x01".to_string())),
                 subclass: Some(Value::String("0x02".to_string())),
@@ -1003,18 +1002,18 @@ mod tests {
             ..Default::default()
         };
         let content = generate_bind_file("usb_driver", &bind, &[], "2026").unwrap();
-        assert!(content.contains("fuchsia.BIND_USB_VID == fuchsia.usb.BIND_USB_VID.GOOGLE;\n"));
-        assert!(content.contains("fuchsia.BIND_USB_PID == 0x1234;\n"));
-        assert!(content.contains("fuchsia.BIND_USB_CLASS == 0x01;\n"));
-        assert!(content.contains("fuchsia.BIND_USB_SUBCLASS == 0x02;\n"));
-        assert!(content.contains("fuchsia.BIND_USB_PROTOCOL == 0;\n"));
+        assert!(content.contains("fuchsia.usb.VID == fuchsia.usb.VID.GOOGLE;\n"));
+        assert!(content.contains("fuchsia.usb.PID == 0x1234;\n"));
+        assert!(content.contains("fuchsia.usb.CLASS == 0x01;\n"));
+        assert!(content.contains("fuchsia.usb.SUBCLASS == 0x02;\n"));
+        assert!(content.contains("fuchsia.usb.PROTOCOL == 0;\n"));
     }
 
     #[test]
     fn test_generate_bind_file_usb_accept_array() {
         let bind = DmlBind {
             usb: Some(crate::parser::UsbBind {
-                vid: Some(Value::String("fuchsia.usb.BIND_USB_VID.GOOGLE".to_string())),
+                vid: Some(Value::String("fuchsia.usb.VID.GOOGLE".to_string())),
                 pid: Some(Value::Array(vec![
                     Value::String("0x1234".to_string()),
                     Value::String("0x5678".to_string()),
@@ -1024,8 +1023,8 @@ mod tests {
             ..Default::default()
         };
         let content = generate_bind_file("usb_driver", &bind, &[], "2026").unwrap();
-        assert!(content.contains("fuchsia.BIND_USB_VID == fuchsia.usb.BIND_USB_VID.GOOGLE;\n"));
-        assert!(content.contains("accept fuchsia.BIND_USB_PID {\n  0x1234,\n  0x5678,\n}\n"));
+        assert!(content.contains("fuchsia.usb.VID == fuchsia.usb.VID.GOOGLE;\n"));
+        assert!(content.contains("accept fuchsia.usb.PID {\n  0x1234,\n  0x5678,\n}\n"));
     }
 
     #[test]
@@ -1061,7 +1060,7 @@ mod tests {
             one_of: Some(vec![
                 DmlBind {
                     usb: Some(crate::parser::UsbBind {
-                        vid: Some(Value::String("fuchsia.usb.BIND_USB_VID.GOOGLE".to_string())),
+                        vid: Some(Value::String("fuchsia.usb.VID.GOOGLE".to_string())),
                         pid: Some(Value::String("0x1234".to_string())),
                         ..Default::default()
                     }),
@@ -1079,7 +1078,7 @@ mod tests {
             ..Default::default()
         };
         let content = generate_bind_file("usb_driver", &bind, &[], "2026").unwrap();
-        assert!(content.contains("if fuchsia.BIND_USB_VID == fuchsia.usb.BIND_USB_VID.GOOGLE {\n    fuchsia.BIND_USB_PID == 0x1234;\n} else {\n    fuchsia.BIND_USB_PID == 0x5678;\n    fuchsia.BIND_USB_CLASS == 0x03;\n}"));
+        assert!(content.contains("if fuchsia.usb.VID == fuchsia.usb.VID.GOOGLE {\n    fuchsia.usb.PID == 0x1234;\n} else {\n    fuchsia.usb.PID == 0x5678;\n    fuchsia.usb.CLASS == 0x03;\n}"));
     }
 
     #[test]
@@ -1096,7 +1095,7 @@ mod tests {
         assert!(
             content.contains("fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n")
         );
-        assert!(content.contains("fuchsia.BIND_USB_CLASS == 0x01;\n"));
+        assert!(content.contains("fuchsia.usb.CLASS == 0x01;\n"));
     }
 
     #[test]
@@ -1575,12 +1574,11 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             ("fuchsia.BIND_PCI_INTERFACE", "pci: { interface: ... }"),
             ("fuchsia.BIND_PCI_REVISION", "pci: { revision: ... }"),
             ("fuchsia.BIND_PCI_TOPO", "pci: { topo: ... }"),
-            ("fuchsia.BIND_USB_VID", "usb: { vid: ... }"),
-            ("fuchsia.BIND_USB_PID", "usb: { pid: ... }"),
-            ("fuchsia.BIND_USB_CLASS", "usb: { class: ... }"),
-            ("fuchsia.BIND_USB_SUBCLASS", "usb: { subclass: ... }"),
-            ("fuchsia.BIND_USB_PROTOCOL", "usb: { protocol: ... }"),
-            ("fuchsia.BIND_USB_INTERFACE_NUMBER", "usb: { interface_number: ... }"),
+            ("fuchsia.usb.VID", "usb: { vid: ... }"),
+            ("fuchsia.usb.PID", "usb: { pid: ... }"),
+            ("fuchsia.usb.CLASS", "usb: { class: ... }"),
+            ("fuchsia.usb.SUBCLASS", "usb: { subclass: ... }"),
+            ("fuchsia.usb.PROTOCOL", "usb: { protocol: ... }"),
             ("fuchsia.BIND_SDIO_VID", "sdio: { vid: ... }"),
             ("fuchsia.BIND_SDIO_PID", "sdio: { pid: ... }"),
             ("fuchsia.BIND_SDIO_FUNCTION", "sdio: { function: ... }"),

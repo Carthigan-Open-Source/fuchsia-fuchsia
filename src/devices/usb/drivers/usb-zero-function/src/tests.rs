@@ -894,8 +894,8 @@ fn parent_property<'a>(key: &'a str, value: impl Into<PropertyValue>) -> ParentP
 
 #[fuchsia::test]
 fn test_get_usb_protocol_parsing() {
-    assert_eq!(get_usb_protocol([parent_property(BIND_USB_PROTOCOL_KEY, 1u32)]), Some(1));
-    assert_eq!(get_usb_protocol([parent_property(BIND_USB_PROTOCOL_KEY, 2u32)]), Some(2));
+    assert_eq!(get_usb_protocol([parent_property(bind_fuchsia_usb::PROTOCOL, 1u32)]), Some(1));
+    assert_eq!(get_usb_protocol([parent_property(bind_fuchsia_usb::PROTOCOL, 2u32)]), Some(2));
     assert_eq!(get_usb_protocol([]), None);
 }
 
@@ -1459,7 +1459,7 @@ fn test_control_request_parsing_and_types() {
 fn test_get_usb_protocol_non_int_and_unknown_properties() {
     assert_eq!(
         get_usb_protocol([
-            parent_property(BIND_USB_PROTOCOL_KEY, "not_an_int"),
+            parent_property(bind_fuchsia_usb::PROTOCOL, "not_an_int"),
             parent_property("some.other.key", 42u32),
         ]),
         None

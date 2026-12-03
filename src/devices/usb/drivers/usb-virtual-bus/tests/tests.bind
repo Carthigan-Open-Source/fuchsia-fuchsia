@@ -4,10 +4,10 @@
 
 library fuchsia.usb.test;
 
-extend uint fuchsia.BIND_USB_VID {
+extend uint fuchsia.usb.VID {
   TEST = 0x18D1,
 };
 
-extend uint fuchsia.BIND_USB_PID {
+extend uint fuchsia.usb.PID {
   TEST = 0x2,
 };

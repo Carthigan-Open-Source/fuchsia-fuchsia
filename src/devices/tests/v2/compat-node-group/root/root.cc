@@ -13,6 +13,7 @@
 #include <lib/ddk/driver.h>
 
 #include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/usb/cpp/bind.h>
 
 #include "src/devices/tests/v2/compat-node-group/root/root.h"
 
@@ -33,7 +34,7 @@ zx_status_t Root::Bind(void* ctx, zx_device_t* dev) {
 
   const device_bind_prop_t node_1_properties[] = {
       ddk::MakeProperty(bind_fuchsia::PROTOCOL, 100u),
-      ddk::MakeProperty(bind_fuchsia::USB_VID, 20u),
+      ddk::MakeProperty(bind_fuchsia_usb::VID, 20u),
   };
 
   const uint32_t node_2_props_values_1[] = {88, 99};

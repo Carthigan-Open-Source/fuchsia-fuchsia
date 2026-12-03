@@ -35,4 +35,5 @@ bind_library("fuchsia.usb.wireless") {
     "//src/connectivity/bluetooth/hci/transport/usb:*",
     "//src/connectivity/ethernet/drivers/rndis-host:*",
   ]
+  public_deps = [ "//src/devices/bind/fuchsia.usb" ]
 }

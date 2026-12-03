@@ -6,14 +6,14 @@
 // The device must be a USB device.
 fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.INTERFACE;
 
-if fuchsia.BIND_USB_VID == fuchsia.usb.BIND_USB_VID.INTEL {
+if fuchsia.usb.VID == fuchsia.usb.VID.INTEL {
   // If the device's vendor is Intel, the device class must be audio.
-  fuchsia.BIND_USB_CLASS == fuchsia.usb.BIND_USB_CLASS.AUDIO;
-} else if fuchsia.BIND_USB_VID == fuchsia.usb.BIND_USB_VID.REALTEK {
+  fuchsia.usb.CLASS == fuchsia.usb.CLASS.AUDIO;
+} else if fuchsia.usb.VID == fuchsia.usb.VID.REALTEK {
   // If the device's vendor is Realtek, the device class must be one of the following values:
-  accept fuchsia.BIND_USB_CLASS {
-    fuchsia.usb.BIND_USB_CLASS.COMM,
-    fuchsia.usb.BIND_USB_CLASS.VIDEO,
+  accept fuchsia.usb.CLASS {
+    fuchsia.usb.CLASS.COMM,
+    fuchsia.usb.CLASS.VIDEO,
   }
 } else {
   // If the vendor is neither Intel or Realtek, do not bind.

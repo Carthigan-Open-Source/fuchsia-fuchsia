@@ -9,8 +9,8 @@
     {
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
-            "fuchsia.BIND_USB_PID": "fuchsia.usb.BIND_USB_PID.FTDI232R",
-            "fuchsia.BIND_USB_VID": "fuchsia.usb.BIND_USB_VID.FTDI"
+            "fuchsia.usb.PID": "fuchsia.usb.PID.FTDI232R",
+            "fuchsia.usb.VID": "fuchsia.usb.VID.FTDI"
         },
         "expected": "match",
         "name": "FTDI 232R"
@@ -18,8 +18,8 @@
     {
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
-            "fuchsia.BIND_USB_PID": "fuchsia.usb.BIND_USB_PID.FTDI232H",
-            "fuchsia.BIND_USB_VID": "fuchsia.usb.BIND_USB_VID.FTDI"
+            "fuchsia.usb.PID": "fuchsia.usb.PID.FTDI232H",
+            "fuchsia.usb.VID": "fuchsia.usb.VID.FTDI"
         },
         "expected": "match",
         "name": "FTDI 232H"

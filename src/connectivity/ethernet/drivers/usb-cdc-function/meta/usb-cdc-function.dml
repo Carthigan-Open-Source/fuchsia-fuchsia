@@ -9,8 +9,8 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.BIND_USB_CLASS.COMM",
-                subclass: "fuchsia.usb.comm.BIND_USB_SUBCLASS.ETHERNET",
+                class: "fuchsia.usb.CLASS.COMM",
+                subclass: "fuchsia.usb.comm.SUBCLASS.ETHERNET",
                 protocol: 0,
             },
         },

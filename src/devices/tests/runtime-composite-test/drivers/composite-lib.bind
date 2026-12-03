@@ -9,7 +9,7 @@ extend uint fuchsia.BIND_PROTOCOL {
   VALUE_2 = 20,
 };
 
-extend uint fuchsia.BIND_USB_VID {
+extend uint fuchsia.usb.VID {
   VALUE = 20,
 };
 

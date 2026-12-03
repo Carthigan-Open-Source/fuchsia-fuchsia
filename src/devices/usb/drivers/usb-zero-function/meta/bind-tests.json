@@ -9,9 +9,9 @@
     {
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.COMM",
-            "fuchsia.BIND_USB_SUBCLASS": "0",
-            "fuchsia.BIND_USB_PROTOCOL": "1"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.COMM",
+            "fuchsia.usb.SUBCLASS": "0",
+            "fuchsia.usb.PROTOCOL": "1"
         },
         "expected": "abort",
         "name": "Wrong_Class"
@@ -19,9 +19,9 @@
     {
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-            "fuchsia.BIND_USB_SUBCLASS": "0",
-            "fuchsia.BIND_USB_PROTOCOL": "1"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+            "fuchsia.usb.SUBCLASS": "0",
+            "fuchsia.usb.PROTOCOL": "1"
         },
         "expected": "match",
         "name": "Correct_SourceSink_Function"
@@ -29,9 +29,9 @@
     {
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-            "fuchsia.BIND_USB_SUBCLASS": "0",
-            "fuchsia.BIND_USB_PROTOCOL": "2"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+            "fuchsia.usb.SUBCLASS": "0",
+            "fuchsia.usb.PROTOCOL": "2"
         },
         "expected": "match",
         "name": "Correct_Loopback_Function"
@@ -39,9 +39,9 @@
     {
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-            "fuchsia.BIND_USB_SUBCLASS": "1",
-            "fuchsia.BIND_USB_PROTOCOL": "1"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+            "fuchsia.usb.SUBCLASS": "1",
+            "fuchsia.usb.PROTOCOL": "1"
         },
         "expected": "abort",
         "name": "Non_Zero_Subclass"
@@ -49,9 +49,9 @@
     {
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-            "fuchsia.BIND_USB_SUBCLASS": "0",
-            "fuchsia.BIND_USB_PROTOCOL": "0"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+            "fuchsia.usb.SUBCLASS": "0",
+            "fuchsia.usb.PROTOCOL": "0"
         },
         "expected": "abort",
         "name": "Legacy_Zero_Protocol_Rejected"
@@ -59,9 +59,9 @@
     {
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-            "fuchsia.BIND_USB_SUBCLASS": "0",
-            "fuchsia.BIND_USB_PROTOCOL": "3"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+            "fuchsia.usb.SUBCLASS": "0",
+            "fuchsia.usb.PROTOCOL": "3"
         },
         "expected": "abort",
         "name": "Unknown_Protocol_Rejected"

@@ -409,13 +409,13 @@ zx_status_t UsbDevice::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framework:
 
   std::vector properties = {
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_usb::BIND_PROTOCOL_DEVICE),
-      fdf::MakeProperty2(bind_fuchsia::USB_VID, static_cast<uint32_t>(device_desc_.id_vendor)),
-      fdf::MakeProperty2(bind_fuchsia::USB_PID, static_cast<uint32_t>(device_desc_.id_product)),
-      fdf::MakeProperty2(bind_fuchsia::USB_CLASS,
+      fdf::MakeProperty2(bind_fuchsia_usb::VID, static_cast<uint32_t>(device_desc_.id_vendor)),
+      fdf::MakeProperty2(bind_fuchsia_usb::PID, static_cast<uint32_t>(device_desc_.id_product)),
+      fdf::MakeProperty2(bind_fuchsia_usb::CLASS,
                          static_cast<uint32_t>(device_desc_.b_device_class)),
-      fdf::MakeProperty2(bind_fuchsia::USB_SUBCLASS,
+      fdf::MakeProperty2(bind_fuchsia_usb::SUBCLASS,
                          static_cast<uint32_t>(device_desc_.b_device_sub_class)),
-      fdf::MakeProperty2(bind_fuchsia::USB_PROTOCOL,
+      fdf::MakeProperty2(bind_fuchsia_usb::PROTOCOL,
                          static_cast<uint32_t>(device_desc_.b_device_protocol)),
   };
 

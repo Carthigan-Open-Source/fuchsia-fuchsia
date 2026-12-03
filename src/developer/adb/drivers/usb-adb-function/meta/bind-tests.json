@@ -4,18 +4,18 @@
         "expected": "match",
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-            "fuchsia.BIND_USB_SUBCLASS": "fuchsia.google.platform.usb.BIND_USB_SUBCLASS.ADB",
-            "fuchsia.BIND_USB_PROTOCOL": "fuchsia.google.platform.usb.BIND_USB_PROTOCOL.ADB"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+            "fuchsia.usb.SUBCLASS": "fuchsia.google.platform.usb.SUBCLASS.ADB",
+            "fuchsia.usb.PROTOCOL": "fuchsia.google.platform.usb.PROTOCOL.ADB"
         }
     },
     {
         "name": "Missing Protocol",
         "expected": "abort",
         "device": {
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-            "fuchsia.BIND_USB_SUBCLASS": "fuchsia.google.platform.usb.BIND_USB_SUBCLASS.ADB",
-            "fuchsia.BIND_USB_PROTOCOL": "fuchsia.google.platform.usb.BIND_USB_PROTOCOL.ADB"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+            "fuchsia.usb.SUBCLASS": "fuchsia.google.platform.usb.SUBCLASS.ADB",
+            "fuchsia.usb.PROTOCOL": "fuchsia.google.platform.usb.PROTOCOL.ADB"
         }
     },
     {
@@ -23,8 +23,8 @@
         "expected": "abort",
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_SUBCLASS": "fuchsia.google.platform.usb.BIND_USB_SUBCLASS.ADB",
-            "fuchsia.BIND_USB_PROTOCOL": "fuchsia.google.platform.usb.BIND_USB_PROTOCOL.ADB"
+            "fuchsia.usb.SUBCLASS": "fuchsia.google.platform.usb.SUBCLASS.ADB",
+            "fuchsia.usb.PROTOCOL": "fuchsia.google.platform.usb.PROTOCOL.ADB"
         }
     },
     {
@@ -32,8 +32,8 @@
         "expected": "abort",
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-            "fuchsia.BIND_USB_PROTOCOL": "fuchsia.google.platform.usb.BIND_USB_PROTOCOL.ADB"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+            "fuchsia.usb.PROTOCOL": "fuchsia.google.platform.usb.PROTOCOL.ADB"
         }
     },
     {
@@ -41,8 +41,8 @@
         "expected": "abort",
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-            "fuchsia.BIND_USB_SUBCLASS": "fuchsia.google.platform.usb.BIND_USB_SUBCLASS.ADB"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+            "fuchsia.usb.SUBCLASS": "fuchsia.google.platform.usb.SUBCLASS.ADB"
         }
     }
 ]

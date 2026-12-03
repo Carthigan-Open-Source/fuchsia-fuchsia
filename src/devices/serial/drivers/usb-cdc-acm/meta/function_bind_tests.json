@@ -9,8 +9,8 @@
     {
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.COMM",
-            "fuchsia.BIND_USB_SUBCLASS": "fuchsia.usb.comm.BIND_USB_SUBCLASS.ABSTRACT"
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.COMM",
+            "fuchsia.usb.SUBCLASS": "fuchsia.usb.comm.SUBCLASS.ABSTRACT"
         },
         "expected": "match",
         "name": "Vendor"

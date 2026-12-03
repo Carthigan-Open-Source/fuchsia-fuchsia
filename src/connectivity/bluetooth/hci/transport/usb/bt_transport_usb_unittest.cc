@@ -13,7 +13,7 @@
 #include <lib/sync/condition.h>
 #include <lib/sync/mutex.h>
 
-#include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/usb/cpp/bind.h>
 #include <gtest/gtest.h>
 #include <usb/request-cpp.h>
 
@@ -774,9 +774,9 @@ TEST_F(BtTransportUsbTest, Name) { EXPECT_EQ(std::string(dut()->name()), "bt-tra
 TEST_F(BtTransportUsbTest, Properties) {
   cpp20::span<const zx_device_str_prop_t> props = dut()->GetStringProperties();
   ASSERT_EQ(props.size(), 2u);
-  EXPECT_EQ(props[0].key, std::string_view(bind_fuchsia::USB_VID));
+  EXPECT_EQ(props[0].key, std::string_view(bind_fuchsia_usb::VID));
   EXPECT_EQ(props[0].property_value.data.int_val, kVendorId);
-  EXPECT_EQ(props[1].key, std::string_view(bind_fuchsia::USB_PID));
+  EXPECT_EQ(props[1].key, std::string_view(bind_fuchsia_usb::PID));
   EXPECT_EQ(props[1].property_value.data.int_val, kProductId);
 }
 

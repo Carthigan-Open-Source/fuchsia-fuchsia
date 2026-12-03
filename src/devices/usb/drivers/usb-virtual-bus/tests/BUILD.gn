@@ -9,6 +9,7 @@ import("//build/test.gni")
 
 bind_library("fuchsia.usb.test") {
   source = "tests.bind"
+  public_deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 fidl("fuchsia.hardware.usb.virtualbustest") {

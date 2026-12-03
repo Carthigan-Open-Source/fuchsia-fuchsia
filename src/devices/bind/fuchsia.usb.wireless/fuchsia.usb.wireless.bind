@@ -4,11 +4,11 @@
 
 library fuchsia.usb.wireless;
 
-extend uint fuchsia.BIND_USB_SUBCLASS {
+extend uint fuchsia.usb.SUBCLASS {
   MISC = 0x01,
 };
 
-extend uint fuchsia.BIND_USB_PROTOCOL {
+extend uint fuchsia.usb.PROTOCOL {
   BLUETOOTH = 0x01,
   MISC_RNDIS = 0x03,
 };

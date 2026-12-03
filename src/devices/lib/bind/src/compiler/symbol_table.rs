@@ -324,14 +324,6 @@ fn deprecated_keys() -> Vec<(String, u32)> {
     keys.push(("BIND_PCI_INTERFACE".to_string(), 0x0104));
     keys.push(("BIND_PCI_TOPO".to_string(), 0x0107));
 
-    // usb binding variables at 0x02XX
-    // these are used for both ZX_PROTOCOL_USB_INTERFACE and ZX_PROTOCOL_USB_FUNCTION
-    keys.push(("BIND_USB_VID".to_string(), 0x0200));
-    keys.push(("BIND_USB_PID".to_string(), 0x0201));
-    keys.push(("BIND_USB_CLASS".to_string(), 0x0202));
-    keys.push(("BIND_USB_SUBCLASS".to_string(), 0x0203));
-    keys.push(("BIND_USB_PROTOCOL".to_string(), 0x0204));
-
     // Platform bus binding variables at 0x03XX
     keys.push(("BIND_PLATFORM_DEV_VID".to_string(), 0x0300));
     keys.push(("BIND_PLATFORM_DEV_PID".to_string(), 0x0301));
@@ -382,13 +374,6 @@ pub fn get_deprecated_key_identifier_str(key: u32) -> Option<&'static str> {
         0x0104 => Some("fuchsia.BIND_PCI_INTERFACE"),
         0x0107 => Some("fuchsia.BIND_PCI_TOPO"),
 
-        // USB binding variables at 0x02XX.
-        0x0200 => Some("fuchsia.BIND_USB_VID"),
-        0x0201 => Some("fuchsia.BIND_USB_PID"),
-        0x0202 => Some("fuchsia.BIND_USB_CLASS"),
-        0x0203 => Some("fuchsia.BIND_USB_SUBCLASS"),
-        0x0204 => Some("fuchsia.BIND_USB_PROTOCOL"),
-
         // Platform bus binding variables at 0x03XX.
         0x0300 => Some("fuchsia.BIND_PLATFORM_DEV_VID"),
         0x0301 => Some("fuchsia.BIND_PLATFORM_DEV_PID"),
@@ -419,13 +404,6 @@ pub fn get_deprecated_key_value(key: &str) -> Option<u32> {
         "fuchsia.BIND_PCI_SUBCLASS" => Some(0x0103),
         "fuchsia.BIND_PCI_INTERFACE" => Some(0x0104),
         "fuchsia.BIND_PCI_TOPO" => Some(0x0107),
-
-        // USB binding variables at 0x02XX.
-        "fuchsia.BIND_USB_VID" => Some(0x0200),
-        "fuchsia.BIND_USB_PID" => Some(0x0201),
-        "fuchsia.BIND_USB_CLASS" => Some(0x0202),
-        "fuchsia.BIND_USB_SUBCLASS" => Some(0x0203),
-        "fuchsia.BIND_USB_PROTOCOL" => Some(0x0204),
 
         // Platform bus binding variables at 0x03XX
         "fuchsia.BIND_PLATFORM_DEV_VID" => Some(0x0300),

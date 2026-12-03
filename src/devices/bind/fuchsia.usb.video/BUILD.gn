@@ -34,4 +34,5 @@ bind_library("fuchsia.usb.video") {
     ":*",
     "//src/camera/drivers/usb_video:*",
   ]
+  public_deps = [ "//src/devices/bind/fuchsia.usb" ]
 }

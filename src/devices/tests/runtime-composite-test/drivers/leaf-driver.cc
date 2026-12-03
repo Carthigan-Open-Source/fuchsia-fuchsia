@@ -9,6 +9,7 @@
 
 #include <bind/composite/test/lib/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/usb/cpp/bind.h>
 
 #include "src/devices/tests/runtime-composite-test/drivers/composite-driver.h"
 
@@ -32,13 +33,13 @@ zx_status_t LeafDriver::Bind(void* ctx, zx_device_t* device) {
 
   const device_bind_prop_t node_1_properties[] = {
       ddk::MakeProperty(bind_fuchsia::PROTOCOL, bind_test::BIND_PROTOCOL_VALUE_1),
-      ddk::MakeProperty(bind_fuchsia::USB_VID, bind_test::BIND_USB_VID_VALUE),
+      ddk::MakeProperty(bind_fuchsia_usb::VID, bind_test::VID_VALUE),
   };
 
   const char* node_2_props_values[] = {bind_test::TEST_PROP_VALUE_1, bind_test::TEST_PROP_VALUE_2};
   const ddk::BindRule node_2_bind_rules[] = {
       ddk::MakeAcceptBindRuleList(bind_test::TEST_PROP, node_2_props_values),
-      ddk::MakeRejectBindRule(bind_fuchsia::USB_VID, 10u),
+      ddk::MakeRejectBindRule(bind_fuchsia_usb::VID, 10u),
   };
 
   const device_bind_prop_t node_2_properties[] = {

@@ -35,4 +35,5 @@ bind_library("fuchsia.usb.massstorage") {
     "//src/devices/block/drivers/ums-function:*",
     "//src/devices/block/drivers/usb-mass-storage:*",
   ]
+  public_deps = [ "//src/devices/bind/fuchsia.usb" ]
 }

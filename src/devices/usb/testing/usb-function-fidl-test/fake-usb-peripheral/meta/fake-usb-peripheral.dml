@@ -31,7 +31,7 @@
             default: 0,
         },
         {
-            // 0x18D1 (fuchsia.usb.test.BIND_USB_VID.TEST)
+            // 0x18D1 (fuchsia.usb.test.VID.TEST)
             config: "fuchsia.usb.test.UsbVid",
             key: "usb_vid",
             type: "uint16",
@@ -39,7 +39,7 @@
             default: 6353,
         },
         {
-            // 0x0002 (fuchsia.usb.test.BIND_USB_PID.TEST)
+            // 0x0002 (fuchsia.usb.test.PID.TEST)
             config: "fuchsia.usb.test.UsbPid",
             key: "usb_pid",
             type: "uint16",

@@ -13,4 +13,5 @@ bind_library(
     visibility = [
         "//src/camera/drivers/usb_video:__pkg__",
     ],
+    deps = ["//src/devices/bind/fuchsia.usb"],
 )

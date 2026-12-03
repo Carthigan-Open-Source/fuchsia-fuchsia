@@ -163,13 +163,13 @@ TEST_F(BusTest, FidlAddDevice) {
     };
     EXPECT_TRUE(contains(
         fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_usb::BIND_PROTOCOL_DEVICE)));
-    EXPECT_TRUE(contains(fdf::MakeProperty2(bind_fuchsia::USB_VID, uint32_t{kVendorId})));
-    EXPECT_TRUE(contains(fdf::MakeProperty2(bind_fuchsia::USB_PID, uint32_t{kProductId})));
-    EXPECT_TRUE(contains(fdf::MakeProperty2(bind_fuchsia::USB_CLASS, uint32_t{kDeviceClass})));
+    EXPECT_TRUE(contains(fdf::MakeProperty2(bind_fuchsia_usb::VID, uint32_t{kVendorId})));
+    EXPECT_TRUE(contains(fdf::MakeProperty2(bind_fuchsia_usb::PID, uint32_t{kProductId})));
+    EXPECT_TRUE(contains(fdf::MakeProperty2(bind_fuchsia_usb::CLASS, uint32_t{kDeviceClass})));
     EXPECT_TRUE(
-        contains(fdf::MakeProperty2(bind_fuchsia::USB_SUBCLASS, uint32_t{kDeviceSubclass})));
+        contains(fdf::MakeProperty2(bind_fuchsia_usb::SUBCLASS, uint32_t{kDeviceSubclass})));
     EXPECT_TRUE(
-        contains(fdf::MakeProperty2(bind_fuchsia::USB_PROTOCOL, uint32_t{kDeviceProtocol})));
+        contains(fdf::MakeProperty2(bind_fuchsia_usb::PROTOCOL, uint32_t{kDeviceProtocol})));
   });
 }
 

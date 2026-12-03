@@ -13,4 +13,5 @@ bind_library(
     visibility = [
         "//src/media/audio/drivers/usb-audio:__pkg__",
     ],
+    deps = ["//src/devices/bind/fuchsia.usb"],
 )

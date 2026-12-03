@@ -123,9 +123,9 @@ program: {
   bind: {
     protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
     usb: {
-      class: "fuchsia.usb.BIND_USB_CLASS.MASS_STORAGE",
-      subclass: "fuchsia.usb.massstorage.BIND_USB_SUBCLASS.SCSI",
-      protocol: "fuchsia.usb.massstorage.BIND_USB_PROTOCOL.BULK_ONLY"
+      class: "fuchsia.usb.CLASS.MASS_STORAGE",
+      subclass: "fuchsia.usb.massstorage.SUBCLASS.SCSI",
+      protocol: "fuchsia.usb.massstorage.PROTOCOL.BULK_ONLY"
     }
   }
 }
@@ -544,9 +544,9 @@ USB interfaces and devices match on USB vendor, product, class, subclass, and pr
 ```json5
 bind: {
   usb: {
-    vid: "fuchsia.usb.BIND_USB_VID.GOOGLE",
+    vid: "fuchsia.usb.VID.GOOGLE",
     pid: "0x1234",
-    class: "fuchsia.usb.BIND_USB_CLASS.MASS_STORAGE",
+    class: "fuchsia.usb.CLASS.MASS_STORAGE",
     subclass: "0x02",
     protocol: 0,
     bind_protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE"
@@ -558,11 +558,11 @@ Generated bind rules:
 
 ```bind
 fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.INTERFACE;
-fuchsia.BIND_USB_VID == fuchsia.usb.BIND_USB_VID.GOOGLE;
-fuchsia.BIND_USB_PID == 0x1234;
-fuchsia.BIND_USB_CLASS == fuchsia.usb.BIND_USB_CLASS.MASS_STORAGE;
-fuchsia.BIND_USB_SUBCLASS == 0x02;
-fuchsia.BIND_USB_PROTOCOL == 0;
+fuchsia.usb.VID == fuchsia.usb.VID.GOOGLE;
+fuchsia.usb.PID == 0x1234;
+fuchsia.usb.CLASS == fuchsia.usb.CLASS.MASS_STORAGE;
+fuchsia.usb.SUBCLASS == 0x02;
+fuchsia.usb.PROTOCOL == 0;
 ```
 
 ### 4.4 ACPI bus
@@ -910,9 +910,9 @@ using fuchsia.usb;
 using fuchsia.usb.massstorage;
 
 fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.INTERFACE;
-fuchsia.BIND_USB_CLASS == fuchsia.usb.BIND_USB_CLASS.MASS_STORAGE;
-fuchsia.BIND_USB_SUBCLASS == fuchsia.usb.massstorage.BIND_USB_SUBCLASS.SCSI;
-fuchsia.BIND_USB_PROTOCOL == fuchsia.usb.massstorage.BIND_USB_PROTOCOL.BULK_ONLY;
+fuchsia.usb.CLASS == fuchsia.usb.CLASS.MASS_STORAGE;
+fuchsia.usb.SUBCLASS == fuchsia.usb.massstorage.SUBCLASS.SCSI;
+fuchsia.usb.PROTOCOL == fuchsia.usb.massstorage.PROTOCOL.BULK_ONLY;
 ```
 
 #### After: Unified meta/usb_mass_storage.dml
@@ -926,9 +926,9 @@ fuchsia.BIND_USB_PROTOCOL == fuchsia.usb.massstorage.BIND_USB_PROTOCOL.BULK_ONLY
     bind: {
       protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
       usb: {
-        class: "fuchsia.usb.BIND_USB_CLASS.MASS_STORAGE",
-        subclass: "fuchsia.usb.massstorage.BIND_USB_SUBCLASS.SCSI",
-        protocol: "fuchsia.usb.massstorage.BIND_USB_PROTOCOL.BULK_ONLY"
+        class: "fuchsia.usb.CLASS.MASS_STORAGE",
+        subclass: "fuchsia.usb.massstorage.SUBCLASS.SCSI",
+        protocol: "fuchsia.usb.massstorage.PROTOCOL.BULK_ONLY"
       }
     }
   },

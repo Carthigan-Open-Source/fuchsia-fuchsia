@@ -10,8 +10,8 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.BIND_USB_CLASS.HID",
-                protocol: "fuchsia.usb.hid.test.BIND_USB_PROTOCOL.ONE_ENDPOINT",
+                class: "fuchsia.usb.CLASS.HID",
+                protocol: "fuchsia.usb.hid.test.PROTOCOL.ONE_ENDPOINT",
             },
         },
     },

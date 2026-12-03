@@ -4,7 +4,7 @@
 
 library fuchsia.usb.misc;
 
-extend uint fuchsia.BIND_USB_SUBCLASS {
+extend uint fuchsia.usb.SUBCLASS {
   SYNC = 0x01,
   CABLE_BASED_ASSOCIATION_FRAMEWORK = 0x03,
   RNDIS = 0x04,
@@ -13,7 +13,7 @@ extend uint fuchsia.BIND_USB_SUBCLASS {
   COMMAND_INTERFACE = 0x07,
 };
 
-extend uint fuchsia.BIND_USB_PROTOCOL {
+extend uint fuchsia.usb.PROTOCOL {
   RNDIS_ETHERNET = 0x01,
   RNDIS_WIFI = 0x02,
   RNDIS_WIMAX = 0x03,

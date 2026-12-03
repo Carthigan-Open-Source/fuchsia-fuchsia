@@ -27,13 +27,6 @@ uint BIND_PCI_SUBCLASS;
 uint BIND_PCI_INTERFACE;
 uint BIND_PCI_TOPO;
 
-// USB bind properties.
-uint BIND_USB_VID;
-uint BIND_USB_PID;
-uint BIND_USB_CLASS;
-uint BIND_USB_SUBCLASS;
-uint BIND_USB_PROTOCOL;
-
 // Platform bus bind properties.
 uint BIND_PLATFORM_DEV_VID;
 uint BIND_PLATFORM_DEV_PID;

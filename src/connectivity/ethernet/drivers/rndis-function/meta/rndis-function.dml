@@ -10,9 +10,9 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.BIND_USB_CLASS.MISC",
-                subclass: "fuchsia.usb.misc.BIND_USB_SUBCLASS.RNDIS",
-                protocol: "fuchsia.usb.misc.BIND_USB_PROTOCOL.RNDIS_ETHERNET",
+                class: "fuchsia.usb.CLASS.MISC",
+                subclass: "fuchsia.usb.misc.SUBCLASS.RNDIS",
+                protocol: "fuchsia.usb.misc.PROTOCOL.RNDIS_ETHERNET",
             },
         },
     },

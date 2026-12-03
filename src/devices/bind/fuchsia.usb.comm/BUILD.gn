@@ -38,4 +38,5 @@ bind_library("fuchsia.usb.comm") {
     "//src/devices/serial/drivers/usb-cdc-acm:*",
     "//src/firmware/drivers/usb-fastboot-function:*",
   ]
+  public_deps = [ "//src/devices/bind/fuchsia.usb" ]
 }

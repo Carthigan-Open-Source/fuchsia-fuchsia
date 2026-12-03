@@ -14,7 +14,7 @@
             primary: true,
             bind: {
                 banjo: "composite.test.lib.BIND_PROTOCOL.VALUE_1",
-                usb: { vid: "composite.test.lib.BIND_USB_VID.VALUE" },
+                usb: { vid: "composite.test.lib.VID.VALUE" },
             },
         },
         {

@@ -10,8 +10,8 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             usb: {
-                class: "fuchsia.usb.BIND_USB_CLASS.COMM",
-                subclass: "fuchsia.usb.comm.BIND_USB_SUBCLASS.ABSTRACT",
+                class: "fuchsia.usb.CLASS.COMM",
+                subclass: "fuchsia.usb.comm.SUBCLASS.ABSTRACT",
             },
         },
     },

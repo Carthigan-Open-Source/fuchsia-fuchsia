@@ -10,8 +10,8 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             usb: {
-                vid: "fuchsia.usb.BIND_USB_VID.ASIX",
-                pid: "fuchsia.usb.BIND_USB_PID.ASIX",
+                vid: "fuchsia.usb.VID.ASIX",
+                pid: "fuchsia.usb.PID.ASIX",
             },
         },
     },

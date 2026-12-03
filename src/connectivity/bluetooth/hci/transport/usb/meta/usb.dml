@@ -10,9 +10,9 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.DEVICE",
             usb: {
-                class: "fuchsia.usb.BIND_USB_CLASS.WIRELESS",
-                subclass: "fuchsia.usb.wireless.BIND_USB_SUBCLASS.MISC",
-                protocol: "fuchsia.usb.wireless.BIND_USB_PROTOCOL.BLUETOOTH",
+                class: "fuchsia.usb.CLASS.WIRELESS",
+                subclass: "fuchsia.usb.wireless.SUBCLASS.MISC",
+                protocol: "fuchsia.usb.wireless.PROTOCOL.BLUETOOTH",
             },
         },
     },

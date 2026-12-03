@@ -193,7 +193,7 @@ mod test {
     fn test_encode_debug_symbol_ast_accept_statement_val() {
         // AST Location for "fuchsia.BIND_PROTOCOL" and "rail".
         let location = AstLocation::AcceptStatementValue {
-            identifier: make_identifier!["fuchsia.BIND_USB_CLASS"],
+            identifier: make_identifier!["fuchsia.usb.CLASS"],
             value: Value::Identifier(make_identifier!["rail"]),
             span: Span::new(),
         };
@@ -222,17 +222,17 @@ mod test {
         checker.verify_unconditional_abort();
 
         // Debug section.
-        checker.verify_debug_header(44);
-        checker.verify_debug_symbol_table_header(36);
-        checker.verify_symbol_table(&["fuchsia.BIND_USB_CLASS", "rail"]);
+        checker.verify_debug_header(39);
+        checker.verify_debug_symbol_table_header(31);
+        checker.verify_symbol_table(&["fuchsia.usb.CLASS", "rail"]);
         checker.verify_end();
     }
 
     #[test]
     fn test_encode_debug_symbol_ast_accept_statement_failure() {
-        // AST Location for "fuchsia.BIND_USB_CLASS" and "wagon".
+        // AST Location for "fuchsia.usb.CLASS" and "wagon".
         let location1 = AstLocation::AcceptStatementFailure {
-            identifier: make_identifier!["fuchsia.BIND_USB_CLASS"],
+            identifier: make_identifier!["fuchsia.usb.CLASS"],
             symbol: Symbol::Key("wagon".to_string(), ValueType::Str),
             span: Span::new(),
         };
@@ -244,9 +244,9 @@ mod test {
             span: Span::new(),
         };
 
-        // AST Location for "fuchsia.BIND_USB_VID" and "flower".
+        // AST Location for "fuchsia.usb.VID" and "flower".
         let location3 = AstLocation::AcceptStatementFailure {
-            identifier: make_identifier!["fuchsia.BIND_USB_VID"],
+            identifier: make_identifier!["fuchsia.usb.VID"],
             symbol: Symbol::EnumValue("flower".to_string()),
             span: Span::new(),
         };
@@ -291,14 +291,14 @@ mod test {
         checker.verify_unconditional_abort();
 
         // Debug section.
-        checker.verify_debug_header(115);
-        checker.verify_debug_symbol_table_header(107);
+        checker.verify_debug_header(105);
+        checker.verify_debug_symbol_table_header(97);
         checker.verify_symbol_table(&[
-            "fuchsia.BIND_USB_CLASS",
+            "fuchsia.usb.CLASS",
             "wagon",
             "fuchsia.BIND_PROTOCOL",
             "dog",
-            "fuchsia.BIND_USB_VID",
+            "fuchsia.usb.VID",
             "flower",
         ]);
         checker.verify_end();
@@ -306,10 +306,10 @@ mod test {
 
     #[test]
     fn test_encode_debug_symbol_statement_accept() {
-        // AST Location for "fuchsia.BIND_USB_CLASS", "apple", and "orange".
+        // AST Location for "fuchsia.usb.CLASS", "apple", and "orange".
         let location = AstLocation::ConditionStatement(Statement::Accept {
             span: Span::new(),
-            identifier: make_identifier!["fuchsia.BIND_USB_CLASS"],
+            identifier: make_identifier!["fuchsia.usb.CLASS"],
             values: vec![
                 Value::NumericLiteral(1),
                 Value::StringLiteral("apple".to_string()),
@@ -341,16 +341,16 @@ mod test {
         checker.verify_unconditional_abort();
 
         // Debug section.
-        checker.verify_debug_header(56);
-        checker.verify_debug_symbol_table_header(48);
-        checker.verify_symbol_table(&["fuchsia.BIND_USB_CLASS", "apple", "orange"]);
+        checker.verify_debug_header(51);
+        checker.verify_debug_symbol_table_header(43);
+        checker.verify_symbol_table(&["fuchsia.usb.CLASS", "apple", "orange"]);
         checker.verify_end();
     }
 
     #[test]
     fn test_encode_debug_symbol_statement_if() {
         // AST Location for "fuchsia.BIND_PROTOCOL, "wagon",
-        // "fuchsia.BIND_USB_CLASS", flower, and "fuchsia.BIND_USB_VID".
+        // "fuchsia.usb.CLASS", flower, and "fuchsia.usb.VID".
         let location = AstLocation::ConditionStatement(Statement::If {
             span: Span::new(),
             blocks: vec![(
@@ -364,7 +364,7 @@ mod test {
                     span: Span::new(),
                     condition: Condition {
                         span: Span::new(),
-                        lhs: make_identifier!["fuchsia.BIND_USB_CLASS"],
+                        lhs: make_identifier!["fuchsia.usb.CLASS"],
                         op: ConditionOp::Equals,
                         rhs: Value::StringLiteral("flower".to_string()),
                     },
@@ -374,7 +374,7 @@ mod test {
                 span: Span::new(),
                 condition: Condition {
                     span: Span::new(),
-                    lhs: make_identifier!["fuchsia.BIND_USB_VID"],
+                    lhs: make_identifier!["fuchsia.usb.VID"],
                     op: ConditionOp::Equals,
                     rhs: Value::NumericLiteral(2),
                 },
@@ -405,14 +405,14 @@ mod test {
         checker.verify_unconditional_abort();
 
         // Debug section.
-        checker.verify_debug_header(107);
-        checker.verify_debug_symbol_table_header(99);
+        checker.verify_debug_header(97);
+        checker.verify_debug_symbol_table_header(89);
         checker.verify_symbol_table(&[
             "fuchsia.BIND_PROTOCOL",
             "wagon",
-            "fuchsia.BIND_USB_CLASS",
+            "fuchsia.usb.CLASS",
             "flower",
-            "fuchsia.BIND_USB_VID",
+            "fuchsia.usb.VID",
         ]);
         checker.verify_end();
     }
@@ -536,7 +536,7 @@ mod test {
     fn test_debug_line_number() {
         // AST Location for "fuchsia.BIND_PROTOCOL" and "rail".
         let location = AstLocation::AcceptStatementValue {
-            identifier: make_identifier!["fuchsia.BIND_USB_CLASS"],
+            identifier: make_identifier!["fuchsia.usb.CLASS"],
             value: Value::Identifier(make_identifier!["rail"]),
             span: Span { offset: 0, line: 9, fragment: " " },
         };
@@ -565,9 +565,9 @@ mod test {
         checker.verify_unconditional_abort();
 
         // Debug section.
-        checker.verify_debug_header(44);
-        checker.verify_debug_symbol_table_header(36);
-        checker.verify_symbol_table(&["fuchsia.BIND_USB_CLASS", "rail"]);
+        checker.verify_debug_header(39);
+        checker.verify_debug_symbol_table_header(31);
+        checker.verify_symbol_table(&["fuchsia.usb.CLASS", "rail"]);
         checker.verify_end();
     }
 
@@ -575,7 +575,7 @@ mod test {
     fn test_debug_line_number_no_enable_debug() {
         // AST Location for "fuchsia.BIND_PROTOCOL" and "rail".
         let location = AstLocation::AcceptStatementValue {
-            identifier: make_identifier!["fuchsia.BIND_USB_CLASS"],
+            identifier: make_identifier!["fuchsia.usb.CLASS"],
             value: Value::Identifier(make_identifier!["rail"]),
             span: Span { offset: 0, line: 9, fragment: " " },
         };
@@ -609,7 +609,7 @@ mod test {
     #[test]
     fn test_composite_debug_line_number() {
         let location = AstLocation::AcceptStatementValue {
-            identifier: make_identifier!["fuchsia.BIND_USB_CLASS"],
+            identifier: make_identifier!["fuchsia.usb.CLASS"],
             value: Value::Identifier(make_identifier!["rail"]),
             span: Span { offset: 0, line: 11, fragment: " " },
         };
@@ -649,9 +649,9 @@ mod test {
         checker.verify_unconditional_abort();
 
         // Debug section.
-        checker.verify_debug_header(44);
-        checker.verify_debug_symbol_table_header(36);
-        checker.verify_symbol_table(&["fuchsia.BIND_USB_CLASS", "rail"]);
+        checker.verify_debug_header(39);
+        checker.verify_debug_symbol_table_header(31);
+        checker.verify_symbol_table(&["fuchsia.usb.CLASS", "rail"]);
 
         checker.verify_end();
     }

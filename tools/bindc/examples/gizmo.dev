@@ -1,4 +1,4 @@
-deprecated.BIND_PROTOCOL = deprecated.usb.BIND_PROTOCOL.DEVICE
-deprecated.BIND_USB_VID = deprecated.usb.BIND_USB_VID.REALTEK
-deprecated.BIND_USB_CLASS = deprecated.usb.BIND_USB_CLASS.VIDEO
-deprecated.BIND_USB_SUBCLASS = deprecated.usb.BIND_USB_SUBCLASS.VIDEO_CONTROL
+fuchsia.BIND_PROTOCOL = fuchsia.usb.BIND_PROTOCOL.DEVICE
+fuchsia.usb.VID = fuchsia.usb.VID.REALTEK
+fuchsia.usb.CLASS = fuchsia.usb.CLASS.VIDEO
+fuchsia.usb.SUBCLASS = fuchsia.usb.video.SUBCLASS.VIDEO_CONTROL

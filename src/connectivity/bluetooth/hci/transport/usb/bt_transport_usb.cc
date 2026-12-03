@@ -22,7 +22,7 @@
 #include <zircon/syscalls/port.h>
 #include <zircon/types.h>
 
-#include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/usb/cpp/bind.h>
 #include <fbl/auto_lock.h>
 #include <usb/usb-request.h>
 #include <usb/usb.h>
@@ -291,8 +291,8 @@ zx_status_t Device::Bind() {
   usb_device_descriptor_t dev_desc;
   usb_get_device_descriptor(&usb, &dev_desc);
   zx_device_str_prop_t props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::USB_VID, static_cast<uint32_t>(dev_desc.id_vendor)),
-      ddk::MakeStrProperty(bind_fuchsia::USB_PID, static_cast<uint32_t>(dev_desc.id_product)),
+      ddk::MakeStrProperty(bind_fuchsia_usb::VID, static_cast<uint32_t>(dev_desc.id_vendor)),
+      ddk::MakeStrProperty(bind_fuchsia_usb::PID, static_cast<uint32_t>(dev_desc.id_product)),
   };
   zxlogf(DEBUG, "bt-transport-usb: vendor id = %hu, product id = %hu", dev_desc.id_vendor,
          dev_desc.id_product);

@@ -40,7 +40,10 @@ fuchsia_driver_dml("usb-vsock-service-dml") {
 driver_bind_rules("usb_vsock_service_bind") {
   bind_output = "usb-vsock-service.bindbc"
   dml_label = ":usb-vsock-service-dml"
-  deps = [ "//src/devices/bind/fuchsia" ]
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.usb",
+  ]
 }
 
 fuchsia_rust_driver("usb-vsock-service-driver") {

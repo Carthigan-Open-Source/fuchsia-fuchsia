@@ -10,9 +10,9 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-                subclass: "fuchsia.google.platform.usb.BIND_USB_SUBCLASS.ADB",
-                protocol: "fuchsia.google.platform.usb.BIND_USB_PROTOCOL.ADB",
+                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+                subclass: "fuchsia.google.platform.usb.SUBCLASS.ADB",
+                protocol: "fuchsia.google.platform.usb.PROTOCOL.ADB",
             },
         },
     },

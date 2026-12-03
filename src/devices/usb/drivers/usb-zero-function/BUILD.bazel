@@ -47,6 +47,7 @@ rust_driver(
         "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_rust",
         "//sdk/lib/driver/component/rust",
         "//sdk/rust/zx",
+        "//src/devices/bind/fuchsia.usb:fuchsia.usb_rust",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-runtime",

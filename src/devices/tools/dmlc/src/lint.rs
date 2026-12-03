@@ -303,27 +303,27 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
             ShorthandLocation::Nested("pci", "topo"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_USB_VID" => Some(ShorthandSpec::new(
+        "fuchsia.usb.VID" => Some(ShorthandSpec::new(
             "usb: { vid: ... }",
             ShorthandLocation::Nested("usb", "vid"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_USB_PID" => Some(ShorthandSpec::new(
+        "fuchsia.usb.PID" => Some(ShorthandSpec::new(
             "usb: { pid: ... }",
             ShorthandLocation::Nested("usb", "pid"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_USB_CLASS" => Some(ShorthandSpec::new(
+        "fuchsia.usb.CLASS" => Some(ShorthandSpec::new(
             "usb: { class: ... }",
             ShorthandLocation::Nested("usb", "class"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_USB_SUBCLASS" => Some(ShorthandSpec::new(
+        "fuchsia.usb.SUBCLASS" => Some(ShorthandSpec::new(
             "usb: { subclass: ... }",
             ShorthandLocation::Nested("usb", "subclass"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_USB_PROTOCOL" => Some(ShorthandSpec::new(
+        "fuchsia.usb.PROTOCOL" => Some(ShorthandSpec::new(
             "usb: { protocol: ... }",
             ShorthandLocation::Nested("usb", "protocol"),
             ShorthandValueKind::RuleValue,
@@ -2137,11 +2137,11 @@ mod tests {
             "fuchsia.BIND_PCI_SUBCLASS",
             "fuchsia.BIND_PCI_INTERFACE",
             "fuchsia.BIND_PCI_TOPO",
-            "fuchsia.BIND_USB_VID",
-            "fuchsia.BIND_USB_PID",
-            "fuchsia.BIND_USB_CLASS",
-            "fuchsia.BIND_USB_SUBCLASS",
-            "fuchsia.BIND_USB_PROTOCOL",
+            "fuchsia.usb.VID",
+            "fuchsia.usb.PID",
+            "fuchsia.usb.CLASS",
+            "fuchsia.usb.SUBCLASS",
+            "fuchsia.usb.PROTOCOL",
             "fuchsia.BIND_SDIO_VID",
             "fuchsia.BIND_SDIO_PID",
             "fuchsia.BIND_SDIO_FUNCTION",
@@ -2290,7 +2290,7 @@ mod tests {
         assert_eq!(bus_hits.len(), 1, "Expected only BIND_PCI_DID to be flagged: {bus_hits:?}");
         assert!(bus_hits[0].message.contains("fuchsia.BIND_PCI_DID"));
 
-        // Populated `usb.vid` suppresses `fuchsia.BIND_USB_VID`, and
+        // Populated `usb.vid` suppresses `fuchsia.usb.VID`, and
         // `match_name: true` / `node_name` suppress `fuchsia.NAME`.
         let usb_and_match_name = r#"{
     name: "d",
@@ -2299,7 +2299,7 @@ mod tests {
             usb: { vid: "0x18d1" },
             match_name: true,
             rules: {
-                "fuchsia.BIND_USB_VID": { neq: "0x1234" },
+                "fuchsia.usb.VID": { neq: "0x1234" },
                 "fuchsia.NAME": { neq: "skip" },
             },
         },

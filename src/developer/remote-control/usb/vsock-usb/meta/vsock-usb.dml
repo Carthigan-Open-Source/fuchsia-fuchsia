@@ -10,9 +10,9 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-                subclass: "fuchsia.google.platform.usb.BIND_USB_SUBCLASS.VSOCK_BRIDGE",
-                protocol: "fuchsia.google.platform.usb.BIND_USB_PROTOCOL.VSOCK_BRIDGE",
+                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+                subclass: "fuchsia.google.platform.usb.SUBCLASS.VSOCK_BRIDGE",
+                protocol: "fuchsia.google.platform.usb.PROTOCOL.VSOCK_BRIDGE",
             },
         },
     },

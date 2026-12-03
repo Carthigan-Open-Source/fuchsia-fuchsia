@@ -11,7 +11,7 @@
         bind: {
             service: "fuchsia.hardware.bluetooth.HciService",
             usb: {
-                vid: "fuchsia.usb.BIND_USB_VID.INTEL",
+                vid: "fuchsia.usb.VID.INTEL",
                 pid: [
                     "0x0025",
                     "0x0026",

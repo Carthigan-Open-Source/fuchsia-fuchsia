@@ -75,9 +75,9 @@ replaced with your information:
 using fuchsia.usb;
 
 fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.FUNCTION;
-fuchsia.BIND_USB_CLASS == {usb_class}
-fuchsia.BIND_USB_SUBCLASS == {usb_subclass}
-fuchsia.BIND_USB_PROTOCOL == {usb_protocol}
+fuchsia.usb.CLASS == {usb_class}
+fuchsia.usb.SUBCLASS == {usb_subclass}
+fuchsia.usb.PROTOCOL == {usb_protocol}
 ```
 
 ## Writing the usb-virtual-bus test

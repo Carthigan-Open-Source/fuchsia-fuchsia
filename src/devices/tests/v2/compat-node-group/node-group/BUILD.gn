@@ -15,7 +15,10 @@ fuchsia_driver_dml("node-group-dml") {
 driver_bind_rules("node-group-bind") {
   dml_label = ":node-group-dml"
   bind_output = "node-group.bindbc"
-  deps = [ "//src/devices/bind/fuchsia" ]
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.usb",
+  ]
 }
 
 fuchsia_cc_driver("driver") {

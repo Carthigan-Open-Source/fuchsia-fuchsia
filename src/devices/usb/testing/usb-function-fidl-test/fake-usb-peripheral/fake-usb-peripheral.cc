@@ -27,23 +27,23 @@ class FakeUsbPeripheral : public fdf::DriverBase2 {
     properties.push_back(
         fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_usb::BIND_PROTOCOL_FUNCTION));
     properties.push_back(
-        fdf::MakeProperty2(bind_fuchsia::USB_CLASS, static_cast<uint32_t>(config.usb_class())));
+        fdf::MakeProperty2(bind_fuchsia_usb::CLASS, static_cast<uint32_t>(config.usb_class())));
 
     if (config.usb_subclass() >= 0) {
-      properties.push_back(fdf::MakeProperty2(bind_fuchsia::USB_SUBCLASS,
+      properties.push_back(fdf::MakeProperty2(bind_fuchsia_usb::SUBCLASS,
                                               static_cast<uint32_t>(config.usb_subclass())));
     }
     if (config.usb_protocol() >= 0) {
-      properties.push_back(fdf::MakeProperty2(bind_fuchsia::USB_PROTOCOL,
+      properties.push_back(fdf::MakeProperty2(bind_fuchsia_usb::PROTOCOL,
                                               static_cast<uint32_t>(config.usb_protocol())));
     }
     if (config.usb_vid() > 0) {
       properties.push_back(
-          fdf::MakeProperty2(bind_fuchsia::USB_VID, static_cast<uint32_t>(config.usb_vid())));
+          fdf::MakeProperty2(bind_fuchsia_usb::VID, static_cast<uint32_t>(config.usb_vid())));
     }
     if (config.usb_pid() > 0) {
       properties.push_back(
-          fdf::MakeProperty2(bind_fuchsia::USB_PID, static_cast<uint32_t>(config.usb_pid())));
+          fdf::MakeProperty2(bind_fuchsia_usb::PID, static_cast<uint32_t>(config.usb_pid())));
     }
 
     zx::result child = AddChild("usb-function-device", properties, {});

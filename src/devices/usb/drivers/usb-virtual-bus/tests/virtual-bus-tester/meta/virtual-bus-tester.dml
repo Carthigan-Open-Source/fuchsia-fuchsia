@@ -11,8 +11,8 @@
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             usb: {
-                vid: "fuchsia.usb.test.BIND_USB_VID.TEST",
-                pid: "fuchsia.usb.test.BIND_USB_PID.TEST",
+                vid: "fuchsia.usb.test.VID.TEST",
+                pid: "fuchsia.usb.test.PID.TEST",
             },
         },
     },

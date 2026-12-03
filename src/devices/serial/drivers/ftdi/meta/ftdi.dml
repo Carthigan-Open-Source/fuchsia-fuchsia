@@ -10,10 +10,10 @@
         bind: {
             banjo: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             usb: {
-                vid: "fuchsia.usb.BIND_USB_VID.FTDI",
+                vid: "fuchsia.usb.VID.FTDI",
                 pid: [
-                    "fuchsia.usb.BIND_USB_PID.FTDI232H",
-                    "fuchsia.usb.BIND_USB_PID.FTDI232R",
+                    "fuchsia.usb.PID.FTDI232H",
+                    "fuchsia.usb.PID.FTDI232R",
                 ],
             },
         },

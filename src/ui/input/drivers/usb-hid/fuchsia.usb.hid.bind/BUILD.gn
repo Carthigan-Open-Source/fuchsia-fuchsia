@@ -33,4 +33,5 @@ bind_library("fuchsia.usb.hid.test") {
     ":*",
     "//src/ui/input/drivers/usb-hid:*",
   ]
+  public_deps = [ "//src/devices/bind/fuchsia.usb" ]
 }

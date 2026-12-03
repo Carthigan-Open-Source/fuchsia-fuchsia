@@ -10,9 +10,9 @@
         bind: {
             banjo: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                class: "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
-                subclass: "fuchsia.usb.BIND_USB_SUBCLASS.VENDOR_SPECIFIC",
-                protocol: "fuchsia.usb.BIND_USB_PROTOCOL.TEST_FTDI",
+                class: "fuchsia.usb.CLASS.VENDOR_SPECIFIC",
+                subclass: "fuchsia.usb.SUBCLASS.VENDOR_SPECIFIC",
+                protocol: "fuchsia.usb.PROTOCOL.TEST_FTDI",
             },
         },
     },

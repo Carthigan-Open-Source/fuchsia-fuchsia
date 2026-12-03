@@ -38,4 +38,5 @@ bind_library("fuchsia.google.platform.usb") {
     "//src/devices/usb/tests/usb-hci-test:*",
     "//src/firmware/drivers/usb-fastboot-function:*",
   ]
+  public_deps = [ "//src/devices/bind/fuchsia.usb" ]
 }

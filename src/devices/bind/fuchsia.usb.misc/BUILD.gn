@@ -34,4 +34,5 @@ bind_library("fuchsia.usb.misc") {
     ":*",
     "//src/connectivity/ethernet/drivers/rndis-function:*",
   ]
+  public_deps = [ "//src/devices/bind/fuchsia.usb" ]
 }

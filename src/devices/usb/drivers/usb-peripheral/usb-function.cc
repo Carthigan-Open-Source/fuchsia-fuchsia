@@ -85,14 +85,14 @@ zx::result<> UsbFunction::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framewo
 
   std::vector props = {
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_usb::BIND_PROTOCOL_FUNCTION),
-      fdf::MakeProperty2(bind_fuchsia::USB_CLASS, static_cast<uint32_t>(desc.interface_class)),
-      fdf::MakeProperty2(bind_fuchsia::USB_SUBCLASS,
+      fdf::MakeProperty2(bind_fuchsia_usb::CLASS, static_cast<uint32_t>(desc.interface_class)),
+      fdf::MakeProperty2(bind_fuchsia_usb::SUBCLASS,
                          static_cast<uint32_t>(desc.interface_subclass)),
-      fdf::MakeProperty2(bind_fuchsia::USB_PROTOCOL,
+      fdf::MakeProperty2(bind_fuchsia_usb::PROTOCOL,
                          static_cast<uint32_t>(desc.interface_protocol)),
-      fdf::MakeProperty2(bind_fuchsia::USB_VID,
+      fdf::MakeProperty2(bind_fuchsia_usb::VID,
                          static_cast<uint32_t>(peripheral_->device_desc().id_vendor)),
-      fdf::MakeProperty2(bind_fuchsia::USB_PID,
+      fdf::MakeProperty2(bind_fuchsia_usb::PID,
                          static_cast<uint32_t>(peripheral_->device_desc().id_product)),
   };
 

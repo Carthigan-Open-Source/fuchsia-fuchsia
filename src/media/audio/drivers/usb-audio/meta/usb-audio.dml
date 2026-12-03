@@ -13,18 +13,18 @@
                 {
                     protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
                     usb: {
-                        class: "fuchsia.usb.BIND_USB_CLASS.AUDIO",
-                        subclass: "fuchsia.usb.audio.BIND_USB_SUBCLASS.AUDIO_CONTROL",
+                        class: "fuchsia.usb.CLASS.AUDIO",
+                        subclass: "fuchsia.usb.audio.SUBCLASS.AUDIO_CONTROL",
                         protocol: 0,
                     },
                 },
                 {
                     protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION",
                     usb: {
-                        class: "fuchsia.usb.BIND_USB_CLASS.AUDIO",
+                        class: "fuchsia.usb.CLASS.AUDIO",
                         subclass: [
-                            "fuchsia.usb.audio.BIND_USB_SUBCLASS.AUDIO_CONTROL",
-                            "fuchsia.usb.audio.BIND_USB_SUBCLASS.AUDIO_STREAMING",
+                            "fuchsia.usb.audio.SUBCLASS.AUDIO_CONTROL",
+                            "fuchsia.usb.audio.SUBCLASS.AUDIO_STREAMING",
                         ],
                         protocol: 0,
                     },

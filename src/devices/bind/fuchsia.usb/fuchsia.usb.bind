@@ -18,7 +18,7 @@ extend uint fuchsia.BIND_PROTOCOL {
   HCI = 0x2A,
 };
 
-extend uint fuchsia.BIND_USB_VID {
+uint VID {
   FTDI = 0x0403,
   CYPRESS = 0x04b4,
   ASIX = 0x0b95,
@@ -30,7 +30,7 @@ extend uint fuchsia.BIND_USB_VID {
   INTEL = 0x8087,
 };
 
-extend uint fuchsia.BIND_USB_PID {
+uint PID {
   ASIX = 0x772B,
   AX88179 = 0x1790,
   FTDI232R = 0x6001,
@@ -40,7 +40,7 @@ extend uint fuchsia.BIND_USB_PID {
 };
 
 // See https://www.usb.org/defined-class-codes
-extend uint fuchsia.BIND_USB_CLASS {
+uint CLASS {
   AUDIO = 0x01,
   COMM = 0x02,
   HID = 0x03,
@@ -64,10 +64,10 @@ extend uint fuchsia.BIND_USB_CLASS {
   VENDOR_SPECIFIC = 0xff,
 };
 
-extend uint fuchsia.BIND_USB_SUBCLASS {
+uint SUBCLASS {
   VENDOR_SPECIFIC = 0xff,
 };
 
-extend uint fuchsia.BIND_USB_PROTOCOL {
+uint PROTOCOL {
   TEST_FTDI = 0x01,
 };

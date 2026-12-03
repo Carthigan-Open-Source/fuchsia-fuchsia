@@ -48,6 +48,7 @@ fidl("fuchsia.runtime.composite.test") {
 
 bind_library("composite.test.lib") {
   source = "composite-lib.bind"
+  public_deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 fuchsia_driver_dml("root-driver-dml") {
@@ -113,6 +114,7 @@ fuchsia_cc_driver("leaf-driver") {
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
+    "//src/devices/bind/fuchsia.usb:fuchsia.usb_cpp",
     "//src/devices/lib/driver",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddktl",
@@ -140,6 +142,7 @@ driver_bind_rules("composite-bind") {
   deps = [
     ":composite.test.lib",
     "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.usb",
   ]
 }
 
