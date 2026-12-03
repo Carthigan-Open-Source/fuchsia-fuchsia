@@ -538,18 +538,6 @@ fn publish_order(devices: &[Device], providers_by_device: &[Vec<usize>]) -> Vec<
     order
 }
 
-/// Computes a deterministic non-zero 32-bit FNV-1a instance ID from a device's name so that
-/// adding, removing, or reordering devices in board DML shards does not shift other devices'
-/// `BIND_PLATFORM_DEV_INSTANCE_ID` values.
-pub fn compute_instance_id(name: &str) -> u32 {
-    let mut hash: u32 = 2166136261;
-    for byte in name.bytes() {
-        hash ^= byte as u32;
-        hash = hash.wrapping_mul(16777619);
-    }
-    hash.max(1)
-}
-
 pub fn prepare_dml_devices(
     config: &BoardConfig,
     parser_config: &DmlParserConfig,
@@ -615,12 +603,10 @@ pub fn prepare_dml_devices(
         if dev.disabled.unwrap_or(false) {
             log::info!("Publishing disabled DML device '{}' due to runtime override", dev_name);
         }
-        let instance_id = compute_instance_id(dev_name);
         // Match PlatformBus::ValidateResources(), which replaces ':' with '_' in node names.
         let pbus_name = dev_name.replace(':', "_");
         let mut node = fpbus::Node {
             name: dev.name.as_ref().map(|_| pbus_name.clone()),
-            instance_id: Some(instance_id),
             driver_host: dev.driver_host.clone(),
             ..Default::default()
         };
@@ -820,10 +806,6 @@ pub fn prepare_dml_devices(
                     // (`driver-index` rejects `ParentSpec2.properties` when `fuchsia.NAME` does not
                     // equal the `.bind` primary parent symbol name).
                     make_property2("fuchsia.BIND_PROTOCOL", property_int(BIND_PROTOCOL_DEVICE)),
-                    make_property2(
-                        "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID",
-                        property_int(instance_id),
-                    ),
                     make_property2("fuchsia.COMPATIBLE", property_string(compatible)),
                     make_property2(
                         "fuchsia.Service",
@@ -1382,7 +1364,6 @@ mod tests {
         assert_eq!(name0, "gpio-controller");
         let node0 = node0_opt.as_ref().expect("should have node");
         assert_eq!(node0.bus_type, Some(fdf_framework::BusType::DeviceTree));
-        assert_eq!(node0.instance_id, Some(compute_instance_id("gpio-controller")));
         assert_eq!(node0.interrupt_controller_id, Some(290));
         let mmios0 = node0.mmio.as_ref().expect("should have mmio");
         assert_eq!(mmios0.len(), 1);
@@ -1395,7 +1376,6 @@ mod tests {
         let (name1, spec1_opt, node1_opt) = &prepared[1];
         assert_eq!(name1, "consumer-dev");
         let node1 = node1_opt.as_ref().expect("should have node");
-        assert_eq!(node1.instance_id, Some(compute_instance_id("consumer-dev")));
         let mmios1 = node1.mmio.as_ref().expect("should have mmio");
         assert_eq!(mmios1.len(), 1);
         assert_eq!(mmios1[0].base, Some(0x2000));
@@ -1438,19 +1418,13 @@ mod tests {
                     | "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
             )
         }));
-        assert!(parents1[0].properties.iter().any(|p| {
-            p.key == "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
-                && p.value
-                    == fdf_framework::NodePropertyValue::IntValue(compute_instance_id(
-                        "consumer-dev",
-                    ))
-        }));
         assert!(!parents1[0].properties.iter().any(|p| {
             matches!(
                 p.key.as_str(),
                 "fuchsia.BIND_PLATFORM_DEV_VID"
                     | "fuchsia.BIND_PLATFORM_DEV_PID"
                     | "fuchsia.BIND_PLATFORM_DEV_DID"
+                    | "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
                     | "fuchsia.NAME"
             )
         }));
@@ -1548,18 +1522,6 @@ mod tests {
             .expect("should succeed");
         let names: Vec<&str> = prepared.iter().map(|(name, _, _)| name.as_str()).collect();
         assert_eq!(names, ["cycle", "gpio", "irq-ctrl", "storage", "usb", "low"]);
-
-        // Reordering must not change the instance IDs, which are hashed from device names.
-        let instance_id = |name: &str| {
-            prepared
-                .iter()
-                .find(|(n, _, _)| n == name)
-                .and_then(|(_, _, node)| node.as_ref())
-                .and_then(|node| node.instance_id)
-        };
-        assert_eq!(instance_id("low"), Some(compute_instance_id("low")));
-        assert_eq!(instance_id("storage"), Some(compute_instance_id("storage")));
-        assert_eq!(instance_id("usb"), Some(compute_instance_id("usb")));
     }
 
     #[test]

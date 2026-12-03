@@ -517,7 +517,6 @@ TEST_F(ManagerTest, TestPbusCompositeSpec) {
 
   const auto& pbus_node = publisher()->GetPbusNodes()[0];
   EXPECT_EQ(pbus_node.bus_type(), fuchsia_driver_framework::BusType::kDeviceTree);
-  ASSERT_TRUE(pbus_node.instance_id().has_value());
 
   auto mgr_request = publisher()->GetCompositeNodeSpecs()[1];
   ASSERT_TRUE(mgr_request.parents2().has_value());
@@ -528,7 +527,6 @@ TEST_F(ManagerTest, TestPbusCompositeSpec) {
       {
           fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, SAMPLE_DEVICE_COMPATIBILITY),
           fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-          fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, *pbus_node.instance_id()),
           fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
       },
       pdev_parent.properties(), true));
@@ -536,6 +534,7 @@ TEST_F(ManagerTest, TestPbusCompositeSpec) {
     EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_VID);
     EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_PID);
     EXPECT_NE(prop.key(), bind_fuchsia::PLATFORM_DEV_DID);
+    EXPECT_NE(prop.key(), "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID");
     EXPECT_NE(prop.key(), bind_fuchsia::NAME);
   }
   EXPECT_TRUE(testing::CheckHasBindRules(

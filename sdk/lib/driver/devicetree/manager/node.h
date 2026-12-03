@@ -164,8 +164,7 @@ class Node {
   // Parent specifications.
   std::vector<fuchsia_driver_framework::ParentSpec2> parents_;
 
-  // This is a unique ID we use to match our device group with the correct
-  // platform bus node. It is generated at runtime and not stable across boots.
+  // Unique runtime ID assigned by Manager to identify this node.
   NodeID id_;
 
   // Boolean to indicate if a platform device needs to added.

@@ -1,6 +1,5 @@
 platform_bus_nodes {
   "adc-9000" {
-    instance_id = 3122435773
     mmios {
       mmio {
         base = 0xff809000
@@ -31,7 +30,6 @@ platform_bus_nodes {
   }
 
   "adc-buttons" {
-    instance_id = 1411392393
     metadata {
       id = "fuchsia.buttons.AdcButtonsMetadata"
       data {
@@ -46,7 +44,6 @@ platform_bus_nodes {
   }
 
   "arm-mali-0" {
-    instance_id = 1329828876
     mmios {
       mmio {
         base = 0xffe40000
@@ -78,7 +75,6 @@ platform_bus_nodes {
   }
 
   "audio-controller-ff642000" {
-    instance_id = 530743963
     mmios {
       mmio {
         base = 0xff642000
@@ -95,7 +91,6 @@ platform_bus_nodes {
   }
 
   "bt-uart-ffd24000" {
-    instance_id = 4058353671
     mmios {
       mmio {
         base = 0xffd24000
@@ -124,7 +119,6 @@ platform_bus_nodes {
   }
 
   "canvas-ff638000" {
-    instance_id = 1967393931
     mmios {
       mmio {
         base = 0xff638000
@@ -151,7 +145,6 @@ platform_bus_nodes {
   }
 
   "clock-controller-ff63c000" {
-    instance_id = 3650398947
     mmios {
       mmio {
         base = 0xff63c000
@@ -226,7 +219,6 @@ platform_bus_nodes {
   }
 
   "cpu-controller-0" {
-    instance_id = 428967849
     mmios {
       mmio {
         base = 0xff800000
@@ -302,7 +294,6 @@ platform_bus_nodes {
   }
 
   "display-ff900000" {
-    instance_id = 3982401893
     mmios {
       mmio {
         base = 0xff900000
@@ -383,12 +374,10 @@ platform_bus_nodes {
   }
 
   "dt-root" {
-    instance_id = 1508159440
     property { fuchsia.COMPATIBLE = "fuchsia,dummy-dt-root" }
   }
 
   "dwmac-ff3f0000" {
-    instance_id = 3031464799
     mmios {
       mmio {
         base = 0xff3f0000
@@ -414,7 +403,6 @@ platform_bus_nodes {
   }
 
   "ethernet-phy-ff634000" {
-    instance_id = 998300204
     mmios {
       mmio {
         base = 0xff634000
@@ -439,7 +427,6 @@ platform_bus_nodes {
   }
 
   "gpio-buttons" {
-    instance_id = 3425963318
     metadata {
       id = "fuchsia.buttons.GpioButtonsMetadata"
       data {
@@ -454,7 +441,6 @@ platform_bus_nodes {
   }
 
   "gpio-controller-20" {
-    instance_id = 2164391206
     metadata {
       id = "fuchsia.hardware.pinimpl.Metadata"
       data {
@@ -470,7 +456,6 @@ platform_bus_nodes {
   }
 
   "gpio-controller-ff634400" {
-    instance_id = 1517285659
     mmios {
       mmio {
         base = 0xff634400
@@ -774,7 +759,6 @@ platform_bus_nodes {
   }
 
   "gpu-ffe40000" {
-    instance_id = 584700629
     mmios {
       mmio {
         base = 0xffe40000
@@ -791,7 +775,6 @@ platform_bus_nodes {
   }
 
   "hrtimer-0" {
-    instance_id = 538226353
     mmios {
       mmio {
         base = 0xffd00000
@@ -851,7 +834,6 @@ platform_bus_nodes {
   }
 
   "i2c-1c000" {
-    instance_id = 3222665378
     mmios {
       mmio {
         base = 0xffd1c000
@@ -875,7 +857,6 @@ platform_bus_nodes {
   }
 
   "i2c-5000" {
-    instance_id = 711041103
     mmios {
       mmio {
         base = 0xff805000
@@ -910,17 +891,14 @@ platform_bus_nodes {
   }
 
   "interrupt-controller-ffc01000" {
-    instance_id = 574219092
     property { fuchsia.COMPATIBLE = "arm,gic-400" }
   }
 
   "khadas-mcu-18" {
-    instance_id = 980323565
     property { fuchsia.COMPATIBLE = "khadas,vim3-mcu" }
   }
 
   "mmc-ffe03000" {
-    instance_id = 4036268533
     mmios {
       mmio {
         base = 0xffe03000
@@ -962,7 +940,6 @@ platform_bus_nodes {
   }
 
   "mmc-ffe05000" {
-    instance_id = 920542163
     mmios {
       mmio {
         base = 0xffe05000
@@ -992,7 +969,6 @@ platform_bus_nodes {
   }
 
   "mmc-ffe07000" {
-    instance_id = 276954513
     mmios {
       mmio {
         base = 0xffe07000
@@ -1027,7 +1003,6 @@ platform_bus_nodes {
   }
 
   "nna-ff100000" {
-    instance_id = 271341874
     mmios {
       mmio {
         base = 0xff100000
@@ -1075,7 +1050,6 @@ platform_bus_nodes {
   }
 
   "power-controller" {
-    instance_id = 3931309397
     metadata {
       id = "fuchsia.hardware.power.DomainMetadata"
       data {
@@ -1092,7 +1066,6 @@ platform_bus_nodes {
   }
 
   "pwm-ffd1b000" {
-    instance_id = 1629126523
     mmios {
       mmio {
         base = 0xffd1b000
@@ -1142,7 +1115,6 @@ platform_bus_nodes {
   }
 
   "pwm_a-regulator" {
-    instance_id = 464954313
     metadata {
       id = "fuchsia.hardware.vreg.VregMetadata"
       data {
@@ -1164,7 +1136,6 @@ platform_bus_nodes {
   }
 
   "pwm_a0_d-regulator" {
-    instance_id = 2753552672
     metadata {
       id = "fuchsia.hardware.vreg.VregMetadata"
       data {
@@ -1186,7 +1157,6 @@ platform_bus_nodes {
   }
 
   "register-controller-1000" {
-    instance_id = 2925574243
     mmios {
       mmio {
         base = 0xffd01000
@@ -1234,17 +1204,14 @@ platform_bus_nodes {
   }
 
   "rtc-51" {
-    instance_id = 152906853
     property { fuchsia.COMPATIBLE = "nxp,pcf8563" }
   }
 
   "suspend" {
-    instance_id = 2968375139
     property { fuchsia.COMPATIBLE = "generic,suspend" }
   }
 
   "temperature-sensor-ff634800" {
-    instance_id = 1768249302
     mmios {
       mmio {
         base = 0xff634800
@@ -1272,7 +1239,6 @@ platform_bus_nodes {
   }
 
   "temperature-sensor-ff634c00" {
-    instance_id = 1780179219
     mmios {
       mmio {
         base = 0xff634c00
@@ -1300,7 +1266,6 @@ platform_bus_nodes {
   }
 
   "usb-ff400000" {
-    instance_id = 582249092
     mmios {
       mmio {
         base = 0xff400000
@@ -1340,7 +1305,6 @@ platform_bus_nodes {
   }
 
   "usb-ff500000" {
-    instance_id = 648552861
     mmios {
       mmio {
         base = 0xff500000
@@ -1362,7 +1326,6 @@ platform_bus_nodes {
   }
 
   "usb-phy-ffe09000" {
-    instance_id = 735095942
     mmios {
       mmio {
         base = 0xffe09000
@@ -1424,7 +1387,6 @@ platform_bus_nodes {
   }
 
   "video-decoder-ffd00000" {
-    instance_id = 1598718096
     mmios {
       mmio {
         base = 0xffd01000
@@ -1491,7 +1453,6 @@ platform_bus_nodes {
   }
 
   "wifi" {
-    instance_id = 120087624
     metadata {
       id = "fuchsia.wlan.broadcom.WifiConfig"
       data {
@@ -1519,7 +1480,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3122435773 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-g12a-saradc" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1535,7 +1495,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1411392393 }
         property { fuchsia.COMPATIBLE = "fuchsia,adc-buttons" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1561,7 +1520,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1329828876 }
         property { fuchsia.COMPATIBLE = "arm,mali-gpu" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1586,7 +1544,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 530743963 }
         property { fuchsia.COMPATIBLE = "amlogic,audio-controller" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1661,7 +1618,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 4058353671 }
         property { fuchsia.COMPATIBLE = "amlogic,bt-uart" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1696,7 +1652,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1967393931 }
         property { fuchsia.COMPATIBLE = "amlogic,canvas" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1712,7 +1667,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3650398947 }
         property { fuchsia.COMPATIBLE = "amlogic,g12b-clk" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1728,7 +1682,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 428967849 }
         property { fuchsia.COMPATIBLE = "amlogic,cpu" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1824,7 +1777,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3982401893 }
         property { fuchsia.COMPATIBLE = "amlogic,display" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1870,7 +1822,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1508159440 }
         property { fuchsia.COMPATIBLE = "fuchsia,dummy-dt-root" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1886,7 +1837,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3031464799 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-g12a-dwmac" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1912,7 +1862,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 998300204 }
         property { fuchsia.COMPATIBLE = "amlogic,ethernet-phy" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -1971,7 +1920,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3425963318 }
         property { fuchsia.COMPATIBLE = "fuchsia,gpio-buttons" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2007,7 +1955,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 2164391206 }
         property { fuchsia.COMPATIBLE = "ti,tca6408a" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2033,7 +1980,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1517285659 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-g12a-gpio" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2049,7 +1995,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 584700629 }
         property { fuchsia.COMPATIBLE = "amlogic,gpu" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2075,7 +2020,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 538226353 }
         property { fuchsia.COMPATIBLE = "amlogic,hrtimer" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2091,7 +2035,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3222665378 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-axg-i2c" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2117,7 +2060,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 711041103 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-axg-i2c" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2143,7 +2085,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 574219092 }
         property { fuchsia.COMPATIBLE = "arm,gic-400" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2159,7 +2100,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 980323565 }
         property { fuchsia.COMPATIBLE = "khadas,vim3-mcu" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2185,7 +2125,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 4036268533 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-axg-mmc" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2230,7 +2169,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 920542163 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-axg-mmc" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2256,7 +2194,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 276954513 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-axg-mmc" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2302,7 +2239,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 271341874 }
         property { fuchsia.COMPATIBLE = "amlogic,nna" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2341,7 +2277,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3931309397 }
         property { fuchsia.COMPATIBLE = "amlogic,power" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2377,7 +2312,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1629126523 }
         property { fuchsia.COMPATIBLE = "amlogic,meson-g12a-ee-pwm" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2426,7 +2360,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 464954313 }
         property { fuchsia.COMPATIBLE = "amlogic,pwm-regulator" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2462,7 +2395,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 2753552672 }
         property { fuchsia.COMPATIBLE = "amlogic,pwm-regulator" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2498,7 +2430,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 2925574243 }
         property { fuchsia.COMPATIBLE = "fuchsia,registers" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2514,7 +2445,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 152906853 }
         property { fuchsia.COMPATIBLE = "nxp,pcf8563" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2540,7 +2470,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 2968375139 }
         property { fuchsia.COMPATIBLE = "generic,suspend" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2556,7 +2485,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1768249302 }
         property { fuchsia.COMPATIBLE = "amlogic,g12a-thermal" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2581,7 +2509,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1780179219 }
         property { fuchsia.COMPATIBLE = "amlogic,g12a-thermal" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2606,7 +2533,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 582249092 }
         property { fuchsia.COMPATIBLE = "snps,dwc2" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2632,7 +2558,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 648552861 }
         property { fuchsia.COMPATIBLE = "generic-xhci" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2658,7 +2583,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 735095942 }
         property { fuchsia.COMPATIBLE = "amlogic,g12b-usb-phy" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2703,7 +2627,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1598718096 }
         property { fuchsia.COMPATIBLE = "amlogic,g12b-vdec" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
@@ -2749,7 +2672,6 @@ composite_node_specs {
       }
       properties {
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 120087624 }
         property { fuchsia.COMPATIBLE = "broadcom,bcm4359" }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }

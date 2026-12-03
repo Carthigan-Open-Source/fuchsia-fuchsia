@@ -671,71 +671,66 @@ mod tests {
 
         let dumped =
             dump_dml_config(&config, &DEFAULT_DML_PARSER_CONFIG, None, None, &[], None).unwrap();
-        let expected_id = crate::parser::compute_instance_id("uart-5480000");
-        let expected = format!(
-            "\
-platform_bus_nodes {{
-  \"uart-5480000\" {{
-    instance_id = {expected_id}
-    mmios {{
-      mmio {{
+        let expected = "\
+platform_bus_nodes {
+  \"uart-5480000\" {
+    mmios {
+      mmio {
         base = 0x5480000
         length = 0x100
-      }}
-    }}
-    irq {{
+      }
+    }
+    irq {
       number = 683
       mode = LEVEL_HIGH
-    }}
-    metadata {{
+    }
+    metadata {
       id = \"fuchsia.driver.metadata.Dictionary\"
-      data {{
+      data {
         bus_id = 0
         channels[].name = \"console\"
         enabled = true
-      }}
-    }}
-    property {{ fuchsia.COMPATIBLE = \"google,Steppe-uart\" }}
+      }
+    }
+    property { fuchsia.COMPATIBLE = \"google,Steppe-uart\" }
     driver_host = \"boot\"
-  }}
+  }
 
-}}
+}
 
-board_child_nodes {{
-}}
+board_child_nodes {
+}
 
-composite_node_specs {{
-  \"uart-5480000\" {{
-    parent {{
-      bind_rules {{
+composite_node_specs {
+  \"uart-5480000\" {
+    parent {
+      bind_rules {
         Accept(fuchsia.BIND_PROTOCOL, [PDEV (85)])
         Accept(fuchsia.NAME, [\"uart-5480000\"])
         Accept(fuchsia.COMPATIBLE, [\"google,Steppe-uart\"])
-      }}
-      properties {{
-        property {{ fuchsia.BIND_PROTOCOL = PDEV (85) }}
-        property {{ fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = {expected_id} }}
-        property {{ fuchsia.COMPATIBLE = \"google,Steppe-uart\" }}
-        property {{ fuchsia.Service = \"fuchsia.hardware.platform.device.Service\" }}
-      }}
-    }}
+      }
+      properties {
+        property { fuchsia.BIND_PROTOCOL = PDEV (85) }
+        property { fuchsia.COMPATIBLE = \"google,Steppe-uart\" }
+        property { fuchsia.Service = \"fuchsia.hardware.platform.device.Service\" }
+      }
+    }
     driver_host = \"boot\"
-  }}
+  }
 
-}}
+}
 
-iommus {{
-  iommu {{
+iommus {
+  iommu {
     id = 1
-    stub_iommu: {{}}
-  }}
-  iommu {{
+    stub_iommu: {}
+  }
+  iommu {
     id = 2
-    arm_smmu: {{ base_address: 0xc5a0000 }}
-  }}
-}}
-"
-        );
+    arm_smmu: { base_address: 0xc5a0000 }
+  }
+}
+";
         assert_eq!(dumped, expected);
     }
 

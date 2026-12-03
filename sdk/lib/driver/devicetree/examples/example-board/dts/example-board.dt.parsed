@@ -1,6 +1,5 @@
 platform_bus_nodes {
   "sample-device-0" {
-    instance_id = 1
     mmios {
       mmio {
         base = 0xaaaaaaaa
@@ -27,7 +26,6 @@ platform_bus_nodes {
   }
 
   "sample-bti-device" {
-    instance_id = 3
     bti {
       iommu_id = 2
       bti_id = 2
@@ -66,7 +64,6 @@ composite_node_specs {
       properties {
         property { fuchsia.COMPATIBLE = "fuchsia,sample-device" }
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 1 }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }
@@ -81,7 +78,6 @@ composite_node_specs {
       properties {
         property { fuchsia.COMPATIBLE = "fuchsia,sample-bti-device" }
         property { fuchsia.BIND_PROTOCOL = PDEV (85) }
-        property { fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID = 3 }
         property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
       }
     }

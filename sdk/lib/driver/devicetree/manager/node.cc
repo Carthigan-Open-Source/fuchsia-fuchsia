@@ -50,7 +50,6 @@ Node::Node(Node* parent, const std::string_view name, devicetree::Properties pro
   std::ranges::replace(fdf_name_, ':', '_');
 
   pbus_node_.bus_type() = fuchsia_driver_framework::BusType::kDeviceTree;
-  pbus_node_.instance_id() = id;
   pbus_node_.name() = fdf_name_;
 
   for (auto property : properties) {
@@ -161,7 +160,7 @@ zx::result<> Node::Publish(PublisherInterface& publisher) {
   bool add_board_child = !add_platform_device_ && !node_properties_.empty();
 
   if (add_platform_device_) {
-    fdf::debug("Adding node '{}' to pbus with instance id {}.", fdf_name(), id_);
+    fdf::debug("Adding node '{}' to pbus.", fdf_name());
 
     // Pass properties to pbus node directly if there is no parent node.
     if (parents_.empty()) {
@@ -202,7 +201,6 @@ zx::result<> Node::Publish(PublisherInterface& publisher) {
     platform_node.properties() = node_properties_;
     auto additional_node_properties = std::vector<fdf::NodeProperty2>{
         fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, id_),
         fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
     };
     platform_node.properties().insert(platform_node.properties().end(),
