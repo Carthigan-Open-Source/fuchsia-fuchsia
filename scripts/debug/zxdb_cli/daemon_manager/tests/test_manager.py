@@ -1533,6 +1533,26 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
                         short_manager.do_handshake_and_connect(), timeout=1.0
                     )
 
+    @mock.patch.object(DaemonManager, "do_handshake_and_connect", autospec=True)
+    async def test_is_running_returns_false_only_for_daemon_errors(
+        self, mock_handshake: mock.Mock
+    ) -> None:
+        """Tests that is_running() returns False for connection/handshake errors and propagates others."""
+        manager = DaemonManager()
+        for exc in (
+            DaemonConnectionError("connect failed"),
+            DaemonHandshakeError("handshake failed"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                mock_handshake.reset_mock()
+                mock_handshake.side_effect = exc
+                self.assertFalse(await manager.is_running())
+
+        mock_handshake.reset_mock()
+        mock_handshake.side_effect = RuntimeError("unexpected bug")
+        with self.assertRaisesRegex(RuntimeError, "unexpected bug"):
+            await manager.is_running()
+
     async def test_handshake_and_start_request_timeout_across_connect_and_drain(
         self,
     ) -> None:
@@ -2115,6 +2135,75 @@ class TestDaemonManagerStopSync(unittest.TestCase):
             sigterm_timeout=manager_mod._SIGTERM_GRACE_PERIOD_SECS,
             pgid=None,
         )
+
+    @mock.patch.object(
+        manager_mod,
+        "_wait_and_cleanup_proc",
+        autospec=True,
+        spec_set=True,
+        wraps=manager_mod._wait_and_cleanup_proc,
+    )
+    def test_stop_sync_reaps_proc_when_ipc_raises_keyboard_interrupt(
+        self, mock_wait_cleanup: mock.Mock
+    ) -> None:
+        """Tests that KeyboardInterrupt during stop IPC still reaps _proc via _wait_and_cleanup_proc."""
+        self.mock_socket.recv.side_effect = KeyboardInterrupt
+        mock_proc = _make_mock_popen()
+        self.manager._proc = mock_proc
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.manager.stop_sync(timeout=5.0)
+
+        mock_wait_cleanup.assert_called_once_with(
+            mock_proc,
+            timeout=5.0,
+            deadline=105.0,
+            graceful_ipc_succeeded=False,
+            ipc_error=None,
+            pgid=None,
+        )
+        mock_proc.wait.assert_not_called()
+        self.mock_cleanup.assert_called_once_with(
+            mock_proc,
+            sigterm_timeout=5.0,
+            pgid=None,
+        )
+        self.assertIsNone(self.manager._proc)
+
+    @mock.patch.object(
+        manager_mod,
+        "_wait_and_cleanup_proc",
+        autospec=True,
+        spec_set=True,
+        wraps=manager_mod._wait_and_cleanup_proc,
+    )
+    def test_stop_sync_reaps_proc_when_post_ipc_wait_raises_keyboard_interrupt(
+        self, mock_wait_cleanup: mock.Mock
+    ) -> None:
+        """Tests that KeyboardInterrupt during post-IPC wait still reaps _proc via _cleanup_process."""
+        self.mock_socket.recv.return_value = b""
+        mock_proc = _make_mock_popen()
+        mock_proc.wait.side_effect = KeyboardInterrupt
+        self.manager._proc = mock_proc
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.manager.stop_sync(timeout=5.0)
+
+        mock_wait_cleanup.assert_called_once_with(
+            mock_proc,
+            timeout=5.0,
+            deadline=105.0,
+            graceful_ipc_succeeded=True,
+            ipc_error=None,
+            pgid=None,
+        )
+        mock_proc.wait.assert_called_once_with(timeout=5.0)
+        self.mock_cleanup.assert_called_once_with(
+            mock_proc,
+            sigterm_timeout=5.0,
+            pgid=None,
+        )
+        self.assertIsNone(self.manager._proc)
 
 
 if __name__ == "__main__":

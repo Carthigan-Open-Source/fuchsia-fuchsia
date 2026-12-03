@@ -168,11 +168,99 @@ def _cleanup_process(
             pass
 
 
+async def _await_process_cleanup(proc: subprocess.Popen[bytes]) -> None:
+    cleanup_task = asyncio.create_task(
+        asyncio.to_thread(_cleanup_process, proc)
+    )
+    await cleanup.await_shielded_cleanup(
+        cleanup_task,
+        _LOGGER,
+        "Daemon startup process cleanup failed",
+    )
+
+
 def _remaining_budget(deadline: float, cap: float | None = None) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0.0:
         raise DaemonStartupTimeoutError("Timed out starting daemon.")
     return min(remaining, cap) if cap is not None else remaining
+
+
+def _send_stop_ipc(target_socket: Path, deadline: float) -> bool:
+    """Attempts cooperative StopRequest IPC within deadline.
+
+    Returns:
+        True if graceful IPC succeeded, False if the socket is stale
+        (ConnectionRefusedError or FileNotFoundError).
+
+    Raises:
+        TimeoutError: If deadline expires before or during stop IPC.
+        OSError: If socket creation, connect, send, or recv fails unexpectedly.
+    """
+    remaining = max(deadline - time.monotonic(), 0.0)
+    if remaining <= 0.0:
+        raise TimeoutError("Timed out before daemon stop IPC")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(remaining)
+        try:
+            s.connect(str(target_socket))
+            stop_req = StopRequest()
+            s.sendall(serialize(stop_req).encode("utf-8"))
+            # Read until EOF.
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("Timed out waiting for daemon stop EOF")
+                s.settimeout(remaining)
+                data = s.recv(4096)
+                if not data:
+                    break
+            return True
+        except (ConnectionRefusedError, FileNotFoundError):
+            return False
+
+
+def _wait_and_cleanup_proc(
+    proc: subprocess.Popen[bytes],
+    *,
+    timeout: float,
+    deadline: float,
+    graceful_ipc_succeeded: bool,
+    ipc_error: Exception | None,
+    pgid: int | None,
+) -> None:
+    """Waits for proc after graceful IPC if applicable, then terminates its group."""
+    wait_timed_out = False
+    try:
+        if graceful_ipc_succeeded:
+            try:
+                proc.wait(timeout=max(deadline - time.monotonic(), 0.0))
+            except subprocess.TimeoutExpired:
+                wait_timed_out = True
+            except Exception:
+                pass
+    finally:
+        remaining = max(deadline - time.monotonic(), 0.0)
+        if not graceful_ipc_succeeded or wait_timed_out:
+            if ipc_error is not None:
+                _LOGGER.debug(
+                    "Daemon stop IPC failed (%s); falling back to process cleanup",
+                    ipc_error,
+                )
+            fallback_grace = min(
+                max(timeout, 0.0), _SIGTERM_FALLBACK_GRACE_SECS
+            )
+            sigterm_timeout = min(
+                max(remaining, fallback_grace),
+                _SIGTERM_GRACE_PERIOD_SECS,
+            )
+        else:
+            sigterm_timeout = min(remaining, _SIGTERM_GRACE_PERIOD_SECS)
+        _cleanup_process(
+            proc,
+            sigterm_timeout=sigterm_timeout,
+            pgid=pgid,
+        )
 
 
 class DaemonManager:
@@ -277,7 +365,7 @@ class DaemonManager:
         """Checks if the daemon is currently running and responding to handshakes."""
         try:
             return (await self.do_handshake_and_connect()) is True
-        except Exception:
+        except (DaemonConnectionError, DaemonHandshakeError):
             return False
 
     async def connect_to_running_daemon(
@@ -496,15 +584,8 @@ class DaemonManager:
                     pass
 
             if not startup_success and proc is not None:
-                cleanup_task = asyncio.create_task(
-                    asyncio.to_thread(_cleanup_process, proc)
-                )
                 try:
-                    await cleanup.await_shielded_cleanup(
-                        cleanup_task,
-                        _LOGGER,
-                        "Daemon startup process cleanup failed",
-                    )
+                    await _await_process_cleanup(proc)
                 finally:
                     try:
                         self.socket_path.unlink(missing_ok=True)
@@ -535,80 +616,41 @@ class DaemonManager:
         is already stopped, this method returns cleanly.
         """
         deadline = time.monotonic() + max(timeout, 0.0)
-        graceful_ipc_succeeded = False
-        socket_exists = self.socket_path.exists()
-        stale_socket = False
-
-        # Attempt the graceful socket-based IPC StopRequest shutdown first.
-        ipc_error: Exception | None = None
-        if socket_exists:
-            try:
-                remaining = max(deadline - time.monotonic(), 0.0)
-                if remaining > 0.0:
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                        s.settimeout(remaining)
-                        try:
-                            s.connect(str(self.socket_path))
-                            stop_req = StopRequest()
-                            s.sendall(serialize(stop_req).encode("utf-8"))
-                            # Read until EOF.
-                            while True:
-                                remaining = deadline - time.monotonic()
-                                if remaining <= 0.0:
-                                    raise TimeoutError(
-                                        "Timed out waiting for daemon stop EOF"
-                                    )
-                                s.settimeout(remaining)
-                                data = s.recv(4096)
-                                if not data:
-                                    break
-                            graceful_ipc_succeeded = True
-                        except (ConnectionRefusedError, FileNotFoundError):
-                            stale_socket = True
-                else:
-                    ipc_error = TimeoutError("Timed out before daemon stop IPC")
-            except Exception as exc:
-                ipc_error = exc
-
-        # If self._proc is present, wait for it or fall back to killing it.
         had_proc = self._proc is not None
-        if self._proc is not None:
-            # Resolve the isolated PGID before wait() reaps self._proc.pid so
-            # lingering process-group children can still be probed/signaled and
-            # a recycled PID is never queried afterward.
-            pgid = _resolve_isolated_pgid(self._proc)
-            wait_timed_out = False
-            if graceful_ipc_succeeded:
+        # Resolve the isolated PGID before wait() reaps self._proc.pid so
+        # lingering process-group children can still be probed/signaled and a
+        # recycled PID is never queried afterward.
+        pgid = (
+            _resolve_isolated_pgid(self._proc)
+            if self._proc is not None
+            else None
+        )
+        graceful_ipc_succeeded = False
+        stale_socket = False
+        ipc_error: Exception | None = None
+
+        try:
+            if self.socket_path.exists():
                 try:
-                    self._proc.wait(
-                        timeout=max(deadline - time.monotonic(), 0.0)
+                    graceful_ipc_succeeded = _send_stop_ipc(
+                        self.socket_path, deadline
                     )
-                except subprocess.TimeoutExpired:
-                    wait_timed_out = True
-                except Exception:
-                    pass
-            remaining = max(deadline - time.monotonic(), 0.0)
-            if not graceful_ipc_succeeded or wait_timed_out:
-                if ipc_error is not None:
-                    _LOGGER.debug(
-                        "Daemon stop IPC failed (%s); falling back to process cleanup",
-                        ipc_error,
+                    stale_socket = not graceful_ipc_succeeded
+                except Exception as exc:
+                    ipc_error = exc
+        finally:
+            if self._proc is not None:
+                try:
+                    _wait_and_cleanup_proc(
+                        self._proc,
+                        timeout=timeout,
+                        deadline=deadline,
+                        graceful_ipc_succeeded=graceful_ipc_succeeded,
+                        ipc_error=ipc_error,
+                        pgid=pgid,
                     )
-                fallback_grace = min(
-                    max(timeout, 0.0), _SIGTERM_FALLBACK_GRACE_SECS
-                )
-                sigterm_timeout = min(
-                    max(remaining, fallback_grace),
-                    _SIGTERM_GRACE_PERIOD_SECS,
-                )
-            else:
-                sigterm_timeout = min(remaining, _SIGTERM_GRACE_PERIOD_SECS)
-            _cleanup_process(
-                self._proc,
-                sigterm_timeout=sigterm_timeout,
-                pgid=pgid,
-            )
-            self._proc = None
+                finally:
+                    self._proc = None
 
         if had_proc or graceful_ipc_succeeded or stale_socket:
             try:
