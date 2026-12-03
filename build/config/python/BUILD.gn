@@ -9,10 +9,7 @@ assert(
 action("generate_python_api_symbols") {
   script = "${root_out_dir}/generate_python_api_symbols"
   deps = [ "//build/config/python/generate_python_api_symbols" ]
-  sources = [
-    "//prebuilt/third_party/clang/${host_platform}/bin/llvm-readelf",
-    "//prebuilt/third_party/jq/${host_platform}/bin/jq",
-  ]
+  sources = [ "//prebuilt/third_party/clang/${host_platform}/bin/llvm-readelf" ]
   outputs = [ "${target_gen_dir}/python_api_symbols.lds" ]
   args = [
     "--python-exe=" + rebase_path(python_exe_src, root_build_dir),
