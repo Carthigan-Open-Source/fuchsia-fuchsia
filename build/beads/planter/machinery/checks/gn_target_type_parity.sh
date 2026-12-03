@@ -63,6 +63,13 @@ set -euo pipefail
 #      `fuchsia_test_component` via `fx_test_component`), because
 #      `//build/components/fuchsia_test_component.gni` only adds
 #      `testonly = true` and `test_type` metadata to `fuchsia_component`.
+#      A C++ umbrella `group()` (forwarding deps/configs with no metadata) may
+#      likewise become a sourceless `source_set()` or `static_library()`
+#      generated below `## BAZEL2GN SENTINEL` from a sourceless `cc_library` or
+#      `fx_cc_library` in `BUILD.bazel`, because `bazel2gn` has no C++ rule
+#      emitting a multi-dep `group()` with `public_configs` and a sourceless
+#      `source_set()`/`static_library()` compiles zero files and forwards deps
+#      and configs identically.
 #      A GN C++ `test` may become the `cc_test_executable` that bazel2gn emits
 #      for `fx_cc_test_binary` (INFO test_became_cc_test_executable: it installs
 #      to `bin/` and no longer registers a host test by itself; ERROR
@@ -683,6 +690,125 @@ def is_dual_built_header_only_source_set(old_types, after_gn, new_map, name):
         and bool(after_gn and BAZEL2GN_SENTINEL_RE.search(after_gn))
         and name in new_map
     )
+
+
+UMBRELLA_GROUP_ALLOWED_ATTRS = {
+    "public_deps",
+    "deps",
+    "public_configs",
+    "all_dependent_configs",
+    "configs",
+    "data_deps",
+    "data",
+    "visibility",
+    "testonly",
+    "assert_no_deps",
+}
+UMBRELLA_GROUP_FORWARD_ATTRS = {
+    "public_deps",
+    "deps",
+    "public_configs",
+    "all_dependent_configs",
+}
+
+
+# Check whether a pre-migration C++ umbrella GN `group()` (forwarding deps
+# and/or configs without metadata) became a sourceless `source_set()` or
+# `static_library()` generated below `## BAZEL2GN SENTINEL` from a sourceless
+# `cc_library` or `fx_cc_library` in `BUILD.bazel`.
+def is_sourceless_umbrella_cc_group(
+    before_gn, after_gn, orig_name, name, old_types, new_types, bazel_text, cc_libs
+):
+    if (
+        not before_gn
+        or not after_gn
+        or not bazel_text
+        or name in ("tests", "benchmarks")
+        or old_types != {"group"}
+        or new_types not in ({"source_set"}, {"static_library"})
+        or name not in cc_libs
+    ):
+        return False
+    m_sent = BAZEL2GN_SENTINEL_RE.search(after_gn)
+    if not m_sent:
+        return False
+    below_raw = "#" + after_gn[m_sent.end() :]
+    below_types = gn_types(below_raw)
+    if name not in below_types or below_types[name][0] != new_types:
+        return False
+    above_types = gn_types(after_gn[: m_sent.start()])
+    if name in above_types:
+        return False
+
+    # Verify the Bazel `cc_library`/`fx_cc_library` declares no `srcs`/`hdrs`
+    # and forwards at least one dependency or include/config attribute.
+    bcode = blank_comments(bazel_text)
+    bazel_body = None
+    for m in CC_RULE.finditer(bcode):
+        body = bcode[m.end() - 1 : call_end(bcode, m.end() - 1)]
+        nm = BAZEL_NAME.search(body)
+        if nm and nm.group(1) == name:
+            bazel_body = body
+            break
+    if not bazel_body:
+        return False
+    if re.search(r"(?<![\w.])(?:srcs|hdrs)\s*=\s*(?!\[\s*\](?:\s*[,)]))", bazel_body):
+        return False
+    if not re.search(
+        r"(?<![\w.])(?:deps|implementation_deps|public_configs|includes)\s*=",
+        bazel_body,
+    ):
+        return False
+
+    # Verify every pre-migration `group(orig_name)` definition only uses
+    # umbrella forwarding/config attributes (excluding e.g. `metadata`).
+    old_code = blank_comments(before_gn)
+    old_tmpl_spans = [
+        (tm.start(), call_end(old_code, tm.end() - 1))
+        for tm in GN_TEMPLATE.finditer(old_code)
+    ]
+    old_pat = re.compile(r'\bgroup\(\s*"' + re.escape(orig_name) + r'"\s*\)\s*\{')
+    old_bodies = []
+    for m in old_pat.finditer(old_code):
+        if any(s <= m.start() < e for s, e in old_tmpl_spans):
+            continue
+        full_body = old_code[m.end() - 1 : call_end(old_code, m.end() - 1)]
+        inner = full_body[1:-1]
+        attrs = set(re.findall(r"(?m)^\s*([A-Za-z_]\w*)\s*[+-]?=", inner))
+        if not attrs or not (attrs <= UMBRELLA_GROUP_ALLOWED_ATTRS):
+            return False
+        if not (attrs & UMBRELLA_GROUP_FORWARD_ATTRS):
+            return False
+        old_bodies.append(full_body)
+    if not old_bodies:
+        return False
+
+    # Verify every bazel2gn-generated target below the sentinel has no
+    # `sources`/`public` entries, forwards deps/configs, and keeps `testonly`.
+    new_tmpl = next(iter(new_types))
+    below_code = blank_comments(below_raw)
+    new_pat = re.compile(
+        r"\b" + re.escape(new_tmpl) + r'\(\s*"' + re.escape(name) + r'"\s*\)\s*\{'
+    )
+    new_bodies = []
+    for m in new_pat.finditer(below_code):
+        full_body = below_code[m.end() - 1 : call_end(below_code, m.end() - 1)]
+        inner = full_body[1:-1]
+        if re.search(
+            r"(?<![\w.])(?:sources|public)\s*[+-]?=\s*(?!\[\s*\](?:\s*(?:\n|\}|$)))",
+            inner,
+        ):
+            return False
+        attrs = set(re.findall(r"(?m)^\s*([A-Za-z_]\w*)\s*[+-]?=", inner))
+        if not (attrs & UMBRELLA_GROUP_FORWARD_ATTRS):
+            return False
+        new_bodies.append(full_body)
+    if not new_bodies:
+        return False
+
+    old_testonly = any(is_gn_component_testonly(before_gn, b) for b in old_bodies)
+    new_testonly = any(is_gn_component_testonly(after_gn, b) for b in new_bodies)
+    return old_testonly == new_testonly
 
 
 def type_change_finding(label, name, pkg, gn_rel, line, old_types, new_types):
@@ -1808,6 +1934,13 @@ for pkg in sorted(candidate_dirs):
                 and old_types == {"source_set"}
                 and new_types == {"static_library"}
             )
+            # A C++ umbrella GN `group()` (forwarding deps/configs without metadata) may
+            # become a sourceless `source_set()` or `static_library()` synced below the
+            # sentinel from a sourceless `cc_library`/`fx_cc_library`, since bazel2gn has
+            # no C++ rule that emits a multi-dep `group()` with `public_configs`.
+            is_sourceless_umbrella_group = is_sourceless_umbrella_cc_group(
+                before, after, orig_name, name, old_types, new_types, bazel_text, cc_libs
+            )
             # A pre-migration component target colliding with a pre-existing
             # `fuchsia_prebuilt_package` in `BUILD.bazel` may stay above the sentinel
             # as a pure forwarding `group` pointing to the bazel2gn-generated component
@@ -1829,6 +1962,7 @@ for pkg in sorted(candidate_dirs):
                 or is_unittest_component_unwrap
                 or equiv_test_comp
                 or is_header_only_source_set
+                or is_sourceless_umbrella_group
                 or is_prebuilt_collision_forwarding
             ):
                 findings.append(
