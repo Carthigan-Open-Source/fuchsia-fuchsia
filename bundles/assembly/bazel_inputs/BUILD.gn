@@ -641,10 +641,7 @@ group("heapdump_global_collector") {
 }
 
 group("core_realm_networking") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/hwinfo",
-    "//bundles/assembly/bazel_inputs/src/sys/time/httpsdate_time_source:httpsdate-time-source-pull",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/hwinfo" ]
 }
 
 group("timekeeper_persistence") {

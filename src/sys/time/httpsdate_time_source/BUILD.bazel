@@ -11,6 +11,7 @@ load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -114,6 +115,12 @@ fx_component(
     compiled_manifest = ":manifest",
     visibility = ["//src/sys/time/httpsdate_time_source/tests:__pkg__"],
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "httpsdate-time-source-pull",
+    components = [":service"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fuchsia_structured_config_rust_lib(
