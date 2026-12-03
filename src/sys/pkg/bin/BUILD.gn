@@ -7,9 +7,6 @@ group("bin") {
   public_deps = [
     "package-tool",
     "package-tool:host",
-    "pkgctl",
-    "system-update-configurator",
-    "update",
   ]
 }
 

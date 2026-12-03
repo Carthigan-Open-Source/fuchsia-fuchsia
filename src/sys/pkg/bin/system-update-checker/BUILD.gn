@@ -5,13 +5,6 @@
 import("//build/bazel/bazel_test_suite.gni")
 import("//build/components.gni")
 
-# Kept in GN because `:bin` depends on `rustc_dylib`
-# `//src/lib/fuchsia-component`, which `collect_debug_symbols_manifest_aspect`
-# does not yet collect for assembled `fx_package` targets.
-fuchsia_package("system-update-checker") {
-  deps = [ ":component" ]
-}
-
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/sys/pkg/bin/system-update-checker/..." ]
 }

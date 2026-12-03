@@ -10,10 +10,6 @@ grand_swd_binary("bin") {
   output_name = "pkg_resolver"
 }
 
-fuchsia_package("pkg-resolver") {
-  deps = [ ":component" ]
-}
-
 # Kept in GN because `unit-tests-package` uses
 # `//src/connectivity/network/dns:package`,
 # `//src/connectivity/network/netstack3:package-for-tests`, and

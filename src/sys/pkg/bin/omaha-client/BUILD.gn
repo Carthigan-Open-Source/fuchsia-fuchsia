@@ -5,17 +5,9 @@
 import("//build/components.gni")
 import("//build/rust/rustc_test.gni")
 import("//src/sys/pkg/bin/grand-swd-binary/gsb.gni")
-import(
-    "//src/sys/pkg/scripts/gen_eager_package_config/eager_package_config.gni")
 
 grand_swd_binary("bin") {
   output_name = "omaha_client_service"
-}
-
-fuchsia_package("omaha-client-unconfigured") {
-  deps = [ ":component" ]
-  validate_structured_config = false
-  package_name = "omaha-client"
 }
 
 # Kept in GN because `:omaha-client-service-bin-tests` packages GN-only
@@ -138,11 +130,6 @@ group("hermetic_tests") {
     ":omaha-client-channels-test-config",
     ":omaha-client-service-bin-tests",
   ]
-}
-
-eager_package_config("empty_eager_package_config") {
-  key_config = "test_data/key_config.json"
-  sources = []
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

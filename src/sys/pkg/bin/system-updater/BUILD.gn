@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_test_suite.gni")
-import("//build/components.gni")
 import("epoch/generate_epoch.gni")
 
 base_epoch_file = "$target_out_dir/epoch.json"
@@ -11,10 +10,6 @@ rebased_epoch_file = rebase_path(base_epoch_file, root_build_dir)
 
 generate_epoch("epoch.json") {
   output_file = "$base_epoch_file"
-}
-
-fuchsia_package("system-updater") {
-  deps = [ ":component" ]
 }
 
 if (is_fuchsia) {

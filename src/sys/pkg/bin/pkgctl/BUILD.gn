@@ -3,21 +3,13 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_test_suite.gni")
-import("//build/components.gni")
 import("//build/dist/renamed_binary.gni")
 
-# Copy the multi_universal_tool as 'bin/pkgctl' as required
-# by the pkgctl package below. Note that the package must
-# still depend on //src/sys/pkg/bin/multi-universal-tool to
-# ensure its runtime dependencies are properly installed.
+# Copy the multi_universal_tool as 'bin/pkgctl'.
 renamed_binary("pkgctl-binary") {
   source = "$root_out_dir/multi_universal_tool"
   source_deps = [ "//src/sys/pkg/bin/multi-universal-tool" ]
   dest = "bin/pkgctl"
-}
-
-fuchsia_package("pkgctl") {
-  deps = [ ":pkgctl-binary" ]
 }
 
 bazel_test_suite("pkgctl-tests") {

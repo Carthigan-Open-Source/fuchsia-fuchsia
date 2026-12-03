@@ -3,19 +3,12 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_test_suite.gni")
-import("//build/components.gni")
 import("//build/dist/renamed_binary.gni")
 
 renamed_binary("update-binary") {
   source = "$root_out_dir/multi_universal_tool"
   source_deps = [ "//src/sys/pkg/bin/multi-universal-tool" ]
   dest = "bin/update"
-}
-
-fuchsia_package("update") {
-  # We have to rename the package to avoid colliding with the update package.
-  package_name = "update-bin"
-  deps = [ ":update-binary" ]
 }
 
 bazel_test_suite("update-lib-tests") {

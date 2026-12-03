@@ -642,7 +642,6 @@ group("core_realm") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/developer/forensics:pkg",
     "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/pkg-cache",
-    "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/pkg-resolver",
   ]
 }
 
@@ -835,7 +834,6 @@ group("common_standard") {
     "//bundles/assembly/bazel_inputs/src/diagnostics/sampler",
     "//bundles/assembly/bazel_inputs/src/intl/tzdata_provider:tzdata_provider_pkg",
     "//bundles/assembly/bazel_inputs/src/memory/pressure_signaler",
-    "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-updater",
   ]
 }
 
@@ -858,11 +856,8 @@ group("standard_eng") {
 }
 
 group("standard_userdebug_and_eng") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/diagnostics/detect:triage-detect",
-    "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/pkgctl",
-    "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/update",
-  ]
+  deps =
+      [ "//bundles/assembly/bazel_inputs/src/diagnostics/detect:triage-detect" ]
 }
 
 group("memory_monitor") {
@@ -1204,17 +1199,15 @@ group("storage_cache_manager") {
 
 group("system_update_checker") {
   testonly = true
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-update-checker",
-  ]
+  deps = []
 }
 
 group("omaha_client") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/omaha-client:omaha-client-unconfigured" ]
+  deps = []
 }
 
 group("omaha_client_empty_eager_config") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/omaha-client:empty_eager_package_config" ]
+  deps = []
 }
 
 group("product_provided_update_checker") {
@@ -1226,9 +1219,7 @@ group("no_update_checker") {
 }
 
 group("system_update_committer") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-update-committer",
-  ]
+  deps = []
 }
 
 group("null_update_committer") {
@@ -1236,7 +1227,7 @@ group("null_update_committer") {
 }
 
 group("system_update_configurator") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-update-configurator" ]
+  deps = []
 }
 
 group("pkgfs_disable_executability_restrictions") {
