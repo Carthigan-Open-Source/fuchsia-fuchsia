@@ -10,7 +10,7 @@
 
 #include <zxtest/zxtest.h>
 
-#include "src/lib/fidl/llcpp/tests/dispatcher/test_messages.h"
+#include "sdk/lib/fidl/cpp/wire/tests/dispatcher/test_messages.h"
 
 namespace {
 

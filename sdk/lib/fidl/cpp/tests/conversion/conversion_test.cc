@@ -6,7 +6,7 @@
 
 #include <gtest/gtest.h>
 
-#include "src/lib/fidl/llcpp/tests/arena_checker.h"
+#include "sdk/lib/fidl/cpp/wire/tests/arena_checker.h"
 
 #if __FIDL_SUPPORT_HANDLES
 #include <fidl/test.types/cpp/fidl.h>

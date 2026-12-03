@@ -137,6 +137,13 @@
             ]
         },
         {
+            "path": "sdk/lib/fidl/cpp/wire/tests/conformance/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "conformance_utils"
+            ]
+        },
+        {
             "path": "sdk/lib/syslog/structured_backend/BUILD.bazel",
             "bug": "https://fxbug.dev/590197976",
             "targets": [
@@ -545,13 +552,6 @@
             "bug": "https://fxbug.dev/590197976",
             "targets": [
                 "digest"
-            ]
-        },
-        {
-            "path": "src/lib/fidl/llcpp/tests/conformance/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "conformance_utils"
             ]
         },
         {

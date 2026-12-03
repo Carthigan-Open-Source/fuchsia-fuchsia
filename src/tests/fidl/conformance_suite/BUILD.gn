@@ -33,7 +33,7 @@ _CONFORMANCE_SUITE_VISIBILITY = [
   "//sdk/lib/fidl/cpp/tests/conformance:*",
   "//src/developer/fuchsia-controller:*",
   "//src/lib/dynfidl/rust:*",
-  "//src/lib/fidl/llcpp/tests/conformance:*",
+  "//sdk/lib/fidl/cpp/wire/tests/conformance:*",
   "//src/lib/fidl/rust:*",
   "//src/lib/fidl/rust_next/conformance:*",
   "//src/lib/fidl_codec/rust:*",

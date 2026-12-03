@@ -1190,6 +1190,10 @@ config("Wno-conversion") {
   # To trim this list:
   # $ build/bazel/scripts/trim_visibility.py --target="//build/config:Wno-conversion"
   visibility = [
+    "//sdk/lib/fidl/cpp/wire/tests:*",
+    "//sdk/lib/fidl/cpp/wire/tests/conformance:*",
+    "//sdk/lib/fidl/cpp/wire/tests/integration:*",
+    "//sdk/lib/fidl/cpp/wire/tests/wire_types:*",
     "//src/connectivity/bluetooth/hci/transport/uart/cpp:*",
     "//src/connectivity/bluetooth/hci/vendor/broadcom:*",
     "//src/connectivity/bluetooth/hci/vendor/intel:*",

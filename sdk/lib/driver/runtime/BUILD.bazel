@@ -71,12 +71,12 @@ idk_cc_source_library(
     visibility = [
         "//examples/drivers:__subpackages__",
         "//sdk/lib/driver:__subpackages__",
+        "//sdk/lib/fidl/cpp/wire/tests/integration:__pkg__",
         "//sdk/lib/fidl_driver:__pkg__",
         "//src/connectivity:__subpackages__",
         "//src/devices:__subpackages__",
         "//src/graphics:__subpackages__",
         "//src/lib/ddktl:__pkg__",
-        "//src/lib/fidl/llcpp/tests/integration:__pkg__",
         "//src/media:__subpackages__",
         "//src/storage:__subpackages__",
         "//vendor/google:__subpackages__",

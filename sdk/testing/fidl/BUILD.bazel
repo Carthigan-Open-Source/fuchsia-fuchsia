@@ -70,8 +70,8 @@ fidl_library(
         "//sdk/ctf/tests/fidl/fuchsia.hwinfo:__pkg__",
         "//sdk/ctf/tests/fidl/fuchsia.settings:__pkg__",
         "//sdk/ctf/tests/pkg/fidl/cpp:__pkg__",
-        "//src/lib/fidl/llcpp/tests/conformance:__pkg__",
-        "//src/lib/fidl/llcpp/tests/message_container:__pkg__",
+        "//sdk/lib/fidl/cpp/wire/tests/conformance:__pkg__",
+        "//sdk/lib/fidl/cpp/wire/tests/message_container:__pkg__",
     ],
 )
 

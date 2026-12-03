@@ -58,7 +58,7 @@ Path | Description
 [/tools/fidl/gidl] | Source code and build templates for the GIDL tool itself.
 [/src/tests/fidl/conformance_suite] | Test definitions (`.fidl` and `.gidl` files) for conformance tests.
 [/sdk/ctf/tests/pkg/fidl/cpp/test/{test,handle}_util.h](/sdk/ctf/tests/pkg/fidl/cpp/test) | Runtime support for HLCPP conformance tests.
-[/src/lib/fidl/llcpp/tests/conformance/conformance_utils.h] | Runtime support for C++ wire types conformance tests.
+[/sdk/lib/fidl/cpp/wire/tests/conformance/conformance_utils.h] | Runtime support for C++ wire types conformance tests.
 [/src/lib/fidl/rust/gidl_util] | Runtime support for Rust conformance tests.
 [/src/tests/benchmarks/fidl/benchmark_suite] | Benchmark definitions (`.fidl` and `.gidl` files).
 [/src/tests/benchmarks/fidl] | Runtime support for benchmarks.
@@ -683,7 +683,7 @@ fidl fmt --library my_library.fidl -i
 
 [/tools/fidl/gidl]: /tools/fidl/gidl
 [/src/tests/fidl/conformance_suite]: /src/tests/fidl/conformance_suite
-[/src/lib/fidl/llcpp/tests/conformance/conformance_utils.h]: /src/lib/fidl/llcpp/tests/conformance/conformance_utils.h
+[/sdk/lib/fidl/cpp/wire/tests/conformance/conformance_utils.h]: /sdk/lib/fidl/cpp/wire/tests/conformance/conformance_utils.h
 [/src/lib/fidl/rust/gidl_util]: /src/lib/fidl/rust/gidl_util
 [/src/tests/benchmarks/fidl/benchmark_suite]: /src/tests/benchmarks/fidl/benchmark_suite
 [/src/tests/benchmarks/fidl]: /src/tests/benchmarks/fidl

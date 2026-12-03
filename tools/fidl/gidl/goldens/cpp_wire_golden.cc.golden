@@ -8,7 +8,7 @@
 #include <fidl/test.conformance/cpp/wire.h>
 #include <gtest/gtest.h>
 
-#include "src/lib/fidl/llcpp/tests/conformance/conformance_utils.h"
+#include "sdk/lib/fidl/cpp/wire/tests/conformance/conformance_utils.h"
 
 #ifdef __Fuchsia__
 #include <zircon/syscalls.h>
@@ -26,7 +26,7 @@ var1.v = bool(true);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -40,7 +40,7 @@ var1.v = int16_t(1ull);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -54,7 +54,7 @@ var1.v = uint16_t(1ull);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -68,7 +68,7 @@ var1.v = float(0);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -82,7 +82,7 @@ var1.v = double(0);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -98,7 +98,7 @@ var1.v = "abcd";
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -114,7 +114,7 @@ var1.v = "abcd";
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -129,7 +129,7 @@ var1.v = fidl::StringView();
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -143,7 +143,7 @@ var1.v = test_conformance::wire::GoldenEnum(1ull);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -157,7 +157,7 @@ var1.v = static_cast<test_conformance::wire::GoldenBits>(1ull);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -175,7 +175,7 @@ var1.v = std::move(var2);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -193,7 +193,7 @@ var1.v = std::move(var2);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -211,7 +211,7 @@ var1.v = std::move(var2);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -226,7 +226,7 @@ var1.v = fidl::WireOptional<test_conformance::wire::GoldenUnion>();
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -245,7 +245,7 @@ var1.v = std::move(var2);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -266,7 +266,7 @@ var1.v = std::move(var2);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -291,7 +291,7 @@ var1.v = std::move(var2);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -312,7 +312,7 @@ var1.v = std::move(var2);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -327,7 +327,7 @@ var1.v = fidl::VectorView<uint8_t>();
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -350,7 +350,7 @@ var1.v = std::move(var2);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -367,7 +367,7 @@ var1.v = std::move(var2);
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -381,7 +381,7 @@ var1.v = fidl::ObjectView<test_conformance::wire::GoldenBoolStruct>();
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 
@@ -406,7 +406,7 @@ var1.v = zx::event(handle_defs[0]);
 	.result = ZX_OK,
 },};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, true));
 }
 #endif  // __Fuchsia__
@@ -432,7 +432,7 @@ var1.v = zx::handle(handle_defs[0]);
 	.result = ZX_OK,
 },};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 #endif  // __Fuchsia__
@@ -448,7 +448,7 @@ var1.v = zx::handle();
 };
   const auto expected_handles = std::vector<zx_handle_disposition_t>{};
   alignas(FIDL_ALIGNMENT) auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeSuccess(
+  EXPECT_TRUE(wire_conformance_utils::EncodeSuccess(
     ::fidl::internal::WireFormatVersion::kV2, &obj, expected_bytes, expected_handles, false));
 }
 #endif  // __Fuchsia__
@@ -467,7 +467,7 @@ TEST(Conformance, GoldenBoolStruct_V2_Decode) {
 
     return ((f1.v == bool(true)));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenBoolStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenBoolStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -483,7 +483,7 @@ TEST(Conformance, GoldenIntStruct_V2_Decode) {
 
     return ((f1.v == int16_t(1ull)));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenIntStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenIntStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -499,7 +499,7 @@ TEST(Conformance, GoldenUintStruct_V2_Decode) {
 
     return ((f1.v == uint16_t(1ull)));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenUintStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenUintStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -515,7 +515,7 @@ TEST(Conformance, GoldenFloatStruct_V2_Decode) {
 
     return ((f1.v == float(0)));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenFloatStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenFloatStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -531,7 +531,7 @@ TEST(Conformance, GoldenDoubleStruct_V2_Decode) {
 
     return ((f1.v == double(0)));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenDoubleStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenDoubleStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -549,7 +549,7 @@ TEST(Conformance, GoldenStringStruct_V2_Decode) {
 
     return ((f1.v.size() == 4 && memcmp(f1.v.data(), "abcd", 4) == 0));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenStringStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenStringStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -567,7 +567,7 @@ TEST(Conformance, GoldenNullableStringStructNonNull_V2_Decode) {
 
     return ((f1.v.size() == 4 && memcmp(f1.v.data(), "abcd", 4) == 0));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableStringStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableStringStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -584,7 +584,7 @@ TEST(Conformance, GoldenNullableStringStructNull_V2_Decode) {
 
     return (f1.v.is_null());
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableStringStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableStringStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -600,7 +600,7 @@ TEST(Conformance, GoldenEnumStruct_V2_Decode) {
 
     return ((f1.v == test_conformance::wire::GoldenEnum(1ull)));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenEnumStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenEnumStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -616,7 +616,7 @@ TEST(Conformance, GoldenBitsStruct_V2_Decode) {
 
     return ((f1.v == static_cast<test_conformance::wire::GoldenBits>(1ull)));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenBitsStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenBitsStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -635,7 +635,7 @@ TEST(Conformance, GoldenTableStruct_V2_Decode) {
 
     return ((f2.has_v() && (f2.v() == int16_t(1ull))));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenTableStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenTableStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -653,7 +653,7 @@ TEST(Conformance, GoldenUnionStruct_V2_Decode) {
 
     return ((f2.Which() == test_conformance::wire::GoldenUnion::Tag::kV && (f2.v() == int16_t(1ull))));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenUnionStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenUnionStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -671,7 +671,7 @@ TEST(Conformance, GoldenNullableUnionStructNonNull_V2_Decode) {
 
     return ((f2.has_value() && f2->Which() == test_conformance::wire::GoldenUnion::Tag::kV && (f2->v() == int16_t(1ull))));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableUnionStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableUnionStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -688,7 +688,7 @@ TEST(Conformance, GoldenNullableUnionStructNull_V2_Decode) {
 
     return (!f1.v.has_value());
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableUnionStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableUnionStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -705,7 +705,7 @@ TEST(Conformance, GoldenByteArrayStruct_V2_Decode) {
 
     return (((f2[0] == uint8_t(1ull)) && (f2[1] == uint8_t(2ull)) && (f2[2] == uint8_t(3ull)) && (f2[3] == uint8_t(4ull))));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenByteArrayStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenByteArrayStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -724,7 +724,7 @@ TEST(Conformance, GoldenStructArrayStruct_V2_Decode) {
 
     return ((((f3.v == int16_t(1ull))) && ((f4.v == int16_t(2ull)))));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenStructArrayStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenStructArrayStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -744,7 +744,7 @@ TEST(Conformance, GoldenByteVectorStruct_V2_Decode) {
 
     return ((f2.size() == 12 && (f2[0] == uint8_t(1ull)) && (f2[1] == uint8_t(2ull)) && (f2[2] == uint8_t(3ull)) && (f2[3] == uint8_t(4ull)) && (f2[4] == uint8_t(1ull)) && (f2[5] == uint8_t(2ull)) && (f2[6] == uint8_t(3ull)) && (f2[7] == uint8_t(4ull)) && (f2[8] == uint8_t(1ull)) && (f2[9] == uint8_t(2ull)) && (f2[10] == uint8_t(3ull)) && (f2[11] == uint8_t(4ull))));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenByteVectorStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenByteVectorStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -763,7 +763,7 @@ TEST(Conformance, GoldenByteNullableVectorStructNonNull_V2_Decode) {
 
     return ((f2.size() == 4 && (f2[0] == uint8_t(1ull)) && (f2[1] == uint8_t(2ull)) && (f2[2] == uint8_t(3ull)) && (f2[3] == uint8_t(4ull))));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableByteVectorStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableByteVectorStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -780,7 +780,7 @@ TEST(Conformance, GoldenNullableByteVectorStructNull_V2_Decode) {
 
     return ((f1.v.data() == nullptr));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableByteVectorStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableByteVectorStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -801,7 +801,7 @@ TEST(Conformance, GoldenStructVectorStruct_V2_Decode) {
 
     return ((f2.size() == 2 && ((f3.v == int16_t(1ull))) && ((f4.v == int16_t(2ull)))));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenStructVectorStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenStructVectorStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -819,7 +819,7 @@ TEST(Conformance, GoldenNullableStructNonNull_V2_Decode) {
 
     return (((f2->v == bool(true))));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -835,7 +835,7 @@ TEST(Conformance, GoldenNullableStructNull_V2_Decode) {
 
     return ((f1.v == nullptr));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 
@@ -874,7 +874,7 @@ handle_defs[0],};
 	&& b3_info.type == 5 && b3_info.rights == 49155;
     return (b3);
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenHandleBasicRightsStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenHandleBasicRightsStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 #endif  // __Fuchsia__
@@ -914,7 +914,7 @@ handle_defs[0],};
 	;
     return (b3);
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableHandleStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableHandleStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 #endif  // __Fuchsia__
@@ -932,7 +932,7 @@ TEST(Conformance, GoldenNullableHandleStructNull_V2_Decode) {
 
     return (!f1.v.is_valid());
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableHandleStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenNullableHandleStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 #endif  // __Fuchsia__
@@ -971,7 +971,7 @@ handle_defs[0],};
 
     return ((!f2.has_v()));
   };
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenTableStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeSuccess<test_conformance::wire::GoldenTableStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), std::move(equality_check)));
 }
 #endif  // __Fuchsia__
@@ -984,7 +984,7 @@ TEST(Conformance, GoldenStringWithMaxSize2_V2_Encode_Failure) {
 var1.s = "abc";
 
   auto obj = std::move(var1);
-  EXPECT_TRUE(llcpp_conformance_utils::EncodeFailure(::fidl::internal::WireFormatVersion::kV2, &obj, ZX_ERR_INVALID_ARGS));
+  EXPECT_TRUE(wire_conformance_utils::EncodeFailure(::fidl::internal::WireFormatVersion::kV2, &obj, ZX_ERR_INVALID_ARGS));
 }
 
 
@@ -995,7 +995,7 @@ TEST(Conformance, GoldenStringStructNullBody_V2_Decode_Failure) {
 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
 };
   auto handles = std::vector<zx_handle_info_t>{};
-  EXPECT_TRUE(llcpp_conformance_utils::DecodeFailure<test_conformance::wire::GoldenStringStruct>(
+  EXPECT_TRUE(wire_conformance_utils::DecodeFailure<test_conformance::wire::GoldenStringStruct>(
     ::fidl::internal::WireFormatVersion::kV2, std::move(bytes), std::move(handles), ZX_ERR_INVALID_ARGS));
 }
 

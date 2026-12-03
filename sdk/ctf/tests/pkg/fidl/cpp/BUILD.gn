@@ -93,7 +93,7 @@ if (is_fuchsia) {
     public_configs = [ "//sdk/config" ]
     visibility = [
       ":*",
-      "//src/lib/fidl/llcpp/tests/conformance:*",
+      "//sdk/lib/fidl/cpp/wire/tests/conformance:*",
       "//src/tests/benchmarks/fidl/cpp:*",
       "//src/tests/benchmarks/fidl/cpp_wire:*",
       "//src/tests/benchmarks/fidl/driver_cpp:*",

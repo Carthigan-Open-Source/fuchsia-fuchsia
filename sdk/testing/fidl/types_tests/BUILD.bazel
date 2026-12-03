@@ -23,9 +23,9 @@ fidl_library(
         "//sdk/lib/fidl/cpp/tests/hlcpp_conversion:__pkg__",
         "//sdk/lib/fidl/cpp/tests/natural_ostream:__pkg__",
         "//sdk/lib/fidl/cpp/tests/natural_types:__pkg__",
-        "//src/lib/fidl/llcpp/tests/conformance:__pkg__",
-        "//src/lib/fidl/llcpp/tests/message_container:__pkg__",
-        "//src/lib/fidl/llcpp/tests/wire_types:__pkg__",
+        "//sdk/lib/fidl/cpp/wire/tests/conformance:__pkg__",
+        "//sdk/lib/fidl/cpp/wire/tests/message_container:__pkg__",
+        "//sdk/lib/fidl/cpp/wire/tests/wire_types:__pkg__",
     ],
     deps = ["//zircon/vdso/zx"],
 )

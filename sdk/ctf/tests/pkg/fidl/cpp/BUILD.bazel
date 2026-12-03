@@ -48,7 +48,7 @@ fx_cc_library(
     public_configs = ["//sdk/config"],  # For bazel2gn.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
-        "//src/lib/fidl/llcpp/tests/conformance:__pkg__",
+        "//sdk/lib/fidl/cpp/wire/tests/conformance:__pkg__",
         "//src/tests/benchmarks/fidl/cpp:__pkg__",
         "//src/tests/benchmarks/fidl/cpp_wire:__pkg__",
         "//src/tests/benchmarks/fidl/driver_cpp:__pkg__",

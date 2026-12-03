@@ -88,8 +88,8 @@ fidl("fidl_test") {
     "//sdk/ctf/tests/fidl/fuchsia.hwinfo:*",
     "//sdk/ctf/tests/fidl/fuchsia.settings:*",
     "//sdk/ctf/tests/pkg/fidl/cpp:*",
-    "//src/lib/fidl/llcpp/tests/conformance:*",
-    "//src/lib/fidl/llcpp/tests/message_container:*",
+    "//sdk/lib/fidl/cpp/wire/tests/conformance:*",
+    "//sdk/lib/fidl/cpp/wire/tests/message_container:*",
   ]
 }
 

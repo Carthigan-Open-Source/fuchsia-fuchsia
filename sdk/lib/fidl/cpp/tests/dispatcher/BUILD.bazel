@@ -16,7 +16,7 @@ fx_cc_test_binary(
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/fidl/cpp",
-        "//src/lib/fidl/llcpp/tests/dispatcher:client_test_helpers",
+        "//sdk/lib/fidl/cpp/wire/tests/dispatcher:client_test_helpers",
         "//zircon/system/ulib/zxtest",
     ],
 )
