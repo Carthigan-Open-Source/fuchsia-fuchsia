@@ -14,6 +14,7 @@ shared_public_deps = [
   "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
   "//src/devices/bind/fuchsia:fuchsia_cpp",
   "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_cpp",
+  "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
   "//src/lib/ddktl",
   "//third_party/acpica",
 ]

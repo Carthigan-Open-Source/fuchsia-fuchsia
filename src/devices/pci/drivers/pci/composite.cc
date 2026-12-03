@@ -38,6 +38,12 @@ fuchsia_driver_framework::CompositeNodeSpec CreateCompositeNodeSpec(const Compos
       fdf::MakeProperty2(bind_fuchsia::PCI_SUBCLASS, info.subclass),
       fdf::MakeProperty2(bind_fuchsia::PCI_INTERFACE, info.program_interface),
       fdf::MakeProperty2(bind_fuchsia::PCI_TOPO, kPciBindTopo),
+      fdf::MakeProperty2(bind_fuchsia_pci::VID, info.vendor_id),
+      fdf::MakeProperty2(bind_fuchsia_pci::DID, info.device_id),
+      fdf::MakeProperty2(bind_fuchsia_pci::CLASS, info.class_id),
+      fdf::MakeProperty2(bind_fuchsia_pci::SUBCLASS, info.subclass),
+      fdf::MakeProperty2(bind_fuchsia_pci::INTERFACE, info.program_interface),
+      fdf::MakeProperty2(bind_fuchsia_pci::TOPO, kPciBindTopo),
       fdf::MakeProperty2(bind_fuchsia_pci::SEGMENT, info.segment_group),
   };
 
@@ -60,6 +66,7 @@ fuchsia_driver_framework::CompositeNodeSpec CreateCompositeNodeSpec(const Compos
         fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.acpi.Service"),
         fdf::MakeProperty2(bind_fuchsia_acpi::BUS_TYPE, bind_fuchsia_acpi::BUS_TYPE_PCI),
         fdf::MakeProperty2(bind_fuchsia::PCI_TOPO, kPciBindTopo),
+        fdf::MakeProperty2(bind_fuchsia_pci::TOPO, kPciBindTopo),
     };
 
     parents.push_back(fuchsia_driver_framework::ParentSpec2{{

@@ -462,6 +462,10 @@ TEST_F(PciBusTests, ChildNodeProperties) {
     assert_int_property(bind_fuchsia::PCI_DID, 1u);
     assert_int_property(bind_fuchsia::PCI_CLASS, 0u);
     assert_int_property(bind_fuchsia::PCI_TOPO, PackPciBindTopo(0, 0, 0));
+    assert_int_property(bind_fuchsia_pci::VID, 0x8086u);
+    assert_int_property(bind_fuchsia_pci::DID, 1u);
+    assert_int_property(bind_fuchsia_pci::CLASS, 0u);
+    assert_int_property(bind_fuchsia_pci::TOPO, PackPciBindTopo(0, 0, 0));
     assert_int_property(bind_fuchsia_pci::SEGMENT, 0u);
   });
 }

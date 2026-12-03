@@ -244,6 +244,12 @@ zx_status_t Device::Publish() {
       fdf::MakeProperty2(bind_fuchsia::PCI_SUBCLASS, static_cast<uint32_t>(subclass())),
       fdf::MakeProperty2(bind_fuchsia::PCI_INTERFACE, static_cast<uint32_t>(prog_if())),
       fdf::MakeProperty2(bind_fuchsia::PCI_TOPO, pci_bind_topo),
+      fdf::MakeProperty2(bind_fuchsia_pci::VID, static_cast<uint32_t>(vendor_id())),
+      fdf::MakeProperty2(bind_fuchsia_pci::DID, static_cast<uint32_t>(device_id())),
+      fdf::MakeProperty2(bind_fuchsia_pci::CLASS, static_cast<uint32_t>(class_id())),
+      fdf::MakeProperty2(bind_fuchsia_pci::SUBCLASS, static_cast<uint32_t>(subclass())),
+      fdf::MakeProperty2(bind_fuchsia_pci::INTERFACE, static_cast<uint32_t>(prog_if())),
+      fdf::MakeProperty2(bind_fuchsia_pci::TOPO, pci_bind_topo),
       fdf::MakeProperty2(bind_fuchsia_pci::SEGMENT, static_cast<uint32_t>(segment_group())),
   };
 

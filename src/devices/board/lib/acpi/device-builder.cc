@@ -10,6 +10,7 @@
 
 #include <bind/fuchsia/acpi/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/pci/cpp/bind.h>
 #include <fbl/string_printf.h>
 
 #ifdef __Fuchsia__
@@ -24,6 +25,10 @@
 
 namespace acpi {
 namespace {
+
+constexpr uint32_t PackPciBindTopo(uint32_t bus, uint32_t dev, uint32_t func) {
+  return (bus << 8u) | (dev << 3u) | func;
+}
 
 device_bind_prop_t MakeProperty(zx_device_str_prop_t str_prop) {
   switch (str_prop.property_value.data_type) {
@@ -137,8 +142,9 @@ acpi::status<> DeviceBuilder::GatherResources(acpi::Acpi* acpi, acpi::Manager* m
       uint32_t bus_id = parent_->GetBusId();
       uint32_t device = (info->Address & (0xffff0000)) >> 16;
       uint32_t func = info->Address & 0x0000ffff;
-      str_props_.emplace_back(
-          OwnedStringProp(bind_fuchsia::PCI_TOPO, BIND_PCI_TOPO_PACK(bus_id, device, func)));
+      uint32_t pci_topo = PackPciBindTopo(bus_id, device, func);
+      str_props_.emplace_back(OwnedStringProp(bind_fuchsia::PCI_TOPO, pci_topo));
+      str_props_.emplace_back(OwnedStringProp(bind_fuchsia_pci::TOPO, pci_topo));
       // Should we buses_.emplace_back() here? The PCI bus driver currently publishes PCI
       // composites, so having a device on a PCI bus that uses other buses resources can't be
       // represented. Such devices don't seem to exist, but if we ever encounter one, it will need
