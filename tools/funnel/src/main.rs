@@ -223,15 +223,16 @@ async fn list_targets_main(
     let mut device_stream =
         discovery.discovery_stream(TargetInfoQuery::First).map_err(anyhow::Error::from)?;
 
-    let mut stdout = io::stdout().lock();
-
     if args.watch {
         while let Some(event) = device_stream.next().await {
             let now = Local::now();
+            // Lock stdout while writing the event, not while awaiting it.
+            let mut stdout = io::stdout().lock();
             write!(stdout, "{}\t", now.format("%Y-%m-%d %H:%M:%S"))?;
             write_target_event(&mut stdout, event)?;
         }
     } else {
+        let mut stdout = io::stdout();
         let wait_duration = Duration::from_secs(2);
         let targets = discover_target_events(&mut stdout, device_stream, wait_duration).await?;
         for target in targets {
@@ -253,12 +254,14 @@ async fn funnel_main(ctx: &EnvironmentContext, args: SubCommandHost) -> Result<(
     let device_stream =
         discovery.discovery_stream(TargetInfoQuery::First).map_err(anyhow::Error::from)?;
 
-    let mut stdout = io::stdout().lock();
+    // Rather than holding stdout's lock, lock it for each write, as other
+    // threads, such as the SIGINT handler below, log to it.
+    let mut stdout = io::stdout();
     let targets = discover_target_events(&mut stdout, device_stream, wait_duration).await?;
 
     let mut stdin = io::stdin().lock();
     let target = choose_target(&mut stdin, &mut stdout, targets, args.target_name).await?;
-    // Drop the locks we have on stdin and stdout
+    // Drop the lock we have on stdin.
     drop(stdin);
 
     log::debug!("Target to forward: {:?}", target);
@@ -289,7 +292,6 @@ async fn funnel_main(ctx: &EnvironmentContext, args: SubCommandHost) -> Result<(
     });
 
     let do_ssh_res = do_ssh_fut.await;
-    drop(stdout);
     log::info!("result from do_ssh: {:?}", do_ssh_res);
     match do_ssh_res {
         Ok(_) => {}
