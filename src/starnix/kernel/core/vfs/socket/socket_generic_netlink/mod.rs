@@ -89,6 +89,14 @@ fn extract_family_names(genl_ctrl: GenlCtrl) -> Vec<String> {
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 struct ClientId(u64);
 
+/// A newly added family, for the worker to stream its multicast groups.
+struct NewFamily<S> {
+    family: Arc<dyn GenericNetlinkFamily<S>>,
+    family_id: u16,
+    /// The family's multicast groups, without duplicates, and their IDs.
+    multicast_groups: Vec<(String, ModernGroup)>,
+}
+
 /// All state required to the generic netlink server. This struct assumes
 /// synchronous access, and should be kept inside of a GenericNetlinkServer.
 struct GenericNetlinkServerState<S> {
@@ -98,7 +106,7 @@ struct GenericNetlinkServerState<S> {
     /// list by order of ID, such that protocol N is in servers[N - MIN_FAMILY_ID].
     families: Vec<Arc<dyn GenericNetlinkFamily<S>>>,
     /// Sink for new families to setup multicast group handling.
-    new_family_sender: mpsc::UnboundedSender<Arc<dyn GenericNetlinkFamily<S>>>,
+    new_family_sender: mpsc::UnboundedSender<NewFamily<S>>,
     /// Multicast groups, identified by (family name, group name). Multicast
     /// group IDs are assigned uniquely across all generic families.
     multicast_groups: HashMap<(String, String), ModernGroup>,
@@ -113,7 +121,7 @@ struct GenericNetlinkServerState<S> {
 }
 
 impl<S: Sender<GenericMessage>> GenericNetlinkServerState<S> {
-    fn new(new_family_sender: mpsc::UnboundedSender<Arc<dyn GenericNetlinkFamily<S>>>) -> Self {
+    fn new(new_family_sender: mpsc::UnboundedSender<NewFamily<S>>) -> Self {
         Self {
             family_ids: HashMap::new(),
             families: vec![],
@@ -127,10 +135,40 @@ impl<S: Sender<GenericMessage>> GenericNetlinkServerState<S> {
     }
 
     fn add_family(&mut self, family: Arc<dyn GenericNetlinkFamily<S>>) {
+        if self.family_ids.contains_key(&family.name()) {
+            log_error!(
+                tag = NETLINK_LOG_TAG;
+                "Generic netlink family {} is already registered",
+                family.name()
+            );
+            return;
+        }
         match (self.families.len() as u16).checked_add(MIN_FAMILY_ID) {
             Some(new_family_id) => {
                 self.family_ids.insert(family.name(), new_family_id);
-                if let Err(e) = self.new_family_sender.unbounded_send(Arc::clone(&family)) {
+                // Register the family's multicast groups right away, rather than when the worker
+                // starts streaming them, so that clients can subscribe to a group as soon as
+                // they can resolve its ID. The worker streams exactly the groups registered here.
+                let mut multicast_groups = vec![];
+                for group in family.multicast_groups() {
+                    let group_id = self.get_multicast_group_id(family.name(), group.clone());
+                    if self.multicast_group_memberships.insert(group_id, HashSet::new()).is_some() {
+                        log_error!(
+                            tag = NETLINK_LOG_TAG;
+                            "Ignoring duplicate multicast group {} of generic netlink family {}",
+                            group,
+                            family.name()
+                        );
+                        continue;
+                    }
+                    multicast_groups.push((group, group_id));
+                }
+                let new_family = NewFamily {
+                    family: Arc::clone(&family),
+                    family_id: new_family_id,
+                    multicast_groups,
+                };
+                if let Err(e) = self.new_family_sender.unbounded_send(new_family) {
                     log_error!(
                         tag = NETLINK_LOG_TAG;
                         "Failed to setup multicast group handling for new generic \
@@ -321,7 +359,7 @@ struct GenericNetlinkServer<S> {
 }
 
 impl<S: Sender<GenericMessage>> GenericNetlinkServer<S> {
-    fn new(new_family_sender: mpsc::UnboundedSender<Arc<dyn GenericNetlinkFamily<S>>>) -> Self {
+    fn new(new_family_sender: mpsc::UnboundedSender<NewFamily<S>>) -> Self {
         Self { state: Arc::new(GenericNetlinkServerState::new(new_family_sender).into()) }
     }
 
@@ -381,20 +419,6 @@ impl<S: Sender<GenericMessage>> GenericNetlinkServer<S> {
         mcast_group_id: ModernGroup,
         mcast_stream: mpsc::UnboundedReceiver<NetlinkMessage<GenericMessage>>,
     ) {
-        if self
-            .state
-            .lock()
-            .multicast_group_memberships
-            .insert(mcast_group_id, HashSet::new())
-            .is_some()
-        {
-            log_error!(
-                tag = NETLINK_LOG_TAG;
-                "pipe_single_multicast_group called on group {} but group is already served",
-                mcast_group_id.0
-            );
-            return;
-        }
         let fut = mcast_stream.for_each(|mcast_message| {
             let mut state_lock = self.state.lock();
             let state = state_lock.deref_mut();
@@ -412,14 +436,10 @@ impl<S: Sender<GenericMessage>> GenericNetlinkServer<S> {
         fut.await;
     }
 
-    async fn pipe_multicast_traffic_for_family(self, family: Arc<dyn GenericNetlinkFamily<S>>) {
+    async fn pipe_multicast_traffic_for_family(self, new_family: NewFamily<S>) {
+        let NewFamily { family, family_id, multicast_groups } = new_family;
         let unordered = FuturesUnordered::new();
-        let family_name = family.name().to_string();
-        let family_id =
-            *self.state.lock().family_ids.get(&family_name).expect("Failed to get family id");
-        for mcast_group in family.multicast_groups() {
-            let mcast_group_id =
-                self.state.lock().get_multicast_group_id(family_name.clone(), mcast_group.clone());
+        for (mcast_group, mcast_group_id) in multicast_groups {
             let (sink, receiver) = mpsc::unbounded();
             unordered.push(family.stream_multicast_messages(mcast_group, family_id, sink));
             unordered.push(Box::pin(self.pipe_single_multicast_group(mcast_group_id, receiver)));
@@ -437,7 +457,7 @@ pub(crate) struct GenericNetlinkClient<S> {
 pub struct GenericNetlinkWorkerParams<S: Sender<GenericMessage>> {
     server: GenericNetlinkServer<S>,
     new_client_receiver: mpsc::UnboundedReceiver<GenericNetlinkClient<S>>,
-    new_family_receiver: mpsc::UnboundedReceiver<Arc<dyn GenericNetlinkFamily<S>>>,
+    new_family_receiver: mpsc::UnboundedReceiver<NewFamily<S>>,
 }
 
 pub async fn run_generic_netlink_worker<S: Sender<GenericMessage>>(
@@ -475,8 +495,8 @@ fn run_generic_netlink_worker_internal<S: Sender<GenericMessage>>(
     let GenericNetlinkWorkerParams { server, new_client_receiver, new_family_receiver } = params;
 
     let server_clone = server.clone();
-    let multicast_fut = new_family_receiver.for_each_concurrent(None, move |family| {
-        server_clone.clone().pipe_multicast_traffic_for_family(family)
+    let multicast_fut = new_family_receiver.for_each_concurrent(None, move |new_family| {
+        server_clone.clone().pipe_multicast_traffic_for_family(new_family)
     });
     let new_client_fut = new_client_receiver
         .for_each_concurrent(None, move |client| server.clone().run_generic_netlink_client(client));
@@ -539,6 +559,18 @@ impl<S> GenericNetlinkClientHandle<S> {
             error!(EINVAL)
         }
     }
+
+    /// Removes this client from the given multicast group. Like on Linux, dropping a group that
+    /// the client is not a member of succeeds, and dropping an unknown group fails with `EINVAL`.
+    pub(crate) fn drop_membership(&self, group_id: ModernGroup) -> Result<(), Errno> {
+        let mut state = self.server.state.lock();
+        if let Some(memberships) = state.multicast_group_memberships.get_mut(&group_id) {
+            memberships.remove(&self.client_id);
+            Ok(())
+        } else {
+            error!(EINVAL)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -595,6 +627,16 @@ mod tests {
         multicast_message_sinks: starnix_sync::Mutex<
             HashMap<String, mpsc::UnboundedSender<NetlinkMessage<GenericMessage>>>,
         >,
+        /// The number of times each group was streamed.
+        multicast_streams_started: starnix_sync::Mutex<HashMap<String, usize>>,
+        /// Whether `multicast_groups()` lists the first group twice.
+        duplicate_group: bool,
+    }
+
+    impl TestFamily {
+        fn multicast_streams_started(&self, group: &str) -> usize {
+            self.multicast_streams_started.lock().get(group).copied().unwrap_or(0)
+        }
     }
 
     #[async_trait]
@@ -604,7 +646,11 @@ mod tests {
         }
 
         fn multicast_groups(&self) -> Vec<String> {
-            vec![MCAST_GROUP_1.to_string(), MCAST_GROUP_2.to_string()]
+            let mut groups = vec![MCAST_GROUP_1.to_string(), MCAST_GROUP_2.to_string()];
+            if self.duplicate_group {
+                groups.push(MCAST_GROUP_1.to_string());
+            }
+            groups
         }
 
         async fn stream_multicast_messages(
@@ -613,6 +659,7 @@ mod tests {
             _assigned_family_id: u16,
             message_sink: mpsc::UnboundedSender<NetlinkMessage<GenericMessage>>,
         ) {
+            *self.multicast_streams_started.lock().entry(group.clone()).or_default() += 1;
             let _ = self.multicast_message_sinks.lock().insert(group, message_sink);
         }
 
@@ -896,5 +943,139 @@ mod tests {
         assert_eq!(messages_to_client_2.lock().len(), 1);
         // Client 3 did not subscribe and should not receive the message.
         assert!(messages_to_client_3.lock().is_empty());
+    }
+
+    /// Sends a message to the given multicast group of the test family and runs the worker.
+    fn send_multicast_message(
+        exec: &mut TestExecutor,
+        fut: &mut (impl Future<Output = ()> + Unpin),
+        test_family: &TestFamily,
+        group: &str,
+    ) {
+        let message_sink = test_family
+            .multicast_message_sinks
+            .lock()
+            .get(group)
+            .expect("Failed to find multicast message sender")
+            .clone();
+        let netlink_message = NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Noop);
+        message_sink.unbounded_send(netlink_message).expect("Failed to send message");
+        assert!(exec.run_until_stalled(fut) == Poll::Pending);
+    }
+
+    #[test]
+    fn test_multicast_drop_membership() {
+        let mut exec = TestExecutor::new();
+        let (netlink, test_family, fut) = netlink_with_test_family();
+        pin_mut!(fut);
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        let (messages_to_client_1, _sender_1, client_handle_1) = new_client(&netlink);
+        let (messages_to_client_2, _sender_2, client_handle_2) = new_client(&netlink);
+
+        let mcast_group_1_id = netlink
+            .server
+            .state
+            .lock()
+            .get_multicast_group_id(TEST_FAMILY.to_string(), MCAST_GROUP_1.to_string());
+        client_handle_1.add_membership(mcast_group_1_id).expect("add_membership failed");
+        client_handle_2.add_membership(mcast_group_1_id).expect("add_membership failed");
+
+        // Both subscribed clients receive messages.
+        send_multicast_message(&mut exec, &mut fut, &test_family, MCAST_GROUP_1);
+        assert_eq!(messages_to_client_1.lock().len(), 1);
+        assert_eq!(messages_to_client_2.lock().len(), 1);
+
+        // Once a client leaves the group, it stops receiving messages.
+        client_handle_1.drop_membership(mcast_group_1_id).expect("drop_membership failed");
+        send_multicast_message(&mut exec, &mut fut, &test_family, MCAST_GROUP_1);
+        assert_eq!(messages_to_client_1.lock().len(), 1);
+        assert_eq!(messages_to_client_2.lock().len(), 2);
+
+        // Dropping a group that the client is no longer a member of succeeds.
+        client_handle_1.drop_membership(mcast_group_1_id).expect("drop_membership failed");
+    }
+
+    #[test]
+    fn test_bad_multicast_drop_membership_fails() {
+        let mut exec = TestExecutor::new();
+        let (netlink, fut) = start_test_netlink();
+        pin_mut!(fut);
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+
+        let (_messages_to_client, _sender, client_handle) = new_client(&netlink);
+        assert_eq!(client_handle.drop_membership(ModernGroup(1337)), error!(EINVAL));
+    }
+
+    #[test]
+    fn test_subscribe_before_multicast_streams_start() {
+        let mut exec = TestExecutor::new();
+        let (netlink, test_family, fut) = netlink_with_test_family();
+        pin_mut!(fut);
+        let (messages_to_client, _sender, client_handle) = new_client(&netlink);
+
+        // Adding the family registers its groups, so clients can subscribe to them before the
+        // worker starts streaming them.
+        let mcast_group_1_id = *netlink
+            .server
+            .state
+            .lock()
+            .multicast_groups
+            .get(&(TEST_FAMILY.to_string(), MCAST_GROUP_1.to_string()))
+            .expect("Group should be registered when the family is added");
+        client_handle.add_membership(mcast_group_1_id).expect("add_membership failed");
+
+        // The subscription survives the worker starting to stream the group.
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        send_multicast_message(&mut exec, &mut fut, &test_family, MCAST_GROUP_1);
+        assert_eq!(messages_to_client.lock().len(), 1);
+    }
+
+    #[test]
+    fn test_add_family_twice() {
+        let mut exec = TestExecutor::new();
+        let (netlink, test_family, fut) = netlink_with_test_family();
+        // Adding a family with the same name again is ignored, so its groups are only streamed
+        // once and each message is delivered once.
+        let duplicate_family = Arc::new(TestFamily::default());
+        netlink.server.state.lock().add_family(Arc::clone(&duplicate_family) as _);
+        pin_mut!(fut);
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert_eq!(netlink.server.state.lock().families.len(), 1);
+        assert!(duplicate_family.multicast_streams_started.lock().is_empty());
+        assert!(duplicate_family.multicast_message_sinks.lock().is_empty());
+        assert_eq!(test_family.multicast_streams_started(MCAST_GROUP_1), 1);
+
+        let (messages_to_client, _sender, client_handle) = new_client(&netlink);
+        let mcast_group_1_id = netlink
+            .server
+            .state
+            .lock()
+            .get_multicast_group_id(TEST_FAMILY.to_string(), MCAST_GROUP_1.to_string());
+        client_handle.add_membership(mcast_group_1_id).expect("add_membership failed");
+        send_multicast_message(&mut exec, &mut fut, &test_family, MCAST_GROUP_1);
+        assert_eq!(messages_to_client.lock().len(), 1);
+    }
+
+    #[test]
+    fn test_duplicate_multicast_group_is_streamed_once() {
+        let mut exec = TestExecutor::new();
+        let test_family = Arc::new(TestFamily { duplicate_group: true, ..Default::default() });
+        let (netlink, fut) = start_test_netlink();
+        netlink.server.state.lock().add_family(Arc::clone(&test_family) as _);
+        pin_mut!(fut);
+        assert!(exec.run_until_stalled(&mut fut) == Poll::Pending);
+        assert_eq!(test_family.multicast_streams_started(MCAST_GROUP_1), 1);
+        assert_eq!(test_family.multicast_streams_started(MCAST_GROUP_2), 1);
+
+        // Subscribers of the duplicate group receive each message once.
+        let (messages_to_client, _sender, client_handle) = new_client(&netlink);
+        let mcast_group_1_id = netlink
+            .server
+            .state
+            .lock()
+            .get_multicast_group_id(TEST_FAMILY.to_string(), MCAST_GROUP_1.to_string());
+        client_handle.add_membership(mcast_group_1_id).expect("add_membership failed");
+        send_multicast_message(&mut exec, &mut fut, &test_family, MCAST_GROUP_1);
+        assert_eq!(messages_to_client.lock().len(), 1);
     }
 }

@@ -1573,6 +1573,10 @@ impl SocketOps for GenericNetlinkSocket {
                 let group_id: u32 = optval.read(current_task)?;
                 self.client.add_membership(ModernGroup(group_id))
             }
+            (SOL_NETLINK, NETLINK_DROP_MEMBERSHIP) => {
+                let group_id: u32 = optval.read(current_task)?;
+                self.client.drop_membership(ModernGroup(group_id))
+            }
             _ => self.lock().setsockopt(current_task, level, optname, optval),
         }
     }

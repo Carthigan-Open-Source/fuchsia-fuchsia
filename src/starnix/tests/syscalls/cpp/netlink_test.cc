@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <format>
+#include <limits>
 #include <thread>
 
 #include <fbl/unique_fd.h>
@@ -148,6 +149,88 @@ class NetlinkGenericTest : public NetlinkTest<NETLINK_GENERIC> {
       return std::nullopt;
     }
     return input.id;
+  }
+
+  // Returns the ID of the first multicast group of the given family, or std::nullopt if the family
+  // does not exist or has no multicast groups.
+  std::optional<uint32_t> GetFirstMulticastGroupId(std::string_view family_name) {
+    test_helper::NetlinkEncoder encoder(GENL_ID_CTRL, NLM_F_REQUEST);
+    encoder.BeginGenetlinkHeader(CTRL_CMD_GETFAMILY);
+    encoder.BeginNla(CTRL_ATTR_FAMILY_NAME);
+    encoder.WriteString(family_name);
+    // Linux requires the family name to be NUL-terminated.
+    encoder.Write('\0');
+    encoder.EndNla();
+    if (SendMsg(encoder) < 0) {
+      ADD_FAILURE() << "sendmsg failed: " << strerror(errno);
+      return std::nullopt;
+    }
+
+    alignas(nlmsghdr) char buf[4096];
+    ssize_t len = recv(nl_sock_.get(), buf, sizeof(buf), 0);
+    if (len < 0) {
+      ADD_FAILURE() << "recv failed: " << strerror(errno);
+      return std::nullopt;
+    }
+    const nlmsghdr* hdr = reinterpret_cast<const nlmsghdr*>(buf);
+    if (!MY_NLMSG_OK(hdr, len)) {
+      ADD_FAILURE() << "Malformed CTRL_CMD_GETFAMILY reply for " << family_name;
+      return std::nullopt;
+    }
+    if (hdr->nlmsg_type == NLMSG_ERROR) {
+      if (hdr->nlmsg_len < NLMSG_LENGTH(sizeof(nlmsgerr))) {
+        ADD_FAILURE() << "Short NLMSG_ERROR reply for " << family_name;
+        return std::nullopt;
+      }
+      // Only a missing family is expected to fail.
+      const nlmsgerr* err = static_cast<const nlmsgerr*>(NLMSG_DATA(hdr));
+      EXPECT_EQ(err->error, -ENOENT) << "CTRL_CMD_GETFAMILY failed for " << family_name;
+      return std::nullopt;
+    }
+    if (hdr->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN) {
+      ADD_FAILURE() << "Short CTRL_CMD_GETFAMILY reply for " << family_name;
+      return std::nullopt;
+    }
+
+    std::optional<uint32_t> group_id;
+    const char* attrs = static_cast<const char*>(NLMSG_DATA(hdr)) + GENL_HDRLEN;
+    ForEachNla(attrs, hdr->nlmsg_len - NLMSG_HDRLEN - GENL_HDRLEN,
+               [&](uint16_t type, const char* data, size_t data_len) {
+                 if (type != CTRL_ATTR_MCAST_GROUPS) {
+                   return;
+                 }
+                 // Each nested attribute describes one multicast group.
+                 ForEachNla(data, data_len, [&](uint16_t, const char* group, size_t group_len) {
+                   ForEachNla(group, group_len, [&](uint16_t type, const char* value, size_t len) {
+                     if (!group_id && type == CTRL_ATTR_MCAST_GRP_ID && len >= sizeof(uint32_t)) {
+                       uint32_t id;
+                       memcpy(&id, value, sizeof(id));
+                       group_id = id;
+                     }
+                   });
+                 });
+               });
+    return group_id;
+  }
+
+ private:
+  // Calls `f(type, data, data_len)` for each netlink attribute in `data`.
+  template <typename F>
+  static void ForEachNla(const char* data, size_t len, F&& f) {
+    while (len >= NLA_HDRLEN) {
+      const nlattr* nla = reinterpret_cast<const nlattr*>(data);
+      if (nla->nla_len < NLA_HDRLEN || nla->nla_len > len) {
+        return;
+      }
+      f(static_cast<uint16_t>(nla->nla_type & NLA_TYPE_MASK), data + NLA_HDRLEN,
+        nla->nla_len - NLA_HDRLEN);
+      size_t step = NLA_ALIGN(nla->nla_len);
+      if (step >= len) {
+        return;
+      }
+      data += step;
+      len -= step;
+    }
   }
 };
 
@@ -1180,6 +1263,44 @@ TEST_F(NetlinkGenericTest, PartialCtrlAttrPolicy) {
       .nla_len = 2,
   });
   ASSERT_THAT(SendMsg(encoder), SyscallSucceeds());
+}
+
+TEST_F(NetlinkGenericTest, DropMembership) {
+  // Linux and Starnix register different generic netlink families, so use the first of these
+  // families that has a multicast group: nlctrl on Linux, and TASKSTATS on Starnix.
+  std::optional<uint32_t> group;
+  for (std::string_view family :
+       {std::string_view("nlctrl"), std::string_view(TASKSTATS_GENL_NAME)}) {
+    group = GetFirstMulticastGroupId(family);
+    if (group) {
+      break;
+    }
+  }
+  ASSERT_TRUE(group.has_value()) << "No generic netlink family with a multicast group";
+
+  uint32_t id = *group;
+  // Dropping a group that the socket has never joined succeeds.
+  EXPECT_THAT(setsockopt(nl_sock_.get(), SOL_NETLINK, NETLINK_DROP_MEMBERSHIP, &id, sizeof(id)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(nl_sock_.get(), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &id, sizeof(id)),
+              SyscallSucceeds());
+  EXPECT_THAT(setsockopt(nl_sock_.get(), SOL_NETLINK, NETLINK_DROP_MEMBERSHIP, &id, sizeof(id)),
+              SyscallSucceeds());
+  // Dropping a group that the socket has left succeeds.
+  EXPECT_THAT(setsockopt(nl_sock_.get(), SOL_NETLINK, NETLINK_DROP_MEMBERSHIP, &id, sizeof(id)),
+              SyscallSucceeds());
+  // The socket can join the group again.
+  EXPECT_THAT(setsockopt(nl_sock_.get(), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &id, sizeof(id)),
+              SyscallSucceeds());
+}
+
+TEST_F(NetlinkGenericTest, DropMembershipUnknownGroup) {
+  for (uint32_t group : {uint32_t{0}, std::numeric_limits<uint32_t>::max()}) {
+    SCOPED_TRACE(group);
+    EXPECT_THAT(
+        setsockopt(nl_sock_.get(), SOL_NETLINK, NETLINK_DROP_MEMBERSHIP, &group, sizeof(group)),
+        SyscallFailsWithErrno(EINVAL));
+  }
 }
 
 // Regression test for syzkaller finding on https://fxbug.dev/389503570.
