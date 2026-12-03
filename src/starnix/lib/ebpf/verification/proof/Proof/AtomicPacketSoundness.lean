@@ -205,7 +205,7 @@ theorem check_atomic_access_ok_spec
 theorem Stack_load_written_scalar_rel2
     {env : ExecEnv} {vCounter : Nat}
     {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64}
+    {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {self : verifier.Stack} (hs : StackValid env vCounter self)
     {stk₁ stk₂ : StackMem}
     {offset : verifier.StackOffset} {effOff : BitVec 64} {width : api.DataWidth}
@@ -213,7 +213,7 @@ theorem Stack_load_written_scalar_rel2
     (hunw : loaded_data.unwritten_mask = 0#u64)
     (hoff_rel : ConcretizesScalar64Rel2 offset effOff effOff)
     (hok : verifier.Stack.load self offset width = ok (.Ok (.ScalarValue loaded_data)))
-    (hslot_rel : StackSlotRel2 env ρ resActive isNullId arrayLen
+    (hslot_rel : StackSlotRel2 env ρ resActive isNullId arrayEpoch arrayLen
       (stackSlotType self (effOff.toNat / 8))
       (stk₁ (effOff.toNat / 8)) (stk₂ (effOff.toNat / 8))) :
     let w := DataWidth.ofCore width
@@ -315,8 +315,8 @@ private theorem extractSubValue_u32_zext (v : BitVec 64) (subIdx : Nat) :
   unfold extractSubValue DataWidth.valMask64
   bv_decide
 
-private theorem readBufWord_u32_zext
-    (buf : MemoryId → BitVec 64 → BitVec 8) (id : MemoryId) (off : BitVec 64) :
+private theorem readBufWord_u32_zext {ι : Type}
+    (buf : ι → BitVec 64 → BitVec 8) (id : ι) (off : BitVec 64) :
     ((readBufWord buf id off .u32).setWidth 32).zeroExtend 64 =
       readBufWord buf id off .u32 := by
   unfold readBufWord
@@ -328,8 +328,8 @@ private theorem insertSubValue_u32_zext (orig val : BitVec 64) (subIdx : Nat) :
   unfold insertSubValue DataWidth.valMask64
   bv_decide
 
-private theorem writeBufWord_u32_zext
-    (buf : MemoryId → BitVec 64 → BitVec 8) (id : MemoryId) (off val : BitVec 64) :
+private theorem writeBufWord_u32_zext {ι : Type} [DecidableEq ι]
+    (buf : ι → BitVec 64 → BitVec 8) (id : ι) (off val : BitVec 64) :
     writeBufWord buf id off .u32 ((val.setWidth 32).zeroExtend 64) =
       writeBufWord buf id off .u32 val := by
   funext id' off'
@@ -531,10 +531,10 @@ private theorem StateRel2Deps_atomic_stack
         wbTy? = some (r, wbTy) ∧
         r < GENERAL_REGISTER_COUNT ∧
         succ.registers.val = ctx.registers.val.set r wbTy ∧
-        TypeRel2 env ρ resActive isNullId st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)))
+        TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)))
     (hrel : StateRel2Deps env ctx dPre ρ resActive isNullId st₁ st₂)
     (hnew_rel : DataDepsHasStack dPost slotIdx = true →
-      StackSlotRel2 env ρ resActive isNullId st₁.world.arrayLen
+      StackSlotRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
         (stackSlotType s' slotIdx) newSlot₁ newSlot₂) :
     StateRel2Deps env succ dPost ρ resActive isNullId
       { pc := succ.pc.val, regs := applyAtomicWb st₁.regs wb?,
@@ -596,6 +596,7 @@ private theorem StateRel2Deps_atomic_mem
     (hbm_eq : succ.array_bounds = ctx.array_bounds)
     (hres_eq : succ.resources = ctx.resources)
     (hw_eq : w₁' = w₂')
+    (hepoch_eq : w₁'.arrayEpoch = st₁.world.arrayEpoch)
     (harr_eq : w₁'.arrayLen = st₁.world.arrayLen)
     (hnull_eq : w₁'.structFieldNull = st₁.world.structFieldNull)
     (hlive_eq : w₁'.liveResources = st₁.world.liveResources)
@@ -607,7 +608,7 @@ private theorem StateRel2Deps_atomic_mem
         wbTy? = some (r, wbTy) ∧
         r < GENERAL_REGISTER_COUNT ∧
         succ.registers.val = ctx.registers.val.set r wbTy ∧
-        TypeRel2 env ρ resActive isNullId st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)))
+        TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)))
     (hrel : StateRel2Deps env ctx dPre ρ resActive isNullId st₁ st₂) :
     StateRel2Deps env succ dPost ρ resActive isNullId
       { pc := succ.pc.val, regs := applyAtomicWb st₁.regs wb?, stack := st₁.stack, world := bumpWorldStep w₁' }
@@ -622,34 +623,35 @@ private theorem StateRel2Deps_atomic_mem
       simp only [applyAtomicWb, updateReg, hne, Bool.false_eq_true, ↓reduceIte]
       exact ⟨hr10_1, hr10_2⟩
   refine ⟨rfl, rfl, by simp [bumpWorldStep, hw_eq],
-    by simpa [bumpWorldStep, harr_eq] using harr,
+    by simpa [bumpWorldStep, hepoch_eq, harr_eq] using harr,
     by simpa [bumpWorldStep, hnull_eq] using hnull,
     by simpa [bumpWorldStep, hlive_eq] using hnodup,
     by simpa [bumpWorldStep, hres_eq, hlive_eq] using hlive,
-    by simpa [bumpWorldStep, hbm_eq, harr_eq] using hbnds,
+    by simpa [bumpWorldStep, hbm_eq, hepoch_eq, harr_eq] using hbnds,
     hr10_post.1, hr10_post.2, ?_, ?_⟩
   · intro r hr hlen hd
     rcases hwb_match with ⟨rfl, _, hregs_eq⟩ | ⟨r_wb, wbVal, wbTy, rfl, _, _, hregs_set, hwb_rel⟩
     · have hlen_pre : r < ctx.registers.val.length := by rwa [← hregs_eq]
       have hget : (succ.registers.val[r]'hlen) = (ctx.registers.val[r]'hlen_pre) := by simp [hregs_eq]
       rw [hget]
-      simpa [bumpWorldStep, harr_eq] using hregs r hr hlen_pre (hsub.1 r hr hd)
+      simpa [bumpWorldStep, hepoch_eq, harr_eq] using hregs r hr hlen_pre (hsub.1 r hr hd)
     · have hlen_pre : r < ctx.registers.val.length := by
         rw [hregs_set, List.length_set] at hlen; exact hlen
       by_cases heq : r = r_wb
       · subst heq
         have hget : (succ.registers.val[r]'hlen) = wbTy := by simp [hregs_set]
         rw [hget]
-        simpa [applyAtomicWb, updateReg, bumpWorldStep, harr_eq] using hwb_rel
+        simpa [applyAtomicWb, updateReg, bumpWorldStep, hepoch_eq, harr_eq] using hwb_rel
       · have hbeq : (r == r_wb) = false := beq_false_of_ne heq
         have hget : (succ.registers.val[r]'hlen) = (ctx.registers.val[r]'hlen_pre) := by
           simp [hregs_set, List.getElem_set_ne (Ne.symm heq)]
         rw [hget]
-        simp only [applyAtomicWb, updateReg, hbeq, Bool.false_eq_true, ↓reduceIte, bumpWorldStep, harr_eq]
+        simp only [applyAtomicWb, updateReg, hbeq, Bool.false_eq_true, ↓reduceIte,
+          bumpWorldStep, hepoch_eq, harr_eq]
         exact hregs r hr hlen_pre (hsub.1 r hr hd)
   · intro s hs hd
     rw [hstk_eq]
-    simpa [bumpWorldStep, harr_eq] using hstk s hs (hsub.2 s hs hd)
+    simpa [bumpWorldStep, hepoch_eq, harr_eq] using hstk s hs (hsub.2 s hs hd)
 
 @[reducible] private def evalNonCmpxchgRmw
     (is64 : Bool) (op : AtomicOpKind) (oldVal sVal : BitVec 64) :
@@ -687,7 +689,8 @@ private theorem atomic_alu_eval_sound
       ConcretizesScalar64Rel2 usvd effStored effStored ∧
       (∀ orig subIdx, insertSubValue orig (evalNonCmpxchgRmw is64 op oldVal sVal).1 subIdx w =
         insertSubValue orig effStored subIdx w) ∧
-      (∀ buf id off, writeBufWord buf id off w (evalNonCmpxchgRmw is64 op oldVal sVal).1 =
+      (∀ (buf : BufId → BitVec 64 → BitVec 8) (id : BufId) (off : BitVec 64),
+        writeBufWord buf id off w (evalNonCmpxchgRmw is64 op oldVal sVal).1 =
         writeBufWord buf id off w effStored) := by
   dsimp only
   cases op with
@@ -1088,7 +1091,7 @@ private theorem atomic_operation_backward
                                   wbTy? = some (r, wbTy) ∧
                                   r < GENERAL_REGISTER_COUNT ∧
                                   succ.registers.val = ctx.registers.val.set r wbTy ∧
-                                  TypeRel2 env ρ resActive isNullId st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)) := by
+                                  TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)) := by
                               have hn1_regs : n1.registers = ctx.registers := by rw [← hn1_eq, hn_eq]
                               cases fetch with
                               | false =>
@@ -1100,7 +1103,7 @@ private theorem atomic_operation_backward
                                 rw [hv2_eq]
                                 exact TypeRel2_scalar_rel2_of_concretizes hconc_ld
                             -- New stack slots via Stack_store_rel2:
-                            have hrel_stored : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen
+                            have hrel_stored : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
                                 (.ScalarValue usvd) (.scalar effStored) (.scalar effStored) :=
                               TypeRel2_scalar_rel2_of_concretizes hconc_eff
                             have hrel_ss := (Stack_store_rel2 (layout₁ := l₁) (layout₂ := l₂)
@@ -1113,7 +1116,7 @@ private theorem atomic_operation_backward
                             let newSlot₂ := StackSlot.bytes
                               (insertSubValue oldSlot₂ effStored subIdx w)
                               (insertSubValue initMask₂ (~~~0#64) subIdx w)
-                            have hss_eq : StackSlotRel2 env ρ resActive isNullId st₁.world.arrayLen
+                            have hss_eq : StackSlotRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
                                 (stackSlotType s' slotIdx) newSlot₁ newSlot₂ := by
                               dsimp only [newSlot₁, newSlot₂, slotIdx, subIdx, effOff]
                               cases is64 with
@@ -1265,7 +1268,7 @@ private theorem atomic_operation_backward
                                     ComputationContext_check_memory_access_ok_spec hbw hconc_base.1 hchk
                                 have hal_eff := hal_mem baseOff hconc_base.1
                                 let effOff := baseOff + sextOffset16 off.bv
-                                let oldVal := readBufWord st₁.world.bufBytes (renameMemId ρ id) effOff w
+                                let oldVal := readBufWord st₁.world.bufBytes (.mem (renameMemId ρ id)) effOff w
                                 have hld_eq_unk : loaded_data = unknownWrittenScalarWidth w := by
                                   rw [← hw_core]
                                   exact (verifier.Type.ScalarValue.inj (hv2_unk.trans hv2_eq)).symm
@@ -1285,7 +1288,7 @@ private theorem atomic_operation_backward
                                       wbTy? = some (r, wbTy) ∧
                                       r < GENERAL_REGISTER_COUNT ∧
                                       succ.registers.val = ctx.registers.val.set r wbTy ∧
-                                      TypeRel2 env ρ resActive isNullId st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)) := by
+                                      TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)) := by
                                   have hn1_regs : n1.registers = ctx.registers := by rw [← hn1_eq, hn_eq]
                                   cases fetch with
                                   | false =>
@@ -1297,15 +1300,15 @@ private theorem atomic_operation_backward
                                     rw [hv2_eq]
                                     exact TypeRel2_scalar_rel2_of_concretizes hconc_ld
                                 let w₁' : WorldState :=
-                                  { st₁.world with bufBytes := writeBufWord st₁.world.bufBytes (renameMemId ρ id) effOff w effStored }
+                                  { st₁.world with bufBytes := writeBufWord st₁.world.bufBytes (.mem (renameMemId ρ id)) effOff w effStored }
                                 let w₂' : WorldState :=
-                                  { st₂.world with bufBytes := writeBufWord st₂.world.bufBytes (renameMemId ρ id) effOff w effStored }
+                                  { st₂.world with bufBytes := writeBufWord st₂.world.bufBytes (.mem (renameMemId ρ id)) effOff w effStored }
                                 have hw'_eq : w₁' = w₂' := by dsimp [w₁', w₂']; rw [hrel.2.2.1]
                                 have hrel_post := StateRel2Deps_atomic_mem
                                   (hsucc_stk.trans (by rw [← hn1_eq, hn_eq]))
                                   (hsucc_bm.trans (by rw [← hn1_eq, hn_eq]))
                                   (hsucc_res.trans (by rw [← hn1_eq, hn_eq]))
-                                  hw'_eq rfl rfl rfl hsub_all hwb_match hrel
+                                  hw'_eq rfl rfl rfl rfl hsub_all hwb_match hrel
                                 have halloc' : (bumpWorldStep st₁.world).nextAllocId + 3 * F < 2 ^ 63 := by
                                   simp only [bumpWorldStep]; omega
                                 obtain ⟨ret, finalWorld, hr₁, hr₂, hlive_fin⟩ :=
@@ -1327,7 +1330,7 @@ private theorem atomic_operation_backward
                                     simp only [hn_ro_fp, Bool.false_eq_true, ↓reduceIte]
                                     rw [stepNextIte_eq_next (by
                                       dsimp only [w₁']
-                                      rw [hsucc_pc_val, ← hwr_eq st₁.world.bufBytes (renameMemId ρ id) effOff]
+                                      rw [hsucc_pc_val, ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ id)) effOff]
                                       dsimp only [effOff, wb?, oldVal, w, applyAtomicWb]
                                       cases is64 <;> simp [evalNonCmpxchgRmw, readBufWord_u32_zext]) hr₁]
                                     exact hr₁
@@ -1336,7 +1339,7 @@ private theorem atomic_operation_backward
                                     simp only [hn_ro_fp, Bool.false_eq_true, ↓reduceIte]
                                     rw [stepNextIte_eq_next (by
                                       dsimp only [w₁']
-                                      rw [hsucc_pc_val, ← hwr_eq st₁.world.bufBytes (renameMemId ρ id) effOff]
+                                      rw [hsucc_pc_val, ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ id)) effOff]
                                       dsimp only [effOff, wb?, oldVal, w, applyAtomicWb]
                                       cases f <;> cases is64 <;> simp [evalNonCmpxchgRmw, readBufWord_u32_zext]) hr₁]
                                     exact hr₁
@@ -1354,7 +1357,7 @@ private theorem atomic_operation_backward
                                     rw [stepNextIte_eq_next (by
                                       dsimp only [w₂']
                                       rw [hsucc_pc_val, hbuf_eq,
-                                          ← hwr_eq st₁.world.bufBytes (renameMemId ρ id) effOff]
+                                          ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ id)) effOff]
                                       dsimp only [effOff, wb?, oldVal, w, applyAtomicWb]
                                       cases is64 <;> simp [evalNonCmpxchgRmw, readBufWord_u32_zext]) hr₂]
                                     exact hr₂
@@ -1364,7 +1367,7 @@ private theorem atomic_operation_backward
                                     rw [stepNextIte_eq_next (by
                                       dsimp only [w₂']
                                       rw [hsucc_pc_val, hbuf_eq,
-                                          ← hwr_eq st₁.world.bufBytes (renameMemId ρ id) effOff]
+                                          ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ id)) effOff]
                                       dsimp only [effOff, wb?, oldVal, w, applyAtomicWb]
                                       cases f <;> cases is64 <;> simp [evalNonCmpxchgRmw, readBufWord_u32_zext]) hr₂]
                                     exact hr₂
@@ -2099,10 +2102,10 @@ private theorem raw_atomic_cmpxchg_backward
                           let slotIdx := effOff.toNat / 8
                           let subIdx := effOff.toNat % 8
                           let oldSlice := extractSubValue oldSlot₁ subIdx w
-                          have hrel_v1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen v1
+                          have hrel_v1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen v1
                               (.scalar oldSlice) (.scalar oldSlice) := by
                             rw [hv1_eq]; exact TypeRel2_scalar_rel2_of_concretizes hconc_ld
-                          have hrel_v3 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen v3
+                          have hrel_v3 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen v3
                               (.scalar r0Val₁) (.scalar r0Val₁) := by
                             rw [hv3_eq]; exact TypeRel2_scalar_rel2_of_concretizes hconc_r0
                           have hcb_sound := (compute_branch_ok_sound (op := .eq) hctx hrel hl₁ hl₂
@@ -2119,9 +2122,9 @@ private theorem raw_atomic_cmpxchg_backward
                                 n3.array_bounds = ctx.array_bounds ∧
                                 n3.resources = ctx.resources ∧
                                 TypeValid env vCounter storedTy ∧
-                                TypeRel2 env ρ resActive isNullId st₁.world.arrayLen c_dst
+                                TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen c_dst
                                   (.scalar oldSlice) (.scalar oldSlice) ∧
-                                TypeRel2 env ρ resActive isNullId st₁.world.arrayLen storedTy
+                                TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen storedTy
                                   (.scalar effStored) (.scalar effStored) ∧
                                 verifier.Stack.store ctx.stack offset_sum storedTy
                                   (if is64 then .U64 else .U32) = ok (.Ok (), s') ∧
@@ -2263,7 +2266,7 @@ private theorem raw_atomic_cmpxchg_backward
                           let newSlot₂ := StackSlot.bytes
                             (insertSubValue oldSlot₂ effStored subIdx w)
                             (insertSubValue initMask₂ (~~~0#64) subIdx w)
-                          have hss_eq : StackSlotRel2 env ρ resActive isNullId st₁.world.arrayLen
+                          have hss_eq : StackSlotRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
                               (stackSlotType s' slotIdx) newSlot₁ newSlot₂ := by
                             dsimp only [newSlot₁, newSlot₂, slotIdx, subIdx, effOff]
                             cases is64 with
@@ -2291,7 +2294,7 @@ private theorem raw_atomic_cmpxchg_backward
                                 some (0, c_dst) = some (r, wbTy) ∧
                                 r < GENERAL_REGISTER_COUNT ∧
                                 n3.registers.val = ctx.registers.val.set r wbTy ∧
-                                TypeRel2 env ρ resActive isNullId st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)) :=
+                                TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)) :=
                             Or.inr ⟨0, oldSlice, c_dst, rfl, rfl, by decide, hregs_n3, hrel_cdst⟩
                           have hrel_post := StateRel2Deps_atomic_stack
                             (by dsimp only [slotIdx, effOff]; rw [hslot_idx_eq]; exact hslot_lt64)
@@ -2390,17 +2393,17 @@ private theorem raw_atomic_cmpxchg_backward
                               ComputationContext_check_memory_access_ok_spec hbw hconc_base.1 hchk
                           have hal_eff := hal_mem baseOff hconc_base.1
                           let effOff := baseOff + sextOffset16 off.bv
-                          let oldVal := readBufWord st₁.world.bufBytes (renameMemId ρ id) effOff w
+                          let oldVal := readBufWord st₁.world.bufBytes (.mem (renameMemId ρ id)) effOff w
                           have hld_eq_unk : loaded_data = unknownWrittenScalarWidth w := by
                             rw [← hw_core]
                             exact (verifier.Type.ScalarValue.inj (hv1_unk.trans hv1_eq)).symm
                           have hconc_ld : ConcretizesScalar64Rel2 loaded_data oldVal oldVal := by
                             rw [hld_eq_unk]
                             exact concretizesScalar64Rel2_readBufWord _ _ _ w
-                          have hrel_v1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen v1
+                          have hrel_v1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen v1
                               (.scalar oldVal) (.scalar oldVal) := by
                             rw [hv1_eq]; exact TypeRel2_scalar_rel2_of_concretizes hconc_ld
-                          have hrel_v3 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen v3
+                          have hrel_v3 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen v3
                               (.scalar r0Val₁) (.scalar r0Val₁) := by
                             rw [hv3_eq]; exact TypeRel2_scalar_rel2_of_concretizes hconc_r0
                           have hcb_sound := (compute_branch_ok_sound (op := .eq) hctx hrel hl₁ hl₂
@@ -2416,12 +2419,13 @@ private theorem raw_atomic_cmpxchg_backward
                                 n3.array_bounds = ctx.array_bounds ∧
                                 n3.resources = ctx.resources ∧
                                 (MemoryOrigin.ofCore origin).isWritable = true ∧
-                                TypeRel2 env ρ resActive isNullId st₁.world.arrayLen c_dst
+                                TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen c_dst
                                   (.scalar oldVal) (.scalar oldVal) ∧
-                                (∀ buf mid o, writeBufWord buf mid o w
-                                  (if is64 then (if oldVal == r0Val₁ then sVal₁ else oldVal)
-                                   else ((if oldVal.setWidth 32 == r0Val₁.setWidth 32 then sVal₁.setWidth 32
-                                          else oldVal.setWidth 32).zeroExtend 64)) =
+                                (∀ (buf : BufId → BitVec 64 → BitVec 8) (mid : BufId) (o : BitVec 64),
+                                  writeBufWord buf mid o w
+                                    (if is64 then (if oldVal == r0Val₁ then sVal₁ else oldVal)
+                                     else ((if oldVal.setWidth 32 == r0Val₁.setWidth 32 then sVal₁.setWidth 32
+                                            else oldVal.setWidth 32).zeroExtend 64)) =
                                   writeBufWord buf mid o w effStored) := by
                             cases hcond : cond with
                             | true =>
@@ -2549,9 +2553,9 @@ private theorem raw_atomic_cmpxchg_backward
                             hmem3, hpc_n3, hregs_n3, hstk_n3, hbm_n3, hres_n3,
                             hw_orig, hrel_cdst, hwr_eq⟩
                           let w₁' : WorldState :=
-                            { st₁.world with bufBytes := writeBufWord st₁.world.bufBytes (renameMemId ρ id) effOff w effStored }
+                            { st₁.world with bufBytes := writeBufWord st₁.world.bufBytes (.mem (renameMemId ρ id)) effOff w effStored }
                           let w₂' : WorldState :=
-                            { st₂.world with bufBytes := writeBufWord st₂.world.bufBytes (renameMemId ρ id) effOff w effStored }
+                            { st₂.world with bufBytes := writeBufWord st₂.world.bufBytes (.mem (renameMemId ρ id)) effOff w effStored }
                           have hw'_eq : w₁' = w₂' := by dsimp [w₁', w₂']; rw [hrel.2.2.1]
                           have hwb_match :
                               (some (0, oldVal) = none ∧ some (0, c_dst) = none ∧ n3.registers = ctx.registers) ∨
@@ -2560,10 +2564,10 @@ private theorem raw_atomic_cmpxchg_backward
                                 some (0, c_dst) = some (r, wbTy) ∧
                                 r < GENERAL_REGISTER_COUNT ∧
                                 n3.registers.val = ctx.registers.val.set r wbTy ∧
-                                TypeRel2 env ρ resActive isNullId st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)) :=
+                                TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen wbTy (.scalar wbVal) (.scalar wbVal)) :=
                             Or.inr ⟨0, oldVal, c_dst, rfl, rfl, by decide, hregs_n3, hrel_cdst⟩
                           have hrel_post := StateRel2Deps_atomic_mem
-                            hstk_n3 hbm_n3 hres_n3 hw'_eq rfl rfl rfl hsub_all hwb_match hrel
+                            hstk_n3 hbm_n3 hres_n3 hw'_eq rfl rfl rfl rfl hsub_all hwb_match hrel
                           have halloc' : (bumpWorldStep st₁.world).nextAllocId + 3 * F < 2 ^ 63 := by
                             simp only [bumpWorldStep]; omega
                           obtain ⟨ret, finalWorld, hr₁, hr₂, hlive_fin⟩ :=
@@ -2581,7 +2585,7 @@ private theorem raw_atomic_cmpxchg_backward
                               hin_bnds, hal_eff, Bool.not_true, hv_src1, hv_r0_1]
                             rw [stepNextIte_eq_next (by
                               dsimp only [w₁']
-                              rw [hpc_n3, ← hwr_eq st₁.world.bufBytes (renameMemId ρ id) effOff]
+                              rw [hpc_n3, ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ id)) effOff]
                               dsimp only [effOff, oldVal, w, applyAtomicWb]
                               cases is64 <;> simp [readBufWord_u32_zext]) hr₁]
                             exact hr₁
@@ -2594,7 +2598,7 @@ private theorem raw_atomic_cmpxchg_backward
                               hin_bnds, hal_eff, Bool.not_true, hv_src2, hv_r0_2]
                             rw [stepNextIte_eq_next (by
                               dsimp only [w₂']
-                              rw [hpc_n3, hbuf_eq, ← hwr_eq st₁.world.bufBytes (renameMemId ρ id) effOff]
+                              rw [hpc_n3, hbuf_eq, ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ id)) effOff]
                               dsimp only [effOff, oldVal, w, applyAtomicWb]
                               cases is64 <;> simp [readBufWord_u32_zext]) hr₂]
                             exact hr₂
@@ -2716,15 +2720,16 @@ private theorem u64Scalar_eq_ok_true {a b : U64ScalarValueData}
 
 private theorem packet_type_eq_matchesVal
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
-    {resActive isNullId : MemoryId → Bool} {arrLen : MemoryId → BitVec 64}
+    {resActive isNullId : MemoryId → Bool}
+    {arrEpoch : MemoryId → Nat} {arrLen : MemoryId → Nat → BitVec 64}
     {pktTy v : verifier.Type} {val₁ val₂ : RuntimeVal}
     (hpkt : PacketTypeConforms (some pktTy) env.packetCtx)
     (heq : verifier.Type.Insts.CoreCmpPartialEqType.eq v pktTy = ok true)
-    (hrel : TypeRel2 env ρ resActive isNullId arrLen v val₁ val₂) :
+    (hrel : TypeRel2 env ρ resActive isNullId arrEpoch arrLen v val₁ val₂) :
     ∃ pktSpec,
       env.packetCtx = some pktSpec ∧
-      pktSpec.matchesVal val₁ = true ∧
-      pktSpec.matchesVal val₂ = true := by
+      pktSpec.matchesVal arrEpoch val₁ = true ∧
+      pktSpec.matchesVal arrEpoch val₂ = true := by
   cases hctx_pkt : env.packetCtx with
   | none => rw [hctx_pkt] at hpkt; cases pktTy <;> exact False.elim hpkt
   | some pktSpec =>
@@ -3217,11 +3222,11 @@ theorem visit_loadPacket_backward
         · unfold runSteps step
           rcases hind_disj with ⟨rfl, rfl⟩ | ⟨reg, iv, rfl, hn_ge, _, hiv2, rfl⟩
           · simp only [hrel.2.1, hlt_pc, ↓reduceDIte, hinsn_at, henv_pkt,
-              hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-              Option.map_none, hovf, hw_eq, hlive_empty1, List.isEmpty_nil]
+              hw_eq, hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+              Option.map_none, hovf, hlive_empty1, List.isEmpty_nil]
           · simp only [hrel.2.1, hlt_pc, ↓reduceDIte, hinsn_at, henv_pkt,
-              hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-              Option.map_some, hn_ge, hiv2, hovf, hw_eq, hlive_empty1, List.isEmpty_nil]
+              hw_eq, hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+              Option.map_some, hn_ge, hiv2, hovf, hlive_empty1, List.isEmpty_nil]
       · have hovf_f : BitVec.saddOverflow indVal32 imm.bv = false := Bool.eq_false_iff.mpr hovf
         cases horacle : env.packetOracle st₁.world.stepCount (indVal32 + imm.bv) w with
         | none =>
@@ -3237,11 +3242,11 @@ theorem visit_loadPacket_backward
           · unfold runSteps step
             rcases hind_disj with ⟨rfl, rfl⟩ | ⟨reg, iv, rfl, hn_ge, _, hiv2, rfl⟩
             · simp only [hrel.2.1, hlt_pc, ↓reduceDIte, hinsn_at, henv_pkt,
-                hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-                Option.map_none, hovf_f, hw_eq, horacle, hlive_empty1, List.isEmpty_nil]
+                hw_eq, hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+                Option.map_none, hovf_f, horacle, hlive_empty1, List.isEmpty_nil]
             · simp only [hrel.2.1, hlt_pc, ↓reduceDIte, hinsn_at, henv_pkt,
-                hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-                Option.map_some, hn_ge, hiv2, hovf_f, hw_eq, horacle, hlive_empty1, List.isEmpty_nil]
+                hw_eq, hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+                Option.map_some, hn_ge, hiv2, hovf_f, horacle, hlive_empty1, List.isEmpty_nil]
         | some loadedVal =>
           let clobber (l : HostLayout) (sec : SecretInit) (st : MachineState) (r : Nat) : RuntimeVal :=
             if r == 0 then .scalar (loadedVal &&& w.valMask64)
@@ -3275,11 +3280,11 @@ theorem visit_loadPacket_backward
               have ha9 := ha9_get r hr hlen
               by_cases h15 : 1 ≤ r ∧ r ≤ 5
               · simp only [h15, and_self, ↓reduceIte] at ha9
-                change TypeRel2 env ρ resActive isNullId _ (a9.val[r]'hlen) _ _
+                change TypeRel2 env ρ resActive isNullId _ _ (a9.val[r]'hlen) _ _
                 rw [ha9]
                 simp [TypeRel2]
               · simp only [h15, ↓reduceIte] at ha9
-                change TypeRel2 env ρ resActive isNullId _ (a9.val[r]'hlen) _ _
+                change TypeRel2 env ρ resActive isNullId _ _ (a9.val[r]'hlen) _ _
                 rw [ha9]
                 by_cases hr0 : r = 0
                 · subst hr0
@@ -3325,13 +3330,13 @@ theorem visit_loadPacket_backward
           · unfold runSteps step
             rcases hind_disj with ⟨rfl, rfl⟩ | ⟨reg, iv, rfl, hn_ge, _, hiv2, rfl⟩
             · simp only [hrel.2.1, hlt_pc, ↓reduceDIte, hinsn_at, henv_pkt,
-                hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-                Option.map_none, hovf_f, hw_eq, horacle]
+                hw_eq, hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+                Option.map_none, hovf_f, horacle]
               rw [stepNextIte_eq_next (by dsimp [st₂', clobber]; rw [hsucc_pc, hw_eq]) hr₂]
               exact hr₂
             · simp only [hrel.2.1, hlt_pc, ↓reduceDIte, hinsn_at, henv_pkt,
-                hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-                Option.map_some, hn_ge, hiv2, hovf_f, hw_eq, horacle]
+                hw_eq, hmatch_r6_2, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+                Option.map_some, hn_ge, hiv2, hovf_f, horacle]
               rw [stepNextIte_eq_next (by dsimp [st₂', clobber]; rw [hsucc_pc, hw_eq]) hr₂]
               exact hr₂
 

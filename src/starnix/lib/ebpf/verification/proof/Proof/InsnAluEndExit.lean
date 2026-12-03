@@ -158,10 +158,11 @@ theorem ComputationContext_compute_source_ok_valid
 
 theorem TypeRel2_scalar_rel2_of_concretizes
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
-    {resActive isNullId : MemoryId → Bool} {arrayLen : MemoryId → BitVec 64}
+    {resActive isNullId : MemoryId → Bool}
+    {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {d : U64ScalarValueData} {x₁ x₂ : BitVec 64}
     (hc : ConcretizesScalar64Rel2 d x₁ x₂) :
-    TypeRel2 env ρ resActive isNullId arrayLen (.ScalarValue d) (.scalar x₁) (.scalar x₂) := by
+    TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen (.ScalarValue d) (.scalar x₁) (.scalar x₂) := by
   by_cases hd : d = uninitScalar64
   · simp [TypeRel2, hd]
   · simp only [TypeRel2, hd, ↓reduceIte]
@@ -176,7 +177,7 @@ theorem ComputationContext_compute_source_evalOperand_rel2
     (hrel : StateRel2Deps env ctx deps ρ resActive isNullId st₁ st₂)
     (hlive : ∀ r, src = .Reg r → r.val = 10 ∨ DataDepsHasReg deps r.val = true)
     (hsrc : verifier.ComputationContext.compute_source ctx src = ok (.Ok t)) :
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen t
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen t
       (evalOperand st₁ (operandOfSource src))
       (evalOperand st₂ (operandOfSource src)) := by
   cases src with
@@ -200,7 +201,7 @@ theorem Type_inner_ok_valid_and_checkAlive_none
     (ht : TypeValid env vCounter t)
     (hne : t ≠ .ScalarValue uninitScalar64)
     (hinner : verifier.Type.inner t ctx = ok (.Ok u))
-    (hrel : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen t v₁ v₂) :
+    (hrel : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen t v₁ v₂) :
     u = pureUnwrapReleasable t ∧
     TypeValid env vCounter u ∧
     checkAlive st₁.world.liveResources v₁ = none ∧
@@ -346,11 +347,12 @@ theorem mov32_scalar_branch_valid
 
 theorem mov32_scalar_branch_rel2
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
-    {resActive isNullId : MemoryId → Bool} {arrayLen : MemoryId → BitVec 64}
+    {resActive isNullId : MemoryId → Bool}
+    {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {layout₁ layout₂ : HostLayout}
     {data : U64ScalarValueData} {value : verifier.Type}
     {v₁ v₂ : RuntimeVal}
-    (hrel : TypeRel2 env ρ resActive isNullId arrayLen (.ScalarValue data) v₁ v₂)
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen (.ScalarValue data) v₁ v₂)
     (h : (do
       let i ← lift (UScalar.cast .U32 data.value)
       let v1 ← lift (UScalar.cast .U64 i)
@@ -362,7 +364,7 @@ theorem mov32_scalar_branch_rel2
       let urange ← U64Range.compute_range_for_bytes_swap ur data.urange 0#usize 0#usize 4#usize
       let usvd ← U64ScalarValueData.new v1 unknown_mask unwritten_mask urange
       ok (verifier.Type.ScalarValue usvd)) = ok value) :
-    TypeRel2 env ρ resActive isNullId arrayLen value
+    TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen value
       (.scalar (evalAlu32 .mov 0#64 (v₁.toBits layout₁ arrayLen)))
       (.scalar (evalAlu32 .mov 0#64 (v₂.toBits layout₂ arrayLen))) := by
   have hur0 : U64Range.from_scalar 0#u64 = ok { min := 0#u64, max := 0#u64 } := rfl
@@ -494,7 +496,8 @@ theorem apply_endianness_sound (doSwap : Bool) (ew : EndianWidth) (v : Std.U64) 
 
 theorem endian_scalar_valid_and_rel2
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
-    {resActive isNullId : MemoryId → Bool} {arrayLen : MemoryId → BitVec 64}
+    {resActive isNullId : MemoryId → Bool}
+    {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {doSwap : Bool} {ew : EndianWidth}
     {data usvd : U64ScalarValueData} {x : BitVec 64}
     (hconc : ConcretizesScalar64 data x)
@@ -504,7 +507,7 @@ theorem endian_scalar_valid_and_rel2
       let ur ← U64Range.impl.max
       U64ScalarValueData.new i i1 0#u64 ur) = ok usvd) :
     Scalar64Valid usvd ∧
-    TypeRel2 env ρ resActive isNullId arrayLen (.ScalarValue usvd)
+    TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen (.ScalarValue usvd)
       (.scalar (evalEndian doSwap ew x))
       (.scalar (evalEndian doSwap ew x)) := by
   obtain ⟨i, hi, hi_bv⟩ := apply_endianness_sound doSwap ew data.value
@@ -1788,7 +1791,7 @@ theorem visit_endian_backward
   have hstep_And_rel :
       ((!(st₁.regs dst8.val).isScalar && !env.allowPtrLeaks) = false) ∧
       ((!(st₂.regs dst8.val).isScalar && !env.allowPtrLeaks) = false) ∧
-      TypeRel2 env ρ resActive isNullId st₁.world.arrayLen newTy
+      TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen newTy
         (resVal l₁ st₁) (resVal l₂ st₂) := by
     rcases hcases with ⟨data, usvd, hv1_sv, hunw, rfl, hblk⟩ | ⟨hne_sv, hleak_vc1, rfl⟩
     · have hv_sv : v = .ScalarValue data := by
@@ -1806,7 +1809,8 @@ theorem visit_endian_backward
       have hx_eq := fully_initialized_eq_of_rel2_64 hunw hconc
       subst hx_eq
       obtain ⟨_, hrel_usvd⟩ := endian_scalar_valid_and_rel2 (env := env) (ρ := ρ)
-        (resActive := resActive) (isNullId := isNullId) (arrayLen := st₁.world.arrayLen)
+        (resActive := resActive) (isNullId := isNullId)
+        (arrayEpoch := st₁.world.arrayEpoch) (arrayLen := st₁.world.arrayLen)
         hconc.1 hblk
       refine ⟨by rw [hx1]; rfl, by rw [hx2]; rfl, ?_⟩
       simpa only [resVal, hx1, hx2, RuntimeVal.toBits] using hrel_usvd

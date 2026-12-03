@@ -356,7 +356,7 @@ theorem ComputationContext_reg_ok_valid_and_rel2
     (hreg : verifier.ComputationContext.reg ctx index = ok (.Ok t)) :
     index.val < REGISTER_COUNT ∧
     TypeValid env vCounter t ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen t (st₁.regs index.val) (st₂.regs index.val) := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen t (st₁.regs index.val) (st₂.regs index.val) := by
   obtain ⟨r, hr, hspec⟩ := ComputationContext_reg_spec ctx index
   rw [hreg] at hr
   have hr_eq : r = .Ok t := (ok_inj hr).symm
@@ -416,7 +416,7 @@ theorem ComputationContext_compute_source_ok_valid_and_rel2
       (match operandOfSource src with
        | .imm v => v₁ = .scalar v ∧ v₂ = .scalar v
        | .reg r => r < REGISTER_COUNT ∧ v₁ = st₁.regs r ∧ v₂ = st₂.regs r) ∧
-      TypeRel2 env ρ resActive isNullId st₁.world.arrayLen t v₁ v₂ := by
+      TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen t v₁ v₂ := by
   obtain ⟨r, hr, hspec⟩ := ComputationContext_compute_source_spec ctx src
   rw [hsrc] at hr
   have hr_eq : r = .Ok t := (ok_inj hr).symm
@@ -539,7 +539,7 @@ theorem StateRel2Deps_set_reg
     (hstk_deps : ∀ s, s < 64 → DataDepsHasStack dPost s = true → DataDepsHasStack dPre s = true)
     (hrel : StateRel2Deps env ctx dPre ρ resActive isNullId st₁ st₂)
     (hv_rel : DataDepsHasReg dPost dst = true →
-      TypeRel2 env ρ resActive isNullId st₁.world.arrayLen reg_type v₁ v₂) :
+      TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen reg_type v₁ v₂) :
     StateRel2Deps env ctx' dPost ρ resActive isNullId
       { st₁ with pc := ctx'.pc.val, regs := updateReg st₁.regs dst v₁, world := bumpWorldStep st₁.world }
       { st₂ with pc := ctx'.pc.val, regs := updateReg st₂.regs dst v₂, world := bumpWorldStep st₂.world } := by
@@ -603,7 +603,7 @@ theorem StateRel2Deps_update_array_bounds
     {mid : MemoryId} {new_bound : U64ScalarValueData}
     (hvalid : CompCtxValid env vCounter ctx)
     (hid : memIdBounded vCounter mid = true)
-    (hbound_le : new_bound.urange.min.bv ≤ st₁.world.arrayLen (renameMemId ρ mid))
+    (hbound_le : new_bound.urange.min.bv ≤ st₁.world.arrayLen (renameMemId ρ mid) (st₁.world.arrayEpoch (renameMemId ρ mid)))
     (hupd : verifier.ComputationContext.update_array_bounds ctx mid new_bound = ok ctx')
     (hrel : StateRel2Deps env ctx deps ρ resActive isNullId st₁ st₂) :
     CompCtxValid env vCounter ctx' ∧
@@ -1858,11 +1858,13 @@ private theorem scalar_zero_eq_known0 {d : scalar_value.U64ScalarValueData}
 
 theorem EntryArgConforms_valid_and_rel2
     {env : ExecEnv} {argType : verifier.Type} {ctxObj? : Option ContextObjSpec}
-    {v₁ v₂ : RuntimeVal} {arrayLen : MemoryId → BitVec 64} {nullPred : MemoryId → Bool}
-    (harr : ∀ id, arrayLen id ≤ 0xFFFF_FFFF#64)
+    {v₁ v₂ : RuntimeVal} {arrayEpoch : MemoryId → Nat}
+    {arrayLen : MemoryId → Nat → BitVec 64} {nullPred : MemoryId → Bool}
+    (hepoch : ∀ id, arrayEpoch id = 0)
+    (harr : ∀ id, arrayLen id 0 ≤ 0xFFFF_FFFF#64)
     (harg : EntryArgConforms env argType ctxObj? v₁ v₂) :
     TypeValid env 0 argType ∧
-    TypeRel2 env (fun x => x) (fun _ => false) nullPred arrayLen argType v₁ v₂ := by
+    TypeRel2 env (fun x => x) (fun _ => false) nullPred arrayEpoch arrayLen argType v₁ v₂ := by
   cases argType with
   | ScalarValue d =>
     rcases harg with ⟨_, hif⟩
@@ -1935,10 +1937,12 @@ theorem EntryArgConforms_valid_and_rel2
     have hpov : PtrOffsetValid MAX_PACKET_OFFSET (knownScalar64 0#u64) :=
       ⟨knownScalar64_valid 0#u64, rfl, by decide⟩
     refine ⟨⟨memIdBounded_of_noVerif 0 hnv, hpov⟩, ?_⟩
-    refine ⟨hpov, harr _, 0#64, concretizesScalar64Rel2_known 0#u64, ?_, ?_⟩ <;> simp [renameMemId_id]
+    refine ⟨hpov, by rw [hepoch]; exact harr _, 0#64, concretizesScalar64Rel2_known 0#u64, ?_, ?_⟩ <;>
+      simp [renameMemId_id, hepoch]
   | PtrToEndArray aid =>
     rcases harg with ⟨hnv, _, rfl, rfl⟩
-    exact ⟨memIdBounded_of_noVerif 0 hnv, harr _, by simp [renameMemId_id], by simp [renameMemId_id]⟩
+    exact ⟨memIdBounded_of_noVerif 0 hnv, by rw [hepoch]; exact harr _,
+      by simp [renameMemId_id, hepoch], by simp [renameMemId_id, hepoch]⟩
   | ConstPtrToMap mapIdx schema =>
     rcases harg with ⟨hmap, _, rfl, rfl⟩
     exact ⟨hmap, hmap, rfl, rfl⟩
@@ -1977,18 +1981,20 @@ theorem entry_context_valid_and_rel2
     have hi : r < ctx0.registers.val.length := by rw [array10_len]; exact hr
     rw [hregsI r hr ho hi]
     split_ifs with harg
-    · have hc_arg := hdum.2.2.2.2.2.2.2.2.2.1 (r - 1) harg.2
-      exact (EntryArgConforms_valid_and_rel2 (nullPred := fun _ => false) hdum.2.2.2.2.2.1 hc_arg).1
+    · have hc_arg := hdum.2.2.2.2.2.2.2.2.2.2.1 (r - 1) harg.2
+      exact (EntryArgConforms_valid_and_rel2 (nullPred := fun _ => false)
+        hdum.2.2.2.2.2.1 hdum.2.2.2.2.2.2.1 hc_arg).1
     · exact hvalidD.1 _ (List.getElem_mem hi)
   · intro layout₁ layout₂ secret₁ secret₂ hl₁ hl₂
     dsimp only
     set st₁ := mkInit layout₁ secret₁
     set st₂ := mkInit layout₂ secret₂
     rcases hentry.2.2.2.2.2.2 layout₁ layout₂ secret₁ secret₂ hl₁ hl₂ with
-      ⟨hpc1, hpc2, hwrld, hlive0, halloc0, harr, hr10_1, hr10_2, _, hargs, _, _⟩
+      ⟨hpc1, hpc2, hwrld, hlive0, halloc0, hepoch0, harr, hr10_1, hr10_2, _, hargs, _, _⟩
     refine ⟨halloc0, RhoValid_zero _, ?_⟩
     have hpc0 : ctxInit.pc.val = 0 := by rw [hpcI, hpcD]; rfl
-    refine ⟨by rw [hpc1, hpc0], by rw [hpc2, hpc0], hwrld, harr, fun _ _ => rfl, ?_, ?_, ?_,
+    refine ⟨by rw [hpc1, hpc0], by rw [hpc2, hpc0], hwrld,
+      fun id => by rw [hepoch0]; exact harr id, fun _ _ => rfl, ?_, ?_, ?_,
       hr10_1, hr10_2, ?_, ?_⟩
     · rw [hlive0]; exact List.nodup_nil
     · intro m
@@ -2004,7 +2010,7 @@ theorem entry_context_valid_and_rel2
       · have hc := hargs (r - 1) harg.2
         have hr_idx : r - 1 + 1 = r := by omega
         rw [hr_idx] at hc
-        exact (EntryArgConforms_valid_and_rel2 harr hc).2
+        exact (EntryArgConforms_valid_and_rel2 hepoch0 harr hc).2
       · have huninit : ctx0.registers.val[r]'hi = .ScalarValue uninitScalar64 := by
           simp only [hregsD, List.getElem_replicate]
         rw [huninit]
@@ -2060,8 +2066,8 @@ theorem concretizesScalar64Rel2_unknownWrittenWidth (w : DataWidth) (x : BitVec 
     }
   exact ⟨hc, hc, rfl⟩
 
-theorem readBufWord_le_valMask64
-    (buf : MemoryId → BitVec 64 → BitVec 8) (id : MemoryId) (off : BitVec 64) (w : DataWidth) :
+theorem readBufWord_le_valMask64 {α : Type}
+    (buf : α → BitVec 64 → BitVec 8) (id : α) (off : BitVec 64) (w : DataWidth) :
     readBufWord buf id off w ≤ w.valMask64 := by
   unfold readBufWord
   generalize buf id (off + 0#64) = b0
@@ -2074,8 +2080,8 @@ theorem readBufWord_le_valMask64
   generalize buf id (off + 7#64) = b7
   cases w <;> (unfold DataWidth.valMask64; dsimp only; bv_decide)
 
-theorem concretizesScalar64Rel2_readBufWord
-    (buf : MemoryId → BitVec 64 → BitVec 8) (id : MemoryId) (off : BitVec 64) (w : DataWidth) :
+theorem concretizesScalar64Rel2_readBufWord {α : Type}
+    (buf : α → BitVec 64 → BitVec 8) (id : α) (off : BitVec 64) (w : DataWidth) :
     ConcretizesScalar64Rel2 (unknownWrittenScalarWidth w)
       (readBufWord buf id off w) (readBufWord buf id off w) :=
   concretizesScalar64Rel2_unknownWrittenWidth w _ (readBufWord_le_valMask64 buf id off w)

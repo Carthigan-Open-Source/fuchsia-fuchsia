@@ -3235,10 +3235,11 @@ theorem Type_written_scalar_spec (t : verifier.Type) :
 theorem Type_written_scalar_some_rel2
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
     {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64}
+    {arrayEpoch : MemoryId → Nat}
+    {arrayLen : MemoryId → Nat → BitVec 64}
     {t : verifier.Type} {d : U64ScalarValueData} {v₁ v₂ : RuntimeVal}
     (hw : verifier.Type.written_scalar t = ok (some d))
-    (hrel : TypeRel2 env ρ resActive isNullId arrayLen t v₁ v₂) :
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂) :
     t = .ScalarValue d ∧
     d.unwritten_mask = 0#u64 ∧
     ∃ x : BitVec 64,
@@ -3277,12 +3278,13 @@ theorem Type_is_initialized_spec (t : verifier.Type) :
 theorem Type_is_initialized_toBits_eq
     {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
     {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64}
+    {arrayEpoch : MemoryId → Nat}
+    {arrayLen : MemoryId → Nat → BitVec 64}
     {layout₁ layout₂ : HostLayout}
     {t : verifier.Type} {v₁ v₂ : RuntimeVal}
     (ht : TypeValid env vCounter t)
     (hinit : verifier.Type.is_initialized t = ok true)
-    (hrel : TypeRel2 env ρ resActive isNullId arrayLen t v₁ v₂)
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂)
     (hl : layout₁ = layout₂) :
     v₁.toBits layout₁ arrayLen = v₂.toBits layout₂ arrayLen := by
   subst hl
@@ -3354,13 +3356,14 @@ theorem Type_is_non_zero_spec (t : verifier.Type) :
 theorem Type_is_non_zero_sound
     {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
     {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64}
+    {arrayEpoch : MemoryId → Nat}
+    {arrayLen : MemoryId → Nat → BitVec 64}
     {layout : HostLayout}
     (hlayout : ValidHostLayout layout)
     {t : verifier.Type} {v₁ v₂ : RuntimeVal}
     (ht : TypeValid env vCounter t)
     (hnz : verifier.Type.is_non_zero t = ok true)
-    (hrel : TypeRel2 env ρ resActive isNullId arrayLen t v₁ v₂) :
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂) :
     v₁.toBits layout arrayLen ≠ 0#64 ∧ v₂.toBits layout arrayLen ≠ 0#64 := by
   cases t with
   | ScalarValue d =>
@@ -3427,7 +3430,8 @@ theorem Type_check_not_released_spec
 theorem Type_check_not_released_checkAlive_none
     {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
     {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64}
+    {arrayEpoch : MemoryId → Nat}
+    {arrayLen : MemoryId → Nat → BitVec 64}
     {resources : verifier.IdSet} {liveResources : List MemoryId}
     {t : verifier.Type} {v₁ v₂ : RuntimeVal}
     (hresV : IdSetValid vCounter resources)
@@ -3438,7 +3442,7 @@ theorem Type_check_not_released_checkAlive_none
     (ht : TypeValid env vCounter t)
     (hne : t ≠ .ScalarValue uninitScalar64)
     (hchk : verifier.Type.check_not_released t resources = ok (.Ok ()))
-    (hrel : TypeRel2 env ρ resActive isNullId arrayLen t v₁ v₂) :
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂) :
     checkAlive liveResources v₁ = none ∧ checkAlive liveResources v₂ = none := by
   induction t with
   | ScalarValue d =>
@@ -3515,12 +3519,13 @@ theorem Type_unwrap_releasable_valid {env : ExecEnv} {vCounter : Nat} {t : verif
 theorem Type_unwrap_releasable_rel2
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
     {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64}
+    {arrayEpoch : MemoryId → Nat}
+    {arrayLen : MemoryId → Nat → BitVec 64}
     {t : verifier.Type} {v₁ v₂ : RuntimeVal}
-    (hrel : TypeRel2 env ρ resActive isNullId arrayLen t v₁ v₂) :
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂) :
     let w₁ := match t with | .Releasable _ _ => v₁.stripResource | _ => v₁
     let w₂ := match t with | .Releasable _ _ => v₂.stripResource | _ => v₂
-    TypeRel2 env ρ resActive isNullId arrayLen (pureUnwrapReleasable t) w₁ w₂ := by
+    TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen (pureUnwrapReleasable t) w₁ w₂ := by
   dsimp only
   cases t <;> try exact hrel
   rename_i relId inner
@@ -3637,12 +3642,13 @@ theorem Type_set_null_valid {env : ExecEnv} {vCounter : Nat}
 theorem Type_set_null_rel2
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
     {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64}
+    {arrayEpoch : MemoryId → Nat}
+    {arrayLen : MemoryId → Nat → BitVec 64}
     {t : verifier.Type} {null_id : MemoryId} {is_null : Bool}
     {v₁ v₂ : RuntimeVal}
     (hnullEq : isNullId (renameMemId ρ null_id) = is_null)
-    (hrel : TypeRel2 env ρ resActive isNullId arrayLen t v₁ v₂) :
-    TypeRel2 env ρ resActive isNullId arrayLen (pureTypeSetNull t null_id is_null) v₁ v₂ := by
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂) :
+    TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen (pureTypeSetNull t null_id is_null) v₁ v₂ := by
   cases t <;> try exact hrel
   rename_i mid inner
   unfold pureTypeSetNull
@@ -3664,12 +3670,13 @@ theorem Type_set_null_rel2
 theorem Type_set_null_stack_rel2
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
     {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64}
+    {arrayEpoch : MemoryId → Nat}
+    {arrayLen : MemoryId → Nat → BitVec 64}
     {t : verifier.Type} {null_id : MemoryId} {is_null : Bool}
     {s₁ s₂ : StackSlot}
     (hnullEq : isNullId (renameMemId ρ null_id) = is_null)
-    (hrel : StackSlotRel2 env ρ resActive isNullId arrayLen t s₁ s₂) :
-    StackSlotRel2 env ρ resActive isNullId arrayLen (pureTypeSetNull t null_id is_null) s₁ s₂ := by
+    (hrel : StackSlotRel2 env ρ resActive isNullId arrayEpoch arrayLen t s₁ s₂) :
+    StackSlotRel2 env ρ resActive isNullId arrayEpoch arrayLen (pureTypeSetNull t null_id is_null) s₁ s₂ := by
   cases t <;> try exact hrel
   rename_i mid inner
   unfold pureTypeSetNull

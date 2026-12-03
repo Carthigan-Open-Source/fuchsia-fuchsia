@@ -926,11 +926,11 @@ private theorem non_zero_scalar_eval_rhs_sound {op : JumpOp}
 
 private theorem TypeRel2_non_map_ptr_bounds
     {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
-    {resActive isNullId : MemoryId → Bool} {arrayLen : MemoryId → BitVec 64}
+    {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {l : HostLayout} (hl : ValidHostLayout l)
     {t : verifier.Type} {v₁ v₂ : RuntimeVal}
     (ht : TypeValid env vCounter t)
-    (hrel : TypeRel2 env ρ resActive isNullId arrayLen t v₁ v₂)
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂)
     (hshape : match t with
       | .PtrToStack _ | .PtrToMemory _ _ _ _ | .PtrToStruct _ _ _
       | .PtrToArray _ _ | .PtrToEndArray _ | .Releasable _ _ => True
@@ -958,11 +958,11 @@ private theorem TypeRel2_non_map_ptr_bounds
     rcases hrel with ⟨hp, _, o, hconc, rfl, rfl⟩
     have ho : o ≤ 0xFFFF_FFFF#64 :=
       BitVec.le_trans hconc.1.2.2.2 (BitVec.le_trans hp.2.2 (by decide))
-    have hb := hl.2.2.2.1 (renameMemId ρ id)
+    have hb := hl.2.2.2.1 (renameMemId ρ id) (arrayEpoch (renameMemId ρ id))
     exact ⟨rfl, canonical_ptr_bounds hb.1 hb.2 ho⟩
   | PtrToEndArray id =>
     rcases hrel with ⟨hlen, rfl, rfl⟩
-    have hb := hl.2.2.2.1 (renameMemId ρ id)
+    have hb := hl.2.2.2.1 (renameMemId ρ id) (arrayEpoch (renameMemId ρ id))
     exact ⟨rfl, canonical_ptr_bounds hb.1 hb.2 hlen⟩
   | Releasable relId inner =>
     cases inner with
@@ -1013,7 +1013,7 @@ private theorem jt_unknown_guard_eq (op : JumpOp) :
   cases op <;> rfl
 
 private theorem stripResource_toBits (v : RuntimeVal) (l : HostLayout)
-    (arrayLen : MemoryId → BitVec 64) :
+    (arrayLen : MemoryId → Nat → BitVec 64) :
     (v.stripResource).toBits l arrayLen = v.toBits l arrayLen := by
   cases v <;> rfl
 
@@ -1023,16 +1023,16 @@ private def unwrapRuntimeVal (op : verifier.Type) (v : RuntimeVal) : RuntimeVal 
   | _ => v
 
 private theorem unwrap_toBits_eq (op : verifier.Type) (v : RuntimeVal)
-    (l : HostLayout) (arrayLen : MemoryId → BitVec 64) :
+    (l : HostLayout) (arrayLen : MemoryId → Nat → BitVec 64) :
     (unwrapRuntimeVal op v).toBits l arrayLen = v.toBits l arrayLen := by
   cases op <;> simp [unwrapRuntimeVal, stripResource_toBits]
 
 private theorem Type_unwrap_releasable_rel2_clean
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
-    {resActive isNullId : MemoryId → Bool} {arrayLen : MemoryId → BitVec 64}
+    {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {op : verifier.Type} {v₁ v₂ : RuntimeVal}
-    (h : TypeRel2 env ρ resActive isNullId arrayLen op v₁ v₂) :
-    TypeRel2 env ρ resActive isNullId arrayLen (pureUnwrapReleasable op)
+    (h : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen op v₁ v₂) :
+    TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen (pureUnwrapReleasable op)
       (unwrapRuntimeVal op v₁) (unwrapRuntimeVal op v₂) := by
   have hraw := Type_unwrap_releasable_rel2 h
   cases op <;> simpa [unwrapRuntimeVal] using hraw
@@ -1049,8 +1049,8 @@ theorem compute_branch_ok_sound
     (hl₁ : ValidHostLayout l₁) (hl₂ : ValidHostLayout l₂)
     (hop1_valid : TypeValid env vCounter op1)
     (hop2_valid : TypeValid env vCounter op2)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen op1 vDst₁ vDst₂)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen op2 vSrc₁ vSrc₂)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen op1 vDst₁ vDst₂)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen op2 vSrc₁ vSrc₂)
     (hbranch : verifier.ComputationContext.compute_branch self
       (jumpTypeOfOp op) (jumpWidthOfBool is64) op1 op2 (condOpOfJump is64 op) = ok (.Ok opt)) :
     checkAlive st₁.world.liveResources vDst₁ = none ∧
@@ -1099,10 +1099,10 @@ theorem compute_branch_ok_sound
           exact (core.result.Result.Ok.inj (ok_inj hinner2)).symm
       have ht1_valid : TypeValid env vCounter t1 := ht1_eq ▸ Type_unwrap_releasable_valid hop1_valid
       have ht2_valid : TypeValid env vCounter t2 := ht2_eq ▸ Type_unwrap_releasable_valid hop2_valid
-      have hrel_t1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen t1
+      have hrel_t1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen t1
           (unwrapRuntimeVal op1 vDst₁) (unwrapRuntimeVal op1 vDst₂) :=
         ht1_eq ▸ Type_unwrap_releasable_rel2_clean hrel1
-      have hrel_t2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen t2
+      have hrel_t2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen t2
           (unwrapRuntimeVal op2 vSrc₁) (unwrapRuntimeVal op2 vSrc₂) :=
         ht2_eq ▸ Type_unwrap_releasable_rel2_clean hrel2
       generalize hwDst₁ : unwrapRuntimeVal op1 vDst₁ = wDst₁ at hrel_t1
@@ -1557,8 +1557,8 @@ theorem compute_branch_ok_sound
                   have hoy_le : oy ≤ 0xFFFF_FFFF#64 :=
                     BitVec.le_trans hoy_rel.1.2.2.2 (BitVec.le_trans hpy.2.2 (by decide))
                   obtain ⟨_, hopt⟩ := eval_same_region_ptr_ok_sound hres hox_rel hoy_rel
-                  have hb1 := evalJump64_same_base_eq hop_set (hl₁.2.2.2.1 (renameMemId ρ id1)).1 (hl₁.2.2.2.1 (renameMemId ρ id1)).2 hox_le hoy_le
-                  have hb2 := evalJump64_same_base_eq hop_set (hl₂.2.2.2.1 (renameMemId ρ id1)).1 (hl₂.2.2.2.1 (renameMemId ρ id1)).2 hox_le hoy_le
+                  have hb1 := evalJump64_same_base_eq hop_set (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hox_le hoy_le
+                  have hb2 := evalJump64_same_base_eq hop_set (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hox_le hoy_le
                   refine ⟨by nofun, by nofun, ?_⟩
                   simp only [↓reduceIte, RuntimeVal.toBits, hb1, hb2]
                   exact ⟨trivial, hopt⟩
@@ -1584,8 +1584,8 @@ theorem compute_branch_ok_sound
                     rcases hrel_t2 with ⟨_, rfl, rfl⟩
                     have hox_le : ox ≤ 0xFFFF_FFFF#64 :=
                       BitVec.le_trans hox_rel.1.2.2.2 (BitVec.le_trans hpx.2.2 (by decide))
-                    have hb1 := evalJump64_same_base_eq hop_set (hl₁.2.2.2.1 (renameMemId ρ id1)).1 (hl₁.2.2.2.1 (renameMemId ρ id1)).2 hox_le hlen
-                    have hb2 := evalJump64_same_base_eq hop_set (hl₂.2.2.2.1 (renameMemId ρ id1)).1 (hl₂.2.2.2.1 (renameMemId ρ id1)).2 hox_le hlen
+                    have hb1 := evalJump64_same_base_eq hop_set (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hox_le hlen
+                    have hb2 := evalJump64_same_base_eq hop_set (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hox_le hlen
                     refine ⟨by nofun, by nofun, ?_⟩
                     simp only [↓reduceIte, RuntimeVal.toBits, harr_eq, hb1, hb2]
                     exact ⟨trivial, fun b hb => by cases hb⟩
@@ -1647,8 +1647,8 @@ theorem compute_branch_ok_sound
                     rcases hrel_t2 with ⟨hpy, _, oy, hoy_rel, rfl, rfl⟩
                     have hoy_le : oy ≤ 0xFFFF_FFFF#64 :=
                       BitVec.le_trans hoy_rel.1.2.2.2 (BitVec.le_trans hpy.2.2 (by decide))
-                    have hb1 := evalJump64_same_base_eq hop_set (hl₁.2.2.2.1 (renameMemId ρ id1)).1 (hl₁.2.2.2.1 (renameMemId ρ id1)).2 hlen hoy_le
-                    have hb2 := evalJump64_same_base_eq hop_set (hl₂.2.2.2.1 (renameMemId ρ id1)).1 (hl₂.2.2.2.1 (renameMemId ρ id1)).2 hlen hoy_le
+                    have hb1 := evalJump64_same_base_eq hop_set (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hlen hoy_le
+                    have hb2 := evalJump64_same_base_eq hop_set (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hlen hoy_le
                     refine ⟨by nofun, by nofun, ?_⟩
                     simp only [↓reduceIte, RuntimeVal.toBits, harr_eq, hb1, hb2]
                     exact ⟨trivial, fun b hb => by cases hb⟩
@@ -2056,12 +2056,12 @@ private theorem Type_constrain_equal_offsets_spec_rel2
 
 private theorem NullOr_zero_iff_isNull
     {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
-    {resActive isNullId : MemoryId → Bool} {arr : MemoryId → BitVec 64}
+    {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arr : MemoryId → Nat → BitVec 64}
     {l : HostLayout} {id : MemoryId} {inner : verifier.Type}
     {v₁ v₂ : RuntimeVal}
     (hl : ValidHostLayout l)
     (ht : TypeValid env vCounter (.NullOr id inner))
-    (hrel : TypeRel2 env ρ resActive isNullId arr (.NullOr id inner) v₁ v₂)
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arr (.NullOr id inner) v₁ v₂)
     (hz : v₁.toBits l arr = 0#64) :
     isNullId (renameMemId ρ id) = true ∧
     nullInnerInactive ρ resActive inner ∧
@@ -2075,13 +2075,13 @@ private theorem NullOr_zero_iff_isNull
 
 private theorem NullOr_nonzero_iff_not_isNull
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
-    {resActive isNullId : MemoryId → Bool} {arr : MemoryId → BitVec 64}
+    {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arr : MemoryId → Nat → BitVec 64}
     {l : HostLayout} {id : MemoryId} {inner : verifier.Type}
     {v₁ v₂ : RuntimeVal}
-    (hrel : TypeRel2 env ρ resActive isNullId arr (.NullOr id inner) v₁ v₂)
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arr (.NullOr id inner) v₁ v₂)
     (hne : v₁.toBits l arr ≠ 0#64) :
     isNullId (renameMemId ρ id) = false ∧
-    TypeRel2 env ρ resActive isNullId arr inner v₁ v₂ := by
+    TypeRel2 env ρ resActive isNullId arrayEpoch arr inner v₁ v₂ := by
   cases h : isNullId (renameMemId ρ id) with
   | true =>
     simp only [TypeRel2, h, ↓reduceIte] at hrel
@@ -2148,13 +2148,13 @@ private theorem unwrap_eq_of_endArray {env : ExecEnv} {vCounter : Nat}
 
 private theorem mem_ptr_extract_rel2
     {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
-    {resActive isNullId : MemoryId → Bool} {arr : MemoryId → BitVec 64}
+    {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arr : MemoryId → Nat → BitVec 64}
     {l : HostLayout} {op : verifier.Type}
     {id : MemoryId} {off : U64ScalarValueData} {sz : Std.U64} {orig : verifier.PointerOrigin}
     {v₁ v₂ : RuntimeVal}
     (ht : TypeValid env vCounter op)
     (hu : pureUnwrapReleasable op = .PtrToMemory id off sz orig)
-    (hrel : TypeRel2 env ρ resActive isNullId arr op v₁ v₂) :
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arr op v₁ v₂) :
     typePtrOffset? op = some off ∧
     off.unwritten_mask.bv = 0#64 ∧
     ∃ o : BitVec 64,
@@ -2165,7 +2165,7 @@ private theorem mem_ptr_extract_rel2
         r_off.urange.max.bv ≤ off.urange.max.bv →
         ConcretizesScalar64Rel2 r_off o o →
         TypeValid env vCounter (pureTypeWithOffset op r_off) ∧
-        TypeRel2 env ρ resActive isNullId arr (pureTypeWithOffset op r_off) v₁ v₂) := by
+        TypeRel2 env ρ resActive isNullId arrayEpoch arr (pureTypeWithOffset op r_off) v₁ v₂) := by
   cases op with
   | PtrToMemory id' off' sz' orig' =>
     cases hu
@@ -2185,13 +2185,13 @@ private theorem mem_ptr_extract_rel2
 
 private theorem struct_ptr_extract_rel2
     {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
-    {resActive isNullId : MemoryId → Bool} {arr : MemoryId → BitVec 64}
+    {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arr : MemoryId → Nat → BitVec 64}
     {l : HostLayout} {op : verifier.Type}
     {id : MemoryId} {off : U64ScalarValueData} {sd : verifier.StructDescriptor}
     {v₁ v₂ : RuntimeVal}
     (ht : TypeValid env vCounter op)
     (hu : pureUnwrapReleasable op = .PtrToStruct id off sd)
-    (hrel : TypeRel2 env ρ resActive isNullId arr op v₁ v₂) :
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arr op v₁ v₂) :
     typePtrOffset? op = some off ∧
     off.unwritten_mask.bv = 0#64 ∧
     ∃ o : BitVec 64,
@@ -2202,7 +2202,7 @@ private theorem struct_ptr_extract_rel2
         r_off.urange.max.bv ≤ off.urange.max.bv →
         ConcretizesScalar64Rel2 r_off o o →
         TypeValid env vCounter (pureTypeWithOffset op r_off) ∧
-        TypeRel2 env ρ resActive isNullId arr (pureTypeWithOffset op r_off) v₁ v₂) := by
+        TypeRel2 env ρ resActive isNullId arrayEpoch arr (pureTypeWithOffset op r_off) v₁ v₂) := by
   cases op with
   | PtrToStruct id' off' sd' =>
     cases hu
@@ -2357,8 +2357,8 @@ private theorem constraint_w32_eq_scalars_ok_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .ScalarValue data1)
     (hu2 : pureUnwrapReleasable type2 = .ScalarValue data2)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hjt : JumpTypeHolds .Eq .W32
       (v1_1.toBits l₁ st₁.world.arrayLen) (v2_1.toBits l₁ st₁.world.arrayLen))
     (h : (do
@@ -2419,8 +2419,8 @@ private theorem constraint_w32_eq_scalars_ok_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_scalar ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_scalar ht2 hu2; subst hop2
   rcases bind_eq_ok h with ⟨b, hb, h⟩
@@ -2654,8 +2654,8 @@ private theorem constraint_w64_eq_scalars_ok_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .ScalarValue data1)
     (hu2 : pureUnwrapReleasable type2 = .ScalarValue data2)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hjt : JumpTypeHolds .Eq .W64
       (v1_1.toBits l₁ st₁.world.arrayLen) (v2_1.toBits l₁ st₁.world.arrayLen))
     (h : (do
@@ -2687,8 +2687,8 @@ private theorem constraint_w64_eq_scalars_ok_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_scalar ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_scalar ht2 hu2; subst hop2
   have hc_full : verifier.Type.constraint context .Eq .W64 (.ScalarValue data1) (.ScalarValue data2) =
@@ -2824,8 +2824,8 @@ private theorem constraint_w64_ge_scalars_ok_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .ScalarValue lhs)
     (hu2 : pureUnwrapReleasable type2 = .ScalarValue rhs)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hjt : JumpTypeHolds .Ge .W64
       (v1_1.toBits l₁ st₁.world.arrayLen) (v2_1.toBits l₁ st₁.world.arrayLen))
     (h : (do
@@ -2862,8 +2862,8 @@ private theorem constraint_w64_ge_scalars_ok_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_scalar ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_scalar ht2 hu2; subst hop2
   rcases bind_eq_ok h with ⟨b, hb, h⟩
@@ -3061,8 +3061,8 @@ private theorem constraint_w64_gt_scalars_ok_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .ScalarValue lhs)
     (hu2 : pureUnwrapReleasable type2 = .ScalarValue rhs)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hjt : JumpTypeHolds .Gt .W64
       (v1_1.toBits l₁ st₁.world.arrayLen) (v2_1.toBits l₁ st₁.world.arrayLen))
     (h : (do
@@ -3101,8 +3101,8 @@ private theorem constraint_w64_gt_scalars_ok_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_scalar ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_scalar ht2 hu2; subst hop2
   rcases bind_eq_ok h with ⟨b, hb, h⟩
@@ -3311,8 +3311,8 @@ private theorem constraint_w64_le_scalars_ok_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .ScalarValue lhs)
     (hu2 : pureUnwrapReleasable type2 = .ScalarValue rhs)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hjt : JumpTypeHolds .Le .W64
       (v1_1.toBits l₁ st₁.world.arrayLen) (v2_1.toBits l₁ st₁.world.arrayLen))
     (h : (do
@@ -3349,8 +3349,8 @@ private theorem constraint_w64_le_scalars_ok_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_scalar ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_scalar ht2 hu2; subst hop2
   rcases bind_eq_ok h with ⟨b, hb, h⟩
@@ -3548,8 +3548,8 @@ private theorem constraint_w64_lt_scalars_ok_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .ScalarValue lhs)
     (hu2 : pureUnwrapReleasable type2 = .ScalarValue rhs)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hjt : JumpTypeHolds .Lt .W64
       (v1_1.toBits l₁ st₁.world.arrayLen) (v2_1.toBits l₁ st₁.world.arrayLen))
     (h : (do
@@ -3588,8 +3588,8 @@ private theorem constraint_w64_lt_scalars_ok_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_scalar ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_scalar ht2 hu2; subst hop2
   rcases bind_eq_ok h with ⟨b, hb, h⟩
@@ -3829,8 +3829,8 @@ private theorem nullOr_rhs_set_zero_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .ScalarValue data)
     (hu2 : pureUnwrapReleasable type2 = .NullOr id inner)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hnot_strict : verifier.JumpType.is_strict jt = ok false)
     (himp : v1_1.toBits l₁ st₁.world.arrayLen = 0#64 →
       v2_1.toBits l₁ st₁.world.arrayLen = 0#64)
@@ -3860,8 +3860,8 @@ private theorem nullOr_rhs_set_zero_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_scalar ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_nullOr ht2 hu2; subst hop2
   rcases bind_eq_ok h with ⟨b, hb, h⟩
@@ -3912,8 +3912,8 @@ private theorem nullOr_lhs_set_zero_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .NullOr id inner)
     (hu2 : pureUnwrapReleasable type2 = .ScalarValue data)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hnot_strict : verifier.JumpType.is_strict jt = ok false)
     (himp : v2_1.toBits l₁ st₁.world.arrayLen = 0#64 →
       v1_1.toBits l₁ st₁.world.arrayLen = 0#64)
@@ -3943,8 +3943,8 @@ private theorem nullOr_lhs_set_zero_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_nullOr ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_scalar ht2 hu2; subst hop2
   rcases bind_eq_ok h with ⟨b, hb, h⟩
@@ -4104,8 +4104,8 @@ private theorem nullOr_rhs_set_nonnull_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .ScalarValue data)
     (hu2 : pureUnwrapReleasable type2 = .NullOr id inner)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (himp : verifier.JumpType.is_strict jt = ok true →
       v1_1.toBits l₁ st₁.world.arrayLen = 0#64 →
       v2_1.toBits l₁ st₁.world.arrayLen ≠ 0#64)
@@ -4127,8 +4127,8 @@ private theorem nullOr_rhs_set_nonnull_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_scalar ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_nullOr ht2 hu2; subst hop2
   rcases bind_eq_ok h with ⟨b, hb, h⟩
@@ -4178,8 +4178,8 @@ private theorem nullOr_lhs_set_nonnull_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .NullOr id inner)
     (hu2 : pureUnwrapReleasable type2 = .ScalarValue data)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (himp : verifier.JumpType.is_strict jt = ok true →
       v2_1.toBits l₁ st₁.world.arrayLen = 0#64 →
       v1_1.toBits l₁ st₁.world.arrayLen ≠ 0#64)
@@ -4201,8 +4201,8 @@ private theorem nullOr_lhs_set_nonnull_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_nullOr ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_scalar ht2 hu2; subst hop2
   rcases bind_eq_ok h with ⟨b, hb, h⟩
@@ -4359,8 +4359,8 @@ private theorem stack_eq_offsets_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .PtrToStack so)
     (hu2 : pureUnwrapReleasable type2 = .PtrToStack so1)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hjt : JumpTypeHolds .Eq .W64
       (v1_1.toBits l₁ st₁.world.arrayLen) (v2_1.toBits l₁ st₁.world.arrayLen))
     (h : verifier.Type.constrain_equal_offsets context type1 type2 so so1 =
@@ -4369,8 +4369,8 @@ private theorem stack_eq_offsets_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_stack ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_stack ht2 hu2; subst hop2
   rcases hrel1 with ⟨hp1, o1, hc1, rfl, rfl⟩
@@ -4398,8 +4398,8 @@ private theorem mem_eq_offsets_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .PtrToMemory id1 off1 sz1 orig1)
     (hu2 : pureUnwrapReleasable type2 = .PtrToMemory id2 off2 sz2 orig2)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hjt : JumpTypeHolds .Eq .W64
       (v1_1.toBits l₁ st₁.world.arrayLen) (v2_1.toBits l₁ st₁.world.arrayLen))
     (h : (do
@@ -4411,8 +4411,8 @@ private theorem mem_eq_offsets_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   rw [bind_ok_eq (MemoryId_eq_spec id1 id2)] at h
   split_ifs at h with heq
   · have hid : id1 = id2 := of_decide_eq_true heq; subst hid
@@ -4446,8 +4446,8 @@ private theorem struct_eq_offsets_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .PtrToStruct id1 off1 sd1)
     (hu2 : pureUnwrapReleasable type2 = .PtrToStruct id2 off2 sd2)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hjt : JumpTypeHolds .Eq .W64
       (v1_1.toBits l₁ st₁.world.arrayLen) (v2_1.toBits l₁ st₁.world.arrayLen))
     (h : (do
@@ -4459,8 +4459,8 @@ private theorem struct_eq_offsets_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   rw [bind_ok_eq (MemoryId_eq_spec id1 id2)] at h
   split_ifs at h with heq
   · have hid : id1 = id2 := of_decide_eq_true heq; subst hid
@@ -4493,8 +4493,8 @@ private theorem array_eq_offsets_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .PtrToArray id1 off1)
     (hu2 : pureUnwrapReleasable type2 = .PtrToArray id2 off2)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hjt : JumpTypeHolds .Eq .W64
       (v1_1.toBits l₁ st₁.world.arrayLen) (v2_1.toBits l₁ st₁.world.arrayLen))
     (h : (do
@@ -4506,8 +4506,8 @@ private theorem array_eq_offsets_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_array ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_array ht2 hu2; subst hop2
   rw [bind_ok_eq (MemoryId_eq_spec id1 id2)] at h
@@ -4542,8 +4542,8 @@ private theorem array_end_loose_lhs_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .PtrToArray id1 offset)
     (hu2 : pureUnwrapReleasable type2 = .PtrToEndArray id2)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hle : v1_1.toBits l₁ st₁.world.arrayLen ≤ v2_1.toBits l₁ st₁.world.arrayLen)
     (h : (do
       let b ← verifier.MemoryId.Insts.CoreCmpPartialEqMemoryId.eq id1 id2
@@ -4559,8 +4559,8 @@ private theorem array_end_loose_lhs_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_array ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_endArray ht2 hu2; subst hop2
   rw [bind_ok_eq (MemoryId_eq_spec id1 id2)] at h
@@ -4572,7 +4572,7 @@ private theorem array_end_loose_lhs_sound
     rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
     rcases hrel1 with ⟨hp, hlen, ox, hconc, rfl, rfl⟩
     rcases hrel2 with ⟨_, rfl, rfl⟩
-    have hb := hl₁.2.2.2.1 (renameMemId ρ id1)
+    have hb := hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))
     have hox_le : ox ≤ 0xFFFF_FFFF#64 :=
       BitVec.le_trans hconc.1.2.2.2 (BitVec.le_trans hp.2.2 (by decide))
     have hox_len := array_end_le_of_ptr_le hb.1 hb.2 hox_le hlen hle
@@ -4599,8 +4599,8 @@ private theorem array_end_loose_rhs_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .PtrToEndArray id1)
     (hu2 : pureUnwrapReleasable type2 = .PtrToArray id2 offset)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hle : v2_1.toBits l₁ st₁.world.arrayLen ≤ v1_1.toBits l₁ st₁.world.arrayLen)
     (h : (do
       let b ← verifier.MemoryId.Insts.CoreCmpPartialEqMemoryId.eq id1 id2
@@ -4616,8 +4616,8 @@ private theorem array_end_loose_rhs_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_endArray ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_array ht2 hu2; subst hop2
   rw [bind_ok_eq (MemoryId_eq_spec id1 id2)] at h
@@ -4629,7 +4629,7 @@ private theorem array_end_loose_rhs_sound
     rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
     rcases hrel1 with ⟨hlen, rfl, rfl⟩
     rcases hrel2 with ⟨hp, _, ox, hconc, rfl, rfl⟩
-    have hb := hl₁.2.2.2.1 (renameMemId ρ id1)
+    have hb := hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))
     have hox_le : ox ≤ 0xFFFF_FFFF#64 :=
       BitVec.le_trans hconc.1.2.2.2 (BitVec.le_trans hp.2.2 (by decide))
     have hox_len := array_end_le_of_ptr_le hb.1 hb.2 hox_le hlen hle
@@ -4656,8 +4656,8 @@ private theorem array_end_strict_lhs_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .PtrToArray id1 offset)
     (hu2 : pureUnwrapReleasable type2 = .PtrToEndArray id2)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hlt : v1_1.toBits l₁ st₁.world.arrayLen < v2_1.toBits l₁ st₁.world.arrayLen)
     (h : (do
       let b ← verifier.MemoryId.Insts.CoreCmpPartialEqMemoryId.eq id1 id2
@@ -4676,8 +4676,8 @@ private theorem array_end_strict_lhs_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_array ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_endArray ht2 hu2; subst hop2
   rw [bind_ok_eq (MemoryId_eq_spec id1 id2)] at h
@@ -4695,12 +4695,13 @@ private theorem array_end_strict_lhs_sound
       rcases bind_eq_ok h with ⟨c1, hupd, h⟩
       rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
       rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
-      have hb := hl₁.2.2.2.1 (renameMemId ρ id1)
+      have hb := hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))
       have hox_le : ox ≤ 0xFFFF_FFFF#64 :=
         BitVec.le_trans hconc.1.2.2.2 (BitVec.le_trans hp.2.2 (by decide))
       have hox1_len := array_end_add1_le_of_ptr_lt hb.1 hb.2 hox_le hlen hlt
       have hb_conc := (hchk_sound bound rfl).2.2
-      have hmin_len : bound.urange.min.bv ≤ st₁.world.arrayLen (renameMemId ρ id1) :=
+      have hmin_len : bound.urange.min.bv ≤
+          st₁.world.arrayLen (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1)) :=
         BitVec.le_trans hb_conc.1.2.2.1 hox1_len
       obtain ⟨hc1_valid, hc1_rel⟩ :=
         StateRel2Deps_update_array_bounds hctx ht1.1 hmin_len hupd hrel_ctx
@@ -4724,8 +4725,8 @@ private theorem array_end_strict_rhs_sound
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .PtrToEndArray id1)
     (hu2 : pureUnwrapReleasable type2 = .PtrToArray id2 offset)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hlt : v2_1.toBits l₁ st₁.world.arrayLen < v1_1.toBits l₁ st₁.world.arrayLen)
     (h : (do
       let b ← verifier.MemoryId.Insts.CoreCmpPartialEqMemoryId.eq id1 id2
@@ -4744,8 +4745,8 @@ private theorem array_end_strict_rhs_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   have hop1 := unwrap_eq_of_endArray ht1 hu1; subst hop1
   have hop2 := unwrap_eq_of_array ht2 hu2; subst hop2
   rw [bind_ok_eq (MemoryId_eq_spec id1 id2)] at h
@@ -4763,12 +4764,13 @@ private theorem array_end_strict_rhs_sound
       rcases bind_eq_ok h with ⟨c1, hupd, h⟩
       rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
       rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
-      have hb := hl₁.2.2.2.1 (renameMemId ρ id1)
+      have hb := hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))
       have hox_le : ox ≤ 0xFFFF_FFFF#64 :=
         BitVec.le_trans hconc.1.2.2.2 (BitVec.le_trans hp.2.2 (by decide))
       have hox1_len := array_end_add1_le_of_ptr_lt hb.1 hb.2 hox_le hlen hlt
       have hb_conc := (hchk_sound bound rfl).2.2
-      have hmin_len : bound.urange.min.bv ≤ st₁.world.arrayLen (renameMemId ρ id1) :=
+      have hmin_len : bound.urange.min.bv ≤
+          st₁.world.arrayLen (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1)) :=
         BitVec.le_trans hb_conc.1.2.2.1 hox1_len
       obtain ⟨hc1_valid, hc1_rel⟩ :=
         StateRel2Deps_update_array_bounds hctx ht1 hmin_len hupd hrel_ctx
@@ -5075,8 +5077,8 @@ theorem Type_constraint_ok_sound
     (hrel_ctx : StateRel2Deps env context deps ρ resActive isNullId st₁ st₂)
     (ht1 : TypeValid env vCounter type1)
     (ht2 : TypeValid env vCounter type2)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type1 v1_1 v1_2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen type2 v2_1 v2_2)
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hjt : JumpTypeHolds jump_type jump_width
       (v1_1.toBits l₁ st₁.world.arrayLen) (v2_1.toBits l₁ st₁.world.arrayLen))
     (h : verifier.Type.constraint context jump_type jump_width type1 type2 =
@@ -5085,8 +5087,8 @@ theorem Type_constraint_ok_sound
     StateRel2Deps env context1 deps ρ resActive isNullId st₁ st₂ ∧
     TypeValid env vCounter new1 ∧
     TypeValid env vCounter new2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new1 v1_1 v1_2 ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new2 v2_1 v2_2 := by
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new1 v1_1 v1_2 ∧
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new2 v2_1 v2_2 := by
   rw [verifier.Type.constraint.eq_def] at h
   rcases bind_eq_ok h with ⟨r, _, h⟩
   cases r with
@@ -5502,7 +5504,7 @@ theorem StateRel2Deps_refine_reg
     (hctx : CompCtxValid env vCounter ctx)
     (ht : TypeValid env vCounter reg_type)
     (hrel : StateRel2Deps env ctx deps ρ resActive isNullId st₁ st₂)
-    (hv_rel : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen reg_type
+    (hv_rel : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen reg_type
       (st₁.regs idx.val) (st₂.regs idx.val))
     (hset : verifier.ComputationContext.set_reg ctx idx reg_type = ok (.Ok (), ctx')) :
     ctx'.pc = ctx.pc ∧
@@ -5572,7 +5574,7 @@ private theorem apply_src_reg_ok_sound
     (hbase : CompCtxValid env vCounter base)
     (hrel_base : StateRel2Deps env base deps ρ resActive isNullId st₁ st₂)
     (ht2 : TypeValid env vCounter new_op2)
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen new_op2
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen new_op2
       (evalOperand st₁ (operandOfSource src)) (evalOperand st₂ (operandOfSource src)))
     (h : (match src with
           | visitor.Source.Reg r1 =>
@@ -5661,9 +5663,9 @@ theorem apply_constraints_and_register_ok_sound
     (hrel_ctx : StateRel2Deps env next deps ρ resActive isNullId st₁ st₂)
     (ht1 : TypeValid env vCounter op1)
     (ht2 : TypeValid env vCounter op2)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen op1
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen op1
       (st₁.regs dst.val) (st₂.regs dst.val))
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen op2
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen op2
       (evalOperand st₁ (operandOfSource src)) (evalOperand st₂ (operandOfSource src)))
     (hjt : JumpTypeHolds jump_type jump_width
       ((st₁.regs dst.val).toBits l₁ st₁.world.arrayLen)
@@ -5893,9 +5895,9 @@ private theorem condJump_step_taken
     (halloc : st₁.world.nextAllocId + 3 * (F + 1) < 2 ^ 63)
     (hρ : RhoValid vCounter st₁.world.nextAllocId ρ)
     (hrel : StateRel2Deps env ctx dd ρ resActive isNullId st₁ st₂)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen v
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen v
       (st₁.regs dst8.val) (st₂.regs dst8.val))
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen v1
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen v1
       (evalOperand st₁ (operandOfSource vsrc)) (evalOperand st₂ (operandOfSource vsrc)))
     (hca1_1 : checkAlive st₁.world.liveResources (st₁.regs dst8.val) = none)
     (hca1_2 : checkAlive st₂.world.liveResources (st₂.regs dst8.val) = none)
@@ -5931,7 +5933,7 @@ private theorem condJump_step_taken
       ((st₁_j.regs dst8.val).toBits l₁ st₁_j.world.arrayLen)
       ((evalOperand st₁_j (operandOfSource vsrc)).toBits l₁ st₁_j.world.arrayLen) := by
     cases vsrc <;> exact JumpTypeHolds_taken is64 op _ _ hcond₁
-  have hrel2_j : TypeRel2 env ρ resActive isNullId st₁_j.world.arrayLen v1
+  have hrel2_j : TypeRel2 env ρ resActive isNullId st₁_j.world.arrayEpoch st₁_j.world.arrayLen v1
       (evalOperand st₁_j (operandOfSource vsrc)) (evalOperand st₂_j (operandOfSource vsrc)) := by
     cases vsrc <;> exact hrel2
   obtain ⟨hpc_cj, _, hrel_c⟩ :=
@@ -6021,9 +6023,9 @@ private theorem condJump_step_skipped
     (halloc : st₁.world.nextAllocId + 3 * (F + 1) < 2 ^ 63)
     (hρ : RhoValid vCounter st₁.world.nextAllocId ρ)
     (hrel : StateRel2Deps env ctx dd ρ resActive isNullId st₁ st₂)
-    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen v
+    (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen v
       (st₁.regs dst8.val) (st₂.regs dst8.val))
-    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen v1
+    (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen v1
       (evalOperand st₁ (operandOfSource vsrc)) (evalOperand st₂ (operandOfSource vsrc)))
     (hca1_1 : checkAlive st₁.world.liveResources (st₁.regs dst8.val) = none)
     (hca1_2 : checkAlive st₂.world.liveResources (st₂.regs dst8.val) = none)
@@ -6066,7 +6068,7 @@ private theorem condJump_step_skipped
       ((st₁_f.regs dst8.val).toBits l₁ st₁_f.world.arrayLen)
       ((evalOperand st₁_f (operandOfSource vsrc)).toBits l₁ st₁_f.world.arrayLen) := by
     cases vsrc <;> exact JumpTypeHolds_skipped is64 op _ _ hcond₁
-  have hrel2_f : TypeRel2 env ρ resActive isNullId st₁_f.world.arrayLen v1
+  have hrel2_f : TypeRel2 env ρ resActive isNullId st₁_f.world.arrayEpoch st₁_f.world.arrayLen v1
       (evalOperand st₁_f (operandOfSource vsrc)) (evalOperand st₂_f (operandOfSource vsrc)) := by
     cases vsrc <;> exact hrel2
   obtain ⟨_, _, hrel_c1⟩ :=

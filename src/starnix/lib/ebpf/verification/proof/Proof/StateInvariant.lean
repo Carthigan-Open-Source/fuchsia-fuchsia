@@ -197,13 +197,13 @@ def dummyHostLayout : HostLayout :=
   { stackBase := 1#64
     bufBase := fun _ => 1#64
     structBase := fun _ => 1#64
-    arrayBase := fun _ => 1#64
+    arrayBase := fun _ _ => 1#64
     mapAddr := fun _ => 1#64 }
 
 theorem dummyHostLayout_valid : ValidHostLayout dummyHostLayout := by
   unfold ValidHostLayout dummyHostLayout CANONICAL_USER_MAX
   dsimp only
-  refine ⟨by decide, fun _ => by decide, fun _ => by decide, fun _ => by decide, fun _ => by decide⟩
+  refine ⟨by decide, fun _ => by decide, fun _ => by decide, fun _ _ => by decide, fun _ => by decide⟩
 
 def dummySecretInit : SecretInit :=
   { stackBits := fun _ => 0#64
@@ -1442,7 +1442,8 @@ def nullInnerInactive (ρ : Std.U64 → Std.U64) (resActive : MemoryId → Bool)
     runtime values `v₁, v₂` in two executions. -/
 def TypeRel2 (env : ExecEnv) (ρ : Std.U64 → Std.U64)
     (resActive isNullId : MemoryId → Bool)
-    (arrayLen : MemoryId → BitVec 64) :
+    (arrayEpoch : MemoryId → Nat)
+    (arrayLen : MemoryId → Nat → BitVec 64) :
     verifier.Type → RuntimeVal → RuntimeVal → Prop
   | .ScalarValue d, v₁, v₂ =>
       if d = uninitScalar64 then
@@ -1473,15 +1474,15 @@ def TypeRel2 (env : ExecEnv) (ρ : Std.U64 → Std.U64)
         v₂ = .structPtr (renameMemId ρ id) none o
   | .PtrToArray id off, v₁, v₂ =>
       PtrOffsetValid MAX_PACKET_OFFSET off ∧
-      arrayLen (renameMemId ρ id) ≤ 0xFFFF_FFFF#64 ∧
+      arrayLen (renameMemId ρ id) (arrayEpoch (renameMemId ρ id)) ≤ 0xFFFF_FFFF#64 ∧
       ∃ o : BitVec 64,
         ConcretizesScalar64Rel2 off o o ∧
-        v₁ = .arrayPtr (renameMemId ρ id) o ∧
-        v₂ = .arrayPtr (renameMemId ρ id) o
+        v₁ = .arrayPtr (renameMemId ρ id) (arrayEpoch (renameMemId ρ id)) o ∧
+        v₂ = .arrayPtr (renameMemId ρ id) (arrayEpoch (renameMemId ρ id)) o
   | .PtrToEndArray id, v₁, v₂ =>
-      arrayLen (renameMemId ρ id) ≤ 0xFFFF_FFFF#64 ∧
-      v₁ = .endArrayPtr (renameMemId ρ id) ∧
-      v₂ = .endArrayPtr (renameMemId ρ id)
+      arrayLen (renameMemId ρ id) (arrayEpoch (renameMemId ρ id)) ≤ 0xFFFF_FFFF#64 ∧
+      v₁ = .endArrayPtr (renameMemId ρ id) (arrayEpoch (renameMemId ρ id)) ∧
+      v₂ = .endArrayPtr (renameMemId ρ id) (arrayEpoch (renameMemId ρ id))
   | .Releasable relId (.PtrToMemory id off sz orig), v₁, v₂ =>
       resActive (renameMemId ρ relId) = true ∧
       PtrOffsetValid 0xFFFF_FFFF#64 off ∧
@@ -1501,14 +1502,15 @@ def TypeRel2 (env : ExecEnv) (ρ : Std.U64 → Std.U64)
       if isNullId (renameMemId ρ nullId) then
         nullInnerInactive ρ resActive inner ∧ v₁ = .scalar 0#64 ∧ v₂ = .scalar 0#64
       else
-        TypeRel2 env ρ resActive isNullId arrayLen inner v₁ v₂
+        TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen inner v₁ v₂
   | _, _, _ => False
 
 /-- Relational 2-safety correspondence between an abstract stack slot `verifier.Type`
     and concrete `StackSlot` values `slot₁, slot₂` in two executions. -/
 def StackSlotRel2 (env : ExecEnv) (ρ : Std.U64 → Std.U64)
     (resActive isNullId : MemoryId → Bool)
-    (arrayLen : MemoryId → BitVec 64) :
+    (arrayEpoch : MemoryId → Nat)
+    (arrayLen : MemoryId → Nat → BitVec 64) :
     verifier.Type → StackSlot → StackSlot → Prop
   | .ScalarValue d, slot₁, slot₂ =>
       if d = uninitScalar64 then
@@ -1525,13 +1527,13 @@ def StackSlotRel2 (env : ExecEnv) (ρ : Std.U64 → Std.U64)
         nullInnerInactive ρ resActive inner ∧
         slot₁ = .bytes 0#64 (~~~0#64) ∧ slot₂ = .bytes 0#64 (~~~0#64)
       else
-        StackSlotRel2 env ρ resActive isNullId arrayLen inner slot₁ slot₂
+        StackSlotRel2 env ρ resActive isNullId arrayEpoch arrayLen inner slot₁ slot₂
   | t, slot₁, slot₂ =>
       ∃ cap : RuntimeVal,
         cap.isScalar = false ∧
         slot₁ = .spilled cap ∧
         slot₂ = .spilled cap ∧
-        TypeRel2 env ρ resActive isNullId arrayLen t cap cap
+        TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t cap cap
 
 theorem StackSlotRel2_scalar_init_mask {d : scalar_value.U64ScalarValueData}
     {val init : BitVec 64}
@@ -1551,11 +1553,12 @@ theorem canonical_ptr_add_nonzero {base off : BitVec 64}
 theorem TypeRel2_ptr_nonscalar_and_nonzero
     {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
     {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64} {layout : HostLayout}
+    {arrayEpoch : MemoryId → Nat}
+    {arrayLen : MemoryId → Nat → BitVec 64} {layout : HostLayout}
     (hlayout : ValidHostLayout layout)
     {t : verifier.Type} {v₁ v₂ : RuntimeVal}
     (ht : TypeValid env vCounter t)
-    (hrel : TypeRel2 env ρ resActive isNullId arrayLen t v₁ v₂)
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂)
     (hnonnull : match t with
       | .ScalarValue _ => False
       | .NullOr nullId _ => isNullId (renameMemId ρ nullId) = false
@@ -1584,11 +1587,11 @@ theorem TypeRel2_ptr_nonscalar_and_nonzero
     rcases hrel with ⟨hp, _, o, hconc, rfl, rfl⟩
     have ho : o ≤ 0xFFFF_FFFF#64 :=
       BitVec.le_trans hconc.1.2.2.2 (BitVec.le_trans hp.2.2 (by decide))
-    have hb := hlayout.2.2.2.1 (renameMemId ρ id)
+    have hb := hlayout.2.2.2.1 (renameMemId ρ id) (arrayEpoch (renameMemId ρ id))
     exact ⟨rfl, rfl, (canonical_ptr_add_nonzero hb.1 hb.2 ho).1⟩
   | PtrToEndArray id =>
     rcases hrel with ⟨hlen, rfl, rfl⟩
-    have hb := hlayout.2.2.2.1 (renameMemId ρ id)
+    have hb := hlayout.2.2.2.1 (renameMemId ρ id) (arrayEpoch (renameMemId ρ id))
     exact ⟨rfl, rfl, (canonical_ptr_add_nonzero hb.1 hb.2 hlen).1⟩
   | Releasable relId inner =>
     cases inner with
@@ -1612,7 +1615,8 @@ theorem TypeRel2_ptr_nonscalar_and_nonzero
 
 theorem TypeRel2_congr {env : ExecEnv} {vCounter : Nat}
     {ρ₁ ρ₂ : Std.U64 → Std.U64} {res₁ res₂ null₁ null₂ : MemoryId → Bool}
-    {arr₁ arr₂ : MemoryId → BitVec 64}
+    {ep₁ ep₂ : MemoryId → Nat}
+    {arr₁ arr₂ : MemoryId → Nat → BitVec 64}
     {t : verifier.Type} {v₁ v₂ : RuntimeVal}
     (ht : TypeValid env vCounter t)
     (hρ : ∀ x : Std.U64, x.bv.toNat < vCounter → ρ₁ x = ρ₂ x)
@@ -1620,11 +1624,13 @@ theorem TypeRel2_congr {env : ExecEnv} {vCounter : Nat}
       res₁ (renameMemId ρ₁ m) = res₂ (renameMemId ρ₂ m))
     (hnull : ∀ m : MemoryId, memIdBounded vCounter m = true →
       null₁ (renameMemId ρ₁ m) = null₂ (renameMemId ρ₂ m))
+    (hep : ∀ m : MemoryId, memIdBounded vCounter m = true →
+      ep₁ (renameMemId ρ₁ m) = ep₂ (renameMemId ρ₂ m))
     (harr : ∀ m : MemoryId, memIdBounded vCounter m = true →
-      arr₁ (renameMemId ρ₁ m) ≤ 0xFFFF_FFFF#64 →
-      arr₂ (renameMemId ρ₂ m) ≤ 0xFFFF_FFFF#64)
-    (hrel : TypeRel2 env ρ₁ res₁ null₁ arr₁ t v₁ v₂) :
-    TypeRel2 env ρ₂ res₂ null₂ arr₂ t v₁ v₂ := by
+      arr₁ (renameMemId ρ₁ m) (ep₁ (renameMemId ρ₁ m)) ≤ 0xFFFF_FFFF#64 →
+      arr₂ (renameMemId ρ₂ m) (ep₂ (renameMemId ρ₂ m)) ≤ 0xFFFF_FFFF#64)
+    (hrel : TypeRel2 env ρ₁ res₁ null₁ ep₁ arr₁ t v₁ v₂) :
+    TypeRel2 env ρ₂ res₂ null₂ ep₂ arr₂ t v₁ v₂ := by
   induction t with
   | ScalarValue _ | ConstPtrToMap _ _ | PtrToStack _ => exact hrel
   | PtrToMemory id off sz orig =>
@@ -1638,13 +1644,13 @@ theorem TypeRel2_congr {env : ExecEnv} {vCounter : Nat}
   | PtrToArray id off =>
     rcases hrel with ⟨hp, hlen, o, hconc, hv1, hv2⟩
     refine ⟨hp, harr id ht.1 hlen, o, hconc, ?_, ?_⟩
-    · rwa [← renameMemId_congr hρ ht.1]
-    · rwa [← renameMemId_congr hρ ht.1]
+    · rwa [← hep id ht.1, ← renameMemId_congr hρ ht.1]
+    · rwa [← hep id ht.1, ← renameMemId_congr hρ ht.1]
   | PtrToEndArray id =>
     rcases hrel with ⟨hlen, hv1, hv2⟩
     refine ⟨harr id ht hlen, ?_, ?_⟩
-    · rwa [← renameMemId_congr hρ ht]
-    · rwa [← renameMemId_congr hρ ht]
+    · rwa [← hep id ht, ← renameMemId_congr hρ ht]
+    · rwa [← hep id ht, ← renameMemId_congr hρ ht]
   | Releasable relId inner =>
     cases inner <;> try exact False.elim ht
     · rcases ht with ⟨hrelB, hidB, _⟩
@@ -1679,7 +1685,8 @@ theorem TypeRel2_congr {env : ExecEnv} {vCounter : Nat}
 
 theorem StackSlotRel2_congr {env : ExecEnv} {vCounter : Nat}
     {ρ₁ ρ₂ : Std.U64 → Std.U64} {res₁ res₂ null₁ null₂ : MemoryId → Bool}
-    {arr₁ arr₂ : MemoryId → BitVec 64}
+    {ep₁ ep₂ : MemoryId → Nat}
+    {arr₁ arr₂ : MemoryId → Nat → BitVec 64}
     {t : verifier.Type} {slot₁ slot₂ : StackSlot}
     (ht : TypeValid env vCounter t)
     (hρ : ∀ x : Std.U64, x.bv.toNat < vCounter → ρ₁ x = ρ₂ x)
@@ -1687,11 +1694,13 @@ theorem StackSlotRel2_congr {env : ExecEnv} {vCounter : Nat}
       res₁ (renameMemId ρ₁ m) = res₂ (renameMemId ρ₂ m))
     (hnull : ∀ m : MemoryId, memIdBounded vCounter m = true →
       null₁ (renameMemId ρ₁ m) = null₂ (renameMemId ρ₂ m))
+    (hep : ∀ m : MemoryId, memIdBounded vCounter m = true →
+      ep₁ (renameMemId ρ₁ m) = ep₂ (renameMemId ρ₂ m))
     (harr : ∀ m : MemoryId, memIdBounded vCounter m = true →
-      arr₁ (renameMemId ρ₁ m) ≤ 0xFFFF_FFFF#64 →
-      arr₂ (renameMemId ρ₂ m) ≤ 0xFFFF_FFFF#64)
-    (hrel : StackSlotRel2 env ρ₁ res₁ null₁ arr₁ t slot₁ slot₂) :
-    StackSlotRel2 env ρ₂ res₂ null₂ arr₂ t slot₁ slot₂ := by
+      arr₁ (renameMemId ρ₁ m) (ep₁ (renameMemId ρ₁ m)) ≤ 0xFFFF_FFFF#64 →
+      arr₂ (renameMemId ρ₂ m) (ep₂ (renameMemId ρ₂ m)) ≤ 0xFFFF_FFFF#64)
+    (hrel : StackSlotRel2 env ρ₁ res₁ null₁ ep₁ arr₁ t slot₁ slot₂) :
+    StackSlotRel2 env ρ₂ res₂ null₂ ep₂ arr₂ t slot₁ slot₂ := by
   induction t with
   | ScalarValue _ => exact hrel
   | NullOr nullId inner ih =>
@@ -1712,7 +1721,7 @@ theorem StackSlotRel2_congr {env : ExecEnv} {vCounter : Nat}
     · simp [hn] at hrel ⊢; exact ih hinnerV hrel
   | _ =>
     rcases hrel with ⟨cap, hsc, hs1, hs2, htr⟩
-    exact ⟨cap, hsc, hs1, hs2, TypeRel2_congr ht hρ hres hnull harr htr⟩
+    exact ⟨cap, hsc, hs1, hs2, TypeRel2_congr ht hρ hres hnull hep harr htr⟩
 
 /-- Bitset membership for register `r` in `DataDependencies`. -/
 def DataDepsHasReg (deps : verifier.DataDependencies) (r : Nat) : Bool :=
@@ -1763,7 +1772,7 @@ def StateRel2Deps (env : ExecEnv) (ctx : verifier.ComputationContext)
   st₁.pc = ctx.pc.val ∧
   st₂.pc = ctx.pc.val ∧
   st₁.world = st₂.world ∧
-  (∀ id, st₁.world.arrayLen id ≤ 0xFFFF_FFFF#64) ∧
+  (∀ id, st₁.world.arrayLen id (st₁.world.arrayEpoch id) ≤ 0xFFFF_FFFF#64) ∧
   (∀ m : MemoryId, m.namespace ≠ .Verification → isNullId m = st₁.world.structFieldNull m) ∧
   st₁.world.liveResources.Nodup ∧
   (∀ m : MemoryId,
@@ -1772,16 +1781,16 @@ def StateRel2Deps (env : ExecEnv) (ctx : verifier.ComputationContext)
         resActive (renameMemId ρ r) = true ∧ renameMemId ρ r = m) ∧
   (∀ (m : MemoryId) (bound : Std.U64),
     (m, bound) ∈ ctx.array_bounds.entries.val →
-    bound.bv ≤ st₁.world.arrayLen (renameMemId ρ m)) ∧
+    bound.bv ≤ st₁.world.arrayLen (renameMemId ρ m) (st₁.world.arrayEpoch (renameMemId ρ m))) ∧
   st₁.regs GENERAL_REGISTER_COUNT = .stackPtr 512#64 ∧
   st₂.regs GENERAL_REGISTER_COUNT = .stackPtr 512#64 ∧
   (∀ r (_hr : r < 10) (hlen : r < ctx.registers.val.length),
     DataDepsHasReg deps r = true →
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
       (ctx.registers.val[r]'hlen) (st₁.regs r) (st₂.regs r)) ∧
   (∀ slot, slot < 64 →
     DataDepsHasStack deps slot = true →
-    StackSlotRel2 env ρ resActive isNullId st₁.world.arrayLen
+    StackSlotRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
       (stackSlotType ctx.stack slot) (st₁.stack slot) (st₂.stack slot))
 
 theorem StateRel2Deps_anti_deps {env : ExecEnv} {ctx : verifier.ComputationContext}
@@ -1847,11 +1856,13 @@ theorem StateRel2Deps_congr_rho {env : ExecEnv} {vCounter : Nat}
     exact TypeRel2_congr ht hρ
       (fun m hm => by rw [renameMemId_congr hρ hm])
       (fun m hm => by rw [renameMemId_congr hρ hm])
+      (fun m hm => by rw [renameMemId_congr hρ hm])
       (fun m hm h => by rwa [← renameMemId_congr hρ hm])
       (hregs r hr hlen hd)
   · intro s hs hd
     have ht := stackSlotType_valid hvalid.2.1 s hs
     exact StackSlotRel2_congr ht hρ
+      (fun m hm => by rw [renameMemId_congr hρ hm])
       (fun m hm => by rw [renameMemId_congr hρ hm])
       (fun m hm => by rw [renameMemId_congr hρ hm])
       (fun m hm h => by rwa [← renameMemId_congr hρ hm])

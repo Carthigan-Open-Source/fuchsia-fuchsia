@@ -21,11 +21,11 @@ for the general verification architecture, `spec/` vs. `proof/` separation,
     (`is_enabled`, `log_instruction`, `log_error`).
 - **[`spec/Spec.lean`](spec/Spec.lean) - eBPF VM Operational Semantics & Safety Properties**:
   - `SafetyViolation`: complete catalog of stuck states covering invalid PCs/jumps,
-    invalid registers, writes to read-only `%r10`, out-of-bounds or misaligned
-    stack/memory/packet accesses, uninitialized stack reads, partial overwrite
-    of spilled capabilities, pointer leaks to memory or return values,
-    use-after-release, double-release, resource leaks on exit, and helper
-    contract violations.
+    invalid registers, writes to read-only `%r10`, out-of-bounds, stale-epoch
+    (`staleArrayPointer`), or misaligned stack/memory/packet accesses,
+    uninitialized stack reads, partial overwrite of spilled capabilities,
+    pointer leaks to memory or return values, use-after-release, double-release,
+    resource leaks on exit, and helper contract violations.
   - `step` and `runSteps`: reference small-step and bounded-step operational
     semantics of decoded eBPF programs.
   - `SafeAndTerminating` and `NonInterfering`: single-run memory/control-flow/resource

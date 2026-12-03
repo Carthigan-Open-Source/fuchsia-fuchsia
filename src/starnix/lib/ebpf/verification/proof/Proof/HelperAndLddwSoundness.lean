@@ -46,7 +46,7 @@ theorem CallingContextFullMatches.of_entryStatesConform
   refine ⟨CallingContextEnvMatches.of_entryStatesConform h, fun i hi => ?_⟩
   have hdum := h.2.2.2.2.2.2 dummyHostLayout dummyHostLayout dummySecretInit dummySecretInit
     dummyHostLayout_valid dummyHostLayout_valid
-  exact ⟨_, _, hdum.2.2.2.2.2.2.2.2.2.1 i hi⟩
+  exact ⟨_, _, hdum.2.2.2.2.2.2.2.2.2.2.1 i hi⟩
 
 private theorem progReadOnly_bv_eq (fl : BitVec 32) :
     decide (fl &&& 0x80#32 = 0x80#32) = (fl &&& 0x80#32 != 0#32) := by
@@ -417,7 +417,7 @@ theorem visit_load64_backward
               rw [← hcnt_eq]; exact hchildren n1 hmem_n1
             intro l₁ l₂ s₁ s₂ ρ resActive isNullId st₁ st₂ hl₁ hl₂ hleak halloc hρ hrel
             let immU64 : Std.U64 := ⟨lower.bv.zeroExtend 64 ||| (((raw2.bv >>> 32).setWidth 32).zeroExtend 64 <<< 32)⟩
-            have hrel_val : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen
+            have hrel_val : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
                 (.ScalarValue (knownScalar64 immU64)) (.scalar immU64.bv) (.scalar immU64.bv) :=
               TypeRel2_scalar_rel2_of_concretizes (concretizesScalar64Rel2_known immU64)
             have hrel_post : StateRel2Deps env n1 dPost ρ resActive isNullId
@@ -499,7 +499,7 @@ theorem visit_load64_backward
             have hsem_n1 : SemTerminatesIn prog env vctx0.counter.bv.toNat n1 dPost F := by
               rw [← hcnt_eq]; exact hchildren n1 hmem_n1
             intro l₁ l₂ s₁ s₂ ρ resActive isNullId st₁ st₂ hl₁ hl₂ hleak halloc hρ hrel
-            have hrel_val : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen
+            have hrel_val : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
                 (.ConstPtrToMap (UScalar.cast .U64 lower) schema)
                 (.mapPtr lower.val) (.mapPtr lower.val) := by
               dsimp only [TypeRel2]
@@ -628,7 +628,7 @@ theorem visit_load64_backward
               simp only [renameMemId, renameNamespaceId, ρ', ↓reduceIte, rid, freshRuntimeId, newU64]
             let ptrVal := RuntimeVal.memPtr rid (MemoryOrigin.ofCore origin) none
               (MapSpec.ofCore schema).valueSize (offU32.bv.zeroExtend 64)
-            have hrel_val : TypeRel2 env ρ' resActive isNullId st₁.world.arrayLen
+            have hrel_val : TypeRel2 env ρ' resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
                 (.PtrToMemory id (knownScalar64 (UScalar.cast .U64 offU32))
                   (UScalar.cast .U64 schema.value_size) origin) ptrVal ptrVal := by
               refine ⟨hpov, offU32.bv.zeroExtend 64, ?_, ?_, ?_⟩
@@ -694,10 +694,12 @@ theorem visit_load64_backward
                   simp only [List.getElem_set_ne (Ne.symm hrd), updateReg, beq_eq_false_iff_ne.mpr hrd,
                     Bool.false_eq_true, ↓reduceIte]
                   have ht_valid := hctx.1 _ (List.getElem_mem hlen0)
+                  change TypeRel2 env ρ' resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen _ _ _
                   exact TypeRel2_congr ht_valid hag_sym
                     (fun m hm => by rw [renameMemId_congr hag_sym hm])
                     (fun m hm => by rw [renameMemId_congr hag_sym hm])
-                    (fun m hm h => by change st₁.world.arrayLen _ ≤ _; rwa [← renameMemId_congr hag_sym hm])
+                    (fun m hm => by rw [renameMemId_congr hag_sym hm])
+                    (fun m hm h => by simpa only [renameMemId_congr hag_sym hm] using h)
                     (hrg r hr hlen0 (by rw [hrem_r r (by omega), hd]; simp [hrd]))
               · intro s hs hd
                 rw [hstk_eq]
@@ -706,7 +708,8 @@ theorem visit_load64_backward
                 exact StackSlotRel2_congr hst_valid hag_sym
                   (fun m hm => by rw [renameMemId_congr hag_sym hm])
                   (fun m hm => by rw [renameMemId_congr hag_sym hm])
-                  (fun m hm h => by rwa [← renameMemId_congr hag_sym hm])
+                  (fun m hm => by rw [renameMemId_congr hag_sym hm])
+                  (fun m hm h => by simpa only [renameMemId_congr hag_sym hm] using h)
                   (hsk s hs (by rwa [hrem_s s]))
             have halloc' : (bumpWorldStep wrld₁').nextAllocId + 3 * F < 2 ^ 63 := by
               simp only [bumpWorldStep, wrld₁']; omega
@@ -1831,6 +1834,7 @@ structure HelperCallAccRel
   wrld_eq : wrld₁ = wrld₂
   structBytes_eq : wrld₁.structBytes = st₁.world.structBytes
   structFieldNull_eq : wrld₁.structFieldNull = st₁.world.structFieldNull
+  arrayEpoch_eq : wrld₁.arrayEpoch = st₁.world.arrayEpoch
   arrayLen_eq : wrld₁.arrayLen = st₁.world.arrayLen
   stepCount_eq : wrld₁.stepCount = st₁.world.stepCount
   nextAllocId_eq : wrld₁.nextAllocId = st₁.world.nextAllocId
@@ -1840,7 +1844,7 @@ structure HelperCallAccRel
       ∃ r ∈ next.resources.entries.val,
         resActive (renameMemId ρ r) = true ∧ renameMemId ρ r = m
   stk_rel2 : ∀ slot < 64, DataDepsHasStack dPost slot = true →
-    StackSlotRel2 env ρ resActive isNullId st₁.world.arrayLen
+    StackSlotRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
       (stackSlotType next.stack slot) (stk₁ slot) (stk₂ slot)
 
 private theorem releasable_arg_unwrap_spec
@@ -1852,7 +1856,7 @@ private theorem releasable_arg_unwrap_spec
     (hacc : HelperCallAccRel env vCounter ctx dPost ρ resActive isNullId
       st₁ st₂ next stk₁ stk₂ wrld₁ wrld₂)
     (hargV : TypeValid env vCounter (.Releasable id2 inner))
-    (hargRel : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen
+    (hargRel : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
       (.Releasable id2 inner) v₁ v₂)
     (hcont : verifier.IdSet.contains next.resources id2 = ok true) :
     memIdBounded vCounter id2 = true ∧
@@ -1865,7 +1869,7 @@ private theorem releasable_arg_unwrap_spec
     checkAlive wrld₂.liveResources v₂ = none ∧
     v₁.resourceId? = some (renameMemId ρ id2) ∧
     v₂.resourceId? = some (renameMemId ρ id2) ∧
-    TypeRel2 env ρ resActive isNullId st₁.world.arrayLen inner
+    TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen inner
       v₁.stripResource v₂.stripResource ∧
     (∀ (l : HostLayout) (regs : Nat → RuntimeVal) (preStk : StackMem)
        (hIdx aIdx : Nat) (ps : HelperParamSpec) (stk : StackMem),
@@ -1966,7 +1970,7 @@ private theorem mem_param_non_rel_rel2
         DataDepsHasStack dPre slot = true)
     (hnot_rel : ∀ id0 in0, argVal ≠ .Releasable id0 in0)
     (hargV : TypeValid env vCounter argVal)
-    (hargRel : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen argVal v₁ v₂)
+    (hargRel : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen argVal v₁ v₂)
     (hm : verifier.Type.match_parameter_type argVal vctx ctx
       (.MemoryParameter mps inp out) index next = ok (.Ok (), next')) :
     ∃ stk₁' stk₂' wrld₁' wrld₂',
@@ -2131,7 +2135,7 @@ private theorem mem_param_non_rel_rel2
       · simp [matchOneHelperParam, checkAlive, RuntimeVal.resourceId?, hrsz2, hin_span]
     | true =>
       have hwo := hw_orig rfl
-      let buf' := writeBufSpanHelper wrld₁.bufBytes (renameMemId ρ mid) o s.bv
+      let buf' := writeBufSpanHelper wrld₁.bufBytes (.mem (renameMemId ρ mid)) o s.bv
         (env.helperBufWriteOracle wrld₁.stepCount index.val)
       refine ⟨stk₁, stk₂, { wrld₁ with bufBytes := buf' }, { wrld₂ with bufBytes := buf' },
         ?_, ?_, ?_⟩
@@ -2142,6 +2146,7 @@ private theorem mem_param_non_rel_rel2
           wrld_eq := by rw [hacc.wrld_eq]
           structBytes_eq := hacc.structBytes_eq
           structFieldNull_eq := hacc.structFieldNull_eq
+          arrayEpoch_eq := hacc.arrayEpoch_eq
           arrayLen_eq := hacc.arrayLen_eq
           stepCount_eq := hacc.stepCount_eq
           nextAllocId_eq := hacc.nextAllocId_eq
@@ -2180,7 +2185,7 @@ theorem Type_match_parameter_type_rel2
     (hacc : HelperCallAccRel env vCounter ctx dPost ρ resActive isNullId
       st₁ st₂ next stk₁ stk₂ wrld₁ wrld₂)
     (hargV : TypeValid env vCounter argVal)
-    (hargRel : TypeRel2 env ρ resActive isNullId st₁.world.arrayLen argVal v₁ v₂)
+    (hargRel : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen argVal v₁ v₂)
     (hm : verifier.Type.match_parameter_type argVal vctx ctx paramTy index next =
       ok (.Ok (), next')) :
     ∃ stk₁' stk₂' wrld₁' wrld₂',
@@ -2307,7 +2312,7 @@ theorem Type_match_parameter_type_rel2
     have hidx_live : DataDepsHasReg dPre (idx.val + 1) = true := hargs_live idx.val hidx_valid
     have hmem_case : ∀ (mid : MemoryId) (offset : U64ScalarValueData) (buf : Std.U64)
         (orig : verifier.PointerOrigin) (u₁ u₂ : RuntimeVal),
-        TypeRel2 env ρ resActive isNullId st₁.world.arrayLen
+        TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
           (.PtrToMemory mid offset buf orig) u₁ u₂ →
         verifier.Type.match_parameter_type (.PtrToMemory mid offset buf orig) vctx ctx
           (.MapKeyParameter idx) index next = ok (.Ok (), next') →
@@ -2395,7 +2400,7 @@ theorem Type_match_parameter_type_rel2
     have hidx_live : DataDepsHasReg dPre (idx.val + 1) = true := hargs_live idx.val hidx_valid
     have hmem_case : ∀ (mid : MemoryId) (offset : U64ScalarValueData) (buf : Std.U64)
         (orig : verifier.PointerOrigin) (u₁ u₂ : RuntimeVal),
-        TypeRel2 env ρ resActive isNullId st₁.world.arrayLen
+        TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
           (.PtrToMemory mid offset buf orig) u₁ u₂ →
         verifier.Type.match_parameter_type (.PtrToMemory mid offset buf orig) vctx ctx
           (.MapValueParameter idx) index next = ok (.Ok (), next') →
@@ -2529,7 +2534,7 @@ theorem Type_match_parameter_type_rel2
     have hbase : ∀ (av : verifier.Type) (u₁ u₂ : RuntimeVal),
         (∀ id0 in0, av ≠ .Releasable id0 in0) →
         TypeValid env vCounter av →
-        TypeRel2 env ρ resActive isNullId st₁.world.arrayLen av u₁ u₂ →
+        TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen av u₁ u₂ →
         verifier.Type.match_parameter_type av vctx ctx (.StructParameter schemaId) index next =
           ok (.Ok (), next') →
         next' = next ∧
@@ -2663,16 +2668,20 @@ theorem Type_match_parameter_type_rel2
             have ho0 : o = 0#64 := by rw [eq_value_of_known_64 ho_kn hconc_o.1, hv]
             subst ho0
             rw [renameMemId_noVerif_id ρ hnv] at hca1 hca2 ⊢
+            have hep2 : wrld₂.arrayEpoch = st₁.world.arrayEpoch := by
+              rw [← hacc.wrld_eq, hacc.arrayEpoch_eq]
             exact ⟨stk₁, stk₂, wrld₁, wrld₂,
-              by simp [matchOneHelperParam, hca1, hctx_opt, ContextObjSpec.matchesVal],
-              by simp [matchOneHelperParam, hca2, hctx_opt, ContextObjSpec.matchesVal], hacc⟩
+              by simp [matchOneHelperParam, hca1, hctx_opt, ContextObjSpec.matchesVal, hacc.arrayEpoch_eq],
+              by simp [matchOneHelperParam, hca2, hctx_opt, ContextObjSpec.matchesVal, hep2], hacc⟩
           | PtrToEndArray aid =>
             rcases hconf with ⟨hnv, hctx_opt, _, _⟩
             rcases hargRel with ⟨_, rfl, rfl⟩
             rw [renameMemId_noVerif_id ρ hnv] at hca1 hca2 ⊢
+            have hep2 : wrld₂.arrayEpoch = st₁.world.arrayEpoch := by
+              rw [← hacc.wrld_eq, hacc.arrayEpoch_eq]
             exact ⟨stk₁, stk₂, wrld₁, wrld₂,
-              by simp [matchOneHelperParam, hca1, hctx_opt, ContextObjSpec.matchesVal],
-              by simp [matchOneHelperParam, hca2, hctx_opt, ContextObjSpec.matchesVal], hacc⟩
+              by simp [matchOneHelperParam, hca1, hctx_opt, ContextObjSpec.matchesVal, hacc.arrayEpoch_eq],
+              by simp [matchOneHelperParam, hca2, hctx_opt, ContextObjSpec.matchesVal, hep2], hacc⟩
           | ConstPtrToMap mapIdx schema =>
             rcases hconf with ⟨_, hctx_opt, _, _⟩
             rcases hargRel with ⟨_, rfl, rfl⟩
@@ -2838,7 +2847,7 @@ theorem Type_match_parameter_type_rel2
   | anyArg =>
     have hleaf : ∀ (av : verifier.Type) (u₁ u₂ : RuntimeVal),
         TypeValid env vCounter av →
-        TypeRel2 env ρ resActive isNullId st₁.world.arrayLen av u₁ u₂ →
+        TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen av u₁ u₂ →
         (do
           let r ← verifier.Type.check_not_released av next.resources
           match r with
@@ -3841,7 +3850,7 @@ theorem resolve_return_value_sound
     (hρ : RhoValid vctx1.counter.bv.toNat wrldBounds₁.nextAllocId ρ)
     (halloc3 : wrldBounds₁.nextAllocId + 3 < 2 ^ 63)
     (hwb_eq : wrldBounds₁ = wrldBounds₂)
-    (_hwb_arr : ∀ id, wrldBounds₁.arrayLen id ≤ 0xFFFF_FFFF#64)
+    (_hwb_arr : ∀ id, wrldBounds₁.arrayLen id (wrldBounds₁.arrayEpoch id) ≤ 0xFFFF_FFFF#64)
     (hwb_null : ∀ m : MemoryId, m.namespace ≠ .Verification →
       isNullId m = wrldBounds₁.structFieldNull m)
     (hwb_nodup : wrldBounds₁.liveResources.Nodup)
@@ -3858,6 +3867,7 @@ theorem resolve_return_value_sound
       evalHelperReturn env s₂ st₂.regs helperIdx retSpec wrldBounds₂ =
         some (r0Val₂, wrldFinal₂) ∧
       wrldFinal₁ = wrldFinal₂ ∧
+      wrldFinal₁.arrayEpoch = wrldBounds₁.arrayEpoch ∧
       wrldFinal₁.arrayLen = wrldBounds₁.arrayLen ∧
       wrldFinal₁.structFieldNull = wrldBounds₁.structFieldNull ∧
       wrldFinal₁.nextAllocId ≤ wrldBounds₁.nextAllocId + 3 ∧
@@ -3874,7 +3884,7 @@ theorem resolve_return_value_sound
         m ∈ wrldFinal₁.liveResources ↔
           ∃ r ∈ next2.resources.entries.val,
             resActive' (renameMemId ρ' r) = true ∧ renameMemId ρ' r = m) ∧
-      TypeRel2 env ρ' resActive' isNullId' wrldFinal₁.arrayLen retVal r0Val₁ r0Val₂ := by
+      TypeRel2 env ρ' resActive' isNullId' wrldFinal₁.arrayEpoch wrldFinal₁.arrayLen retVal r0Val₁ r0Val₂ := by
   subst hwb_eq
   rcases ReturnTypeMatches_inv hret with
     ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨innerS, rfl, hpm⟩ |
@@ -3889,7 +3899,7 @@ theorem resolve_return_value_sound
     cases core.result.Result.Ok.inj hr
     let v := env.helperScalarOracle wrldBounds₁.stepCount helperIdx
     exact ⟨.scalar v, .scalar v, wrldBounds₁, wrldBounds₁, ρ, resActive, isNullId,
-      rfl, rfl, rfl, rfl, rfl, by omega, hρ, (fun _ _ => rfl), (fun _ _ => rfl), (fun _ _ => rfl),
+      rfl, rfl, rfl, rfl, rfl, rfl, by omega, hρ, (fun _ _ => rfl), (fun _ _ => rfl), (fun _ _ => rfl),
       hwb_null, hwb_nodup, hwb_live,
       TypeRel2_scalar_rel2_of_concretizes (concretizesScalar64Rel2_unknownWritten v)⟩
   · -- Case 2: `.ScalarValue uninitScalar64`, `.scalar false`
@@ -3899,7 +3909,7 @@ theorem resolve_return_value_sound
     rcases Prod.mk.inj hpair with ⟨rfl, rfl⟩
     cases core.result.Result.Ok.inj hr
     exact ⟨_, _, wrldBounds₁, wrldBounds₁, ρ, resActive, isNullId,
-      rfl, rfl, rfl, rfl, rfl, by omega, hρ, (fun _ _ => rfl), (fun _ _ => rfl), (fun _ _ => rfl),
+      rfl, rfl, rfl, rfl, rfl, rfl, by omega, hρ, (fun _ _ => rfl), (fun _ _ => rfl), (fun _ _ => rfl),
       hwb_null, hwb_nodup, hwb_live, by simp [TypeRel2]⟩
   · -- Case 3: `.pointer false none innerS`
     have hidx_map : ∀ idx, innerS = .mapValue idx → DataDepsHasReg dPre (idx + 1) = true := by
@@ -3932,7 +3942,7 @@ theorem resolve_return_value_sound
       ⟨rfl, rfl, rawId, sd, rfl, _, hren, hsd⟩
     · refine ⟨.memPtr ptrId orig none sz 0#64, .memPtr ptrId orig none sz 0#64,
         wrldF, wrldF, ρ_out, resActive, isNullId,
-        ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF]; omega, hρ_out, hag_out,
+        ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF]; omega, hρ_out, hag_out,
         (fun m hm => by rw [renameMemId_congr hag_out hm]),
         (fun m hm => by rw [renameMemId_congr hag_out hm]),
         hwb_null, hwb_nodup, hlive_out,
@@ -3944,7 +3954,7 @@ theorem resolve_return_value_sound
         rw [hev2]; simp [wrldF]
     · refine ⟨.structPtr ptrId none 0#64, .structPtr ptrId none 0#64,
         wrldF, wrldF, ρ_out, resActive, isNullId,
-        ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF]; omega, hρ_out, hag_out,
+        ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF]; omega, hρ_out, hag_out,
         (fun m hm => by rw [renameMemId_congr hag_out hm]),
         (fun m hm => by rw [renameMemId_congr hag_out hm]),
         hwb_null, hwb_nodup, hlive_out,
@@ -4048,7 +4058,7 @@ theorem resolve_return_value_sound
         ⟨rfl, rfl, rawId, sd, rfl, _, hren, hsd⟩
       · refine ⟨.memPtr ptrId orig (some rid) sz 0#64, .memPtr ptrId orig (some rid) sz 0#64,
           wrldF, wrldF, ρ_out, resActive', isNullId,
-          ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
+          ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
           hres_agree, (fun m hm => by rw [renameMemId_congr hag_all hm]),
           hwb_null, hnodupF, hliveF,
           ⟨by simp [hren_rel, resActive'], ptrOffsetValid_knownZero, 0#64,
@@ -4062,7 +4072,7 @@ theorem resolve_return_value_sound
           rw [hev2]; simp [wrldF, rid, N]
       · refine ⟨.structPtr ptrId (some rid) 0#64, .structPtr ptrId (some rid) 0#64,
           wrldF, wrldF, ρ_out, resActive', isNullId,
-          ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
+          ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
           hres_agree, (fun m hm => by rw [renameMemId_congr hag_all hm]),
           hwb_null, hnodupF, hliveF,
           ⟨by simp [hren_rel, resActive'], ptrOffsetValid_knownZero, hsd, 0#64,
@@ -4151,7 +4161,7 @@ theorem resolve_return_value_sound
       · cases hisNull : isNull
         · refine ⟨.memPtr ptrId orig none sz 0#64, .memPtr ptrId orig none sz 0#64,
             wrldF, wrldF, ρ_out, resActive, isNullId',
-            ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
+            ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
             (fun m hm => by rw [renameMemId_congr hag_all hm]), hnull_agree,
             hnull_nonverif, hwb_nodup, hliveF, ?_⟩
           · dsimp only [isNull, N] at hisNull hev1
@@ -4164,7 +4174,7 @@ theorem resolve_return_value_sound
             exact ⟨ptrOffsetValid_knownZero, 0#64, concretizesScalar64Rel2_known 0#u64,
               by rw [hren, horig, hsz], by rw [hren, horig, hsz]⟩
         · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, ρ_out, resActive, isNullId',
-            ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
+            ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
             (fun m hm => by rw [renameMemId_congr hag_all hm]), hnull_agree,
             hnull_nonverif, hwb_nodup, hliveF, ?_⟩
           · dsimp only [isNull, N] at hisNull hev1
@@ -4177,7 +4187,7 @@ theorem resolve_return_value_sound
       · cases hisNull : isNull
         · refine ⟨.structPtr ptrId none 0#64, .structPtr ptrId none 0#64,
             wrldF, wrldF, ρ_out, resActive, isNullId',
-            ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
+            ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
             (fun m hm => by rw [renameMemId_congr hag_all hm]), hnull_agree,
             hnull_nonverif, hwb_nodup, hliveF, ?_⟩
           · dsimp only [isNull, N] at hisNull hev1
@@ -4190,7 +4200,7 @@ theorem resolve_return_value_sound
             exact ⟨ptrOffsetValid_knownZero, hsd, 0#64, concretizesScalar64Rel2_known 0#u64,
               by rw [hren], by rw [hren]⟩
         · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, ρ_out, resActive, isNullId',
-            ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
+            ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
             (fun m hm => by rw [renameMemId_congr hag_all hm]), hnull_agree,
             hnull_nonverif, hwb_nodup, hliveF, ?_⟩
           · dsimp only [isNull, N] at hisNull hev1
@@ -4339,7 +4349,7 @@ theorem resolve_return_value_sound
             ⟨rfl, rfl, rawId, sd, rfl, _, hren, hsd⟩
           · refine ⟨.memPtr ptrId orig (some rid) sz 0#64, .memPtr ptrId orig (some rid) sz 0#64,
               wrldF, wrldF, ρ_out, resActive', isNullId',
-              ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
+              ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
               hres_agree, hnull_agree, hnull_nonverif, hnodupF, hliveF, ?_⟩
             · dsimp only [isNull, N] at hisNull hev1
               simp only [evalHelperReturn_pointer_eq, Option.isSome, ↓reduceIte]
@@ -4355,7 +4365,7 @@ theorem resolve_return_value_sound
                 by rw [hren, hren_rel, horig, hsz], by rw [hren, hren_rel, horig, hsz]⟩
           · refine ⟨.structPtr ptrId (some rid) 0#64, .structPtr ptrId (some rid) 0#64,
               wrldF, wrldF, ρ_out, resActive', isNullId',
-              ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
+              ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
               hres_agree, hnull_agree, hnull_nonverif, hnodupF, hliveF, ?_⟩
             · dsimp only [isNull, N] at hisNull hev1
               simp only [evalHelperReturn_pointer_eq, Option.isSome, ↓reduceIte]
@@ -4391,7 +4401,7 @@ theorem resolve_return_value_sound
             ⟨sz, rawId, rawSz, rawOrig, rfl, rfl, _, _, _, _⟩ |
             ⟨rfl, rfl, rawId, sd, rfl, _, _, _⟩
           · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, ρ_out, resActive', isNullId',
-              ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
+              ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
               hres_agree, hnull_agree, hnull_nonverif, hwb_nodup, hliveF, ?_⟩
             · dsimp only [isNull, N] at hisNull hev1
               simp only [evalHelperReturn_pointer_eq, Option.isSome, ↓reduceIte]
@@ -4403,7 +4413,7 @@ theorem resolve_return_value_sound
               simp [hisNull, wrldF, N]
             · simp [TypeRel2, hren_null, isNullId', hisNull, nullInnerInactive, hren_rel, resActive']
           · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, ρ_out, resActive', isNullId',
-              ?_, ?_, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
+              ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
               hres_agree, hnull_agree, hnull_nonverif, hwb_nodup, hliveF, ?_⟩
             · dsimp only [isNull, N] at hisNull hev1
               simp only [evalHelperReturn_pointer_eq, Option.isSome, ↓reduceIte]
@@ -4671,6 +4681,7 @@ theorem visit_callExternal_backward
                   wrld_eq := hw
                   structBytes_eq := rfl
                   structFieldNull_eq := rfl
+                  arrayEpoch_eq := rfl
                   arrayLen_eq := rfl
                   stepCount_eq := rfl
                   nextAllocId_eq := rfl
@@ -4685,37 +4696,33 @@ theorem visit_callExternal_backward
                   hargs_live hcov hacc0 hloop
               -- Apply `invalidate_array_bounds`:
               let wrldBounds₁ : WorldState :=
-                if spec.invalidateArrayBounds then
-                  { wrld₁' with arrayLen := env.helperArrayLenOracle wrld₁'.stepCount }
-                else wrld₁'
+                applyArrayBoundsInvalidation env spec.invalidateArrayBounds wrld₁'
               let wrldBounds₂ : WorldState :=
-                if spec.invalidateArrayBounds then
-                  { wrld₂' with arrayLen := env.helperArrayLenOracle wrld₂'.stepCount }
-                else wrld₂'
+                applyArrayBoundsInvalidation env spec.invalidateArrayBounds wrld₂'
               have hwb_eq : wrldBounds₁ = wrldBounds₂ := by
                 dsimp only [wrldBounds₁, wrldBounds₂]; rw [hacc_out.wrld_eq]
-              have hwb_arr : ∀ id, wrldBounds₁.arrayLen id ≤ 0xFFFF_FFFF#64 := by
+              have hwb_arr : ∀ id, wrldBounds₁.arrayLen id (wrldBounds₁.arrayEpoch id) ≤ 0xFFFF_FFFF#64 := by
                 intro id
-                dsimp only [wrldBounds₁]
+                dsimp only [wrldBounds₁, applyArrayBoundsInvalidation]
                 by_cases hinv_sp : spec.invalidateArrayBounds
-                · simp only [hinv_sp, ↓reduceIte]
+                · simp only [hinv_sp, ↓reduceIte, beq_self_eq_true]
                   exact hcctx.1.2.2.2.2 wrld₁'.stepCount id
                 · simp only [hinv_sp, Bool.false_eq_true, ↓reduceIte]
-                  rw [hacc_out.arrayLen_eq]
+                  rw [hacc_out.arrayEpoch_eq, hacc_out.arrayLen_eq]
                   exact hrel.2.2.2.1 id
               have hwb_null : ∀ m : MemoryId, m.namespace ≠ .Verification →
                   isNullId m = wrldBounds₁.structFieldNull m := by
                 intro m hm
                 have hsfn : wrldBounds₁.structFieldNull = st₁.world.structFieldNull := by
-                  dsimp only [wrldBounds₁]
+                  dsimp only [wrldBounds₁, applyArrayBoundsInvalidation]
                   cases spec.invalidateArrayBounds <;>
                     simp [hacc_out.structFieldNull_eq]
                 rw [hsfn]; exact hrel.2.2.2.2.1 m hm
               have hwb_alloc : wrldBounds₁.nextAllocId = st₁.world.nextAllocId := by
-                dsimp only [wrldBounds₁]
+                dsimp only [wrldBounds₁, applyArrayBoundsInvalidation]
                 cases spec.invalidateArrayBounds <;> simp [hacc_out.nextAllocId_eq]
               have hwb_nodup : wrldBounds₁.liveResources.Nodup := by
-                dsimp only [wrldBounds₁]
+                dsimp only [wrldBounds₁, applyArrayBoundsInvalidation]
                 cases spec.invalidateArrayBounds <;> simpa using hacc_out.live_nodup
               have hwb_live : ∀ m : MemoryId,
                   m ∈ wrldBounds₁.liveResources ↔
@@ -4723,12 +4730,12 @@ theorem visit_callExternal_backward
                       resActive (renameMemId ρ r) = true ∧ renameMemId ρ r = m := by
                 intro m
                 rw [hres_n1]
-                dsimp only [wrldBounds₁]
+                dsimp only [wrldBounds₁, applyArrayBoundsInvalidation]
                 cases spec.invalidateArrayBounds <;> simpa using hacc_out.live_iff m
               have hargs_live_sp : ∀ j < spec.args.length, DataDepsHasReg tracker.deps (j + 1) = true := by
                 rw [← hforall.length_eq]; exact hargs_live
               obtain ⟨r0Val₁, r0Val₂, wrldFinal₁, wrldFinal₂, ρ', resActive', isNullId',
-                hev_ret1, hev_ret2, hwf_eq, hwf_arr_eq, hwf_sfn_eq, hwf_alloc_le,
+                hev_ret1, hev_ret2, hwf_eq, hwf_ep_eq, hwf_arr_eq, hwf_sfn_eq, hwf_alloc_le,
                 hρ', hag', hres_ag', hnull_ag', hnull_nv', hwf_nodup, hwf_live, hr0_rel⟩ :=
                 resolve_return_value_sound (s₁ := s₁) (s₂ := s₂)
                   (helperIdx := idx32.val) hret_match hret_idx hargs_live_sp
@@ -4760,8 +4767,8 @@ theorem visit_callExternal_backward
                 { pc := succ.pc.val, regs := regs₁', stack := stk₁', world := bumpWorldStep wrldFinal₁ }
               let st₂' : MachineState :=
                 { pc := succ.pc.val, regs := regs₂', stack := stk₂', world := bumpWorldStep wrldFinal₂ }
-              have hwf_arr_bound : ∀ id, wrldFinal₁.arrayLen id ≤ 0xFFFF_FFFF#64 := by
-                intro id; rw [hwf_arr_eq]; exact hwb_arr id
+              have hwf_arr_bound : ∀ id, wrldFinal₁.arrayLen id (wrldFinal₁.arrayEpoch id) ≤ 0xFFFF_FFFF#64 := by
+                intro id; rw [hwf_ep_eq, hwf_arr_eq]; exact hwb_arr id
               have hrel_post : StateRel2Deps env succ dPost ρ' resActive' isNullId' st₁' st₂' := by
                 rcases hrel with ⟨_, _, _, _, _, _, _, hbnds0, hr10_1, hr10_2, hrg0, _⟩
                 refine ⟨rfl, rfl, by simp [st₁', st₂', bumpWorldStep, hwf_eq],
@@ -4784,19 +4791,20 @@ theorem visit_callExternal_backward
                       rw [← hinv_eq]; exact Bool.eq_false_of_ne_true hinv
                     rw [hbm_n1_cond, hbm_next, hn_eq] at hmem_b
                     have hmB := hctx_vc1.2.2.1.2 (m, bound) hmem_b
-                    rw [← renameMemId_congr hag' hmB, hwf_arr_eq]
-                    dsimp only [wrldBounds₁]
-                    simp only [hinv_sp_f, Bool.false_eq_true, ↓reduceIte, hacc_out.arrayLen_eq]
+                    rw [← renameMemId_congr hag' hmB, hwf_ep_eq, hwf_arr_eq]
+                    dsimp only [wrldBounds₁, applyArrayBoundsInvalidation]
+                    simp only [hinv_sp_f, Bool.false_eq_true, ↓reduceIte,
+                      hacc_out.arrayEpoch_eq, hacc_out.arrayLen_eq]
                     exact hbnds0 m bound hmem_b
                 · intro r hr hlen hd
                   have ha9 := ha9_get r hr hlen
                   by_cases h15 : 1 ≤ r ∧ r ≤ 5
                   · simp only [h15, and_self, ↓reduceIte] at ha9
-                    change TypeRel2 env ρ' resActive' isNullId' _ (a9.val[r]'hlen) _ _
+                    change TypeRel2 env ρ' resActive' isNullId' _ _ (a9.val[r]'hlen) _ _
                     rw [ha9]
                     simp [TypeRel2]
                   · simp only [h15, ↓reduceIte] at ha9
-                    change TypeRel2 env ρ' resActive' isNullId' _ (a9.val[r]'hlen) _ _
+                    change TypeRel2 env ρ' resActive' isNullId' _ _ (a9.val[r]'hlen) _ _
                     rw [ha9]
                     by_cases hr0 : r = 0
                     · subst hr0
@@ -4832,9 +4840,25 @@ theorem visit_callExternal_backward
                         dsimp only [st₁', st₂', regs₁', regs₂', bumpWorldStep]
                         simp only [hb0, hb15, Bool.false_eq_true, ↓reduceIte]
                         have ht_valid := hctx_vc1.1 _ (List.getElem_mem hlen_ctx)
-                        exact TypeRel2_congr ht_valid hag' hres_ag' hnull_ag'
-                          (fun _ _ _ => hwf_arr_bound _)
-                          (hrg0 r hr hlen_ctx (h6_9_live r hr hge6 hd))
+                        by_cases hinv : sig.invalidate_array_bounds
+                        · have hnot_arr : pureIsArrayPtr (ctx.registers.val[r]'hlen_ctx) = false := by
+                            cases ha : pureIsArrayPtr (ctx.registers.val[r]'hlen_ctx)
+                            · rfl
+                            · exfalso; exact hclr (by simp [hinv, ha])
+                          have hpre_ren := TypeRel2_congr ht_valid hag' hres_ag' hnull_ag'
+                            (fun m hm => by rw [renameMemId_congr hag' hm])
+                            (fun m hm h => by simpa only [renameMemId_congr hag' hm] using h)
+                            (hrg0 r hr hlen_ctx (h6_9_live r hr hge6 hd))
+                          exact TypeRel2_congr_array_of_not_arrayPtr hnot_arr hpre_ren
+                        · have hinv_sp_f : spec.invalidateArrayBounds = false := by
+                            rw [← hinv_eq]; exact Bool.eq_false_of_ne_true hinv
+                          have hep_same : wrldFinal₁.arrayEpoch = st₁.world.arrayEpoch := by
+                            rw [hwf_ep_eq]; dsimp only [wrldBounds₁, applyArrayBoundsInvalidation]
+                            simp only [hinv_sp_f, Bool.false_eq_true, ↓reduceIte, hacc_out.arrayEpoch_eq]
+                          exact TypeRel2_congr ht_valid hag' hres_ag' hnull_ag'
+                            (fun m hm => by rw [hep_same, ← renameMemId_congr hag' hm])
+                            (fun _ _ _ => hwf_arr_bound _)
+                            (hrg0 r hr hlen_ctx (h6_9_live r hr hge6 hd))
                 · intro s hs hd
                   dsimp only [st₁', st₂', succ, bumpWorldStep]
                   rw [hstk_n3, hstk_n2, hstk_n1 s hs]
@@ -4844,9 +4868,25 @@ theorem visit_callExternal_backward
                   · simp only [hclr, ↓reduceIte, StackSlotRel2]
                   · simp only [hclr, Bool.false_eq_true, ↓reduceIte]
                     have hst_valid := stackSlotType_valid hacc_out.stk_valid s hs
-                    exact StackSlotRel2_congr hst_valid hag' hres_ag' hnull_ag'
-                      (fun _ _ _ => hwf_arr_bound _)
-                      (hacc_out.stk_rel2 s hs hd)
+                    by_cases hinv : sig.invalidate_array_bounds
+                    · have hnot_arr : pureIsArrayPtr (stackSlotType next.stack s) = false := by
+                        cases ha : pureIsArrayPtr (stackSlotType next.stack s)
+                        · rfl
+                        · exfalso; exact hclr (by simp [hinv, ha])
+                      have hpre_ren := StackSlotRel2_congr hst_valid hag' hres_ag' hnull_ag'
+                        (fun m hm => by rw [renameMemId_congr hag' hm])
+                        (fun m hm h => by simpa only [renameMemId_congr hag' hm] using h)
+                        (hacc_out.stk_rel2 s hs hd)
+                      exact StackSlotRel2_congr_array_of_not_arrayPtr hnot_arr hpre_ren
+                    · have hinv_sp_f : spec.invalidateArrayBounds = false := by
+                        rw [← hinv_eq]; exact Bool.eq_false_of_ne_true hinv
+                      have hep_same : wrldFinal₁.arrayEpoch = st₁.world.arrayEpoch := by
+                        rw [hwf_ep_eq]; dsimp only [wrldBounds₁, applyArrayBoundsInvalidation]
+                        simp only [hinv_sp_f, Bool.false_eq_true, ↓reduceIte, hacc_out.arrayEpoch_eq]
+                      exact StackSlotRel2_congr hst_valid hag' hres_ag' hnull_ag'
+                        (fun m hm => by rw [hep_same, ← renameMemId_congr hag' hm])
+                        (fun _ _ _ => hwf_arr_bound _)
+                        (hacc_out.stk_rel2 s hs hd)
               have halloc' : (bumpWorldStep wrldFinal₁).nextAllocId + 3 * F < 2 ^ 63 := by
                 simp only [bumpWorldStep]
                 rw [hwb_alloc] at hwf_alloc_le

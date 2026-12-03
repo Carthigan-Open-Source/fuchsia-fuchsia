@@ -61,10 +61,10 @@ theorem runSteps_pc_valid {prog : Program} {env : ExecEnv}
 theorem TypeRel2_scalar_toBits_rel2
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
     {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64}
+    {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {layout₁ layout₂ : HostLayout}
     {d : U64ScalarValueData} {v₁ v₂ : RuntimeVal}
-    (hrel : TypeRel2 env ρ resActive isNullId arrayLen (.ScalarValue d) v₁ v₂) :
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen (.ScalarValue d) v₁ v₂) :
     ConcretizesScalar64Rel2 d (v₁.toBits layout₁ arrayLen) (v₂.toBits layout₂ arrayLen) := by
   by_cases hd : d = uninitScalar64
   · subst hd
@@ -76,9 +76,9 @@ theorem TypeRel2_scalar_toBits_rel2
 theorem TypeRel2_scalar_range_nonempty
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
     {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64}
+    {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {d : U64ScalarValueData} {v₁ v₂ : RuntimeVal}
-    (hrel : TypeRel2 env ρ resActive isNullId arrayLen (.ScalarValue d) v₁ v₂) :
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen (.ScalarValue d) v₁ v₂) :
     d.urange.min.bv ≤ d.urange.max.bv := by
   have hc := TypeRel2_scalar_toBits_rel2 (layout₁ := dummyHostLayout) (layout₂ := dummyHostLayout) hrel
   exact hc.1.1.2.2.1
@@ -817,12 +817,12 @@ theorem ScalarAluOp_eval_neg_sound_2safety
 
 /-! ## 3. `ComputationContext.apply_computation` Validity & Relational 2-Safety -/
 
-private theorem evalAlu64Val_add_comm (layout : HostLayout) (arrayLen : MemoryId → BitVec 64)
+private theorem evalAlu64Val_add_comm (layout : HostLayout) (arrayLen : MemoryId → Nat → BitVec 64)
     (v1 v2 : RuntimeVal) :
     evalAlu64Val layout arrayLen .add v1 v2 = evalAlu64Val layout arrayLen .add v2 v1 := by
   cases v1 <;> cases v2 <;> simp [evalAlu64Val, evalAlu64, BitVec.add_comm]
 
-private theorem evalAlu64Val_plain (layout : HostLayout) (arrayLen : MemoryId → BitVec 64)
+private theorem evalAlu64Val_plain (layout : HostLayout) (arrayLen : MemoryId → Nat → BitVec 64)
     {op : AluOp} (hne_mov : op ≠ .mov) (hne_add : op ≠ .add) (hne_sub : op ≠ .sub)
     (v1 v2 : RuntimeVal) :
     evalAlu64Val layout arrayLen op v1 v2 =
@@ -836,10 +836,10 @@ private theorem evalAlu64Val_plain (layout : HostLayout) (arrayLen : MemoryId �
 private theorem TypeRel2_scalar_of_concretizes
     {env : ExecEnv} {ρ : Std.U64 → Std.U64}
     {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64}
+    {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {d : U64ScalarValueData} {x₁ x₂ : BitVec 64}
     (hc : ConcretizesScalar64Rel2 d x₁ x₂) :
-    TypeRel2 env ρ resActive isNullId arrayLen (.ScalarValue d) (.scalar x₁) (.scalar x₂) := by
+    TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen (.ScalarValue d) (.scalar x₁) (.scalar x₂) := by
   by_cases hd : d = uninitScalar64
   · simp [TypeRel2, hd]
   · simp only [TypeRel2, hd, ↓reduceIte]
@@ -876,20 +876,21 @@ private def isSwapPtrType : verifier.Type → Prop
 private theorem apply_computation_noswap_ok_valid_and_rel2
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
     {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64} {layout₁ layout₂ : HostLayout}
+    {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
+    {layout₁ layout₂ : HostLayout}
     {is64 : Bool} {op : AluOp} {alu_type : verifier.AluType} {alu_op : verifier.ScalarAluOp}
     {op1 op2 resTy : verifier.Type} {v₁ v₂ w₁ w₂ : RuntimeVal}
     (hctx : CompCtxValid env vCounter ctx)
     (hop1_valid : TypeValid env vCounter op1)
     (hop2_valid : TypeValid env vCounter op2)
     (hm : AluOpMatches is64 op alu_type alu_op)
-    (hrel1 : TypeRel2 env ρ resActive isNullId arrayLen op1 v₁ v₂)
-    (hrel2 : TypeRel2 env ρ resActive isNullId arrayLen op2 w₁ w₂)
+    (hrel1 : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen op1 v₁ v₂)
+    (hrel2 : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen op2 w₁ w₂)
     (hnoswap : ¬ ((∃ d, pureUnwrapReleasable op1 = .ScalarValue d) ∧
                   alu_type = .Add ∧ isSwapPtrType (pureUnwrapReleasable op2)))
     (hok : verifier.ComputationContext.apply_computation ctx op1 op2 alu_type alu_op = ok (.Ok resTy)) :
     TypeValid env vCounter resTy ∧
-    TypeRel2 env ρ resActive isNullId arrayLen resTy
+    TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen resTy
       (if is64 then evalAlu64Val layout₁ arrayLen op v₁ w₁
        else .scalar (evalAlu32 op (v₁.toBits layout₁ arrayLen) (w₁.toBits layout₁ arrayLen)))
       (if is64 then evalAlu64Val layout₂ arrayLen op v₂ w₂
@@ -917,7 +918,7 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
         ht1_eq ▸ pureUnwrapReleasable_not_releasable hop2_valid
       have closeUninit : resTy = .ScalarValue uninitScalar64 →
           TypeValid env vCounter resTy ∧
-          TypeRel2 env ρ resActive isNullId arrayLen resTy
+          TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen resTy
             (if is64 then evalAlu64Val layout₁ arrayLen op v₁ w₁
              else .scalar (evalAlu32 op (v₁.toBits layout₁ arrayLen) (w₁.toBits layout₁ arrayLen)))
             (if is64 then evalAlu64Val layout₂ arrayLen op v₂ w₂
@@ -1564,7 +1565,7 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
               obtain ⟨res, hres, hc⟩ := ScalarAluOp_eval_sound_2safety hm hc1 hc2
               rw [heval] at hres; cases ok_inj hres
               cases hm
-              simp only [↓reduceIte, evalAlu64Val, beq_self_eq_true]
+              simp only [↓reduceIte, evalAlu64Val, beq_self_eq_true, Bool.and_self]
               exact ⟨ScalarAluOp_eval_valid hx_off.1 hx2_off.1 heval,
                 TypeRel2_scalar_of_concretizes hc⟩
             · simp only [hid, decide_false, Bool.false_eq_true, ↓reduceIte,
@@ -1595,7 +1596,7 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
               rcases hrel1 with ⟨_, _, o1, _, rfl, rfl⟩
               rcases hrel2 with ⟨_, rfl, rfl⟩
               cases hm
-              simp only [↓reduceIte, evalAlu64Val, beq_self_eq_true]
+              simp only [↓reduceIte, evalAlu64Val, beq_self_eq_true, Bool.and_self]
               exact ⟨unknownWrittenScalar64_valid,
                 TypeRel2_scalar_of_concretizes (concretizesScalar64Rel2_unknownWritten _)⟩
             · simp only [hid, decide_false, Bool.false_eq_true, ↓reduceIte,
@@ -1648,7 +1649,7 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
               rcases hrel1 with ⟨_, rfl, rfl⟩
               rcases hrel2 with ⟨_, _, o2, _, rfl, rfl⟩
               cases hm
-              simp only [↓reduceIte, evalAlu64Val, beq_self_eq_true]
+              simp only [↓reduceIte, evalAlu64Val, beq_self_eq_true, Bool.and_self]
               exact ⟨unknownWrittenScalar64_valid,
                 TypeRel2_scalar_of_concretizes (concretizesScalar64Rel2_unknownWritten _)⟩
             · simp only [hid, decide_false, Bool.false_eq_true, ↓reduceIte,
@@ -1658,18 +1659,19 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
 theorem apply_computation_ok_valid_and_rel2
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
     {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64} {layout₁ layout₂ : HostLayout}
+    {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
+    {layout₁ layout₂ : HostLayout}
     {is64 : Bool} {op : AluOp} {alu_type : verifier.AluType} {alu_op : verifier.ScalarAluOp}
     {op1 op2 resTy : verifier.Type} {v₁ v₂ w₁ w₂ : RuntimeVal}
     (hctx : CompCtxValid env vCounter ctx)
     (hop1_valid : TypeValid env vCounter op1)
     (hop2_valid : TypeValid env vCounter op2)
     (hm : AluOpMatches is64 op alu_type alu_op)
-    (hrel1 : TypeRel2 env ρ resActive isNullId arrayLen op1 v₁ v₂)
-    (hrel2 : TypeRel2 env ρ resActive isNullId arrayLen op2 w₁ w₂)
+    (hrel1 : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen op1 v₁ v₂)
+    (hrel2 : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen op2 w₁ w₂)
     (hok : verifier.ComputationContext.apply_computation ctx op1 op2 alu_type alu_op = ok (.Ok resTy)) :
     TypeValid env vCounter resTy ∧
-    TypeRel2 env ρ resActive isNullId arrayLen resTy
+    TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen resTy
       (if is64 then evalAlu64Val layout₁ arrayLen op v₁ w₁
        else .scalar (evalAlu32 op (v₁.toBits layout₁ arrayLen) (w₁.toBits layout₁ arrayLen)))
       (if is64 then evalAlu64Val layout₂ arrayLen op v₂ w₂
@@ -1725,16 +1727,17 @@ theorem apply_computation_ok_valid_and_rel2
 theorem apply_computation_neg_ok_valid_and_rel2
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
     {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
-    {arrayLen : MemoryId → BitVec 64} {layout₁ layout₂ : HostLayout}
+    {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
+    {layout₁ layout₂ : HostLayout}
     {is64 : Bool} {op1 op2 resTy : verifier.Type} {v₁ v₂ : RuntimeVal}
     (hctx : CompCtxValid env vCounter ctx)
     (hop1_valid : TypeValid env vCounter op1)
     (hop2_valid : TypeValid env vCounter op2)
-    (hrel1 : TypeRel2 env ρ resActive isNullId arrayLen op1 v₁ v₂)
+    (hrel1 : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen op1 v₁ v₂)
     (hok : verifier.ComputationContext.apply_computation ctx op1 op2 .Plain
         (if is64 then .Neg64 else .Neg32) = ok (.Ok resTy)) :
     TypeValid env vCounter resTy ∧
-    TypeRel2 env ρ resActive isNullId arrayLen resTy
+    TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen resTy
       (.scalar (evalNeg is64 (v₁.toBits layout₁ arrayLen)))
       (.scalar (evalNeg is64 (v₂.toBits layout₂ arrayLen))) := by
   rw [verifier.ComputationContext.apply_computation.eq_def] at hok
@@ -1760,7 +1763,7 @@ theorem apply_computation_neg_ok_valid_and_rel2
         ht1_eq ▸ pureUnwrapReleasable_not_releasable hop2_valid
       have closeUninit : resTy = .ScalarValue uninitScalar64 →
           TypeValid env vCounter resTy ∧
-          TypeRel2 env ρ resActive isNullId arrayLen resTy
+          TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen resTy
             (.scalar (evalNeg is64 (v₁.toBits layout₁ arrayLen)))
             (.scalar (evalNeg is64 (v₂.toBits layout₂ arrayLen))) := by
         rintro rfl
