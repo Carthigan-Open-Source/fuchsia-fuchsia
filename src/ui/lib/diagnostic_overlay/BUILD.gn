@@ -64,6 +64,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 expect_includes("diagnostic_overlay_includes") {
   includes = [ "meta/client.shard.cml" ]
+  deps = [ "//src/ui/lib/debug_telemetry:all_includes" ]
 }
 
 rustc_library("diagnostic_overlay") {
@@ -73,6 +74,7 @@ rustc_library("diagnostic_overlay") {
     "src/overlay.rs",
     "src/renderer.rs",
     "src/swapchain.rs",
+    "src/telemetry.rs",
     "src/touch.rs",
     "src/vulkan.rs",
   ]
@@ -95,6 +97,7 @@ rustc_library("diagnostic_overlay") {
     "//src/lib/fuchsia-sync",
     "//src/lib/trace/rust:trace",
     "//src/lib/ui/fuchsia-scenic",
+    "//src/ui/lib/debug_telemetry",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:ash",
     "//third_party/rust_crates:futures",
@@ -110,6 +113,7 @@ if (is_fuchsia) {
       "src/overlay.rs",
       "src/renderer.rs",
       "src/swapchain.rs",
+      "src/telemetry.rs",
       "src/touch.rs",
       "src/vulkan.rs",
     ]
@@ -131,6 +135,7 @@ if (is_fuchsia) {
              "//src/lib/fuchsia-sync",
              "//src/lib/trace/rust:trace",
              "//src/lib/ui/fuchsia-scenic",
+             "//src/ui/lib/debug_telemetry",
              "//third_party/rust_crates:anyhow",
              "//third_party/rust_crates:ash",
              "//third_party/rust_crates:futures",

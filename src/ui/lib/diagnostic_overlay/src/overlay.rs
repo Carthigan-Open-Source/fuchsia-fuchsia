@@ -4,6 +4,7 @@
 
 use fidl_fuchsia_ui_input::MediaButtonsEvent;
 use log::info;
+#[cfg(test)]
 use std::fmt::Write as _;
 
 /// Total simultaneous Volume Up + Volume Down presses required to trigger a reboot.
@@ -329,8 +330,9 @@ impl ShortcutTracker {
     }
 }
 
-/// Returns the default HUD body rows before live telemetry snapshots arrive.
-pub fn default_hud_lines() -> [HudLine; DIAGNOSTIC_LINE_COUNT] {
+/// Returns placeholder HUD body rows for unit and Vulkan rendering tests.
+#[cfg(test)]
+pub(crate) fn default_hud_lines() -> [HudLine; DIAGNOSTIC_LINE_COUNT] {
     let mut lines = [HudLine::new(); DIAGNOSTIC_LINE_COUNT];
     let _ = lines[0].write_str("Telemetry: awaiting diagnostics collector...");
     lines

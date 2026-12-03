@@ -6,8 +6,8 @@
 //!
 //! # Host Integration Protocol
 //!
-//! Hosts using [`OverlayController`] must open their Flatland session via
-//! `fuchsia.ui.composition.FlatlandFactory/CreateFlatland` with
+//! Hosts using [`OverlayController`] must run on a single-threaded `fuchsia_async::LocalExecutor`,
+//! open their Flatland session via `fuchsia.ui.composition.FlatlandFactory/CreateFlatland` with
 //! `FlatlandConfig { use_flatland2: Some(true), ..Default::default() }`, and route the protocols
 //! declared in `meta/client.shard.cml`.
 //!
@@ -35,10 +35,12 @@ mod debug_font;
 mod overlay;
 mod renderer;
 mod swapchain;
+mod telemetry;
 mod touch;
 mod vulkan;
 
 use anyhow::{Context, Error, anyhow};
+use debug_telemetry::DiagnosticSnapshot;
 use fidl::endpoints::{ClientEnd, Proxy, create_endpoints, create_request_stream};
 use fidl_fuchsia_math as fmath;
 use fidl_fuchsia_sysmem2 as fsysmem2;
@@ -65,7 +67,6 @@ use std::rc::Rc;
 pub use overlay::{
     DIAGNOSTIC_LINE_COUNT, HudLine, MAX_DIAGNOSTIC_LINE_CHARS, MAX_PRESS_INTERVAL_NS,
     OVERLAY_VISIBLE_PRESS_COUNT, OverlayDisplayMode, REQUIRED_PRESS_COUNT, ShortcutTracker,
-    default_hud_lines,
 };
 pub use renderer::{
     DEFAULT_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY, MIN_OVERLAY_OPACITY, OVERLAY_BUFFER_HEIGHT,
@@ -82,6 +83,9 @@ use swapchain::{
     AcquireOutcome, AcquiredSlot, RenderedSlot, SWAPCHAIN_FORMAT, SWAPCHAIN_FORMAT_FEATURES,
     Swapchain,
 };
+#[cfg(test)]
+use telemetry::TelemetryWorkerFactory;
+use telemetry::{DebugTelemetryCommand, DebugTelemetryWorker, format_diagnostic_lines};
 use vulkan::VulkanDevice;
 
 /// Triple-buffered sysmem image count: one buffer displayed by Scenic, one in flight in a pending
@@ -98,6 +102,8 @@ pub enum OverlayEvent {
     /// A previously busy framebuffer's Scenic release fence signaled, allowing a deferred render
     /// to proceed.
     ReleaseFenceSignaled,
+    /// Live telemetry worker formatted a new HUD snapshot.
+    TelemetryUpdated,
     /// User tapped the `[X]` close button on the HUD header.
     CloseRequested,
     /// User tapped `[Close]` on the close confirmation prompt.
@@ -621,8 +627,8 @@ impl<S: OverlaySwapchain> FlatlandOverlayRenderer<S> {
     }
 }
 
-/// Manages the diagnostic overlay transform, Flatland2 layer, and touch controls on a host
-/// session.
+/// Manages the diagnostic overlay transform, Flatland2 layer, live telemetry worker, and touch
+/// controls on a host session.
 ///
 /// See the crate-level documentation for the host call sequence.
 pub struct OverlayController {
@@ -636,6 +642,10 @@ pub struct OverlayController {
     position_dirty: bool,
     hit_targets: SharedOverlayHitTargets,
     shortcut_tracker: ShortcutTracker,
+    telemetry_worker: Option<DebugTelemetryWorker>,
+    hud_generation_offset: u64,
+    #[cfg(test)]
+    telemetry_factory: TelemetryWorkerFactory,
     renderer: Option<Box<dyn OverlayRenderer>>,
     renderer_factory: Box<dyn OverlayRendererFactory>,
     renderer_init_failed: bool,
@@ -693,6 +703,8 @@ impl OverlayController {
             enabled,
             event_sender,
             Box::new(VulkanRendererFactory),
+            #[cfg(test)]
+            Box::new(DebugTelemetryWorker::spawn),
         )?;
         if let (Some(ts), Some(sender)) = (touch_source, touch_sender) {
             info!("Enabling diagnostic_overlay touch source watcher.");
@@ -702,6 +714,7 @@ impl OverlayController {
         Ok(controller)
     }
 
+    #[cfg_attr(test, allow(clippy::too_many_arguments))]
     fn new_with_factory(
         flatland: &ui_comp::FlatlandProxy,
         id_generator: &mut IdGenerator,
@@ -710,6 +723,7 @@ impl OverlayController {
         spawn_listener: bool,
         event_sender: UnboundedSender<OverlayEvent>,
         renderer_factory: Box<dyn OverlayRendererFactory>,
+        #[cfg(test)] telemetry_factory: TelemetryWorkerFactory,
     ) -> Result<Self, Error> {
         let (overlay_transform_id, overlay_layer_id) = if enabled {
             let transform_id = id_generator.next_transform_id();
@@ -751,6 +765,10 @@ impl OverlayController {
             position_dirty: false,
             hit_targets,
             shortcut_tracker: ShortcutTracker::new(),
+            telemetry_worker: None,
+            hud_generation_offset: 0,
+            #[cfg(test)]
+            telemetry_factory,
             renderer: None,
             renderer_factory,
             renderer_init_failed: false,
@@ -773,6 +791,15 @@ impl OverlayController {
     #[inline]
     pub fn mode(&self) -> OverlayDisplayMode {
         self.shortcut_tracker.mode()
+    }
+
+    /// Returns `true` when the overlay is visible and currently has an active rendered layer
+    /// (i.e., rendering succeeded and has not been torn down after a renderer failure).
+    #[inline]
+    pub fn has_active_layer(&self) -> bool {
+        self.shortcut_tracker.mode().is_visible()
+            && self.renderer.is_some()
+            && !self.renderer_init_failed
     }
 
     /// Updates the logical display size used for HUD placement and hit regions, triggering a
@@ -840,12 +867,47 @@ impl OverlayController {
                 let prev_confirm = self.shortcut_tracker.confirm_close();
                 let mode = self.shortcut_tracker.on_media_buttons_event(&media_event, now_ns);
 
+                if !mode.is_visible()
+                    && self.shortcut_tracker.count() < OVERLAY_VISIBLE_PRESS_COUNT - 1
+                {
+                    // Tear down a press-2 worker if the sequence expired and reset count to 1
+                    // (or if Power dismissed the HUD).
+                    self.teardown_telemetry();
+                } else if !mode.is_visible()
+                    && self.shortcut_tracker.count() == OVERLAY_VISIBLE_PRESS_COUNT - 1
+                    && prev_count < OVERLAY_VISIBLE_PRESS_COUNT - 1
+                {
+                    // Guard on `prev_count` so subsequent button release events do not re-prime
+                    // baselines before press 3 displays the HUD.
+                    self.send_telemetry_command(DebugTelemetryCommand::PrimeBaseline);
+                } else if (mode.is_visible() && !prev_mode.is_visible())
+                    || (prev_confirm && !self.shortcut_tracker.confirm_close() && mode.is_visible())
+                {
+                    // Start collection when becoming visible, or resume 1 Hz polling when a chord
+                    // press clears `confirm_close`.
+                    self.send_telemetry_command(DebugTelemetryCommand::Collect);
+                }
+
                 // Arm/refresh the timeout timer before any `.await` so async renderer setup latency
                 // or early errors never delay or drop the press-interval deadline.
                 if mode != prev_mode || self.shortcut_tracker.count() != prev_count {
                     self.rearm_timer(now_ns);
                 }
-                if mode != prev_mode || self.shortcut_tracker.confirm_close() != prev_confirm {
+                self.sync_if_display_changed(
+                    flatland,
+                    id_generator,
+                    has_present_credit,
+                    prev_mode,
+                    prev_confirm,
+                )
+                .await
+            }
+            OverlayEvent::TelemetryUpdated => {
+                let mode = self.shortcut_tracker.mode();
+                if self.telemetry_worker.is_some()
+                    && mode.is_visible()
+                    && !self.shortcut_tracker.confirm_close()
+                {
                     self.request_sync_overlay(flatland, id_generator, has_present_credit).await
                 } else {
                     Ok(PresentNeeded::No)
@@ -855,6 +917,11 @@ impl OverlayController {
                 let now_ns = fasync::BootInstant::now().into_nanos();
                 let prev_mode = self.shortcut_tracker.mode();
                 let mode = self.shortcut_tracker.on_timer_tick(now_ns);
+                if !mode.is_visible()
+                    && self.shortcut_tracker.count() < OVERLAY_VISIBLE_PRESS_COUNT - 1
+                {
+                    self.teardown_telemetry();
+                }
                 self.rearm_timer(now_ns);
                 if mode != prev_mode {
                     self.request_sync_overlay(flatland, id_generator, has_present_credit).await
@@ -874,7 +941,14 @@ impl OverlayController {
             OverlayEvent::CloseRequested => {
                 let prev_mode = self.shortcut_tracker.mode();
                 let prev_confirm = self.shortcut_tracker.confirm_close();
-                self.shortcut_tracker.request_close();
+                if self.shortcut_tracker.request_close().is_visible() {
+                    let cmd = if self.shortcut_tracker.confirm_close() {
+                        DebugTelemetryCommand::PausePolling
+                    } else {
+                        DebugTelemetryCommand::Collect
+                    };
+                    self.send_telemetry_command(cmd);
+                }
                 self.sync_if_display_changed(
                     flatland,
                     id_generator,
@@ -888,6 +962,7 @@ impl OverlayController {
                 let prev_mode = self.shortcut_tracker.mode();
                 let prev_confirm = self.shortcut_tracker.confirm_close();
                 self.shortcut_tracker.dismiss();
+                self.teardown_telemetry();
                 self.sync_if_display_changed(
                     flatland,
                     id_generator,
@@ -900,7 +975,9 @@ impl OverlayController {
             OverlayEvent::CloseCancelled => {
                 let prev_mode = self.shortcut_tracker.mode();
                 let prev_confirm = self.shortcut_tracker.confirm_close();
-                self.shortcut_tracker.cancel_close();
+                if self.shortcut_tracker.cancel_close().is_visible() {
+                    self.send_telemetry_command(DebugTelemetryCommand::Collect);
+                }
                 self.sync_if_display_changed(
                     flatland,
                     id_generator,
@@ -974,6 +1051,33 @@ impl OverlayController {
         } else {
             Ok(PresentNeeded::No)
         }
+    }
+
+    fn teardown_telemetry(&mut self) {
+        if let Some(worker) = self.telemetry_worker.take() {
+            // Advance the generation offset so a respawned worker (whose generation restarts at 0)
+            // never collides with `FlatlandOverlayRenderer`'s cached `last_rendered_frame` if the
+            // HUD is dismissed without present credit and re-shown before `flush_pending()`.
+            self.hud_generation_offset =
+                self.hud_generation_offset.saturating_add(worker.latest_hud().0.saturating_add(1));
+        }
+    }
+
+    fn send_telemetry_command(&mut self, command: DebugTelemetryCommand) {
+        if self.renderer_init_failed {
+            return;
+        }
+        let sender = &self.event_sender;
+        #[cfg(test)]
+        let worker = {
+            let factory = &mut self.telemetry_factory;
+            self.telemetry_worker.get_or_insert_with(|| factory(sender.clone()))
+        };
+        #[cfg(not(test))]
+        let worker = self
+            .telemetry_worker
+            .get_or_insert_with(|| DebugTelemetryWorker::spawn(sender.clone()));
+        worker.send(command);
     }
 
     async fn sync_if_display_changed(
@@ -1055,6 +1159,7 @@ impl OverlayController {
             self.renderer_init_failed = false;
             self.release_fence_wait_task = None;
             self.waiting_release_fence_koid = None;
+            self.teardown_telemetry();
             *self.hit_targets.lock() = None;
             if let Some(renderer) = self.renderer.take() {
                 flatland
@@ -1083,6 +1188,7 @@ impl OverlayController {
                     self.render_dirty = false;
                     self.position_dirty = false;
                     self.renderer_init_failed = true;
+                    self.teardown_telemetry();
                     return Ok(PresentNeeded::No);
                 }
             }
@@ -1096,16 +1202,18 @@ impl OverlayController {
             return Ok(PresentNeeded::No);
         };
 
-        let hud_lines = default_hud_lines();
-        // TODO(https://fxbug.dev/571154588): Wire live diagnostic lines and increment
-        // `hud_generation` on updates.
+        let (worker_generation, hud_lines) = self.telemetry_worker.as_ref().map_or_else(
+            || (0, format_diagnostic_lines(&DiagnosticSnapshot::default())),
+            DebugTelemetryWorker::latest_hud,
+        );
+        let hud_generation = self.hud_generation_offset.saturating_add(worker_generation);
         let params = OverlayRenderParams {
             display_size: self.display_size,
             custom_origin: self.custom_origin,
             mode,
             confirm_close: self.shortcut_tracker.confirm_close(),
             opacity: self.opacity,
-            hud_generation: 0,
+            hud_generation,
             hud_lines: &hud_lines,
         };
         let render_outcome = match renderer.render_and_attach(flatland, &self.hit_targets, &params)
@@ -1119,6 +1227,7 @@ impl OverlayController {
                 self.release_fence_wait_task = None;
                 self.waiting_release_fence_koid = None;
                 self.renderer_init_failed = true;
+                self.teardown_telemetry();
                 let broken_renderer = self.renderer.take();
                 flatland
                     .set_hit_regions(&self.overlay_transform_id, &[])
@@ -1170,6 +1279,9 @@ impl OverlayController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::default_hud_lines;
+    use crate::telemetry::TELEMETRY_REFRESH_INTERVAL_NS;
+    use crate::telemetry::tests::{FakeCollectorState, make_fake_telemetry_factory};
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fidl_fuchsia_ui_policy::DeviceListenerRegistryRequest;
     use futures::channel::mpsc::{UnboundedReceiver, unbounded};
@@ -1226,6 +1338,8 @@ mod tests {
         create_delay: Option<zx::BootDuration>,
         fail_render: bool,
         render_calls: usize,
+        last_hud_generation: Option<u64>,
+        last_hud_lines: Option<[HudLine; DIAGNOSTIC_LINE_COUNT]>,
         update_position_calls: usize,
         last_display_size: Option<fmath::SizeU>,
         release_calls: usize,
@@ -1294,6 +1408,8 @@ mod tests {
         ) -> Result<RenderOutcome, Error> {
             let mut st = self.state.borrow_mut();
             st.render_calls += 1;
+            st.last_hud_generation = Some(params.hud_generation);
+            st.last_hud_lines = Some(*params.hud_lines);
             st.last_display_size = Some(params.display_size);
             if st.fail_render {
                 return Err(anyhow!("simulated render failure"));
@@ -1375,6 +1491,7 @@ mod tests {
             false,
             tx,
             Box::new(FakeRendererFactory { state: state.clone() }),
+            make_fake_telemetry_factory(Rc::default()),
         )
         .expect("create controller");
         for _ in 0..6 {
@@ -1921,6 +2038,7 @@ mod tests {
             false,
             tx,
             Box::new(FakeRendererFactory { state: state.clone() }),
+            make_fake_telemetry_factory(Rc::default()),
         )
         .expect("create controller");
         assert_eq!(controller.overlay_transform_id().value, 1);
@@ -1982,6 +2100,13 @@ mod tests {
         );
         assert!(controller.mode().is_visible());
         assert_eq!(state.borrow().create_calls, 0);
+        assert_eq!(
+            controller
+                .handle_event(&flatland, &mut id_gen, false, OverlayEvent::TelemetryUpdated)
+                .await
+                .unwrap(),
+            PresentNeeded::No
+        );
         assert_eq!(
             press_power(&mut controller, &flatland, &mut id_gen, false).await,
             PresentNeeded::No
@@ -2244,12 +2369,20 @@ mod tests {
         );
 
         fence_to_signal.signal(zx::Signals::NONE, zx::Signals::EVENT_SIGNALED).unwrap();
-        let wake_event = rx.next().await.expect("wake event");
+        let wake_event = loop {
+            let ev = rx.next().await.expect("wake event");
+            if ev != OverlayEvent::TelemetryUpdated {
+                break ev;
+            }
+        };
         assert_eq!(wake_event, OverlayEvent::ReleaseFenceSignaled);
-        assert!(
-            rx.try_recv().is_err(),
-            "duplicate ReleaseFenceSignaled should not be queued for the same fence"
-        );
+        while let Ok(ev) = rx.try_recv() {
+            assert_eq!(
+                ev,
+                OverlayEvent::TelemetryUpdated,
+                "duplicate ReleaseFenceSignaled should not be queued for the same fence"
+            );
+        }
 
         assert_eq!(
             controller.handle_event(&flatland, &mut id_gen, true, wake_event).await.unwrap(),
@@ -2294,6 +2427,17 @@ mod tests {
             let _ = exec.run_until_stalled(&mut std::future::pending::<()>());
             val
         }
+        fn next_non_telemetry(
+            exec: &mut fasync::TestExecutor,
+            rx: &mut UnboundedReceiver<OverlayEvent>,
+        ) -> Poll<Option<OverlayEvent>> {
+            loop {
+                match exec.run_until_stalled(&mut rx.next()) {
+                    Poll::Ready(Some(OverlayEvent::TelemetryUpdated)) => continue,
+                    other => break other,
+                }
+            }
+        }
 
         let mut exec = fasync::TestExecutor::new_with_fake_time();
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
@@ -2310,6 +2454,7 @@ mod tests {
             false,
             tx,
             Box::new(FakeRendererFactory { state: state.clone() }),
+            make_fake_telemetry_factory(Rc::default()),
         )
         .expect("create controller");
 
@@ -2325,7 +2470,7 @@ mod tests {
             MAX_PRESS_INTERVAL_NS + 1,
         )));
         assert!(exec.wake_expired_timers());
-        let Poll::Ready(Some(early_tick)) = exec.run_until_stalled(&mut rx.next()) else {
+        let Poll::Ready(Some(early_tick)) = next_non_telemetry(&mut exec, &mut rx) else {
             panic!("Expected PressTimeoutTick after press 2 timeout");
         };
         assert_eq!(
@@ -2346,7 +2491,7 @@ mod tests {
             MAX_PRESS_INTERVAL_NS + 1,
         )));
         assert!(exec.wake_expired_timers());
-        let Poll::Ready(Some(reset_tick)) = exec.run_until_stalled(&mut rx.next()) else {
+        let Poll::Ready(Some(reset_tick)) = next_non_telemetry(&mut exec, &mut rx) else {
             panic!("Expected PressTimeoutTick after second 2-press sequence");
         };
         assert_eq!(
@@ -2384,7 +2529,7 @@ mod tests {
             MAX_PRESS_INTERVAL_NS - 120_000_000 + 1,
         )));
         assert!(exec.wake_expired_timers());
-        let Poll::Ready(Some(tick_event)) = exec.run_until_stalled(&mut rx.next()) else {
+        let Poll::Ready(Some(tick_event)) = next_non_telemetry(&mut exec, &mut rx) else {
             panic!("Expected PressTimeoutTick at exact 500ms deadline despite 120ms init latency");
         };
         assert_eq!(tick_event, OverlayEvent::PressTimeoutTick);
@@ -2941,5 +3086,315 @@ mod tests {
         assert_eq!(ev.volume_up, Some(true));
         assert_eq!(ev.volume_down, Some(true));
         assert!(ev.wake_lease.is_none());
+    }
+
+    struct TelemetryHarness {
+        now_ns: i64,
+        flatland: ui_comp::FlatlandProxy,
+        _stream: ui_comp::FlatlandRequestStream,
+        id_gen: IdGenerator,
+        renderer_state: Rc<RefCell<FakeRendererState>>,
+        telemetry_state: Rc<RefCell<FakeCollectorState>>,
+        rx: UnboundedReceiver<OverlayEvent>,
+        controller: OverlayController,
+        // Declared last so FIDL proxies, streams, and async tasks drop before the executor.
+        exec: fasync::TestExecutor,
+    }
+
+    impl TelemetryHarness {
+        fn new() -> Self {
+            let exec = fasync::TestExecutor::new_with_fake_time();
+            let now_ns = 1_000_000_000;
+            exec.set_fake_time(fasync::MonotonicInstant::from_nanos(now_ns));
+            let (flatland, _stream) = create_proxy_and_stream::<ui_comp::FlatlandMarker>();
+            let mut id_gen = IdGenerator::new();
+            let renderer_state = Rc::new(RefCell::new(FakeRendererState::default()));
+            let telemetry_state = Rc::new(RefCell::new(FakeCollectorState::default()));
+            let (tx, rx) = unbounded();
+            let controller = OverlayController::new_with_factory(
+                &flatland,
+                &mut id_gen,
+                fmath::SizeU { width: 480, height: 800 },
+                true,
+                false,
+                tx,
+                Box::new(FakeRendererFactory { state: Rc::clone(&renderer_state) }),
+                make_fake_telemetry_factory(Rc::clone(&telemetry_state)),
+            )
+            .unwrap();
+            Self {
+                now_ns,
+                flatland,
+                _stream,
+                id_gen,
+                renderer_state,
+                telemetry_state,
+                rx,
+                controller,
+                exec,
+            }
+        }
+
+        fn step(&mut self, event: OverlayEvent) -> PresentNeeded {
+            self.step_with_credit(event, true)
+        }
+
+        fn step_with_credit(
+            &mut self,
+            event: OverlayEvent,
+            has_present_credit: bool,
+        ) -> PresentNeeded {
+            let mut fut = std::pin::pin!(self.controller.handle_event(
+                &self.flatland,
+                &mut self.id_gen,
+                has_present_credit,
+                event,
+            ));
+            let Poll::Ready(res) = self.exec.run_until_stalled(&mut fut) else {
+                panic!("Expected future to complete immediately");
+            };
+            let _ = self.exec.run_until_stalled(&mut std::future::pending::<()>());
+            res.unwrap()
+        }
+
+        fn flush_pending(&mut self) -> PresentNeeded {
+            let mut fut =
+                std::pin::pin!(self.controller.flush_pending(&self.flatland, &mut self.id_gen));
+            let Poll::Ready(res) = self.exec.run_until_stalled(&mut fut) else {
+                panic!("Expected flush_pending future to complete immediately");
+            };
+            let _ = self.exec.run_until_stalled(&mut std::future::pending::<()>());
+            res.unwrap()
+        }
+
+        fn advance(&mut self, dt_ns: i64) -> bool {
+            self.now_ns += dt_ns;
+            self.exec.set_fake_time(fasync::MonotonicInstant::from_nanos(self.now_ns));
+            let woke = self.exec.wake_expired_timers();
+            let _ = self.exec.run_until_stalled(&mut std::future::pending::<()>());
+            woke
+        }
+
+        fn press_combo(&mut self) {
+            self.press_combo_with_credit(true);
+        }
+
+        fn press_combo_with_credit(&mut self, has_present_credit: bool) {
+            let _ = self
+                .step_with_credit(OverlayEvent::MediaButtons(press_event()), has_present_credit);
+            let _ = self
+                .step_with_credit(OverlayEvent::MediaButtons(release_event()), has_present_credit);
+        }
+
+        fn drain_telemetry_events(&mut self) -> usize {
+            std::iter::from_fn(|| self.rx.try_recv().ok())
+                .filter(|ev| *ev == OverlayEvent::TelemetryUpdated)
+                .count()
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_overlay_controller_telemetry_lifecycle_and_regressions() {
+        let mut h = TelemetryHarness::new();
+        assert!(!h.controller.has_active_layer());
+
+        // 0. `CloseRequested` and `CloseCancelled` while `Hidden` must not spawn telemetry.
+        assert_eq!(h.step(OverlayEvent::CloseRequested), PresentNeeded::No);
+        assert_eq!(h.step(OverlayEvent::CloseCancelled), PresentNeeded::No);
+        assert_eq!(h.telemetry_state.borrow().spawn_calls, 0);
+        assert_eq!(h.telemetry_state.borrow().active_workers, 0);
+
+        // 1. Press 1 while `Hidden` must NOT spawn telemetry.
+        h.press_combo();
+        assert_eq!(h.telemetry_state.borrow().spawn_calls, 0);
+        assert_eq!(h.telemetry_state.borrow().active_workers, 0);
+
+        // 2. Press 2 while `Hidden` lazily spawns telemetry and sends `PrimeBaseline`.
+        h.advance(100_000_000);
+        h.press_combo();
+        assert_eq!(h.telemetry_state.borrow().spawn_calls, 1);
+        assert_eq!(h.telemetry_state.borrow().active_workers, 1);
+        assert_eq!(h.telemetry_state.borrow().prime_calls, 1);
+        assert_eq!(h.telemetry_state.borrow().snapshot_calls, 0);
+
+        // 3. Regression: a late press after `MAX_PRESS_INTERVAL_NS` resets 2 -> 1 and tears down.
+        h.advance(MAX_PRESS_INTERVAL_NS + 1);
+        h.press_combo();
+        assert_eq!(h.controller.mode(), OverlayDisplayMode::Hidden);
+        assert_eq!(h.telemetry_state.borrow().active_workers, 0);
+        assert_eq!(h.telemetry_state.borrow().drop_calls, 1);
+
+        // 4. Press 2 followed by `PressTimeoutTick` also tears down the worker.
+        h.advance(100_000_000);
+        h.press_combo();
+        assert_eq!(h.telemetry_state.borrow().spawn_calls, 2);
+        assert_eq!(h.telemetry_state.borrow().active_workers, 1);
+        assert_eq!(h.telemetry_state.borrow().prime_calls, 2);
+        h.advance(MAX_PRESS_INTERVAL_NS + 1);
+        let _ = h.step(OverlayEvent::PressTimeoutTick);
+        assert_eq!(h.telemetry_state.borrow().active_workers, 0);
+        assert_eq!(h.telemetry_state.borrow().drop_calls, 2);
+
+        // 5. Three presses show the overlay and trigger `Collect`; `TelemetryUpdated` renders
+        // collected non-default `hud_lines` at a monotonic generation.
+        h.advance(100_000_000);
+        h.press_combo();
+        assert_eq!(h.telemetry_state.borrow().active_workers, 0);
+        h.advance(100_000_000);
+        h.press_combo();
+        assert_eq!(h.telemetry_state.borrow().spawn_calls, 3);
+        assert_eq!(h.telemetry_state.borrow().active_workers, 1);
+        assert_eq!(h.telemetry_state.borrow().prime_calls, 3);
+        h.advance(100_000_000);
+        h.press_combo();
+        assert!(h.controller.mode().is_visible());
+        assert!(h.controller.has_active_layer());
+        assert_eq!(h.telemetry_state.borrow().snapshot_calls, 1);
+        assert!(h.drain_telemetry_events() >= 1);
+        assert_eq!(h.step(OverlayEvent::TelemetryUpdated), PresentNeeded::Yes);
+        let gen_after_first_show = h.renderer_state.borrow().last_hud_generation.unwrap();
+        assert!(gen_after_first_show >= 1);
+        assert!(
+            h.renderer_state.borrow().last_hud_lines.as_ref().unwrap()[0]
+                .as_str()
+                .contains("10.0%")
+        );
+
+        h.advance(MAX_PRESS_INTERVAL_NS + 1);
+        let _ = h.step(OverlayEvent::PressTimeoutTick);
+        assert_eq!(h.controller.mode(), OverlayDisplayMode::DiagnosticsIdle);
+        let _ = h.drain_telemetry_events();
+
+        // 6. `CloseRequested` pauses 1 Hz polling and ignores `TelemetryUpdated`; `CloseCancelled`
+        // resumes, and a second consecutive `CloseRequested` also clears `confirm_close` and
+        // resumes immediate `Collect` + 1 Hz ticks.
+        let _ = h.step(OverlayEvent::CloseRequested);
+        assert!(h.controller.shortcut_tracker.confirm_close());
+        let snaps_when_paused = h.telemetry_state.borrow().snapshot_calls;
+        h.advance(TELEMETRY_REFRESH_INTERVAL_NS * 2);
+        assert_eq!(h.telemetry_state.borrow().snapshot_calls, snaps_when_paused);
+        assert_eq!(h.step(OverlayEvent::TelemetryUpdated), PresentNeeded::No);
+
+        let _ = h.step(OverlayEvent::CloseCancelled);
+        assert!(!h.controller.shortcut_tracker.confirm_close());
+        assert_eq!(h.telemetry_state.borrow().snapshot_calls, snaps_when_paused + 1);
+        let _ = h.drain_telemetry_events();
+
+        let _ = h.step(OverlayEvent::CloseRequested);
+        assert!(h.controller.shortcut_tracker.confirm_close());
+        let snaps_before_toggle = h.telemetry_state.borrow().snapshot_calls;
+        let _ = h.step(OverlayEvent::CloseRequested);
+        assert!(!h.controller.shortcut_tracker.confirm_close());
+        assert_eq!(h.telemetry_state.borrow().snapshot_calls, snaps_before_toggle + 1);
+        assert!(h.advance(TELEMETRY_REFRESH_INTERVAL_NS));
+        assert_eq!(h.telemetry_state.borrow().snapshot_calls, snaps_before_toggle + 2);
+        let _ = h.drain_telemetry_events();
+
+        // 7. Regression: press 1 -> `CloseRequested` -> press 2 clears `confirm_close` and resumes
+        // `Collect` rather than sending `PrimeBaseline`; press 1 -> press 2 while visible skips
+        // priming.
+        let primes_before = h.telemetry_state.borrow().prime_calls;
+        h.advance(100_000_000);
+        h.press_combo();
+        let _ = h.step(OverlayEvent::CloseRequested);
+        assert!(h.controller.shortcut_tracker.confirm_close());
+        let snaps_before_resume = h.telemetry_state.borrow().snapshot_calls;
+
+        h.advance(100_000_000);
+        h.press_combo();
+        assert!(!h.controller.shortcut_tracker.confirm_close());
+        assert_eq!(h.telemetry_state.borrow().prime_calls, primes_before);
+        assert_eq!(h.telemetry_state.borrow().snapshot_calls, snaps_before_resume + 1);
+        assert!(h.advance(TELEMETRY_REFRESH_INTERVAL_NS));
+        assert_eq!(h.telemetry_state.borrow().snapshot_calls, snaps_before_resume + 2);
+
+        let _ = h.step(OverlayEvent::PressTimeoutTick);
+        h.advance(100_000_000);
+        h.press_combo();
+        h.advance(100_000_000);
+        h.press_combo();
+        assert_eq!(h.telemetry_state.borrow().prime_calls, primes_before);
+
+        // 8. Regression: dismissing with `has_present_credit = false` and re-showing before
+        // `flush_pending()` keeps `hud_generation` strictly monotonic across worker respawns so
+        // `FlatlandOverlayRenderer`'s frame cache does not serve a stale buffer.
+        let gen_before_deferred_dismiss = h.renderer_state.borrow().last_hud_generation.unwrap();
+        let renders_before_deferred_dismiss = h.renderer_state.borrow().render_calls;
+        let _ = h.step_with_credit(OverlayEvent::CloseRequested, false);
+        let _ = h.step_with_credit(OverlayEvent::CloseConfirmed, false);
+        assert_eq!(h.controller.mode(), OverlayDisplayMode::Hidden);
+        assert!(!h.controller.has_active_layer());
+        assert_eq!(h.telemetry_state.borrow().active_workers, 0);
+        assert_eq!(h.step(OverlayEvent::TelemetryUpdated), PresentNeeded::No);
+
+        for _ in 0..3 {
+            h.advance(100_000_000);
+            h.press_combo_with_credit(false);
+        }
+        assert!(h.controller.mode().is_visible());
+        assert!(h.drain_telemetry_events() >= 1);
+        assert_eq!(h.flush_pending(), PresentNeeded::Yes);
+        assert!(h.renderer_state.borrow().render_calls > renders_before_deferred_dismiss);
+        assert!(
+            h.renderer_state.borrow().last_hud_generation.unwrap() > gen_before_deferred_dismiss
+        );
+
+        // 9. Power dismiss also tears down telemetry.
+        let power = MediaButtonsEvent { power: Some(true), ..Default::default() };
+        let _ = h.step(OverlayEvent::MediaButtons(power));
+        assert_eq!(h.controller.mode(), OverlayDisplayMode::Hidden);
+        assert!(!h.controller.has_active_layer());
+        assert_eq!(h.telemetry_state.borrow().active_workers, 0);
+    }
+
+    #[fuchsia::test]
+    fn test_overlay_controller_tears_down_telemetry_on_renderer_failure() {
+        let mut h = TelemetryHarness::new();
+
+        // 1. Renderer creation failure tears down telemetry and prevents respawning while failed;
+        // stale `TelemetryUpdated` events remain no-ops under both credit states.
+        h.renderer_state.borrow_mut().fail_create = true;
+        for _ in 0..3 {
+            h.press_combo();
+        }
+        assert!(h.controller.mode().is_visible());
+        assert!(!h.controller.has_active_layer());
+        assert!(h.controller.renderer_init_failed);
+        assert!(h.controller.telemetry_worker.is_none());
+        let spawns_after_create_fail = h.telemetry_state.borrow().spawn_calls;
+        let _ = h.step(OverlayEvent::CloseRequested);
+        let _ = h.step(OverlayEvent::CloseCancelled);
+        assert_eq!(h.telemetry_state.borrow().spawn_calls, spawns_after_create_fail);
+        assert!(h.controller.telemetry_worker.is_none());
+        assert_eq!(h.step_with_credit(OverlayEvent::TelemetryUpdated, false), PresentNeeded::No);
+        assert!(!h.controller.render_dirty);
+        assert_eq!(h.step_with_credit(OverlayEvent::TelemetryUpdated, true), PresentNeeded::No);
+        assert!(!h.controller.render_dirty);
+
+        // Hide via Power resets `renderer_init_failed` for the next show.
+        let _ = h.step(OverlayEvent::MediaButtons(MediaButtonsEvent {
+            power: Some(true),
+            ..Default::default()
+        }));
+        let _ = h.step(OverlayEvent::MediaButtons(MediaButtonsEvent {
+            power: Some(false),
+            ..Default::default()
+        }));
+        assert!(!h.controller.renderer_init_failed);
+
+        // 2. Per-frame render failure also tears down telemetry, clears `has_active_layer()`, and
+        // ignores stale `TelemetryUpdated` events under both credit states.
+        h.renderer_state.borrow_mut().fail_create = false;
+        h.renderer_state.borrow_mut().fail_render = true;
+        for _ in 0..3 {
+            h.press_combo();
+        }
+        assert!(h.controller.renderer_init_failed);
+        assert!(!h.controller.has_active_layer());
+        assert!(h.controller.telemetry_worker.is_none());
+        assert_eq!(h.step_with_credit(OverlayEvent::TelemetryUpdated, false), PresentNeeded::No);
+        assert!(!h.controller.render_dirty);
+        assert_eq!(h.step_with_credit(OverlayEvent::TelemetryUpdated, true), PresentNeeded::No);
+        assert!(!h.controller.render_dirty);
     }
 }

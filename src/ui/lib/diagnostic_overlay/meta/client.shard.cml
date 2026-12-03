@@ -2,7 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
-    include: [ "syslog/client.shard.cml" ],
+    include: [
+        "//src/ui/lib/debug_telemetry/meta/client.shard.cml",
+        "syslog/client.shard.cml",
+    ],
     use: [
         // Inline Vulkan, sysmem, and trace client protocols with `"optional"` availability
         // (matching `sdk/lib/vulkan/client.shard.cml` and `sdk/lib/trace/use.shard.cml`;

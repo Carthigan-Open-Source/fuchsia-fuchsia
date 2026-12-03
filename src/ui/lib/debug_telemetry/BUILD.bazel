@@ -42,6 +42,7 @@ cml_shard(
         ":meta/scenic.shard",
     ],
     shard = "meta/client.shard.cml",
+    visibility = ["//src/ui/lib/diagnostic_overlay:__pkg__"],
 )
 
 expect_includes(
@@ -67,6 +68,7 @@ expect_includes(
 expect_includes(
     name = "all_includes",
     includes = [":meta/client.shard"],
+    visibility = ["//src/ui/lib/diagnostic_overlay:__pkg__"],
 )
 
 rustc_library(
@@ -81,6 +83,7 @@ rustc_library(
     ],
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
+    visibility = ["//src/ui/lib/diagnostic_overlay:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
         "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_rust",

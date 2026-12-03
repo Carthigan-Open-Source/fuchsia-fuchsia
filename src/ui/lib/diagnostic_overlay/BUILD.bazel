@@ -4,6 +4,7 @@
 
 load("@fuchsia_build_info//:args.bzl", "target_cpu")
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -19,9 +20,19 @@ cc_import(
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
+cml_shard(
+    name = "meta/client.shard",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/ui/lib/debug_telemetry:meta/client.shard",
+    ],
+    shard = "meta/client.shard.cml",
+)
+
 expect_includes(
     name = "diagnostic_overlay_includes",
-    includes = ["meta/client.shard.cml"],
+    includes = [":meta/client.shard"],
+    deps = ["//src/ui/lib/debug_telemetry:all_includes"],
 )
 
 rustc_library(
@@ -32,6 +43,7 @@ rustc_library(
         "src/overlay.rs",
         "src/renderer.rs",
         "src/swapchain.rs",
+        "src/telemetry.rs",
         "src/touch.rs",
         "src/vulkan.rs",
     ],
@@ -55,6 +67,7 @@ rustc_library(
         "//src/lib/fuchsia-sync",
         "//src/lib/trace/rust:trace",
         "//src/lib/ui/fuchsia-scenic",
+        "//src/ui/lib/debug_telemetry",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:ash",
         "//third_party/rust_crates/vendor:futures",
