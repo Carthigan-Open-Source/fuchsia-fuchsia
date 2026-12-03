@@ -220,7 +220,7 @@ async fn serve_identify_vsock_session(
     while let Some(request) = requests.next().await {
         let vsock::AcceptorRequest::Accept { addr, responder } = request?;
 
-        log::info!(addr:? = addr; "Accepted VSOCK identify connection");
+        log::debug!(addr:? = addr; "Accepted VSOCK identify connection");
 
         let (_client, con) = fidl::endpoints::create_endpoints();
         let (data, socket) = fidl::Socket::create_stream();
