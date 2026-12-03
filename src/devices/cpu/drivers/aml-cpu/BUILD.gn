@@ -16,10 +16,7 @@ driver_bind_rules("aml-cpu-bind") {
   dml_label = ":aml-cpu-dml"
   bind_output = "aml-cpu.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

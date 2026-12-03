@@ -47,7 +47,7 @@ BTIs, and SMCs.
 The board driver will send `NodeAdd` or `AddCompositeNodeSpec` requests to the platform
 bus for it to create child nodes that act as the platform devices. The request includes
 the node's name (e.g. `"gpio"`), properties used to populate bind properties on the node
-(such as `fuchsia.COMPATIBLE` and `fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID`), and the resources
+(such as `fuchsia.COMPATIBLE` and `fuchsia.Service`), and the resources
 that the node requires (e.g. MMIO ranges, IRQs, BTIs, and SMC ranges):
 
 - **Standalone platform devices** - If a driver only needs platform bus resources, the board driver

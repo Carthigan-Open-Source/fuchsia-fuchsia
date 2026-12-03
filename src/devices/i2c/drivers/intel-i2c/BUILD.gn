@@ -86,7 +86,6 @@ driver_bind_rules("intel_i2c_bind_dfv2") {
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.acpi",
     "//src/devices/bind/fuchsia.pci",
-    "//src/devices/bind/fuchsia.platform",
   ]
 }
 

@@ -155,7 +155,7 @@ The `use` section serves a dual purpose:
 | :--- | :--- | :--- |
 | `service` | string | FIDL service name (e.g. `"fuchsia.hardware.gpio.Service"`). Emits `fuchsia.Service == "<service>";` in parent bind rules. |
 | `protocol` | string | FIDL protocol name. |
-| `banjo` | string | Banjo protocol identifier (e.g. `"fuchsia.acpi.BIND_PROTOCOL.DEVICE"`). Emits `fuchsia.BIND_PROTOCOL == <banjo>;` in bind rules and is excluded from CML. |
+| `banjo` | string | Banjo protocol identifier (e.g. `"fuchsia.usb.BIND_PROTOCOL.INTERFACE"`). Emits `fuchsia.BIND_PROTOCOL == <banjo>;` in bind rules and is excluded from CML. |
 | `name` / `instance_name` | string | Name of the parent node in the composite device specification. |
 | `primary` | boolean | Set to `true` on exactly one `use` entry to designate it as the primary parent node. |
 | `availability` | string | `"required"` (default) or `"optional"`. Generates `optional parent "<name>"` in bind rules. |
@@ -489,19 +489,17 @@ DML provides structured blocks for major hardware interconnects and discovery pr
 
 ### 4.1 Platform bus & devicetree
 
-Platform devices match on Devicetree/platform `compatible` strings (`compat`) or Instance ID (`instance_id`):
+Platform devices match on Devicetree/platform `compatible` strings (`compat`):
 
 ```json5
 bind: {
-  compat: "fuchsia,gpio-buttons",
-  instance_id: 0
+  compat: "fuchsia,gpio-buttons"
 }
 ```
 
 Generated bind rules:
 
 ```bind
-fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;
 fuchsia.COMPATIBLE == "fuchsia,gpio-buttons";
 ```
 
@@ -755,7 +753,7 @@ accept fuchsia.BIND_PCI_DID {
 }
 ```
 
-Works for `protocol`, `compat`, `instance_id`, `node_name`, `id`, `nand`, PCI properties, USB properties, ACPI properties, SDIO properties, and custom `rules`.
+Works for `protocol`, `compat`, `node_name`, `id`, `nand`, PCI properties, USB properties, ACPI properties, SDIO properties, and custom `rules`.
 
 ### 6.2 Conditional branching (one_of)
 
@@ -799,7 +797,6 @@ Supported trigger properties in `one_of` include:
 * `compat` (`fuchsia.COMPATIBLE`)
 * `protocol` / `banjo` (`fuchsia.BIND_PROTOCOL`)
 * `service` (`fuchsia.Service`)
-* `instance_id` (`fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID`)
 * `pci.vid`, `pci.did`, `pci.class`
 * `usb.vid`, `usb.pid`, `usb.class`
 * `sdio.vid`, `sdio.pid`, `sdio.function`
@@ -845,7 +842,7 @@ if fuchsia.Service == "fuchsia.hardware.pci.Service" {
 
 ### 6.3 Inequality constraints and custom rules
 
-To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `instance_id`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`, `sdio.*`, `id`, `nand`) or in `rules`. A non-empty list emits one `!=` constraint per value.
+To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`, `sdio.*`, `id`, `nand`) or in `rules`. A non-empty list emits one `!=` constraint per value.
 
 Note: `rules` is strictly for bind properties that do not have a first-class shorthand. `dmlc` rejects any key in `rules` that has a dedicated shorthand field (for example, `fuchsia.BIND_PCI_VID` must use `pci: { vid: ... }` and `fuchsia.NAME` must use `node_name` or `match_name`).
 
@@ -854,7 +851,7 @@ bind: {
   protocol: { neq: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
   compat: { neq: [ "acme,legacy-a", "acme,legacy-b" ] },
   rules: {
-    "fuchsia.BIND_COMPOSITE": { neq: 1 }
+    "fuchsia.BIND_AUTOBIND": { neq: 0 }
   }
 }
 ```
@@ -865,7 +862,7 @@ Generated bind rules:
 fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;
 fuchsia.COMPATIBLE != "acme,legacy-a";
 fuchsia.COMPATIBLE != "acme,legacy-b";
-fuchsia.BIND_COMPOSITE != 1;
+fuchsia.BIND_AUTOBIND != 0;
 ```
 
 ---

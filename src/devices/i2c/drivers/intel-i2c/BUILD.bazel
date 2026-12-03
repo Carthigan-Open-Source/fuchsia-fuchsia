@@ -58,7 +58,6 @@ driver_bind_bytecode(
         "//src/devices/bind/fuchsia",
         "//src/devices/bind/fuchsia.acpi",
         "//src/devices/bind/fuchsia.pci",
-        "//src/devices/bind/fuchsia.platform",
     ],
 )
 

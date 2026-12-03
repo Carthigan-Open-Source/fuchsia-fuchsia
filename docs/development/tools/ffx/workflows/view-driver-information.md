@@ -78,7 +78,6 @@ Bind rules bytecode:
   Jump if fuchsia.BIND_PCI_DID == 41200 to ??
   Abort
   Label ??
-  fuchsia.BIND_COMPOSITE == 1
 
 URL       : fuchsia-boot:///virtio_rng#meta/virtio_rng.cm
 DF Version: 1
@@ -407,8 +406,6 @@ $ ffx driver node show virtual-audio
 
   Node Properties:  Key                                       Value
                     fuchsia.COMPATIBLE                        fuchsia,virtual-audio
-                    fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID     0
-                    fuchsia.BIND_PROTOCOL                     85
                     fuchsia.Service                           fuchsia.hardware.platform.device.Service
 
   Node Offers:  Service                                   Source  Instances

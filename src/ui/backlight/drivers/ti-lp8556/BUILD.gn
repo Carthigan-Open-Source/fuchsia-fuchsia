@@ -17,10 +17,7 @@ driver_bind_rules("ti-lp8556-bind") {
   dml_label = ":ti-lp8556-dml"
   bind_output = "ti-lp8556.bindbc"
   tests = "meta/ti-lp8556-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

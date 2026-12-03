@@ -24,10 +24,7 @@ driver_bind_rules("imx227_bind") {
   dml_label = ":imx227-dml"
   bind_output = "imx227.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("lib") {

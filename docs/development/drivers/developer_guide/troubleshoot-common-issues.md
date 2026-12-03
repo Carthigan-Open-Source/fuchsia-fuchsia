@@ -136,11 +136,11 @@ Node 1    : "sysmem"
 Node 2    : "irq000"
   3 Bind Rules
   [ 1/ 3] : Accept "fuchsia.BIND_ACPI_ID" { 0x000007 }
-  [ 2/ 3] : Accept "fuchsia.BIND_PLATFORM_DEV_INTERRUPT_ID" { 0x000001 }
+  [ 2/ 3] : Accept "fuchsia.ID" { 0x000001 }
   [ 3/ 3] : Accept "fuchsia.Service" { "fuchsia.hardware.interrupt.Service" }
   3 Properties
   [ 1/ 3] : Key "fuchsia.BIND_ACPI_ID"         Value 0x000007
-  [ 2/ 3] : Key "fuchsia.BIND_PLATFORM_DEV_INTERRUPT_ID" Value 0x000001
+  [ 2/ 3] : Key "fuchsia.ID"                   Value 0x000001
   [ 3/ 3] : Key "fuchsia.Service"              Value "fuchsia.hardware.interrupt.Service"
 ```
 

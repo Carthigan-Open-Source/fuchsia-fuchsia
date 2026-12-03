@@ -16,10 +16,7 @@ driver_bind_rules("ti-tca6408a-bind") {
   bind_output = "ti-tca6408a.bindbc"
   dml_label = ":ti-tca6408a-dml"
   tests = "meta/ti-tca6408a-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

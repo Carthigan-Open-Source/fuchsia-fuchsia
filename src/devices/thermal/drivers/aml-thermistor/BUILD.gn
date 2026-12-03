@@ -59,11 +59,7 @@ fuchsia_driver_dml("aml-thermistor-dml") {
 driver_bind_rules("aml-thermistor-bind") {
   bind_output = "aml-aml-thermistor.bindbc"
   dml_label = ":aml-thermistor-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

@@ -63,13 +63,13 @@ memory.
 The following example illustrates bind rules for an AHCI PCI device:
 
 ```none
+using fuchsia;
 using fuchsia.pci;
 
-fuchsia.BIND_PROTOCOL == fuchsia.pci.BIND_PROTOCOL.DEVICE;
+fuchsia.Service == "fuchsia.hardware.pci.Service";
 fuchsia.BIND_PCI_CLASS == fuchsia.pci.BIND_PCI_CLASS.MASS_STORAGE;
 fuchsia.BIND_PCI_SUBCLASS == 0x06; // SATA
 fuchsia.BIND_PCI_INTERFACE == 0x01;
-fuchsia.BIND_COMPOSITE == 1;
 ```
 
 In `BUILD.gn`, declare the bind target:
@@ -79,6 +79,7 @@ driver_bind_rules("bind") {
   rules = "meta/ahci.bind"
   bind_output = "ahci.bindbc"
   deps = [
+    "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.pci",
   ]
 }

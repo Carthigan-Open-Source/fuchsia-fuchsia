@@ -13,10 +13,7 @@ fuchsia_driver_dml("dwmac-dml") {
 driver_bind_rules("dwmac_bind") {
   dml_label = ":dwmac-dml"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("dwmac-driver") {

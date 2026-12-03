@@ -44,10 +44,7 @@ driver_bind_rules("focaltech_touch_bind") {
   dml_label = ":focaltech-cpp-dml"
   bind_output = "focaltech.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("firmware-sherlock") {
