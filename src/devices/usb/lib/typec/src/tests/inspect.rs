@@ -59,6 +59,7 @@ async fn test_inspect_sink_rp_level() {
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
         role_control_synced: true,
+        role_control: "unknown",
         pending_timer: "none",
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
@@ -170,6 +171,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
         role_control_synced: true,
+        role_control: "unknown",
         pending_timer: "none",
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
@@ -207,8 +209,11 @@ async fn test_port_config_and_minimal_trait_impl() {
         vsafe0v: AtomicBool::new(false),
     });
     assert_eq!(minimal.sample_attachable_role().await.unwrap(), None);
+    assert_eq!(minimal.role_control(), None);
     minimal.write_role_control(RoleControl::STATIC_RD).await.unwrap();
     assert!(minimal.write_role_control(RoleControl::FORCE_OPEN).await.is_err());
+    minimal.refresh_role_control().await.unwrap();
+    assert_eq!(minimal.role_control(), None);
     assert!(!minimal.write_vbus_discharge(true).await.unwrap());
     assert!(!minimal.write_vbus_sink(true).await.unwrap());
     assert!(!minimal.is_vbus_discharge_armed());
@@ -231,4 +236,120 @@ async fn test_port_config_and_minimal_trait_impl() {
     minimal.wait_for_debounce().await;
     assert!(!minimal.is_disabled());
     assert_eq!(minimal.typec_state(), TypecState::UnattachedSnk);
+}
+
+fn inspect_snapshot(tcpc: &impl Typec) -> fuchsia_inspect::Inspector {
+    let inspector = fuchsia_inspect::Inspector::default();
+    tcpc.record_typec_inspect(inspector.root());
+    inspector
+}
+
+/// Verifies that `refresh_role_control` adopts a `ROLE_CONTROL` read from hardware and reports
+/// it in Inspect, and that a failed read preserves the cached value (or `None` / `"unknown"`
+/// before sync).
+#[fuchsia::test(logging = false)]
+async fn test_refresh_role_control_adopts_hardware_value() {
+    const BOOTLOADER_ROLE: RoleControl = RoleControl::DRP_RP;
+    let scope = fasync::Scope::new();
+    let tcpc = FakeTcpc::new(&scope, CcStatus::default());
+    *tcpc.hw_role.lock() = Some(BOOTLOADER_ROLE);
+
+    // A failed read before any sync keeps `None` and Inspect's `unknown`.
+    tcpc.fail_role_read_once.store(true, Ordering::SeqCst);
+    assert!(tcpc.refresh_role_control().await.is_err());
+    assert_eq!(tcpc.role_control(), None);
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "unknown" });
+
+    tcpc.refresh_role_control().await.unwrap();
+    assert_eq!(tcpc.role_control(), Some(BOOTLOADER_ROLE));
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "DRP Rp" });
+
+    // A failed read after a sync keeps the adopted value without issuing writes.
+    *tcpc.hw_role.lock() = Some(RoleControl::FORCE_OPEN);
+    tcpc.fail_role_read_once.store(true, Ordering::SeqCst);
+    assert!(tcpc.refresh_role_control().await.is_err());
+    assert_eq!(tcpc.role_control(), Some(BOOTLOADER_ROLE));
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "DRP Rp" });
+    assert!(tcpc.role_writes.lock().is_empty());
+}
+
+/// Verifies that `role_control` and Inspect track `set_enabled` and `recover_from_reset`
+/// transitions (including failed writes and post-reset readback without clearing
+/// `!is_role_control_synced()`).
+#[fuchsia::test(logging = false)]
+async fn test_role_control_tracks_enable_and_reset_recovery() {
+    const BOOTLOADER_ROLE: RoleControl = RoleControl::DRP_RP;
+    let scope = fasync::Scope::new();
+    let tcpc = FakeTcpc::new(&scope, CcStatus::default());
+
+    tcpc.set_enabled(false, None).await.unwrap();
+    assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
+    tcpc.refresh_role_control().await.unwrap();
+    assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
+    // When `read_role_control` returns `Ok(None)`, the previously recorded value is preserved.
+    *tcpc.hw_role.lock() = None;
+    tcpc.refresh_role_control().await.unwrap();
+    assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
+    *tcpc.hw_role.lock() = Some(RoleControl::FORCE_OPEN);
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "open" });
+
+    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    assert!(tcpc.set_enabled(true, None).await.is_err());
+    assert!(!tcpc.is_role_control_synced());
+    assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        role_control: "open",
+        role_control_synced: false,
+    });
+
+    tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    tcpc.set_enabled(true, None).await.unwrap();
+    assert_eq!(tcpc.role_control(), Some(RoleControl::STATIC_RD));
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "Rd/Rd" });
+
+    // A read-only refresh after a failed reset recovery adopts hardware ROLE_CONTROL without
+    // clearing `!is_role_control_synced()`.
+    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    assert!(tcpc.recover_from_reset(None).await.is_err());
+    assert!(!tcpc.is_role_control_synced());
+    assert_eq!(tcpc.role_control(), None);
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        role_control: "unknown",
+        role_control_synced: false,
+    });
+
+    *tcpc.hw_role.lock() = Some(BOOTLOADER_ROLE);
+    tcpc.refresh_role_control().await.unwrap();
+    assert_eq!(tcpc.role_control(), Some(BOOTLOADER_ROLE));
+    assert!(!tcpc.is_role_control_synced());
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        role_control: "DRP Rp",
+        role_control_synced: false,
+    });
+}
+
+/// Verifies that `sync_initial_state` automatically reads `ROLE_CONTROL` once when still `None`,
+/// propagates read errors before attaching, and skips re-reading once populated.
+#[fuchsia::test(logging = false)]
+async fn test_sync_initial_state_auto_refreshes_role_control() {
+    const BOOTLOADER_ROLE: RoleControl = RoleControl::DRP_RP;
+    let scope = fasync::Scope::new();
+    let tcpc = FakeTcpc::new(&scope, CcStatus::new(CcPinState::SnkDefault, CcPinState::Open));
+    *tcpc.hw_role.lock() = Some(BOOTLOADER_ROLE);
+
+    tcpc.fail_role_read_once.store(true, Ordering::SeqCst);
+    assert!(tcpc.sync_initial_state(None).await.is_err());
+    assert_eq!(tcpc.role_control(), None);
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+
+    tcpc.sync_initial_state(None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(tcpc.role_control(), Some(BOOTLOADER_ROLE));
+    assert!(tcpc.role_writes.lock().is_empty());
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "DRP Rp" });
+
+    *tcpc.hw_role.lock() = Some(RoleControl::FORCE_OPEN);
+    tcpc.fail_role_read_once.store(true, Ordering::SeqCst);
+    tcpc.sync_initial_state(None).await.unwrap();
+    assert_eq!(tcpc.role_control(), Some(BOOTLOADER_ROLE));
 }

@@ -5,7 +5,7 @@
 //! VBUS sink-path and discharge tracking and cached controller writes.
 
 use crate::actor::{PortActor, TimerKind};
-use crate::cc::PowerRole;
+use crate::cc::{PowerRole, RoleControl};
 use crate::runner::retry_once;
 use crate::typec::{Typec, TypecExt};
 use anyhow::Result;
@@ -45,8 +45,11 @@ impl PowerPathState {
     }
 }
 
-/// Cached power-path state controlled by [`crate::TypecPort`].
+/// Cached power-path and `ROLE_CONTROL` sync state controlled by [`crate::TypecPort`].
 pub(crate) struct HardwareState {
+    /// Last `ROLE_CONTROL` confirmed written to or read from hardware, or `None` before the first
+    /// write or read or after a controller register reset (for Inspect and actor-owned checks).
+    pub(crate) role_control: Option<RoleControl>,
     /// Cached state of [`crate::PortController::write_vbus_discharge`].
     pub(crate) vbus_discharge: PowerPathState,
     /// Cached state of [`crate::PortController::write_vbus_sink`].
@@ -64,6 +67,7 @@ pub(crate) struct HardwareState {
 impl HardwareState {
     pub(crate) const fn new() -> Self {
         Self {
+            role_control: None,
             vbus_discharge: PowerPathState::Unknown,
             vbus_sink: PowerPathState::Unknown,
             vbus_seen_below_present: false,
@@ -74,6 +78,7 @@ impl HardwareState {
     /// Invalidates cached hardware power-path and termination assumptions after a controller
     /// register reset.
     pub(crate) fn invalidate_after_controller_reset(&mut self) {
+        self.role_control = None;
         self.vbus_discharge = PowerPathState::Unknown;
         self.vbus_sink = PowerPathState::Unknown;
         self.vbus_seen_below_present = false;
@@ -404,11 +409,32 @@ impl<T: Typec> PortActor<'_, T> {
         Ok(())
     }
 
-    /// Writes `role` through [`crate::PortController::write_role_control`], marking
-    /// `hw.role_control_synced` on confirmation.
-    pub(crate) async fn set_role_control(self, role: crate::cc::RoleControl) -> Result<()> {
-        self.write_role_control(role).await?;
-        self.state().runner.hw.role_control_synced = true;
+    /// Writes `role_control` through [`crate::PortController::write_role_control`] and records it
+    /// once confirmed, leaving any prior cached value intact on error.
+    pub(crate) async fn set_role_control(self, role_control: RoleControl) -> Result<()> {
+        self.write_role_control(role_control).await?;
+        let mut state = self.state();
+        state.runner.hw.role_control = Some(role_control);
+        state.runner.hw.role_control_synced = true;
         Ok(())
+    }
+
+    /// Refreshes [`HardwareState::role_control`] from hardware without modifying
+    /// [`HardwareState::role_control_synced`].
+    pub(crate) async fn handle_refresh_role_control(self) -> Result<()> {
+        if let Some(role_control) = self.read_role_control().await? {
+            self.state().runner.hw.role_control = Some(role_control);
+        }
+        Ok(())
+    }
+
+    /// Samples the driver VBUS predicate required to qualify an attach in `role` (`is_vbus_safe0v`
+    /// for [`PowerRole::Source`], `is_vbus_present` for [`PowerRole::Sink`]).
+    pub(crate) async fn is_vbus_ready(self, role: Option<PowerRole>) -> Result<bool> {
+        match role {
+            Some(PowerRole::Source) => self.is_vbus_safe0v().await,
+            Some(PowerRole::Sink) => self.is_vbus_present().await,
+            None => Ok(false),
+        }
     }
 }

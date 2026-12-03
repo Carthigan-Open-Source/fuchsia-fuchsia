@@ -253,6 +253,7 @@ pub(in crate::tests) struct FakeTcpc {
     pub(in crate::tests) reapply_drp_in_unattached: AtomicBool,
     pub(in crate::tests) fail_role_write: AtomicBool,
     pub(in crate::tests) fail_role_write_once: AtomicBool,
+    pub(in crate::tests) fail_role_read_once: AtomicBool,
     pub(in crate::tests) cc_read: Gate,
     pub(in crate::tests) attach: Gate,
     pub(in crate::tests) detach: Gate,
@@ -280,6 +281,7 @@ impl FakeTcpc {
         self.hw_discharge_bleeding.store(false, Ordering::SeqCst);
         *self.hw_sink.lock() = None;
         *self.hw_role.lock() = None;
+        self.fail_role_read_once.store(false, Ordering::SeqCst);
     }
 
     pub(in crate::tests) fn new(scope: &fasync::Scope, initial_cc: CcStatus) -> Arc<Self> {
@@ -330,6 +332,7 @@ impl FakeTcpc {
             reapply_drp_in_unattached: AtomicBool::new(false),
             fail_role_write: AtomicBool::new(false),
             fail_role_write_once: AtomicBool::new(false),
+            fail_role_read_once: AtomicBool::new(false),
             cc_read: Gate::new(),
             attach: Gate::new(),
             detach: Gate::new(),
@@ -532,6 +535,13 @@ impl PortController for FakeTcpc {
         *self.hw_role.lock() = Some(role);
         self.role_writes.lock().push(role);
         Ok(())
+    }
+
+    async fn read_role_control(&self) -> Result<Option<RoleControl>> {
+        if self.fail_role_read_once.swap(false, Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("simulated ROLE_CONTROL read failure"));
+        }
+        Ok(*self.hw_role.lock())
     }
 
     async fn write_vbus_sink(&self, enable: bool) -> Result<bool> {

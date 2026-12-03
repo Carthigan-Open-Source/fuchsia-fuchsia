@@ -77,6 +77,15 @@ pub trait PortController: Send + Sync + 'static {
         }
     }
 
+    /// Reads the presented CC terminations (TCPCI `ROLE_CONTROL`), e.g. to adopt those a bootloader
+    /// left, or `None` if the hardware cannot report them.
+    ///
+    /// Drivers use [`TypecExt::refresh_role_control`] rather than calling it directly. Defaults to
+    /// `None` for fixed terminations.
+    fn read_role_control(&self) -> impl Future<Output = Result<Option<RoleControl>>> + Send {
+        async { Ok(None) }
+    }
+
     /// Opens or closes the path from VBUS to the system load (TCPCI `COMMAND.SinkVbus` /
     /// `DisableSinkVbus`), returning whether a controller-managed sink path is now open
     /// (`Ok(false)` when closed or when VBUS sinking is managed externally).
@@ -121,8 +130,8 @@ pub enum DisableReason {
 /// delayed. Sync [`TypecExt`] queries (which already reflect the candidate attachment during
 /// [`Self::on_partner_attached`], rolling back to `AttachWait` on `Err`) and
 /// [`TypecExt::sample_attachable_role`] are safe inside them; awaiting same-port actor commands
-/// (`handle_*`, `sync_initial_state`, `set_enabled`, `recover_from_reset`) or
-/// [`TypecExt::wait_for_debounce`] inside a callback (directly or via another task) deadlocks the
+/// (`handle_*`, `sync_initial_state`, `refresh_role_control`, `set_enabled`, `recover_from_reset`)
+/// or [`TypecExt::wait_for_debounce`] inside a callback (directly or via another task) deadlocks the
 /// actor; spawn an independent task if a follow-up command is needed.
 pub trait Typec: PortController {
     /// Returns a reference to the driver's [`TypecPort`] state container.
@@ -309,12 +318,15 @@ pub trait TypecExt: Typec {
     }
 
     /// Synchronizes port state once during driver startup with initial hardware `CC_STATUS`, when a
-    /// partner may already be attached (e.g. at cold boot). Commits `Attached.SNK` /
-    /// `DebugAccessory.SNK` from `Unattached` or a pending `AttachWait.SNK` without `tCCDebounce`
-    /// when a VBUS-supplying Source partner is present (otherwise debouncing `tCCDebounce`); a Sink
-    /// partner still gets `tCCDebounce` (R2.5 §4.5.2.2.8.2); with no partner, runs
-    /// [`Typec::on_unattached`]. Callers should use [`Self::handle_cc_status`] and
-    /// [`Self::handle_vbus_change`] at runtime so `tCCDebounce` is enforced.
+    /// partner may already be attached (e.g. at cold boot). If [`Self::role_control`] is still
+    /// `None`, reads `ROLE_CONTROL` via [`PortController::read_role_control`] first so
+    /// bootloader-configured terminations are adopted even if [`Self::refresh_role_control`] was not
+    /// called beforehand. Commits `Attached.SNK` / `DebugAccessory.SNK` from `Unattached` or a
+    /// pending `AttachWait.SNK` without `tCCDebounce` when a VBUS-supplying Source partner is
+    /// present (otherwise debouncing `tCCDebounce`); a Sink partner still gets `tCCDebounce`
+    /// (R2.5 §4.5.2.2.8.2); with no partner, runs [`Typec::on_unattached`]. Callers should use
+    /// [`Self::handle_cc_status`] and [`Self::handle_vbus_change`] at runtime so `tCCDebounce` is
+    /// enforced.
     fn sync_initial_state(
         self: &Arc<Self>,
         wake_lease: Option<zx::EventPair>,
@@ -365,6 +377,23 @@ pub trait TypecExt: Typec {
     /// disabled).
     fn cc_status(&self) -> CcStatus {
         self.typec().state.lock().machine.visible_cc_status()
+    }
+
+    /// Returns the TCPCI [`RoleControl`] [`TypecPort`] last wrote or read (through
+    /// [`Self::refresh_role_control`] or a state transition), or `None` before the first write or
+    /// read or after a controller register reset (when Inspect `role_control` reports `"unknown"`).
+    fn role_control(&self) -> Option<RoleControl> {
+        self.typec().state.lock().runner.hw.role_control
+    }
+
+    /// Reads `ROLE_CONTROL` through [`PortController::read_role_control`] on the port actor and
+    /// records any returned value for [`Self::role_control`] (preserving the previously recorded
+    /// value when `read_role_control` returns `Ok(None)`).
+    fn refresh_role_control(self: &Arc<Self>) -> impl Future<Output = Result<()>> + Send + use<Self>
+    where
+        Self: Sized,
+    {
+        run_command(Arc::clone(self), None, Action::RefreshRoleControl)
     }
 
     /// Returns `true` if VBUS discharge is armed, or if disarming through
@@ -450,9 +479,8 @@ pub trait TypecExt: Typec {
         self.typec().state.lock().machine.is_disabled()
     }
 
-    /// Returns `true` when `ROLE_CONTROL` matches the port's state (`false` after a
-    /// [`Self::recover_from_reset`] or [`Self::set_enabled`]`(true)` whose `ROLE_CONTROL` write
-    /// failed until retried).
+    /// Returns `true` unless [`Self::recover_from_reset`] or [`Self::set_enabled`]`(true)` failed
+    /// to write `ROLE_CONTROL` and has not yet been re-synchronized by a subsequent write.
     fn is_role_control_synced(&self) -> bool {
         self.typec().state.lock().runner.hw.role_control_synced
     }

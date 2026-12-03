@@ -6,7 +6,7 @@ use crate::cc::*;
 use fidl_next_fuchsia_hardware_usb_connector::Orientation;
 
 /// Verifies that `RpValue`, `CcTermination`, and `RoleControl` default to the TCPCI power-on
-/// values.
+/// values and format their Inspect labels across symmetric, DRP, open, and mixed terminations.
 #[fuchsia::test]
 fn test_defaults() {
     assert_eq!(RpValue::default(), RpValue::Default);
@@ -14,6 +14,24 @@ fn test_defaults() {
     assert_eq!(RoleControl::default(), RoleControl::STATIC_RD);
     assert!(!RoleControl::STATIC_RD.drp);
     assert!(RoleControl::DRP_RD.drp);
+    assert_eq!(RoleControl::FORCE_OPEN.to_string(), "open");
+    assert_eq!(RoleControl::STATIC_RD.to_string(), "Rd/Rd");
+    assert_eq!(RoleControl::DRP_RD.to_string(), "DRP Rd");
+    assert_eq!(RoleControl::DRP_RP.to_string(), "DRP Rp");
+    let drp_invalid = RoleControl {
+        drp: true,
+        rp_value: RpValue::Default,
+        cc1: CcTermination::Rp,
+        cc2: CcTermination::Rd,
+    };
+    assert_eq!(drp_invalid.to_string(), "DRP invalid");
+    let ra_open = RoleControl {
+        drp: false,
+        rp_value: RpValue::Default,
+        cc1: CcTermination::Ra,
+        cc2: CcTermination::Open,
+    };
+    assert_eq!(ra_open.to_string(), "Ra/Open");
 }
 
 /// Verifies that `CcPinState` defaults to `Open` and formats matching its static string labels.

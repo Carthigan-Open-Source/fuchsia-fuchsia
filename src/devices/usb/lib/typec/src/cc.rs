@@ -104,6 +104,27 @@ impl RoleControl {
         cc1: CcTermination::Rd,
         cc2: CcTermination::Rd,
     };
+
+    /// Configures autonomous DRP toggling seeded with Source `Rp` (`Default`) on both CC pins, the
+    /// seed for `Unattached.SRC`.
+    pub const DRP_RP: Self = Self {
+        drp: true,
+        rp_value: RpValue::Default,
+        cc1: CcTermination::Rp,
+        cc2: CcTermination::Rp,
+    };
+}
+
+impl fmt::Display for RoleControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.drp, self.cc1, self.cc2) {
+            (true, CcTermination::Rp, CcTermination::Rp) => f.write_str("DRP Rp"),
+            (true, CcTermination::Rd, CcTermination::Rd) => f.write_str("DRP Rd"),
+            (true, _, _) => f.write_str("DRP invalid"),
+            (false, CcTermination::Open, CcTermination::Open) => f.write_str("open"),
+            (false, cc1, cc2) => write!(f, "{cc1:?}/{cc2:?}"),
+        }
+    }
 }
 
 /// Type-C Configuration Channel (CC) line state sensed on a single CC pin, named as in TCPCI

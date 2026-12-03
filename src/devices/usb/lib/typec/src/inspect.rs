@@ -19,6 +19,7 @@ const INSPECTOR_PROP_SINK_RP_LEVEL: &str = "sink_rp_level";
 const INSPECTOR_PROP_VBUS_DISCHARGE_ARMED: &str = "vbus_discharge_armed";
 const INSPECTOR_PROP_VBUS_SINK_ENABLED: &str = "vbus_sink_enabled";
 const INSPECTOR_PROP_ROLE_CONTROL_SYNCED: &str = "role_control_synced";
+const INSPECTOR_PROP_ROLE_CONTROL: &str = "role_control";
 const INSPECTOR_PROP_PENDING_TIMER: &str = "pending_timer";
 const INSPECTOR_PROP_RP_CHANGE_COUNT: &str = "rp_change_count";
 const INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT: &str = "sink_attach_failure_count";
@@ -53,6 +54,10 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
     );
     node.record_bool(INSPECTOR_PROP_VBUS_SINK_ENABLED, state.runner.hw.vbus_sink.is_enabled());
     node.record_bool(INSPECTOR_PROP_ROLE_CONTROL_SYNCED, state.runner.hw.role_control_synced);
+    match state.runner.hw.role_control {
+        Some(rc) => node.record_string(INSPECTOR_PROP_ROLE_CONTROL, rc.to_string()),
+        None => node.record_string(INSPECTOR_PROP_ROLE_CONTROL, "unknown"),
+    }
     node.record_string(INSPECTOR_PROP_PENDING_TIMER, state.pending_timer());
     let telemetry = &machine.telemetry;
     for (name, count) in [

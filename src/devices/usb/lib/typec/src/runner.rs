@@ -64,6 +64,9 @@ impl<T: Typec> PortActor<'_, T> {
         }
         let mut retries = AlertRetries::capture(&self.state());
         let initial_sync = mode == CcSampleMode::InitialSync;
+        if initial_sync && self.state().runner.hw.role_control.is_none() {
+            self.handle_refresh_role_control().await?;
+        }
 
         let cc = self.read_cc_status().await?;
         let (vbus_ready, vbus_err) = if initial_sync {
@@ -811,16 +814,6 @@ impl<T: Typec> PortActor<'_, T> {
                 log::warn!("Failed to re-sample CC status in Unattached: {e:?}");
                 None
             }
-        }
-    }
-
-    /// Samples the driver VBUS predicate required to qualify an attach in `role` (`is_vbus_safe0v`
-    /// for [`PowerRole::Source`], `is_vbus_present` for [`PowerRole::Sink`]).
-    async fn is_vbus_ready(self, role: Option<PowerRole>) -> Result<bool> {
-        match role {
-            Some(PowerRole::Source) => self.is_vbus_safe0v().await,
-            Some(PowerRole::Sink) => self.is_vbus_present().await,
-            None => Ok(false),
         }
     }
 

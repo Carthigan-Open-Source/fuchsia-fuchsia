@@ -194,6 +194,7 @@ impl fmt::Debug for TypecPort {
             let typec_state = state.machine.typec_state();
             debug
                 .field("cc_status", &state.machine.visible_cc_status())
+                .field("role_control", &state.runner.hw.role_control)
                 .field("typec_state", &typec_state)
                 .field("attached_power_role", &typec_state.power_role())
                 .field("is_connected", &typec_state.is_attached())

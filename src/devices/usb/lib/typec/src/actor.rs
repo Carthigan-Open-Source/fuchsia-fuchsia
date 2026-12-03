@@ -135,6 +135,8 @@ pub(crate) enum Action {
     CcStatus(CcSampleMode),
     /// Sample VBUS to qualify a pending attach, detect Sink VBUS loss, or debounce `vSafe0V`.
     VbusChange,
+    /// Read `ROLE_CONTROL` from hardware and record it.
+    RefreshRoleControl,
     /// Enable (`true`) or disable (`false`) port CC terminations.
     SetEnabled(bool),
     /// Restore port state after a controller register reset.
@@ -319,6 +321,7 @@ async fn execute_command<T: Typec>(
             let res = match action {
                 Action::CcStatus(mode) => actor.handle_cc_status(mode).await,
                 Action::VbusChange => actor.handle_vbus_change().await,
+                Action::RefreshRoleControl => actor.handle_refresh_role_control().await,
                 Action::SetEnabled(true) => actor.enable_port().await,
                 Action::SetEnabled(false) => actor.disable_port().await,
                 Action::RecoverFromReset => actor.recover_from_reset().await,
