@@ -64,6 +64,10 @@
             availability: "optional",
         },
         {
+            protocol: "fuchsia.thermal.ClientStateConnector",
+            availability: "optional",
+        },
+        {
             // Wakes the system to sample telemetry for governors. Timers are used instead if it
             // is unavailable.
             protocol: "fuchsia.time.alarms.WakeAlarms",

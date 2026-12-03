@@ -15,6 +15,37 @@ pub(crate) struct PercentChargeDurationStep {
     pub soc_threshold: u32,
 }
 
+/// Charger control limit applied at a thermal state reported by
+/// `fuchsia.thermal.ClientStateWatcher`.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ThermalStateChargeLimit {
+    /// Non-zero thermal state index (`>= 1`).
+    pub state: u64,
+    /// Maximum fast-charge current in microamperes (uA) at this thermal state.
+    /// Mutually exclusive with `passthrough: true`.
+    #[serde(default)]
+    pub charge_current_limit_ua: Option<u32>,
+    /// When true, votes `OperatingMode::Passthrough` to inhibit battery charging while keeping
+    /// system power supplied from VBUS.
+    #[serde(default)]
+    pub passthrough: bool,
+}
+
+fn default_thermal_client_type() -> String {
+    "charger".to_string()
+}
+
+/// Closed-loop thermal charge current derating configuration driven by
+/// `fuchsia.thermal.ClientStateConnector`.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ThermalChargeLimitsConfig {
+    /// `fuchsia.thermal/ClientType` (`<= 8` bytes) passed to `ClientStateConnector.Connect`.
+    #[serde(default = "default_thermal_client_type")]
+    pub client_type: String,
+    /// Strictly increasing non-zero thermal state entries. State 0 withdraws all thermal votes.
+    pub states: Vec<ThermalStateChargeLimit>,
+}
+
 /// Structured battery manager configuration loaded from JSON5 config files.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct BatteryManagerConfig {
@@ -71,6 +102,11 @@ pub(crate) struct BatteryManagerConfig {
     /// (e.g. `["fuchsia-pkg://fuchsia.com/msc#meta/msc.cm"]`).
     #[serde(default)]
     pub governor_urls: Vec<String>,
+
+    /// Optional closed-loop thermal charge current derating configuration driven by
+    /// `fuchsia.thermal.ClientStateConnector`.
+    #[serde(default)]
+    pub thermal_charge_limits: Option<ThermalChargeLimitsConfig>,
 }
 
 impl BatteryManagerConfig {
@@ -105,6 +141,7 @@ impl BatteryManagerConfig {
             rl_max_time_s: Some(15.0),
             // Governors are opt-in per product configuration.
             governor_urls: Vec::new(),
+            thermal_charge_limits: None,
         }
     }
 }
@@ -347,6 +384,56 @@ fn parse_battery_manager_config(contents: &str, path: &str) -> Result<BatteryMan
                 error!("{err}");
                 return Err(err);
             }
+        }
+    }
+
+    if let Some(ref thermal) = config.thermal_charge_limits {
+        const MAX_CLIENT_TYPE_LEN: usize = 8;
+        if thermal.client_type.is_empty() || thermal.client_type.len() > MAX_CLIENT_TYPE_LEN {
+            let err = anyhow::format_err!(
+                "Invalid battery manager config at '{path}': \
+                thermal_charge_limits.client_type ('{}') must be 1..={MAX_CLIENT_TYPE_LEN} bytes.",
+                thermal.client_type
+            );
+            error!("{err}");
+            return Err(err);
+        }
+        if thermal.states.is_empty() {
+            let err = anyhow::format_err!(
+                "Invalid battery manager config at '{path}': \
+                thermal_charge_limits.states cannot be empty."
+            );
+            error!("{err}");
+            return Err(err);
+        }
+        let mut prev_state = 0;
+        for entry in &thermal.states {
+            if entry.state <= prev_state {
+                let err = anyhow::format_err!(
+                    "Invalid battery manager config at '{path}': \
+                    thermal_charge_limits.states must start at >= 1 and strictly increase \
+                    (saw state {} after {prev_state}).",
+                    entry.state
+                );
+                error!("{err}");
+                return Err(err);
+            }
+            let valid_vote = if entry.passthrough {
+                entry.charge_current_limit_ua.is_none()
+            } else {
+                entry.charge_current_limit_ua.is_some_and(|ua| ua > 0)
+            };
+            if !valid_vote {
+                let err = anyhow::format_err!(
+                    "Invalid battery manager config at '{path}': \
+                    thermal_charge_limits state {} must set either passthrough: true (with no \
+                    charge_current_limit_ua) or a positive charge_current_limit_ua.",
+                    entry.state
+                );
+                error!("{err}");
+                return Err(err);
+            }
+            prev_state = entry.state;
         }
     }
 
@@ -704,5 +791,46 @@ mod tests {
             }}"#
         );
         assert_rejected(&json, "contains negative current limit");
+    }
+
+    #[fuchsia::test]
+    fn test_parse_thermal_charge_limits_valid_and_invalid() {
+        let valid = parse_battery_manager_config(
+            r#"{
+                thermal_charge_limits: {
+                    client_type: "charger",
+                    states: [
+                        { state: 1, charge_current_limit_ua: 2500000 },
+                        { state: 2, charge_current_limit_ua: 1500000 },
+                        { state: 3, charge_current_limit_ua: 500000 },
+                        { state: 4, passthrough: true },
+                    ],
+                },
+            }"#,
+            "test.json5",
+        )
+        .expect("valid thermal_charge_limits");
+        assert_eq!(valid.thermal_charge_limits.as_ref().unwrap().states.len(), 4);
+
+        assert_rejected(
+            r#"{ thermal_charge_limits: { client_type: "too_long_9", states: [{ state: 1, passthrough: true }] } }"#,
+            "1..=8 bytes",
+        );
+        assert_rejected(
+            r#"{ thermal_charge_limits: { states: [{ state: 0, passthrough: true }] } }"#,
+            "start at >= 1",
+        );
+        assert_rejected(
+            r#"{ thermal_charge_limits: { states: [{ state: 2, passthrough: true }, { state: 2, passthrough: true }] } }"#,
+            "strictly increase",
+        );
+        assert_rejected(
+            r#"{ thermal_charge_limits: { states: [{ state: 1, passthrough: true, charge_current_limit_ua: 500000 }] } }"#,
+            "must set either passthrough",
+        );
+        assert_rejected(
+            r#"{ thermal_charge_limits: { states: [{ state: 1, charge_current_limit_ua: 0 }] } }"#,
+            "must set either passthrough",
+        );
     }
 }

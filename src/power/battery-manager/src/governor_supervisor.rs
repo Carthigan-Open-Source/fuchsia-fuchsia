@@ -22,6 +22,7 @@
 use crate::Backoff;
 use crate::arbiter::{ChargeLimitArbiter, DEBUG_OVERRIDE_VOTER, GovernorVotes};
 use crate::cache::Cache;
+use crate::thermal_limiter::THERMAL_LIMITER_VOTER;
 use fidl::endpoints::{DiscoverableProtocolMarker, Responder as _, ServerEnd};
 use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_decl as fdecl;
@@ -334,14 +335,17 @@ impl Governors {
 
 /// Returns the child name for the governor at `url` (its manifest name, such as `msc` for
 /// `...#meta/msc.cm`), suffixed with its index if another governor already uses that name or it
-/// is [`DEBUG_OVERRIDE_VOTER`], which governors cannot vote under.
+/// is [`DEBUG_OVERRIDE_VOTER`] or [`THERMAL_LIMITER_VOTER`], which governors cannot vote under.
 fn governor_child_name(url: &str, idx: usize, used: &mut HashSet<String>) -> String {
     let base_name = url
         .split_once('#')
         .and_then(|(_, fragment)| fragment.strip_prefix("meta/"))
         .and_then(|s| s.strip_suffix(".cm"))
         .unwrap_or("governor");
-    let name = if used.contains(base_name) || base_name == DEBUG_OVERRIDE_VOTER {
+    let name = if used.contains(base_name)
+        || base_name == DEBUG_OVERRIDE_VOTER
+        || base_name == THERMAL_LIMITER_VOTER
+    {
         format!("{base_name}_{idx}")
     } else {
         base_name.to_owned()
@@ -604,7 +608,7 @@ mod tests {
     use std::task::Poll;
 
     /// Verifies that `governor_child_name` extracts the manifest stem and suffixes duplicate
-    /// names, and the reserved debug override voter name, with their index.
+    /// names, and reserved built-in voter names, with their index.
     #[fuchsia::test]
     fn test_governor_child_name_uses_manifest_name_and_dedupes() {
         let mut used = HashSet::new();
@@ -624,6 +628,14 @@ mod tests {
         assert_eq!(
             governor_child_name("fuchsia-pkg://fuchsia.com/o#meta/debug_override.cm", 4, &mut used),
             "debug_override_4"
+        );
+        assert_eq!(
+            governor_child_name(
+                "fuchsia-pkg://fuchsia.com/t#meta/thermal_limiter.cm",
+                5,
+                &mut used,
+            ),
+            "thermal_limiter_5"
         );
     }
 

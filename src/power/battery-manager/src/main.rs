@@ -10,6 +10,7 @@ mod cache;
 mod config;
 mod governor_supervisor;
 mod polisher;
+mod thermal_limiter;
 
 use crate::arbiter::ChargeLimitArbiter;
 use crate::battery_info_recorders::RecorderConfig;
@@ -380,6 +381,11 @@ async fn main() -> Result<(), Error> {
 
     fs.take_and_serve_directory_handle()?;
 
+    let _thermal_limiter_task = thermal_limiter::spawn(
+        battery_manager_config.thermal_charge_limits.clone(),
+        arbiter.clone(),
+        inspector.root(),
+    );
     let governors =
         Governors::spawn(&battery_manager_config.governor_urls, &arbiter, cache, inspector.root());
 

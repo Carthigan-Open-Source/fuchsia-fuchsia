@@ -50,6 +50,12 @@
             availability: "optional",
         },
         {
+            protocol: "fuchsia.thermal.ClientStateConnector",
+            from: "parent",
+            to: "#battery_manager",
+            availability: "optional",
+        },
+        {
             protocol: "fuchsia.time.alarms.WakeAlarms",
             from: "#timekeeper",
             to: "#battery_manager",

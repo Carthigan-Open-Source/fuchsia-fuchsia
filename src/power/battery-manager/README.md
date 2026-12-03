@@ -52,13 +52,21 @@ apply to.
 | All governors | `GovernorDebug` | every governor's votes | every governor, `overrides`, and the `effective` values sent to the charger driver | `OpenGovernor` |
 | One governor | `Governor`, from `OpenGovernor` | that governor's votes, which still compete with the others | its lifecycle, `votes`, and `overrides` | `Pause` (returns once its votes are withdrawn), `Resume` |
 
+When `thermal_charge_limits` is configured, Battery Manager also runs an in-process
+`thermal_limiter` voter outside the `#governors` collection. Its votes participate in
+`ChargeControlState.effective` (and are overridden by `GovernorDebug`), while its state and
+per-field votes are surfaced via Inspect rather than `ChargeControlState.governors`.
+
 ### Inspect
 - `charge_limit_arbiter/elections/<field>`: `result`, `overridden`, and
-  per-governor `votes` (debug overrides vote as `debug_override`).
+  per-voter `votes` (debug overrides vote as `debug_override`, thermal charge
+  limits vote as `thermal_limiter`).
 - `governors/<child_name>`: `url`, `state` (`stopped`, `running`, or `paused`),
   and `restarts`.
 - `governor_telemetry`: per-governor `battery_sample_interval` and
   `charger_sample_interval` votes, `wakeup`, and `sample_count`.
+- `thermal_limiter`: `client_type`, `status`, `thermal_state`, and `restarts`
+  (present when `thermal_charge_limits` is configured).
 
 ## Battery and Charger Status Cache
 
