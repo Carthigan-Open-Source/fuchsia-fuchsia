@@ -49,7 +49,7 @@
             key: "tcp_gso_enabled",
             type: "bool",
             availability: "transitional",
-            default: false,
+            default: true,
         },
         {
             config: "fuchsia.power.SuspendEnabled",

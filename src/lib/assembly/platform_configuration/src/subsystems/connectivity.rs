@@ -204,9 +204,9 @@ impl DefineSubsystemConfiguration<PlatformConnectivityConfig> for ConnectivitySu
                 "fuchsia.netstack3.TcpGsoEnabled",
                 Config::new(
                     ConfigValueType::Bool,
-                    // TODO(https://fxbug.dev/565891068): Enable on eng and
-                    // userdebug builds.
-                    false.into(),
+                    // TODO(https://fxbug.dev/565891068): Enable on user builds
+                    // too and remove this flag.
+                    matches!(context.build_type, BuildType::Eng | BuildType::UserDebug).into(),
                 ),
             )?;
             if let Some(buffer_size) = connectivity_config.network.max_rolling_capture_buffer_size {
@@ -550,6 +550,29 @@ mod tests {
                     .get("fuchsia.connectivity.RedactNetworkIdentifiers"),
                 Some(&Config::new(ConfigValueType::Bool, expected.into())),
                 "build_type={build_type:?}, requested={requested:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_tcp_gso_enabled() {
+        for (build_type, expected) in
+            [(BuildType::User, false), (BuildType::UserDebug, true), (BuildType::Eng, true)]
+        {
+            let context = ConfigurationContext {
+                feature_set_level: &FeatureSetLevel::Standard,
+                build_type: &build_type,
+                ..ConfigurationContext::default_for_tests()
+            };
+            let config = PlatformConnectivityConfig::default();
+            let mut builder = ConfigurationBuilderImpl::default();
+            ConnectivitySubsystemConfig::define_configuration(&context, &config, &mut builder)
+                .unwrap();
+            let completed = builder.build();
+            assert_eq!(
+                completed.configuration_capabilities.get("fuchsia.netstack3.TcpGsoEnabled"),
+                Some(&Config::new(ConfigValueType::Bool, expected.into())),
+                "build_type={build_type:?}",
             );
         }
     }
