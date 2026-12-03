@@ -259,7 +259,6 @@ group("tests") {
     ":remote_services_utils_test($host_toolchain)",
     ":trim_visibility_test($host_toolchain)",
     ":update_bazel_vendor_dir_test($host_toolchain)",
-    "//build/python/modules/bazel_labels:bazel_labels_test($host_toolchain)",
   ]
 }
 

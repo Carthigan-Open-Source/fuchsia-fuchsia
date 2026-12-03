@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -18,4 +20,11 @@ py_library(
         "//build/bazel/scripts:__pkg__",
         "//scripts/fxtest/python:__pkg__",
     ],
+)
+
+host_py_test(
+    name = "bazel_labels_test",
+    srcs = ["bazel_labels_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_labels"],
 )

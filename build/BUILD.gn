@@ -23,7 +23,6 @@ group("tests") {
     ":bazel_host_tests",
     ":build_tests_json_tests($host_toolchain)",
     ":regenerator_tests($host_toolchain)",
-    ":subbuild_tests($host_toolchain)",
     ":target_metadata_test($host_toolchain)",
     ":type_checked_scripts($host_toolchain)",
     ":type_checked_toolchain_copy($host_toolchain)",
@@ -34,9 +33,7 @@ group("tests") {
     "bazel_sdk:type_checked_scripts($host_toolchain)",
     "beads:tests",
     "devicetree:tests",
-    "dist:tests",
     "fidl:tests",
-    "git:tests",
     "go:tests",
     "licenses:tests",
     "packages:tests",
@@ -90,15 +87,6 @@ if (is_host) {
       "//build/bazel/scripts:bazel_tests_utils",
       "//build/python/modules/serialization",
     ]
-  }
-
-  python_library("subbuild") {
-    sources = [ "subbuild.py" ]
-  }
-
-  python_build_time_tests("subbuild_tests") {
-    tests = [ "subbuild_test.py" ]
-    deps = [ ":subbuild" ]
   }
 
   # Python scripts under //build that aren't part of any other Python target,
@@ -179,8 +167,6 @@ if (is_host) {
       "fidl/gen_ir_root_out.py",
       "fidl/gen_response_file.py",
       "force_clean/force_clean_if_needed.py",
-      "git/resolve_git_paths.py",
-      "git/resolve_git_revisions.py",
       "go/build.py",
       "go/gen_hermetic_inputs.py",
       "go/gen_library_metadata.py",

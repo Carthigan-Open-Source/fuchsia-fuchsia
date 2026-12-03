@@ -3,29 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/python/python_binary.gni")
-import("//build/testing/python_build_time_tests.gni")
 
 python_binary("zip_helper") {
   main_source = "zip_helper.py"
-}
-
-if (is_host) {
-  python_build_time_tests("distribution_manifest_unittests") {
-    tests = [ "distribution_manifest_unittests.py" ]
-    deps = [ "//build/python/modules/distribution_manifest" ]
-  }
-
-  python_build_time_tests("convert_fini_to_manifest_test") {
-    tests = [ "convert_fini_to_manifest_test.py" ]
-    inputs = [ "convert_fini_to_manifest.py" ]
-    deps = [ "//build/python/modules/distribution_manifest" ]
-  }
-}
-
-group("tests") {
-  testonly = true
-  deps = [
-    ":convert_fini_to_manifest_test($host_toolchain)",
-    ":distribution_manifest_unittests($host_toolchain)",
-  ]
 }

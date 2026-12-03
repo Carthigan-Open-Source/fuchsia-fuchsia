@@ -63,8 +63,12 @@ def _write_files(items: T.Iterable[tuple[Path, str]]) -> None:
 
     All paths must be distinct. Re-raises the first exception, if any.
     """
+
+    def _write_item(item: tuple[Path, str]) -> None:
+        _write_file(*item)
+
     with ThreadPoolExecutor(max_workers=_WRITE_FILE_THREADS) as pool:
-        for _ in pool.map(lambda item: _write_file(*item), items):
+        for _ in pool.map(_write_item, items):
             pass
 
 

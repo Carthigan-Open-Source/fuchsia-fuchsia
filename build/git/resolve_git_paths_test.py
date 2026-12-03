@@ -19,9 +19,12 @@ class ResolveGitPathsTest(unittest.TestCase):
     def test_main(
         self, mock_get_git_ref: mock.Mock, mock_get_git_path: mock.Mock
     ) -> None:
+        # pyrefly: ignore[implicit-any-lambda]
         mock_get_git_path.side_effect = lambda path, name: path / f".git/{name}"
         mock_get_git_ref.side_effect = (
-            lambda path: path / ".git/refs/heads/main"
+            # pyrefly: ignore[implicit-any-lambda]
+            lambda path: path
+            / ".git/refs/heads/main"
         )
 
         buf = io.StringIO()
