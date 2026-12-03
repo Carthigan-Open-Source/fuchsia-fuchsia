@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -26,6 +27,17 @@ exports_files(
         "timekeeper-wake-alarms.core_shard.cml",
     ],
     visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+exports_files(
+    ["meta/service.cml"],
+    visibility = ["//src/sys/time/testing:__pkg__"],
+)
+
+cml_shard(
+    name = "config.shard",
+    shard = "config.shard.cml",
+    visibility = ["//src/sys/time/testing:__pkg__"],
 )
 
 rustc_binary(

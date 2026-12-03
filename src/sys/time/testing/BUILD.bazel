@@ -2,6 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
@@ -45,4 +55,47 @@ rustc_library(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_component_manifest(
+    name = "manifest_for_integration",
+    testonly = True,
+    component_name = "timekeeper_for_integration",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/syslog:offer.shard",
+        "//sdk/lib/trace:client.shard",
+        "//src/sys/time/timekeeper:config.shard",
+        "//src/sys/time/timekeeper:meta/service.cml",
+    ],
+    manifest = "meta/timekeeper_for_integration.cml",
+)
+
+fx_packaged_binary(
+    name = "timekeeper_packaged_bin",
+    testonly = True,
+    binary = "//src/sys/time/timekeeper:bin",
+    binary_name = "timekeeper",
+)
+
+fx_component(
+    name = "timekeeper_for_integration",
+    testonly = True,
+    compiled_manifest = ":manifest_for_integration",
+    visibility = ["//src/sys/time/testing/realm-proxy:__pkg__"],
+    deps = [
+        # bazel2gn only unwraps fx_packaged_binary targets defined for a binary
+        # in the same package.
+        ":timekeeper_packaged_bin",  # @bazel2gn:path_overwrite://src/sys/time/timekeeper:bin
+    ],
+)
+
+# A Timekeeper package for integration tests.
+fx_package(
+    name = "timekeeper-with-config",
+    package_name = "timekeeper_for_integration",
+    testonly = True,
+    components = [":timekeeper_for_integration"],
 )
