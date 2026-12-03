@@ -28,7 +28,6 @@ use futures::sink::SinkExt;
 use futures::stream::FusedStream;
 use pin_project::pin_project;
 use serde::Deserialize;
-use std::future::ready;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -367,10 +366,8 @@ impl<T: DiagnosticsDataType> ArchiveReader<T> {
     {
         loop {
             let iterator = self.batch_iterator::<D>(StreamMode::Snapshot, format)?;
-            let result = drain_batch_iterator::<Y>(Arc::new(iterator))
-                .filter_map(|value| ready(value.ok()))
-                .collect::<Vec<_>>()
-                .await;
+            let result =
+                drain_batch_iterator::<Y>(Arc::new(iterator)).try_collect::<Vec<_>>().await?;
 
             if self.retry_config.should_retry(result.len()) {
                 fasync::Timer::new(fasync::MonotonicInstant::after(
@@ -463,9 +460,8 @@ impl ArchiveReader<Logs> {
             loop {
                 let iterator = self.batch_iterator::<Logs>(StreamMode::Snapshot, self.format())?;
                 let result = drain_batch_iterator_for_logs(Arc::new(iterator), Some(self.format()))
-                    .filter_map(|value| ready(value.ok()))
-                    .collect::<Vec<_>>()
-                    .await;
+                    .try_collect::<Vec<_>>()
+                    .await?;
                 if self.retry_config.should_retry(result.len()) {
                     fasync::Timer::new(fasync::MonotonicInstant::after(
                         zx::MonotonicDuration::from_millis(RETRY_DELAY_MS),
@@ -1232,5 +1228,47 @@ mod tests {
         let got = 0;
 
         assert!(!config.should_retry(got));
+    }
+
+    #[fuchsia::test]
+    async fn snapshot_propagates_batch_iterator_errors() {
+        let (proxy, mut stream) =
+            fidl::endpoints::create_proxy_and_stream::<fdiagnostics::ArchiveAccessorMarker>();
+        let server = fasync::Task::local(async move {
+            while let Some(request) = stream.try_next().await.expect("stream request") {
+                match request {
+                    fdiagnostics::ArchiveAccessorRequest::StreamDiagnostics {
+                        result_stream,
+                        ..
+                    } => {
+                        let mut iter = result_stream.into_stream();
+                        if let Some(fdiagnostics::BatchIteratorRequest::GetNext { responder }) =
+                            iter.try_next().await.expect("batch request")
+                        {
+                            responder.send(Err(ReaderError::Io)).expect("send error");
+                        }
+                    }
+                    other => unreachable!("unexpected request: {other:?}"),
+                }
+            }
+        });
+
+        let mut inspect_reader = ArchiveReader::inspect();
+        inspect_reader.with_archive(proxy.clone()).retry(RetryConfig::never());
+        assert_matches!(
+            inspect_reader.snapshot().await,
+            Err(Error::GetNextReaderError(ReaderError::Io))
+        );
+
+        let mut logs_reader = ArchiveReader::logs();
+        logs_reader.with_archive(proxy).retry(RetryConfig::never());
+        assert_matches!(
+            logs_reader.snapshot().await,
+            Err(Error::GetNextReaderError(ReaderError::Io))
+        );
+
+        drop(inspect_reader);
+        drop(logs_reader);
+        server.await;
     }
 }
