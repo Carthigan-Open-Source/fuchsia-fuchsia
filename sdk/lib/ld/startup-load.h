@@ -149,17 +149,29 @@ struct StartupLoadModule : public StartupLoadModuleBase,
     // stack, since the startup stack is very small.  Note that module().phdrs
     // might remain empty if the phdrs aren't in the load image, so
     // DecodeFromMemory will keep using the copy read from the file instead.
-    auto headers = decoded().LoadFromFile(diag, loader_, std::forward<File>(file),
-                                          StartupPhdrAllocator{diag, scratch},
-                                          std::forward<PhdrObservers>(phdr_observers)...);
-    if (!headers) [[unlikely]] {
-      return {};
+    // Declare the return value upfront and return it by name on all paths so
+    // NRVO constructs it directly in the caller's stack slot.
+    StartupLoadResult result;
+
+    // Confine `headers` (which owns a 64-byte Ehdr) to this scope and extract
+    // only `entry` and the scratch-backed `phdrs` span before calling
+    // DecodeFromMemory() so the Ehdr does not remain live on the stack.
+    size_type entry = 0;
+    std::span<const Phdr> phdrs;
+    {
+      auto headers = decoded().LoadFromFile(diag, loader_, std::forward<File>(file),
+                                            StartupPhdrAllocator{diag, scratch},
+                                            std::forward<PhdrObservers>(phdr_observers)...);
+      if (!headers) [[unlikely]] {
+        return result;
+      }
+      entry = headers->first.entry;
+      phdrs = headers->second;
     }
 
     // Now that there is a Memory object to use, decode everything else.
-    StartupLoadResult result;
     if (auto decode_result = decoded().DecodeFromMemory(  //
-            diag, memory(), loader_.page_size(), *headers, max_tls_modid,
+            diag, memory(), loader_.page_size(), phdrs, max_tls_modid,
             NeededCountObserver(result.needed_count), PreinitObserver(result.preinit_array)))
         [[likely]] {
       // Save the span of Dyn entries for LoadDeps to scan later.  With that,
@@ -168,7 +180,7 @@ struct StartupLoadModule : public StartupLoadModuleBase,
       dynamic_ = decode_result->dynamic;
 
       // The caller may also want these fields for a main executable.
-      result.entry = decode_result->entry + loader_.load_bias();
+      result.entry = entry + loader_.load_bias();
       result.stack_size = decode_result->stack_size;
     }
     return result;

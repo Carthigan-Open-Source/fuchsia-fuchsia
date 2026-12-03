@@ -89,14 +89,15 @@ template <elfldltl::ElfApi Elf = elfldltl::Elf<>, class Diagnostics, typename...
 constexpr std::optional<ModulePhdrInfo<Elf>> DecodeModulePhdrs(
     Diagnostics& diag, std::span<const typename Elf::Phdr> phdrs,
     PhdrObservers&&... phdr_observers) {
-  ModulePhdrInfo<Elf> result;
-  if (!elfldltl::DecodePhdrs(diag, phdrs, elfldltl::PhdrDynamicObserver<Elf>(result.dyn_phdr),
-                             elfldltl::PhdrRelroObserver<Elf>(result.relro_phdr),
-                             elfldltl::PhdrTlsObserver<Elf>(result.tls_phdr),
-                             elfldltl::PhdrStackObserver<Elf>(result.stack_size),
+  std::optional<ModulePhdrInfo<Elf>> result{std::in_place};
+  if (!elfldltl::DecodePhdrs(diag, phdrs, elfldltl::PhdrDynamicObserver<Elf>(result->dyn_phdr),
+                             elfldltl::PhdrRelroObserver<Elf>(result->relro_phdr),
+                             elfldltl::PhdrTlsObserver<Elf>(result->tls_phdr),
+                             elfldltl::PhdrStackObserver<Elf>(result->stack_size),
                              std::forward<PhdrObservers>(phdr_observers)...)) [[unlikely]] {
-    return std::nullopt;
+    result.reset();
   }
+  // All return paths return the single named `result` object to ensure NRVO.
   return result;
 }
 

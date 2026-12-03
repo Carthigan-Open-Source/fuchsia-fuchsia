@@ -117,10 +117,8 @@ class DecodedModuleInMemory : public DecodedModule<ElfLayout, SegmentContainer, 
   // vaddr bounds without the load bias applied.
   constexpr const Region& relro_bounds() const { return relro_bounds_; }
 
-  constexpr void set_relro(std::optional<Phdr> relro_phdr, size_t page_size) {
-    if (relro_phdr) {
-      relro_bounds_ = this->load_info().RelroBounds(*relro_phdr, page_size);
-    }
+  constexpr void set_relro(const std::optional<Phdr>& relro_phdr, size_t page_size) {
+    relro_bounds_ = this->load_info().RelroBounds(relro_phdr, page_size);
   }
 
   // This uses Loader API and File API objects to get the file's memory image
@@ -170,44 +168,68 @@ class DecodedModuleInMemory : public DecodedModule<ElfLayout, SegmentContainer, 
         // rest of the decoding still uses the original phdrs buffer in the
         // return value just in case the phdrs aren't in the memory image.
         SetModulePhdrs(this->module(), ehdr, this->load_info(), loader.memory());
-
-        return headers;
+      } else {
+        headers.reset();
       }
     }
 
-    return std::nullopt;
+    // All return paths return the single named `headers` object so NRVO
+    // constructs it in the caller's slot without copying the Ehdr.
+    return headers;
   }
 
   // After the module's image is in memory via LoadFromFile, this decodes the
-  // ehdr and phdrs for everything else but the PT_LOADs for load_info(),
-  // already filled by LoadFromFile.  Now module() is getting filled in with
-  // direct pointers into the loaded image.  If it has a PT_TLS, max_tls_modid
-  // will be incremented to set module().tls_modid.  The reloc_info() and
-  // module() data is filled from the PT_DYNAMIC, but additional observer
-  // objects for elfldltl::DecodeDynamic can be passed for e.g. DT_NEEDED.
+  // phdrs for everything else but the PT_LOADs for load_info(), already filled
+  // by LoadFromFile.  Now module() is getting filled in with direct pointers
+  // into the loaded image.  If it has a PT_TLS, max_tls_modid will be
+  // incremented to set module().tls_modid.  The reloc_info() and module() data
+  // is filled from the PT_DYNAMIC, but additional observer objects for
+  // elfldltl::DecodeDynamic can be passed for e.g. DT_NEEDED.
   //
   // The return value's `dynamic` member points to the PT_DYNAMIC as read using
-  // the Memory object; it also has the stack size request (if any) and the
-  // e_entry header field without load bias adjustment applied.
-  template <class Diagnostics, class Memory, class... DynamicObservers>
+  // the Memory object; it also has the stack size request (if any).  The
+  // overloads taking `ehdr` or `headers` also fill in the `entry` field with
+  // the e_entry header field without load bias adjustment applied.
+  template <class Diagnostics, elfldltl::MemoryReader<size_type, std::byte, Dyn> Memory,
+            class... DynamicObservers>
   [[nodiscard]] constexpr std::optional<DecodeResult> DecodeFromMemory(  //
-      Diagnostics& diag, Memory&& memory, size_t page_size, const Ehdr& ehdr,
-      std::span<const Phdr> phdrs, size_type& max_tls_modid,
-      DynamicObservers&&... dynamic_observers) {
-    auto result = DecodeModulePhdrs(  //
-        diag, phdrs, PhdrMemoryBuildIdObserver(memory, this->module()));
-    if (!result) [[unlikely]] {
-      return std::nullopt;
-    }
+      Diagnostics& diag, Memory& memory, size_t page_size, std::span<const Phdr> phdrs,
+      size_type& max_tls_modid, DynamicObservers&&... dynamic_observers) {
+    // Only dyn_phdr and stack_size need to outlive the phdr-decoding phase
+    // below.  The remaining phdr results are scoped inside the block so their
+    // stack slots end before DecodeDynamic() runs and can be reused by the
+    // dynamic-decoding observers.
+    std::optional<Phdr> dyn_phdr;
+    std::optional<size_type> stack_size;
+    {
+      // TODO(https://fxbug.dev/590603785): Group these phdr-only results into a
+      // single struct rather than separate locals.  LLVM's StackColoring merges
+      // non-overlapping stack allocations 1-to-1 rather than packing multiple
+      // simultaneously-live locals into one larger later allocation; grouping
+      // them into one 128-byte object lets it overlap 1-to-1 with the larger
+      // elfldltl::DynamicRelocationInfoObserver allocated inside
+      // DecodeDynamic() after this block ends.
+      struct {
+        std::optional<Phdr> tls;
+        std::optional<Phdr> relro;
+      } phdr_info;
+      if (!elfldltl::DecodePhdrs(diag, phdrs, elfldltl::PhdrDynamicObserver<Elf>(dyn_phdr),
+                                 elfldltl::PhdrRelroObserver<Elf>(phdr_info.relro),
+                                 elfldltl::PhdrTlsObserver<Elf>(phdr_info.tls),
+                                 elfldltl::PhdrStackObserver<Elf>(stack_size),
+                                 PhdrMemoryBuildIdObserver<Elf>(memory, this->module())))
+          [[unlikely]] {
+        return std::nullopt;
+      }
 
-    auto [dyn_phdr, tls_phdr, relro_phdr, stack_size] = *result;
+      // Store the PT_GNU_RELRO details so relro_bounds() can be used later.
+      set_relro(phdr_info.relro, page_size);
 
-    // Store the PT_GNU_RELRO details so relro_bounds() can be used later.
-    set_relro(relro_phdr, page_size);
-
-    // If there was a PT_TLS, fill in tls_module() to be published later.
-    if (tls_phdr) {
-      this->SetTls(diag, memory, page_size, *tls_phdr, ++max_tls_modid);
+      // If there was a PT_TLS, fill in tls_module() to be published later.
+      if (phdr_info.tls && !this->SetTls(diag, memory, page_size, *phdr_info.tls, ++max_tls_modid))
+          [[unlikely]] {
+        return std::nullopt;
+      }
     }
 
     auto dynamic = this->DecodeDynamic(diag, memory, dyn_phdr,
@@ -219,16 +241,31 @@ class DecodedModuleInMemory : public DecodedModule<ElfLayout, SegmentContainer, 
 
     return DecodeResult{
         .dynamic = *dynamic,
-        .entry = ehdr.entry,
         .stack_size = stack_size,
     };
   }
 
+  template <class Diagnostics, elfldltl::MemoryReader<size_type, std::byte, Dyn> Memory,
+            class... DynamicObservers>
+  [[nodiscard]] constexpr std::optional<DecodeResult> DecodeFromMemory(  //
+      Diagnostics& diag, Memory& memory, size_t page_size, const Ehdr& ehdr,
+      std::span<const Phdr> phdrs, size_type& max_tls_modid,
+      DynamicObservers&&... dynamic_observers) {
+    auto result = DecodeFromMemory(diag, memory, page_size, phdrs, max_tls_modid,
+                                   std::forward<DynamicObservers>(dynamic_observers)...);
+    if (result) [[likely]] {
+      result->entry = ehdr.entry;
+    }
+    return result;
+  }
+
   // This is a shorthand taking the successful return value from LoadFromFile
   // (that is, the std::optional<...>::value_type of that std::optional<...>).
-  template <class Diagnostics, class Memory, class Headers, class... DynamicObservers>
+  template <class Diagnostics, elfldltl::MemoryReader<size_type, std::byte, Dyn> Memory,
+            class Headers, class... DynamicObservers>
+    requires(!std::convertible_to<Headers, std::span<const Phdr>>)
   [[nodiscard]] constexpr std::optional<DecodeResult> DecodeFromMemory(  //
-      Diagnostics& diag, Memory&& memory, size_t page_size, Headers&& headers,
+      Diagnostics& diag, Memory& memory, size_t page_size, Headers&& headers,
       size_type& max_tls_modid, DynamicObservers&&... dynamic_observers) {
     auto& [ehdr, phdrs] = headers;
     return DecodeFromMemory(  //

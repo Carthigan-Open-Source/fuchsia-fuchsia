@@ -74,7 +74,11 @@ std::pair<StartupModule*, size_t> LoadExecutable(Diagnostics& diag, StartupData&
 
   std::span phdrs{reinterpret_cast<const Phdr*>(phdr), phnum};
 
-  auto no_phdrs = [&diag]() { diag.FormatError("no PT_PHDR in preloaded main executable!"); };
+  auto no_phdrs = [&diag] [[noreturn]] () {
+    diag.FormatError("no PT_PHDR in preloaded main executable!");
+    CheckErrors(diag);
+    __builtin_unreachable();
+  };
 
   // The phdrs and entry point from auxv describe the main executable, which
   // was loaded into the address space before its PT_INTERP file (this
@@ -95,55 +99,74 @@ std::pair<StartupModule*, size_t> LoadExecutable(Diagnostics& diag, StartupData&
   // AT_PHDR even though we never see the Ehdr::phoff value.
   module.phdrs = phdrs;
 
-  // Scan the phdrs for both the vaddr bounds that would normally be
-  // determined before loading a module and for everything that would
-  // normally be picked up from phdrs after loading a module.
-  using PhdrPhdrObserver =
-      elfldltl::PhdrSingletonObserver<elfldltl::Elf<>, elfldltl::ElfPhdrType::kPhdr>;
-  std::optional<Phdr> phdr_phdr;
-  auto phdr_info = DecodeModulePhdrs(
-      diag, phdrs, main_executable->decoded().load_info().GetPhdrObserver(startup.page_size),
-      PhdrPhdrObserver{phdr_phdr});
-  if (!phdr_info) {
-    return {};
-  }
+  // Only dyn_phdr and stack_size need to outlive the phdr-decoding phase
+  // below; scoping the remaining phdr state inside the block lets the compiler
+  // reuse its stack space during DecodeDynamic().
+  std::optional<Phdr> dyn_phdr;
+  std::optional<size_type> stack_size;
+  {
+    // Scan the phdrs for both the vaddr bounds that would normally be
+    // determined before loading a module and for everything that would
+    // normally be picked up from phdrs after loading a module.
+    using PhdrPhdrObserver =
+        elfldltl::PhdrSingletonObserver<elfldltl::Elf<>, elfldltl::ElfPhdrType::kPhdr>;
+    // TODO(https://fxbug.dev/590603785): Group these phdr-only results into a
+    // single struct rather than separate locals so LLVM's StackColoring can
+    // overlap them 1-to-1 with the larger
+    // elfldltl::DynamicRelocationInfoObserver allocated inside DecodeDynamic()
+    // after this block ends (StackColoring does not pack multiple
+    // simultaneously-live locals into one larger slot).
+    struct {
+      std::optional<Phdr> tls;
+      std::optional<Phdr> relro;
+      std::optional<Phdr> phdr;
+    } phdr_info;
+    if (!elfldltl::DecodePhdrs(
+            diag, phdrs, elfldltl::PhdrDynamicObserver<Elf>(dyn_phdr),
+            elfldltl::PhdrRelroObserver<Elf>(phdr_info.relro),
+            elfldltl::PhdrTlsObserver<Elf>(phdr_info.tls),
+            elfldltl::PhdrStackObserver<Elf>(stack_size),
+            main_executable->decoded().load_info().GetPhdrObserver(startup.page_size),
+            PhdrPhdrObserver{phdr_info.phdr})) {
+      return {};
+    }
 
-  main_executable->decoded().set_relro(phdr_info->relro_phdr, startup.page_size);
+    main_executable->decoded().set_relro(phdr_info.relro, startup.page_size);
 
-  // The PT_PHDR gives the link-time view of the p_vaddr of the phdrs.  Since
-  // we never saw the Ehdr, we can't use Ehdr::phoff to locate it among the
-  // segments, so comparing that p_vaddr to the AT_PHDR value is the only way
-  // to find the load bias.
-  if (!phdr_phdr) [[unlikely]] {
-    no_phdrs();
-    __builtin_unreachable();
-  }
+    // The PT_PHDR gives the link-time view of the p_vaddr of the phdrs.  Since
+    // we never saw the Ehdr, we can't use Ehdr::phoff to locate it among the
+    // segments, so comparing that p_vaddr to the AT_PHDR value is the only way
+    // to find the load bias.
+    if (!phdr_info.phdr) [[unlikely]] {
+      no_phdrs();
+    }
 
-  SetModuleVaddrBounds(module, main_executable->load_info(), phdr - phdr_phdr->vaddr);
+    SetModuleVaddrBounds(module, main_executable->load_info(), phdr - phdr_info.phdr->vaddr);
 
-  // The module now has enough information to use ModuleMemory.  The common
-  // code expects StartupModule::loader() to have the image and load bias,
-  // so set its memory() to match.  This means that destruction would munmap
-  // the executable image, but the object will never be destroyed anyway.
-  main_executable->memory() = ModuleMemory{module};
+    // The module now has enough information to use ModuleMemory.  The common
+    // code expects StartupModule::loader() to have the image and load bias,
+    // so set its memory() to match.  This means that destruction would munmap
+    // the executable image, but the object will never be destroyed anyway.
+    main_executable->memory() = ModuleMemory{module};
 
-  // A second phdr scan is needed to decode notes now that they can be
-  // accessed in memory.
-  elfldltl::DecodePhdrs(diag, phdrs, PhdrMemoryBuildIdObserver(main_executable->memory(), module));
+    // A second phdr scan is needed to decode notes now that they can be
+    // accessed in memory.
+    elfldltl::DecodePhdrs(diag, phdrs,
+                          PhdrMemoryBuildIdObserver(main_executable->memory(), module));
 
-  if (phdr_info->tls_phdr) {
-    main_executable->decoded().SetTls(diag, main_executable->memory(), startup.page_size,
-                                      *phdr_info->tls_phdr, 1);
+    if (phdr_info.tls) {
+      main_executable->decoded().SetTls(diag, main_executable->memory(), startup.page_size,
+                                        *phdr_info.tls, 1);
+    }
   }
 
   std::span<const Addr> preinit_array;
   size_t needed_count = 0;
   main_executable->set_dynamic(*main_executable->decoded().DecodeDynamic(  //
-      diag, main_executable->memory(), phdr_info->dyn_phdr,
-      StartupModule::NeededCountObserver(needed_count),
+      diag, main_executable->memory(), dyn_phdr, StartupModule::NeededCountObserver(needed_count),
       StartupModule::PreinitObserver(preinit_array)));
   mutable_abi.preinit_array = preinit_array;
-  mutable_abi.stack_size = phdr_info->stack_size.value_or(0);
+  mutable_abi.stack_size = stack_size.value_or(0);
 
   return {main_executable, needed_count};
 }
