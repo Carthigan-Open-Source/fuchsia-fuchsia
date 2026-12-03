@@ -27,13 +27,6 @@ group("tests") {
   ]
 }
 
-# Kept in GN because `:bin` links dual-built `rustc_dylib`
-# `//src/storage/lib/vfs/rust:vfs_dylib`.
-fuchsia_package("timekeeper-without-config") {
-  package_name = "timekeeper"
-  deps = [ ":service" ]
-}
-
 # A component that should be dropped verbatim into starnix syscall test fixture.
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/sys/time/testing/dev_time_source:pkg migrate
 fuchsia_package("timekeeper-with-config-for-starnix-tests") {

@@ -1558,7 +1558,7 @@ assembly_input_bundle(
         # Hardware Information
         "//bundles/assembly/bazel_inputs/src/hwinfo",
         # System Time
-        "//bundles/assembly/bazel_inputs/src/sys/time/timekeeper:timekeeper-without-config",
+        "//src/sys/time/timekeeper:timekeeper-without-config",
         "//bundles/assembly/bazel_inputs/src/sys/time/httpsdate_time_source:httpsdate-time-source-pull",
         # Other
         "//bundles/assembly/bazel_inputs/src/sys/stash:pkg",

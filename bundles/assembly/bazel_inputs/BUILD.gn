@@ -653,7 +653,6 @@ group("core_realm_networking") {
     "//bundles/assembly/bazel_inputs/src/hwinfo",
     "//bundles/assembly/bazel_inputs/src/sys/stash:pkg",
     "//bundles/assembly/bazel_inputs/src/sys/time/httpsdate_time_source:httpsdate-time-source-pull",
-    "//bundles/assembly/bazel_inputs/src/sys/time/timekeeper:timekeeper-without-config",
   ]
 }
 
