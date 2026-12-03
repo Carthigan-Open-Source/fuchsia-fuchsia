@@ -509,6 +509,14 @@ def _perfcompare_cl(
         gerrit_url,
         "-commit",
         commit_url,
+        # Declare that the commit passed in "-commit" comes from the "main"
+        # branch.  By default, "bb add" uses refs/heads/master for -ref,
+        # which can trigger a bug in LUCI Analysis (see
+        # https://fxbug.dev/530231392).  LUCI Analysis probably won't look
+        # at these try builds, so this might not be necessary, but we pass
+        # it just in case and for consistency.
+        "-ref",
+        "refs/heads/main",
         # Tag to help identify builds triggered using this tool.
         "-t",
         "perfcompare_with_cl:",

@@ -166,6 +166,7 @@ class FakeInfra:
         parser.add_argument("-json", action="store_true", required=True)
         parser.add_argument("-cl", required=True)
         parser.add_argument("-commit", required=True)
+        parser.add_argument("-ref", required=True)
         parser.add_argument("-t", action="append", default=[])
         parser.add_argument("-p", action="append", default=[])
         parser.add_argument("builder")
@@ -190,6 +191,7 @@ class FakeInfra:
         self.builds[build_id]["builder"] = args.builder
         self.builds[build_id]["cl"] = args.cl
         self.builds[build_id]["commit"] = args.commit
+        self.builds[build_id]["ref"] = args.ref
         self.builds[build_id]["tags"] = args.t
         self.builds[build_id]["input_properties"] = properties
         return subprocess.CompletedProcess(
@@ -1036,6 +1038,7 @@ class LocalWorkflowTest(TempDirTestCase):
                     f"-commit https://{host}/integration/+/{revision}",
                     output,
                 )
+                self.assertIn("-ref refs/heads/main", output)
                 self.assertIn("-t perfcompare_with_cl:", output)
                 self.assertIn("-p runs_per_shard=5", output)
                 self.assertIn("-p perf_tests_only=true", output)
@@ -1091,6 +1094,7 @@ class LocalWorkflowTest(TempDirTestCase):
                         "builder": "turquoise/global.try/builder2",
                         "cl": "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
                         "commit": "https://turquoise-internal.googlesource.com/integration/+/commit2",
+                        "ref": "refs/heads/main",
                         "tags": ["perfcompare_with_cl:"],
                         "input_properties": {
                             "runs_per_shard": 5,
