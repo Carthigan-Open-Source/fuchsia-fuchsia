@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cinttypes>
 #include <cstdlib>
@@ -2732,6 +2733,37 @@ TEST_F(ProcfsTest, HeldFdSymlinkReadlinkZombieAndReaped) {
   EXPECT_THAT(readlinkat(held_link.get(), "", buf, sizeof(buf)), SyscallFailsWithErrno(EACCES));
 }
 
+TEST_F(ProcfsTest, HeldTaskSymlinksReadlinkZombieAndReaped) {
+  BlockedChild child;
+  ASSERT_NO_FATAL_FAILURE(child.Start());
+
+  constexpr std::array<const char*, 3> kLinks = {"cwd", "exe", "root"};
+  std::array<fbl::unique_fd, 3> held_links;
+  char buf[PATH_MAX];
+  for (size_t i = 0; i < kLinks.size(); ++i) {
+    std::string path = fxl::StringPrintf("%s/%d/%s", proc_path().c_str(), child.pid(), kLinks[i]);
+    held_links[i].reset(open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+    ASSERT_THAT(held_links[i].get(), SyscallSucceeds()) << path;
+    ASSERT_THAT(readlinkat(held_links[i].get(), "", buf, sizeof(buf)), SyscallSucceeds()) << path;
+  }
+
+  ASSERT_NO_FATAL_FAILURE(child.ExitToZombie());
+  for (size_t i = 0; i < kLinks.size(); ++i) {
+    EXPECT_THAT(readlinkat(held_links[i].get(), "", buf, sizeof(buf)),
+                SyscallFailsWithErrno(ENOENT))
+        << kLinks[i];
+  }
+
+  ASSERT_NO_FATAL_FAILURE(child.Reap());
+  for (size_t i = 0; i < kLinks.size(); ++i) {
+    // Linux 6.6.145 LTS+ and 6.12+ (via call_proc_get_link()) and Starnix return ENOENT once the
+    // task is reaped, whereas older Linux 6.6 kernels return EACCES via proc_fd_access_allowed().
+    EXPECT_THAT(readlinkat(held_links[i].get(), "", buf, sizeof(buf)),
+                SyscallFailsWithErrno(AnyOf(EACCES, ENOENT)))
+        << kLinks[i];
+  }
+}
+
 TEST_F(ProcfsTest, NsPidForChildrenLinksToPidNamespace) {
   std::string target = ReadLink("/proc/self/ns/pid_for_children");
   EXPECT_THAT(target, ContainsRegex("^pid:\\[[0-9]+\\]$"));
@@ -2791,6 +2823,380 @@ TEST_F(ProcNsOtherUserTest, OpenFails) {
     EXPECT_THAT(open(path.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
   });
 }
+
+struct ProcTaskSymlinkScopeParam {
+  const char* name;
+  // When true, test `/proc/<pid>/task/<tid>/{cwd,exe,root}` on a live non-leader worker thread;
+  // otherwise test `/proc/<pid>/{cwd,exe,root}`.
+  bool use_task_tid;
+};
+
+// Linux requires PTRACE_MODE_READ_FSCREDS to read or traverse `/proc/<pid>/{cwd,exe,root}` and
+// `/proc/<pid>/task/<tid>/{cwd,exe,root}`, while allowing unprivileged `lstat` and
+// `open(..., O_PATH | O_NOFOLLOW)`.
+class ProcTaskSymlinkAccessTest : public ProcTestBase,
+                                  public ::testing::WithParamInterface<ProcTaskSymlinkScopeParam> {
+ protected:
+  static constexpr uid_t kSameUserId = 1000;
+  static constexpr gid_t kSameGroupId = 1000;
+  static constexpr uid_t kOtherUserId = 65534;
+  static constexpr gid_t kOtherGroupId = 65534;
+  static constexpr std::array<const char*, 3> kLinks = {"cwd", "exe", "root"};
+
+  struct TargetConfig {
+    std::optional<uid_t> uid;
+    std::optional<gid_t> gid;
+    bool drop_caps = false;
+    int dumpable = 1;
+  };
+
+  // Forks a child with a live worker thread in a known world-readable working directory containing
+  // `probe`, and reaps the child cleanly on destruction.
+  class TargetProcess {
+   public:
+    TargetProcess() = default;
+    TargetProcess(const TargetProcess&) = delete;
+    TargetProcess& operator=(const TargetProcess&) = delete;
+
+    ~TargetProcess() {
+      if (pid_ > 0) {
+        kill(pid_, SIGKILL);
+        HANDLE_EINTR(waitpid(pid_, nullptr, 0));
+      }
+    }
+
+    void Start(const TargetConfig& config) {
+      ASSERT_EQ(pid_, -1);
+      ASSERT_EQ(config.uid.has_value(), config.gid.has_value());
+      ASSERT_FALSE(cwd_dir_.path().empty());
+      ASSERT_THAT(chmod(cwd_dir_.path().c_str(), 0755), SyscallSucceeds());
+
+      std::string probe_path = cwd_dir_.path() + "/probe";
+      fbl::unique_fd probe_fd(open(probe_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644));
+      ASSERT_THAT(probe_fd.get(), SyscallSucceeds());
+      ASSERT_THAT(fchmod(probe_fd.get(), 0644), SyscallSucceeds());
+      ASSERT_EQ(write(probe_fd.get(), "ok", 2), 2);
+      probe_fd.reset();
+
+      char resolved_cwd[PATH_MAX];
+      ASSERT_NE(realpath(cwd_dir_.path().c_str(), resolved_cwd), nullptr) << strerror(errno);
+      canonical_cwd_ = resolved_cwd;
+
+      test_helper::ScopedPipe tid_pipe(O_CLOEXEC);
+      ASSERT_TRUE(tid_pipe.ReadSide().is_valid());
+      ASSERT_TRUE(tid_pipe.WriteSide().is_valid());
+      test_helper::Rendezvous exit_now = test_helper::MakeRendezvous();
+
+      fflush(nullptr);
+      pid_t pid = fork();
+      ASSERT_GE(pid, 0) << strerror(errno);
+      if (pid == 0) {
+        tid_pipe.ReadSide().reset();
+        exit_now.poker = {};
+        if (chdir(canonical_cwd_.c_str()) != 0) {
+          _exit(1);
+        }
+        if (config.uid.has_value() && config.gid.has_value() &&
+            !test_helper::SwitchToUnprivilegedUser(*config.uid, *config.gid)) {
+          _exit(2);
+        }
+        if (config.drop_caps) {
+          test_helper::DropAllCapabilities();
+        }
+        if (prctl(PR_SET_DUMPABLE, config.dumpable) != 0) {
+          _exit(3);
+        }
+
+        int write_fd = tid_pipe.WriteSide().release();
+        std::thread worker([write_fd, holder = std::move(exit_now.holder)] mutable {
+          pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
+          ssize_t n = HANDLE_EINTR(write(write_fd, &tid, sizeof(tid)));
+          close(write_fd);
+          if (std::cmp_equal(n, sizeof(tid))) {
+            holder.hold();
+          }
+        });
+        worker.join();
+        _exit(0);
+      }
+
+      tid_pipe.WriteSide().reset();
+      exit_now.holder = {};
+      pid_ = pid;
+      exit_poker_ = std::move(exit_now.poker);
+
+      ASSERT_EQ(HANDLE_EINTR(read(tid_pipe.ReadSide().get(), &worker_tid_, sizeof(worker_tid_))),
+                static_cast<ssize_t>(sizeof(worker_tid_)));
+      ASSERT_GT(worker_tid_, 0);
+      ASSERT_NE(worker_tid_, pid_);
+    }
+
+    std::string BaseDir(const std::string& proc_path, bool use_task_tid) const {
+      return use_task_tid ? fxl::StringPrintf("%s/%d/task/%d", proc_path.c_str(), pid_, worker_tid_)
+                          : fxl::StringPrintf("%s/%d", proc_path.c_str(), pid_);
+    }
+
+    const std::string& canonical_cwd() const { return canonical_cwd_; }
+
+   private:
+    test_helper::ScopedTempDir cwd_dir_;
+    std::string canonical_cwd_;
+    pid_t pid_ = -1;
+    pid_t worker_tid_ = -1;
+    test_helper::Poker exit_poker_;
+  };
+
+  std::string TargetBaseDir(const TargetProcess& target) const {
+    return target.BaseDir(proc_path(), GetParam().use_task_tid);
+  }
+
+  static void RunCaller(fit::function<void()> fn) {
+    test_helper::ForkHelper helper;
+    helper.OnlyWaitForForkedChildren();
+    helper.RunInForkedProcess(std::move(fn));
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  static std::array<fbl::unique_fd, 3> OpenOpathLinks(const std::string& base_dir) {
+    std::array<fbl::unique_fd, 3> fds;
+    for (size_t i = 0; i < kLinks.size(); ++i) {
+      std::string path = base_dir + "/" + kLinks[i];
+      fds[i].reset(open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+      EXPECT_THAT(fds[i].get(), SyscallSucceeds()) << path;
+    }
+    return fds;
+  }
+
+  static void ExpectLinksDenied(const std::string& base_dir,
+                                const std::array<fbl::unique_fd, 3>& held_opath_fds) {
+    char buf[PATH_MAX];
+    for (size_t i = 0; i < kLinks.size(); ++i) {
+      std::string path = base_dir + "/" + kLinks[i];
+      struct stat st{};
+      ASSERT_THAT(lstat(path.c_str(), &st), SyscallSucceeds()) << path;
+      EXPECT_TRUE(S_ISLNK(st.st_mode)) << path;
+      ASSERT_THAT(fstatat(AT_FDCWD, path.c_str(), &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds())
+          << path;
+      EXPECT_TRUE(S_ISLNK(st.st_mode)) << path;
+
+      fbl::unique_fd fresh_opath_fd(open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+      ASSERT_THAT(fresh_opath_fd.get(), SyscallSucceeds()) << path;
+      EXPECT_THAT(fbl::unique_fd(open(path.c_str(), O_PATH | O_CLOEXEC)).get(),
+                  SyscallFailsWithErrno(EACCES))
+          << path;
+
+      EXPECT_THAT(readlink(path.c_str(), buf, sizeof(buf)), SyscallFailsWithErrno(EACCES)) << path;
+      EXPECT_THAT(readlinkat(AT_FDCWD, path.c_str(), buf, sizeof(buf)),
+                  SyscallFailsWithErrno(EACCES))
+          << path;
+      EXPECT_THAT(readlinkat(fresh_opath_fd.get(), "", buf, sizeof(buf)),
+                  SyscallFailsWithErrno(EACCES))
+          << path;
+      ASSERT_TRUE(held_opath_fds[i].is_valid()) << path;
+      EXPECT_THAT(readlinkat(held_opath_fds[i].get(), "", buf, sizeof(buf)),
+                  SyscallFailsWithErrno(EACCES))
+          << path;
+      EXPECT_THAT(stat(path.c_str(), &st), SyscallFailsWithErrno(EACCES)) << path;
+    }
+
+    EXPECT_THAT(fbl::unique_fd(open((base_dir + "/cwd/probe").c_str(), O_RDONLY | O_CLOEXEC)).get(),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(
+        fbl::unique_fd(open((base_dir + "/cwd").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)).get(),
+        SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(
+        fbl::unique_fd(open((base_dir + "/root/dev/null").c_str(), O_RDONLY | O_CLOEXEC)).get(),
+        SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(
+        fbl::unique_fd(open((base_dir + "/root").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+            .get(),
+        SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(fbl::unique_fd(open((base_dir + "/exe").c_str(), O_RDONLY | O_CLOEXEC)).get(),
+                SyscallFailsWithErrno(EACCES));
+  }
+
+  void ExpectLinksAllowed(const std::string& base_dir, const std::string& expected_cwd) const {
+    char buf[PATH_MAX];
+    std::string self_exe_path = proc_path() + "/self/exe";
+    ssize_t self_exe_len = readlink(self_exe_path.c_str(), buf, sizeof(buf));
+    ASSERT_GT(self_exe_len, 0) << self_exe_path << ": " << strerror(errno);
+    std::string expected_exe(buf, static_cast<size_t>(self_exe_len));
+
+    for (const char* link : kLinks) {
+      std::string path = base_dir + "/" + link;
+      struct stat link_st{};
+      ASSERT_THAT(lstat(path.c_str(), &link_st), SyscallSucceeds()) << path;
+      EXPECT_TRUE(S_ISLNK(link_st.st_mode)) << path;
+      struct stat target_st{};
+      ASSERT_THAT(stat(path.c_str(), &target_st), SyscallSucceeds()) << path;
+      if (strcmp(link, "exe") == 0) {
+        EXPECT_TRUE(S_ISREG(target_st.st_mode)) << path;
+      } else {
+        EXPECT_TRUE(S_ISDIR(target_st.st_mode)) << path;
+      }
+
+      ssize_t len = readlink(path.c_str(), buf, sizeof(buf));
+      ASSERT_GT(len, 0) << path << ": " << strerror(errno);
+      std::string target(buf, static_cast<size_t>(len));
+      if (strcmp(link, "cwd") == 0) {
+        EXPECT_EQ(target, expected_cwd);
+      } else if (strcmp(link, "root") == 0) {
+        EXPECT_EQ(target, "/");
+      } else {
+        EXPECT_EQ(target, expected_exe);
+      }
+
+      fbl::unique_fd opath_fd(open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+      ASSERT_THAT(opath_fd.get(), SyscallSucceeds()) << path;
+      ssize_t fd_len = readlinkat(opath_fd.get(), "", buf, sizeof(buf));
+      ASSERT_GT(fd_len, 0) << path << ": " << strerror(errno);
+      EXPECT_EQ(std::string(buf, static_cast<size_t>(fd_len)), target) << path;
+
+      fbl::unique_fd followed_opath_fd(open(path.c_str(), O_PATH | O_CLOEXEC));
+      ASSERT_THAT(followed_opath_fd.get(), SyscallSucceeds()) << path;
+      struct stat followed_st{};
+      ASSERT_THAT(fstat(followed_opath_fd.get(), &followed_st), SyscallSucceeds()) << path;
+      EXPECT_FALSE(S_ISLNK(followed_st.st_mode)) << path;
+      EXPECT_EQ(followed_st.st_dev, target_st.st_dev) << path;
+      EXPECT_EQ(followed_st.st_ino, target_st.st_ino) << path;
+    }
+
+    EXPECT_THAT(fbl::unique_fd(open((base_dir + "/cwd/probe").c_str(), O_RDONLY | O_CLOEXEC)).get(),
+                SyscallSucceeds());
+    EXPECT_THAT(
+        fbl::unique_fd(open((base_dir + "/root/dev/null").c_str(), O_RDONLY | O_CLOEXEC)).get(),
+        SyscallSucceeds());
+
+    // Opening `/proc/<pid>/exe` with `O_RDONLY` also checks DAC read permissions on the executable
+    // file itself (e.g., Machina's `guest_interaction` stages test binaries as `0700` `root:root`),
+    // while `open(..., O_PATH)` above already verifies that following the magic link is permitted.
+    if (fbl::unique_fd(open(expected_exe.c_str(), O_RDONLY | O_CLOEXEC)).is_valid()) {
+      EXPECT_THAT(fbl::unique_fd(open((base_dir + "/exe").c_str(), O_RDONLY | O_CLOEXEC)).get(),
+                  SyscallSucceeds());
+    }
+  }
+};
+
+TEST_P(ProcTaskSymlinkAccessTest, UnprivilegedCrossUidDenied) {
+  if (!test_helper::IsStarnix() && (getuid() != 0 || !test_helper::HasCapability(CAP_SETUID) ||
+                                    !test_helper::HasCapability(CAP_SETGID))) {
+    GTEST_SKIP() << "Requires root with CAP_SETUID and CAP_SETGID, skipping.";
+  }
+  ASSERT_EQ(getuid(), 0u);
+  ASSERT_TRUE(test_helper::HasCapability(CAP_SETUID));
+  ASSERT_TRUE(test_helper::HasCapability(CAP_SETGID));
+
+  TargetProcess target;
+  ASSERT_NO_FATAL_FAILURE(target.Start({.dumpable = 1}));
+  std::string base_dir = TargetBaseDir(target);
+
+  // Open O_PATH|O_NOFOLLOW descriptors while privileged so both held-FD access and cached DirEntry
+  // lookups are exercised after dropping privileges.
+  auto held_opath_fds = OpenOpathLinks(base_dir);
+
+  RunCaller([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kOtherUserId, kOtherGroupId));
+    ExpectLinksDenied(base_dir, held_opath_fds);
+  });
+}
+
+TEST_P(ProcTaskSymlinkAccessTest, SameUidNonDumpableDenied) {
+  const bool drop_from_root = getuid() == 0;
+  if (drop_from_root) {
+    if (!test_helper::IsStarnix() &&
+        (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID))) {
+      GTEST_SKIP() << "Requires CAP_SETUID and CAP_SETGID when running as root, skipping.";
+    }
+    ASSERT_TRUE(test_helper::HasCapability(CAP_SETUID));
+    ASSERT_TRUE(test_helper::HasCapability(CAP_SETGID));
+  }
+
+  TargetConfig target_config = {.drop_caps = !drop_from_root, .dumpable = 0};
+  if (drop_from_root) {
+    target_config.uid = kSameUserId;
+    target_config.gid = kSameGroupId;
+  }
+  TargetProcess target;
+  ASSERT_NO_FATAL_FAILURE(target.Start(target_config));
+  std::string base_dir = TargetBaseDir(target);
+  auto held_opath_fds = OpenOpathLinks(base_dir);
+
+  RunCaller([&] {
+    if (drop_from_root) {
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kSameUserId, kSameGroupId));
+    } else {
+      test_helper::DropAllCapabilities();
+    }
+    ExpectLinksDenied(base_dir, held_opath_fds);
+  });
+}
+
+TEST_P(ProcTaskSymlinkAccessTest, SameUidDumpableAllowed) {
+  const bool drop_from_root = getuid() == 0;
+  if (drop_from_root) {
+    if (!test_helper::IsStarnix() &&
+        (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID))) {
+      GTEST_SKIP() << "Requires CAP_SETUID and CAP_SETGID when running as root, skipping.";
+    }
+    ASSERT_TRUE(test_helper::HasCapability(CAP_SETUID));
+    ASSERT_TRUE(test_helper::HasCapability(CAP_SETGID));
+  }
+
+  TargetConfig target_config = {.drop_caps = !drop_from_root, .dumpable = 1};
+  if (drop_from_root) {
+    target_config.uid = kSameUserId;
+    target_config.gid = kSameGroupId;
+  }
+  TargetProcess target;
+  ASSERT_NO_FATAL_FAILURE(target.Start(target_config));
+  std::string base_dir = TargetBaseDir(target);
+
+  RunCaller([&] {
+    if (drop_from_root) {
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kSameUserId, kSameGroupId));
+    } else {
+      test_helper::DropAllCapabilities();
+    }
+    ExpectLinksAllowed(base_dir, target.canonical_cwd());
+  });
+}
+
+TEST_P(ProcTaskSymlinkAccessTest, CrossUidWithCapSysPtraceAllowed) {
+  if (!test_helper::IsStarnix() && (getuid() != 0 || !test_helper::HasCapability(CAP_SETUID) ||
+                                    !test_helper::HasCapability(CAP_SETGID) ||
+                                    !test_helper::HasCapabilityPermitted(CAP_SYS_PTRACE))) {
+    GTEST_SKIP() << "Requires root with CAP_SETUID, CAP_SETGID, and CAP_SYS_PTRACE, skipping.";
+  }
+  ASSERT_EQ(getuid(), 0u);
+  ASSERT_TRUE(test_helper::HasCapability(CAP_SETUID));
+  ASSERT_TRUE(test_helper::HasCapability(CAP_SETGID));
+  ASSERT_TRUE(test_helper::HasCapabilityPermitted(CAP_SYS_PTRACE));
+
+  // Mark target non-dumpable as well so CAP_SYS_PTRACE is exercised against both UID mismatch and
+  // PR_SET_DUMPABLE=0.
+  TargetProcess target;
+  ASSERT_NO_FATAL_FAILURE(target.Start({.dumpable = 0}));
+  std::string base_dir = TargetBaseDir(target);
+  auto held_opath_fds = OpenOpathLinks(base_dir);
+
+  RunCaller([&] {
+    ASSERT_TRUE(
+        test_helper::SwitchToUnprivilegedUser(kOtherUserId, kOtherGroupId, /*keep_caps=*/true));
+    ASSERT_TRUE(test_helper::HasCapabilityPermitted(CAP_SYS_PTRACE));
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_SYS_PTRACE));
+    ASSERT_NO_FATAL_FAILURE(ExpectLinksDenied(base_dir, held_opath_fds));
+
+    test_helper::SetCapabilityEffective(CAP_SYS_PTRACE);
+    ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_SYS_PTRACE));
+    ExpectLinksAllowed(base_dir, target.canonical_cwd());
+  });
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ProcTaskSymlinkAccessTest, ProcTaskSymlinkAccessTest,
+    ::testing::Values(ProcTaskSymlinkScopeParam{.name = "Pid", .use_task_tid = false},
+                      ProcTaskSymlinkScopeParam{.name = "TaskTid", .use_task_tid = true}),
+    [](const auto& info) { return info.param.name; });
 
 TEST_F(ProcfsTest, LeaderlessThreadGroupAccessible) {
   int raw_pipe[2];

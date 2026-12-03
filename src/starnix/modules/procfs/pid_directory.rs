@@ -331,17 +331,8 @@ impl FsNodeOps for TaskDirectoryNode {
         // NOTE: keep entries in sync with `task_entries()`.
         let ops: Box<dyn FsNodeOps> = match &**name {
             b"cgroup" => Box::new(CgroupFile::new_node(target)),
-            b"cwd" => Box::new(CallbackSymlinkNode::new(move || {
-                Ok(SymlinkTarget::Node(target.get_task()?.fs()?.cwd()))
-            })),
-            b"exe" => Box::new(CallbackSymlinkNode::new(move || {
-                let task = target.get_task()?;
-                if let Some(node) = task.mm().ok().and_then(|mm| mm.executable_node()) {
-                    Ok(SymlinkTarget::Node(node))
-                } else {
-                    error!(ENOENT)
-                }
-            })),
+            b"cwd" => Box::new(TaskSymlinkNode::new(target, TaskSymlinkKind::Cwd)),
+            b"exe" => Box::new(TaskSymlinkNode::new(target, TaskSymlinkKind::Exe)),
             b"fd" => Box::new(FdDirectory::new(target)),
             b"fdinfo" => Box::new(FdInfoDirectory::new(target)),
             b"io" => Box::new(IoFile::new_node()),
@@ -355,9 +346,7 @@ impl FsNodeOps for TaskDirectoryNode {
                 ))
             }
             b"mem" => Box::new(MemFile::new_node(target)),
-            b"root" => Box::new(CallbackSymlinkNode::new(move || {
-                Ok(SymlinkTarget::Node(target.get_task()?.fs()?.root()))
-            })),
+            b"root" => Box::new(TaskSymlinkNode::new(target, TaskSymlinkKind::Root)),
             b"sched" => Box::new(StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/322893980"))),
             b"schedstat" => {
                 Box::new(StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/322894256")))
@@ -472,6 +461,48 @@ fn tid_directory(
     let fs_node = TaskDirectory::new(fs, task, TaskContainer::from_task(task));
     security::task_to_fs_node(current_task, task, &fs_node);
     fs_node
+}
+
+/// Identifies which magic symlink target a [`TaskSymlinkNode`] resolves.
+#[derive(Clone, Copy)]
+enum TaskSymlinkKind {
+    Cwd,
+    Exe,
+    Root,
+}
+
+/// A `/proc/<pid>/{cwd,exe,root}` or `/proc/<pid>/task/<tid>/{cwd,exe,root}` magic symlink node.
+///
+/// Enforces `PTRACE_MODE_READ_FSCREDS` on `readlink` (gating both `readlink`/`readlinkat` and VFS
+/// symlink traversal), matching Linux's `proc_pid_readlink` and `proc_pid_get_link`. Fails with
+/// `EACCES` when ptrace read access is denied, and `ENOENT` once the target task has exited
+/// (including unreaped zombies and reaped tasks) or lacks an executable `mm`.
+struct TaskSymlinkNode {
+    target: TaskContainer,
+    kind: TaskSymlinkKind,
+}
+
+impl TaskSymlinkNode {
+    fn new(target: TaskContainer, kind: TaskSymlinkKind) -> Self {
+        Self { target, kind }
+    }
+}
+
+impl FsNodeOps for TaskSymlinkNode {
+    fs_node_impl_symlink!();
+
+    fn readlink(&self, _node: &FsNode, current_task: &CurrentTask) -> Result<SymlinkTarget, Errno> {
+        let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
+        check_ptrace_read_access(current_task, &task)?;
+        let node = match self.kind {
+            TaskSymlinkKind::Cwd => task.fs().map_err(|_| errno!(ENOENT))?.cwd(),
+            TaskSymlinkKind::Exe => {
+                task.mm().ok().and_then(|mm| mm.executable_node()).ok_or_else(|| errno!(ENOENT))?
+            }
+            TaskSymlinkKind::Root => task.fs().map_err(|_| errno!(ENOENT))?.root(),
+        };
+        Ok(SymlinkTarget::Node(node))
+    }
 }
 
 /// Derives the symlink's mode from the mode in which the file was opened.
@@ -897,12 +928,13 @@ impl FileOps for AttrNode {
     }
 }
 
-/// Checks `PTRACE_MODE_READ_FSCREDS` access to `task` for `/proc/<pid>/ns` operations.
+/// Checks `PTRACE_MODE_READ_FSCREDS` access to `task` for `/proc/<pid>/{cwd,exe,root}`,
+/// `/proc/<pid>/ns`, and `/proc/<pid>/fdinfo` operations.
 ///
-/// Unlike `PtraceCheckedNode` (which exempts kernel threads without an `mm`), `/proc/<pid>/ns`
-/// enforces ptrace read access unconditionally so unprivileged callers cannot read a kernel
-/// thread's namespace IDs or follow its namespace links.
-fn check_ns_ptrace_access(current_task: &CurrentTask, task: &Task) -> Result<(), Errno> {
+/// Unlike `PtraceCheckedNode` (which exempts kernel threads without an `mm`), these operations
+/// enforce ptrace read access unconditionally so unprivileged callers cannot inspect a kernel
+/// thread's namespace IDs, list its `fdinfo` directory, or follow its magic links.
+fn check_ptrace_read_access(current_task: &CurrentTask, task: &Task) -> Result<(), Errno> {
     current_task
         .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, task)
         .map_err(|_| errno!(EACCES))
@@ -951,7 +983,7 @@ impl FsNodeOps for NsSymlinkNode {
 
     fn readlink(&self, _node: &FsNode, current_task: &CurrentTask) -> Result<SymlinkTarget, Errno> {
         let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
-        check_ns_ptrace_access(current_task, &task)?;
+        check_ptrace_read_access(current_task, &task)?;
         let link_type = self.ns_type.link_type();
         let id = link_type.namespace_id(&task)?;
         Ok(SymlinkTarget::Path(format!("{}:[{id}]", link_type.name()).into()))
@@ -989,7 +1021,7 @@ impl DirEntryOps for NsDirEntryOps {
                 // to look up the link itself (e.g. `lstat`). Starnix follows the link by looking
                 // up its `<ns>:[<id>]` target in this directory, so such entries require the same
                 // access.
-                check_ns_ptrace_access(current_task, &task)?;
+                check_ptrace_read_access(current_task, &task)?;
                 if ns_type.namespace_id(&task).is_ok_and(|current_id| current_id == id) {
                     Ok(RevalidateResult::Valid)
                 } else {
@@ -1057,7 +1089,7 @@ impl FsNodeOps for NsDirectory {
         };
 
         // See `NsDirEntryOps::revalidate`.
-        check_ns_ptrace_access(current_task, &task)?;
+        check_ptrace_read_access(current_task, &task)?;
         // Unlike the `/proc/<pid>/ns/<name>` link, the namespace file it resolves to is owned by
         // root, whichever task it was reached through, as on Linux.
         let node_info = FsNodeInfo::new(mode!(IFREG, 0o444), FsCred::root());
@@ -1138,9 +1170,7 @@ impl FsNodeOps for FdInfoDirectory {
         _flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
         let task = self.target.get_task()?;
-        current_task
-            .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &task)
-            .map_err(|_| errno!(EACCES))?;
+        check_ptrace_read_access(current_task, &task)?;
 
         Ok(Box::new(FdDirectoryFileOps {
             target: self.target.clone(),
@@ -3909,6 +3939,135 @@ mod tests {
                 lookup_no_follow(current_task, &task_path),
                 Err(e) if e == errno!(ENOENT)
             );
+        })
+        .await;
+    }
+
+    #[test_case("cwd")]
+    #[test_case("exe")]
+    #[test_case("root")]
+    #[::fuchsia::test]
+    async fn test_task_symlink_unprivileged_lookup_succeeds_and_readlink_fails(link: &'static str) {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "symlink_target");
+            let target_pid = target_task.get_pid();
+            let target_tid = target_task.get_tid();
+            let paths = [
+                format!("/proc/{target_pid}/{link}"),
+                format!("/proc/{target_pid}/task/{target_tid}/{link}"),
+            ];
+
+            // Warm the DirEntry cache and hold references while privileged.
+            let held: Vec<_> = paths
+                .iter()
+                .map(|path| lookup_no_follow(current_task, path).expect("privileged lookup"))
+                .collect();
+
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+
+            for (path, held_node) in paths.iter().zip(held.iter()) {
+                let fresh = lookup_no_follow(current_task, path).expect("unprivileged lookup");
+                assert!(Arc::ptr_eq(&fresh.entry, &held_node.entry));
+                assert_matches!(fresh.readlink(current_task), Err(e) if e == errno!(EACCES));
+                assert_matches!(held_node.readlink(current_task), Err(e) if e == errno!(EACCES));
+                assert_matches!(
+                    current_task.lookup_path_from_root(path.as_str().into()),
+                    Err(e) if e == errno!(EACCES)
+                );
+            }
+
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[test_case("cwd")]
+    #[test_case("exe")]
+    #[test_case("root")]
+    #[::fuchsia::test]
+    async fn test_task_symlink_non_dumpable_same_uid_readlink_fails(link: &'static str) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "nondumpable_target");
+            target_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_eq!(target_task.mm().expect("mm").dumpable.load(), DumpPolicy::Disable);
+
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            let target_pid = target_task.get_pid();
+            let target_tid = target_task.get_tid();
+            let paths = [
+                format!("/proc/{target_pid}/{link}"),
+                format!("/proc/{target_pid}/task/{target_tid}/{link}"),
+            ];
+
+            for path in &paths {
+                let node = lookup_no_follow(current_task, path).expect("lookup non-dumpable link");
+                assert_matches!(node.readlink(current_task), Err(e) if e == errno!(EACCES));
+                assert_matches!(
+                    current_task.lookup_path_from_root(path.as_str().into()),
+                    Err(e) if e == errno!(EACCES)
+                );
+            }
+
+            target_task.mm().expect("mm").dumpable.store(DumpPolicy::User);
+            for path in &paths {
+                let node = lookup_no_follow(current_task, path).expect("lookup dumpable link");
+                if link == "exe" {
+                    // `create_task` does not populate an executable node, so once ptrace access
+                    // passes it falls through to `ENOENT` rather than `EACCES`.
+                    assert_matches!(node.readlink(current_task), Err(e) if e == errno!(ENOENT));
+                } else {
+                    assert_matches!(node.readlink(current_task), Ok(SymlinkTarget::Node(_)));
+                }
+            }
+
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[test_case("cwd")]
+    #[test_case("exe")]
+    #[test_case("root")]
+    #[::fuchsia::test]
+    async fn test_task_symlink_kthread_readlink(link: &'static str) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let kthread_pid = current_task.kernel().kthreads.system_thread_group().leader.clone();
+            let path = format!("/proc/{kthread_pid}/{link}");
+            let node = lookup_no_follow(current_task, &path).expect("lookup kthread link");
+
+            if link == "exe" {
+                assert_matches!(node.readlink(current_task), Err(e) if e == errno!(ENOENT));
+            } else {
+                assert_matches!(node.readlink(current_task), Ok(SymlinkTarget::Node(_)));
+            }
+
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            let unpriv_node =
+                lookup_no_follow(current_task, &path).expect("unprivileged lookup kthread link");
+            assert_matches!(unpriv_node.readlink(current_task), Err(e) if e == errno!(EACCES));
+            assert_matches!(node.readlink(current_task), Err(e) if e == errno!(EACCES));
+        })
+        .await;
+    }
+
+    #[test_case("cwd", false; "cwd_zombie")]
+    #[test_case("exe", false; "exe_zombie")]
+    #[test_case("root", false; "root_zombie")]
+    #[test_case("cwd", true; "cwd_reaped")]
+    #[test_case("exe", true; "exe_reaped")]
+    #[test_case("root", true; "root_reaped")]
+    #[::fuchsia::test]
+    async fn test_task_symlink_readlink_exited_task(link: &'static str, reap: bool) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let (held_link, _fd) =
+                lookup_before_task_exit(current_task, reap, |_| link.to_string());
+            assert_matches!(held_link.readlink(current_task), Err(e) if e == errno!(ENOENT));
+
+            // An unprivileged caller gets `EACCES` while the zombie still exists in the PID table,
+            // and `ENOENT` once the task has been reaped.
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            let expected_unpriv = if reap { errno!(ENOENT) } else { errno!(EACCES) };
+            assert_matches!(held_link.readlink(current_task), Err(e) if e == expected_unpriv);
         })
         .await;
     }
