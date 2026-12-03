@@ -136,11 +136,6 @@ fx_component(
 fx_cc_test_binary(
     name = "virtio_net_cpp_unittests_bin",
     srcs = ["src/cpp/completion_queue_test.cc"],
-    # TODO(https://fxbug.dev/570694755): completion_queue_test.cc uses angled
-    # workspace-root `#include <src/...>`, which GN resolves via root `-I.`
-    # while Bazel only adds `-iquote .`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     deps = [
         ":guest-ethernet",
         "//sdk/fidl/fuchsia.net.virtualization:fuchsia.net.virtualization_hlcpp",

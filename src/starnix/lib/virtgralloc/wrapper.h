@@ -28,7 +28,7 @@ typedef const char* rust_bindgen_string;
 // this file get ignored by bindgen, but then the const globals in
 // missing_includes.h (see below) are not ignored by bindgen. Those const
 // globals get their values from the #defines included in this file.
-#include <sdk/lib/virtgralloc/include/lib/virtgralloc/virtgralloc_ioctl.h>
+#include <lib/virtgralloc/virtgralloc_ioctl.h>
 
 // This include is dynamically generated, used, cleaned up, all during a run of
 // bindgen.sh. The cleanup step in bindgen.sh can be disabled to observe/debug

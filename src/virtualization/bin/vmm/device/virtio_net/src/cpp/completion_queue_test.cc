@@ -9,7 +9,8 @@
 #include <latch>
 
 #include <gmock/gmock.h>
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
+
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 
 namespace {
 

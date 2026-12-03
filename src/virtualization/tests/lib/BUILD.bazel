@@ -36,11 +36,6 @@ fx_cc_library(
     name = "socket_logger",
     srcs = ["socket_logger.cc"],
     hdrs = ["socket_logger.h"],
-    # TODO(https://fxbug.dev/570694755): socket_logger.h and socket_logger.cc
-    # use angled workspace-root `#include <src/...>`, which GN resolves via
-    # root `-I.` while Bazel only adds `-iquote .`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     visibility = ["//src/virtualization:__subpackages__"],
     deps = [
         ":logger",
@@ -165,11 +160,6 @@ fx_cc_library(
         "enclosed_guest.h",
         "guest_test.h",
     ],
-    # TODO(https://fxbug.dev/570694755): socket_logger.h (included by
-    # enclosed_guest.h) uses angled workspace-root `#include <src/...>`, which
-    # GN resolves via root `-I.` while Bazel only adds `-iquote .`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     implementation_deps = [
         ":guest_constants",
         ":periodic_logger",

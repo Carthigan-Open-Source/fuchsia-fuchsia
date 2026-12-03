@@ -12,9 +12,10 @@
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/time.h>
 
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
 #include <virtio/balloon.h>
 #include <virtio/virtio_ids.h>
+
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 
 namespace {
 

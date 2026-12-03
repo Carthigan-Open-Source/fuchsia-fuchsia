@@ -9,9 +9,8 @@
 
 #include <future>
 
-#include <src/lib/fsl/socket/socket_drainer.h>
-
 #include "logger.h"
+#include "src/lib/fsl/socket/socket_drainer.h"
 
 namespace {
 
