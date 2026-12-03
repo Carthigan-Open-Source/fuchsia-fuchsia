@@ -128,4 +128,8 @@ ctf_fuchsia_package("pkg") {
   testonly = true
   package_name = "archivist_integration_test_cases"
   deps = [ ":archivist_integration_test_cases_component" ]
+  visibility = [
+    ":*",
+    "//src/diagnostics/archivist/tests/integration:*",
+  ]
 }

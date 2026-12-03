@@ -144,4 +144,5 @@ fx_package(
         "//src/diagnostics/archivist/tests/integration/realm_factory/puppet",
         "//src/diagnostics/archivist/tests/integration/realm_factory/stop_watcher",
     ],
+    visibility = ["//src/diagnostics/archivist/tests/integration:__pkg__"],
 )

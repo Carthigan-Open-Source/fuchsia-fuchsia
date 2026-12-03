@@ -121,4 +121,5 @@ ctf_fx_package(
     name = "pkg",
     package_name = "archivist_integration_test_cases",
     components = [":archivist_integration_test_cases_component"],
+    visibility = ["//src/diagnostics/archivist/tests/integration:__pkg__"],
 )
