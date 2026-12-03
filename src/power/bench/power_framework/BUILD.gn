@@ -131,7 +131,6 @@ if (is_host) {
       "//src/memory/lib/performance",
       "//src/performance/lib/perf_publish",
       "//src/performance/lib/reporting",
-      "//src/performance/lib/trace_processing",
     ]
     package_deps = [ ":package" ]
   }

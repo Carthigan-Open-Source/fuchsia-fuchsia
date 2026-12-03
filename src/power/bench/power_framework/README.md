@@ -103,8 +103,8 @@ benchmarks via a Lacewing wrapper. For example:
 
 2. Start an emulator and server using the same steps as in the previous section.
 
-3. Run the test, collecting artifacts including the `.fxt` and `.json` trace
-   files in a timestamped subdirectory of `test_artifacts`.
+3. Run the test, collecting artifacts including the `.fxt.zst` trace file in a
+   timestamped subdirectory of `test_artifacts`.
 
     ```
     mkdir -p test_artifacts

@@ -7,7 +7,6 @@ import os
 
 import fuchsia_base_test
 from mobly import test_runner
-from trace_processing import trace_importing
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,19 +45,8 @@ class PowerBenchmarksTest(fuchsia_base_test.FuchsiaBaseTest):
                 capture_output=False,
             )
 
-        # trace2json only reads uncompressed FXT.
-        # TODO(https://fxbug.dev/587470364): Read the compressed trace directly.
-        fxt_path = os.path.join(host_output_path, "trace.fxt")
-        trace_importing.decompress_trace_file(
-            os.path.join(host_output_path, "trace.fxt.zst"), fxt_path
-        )
-        try:
-            json_trace_file: str = trace_importing.convert_trace_file_to_json(
-                fxt_path
-            )
-        finally:
-            os.remove(fxt_path)
-        _LOGGER.info("Json Trace file name: %s", json_trace_file)
+        trace_file = os.path.join(host_output_path, "trace.fxt.zst")
+        _LOGGER.info("Trace file name: %s", trace_file)
 
 
 if __name__ == "__main__":
