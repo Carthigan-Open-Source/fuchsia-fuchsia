@@ -861,52 +861,52 @@
     },
     {
         "package": "infra/tools/bb/linux-amd64",
-        "version": "git_revision:19f8af09fa5c3ad5688f686908b0632b190b534d",
-        "instance_id": "e2mh0I2TM5VxmJVERx09GrIhfSTxXyOMb3ZCI1rqO6MC"
+        "version": "git_revision:8662e8091abf82c148fe93c111ad73acaf125892",
+        "instance_id": "6t7IemRVJCmlMoZzr60lJn24bW7itgZzHZkZI93REDgC"
     },
     {
         "package": "infra/tools/bb/linux-arm64",
-        "version": "git_revision:19f8af09fa5c3ad5688f686908b0632b190b534d",
-        "instance_id": "Zzcx2KmK6pLzOLyquPM7bZl8I80stB2WSCwVxMa41vIC"
+        "version": "git_revision:8662e8091abf82c148fe93c111ad73acaf125892",
+        "instance_id": "l3uqR8OXb7kfpg-yeRT2RsqVnTM9gBJtcwth1MTVwHQC"
     },
     {
         "package": "infra/tools/luci-auth/linux-amd64",
-        "version": "git_revision:19f8af09fa5c3ad5688f686908b0632b190b534d",
-        "instance_id": "M9BnL406hHzhrXA0xgde73ZiZV2bbgL3Sh0X97J8OW4C"
+        "version": "git_revision:8662e8091abf82c148fe93c111ad73acaf125892",
+        "instance_id": "s4LskyIWoG0DimAxwGMzL3A-UJBIvoBHouudWvGvKmMC"
     },
     {
         "package": "infra/tools/luci-auth/linux-arm64",
-        "version": "git_revision:19f8af09fa5c3ad5688f686908b0632b190b534d",
-        "instance_id": "mr6mUIrvFaOyG93cRCRPWDP1Q3djc7qa7cCYoQwRMpEC"
+        "version": "git_revision:8662e8091abf82c148fe93c111ad73acaf125892",
+        "instance_id": "oLcy27aO5CWR9dX6wQuQEGFkgKPhVKd6nHGPmnYtCnoC"
     },
     {
         "package": "infra/tools/luci/cas/linux-amd64",
-        "version": "git_revision:19f8af09fa5c3ad5688f686908b0632b190b534d",
-        "instance_id": "NEtzSF4LGM5m_BtYBulq87iwUU6pk_ywxZz-Zxt2I1EC"
+        "version": "git_revision:8662e8091abf82c148fe93c111ad73acaf125892",
+        "instance_id": "4iXJXsQ9NrqA53vhdZMIA3HAk_J6c7ZPNTEyC5GQGfwC"
     },
     {
         "package": "infra/tools/luci/cas/linux-arm64",
-        "version": "git_revision:19f8af09fa5c3ad5688f686908b0632b190b534d",
-        "instance_id": "BqZJVy-7hsXf2eKdwMisacU058v7S_cRCIR9iVM9bYoC"
+        "version": "git_revision:8662e8091abf82c148fe93c111ad73acaf125892",
+        "instance_id": "5G5AtElbOnEWBokAr70JHVP_1zlb7xUtlV0E0tcZyqQC"
     },
     {
         "package": "infra/tools/luci/gsutil/linux-amd64",
-        "version": "git_revision:19f8af09fa5c3ad5688f686908b0632b190b534d",
-        "instance_id": "H00GXq85pO1HzN1t_piT8bGvHTenchUpwl1vGrtDrk0C"
+        "version": "git_revision:8662e8091abf82c148fe93c111ad73acaf125892",
+        "instance_id": "FMZjq2VsI0Sf6hesZK5U7CcU26aRsAP3jTn_o9n8oCUC"
     },
     {
         "package": "infra/tools/luci/gsutil/linux-arm64",
-        "version": "git_revision:19f8af09fa5c3ad5688f686908b0632b190b534d",
-        "instance_id": "EfoU0pb33pquzgIoIeTSHjizLCTEypov44QPrCoW4_QC"
+        "version": "git_revision:8662e8091abf82c148fe93c111ad73acaf125892",
+        "instance_id": "hSISsMV3TN_GEnhQagOnOVywCGOxn9hYvmlzeq1isjMC"
     },
     {
         "package": "infra/tools/luci/logdog/logdog/linux-amd64",
-        "version": "git_revision:19f8af09fa5c3ad5688f686908b0632b190b534d",
+        "version": "git_revision:8662e8091abf82c148fe93c111ad73acaf125892",
         "instance_id": "Xli1HHFBahzg9JVThwZq_bRFS6mONg0EYrkpynAxvloC"
     },
     {
         "package": "infra/tools/luci/logdog/logdog/linux-arm64",
-        "version": "git_revision:19f8af09fa5c3ad5688f686908b0632b190b534d",
+        "version": "git_revision:8662e8091abf82c148fe93c111ad73acaf125892",
         "instance_id": "Bs5aL6TuzbhutT5lSP3fF_RQgxbbSHO8d5Dkz2hBpYoC"
     },
     {
