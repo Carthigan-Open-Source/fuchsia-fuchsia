@@ -232,13 +232,13 @@ do the following:
 
        // Set the properties of the node that a driver will bind to.
        auto property =
-           fdf::MakeProperty(1 /*BIND_PROTOCOL */, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD);
+           fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,compat-runtime-v1");
 
        auto args = fdf::NodeAddArgs{
          {
            .name = std::string(kChildName),
-           .properties = std::vector{std::move(property)},
            .offers2 = std::vector{std::move(offer)},
+           .properties2 = std::vector{std::move(property)},
          }
        };
 

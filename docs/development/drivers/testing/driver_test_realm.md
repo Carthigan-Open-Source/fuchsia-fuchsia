@@ -50,7 +50,7 @@ the test parent. This can be
 accomplished with the following bind rules:
 
 ```
-fuchsia.BIND_PROTOCOL == fuchsia.test.BIND_PROTOCOL.PARENT;
+fuchsia.COMPATIBLE == "fuchsia,test-parent";
 ```
 
 Your mock driver can then add a device with the right properties so that

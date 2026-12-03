@@ -50,12 +50,12 @@ but the `BUILD.gn` target must link them.
 
 ### Type Mismatches in Bind Rules
 If a bind rule compares a property with a value from a bind library (e.g.,
-`fuchsia.test.BIND_PROTOCOL.DEVICE`), ensure the value type matches in the
-driver. If the bind library defines it as `extend uint`, it is an integer, and
-you must use `NodePropertyValue::IntValue(0x50)` (or the appropriate value) in
-Rust, even if it looks like a string or enum in C++ helpers or bind rules.
-Mismatches will cause `Comparing different value types` errors in
-`driver_index`.
+`fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST`), ensure the value type
+matches in the driver. If the bind library defines it as `extend uint`, it is an
+integer, and you must use `NodePropertyValue::IntValue(0x11)` (or the
+appropriate value) in Rust, even if it looks like a string or enum in C++
+helpers or bind rules. Mismatches will cause `Comparing different value types`
+errors in `driver_index`.
 
 ### Enum Values in Properties
 When setting properties or bind rules with enums (e.g., from a bind library),

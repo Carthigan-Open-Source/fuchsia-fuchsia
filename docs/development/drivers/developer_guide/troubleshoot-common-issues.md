@@ -541,7 +541,7 @@ in the build file, for example:
 driver_bind_rules("fake_battery_bind") {
   rules = "meta/fake-battery-driver.bind"
   bind_output = "fake-battery-driver.bindbc"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
   deps += [ "//src/devices/bind/fuchsia.platform" ]
 }
 ```
@@ -587,7 +587,7 @@ fuchsia_cc_driver("driver") {
     "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/component/cpp",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_cpp",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver:driver_runtime",
   ]
 }

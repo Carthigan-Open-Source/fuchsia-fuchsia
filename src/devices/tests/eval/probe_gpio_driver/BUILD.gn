@@ -35,10 +35,7 @@ fuchsia_driver_dml("probe_gpio_driver-dml") {
 driver_bind_rules("bind") {
   bind_output = "probe_gpio_driver.bindbc"
   dml_label = ":probe_gpio_driver-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.test",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("driver") {
