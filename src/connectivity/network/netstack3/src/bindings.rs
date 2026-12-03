@@ -407,6 +407,7 @@ pub(crate) struct GlobalConfig {
     pub(crate) multi_vmo: bool,
     pub(crate) max_rolling_capture_buffer_size: u32,
     pub(crate) tcp_gro_enabled: bool,
+    pub(crate) tcp_gso_enabled: bool,
 }
 
 impl Default for GlobalConfig {
@@ -417,6 +418,7 @@ impl Default for GlobalConfig {
             multi_vmo: false,
             max_rolling_capture_buffer_size: 16777216,
             tcp_gro_enabled: false,
+            tcp_gso_enabled: false,
         }
     }
 }
@@ -450,6 +452,7 @@ impl BindingsCtxInner {
         power: PowerWorkerSink,
         destruction_dispatcher: SocketDestructionDispatcher,
     ) -> Self {
+        let settings = Settings::new(interface_config, &config);
         Self {
             timers: Default::default(),
             boot_timers: Default::default(),
@@ -464,7 +467,7 @@ impl BindingsCtxInner {
             packet_captures: Default::default(),
             power,
             wake_groups: waker::WakeGroups::default(),
-            settings: Settings::new(interface_config),
+            settings,
             destruction_dispatcher,
         }
     }

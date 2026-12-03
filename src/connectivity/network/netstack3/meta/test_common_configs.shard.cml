@@ -45,6 +45,13 @@
             default: true,
         },
         {
+            config: "fuchsia.netstack3.TcpGsoEnabled",
+            key: "tcp_gso_enabled",
+            type: "bool",
+            availability: "transitional",
+            default: false,
+        },
+        {
             config: "fuchsia.power.SuspendEnabled",
             key: "suspend_enabled",
             type: "bool",

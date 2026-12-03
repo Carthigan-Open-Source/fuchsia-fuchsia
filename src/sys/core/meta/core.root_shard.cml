@@ -49,6 +49,7 @@
                 "fuchsia.netstack3.NumThreads",
                 "fuchsia.netstack3.SampledStatsEnabled",
                 "fuchsia.netstack3.TcpGroEnabled",
+                "fuchsia.netstack3.TcpGsoEnabled",
             ],
             from: "#config",
             to: "self/netstack3-config",

@@ -21,7 +21,7 @@ use crate::bindings::interface_config::{
 };
 use crate::bindings::util::rcu::{self, SynchronizedWriterRcu};
 use crate::bindings::util::{self, ErrorLogExt, IllegalZeroValueError, IntoFidl, ResultExt as _};
-use crate::bindings::{BindingsCtx, Ctx};
+use crate::bindings::{BindingsCtx, Ctx, GlobalConfig};
 
 pub(crate) async fn serve_control(
     ctx: Ctx,
@@ -329,10 +329,10 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    pub(crate) fn new(interface: &InterfaceConfigDefaults) -> Self {
+    pub(crate) fn new(interface: &InterfaceConfigDefaults, config: &GlobalConfig) -> Self {
         Self {
             interface_defaults: SynchronizedWriterRcu::new(InterfaceConfig::new(interface)),
-            tcp: SynchronizedWriterRcu::new(default_tcp_settings()),
+            tcp: SynchronizedWriterRcu::new(default_tcp_settings(config)),
             udp: Default::default(),
             icmp: Default::default(),
             device: Default::default(),
@@ -341,7 +341,15 @@ impl Settings {
     }
 }
 
-fn default_tcp_settings() -> TcpSettings {
+fn default_tcp_settings(config: &GlobalConfig) -> TcpSettings {
+    let GlobalConfig {
+        suspend_enabled: _,
+        sampled_stats_enabled: _,
+        multi_vmo: _,
+        max_rolling_capture_buffer_size: _,
+        tcp_gro_enabled: _,
+        tcp_gso_enabled,
+    } = config;
     static ZIRCON_SOCKET_BUFFER_SIZE: Lazy<NonZeroUsize> = Lazy::new(|| {
         let (local, _peer) = zx::Socket::create_stream();
         NonZeroUsize::new(local.info().unwrap().tx_buf_max).unwrap()
@@ -359,13 +367,7 @@ fn default_tcp_settings() -> TcpSettings {
     let send_buffer =
         BufferSizeSettings::new(SNDBUF_MIN, *ZIRCON_SOCKET_BUFFER_SIZE, MAX_BUFFER_SIZE).unwrap();
 
-    TcpSettings {
-        receive_buffer,
-        send_buffer,
-        // TODO(https://fxbug.dev/565891068): Make GSO configurable and enable
-        // it by default.
-        gso_enabled: false,
-    }
+    TcpSettings { receive_buffer, send_buffer, gso_enabled: *tcp_gso_enabled }
 }
 
 fn default_dgram_rcvbuf_sizes() -> BufferSizeSettings<NonZeroUsize> {
@@ -528,4 +530,21 @@ where
         min: min_update,
         __source_breaking,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case(false)]
+    #[test_case(true)]
+    fn default_tcp_settings_gso_enabled(tcp_gso_enabled: bool) {
+        let settings = Settings::new(
+            &InterfaceConfigDefaults { opaque_iids: false },
+            &GlobalConfig { tcp_gso_enabled, ..Default::default() },
+        );
+        assert_eq!(settings.tcp.read().gso_enabled, tcp_gso_enabled);
+    }
 }

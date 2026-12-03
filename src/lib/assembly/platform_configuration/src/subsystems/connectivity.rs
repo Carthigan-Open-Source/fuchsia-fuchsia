@@ -200,6 +200,15 @@ impl DefineSubsystemConfiguration<PlatformConnectivityConfig> for ConnectivitySu
                     connectivity_config.network.netstack_tcp_gro_enabled.into(),
                 ),
             )?;
+            builder.set_config_capability(
+                "fuchsia.netstack3.TcpGsoEnabled",
+                Config::new(
+                    ConfigValueType::Bool,
+                    // TODO(https://fxbug.dev/565891068): Enable on eng and
+                    // userdebug builds.
+                    false.into(),
+                ),
+            )?;
             if let Some(buffer_size) = connectivity_config.network.max_rolling_capture_buffer_size {
                 builder.set_config_capability(
                     "fuchsia.netstack3.MaxRollingCaptureBufferSize",

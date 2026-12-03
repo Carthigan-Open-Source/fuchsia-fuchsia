@@ -181,6 +181,7 @@ impl NetdeviceWorker {
             sampled_stats_enabled: _,
             max_rolling_capture_buffer_size: _,
             tcp_gro_enabled,
+            tcp_gso_enabled: _,
         } = &ctx.bindings_ctx().config;
         let watch_rx_leases = *suspend_enabled;
         let tcp_gro_enabled = *tcp_gro_enabled;
