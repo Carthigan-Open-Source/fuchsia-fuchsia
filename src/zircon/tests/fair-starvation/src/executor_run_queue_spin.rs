@@ -7,8 +7,7 @@
 //!
 //! The arrangement mirrors fxfs on a heterogeneous device, narrowed to make the race likely:
 //!   * one `SendExecutor` worker with a deadline profile, pinned to CPU 1;
-//!   * the two fair pool threads of `vfs::temp_clone::unblock`: one pinned to CPU 1 with the
-//!     worker, the other on CPU 2.
+//!   * two fair pool threads: one pinned to CPU 1 with the worker, the other on CPU 2.
 //!
 //! Each pool thread wakes executor tasks, which pushes onto the executor's run queue from a fair
 //! thread. A wake from the CPU 2 thread makes the worker runnable, which preempts the CPU 1 pool
@@ -30,13 +29,16 @@
 //! here. With the exception enabled, `fx test` also prints "fatal exception, thread N" and the
 //! worker's backtrace for each report; the worker is resumed and the test carries on.
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use fidl_fuchsia_kernel as fkernel;
 use fuchsia_async as fasync;
 use fuchsia_component::client::connect_to_protocol_sync;
+use fuchsia_sync::{Condvar, Mutex};
+use futures::channel::oneshot;
 use zx::sys;
 
 const BUSY_CPU: u64 = 1;
@@ -48,22 +50,11 @@ const STALL_REPORT_THRESHOLD: Duration = Duration::from_millis(100);
 /// A stall this long is taken to mean that nothing is going to end it.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(60);
 
-static WORKER_PROFILE: AtomicU32 = AtomicU32::new(0);
-static BUSY_POOL_PROFILE: AtomicU32 = AtomicU32::new(0);
-static OTHER_POOL_PROFILE: AtomicU32 = AtomicU32::new(0);
-
-/// How many pool threads have picked a profile so far.
-static POOL_THREADS: AtomicU32 = AtomicU32::new(0);
 /// Operations completed by the pool thread that shares a CPU with the worker.
 static BUSY_POOL_OPS: AtomicU64 = AtomicU64::new(0);
 /// Operations completed by the other pool thread.
 static OTHER_POOL_OPS: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
-
-thread_local! {
-    /// 0: not a pool thread yet, 1: shares the worker's CPU, 2: the other pool thread.
-    static POOL_ROLE: Cell<u32> = const { Cell::new(0) };
-}
 
 fn create_profile(resource: &zx::Resource, deadline: bool, cpu: u64) -> u32 {
     let mut info = sys::zx_profile_info_t::default();
@@ -86,37 +77,92 @@ fn create_profile(resource: &zx::Resource, deadline: bool, cpu: u64) -> u32 {
     out
 }
 
-fn apply_profile_to_this_thread(profile: &AtomicU32) {
+fn apply_profile_to_this_thread(profile: u32) {
     fuchsia_runtime::with_thread_self(|thread| {
         // SAFETY: Both handles are valid for the duration of the call.
-        let status = unsafe {
-            sys::zx_object_set_profile(thread.raw_handle(), profile.load(Ordering::Relaxed), 0)
-        };
+        let status = unsafe { sys::zx_object_set_profile(thread.raw_handle(), profile, 0) };
         assert_eq!(status, sys::ZX_OK);
     });
 }
 
-/// Runs on a `vfs::temp_clone::unblock` pool thread.
-fn pool_operation() {
-    let role = POOL_ROLE.with(|role| {
-        if role.get() == 0 {
-            if POOL_THREADS.fetch_add(1, Ordering::Relaxed) == 0 {
-                apply_profile_to_this_thread(&BUSY_POOL_PROFILE);
-                role.set(1);
-            } else {
-                apply_profile_to_this_thread(&OTHER_POOL_PROFILE);
-                role.set(2);
-            }
+struct FairPoolQueue {
+    items: VecDeque<oneshot::Sender<()>>,
+    closed: bool,
+}
+
+struct FairPoolState {
+    queue: Mutex<FairPoolQueue>,
+    cvar: Condvar,
+}
+
+/// Fixed 2-thread fair pool whose threads wake executor tasks from CPU 1 and CPU 2.
+struct FairPool {
+    state: Arc<FairPoolState>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl FairPool {
+    fn new(busy_profile: u32, other_profile: u32) -> Self {
+        let state = Arc::new(FairPoolState {
+            queue: Mutex::new(FairPoolQueue { items: VecDeque::new(), closed: false }),
+            cvar: Condvar::new(),
+        });
+        let spawn_thread = |profile: u32, is_busy: bool| {
+            let state = Arc::clone(&state);
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                apply_profile_to_this_thread(profile);
+                ready_tx.send(()).unwrap();
+                drop(ready_tx);
+                loop {
+                    let tx = {
+                        let mut queue = state.queue.lock();
+                        loop {
+                            if let Some(item) = queue.items.pop_front() {
+                                break item;
+                            }
+                            if queue.closed {
+                                return;
+                            }
+                            state.cvar.wait(&mut queue);
+                        }
+                    };
+                    if is_busy {
+                        BUSY_POOL_OPS.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        // Leave the worker idle between wakes, so that the busy pool thread gets to
+                        // run and each wake from this thread preempts it.
+                        std::thread::sleep(Duration::from_micros(20));
+                        OTHER_POOL_OPS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = tx.send(());
+                }
+            });
+            (handle, ready_rx)
+        };
+        let (busy_thread, busy_ready) = spawn_thread(busy_profile, true);
+        let (other_thread, other_ready) = spawn_thread(other_profile, false);
+        busy_ready.recv().expect("busy pool thread panicked during profile setup");
+        other_ready.recv().expect("other pool thread panicked during profile setup");
+        Self { state, threads: vec![busy_thread, other_thread] }
+    }
+
+    /// Submits a unit of work to one of the two fair pool threads and awaits its completion.
+    async fn run(&self) {
+        let (tx, rx) = oneshot::channel();
+        self.state.queue.lock().items.push_back(tx);
+        self.state.cvar.notify_one();
+        rx.await.unwrap();
+    }
+}
+
+impl Drop for FairPool {
+    fn drop(&mut self) {
+        self.state.queue.lock().closed = true;
+        self.state.cvar.notify_all();
+        for thread in self.threads.drain(..) {
+            thread.join().unwrap();
         }
-        role.get()
-    });
-    if role == 1 {
-        BUSY_POOL_OPS.fetch_add(1, Ordering::Relaxed);
-    } else {
-        // Leave the worker idle between wakes, so that the busy pool thread gets to run and each
-        // wake from this thread preempts it.
-        std::thread::sleep(Duration::from_micros(20));
-        OTHER_POOL_OPS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -132,9 +178,9 @@ fn executor_run_queue_spin() {
         .expect("connect to ProfileResource")
         .get(zx::MonotonicInstant::INFINITE)
         .expect("get profile resource");
-    WORKER_PROFILE.store(create_profile(&resource, true, BUSY_CPU), Ordering::Relaxed);
-    BUSY_POOL_PROFILE.store(create_profile(&resource, false, BUSY_CPU), Ordering::Relaxed);
-    OTHER_POOL_PROFILE.store(create_profile(&resource, false, OTHER_CPU), Ordering::Relaxed);
+    let worker_profile = create_profile(&resource, true, BUSY_CPU);
+    let busy_pool_profile = create_profile(&resource, false, BUSY_CPU);
+    let other_pool_profile = create_profile(&resource, false, OTHER_CPU);
 
     // Watch the busy pool thread's progress from this thread, which is not pinned.
     let monitor = std::thread::spawn(|| {
@@ -191,17 +237,20 @@ fn executor_run_queue_spin() {
         longest_stall
     });
 
+    let pool = Arc::new(FairPool::new(busy_pool_profile, other_pool_profile));
     let mut executor = fasync::SendExecutorBuilder::new()
         .num_threads(1)
-        .worker_init(|| apply_profile_to_this_thread(&WORKER_PROFILE))
+        .worker_init(move || apply_profile_to_this_thread(worker_profile))
         .build();
-    executor.run(async {
+    let executor_pool = Arc::clone(&pool);
+    executor.run(async move {
         let deadline = Instant::now() + RUN_TIME;
         let tasks: Vec<_> = (0..TASKS)
             .map(|_| {
+                let pool = Arc::clone(&executor_pool);
                 fasync::Task::spawn(async move {
                     while Instant::now() < deadline {
-                        vfs::temp_clone::unblock(pool_operation).await;
+                        pool.run().await;
                     }
                 })
             })
@@ -213,6 +262,7 @@ fn executor_run_queue_spin() {
 
     STOP.store(true, Ordering::Relaxed);
     let longest_stall = monitor.join().unwrap();
+    drop(pool);
     println!(
         "busy pool thread: {} operations, longest stall {} ms; other pool thread: {} operations",
         BUSY_POOL_OPS.load(Ordering::Relaxed),
