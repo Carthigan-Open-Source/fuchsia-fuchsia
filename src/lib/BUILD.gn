@@ -21,6 +21,7 @@ group("tests") {
     "cmdline:tests",
     "cobalt:tests",
     "collections/packed:tests",
+    "collections/smallvec-litemap:tests",
     "collections/sorted-vec-map:tests",
     "containers/cpp:tests",
     "ddk:tests",
