@@ -913,7 +913,6 @@
 
                 // TODO(https://fxbug.dev/568844036): Fix Unix socket SO_RCVBUF min, TIOCINQ/TIOCOUTQ ioctls, and null msg_control recvmsg.
                 "AbstractUnixSockets/AllSocketPairTest.GetSocketRcvbufOption/*",
-                "AbstractUnixSockets/UnixSocketPairCmsgTest.BasicFDPassNullControlMsgCtrunc/*",
                 "AbstractUnixSockets/UnixSocketPairTest.TIOCINQSucceeds/[234589]",
                 "AbstractUnixSockets/UnixSocketPairTest.TIOCINQSucceeds/1[01]",
                 "AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/*",
@@ -971,7 +970,6 @@
 
                 // TODO(https://fxbug.dev/568844036): Fix Unix socket SO_RCVBUF min, TIOCINQ/TIOCOUTQ ioctls, and null msg_control recvmsg.
                 "FilesystemUnixSockets/AllSocketPairTest.GetSocketRcvbufOption/*",
-                "FilesystemUnixSockets/UnixSocketPairCmsgTest.BasicFDPassNullControlMsgCtrunc/*",
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCINQSucceeds/[234589]",
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCINQSucceeds/1[01]",
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/*",
@@ -1115,7 +1113,6 @@
 
                 // TODO(https://fxbug.dev/568844036): Fix Unix socket SO_RCVBUF min, TIOCINQ/TIOCOUTQ ioctls, and null msg_control recvmsg.
                 "AllUnixDomainSockets/AllSocketPairTest.GetSocketRcvbufOption/*",
-                "AllUnixDomainSockets/UnixSocketPairCmsgTest.BasicFDPassNullControlMsgCtrunc/*",
                 "AllUnixDomainSockets/UnixSocketPairTest.TIOCINQSucceeds/[234589]",
                 "AllUnixDomainSockets/UnixSocketPairTest.TIOCINQSucceeds/1[01]",
                 "AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/*",

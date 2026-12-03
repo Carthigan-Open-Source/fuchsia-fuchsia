@@ -605,7 +605,8 @@ fn recvmsg_internal_with_header(
 
     message_header.flags = 0;
 
-    let cmsg_buffer_size = message_header.control_len;
+    let cmsg_buffer_size =
+        if message_header.control.is_null() { 0 } else { message_header.control_len };
 
     let mut cmsg_bytes_written = 0;
     let header_size = CMsgHdrPtr::size_of_object_for(current_task);
@@ -1120,8 +1121,10 @@ pub use arch32::*;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::spawn_kernel_and_run;
+    use crate::testing::{map_memory, spawn_kernel_and_run};
+    use crate::vfs::buffers::{UnixControlData, VecInputBuffer};
     use starnix_uapi::{AF_INET, AF_UNIX, SOCK_STREAM};
+    use std::sync::Arc;
 
     #[::fuchsia::test]
     async fn test_socketpair_invalid_arguments() {
@@ -1175,5 +1178,188 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[::fuchsia::test]
+    async fn test_recvmsg_null_control_nonzero_controllen() {
+        spawn_kernel_and_run(async |current_task| {
+            let (tx_file, rx_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair");
+            let tx_socket = Socket::get_from_file(&tx_file).expect("tx_socket");
+            let rx_fd = current_task.add_file(rx_file, FdFlags::empty()).expect("add rx_fd");
+
+            let buf_addr = map_memory(current_task, UserAddress::default(), 4096);
+
+            // 1. Plain message without ancillary data: no MSG_CTRUNC, control_len reset to 0.
+            tx_socket
+                .write(current_task, &mut VecInputBuffer::new(b"abc"), &mut None, &mut Vec::new())
+                .expect("write plain");
+            let mut msg_ref = MsgHdrRef::Value(WithAlternateBuffer::WithAux(
+                MsgHdr {
+                    name: UserAddress::NULL,
+                    name_len: 0,
+                    iov: IOVecPtr::null(current_task),
+                    iovlen: 0usize.into(),
+                    control: UserAddress::NULL,
+                    control_len: 64,
+                    flags: u32::MAX,
+                },
+                UserBuffer { address: buf_addr, length: 16 },
+            ));
+            assert_eq!(recvmsg_impl(current_task, rx_fd, &mut msg_ref, 0), Ok(3));
+            let MsgHdrRef::Value(hdr) = msg_ref else { unreachable!() };
+            assert_eq!(hdr.control_len, 0);
+            assert_eq!(hdr.flags, 0);
+
+            // 2. Message carrying SCM_RIGHTS: MSG_CTRUNC set, control_len reset to 0, file dropped.
+            let passed_file = SocketFile::new_socket(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::Datagram,
+                OpenFlags::RDWR,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("passed socket");
+            let weak_passed =
+                Arc::downgrade(Socket::get_from_file(&passed_file).expect("passed inner"));
+            let mut ancillary =
+                vec![AncillaryData::Unix(UnixControlData::Rights(vec![passed_file]))];
+            tx_socket
+                .write(current_task, &mut VecInputBuffer::new(b"xyz"), &mut None, &mut ancillary)
+                .expect("write rights");
+            assert!(weak_passed.upgrade().is_some());
+
+            let mut msg_ref = MsgHdrRef::Value(WithAlternateBuffer::WithAux(
+                MsgHdr {
+                    name: UserAddress::NULL,
+                    name_len: 0,
+                    iov: IOVecPtr::null(current_task),
+                    iovlen: 0usize.into(),
+                    control: UserAddress::NULL,
+                    control_len: 64,
+                    flags: 0,
+                },
+                UserBuffer { address: buf_addr, length: 16 },
+            ));
+            assert_eq!(recvmsg_impl(current_task, rx_fd, &mut msg_ref, 0), Ok(3));
+            let MsgHdrRef::Value(hdr) = msg_ref else { unreachable!() };
+            assert_eq!(hdr.control_len, 0);
+            assert_eq!(hdr.flags, MSG_CTRUNC);
+
+            current_task.trigger_delayed_releaser();
+            assert!(weak_passed.upgrade().is_none());
+
+            // 3. sys_recvmmsg shares recvmsg_internal_with_header null msg_control handling.
+            let (dgram_tx_file, dgram_rx_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::Datagram,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair dgram");
+            let dgram_tx = Socket::get_from_file(&dgram_tx_file).expect("dgram_tx");
+            let dgram_rx_fd =
+                current_task.add_file(dgram_rx_file, FdFlags::empty()).expect("add dgram_rx_fd");
+
+            dgram_tx
+                .write(current_task, &mut VecInputBuffer::new(b"one"), &mut None, &mut Vec::new())
+                .expect("write one");
+            let passed_mmsg = SocketFile::new_socket(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::Datagram,
+                OpenFlags::RDWR,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("passed mmsg socket");
+            let weak_passed_mmsg =
+                Arc::downgrade(Socket::get_from_file(&passed_mmsg).expect("passed mmsg inner"));
+            let mut mmsg_ancillary =
+                vec![AncillaryData::Unix(UnixControlData::Rights(vec![passed_mmsg]))];
+            dgram_tx
+                .write(
+                    current_task,
+                    &mut VecInputBuffer::new(b"two"),
+                    &mut None,
+                    &mut mmsg_ancillary,
+                )
+                .expect("write two");
+
+            let iov0_addr = (buf_addr + 64usize).expect("iov0_addr");
+            let iov1_addr = (buf_addr + 128usize).expect("iov1_addr");
+            let out0_addr = (buf_addr + 192usize).expect("out0_addr");
+            let out1_addr = (buf_addr + 256usize).expect("out1_addr");
+            let mmsg_addr = (buf_addr + 512usize).expect("mmsg_addr");
+
+            current_task
+                .write_object(
+                    UserRef::new(iov0_addr),
+                    &uapi::iovec { iov_base: out0_addr.into(), iov_len: 16 },
+                )
+                .expect("write iov0");
+            current_task
+                .write_object(
+                    UserRef::new(iov1_addr),
+                    &uapi::iovec { iov_base: out1_addr.into(), iov_len: 16 },
+                )
+                .expect("write iov1");
+
+            let mmsg_ptr = MMsgHdrPtr::new(current_task, mmsg_addr);
+            for (idx, iov_addr) in [(0, iov0_addr), (1, iov1_addr)] {
+                current_task
+                    .write_multi_arch_object(
+                        mmsg_ptr.at(idx).expect("mmsg at"),
+                        MMsgHdr {
+                            hdr: MsgHdr {
+                                name: UserAddress::NULL,
+                                name_len: 0,
+                                iov: IOVecPtr::new(current_task, iov_addr),
+                                iovlen: 1usize.into(),
+                                control: UserAddress::NULL,
+                                control_len: 64,
+                                flags: u32::MAX,
+                            },
+                            len: 0,
+                        },
+                    )
+                    .expect("write mmsghdr");
+            }
+
+            assert_eq!(
+                sys_recvmmsg(
+                    current_task,
+                    dgram_rx_fd,
+                    mmsg_ptr,
+                    2,
+                    0,
+                    TimeSpecPtr::null(current_task),
+                ),
+                Ok(2)
+            );
+            let mmsg0 = current_task
+                .read_multi_arch_object(mmsg_ptr.at(0).expect("mmsg0"))
+                .expect("read mmsg0");
+            assert_eq!(mmsg0.len, 3);
+            assert_eq!(mmsg0.hdr.control_len, 0);
+            assert_eq!(mmsg0.hdr.flags, 0);
+
+            let mmsg1 = current_task
+                .read_multi_arch_object(mmsg_ptr.at(1).expect("mmsg1"))
+                .expect("read mmsg1");
+            assert_eq!(mmsg1.len, 3);
+            assert_eq!(mmsg1.hdr.control_len, 0);
+            assert_eq!(mmsg1.hdr.flags, MSG_CTRUNC);
+
+            current_task.trigger_delayed_releaser();
+            assert!(weak_passed_mmsg.upgrade().is_none());
+        })
+        .await;
     }
 }

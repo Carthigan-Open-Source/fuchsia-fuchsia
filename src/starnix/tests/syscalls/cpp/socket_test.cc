@@ -2167,6 +2167,115 @@ TEST(UnixSocket, DatagramCrossTargetSendtoDoesNotSpuriouslyWakePollOrEpoll) {
   EXPECT_EQ(out.events, EPOLLOUT);
 }
 
+TEST(UnixSocket, RecvmsgNullControlNonZeroControllen) {
+  for (int type : {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET}) {
+    SCOPED_TRACE(type);
+    test_helper::ScopedSocketPair sv(type);
+    ASSERT_TRUE(sv);
+
+    // 1. Receiving without ancillary data leaves MSG_CTRUNC unset and sets msg_controllen = 0.
+    ASSERT_THAT(send(sv[0].get(), "plain", 5, 0), SyscallSucceedsWithValue(5));
+
+    char rbuf[16] = {};
+    struct iovec iov = {.iov_base = rbuf, .iov_len = sizeof(rbuf)};
+    struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = nullptr,
+        .msg_controllen = 64,
+    };
+    ASSERT_THAT(recvmsg(sv[1].get(), &msg, 0), SyscallSucceedsWithValue(5));
+    EXPECT_EQ(std::string_view(rbuf, 5), "plain");
+    EXPECT_EQ(msg.msg_controllen, 0u);
+    EXPECT_EQ(msg.msg_flags, 0);
+
+    // 2. Receiving SCM_RIGHTS with msg_control == nullptr and msg_controllen > 0 sets MSG_CTRUNC,
+    // sets msg_controllen = 0 without EFAULT, and closes the discarded FD cleanly.
+    int pipe_fds[2];
+    ASSERT_THAT(pipe2(pipe_fds, O_NONBLOCK), SyscallSucceeds());
+    fbl::unique_fd pipe_read(pipe_fds[0]);
+    fbl::unique_fd pipe_write(pipe_fds[1]);
+
+    char payload[] = "fdmsg";
+    struct iovec send_iov = {.iov_base = payload, .iov_len = strlen(payload)};
+    alignas(struct cmsghdr) char cmsg_buf[CMSG_SPACE(sizeof(int))] = {};
+    struct msghdr send_msg = {
+        .msg_iov = &send_iov,
+        .msg_iovlen = 1,
+        .msg_control = cmsg_buf,
+        .msg_controllen = sizeof(cmsg_buf),
+    };
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&send_msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    int sent_fd = pipe_write.get();
+    memcpy(CMSG_DATA(cmsg), &sent_fd, sizeof(sent_fd));
+    ASSERT_THAT(sendmsg(sv[0].get(), &send_msg, 0), SyscallSucceedsWithValue(5));
+
+    // Close the sender's copy so the only reference to the write end is in the socket queue.
+    pipe_write.reset();
+
+    memset(rbuf, 0, sizeof(rbuf));
+    msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = nullptr,
+        .msg_controllen = 64,
+    };
+    ASSERT_THAT(recvmsg(sv[1].get(), &msg, MSG_PEEK), SyscallSucceedsWithValue(5));
+    EXPECT_EQ(std::string_view(rbuf, 5), "fdmsg");
+    EXPECT_EQ(msg.msg_controllen, 0u);
+    EXPECT_EQ(msg.msg_flags, MSG_CTRUNC);
+
+    // MSG_PEEK must not have dropped the queued write end yet.
+    struct pollfd pfd = {.fd = pipe_read.get(), .events = POLLIN};
+    ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+
+    memset(rbuf, 0, sizeof(rbuf));
+    msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = nullptr,
+        .msg_controllen = 64,
+    };
+    ASSERT_THAT(recvmsg(sv[1].get(), &msg, 0), SyscallSucceedsWithValue(5));
+    EXPECT_EQ(std::string_view(rbuf, 5), "fdmsg");
+    EXPECT_EQ(msg.msg_controllen, 0u);
+    EXPECT_EQ(msg.msg_flags, MSG_CTRUNC);
+
+    // The discarded write end must now be closed, causing read() on pipe_read to return EOF.
+    char eof_byte = 0;
+    EXPECT_THAT(read(pipe_read.get(), &eof_byte, 1), SyscallSucceedsWithValue(0));
+
+    // 3. recvmmsg shares the same null msg_control handling.
+    ASSERT_THAT(pipe2(pipe_fds, O_NONBLOCK), SyscallSucceeds());
+    pipe_read.reset(pipe_fds[0]);
+    pipe_write.reset(pipe_fds[1]);
+    sent_fd = pipe_write.get();
+    memcpy(CMSG_DATA(cmsg), &sent_fd, sizeof(sent_fd));
+    ASSERT_THAT(sendmsg(sv[0].get(), &send_msg, 0), SyscallSucceedsWithValue(5));
+    pipe_write.reset();
+
+    memset(rbuf, 0, sizeof(rbuf));
+    struct mmsghdr mmsg = {
+        .msg_hdr = {
+            .msg_iov = &iov,
+            .msg_iovlen = 1,
+            .msg_control = nullptr,
+            .msg_controllen = 64,
+        },
+        .msg_len = 0,
+    };
+    ASSERT_THAT(recvmmsg(sv[1].get(), &mmsg, 1, 0, nullptr), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(mmsg.msg_len, 5u);
+    EXPECT_EQ(std::string_view(rbuf, 5), "fdmsg");
+    EXPECT_EQ(mmsg.msg_hdr.msg_controllen, 0u);
+    EXPECT_EQ(mmsg.msg_hdr.msg_flags, MSG_CTRUNC);
+    EXPECT_THAT(read(pipe_read.get(), &eof_byte, 1), SyscallSucceedsWithValue(0));
+  }
+}
+
 // This test verifies that we can concurrently attempt to create the same type of socket from
 // multiple threads.
 TEST(Socket, ConcurrentCreate) {
