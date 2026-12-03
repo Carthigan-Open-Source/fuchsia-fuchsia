@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/sdio/cpp/bind.h>
 #include <gtest/gtest.h>
 
 #include "fake-sdmmc-device.h"
@@ -1660,26 +1661,38 @@ TEST_F(SdioControllerDeviceTest, DifferentManufacturerProductIds) {
 
   ASSERT_OK(StartDriver());
 
-  const std::pair<std::string, uint32_t> kExpectedProps[4][3] = {
+  const std::pair<std::string, uint32_t> kExpectedProps[4][6] = {
       {
           {bind_fuchsia::SDIO_VID, 0x317b},
           {bind_fuchsia::SDIO_PID, 0xa88f},
           {bind_fuchsia::SDIO_FUNCTION, 1},
+          {bind_fuchsia_sdio::VID, 0x317b},
+          {bind_fuchsia_sdio::PID, 0xa88f},
+          {bind_fuchsia_sdio::FUNCTION, 1},
       },
       {
           {bind_fuchsia::SDIO_VID, 0x6dbd},
           {bind_fuchsia::SDIO_PID, 0x240d},
           {bind_fuchsia::SDIO_FUNCTION, 2},
+          {bind_fuchsia_sdio::VID, 0x6dbd},
+          {bind_fuchsia_sdio::PID, 0x240d},
+          {bind_fuchsia_sdio::FUNCTION, 2},
       },
       {
           {bind_fuchsia::SDIO_VID, 0xb8ca},
           {bind_fuchsia::SDIO_PID, 0x9852},
           {bind_fuchsia::SDIO_FUNCTION, 3},
+          {bind_fuchsia_sdio::VID, 0xb8ca},
+          {bind_fuchsia_sdio::PID, 0x9852},
+          {bind_fuchsia_sdio::FUNCTION, 3},
       },
       {
           {bind_fuchsia::SDIO_VID, 0xf5ee},
           {bind_fuchsia::SDIO_PID, 0x30de},
           {bind_fuchsia::SDIO_FUNCTION, 4},
+          {bind_fuchsia_sdio::VID, 0xf5ee},
+          {bind_fuchsia_sdio::PID, 0x30de},
+          {bind_fuchsia_sdio::FUNCTION, 4},
       },
   };
 

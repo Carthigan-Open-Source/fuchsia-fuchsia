@@ -18,4 +18,5 @@ bind_library(
         "//src/devices/board/drivers/sherlock:__pkg__",
         "//vendor/google:__subpackages__",
     ],
+    deps = ["//src/devices/bind/fuchsia.sdio"],
 )

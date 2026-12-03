@@ -39,4 +39,5 @@ bind_library("fuchsia.broadcom.platform.sdio") {
     "//src/devices/board/drivers/sherlock:*",
     "//vendor/google/*",
   ]
+  public_deps = [ "//src/devices/bind/fuchsia.sdio" ]
 }

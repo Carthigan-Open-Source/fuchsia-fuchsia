@@ -95,6 +95,7 @@ source_set("sdmmc-driver-source") {
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/driver/power/cpp",
     "//sdk/lib/fit",
+    "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_cpp",
     "//src/devices/block/lib/sdio",
     "//src/devices/block/lib/sdmmc",
     "//src/devices/lib/dev-operation",

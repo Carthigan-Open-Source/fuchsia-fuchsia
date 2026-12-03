@@ -35,6 +35,8 @@ bind_library("fuchsia.sdio") {
     ":*",
     "//sdk:*",
     "//sdk/lib/driver/devicetree/visitors/drivers/sdio:*",
+    "//src/connectivity/*",
+    "//src/devices/bind/*",
     "//src/devices/block/drivers/sdmmc:*",
     "//src/devices/board/drivers/*",
     "//vendor/google/*",

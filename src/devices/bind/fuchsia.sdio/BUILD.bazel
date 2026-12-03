@@ -14,6 +14,8 @@ bind_library(
     visibility = [
         "//sdk:__pkg__",
         "//sdk/lib/driver/devicetree/visitors/drivers/sdio:__pkg__",
+        "//src/connectivity:__subpackages__",
+        "//src/devices/bind:__subpackages__",
         "//src/devices/block/drivers/sdmmc:__pkg__",
         "//src/devices/board/drivers:__subpackages__",
         "//vendor/google:__subpackages__",
