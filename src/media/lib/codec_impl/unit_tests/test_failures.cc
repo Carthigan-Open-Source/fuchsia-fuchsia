@@ -23,6 +23,10 @@
 class CodecPacketForTest {
  public:
   static bool IsQueued(const CodecPacket* packet) { return packet->is_queued(); }
+  static std::unique_ptr<CodecPacket> CreateWithoutParent(uint64_t buffer_lifetime_ordinal,
+                                                          uint32_t packet_index) {
+    return std::unique_ptr<CodecPacket>(new CodecPacket(buffer_lifetime_ordinal, packet_index));
+  }
 };
 
 namespace {
@@ -1942,6 +1946,81 @@ TEST_F(CodecImplFormatTrackingFailures, DecreasingFormatDetailsVersionFails) {
 
   ASSERT_TRUE(RunLoopWithTimeoutOrUntil([this] { return error_handler_ran_; }, kWaitTimeout));
   ASSERT_TRUE(error_handler_ran_);
+}
+
+TEST(CodecPacketTest, PacketIndexWithoutParent) {
+  constexpr uint64_t kBufferLifetimeOrdinal = 1;
+  constexpr uint32_t kPacketIndex = 7;
+  auto packet = CodecPacketForTest::CreateWithoutParent(kBufferLifetimeOrdinal, kPacketIndex);
+  EXPECT_EQ(kBufferLifetimeOrdinal, packet->buffer_lifetime_ordinal());
+  EXPECT_EQ(kPacketIndex, packet->packet_index());
+}
+
+TEST_F(CodecImplFailures, PacketIndexWithNonDynamicBufferParent) {
+  TestStreamProcessor processor;
+  fidl::ServerEnd<fuchsia_sysmem2::BufferCollectionToken> output_token_request;
+  std::array<std::atomic<bool>, kOutputBufferCount> seen_packet_indices{};
+  std::atomic<uint32_t> seen_count{0};
+
+  processor.events().on_input_constraints =
+      [this, &processor](fuchsia_media::StreamBufferConstraints input_constraints) {
+        auto token_endpoints = fidl::CreateEndpoints<fuchsia_sysmem2::BufferCollectionToken>();
+        ZX_ASSERT(token_endpoints.is_ok());
+        token_request_ = std::move(token_endpoints->server);
+
+        codec_adapter_->SetBufferCollectionConstraints(
+            kInputPort, CreateValidInputBufferCollectionConstraints());
+
+        (void)processor.client()->SetInputBufferPartialSettings(
+            {{.input_settings = CreateStreamBufferPartialSettings(
+                  1, input_constraints, std::move(token_endpoints->client))}});
+      };
+
+  processor.events().on_output_constraints =
+      [&](fuchsia_media::StreamOutputConstraints output_constraints) {
+        auto token_endpoints = fidl::CreateEndpoints<fuchsia_sysmem2::BufferCollectionToken>();
+        ZX_ASSERT(token_endpoints.is_ok());
+        output_token_request = std::move(token_endpoints->server);
+
+        codec_adapter_->SetBufferCollectionConstraints(
+            kOutputPort, CreateValidOutputBufferCollectionConstraints());
+
+        (void)processor.client()->SetOutputBufferPartialSettings(
+            {{.output_settings = CreateStreamBufferPartialSettings(
+                  1, output_constraints.buffer_constraints().value(),
+                  std::move(token_endpoints->client))}});
+      };
+
+  Create(processor.NewRequest(dispatcher()), [&](FakeCodecAdapter* adapter) {
+    adapter->SetSupportsDynamicBuffers(false);
+    adapter->SetOnRecycleOutputPacket([&](CodecPacket* packet) {
+      uint32_t index = packet->packet_index();
+      EXPECT_LT(index, kOutputBufferCount);
+      if (index < kOutputBufferCount && !seen_packet_indices[index].exchange(true)) {
+        seen_count.fetch_add(1);
+      }
+    });
+  });
+
+  TestAllocator allocator(dispatcher());
+  ASSERT_TRUE(sysmem_request_.has_value());
+  allocator.Bind(std::move(sysmem_request_.value()));
+  sysmem_request_.reset();
+
+  WaitForAndCompleteCollectionAllocation(allocator, 0, kInputMinBufferCountForCamping,
+                                         kInputBufferSize);
+
+  (void)processor.client()->QueueInputPacket({{.packet = CreateInputPacket()}});
+
+  WaitForAndCompleteCollectionAllocation(allocator, 1, kOutputBufferCount, kOutputBufferSize);
+  (void)processor.client()->CompleteOutputBufferPartialSettings({{.buffer_lifetime_ordinal = 1}});
+
+  ASSERT_TRUE(RunLoopWithTimeoutOrUntil(
+      [&] { return error_handler_ran_ || seen_count.load() == kOutputBufferCount; }, kWaitTimeout));
+  ASSERT_FALSE(error_handler_ran_);
+  for (uint32_t i = 0; i < kOutputBufferCount; ++i) {
+    EXPECT_TRUE(seen_packet_indices[i].load()) << "missing packet_index " << i;
+  }
 }
 
 }  // namespace

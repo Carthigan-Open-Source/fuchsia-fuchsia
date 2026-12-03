@@ -32,6 +32,11 @@ class DecoderBuffer;
 
 namespace amlogic_decoder {
 
+// Used for friend declarations below
+namespace test {
+class CodecAdapterH264MultiTest;
+}  // namespace test
+
 // An H264 decoder that can be context-switched in and out.
 class H264MultiDecoder : public VideoDecoder {
  public:
@@ -189,6 +194,8 @@ class H264MultiDecoder : public VideoDecoder {
   InternalBuffers TakeInternalBuffers();
 
  private:
+  friend class test::CodecAdapterH264MultiTest;
+
   // This struct contains parameters for the current frame that are dumped from
   // lmem
   struct HardwareRenderParams {

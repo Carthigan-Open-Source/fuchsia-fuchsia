@@ -29,6 +29,11 @@ struct VideoFrame;
 
 namespace amlogic_decoder {
 
+// Used for friend declarations below
+namespace test {
+class CodecAdapterH264MultiTest;
+}  // namespace test
+
 class AmlogicVideo;
 class DeviceCtx;
 class CodecAdapterH264Multi : public AmlogicCodecAdapter,
@@ -95,6 +100,14 @@ class CodecAdapterH264Multi : public AmlogicCodecAdapter,
   void AsyncResetStreamAfterCurrentFrame() override;
 
  private:
+  friend class test::CodecAdapterH264MultiTest;
+
+  struct ExpectedBufferConfigTarget {
+    H264MultiDecoder* decoder = nullptr;
+    uint64_t decoder_generation = 0;
+    uint64_t output_buffers_generation = 0;
+  };
+
   void PostAndBlockResourceTask(fit::closure task_function);
   void QueueInputItem(CodecInputItem input_item, bool at_front = false);
   CodecInputItem DequeueInputItem();
@@ -130,13 +143,21 @@ class CodecAdapterH264Multi : public AmlogicCodecAdapter,
   bool IsPortSecurePermitted(CodecPort port);
   bool IsPortSecure(CodecPort port);
   bool IsOutputSecure();
+  bool IsCurrentOutputBufferCollectionUsableLocked(uint32_t min_frame_count,
+                                                   uint32_t max_frame_count, uint32_t coded_width,
+                                                   uint32_t coded_height, uint32_t stride,
+                                                   uint32_t display_width, uint32_t display_height)
+      __TA_REQUIRES(lock_);
 
-  void MidStreamOutputBufferConfigInternal(bool did_reallocate_buffers);
+  void MidStreamOutputBufferConfigInternal(
+      bool did_reallocate_buffers, std::optional<ExpectedBufferConfigTarget> expected_target);
 
   DeviceCtx* device_ = nullptr;
   AmlogicVideo* video_ = nullptr;
   // Should only be accessed under the video decoder lock.
   H264MultiDecoder* decoder_ = nullptr;
+  // Guarded by *video_->video_decoder_lock().
+  uint64_t decoder_generation_ = 0;
 
   // CodecImpl requires some calls (mainly related to returning input data) to not be on the
   // StreamControl or FIDL threads, so this thread should be used for calls into the
@@ -160,12 +181,14 @@ class CodecAdapterH264Multi : public AmlogicCodecAdapter,
   std::shared_ptr<const fuchsia_media::FormatDetails> initial_input_format_details_;
   std::shared_ptr<const fuchsia_media::FormatDetails> latest_input_format_details_;
 
-  std::optional<fuchsia_sysmem2::BufferCollectionInfo> output_buffer_collection_info_;
+  std::optional<fuchsia_sysmem2::BufferCollectionInfo> output_buffer_collection_info_
+      __TA_GUARDED(lock_);
   std::optional<fuchsia_sysmem2::SingleBufferSettings> buffer_settings_[kPortCount];
 
   std::vector<const CodecBuffer*> all_output_buffers_ __TA_GUARDED(lock_);
   std::vector<CodecPacket*> all_output_packets_ __TA_GUARDED(lock_);
   std::vector<uint32_t> free_output_packets_ __TA_GUARDED(lock_);
+  uint64_t output_buffers_generation_ __TA_GUARDED(lock_) = 0;
 
   std::optional<DriverCodecDiagnostics> codec_diagnostics_;
 

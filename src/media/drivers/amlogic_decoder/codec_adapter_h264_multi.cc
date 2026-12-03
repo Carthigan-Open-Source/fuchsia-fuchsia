@@ -297,6 +297,7 @@ void CodecAdapterH264Multi::CoreCodecStartStream() {
       return;
     }
     decoder_ = decoder.get();
+    ++decoder_generation_;
     auto decoder_instance =
         std::make_unique<DecoderInstance>(std::move(decoder), video_->vdec1_core());
     StreamBuffer* buffer = decoder_instance->stream_buffer();
@@ -396,6 +397,7 @@ std::list<CodecInputItem> CodecAdapterH264Multi::CoreCodecStopStreamInternal() {
         saved_stream_buffer_ = std::move(instance->stream_buffer()->optional_buffer());
       });
       decoder_ = nullptr;
+      ++decoder_generation_;
     }
   });
   PostAndBlockResourceTask(std::move(resource_destroy_function));
@@ -450,6 +452,7 @@ void CodecAdapterH264Multi::CoreCodecConfigureBuffers(
   // of packet_index values in the output stream or any assumptions re. the
   // relationship between packet_index and buffer_index.
   std::shuffle(free_output_packets_.begin(), free_output_packets_.end(), not_for_security_prng_);
+  ++output_buffers_generation_;
 }
 
 void CodecAdapterH264Multi::CoreCodecRecycleOutputPacket(CodecPacket* packet) {
@@ -520,6 +523,7 @@ void CodecAdapterH264Multi::CoreCodecEnsureBuffersNotConfigured(CodecPort port) 
     all_output_packets_.clear();
     free_output_packets_.clear();
     output_buffer_collection_info_ = std::nullopt;
+    ++output_buffers_generation_;
   }
   buffer_settings_[port] = std::nullopt;
 }
@@ -672,6 +676,7 @@ void CodecAdapterH264Multi::CoreCodecSetBufferCollectionInfo(
     CodecPort port, const fuchsia_sysmem2::BufferCollectionInfo& buffer_collection_info) {
   ZX_DEBUG_ASSERT(
       *buffer_collection_info.settings()->buffer_settings()->is_physically_contiguous());
+  std::optional<fuchsia_sysmem2::BufferCollectionInfo> cloned_output_info;
   if (port == kOutputPort) {
     ZX_DEBUG_ASSERT(buffer_collection_info.settings()->image_format_constraints().has_value());
     ZX_DEBUG_ASSERT(
@@ -681,10 +686,16 @@ void CodecAdapterH264Multi::CoreCodecSetBufferCollectionInfo(
         sysmem::V2CloneBufferCollectionInfo(buffer_collection_info, ZX_RIGHT_SAME_RIGHTS);
     // failure to duplicate handles is treated similarly to OOM; fatal to this process
     ZX_ASSERT(info_clone_result.is_ok());
-    output_buffer_collection_info_ = info_clone_result.take_value();
+    cloned_output_info = info_clone_result.take_value();
   }
-  // clone / copy
-  buffer_settings_[port] = *buffer_collection_info.settings();
+  {  // scope lock
+    std::lock_guard<std::mutex> lock(lock_);
+    if (cloned_output_info.has_value()) {
+      output_buffer_collection_info_ = std::move(cloned_output_info);
+    }
+    // clone / copy
+    buffer_settings_[port] = *buffer_collection_info.settings();
+  }  // ~lock
   ZX_DEBUG_ASSERT(IsPortSecure(port) || !IsPortSecureRequired(port));
   ZX_DEBUG_ASSERT(!IsPortSecure(port) || IsPortSecurePermitted(port));
   // TODO(dustingreen): Remove after secure video decode works e2e.
@@ -726,10 +737,11 @@ void CodecAdapterH264Multi::CoreCodecMidStreamOutputBufferReConfigPrepare() {
 }
 
 void CodecAdapterH264Multi::CoreCodecMidStreamOutputBufferReConfigFinish() {
-  MidStreamOutputBufferConfigInternal(true);
+  MidStreamOutputBufferConfigInternal(true, std::nullopt);
 }
 
-void CodecAdapterH264Multi::MidStreamOutputBufferConfigInternal(bool did_reallocate_buffers) {
+void CodecAdapterH264Multi::MidStreamOutputBufferConfigInternal(
+    bool did_reallocate_buffers, std::optional<ExpectedBufferConfigTarget> expected_target) {
   // Now that the client has configured output buffers, we need to hand those
   // back to the core codec via InitializedFrames.
 
@@ -739,6 +751,14 @@ void CodecAdapterH264Multi::MidStreamOutputBufferConfigInternal(bool did_realloc
   uint32_t stride;
   {  // scope lock
     std::lock_guard<std::mutex> lock(lock_);
+    if (!output_buffer_collection_info_.has_value() || all_output_buffers_.empty() ||
+        all_output_packets_.empty()) {
+      return;
+    }
+    if (expected_target.has_value() &&
+        output_buffers_generation_ != expected_target->output_buffers_generation) {
+      return;
+    }
     // Now we need to populate the frames_out vector.
     for (uint32_t i = 0; i < all_output_buffers_.size(); i++) {
       ZX_DEBUG_ASSERT(all_output_buffers_[i]->index() == i);
@@ -778,11 +798,26 @@ void CodecAdapterH264Multi::MidStreamOutputBufferConfigInternal(bool did_realloc
                                        ->bytes_per_row_divisor());
   }  // ~lock
 
-  auto resource_init_function =
-      fit::closure([this, width, height, stride, frames = std::move(frames)]() mutable {
+  bool did_initialize_frames = false;
+  H264MultiDecoder* initialized_decoder = nullptr;
+  uint64_t initialized_generation = 0;
+  auto resource_init_function = fit::closure(
+      [this, width, height, stride, frames = std::move(frames), expected_target,
+       &did_initialize_frames, &initialized_decoder, &initialized_generation]() mutable {
         TRACE_DURATION("media", "Decoder Frame Initialization");
         std::lock_guard<std::mutex> lock(*video_->video_decoder_lock());
+        if (!decoder_ || !video_->IsDecoderCurrent(decoder_)) {
+          return;
+        }
+        if (expected_target.has_value() &&
+            (decoder_ != expected_target->decoder ||
+             decoder_generation_ != expected_target->decoder_generation)) {
+          return;
+        }
         decoder_->InitializedFrames(std::move(frames), width, height, stride);
+        initialized_decoder = decoder_;
+        initialized_generation = decoder_generation_;
+        did_initialize_frames = true;
       });
   // When we're really doing a mid-stream change, or when two consecutive streams are effectively
   // part of an overall logical stream from the user's point of view (such as an upper-layer
@@ -799,13 +834,17 @@ void CodecAdapterH264Multi::MidStreamOutputBufferConfigInternal(bool did_realloc
   // scheduling aspects of mid-stream dimension change (which is fine for now, but may be improved).
   PostAndBlockResourceTask(std::move(resource_init_function));
 
-  async::PostTask(core_loop_.dispatcher(), [this] {
+  if (!did_initialize_frames) {
+    return;
+  }
+
+  async::PostTask(core_loop_.dispatcher(), [this, initialized_decoder, initialized_generation] {
     std::lock_guard<std::mutex> lock(*video_->video_decoder_lock());
-    if (!decoder_) {
+    if (decoder_ != initialized_decoder || decoder_generation_ != initialized_generation) {
       return;
     }
-    // Something else may have come along since InitializedFrames and pumped the decoder, but that's
-    // ok.
+    // Something else may have come along since InitializedFrames and pumped the
+    // decoder, but that's ok.
     decoder_->PumpOrReschedule();
   });
 }
@@ -1229,6 +1268,11 @@ zx_status_t CodecAdapterH264Multi::InitializeFrames(uint32_t min_frame_count,
   // before triggering re-init of frames / mid-stream format change.  Later,
   // frames satisfying these stashed parameters will be handed to the decoder
   // via InitializedFrames(), unless CoreCodecStopStream() happens first.
+  video_->AssertVideoDecoderLockHeld();
+  ZX_DEBUG_ASSERT(decoder_ && video_->IsDecoderCurrent(decoder_));
+
+  bool is_usable = false;
+  uint64_t expected_output_buffers_generation = 0;
   {  // scope lock
     std::lock_guard<std::mutex> lock(lock_);
 
@@ -1242,29 +1286,38 @@ zx_status_t CodecAdapterH264Multi::InitializeFrames(uint32_t min_frame_count,
     has_sar_ = has_sar;
     sar_width_ = sar_width;
     sar_height_ = sar_height;
+
+    // After a stream switch, the new H264MultiDecoder won't have any frames, and needs
+    // InitializedFrames() to get called to set up the frames, and won't have checked
+    // IsCurrentOutputBufferCollectionUsable() itself since it knows it needs frames configured
+    // using InitializedFrames().  However, we can still check here whether the current buffer
+    // collection, that was (before the stream switch) used with a previous H264MultiDecoder
+    // instance, can still be used with the new H264MultiDecoder instance.  This does require that
+    // we be able to indicate via InitializedFrames() which frames are presently usable vs. which
+    // are still downstream and not yet returned.
+    is_usable = IsCurrentOutputBufferCollectionUsableLocked(min_frame_count, max_frame_count,
+                                                            coded_width, coded_height, stride,
+                                                            display_width, display_height);
+    expected_output_buffers_generation = output_buffers_generation_;
   }  // ~lock
 
-  // After a stream switch, the new H264MultiDecoder won't have any frames, and needs
-  // InitializedFrames() to get called to set up the frames, and won't have checked
-  // IsCurrentOutputBufferCollectionUsable() itself since it knows it needs frames configured using
-  // InitializedFrames().  However, we can still check here whether the current buffer collection,
-  // that was (before the stream switch) used with a previous H264MultiDecoder instance, can still
-  // be used with the new H264MultiDecoder instance.  This does require that we be able to indicate
-  // via InitializedFrames() which frames are presently usable vs. which are still downstream and
-  // not yet returned.
-  if (IsCurrentOutputBufferCollectionUsable(min_frame_count, max_frame_count, coded_width,
-                                            coded_height, stride, display_width, display_height)) {
+  if (is_usable) {
     DLOG("IsCurrentOutputBufferCollectionUsable() true");
     // The core codec won't output any more packets until we call InitializedFrames(), but when the
     // core codec does output more packets, we need to send updated format info first.
     //
     // TODO(dustingreen): This may be unnecessary / redundant.
     events_->onCoreCodecOutputFormatChange();
-    shared_fidl_sequence_closure_queue_->Enqueue([this] {
+    ExpectedBufferConfigTarget target{
+        .decoder = decoder_,
+        .decoder_generation = decoder_generation_,
+        .output_buffers_generation = expected_output_buffers_generation,
+    };
+    shared_fidl_sequence_closure_queue_->Enqueue([this, target] {
       // We have to run this on the shared fidl sequence since that's what CodecImpl is using to
       // process RecycleOutputPacket(); we need to avoid this running concurrently with
       // CoreCodecRecycleOutputPacket().
-      MidStreamOutputBufferConfigInternal(false);
+      MidStreamOutputBufferConfigInternal(false, target);
     });
     return ZX_OK;
   }
@@ -1283,6 +1336,15 @@ zx_status_t CodecAdapterH264Multi::InitializeFrames(uint32_t min_frame_count,
 }
 
 bool CodecAdapterH264Multi::IsCurrentOutputBufferCollectionUsable(
+    uint32_t min_frame_count, uint32_t max_frame_count, uint32_t coded_width, uint32_t coded_height,
+    uint32_t stride, uint32_t display_width, uint32_t display_height) {
+  std::lock_guard<std::mutex> lock(lock_);
+  return IsCurrentOutputBufferCollectionUsableLocked(min_frame_count, max_frame_count, coded_width,
+                                                     coded_height, stride, display_width,
+                                                     display_height);
+}
+
+bool CodecAdapterH264Multi::IsCurrentOutputBufferCollectionUsableLocked(
     uint32_t min_frame_count, uint32_t max_frame_count, uint32_t coded_width, uint32_t coded_height,
     uint32_t stride, uint32_t display_width, uint32_t display_height) {
   DLOG(
@@ -1304,6 +1366,11 @@ bool CodecAdapterH264Multi::IsCurrentOutputBufferCollectionUsable(
     return false;
   }
   fuchsia_sysmem2::BufferCollectionInfo& info = output_buffer_collection_info_.value();
+  if (all_output_buffers_.empty() || all_output_buffers_.size() != info.buffers()->size() ||
+      all_output_packets_.empty()) {
+    LOG(DEBUG, "output buffers/packets not configured");
+    return false;
+  }
   ZX_DEBUG_ASSERT(info.settings()->image_format_constraints().has_value());
   if (min_frame_count > info.buffers()->size()) {
     LOG(DEBUG, "min_frame_count > info.buffers().size()");

@@ -28,6 +28,7 @@ namespace test {
 class Vp9UnitTest;
 class TestVP9;
 class TestFrameProvider;
+class CodecAdapterVp9Test;
 }  // namespace test
 
 class Vp9Decoder : public VideoDecoder {
@@ -187,6 +188,7 @@ class Vp9Decoder : public VideoDecoder {
   friend class test::Vp9UnitTest;
   friend class test::TestVP9;
   friend class test::TestFrameProvider;
+  friend class test::CodecAdapterVp9Test;
   friend class CodecAdapterVp9;
   class WorkingBuffer;
 

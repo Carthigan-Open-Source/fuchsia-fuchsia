@@ -102,6 +102,12 @@ class CodecAdapterVp9 : public AmlogicCodecAdapter, public Vp9Decoder::FrameData
  private:
   friend class test::CodecAdapterVp9Test;
 
+  struct ExpectedBufferConfigTarget {
+    Vp9Decoder* decoder = nullptr;
+    uint64_t decoder_generation = 0;
+    uint64_t output_buffers_generation = 0;
+  };
+
   void PostSerial(async_dispatcher_t* dispatcher, fit::closure to_run);
   void PostToInputProcessingThread(fit::closure to_run);
   void QueueInputItem(CodecInputItem input_item);
@@ -115,6 +121,11 @@ class CodecAdapterVp9 : public AmlogicCodecAdapter, public Vp9Decoder::FrameData
   bool IsPortSecurePermitted(CodecPort port);
   bool IsPortSecure(CodecPort port);
   bool IsOutputSecure();
+  bool IsCurrentOutputBufferCollectionUsableLocked(uint32_t min_frame_count,
+                                                   uint32_t max_frame_count, uint32_t coded_width,
+                                                   uint32_t coded_height, uint32_t stride,
+                                                   uint32_t display_width, uint32_t display_height)
+      __TA_REQUIRES(lock_);
   // If paddr_size != 0, paddr_base is valid and is used to submit data directly to the HW by
   // physical address.  Else vaddr_base and vaddr_size are valid and are used to submit data to the
   // HW.
@@ -123,7 +134,8 @@ class CodecAdapterVp9 : public AmlogicCodecAdapter, public Vp9Decoder::FrameData
 
   std::list<CodecInputItem> CoreCodecStopStreamInternal();
 
-  void MidStreamOutputBufferConfigInternal(bool did_reallocate_buffers);
+  void MidStreamOutputBufferConfigInternal(
+      bool did_reallocate_buffers, std::optional<ExpectedBufferConfigTarget> expected_target);
 
   DeviceCtx* device_ = nullptr;
   AmlogicVideo* video_ = nullptr;
@@ -157,11 +169,13 @@ class CodecAdapterVp9 : public AmlogicCodecAdapter, public Vp9Decoder::FrameData
   // Skip any further processing in ProcessInput().
   bool is_cancelling_input_processing_ = false;
 
-  std::optional<fuchsia_sysmem2::BufferCollectionInfo> output_buffer_collection_info_;
+  std::optional<fuchsia_sysmem2::BufferCollectionInfo> output_buffer_collection_info_
+      __TA_GUARDED(lock_);
 
   std::vector<const CodecBuffer*> all_output_buffers_ __TA_GUARDED(lock_);
   std::vector<CodecPacket*> all_output_packets_ __TA_GUARDED(lock_);
   std::vector<uint32_t> free_output_packets_ __TA_GUARDED(lock_);
+  uint64_t output_buffers_generation_ __TA_GUARDED(lock_) = 0;
 
   uint32_t min_buffer_count_[kPortCount] = {};
   uint32_t max_buffer_count_[kPortCount] = {};
@@ -204,6 +218,8 @@ class CodecAdapterVp9 : public AmlogicCodecAdapter, public Vp9Decoder::FrameData
   std::vector<uint32_t> queued_frame_sizes_;
 
   Vp9Decoder* decoder_ = nullptr;
+  // Guarded by *video_->video_decoder_lock().
+  uint64_t decoder_generation_ = 0;
 
   std::optional<Vp9Decoder::InternalBuffers> decoder_internal_buffers_;
   std::optional<InternalBuffer> saved_stream_buffer_;

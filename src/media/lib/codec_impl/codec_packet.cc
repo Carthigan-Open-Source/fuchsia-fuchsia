@@ -25,7 +25,7 @@ uint64_t CodecPacket::buffer_lifetime_ordinal() const { return buffer_lifetime_o
 uint32_t CodecPacket::packet_index() const {
   // Only the CodecAdapter potentially calls packet_index(), so assert if the CodecAdapter shouldn't
   // be calling packet_index().
-  ZX_DEBUG_ASSERT(!parent_->is_supports_dynamic_buffers());
+  ZX_DEBUG_ASSERT(!parent_ || !parent_->is_supports_dynamic_buffers());
   return allocated_packet_index_;
 }
 

@@ -433,6 +433,7 @@ CodecAdapterVp9::CoreCodecGetBufferCollectionConstraints3(CodecPort port) {
 
 void CodecAdapterVp9::CoreCodecSetBufferCollectionInfo(
     CodecPort port, const fuchsia_sysmem2::BufferCollectionInfo& buffer_collection_info) {
+  std::optional<fuchsia_sysmem2::BufferCollectionInfo> cloned_output_info;
   if (port == kOutputPort) {
     ZX_DEBUG_ASSERT(
         *buffer_collection_info.settings()->buffer_settings()->is_physically_contiguous());
@@ -444,13 +445,19 @@ void CodecAdapterVp9::CoreCodecSetBufferCollectionInfo(
         sysmem::V2CloneBufferCollectionInfo(buffer_collection_info, ZX_RIGHT_SAME_RIGHTS);
     // failure to dup a handle is fatal to this process (analogous to OOM)
     ZX_ASSERT(clone_info_result.is_ok());
-    output_buffer_collection_info_ = clone_info_result.take_value();
+    cloned_output_info = clone_info_result.take_value();
   }
   if (IsPortSecurePermitted(port)) {
     ZX_DEBUG_ASSERT(
         *buffer_collection_info.settings()->buffer_settings()->is_physically_contiguous());
   }
-  buffer_settings_[port].emplace(*buffer_collection_info.settings());
+  {  // scope lock
+    std::lock_guard<std::mutex> lock(lock_);
+    if (cloned_output_info.has_value()) {
+      output_buffer_collection_info_ = std::move(cloned_output_info);
+    }
+    buffer_settings_[port].emplace(*buffer_collection_info.settings());
+  }  // ~lock
 }
 
 void CodecAdapterVp9::OnFrameReady(std::shared_ptr<VideoFrame> frame) {
@@ -585,6 +592,7 @@ void CodecAdapterVp9::CoreCodecStartStream() {
     }
 
     decoder_ = static_cast<Vp9Decoder*>(instance->decoder());
+    ++decoder_generation_;
     video_->AddNewDecoderInstance(std::move(instance));
     // Decoder is currently swapped out, but will be swapped in when data is
     // received for it.
@@ -679,6 +687,7 @@ std::list<CodecInputItem> CodecAdapterVp9::CoreCodecStopStreamInternal() {
             saved_stream_buffer_ = std::move(instance->stream_buffer()->optional_buffer());
           });
       decoder_ = nullptr;
+      ++decoder_generation_;
     }  // ~lock
   }
 
@@ -765,6 +774,7 @@ void CodecAdapterVp9::CoreCodecConfigureBuffers(
     // of packet_index values in the output stream or any assumptions re. the
     // relationship between packet_index and buffer_index.
     std::shuffle(free_output_packets_.begin(), free_output_packets_.end(), not_for_security_prng_);
+    ++output_buffers_generation_;
   }
 }
 
@@ -826,6 +836,7 @@ void CodecAdapterVp9::CoreCodecEnsureBuffersNotConfigured(CodecPort port) {
     all_output_packets_.clear();
     free_output_packets_.clear();
     output_buffer_collection_info_ = std::nullopt;
+    ++output_buffers_generation_;
   }
   buffer_settings_[port] = std::nullopt;
 }
@@ -868,10 +879,11 @@ void CodecAdapterVp9::CoreCodecMidStreamOutputBufferReConfigPrepare() {
 }
 
 void CodecAdapterVp9::CoreCodecMidStreamOutputBufferReConfigFinish() {
-  MidStreamOutputBufferConfigInternal(true);
+  MidStreamOutputBufferConfigInternal(true, std::nullopt);
 }
 
-void CodecAdapterVp9::MidStreamOutputBufferConfigInternal(bool did_reallocate_buffers) {
+void CodecAdapterVp9::MidStreamOutputBufferConfigInternal(
+    bool did_reallocate_buffers, std::optional<ExpectedBufferConfigTarget> expected_target) {
   // Now that the client has configured output buffers, we need to hand those
   // back to the core codec via return of InitializedFrames
 
@@ -881,6 +893,14 @@ void CodecAdapterVp9::MidStreamOutputBufferConfigInternal(bool did_reallocate_bu
   uint32_t stride;
   {  // scope lock
     std::lock_guard<std::mutex> lock(lock_);
+    if (!output_buffer_collection_info_.has_value() || all_output_buffers_.empty() ||
+        all_output_packets_.empty()) {
+      return;
+    }
+    if (expected_target.has_value() &&
+        output_buffers_generation_ != expected_target->output_buffers_generation) {
+      return;
+    }
     // Now we need to populate the frames_out vector.
     for (uint32_t i = 0; i < all_output_buffers_.size(); i++) {
       ZX_DEBUG_ASSERT(all_output_buffers_[i]->index() == i);
@@ -917,8 +937,15 @@ void CodecAdapterVp9::MidStreamOutputBufferConfigInternal(bool did_reallocate_bu
   }  // ~lock
   {  // scope lock
     std::lock_guard<std::mutex> lock(*video_->video_decoder_lock());
-    video_->video_decoder()->InitializedFrames(std::move(frames), coded_width, coded_height,
-                                               stride);
+    if (!decoder_ || !video_->IsDecoderCurrent(decoder_)) {
+      return;
+    }
+    if (expected_target.has_value() &&
+        (decoder_ != expected_target->decoder ||
+         decoder_generation_ != expected_target->decoder_generation)) {
+      return;
+    }
+    decoder_->InitializedFrames(std::move(frames), coded_width, coded_height, stride);
   }  // ~lock
 }
 
@@ -1368,6 +1395,15 @@ void CodecAdapterVp9::ReadMoreInputData(Vp9Decoder* decoder) {
 bool CodecAdapterVp9::IsCurrentOutputBufferCollectionUsable(
     uint32_t min_frame_count, uint32_t max_frame_count, uint32_t coded_width, uint32_t coded_height,
     uint32_t stride, uint32_t display_width, uint32_t display_height) {
+  std::lock_guard<std::mutex> lock(lock_);
+  return IsCurrentOutputBufferCollectionUsableLocked(min_frame_count, max_frame_count, coded_width,
+                                                     coded_height, stride, display_width,
+                                                     display_height);
+}
+
+bool CodecAdapterVp9::IsCurrentOutputBufferCollectionUsableLocked(
+    uint32_t min_frame_count, uint32_t max_frame_count, uint32_t coded_width, uint32_t coded_height,
+    uint32_t stride, uint32_t display_width, uint32_t display_height) {
   DLOG(
       "min_frame_count: %u max_frame_count: %u coded_width: %u coded_height: %u stride: %u "
       "display_width: %u display_height: %u",
@@ -1387,6 +1423,11 @@ bool CodecAdapterVp9::IsCurrentOutputBufferCollectionUsable(
     return false;
   }
   fuchsia_sysmem2::BufferCollectionInfo& info = output_buffer_collection_info_.value();
+  if (all_output_buffers_.empty() || all_output_buffers_.size() != info.buffers()->size() ||
+      all_output_packets_.empty()) {
+    LOG(DEBUG, "output buffers/packets not configured");
+    return false;
+  }
   ZX_DEBUG_ASSERT(info.settings()->image_format_constraints().has_value());
   if (min_frame_count > info.buffers()->size()) {
     LOG(DEBUG, "min_frame_count > info.buffer_count");
@@ -1531,7 +1572,11 @@ zx_status_t CodecAdapterVp9::InitializeFrames(uint32_t min_frame_count, uint32_t
   // before triggering mid-stream format change.  Later, frames satisfying these
   // stashed parameters will be handed to the decoder via InitializedFrames(),
   // unless CoreCodecStopStream() happens first.
-  uint32_t output_buffer_count = 0;
+  video_->AssertVideoDecoderLockHeld();
+  ZX_DEBUG_ASSERT(decoder_ && video_->IsDecoderCurrent(decoder_));
+
+  bool is_usable = false;
+  uint64_t expected_output_buffers_generation = 0;
   {  // scope lock
     std::lock_guard<std::mutex> lock(lock_);
 
@@ -1546,29 +1591,39 @@ zx_status_t CodecAdapterVp9::InitializeFrames(uint32_t min_frame_count, uint32_t
     stride_ = stride;
     display_width_ = display_width;
     display_height_ = display_height;
-    output_buffer_count = static_cast<uint32_t>(all_output_buffers_.size());
+    uint32_t output_buffer_count = static_cast<uint32_t>(all_output_buffers_.size());
+
+    // After a stream switch, the new Vp9Decoder won't have any frames, and needs
+    // InitializedFrames() to get called to set up the frames, and the Vp9Decoder won't have checked
+    // IsCurrentOutputBufferCollectionUsable() itself since it knows it needs frames configured
+    // using InitializedFrames().  However, we can still check here whether the current buffer
+    // collection, that was (before the stream switch) used with a previous Vp9Decoder instance, can
+    // still be used with the new Vp9Decoder instance.  This does require that we be able to
+    // indicate via InitializedFrames() the downstream usage count of each frame (0 if initially
+    // free).
+    is_usable = IsCurrentOutputBufferCollectionUsableLocked(
+        output_buffer_count, output_buffer_count, coded_width, coded_height, stride, display_width,
+        display_height);
+    expected_output_buffers_generation = output_buffers_generation_;
   }  // ~lock
 
-  // After a stream switch, the new Vp9Decoder won't have any frames, and needs InitializedFrames()
-  // to get called to set up the frames, and the Vp9Decoder won't have checked
-  // IsCurrentOutputBufferCollectionUsable() itself since it knows it needs frames configured using
-  // InitializedFrames().  However, we can still check here whether the current buffer collection,
-  // that was (before the stream switch) used with a previous Vp9Decoder instance, can still
-  // be used with the new Vp9Decoder instance.  This does require that we be able to indicate
-  // via InitializedFrames() the downstream usage count of each frame (0 if initially free).
-  if (IsCurrentOutputBufferCollectionUsable(output_buffer_count, output_buffer_count, coded_width,
-                                            coded_height, stride, display_width, display_height)) {
+  if (is_usable) {
     DLOG("IsCurrentOutputBufferCollectionUsable() true");
     // The core codec won't output any more packets until we call InitializedFrames(), but when the
     // core codec does output more packets, we need to send updated format info first.
     //
     // TODO(dustingreen): This may be unnecessary / redundant.
     events_->onCoreCodecOutputFormatChange();
-    shared_fidl_sequence_closure_queue_->Enqueue([this] {
+    ExpectedBufferConfigTarget target{
+        .decoder = decoder_,
+        .decoder_generation = decoder_generation_,
+        .output_buffers_generation = expected_output_buffers_generation,
+    };
+    shared_fidl_sequence_closure_queue_->Enqueue([this, target] {
       // We have to run this on the shared fidl sequence since that's what CodecImpl is using to
       // process RecycleOutputPacket(); we need to avoid this running concurrently with
       // CoreCodecRecycleOutputPacket().
-      MidStreamOutputBufferConfigInternal(false);
+      MidStreamOutputBufferConfigInternal(false, target);
     });
     return ZX_OK;
   }

@@ -6,6 +6,7 @@
 #include <fidl/fuchsia.hardware.clock/cpp/wire_test_base.h>
 #include <fidl/fuchsia.media/cpp/fidl.h>
 #include <fidl/fuchsia.mediacodec/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/wire_test_base.h>
 #include <lib/async-loop/default.h>
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
@@ -14,19 +15,82 @@
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/media/codec_impl/codec_buffer.h>
 #include <lib/media/codec_impl/codec_packet.h>
+#include <lib/sync/cpp/completion.h>
 #include <lib/zx/eventpair.h>
 #include <zircon/types.h>
 
+#include <atomic>
+#include <cstring>
+#include <memory>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include "src/devices/testing/mock-ddk/mock-device.h"
 #include "src/media/drivers/amlogic_decoder/codec_adapter_h264_multi.h"
+#include "src/media/drivers/amlogic_decoder/codec_adapter_vp9.h"
 #include "src/media/drivers/amlogic_decoder/device_ctx.h"
+#include "src/media/drivers/amlogic_decoder/registers.h"
 
 namespace amlogic_decoder {
 namespace test {
+
+class FakeBufferCollection : public fidl::testing::WireTestBase<fuchsia_sysmem2::BufferCollection> {
+ public:
+  void SetName(SetNameRequestView request, SetNameCompleter::Sync& completer) override {}
+  void SetDebugClientInfo(SetDebugClientInfoRequestView request,
+                          SetDebugClientInfoCompleter::Sync& completer) override {}
+  void SetConstraints(SetConstraintsRequestView request,
+                      SetConstraintsCompleter::Sync& completer) override {
+    if (request->has_constraints() && request->constraints().has_buffer_memory_constraints()) {
+      const auto& bmc = request->constraints().buffer_memory_constraints();
+      if (bmc.has_min_size_bytes()) {
+        min_size_bytes_ = bmc.min_size_bytes();
+      }
+      if (bmc.has_secure_required()) {
+        is_secure_ = bmc.secure_required();
+      }
+    }
+  }
+  void WaitForAllBuffersAllocated(WaitForAllBuffersAllocatedCompleter::Sync& completer) override {
+    fidl::Arena<> arena;
+    zx::vmo vmo;
+    zx_status_t status = zx::vmo::create(min_size_bytes_, 0, &vmo);
+    ZX_ASSERT(status == ZX_OK);
+    auto buffer_settings = fuchsia_sysmem2::wire::BufferMemorySettings::Builder(arena)
+                               .size_bytes(min_size_bytes_)
+                               .is_physically_contiguous(true)
+                               .is_secure(is_secure_)
+                               .Build();
+    auto single_settings = fuchsia_sysmem2::wire::SingleBufferSettings::Builder(arena)
+                               .buffer_settings(buffer_settings)
+                               .Build();
+    fidl::VectorView<fuchsia_sysmem2::wire::VmoBuffer> buffers(arena, 1);
+    buffers[0] = fuchsia_sysmem2::wire::VmoBuffer::Builder(arena)
+                     .vmo(std::move(vmo))
+                     .vmo_usable_start(0)
+                     .Build();
+    auto info = fuchsia_sysmem2::wire::BufferCollectionInfo::Builder(arena)
+                    .settings(single_settings)
+                    .buffers(std::move(buffers))
+                    .Build();
+    auto response =
+        fuchsia_sysmem2::wire::BufferCollectionWaitForAllBuffersAllocatedResponse::Builder(arena)
+            .buffer_collection_info(info)
+            .Build();
+    completer.ReplySuccess(response);
+  }
+
+  void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) final {
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+
+ private:
+  uint64_t min_size_bytes_ = zx_system_get_page_size();
+  bool is_secure_ = false;
+};
 
 class FakeSysmem : public fidl::testing::WireTestBase<fuchsia_sysmem2::Allocator> {
  public:
@@ -35,18 +99,44 @@ class FakeSysmem : public fidl::testing::WireTestBase<fuchsia_sysmem2::Allocator
   void SetDebugClientInfo(SetDebugClientInfoRequestView request,
                           SetDebugClientInfoCompleter::Sync& completer) override {}
 
+  void AllocateNonSharedCollection(AllocateNonSharedCollectionRequestView request,
+                                   AllocateNonSharedCollectionCompleter::Sync& completer) override {
+    if (request->has_collection_request()) {
+      auto collection = std::make_unique<FakeBufferCollection>();
+      collection_bindings_.AddBinding(async_get_default_dispatcher(),
+                                      std::move(request->collection_request()), collection.get(),
+                                      fidl::kIgnoreBindingClosure);
+      collections_.push_back(std::move(collection));
+    }
+  }
+
   void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) final {
     completer.Close(ZX_ERR_NOT_SUPPORTED);
   }
+
+ private:
+  std::vector<std::unique_ptr<FakeBufferCollection>> collections_;
+  fidl::ServerBindingGroup<fuchsia_sysmem2::BufferCollection> collection_bindings_;
 };
 
 class FakeCanvas : public fidl::testing::WireTestBase<fuchsia_hardware_amlogiccanvas::Device> {
  public:
   FakeCanvas() {}
 
+  void Config(ConfigRequestView request, ConfigCompleter::Sync& completer) override {
+    completer.ReplySuccess(next_canvas_idx_++);
+  }
+
+  void Free(FreeRequestView request, FreeCompleter::Sync& completer) override {
+    completer.ReplySuccess();
+  }
+
   void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) final {
     completer.Close(ZX_ERR_NOT_SUPPORTED);
   }
+
+ private:
+  uint8_t next_canvas_idx_ = 1;
 };
 
 struct IncomingNamespace {
@@ -111,6 +201,13 @@ class BindingTest : public testing::Test {
  protected:
   void SetUp() override { ASSERT_EQ(ZX_OK, incoming_loop_.StartThread("incoming-ns-thread")); }
 
+  void TearDown() override {
+    stop_fake_dma_thread_ = true;
+    if (fake_dma_thread_.joinable()) {
+      fake_dma_thread_.join();
+    }
+  }
+
   void InitPdev() {
     fdf_fake::FakePDev::Config config;
     config.use_fake_bti = true;
@@ -123,8 +220,12 @@ class BindingTest : public testing::Test {
     for (uint32_t i = 0; i < config.device_info->mmio_count; i++) {
       // Large enough for any memory range, including AOBUS and CBUS.
       constexpr uint64_t kMmioSize = 0x100000;
+      constexpr uint32_t kDosbusMmioIndex = 3;
       zx::vmo vmo;
       ASSERT_EQ(ZX_OK, zx::vmo::create(kMmioSize, 0, &vmo));
+      if (i == kDosbusMmioIndex) {
+        ASSERT_EQ(ZX_OK, vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dosbus_vmo_));
+      }
       auto mmio_buffer =
           fdf::MmioBuffer::Create(0, kMmioSize, std::move(vmo), ZX_CACHE_POLICY_CACHED);
       ASSERT_EQ(ZX_OK, mmio_buffer.status_value());
@@ -161,7 +262,7 @@ class BindingTest : public testing::Test {
       ASSERT_EQ(
           ZX_OK,
           infra->outgoing_canvas
-              .AddService<fuchsia_hardware_platform_device::Service>(
+              .AddService<fuchsia_hardware_amlogiccanvas::Service>(
                   fuchsia_hardware_amlogiccanvas::Service::InstanceHandler(
                       {.device = infra->fake_canvas.bind_handler(async_get_default_dispatcher())}))
               .status_value());
@@ -203,12 +304,77 @@ class BindingTest : public testing::Test {
   }
 
   void InitFirmware() {
-    // Firmware that's smaller than the header size will be ignored.
-    root_->SetFirmware(std::vector<uint8_t>{0}, "amlogic_video_ucode.bin");
+    struct PackageEntryHeader {
+      char name[32];
+      char format[32];
+      char cpu[32];
+      uint32_t length;
+      uint8_t padding[256 - 96 - sizeof(uint32_t)];
+    };
+    static_assert(sizeof(PackageEntryHeader) == 256);
+
+    struct FirmwareHeader {
+      uint32_t magic;
+      uint32_t checksum;
+      uint8_t name[32];
+      uint8_t cpu[16];
+      uint8_t format[32];
+      uint8_t version[32];
+      uint8_t author[32];
+      uint8_t date[32];
+      uint8_t commit[16];
+      uint32_t data_size;
+      uint8_t time;
+      uint8_t padding[512 - 200 - sizeof(uint32_t) - 1];
+    };
+    static_assert(sizeof(FirmwareHeader) == 512);
+
+    // 256-byte signature + 256-byte package header.
+    std::vector<uint8_t> blob(512, 0);
+    auto append_entry = [&blob](const char* cpu, const char* format, uint32_t payload_size) {
+      PackageEntryHeader pkg = {};
+      std::strncpy(pkg.cpu, cpu, sizeof(pkg.cpu) - 1);
+      std::strncpy(pkg.format, format, sizeof(pkg.format) - 1);
+      pkg.length = sizeof(FirmwareHeader) + payload_size;
+
+      FirmwareHeader fw = {};
+      fw.data_size = payload_size;
+
+      const size_t old_size = blob.size();
+      blob.resize(old_size + sizeof(pkg) + sizeof(fw) + payload_size, 0);
+      std::memcpy(blob.data() + old_size, &pkg, sizeof(pkg));
+      std::memcpy(blob.data() + old_size + sizeof(pkg), &fw, sizeof(fw));
+    };
+
+    // DeviceType::kSM1 looks up cpu = "sm1".
+    append_entry("sm1", "vp9_mmu", 16 * 1024);
+    // H264MultiDecoder::LoadSecondaryFirmware() reads up to offset 0x7000.
+    append_entry("sm1", "h264_multi", 32 * 1024);
+    root_->SetFirmware(std::move(blob), "amlogic_video_ucode.bin");
+  }
+
+  void StartFakeImemDmaCompleter() {
+    if (!dosbus_vmo_.is_valid() || fake_dma_thread_.joinable()) {
+      return;
+    }
+    fake_dma_thread_ = std::thread([this] {
+      const uint64_t offsets[] = {ImemDmaCtrl::Get().addr(), HevcImemDmaCtrl::Get().addr()};
+      while (!stop_fake_dma_thread_.load(std::memory_order_relaxed)) {
+        for (uint64_t offset : offsets) {
+          uint32_t val = 0;
+          if (dosbus_vmo_.read(&val, offset, sizeof(val)) == ZX_OK && (val & 0x8000) != 0) {
+            uint32_t cleared = val & ~0x8000u;
+            dosbus_vmo_.write(&cleared, offset, sizeof(cleared));
+          }
+        }
+        zx::nanosleep(zx::deadline_after(zx::usec(100)));
+      }
+    });
   }
 
   DeviceCtx* Init() {
     InitPdev();
+    StartFakeImemDmaCompleter();
     InitSysmem();
     InitCanvas();
     InitGclkVdec();
@@ -226,6 +392,9 @@ class BindingTest : public testing::Test {
     return device.release();
   }
 
+  zx::vmo dosbus_vmo_;
+  std::atomic<bool> stop_fake_dma_thread_{false};
+  std::thread fake_dma_thread_;
   async::Loop incoming_loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
   async_patterns::TestDispatcherBound<IncomingNamespace> incoming_{incoming_loop_.dispatcher(),
                                                                    std::in_place};
@@ -514,6 +683,745 @@ TEST_F(BindingTest, H264AdapterAvccToctouRace) {
   device->DdkAsyncRemove();
   mock_ddk::ReleaseFlaggedDevices(root_.get());
   root_.reset();
+}
+
+namespace {
+
+fuchsia_sysmem2::BufferCollectionInfo MakeOutputBufferCollectionInfo(uint32_t buffer_count) {
+  fuchsia_sysmem2::BufferCollectionInfo info;
+  auto& settings = info.settings().emplace();
+  auto& bs = settings.buffer_settings().emplace();
+  bs.is_physically_contiguous(true);
+  bs.is_secure(false);
+  bs.size_bytes(4096);
+
+  auto& ifc = settings.image_format_constraints().emplace();
+  ifc.pixel_format(fuchsia_images2::PixelFormat::kNv12);
+  ifc.pixel_format_modifier(fuchsia_images2::PixelFormatModifier::kLinear);
+  ifc.color_spaces(std::vector<fuchsia_images2::ColorSpace>{fuchsia_images2::ColorSpace::kRec709});
+  ifc.min_size(fuchsia_math::SizeU(16, 16));
+  ifc.max_size(fuchsia_math::SizeU(4096, 4096));
+  ifc.min_bytes_per_row(32);
+  ifc.max_bytes_per_row(0xFFFFFFFF);
+  ifc.max_width_times_height(4096 * 2176);
+  ifc.size_alignment(fuchsia_math::SizeU(16, 16));
+  ifc.bytes_per_row_divisor(32);
+  ifc.start_offset_divisor(2);
+  ifc.display_rect_alignment(fuchsia_math::SizeU(1, 1));
+
+  auto& buffers = info.buffers().emplace();
+  buffers.resize(buffer_count);
+  for (uint32_t i = 0; i < buffer_count; ++i) {
+    zx::vmo vmo;
+    ZX_ASSERT(zx::vmo::create(4096, 0, &vmo) == ZX_OK);
+    buffers[i].vmo(std::move(vmo));
+    buffers[i].vmo_usable_start(0);
+  }
+  return info;
+}
+
+template <typename AdapterT>
+void ConfigureAdapterOutputBuffers(AdapterT* adapter, uint32_t buffer_count,
+                                   std::vector<std::unique_ptr<CodecBufferForTest>>* out_buffers,
+                                   std::vector<std::unique_ptr<CodecPacket>>* out_packets) {
+  auto output_info = MakeOutputBufferCollectionInfo(buffer_count);
+  adapter->CoreCodecSetBufferCollectionInfo(kOutputPort, output_info);
+  out_buffers->clear();
+  out_packets->clear();
+  for (uint32_t i = 0; i < buffer_count; ++i) {
+    auto buf = std::make_unique<CodecBufferForTest>(4096, i, false);
+    adapter->CoreCodecAddBuffer(kOutputPort, buf.get());
+    out_buffers->push_back(std::move(buf));
+    out_packets->push_back(std::make_unique<CodecPacketForTest>(i));
+  }
+  adapter->CoreCodecConfigureBuffers(kOutputPort, *out_packets);
+}
+
+template <typename Fn>
+void RunWithSharedFidlBlocked(DeviceCtx* device, Fn&& fn) {
+  struct BlockerState {
+    libsync::Completion entered;
+    libsync::Completion release;
+    libsync::Completion exited;
+  };
+  auto state = std::make_shared<BlockerState>();
+  ASSERT_EQ(ZX_OK, async::PostTask(device->driver()->shared_fidl_loop()->dispatcher(), [state] {
+              state->entered.Signal();
+              state->release.Wait();
+              state->exited.Signal();
+            }));
+  state->entered.Wait();
+  auto release_on_exit = fit::defer([state] {
+    state->release.Signal();
+    state->exited.Wait();
+  });
+  fn();
+}
+
+void DrainSharedFidl(DeviceCtx* device) {
+  libsync::Completion drained;
+  ZX_ASSERT(async::PostTask(device->driver()->shared_fidl_loop()->dispatcher(),
+                            [&drained] { drained.Signal(); }) == ZX_OK);
+  drained.Wait();
+}
+
+}  // namespace
+
+class CodecAdapterVp9Test : public BindingTest {
+ protected:
+  static constexpr uint32_t kVp9OutputBufferCount = 9;
+
+  std::unique_ptr<CodecAdapterVp9> CreateVp9Adapter(DeviceCtx* device, std::mutex& lock,
+                                                    CodecAdapterEvents* events) {
+    std::unique_ptr<CodecAdapterVp9> adapter;
+    libsync::Completion created;
+    ZX_ASSERT(async::PostTask(device->driver()->shared_fidl_loop()->dispatcher(), [&] {
+                adapter = std::make_unique<CodecAdapterVp9>(lock, events, device);
+                created.Signal();
+              }) == ZX_OK);
+    created.Wait();
+
+    auto format_details = std::make_shared<fuchsia_media::FormatDetails>();
+    format_details->mime_type("video/vp9");
+    adapter->CoreCodecInit(format_details);
+    adapter->CoreCodecSetSecureMemoryMode(kInputPort, fuchsia_mediacodec::SecureMemoryMode::kOff);
+    adapter->CoreCodecSetSecureMemoryMode(kOutputPort, fuchsia_mediacodec::SecureMemoryMode::kOff);
+
+    fuchsia_sysmem2::BufferCollectionInfo input_info;
+    auto& bs = input_info.settings().emplace().buffer_settings().emplace();
+    bs.is_physically_contiguous(false);
+    bs.is_secure(false);
+    bs.size_bytes(4096);
+    adapter->CoreCodecSetBufferCollectionInfo(kInputPort, input_info);
+    return adapter;
+  }
+
+  void DestroyVp9Adapter(DeviceCtx* device, std::unique_ptr<CodecAdapterVp9>& adapter) {
+    libsync::Completion deleted;
+    ZX_ASSERT(async::PostTask(device->driver()->shared_fidl_loop()->dispatcher(), [&] {
+                adapter.reset();
+                deleted.Signal();
+              }) == ZX_OK);
+    deleted.Wait();
+  }
+
+  void PrepareVp9DecoderToSwapIn(CodecAdapterVp9* adapter) {
+    {
+      std::lock_guard<std::mutex> lock(adapter->lock_);
+      adapter->is_process_input_queued_ = true;
+    }
+    std::lock_guard<std::mutex> lock(*adapter->video_->video_decoder_lock());
+    adapter->queued_frame_sizes_.push_back(1);
+  }
+
+  void SwapInAndPrepareForInitializeFrames(CodecAdapterVp9* adapter) {
+    PrepareVp9DecoderToSwapIn(adapter);
+    {
+      std::lock_guard<std::mutex> lock(*adapter->video_->video_decoder_lock());
+      adapter->video_->TryToReschedule();
+      ZX_ASSERT(adapter->video_->video_decoder() == adapter->decoder_);
+      adapter->decoder_->state_ = Vp9Decoder::DecoderState::kPausedAtHeader;
+      adapter->queued_frame_sizes_.clear();
+    }
+    {
+      std::lock_guard<std::mutex> lock(adapter->lock_);
+      adapter->is_process_input_queued_ = false;
+    }
+  }
+
+  zx_status_t CallInitializeFrames(CodecAdapterVp9* adapter) {
+    std::lock_guard<std::mutex> lock(*adapter->video_->video_decoder_lock());
+    return adapter->InitializeFrames(kVp9OutputBufferCount, kVp9OutputBufferCount, 64, 32, 64, 64,
+                                     32, false, 1, 1);
+  }
+
+  Vp9Decoder* GetDecoder(CodecAdapterVp9* adapter) {
+    std::lock_guard<std::mutex> lock(*adapter->video_->video_decoder_lock());
+    return adapter->decoder_;
+  }
+
+  VideoDecoder* GetCurrentVideoDecoder(DeviceCtx* device) {
+    std::lock_guard<std::mutex> lock(*device->video()->video_decoder_lock());
+    return device->video()->video_decoder();
+  }
+
+  uint32_t GetValidFramesCount(Vp9Decoder* decoder, AmlogicVideo* video) {
+    std::lock_guard<std::mutex> lock(*video->video_decoder_lock());
+    return decoder->valid_frames_count_;
+  }
+
+  bool GetWaitingForNewFrames(Vp9Decoder* decoder, AmlogicVideo* video) {
+    std::lock_guard<std::mutex> lock(*video->video_decoder_lock());
+    return decoder->waiting_for_new_frames_;
+  }
+
+  void MarkWaitingForNewFrames(Vp9Decoder* decoder, AmlogicVideo* video) {
+    std::lock_guard<std::mutex> lock(*video->video_decoder_lock());
+    decoder->waiting_for_new_frames_ = true;
+  }
+
+  void CleanupDevice(DeviceCtx* device) {
+    device->DdkAsyncRemove();
+    mock_ddk::ReleaseFlaggedDevices(root_.get());
+    root_.reset();
+  }
+};
+
+TEST_F(CodecAdapterVp9Test, InitializeFramesPositiveControl) {
+  auto* device = Init();
+  DummyEvents events;
+  std::mutex lock;
+  auto adapter = CreateVp9Adapter(device, lock, &events);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers;
+  std::vector<std::unique_ptr<CodecPacket>> packets;
+  ConfigureAdapterOutputBuffers(adapter.get(), kVp9OutputBufferCount, &buffers, &packets);
+
+  adapter->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter.get());
+  Vp9Decoder* decoder = GetDecoder(adapter.get());
+  ASSERT_NE(nullptr, decoder);
+  EXPECT_EQ(decoder, GetCurrentVideoDecoder(device));
+
+  MarkWaitingForNewFrames(decoder, device->video());
+  ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter.get()));
+  DrainSharedFidl(device);
+
+  EXPECT_EQ(kVp9OutputBufferCount, GetValidFramesCount(decoder, device->video()));
+  EXPECT_FALSE(GetWaitingForNewFrames(decoder, device->video()));
+
+  adapter->CoreCodecStopStream();
+  DestroyVp9Adapter(device, adapter);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterVp9Test, StaleInitializeFramesDroppedAfterStopStream) {
+  auto* device = Init();
+  DummyEvents events;
+  std::mutex lock;
+  auto adapter = CreateVp9Adapter(device, lock, &events);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers;
+  std::vector<std::unique_ptr<CodecPacket>> packets;
+  ConfigureAdapterOutputBuffers(adapter.get(), kVp9OutputBufferCount, &buffers, &packets);
+
+  adapter->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter.get());
+
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter.get()));
+    adapter->CoreCodecStopStream();
+  }));
+  DrainSharedFidl(device);
+
+  EXPECT_EQ(nullptr, GetDecoder(adapter.get()));
+  EXPECT_EQ(nullptr, GetCurrentVideoDecoder(device));
+
+  DestroyVp9Adapter(device, adapter);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterVp9Test, StaleInitializeFramesDroppedWithForeignDecoder) {
+  auto* device = Init();
+  DummyEvents events_a;
+  DummyEvents events_b;
+  std::mutex lock_a;
+  std::mutex lock_b;
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers_a;
+  std::vector<std::unique_ptr<CodecPacket>> packets_a;
+  auto adapter_a = CreateVp9Adapter(device, lock_a, &events_a);
+  auto adapter_b = CreateVp9Adapter(device, lock_b, &events_b);
+
+  ConfigureAdapterOutputBuffers(adapter_a.get(), kVp9OutputBufferCount, &buffers_a, &packets_a);
+
+  adapter_a->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter_a.get());
+
+  // Start adapter_b and ensure it is ready to be swapped in by TryToReschedule() when adapter_a
+  // stops.
+  adapter_b->CoreCodecStartStream();
+  Vp9Decoder* decoder_b = GetDecoder(adapter_b.get());
+  ASSERT_NE(nullptr, decoder_b);
+  PrepareVp9DecoderToSwapIn(adapter_b.get());
+
+  // Enqueue stale closure from adapter_a, then stop adapter_a (which swaps in adapter_b) while
+  // keeping adapter_a's output buffers configured so the stale closure passes the lock_ buffer
+  // checks and reaches the video_decoder_lock() guard while decoder_b is active.
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter_a.get()));
+    adapter_a->CoreCodecStopStream();
+    ASSERT_EQ(decoder_b, GetCurrentVideoDecoder(device));
+  }));
+  DrainSharedFidl(device);
+
+  EXPECT_EQ(decoder_b, GetCurrentVideoDecoder(device));
+  EXPECT_EQ(0u, GetValidFramesCount(decoder_b, device->video()));
+
+  adapter_b->CoreCodecStopStream();
+  DestroyVp9Adapter(device, adapter_a);
+  DestroyVp9Adapter(device, adapter_b);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterVp9Test, StaleInitializeFramesDroppedWithForeignDecoderAndFreedBuffers) {
+  auto* device = Init();
+  DummyEvents events_a;
+  DummyEvents events_b;
+  std::mutex lock_a;
+  std::mutex lock_b;
+  auto adapter_a = CreateVp9Adapter(device, lock_a, &events_a);
+  auto adapter_b = CreateVp9Adapter(device, lock_b, &events_b);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers_a;
+  std::vector<std::unique_ptr<CodecPacket>> packets_a;
+  ConfigureAdapterOutputBuffers(adapter_a.get(), kVp9OutputBufferCount, &buffers_a, &packets_a);
+
+  adapter_a->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter_a.get());
+
+  // Start adapter_b and ensure it is ready to be swapped in by TryToReschedule() when adapter_a
+  // stops.
+  adapter_b->CoreCodecStartStream();
+  Vp9Decoder* decoder_b = GetDecoder(adapter_b.get());
+  ASSERT_NE(nullptr, decoder_b);
+  PrepareVp9DecoderToSwapIn(adapter_b.get());
+
+  // Enqueue stale closure from adapter_a, then stop adapter_a (which swaps in adapter_b),
+  // unconfigure and free adapter_a's buffers before releasing shared_fidl.
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter_a.get()));
+    adapter_a->CoreCodecStopStream();
+    ASSERT_EQ(decoder_b, GetCurrentVideoDecoder(device));
+
+    adapter_a->CoreCodecEnsureBuffersNotConfigured(kOutputPort);
+    packets_a.clear();
+    buffers_a.clear();
+  }));
+  DrainSharedFidl(device);
+
+  EXPECT_EQ(0u, GetValidFramesCount(decoder_b, device->video()));
+
+  adapter_b->CoreCodecStopStream();
+  DestroyVp9Adapter(device, adapter_a);
+  DestroyVp9Adapter(device, adapter_b);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterVp9Test, StaleInitializeFramesDroppedAfterSameAdapterStreamRestart) {
+  auto* device = Init();
+  DummyEvents events;
+  std::mutex lock;
+  auto adapter = CreateVp9Adapter(device, lock, &events);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers;
+  std::vector<std::unique_ptr<CodecPacket>> packets;
+  ConfigureAdapterOutputBuffers(adapter.get(), kVp9OutputBufferCount, &buffers, &packets);
+
+  adapter->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter.get());
+
+  Vp9Decoder* decoder_stream2 = nullptr;
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter.get()));
+    adapter->CoreCodecStopStream();
+    adapter->CoreCodecStartStream();
+    SwapInAndPrepareForInitializeFrames(adapter.get());
+    decoder_stream2 = GetDecoder(adapter.get());
+    ASSERT_NE(nullptr, decoder_stream2);
+    ASSERT_EQ(decoder_stream2, GetCurrentVideoDecoder(device));
+  }));
+  DrainSharedFidl(device);
+
+  EXPECT_EQ(0u, GetValidFramesCount(decoder_stream2, device->video()));
+
+  adapter->CoreCodecStopStream();
+  DestroyVp9Adapter(device, adapter);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterVp9Test, StaleInitializeFramesDroppedAfterBuffersUnconfigured) {
+  auto* device = Init();
+  DummyEvents events;
+  std::mutex lock;
+  auto adapter = CreateVp9Adapter(device, lock, &events);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers;
+  std::vector<std::unique_ptr<CodecPacket>> packets;
+  ConfigureAdapterOutputBuffers(adapter.get(), kVp9OutputBufferCount, &buffers, &packets);
+
+  adapter->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter.get());
+  Vp9Decoder* decoder = GetDecoder(adapter.get());
+  ASSERT_NE(nullptr, decoder);
+
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter.get()));
+    adapter->CoreCodecEnsureBuffersNotConfigured(kOutputPort);
+    packets.clear();
+    buffers.clear();
+  }));
+  DrainSharedFidl(device);
+
+  EXPECT_EQ(0u, GetValidFramesCount(decoder, device->video()));
+
+  adapter->CoreCodecStopStream();
+  DestroyVp9Adapter(device, adapter);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterVp9Test, StaleInitializeFramesDroppedAfterBuffersReconfigured) {
+  auto* device = Init();
+  DummyEvents events;
+  std::mutex lock;
+  auto adapter = CreateVp9Adapter(device, lock, &events);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers;
+  std::vector<std::unique_ptr<CodecPacket>> packets;
+  ConfigureAdapterOutputBuffers(adapter.get(), kVp9OutputBufferCount, &buffers, &packets);
+
+  adapter->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter.get());
+  Vp9Decoder* decoder = GetDecoder(adapter.get());
+  ASSERT_NE(nullptr, decoder);
+
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter.get()));
+    adapter->CoreCodecEnsureBuffersNotConfigured(kOutputPort);
+    packets.clear();
+    buffers.clear();
+    // Reconfigure output buffers before the stale closure runs so all_output_buffers_ is
+    // non-empty and output_buffers_generation_ must reject the stale closure.
+    ConfigureAdapterOutputBuffers(adapter.get(), kVp9OutputBufferCount, &buffers, &packets);
+  }));
+  DrainSharedFidl(device);
+
+  EXPECT_EQ(0u, GetValidFramesCount(decoder, device->video()));
+
+  adapter->CoreCodecStopStream();
+  DestroyVp9Adapter(device, adapter);
+  CleanupDevice(device);
+}
+
+class CodecAdapterH264MultiTest : public BindingTest {
+ protected:
+  static constexpr uint32_t kH264OutputBufferCount = 4;
+
+  std::unique_ptr<CodecAdapterH264Multi> CreateH264Adapter(DeviceCtx* device, std::mutex& lock,
+                                                           CodecAdapterEvents* events) {
+    std::unique_ptr<CodecAdapterH264Multi> adapter;
+    libsync::Completion created;
+    ZX_ASSERT(async::PostTask(device->driver()->shared_fidl_loop()->dispatcher(), [&] {
+                adapter = std::make_unique<CodecAdapterH264Multi>(lock, events, device);
+                created.Signal();
+              }) == ZX_OK);
+    created.Wait();
+
+    auto format_details = std::make_shared<fuchsia_media::FormatDetails>();
+    format_details->mime_type("video/h264");
+    adapter->CoreCodecInit(format_details);
+    adapter->CoreCodecSetSecureMemoryMode(kInputPort, fuchsia_mediacodec::SecureMemoryMode::kOff);
+    adapter->CoreCodecSetSecureMemoryMode(kOutputPort, fuchsia_mediacodec::SecureMemoryMode::kOff);
+    return adapter;
+  }
+
+  void DestroyH264Adapter(DeviceCtx* device, std::unique_ptr<CodecAdapterH264Multi>& adapter) {
+    libsync::Completion deleted;
+    ZX_ASSERT(async::PostTask(device->driver()->shared_fidl_loop()->dispatcher(), [&] {
+                adapter.reset();
+                deleted.Signal();
+              }) == ZX_OK);
+    deleted.Wait();
+  }
+
+  void FenceCoreLoop(CodecAdapterH264Multi* adapter) {
+    libsync::Completion done;
+    ZX_ASSERT(async::PostTask(adapter->core_loop_.dispatcher(), [&done] { done.Signal(); }) ==
+              ZX_OK);
+    done.Wait();
+  }
+
+  void SwapInAndPrepareForInitializeFrames(CodecAdapterH264Multi* adapter) {
+    {
+      std::lock_guard<std::mutex> lock(*adapter->video_->video_decoder_lock());
+      adapter->video_->TryToReschedule();
+    }
+    // Wait for AsyncPumpDecoder() queued by SwappedIn() to finish before forcing state.
+    FenceCoreLoop(adapter);
+    {
+      std::lock_guard<std::mutex> lock(*adapter->video_->video_decoder_lock());
+      ZX_ASSERT(adapter->video_->video_decoder() == adapter->decoder_);
+      adapter->decoder_->state_ = H264MultiDecoder::DecoderState::kWaitingForConfigChange;
+      adapter->decoder_->is_decoder_started_ = true;
+      adapter->decoder_->waiting_for_surfaces_ = true;
+    }
+  }
+
+  zx_status_t CallInitializeFrames(CodecAdapterH264Multi* adapter) {
+    std::lock_guard<std::mutex> lock(*adapter->video_->video_decoder_lock());
+    return adapter->InitializeFrames(kH264OutputBufferCount, 24, 64, 32, 64, 64, 32, false, 1, 1);
+  }
+
+  H264MultiDecoder* GetDecoder(CodecAdapterH264Multi* adapter) {
+    std::lock_guard<std::mutex> lock(*adapter->video_->video_decoder_lock());
+    return adapter->decoder_;
+  }
+
+  VideoDecoder* GetCurrentVideoDecoder(DeviceCtx* device) {
+    std::lock_guard<std::mutex> lock(*device->video()->video_decoder_lock());
+    return device->video()->video_decoder();
+  }
+
+  size_t GetVideoFramesCount(H264MultiDecoder* decoder, AmlogicVideo* video) {
+    std::lock_guard<std::mutex> lock(*video->video_decoder_lock());
+    return decoder->video_frames_.size();
+  }
+
+  bool GetWaitingForSurfaces(H264MultiDecoder* decoder, AmlogicVideo* video) {
+    std::lock_guard<std::mutex> lock(*video->video_decoder_lock());
+    return decoder->waiting_for_surfaces_;
+  }
+
+  void CleanupDevice(DeviceCtx* device) {
+    device->DdkAsyncRemove();
+    mock_ddk::ReleaseFlaggedDevices(root_.get());
+    root_.reset();
+  }
+};
+
+TEST_F(CodecAdapterH264MultiTest, InitializeFramesPositiveControl) {
+  auto* device = Init();
+  DummyEvents events;
+  std::mutex lock;
+  auto adapter = CreateH264Adapter(device, lock, &events);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers;
+  std::vector<std::unique_ptr<CodecPacket>> packets;
+  ConfigureAdapterOutputBuffers(adapter.get(), kH264OutputBufferCount, &buffers, &packets);
+
+  adapter->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter.get());
+  H264MultiDecoder* decoder = GetDecoder(adapter.get());
+  ASSERT_NE(nullptr, decoder);
+  EXPECT_EQ(decoder, GetCurrentVideoDecoder(device));
+
+  ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter.get()));
+  DrainSharedFidl(device);
+  FenceCoreLoop(adapter.get());
+
+  EXPECT_EQ(kH264OutputBufferCount, GetVideoFramesCount(decoder, device->video()));
+  EXPECT_FALSE(GetWaitingForSurfaces(decoder, device->video()));
+
+  adapter->CoreCodecStopStream();
+  DestroyH264Adapter(device, adapter);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterH264MultiTest, StaleInitializeFramesDroppedAfterStopStream) {
+  auto* device = Init();
+  DummyEvents events;
+  std::mutex lock;
+  auto adapter = CreateH264Adapter(device, lock, &events);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers;
+  std::vector<std::unique_ptr<CodecPacket>> packets;
+  ConfigureAdapterOutputBuffers(adapter.get(), kH264OutputBufferCount, &buffers, &packets);
+
+  adapter->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter.get());
+
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter.get()));
+    adapter->CoreCodecStopStream();
+  }));
+  DrainSharedFidl(device);
+  FenceCoreLoop(adapter.get());
+
+  EXPECT_EQ(nullptr, GetDecoder(adapter.get()));
+  EXPECT_EQ(nullptr, GetCurrentVideoDecoder(device));
+
+  DestroyH264Adapter(device, adapter);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterH264MultiTest, StaleInitializeFramesDroppedWithForeignDecoder) {
+  auto* device = Init();
+  DummyEvents events_a;
+  DummyEvents events_b;
+  std::mutex lock_a;
+  std::mutex lock_b;
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers_a;
+  std::vector<std::unique_ptr<CodecPacket>> packets_a;
+  auto adapter_a = CreateH264Adapter(device, lock_a, &events_a);
+  auto adapter_b = CreateH264Adapter(device, lock_b, &events_b);
+
+  ConfigureAdapterOutputBuffers(adapter_a.get(), kH264OutputBufferCount, &buffers_a, &packets_a);
+
+  adapter_a->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter_a.get());
+
+  adapter_b->CoreCodecStartStream();
+  H264MultiDecoder* decoder_b = GetDecoder(adapter_b.get());
+  ASSERT_NE(nullptr, decoder_b);
+
+  // Enqueue stale closure from adapter_a, then stop adapter_a (which swaps in adapter_b) while
+  // keeping adapter_a's output buffers configured so the stale closure passes the lock_ buffer
+  // checks and reaches the video_decoder_lock() guard while decoder_b is active.
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter_a.get()));
+    adapter_a->CoreCodecStopStream();
+    // TryToReschedule() during CoreCodecStopStream() swapped in adapter_b's decoder.
+    ASSERT_EQ(decoder_b, GetCurrentVideoDecoder(device));
+  }));
+  DrainSharedFidl(device);
+  FenceCoreLoop(adapter_a.get());
+  FenceCoreLoop(adapter_b.get());
+
+  EXPECT_EQ(decoder_b, GetCurrentVideoDecoder(device));
+  EXPECT_EQ(0u, GetVideoFramesCount(decoder_b, device->video()));
+
+  adapter_b->CoreCodecStopStream();
+  DestroyH264Adapter(device, adapter_a);
+  DestroyH264Adapter(device, adapter_b);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterH264MultiTest, StaleInitializeFramesDroppedWithForeignDecoderAndFreedBuffers) {
+  auto* device = Init();
+  DummyEvents events_a;
+  DummyEvents events_b;
+  std::mutex lock_a;
+  std::mutex lock_b;
+  auto adapter_a = CreateH264Adapter(device, lock_a, &events_a);
+  auto adapter_b = CreateH264Adapter(device, lock_b, &events_b);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers_a;
+  std::vector<std::unique_ptr<CodecPacket>> packets_a;
+  ConfigureAdapterOutputBuffers(adapter_a.get(), kH264OutputBufferCount, &buffers_a, &packets_a);
+
+  adapter_a->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter_a.get());
+
+  adapter_b->CoreCodecStartStream();
+  H264MultiDecoder* decoder_b = GetDecoder(adapter_b.get());
+  ASSERT_NE(nullptr, decoder_b);
+
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter_a.get()));
+    adapter_a->CoreCodecStopStream();
+    // TryToReschedule() during CoreCodecStopStream() swapped in adapter_b's decoder.
+    ASSERT_EQ(decoder_b, GetCurrentVideoDecoder(device));
+    adapter_a->CoreCodecEnsureBuffersNotConfigured(kOutputPort);
+    packets_a.clear();
+    buffers_a.clear();
+  }));
+  DrainSharedFidl(device);
+  FenceCoreLoop(adapter_a.get());
+  FenceCoreLoop(adapter_b.get());
+
+  EXPECT_EQ(0u, GetVideoFramesCount(decoder_b, device->video()));
+
+  adapter_b->CoreCodecStopStream();
+  DestroyH264Adapter(device, adapter_a);
+  DestroyH264Adapter(device, adapter_b);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterH264MultiTest, StaleInitializeFramesDroppedAfterSameAdapterStreamRestart) {
+  auto* device = Init();
+  DummyEvents events;
+  std::mutex lock;
+  auto adapter = CreateH264Adapter(device, lock, &events);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers;
+  std::vector<std::unique_ptr<CodecPacket>> packets;
+  ConfigureAdapterOutputBuffers(adapter.get(), kH264OutputBufferCount, &buffers, &packets);
+
+  adapter->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter.get());
+
+  H264MultiDecoder* decoder_stream2 = nullptr;
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter.get()));
+    adapter->CoreCodecStopStream();
+    adapter->CoreCodecStartStream();
+    SwapInAndPrepareForInitializeFrames(adapter.get());
+    decoder_stream2 = GetDecoder(adapter.get());
+    ASSERT_NE(nullptr, decoder_stream2);
+    ASSERT_EQ(decoder_stream2, GetCurrentVideoDecoder(device));
+  }));
+  DrainSharedFidl(device);
+  FenceCoreLoop(adapter.get());
+
+  EXPECT_EQ(0u, GetVideoFramesCount(decoder_stream2, device->video()));
+
+  adapter->CoreCodecStopStream();
+  DestroyH264Adapter(device, adapter);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterH264MultiTest, StaleInitializeFramesDroppedAfterBuffersUnconfigured) {
+  auto* device = Init();
+  DummyEvents events;
+  std::mutex lock;
+  auto adapter = CreateH264Adapter(device, lock, &events);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers;
+  std::vector<std::unique_ptr<CodecPacket>> packets;
+  ConfigureAdapterOutputBuffers(adapter.get(), kH264OutputBufferCount, &buffers, &packets);
+
+  adapter->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter.get());
+  H264MultiDecoder* decoder = GetDecoder(adapter.get());
+  ASSERT_NE(nullptr, decoder);
+
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter.get()));
+    adapter->CoreCodecEnsureBuffersNotConfigured(kOutputPort);
+    packets.clear();
+    buffers.clear();
+  }));
+  DrainSharedFidl(device);
+  FenceCoreLoop(adapter.get());
+
+  EXPECT_EQ(0u, GetVideoFramesCount(decoder, device->video()));
+
+  adapter->CoreCodecStopStream();
+  DestroyH264Adapter(device, adapter);
+  CleanupDevice(device);
+}
+
+TEST_F(CodecAdapterH264MultiTest, StaleInitializeFramesDroppedAfterBuffersReconfigured) {
+  auto* device = Init();
+  DummyEvents events;
+  std::mutex lock;
+  auto adapter = CreateH264Adapter(device, lock, &events);
+
+  std::vector<std::unique_ptr<CodecBufferForTest>> buffers;
+  std::vector<std::unique_ptr<CodecPacket>> packets;
+  ConfigureAdapterOutputBuffers(adapter.get(), kH264OutputBufferCount, &buffers, &packets);
+
+  adapter->CoreCodecStartStream();
+  SwapInAndPrepareForInitializeFrames(adapter.get());
+  H264MultiDecoder* decoder = GetDecoder(adapter.get());
+  ASSERT_NE(nullptr, decoder);
+
+  ASSERT_NO_FATAL_FAILURE(RunWithSharedFidlBlocked(device, [&] {
+    ASSERT_EQ(ZX_OK, CallInitializeFrames(adapter.get()));
+    adapter->CoreCodecEnsureBuffersNotConfigured(kOutputPort);
+    packets.clear();
+    buffers.clear();
+    // Reconfigure output buffers before the stale closure runs so all_output_buffers_ is
+    // non-empty and output_buffers_generation_ must reject the stale closure.
+    ConfigureAdapterOutputBuffers(adapter.get(), kH264OutputBufferCount, &buffers, &packets);
+  }));
+  DrainSharedFidl(device);
+  FenceCoreLoop(adapter.get());
+
+  EXPECT_EQ(0u, GetVideoFramesCount(decoder, device->video()));
+
+  adapter->CoreCodecStopStream();
+  DestroyH264Adapter(device, adapter);
+  CleanupDevice(device);
 }
 
 }  // namespace test
