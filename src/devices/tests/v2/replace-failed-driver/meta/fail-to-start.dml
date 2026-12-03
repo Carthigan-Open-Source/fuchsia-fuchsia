@@ -6,6 +6,6 @@
     program: {
         binary: "driver/fail-to-start-driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
 }

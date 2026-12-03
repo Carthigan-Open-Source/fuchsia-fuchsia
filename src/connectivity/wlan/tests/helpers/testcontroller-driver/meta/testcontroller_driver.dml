@@ -4,7 +4,7 @@
 {
     name: "testcontroller_driver",
     program: {
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
     capabilities: [
         { service: "fuchsia.wlan.fullmac.Service" },

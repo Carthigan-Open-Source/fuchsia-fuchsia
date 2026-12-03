@@ -57,7 +57,7 @@ driver_bind_rules("parent_bind") {
   testonly = true
   dml_label = ":rebind_parent-dml"
   bind_output = "rebind_parent.bindbc"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("parent_driver") {

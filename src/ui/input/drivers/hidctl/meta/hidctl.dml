@@ -9,7 +9,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             one_of: [
-                { banjo: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+                { compat: "fuchsia,test-parent" },
                 { compat: "fuchsia,hidctl" },
             ],
         },

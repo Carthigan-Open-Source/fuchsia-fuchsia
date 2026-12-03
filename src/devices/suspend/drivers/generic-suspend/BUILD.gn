@@ -100,7 +100,7 @@ driver_bind_rules("generic-suspend-bind-with-fake-syscall") {
   dml_label = ":generic-suspend-with-fake-syscall-dml"
   bind_output = "generic-suspend-with-fake-syscall.bindbc"
   tests = "meta/generic-suspend-bind-test-with-fake-syscall.json"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("generic-suspend-driver-with-fake-syscall") {

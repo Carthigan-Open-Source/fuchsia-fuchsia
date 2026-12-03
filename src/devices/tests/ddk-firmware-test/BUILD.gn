@@ -31,7 +31,7 @@ driver_bind_rules("ddk-firmware-test-bind") {
   testonly = true
   bind_output = "test-driver-bind.bindbc"
   dml_label = ":ddk-firmware-test-driver-dml"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("ddk-firmware-test") {

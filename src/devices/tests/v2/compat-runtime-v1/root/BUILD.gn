@@ -16,7 +16,7 @@ driver_bind_rules("bind") {
   testonly = true
   dml_label = ":root-dml"
   bind_output = "root.bindbc"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("driver") {

@@ -18,13 +18,13 @@ fuchsia_driver_dml("fail-to-start-replacement-dml") {
 
 driver_bind_rules("bind") {
   dml_label = ":fail-to-start-dml"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
   bind_output = "failer.bindbc"
 }
 
 driver_bind_rules("replacement-bind") {
   dml_label = ":fail-to-start-replacement-dml"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
   bind_output = "failer-replacement.bindbc"
 }
 

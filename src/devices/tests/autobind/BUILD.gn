@@ -26,7 +26,7 @@ fuchsia_driver_dml("autobind-dml") {
 driver_bind_rules("bind") {
   dml_label = ":autobind-dml"
   bind_output = "autobind.bindbc"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("driver") {

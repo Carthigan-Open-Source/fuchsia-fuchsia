@@ -26,10 +26,7 @@ driver_bind_bytecode(
     name = "bind",
     bind_output = "fake-trippoint.bindbc",
     dml = ":fake_trippoint_dml",
-    deps = [
-        "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.test",
-    ],
+    deps = ["//src/devices/bind/fuchsia"],
 )
 
 cc_driver(

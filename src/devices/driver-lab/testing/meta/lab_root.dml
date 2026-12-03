@@ -14,7 +14,7 @@
                 {
                     rules: { "fuchsia.driver.lab.LAB_ROOT": "fuchsia.driver.lab.LAB_ROOT.SELECTED" },
                 },
-                { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+                { compat: "fuchsia,test-parent" },
             ],
         },
     },

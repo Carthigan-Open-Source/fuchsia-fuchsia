@@ -20,7 +20,7 @@ driver_bind_bytecode(
     name = "fake-usb-peripheral-bind",
     bind_output = "fake-usb-peripheral.bindbc",
     dml = ":fake-usb-peripheral-dml",
-    deps = ["//src/devices/bind/fuchsia.test"],
+    deps = ["//src/devices/bind/fuchsia"],
 )
 
 fuchsia_structured_config_cpp_elf_lib(

@@ -46,7 +46,7 @@ driver_bind_rules("dai_test-bind") {
 
 driver_bind_rules("root_test-bind") {
   dml_label = ":audio-test-root_dml"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("audio-test-root-driver") {

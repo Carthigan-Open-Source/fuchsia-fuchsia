@@ -8,10 +8,10 @@
     },
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.test.BIND_PROTOCOL.PARENT"
+            "fuchsia.COMPATIBLE": "\"fuchsia,test-parent\""
         },
         "expected": "match",
-        "name": "TestParentProtocol"
+        "name": "TestParentCompatible"
     },
     {
         "device": {

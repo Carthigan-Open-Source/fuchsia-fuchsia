@@ -4,6 +4,6 @@
 {
     name: "rebind_parent",
     program: {
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
 }

@@ -7,6 +7,6 @@
         colocate: "true",
         compat: "driver/ddk-firmware-test.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
 }

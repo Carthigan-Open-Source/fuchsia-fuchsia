@@ -18,7 +18,7 @@ driver_bind_rules("logger_driver_bind") {
   testonly = true
   bind_output = "logger_driver.bindbc"
   rules = "meta/logger_driver.bind"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("logger_driver_bin") {

@@ -5,7 +5,7 @@
     name: "fake_interconnect",
     include: [ "driver_component/driver.shard.cml" ],
     program: {
-        bind: { banjo: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
     capabilities: [
         { service: "fuchsia.hardware.interconnect.Service" },

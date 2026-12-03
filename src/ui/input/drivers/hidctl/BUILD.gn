@@ -17,10 +17,7 @@ driver_bind_rules("hidctl_bind") {
   bind_output = "hidctl.bindbc"
   dml_label = ":hidctl-dml"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.test",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("hidctl-driver") {

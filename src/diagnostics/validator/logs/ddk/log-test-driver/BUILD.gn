@@ -17,10 +17,7 @@ driver_bind_rules("log-test-driver-bind") {
   bind_output = "log-test-driver.bindbc"
   testonly = true
   dml_label = ":log-test-driver_dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.test",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

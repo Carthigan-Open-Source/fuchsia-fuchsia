@@ -17,7 +17,7 @@ driver_bind_rules("bind") {
   dml_label = ":lab_root-dml"
   bind_output = "lab_root.bindbc"
   deps = [
-    "//src/devices/bind/fuchsia.test",
+    "//src/devices/bind/fuchsia",
     "//src/devices/driver-lab/bind:fuchsia.driver.lab",
   ]
 }

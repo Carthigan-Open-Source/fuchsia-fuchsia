@@ -40,10 +40,7 @@ fuchsia_driver_dml("fake_trippoint_dml") {
 driver_bind_rules("bind") {
   bind_output = "fake-trippoint.bindbc"
   dml_label = ":fake_trippoint_dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.test",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("driver") {

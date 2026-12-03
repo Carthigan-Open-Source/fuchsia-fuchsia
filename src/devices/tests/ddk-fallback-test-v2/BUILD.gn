@@ -20,7 +20,7 @@ fuchsia_driver_dml("ddk-fallback-test-driver-dml") {
 driver_bind_rules("test-driver-bind") {
   bind_output = "test-driver-bind.bindbc"
   dml_label = ":ddk-fallback-test-driver-dml"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("ddk-fallback-test-driver-module") {

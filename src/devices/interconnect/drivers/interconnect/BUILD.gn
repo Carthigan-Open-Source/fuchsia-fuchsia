@@ -81,7 +81,7 @@ fuchsia_unittest_package("unit-test-package") {
 driver_bind_rules("fake_bind") {
   dml_label = ":fake_interconnect-dml"
   bind_output = "fake_interconnect.bindbc"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fidl("fuchsia.interconnect.test") {

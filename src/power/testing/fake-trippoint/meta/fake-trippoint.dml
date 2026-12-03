@@ -6,7 +6,7 @@
     include: [ "driver_component/driver.shard.cml" ],
     program: {
         binary: "driver/fake_trippoint.so",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
     capabilities: [
         { service: "fuchsia.hardware.temperature.Service" },

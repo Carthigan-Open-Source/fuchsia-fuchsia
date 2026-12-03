@@ -41,10 +41,7 @@ driver_bind_bytecode(
     name = "root-driver-bind",
     bind_output = "root-driver.bindbc",
     dml = ":root-driver-dml",
-    deps = [
-        "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.test",
-    ],
+    deps = ["//src/devices/bind/fuchsia"],
 )
 
 deprecated_do_not_use_legacy_dfv1_cc_driver(

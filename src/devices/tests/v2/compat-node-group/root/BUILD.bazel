@@ -22,7 +22,7 @@ driver_bind_bytecode(
     name = "bind",
     bind_output = "root.bindbc",
     dml = ":root-dml",
-    deps = ["//src/devices/bind/fuchsia.test"],
+    deps = ["//src/devices/bind/fuchsia"],
 )
 
 deprecated_do_not_use_legacy_dfv1_cc_driver(

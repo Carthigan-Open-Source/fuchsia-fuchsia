@@ -5,7 +5,7 @@
     name: "root",
     program: {
         binary: "driver/nodemanager_root.so",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
     capabilities: [
         { service: "fuchsia.nodemanager.test.Service" },

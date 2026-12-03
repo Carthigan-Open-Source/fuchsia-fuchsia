@@ -38,7 +38,7 @@ fuchsia_driver_dml("basic-driver-dml") {
 driver_bind_rules("bind") {
   dml_label = ":basic-driver-dml"
   bind_output = "basic.bindbc"
-  deps = [ "//src/devices/bind/fuchsia.test" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("basic-driver") {

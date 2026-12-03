@@ -6,7 +6,7 @@
     program: {
         binary: "driver/wlantap.so",
         colocate: "true",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
     capabilities: [
         { service: "fuchsia.wlan.softmac.Service" },

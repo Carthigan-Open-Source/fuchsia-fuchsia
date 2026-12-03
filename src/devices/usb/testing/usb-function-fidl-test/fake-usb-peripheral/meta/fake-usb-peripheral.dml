@@ -5,7 +5,7 @@
     name: "fake-usb-peripheral",
     program: {
         colocate: "true",
-        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+        bind: { compat: "fuchsia,test-parent" },
     },
     use: [
         { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
