@@ -170,11 +170,11 @@ class EnumField final {
     return *this;
   }
 
-  constexpr bool operator==(const EnumField& other) { return value_ == other.value_; }
-  constexpr bool operator!=(const EnumField& other) { return value_ != other.value_; }
+  constexpr bool operator==(const EnumField& other) const { return value_ == other.value_; }
+  constexpr bool operator!=(const EnumField& other) const { return value_ != other.value_; }
 
-  constexpr bool operator==(value_type other) { return *this == EnumField{other}; }
-  constexpr bool operator!=(value_type other) { return *this != EnumField{other}; }
+  constexpr bool operator==(value_type other) const { return *this == EnumField{other}; }
+  constexpr bool operator!=(value_type other) const { return *this != EnumField{other}; }
 
   constexpr value_type get() const { return static_cast<value_type>(value_.get()); }
 

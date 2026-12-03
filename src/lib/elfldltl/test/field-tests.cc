@@ -184,6 +184,38 @@ TEST(ElfldltlFieldTests, EnumField) {
   TestData data;
 
   TestStruct& s = *reinterpret_cast<TestStruct*>(&data);
+  const TestStruct& cs = s;
+
+  constexpr elfldltl::EnumField<E64, false> kE64One{E64::k1};
+  constexpr elfldltl::EnumField<E64, false> kE64Zero{E64::k0};
+  EXPECT_TRUE(cs.e64 == E64::k1);
+  EXPECT_TRUE(cs.e64 != E64::k0);
+  EXPECT_TRUE(cs.e64 == kE64One);
+  EXPECT_FALSE(cs.e64 != kE64One);
+  EXPECT_FALSE(cs.e64 == kE64Zero);
+  EXPECT_TRUE(cs.e64 != kE64Zero);
+
+  // Verify const EnumField::operator== and operator!= are actually invoked
+  // rather than falling back to operator value_type() const, which truncates
+  // wider underlying storage.
+  using WideE8 = elfldltl::EnumField<E8, false, uint16_t>;
+  constexpr WideE8 kWide = std::bit_cast<WideE8>(uint16_t{0x101});
+  constexpr WideE8 kWideCopy = std::bit_cast<WideE8>(uint16_t{0x101});
+  constexpr WideE8 kNarrow{E8::k1};
+  static_assert(kWide.get() == E8::k1);
+  static_assert(!(kWide == E8::k1));
+  static_assert(kWide != E8::k1);
+  static_assert(kWide == kWideCopy);
+  static_assert(!(kWide != kWideCopy));
+  static_assert(!(kWide == kNarrow));
+  static_assert(kWide != kNarrow);
+  EXPECT_EQ(kWide.get(), E8::k1);
+  EXPECT_FALSE(kWide == E8::k1);
+  EXPECT_TRUE(kWide != E8::k1);
+  EXPECT_TRUE(kWide == kWideCopy);
+  EXPECT_FALSE(kWide != kWideCopy);
+  EXPECT_FALSE(kWide == kNarrow);
+  EXPECT_TRUE(kWide != kNarrow);
 
   EXPECT_EQ(s.e64.get(), E64::k1);
   EXPECT_EQ(s.e64(), E64::k1);
