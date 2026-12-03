@@ -81,6 +81,6 @@ rust_library(
     deps = [
         "//third_party/rust_crates/ask2patch/memchr",
         "//third_party/rust_crates/vendor/pest_stack_guard-1.0.1:pest_stack_guard",
-        "//third_party/rust_crates/vendor/ucd-trie-0.1.7:ucd_trie",
+        "//third_party/rust_crates/vendor/ucd-trie-0.1.8:ucd_trie",
     ],
 )

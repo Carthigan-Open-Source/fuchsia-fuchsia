@@ -15526,7 +15526,7 @@ rustc_library("pest-v2_9_6") {
   deps = []
   deps += [ ":memchr-v2_8_3" ]
   deps += [ ":pest_stack_guard-v1_0_1" ]
-  deps += [ ":ucd-trie-v0_1_7" ]
+  deps += [ ":ucd-trie-v0_1_8" ]
 
   rustenv = []
 
@@ -24204,18 +24204,18 @@ rustc_library("typenum-v1_20_1") {
   applicable_licenses = [ ":typenum-v1_20_1.license" ]
 }
 
-license("ucd-trie-v0_1_7.license") {
+license("ucd-trie-v0_1_8.license") {
   public_package_name = "ucd_trie"
   license_files = [
-    "//third_party/rust_crates/vendor/ucd-trie-0.1.7/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/ucd-trie-0.1.7/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/ucd-trie-0.1.8/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/ucd-trie-0.1.8/LICENSE-MIT",
   ]
 }
 
-rustc_library("ucd-trie-v0_1_7") {
+rustc_library("ucd-trie-v0_1_8") {
   crate_name = "ucd_trie"
-  source_root = "//third_party/rust_crates/vendor/ucd-trie-0.1.7/src/lib.rs"
-  output_name = "ucd_trie-36fb572bedce5950"
+  source_root = "//third_party/rust_crates/vendor/ucd-trie-0.1.8/src/lib.rs"
+  output_name = "ucd_trie-aaced047e4ec41f3"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -24227,14 +24227,14 @@ rustc_library("ucd-trie-v0_1_7") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=36fb572bedce5950",
-    "-Cextra-filename=-36fb572bedce5950",
+    "-Cmetadata=aaced047e4ec41f3",
+    "-Cextra-filename=-aaced047e4ec41f3",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":ucd-trie-v0_1_7.license" ]
+  applicable_licenses = [ ":ucd-trie-v0_1_8.license" ]
 }
 
 license("unarray-v0_1_4.license") {
