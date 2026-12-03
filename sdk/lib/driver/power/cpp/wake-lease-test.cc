@@ -5,6 +5,7 @@
 #include <lib/async/cpp/task.h>
 #include <lib/async/default.h>
 #include <lib/driver/power/cpp/wake-lease.h>
+#include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/function.h>
 #include <lib/fpromise/single_threaded_executor.h>
 #include <lib/inspect/cpp/inspector.h>
@@ -19,6 +20,7 @@
 #include <zircon/time.h>
 
 #include <cstddef>
+#include <future>
 
 #include <fbl/ref_ptr.h>
 #include <gtest/gtest.h>
@@ -147,7 +149,7 @@ void DoWakeLeaseTest(
         void(std::shared_ptr<WakeLease>, async::Loop&, std::shared_ptr<inspect::Inspector>,
              std::shared_ptr<SystemActivityGovernor>&, async::Loop&)>& test_operations,
     const std::function<void(std::shared_ptr<SystemActivityGovernor>)>& sag_operations,
-    uint32_t long_duration_threshold_ms = 100) {
+    uint32_t long_duration_threshold_ms = 100, bool log = false) {
   async::Loop server_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
   server_loop.StartThread("server-loop");
 
@@ -166,41 +168,42 @@ void DoWakeLeaseTest(
       fidl::Endpoints<fuchsia_power_system::ActivityGovernor>::Create();
 
   std::shared_ptr<inspect::Inspector> inspector = std::make_shared<inspect::Inspector>();
-  async::PostTask(server_loop.dispatcher(), [&client_loop, &server_loop, &sag_server, &bindings,
-                                             &sag, &sag_endpoints, test_operations, sag_operations,
-                                             &inspector, long_duration_threshold_ms]() mutable {
-    // First create SAG and related entities.
-    PrepFakeSag(sag, bindings, server_loop, sag_server);
+  async::PostTask(
+      server_loop.dispatcher(),
+      [&client_loop, &server_loop, &sag_server, &bindings, &sag, &sag_endpoints, test_operations,
+       sag_operations, &inspector, long_duration_threshold_ms, log]() mutable {
+        // First create SAG and related entities.
+        PrepFakeSag(sag, bindings, server_loop, sag_server);
 
-    sag->ConnectService(sag_endpoints.server.TakeChannel());
+        sag->ConnectService(sag_endpoints.server.TakeChannel());
 
-    // Extract the channel from the client end, because passing a ClientEnd to
-    // another thread causes problems with thread unsafe FIDL bindings.
-    zx::channel client = sag_endpoints.client.TakeChannel();
+        // Extract the channel from the client end, because passing a ClientEnd to
+        // another thread causes problems with thread unsafe FIDL bindings.
+        zx::channel client = sag_endpoints.client.TakeChannel();
 
-    // Now that we've initialized the server, initialize the client side.
-    async::PostTask(client_loop.dispatcher(), [&client_loop, &server_loop,
-                                               client = std::move(client), &sag_server,
-                                               test_operations, sag_operations, &inspector,
-                                               long_duration_threshold_ms]() mutable {
-      // Create the wake lease on the client's thread so the client
-      // because the FIDL bindings are not threadsafe.
-      std::shared_ptr<WakeLease> op = std::make_shared<WakeLease>(
-          client_loop.dispatcher(), "test-operation",
-          fidl::ClientEnd<fuchsia_power_system::ActivityGovernor>(std::move(client)),
-          &inspector->GetRoot(), false, long_duration_threshold_ms);
+        // Now that we've initialized the server, initialize the client side.
+        async::PostTask(
+            client_loop.dispatcher(),
+            [&client_loop, &server_loop, client = std::move(client), &sag_server, test_operations,
+             sag_operations, &inspector, long_duration_threshold_ms, log]() mutable {
+              // Create the wake lease on the client's thread so the client
+              // because the FIDL bindings are not threadsafe.
+              std::shared_ptr<WakeLease> op = std::make_shared<WakeLease>(
+                  client_loop.dispatcher(), "test-operation",
+                  fidl::ClientEnd<fuchsia_power_system::ActivityGovernor>(std::move(client)),
+                  &inspector->GetRoot(), log, long_duration_threshold_ms);
 
-      // Run whatever the test wants us to run on the server's thread.
-      async::PostTask(server_loop.dispatcher(),
-                      [&sag_server, sag_operations]() { sag_operations(sag_server); });
+              // Run whatever the test wants us to run on the server's thread.
+              async::PostTask(server_loop.dispatcher(),
+                              [&sag_server, sag_operations]() { sag_operations(sag_server); });
 
-      // Run the function provided by the test code.
-      async::PostTask(client_loop.dispatcher(),
-                      [op, &server_loop, &client_loop, inspector, test_operations, &sag_server]() {
-                        test_operations(op, client_loop, inspector, sag_server, server_loop);
-                      });
-    });
-  });
+              // Run the function provided by the test code.
+              async::PostTask(client_loop.dispatcher(), [op, &server_loop, &client_loop, inspector,
+                                                         test_operations, &sag_server]() {
+                test_operations(op, client_loop, inspector, sag_server, server_loop);
+              });
+            });
+      });
 
   // The client will quit its loop after doing its work, so wait for it.
   client_loop.JoinThreads();
@@ -865,6 +868,10 @@ TEST_F(WakeLeaseTest, TestWakeLeaseTimeouts) {
       async_get_default_dispatcher(), "test-lease", std::move(endpoints.client));
 
   EXPECT_EQ(test_lease.GetNextTimeout(), ZX_TIME_INFINITE);
+  EXPECT_FALSE(test_lease.HandleInterrupt(zx::msec(100)));
+  EXPECT_FALSE(test_lease.HandleInterrupt(zx::msec(100)));
+  EXPECT_FALSE(test_lease.AcquireWakeLease(zx::msec(100)));
+  EXPECT_EQ(test_lease.GetNextTimeout(), ZX_TIME_INFINITE);
   zx::eventpair h1, h2;
   zx::eventpair::create(0, &h1, &h2);
   test_lease.DepositWakeLease(std::move(h1), zx::time::infinite());
@@ -944,5 +951,118 @@ TEST_F(WakeLeaseTest, TestWakeLeaseTimeouts) {
   next_timeout = test_lease.GetNextTimeout();
   EXPECT_GE(next_timeout, (before + timeout).get());
   EXPECT_LE(next_timeout, (after + timeout).get());
+}
+
+TEST_F(WakeLeaseTest, TimeoutWakeLeaseHandleTimeout) {
+  fdf_testing::ScopedGlobalLogger logger;
+
+  // Held wake lease expires and is dropped when HandleTimeout runs with log = true.
+  {
+    fdf_power::TimeoutWakeLease test_lease(dispatcher(), "test-lease", {}, nullptr, /*log=*/true);
+    zx::eventpair h1, h2;
+    ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &h1, &h2));
+    test_lease.DepositWakeLease(std::move(h1), zx::clock::get_monotonic() + zx::msec(1));
+    EXPECT_TRUE(test_lease.GetWakeLeaseCopy().is_ok());
+
+    RunLoopUntil([&h2] {
+      zx_signals_t observed = 0;
+      return h2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed) == ZX_OK;
+    });
+    EXPECT_TRUE(test_lease.GetWakeLeaseCopy().is_error());
+  }
+
+  // While resumed with no lease acquired, HandleTimeout clears active_ so a subsequent suspend
+  // does not acquire a wake lease.
+  const std::function<void(const std::shared_ptr<fdf_power::TimeoutWakeLease>&, async::Loop&)>
+      run_after_suspend_observed =
+          [&run_after_suspend_observed](const std::shared_ptr<fdf_power::TimeoutWakeLease>& op,
+                                        async::Loop& client_loop) {
+            if (op->IsResumed()) {
+              async::PostDelayedTask(
+                  client_loop.dispatcher(),
+                  [&run_after_suspend_observed, op, &client_loop] {
+                    run_after_suspend_observed(op, client_loop);
+                  },
+                  zx::msec(10));
+              return;
+            }
+
+            EXPECT_TRUE(op->GetWakeLeaseCopy().is_error());
+            client_loop.Quit();
+          };
+
+  const std::function<void(const std::shared_ptr<fdf_power::TimeoutWakeLease>&, async::Loop&,
+                           const std::shared_ptr<inspect::Inspector>&,
+                           const std::shared_ptr<SystemActivityGovernor>&, async::Loop&)>
+      run_after_resume_observed =
+          [&run_after_resume_observed, &run_after_suspend_observed](
+              const std::shared_ptr<fdf_power::TimeoutWakeLease>& op, async::Loop& client_loop,
+              const std::shared_ptr<inspect::Inspector>& inspector,
+              const std::shared_ptr<SystemActivityGovernor>& sag, async::Loop& sag_loop) {
+            if (!op->IsResumed()) {
+              async::PostDelayedTask(
+                  client_loop.dispatcher(),
+                  [op, &client_loop, inspector, &sag, &sag_loop, &run_after_resume_observed] {
+                    run_after_resume_observed(op, client_loop, inspector, sag, sag_loop);
+                  },
+                  zx::msec(10));
+              return;
+            }
+
+            EXPECT_TRUE(op->HandleInterrupt(zx::msec(1)));
+            EXPECT_TRUE(op->GetWakeLeaseCopy().is_error());
+
+            // Post after the timeout deadline on the same single-threaded dispatcher so
+            // HandleTimeout() runs before triggering suspend.
+            async::PostTaskForTime(
+                client_loop.dispatcher(),
+                [op, &client_loop, &sag, &sag_loop, &run_after_suspend_observed] {
+                  async::PostTask(sag_loop.dispatcher(), [&sag] { sag->SendBeforeSuspend(); });
+                  run_after_suspend_observed(op, client_loop);
+                },
+                zx::time(op->GetNextTimeout()) + zx::msec(1));
+          };
+
+  DoWakeLeaseTest<fdf_power::TimeoutWakeLease>(
+      run_after_resume_observed,
+      [](const std::shared_ptr<SystemActivityGovernor>& sag) { sag->SendAfterResume(); }, 100,
+      /*log=*/true);
+}
+
+TEST_F(WakeLeaseTest, TimeoutWakeLeaseAcquireFailureKeepsInactive) {
+  async::Loop server_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  server_loop.StartThread("server-loop");
+
+  std::shared_ptr<SystemActivityGovernor> sag_server;
+  std::shared_ptr<fidl::ServerBindingGroup<fuchsia_power_system::ActivityGovernor>> bindings;
+  fbl::RefPtr<fs::Service> sag;
+  fidl::Endpoints<fuchsia_power_system::ActivityGovernor> sag_endpoints =
+      fidl::Endpoints<fuchsia_power_system::ActivityGovernor>::Create();
+
+  std::promise<void> server_ready;
+  async::PostTask(server_loop.dispatcher(), [&] {
+    PrepFakeSag(sag, bindings, server_loop, sag_server);
+    sag_server->SetAcquireWakeLeaseError(fuchsia_power_system::AcquireWakeLeaseError::kInternal);
+    sag->ConnectService(sag_endpoints.server.TakeChannel());
+    server_ready.set_value();
+  });
+  server_ready.get_future().wait();
+
+  {
+    fdf_power::TimeoutWakeLease test_lease(dispatcher(), "test-lease",
+                                           std::move(sag_endpoints.client));
+    EXPECT_FALSE(test_lease.HandleInterrupt(zx::msec(100)));
+    EXPECT_EQ(test_lease.GetNextTimeout(), ZX_TIME_INFINITE);
+    EXPECT_FALSE(test_lease.HandleInterrupt(zx::msec(100)));
+    EXPECT_EQ(test_lease.GetNextTimeout(), ZX_TIME_INFINITE);
+  }
+
+  async::PostTask(server_loop.dispatcher(), [&] {
+    sag.reset();
+    bindings.reset();
+    sag_server.reset();
+    server_loop.Quit();
+  });
+  server_loop.JoinThreads();
 }
 }  // namespace power_lib_test

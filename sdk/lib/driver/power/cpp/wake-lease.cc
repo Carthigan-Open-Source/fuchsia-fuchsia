@@ -93,8 +93,8 @@ ManualWakeLease::ManualWakeLease(async_dispatcher_t* dispatcher, std::string_vie
 // the second call would may return false, assuming the lease from taken
 // because of the first call is still held.
 bool ManualWakeLease::Start(bool ignore_system_state) {
-  if (!active_ && LongDurationRecordingActive()) {
-    last_request_time_ = zx::clock::get_monotonic();
+  if (!lease_ && !sag_client_) {
+    return false;
   }
 
   // Why do we care about ignore_system_state here?
@@ -106,8 +106,20 @@ bool ManualWakeLease::Start(bool ignore_system_state) {
     return true;
   }
 
+  const bool record_request = !active_ && LongDurationRecordingActive();
+  const zx::time request_time =
+      record_request ? zx::clock::get_monotonic() : zx::time::infinite_past();
+
+  if (!AcquireLease(ignore_system_state)) {
+    return false;
+  }
+
+  if (record_request) {
+    last_request_time_ = request_time;
+  }
+
   active_ = true;
-  return AcquireLease(ignore_system_state);
+  return true;
 }
 
 // Indicate that the operation is complete. The system may suspend after this
@@ -270,7 +282,9 @@ TimeoutWakeLease::TimeoutWakeLease(
 
 bool TimeoutWakeLease::HandleInterrupt(zx::duration timeout) {
   bool acquired = lease_.Start();
-  this->ResetTimeout(timeout);
+  if (acquired) {
+    this->ResetTimeout(timeout);
+  }
   return acquired;
 }
 
@@ -292,7 +306,9 @@ zx_time_t TimeoutWakeLease::GetNextTimeout() { return lease_task_.last_deadline(
 
 bool TimeoutWakeLease::AcquireWakeLease(zx::duration timeout) {
   bool acquired = lease_.Start(true);
-  this->ResetTimeout(timeout);
+  if (acquired) {
+    this->ResetTimeout(timeout);
+  }
   return acquired;
 }
 
@@ -317,10 +333,10 @@ zx::result<zx::eventpair> TimeoutWakeLease::TakeWakeLease() {
 zx::result<zx::eventpair> TimeoutWakeLease::GetWakeLeaseCopy() { return lease_.GetWakeLeaseCopy(); }
 
 void TimeoutWakeLease::HandleTimeout() {
-  if (log_) {
+  zx::result<zx::eventpair> lease = lease_.End();
+  if (lease.is_ok() && log_) {
     fdf::info("Dropping the wake lease due to not receiving any wake events.");
   }
-  auto discard = lease_.End();
 }
 
 }  // namespace fdf_power

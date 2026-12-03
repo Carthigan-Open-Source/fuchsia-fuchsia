@@ -89,8 +89,16 @@ class SystemActivityGovernor
         [](fidl::Result<fuchsia_power_system::SuspendBlocker::AfterResume>& result) {});
   }
 
+  void SetAcquireWakeLeaseError(fuchsia_power_system::AcquireWakeLeaseError error) {
+    acquire_wake_lease_error_ = error;
+  }
+
   void AcquireWakeLease(AcquireWakeLeaseRequest& request,
                         AcquireWakeLeaseCompleter::Sync& completer) override {
+    if (acquire_wake_lease_error_.has_value()) {
+      completer.Reply(fit::error(*acquire_wake_lease_error_));
+      return;
+    }
     zx::eventpair one;
     zx::eventpair two;
     zx::eventpair::create(0, &one, &two);
@@ -108,6 +116,7 @@ class SystemActivityGovernor
  private:
   std::optional<fidl::Client<fuchsia_power_system::SuspendBlocker>> suspend_blocker_;
   std::optional<zx::eventpair> server_lease_token_;
+  std::optional<fuchsia_power_system::AcquireWakeLeaseError> acquire_wake_lease_error_;
   zx::event wake_handling_assertive_;
   async_dispatcher_t* dispatcher_;
 };

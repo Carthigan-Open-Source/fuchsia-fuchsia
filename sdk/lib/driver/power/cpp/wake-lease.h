@@ -49,9 +49,10 @@ class ManualWakeLease : public fidl::WireServer<fuchsia_power_system::SuspendBlo
   //     system is resumed
   //   * A SAG wake lease was acquired
   //   * A SAG wake lease was previously acquired
-  // Returns `false` if it was necessary to acquire a SAG wake lease, but
-  // an error occurred during acquisition. In this case, the `ManualWakeLease`
-  // instance should be replaced with a new one.
+  // Returns `false` if there is no valid `ActivityGovernor` connection and no
+  // wake lease currently held, or if acquiring a SAG wake lease failed. In the
+  // error case, the `ManualWakeLease` instance should be replaced with a new
+  // one.
   bool Start(bool ignore_system_state = false);
 
   // Indicate that the operation is complete. The system may suspend after this
@@ -148,8 +149,9 @@ class TimeoutWakeLease {
   // taken because the deadline is computed once the lease is acquired, rather than at the point
   // this method is called.
   //
-  // Returns `false` if it was necessary to obtain a SAG wake lease and it failed to do so. Returns
-  // `true` if it already had a wake lease or if it did not and it succeeded in obtaining one.
+  // Returns `false` (without arming the timeout) if there is no valid `ActivityGovernor` client
+  // and no wake lease currently held, or if obtaining a SAG wake lease failed. Returns `true` if
+  // it already had a wake lease, did not need one while resumed, or succeeded in obtaining one.
   bool HandleInterrupt(zx::duration timeout);
 
   // Acquire a SAG wake lease and automatically drop it after the specified timeout. If a lease was
@@ -157,8 +159,9 @@ class TimeoutWakeLease {
   // because the deadline is computed once the SAG lease is acquired,rather than at the point this
   // method is called.
   //
-  // Returns `false` if it was necessary to obtain a SAG wake lease and it failed to do so. Returns
-  // `true` if it already had a wake lease or if it did not and it succeeded in obtaining one.
+  // Returns `false` (without arming the timeout) if there is no valid `ActivityGovernor` client
+  // and no wake lease currently held, or if obtaining a SAG wake lease failed. Returns `true` if
+  // it already had a wake lease or succeeded in obtaining one.
   bool AcquireWakeLease(zx::duration timeout);
 
   // Provide a SAG wake lease to the `TimeWakeLease` which will be dropped either:
