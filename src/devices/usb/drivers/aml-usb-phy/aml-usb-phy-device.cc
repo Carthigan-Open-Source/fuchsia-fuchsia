@@ -290,12 +290,15 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
   zx::result ids_result = pdev.GetFidlMetadata<fuchsia_driver_metadata::Dictionary>(
       "fuchsia.hardware.usb.phy.Metadata");
   if (ids_result.is_ok()) {
-    std::optional parsed = aml_usb_phy_metadata::UsbPhyMetadata::Parse(ids_result.value());
+    std::optional parsed = aml_usb_phy_metadata::Metadata::Parse(ids_result.value());
     if (parsed.has_value() && parsed->phys.has_value()) {
-      for (const aml_usb_phy_metadata::PhyInfo& phy : parsed->phys.value()) {
+      for (const aml_usb_phy_metadata::Service& phy : parsed->phys.value()) {
+        if (!phy.id.has_value() || !phy.name.has_value()) {
+          continue;
+        }
         for (ChildNode* child : {&xhci_, &dwc2_}) {
-          if (phy.name == child->name()) {
-            child->set_global_id(phy.id);
+          if (*phy.name == child->name()) {
+            child->set_global_id(*phy.id);
           }
         }
       }
