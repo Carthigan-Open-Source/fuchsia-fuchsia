@@ -97,6 +97,54 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# TODO(https://fxbug.dev/428285014): Migrate Banjo-dependent targets to Bazel
+# once Banjo C/C++ bindings are supported in `fidl_library()`.
+fx_cc_library(
+    name = "usb-endpoint-server",
+    srcs = ["usb-endpoint-server.cc"],
+    hdrs = ["include/usb-endpoint/usb-endpoint-server.h"],
+    implementation_deps = [":vmo-validation"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    # Depends on Fuchsia-only usb, io-buffer, FIDL, and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/devices/usb/lib/usb-endpoint/tests:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/io-buffer",
+        "//src/devices/usb/lib/usb",
+        "//src/devices/usb/lib/usb:usb-fidl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "usb-endpoint-server-dfv2-compat-logging",
+    srcs = ["usb-endpoint-server.cc"],
+    hdrs = ["include/usb-endpoint/usb-endpoint-server.h"],
+    # In GN, DFV2_COMPAT_LOGGING is provided by :enable-dfv2-compat-logging in public_configs.
+    # @bazel2gn:skip
+    defines = ["DFV2_COMPAT_LOGGING"],
+    implementation_deps = [":vmo-validation"],
+    includes = ["include"],
+    public_configs = [
+        ":enable-dfv2-compat-logging",
+        ":includes",
+    ],
+    # Depends on Fuchsia-only usb, io-buffer, FIDL, and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/devices/usb/drivers/xhci:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//src/devices/lib/io-buffer",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
+    ],
+    alwayslink = True,
+)
+
 fx_cc_library(
     name = "usb-endpoint-server-sdk",
     srcs = ["usb-endpoint-server-sdk.cc"],

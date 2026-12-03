@@ -24,43 +24,6 @@ config("use-zxtest-config") {
   defines = [ "USE_ZXTEST" ]
 }
 
-# TODO(https://fxbug.dev/428285014): Migrate Banjo-dependent targets to Bazel
-# once Banjo C/C++ bindings are supported in `fidl_library()`.
-source_set("usb-endpoint-server") {
-  public = [ "include/usb-endpoint/usb-endpoint-server.h" ]
-  sources = [ "usb-endpoint-server.cc" ]
-  public_deps = [
-    "//src/devices/lib/driver",
-    "//src/devices/lib/io-buffer",
-    "//src/devices/usb/lib/usb",
-    "//src/devices/usb/lib/usb:usb-fidl",
-  ]
-  deps = [
-    ":vmo-validation",
-    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
-  ]
-  public_configs = [ ":includes" ]
-}
-
-source_set("usb-endpoint-server-dfv2-compat-logging") {
-  public = [ "include/usb-endpoint/usb-endpoint-server.h" ]
-  sources = [ "usb-endpoint-server.cc" ]
-  public_deps = [
-    "//sdk/lib/driver/compat/cpp:logging",
-    "//src/devices/lib/io-buffer",
-    "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
-    "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
-  ]
-  deps = [
-    ":vmo-validation",
-    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
-  ]
-  public_configs = [
-    ":includes",
-    ":enable-dfv2-compat-logging",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -151,6 +114,47 @@ if (is_fuchsia) {
     } else {
       public_deps = []
     }
+  }
+}
+if (is_fuchsia) {
+  source_set("usb-endpoint-server") {
+    sources = [ "usb-endpoint-server.cc" ]
+    public = [ "include/usb-endpoint/usb-endpoint-server.h" ]
+    deps = [ ":vmo-validation" ]
+    public_configs = [ ":includes" ]
+    visibility = [
+      ":*",
+      "//src/devices/usb/lib/usb-endpoint/tests:*",
+    ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+      "//src/devices/lib/driver",
+      "//src/devices/lib/io-buffer",
+      "//src/devices/usb/lib/usb",
+      "//src/devices/usb/lib/usb:usb-fidl",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("usb-endpoint-server-dfv2-compat-logging") {
+    sources = [ "usb-endpoint-server.cc" ]
+    public = [ "include/usb-endpoint/usb-endpoint-server.h" ]
+    deps = [ ":vmo-validation" ]
+    public_configs = [
+      ":enable-dfv2-compat-logging",
+      ":includes",
+    ]
+    visibility = [
+      ":*",
+      "//src/devices/usb/drivers/xhci:*",
+    ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+      "//sdk/lib/driver/compat/cpp:logging",
+      "//src/devices/lib/io-buffer",
+      "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+      "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
+    ]
   }
 }
 if (is_fuchsia) {
