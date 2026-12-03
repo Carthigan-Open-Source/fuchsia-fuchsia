@@ -52,4 +52,5 @@ fx_component(
 fx_package(
     name = "echo_client",
     components = [":echo_client_component"],
+    visibility = ["//examples/components/routing_failed:__pkg__"],
 )

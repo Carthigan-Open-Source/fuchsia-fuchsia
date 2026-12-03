@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 group("components-routing-failed-example") {
   testonly = true
@@ -12,33 +12,14 @@ group("components-routing-failed-example") {
   ]
 }
 
-# Component manifest that contains an intentionally invalid executable name
-fuchsia_package_with_single_component("echo_server_bad") {
-  # This flag disables build-time checks on the executable path
-  component_name = "default"
-  check_references = false
-  manifest = "meta/echo_server_bad.cml"
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("components-routing-failed-example-rust") {
+  bazel_config = "fuchsia_platform"
+  testonly = true
 }
 
-fuchsia_package_with_single_component(
-    "components-routing-failed-example-rust") {
-  component_name = "default"
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("components-routing-failed-example-cpp") {
+  bazel_config = "fuchsia_platform"
   testonly = true
-  manifest = "meta/echo_realm.cml"
-  subpackages = [
-    ":echo_server_bad",
-    "rust:echo_client",
-    "//examples/components/routing/rust/echo_server",
-  ]
-}
-
-fuchsia_package_with_single_component("components-routing-failed-example-cpp") {
-  component_name = "default"
-  testonly = true
-  manifest = "meta/echo_realm.cml"
-  subpackages = [
-    ":echo_server_bad",
-    "cpp:echo_client",
-    "//examples/components/routing/cpp/echo_server",
-  ]
 }
