@@ -42,6 +42,7 @@ visibility([
 
 def _fx_cc_shared_library_only_impl(
         name,
+        visibility,
         shared_lib_name,
         gn_public_configs,  # buildifier: disable=unused-variable - For GN conversion only.
         gn_public_deps,  # buildifier: disable=unused-variable - For GN conversion only.
@@ -59,8 +60,8 @@ def _fx_cc_shared_library_only_impl(
     features = get_cc_instrumentation_features(features, disable_instrumentation)
 
     shared_lib_name, soname = get_shared_library_name_and_soname(
-        name,
-        shared_lib_name,
+        target_name = name,
+        shared_lib_name = shared_lib_name,
     )
 
     if transitive_features:
@@ -73,11 +74,11 @@ def _fx_cc_shared_library_only_impl(
             tags = kwargs.get("tags"),
             target_compatible_with = kwargs.get("target_compatible_with"),
             testonly = kwargs.get("testonly"),
-            visibility = kwargs.pop("visibility", None),
+            visibility = visibility,
         )
     else:
         cc_shlib_name = name
-        cc_shlib_visibility = kwargs.pop("visibility", None)
+        cc_shlib_visibility = visibility
 
     kwargs["shared_lib_name"] = shared_lib_name
     kwargs["features"] = features

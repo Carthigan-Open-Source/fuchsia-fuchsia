@@ -45,7 +45,10 @@ def _fx_cc_binary_impl(
 
     features = get_cc_instrumentation_features(features, disable_instrumentation)
 
-    shared_lib_name, soname = get_shared_library_name_and_soname(name) if linkshared else (None, None)
+    shared_lib_name, soname = get_shared_library_name_and_soname(
+        target_name = name,
+        shared_lib_name = None,
+    ) if linkshared else (None, None)
 
     if transitive_features:
         if linkshared:

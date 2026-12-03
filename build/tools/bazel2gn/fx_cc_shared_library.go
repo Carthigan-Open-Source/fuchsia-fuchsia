@@ -25,7 +25,7 @@ var sharedLibFileNameRe = regexp.MustCompile(`^(.+?)\.(so(?:\..+)?)$`)
 // Bazel names the output `shared_lib_name` when it's set. Otherwise it uses
 // `name` if it ends with `.so` or contains `.so.`, and `lib<name>.so` if not.
 // See `get_shared_library_name_and_soname()` in
-// //build/bazel/rules/cc/fx_cc_shared_library.bzl.
+// //build/bazel/rules/cc/private:shared_library_name.bzl.
 //
 // GN names the output `<output_prefix><output_name>.<output_extension>`, where
 // `output_name` defaults to the target name, `output_extension` defaults to
