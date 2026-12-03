@@ -551,7 +551,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/serial/drivers/ftdi:package",
+            "package_target": "//src/devices/serial/drivers/ftdi:package",
             "driver_components": ["meta/ftdi.cm"],
         },
         {
