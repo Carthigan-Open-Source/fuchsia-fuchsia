@@ -8,6 +8,7 @@
 use crate::medium::MediumConnector;
 use crate::test_services::{self, TestServices};
 use anyhow::Context as _;
+use async_utils::hanging_get::client::HangingGetStream;
 use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker};
 use fidl_fuchsia_component_decl as fdecl;
 use fidl_fuchsia_device as fdevice;
@@ -15,9 +16,16 @@ use fidl_fuchsia_hardware_network as fhwnet;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_lowpan as flowpan;
 use fidl_fuchsia_lowpan_device as flowpan_device;
+use fidl_fuchsia_lowpan_thread as flowpan_thread;
+use fidl_fuchsia_net as fnet;
+use fidl_fuchsia_net_interfaces_ext as fnet_interfaces_ext;
 use fidl_fuchsia_netemul as fnetemul;
 use fidl_fuchsia_netemul_network as fnetemul_network;
 use fidl_test_lowpan_rfsim as rfsim;
+use futures::{Stream, StreamExt as _};
+use net_types::ip::Subnet;
+use std::collections::HashMap;
+use std::net::Ipv6Addr;
 
 /// Name of the LoWPAN interface `lowpan-ot-driver` registers (its default).
 pub const LOWPAN_INTERFACE_NAME: &str = "lowpan0";
@@ -399,6 +407,17 @@ impl<'a> Node<'a> {
         proxy
     }
 
+    /// Connects to `fuchsia.lowpan.thread.Dataset` on the node's LoWPAN interface.
+    #[track_caller]
+    fn connect_dataset(&self) -> flowpan_thread::DatasetProxy {
+        let connector = self.connect_to_lowpanservice::<flowpan_thread::DatasetConnectorMarker>();
+        let (proxy, server) = fidl::endpoints::create_proxy::<flowpan_thread::DatasetMarker>();
+        connector
+            .connect(LOWPAN_INTERFACE_NAME, server)
+            .unwrap_or_else(|e| panic!("DatasetConnector.Connect on {:?}: {e:?}", self.name));
+        proxy
+    }
+
     /// Provisions the node for a new Thread network described by `params` and makes it active.
     /// The node becomes leader of that network once it finds no other node of it.
     pub async fn form_network(&self, params: &flowpan_device::ProvisioningParams) {
@@ -415,17 +434,130 @@ impl<'a> Node<'a> {
 
     /// Waits until the node's role on its Thread network is `role`.
     pub async fn wait_for_role(&self, role: flowpan_device::Role) {
-        let device = self.connect_lowpan_device();
-        loop {
-            let flowpan_device::DeviceState { role: current, .. } = device
-                .watch_device_state()
-                .await
-                .unwrap_or_else(|e| panic!("Device.WatchDeviceState on {:?}: {e:?}", self.name));
-            if current == Some(role) {
-                return;
-            }
-        }
+        let mut roles = self.role_changes();
+        while roles.next().await.expect("role streams are endless") != role {}
     }
+
+    /// The roles the node takes on its Thread network: its current role, then each new one.
+    pub fn role_changes(&self) -> impl Stream<Item = flowpan_device::Role> + Unpin + use<> {
+        let name = self.name.clone();
+        HangingGetStream::new_with_fn_ptr(
+            self.connect_lowpan_device(),
+            flowpan_device::DeviceProxy::watch_device_state,
+        )
+        .filter_map(move |state| {
+            let flowpan_device::DeviceState { role, .. } =
+                state.unwrap_or_else(|e| panic!("Device.WatchDeviceState on {name:?}: {e:?}"));
+            // After the first state, each one holds only what changed: no role if it did not.
+            futures::future::ready(role)
+        })
+    }
+
+    /// The node's active Thread operational dataset.
+    pub async fn active_dataset(&self) -> OperationalDataset {
+        let tlvs = self
+            .connect_dataset()
+            .get_active_tlvs()
+            .await
+            .unwrap_or_else(|e| panic!("Dataset.GetActiveTlvs on {:?}: {e:?}", self.name))
+            .filter(|tlvs| !tlvs.is_empty())
+            .unwrap_or_else(|| panic!("{:?} has no active dataset", self.name));
+        OperationalDataset(tlvs)
+    }
+
+    /// Joins the Thread network `dataset` describes, e.g. another node's `active_dataset()`, and
+    /// makes the node active. The node then attaches to that network if a node of it is in range.
+    pub async fn join_network(&self, dataset: &OperationalDataset) {
+        let OperationalDataset(tlvs) = dataset;
+        self.connect_dataset()
+            .set_active_tlvs(tlvs)
+            .await
+            .unwrap_or_else(|e| panic!("Dataset.SetActiveTlvs on {:?}: {e:?}", self.name));
+        self.connect_lowpan_device()
+            .set_active(true)
+            .await
+            .unwrap_or_else(|e| panic!("Device.SetActive on {:?}: {e:?}", self.name));
+    }
+
+    /// Waits until the node's netstack has an off-mesh routable (OMR) address on its LoWPAN
+    /// interface, and returns it.
+    ///
+    /// An OMR address is formed from an OMR prefix a Thread Border Router publishes in the network
+    /// data. It is told apart from the node's other unicast addresses on the interface by being
+    /// neither link-local nor in the network's mesh-local prefix.
+    pub async fn wait_for_off_mesh_routable_address(&self) -> Ipv6Addr {
+        let mesh_local_prefix = self.mesh_local_prefix().await;
+        let is_omr = |addr: &Ipv6Addr| {
+            !addr.is_multicast()
+                && !addr.is_unicast_link_local()
+                && !mesh_local_prefix.contains(&net_types::ip::Ipv6Addr::from(*addr))
+        };
+        wait_for_ipv6_address(&self.realm, LOWPAN_INTERFACE_NAME, is_omr)
+            .await
+            .unwrap_or_else(|e| panic!("waiting for {:?}'s OMR address: {e:?}", self.name))
+    }
+
+    /// Waits until the node has a network identity with a mesh-local prefix, e.g. once it has
+    /// formed or joined a network, and returns that prefix.
+    async fn mesh_local_prefix(&self) -> Subnet<net_types::ip::Ipv6Addr> {
+        let name = &self.name;
+        let connector =
+            self.connect_to_lowpanservice::<flowpan_device::DeviceExtraConnectorMarker>();
+        let (device_extra, server) =
+            fidl::endpoints::create_proxy::<flowpan_device::DeviceExtraMarker>();
+        connector
+            .connect(LOWPAN_INTERFACE_NAME, server)
+            .unwrap_or_else(|e| panic!("DeviceExtraConnector.Connect on {name:?}: {e:?}"));
+        // The first call returns the current identity, and each next one the whole identity once
+        // it changes.
+        let fnet::Ipv6AddressWithPrefix { addr: fnet::Ipv6Address { addr }, prefix_len } = loop {
+            let flowpan_device::Identity { mesh_local_prefix, .. } = device_extra
+                .watch_identity()
+                .await
+                .unwrap_or_else(|e| panic!("DeviceExtra.WatchIdentity on {name:?}: {e:?}"));
+            if let Some(prefix) = mesh_local_prefix {
+                break prefix;
+            }
+        };
+        Subnet::new(net_types::ip::Ipv6Addr::from_bytes(addr), prefix_len)
+            .unwrap_or_else(|e| panic!("mesh-local prefix on {name:?}: {e:?}"))
+    }
+}
+
+/// A Thread operational dataset, in the TLV form `lowpan-ot-driver` exchanges it in. Tests only
+/// pass it from one node to another, or compare it, so its content stays opaque.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationalDataset(Vec<u8>);
+
+/// Waits until the netstack of `realm` has an IPv6 address `matches` accepts on the interface named
+/// `interface_name`, and returns it.
+async fn wait_for_ipv6_address(
+    realm: &netemul::TestRealm<'_>,
+    interface_name: &str,
+    matches: impl Fn(&Ipv6Addr) -> bool,
+) -> Result<Ipv6Addr, anyhow::Error> {
+    let mut interfaces = HashMap::<
+        u64,
+        fnet_interfaces_ext::PropertiesAndState<(), fnet_interfaces_ext::DefaultInterest>,
+    >::new();
+    fnet_interfaces_ext::wait_interface(
+        realm.get_interface_event_stream()?,
+        &mut interfaces,
+        |interfaces| {
+            interfaces
+                .values()
+                .filter(|interface| interface.properties.name == interface_name)
+                .flat_map(|interface| interface.properties.addresses.iter())
+                .find_map(|address| match address.addr.addr {
+                    fnet::IpAddress::Ipv6(fnet::Ipv6Address { addr }) => {
+                        Some(Ipv6Addr::from(addr)).filter(|addr| matches(addr))
+                    }
+                    fnet::IpAddress::Ipv4(_) => None,
+                })
+        },
+    )
+    .await
+    .context("watching interfaces")
 }
 
 impl std::fmt::Debug for Node<'_> {

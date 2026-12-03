@@ -26,7 +26,7 @@ mod node;
 mod test_services;
 pub mod utilities;
 
-pub use node::{LOWPAN_INTERFACE_NAME, Node, NodeKind, WLAN_INTERFACE_NAME};
+pub use node::{LOWPAN_INTERFACE_NAME, Node, NodeKind, OperationalDataset, WLAN_INTERFACE_NAME};
 pub use test_services::{MasqueradeInstance, TestServices};
 
 use fidl_test_lowpan_rfsim as rfsim;

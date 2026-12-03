@@ -4,12 +4,14 @@ Hermetic multi-node Thread integration tests.
 
 * `common/`: the fixture, crate `thread_testing_common`. It runs Thread nodes in netemul realms on
   a simulated radio medium; see the crate documentation in `common/src/lib.rs` for the topology.
-* Every other directory is a suite of tests using the fixture, in a package of its own:
-  * `formation/`: a single Thread node (Thread Border Router or Thread-only) boots and forms a
-    network.
+* Every other directory is a suite of tests using the fixture, grouping behaviors that are close
+  together, in a package of its own:
+  * `baseline/`: the baseline test cases, which establish what works before the Thread test plan's
+    manual tests are ported: forming a Thread network, and IP reachability between Thread nodes
+    and other hosts. The manual tests go to suites of their own, in other directories.
 
 ```
-fx test thread-formation-integration-test
+fx test //src/connectivity/lowpan/tests/thread-integration-tests
 ```
 
 ## Adding a suite
@@ -17,7 +19,7 @@ fx test thread-formation-integration-test
 Add a directory with a `rustc_test` depending on `common:thread_testing_common` and a
 `fuchsia_unittest_package` whose `subpackages` is `thread_test_subpackages` from
 `common/thread_test_package.gni` (`expect_includes` adds `common/client.shard.cml` to the generated
-manifest automatically). See `formation/BUILD.gn`. List it in `BUILD.gn`.
+manifest automatically). See `baseline/BUILD.gn`. List it in `BUILD.gn`.
 
 ## Limitations
 
