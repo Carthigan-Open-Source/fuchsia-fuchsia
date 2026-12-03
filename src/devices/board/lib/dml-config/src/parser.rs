@@ -291,19 +291,19 @@ pub static STANDARD_SERVICE_CONFIGS: phf::Map<&'static str, ServiceBindConfig> =
     "fuchsia.hardware.sdio.Service" => ServiceBindConfig {
         rules: &[
             PropertyRule {
-                bind_key: "fuchsia.BIND_SDIO_VID",
+                bind_key: "fuchsia.sdio.VID",
                 sources: &[ValueSource::ConstraintKey("vid")],
                 value_type: RuleValueType::Integer,
                 destination: Destination::BindRules,
             },
             PropertyRule {
-                bind_key: "fuchsia.BIND_SDIO_PID",
+                bind_key: "fuchsia.sdio.PID",
                 sources: &[ValueSource::ConstraintKey("pid")],
                 value_type: RuleValueType::Integer,
                 destination: Destination::BindRules,
             },
             PropertyRule {
-                bind_key: "fuchsia.BIND_SDIO_FUNCTION",
+                bind_key: "fuchsia.sdio.FUNCTION",
                 sources: &[ValueSource::ConstraintKey("function")],
                 value_type: RuleValueType::Integer,
                 destination: Destination::Both,

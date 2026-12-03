@@ -12,6 +12,7 @@
 #include <lib/driver/devicetree/visitors/registry.h>
 
 #include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/sdio/cpp/bind.h>
 #include <gtest/gtest.h>
 
 #include "dts/sdio.h"
@@ -63,12 +64,12 @@ TEST(SdioVisitorTest, TestSdioFunctionDevices) {
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {
           fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
-          fdf::MakeProperty2(bind_fuchsia::SDIO_FUNCTION, uint32_t{SDIO_FUNCTION_1}),
+          fdf::MakeProperty2(bind_fuchsia_sdio::FUNCTION, uint32_t{SDIO_FUNCTION_1}),
       },
       sdio_nodes[0].properties(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{
-          fdf::MakeAcceptBindRule(bind_fuchsia::SDIO_FUNCTION, uint32_t{SDIO_FUNCTION_1}),
+          fdf::MakeAcceptBindRule(bind_fuchsia_sdio::FUNCTION, uint32_t{SDIO_FUNCTION_1}),
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
       }},
       sdio_nodes[0].bind_rules(), false));
@@ -77,12 +78,12 @@ TEST(SdioVisitorTest, TestSdioFunctionDevices) {
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {
           fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
-          fdf::MakeProperty2(bind_fuchsia::SDIO_FUNCTION, uint32_t{SDIO_FUNCTION_2}),
+          fdf::MakeProperty2(bind_fuchsia_sdio::FUNCTION, uint32_t{SDIO_FUNCTION_2}),
       },
       sdio_nodes[1].properties(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{
-          fdf::MakeAcceptBindRule(bind_fuchsia::SDIO_FUNCTION, uint32_t{SDIO_FUNCTION_2}),
+          fdf::MakeAcceptBindRule(bind_fuchsia_sdio::FUNCTION, uint32_t{SDIO_FUNCTION_2}),
           fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
       }},
       sdio_nodes[1].bind_rules(), false));

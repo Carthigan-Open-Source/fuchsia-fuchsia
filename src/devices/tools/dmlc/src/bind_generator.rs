@@ -28,9 +28,9 @@ fn shorthand_for_rule_key(key: &str) -> Option<&'static str> {
         "fuchsia.usb.CLASS" => Some("usb: { class: ... }"),
         "fuchsia.usb.SUBCLASS" => Some("usb: { subclass: ... }"),
         "fuchsia.usb.PROTOCOL" => Some("usb: { protocol: ... }"),
-        "fuchsia.BIND_SDIO_VID" => Some("sdio: { vid: ... }"),
-        "fuchsia.BIND_SDIO_PID" => Some("sdio: { pid: ... }"),
-        "fuchsia.BIND_SDIO_FUNCTION" => Some("sdio: { function: ... }"),
+        "fuchsia.sdio.VID" => Some("sdio: { vid: ... }"),
+        "fuchsia.sdio.PID" => Some("sdio: { pid: ... }"),
+        "fuchsia.sdio.FUNCTION" => Some("sdio: { function: ... }"),
         "fuchsia.acpi.HID" => Some("acpi: { hid: ... }"),
         "fuchsia.acpi.FIRST_CID" => Some("acpi: { first_cid: ... }"),
         "fuchsia.acpi.BUS_TYPE" => Some("acpi: { bus_type: ... }"),
@@ -283,17 +283,17 @@ fn generate_simple_bind_statements_excluding(
     if let Some(sdio) = &bind.sdio {
         if !matches!(trigger, Some(TriggerKind::SdioVid(_))) {
             if let Some(vid) = &sdio.vid {
-                emit_property_rule(&mut content, "fuchsia.BIND_SDIO_VID", vid)?;
+                emit_property_rule(&mut content, "fuchsia.sdio.VID", vid)?;
             }
         }
         if !matches!(trigger, Some(TriggerKind::SdioPid(_))) {
             if let Some(pid) = &sdio.pid {
-                emit_property_rule(&mut content, "fuchsia.BIND_SDIO_PID", pid)?;
+                emit_property_rule(&mut content, "fuchsia.sdio.PID", pid)?;
             }
         }
         if !matches!(trigger, Some(TriggerKind::SdioFunction(_))) {
             if let Some(function) = &sdio.function {
-                emit_property_rule(&mut content, "fuchsia.BIND_SDIO_FUNCTION", function)?;
+                emit_property_rule(&mut content, "fuchsia.sdio.FUNCTION", function)?;
             }
         }
     }
@@ -479,7 +479,7 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
             && is_single_bind_value(vid)
         {
             return Ok(Some(TriggerKind::SdioVid(format!(
-                "fuchsia.BIND_SDIO_VID == {}",
+                "fuchsia.sdio.VID == {}",
                 format_bind_val(vid)?
             ))));
         }
@@ -487,7 +487,7 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
             && is_single_bind_value(pid)
         {
             return Ok(Some(TriggerKind::SdioPid(format!(
-                "fuchsia.BIND_SDIO_PID == {}",
+                "fuchsia.sdio.PID == {}",
                 format_bind_val(pid)?
             ))));
         }
@@ -495,7 +495,7 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
             && is_single_bind_value(function)
         {
             return Ok(Some(TriggerKind::SdioFunction(format!(
-                "fuchsia.BIND_SDIO_FUNCTION == {}",
+                "fuchsia.sdio.FUNCTION == {}",
                 format_bind_val(function)?
             ))));
         }
@@ -1336,14 +1336,14 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
     fn test_generate_bind_file_sdio_block_and_composite() {
         let bind: DmlBind = serde_json::from_value(serde_json::json!({
             "sdio": {
-                "vid": "fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM",
-                "pid": "fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458",
+                "vid": "fuchsia.broadcom.platform.sdio.VID.BROADCOM",
+                "pid": "fuchsia.broadcom.platform.sdio.PID.BCM43458",
                 "function": 1,
             }
         }))
         .unwrap();
         let content = generate_bind_file("sdio_driver", &bind, &[], "2026").unwrap();
-        let expected = "fuchsia.BIND_SDIO_VID == fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM;\nfuchsia.BIND_SDIO_PID == fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458;\nfuchsia.BIND_SDIO_FUNCTION == 1;\n";
+        let expected = "fuchsia.sdio.VID == fuchsia.broadcom.platform.sdio.VID.BROADCOM;\nfuchsia.sdio.PID == fuchsia.broadcom.platform.sdio.PID.BCM43458;\nfuchsia.sdio.FUNCTION == 1;\n";
         assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
 
         let composite_bind: DmlBind = serde_json::from_value(serde_json::json!({
@@ -1359,7 +1359,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         .unwrap();
         let comp_content =
             generate_bind_file("sdio_composite", &composite_bind, &[], "2026").unwrap();
-        let expected_comp = "primary parent \"sdio-function-1\" {\n  fuchsia.BIND_SDIO_VID == 0x02d0;\n  accept fuchsia.BIND_SDIO_PID {\n    0x4345,\n    0x4359,\n  }\n  fuchsia.BIND_SDIO_FUNCTION == 1;\n}\n\n";
+        let expected_comp = "primary parent \"sdio-function-1\" {\n  fuchsia.sdio.VID == 0x02d0;\n  accept fuchsia.sdio.PID {\n    0x4345,\n    0x4359,\n  }\n  fuchsia.sdio.FUNCTION == 1;\n}\n\n";
         assert!(
             comp_content.contains(expected_comp),
             "Expected:\n{expected_comp}\n\nGot:\n{comp_content}"
@@ -1386,7 +1386,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         }))
         .unwrap();
         let content = generate_bind_file("sdio_one_of", &bind, &[], "2026").unwrap();
-        let expected = "if fuchsia.BIND_SDIO_VID == 0x02d0 {\n    fuchsia.BIND_SDIO_FUNCTION == 1;\n} else if fuchsia.BIND_SDIO_PID == 0x4345 {\n    fuchsia.BIND_SDIO_FUNCTION == 2;\n} else if fuchsia.BIND_SDIO_FUNCTION == 3 {\n    true;\n} else {\n    accept fuchsia.BIND_SDIO_VID {\n      0x01,\n      0x02,\n    }\n}\n";
+        let expected = "if fuchsia.sdio.VID == 0x02d0 {\n    fuchsia.sdio.FUNCTION == 1;\n} else if fuchsia.sdio.PID == 0x4345 {\n    fuchsia.sdio.FUNCTION == 2;\n} else if fuchsia.sdio.FUNCTION == 3 {\n    true;\n} else {\n    accept fuchsia.sdio.VID {\n      0x01,\n      0x02,\n    }\n}\n";
         assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
     }
 
@@ -1577,9 +1577,9 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             ("fuchsia.usb.CLASS", "usb: { class: ... }"),
             ("fuchsia.usb.SUBCLASS", "usb: { subclass: ... }"),
             ("fuchsia.usb.PROTOCOL", "usb: { protocol: ... }"),
-            ("fuchsia.BIND_SDIO_VID", "sdio: { vid: ... }"),
-            ("fuchsia.BIND_SDIO_PID", "sdio: { pid: ... }"),
-            ("fuchsia.BIND_SDIO_FUNCTION", "sdio: { function: ... }"),
+            ("fuchsia.sdio.VID", "sdio: { vid: ... }"),
+            ("fuchsia.sdio.PID", "sdio: { pid: ... }"),
+            ("fuchsia.sdio.FUNCTION", "sdio: { function: ... }"),
             ("fuchsia.acpi.HID", "acpi: { hid: ... }"),
             ("fuchsia.acpi.FIRST_CID", "acpi: { first_cid: ... }"),
             ("fuchsia.acpi.BUS_TYPE", "acpi: { bus_type: ... }"),
@@ -1650,7 +1650,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
 
         // 4. Inside additional_parents
         let parent_bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "rules": { "fuchsia.BIND_SDIO_FUNCTION": 1 }
+            "rules": { "fuchsia.sdio.FUNCTION": 1 }
         }))
         .unwrap();
         let additional = vec![AdditionalParentInfo {

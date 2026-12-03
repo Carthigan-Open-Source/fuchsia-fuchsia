@@ -19,6 +19,7 @@
 
 #include <bind/fuchsia/broadcom/platform/sdio/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/sdio/cpp/bind.h>
 #include <fbl/algorithm.h>
 #include <hwreg/bitfields.h>
 #include <soc/aml-common/aml-sdmmc.h>
@@ -181,16 +182,16 @@ zx::result<> AddWifiNode(fdf::WireSyncClient<fpbus::PlatformBus>& pbus) {
   for (uint32_t i = 1; i <= kSdioFunctionCount; i++) {
     auto sdio_bind_rules = {
         fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
-        fdf::MakeAcceptBindRule(bind_fuchsia::SDIO_VID,
-                                bind_fuchsia_broadcom_platform_sdio::BIND_SDIO_VID_BROADCOM),
-        fdf::MakeAcceptBindRule(bind_fuchsia::SDIO_PID,
-                                bind_fuchsia_broadcom_platform_sdio::BIND_SDIO_PID_BCM4345),
-        fdf::MakeAcceptBindRule(bind_fuchsia::SDIO_FUNCTION, i),
+        fdf::MakeAcceptBindRule(bind_fuchsia_sdio::VID,
+                                bind_fuchsia_broadcom_platform_sdio::VID_BROADCOM),
+        fdf::MakeAcceptBindRule(bind_fuchsia_sdio::PID,
+                                bind_fuchsia_broadcom_platform_sdio::PID_BCM4345),
+        fdf::MakeAcceptBindRule(bind_fuchsia_sdio::FUNCTION, i),
     };
 
     auto sdio_properties = {
         fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
-        fdf::MakeProperty2(bind_fuchsia::SDIO_FUNCTION, i),
+        fdf::MakeProperty2(bind_fuchsia_sdio::FUNCTION, i),
     };
 
     wifi_parents.push_back(fuchsia_driver_framework::ParentSpec2{

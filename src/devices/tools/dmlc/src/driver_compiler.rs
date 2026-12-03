@@ -1697,8 +1697,8 @@ mod tests {
                     bind: {
                         protocol: { neq: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
                         sdio: {
-                            vid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM",
-                            pid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458",
+                            vid: "fuchsia.broadcom.platform.sdio.VID.BROADCOM",
+                            pid: "fuchsia.broadcom.platform.sdio.PID.BCM43458",
                             function: 1,
                         },
                         id: "fuchsia.test.ID.PRIMARY",
@@ -1731,9 +1731,9 @@ mod tests {
             "primary parent \"sdio-function-1\" {\n",
             "  fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
             "  fuchsia.Service == \"fuchsia.hardware.sdio.DriverService\";\n",
-            "  fuchsia.BIND_SDIO_VID == fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM;\n",
-            "  fuchsia.BIND_SDIO_PID == fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458;\n",
-            "  fuchsia.BIND_SDIO_FUNCTION == 1;\n",
+            "  fuchsia.sdio.VID == fuchsia.broadcom.platform.sdio.VID.BROADCOM;\n",
+            "  fuchsia.sdio.PID == fuchsia.broadcom.platform.sdio.PID.BCM43458;\n",
+            "  fuchsia.sdio.FUNCTION == 1;\n",
             "  fuchsia.ID == fuchsia.test.ID.PRIMARY;\n",
             "  fuchsia.nand.CLASS == fuchsia.nand.CLASS.PARTMAP;\n",
             "}\n",

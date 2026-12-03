@@ -2650,22 +2650,22 @@ composite_node_specs {
     parent {
       bind_rules {
         Accept(fuchsia.Service, ["fuchsia.hardware.sdio.Service"])
-        Accept(fuchsia.BIND_SDIO_FUNCTION, [1])
+        Accept(fuchsia.sdio.FUNCTION, [1])
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.sdio.Service" }
-        property { fuchsia.BIND_SDIO_FUNCTION = 1 }
+        property { fuchsia.sdio.FUNCTION = 1 }
         property { fuchsia.NAME = "sdio-function-1" }
       }
     }
     parent {
       bind_rules {
         Accept(fuchsia.Service, ["fuchsia.hardware.sdio.Service"])
-        Accept(fuchsia.BIND_SDIO_FUNCTION, [2])
+        Accept(fuchsia.sdio.FUNCTION, [2])
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.sdio.Service" }
-        property { fuchsia.BIND_SDIO_FUNCTION = 2 }
+        property { fuchsia.sdio.FUNCTION = 2 }
         property { fuchsia.NAME = "sdio-function-2" }
       }
     }

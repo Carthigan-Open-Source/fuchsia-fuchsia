@@ -315,11 +315,6 @@ fn deprecated_keys() -> Vec<(String, u32)> {
 
     keys.push(("BIND_AUTOBIND".to_string(), 0x0002));
 
-    // SDIO binding variables at 0x09XX
-    keys.push(("BIND_SDIO_VID".to_string(), 0x0900));
-    keys.push(("BIND_SDIO_PID".to_string(), 0x0901));
-    keys.push(("BIND_SDIO_FUNCTION".to_string(), 0x0902));
-
     keys
 }
 
@@ -348,11 +343,6 @@ pub fn get_deprecated_key_identifier_str(key: u32) -> Option<&'static str> {
         0x0001 => Some("fuchsia.BIND_PROTOCOL"),
         0x0002 => Some("fuchsia.BIND_AUTOBIND"),
 
-        // SDIO binding variables at 0x09XX.
-        0x0900 => Some("fuchsia.BIND_SDIO_VID"),
-        0x0901 => Some("fuchsia.BIND_SDIO_PID"),
-        0x0902 => Some("fuchsia.BIND_SDIO_FUNCTION"),
-
         _ => None,
     }
 }
@@ -361,11 +351,6 @@ pub fn get_deprecated_key_value(key: &str) -> Option<u32> {
     match key {
         "fuchsia.BIND_PROTOCOL" => Some(0x0001),
         "fuchsia.BIND_AUTOBIND" => Some(0x0002),
-
-        // SDIO binding variables at 0x09XX
-        "fuchsia.BIND_SDIO_VID" => Some(0x0900),
-        "fuchsia.BIND_SDIO_PID" => Some(0x0901),
-        "fuchsia.BIND_SDIO_FUNCTION" => Some(0x0902),
 
         _ => None,
     }

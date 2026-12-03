@@ -328,17 +328,17 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
             ShorthandLocation::Nested("usb", "protocol"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_SDIO_VID" => Some(ShorthandSpec::new(
+        "fuchsia.sdio.VID" => Some(ShorthandSpec::new(
             "sdio: { vid: ... }",
             ShorthandLocation::Nested("sdio", "vid"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_SDIO_PID" => Some(ShorthandSpec::new(
+        "fuchsia.sdio.PID" => Some(ShorthandSpec::new(
             "sdio: { pid: ... }",
             ShorthandLocation::Nested("sdio", "pid"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.BIND_SDIO_FUNCTION" => Some(ShorthandSpec::new(
+        "fuchsia.sdio.FUNCTION" => Some(ShorthandSpec::new(
             "sdio: { function: ... }",
             ShorthandLocation::Nested("sdio", "function"),
             ShorthandValueKind::RuleValue,
@@ -2142,9 +2142,9 @@ mod tests {
             "fuchsia.usb.CLASS",
             "fuchsia.usb.SUBCLASS",
             "fuchsia.usb.PROTOCOL",
-            "fuchsia.BIND_SDIO_VID",
-            "fuchsia.BIND_SDIO_PID",
-            "fuchsia.BIND_SDIO_FUNCTION",
+            "fuchsia.sdio.VID",
+            "fuchsia.sdio.PID",
+            "fuchsia.sdio.FUNCTION",
             "fuchsia.acpi.HID",
             "fuchsia.acpi.FIRST_CID",
             "fuchsia.acpi.BUS_TYPE",

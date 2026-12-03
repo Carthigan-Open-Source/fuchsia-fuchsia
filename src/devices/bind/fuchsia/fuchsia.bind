@@ -19,11 +19,6 @@ uint ID;
 // Property that indicates if it's an automated bind/load.
 uint BIND_AUTOBIND;
 
-// SDIO bind properties.
-uint BIND_SDIO_VID;
-uint BIND_SDIO_PID;
-uint BIND_SDIO_FUNCTION;
-
 // The FIDL service offered to the node.
 string Service;
 

@@ -593,8 +593,8 @@ SDIO devices match on Vendor ID (`vid`), Product/Device ID (`pid`), and Function
 ```json5
 bind: {
   sdio: {
-    vid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM",
-    pid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458",
+    vid: "fuchsia.broadcom.platform.sdio.VID.BROADCOM",
+    pid: "fuchsia.broadcom.platform.sdio.PID.BCM43458",
     function: 1
   }
 }
@@ -603,9 +603,9 @@ bind: {
 Generated bind rules:
 
 ```bind
-fuchsia.BIND_SDIO_VID == fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM;
-fuchsia.BIND_SDIO_PID == fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458;
-fuchsia.BIND_SDIO_FUNCTION == 1;
+fuchsia.sdio.VID == fuchsia.broadcom.platform.sdio.VID.BROADCOM;
+fuchsia.sdio.PID == fuchsia.broadcom.platform.sdio.PID.BCM43458;
+fuchsia.sdio.FUNCTION == 1;
 ```
 
 ### 4.6 Device ID and NAND class shorthands

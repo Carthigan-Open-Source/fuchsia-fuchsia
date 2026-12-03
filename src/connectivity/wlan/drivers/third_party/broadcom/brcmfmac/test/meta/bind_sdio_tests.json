@@ -15,7 +15,7 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.sdio.Service\"",
-                    "fuchsia.BIND_SDIO_FUNCTION": "1"
+                    "fuchsia.sdio.FUNCTION": "1"
                 }
             }
         ]
@@ -36,7 +36,7 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.sdio.Service\"",
-                    "fuchsia.BIND_SDIO_FUNCTION": "2"
+                    "fuchsia.sdio.FUNCTION": "2"
                 }
             }
         ]

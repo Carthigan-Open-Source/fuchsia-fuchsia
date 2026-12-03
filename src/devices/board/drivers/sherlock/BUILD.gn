@@ -101,6 +101,7 @@ template("sherlock_driver") {
       "//src/devices/bind/fuchsia:fuchsia_cpp",
       "//src/devices/bind/fuchsia.amlogic.platform:fuchsia.amlogic.platform_cpp",
       "//src/devices/bind/fuchsia.broadcom.platform.sdio:fuchsia.broadcom.platform.sdio_cpp",
+      "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_cpp",
       "//src/devices/lib/amlogic",
       "//src/devices/lib/broadcom",
       "//src/devices/lib/broadcom/fuchsia.wlan.broadcom:fuchsia.wlan.broadcom_cpp",

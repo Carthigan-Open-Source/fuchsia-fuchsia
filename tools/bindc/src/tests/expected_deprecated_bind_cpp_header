@@ -22,12 +22,6 @@ static const char ID[] = "fuchsia.ID";
 
 static const char AUTOBIND[] = "fuchsia.BIND_AUTOBIND";
 
-static const char SDIO_VID[] = "fuchsia.BIND_SDIO_VID";
-
-static const char SDIO_PID[] = "fuchsia.BIND_SDIO_PID";
-
-static const char SDIO_FUNCTION[] = "fuchsia.BIND_SDIO_FUNCTION";
-
 static const char SERVICE[] = "fuchsia.Service";
 
 }  // namespace bind_fuchsia

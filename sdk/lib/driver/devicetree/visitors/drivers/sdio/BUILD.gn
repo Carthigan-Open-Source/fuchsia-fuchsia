@@ -24,8 +24,13 @@ devicetree_visitor("sdio-visitor") {
     "//sdk/lib/driver/devicetree/visitors:property-parser",
     "//sdk/lib/driver/devicetree/visitors:registration",
     "//sdk/lib/driver/logging/cpp",
+    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.sdio",
   ]
-  non_sdk_deps = [ "//src/devices/bind/fuchsia:fuchsia_cpp" ]
+  non_sdk_deps = [
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
+    "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_cpp",
+  ]
 }
 
 test("sdio-visitor-test-bin") {
@@ -37,6 +42,7 @@ test("sdio-visitor-test-bin") {
     "//sdk/lib/driver/devicetree/visitors/default/bind-property",
     "//sdk/lib/driver/devicetree/visitors/default/mmio",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
+    "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_cpp",
     "//src/lib/fxl/test:gtest_main",
   ]
 }

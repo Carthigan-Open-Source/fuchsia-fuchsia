@@ -49,11 +49,11 @@ SDIO protocol definition for more information.
 
 ### SDIO client binding
 
-| Bind property                | Meaning                                         |
-| ---------------------------- | ----------------------------------------------- |
-| `fuchsia.BIND_SDIO_VID`      | The IO function's manufacturer ID read from FBR |
-| `fuchsia.BIND_SDIO_PID`      | The IO function's product ID read from FBR      |
-| `fuchsia.BIND_SDIO_FUNCTION` | The IO function number from 1 to 7              |
+| Bind property           | Meaning                                         |
+| ----------------------- | ----------------------------------------------- |
+| `fuchsia.sdio.VID`      | The IO function's manufacturer ID read from FBR |
+| `fuchsia.sdio.PID`      | The IO function's product ID read from FBR      |
+| `fuchsia.sdio.FUNCTION` | The IO function number from 1 to 7              |
 
 ## Device diagram
 

@@ -10,6 +10,7 @@
 #include <lib/driver/logging/cpp/logger.h>
 
 #include <bind/fuchsia/cpp/bind.h>
+#include <bind/fuchsia/sdio/cpp/bind.h>
 
 namespace sdio_dt {
 
@@ -60,14 +61,14 @@ zx::result<> SdioVisitor::ParseChild(fdf_devicetree::Node& parent,
     auto sdio_parent = fuchsia_driver_framework::ParentSpec2{
         {.bind_rules =
              {
-                 fdf::MakeAcceptBindRule(bind_fuchsia::SDIO_FUNCTION, func),
+                 fdf::MakeAcceptBindRule(bind_fuchsia_sdio::FUNCTION, func),
                  // Require the base SDIO service to explicitly avoid binding to
                  // the sibling `-driver` node (fuchsia.hardware.sdio.DriverService).
                  fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
              },
          .properties = {
              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
-             fdf::MakeProperty2(bind_fuchsia::SDIO_FUNCTION, func),
+             fdf::MakeProperty2(bind_fuchsia_sdio::FUNCTION, func),
          }}};
     child.AddNodeSpec(sdio_parent);
     fdf::info("SDIO visitor: Added SDIO parent spec (func {}) to node '{}'", func, child.name());
