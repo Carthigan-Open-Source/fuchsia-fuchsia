@@ -13,6 +13,7 @@ starnix_test_subpackages = [
   "//src/power/system-activity-governor:config-no-suspender",
   "//src/power/system-activity-governor:config-use-suspender",
   "//src/power/system-activity-governor:package",
+  "//src/power/testing/fake-shutdown-shim:package",
   "//src/starnix/kernel:starnix_kernel_package",
   "//src/starnix/runner:starnix_package",
   "//src/storage/erofs/component:erofs",

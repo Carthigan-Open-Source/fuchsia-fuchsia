@@ -32,7 +32,7 @@ use crate::emu::EmulationTimerOps;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use fidl::encoding::ProxyChannelBox;
-use fidl::endpoints::RequestStream;
+use fidl::endpoints::{Proxy, RequestStream};
 use fidl_fuchsia_driver_token as fdt;
 use fidl_fuchsia_hardware_hrtimer as ffhh;
 use fidl_fuchsia_power_system as fps;
@@ -86,18 +86,69 @@ const TIMEOUT_SECONDS: i64 = 40;
 const SUSPEND_GUARD: zx::BootDuration = zx::BootDuration::from_seconds(2);
 
 const WAKE_LEASE_NAME: &str = "timekeeper-alarms";
+const SUB_RESOLUTION_LEASE_NAME: &str = "timekeeper-sub-resolution-alarm";
+
+enum ActivityGovernorState {
+    Unconnected(Box<dyn FnOnce() -> Option<fps::ActivityGovernorProxy>>),
+    Connected(Option<fps::ActivityGovernorProxy>),
+}
+
+/// Lazily obtains a `fuchsia.power.system/ActivityGovernor` proxy on the first
+/// wake-lease request and caches the result (or `None` if unavailable).
+///
+/// Deferring the connection until a wake lease is actually needed avoids
+/// starting an otherwise unused SAG component at startup (for example, in
+/// Starnix test realms that tear down before SAG finishes initializing).
+struct LazyActivityGovernor {
+    state: RefCell<ActivityGovernorState>,
+}
+
+impl LazyActivityGovernor {
+    fn from_proxy(proxy: Option<fps::ActivityGovernorProxy>) -> Self {
+        Self { state: RefCell::new(ActivityGovernorState::Connected(proxy)) }
+    }
+
+    fn lazy(connect: impl FnOnce() -> Option<fps::ActivityGovernorProxy> + 'static) -> Self {
+        Self { state: RefCell::new(ActivityGovernorState::Unconnected(Box::new(connect))) }
+    }
+
+    fn get(&self) -> Option<fps::ActivityGovernorProxy> {
+        let connect = {
+            let mut state = self.state.borrow_mut();
+            match &*state {
+                ActivityGovernorState::Connected(proxy) => return proxy.clone(),
+                ActivityGovernorState::Unconnected(_) => {
+                    match std::mem::replace(&mut *state, ActivityGovernorState::Connected(None)) {
+                        ActivityGovernorState::Unconnected(connect) => connect,
+                        ActivityGovernorState::Connected(_) => unreachable!(),
+                    }
+                }
+            }
+        };
+        let proxy = connect();
+        *self.state.borrow_mut() = ActivityGovernorState::Connected(proxy.clone());
+        proxy
+    }
+}
 
 async fn acquire_wake_lease(
-    governor: Option<&fps::ActivityGovernorProxy>,
-) -> Option<zx::EventPair> {
-    match governor?.acquire_wake_lease(WAKE_LEASE_NAME).await {
+    governor: &LazyActivityGovernor,
+    name: &str,
+) -> Option<fps::LeaseToken> {
+    let proxy = governor.get()?;
+    if proxy.is_closed() {
+        return None;
+    }
+    match proxy.acquire_wake_lease(name).await {
         Ok(Ok(token)) => Some(token),
         Ok(Err(e)) => {
-            error!("acquire_wake_lease failed: {e:?}");
+            error!("acquire_wake_lease({name}) failed: {e:?}");
             None
         }
         Err(e) => {
-            debug!("acquire_wake_lease FIDL error: {e:?}");
+            // ActivityGovernor is an optional capability; PEER_CLOSED is expected when
+            // SAG is not routed on the current product.
+            debug!("acquire_wake_lease({name}) FIDL error: {e:?}");
             None
         }
     }
@@ -385,6 +436,30 @@ async fn stop_hrtimer(hrtimer: &Box<dyn TimerOps>, timer_config: &TimerConfig) {
     debug!("stop_hrtimer: stopping hardware timer: {}", timer_config.id);
     log_long_op!(hrtimer.stop(timer_config.id));
     debug!("stop_hrtimer: stopped  hardware timer: {}", timer_config.id);
+}
+
+/// Stops the currently active timer and returns any held wake lease from a
+/// sub-resolution software timer so callers can keep the system awake while
+/// rescheduling the replacement timer.
+async fn stop_active_timer(
+    active_timer: Option<TimerState>,
+    hrtimer: &Box<dyn TimerOps>,
+    timer_config: &TimerConfig,
+) -> Option<fps::LeaseToken> {
+    let state = active_timer?;
+    match state.kind {
+        ActiveTimerKind::Hardware => {
+            // Drop the wait task before stopping hardware so a stale
+            // cancellation reply cannot race the new schedule.
+            drop(state._task);
+            log_long_op!(stop_hrtimer(hrtimer, timer_config));
+            None
+        }
+        ActiveTimerKind::Software { wake_lease } => {
+            drop(state._task);
+            Some(wake_lease)
+        }
+    }
 }
 
 // The default size of the channels created in this module.
@@ -703,8 +778,9 @@ impl Loop {
     /// - `device_proxy`: A `ffhh::DeviceProxy` for communicating with the hardware timer.
     /// - `inspect`: A `finspect::Node` for recording diagnostics.
     /// - `utc_clock`: A `fxr::UtcClock` for tracking UTC time.
-    /// - `activity_governor`: Optional proxy for acquiring wake leases when
-    ///   flushing overdue or imminent alarms across suspend transitions.
+    /// - `activity_governor`: Optional proxy for acquiring wake leases for
+    ///   sub-resolution software timers and when flushing overdue or imminent
+    ///   alarms across suspend transitions.
     ///
     /// # Returns
     /// A new instance of `Loop`.
@@ -716,7 +792,32 @@ impl Loop {
         activity_governor: Option<fps::ActivityGovernorProxy>,
     ) -> Self {
         let hw_device_timer_ops = HardwareTimerOps::new(device_proxy);
-        Loop::new_internal(scope, hw_device_timer_ops, inspect, utc_clock, activity_governor)
+        Loop::new_internal(
+            scope,
+            hw_device_timer_ops,
+            inspect,
+            utc_clock,
+            LazyActivityGovernor::from_proxy(activity_governor),
+        )
+    }
+
+    /// Creates a new instance of `Loop` that connects to `ActivityGovernor` lazily
+    /// on the first wake-lease request instead of eagerly at startup.
+    pub fn new_with_lazy_governor(
+        scope: fasync::ScopeHandle,
+        device_proxy: ffhh::DeviceProxy,
+        inspect: finspect::Node,
+        utc_clock: fxr::UtcClock,
+        connect_governor: impl FnOnce() -> Option<fps::ActivityGovernorProxy> + 'static,
+    ) -> Self {
+        let hw_device_timer_ops = HardwareTimerOps::new(device_proxy);
+        Loop::new_internal(
+            scope,
+            hw_device_timer_ops,
+            inspect,
+            utc_clock,
+            LazyActivityGovernor::lazy(connect_governor),
+        )
     }
 
     /// Creates a new instance of `Loop` with emulated wake alarms.
@@ -738,7 +839,13 @@ impl Loop {
         utc_clock: fxr::UtcClock,
     ) -> Self {
         let timer_ops = Box::new(EmulationTimerOps::new());
-        Loop::new_internal(scope, timer_ops, inspect, utc_clock, None)
+        Loop::new_internal(
+            scope,
+            timer_ops,
+            inspect,
+            utc_clock,
+            LazyActivityGovernor::from_proxy(None),
+        )
     }
 
     fn new_internal(
@@ -746,7 +853,7 @@ impl Loop {
         timer_ops: Box<dyn TimerOps>,
         inspect: finspect::Node,
         utc_clock: fxr::UtcClock,
-        activity_governor: Option<fps::ActivityGovernorProxy>,
+        activity_governor: LazyActivityGovernor,
     ) -> Self {
         let utc_transform = Rc::new(RefCell::new(
             utc_clock.get_details().expect("has UTC clock READ capability").reference_to_synthetic,
@@ -1002,6 +1109,19 @@ impl TimerConfig {
         TimerConfig { resolutions: vec![], max_ticks: 0, id: 0 }
     }
 
+    /// Returns the finest (smallest positive) resolution supported by this timer, if any.
+    fn finest_resolution(&self) -> Option<zx::BootDuration> {
+        self.resolutions.iter().copied().filter(|&res| res > zx::BootDuration::ZERO).min()
+    }
+
+    /// Returns true if `timeout` is strictly positive and finer than the smallest
+    /// resolution supported by the hardware timer (when `max_ticks > 0`).
+    fn is_sub_resolution(&self, timeout: zx::BootDuration) -> bool {
+        timeout > zx::BootDuration::ZERO
+            && self.max_ticks > 0
+            && self.finest_resolution().is_some_and(|finest| timeout < finest)
+    }
+
     // Picks the most appropriate timer setting for it to fire as close as possible
     // when `duration` expires.
     //
@@ -1119,15 +1239,35 @@ async fn get_timer_properties(hrtimer: &Box<dyn TimerOps>) -> TimerConfig {
     hrtimer.get_timer_properties().await
 }
 
-/// The state of a single hardware timer that we must bookkeep.
+/// Indicates how the currently armed proximate timer is backed.
+#[derive(Debug)]
+enum ActiveTimerKind {
+    /// Armed in the hardware `hrtimer` driver (system may suspend).
+    Hardware,
+    /// Armed in-process with `fasync::Timer` while holding a SAG wake lease.
+    Software { wake_lease: fps::LeaseToken },
+}
+
+/// The state of a single active proximate timer that we must bookkeep.
 struct TimerState {
     // The task waiting for the proximate timer to expire.
     _task: fasync::Task<()>,
     // The deadline that the above task is waiting for.
     deadline: fasync::BootInstant,
+    // Whether the active timer is backed by hardware or a software timer.
+    kind: ActiveTimerKind,
     // Monotonic generation identifying this scheduled timer instance so stale
-    // notifications from canceled or replaced timers can be ignored.
+    // notifications from canceled/replaced timers can be ignored.
     generation: u64,
+}
+
+impl TimerState {
+    fn wake_lease(&self) -> Option<&fps::LeaseToken> {
+        match &self.kind {
+            ActiveTimerKind::Hardware => None,
+            ActiveTimerKind::Software { wake_lease } => Some(wake_lease),
+        }
+    }
 }
 
 /// Holds a system wake lease until an imminent alarm reaches its deadline so
@@ -1174,7 +1314,7 @@ async fn wake_timer_loop(
     timer_proxy: Box<dyn TimerOps>,
     inspect: finspect::Node,
     utc_transform: Rc<RefCell<fxr::UtcClockTransform>>,
-    activity_governor: Option<fps::ActivityGovernorProxy>,
+    activity_governor: LazyActivityGovernor,
 ) {
     debug!("wake_timer_loop: started");
 
@@ -1250,6 +1390,7 @@ async fn wake_timer_loop(
     let mut rescheduler = Rescheduler {
         scope: &scope,
         timer_proxy: &timer_proxy,
+        activity_governor: &activity_governor,
         snd: &snd,
         timer_config: &timer_config,
         next_generation: 0,
@@ -1373,26 +1514,31 @@ async fn wake_timer_loop(
                     let needs_reschedule = was_empty || deadline_changed || head_expired;
 
                     if needs_reschedule {
+                        let guard_lease = imminent_guard.as_ref().map(|g| &g.keep_alive);
+                        let active_software_lease =
+                            hrtimer_status.as_ref().and_then(|s| s.wake_lease());
+                        let client_lease = match &mode {
+                            Some(fta::SetMode::KeepAlive(lease)) => Some(lease),
+                            _ => None,
+                        };
                         let acquired_lease = if head_expired
-                            && !matches!(mode, Some(fta::SetMode::KeepAlive(_)))
-                            && imminent_guard.is_none()
+                            && guard_lease.is_none()
+                            && active_software_lease.is_none()
                         {
-                            acquire_wake_lease(activity_governor.as_ref()).await
+                            acquire_wake_lease(&activity_governor, WAKE_LEASE_NAME).await
                         } else {
                             None
                         };
-                        let lease_prototype = match &mode {
-                            Some(fta::SetMode::KeepAlive(lease)) => Some(lease),
-                            _ => acquired_lease
-                                .as_ref()
-                                .or_else(|| imminent_guard.as_ref().map(|g| &g.keep_alive)),
-                        };
+                        let sag_lease = acquired_lease.as_ref().or(guard_lease);
                         rescheduler
                             .stop_and_reschedule(
                                 &mut hrtimer_status,
                                 needs_cancel,
                                 &mut timers,
-                                lease_prototype,
+                                RescheduleLeases {
+                                    held_sag: sag_lease,
+                                    notify: sag_lease.or(client_lease),
+                                },
                             )
                             .await;
                     }
@@ -1426,19 +1572,20 @@ async fn wake_timer_loop(
                         }
                     }
                     if is_deadline_changed(deadline_before, deadline_after) {
-                        // Reuse the active guard wake lease when present; otherwise
-                        // `stop_and_reschedule` provides a placeholder lease for immediate
-                        // catch-up alarms.
+                        // Reuse Timekeeper's own SAG wake lease (canceled software-timer lease
+                        // or active guard lease) when present; otherwise `notify_all` provides
+                        // a placeholder lease if any alarm expires immediately.
                         let guard_lease = imminent_guard.as_ref().map(|g| &g.keep_alive);
-                        // Cancel the prior wait task and hardware timer if active, then reschedule
-                        // if another alarm remains.
+                        // Cancel the prior wait task and active timer if present (retaining any
+                        // software-timer wake lease across rescheduling), then reschedule if
+                        // another alarm remains.
                         let cancel = hrtimer_status.is_some();
                         rescheduler
                             .stop_and_reschedule(
                                 &mut hrtimer_status,
                                 cancel,
                                 &mut timers,
-                                guard_lease,
+                                RescheduleLeases::sag(guard_lease),
                             )
                             .await;
                     }
@@ -1451,14 +1598,18 @@ async fn wake_timer_loop(
                 let _i = ScopedInc::new(&alarm_count);
 
                 trace::duration!("alarms", "Cmd::Alarm");
-                if hrtimer_status.take_if(|s| s.generation == generation).is_none() {
+                let Some(state) = hrtimer_status.take_if(|s| s.generation == generation) else {
                     debug!(
                         "wake_timer_loop: ignoring stale Alarm (generation={generation}, deadline={})",
                         format_timer(expired_deadline.into()),
                     );
                     // Stale notifications leave timers, guards, and inspect state unchanged.
                     continue;
-                }
+                };
+                let (was_hardware, software_lease) = match state.kind {
+                    ActiveTimerKind::Hardware => (true, None),
+                    ActiveTimerKind::Software { wake_lease } => (false, Some(wake_lease)),
+                };
                 debug!(
                     "wake_timer_loop: ALARM!!! reached deadline: {}, wakey-wakey! {:?}",
                     format_timer(expired_deadline.into()),
@@ -1470,7 +1621,7 @@ async fn wake_timer_loop(
                 let expired_count =
                     notify_all(&mut timers, Some(&keep_alive), now, None, &slack_histogram_prop)
                         .expect("notification succeeds");
-                if expired_count == 0 {
+                if was_hardware && expired_count == 0 {
                     // Early hardware wake: reset hardware timer state before re-evaluating.
                     debug!("wake_timer_loop: no expired alarms, reset hrtimer state");
                     {
@@ -1496,8 +1647,8 @@ async fn wake_timer_loop(
                         // dropping the lease into a `BeforeSuspend` abort. If a guard is already
                         // active, preserve its existing lease without a gap; the end-of-loop block
                         // retargets if needed. If `keep_alive` is already peer-closed and no guard
-                        // exists, fall through to reschedule hardware so `BeforeSuspend` can
-                        // acquire a live SAG wake lease.
+                        // exists, fall through to reschedule so a live wake lease is acquired or
+                        // hardware is re-armed.
                         if imminent_guard.is_none() {
                             debug!(
                                 "wake_timer_loop: early wake holding hrtimer wake lease until {}",
@@ -1509,12 +1660,31 @@ async fn wake_timer_loop(
                         // Leave `hrtimer_status = None` while `ImminentGuard` keeps the system
                         // awake until `head`.
                     } else {
-                        hrtimer_status =
-                            rescheduler.reschedule(&mut timers, Some(&keep_alive)).await;
+                        let guard_lease = imminent_guard.as_ref().map(|g| &g.keep_alive);
+                        hrtimer_status = rescheduler
+                            .reschedule(
+                                &mut timers,
+                                RescheduleLeases {
+                                    held_sag: guard_lease,
+                                    notify: Some(&keep_alive),
+                                },
+                            )
+                            .await;
                     }
                 } else {
-                    hrtimer_status = rescheduler.reschedule(&mut timers, Some(&keep_alive)).await;
+                    let guard_lease = imminent_guard.as_ref().map(|g| &g.keep_alive);
+                    let held_sag_lease = software_lease.as_ref().or(guard_lease);
+                    hrtimer_status = rescheduler
+                        .reschedule(
+                            &mut timers,
+                            RescheduleLeases {
+                                held_sag: held_sag_lease,
+                                notify: Some(&keep_alive),
+                            },
+                        )
+                        .await;
                 }
+                drop(software_lease);
             }
             Cmd::AlarmFidlError { expired_deadline, error, generation } => {
                 let _i = ScopedInc::new(&alarm_fidl_count);
@@ -1550,7 +1720,8 @@ async fn wake_timer_loop(
                     &slack_histogram_prop,
                 )
                 .expect("notification succeeds");
-                hrtimer_status = rescheduler.reschedule(&mut timers, guard_lease).await;
+                hrtimer_status =
+                    rescheduler.reschedule(&mut timers, RescheduleLeases::sag(guard_lease)).await;
             }
             Cmd::AlarmDriverError {
                 expired_deadline,
@@ -1608,7 +1779,8 @@ async fn wake_timer_loop(
                         );
                     }
                 }
-                hrtimer_status = rescheduler.reschedule(&mut timers, guard_lease).await;
+                hrtimer_status =
+                    rescheduler.reschedule(&mut timers, RescheduleLeases::sag(guard_lease)).await;
             }
             Cmd::UtcUpdated { transform } => {
                 let _i = ScopedInc::new(&utc_update_count);
@@ -1620,14 +1792,19 @@ async fn wake_timer_loop(
                 // UTC timers.
                 *utc_transform.borrow_mut() = transform;
 
-                // Reschedule the hardware timer with the now-current deadline if there is an
-                // active hardware timer or imminent guard (which may be holding the head alarm
-                // without an armed hardware timer after an early wake).
+                // Reschedule the proximate timer with the now-current deadline if there is an
+                // active timer or imminent guard (which may be holding the head alarm without an
+                // armed hardware timer after an early wake).
                 if hrtimer_status.is_some() || imminent_guard.is_some() {
                     let guard_lease = imminent_guard.as_ref().map(|g| &g.keep_alive);
                     let cancel = hrtimer_status.is_some();
                     rescheduler
-                        .stop_and_reschedule(&mut hrtimer_status, cancel, &mut timers, guard_lease)
+                        .stop_and_reschedule(
+                            &mut hrtimer_status,
+                            cancel,
+                            &mut timers,
+                            RescheduleLeases::sag(guard_lease),
+                        )
                         .await;
                 }
             }
@@ -1643,13 +1820,23 @@ async fn wake_timer_loop(
                     let hw_unscheduled =
                         !head_guarded && hrtimer_status.as_ref().map(|s| s.deadline) != Some(head);
                     let need_guard = head < now + SUSPEND_GUARD && !head_guarded;
+                    let need_initial_lease =
+                        (head_expired && !head_guarded) || hw_unscheduled || need_guard;
 
-                    let mut real_lease =
-                        if (head_expired && !head_guarded) || hw_unscheduled || need_guard {
-                            acquire_wake_lease(activity_governor.as_ref()).await
-                        } else {
-                            None
-                        };
+                    let guard_lease = imminent_guard.as_ref().map(|g| &g.keep_alive);
+                    let software_lease = hrtimer_status.as_ref().and_then(|s| s.wake_lease());
+                    let mut real_lease = if need_initial_lease {
+                        software_lease.or(guard_lease).map(|l| {
+                            l.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("infallible")
+                        })
+                    } else {
+                        None
+                    };
+                    let mut attempted_acquire = false;
+                    if need_initial_lease && real_lease.is_none() {
+                        attempted_acquire = true;
+                        real_lease = acquire_wake_lease(&activity_governor, WAKE_LEASE_NAME).await;
+                    }
 
                     if head_expired || hw_unscheduled {
                         debug!(
@@ -1660,15 +1847,12 @@ async fn wake_timer_loop(
                             hw_unscheduled,
                         );
                         let cancel = hrtimer_status.is_some();
-                        let lease_prototype = real_lease
-                            .as_ref()
-                            .or_else(|| imminent_guard.as_ref().map(|g| &g.keep_alive));
                         rescheduler
                             .stop_and_reschedule(
                                 &mut hrtimer_status,
                                 cancel,
                                 &mut timers,
-                                lease_prototype,
+                                RescheduleLeases::sag(real_lease.as_ref().or(guard_lease)),
                             )
                             .await;
                     }
@@ -1679,7 +1863,14 @@ async fn wake_timer_loop(
                         && imminent_guard.is_none()
                     {
                         if real_lease.is_none() {
-                            real_lease = acquire_wake_lease(activity_governor.as_ref()).await;
+                            real_lease =
+                                hrtimer_status.as_ref().and_then(|s| s.wake_lease()).map(|l| {
+                                    l.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("infallible")
+                                });
+                        }
+                        if real_lease.is_none() && !attempted_acquire {
+                            real_lease =
+                                acquire_wake_lease(&activity_governor, WAKE_LEASE_NAME).await;
                         }
                         if let Some(keep_alive) = real_lease {
                             debug!(
@@ -1707,7 +1898,7 @@ async fn wake_timer_loop(
                             &mut hrtimer_status,
                             cancel,
                             &mut timers,
-                            Some(&guard.keep_alive),
+                            RescheduleLeases::sag(Some(&guard.keep_alive)),
                         )
                         .await;
                 }
@@ -1778,9 +1969,31 @@ async fn wake_timer_loop(
     log::info!("wake_timer_loop: exiting. This is only correct in test code.");
 }
 
+/// Wake leases threaded into [`Rescheduler`] operations.
+#[derive(Clone, Copy)]
+struct RescheduleLeases<'a> {
+    /// A real SAG wake lease currently held by Timekeeper (e.g., from an active
+    /// `imminent_guard`, a stopped/expired software timer, or an explicit
+    /// `acquire_wake_lease` call). Eligible to be duplicated for sub-resolution
+    /// software timers as well as expired-alarm notifications.
+    held_sag: Option<&'a zx::EventPair>,
+    /// Lease to duplicate when notifying expired alarms (e.g., an hrtimer
+    /// driver's `keep_alive` or a client's `SetMode::KeepAlive` token when no
+    /// SAG wake lease is held). Falls back to `held_sag`, or a closed
+    /// placeholder if both are `None`; never reused as a SAG wake lease.
+    notify: Option<&'a zx::EventPair>,
+}
+
+impl<'a> RescheduleLeases<'a> {
+    fn sag(lease: Option<&'a zx::EventPair>) -> Self {
+        Self { held_sag: lease, notify: lease }
+    }
+}
+
 struct Rescheduler<'a> {
     scope: &'a fasync::ScopeHandle,
     timer_proxy: &'a Box<dyn TimerOps>,
+    activity_governor: &'a LazyActivityGovernor,
     snd: &'a mpsc::Sender<Cmd>,
     timer_config: &'a TimerConfig,
     next_generation: u64,
@@ -1793,20 +2006,30 @@ struct Rescheduler<'a> {
 
 impl<'a> Rescheduler<'a> {
     /// Schedules the earliest timer in `timers`, expiring any timers whose deadline
-    /// has passed either before or during hardware timer setup.
+    /// has passed either before or during timer setup.
+    ///
+    /// When the proximate alarm's remaining duration is finer than the hardware
+    /// timer's finest resolution, this duplicates `leases.held_sag` (or an already
+    /// retained lease) if available, otherwise acquiring a SAG wake lease and
+    /// arming an in-process `fasync::Timer` instead of rounding up to a full
+    /// hardware tick. If a wake lease cannot be acquired, it falls back to the
+    /// hardware timer to preserve suspend-wake guarantees.
     ///
     /// Note: When called from contexts that do not hold a real wake lease (such as
-    /// `StopById` or `UtcUpdated` without an active `imminent_guard`),
-    /// `lease_prototype` is `None` and `notify_all` provides a closed placeholder
-    /// lease if any alarm expires immediately, matching `Start`.
+    /// `StopById` or `UtcUpdated` without an active `imminent_guard` or canceled
+    /// software timer), `leases.notify` and `leases.held_sag` are `None` and
+    /// `notify_all` provides a closed placeholder lease if any alarm expires
+    /// immediately, matching `Start`.
     async fn reschedule(
         &mut self,
         timers: &mut timers::Heap,
-        lease_prototype: Option<&zx::EventPair>,
+        leases: RescheduleLeases<'_>,
     ) -> Option<TimerState> {
+        let mut retained_wake_lease: Option<fps::LeaseToken> = None;
         loop {
             let now = fasync::BootInstant::now();
-            notify_all(timers, lease_prototype, now, None, self.slack_histogram_prop)
+            let active_lease = retained_wake_lease.as_ref().or(leases.notify).or(leases.held_sag);
+            notify_all(timers, active_lease, now, None, self.slack_histogram_prop)
                 .expect("notification succeeds");
 
             let Some(deadline) = timers.peek_deadline_as_boot() else {
@@ -1816,18 +2039,59 @@ impl<'a> Rescheduler<'a> {
             let generation = self.next_generation;
             self.next_generation = self.next_generation.wrapping_add(1);
 
-            let state = schedule_hrtimer(
-                self.scope.clone(),
-                now,
-                self.timer_proxy,
-                deadline,
-                generation,
-                self.snd.clone(),
-                self.timer_config,
-                self.schedule_delay_prop,
-                self.hrtimer_node,
-            )
-            .await;
+            let timeout = std::cmp::max(zx::BootDuration::ZERO, deadline - now);
+            let (schedule_now, software_state) = if self.timer_config.is_sub_resolution(timeout) {
+                let sub_resolution_lease =
+                    if let Some(lease) = retained_wake_lease.as_ref().or(leases.held_sag) {
+                        Some(lease.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("infallible"))
+                    } else {
+                        acquire_wake_lease(self.activity_governor, SUB_RESOLUTION_LEASE_NAME).await
+                    };
+                let now_after_acquire = fasync::BootInstant::now();
+                if timers::Heap::expired(now_after_acquire, deadline) {
+                    debug!(
+                        "Rescheduler::reschedule: deadline {} expired during {} wake lease acquisition (now: {}), triggering immediately",
+                        format_timer(deadline.into()),
+                        if sub_resolution_lease.is_some() { "sub-resolution" } else { "failed" },
+                        format_timer(now_after_acquire.into()),
+                    );
+                    if let Some(wake_lease) = sub_resolution_lease {
+                        retained_wake_lease = Some(wake_lease);
+                    }
+                    continue;
+                }
+                let software_state = sub_resolution_lease.map(|wake_lease| {
+                    schedule_software_timer(
+                        self.scope.clone(),
+                        now_after_acquire,
+                        deadline,
+                        generation,
+                        wake_lease,
+                        self.snd.clone(),
+                    )
+                });
+                (now_after_acquire, software_state)
+            } else {
+                (now, None)
+            };
+
+            let state = match software_state {
+                Some(state) => state,
+                None => {
+                    schedule_hrtimer(
+                        self.scope.clone(),
+                        schedule_now,
+                        self.timer_proxy,
+                        deadline,
+                        generation,
+                        self.snd.clone(),
+                        self.timer_config,
+                        self.schedule_delay_prop,
+                        self.hrtimer_node,
+                    )
+                    .await
+                }
+            };
 
             let now_after = fasync::BootInstant::now();
             if !timers::Heap::expired(now_after, deadline) {
@@ -1839,10 +2103,14 @@ impl<'a> Rescheduler<'a> {
                 format_timer(deadline.into()),
                 format_timer(now_after.into()),
             );
-            // Drop `state` (canceling `hrtimer_task`) and stop the hardware timer
-            // before looping to notify the expired alarm(s) and schedule the next one.
-            drop(state);
-            log_long_op!(stop_hrtimer(self.timer_proxy, self.timer_config));
+            // Drop `state` (canceling its task) and either stop the hardware timer
+            // or retain any newly acquired software wake lease so the next
+            // iteration's `notify_all` hands it to the expired alarm(s).
+            if let Some(wake_lease) =
+                stop_active_timer(Some(state), self.timer_proxy, self.timer_config).await
+            {
+                retained_wake_lease = Some(wake_lease);
+            }
         }
     }
 
@@ -1851,20 +2119,66 @@ impl<'a> Rescheduler<'a> {
         hrtimer_status: &mut Option<TimerState>,
         cancel: bool,
         timers: &mut timers::Heap,
-        lease_prototype: Option<&zx::EventPair>,
+        leases: RescheduleLeases<'_>,
     ) {
-        if cancel {
+        let stopped_lease = if cancel {
             let _i = ScopedInc::new(self.stop_hrtimer_count);
-            // Cancel the prior wait task before stopping hardware so a stale
-            // cancellation reply cannot race the new schedule.
-            drop(hrtimer_status.take());
-            log_long_op!(stop_hrtimer(self.timer_proxy, self.timer_config));
-        }
+            stop_active_timer(hrtimer_status.take(), self.timer_proxy, self.timer_config).await
+        } else {
+            None
+        };
         let _i = ScopedInc::new(self.schedule_hrtimer_count);
-        *hrtimer_status = self.reschedule(timers, lease_prototype).await;
+        let held_sag = stopped_lease.as_ref().or(leases.held_sag);
+        let notify = stopped_lease.as_ref().or(leases.notify).or(held_sag);
+        *hrtimer_status = self.reschedule(timers, RescheduleLeases { held_sag, notify }).await;
+        drop(stopped_lease);
     }
 }
 
+/// Schedules an in-process software timer backed by a held SAG wake lease for
+/// an alarm whose deadline is finer than the hardware timer's resolution.
+fn schedule_software_timer(
+    scope: fasync::ScopeHandle,
+    now: fasync::BootInstant,
+    deadline: fasync::BootInstant,
+    generation: u64,
+    wake_lease: fps::LeaseToken,
+    mut command_send: mpsc::Sender<Cmd>,
+) -> TimerState {
+    let timeout = std::cmp::max(zx::BootDuration::ZERO, deadline - now);
+    trace::duration!("alarms", "schedule_software_timer", "timeout" => timeout.into_nanos());
+    debug!(
+        "schedule_software_timer:\n\tnow: {}\n\tdeadline: {}\n\ttimeout: {}",
+        format_timer(now.into()),
+        format_timer(deadline.into()),
+        format_duration(timeout),
+    );
+    trace::instant!(
+        "alarms",
+        "software_timer:programmed",
+        trace::Scope::Process,
+        "timeout_ns" => timeout.into_nanos()
+    );
+    let task_wake_lease = wake_lease.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("infallible");
+    let task = scope
+        .spawn_local(async move {
+            fasync::Timer::new(deadline).await;
+            trace::instant!("alarms", "software_timer:expired", trace::Scope::Process);
+            debug!("software_timer_task: expired at deadline: {}", format_timer(deadline.into()));
+            if let Err(e) = command_send
+                .send(Cmd::Alarm {
+                    expired_deadline: deadline,
+                    keep_alive: task_wake_lease,
+                    generation,
+                })
+                .await
+            {
+                warn!("software_timer_task: failed to send Alarm command: {:?}", e);
+            }
+        })
+        .into();
+    TimerState { _task: task, deadline, kind: ActiveTimerKind::Software { wake_lease }, generation }
+}
 /// Schedules a wake alarm.
 ///
 /// # Args:
@@ -2005,7 +2319,7 @@ async fn schedule_hrtimer(
     // TODO: b/444236931: re-enable.
     //schedule_delay_histogram.insert(duration_until_scheduled.into_nanos());
     debug!("schedule_hrtimer: hrtimer wake alarm has been scheduled.");
-    TimerState { _task: hrtimer_task, deadline, generation }
+    TimerState { _task: hrtimer_task, deadline, kind: ActiveTimerKind::Hardware, generation }
 }
 
 /// Notify all `timers` that `reference_instant` has been reached.
@@ -2709,13 +3023,85 @@ mod tests {
         orig.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
     }
 
+    struct FakeSagState {
+        acquired_leases: Vec<(String, zx::EventPair)>,
+        acquire_delay: zx::BootDuration,
+        fail_with: Option<fps::AcquireWakeLeaseError>,
+        close_channel: bool,
+        request_count: usize,
+    }
+
+    impl FakeSagState {
+        fn new() -> Rc<RefCell<Self>> {
+            Rc::new(RefCell::new(Self {
+                acquired_leases: Vec::new(),
+                acquire_delay: zx::BootDuration::ZERO,
+                fail_with: None,
+                close_channel: false,
+                request_count: 0,
+            }))
+        }
+
+        fn active_lease_count(&self) -> usize {
+            self.acquired_leases
+                .iter()
+                .filter(|(_, server_token)| {
+                    !matches!(
+                        server_token.as_handle_ref().wait_one(
+                            zx::Signals::EVENTPAIR_PEER_CLOSED,
+                            zx::MonotonicInstant::INFINITE_PAST,
+                        ),
+                        zx::WaitResult::Ok(_)
+                    )
+                })
+                .count()
+        }
+    }
+
+    fn fake_activity_governor(
+        scope: fasync::ScopeHandle,
+        state: Rc<RefCell<FakeSagState>>,
+    ) -> fps::ActivityGovernorProxy {
+        let (proxy, mut stream) =
+            fidl::endpoints::create_proxy_and_stream::<fps::ActivityGovernorMarker>();
+        scope.spawn_local(async move {
+            while let Some(Ok(request)) = stream.next().await {
+                match request {
+                    fps::ActivityGovernorRequest::AcquireWakeLease { name, responder } => {
+                        let (delay, fail_with, close_channel) = {
+                            let mut s = state.borrow_mut();
+                            s.request_count += 1;
+                            (s.acquire_delay, s.fail_with, s.close_channel)
+                        };
+                        if close_channel {
+                            drop(responder);
+                            break;
+                        }
+                        if delay > zx::BootDuration::ZERO {
+                            fasync::Timer::new(fasync::BootInstant::after(delay)).await;
+                        }
+                        if let Some(err) = fail_with {
+                            responder.send(Err(err)).unwrap();
+                        } else {
+                            let (server_token, client_token) = zx::EventPair::create();
+                            state.borrow_mut().acquired_leases.push((name, server_token));
+                            responder.send(Ok(client_token)).unwrap();
+                        }
+                    }
+                    other => panic!("unexpected ActivityGovernorRequest: {other:?}"),
+                }
+            }
+        });
+        proxy
+    }
+
     struct TestContext {
         wake_proxy: fta::WakeAlarmsProxy,
         alarms: Rc<Loop>,
         scheduled_calls: Rc<RefCell<Vec<(i64, u64)>>>,
         stop_calls: Rc<RefCell<usize>>,
         hrtimer_lease_server_tokens: Rc<RefCell<Vec<zx::EventPair>>>,
-        wake_lease_server_tokens: Rc<RefCell<Vec<zx::EventPair>>>,
+        sag_state: Rc<RefCell<FakeSagState>>,
         _scope: fasync::Scope,
         _cmd_tx: mpsc::Sender<FakeCmd>,
         // Use to manipulate the UTC clock from the test.
@@ -2733,11 +3119,65 @@ mod tests {
                 .await
         }
 
+        async fn new_coarse_with_lazy_governor(
+            node_name: &str,
+            connect_returns_proxy: bool,
+        ) -> (Self, Rc<std::cell::Cell<usize>>) {
+            let connect_calls = Rc::new(std::cell::Cell::new(0));
+            let connect_calls_clone = connect_calls.clone();
+            let ctx = Self::new_with_governor(
+                vec![zx::BootDuration::from_seconds(1)],
+                1000,
+                node_name,
+                move |scope, hrtimer_proxy, inspect, utc_clone, sag_state| {
+                    let scope_for_connect = scope.clone();
+                    Loop::new_with_lazy_governor(
+                        scope,
+                        hrtimer_proxy,
+                        inspect,
+                        utc_clone,
+                        move || {
+                            connect_calls_clone.set(connect_calls_clone.get() + 1);
+                            connect_returns_proxy
+                                .then(|| fake_activity_governor(scope_for_connect, sag_state))
+                        },
+                    )
+                },
+            )
+            .await;
+            (ctx, connect_calls)
+        }
+
         async fn new_with_config(
             resolutions: Vec<zx::BootDuration>,
             max_ticks: i64,
             node_name: &str,
             with_governor: bool,
+        ) -> Self {
+            Self::new_with_governor(
+                resolutions,
+                max_ticks,
+                node_name,
+                move |scope, hrtimer_proxy, inspect, utc_clone, sag_state| {
+                    let activity_governor =
+                        with_governor.then(|| fake_activity_governor(scope.clone(), sag_state));
+                    Loop::new(scope, hrtimer_proxy, inspect, utc_clone, activity_governor)
+                },
+            )
+            .await
+        }
+
+        async fn new_with_governor(
+            resolutions: Vec<zx::BootDuration>,
+            max_ticks: i64,
+            node_name: &str,
+            make_loop: impl FnOnce(
+                fasync::ScopeHandle,
+                ffhh::DeviceProxy,
+                finspect::Node,
+                fxr::UtcClock,
+                Rc<RefCell<FakeSagState>>,
+            ) -> Loop,
         ) -> Self {
             TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(0)).await;
 
@@ -2746,40 +3186,18 @@ mod tests {
             let utc_clock =
                 fxr::UtcClock::create(zx::ClockOpts::empty(), Some(utc_backstop)).unwrap();
             let utc_clone = clone_utc_clock(&utc_clock);
-            let wake_lease_server_tokens = Rc::new(RefCell::new(Vec::new()));
-            let activity_governor = if with_governor {
-                let (governor_proxy, mut governor_stream) =
-                    fidl::endpoints::create_proxy_and_stream::<fps::ActivityGovernorMarker>();
-                let tokens = wake_lease_server_tokens.clone();
-                scope.spawn_local(async move {
-                    while let Some(Ok(req)) = governor_stream.next().await {
-                        match req {
-                            fps::ActivityGovernorRequest::AcquireWakeLease {
-                                responder, ..
-                            } => {
-                                let (server_token, client_token) = zx::EventPair::create();
-                                tokens.borrow_mut().push(server_token);
-                                responder.send(Ok(client_token)).unwrap();
-                            }
-                            other => panic!("unexpected ActivityGovernor request: {other:?}"),
-                        }
-                    }
-                });
-                Some(governor_proxy)
-            } else {
-                None
-            };
+            let sag_state = FakeSagState::new();
             let (mut cmd_tx, wake_proxy, alarms, recorder) = {
                 let (tx, rx) = mpsc::channel::<FakeCmd>(0);
                 let (hrtimer_proxy, recorder) = fake_hrtimer_connection(scope.to_handle(), rx);
 
                 let inspector = finspect::component::inspector();
-                let alarms = Rc::new(Loop::new(
+                let alarms = Rc::new(make_loop(
                     scope.to_handle(),
                     hrtimer_proxy,
                     inspector.root().create_child(node_name),
                     utc_clone,
-                    activity_governor,
+                    sag_state.clone(),
                 ));
 
                 let (proxy, stream) =
@@ -2809,7 +3227,7 @@ mod tests {
                 scheduled_calls: recorder.scheduled_calls,
                 stop_calls: recorder.stop_calls,
                 hrtimer_lease_server_tokens: recorder.lease_server_tokens,
-                wake_lease_server_tokens,
+                sag_state,
                 _scope: scope,
                 _cmd_tx: cmd_tx,
                 utc_clock,
@@ -3586,7 +4004,7 @@ mod tests {
         }
 
         fn is_wake_lease_closed(&self, index: usize) -> bool {
-            is_eventpair_peer_closed(&self.wake_lease_server_tokens.borrow()[index])
+            is_eventpair_peer_closed(&self.sag_state.borrow().acquired_leases[index].1)
         }
 
         fn is_hrtimer_lease_closed(&self, index: usize) -> bool {
@@ -3646,7 +4064,7 @@ mod tests {
             other => panic!("expected alarm_1 to expire in before_suspend, got {other:?}"),
         };
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 2), (1_000_000_000, 14)]);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
         assert!(!ctx.is_wake_lease_closed(0));
         drop(client_lease);
         assert!(ctx.is_wake_lease_closed(0));
@@ -3670,7 +4088,7 @@ mod tests {
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(500_000_000)).await;
         ctx.alarms.before_suspend().await;
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_1).await, Poll::Pending);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
         assert!(!ctx.is_wake_lease_closed(0));
 
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_200_000_000)).await;
@@ -3701,14 +4119,14 @@ mod tests {
 
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(500_000_000)).await;
         ctx.alarms.before_suspend().await;
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
         assert!(!ctx.is_wake_lease_closed(0));
 
         // Simulate an earlier imminent alarm arriving while another suspend blocker
         // may still be running `BeforeSuspend`.
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(600_000_000)).await;
         let mut alarm_0 = ctx.schedule_boot_alarm(1_000_000_000, "alarm_0").await;
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
         assert!(!ctx.is_wake_lease_closed(0));
 
         // Even after alarm_0 drops its handle, alarm_1 (1.8s) is still within
@@ -3728,10 +4146,9 @@ mod tests {
             other => panic!("expected alarm_1 to expire at 1.8s, got {other:?}"),
         };
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_2).await, Poll::Pending);
-        assert_eq!(
-            *ctx.scheduled_calls.borrow(),
-            vec![(1_000_000_000, 2), (1_000_000_000, 1), (1_000_000_000, 1), (1_000_000_000, 14)]
-        );
+        // `alarm_0` (0.4 s) and `alarm_1` (0.8 s) are sub-resolution on the 1 s
+        // hrtimer, so they use software timers instead of programming 1 s ticks.
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 2), (1_000_000_000, 14)]);
         assert!(!ctx.is_wake_lease_closed(0));
         drop(client_lease_1);
         assert!(ctx.is_wake_lease_closed(0));
@@ -3759,7 +4176,7 @@ mod tests {
             other => panic!("expected overdue alarm_1 to expire on Start, got {other:?}"),
         };
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 2), (1_000_000_000, 14)]);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
         drop(client_lease);
         assert!(ctx.is_wake_lease_closed(0));
 
@@ -3811,7 +4228,7 @@ mod tests {
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(500_000_000)).await;
         ctx.alarms.before_suspend().await;
         assert_matches!(TestExecutor::poll_until_stalled(&mut utc_alarm).await, Poll::Pending);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
         assert!(!ctx.is_wake_lease_closed(0));
 
         // Jump UTC forward so `utc_alarm` expires inside `Cmd::UtcUpdated`.
@@ -3847,7 +4264,16 @@ mod tests {
     // duplicate of the live guard wake lease rather than a closed placeholder lease.
     #[fuchsia::test(allow_stalls = false)]
     async fn test_stop_by_id_during_imminent_guard_preserves_wake_lease() {
-        let mut ctx = TestContext::new_coarse_with_governor("stop_by_id_guard").await;
+        // Use a 100 ms hrtimer resolution so `alarm_2` (150 ms remaining when
+        // `alarm_1` is canceled at 1.15 s) still programs hardware `hrtimer`
+        // and exercises the `SetScheduleDelay` expiry path inside `Cmd::StopById`.
+        let mut ctx = TestContext::new_with_config(
+            vec![zx::BootDuration::from_millis(100)],
+            1000,
+            "stop_by_id_guard",
+            true,
+        )
+        .await;
 
         let mut alarm_1 = ctx.schedule_boot_alarm(1_200_000_000, "alarm_1").await;
         let mut alarm_2 = ctx.schedule_boot_alarm(1_300_000_000, "alarm_2").await;
@@ -3856,7 +4282,7 @@ mod tests {
 
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(500_000_000)).await;
         ctx.alarms.before_suspend().await;
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
         assert!(!ctx.is_wake_lease_closed(0));
 
         // Delay hardware timer setup so `alarm_2` (1.3s) expires during
@@ -3879,6 +4305,7 @@ mod tests {
         // Wait for `Cmd::StopById` to submit `alarm_2` with the 200 ms setup delay
         // before resetting the delay for the subsequent `alarm_3` reschedule.
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_2).await, Poll::Pending);
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 2);
 
         let done = zx::Event::create();
         ctx._cmd_tx
@@ -3915,13 +4342,16 @@ mod tests {
         let ctx = TestContext::new_coarse_with_governor("stop_by_id_retarget_guard").await;
 
         let mut alarm_1 = ctx.schedule_boot_alarm(1_200_000_000, "alarm_1").await;
-        let mut alarm_2 = ctx.schedule_boot_alarm(1_300_000_000, "alarm_2").await;
+        // 2.2s stays >= 1s (not sub-resolution) and < 2s (`SUSPEND_GUARD`) when
+        // `alarm_1` is canceled at t = 1.15s, exercising hardware reschedule plus
+        // `imminent_guard` retargeting.
+        let mut alarm_2 = ctx.schedule_boot_alarm(2_200_000_000, "alarm_2").await;
         // Queue a distant alarm so `imminent_guard` drops once `alarm_2` expires.
         let mut alarm_3 = ctx.schedule_boot_alarm(15_000_000_000, "alarm_3").await;
 
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(500_000_000)).await;
         ctx.alarms.before_suspend().await;
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
         assert!(!ctx.is_wake_lease_closed(0));
 
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_150_000_000)).await;
@@ -3931,12 +4361,13 @@ mod tests {
             Poll::Ready(Ok(Err(fta::WakeAlarmsError::Dropped)))
         );
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_2).await, Poll::Pending);
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 2);
         assert!(!ctx.is_wake_lease_closed(0));
 
-        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_300_000_000)).await;
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(2_200_000_000)).await;
         let client_lease = match TestExecutor::poll_until_stalled(&mut alarm_2).await {
             Poll::Ready(Ok(Ok(lease))) => lease,
-            other => panic!("expected alarm_2 to expire at 1.3s, got {other:?}"),
+            other => panic!("expected alarm_2 to expire at 2.2s, got {other:?}"),
         };
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_3).await, Poll::Pending);
         assert_matches!(
@@ -4265,7 +4696,7 @@ mod tests {
         // `keep_alive` wake lease stays open in `ImminentGuard`.
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45)]);
         assert_eq!(*ctx.stop_calls.borrow(), 1);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 0);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
         assert_eq!(ctx.hrtimer_lease_server_tokens.borrow().len(), 1);
         assert!(!ctx.is_hrtimer_lease_closed(0));
 
@@ -4276,7 +4707,7 @@ mod tests {
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_1).await, Poll::Pending);
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45)]);
         assert_eq!(*ctx.stop_calls.borrow(), 1);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 0);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
         assert!(!ctx.is_hrtimer_lease_closed(0));
 
         // At 44.7s, `alarm_1` fires with a live duplicate of the hrtimer wake lease and `alarm_2`
@@ -4289,7 +4720,7 @@ mod tests {
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_2).await, Poll::Pending);
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45), (1_000_000_000, 46)]);
         assert_eq!(*ctx.stop_calls.borrow(), 1);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 0);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
         assert_eq!(
             client_lease.basic_info().unwrap().related_koid,
             ctx.hrtimer_lease_server_tokens.borrow()[0].koid().unwrap()
@@ -4325,7 +4756,7 @@ mod tests {
 
         assert_eq!(*ctx.stop_calls.borrow(), 1);
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 10), (1_000_000_000, 3)]);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 0);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
         assert_eq!(ctx.hrtimer_lease_server_tokens.borrow().len(), 1);
         assert!(ctx.is_hrtimer_lease_closed(0));
 
@@ -4390,7 +4821,7 @@ mod tests {
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45), (1_000_000_000, 11)]);
         assert_eq!(*ctx.stop_calls.borrow(), 1);
         assert!(ctx.is_hrtimer_lease_closed(0));
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 0);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
 
         // The old 44.7s guard deadline must not fire the updated alarm.
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(44_700_000_000)).await;
@@ -4437,7 +4868,7 @@ mod tests {
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45), (1_000_000_000, 46)]);
         assert_eq!(*ctx.stop_calls.borrow(), 1);
         assert!(ctx.is_hrtimer_lease_closed(0));
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 0);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
 
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(90_200_000_000)).await;
         assert_matches!(
@@ -4461,7 +4892,7 @@ mod tests {
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(43_500_000_000)).await;
         ctx.alarms.before_suspend().await;
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_1).await, Poll::Pending);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
         assert!(!ctx.is_wake_lease_closed(0));
 
         // Early hardware wake arrives at 44.2s while `ImminentGuard` is already active.
@@ -4471,7 +4902,7 @@ mod tests {
 
         // The existing `BeforeSuspend` guard lease stays open continuously, the redundant hrtimer
         // lease drops cleanly, and no extra `StartAndWait` is issued.
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
         assert!(!ctx.is_wake_lease_closed(0));
         assert_eq!(ctx.hrtimer_lease_server_tokens.borrow().len(), 1);
         assert!(ctx.is_hrtimer_lease_closed(0));
@@ -4488,7 +4919,7 @@ mod tests {
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_2).await, Poll::Pending);
         assert_eq!(
             client_lease.basic_info().unwrap().related_koid,
-            ctx.wake_lease_server_tokens.borrow()[0].koid().unwrap()
+            ctx.sag_state.borrow().acquired_leases[0].1.koid().unwrap()
         );
         assert!(!is_eventpair_peer_closed(&client_lease));
         assert!(!ctx.is_wake_lease_closed(0));
@@ -4515,26 +4946,27 @@ mod tests {
         let mut alarm_2 = ctx.schedule_boot_alarm(90_000_000_000, "alarm_2").await;
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45)]);
 
-        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(44_200_000_000)).await;
+        // Wake 1.5s early (within `SUSPEND_GUARD` = 2.0s, at or above coarse 1.0s resolution).
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(43_200_000_000)).await;
         ctx.fire_active_early_with_closed_lease().await;
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_1).await, Poll::Pending);
 
-        // Hardware was stopped and reprogrammed for 1 tick (500 ms remaining) rather than holding
+        // Hardware was stopped and reprogrammed for 2 ticks (1.5s remaining) rather than holding
         // a dead `ImminentGuard`.
         assert_eq!(*ctx.stop_calls.borrow(), 1);
-        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45), (1_000_000_000, 1)]);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 0);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45), (1_000_000_000, 2)]);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
 
         // Because no dead `ImminentGuard` was installed, `BeforeSuspend` acquires a live SAG wake
-        // lease to guard the remaining 300 ms.
-        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(44_400_000_000)).await;
+        // lease to guard the remaining 1.3s.
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(43_400_000_000)).await;
         ctx.alarms.before_suspend().await;
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_1).await, Poll::Pending);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
         assert!(!ctx.is_wake_lease_closed(0));
 
         // At 44.7s, `alarm_1` fires with a live duplicate of the SAG wake lease, canceling the
-        // reprogrammed 1s hardware tick and arming `alarm_2`.
+        // reprogrammed 2s hardware tick and arming `alarm_2`.
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(44_700_000_000)).await;
         let client_lease = match TestExecutor::poll_until_stalled(&mut alarm_1).await {
             Poll::Ready(Ok(Ok(lease))) => lease,
@@ -4543,16 +4975,65 @@ mod tests {
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_2).await, Poll::Pending);
         assert_eq!(
             client_lease.basic_info().unwrap().related_koid,
-            ctx.wake_lease_server_tokens.borrow()[0].koid().unwrap()
+            ctx.sag_state.borrow().acquired_leases[0].1.koid().unwrap()
         );
         assert!(!is_eventpair_peer_closed(&client_lease));
         assert!(!ctx.is_wake_lease_closed(0));
         assert_eq!(
             *ctx.scheduled_calls.borrow(),
-            vec![(1_000_000_000, 45), (1_000_000_000, 1), (1_000_000_000, 46)]
+            vec![(1_000_000_000, 45), (1_000_000_000, 2), (1_000_000_000, 46)]
         );
         assert_eq!(*ctx.stop_calls.borrow(), 2);
         drop(client_lease);
+        assert!(ctx.is_wake_lease_closed(0));
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(90_700_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut alarm_2).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+    }
+
+    // If an early hardware wake returns an already-peer-closed `keep_alive` token with a
+    // sub-resolution (< 1.0s) remaining duration and no active `ImminentGuard`, rescheduling
+    // acquires a live SAG wake lease and arms a software timer without reprogramming hardware.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_early_wake_sub_resolution_with_peer_closed_lease_acquires_sag_lease() {
+        let mut ctx = TestContext::new_coarse_with_governor("early_wake_closed_sub_res").await;
+
+        let mut alarm_1 = ctx.schedule_boot_alarm(44_700_000_000, "alarm_1").await;
+        let mut alarm_2 = ctx.schedule_boot_alarm(90_000_000_000, "alarm_2").await;
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45)]);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(44_200_000_000)).await;
+        ctx.fire_active_early_with_closed_lease().await;
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_1).await, Poll::Pending);
+
+        assert_eq!(*ctx.stop_calls.borrow(), 1);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45)]);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert!(!ctx.is_wake_lease_closed(0));
+
+        // At 44.7s, the software timer fires `alarm_1` with the live SAG wake lease and arms
+        // `alarm_2` on hardware without an extra `Stop`.
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(44_700_000_000)).await;
+        let client_lease = match TestExecutor::poll_until_stalled(&mut alarm_1).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected alarm_1 to expire at 44.7s, got {other:?}"),
+        };
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_2).await, Poll::Pending);
+        assert_eq!(
+            client_lease.basic_info().unwrap().related_koid,
+            ctx.sag_state.borrow().acquired_leases[0].1.koid().unwrap()
+        );
+        assert!(!is_eventpair_peer_closed(&client_lease));
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45), (1_000_000_000, 46)]);
+        assert_eq!(*ctx.stop_calls.borrow(), 1);
+        drop(client_lease);
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut std::future::pending::<()>()).await,
+            Poll::Pending
+        );
         assert!(ctx.is_wake_lease_closed(0));
 
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(90_700_000_000)).await;
@@ -4597,7 +5078,7 @@ mod tests {
         assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_2).await, Poll::Pending);
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45), (1_000_000_000, 46)]);
         assert_eq!(*ctx.stop_calls.borrow(), 1);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 0);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
         assert_eq!(
             client_lease.basic_info().unwrap().related_koid,
             ctx.hrtimer_lease_server_tokens.borrow()[0].koid().unwrap()
@@ -4632,14 +5113,14 @@ mod tests {
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45)]);
         assert!(!ctx.is_hrtimer_lease_closed(0));
 
-        // Schedule an earlier imminent alarm at 44.5s while `hrtimer_status == None`: no extra
-        // `Stop` call, hardware is armed for `alarm_0`, and `ImminentGuard` retargets to 44.5s
-        // without dropping the hrtimer wake lease.
+        // Schedule an earlier sub-resolution alarm at 44.5s while `hrtimer_status == None`: no
+        // extra `Stop` call, a software timer is armed reusing the live guard lease (no extra
+        // hardware tick or `AcquireWakeLease`), and `ImminentGuard` retargets to 44.5s.
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(44_300_000_000)).await;
         let mut alarm_0 = ctx.schedule_boot_alarm(44_500_000_000, "alarm_0").await;
         assert_eq!(*ctx.stop_calls.borrow(), 1);
-        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45), (1_000_000_000, 1)]);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 0);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45)]);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
         assert!(!ctx.is_hrtimer_lease_closed(0));
 
         // At 44.5s, `alarm_0` expires with the guard lease and dropping its handle keeps the lease
@@ -4669,12 +5150,14 @@ mod tests {
             client_lease_1.basic_info().unwrap().related_koid,
             ctx.hrtimer_lease_server_tokens.borrow()[0].koid().unwrap()
         );
-        assert_eq!(
-            *ctx.scheduled_calls.borrow(),
-            vec![(1_000_000_000, 45), (1_000_000_000, 1), (1_000_000_000, 1), (1_000_000_000, 46),]
-        );
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45), (1_000_000_000, 46)]);
+        assert_eq!(*ctx.stop_calls.borrow(), 1);
         assert!(!ctx.is_hrtimer_lease_closed(0));
         drop(client_lease_1);
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut std::future::pending::<()>()).await,
+            Poll::Pending
+        );
         assert!(ctx.is_hrtimer_lease_closed(0));
 
         TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(90_700_000_000)).await;
@@ -4710,7 +5193,7 @@ mod tests {
         );
         assert_eq!(*ctx.stop_calls.borrow(), 1);
         assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 45), (1_000_000_000, 46)]);
-        assert_eq!(ctx.wake_lease_server_tokens.borrow().len(), 0);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
         assert!(ctx.is_hrtimer_lease_closed(0));
 
         // Old 44.7s guard deadline must not fire the replaced alarm.
@@ -4730,5 +5213,884 @@ mod tests {
         assert!(!ctx.is_hrtimer_lease_closed(1));
         drop(client_lease);
         assert!(ctx.is_hrtimer_lease_closed(1));
+    }
+
+    // A sub-resolution deadline on a coarse 1s hrtimer fires on time via an in-process timer
+    // while holding a real SAG wake lease, without programming the hrtimer.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_sub_resolution_alarm_uses_software_timer_with_wake_lease() {
+        let ctx = TestContext::new_coarse_with_governor("subres_sw_timer").await;
+
+        let deadline = zx::BootInstant::from_nanos(50_000_000); // 50ms < 1s
+        let setup_done = zx::Event::create();
+        let mut set_task = ctx.wake_proxy.set_and_wait(
+            deadline.into(),
+            fta::SetMode::NotifySetupDone(
+                setup_done.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            ),
+            "subres_50ms".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut set_task).await, Poll::Pending);
+
+        let mut setup_done_task =
+            pin!(fasync::OnSignals::new(setup_done, zx::Signals::EVENT_SIGNALED));
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut setup_done_task).await,
+            Poll::Ready(Ok(_))
+        );
+
+        // Hrtimer must not be programmed; SAG wake lease must be active.
+        assert!(ctx.scheduled_calls.borrow().is_empty());
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases[0].0, SUB_RESOLUTION_LEASE_NAME);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        // Must not fire early at 49ms.
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(49_000_000)).await;
+        assert_matches!(TestExecutor::poll_until_stalled(&mut set_task).await, Poll::Pending);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        // Fires right at 50ms and hands off the real SAG wake lease to the caller.
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(50_000_000)).await;
+        let caller_lease = match TestExecutor::poll_until_stalled(&mut set_task).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected alarm to fire with wake lease, got {other:?}"),
+        };
+        assert!(ctx.scheduled_calls.borrow().is_empty());
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        // Once the caller drops the handed-off lease, the SAG wake lease closes cleanly.
+        drop(caller_lease);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+    }
+
+    // Without SAG (or when SAG returns an error), sub-resolution deadlines fall back to 1 tick
+    // of the hardware timer so suspend-wake guarantees are never lost.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_sub_resolution_alarm_falls_back_to_hrtimer_without_sag() {
+        let ctx = TestContext::new_with_config(
+            vec![zx::BootDuration::from_seconds(1)],
+            1000,
+            "subres_no_sag",
+            false,
+        )
+        .await;
+
+        let deadline = zx::BootInstant::from_nanos(50_000_000);
+        let setup_done = zx::Event::create();
+        let mut set_task = ctx.wake_proxy.set_and_wait(
+            deadline.into(),
+            fta::SetMode::NotifySetupDone(
+                setup_done.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            ),
+            "subres_fallback".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut set_task).await, Poll::Pending);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 1)]);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(50_000_000)).await;
+        assert_matches!(TestExecutor::poll_until_stalled(&mut set_task).await, Poll::Pending);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_000_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut set_task).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_sub_resolution_alarm_falls_back_to_hrtimer_on_sag_error() {
+        let ctx = TestContext::new_coarse_with_governor("subres_sag_error").await;
+        ctx.sag_state.borrow_mut().fail_with = Some(fps::AcquireWakeLeaseError::Internal);
+
+        let deadline = zx::BootInstant::from_nanos(50_000_000);
+        let mut set_task = ctx.wake_proxy.set_and_wait(
+            deadline.into(),
+            fta::SetMode::KeepAlive(fake_wake_lease()),
+            "subres_sag_err".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut set_task).await, Poll::Pending);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 1)]);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_000_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut set_task).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+    }
+
+    // Preempting an active hardware timer with a sub-resolution alarm stops the hrtimer,
+    // fires the sub-resolution alarm on time, and then re-arms the hrtimer for the later alarm.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_sub_resolution_preempts_hrtimer_then_rearms_hrtimer() {
+        let ctx = TestContext::new_coarse_with_governor("subres_preempt").await;
+
+        let mut long_task = ctx.wake_proxy.set_and_wait(
+            zx::BootInstant::from_nanos(5_000_000_000).into(),
+            fta::SetMode::KeepAlive(fake_wake_lease()),
+            "long_5s".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut long_task).await, Poll::Pending);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 5)]);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
+
+        let mut short_task = ctx.wake_proxy.set_and_wait(
+            zx::BootInstant::from_nanos(100_000_000).into(),
+            fta::SetMode::KeepAlive(fake_wake_lease()),
+            "short_100ms".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut short_task).await, Poll::Pending);
+        assert_eq!(*ctx.stop_calls.borrow(), 1);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        // Short alarm fires at 100ms, and the 5s alarm (4.9s remaining -> 5 x 1s) re-arms hrtimer.
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(100_000_000)).await;
+        let short_lease = match TestExecutor::poll_until_stalled(&mut short_task).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected short alarm to fire, got {other:?}"),
+        };
+        drop(short_lease);
+        // Let the alarm loop finish re-arming the hardware timer and release its `keep_alive`.
+        assert_matches!(TestExecutor::poll_until_stalled(&mut long_task).await, Poll::Pending);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 5), (1_000_000_000, 5)]);
+
+        // Long alarm fires once the re-armed 5s hrtimer completes at 5.1s.
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(5_100_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut long_task).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+    }
+
+    // Canceling an active sub-resolution alarm immediately drops its wake lease and does not
+    // issue an unnecessary hrtimer Stop IPC.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_cancel_sub_resolution_alarm_drops_wake_lease_without_stopping_hrtimer() {
+        let ctx = TestContext::new_coarse_with_governor("subres_cancel").await;
+
+        let mut short_task = ctx.wake_proxy.set_and_wait(
+            zx::BootInstant::from_nanos(200_000_000).into(),
+            fta::SetMode::KeepAlive(fake_wake_lease()),
+            "short_200ms".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut short_task).await, Poll::Pending);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+        assert_eq!(*ctx.stop_calls.borrow(), 0);
+
+        ctx.wake_proxy.cancel("short_200ms").unwrap();
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut short_task).await,
+            Poll::Ready(Ok(Err(fta::WakeAlarmsError::Dropped)))
+        );
+        // Allow `handle_cancel` to observe `done` and drop its `log_long_op!` timer.
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut std::future::pending::<()>()).await,
+            Poll::Pending
+        );
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+        assert_eq!(*ctx.stop_calls.borrow(), 0);
+        assert!(ctx.scheduled_calls.borrow().is_empty());
+    }
+
+    // Back-to-back sub-resolution alarms reuse the already-held SAG wake lease without
+    // extra `AcquireWakeLease` IPCs, while a >=1s deadline (including inexact 1.35s) still
+    // uses a single coarse hrtimer wake with 0 SAG wake leases acquired initially.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_sub_resolution_back_to_back_and_coarse_threshold() {
+        let ctx = TestContext::new_coarse_with_governor("subres_threshold").await;
+
+        // 1.35s >= 1s must go directly to 2 x 1s hrtimer without acquiring a SAG wake lease.
+        let mut coarse_task = ctx.wake_proxy.set_and_wait(
+            zx::BootInstant::from_nanos(1_350_000_000).into(),
+            fta::SetMode::KeepAlive(fake_wake_lease()),
+            "coarse_1350ms".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut coarse_task).await, Poll::Pending);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 2)]);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
+
+        // Schedule two sub-resolution alarms at 200ms and 500ms, preempting the coarse hrtimer.
+        let mut task_500 = ctx.wake_proxy.set_and_wait(
+            zx::BootInstant::from_nanos(500_000_000).into(),
+            fta::SetMode::KeepAlive(fake_wake_lease()),
+            "subres_500ms".into(),
+        );
+        let mut task_200 = ctx.wake_proxy.set_and_wait(
+            zx::BootInstant::from_nanos(200_000_000).into(),
+            fta::SetMode::KeepAlive(fake_wake_lease()),
+            "subres_200ms".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut task_200).await, Poll::Pending);
+        assert_matches!(TestExecutor::poll_until_stalled(&mut task_500).await, Poll::Pending);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+
+        // 200ms fires on time, then 500ms (300ms remaining) reuses the held wake lease.
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(200_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut task_200).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut task_500).await, Poll::Pending);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+
+        // 500ms fires on time, then coarse_1350ms has only 850ms remaining (< 1s), so it
+        // finishes accurately at 1.35s via software timer, reusing the same SAG wake lease.
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(500_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut task_500).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut coarse_task).await, Poll::Pending);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_350_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut coarse_task).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+    }
+
+    // If a sub-resolution deadline elapses while awaiting ActivityGovernor.AcquireWakeLease,
+    // the alarm is delivered immediately with the newly acquired real wake lease.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_sub_resolution_expires_during_wake_lease_acquire() {
+        let ctx = TestContext::new_coarse_with_governor("subres_expire_during_acquire").await;
+        ctx.sag_state.borrow_mut().acquire_delay = zx::BootDuration::from_millis(20);
+
+        let mut set_task = ctx.wake_proxy.set_and_wait(
+            zx::BootInstant::from_nanos(10_000_000).into(),
+            fta::SetMode::KeepAlive(fake_wake_lease()),
+            "subres_10ms".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut set_task).await, Poll::Pending);
+
+        // Advance 20ms so AcquireWakeLease completes after the 10ms deadline already passed.
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(20_000_000)).await;
+        let caller_lease = match TestExecutor::poll_until_stalled(&mut set_task).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected immediate expiry with real wake lease, got {other:?}"),
+        };
+        assert!(ctx.scheduled_calls.borrow().is_empty());
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+        drop(caller_lease);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+    }
+
+    // Canceling an active sub-resolution software timer while another sub-resolution
+    // alarm remains reuses the already-held SAG wake lease without issuing another
+    // `AcquireWakeLease` IPC or falling back to coarse `hrtimer` if SAG is failing.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_cancel_sub_resolution_reuses_held_wake_lease() {
+        let ctx = TestContext::new_coarse_with_governor("subres_cancel_reuses_lease").await;
+
+        let mut first_task = ctx.schedule_boot_alarm(100_000_000, "first_100ms").await;
+        let mut second_task = ctx.schedule_boot_alarm(120_000_000, "second_120ms").await;
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(90_000_000)).await;
+        assert_matches!(TestExecutor::poll_until_stalled(&mut first_task).await, Poll::Pending);
+
+        // Make any new `AcquireWakeLease` slow and failing; canceling `first_100ms` must
+        // reuse the held wake lease directly without hitting SAG again.
+        {
+            let mut sag = ctx.sag_state.borrow_mut();
+            sag.acquire_delay = zx::BootDuration::from_millis(50);
+            sag.fail_with = Some(fps::AcquireWakeLeaseError::Internal);
+        }
+
+        ctx.wake_proxy.cancel("first_100ms").unwrap();
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut first_task).await,
+            Poll::Ready(Ok(Err(fta::WakeAlarmsError::Dropped)))
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut second_task).await, Poll::Pending);
+        assert!(ctx.scheduled_calls.borrow().is_empty());
+        assert_eq!(ctx.sag_state.borrow().request_count, 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(120_000_000)).await;
+        let caller_lease = match TestExecutor::poll_until_stalled(&mut second_task).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => {
+                panic!("expected second_120ms to fire on time with reused lease, got {other:?}")
+            }
+        };
+        assert!(ctx.scheduled_calls.borrow().is_empty());
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+        drop(caller_lease);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+    }
+
+    // Preempting an active sub-resolution software timer from `Cmd::Start` with
+    // `SetMode::KeepAlive(fake_lease)` must prefer Timekeeper's held SAG wake lease over
+    // the arbitrary caller token and reuse it for the replacement sub-resolution timer.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_start_keep_alive_prefers_held_sag_lease_over_client_token() {
+        let ctx = TestContext::new_coarse_with_governor("start_keep_alive_prefers_sag").await;
+
+        let mut later_task = ctx.schedule_boot_alarm(200_000_000, "later_200ms").await;
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        // Even if SAG fails now and `Cmd::Start` brings a placeholder `SetMode::KeepAlive`
+        // eventpair, `stop_and_reschedule` must retain and reuse the existing SAG lease.
+        ctx.sag_state.borrow_mut().fail_with = Some(fps::AcquireWakeLeaseError::Internal);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(50_000_000)).await;
+        let mut earlier_task = ctx.wake_proxy.set_and_wait(
+            zx::BootInstant::from_nanos(100_000_000).into(),
+            fta::SetMode::KeepAlive(fake_wake_lease()),
+            "earlier_100ms".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut earlier_task).await, Poll::Pending);
+        assert!(ctx.scheduled_calls.borrow().is_empty());
+        assert_eq!(ctx.sag_state.borrow().request_count, 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(100_000_000)).await;
+        let earlier_lease = match TestExecutor::poll_until_stalled(&mut earlier_task).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected earlier_100ms to fire with SAG wake lease, got {other:?}"),
+        };
+        assert_matches!(TestExecutor::poll_until_stalled(&mut later_task).await, Poll::Pending);
+        assert_matches!(
+            earlier_lease
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(_)
+        );
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+        drop(earlier_lease);
+        // `later_200ms` still keeps the reused SAG wake lease open until it fires.
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(200_000_000)).await;
+        let later_lease = match TestExecutor::poll_until_stalled(&mut later_task).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => {
+                panic!("expected later_200ms to fire with reused SAG wake lease, got {other:?}")
+            }
+        };
+        drop(later_lease);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+    }
+
+    // A UTC clock update while a sub-resolution software timer is active retains and reuses
+    // the held wake lease across rescheduling without an extra `AcquireWakeLease` IPC, and
+    // delivers it to any UTC alarm that expires as a result of the clock jump.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_utc_update_retains_and_reuses_software_wake_lease() {
+        let ctx = TestContext::new_coarse_with_governor("subres_utc_retains_lease").await;
+
+        let now_boot = fasync::BootInstant::now();
+        ctx.utc_clock
+            .update(
+                zx::ClockUpdate::builder()
+                    .absolute_value(now_boot.into(), ctx.utc_backstop)
+                    .build(),
+            )
+            .unwrap();
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut std::future::pending::<()>()).await,
+            Poll::Pending
+        );
+
+        let setup_done_1 = zx::Event::create();
+        let mut early_utc = ctx.wake_proxy.set_and_wait_utc(
+            &fta::InstantUtc {
+                timestamp_utc: (ctx.utc_backstop + fxr::UtcDuration::from_millis(50)).into_nanos(),
+            },
+            fta::SetMode::NotifySetupDone(
+                setup_done_1.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            ),
+            "utc_50ms".into(),
+        );
+        let setup_done_2 = zx::Event::create();
+        let mut later_utc = ctx.wake_proxy.set_and_wait_utc(
+            &fta::InstantUtc {
+                timestamp_utc: (ctx.utc_backstop + fxr::UtcDuration::from_millis(150)).into_nanos(),
+            },
+            fta::SetMode::NotifySetupDone(
+                setup_done_2.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            ),
+            "utc_150ms".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut early_utc).await, Poll::Pending);
+        assert_matches!(TestExecutor::poll_until_stalled(&mut later_utc).await, Poll::Pending);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        // Jump UTC forward by 100ms so `utc_50ms` expires immediately while `utc_150ms`
+        // remains 50ms in the future (sub-resolution), reusing the existing SAG lease.
+        ctx.utc_clock
+            .update(
+                zx::ClockUpdate::builder()
+                    .absolute_value(
+                        now_boot.into(),
+                        ctx.utc_backstop + fxr::UtcDuration::from_millis(100),
+                    )
+                    .build(),
+            )
+            .unwrap();
+        let early_lease = match TestExecutor::poll_until_stalled(&mut early_utc).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => {
+                panic!("expected early UTC alarm to receive retained wake lease, got {other:?}")
+            }
+        };
+        assert_matches!(TestExecutor::poll_until_stalled(&mut later_utc).await, Poll::Pending);
+        assert!(ctx.scheduled_calls.borrow().is_empty());
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+        drop(early_lease);
+        // `utc_150ms` holds the duplicated SAG wake lease open until it fires.
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(50_000_000)).await;
+        let later_lease = match TestExecutor::poll_until_stalled(&mut later_utc).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected later UTC alarm to fire on time, got {other:?}"),
+        };
+        drop(later_lease);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+    }
+
+    #[fuchsia::test]
+    fn test_timer_config_is_sub_resolution_boundaries() {
+        let coarse = TimerConfig {
+            resolutions: vec![zx::BootDuration::from_seconds(1)],
+            max_ticks: 1000,
+            id: 0,
+        };
+        assert!(!coarse.is_sub_resolution(zx::BootDuration::from_nanos(-1)));
+        assert!(!coarse.is_sub_resolution(zx::BootDuration::ZERO));
+        assert!(coarse.is_sub_resolution(zx::BootDuration::from_nanos(1)));
+        assert!(coarse.is_sub_resolution(zx::BootDuration::from_nanos(999_999_999)));
+        assert!(!coarse.is_sub_resolution(zx::BootDuration::from_seconds(1)));
+
+        let multi = TimerConfig {
+            resolutions: vec![
+                zx::BootDuration::from_seconds(1),
+                zx::BootDuration::from_millis(100),
+            ],
+            max_ticks: 1000,
+            id: 0,
+        };
+        assert!(multi.is_sub_resolution(zx::BootDuration::from_millis(50)));
+        assert!(!multi.is_sub_resolution(zx::BootDuration::from_millis(100)));
+
+        let zero_ticks = TimerConfig {
+            resolutions: vec![zx::BootDuration::from_seconds(1)],
+            max_ticks: 0,
+            id: 0,
+        };
+        assert!(!zero_ticks.is_sub_resolution(zx::BootDuration::from_millis(50)));
+
+        let empty = TimerConfig::new_empty();
+        assert!(!empty.is_sub_resolution(zx::BootDuration::from_millis(50)));
+    }
+
+    // When optional ActivityGovernor closes with PEER_CLOSED, `acquire_wake_lease` falls back
+    // to hardware `hrtimer` and short-circuits subsequent calls via `proxy.is_closed()`.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_sub_resolution_falls_back_on_closed_sag_channel() {
+        let ctx = TestContext::new_coarse_with_governor("subres_sag_closed").await;
+        ctx.sag_state.borrow_mut().close_channel = true;
+
+        let mut first = ctx.schedule_boot_alarm(50_000_000, "first_50ms").await;
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 1)]);
+        assert_eq!(ctx.sag_state.borrow().request_count, 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_000_000_000)).await;
+        assert_matches!(TestExecutor::poll_until_stalled(&mut first).await, Poll::Ready(Ok(Ok(_))));
+
+        // Second sub-resolution alarm hits `proxy.is_closed()` fast path without another IPC.
+        let mut second = ctx.schedule_boot_alarm(1_050_000_000, "second_50ms").await;
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 1), (1_000_000_000, 1)]);
+        assert_eq!(ctx.sag_state.borrow().request_count, 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(2_000_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut second).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+    }
+
+    // `Cmd::BeforeSuspend` while a sub-resolution software timer is active reuses `software_lease`
+    // without issuing a second `AcquireWakeLease` IPC, and closes it once the alarm completes.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_before_suspend_reuses_active_software_wake_lease() {
+        let ctx = TestContext::new_coarse_with_governor("before_suspend_reuses_sw").await;
+
+        let mut alarm = ctx.schedule_boot_alarm(200_000_000, "subres_200ms").await;
+        assert!(ctx.scheduled_calls.borrow().is_empty());
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(50_000_000)).await;
+        ctx.alarms.before_suspend().await;
+        assert_eq!(ctx.sag_state.borrow().request_count, 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(200_000_000)).await;
+        let caller_lease = match TestExecutor::poll_until_stalled(&mut alarm).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected subres_200ms to fire with reused lease, got {other:?}"),
+        };
+        // Drain any raced `Cmd::ExpireOverdue` so `imminent_guard` is dropped before checking.
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut std::future::pending::<()>()).await,
+            Poll::Pending
+        );
+        assert_matches!(
+            caller_lease
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(_)
+        );
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+        drop(caller_lease);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+    }
+
+    // When a hardware timer alarm completes (`was_hardware == true`) and the next alarm is
+    // sub-resolution, Timekeeper acquires a SAG wake lease and arms a software timer.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_hardware_alarm_transitions_to_sub_resolution_software_timer() {
+        let ctx = TestContext::new_coarse_with_governor("hw_to_subres").await;
+
+        let mut hw_alarm = ctx.schedule_boot_alarm(1_000_000_000, "hw_1s").await;
+        let mut subres_alarm = ctx.schedule_boot_alarm(1_200_000_000, "subres_1200ms").await;
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 1)]);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_000_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut hw_alarm).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut subres_alarm).await, Poll::Pending);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 1)]);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases[0].0, SUB_RESOLUTION_LEASE_NAME);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_200_000_000)).await;
+        let caller_lease = match TestExecutor::poll_until_stalled(&mut subres_alarm).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected subres_1200ms to fire at 1.2s, got {other:?}"),
+        };
+        assert_matches!(
+            caller_lease
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(_)
+        );
+        drop(caller_lease);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+    }
+
+    // Canceling a sub-resolution software timer when a coarse (`>= finest_resolution`) alarm
+    // remains re-arms hardware `hrtimer`, avoids an extra hrtimer Stop IPC, and drops the lease.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_cancel_sub_resolution_rearms_coarse_hrtimer_and_drops_lease() {
+        let ctx = TestContext::new_coarse_with_governor("cancel_subres_rearms_hw").await;
+
+        let mut long_alarm = ctx.schedule_boot_alarm(5_000_000_000, "long_5s").await;
+        let mut short_alarm = ctx.schedule_boot_alarm(200_000_000, "short_200ms").await;
+        assert_eq!(*ctx.stop_calls.borrow(), 1);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        ctx.wake_proxy.cancel("short_200ms").unwrap();
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut short_alarm).await,
+            Poll::Ready(Ok(Err(fta::WakeAlarmsError::Dropped)))
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut long_alarm).await, Poll::Pending);
+        assert_eq!(*ctx.stop_calls.borrow(), 1);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 5), (1_000_000_000, 5)]);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(5_000_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut long_alarm).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+    }
+
+    // When `Cmd::Start` arrives with a placeholder `SetMode::KeepAlive` while an earlier alarm
+    // is overdue on a coarse hrtimer, Timekeeper must acquire its own SAG wake lease for the
+    // overdue alarm rather than handing it the caller's unbacked token.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_start_keep_alive_behind_overdue_head_acquires_sag_lease() {
+        let ctx = TestContext::new_coarse_with_governor("start_keep_alive_overdue").await;
+
+        let mut overdue_alarm = ctx.schedule_boot_alarm(1_200_000_000, "alarm_1").await;
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 2)]);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_500_000_000)).await;
+        let mut later_alarm = ctx.wake_proxy.set_and_wait(
+            zx::BootInstant::from_nanos(15_000_000_000).into(),
+            fta::SetMode::KeepAlive(fake_wake_lease()),
+            "alarm_2".into(),
+        );
+        let client_lease = match TestExecutor::poll_until_stalled(&mut overdue_alarm).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected overdue alarm_1 to expire on Start, got {other:?}"),
+        };
+        assert_matches!(TestExecutor::poll_until_stalled(&mut later_alarm).await, Poll::Pending);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert_matches!(
+            client_lease
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(_)
+        );
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+        drop(client_lease);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(15_500_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut later_alarm).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+    }
+
+    // If `acquire_wake_lease` fails at the start of `Cmd::BeforeSuspend`, Timekeeper must not
+    // issue a second redundant failing `AcquireWakeLease` IPC in the same turn.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_before_suspend_sag_error_does_not_retry_acquire_in_same_turn() {
+        let ctx = TestContext::new_coarse_with_governor("before_suspend_no_retry").await;
+
+        let mut alarm = ctx.schedule_boot_alarm(1_200_000_000, "alarm_1").await;
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 2)]);
+
+        ctx.sag_state.borrow_mut().fail_with = Some(fps::AcquireWakeLeaseError::Internal);
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(500_000_000)).await;
+        ctx.alarms.before_suspend().await;
+        assert_eq!(ctx.sag_state.borrow().request_count, 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 0);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(2_000_000_000)).await;
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm).await, Poll::Ready(Ok(Ok(_))));
+    }
+
+    // If a sub-resolution alarm's deadline elapses while `AcquireWakeLease` stalls and then fails,
+    // the alarm is notified immediately without programming a spurious hardware timer.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_sub_resolution_expires_during_failed_wake_lease_acquire() {
+        let ctx = TestContext::new_coarse_with_governor("subres_expire_on_sag_fail").await;
+        {
+            let mut sag = ctx.sag_state.borrow_mut();
+            sag.acquire_delay = zx::BootDuration::from_millis(100);
+            sag.fail_with = Some(fps::AcquireWakeLeaseError::Internal);
+        }
+
+        let setup_done = zx::Event::create();
+        let mut set_task = ctx.wake_proxy.set_and_wait(
+            zx::BootInstant::from_nanos(50_000_000).into(),
+            fta::SetMode::NotifySetupDone(
+                setup_done.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            ),
+            "subres_50ms_fail".into(),
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut set_task).await, Poll::Pending);
+
+        // Advance past both the 50ms deadline and the 100ms failing SAG call.
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(100_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut set_task).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+        let mut setup_done_task =
+            pin!(fasync::OnSignals::new(setup_done, zx::Signals::EVENT_SIGNALED));
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut setup_done_task).await,
+            Poll::Ready(Ok(_))
+        );
+        assert_eq!(ctx.sag_state.borrow().request_count, 1);
+        assert!(ctx.scheduled_calls.borrow().is_empty());
+    }
+
+    // Overwriting an existing alarm using the same `alarm_id` across the sub-resolution threshold
+    // (coarse -> sub-resolution -> coarse) cleanly stops/re-arms the hrtimer and acquires/releases
+    // the software-timer SAG wake lease.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_same_id_reschedule_across_sub_resolution_boundary() {
+        let ctx = TestContext::new_coarse_with_governor("same_id_subres_boundary").await;
+
+        let mut coarse_1 = ctx.schedule_boot_alarm(5_000_000_000, "shared_id").await;
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 5)]);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+
+        // Overwrite with a sub-resolution deadline using the same alarm_id.
+        let mut subres = ctx.schedule_boot_alarm(100_000_000, "shared_id").await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut coarse_1).await,
+            Poll::Ready(Ok(Err(fta::WakeAlarmsError::Dropped)))
+        );
+        assert_eq!(*ctx.stop_calls.borrow(), 1);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 5)]);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        // Overwrite back to a coarse deadline using the same alarm_id.
+        let mut coarse_2 = ctx.schedule_boot_alarm(4_000_000_000, "shared_id").await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut subres).await,
+            Poll::Ready(Ok(Err(fta::WakeAlarmsError::Dropped)))
+        );
+        assert_eq!(*ctx.stop_calls.borrow(), 1);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 5), (1_000_000_000, 4)]);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(4_000_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut coarse_2).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+    }
+
+    // When `Cmd::BeforeSuspend` flushes an overdue head alarm on a coarse hrtimer and the next
+    // alarm is sub-resolution, it reuses the acquired SAG wake lease for both the overdue alarm
+    // notification and the replacement software timer without a second SAG RPC.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_before_suspend_flushes_overdue_head_into_sub_resolution_timer() {
+        let ctx = TestContext::new_coarse_with_governor("before_suspend_overdue_subres").await;
+
+        let mut overdue = ctx.schedule_boot_alarm(1_200_000_000, "alarm_1").await;
+        let mut subres_next = ctx.schedule_boot_alarm(1_700_000_000, "alarm_2").await;
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 2)]);
+        assert_eq!(ctx.sag_state.borrow().request_count, 0);
+
+        // At 1.5s, `alarm_1` (1.2s) is overdue and `alarm_2` (1.7s) is 200ms away (< 1s).
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_500_000_000)).await;
+        ctx.alarms.before_suspend().await;
+
+        let overdue_lease = match TestExecutor::poll_until_stalled(&mut overdue).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected overdue alarm_1 to fire on BeforeSuspend, got {other:?}"),
+        };
+        assert_matches!(TestExecutor::poll_until_stalled(&mut subres_next).await, Poll::Pending);
+        assert_eq!(ctx.sag_state.borrow().request_count, 1);
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 2)]);
+        assert_matches!(
+            overdue_lease
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(_)
+        );
+        drop(overdue_lease);
+        // Software timer + guard keep the reused SAG wake lease alive until 1.7s.
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 1);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_700_000_000)).await;
+        let next_lease = match TestExecutor::poll_until_stalled(&mut subres_next).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected subres alarm_2 to fire on time at 1.7s, got {other:?}"),
+        };
+        assert_matches!(
+            next_lease
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(_)
+        );
+        drop(next_lease);
+        // Allow the alarm loop to finish processing `Cmd::Alarm` and release its guard lease.
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut std::future::pending::<()>()).await,
+            Poll::Pending
+        );
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+    }
+
+    // Coarse alarms that never request a wake lease must not trigger the lazy
+    // `ActivityGovernor` connector at startup or during alarm execution.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_lazy_governor_not_connected_for_coarse_alarm() {
+        let (ctx, connect_calls) =
+            TestContext::new_coarse_with_lazy_governor("lazy_gov_unused", true).await;
+        assert_eq!(connect_calls.get(), 0);
+
+        let mut alarm = ctx.schedule_boot_alarm(2_000_000_000, "coarse").await;
+        assert_eq!(connect_calls.get(), 0);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 2)]);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(2_000_000_000)).await;
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm).await, Poll::Ready(Ok(Ok(_))));
+        assert_eq!(connect_calls.get(), 0);
+    }
+
+    // The lazy `ActivityGovernor` connector runs once on the first wake-lease request
+    // and caches the proxy across subsequent requests.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_lazy_governor_connects_once_and_caches_proxy() {
+        let (ctx, connect_calls) =
+            TestContext::new_coarse_with_lazy_governor("lazy_gov_cached", true).await;
+        assert_eq!(connect_calls.get(), 0);
+
+        let mut alarm_1 = ctx.schedule_boot_alarm(400_000_000, "subres_1").await;
+        assert_eq!(connect_calls.get(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 1);
+        assert!(ctx.scheduled_calls.borrow().is_empty());
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(400_000_000)).await;
+        let lease_1 = match TestExecutor::poll_until_stalled(&mut alarm_1).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected subres_1 to fire at 400ms, got {other:?}"),
+        };
+        drop(lease_1);
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut std::future::pending::<()>()).await,
+            Poll::Pending
+        );
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+
+        // Second sub-resolution alarm reuses the cached proxy without calling `connect` again.
+        let mut alarm_2 = ctx.schedule_boot_alarm(800_000_000, "subres_2").await;
+        assert_eq!(connect_calls.get(), 1);
+        assert_eq!(ctx.sag_state.borrow().acquired_leases.len(), 2);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(800_000_000)).await;
+        let lease_2 = match TestExecutor::poll_until_stalled(&mut alarm_2).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected subres_2 to fire at 800ms, got {other:?}"),
+        };
+        drop(lease_2);
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut std::future::pending::<()>()).await,
+            Poll::Pending
+        );
+        assert_eq!(ctx.sag_state.borrow().active_lease_count(), 0);
+    }
+
+    // If the lazy `ActivityGovernor` connector returns `None`, cache the absence
+    // without retrying and fall back to programming the hardware timer.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_lazy_governor_returning_none_falls_back_without_retrying() {
+        let (ctx, connect_calls) =
+            TestContext::new_coarse_with_lazy_governor("lazy_gov_none", false).await;
+        assert_eq!(connect_calls.get(), 0);
+
+        let mut alarm_1 = ctx.schedule_boot_alarm(400_000_000, "subres_1").await;
+        assert_eq!(connect_calls.get(), 1);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 1)]);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_000_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut alarm_1).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+
+        let mut alarm_2 = ctx.schedule_boot_alarm(1_400_000_000, "subres_2").await;
+        assert_eq!(connect_calls.get(), 1);
+        assert_eq!(*ctx.scheduled_calls.borrow(), vec![(1_000_000_000, 1), (1_000_000_000, 1)]);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(2_000_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut alarm_2).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
     }
 }

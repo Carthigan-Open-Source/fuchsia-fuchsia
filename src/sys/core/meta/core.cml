@@ -803,9 +803,10 @@
                 "#timekeeper",
             ],
 
-            // Only used by timekeeper if the structured config option is set
-            // for timekeeper:
-            //      `power_topology_integration_enabled: true`
+            // Used by timekeeper if `power_topology_integration_enabled: true`
+            // (for suspend blocker registration) or `serve_fuchsia_time_alarms: true`
+            // (`ActivityGovernor` wake leases for sub-resolution timers and
+            // overdue-alarm flushes).
             // See:
             //      `//src/sys/time/timekeeper/config.shard.cml`
             availability: "optional",

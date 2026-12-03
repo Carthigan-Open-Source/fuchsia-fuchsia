@@ -386,29 +386,27 @@ async fn main() -> Result<()> {
     };
 
     let loop_inspect = inspector_root.create_child("wake_alarms");
-    let activity_governor = if config.power_topology_integration_enabled() {
-        match fuchsia_component::client::connect_to_protocol::<fps::ActivityGovernorMarker>() {
-            Ok(proxy) => Some(proxy),
-            Err(err) => {
-                error!("could not connect to ActivityGovernor for wake leases: {err:?}");
-                None
-            }
-        }
-    } else {
-        None
-    };
     let timer_loop = if serve_fuchsia_time_alarms {
         // Instantiate connections to wake alarms. Wait for hrtimer device to enumerate before
-        // proceeding and exit if it is failed to be found.
+        // proceeding and exit if it is failed to be found. Connect to ActivityGovernor lazily
+        // on the first wake-lease request so realms that never need a wake lease do not launch
+        // SAG during startup.
         let proxy = hrtimer_proxy
             .clone()
             .expect("hrtimer_proxy must be present if serve_fuchsia_time_alarms is true");
-        Rc::new(alarms::Loop::new(
+        Rc::new(alarms::Loop::new_with_lazy_governor(
             scope.to_handle(),
             proxy,
             loop_inspect,
             utc_clock_for_alarms,
-            activity_governor,
+            || match fuchsia_component::client::connect_to_protocol::<fps::ActivityGovernorMarker>()
+            {
+                Ok(proxy) => Some(proxy),
+                Err(err) => {
+                    error!("could not connect to ActivityGovernor for wake leases: {err:?}");
+                    None
+                }
+            },
         ))
     } else {
         // Emulate wake alarms. This is used on platforms that do not have
