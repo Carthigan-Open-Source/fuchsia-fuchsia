@@ -9241,7 +9241,7 @@ From //build/images/vbmeta.gni:14
 If true, use the newer vim3-dml driver instead of the vim3-devicetree
 driver.
 
-**Current value (from the default):** `false`
+**Current value (from the default):** `true`
 
 From //boards/vim3/args.gni:9
 
