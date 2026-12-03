@@ -75,6 +75,11 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
+# Most fx_test() and fx_unittest_package() targets in this package are tagged
+# "manual": they only exist for the analysis tests here, which reference them
+# directly, and several declare fake or scarce test environments that no
+# builder should spend a shard on.
+
 fx_cc_binary(
     name = "example_test_bin",
     testonly = True,
@@ -170,6 +175,7 @@ fx_test(
         "//build/testing/environments:sherlock_env",
     ],
     package = ":example_test_with_environments_package",
+    tags = ["manual"],
 )
 
 verify_fx_test_environments(
@@ -239,6 +245,7 @@ fx_test(
         ":example_custom_copy_env",
     ],
     package = ":example_test_with_custom_environments_package",
+    tags = ["manual"],
 )
 
 verify_fx_test_environments(
@@ -284,6 +291,7 @@ fx_test(
     name = "example_test_with_internet_environment",
     environments = [":example_internet_env"],
     package = ":example_test_with_internet_environment_package",
+    tags = ["manual"],
 )
 
 verify_fx_test_environments(
@@ -313,6 +321,7 @@ fx_test(
         "//conditions:default": ["//build/testing/environments:vim3_env"],
     }),
     package = ":example_test_with_selected_environments_package",
+    tags = ["manual"],
 )
 
 verify_fx_test_environments(
@@ -331,6 +340,7 @@ fx_test(
     name = "example_build_only_test",
     build_only = True,
     package = ":example_build_only_test_package",
+    tags = ["manual"],
 )
 
 verify_fx_test_environments(
@@ -420,6 +430,7 @@ fx_package(
 fx_test(
     name = "example_test_with_subpackage",
     package = ":example_test_package_with_subpackage",
+    tags = ["manual"],
 )
 
 verify_fx_test_unstripped_binaries(
@@ -452,6 +463,7 @@ fx_package(
 fx_test(
     name = "example_test_with_test_type",
     package = ":example_test_with_test_type_package",
+    tags = ["manual"],
     test_type = "system",
 )
 
@@ -494,6 +506,7 @@ fx_package(
 fx_test(
     name = "example_multi_component_test",
     package = ":example_multi_component_test_package",
+    tags = ["manual"],
 )
 
 verify_fx_test_realms(
@@ -801,6 +814,9 @@ verify_runner_shard(
 fx_unittest_package(
     name = "example_gtest_unittest_package",
     package_name = "fx-gtest-unittest-package-example",
+    # example_test.cc is a plain ELF test with its own main(), so the
+    # gtest/zxtest runner can't enumerate its cases.
+    tags = ["manual"],
     unit_tests = [":example_gtest_bin"],
 )
 
@@ -821,6 +837,7 @@ verify_runner_shard(
 fx_unittest_package(
     name = "example_rust_unittest_package",
     package_name = "fx-rust-unittest-package-example",
+    tags = ["manual"],
     unit_tests = [":example_rust_test_bin"],
 )
 
@@ -853,6 +870,7 @@ rustc_test(
 fx_unittest_package(
     name = "example_rust_dylib_unittest_package",
     package_name = "fx-rust-dylib-unittest-package-example",
+    tags = ["manual"],
     unit_tests = [":example_rust_dylib_dep_test_bin"],
 )
 
@@ -896,6 +914,7 @@ rustc_test(
 fx_unittest_package(
     name = "example_rust_shared_lib_dep_unittest_package",
     package_name = "fx-rust-shared-lib-dep-unittest-package-example",
+    tags = ["manual"],
     unit_tests = [":example_rust_shared_lib_dep_test_bin"],
 )
 
@@ -1050,6 +1069,9 @@ verify_runner_shard(
 fx_unittest_package(
     name = "example_zxtest_unittest_package",
     package_name = "fx-zxtest-unittest-package-example",
+    # example_test.cc is a plain ELF test with its own main(), so the
+    # gtest/zxtest runner can't enumerate its cases.
+    tags = ["manual"],
     unit_tests = [":example_zxtest_bin"],
 )
 
@@ -1081,6 +1103,7 @@ analysis_failure_test(
 fx_unittest_package(
     name = "example_unittest_package",
     package_name = "fx-unittest-package-example",
+    tags = ["manual"],
     unit_tests = [":example_test_bin"],
 )
 
@@ -1097,6 +1120,7 @@ verify_fx_test_realms(
 # `name` when `package_name` is omitted.
 fx_unittest_package(
     name = "example_unittest_package_default_name",
+    tags = ["manual"],
     unit_tests = [":example_test_bin"],
 )
 
@@ -1113,6 +1137,7 @@ verify_fx_test_realms(
 fx_unittest_package(
     name = "example_multi_unittest_package",
     package_name = "fx-multi-unittest-package-example",
+    tags = ["manual"],
     unit_tests = [
         ":example_test_bin",
         ":example_second_test_bin",
@@ -1193,6 +1218,7 @@ fx_cc_binary(
 fx_unittest_package(
     name = "example_expect_includes_unittest_package",
     package_name = "fx-expect-includes-unittest-package-example",
+    tags = ["manual"],
     unit_tests = [":example_expect_includes_bin"],
 )
 
@@ -1525,6 +1551,7 @@ fx_unittest_package(
     name = "example_unittest_package_with_packaged_binary_resource",
     package_name = "fx-unittest-package-with-packaged-binary-resource-example",
     resources = [":example_second_test_packaged_bin"],
+    tags = ["manual"],
     unit_tests = [":example_test_bin"],
 )
 
@@ -1689,6 +1716,7 @@ fx_cc_binary(
 fx_unittest_package(
     name = "example_extra_linker_flags_unittest_package",
     package_name = "fx-extra-linker-flags-unittest-package-example",
+    tags = ["manual"],
     unit_tests = [":example_extra_linker_flags_bin"],
 )
 
@@ -1732,6 +1760,7 @@ fx_cc_binary(
 fx_unittest_package(
     name = "example_extra_linker_flags_shared_lib_unittest_package",
     package_name = "fx-extra-linker-flags-shared-lib-unittest-package-example",
+    tags = ["manual"],
     unit_tests = [":example_shared_lib_host_bin"],
 )
 
@@ -1771,6 +1800,7 @@ fx_cc_binary(
 fx_unittest_package(
     name = "example_disabled_extra_linker_flags_unittest_package",
     package_name = "fx-disabled-extra-linker-flags-unittest-package-example",
+    tags = ["manual"],
     unit_tests = [":example_disabled_extra_linker_flags_bin"],
 )
 
@@ -1797,6 +1827,9 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "example_cc_test_unittest_package",
     package_name = "fx-cc-test-unittest-package-example",
+    # example_test.cc is a plain ELF test with its own main(), so the
+    # gtest/zxtest runner can't enumerate its cases.
+    tags = ["manual"],
     unit_tests = [":example_cc_test_bin"],
 )
 
@@ -1867,6 +1900,9 @@ fx_package(
 fx_test(
     name = "example_cc_test",
     package = ":example_cc_test_package",
+    # example_test.cc is a plain ELF test with its own main(), so the
+    # gtest/zxtest runner can't enumerate its cases.
+    tags = ["manual"],
 )
 
 verify_fx_test_unstripped_binaries(

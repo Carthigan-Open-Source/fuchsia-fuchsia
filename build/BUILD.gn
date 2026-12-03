@@ -61,41 +61,6 @@ bazel_test_suite("bazel_host_tests") {
   # tests with one command, and exclude them here.
   tests = [ "//build/..." ]
   exclude_tests = [
-    # TODO(https://fxbug.dev/585649932): No test suite ran these before
-    # tests were found from patterns. Run them, or tag them "manual"
-    # if they can't run.
-    "//build/bazel/aspects/tests:pyrefly_host_test_data",
-    "//build/bazel/aspects/tests:pyrefly_host_test_data_files",
-    "//build/bazel/aspects/tests:pyrefly_host_test_data_map",
-    "//build/bazel/examples/...",
-    "//build/bazel/rules/packages/tests:example_build_only_test",
-    "//build/bazel/rules/packages/tests:example_cc_test",
-    "//build/bazel/rules/packages/tests:example_cc_test_unittest_package",
-    "//build/bazel/rules/packages/tests:example_disabled_extra_linker_flags_unittest_package",
-    "//build/bazel/rules/packages/tests:example_expect_includes_unittest_package",
-    "//build/bazel/rules/packages/tests:example_extra_linker_flags_shared_lib_unittest_package",
-    "//build/bazel/rules/packages/tests:example_extra_linker_flags_unittest_package",
-    "//build/bazel/rules/packages/tests:example_gtest_unittest_package",
-    "//build/bazel/rules/packages/tests:example_multi_component_test",
-    "//build/bazel/rules/packages/tests:example_multi_unittest_package",
-    "//build/bazel/rules/packages/tests:example_rust_dylib_unittest_package",
-    "//build/bazel/rules/packages/tests:example_rust_shared_lib_dep_unittest_package",
-    "//build/bazel/rules/packages/tests:example_rust_unittest_package",
-    "//build/bazel/rules/packages/tests:example_test_with_custom_environments",
-    "//build/bazel/rules/packages/tests:example_test_with_environments",
-    "//build/bazel/rules/packages/tests:example_test_with_internet_environment",
-    "//build/bazel/rules/packages/tests:example_test_with_selected_environments",
-    "//build/bazel/rules/packages/tests:example_test_with_subpackage",
-    "//build/bazel/rules/packages/tests:example_test_with_test_type",
-    "//build/bazel/rules/packages/tests:example_unittest_package",
-    "//build/bazel/rules/packages/tests:example_unittest_package_default_name",
-    "//build/bazel/rules/packages/tests:example_unittest_package_with_packaged_binary_resource",
-    "//build/bazel/rules/packages/tests:example_zxtest_unittest_package",
-    "//build/bazel/rules/rust/tests:host_test_default",
-    "//build/bazel/rules/rust/tests:host_test_disabled",
-    "//build/config/...",
-    "//build/sdk/meta/...",
-
     # TODO(https://fxbug.dev/538734115): Run these too.
     "//build/bazel/rules/host_tests/tests/rust:bin_with_test_test",
     "//build/bazel/rules/host_tests/tests/rust:lib_with_test_test",
