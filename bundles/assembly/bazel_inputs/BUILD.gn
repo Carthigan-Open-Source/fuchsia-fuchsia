@@ -1187,7 +1187,7 @@ group("fshost_fvm_f2fs") {
 }
 
 group("storage_cache_manager") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/sys/cache_manager" ]
+  deps = []
 }
 
 group("system_update_checker") {

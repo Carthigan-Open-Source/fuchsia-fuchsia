@@ -3572,7 +3572,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "storage_cache_manager",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/sys/cache_manager",
+        "//src/sys/cache_manager",
     ],
     core_shards = [
         "//src/sys/cache_manager:meta/cache_manager.core_shard.cml",

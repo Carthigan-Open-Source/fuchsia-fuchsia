@@ -89,6 +89,12 @@ fx_component(
     deps = [":cache_manager_packaged_bin"],
 )
 
+fx_package(
+    name = "cache_manager",
+    components = [":cache_manager_component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_packaged_binary(
     name = "bin_test_packaged_bin",
     testonly = True,
