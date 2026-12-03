@@ -26,7 +26,7 @@ use futures::future::Fuse;
 use futures::{FutureExt, StreamExt, select_biased};
 use mmio::Mmio;
 
-use crate::power::{DevicePowerState, PowerControl, PowerGuard, PowerHooks, PowerState};
+use crate::power::{Admission, DevicePowerState, PowerControl, PowerGuard, PowerHooks, PowerState};
 use crate::transfer_request_processor::{Activity, ActivityState};
 
 enum PowerCommand {
@@ -254,20 +254,25 @@ where
         Self::sync_availability(&guard, &mut self.link_idle, &mut self.runtime_sleep);
     }
 
-    /// Waits for a command, `deadline`, or (when an idle transition can still run and `step` is
-    /// not `Busy`) activity that starts after `generation`.
+    /// Waits for a `power_rx` command, `deadline`, or client activity after `generation`.
+    ///
+    /// Watches activity when `step` is not [`IdleStep::Busy`] and either an idle mode is
+    /// available or `watch_activity` is true. The caller sets `watch_activity` while admission
+    /// is [`Admission::RequestWake`], so the first parked IO wakes the worker even when runtime
+    /// idle modes are unavailable.
     async fn wait_for_next_event(
         &mut self,
         generation: u64,
         step: IdleStep,
         deadline: Option<zx::MonotonicInstant>,
+        watch_activity: bool,
     ) -> WaitOutcome {
         let any_idle_mode = self.any_idle_mode_available();
         let mut cmd_fut = pin!(self.power_rx.next());
         let mut activity_fut = pin!(match step {
             IdleStep::Busy => Fuse::terminated(),
             IdleStep::Hold | IdleStep::LinkIdle | IdleStep::RuntimeSleep => {
-                if any_idle_mode {
+                if any_idle_mode || watch_activity {
                     self.power.processor.wait_for_activity_change(generation).fuse()
                 } else {
                     Fuse::terminated()
@@ -396,8 +401,9 @@ where
             return ControlFlow::Continue(());
         }
 
+        let watch_activity = power.admission == Admission::RequestWake;
         let (step, deadline) = self.next_idle_step(power, activity);
-        match self.wait_for_next_event(activity.generation, step, deadline).await {
+        match self.wait_for_next_event(activity.generation, step, deadline, watch_activity).await {
             WaitOutcome::Stopped => return Self::break_on_closed_channel(),
             WaitOutcome::Command(cmd) => return self.handle_command(cmd).await,
             WaitOutcome::Activity => {}
@@ -445,11 +451,12 @@ pub mod tests {
     use zerocopy::byteorder::big_endian::U32;
 
     use super::*;
-    use crate::constants::{AUTO_HIBERNATE_TIMER_US, RPMB_FRAME_SIZE, RPMB_LUN};
+    use crate::constants::{
+        AUTO_HIBERNATE_TIMER_US, HARDWARE_RESET_ATTEMPTS, RPMB_FRAME_SIZE, RPMB_LUN,
+    };
     use crate::controller::RegisterAccess;
     use crate::device_manager::DeviceManager;
     use crate::inspect::LinkState;
-    use crate::power::Admission;
     use crate::power::tests::{
         TestPowerHooks, complete_reinit_after_ah8, fake_failing_link_idle_phy,
     };
@@ -2008,14 +2015,14 @@ pub mod tests {
     #[fuchsia::test]
     #[should_panic(expected = "UFS hardware reset failed during resume from DevicePowerState { \
                     mode: SystemSleep, admission: RequestWake, \
-                    needs_reset: false }: UFS I/O error")]
+                    needs_reset: false } after 3 attempt(s): UFS I/O error")]
     async fn test_failed_demand_wake_panics_on_reset_failure() {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
         let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_ACTIVE_LINK;
         let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
-        // Fail both `SetPowerState(Active)` calls (`exit_sleep` and fallback `reset_hardware`).
-        let (phy_proxy, _phy_calls, _phy_task) = fake_phy(2);
+        // Fail `exit_sleep` and every fallback `reset_hardware` `SetPowerState(Active)` call.
+        let (phy_proxy, _phy_calls, _phy_task) = fake_phy(1 + HARDWARE_RESET_ATTEMPTS as usize);
 
         let _hardware = thread::spawn(move || {
             answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::Sleep);
@@ -2216,5 +2223,66 @@ pub mod tests {
                 },
             }
         });
+    }
+
+    #[fuchsia::test]
+    async fn test_dark_wake_wakes_on_client_io_when_runtime_idle_unavailable() {
+        let (mmio_vmo, processor) = create_test_processor();
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 1);
+            mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+        });
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_ACTIVE_LINK;
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+
+        let hardware = thread::spawn(move || {
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::Sleep);
+            answer_sleep_resume(&mut utp, &mut uic_regs);
+        });
+
+        let scope = fasync::Scope::new();
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        // Disable both runtime idle modes (`phy = None` and `runtime_sleep_disabled`) to
+        // verify that demand wake after `SystemResume` still watches activity.
+        mgr.runtime_sleep_disabled = true;
+        let power = Arc::new(PowerControl::new(mgr, Arc::clone(&processor), None, ()));
+        let worker = spawn_test_power_worker(&scope, Arc::clone(&power));
+
+        assert_eq!(worker.suspend().await, Ok(()));
+        assert_eq!(worker.resume().await, Ok(()));
+        assert_eq!(
+            power.lock().await.power(),
+            DevicePowerState {
+                mode: PowerState::SystemSleep,
+                admission: Admission::RequestWake,
+                needs_reset: false,
+            }
+        );
+
+        // Let the worker park in `wait_for_next_event` before client IO arrives.
+        fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(10)))
+            .await;
+
+        let mut tx_fut = pin!(processor.begin_client_transaction().fuse());
+        let mut timeout = pin!(
+            fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5)))
+                .fuse()
+        );
+        let tx = select_biased! {
+            res = tx_fut => res.expect("demand wake should complete client IO"),
+            _ = timeout => panic!("PowerWorker stalled with runtime idle modes unavailable"),
+        };
+        assert_eq!(power.lock().await.power(), DevicePowerState::ACTIVE);
+        drop(tx);
+
+        worker.shutdown().await;
+        {
+            let mut p = power.lock().await;
+            let _ = p.quiesce().await;
+        }
+        scope.cancel().await;
+        drop(power);
+        hardware.join().unwrap();
     }
 }

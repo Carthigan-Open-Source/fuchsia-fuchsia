@@ -112,6 +112,8 @@ pub struct DeviceManager {
     pub auto_hibernate_timer_us: u32,
     /// Time allotted to drain in-flight client IO before entering system low power.
     pub drain_inflight_timeout: zx::MonotonicDuration,
+    /// Time allotted for a `PA_PWRMode` gear change in [`Self::init_uic_power_mode`].
+    pub power_mode_change_timeout: zx::MonotonicDuration,
     /// Cached Device Descriptor (`IDN = 0x00`).
     device_descriptor: DeviceDescriptor,
     /// Cached Geometry Descriptor (`IDN = 0x07`).
@@ -157,6 +159,7 @@ impl DeviceManager {
             quirks,
             auto_hibernate_timer_us: AUTO_HIBERNATE_TIMER_US,
             drain_inflight_timeout: COMMAND_TIMEOUT + DRAIN_INFLIGHT_MARGIN,
+            power_mode_change_timeout: POWER_MODE_CHANGE_TIMEOUT,
             device_descriptor: DeviceDescriptor::default(),
             geometry_descriptor: GeometryDescriptor::default(),
             lun_scan_count: 0,
@@ -661,7 +664,8 @@ impl DeviceManager {
     /// 2. Run `PrePowerModeChange` on the PHY, if attached, so it prepares for high-speed
     ///    signaling.
     /// 3. Query/cache host and device lane/gear capabilities and program the attributes.
-    /// 4. Commit `Fast_Mode` (`PA_PWRMode`), retrying up to [`LINK_STARTUP_ATTEMPTS`] times.
+    /// 4. Commit `Fast_Mode` (`PA_PWRMode`), retrying non-timeout failures up to
+    ///    [`LINK_STARTUP_ATTEMPTS`] times.
     pub async fn init_uic_power_mode<M: Mmio>(
         &mut self,
         processor: &TransferRequestProcessor<M>,
@@ -669,7 +673,7 @@ impl DeviceManager {
     ) -> Result<(), UfsError> {
         let controller = processor.controller();
         let _auto_hibernate_hold =
-            controller.hold_auto_hibernate(POWER_MODE_CHANGE_TIMEOUT).await?;
+            controller.hold_auto_hibernate(self.power_mode_change_timeout).await?;
         if let Some(phy) = phy {
             match self
                 .run_power_step(PowerStep::PhyPrePowerModeChange, phy.pre_power_mode_change())
@@ -696,9 +700,12 @@ impl DeviceManager {
         Self::set_power_mode_attributes(controller, caps, hs_gear).await?;
 
         for attempt in 1..=LINK_STARTUP_ATTEMPTS {
-            match controller.change_power_mode(FAST_PWR_MODE, POWER_MODE_CHANGE_TIMEOUT).await {
+            match controller.change_power_mode(FAST_PWR_MODE, self.power_mode_change_timeout).await
+            {
                 Ok(()) => break,
-                Err(e) if attempt < LINK_STARTUP_ATTEMPTS => {
+                // A timeout means the local UniPro stack is stuck, which only a controller reset
+                // clears.
+                Err(e) if attempt < LINK_STARTUP_ATTEMPTS && e != UfsError::Timeout => {
                     warn!(
                         attempt,
                         gear = hs_gear,
@@ -1298,12 +1305,12 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_restore_config_continues_in_pwm_when_power_mode_fails() {
+    async fn test_restore_config_fails_when_power_mode_fails() {
         let (mmio_vmo, processor) = create_test_processor();
         let hcs = hcs_power_mode_status(PowerModeStatus::PowerOk);
-        // bRefClkFreq read + write before the gear switch, then bActiveICCLevel and
-        // WriteBoosterEn after the failed PA_PWRMode change.
-        let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 4, |_| {});
+        // Only `bRefClkFreq` read and write run before the failed `PA_PWRMode` change aborts
+        // `restore_config` (no `bActiveICCLevel` or `WriteBoosterEn`).
+        let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 2, |_| {});
         let hardware = fake_uic_device(
             &mmio_vmo,
             hcs,
@@ -1316,7 +1323,10 @@ mod tests {
         let power =
             crate::power::PowerControl::new(device_manager, Arc::clone(&processor), None, ());
         let mut guard = power.lock().await;
-        assert_eq!(guard.restore_config().await, Ok(()));
+        assert_eq!(
+            guard.restore_config().await,
+            Err(UfsError::UicError { opcode: UicCommandOpcode::DmeSet as u8, code: 0 })
+        );
         hardware.join().unwrap();
         let requests = queries.join().unwrap();
         assert_eq!(
@@ -1324,10 +1334,45 @@ mod tests {
             vec![
                 (QueryOpcode::ReadAttribute as u8, Attribute::RefClkFreq as u8),
                 (QueryOpcode::WriteAttribute as u8, Attribute::RefClkFreq as u8),
-                (QueryOpcode::WriteAttribute as u8, Attribute::ActiveIccLevel as u8),
-                (QueryOpcode::SetFlag as u8, Flag::WriteBoosterEn as u8),
             ]
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_init_uic_power_mode_does_not_retry_on_timeout() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerOk);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hw_done = Arc::clone(&done);
+        let hardware = thread::spawn(move || {
+            let mut regs = uic_hardware(&mmio_vmo, hcs);
+            let answer = link_capabilities(4, 4);
+            let mut pwrmode_sets = 0usize;
+            loop {
+                let opcode = uic_opcode(&regs);
+                if opcode == 0 {
+                    if hw_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_micros(50));
+                    continue;
+                }
+                let attribute = UicCommandArgument1Reg::read(&regs).mib_attribute() as u16;
+                if opcode == UicCommandOpcode::DmeSet as u32 && attribute == PA_PWRMODE {
+                    pwrmode_sets += 1;
+                }
+                // Omit `IS.UPMS` so `change_power_mode` times out instead of completing.
+                complete_uic_command(&mut regs, 0, answer(opcode, attribute), |_| {});
+            }
+            pwrmode_sets
+        });
+
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.power_mode_change_timeout = zx::MonotonicDuration::from_millis(50);
+        let res = mgr.init_uic_power_mode(&processor, None).await;
+        done.store(true, Ordering::Release);
+        assert_eq!(res, Err(UfsError::Timeout));
+        assert_eq!(hardware.join().unwrap(), 1);
     }
 
     #[fuchsia::test]

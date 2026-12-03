@@ -1079,15 +1079,43 @@ impl<M: Mmio> UfsController<M> {
             })
             .await?;
         self.poll_uic_completion(command.opcode, timeout).await?;
-        self.poll_registers(timeout, |state| {
-            if !InterruptStatusReg::read(state.mmio()).uic_power_mode_status() {
-                return None;
+        if let Err(err) = self
+            .poll_registers(timeout, |state| {
+                if !InterruptStatusReg::read(state.mmio()).uic_power_mode_status() {
+                    return None;
+                }
+                let result = uic::check_power_mode_status(state.mmio(), UicCommandOpcode::DmeSet);
+                uic::clear_interrupt_status(state.mmio_mut(), |is| {
+                    is.set_uic_power_mode_status(true)
+                });
+                Some(result)
+            })
+            .await
+        {
+            if matches!(err, UfsError::Timeout) {
+                let state = self.state.lock();
+                if state.access.is_reachable() {
+                    let mmio = state.mmio();
+                    let hcs = HostControllerStatusReg::read(mmio).0;
+                    let is = InterruptStatusReg::read(mmio).0;
+                    // Log the five UIC error code registers (`UECPA..UECDME`) here. Reading clears
+                    // them on hardware, so the interrupt thread's `IS.UE` handler may see zero.
+                    let (uecpa, uecdl, uecn, uect, uecdme) = state.read_uic_error_regs();
+                    warn!(
+                        hcs,
+                        is,
+                        uecpa,
+                        uecdl,
+                        uecn,
+                        uect,
+                        uecdme;
+                        "Timed out waiting for IS.UPMS after PA_PWRMode"
+                    );
+                }
             }
-            let result = uic::check_power_mode_status(state.mmio(), UicCommandOpcode::DmeSet);
-            uic::clear_interrupt_status(state.mmio_mut(), |is| is.set_uic_power_mode_status(true));
-            Some(result)
-        })
-        .await
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Puts the link into hibernate (`DME_HIBERNATE_ENTER`).

@@ -75,6 +75,13 @@ pub const ISR_ERROR_LOG_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration:
 pub const LINK_STARTUP_ATTEMPTS: u32 = 3;
 /// Delay between [`LINK_STARTUP_ATTEMPTS`] so the device can finish its own link startup.
 pub const LINK_STARTUP_RETRY_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(10);
+/// Maximum full hardware reset attempts in [`crate::power::PowerGuard::resume`] before panicking.
+///
+/// Each attempt stops the host controller (`HCE = 0`), enables it again, and restarts the link. A
+/// retry also powers the device off first when the controller is confirmed off and the PHY supports
+/// `PowerDown`. Together this clears a stuck `PA_PWRMode` switch, which retrying `PA_PWRMode` alone
+/// cannot clear.
+pub const HARDWARE_RESET_ATTEMPTS: u32 = 3;
 /// `AHIT` value that disables auto-hibernate (timer value 0, UFSHCI 4.0 section 5.2.7).
 pub const AUTO_HIBERNATE_DISABLED: u32 = 0;
 /// Largest `AHIT.AH8ITV` (10-bit idle timer value, UFSHCI 3.0 section 5.2.5).

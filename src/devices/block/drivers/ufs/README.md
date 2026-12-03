@@ -198,8 +198,9 @@ re-enables the controller, re-initializes the PHY, UniPro link, and pre-pinned
 transfer ring, and clears logical unit attention before reopening client IO.
 
 If a suspend step fails, the driver does not undo earlier steps. It keeps client
-IO parked and resets the hardware on the next demand wake. If that hardware
-reset fails, the driver panics rather than hanging client IO.
+IO parked and resets the hardware on the next demand wake. If that reset fails,
+the driver tries the full hardware reset again, up to three attempts in total,
+and then panics rather than hanging client IO.
 
 ## Configuration {:#configuration}
 
