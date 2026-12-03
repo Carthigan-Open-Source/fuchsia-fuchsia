@@ -169,7 +169,6 @@ _ALLOWED_PACKAGES = {
     "src/lib/versioning/version-history/rust/proc-macro": True,
     "src/lib/webpki-roots-fuchsia": True,
     "src/starnix/lib/crash_throttling": True,
-    "src/starnix/lib/devicetree": True,
     "src/starnix/lib/ebpf": True,
     "src/starnix/lib/ebpf_loader": True,
     "src/starnix/lib/expando": True,
