@@ -27,11 +27,6 @@ fx_cc_library(
         "summary.h",
         "watcher.h",
     ],
-    # TODO(https://fxbug.dev/570694755): capture_strategy.h uses angled
-    # workspace-root `#include <src/lib/fxl/macros.h>`, which GN resolves via
-    # root `-I.` while Bazel only searches `-iquote .` by default.
-    # @bazel2gn:skip
-    copts = ["-I."],
     implementation_deps = [
         "//sdk/lib/component/incoming/cpp",
         "//src/lib/fsl",

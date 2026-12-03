@@ -24,8 +24,9 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
-#include <src/memory/sampler/instrumentation/recorder.h>
+
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
+#include "src/memory/sampler/instrumentation/recorder.h"
 
 namespace memory_sampler {
 

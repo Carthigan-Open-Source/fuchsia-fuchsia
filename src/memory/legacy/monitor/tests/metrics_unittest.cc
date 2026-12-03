@@ -10,9 +10,9 @@
 #include <zircon/time.h>
 
 #include <gtest/gtest.h>
-#include <src/cobalt/bin/testing/stub_metric_event_logger.h>
 
 #include "lib/fit/result.h"
+#include "src/cobalt/bin/testing/stub_metric_event_logger.h"
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 #include "src/memory/legacy/metrics/capture.h"
 #include "src/memory/legacy/metrics/tests/test_utils.h"
@@ -73,78 +73,75 @@ class MetricsUnitTest : public gtest::RealLoopFixture {
   static std::vector<CaptureTemplate> Template() {
     return std::vector<CaptureTemplate>{{
         .time = zx_nsec_from_duration(zx_duration_from_hour(7)),
-        .kmem =
-            {
-                .total_bytes = 2000,
-                .free_bytes = 800,
-                .wired_bytes = 60,
-                .total_heap_bytes = 200,
-                .free_heap_bytes = 80,
-                .vmo_bytes = 900,
-                .mmu_overhead_bytes = 60,
-                .ipc_bytes = 10,
-                .other_bytes = 20,
-            },
-        .vmos =
-            {
-                {.koid = 1,
-                 .name = "uncompressed-bootfs",
-                 .committed_bytes = 1,
-                 .committed_scaled_bytes = 1},
-                {.koid = 2,
-                 .name = "magma_create_buffer",
-                 .committed_bytes = 2,
-                 .committed_scaled_bytes = 2},
-                {.koid = 3,
-                 .name = "SysmemAmlogicProtectedPool",
-                 .committed_bytes = 3,
-                 .committed_scaled_bytes = 3},
-                {.koid = 4,
-                 .name = "SysmemContiguousPool",
-                 .committed_bytes = 4,
-                 .committed_scaled_bytes = 4},
-                {.koid = 5, .name = "test", .committed_bytes = 5, .committed_scaled_bytes = 5},
-                {.koid = 6, .name = "test", .committed_bytes = 6, .committed_scaled_bytes = 6},
-                {.koid = 7, .name = "test", .committed_bytes = 7, .committed_scaled_bytes = 7},
-                {.koid = 8, .name = "dart", .committed_bytes = 8, .committed_scaled_bytes = 8},
-                {.koid = 9, .name = "test", .committed_bytes = 9, .committed_scaled_bytes = 9},
-                {.koid = 10, .name = "test", .committed_bytes = 10, .committed_scaled_bytes = 10},
-                {.koid = 11, .name = "test", .committed_bytes = 11, .committed_scaled_bytes = 11},
-                {.koid = 12, .name = "test", .committed_bytes = 12, .committed_scaled_bytes = 12},
-                {.koid = 13, .name = "test", .committed_bytes = 13, .committed_scaled_bytes = 13},
-                {.koid = 14, .name = "test", .committed_bytes = 14, .committed_scaled_bytes = 14},
-                {.koid = 15, .name = "test", .committed_bytes = 15, .committed_scaled_bytes = 15},
-                {.koid = 16, .name = "test", .committed_bytes = 16, .committed_scaled_bytes = 16},
-                {.koid = 17, .name = "test", .committed_bytes = 17, .committed_scaled_bytes = 17},
-                {.koid = 18, .name = "test", .committed_bytes = 18, .committed_scaled_bytes = 18},
-                {.koid = 19, .name = "test", .committed_bytes = 19, .committed_scaled_bytes = 19},
-                {.koid = 20, .name = "test", .committed_bytes = 20, .committed_scaled_bytes = 20},
-                {.koid = 21, .name = "test", .committed_bytes = 21, .committed_scaled_bytes = 21},
-                {.koid = 22, .name = "test", .committed_bytes = 22, .committed_scaled_bytes = 22},
-            },
-        .processes =
-            {
-                {.koid = 1, .name = "bin/bootsvc", .vmos = {1}},
-                {.koid = 2, .name = "test", .vmos = {2}},
-                {.koid = 3, .name = "driver_host", .vmos = {3, 4}},
-                {.koid = 4, .name = "fshost.cm", .vmos = {5}},
-                {.koid = 5, .name = "/boot/bin/minfs", .vmos = {6}},
-                {.koid = 6, .name = "/boot/bin/blobfs", .vmos = {7}},
-                {.koid = 7, .name = "io.flutter.product_runner.aot", .vmos = {8, 9}},
-                {.koid = 8, .name = "web_engine_exe:renderer", .vmos = {10}},
-                {.koid = 9, .name = "web_engine_exe:gpu", .vmos = {11}},
-                {.koid = 10, .name = "kronk.cm", .vmos = {12}},
-                {.koid = 11, .name = "scenic.cm", .vmos = {13}},
-                {.koid = 12, .name = "driver_host", .vmos = {14}},
-                {.koid = 13, .name = "netstack.cm", .vmos = {15}},
-                {.koid = 14, .name = "pkgfs", .vmos = {16}},
-                {.koid = 15, .name = "cast_agent.cm", .vmos = {17}},
-                {.koid = 16, .name = "archivist.cm", .vmos = {18}},
-                {.koid = 17, .name = "cobalt.cm", .vmos = {19}},
-                {.koid = 18, .name = "audio_core.cm", .vmos = {20}},
-                {.koid = 19, .name = "context_provider.cm", .vmos = {21}},
-                {.koid = 20, .name = "new", .vmos = {22}},
-            },
+        .kmem = {
+            .total_bytes = 2000,
+            .free_bytes = 800,
+            .wired_bytes = 60,
+            .total_heap_bytes = 200,
+            .free_heap_bytes = 80,
+            .vmo_bytes = 900,
+            .mmu_overhead_bytes = 60,
+            .ipc_bytes = 10,
+            .other_bytes = 20,
+        },
+        .vmos = {
+            {.koid = 1,
+             .name = "uncompressed-bootfs",
+             .committed_bytes = 1,
+             .committed_scaled_bytes = 1},
+            {.koid = 2,
+             .name = "magma_create_buffer",
+             .committed_bytes = 2,
+             .committed_scaled_bytes = 2},
+            {.koid = 3,
+             .name = "SysmemAmlogicProtectedPool",
+             .committed_bytes = 3,
+             .committed_scaled_bytes = 3},
+            {.koid = 4,
+             .name = "SysmemContiguousPool",
+             .committed_bytes = 4,
+             .committed_scaled_bytes = 4},
+            {.koid = 5, .name = "test", .committed_bytes = 5, .committed_scaled_bytes = 5},
+            {.koid = 6, .name = "test", .committed_bytes = 6, .committed_scaled_bytes = 6},
+            {.koid = 7, .name = "test", .committed_bytes = 7, .committed_scaled_bytes = 7},
+            {.koid = 8, .name = "dart", .committed_bytes = 8, .committed_scaled_bytes = 8},
+            {.koid = 9, .name = "test", .committed_bytes = 9, .committed_scaled_bytes = 9},
+            {.koid = 10, .name = "test", .committed_bytes = 10, .committed_scaled_bytes = 10},
+            {.koid = 11, .name = "test", .committed_bytes = 11, .committed_scaled_bytes = 11},
+            {.koid = 12, .name = "test", .committed_bytes = 12, .committed_scaled_bytes = 12},
+            {.koid = 13, .name = "test", .committed_bytes = 13, .committed_scaled_bytes = 13},
+            {.koid = 14, .name = "test", .committed_bytes = 14, .committed_scaled_bytes = 14},
+            {.koid = 15, .name = "test", .committed_bytes = 15, .committed_scaled_bytes = 15},
+            {.koid = 16, .name = "test", .committed_bytes = 16, .committed_scaled_bytes = 16},
+            {.koid = 17, .name = "test", .committed_bytes = 17, .committed_scaled_bytes = 17},
+            {.koid = 18, .name = "test", .committed_bytes = 18, .committed_scaled_bytes = 18},
+            {.koid = 19, .name = "test", .committed_bytes = 19, .committed_scaled_bytes = 19},
+            {.koid = 20, .name = "test", .committed_bytes = 20, .committed_scaled_bytes = 20},
+            {.koid = 21, .name = "test", .committed_bytes = 21, .committed_scaled_bytes = 21},
+            {.koid = 22, .name = "test", .committed_bytes = 22, .committed_scaled_bytes = 22},
+        },
+        .processes = {
+            {.koid = 1, .name = "bin/bootsvc", .vmos = {1}},
+            {.koid = 2, .name = "test", .vmos = {2}},
+            {.koid = 3, .name = "driver_host", .vmos = {3, 4}},
+            {.koid = 4, .name = "fshost.cm", .vmos = {5}},
+            {.koid = 5, .name = "/boot/bin/minfs", .vmos = {6}},
+            {.koid = 6, .name = "/boot/bin/blobfs", .vmos = {7}},
+            {.koid = 7, .name = "io.flutter.product_runner.aot", .vmos = {8, 9}},
+            {.koid = 8, .name = "web_engine_exe:renderer", .vmos = {10}},
+            {.koid = 9, .name = "web_engine_exe:gpu", .vmos = {11}},
+            {.koid = 10, .name = "kronk.cm", .vmos = {12}},
+            {.koid = 11, .name = "scenic.cm", .vmos = {13}},
+            {.koid = 12, .name = "driver_host", .vmos = {14}},
+            {.koid = 13, .name = "netstack.cm", .vmos = {15}},
+            {.koid = 14, .name = "pkgfs", .vmos = {16}},
+            {.koid = 15, .name = "cast_agent.cm", .vmos = {17}},
+            {.koid = 16, .name = "archivist.cm", .vmos = {18}},
+            {.koid = 17, .name = "cobalt.cm", .vmos = {19}},
+            {.koid = 18, .name = "audio_core.cm", .vmos = {20}},
+            {.koid = 19, .name = "context_provider.cm", .vmos = {21}},
+            {.koid = 20, .name = "new", .vmos = {22}},
+        },
     }};
   }
 
@@ -427,26 +424,23 @@ TEST_F(MetricsUnitTest, All) {
 
 TEST_F(MetricsUnitTest, One) {
   CaptureSupplier cs({{
-      .kmem =
-          {
-              .total_bytes = 0,
-              .free_bytes = 0,
-              .wired_bytes = 0,
-              .total_heap_bytes = 0,
-              .free_heap_bytes = 0,
-              .vmo_bytes = 0,
-              .mmu_overhead_bytes = 0,
-              .ipc_bytes = 0,
-              .other_bytes = 0,
-          },
-      .vmos =
-          {
-              {.koid = 1, .name = "", .committed_bytes = 1, .committed_scaled_bytes = 1},
-          },
-      .processes =
-          {
-              {.koid = 1, .name = "bin/bootsvc", .vmos = {1}},
-          },
+      .kmem = {
+          .total_bytes = 0,
+          .free_bytes = 0,
+          .wired_bytes = 0,
+          .total_heap_bytes = 0,
+          .free_heap_bytes = 0,
+          .vmo_bytes = 0,
+          .mmu_overhead_bytes = 0,
+          .ipc_bytes = 0,
+          .other_bytes = 0,
+      },
+      .vmos = {
+          {.koid = 1, .name = "", .committed_bytes = 1, .committed_scaled_bytes = 1},
+      },
+      .processes = {
+          {.koid = 1, .name = "bin/bootsvc", .vmos = {1}},
+      },
   }});
   StubMetricEventLogger logger;
   inspect::ComponentInspector inspector(dispatcher(), inspect::PublishOptions{});
@@ -460,31 +454,28 @@ TEST_F(MetricsUnitTest, One) {
 
 TEST_F(MetricsUnitTest, Undigested) {
   CaptureSupplier cs({{
-      .kmem =
-          {
-              .total_bytes = 0,
-              .free_bytes = 0,
-              .wired_bytes = 0,
-              .total_heap_bytes = 0,
-              .free_heap_bytes = 0,
-              .vmo_bytes = 0,
-              .mmu_overhead_bytes = 0,
-              .ipc_bytes = 0,
-              .other_bytes = 0,
-          },
-      .vmos =
-          {
-              {.koid = 1,
-               .name = "uncompressed-bootfs",
-               .committed_bytes = 1,
-               .committed_scaled_bytes = 1},
-              {.koid = 2, .name = "test", .committed_bytes = 2, .committed_scaled_bytes = 2},
-          },
-      .processes =
-          {
-              {.koid = 1, .name = "bin/bootsvc", .vmos = {1}},
-              {.koid = 2, .name = "test", .vmos = {2}},
-          },
+      .kmem = {
+          .total_bytes = 0,
+          .free_bytes = 0,
+          .wired_bytes = 0,
+          .total_heap_bytes = 0,
+          .free_heap_bytes = 0,
+          .vmo_bytes = 0,
+          .mmu_overhead_bytes = 0,
+          .ipc_bytes = 0,
+          .other_bytes = 0,
+      },
+      .vmos = {
+          {.koid = 1,
+           .name = "uncompressed-bootfs",
+           .committed_bytes = 1,
+           .committed_scaled_bytes = 1},
+          {.koid = 2, .name = "test", .committed_bytes = 2, .committed_scaled_bytes = 2},
+      },
+      .processes = {
+          {.koid = 1, .name = "bin/bootsvc", .vmos = {1}},
+          {.koid = 2, .name = "test", .vmos = {2}},
+      },
   }});
   StubMetricEventLogger logger;
   inspect::ComponentInspector inspector(dispatcher(), inspect::PublishOptions{});

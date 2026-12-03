@@ -16,9 +16,6 @@ fx_cc_test_binary(
         "recorder_tests.cc",
         "scoped_reentrancy_guard_tests.cc",
     ],
-    # Required for angled workspace-root `#include <src/...>` includes in the test sources.
-    # @bazel2gn:skip
-    copts = ["-I."],
     gn_output_name = "memory_sampler_instrumentation_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [

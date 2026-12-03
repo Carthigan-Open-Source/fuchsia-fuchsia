@@ -32,7 +32,8 @@ std::string to_hex_string(const std::vector<uint8_t>& bytes);
 #include <lib/zx/vmo.h>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
+
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 namespace ffxfs = fuchsia_fxfs;
 using component_testing::ChildRef;
@@ -267,11 +268,11 @@ class ThrasherTest : public gtest::RealLoopFixture {
         component_testing::ChildOptions{.startup_mode = component_testing::StartupMode::EAGER});
 
     if (route_blob_reader) {
-      realm_builder.AddRoute(
-          component_testing::Route{.capabilities = {component_testing::Protocol{
-                                       fidl::DiscoverableProtocolName<ffxfs::BlobReader>}},
-                                   .source = component_testing::ChildRef{"mock_blob_reader"},
-                                   .targets = {component_testing::ParentRef()}});
+      realm_builder.AddRoute(component_testing::Route{
+          .capabilities = {
+              component_testing::Protocol{fidl::DiscoverableProtocolName<ffxfs::BlobReader>}},
+          .source = component_testing::ChildRef{"mock_blob_reader"},
+          .targets = {component_testing::ParentRef()}});
     }
 
     realm_builder.AddRoute(component_testing::Route{
@@ -1473,11 +1474,10 @@ TEST(Thrasher, StatusReportingTest) {
       .consecutive_pages_per_read = 1,
       .dispatcher = loop.dispatcher(),
       .status_interval_ms = 10,  // speed up status
-      .teardown_sleep_fn =
-          [&](zx::duration) {
-            std::unique_lock<std::mutex> lock(cv_m);
-            cv.wait(lock, [&] { return should_teardown; });
-          },
+      .teardown_sleep_fn = [&](zx::duration) {
+        std::unique_lock<std::mutex> lock(cv_m);
+        cv.wait(lock, [&] { return should_teardown; });
+      },
   };
 
   auto thrash_callback = std::make_shared<ThrashCallback>([&](std::vector<zx::vmo>) {

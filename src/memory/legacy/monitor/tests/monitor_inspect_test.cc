@@ -15,9 +15,9 @@
 #include <gmock/gmock.h>
 #include <rapidjson/ostreamwrapper.h>
 #include <rapidjson/prettywriter.h>
-#include <src/lib/files/file.h>
-#include <src/lib/files/glob.h>
 
+#include "src/lib/files/file.h"
+#include "src/lib/files/glob.h"
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 #include "third_party/rapidjson/include/rapidjson/rapidjson.h"
 

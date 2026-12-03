@@ -5,7 +5,8 @@
 #include <cstdint>
 
 #include <gtest/gtest.h>
-#include <src/memory/sampler/instrumentation/poisson_sampler.h>
+
+#include "src/memory/sampler/instrumentation/poisson_sampler.h"
 
 namespace memory_sampler {
 namespace {

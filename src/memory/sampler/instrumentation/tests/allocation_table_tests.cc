@@ -9,7 +9,8 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <src/memory/sampler/instrumentation/allocation_table.h>
+
+#include "src/memory/sampler/instrumentation/allocation_table.h"
 
 namespace memory_sampler {
 

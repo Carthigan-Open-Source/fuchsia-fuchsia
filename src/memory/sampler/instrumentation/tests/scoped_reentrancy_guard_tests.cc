@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 #include <gtest/gtest.h>
-#include <src/memory/sampler/instrumentation/scoped_reentrancy_guard.h>
+
+#include "src/memory/sampler/instrumentation/scoped_reentrancy_guard.h"
 
 TEST(ScopedReentrancyGuardTest, ScopedReentrancyGuardWouldReenterSequence) {
   EXPECT_FALSE(memory_sampler::ScopedReentrancyGuard::WouldReenter());

@@ -50,10 +50,6 @@ fx_cc_test_binary(
         "summary_unittest.cc",
         "watcher_unittest.cc",
     ],
-    # TODO(https://fxbug.dev/570694755): capture_strategy.h uses angled
-    # workspace-root `#include <src/lib/fxl/macros.h>`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     deps = [
         ":utils",
         "//sdk/lib/sys/cpp/testing:cpp",
