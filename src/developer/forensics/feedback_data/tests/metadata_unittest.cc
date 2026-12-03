@@ -97,15 +97,15 @@
     EXPECT_STREQ(files[name]["error"].GetString(), error);     \
   }
 
-#define UTC_BOOT_DIFFERENCE_IS(json, name, utc_boot_difference)           \
-  {                                                                       \
-    ASSERT_TRUE(json.HasMember("files"));                                 \
-    auto& files = json["files"];                                          \
-    ASSERT_TRUE(files.HasMember(name));                                   \
-    ASSERT_TRUE(files[name].HasMember("utc_monotonic_difference_nanos")); \
-    ASSERT_TRUE(files[name]["utc_monotonic_difference_nanos"].IsInt64()); \
-    EXPECT_EQ(files[name]["utc_monotonic_difference_nanos"].GetInt64(),   \
-              utc_boot_difference.get());                                 \
+#define UTC_BOOT_DIFFERENCE_IS(json, name, utc_boot_difference)                  \
+  {                                                                              \
+    ASSERT_TRUE(json.HasMember("files"));                                        \
+    auto& files = json["files"];                                                 \
+    ASSERT_TRUE(files.HasMember(name));                                          \
+    ASSERT_TRUE(files[name].HasMember(kAttachmentMetadataUtcBootDifferenceKey)); \
+    ASSERT_TRUE(files[name][kAttachmentMetadataUtcBootDifferenceKey].IsInt64()); \
+    EXPECT_EQ(files[name][kAttachmentMetadataUtcBootDifferenceKey].GetInt64(),   \
+              utc_boot_difference.get());                                        \
   }
 
 #define LOG_SOURCE_IS(json, name, expected_source)                                        \
@@ -594,11 +594,11 @@ TEST_F(MetadataTest, Check_UtcBootDifference) {
   UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentLogSystem, utc_boot_difference);
 
   ASSERT_TRUE(metadata_json["files"].HasMember(kAttachmentAnnotations));
-  ASSERT_FALSE(
-      metadata_json["files"][kAttachmentAnnotations].HasMember("utc_monotonic_difference"));
+  ASSERT_FALSE(metadata_json["files"][kAttachmentAnnotations].HasMember(
+      kAttachmentMetadataUtcBootDifferenceKey));
 }
 
-TEST_F(MetadataTest, Check_NoUtcMontonicDifferenceAvailable) {
+TEST_F(MetadataTest, Check_NoUtcBootDifferenceAvailable) {
   const std::set<std::string> annotation_allowlist = {
       "annotation 1",
   };
@@ -620,11 +620,12 @@ TEST_F(MetadataTest, Check_NoUtcMontonicDifferenceAvailable) {
       MakeJsonReport(std::move(annotations), std::move(attachments));
 
   ASSERT_TRUE(metadata_json["files"].HasMember(kAttachmentAnnotations));
-  ASSERT_FALSE(
-      metadata_json["files"][kAttachmentAnnotations].HasMember("utc_monotonic_difference"));
+  ASSERT_FALSE(metadata_json["files"][kAttachmentAnnotations].HasMember(
+      kAttachmentMetadataUtcBootDifferenceKey));
 
   ASSERT_TRUE(metadata_json["files"].HasMember("attachment 1"));
-  ASSERT_FALSE(metadata_json["files"]["attachment 1"].HasMember("utc_monotonic_difference"));
+  ASSERT_FALSE(
+      metadata_json["files"]["attachment 1"].HasMember(kAttachmentMetadataUtcBootDifferenceKey));
 }
 
 TEST_F(MetadataTest, Check_NoUtcBootDifferenceMissingFile) {
@@ -673,11 +674,11 @@ TEST_F(MetadataTest, Check_NoUtcBootDifferenceMissingFile) {
 
   ASSERT_TRUE(metadata_json["files"].HasMember(kAttachmentLogKernelPrevious));
   ASSERT_FALSE(metadata_json["files"][kAttachmentLogKernelPrevious].HasMember(
-      "utc_monotonic_difference_nanos"));
+      kAttachmentMetadataUtcBootDifferenceKey));
 
   ASSERT_TRUE(metadata_json["files"].HasMember(kAttachmentAnnotations));
-  ASSERT_FALSE(
-      metadata_json["files"][kAttachmentAnnotations].HasMember("utc_monotonic_difference_nanos"));
+  ASSERT_FALSE(metadata_json["files"][kAttachmentAnnotations].HasMember(
+      kAttachmentMetadataUtcBootDifferenceKey));
 }
 
 TEST_F(MetadataTest, FormatsPerAttachmentUtcBootDifference) {
@@ -743,7 +744,7 @@ TEST_F(MetadataTest, PreviousBootLogDoesNotUseStaticPreviousBootUtcBootDifferenc
 
   ASSERT_TRUE(metadata_json["files"].HasMember(kAttachmentLogSystemPrevious));
   EXPECT_FALSE(metadata_json["files"][kAttachmentLogSystemPrevious].HasMember(
-      "utc_monotonic_difference_nanos"));
+      kAttachmentMetadataUtcBootDifferenceKey));
 }
 
 TEST_F(MetadataTest, OmitsPerAttachmentUtcBootDifferenceWhenMissing) {
@@ -764,7 +765,7 @@ TEST_F(MetadataTest, OmitsPerAttachmentUtcBootDifferenceWhenMissing) {
 
   HAS_MISSING_ATTACHMENT(metadata_json, kAttachmentLogSystemPrevious, "no data returned");
   EXPECT_FALSE(metadata_json["files"][kAttachmentLogSystemPrevious].HasMember(
-      "utc_monotonic_difference_nanos"));
+      kAttachmentMetadataUtcBootDifferenceKey));
 }
 
 struct TestParam {

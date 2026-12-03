@@ -104,15 +104,14 @@ feedback::Attachments AllAttachments(const feedback::AttachmentKeys& allowlist,
 
 void AddUtcBootDifference(const std::optional<zx::duration>& utc_boot_difference, Value* file,
                           Document::AllocatorType& allocator) {
-  // TODO(https://fxbug.dev/360946313): change field name to utc_boot_difference_nanos.
   if (!utc_boot_difference.has_value() || !file->IsObject() ||
-      file->HasMember("utc_monotonic_difference_nanos") ||
+      file->HasMember(kAttachmentMetadataUtcBootDifferenceKey) ||
       (file->HasMember("state") && (*file)["state"].IsString() &&
        (*file)["state"].GetString() == ToString(feedback::AttachmentState::kMissing))) {
     return;
   }
 
-  file->AddMember("utc_monotonic_difference_nanos",
+  file->AddMember(kAttachmentMetadataUtcBootDifferenceKey,
                   Value().SetInt64(utc_boot_difference.value().get()), allocator);
 }
 

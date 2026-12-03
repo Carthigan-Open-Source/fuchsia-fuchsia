@@ -28,19 +28,8 @@ constexpr const char* kMetadataSchema = R"({
           "^.*$":{
              "type":"object",
              "properties":{
-                "utc_monotonic_difference": {
-                  "type": "object",
-                  "properties": {
-                      "value": {
-                        "type": "integer"
-                      },
-                      "units": {
-                        "type": "string"
-                      },
-                      "required":[
-                        "value",
-                        "units" ]
-                  }
+                "utc_boot_difference_nanos": {
+                  "type": "integer"
                 },
                 "collection_duration_monotonic_nanos": {
                   "type": "integer"
@@ -74,9 +63,6 @@ constexpr const char* kMetadataSchema = R"({
           "annotations.json":{
              "type":"object",
              "properties":{
-                "utc_monotonic_difference": {
-                  "type": "integer"
-                },
                 "state":{
                    "type":"string",
                    "enum":[

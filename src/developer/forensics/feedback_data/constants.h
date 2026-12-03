@@ -31,6 +31,7 @@ constexpr char kAttachmentProcessTree[] = "process_tree.txt";
 constexpr char kAttachmentMetadataSourceKey[] = "source";
 constexpr char kAttachmentMetadataSourceDisk[] = "disk";
 constexpr char kAttachmentMetadataSourceStream[] = "stream";
+constexpr char kAttachmentMetadataUtcBootDifferenceKey[] = "utc_boot_difference_nanos";
 
 // Snapshot key.
 constexpr char kSnapshotFilename[] = "snapshot.zip";
