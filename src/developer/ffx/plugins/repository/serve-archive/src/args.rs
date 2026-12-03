@@ -4,6 +4,7 @@
 
 use argh::{ArgsInfo, FromArgs};
 use camino::Utf8PathBuf;
+use delivery_blob::DeliveryBlobType;
 use ffx_core::ffx_command;
 use ffx_repository_server_start_args::default_address;
 use std::net::SocketAddr;
@@ -51,6 +52,13 @@ pub struct ServeArchiveCommand {
         description = "if true, will not register repositories to device. Default is `false`."
     )]
     pub no_device: bool,
+
+    #[argh(
+        option,
+        default = "DeliveryBlobType::default()",
+        description = "the type of delivery blob to generate."
+    )]
+    pub delivery_blob_type: DeliveryBlobType,
 }
 
 #[cfg(test)]
@@ -68,5 +76,30 @@ mod tests {
         assert_eq!(cmd.tunnel_addr, None);
         assert_eq!(cmd.alias, Vec::<String>::new());
         assert_eq!(cmd.no_device, false);
+        assert_eq!(cmd.delivery_blob_type, DeliveryBlobType::default());
+
+        for (arg, expected) in [
+            ("1", DeliveryBlobType::Type1),
+            ("2", DeliveryBlobType::Type2),
+            ("Type2", DeliveryBlobType::Type2),
+            ("type2", DeliveryBlobType::Type2),
+        ] {
+            let cmd = ServeArchiveCommand::from_args(
+                &["serve-archive"],
+                &["/path/to/archive.far", "--delivery-blob-type", arg],
+            )
+            .unwrap();
+            assert_eq!(cmd.delivery_blob_type, expected);
+        }
+
+        for invalid in ["0", "4", "Reserved", "reserved", "invalid"] {
+            assert!(
+                ServeArchiveCommand::from_args(
+                    &["serve-archive"],
+                    &["/path/to/archive.far", "--delivery-blob-type", invalid],
+                )
+                .is_err()
+            );
+        }
     }
 }

@@ -46,8 +46,15 @@ impl ServeArchiveTools for DefaultServeArchiveTools {
         host_address: Deferred<HostAddrHolder>,
         writer: VerifiedMachineWriter<CommandStatus>,
     ) -> Result<()> {
-        let ServeArchiveCommand { archive, repository, address, alias, tunnel_addr, no_device } =
-            cmd;
+        let ServeArchiveCommand {
+            archive,
+            repository,
+            address,
+            alias,
+            tunnel_addr,
+            no_device,
+            delivery_blob_type,
+        } = cmd;
 
         let temp_dir = TempDir::new().context("failed to create temporary directory for repo")?;
         let temp_dir_path = Utf8PathBuf::from_path_buf(temp_dir.path().to_path_buf())
@@ -77,7 +84,7 @@ impl ServeArchiveTools for DefaultServeArchiveTools {
             clean: false,
             depfile: None,
             copy_mode: fuchsia_repo::repository::CopyMode::Copy,
-            delivery_blob_type: Default::default(),
+            delivery_blob_type,
             delivery_blob_config: None,
             watch: false,
             ignore_missing_packages: false,
