@@ -1534,6 +1534,18 @@ alias(
 )
 
 alias(
+    name = "litemap-0.8.3",
+    actual = "//third_party/rust_crates/vendor/litemap-0.8.3:litemap",
+    tags = ["manual"],
+)
+
+alias(
+    name = "litemap",
+    actual = "//third_party/rust_crates/vendor/litemap-0.8.3:litemap",
+    tags = ["manual"],
+)
+
+alias(
     name = "lock_api-0.4.14",
     actual = "//third_party/rust_crates/vendor/lock_api-0.4.14:lock_api",
     tags = ["manual"],

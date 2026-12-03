@@ -420,6 +420,7 @@ _NORMAL_DEPENDENCIES = {
             "libc": Label("//third_party/rust_crates/vendor/libc-0.2.191:libc"),
             "libm": Label("//third_party/rust_crates/vendor/libm-0.2.16:libm"),
             "linked-hash-map": Label("//third_party/rust_crates/vendor/linked-hash-map-0.5.6:linked_hash_map"),
+            "litemap": Label("//third_party/rust_crates/vendor/litemap-0.8.3:litemap"),
             "lock_api": Label("//third_party/rust_crates/vendor/lock_api-0.4.14:lock_api"),
             "log": Label("//third_party/rust_crates/vendor/log-0.4.35:log"),
             "lru": Label("//third_party/rust_crates/vendor/lru-0.19.0:lru"),

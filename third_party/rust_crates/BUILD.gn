@@ -1105,6 +1105,14 @@ group("linked-hash-map-0.5.6") {
   public_deps = [ ":linked-hash-map-v0_5_6" ]
 }
 
+group("litemap") {
+  public_deps = [ ":litemap-v0_8_3" ]
+}
+
+group("litemap-0.8.3") {
+  public_deps = [ ":litemap-v0_8_3" ]
+}
+
 group("lock_api") {
   public_deps = [ ":lock_api-v0_4_14" ]
 }
@@ -12905,6 +12913,8 @@ rustc_library("litemap-v0_8_3") {
     "--cap-lints=allow",
     "-Cmetadata=8a45c24ad07c242a",
     "-Cextra-filename=-8a45c24ad07c242a",
+    "--cfg=feature=\"alloc\"",
+    "--cfg=feature=\"default\"",
   ]
 
   visibility = [ ":*" ]
