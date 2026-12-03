@@ -15,8 +15,10 @@
 #include <thread>
 
 #include <fbl/unique_fd.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
@@ -454,4 +456,35 @@ TEST(EpollTest, TargetErrorDeliversEpollErr) {
     }
   }
   EXPECT_TRUE(found_err);
+}
+
+TEST(EpollTest, AddNonPollableFdDoesNotLeakEntry) {
+  fbl::unique_fd epfd(epoll_create1(0));
+  ASSERT_TRUE(epfd.is_valid()) << errno;
+
+  fbl::unique_fd null_fd(open("/dev/null", O_RDWR));
+  ASSERT_TRUE(null_fd.is_valid()) << errno;
+
+  test_helper::ScopedTempFD temp_file;
+  ASSERT_TRUE(temp_file.is_valid()) << errno;
+
+  for (int fd : {null_fd.get(), temp_file.fd()}) {
+    SCOPED_TRACE(fd);
+    struct epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.fd = fd;
+
+    EXPECT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, fd, &ev), SyscallFailsWithErrno(EPERM));
+
+    // Repeating EPOLL_CTL_ADD on the same non-pollable fd must still fail with EPERM, never
+    // EEXIST from a leaked entry.
+    EXPECT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, fd, &ev), SyscallFailsWithErrno(EPERM));
+
+    // Deleting the never-added fd must fail, never succeed.
+    // TODO(https://fxbug.dev/581946201): Accept ENOENT alongside EPERM so we do not have to mark
+    // the entire test as expect_failure and lose EPOLL_CTL_ADD coverage on Starnix. Tighten this
+    // to EPERM once epoll_ctl validates target pollability before dispatching op.
+    EXPECT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_DEL, fd, &ev),
+                SyscallFailsWithErrno(::testing::AnyOf(ENOENT, EPERM)));
+  }
 }

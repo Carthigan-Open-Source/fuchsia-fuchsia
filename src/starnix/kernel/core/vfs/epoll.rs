@@ -234,14 +234,22 @@ impl EpollFileObject {
         match state.wait_objects.entry(key) {
             Entry::Occupied(_) => error!(EEXIST),
             Entry::Vacant(entry) => {
-                let wait_object = entry.insert(WaitObject {
+                let mut wait_object = WaitObject {
                     target: Arc::downgrade(file),
                     events: epoll_event.events() | FdEvents::POLLHUP | FdEvents::POLLERR,
                     data: epoll_event.data(),
                     wait_canceler: None,
                     active_wakeup_source: None,
-                });
-                self.wait_on_file(current_task, key, wait_object)
+                };
+                if let Err(err) = self.wait_on_file(current_task, key, &mut wait_object) {
+                    if let Some(wait_canceler) = wait_object.wait_canceler.take() {
+                        wait_canceler.cancel();
+                    }
+                    self.waitable_state.lock().trigger_list.retain(|item| item.key != key);
+                    return Err(err);
+                }
+                entry.insert(wait_object);
+                Ok(())
             }
         }
     }
@@ -515,6 +523,19 @@ impl EpollFileObject {
     }
 }
 
+fn has_live_ready_item(
+    list: &mut VecDeque<ReadyItem>,
+    wait_objects: &FxHashMap<ReadyItemKey, WaitObject>,
+) -> bool {
+    while let Some(item) = list.front() {
+        if wait_objects.get(&item.key).is_some_and(|wait| wait.target.strong_count() > 0) {
+            return true;
+        }
+        list.pop_front();
+    }
+    false
+}
+
 impl FileOps for EpollFileObject {
     fileops_impl_nonseekable!();
     fileops_impl_noop_sync!();
@@ -537,8 +558,13 @@ impl FileOps for EpollFileObject {
         current_task: &CurrentTask,
     ) -> Result<FdEvents, Errno> {
         let mut events = FdEvents::empty();
-        let state = self.state.lock();
-        if !state.processing_list.is_empty() || !self.waitable_state.lock().trigger_list.is_empty()
+        let mut state = self.state.lock();
+        let state = &mut *state;
+        if has_live_ready_item(&mut state.processing_list, &state.wait_objects)
+            || has_live_ready_item(
+                &mut self.waitable_state.lock().trigger_list,
+                &state.wait_objects,
+            )
         {
             events |= FdEvents::POLLIN;
         } else {
@@ -595,6 +621,7 @@ impl EpollFileObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::mem::new_null_file;
     use crate::fs::fuchsia::create_fuchsia_pipe;
     use crate::task::Waiter;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
@@ -934,6 +961,7 @@ mod tests {
     struct ControlledEventsFile {
         wait_queue: Arc<WaitQueue>,
         events: Arc<Mutex<Result<FdEvents, Errno>>>,
+        notify_on_query: Arc<Mutex<Option<FdEvents>>>,
     }
 
     impl ControlledEventsFile {
@@ -941,11 +969,16 @@ mod tests {
             Self {
                 wait_queue: Arc::new(WaitQueue::default()),
                 events: Arc::new(Mutex::new(Ok(events))),
+                notify_on_query: Arc::new(Mutex::new(None)),
             }
         }
 
         fn set_events(&self, events: Result<FdEvents, Errno>) {
             *self.events.lock() = events;
+        }
+
+        fn set_notify_on_query(&self, events: Option<FdEvents>) {
+            *self.notify_on_query.lock() = events;
         }
     }
 
@@ -970,6 +1003,10 @@ mod tests {
             _file: &FileObject,
             _current_task: &CurrentTask,
         ) -> Result<FdEvents, Errno> {
+            let notify = *self.notify_on_query.lock();
+            if let Some(events) = notify {
+                self.wait_queue.notify_fd_events(events);
+            }
             self.events.lock().clone()
         }
     }
@@ -1395,6 +1432,268 @@ mod tests {
                 assert_eq!(data, (0..num_files as u64).collect::<Vec<_>>());
                 assert_eq!(epoll_file.state.lock().recheck_list.len(), num_files);
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_epoll_add_non_pollable_does_not_leak_wait_object() {
+        spawn_kernel_and_run(async |current_task| {
+            let epoll_file_handle = EpollFileObject::new_file(&current_task);
+            let epoll_file = epoll_file_handle.downcast_file::<EpollFileObject>().unwrap();
+
+            let null_file = new_null_file(&current_task, OpenFlags::RDWR);
+
+            assert_eq!(
+                epoll_file.add(
+                    &current_task,
+                    &null_file,
+                    &epoll_file_handle,
+                    EpollEvent::new(FdEvents::POLLIN, 1),
+                ),
+                error!(EPERM)
+            );
+            assert!(epoll_file.state.lock().wait_objects.is_empty());
+
+            // Repeating add on the same non-pollable file must return EPERM, not EEXIST.
+            assert_eq!(
+                epoll_file.add(
+                    &current_task,
+                    &null_file,
+                    &epoll_file_handle,
+                    EpollEvent::new(FdEvents::POLLIN, 1),
+                ),
+                error!(EPERM)
+            );
+            assert!(epoll_file.state.lock().wait_objects.is_empty());
+
+            // Deleting a file whose add failed must return ENOENT.
+            assert_eq!(epoll_file.delete(&current_task, &null_file), error!(ENOENT));
+
+            // Repeatedly adding and dropping non-pollable files must not accumulate stale entries.
+            for i in 0..8u64 {
+                let file = new_null_file(&current_task, OpenFlags::RDWR);
+                assert_eq!(
+                    epoll_file.add(
+                        &current_task,
+                        &file,
+                        &epoll_file_handle,
+                        EpollEvent::new(FdEvents::POLLIN, i),
+                    ),
+                    error!(EPERM)
+                );
+            }
+            assert!(epoll_file.state.lock().wait_objects.is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_epoll_add_query_events_error_cleans_up_wait_object() {
+        spawn_kernel_and_run(async |current_task| {
+            let epoll_file_handle = EpollFileObject::new_file(&current_task);
+            let epoll_file = epoll_file_handle.downcast_file::<EpollFileObject>().unwrap();
+
+            let ops = ControlledEventsFile::new(FdEvents::empty());
+            ops.set_events(error!(EIO));
+            let file = anon_test_file(&current_task, Box::new(ops.clone()), OpenFlags::RDWR);
+
+            assert_eq!(
+                epoll_file.add(
+                    &current_task,
+                    &file,
+                    &epoll_file_handle,
+                    EpollEvent::new(FdEvents::POLLIN, 42),
+                ),
+                error!(EIO)
+            );
+            assert!(epoll_file.state.lock().wait_objects.is_empty());
+            assert!(
+                ops.wait_queue.is_empty(),
+                "wait_canceler registered before do_recheck failure must be canceled"
+            );
+            assert!(epoll_file.waitable_state.lock().trigger_list.is_empty());
+            assert_eq!(epoll_file_handle.query_events(&current_task).unwrap(), FdEvents::empty());
+
+            // Simulate an event firing after wait_async registers the handler and before
+            // do_recheck returns Err(EIO). Repeating add must still return EIO (not EEXIST),
+            // clear the spurious ReadyItem from trigger_list, and not report readiness on the
+            // epoll fd.
+            ops.set_notify_on_query(Some(FdEvents::POLLIN));
+            assert_eq!(
+                epoll_file.add(
+                    &current_task,
+                    &file,
+                    &epoll_file_handle,
+                    EpollEvent::new(FdEvents::POLLIN, 42),
+                ),
+                error!(EIO)
+            );
+            assert!(epoll_file.state.lock().wait_objects.is_empty());
+            assert!(ops.wait_queue.is_empty());
+            assert!(
+                epoll_file.waitable_state.lock().trigger_list.is_empty(),
+                "spurious ReadyItem fired before do_recheck failure must be removed"
+            );
+            assert_eq!(
+                epoll_file_handle.query_events(&current_task).unwrap(),
+                FdEvents::empty(),
+                "epoll fd must not report spurious readiness after failed add"
+            );
+            assert_eq!(epoll_file.delete(&current_task, &file), error!(ENOENT));
+
+            // Simulate a concurrent notifier invoking EpollEventHandler::handle after
+            // wait_canceler.cancel() / trigger_list.retain(...) left no WaitObject in wait_objects.
+            let stale_handler = epoll_file.new_wait_handler(file.id.as_epoll_key().into());
+            stale_handler.handle(FdEvents::POLLIN);
+            assert_eq!(
+                epoll_file_handle.query_events(&current_task).unwrap(),
+                FdEvents::empty(),
+                "stale ReadyItem in trigger_list after failed add must not report readiness"
+            );
+            assert!(epoll_file.waitable_state.lock().trigger_list.is_empty());
+            assert!(
+                epoll_file.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap().is_empty()
+            );
+
+            // Once query_events succeeds, adding the file must succeed normally.
+            ops.set_notify_on_query(None);
+            ops.set_events(Ok(FdEvents::POLLIN));
+            epoll_file
+                .add(
+                    &current_task,
+                    &file,
+                    &epoll_file_handle,
+                    EpollEvent::new(FdEvents::POLLIN, 42),
+                )
+                .unwrap();
+            assert_eq!(epoll_file.state.lock().wait_objects.len(), 1);
+            let events = epoll_file.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data(), 42);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_epoll_query_events_ignores_stale_ready_items() {
+        spawn_kernel_and_run(async |current_task| {
+            let epoll_file_handle = EpollFileObject::new_file(&current_task);
+            let epoll_file = epoll_file_handle.downcast_file::<EpollFileObject>().unwrap();
+
+            let ops = ControlledEventsFile::new(FdEvents::empty());
+            let file = anon_test_file(&current_task, Box::new(ops), OpenFlags::RDWR);
+            let key: ReadyItemKey = file.id.as_epoll_key().into();
+
+            epoll_file
+                .add(&current_task, &file, &epoll_file_handle, EpollEvent::new(FdEvents::POLLIN, 1))
+                .unwrap();
+
+            // Capture a handler before delete, as a concurrent notifier may have popped it
+            // from WaitQueue before wait_canceler.cancel() ran.
+            let stale_handler = epoll_file.new_wait_handler(key);
+            epoll_file.delete(&current_task, &file).unwrap();
+
+            stale_handler.handle(FdEvents::POLLIN);
+            assert_eq!(epoll_file_handle.query_events(&current_task).unwrap(), FdEvents::empty());
+            assert!(epoll_file.waitable_state.lock().trigger_list.is_empty());
+            assert!(
+                epoll_file.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap().is_empty()
+            );
+
+            // Stale items remaining in processing_list must also not report readiness and must be
+            // popped.
+            epoll_file
+                .state
+                .lock()
+                .processing_list
+                .push_back(ReadyItem { key, events: FdEvents::POLLIN });
+            assert_eq!(epoll_file_handle.query_events(&current_task).unwrap(), FdEvents::empty());
+            assert!(epoll_file.state.lock().processing_list.is_empty());
+            assert!(
+                epoll_file.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap().is_empty()
+            );
+
+            // Live items behind stale head entries must still be reported while the stale head
+            // entries are popped.
+            let live_ops = ControlledEventsFile::new(FdEvents::empty());
+            let live_file = anon_test_file(&current_task, Box::new(live_ops), OpenFlags::RDWR);
+            let live_key: ReadyItemKey = live_file.id.as_epoll_key().into();
+            epoll_file
+                .add(
+                    &current_task,
+                    &live_file,
+                    &epoll_file_handle,
+                    EpollEvent::new(FdEvents::POLLIN, 2),
+                )
+                .unwrap();
+
+            epoll_file.new_wait_handler(key).handle(FdEvents::POLLIN);
+            epoll_file.new_wait_handler(live_key).handle(FdEvents::POLLIN);
+            assert!(
+                epoll_file_handle.query_events(&current_task).unwrap().contains(FdEvents::POLLIN)
+            );
+            {
+                let waitable_state = epoll_file.waitable_state.lock();
+                assert_eq!(waitable_state.trigger_list.len(), 1);
+                assert_eq!(
+                    waitable_state.trigger_list.front().map(|item| item.key),
+                    Some(live_key)
+                );
+            }
+            assert!(
+                epoll_file.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap().is_empty()
+            );
+
+            {
+                let mut state = epoll_file.state.lock();
+                state.processing_list.push_back(ReadyItem { key, events: FdEvents::POLLIN });
+                state
+                    .processing_list
+                    .push_back(ReadyItem { key: live_key, events: FdEvents::POLLIN });
+            }
+            assert!(
+                epoll_file_handle.query_events(&current_task).unwrap().contains(FdEvents::POLLIN)
+            );
+            {
+                let state = epoll_file.state.lock();
+                assert_eq!(state.processing_list.len(), 1);
+                assert_eq!(state.processing_list.front().map(|item| item.key), Some(live_key));
+            }
+            assert!(
+                epoll_file.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap().is_empty()
+            );
+
+            // Items whose WaitObject remains in wait_objects with a dropped target FileHandle
+            // (target.strong_count() == 0) must also be skipped and popped.
+            let dead_ops = ControlledEventsFile::new(FdEvents::empty());
+            let dead_file = anon_test_file(&current_task, Box::new(dead_ops), OpenFlags::RDWR);
+            let dead_key: ReadyItemKey = dead_file.id.as_epoll_key().into();
+            epoll_file
+                .add(
+                    &current_task,
+                    &dead_file,
+                    &epoll_file_handle,
+                    EpollEvent::new(FdEvents::POLLIN, 3),
+                )
+                .unwrap();
+            drop(dead_file);
+            assert_eq!(
+                epoll_file.state.lock().wait_objects.get(&dead_key).unwrap().target.strong_count(),
+                0
+            );
+
+            epoll_file.new_wait_handler(dead_key).handle(FdEvents::POLLIN);
+            assert_eq!(epoll_file_handle.query_events(&current_task).unwrap(), FdEvents::empty());
+            assert!(epoll_file.waitable_state.lock().trigger_list.is_empty());
+
+            epoll_file
+                .state
+                .lock()
+                .processing_list
+                .push_back(ReadyItem { key: dead_key, events: FdEvents::POLLIN });
+            assert_eq!(epoll_file_handle.query_events(&current_task).unwrap(), FdEvents::empty());
+            assert!(epoll_file.state.lock().processing_list.is_empty());
         })
         .await;
     }
