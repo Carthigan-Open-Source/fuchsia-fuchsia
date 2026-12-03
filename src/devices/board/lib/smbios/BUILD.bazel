@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -50,4 +51,14 @@ fx_cc_test_binary(
         ":smbios",
         "//zircon/system/ulib/zxtest",
     ],
+)
+
+# Kept build_only because //src/devices:bazel_tests exports //src/devices/... to
+# non-bringup builders that do not include /boot/test/smbios-test in bootfs;
+# bringup_with_tests still packages and runs the GN bootfs_test() copy.
+fx_bootfs_test(
+    name = "smbios-bootfs-test",
+    binary = ":smbios-test",
+    build_only = True,
+    test_name = "smbios-test",
 )
