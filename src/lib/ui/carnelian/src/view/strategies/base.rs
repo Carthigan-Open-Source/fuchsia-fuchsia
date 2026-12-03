@@ -7,6 +7,7 @@ use crate::view::{UserInputMessage, ViewAssistantPtr, ViewDetails};
 use crate::{ViewAssistantContext, ViewKey};
 use anyhow::Error;
 use async_trait::async_trait;
+use fidl_fuchsia_hardware_display_types::PowerMode;
 
 #[async_trait(?Send)]
 pub(crate) trait ViewStrategy {
@@ -73,6 +74,16 @@ pub(crate) trait ViewStrategy {
     ) {
     }
 
+    async fn set_display_power_mode(&mut self, _power_mode: PowerMode) -> Result<(), zx::Status> {
+        Err(zx::Status::NOT_SUPPORTED)
+    }
+
+    fn display_id(&self) -> Option<DisplayId> {
+        None
+    }
+
+    fn handle_display_power_mode_changed(&mut self, _power_mode: PowerMode) {}
+
     fn is_hosted_on_display(&self, _display_id: DisplayId) -> bool {
         false
     }
@@ -88,6 +99,7 @@ pub(crate) struct DisplayDirectParams {
     pub coordinator: CoordinatorProxyPtr,
     pub info: fidl_fuchsia_hardware_display::Info,
     pub preferred_size: IntSize,
+    pub power_mode: PowerMode,
 }
 
 #[derive(Debug)]

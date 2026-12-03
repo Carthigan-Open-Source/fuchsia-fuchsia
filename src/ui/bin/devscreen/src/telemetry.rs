@@ -671,8 +671,6 @@ fn publish(app_sender: &AppSender, view_key: ViewKey, snapshot: &Snapshot) {
 /// Collects a fresh [`Snapshot`] roughly every two seconds and posts it to
 /// the view. Runs until the task is dropped.
 pub async fn run(app_sender: AppSender, view_key: ViewKey, mut snapshot: Snapshot) {
-    publish(&app_sender, view_key, &snapshot);
-
     let stats = connect_to_protocol::<fkernel::StatsMarker>().ok();
     let readings = Rc::new(RefCell::new(DriverReadings {
         battery: snapshot.battery.clone(),

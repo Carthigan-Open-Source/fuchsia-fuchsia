@@ -22,7 +22,9 @@ use fidl_fuchsia_hardware_display::{
     ConfigStamp, CoordinatorCommitConfigRequest, CoordinatorListenerRequest, CoordinatorProxy,
     INVALID_CONFIG_STAMP_VALUE,
 };
-use fidl_fuchsia_hardware_display_types::{INVALID_DISP_ID, ImageBufferUsage, ImageMetadata};
+use fidl_fuchsia_hardware_display_types::{
+    INVALID_DISP_ID, ImageBufferUsage, ImageMetadata, PowerMode,
+};
 use fuchsia_async::{self as fasync};
 use fuchsia_framebuffer::sysmem::BufferCollectionAllocator;
 use fuchsia_framebuffer::{FrameSet, FrameUsage, ImageId};
@@ -195,6 +197,14 @@ pub(crate) struct DisplayDirectViewStrategy {
 
     /// ID of the framebuffer submitted in the most recent present call.
     presented: Option<ImageId>,
+
+    /// Last confirmed power mode for this view's hosting display (shared across
+    /// views on the same display, and not resynchronized across ownership loss).
+    power_mode: PowerMode,
+
+    /// Armed when leaving `PowerMode::Off` so a `request_render()` arriving
+    /// before the next `OnVsync` triggers one immediate render.
+    wake_render_pending: bool,
 }
 
 impl DisplayDirectViewStrategy {
@@ -204,6 +214,7 @@ impl DisplayDirectViewStrategy {
         app_sender: UnboundedSender<MessageInternal>,
         info: fidl_fuchsia_hardware_display::Info,
         preferred_size: IntSize,
+        power_mode: PowerMode,
     ) -> Result<ViewStrategyPtr, Error> {
         let app_config = Config::get();
         let collection_id = next_collection_id();
@@ -235,7 +246,9 @@ impl DisplayDirectViewStrategy {
         )
         .await?;
 
-        app_sender.unbounded_send(MessageInternal::Render(key)).expect("unbounded_send");
+        if power_mode != PowerMode::Off {
+            app_sender.unbounded_send(MessageInternal::Render(key)).expect("unbounded_send");
+        }
         app_sender.unbounded_send(MessageInternal::Focus(key, true)).expect("unbounded_send");
 
         Ok(Box::new(Self {
@@ -254,7 +267,22 @@ impl DisplayDirectViewStrategy {
             last_config_stamp: INVALID_CONFIG_STAMP_VALUE,
             prepared: None,
             presented: None,
+            power_mode,
+            wake_render_pending: false,
         }))
+    }
+
+    fn apply_display_power_mode(&mut self, power_mode: PowerMode) {
+        let was_off = self.power_mode == PowerMode::Off;
+        self.power_mode = power_mode;
+        if power_mode == PowerMode::Off {
+            self.wake_render_pending = false;
+        } else if was_off {
+            self.wake_render_pending = true;
+            self.app_sender
+                .unbounded_send(MessageInternal::Render(self.key))
+                .expect("unbounded_send");
+        }
     }
 
     fn make_context(
@@ -555,6 +583,9 @@ impl ViewStrategy for DisplayDirectViewStrategy {
         view_assistant: &mut ViewAssistantPtr,
     ) -> bool {
         duration!("gfx", "DisplayDirectViewStrategy::update");
+        if self.power_mode == PowerMode::Off {
+            return false;
+        }
         self.maybe_reallocate_display_resources()
             .await
             .expect("maybe_reallocate_display_resources");
@@ -567,6 +598,7 @@ impl ViewStrategy for DisplayDirectViewStrategy {
             });
 
         if let Some(prepared_image) = prepared_image {
+            self.wake_render_pending = false;
             self.update_image(view_details, view_assistant, prepared_image);
             self.prepared = Some(prepared_image);
             true
@@ -680,6 +712,15 @@ impl ViewStrategy for DisplayDirectViewStrategy {
         }
     }
 
+    fn render_requested(&mut self) {
+        if self.power_mode != PowerMode::Off && self.wake_render_pending {
+            self.wake_render_pending = false;
+            self.app_sender
+                .unbounded_send(MessageInternal::Render(self.key))
+                .expect("unbounded_send");
+        }
+    }
+
     fn ownership_changed(&mut self, owned: bool) {
         if !owned {
             let timer = fasync::Timer::new(fuchsia_async::MonotonicInstant::after(
@@ -763,9 +804,15 @@ impl ViewStrategy for DisplayDirectViewStrategy {
                     }
                 }
 
-                signal_sender
-                    .unbounded_send(MessageInternal::Render(self.key))
-                    .expect("unbounded_send");
+                // Stale VSyncs arriving while `PowerMode::Off` must still
+                // acknowledge cookies and retire `busy_images` above; only
+                // redraw scheduling is suppressed.
+                if self.power_mode != PowerMode::Off {
+                    self.wake_render_pending = false;
+                    signal_sender
+                        .unbounded_send(MessageInternal::Render(self.key))
+                        .expect("unbounded_send");
+                }
             }
             CoordinatorListenerRequest::OnDisplaysChanged { .. } => {
                 eprintln!("Carnelian ignoring CoordinatorListenerRequest::OnDisplaysChanged");
@@ -780,6 +827,37 @@ impl ViewStrategy for DisplayDirectViewStrategy {
         }
     }
 
+    async fn set_display_power_mode(&mut self, power_mode: PowerMode) -> Result<(), Status> {
+        let result = match self
+            .display
+            .coordinator
+            .set_display_power_mode(&self.display.display_id.into(), power_mode)
+            .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(status)) => Err(Status::err_from_raw(status)),
+            Err(fidl::Error::ClientChannelClosed { epitaph, .. }) => match epitaph {
+                fidl::Epitaph::Explicit(Err(status)) => Err(status),
+                fidl::Epitaph::Explicit(Ok(())) | fidl::Epitaph::PeerClosed => {
+                    Err(Status::PEER_CLOSED)
+                }
+            },
+            Err(_) => Err(Status::INTERNAL),
+        };
+        if result.is_ok() {
+            self.apply_display_power_mode(power_mode);
+        }
+        result
+    }
+
+    fn display_id(&self) -> Option<DisplayId> {
+        Some(self.display.display_id)
+    }
+
+    fn handle_display_power_mode_changed(&mut self, power_mode: PowerMode) {
+        self.apply_display_power_mode(power_mode);
+    }
+
     fn is_hosted_on_display(&self, display_id: DisplayId) -> bool {
         self.display.display_id == display_id
     }
@@ -789,5 +867,564 @@ impl ViewStrategy for DisplayDirectViewStrategy {
             .coordinator
             .release_buffer_collection(&self.collection_id.into())
             .expect("release_buffer_collection");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::{ViewAssistant, ViewController};
+    use display_utils::DisplayId;
+    use fidl::endpoints::{RequestStream, create_proxy, create_proxy_and_stream};
+    use fidl_fuchsia_hardware_display::{
+        CoordinatorListenerMarker, CoordinatorMarker, CoordinatorRequest, CoordinatorRequestStream,
+        VsyncAckCookie,
+    };
+    use fidl_fuchsia_hardware_display_types::{Mode, ModeFlags};
+    use fidl_fuchsia_math::SizeU;
+    use futures::StreamExt;
+    use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const TEST_VIEW_KEY: ViewKey = ViewKey(11);
+    const TEST_DISPLAY_ID: DisplayId = DisplayId(42);
+    const TEST_COLLECTION_ID: BufferCollectionId = BufferCollectionId(101);
+    const TEST_IMAGE_ID: ImageId = 1;
+    const TEST_VSYNC_COOKIE: u64 = 77;
+    const TEST_WIDTH: u32 = 800;
+    const TEST_HEIGHT: u32 = 600;
+    const TEST_REFRESH_RATE_MILLIHERTZ: u32 = 60_000;
+
+    impl DisplayDirectViewStrategy {
+        pub(crate) fn new_for_testing(
+            key: ViewKey,
+            display_id: DisplayId,
+            coordinator: CoordinatorProxyPtr,
+            app_sender: UnboundedSender<MessageInternal>,
+            power_mode: PowerMode,
+        ) -> Self {
+            let info = fidl_fuchsia_hardware_display::Info {
+                id: display_id.into(),
+                modes: vec![Mode {
+                    active_area: SizeU { width: TEST_WIDTH, height: TEST_HEIGHT },
+                    refresh_rate_millihertz: TEST_REFRESH_RATE_MILLIHERTZ,
+                    flags: ModeFlags::empty(),
+                }],
+                mode_vrr_configs: vec![],
+                pixel_format: vec![],
+                manufacturer_name: String::new(),
+                monitor_name: String::new(),
+                monitor_serial: String::new(),
+                horizontal_size_mm: 0,
+                vertical_size_mm: 0,
+                using_fallback_size: false,
+                max_layer_count: 1,
+            };
+
+            let display =
+                Display { coordinator, display_id, info, layer_id: LayerId(1), mode_idx: 0 };
+
+            let mut image_ids = BTreeSet::new();
+            let mut image_indexes = BTreeMap::new();
+            let mut wait_events = WaitEvents::new();
+            for index in 0..RENDER_FRAME_COUNT {
+                let image_id = TEST_IMAGE_ID + index as u64;
+                image_ids.insert(image_id);
+                image_indexes.insert(image_id, index as u32);
+                wait_events.insert(image_id, (Event::create(), EventId(image_id)));
+            }
+            let context = RenderContext {
+                inner: ContextInner::Forma(generic::Forma::new_context_without_token(
+                    size2(TEST_WIDTH, TEST_HEIGHT),
+                    DisplayRotation::Deg0,
+                )),
+            };
+            let display_resources = DisplayResources {
+                frame_set: FrameSet::new(image_ids),
+                image_indexes,
+                context,
+                wait_events,
+                busy_images: VecDeque::new(),
+            };
+
+            Self {
+                key,
+                display,
+                app_sender,
+                display_rotation: DisplayRotation::Deg0,
+                display_resources: Some(display_resources),
+                drop_display_resources_task: None,
+                display_resource_release_delay: std::time::Duration::from_secs(5),
+                vsync_phase: MonotonicInstant::from_nanos(0),
+                vsync_interval: MonotonicDuration::from_millis(16),
+                mouse_cursor_position: None,
+                collection_id: TEST_COLLECTION_ID,
+                render_frame_count: RENDER_FRAME_COUNT,
+                last_config_stamp: INVALID_CONFIG_STAMP_VALUE,
+                prepared: None,
+                presented: None,
+                power_mode,
+                wake_render_pending: false,
+            }
+        }
+    }
+
+    struct CountingViewAssistant {
+        render_count: Rc<Cell<usize>>,
+    }
+
+    impl ViewAssistant for CountingViewAssistant {
+        fn render(
+            &mut self,
+            _render_context: &mut RenderContext,
+            _buffer_ready_event: Event,
+            _view_context: &ViewAssistantContext,
+        ) -> Result<(), Error> {
+            self.render_count.set(self.render_count.get() + 1);
+            Ok(())
+        }
+    }
+
+    fn make_test_view_details() -> ViewDetails {
+        let size = size2(TEST_WIDTH as f32, TEST_HEIGHT as f32);
+        ViewDetails {
+            key: TEST_VIEW_KEY,
+            metrics: size2(1.0, 1.0),
+            physical_size: size,
+            logical_size: size,
+        }
+    }
+
+    fn make_test_strategy()
+    -> (DisplayDirectViewStrategy, CoordinatorRequestStream, UnboundedReceiver<MessageInternal>)
+    {
+        let (coordinator, coordinator_stream) = create_proxy_and_stream::<CoordinatorMarker>();
+        let (app_sender, app_receiver) = unbounded::<MessageInternal>();
+        let strategy = DisplayDirectViewStrategy::new_for_testing(
+            TEST_VIEW_KEY,
+            TEST_DISPLAY_ID,
+            Rc::new(coordinator),
+            app_sender,
+            PowerMode::On,
+        );
+        (strategy, coordinator_stream, app_receiver)
+    }
+
+    async fn serve_set_power_mode(
+        coordinator_stream: &mut CoordinatorRequestStream,
+        expected_mode: PowerMode,
+        reply: Result<(), Status>,
+    ) {
+        match coordinator_stream.next().await.expect("coordinator request").expect("fidl request") {
+            CoordinatorRequest::SetDisplayPowerMode { display_id, power_mode, responder } => {
+                assert_eq!(display_id, TEST_DISPLAY_ID.into());
+                assert_eq!(power_mode, expected_mode);
+                responder.send(reply.map_err(Status::into_raw)).expect("send reply");
+            }
+            other => panic!("unexpected coordinator request: {other:?}"),
+        }
+    }
+
+    async fn set_power_mode_with_reply(
+        strategy: &mut DisplayDirectViewStrategy,
+        coordinator_stream: &mut CoordinatorRequestStream,
+        expected_mode: PowerMode,
+        reply: Result<(), Status>,
+    ) -> Result<(), Status> {
+        let (result, ()) = futures::join!(
+            strategy.set_display_power_mode(expected_mode),
+            serve_set_power_mode(coordinator_stream, expected_mode, reply),
+        );
+        result
+    }
+
+    async fn drain_present_requests(coordinator_stream: &mut CoordinatorRequestStream) {
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::SetDisplayLayers { .. }))
+        ));
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::SetLayerImage2 { .. }))
+        ));
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::CommitConfig { .. }))
+        ));
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_set_display_power_mode_off_suppresses_render_and_vsync_render() {
+        let (mut strategy, mut coordinator_stream, mut app_receiver) = make_test_strategy();
+
+        let result = set_power_mode_with_reply(
+            &mut strategy,
+            &mut coordinator_stream,
+            PowerMode::Off,
+            Ok(()),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(strategy.power_mode, PowerMode::Off);
+        assert!(app_receiver.try_recv().is_err());
+
+        // Rendering is suppressed while the panel is off.
+        let render_count = Rc::new(Cell::new(0));
+        let mut assistant: ViewAssistantPtr =
+            Box::new(CountingViewAssistant { render_count: render_count.clone() });
+        let view_details = make_test_view_details();
+        assert!(!strategy.render(&view_details, &mut assistant).await);
+        assert_eq!(render_count.get(), 0);
+        assert!(strategy.prepared.is_none());
+
+        // Stale VSync events while off still acknowledge the cookie and free busy images,
+        // but do not trigger MessageInternal::Render.
+        strategy.display_resources().busy_images.push_back(BusyImage {
+            stamp: ConfigStamp { value: 1 },
+            view_key: TEST_VIEW_KEY,
+            image_id: DisplayImageId(TEST_IMAGE_ID),
+            collection_id: TEST_COLLECTION_ID,
+        });
+        let (_listener_proxy, listener_stream) =
+            create_proxy_and_stream::<CoordinatorListenerMarker>();
+        let on_vsync = CoordinatorListenerRequest::OnVsync {
+            display_id: TEST_DISPLAY_ID.into(),
+            timestamp: MonotonicInstant::from_nanos(1_000_000),
+            displayed_config_stamp: ConfigStamp { value: 2 },
+            cookie: VsyncAckCookie { value: TEST_VSYNC_COOKIE },
+            control_handle: listener_stream.control_handle(),
+        };
+        strategy.handle_display_coordinator_listener_request(on_vsync).await;
+
+        match coordinator_stream
+            .next()
+            .await
+            .expect("acknowledge_vsync request")
+            .expect("fidl request")
+        {
+            CoordinatorRequest::AcknowledgeVsync { cookie, .. } => {
+                assert_eq!(cookie, TEST_VSYNC_COOKIE);
+            }
+            other => panic!("unexpected coordinator request: {other:?}"),
+        }
+        assert!(strategy.display_resources().busy_images.is_empty());
+        assert!(matches!(
+            app_receiver.try_recv(),
+            Ok(MessageInternal::ImageFreed(
+                TEST_VIEW_KEY,
+                TEST_IMAGE_ID,
+                collection_id
+            )) if collection_id == TEST_COLLECTION_ID.0 as u32
+        ));
+        assert!(app_receiver.try_recv().is_err());
+
+        // When display resources have been dropped while off, render() returns false
+        // without attempting sysmem reallocation.
+        strategy.display_resources = None;
+        assert!(!strategy.render(&view_details, &mut assistant).await);
+        assert_eq!(render_count.get(), 0);
+        assert!(strategy.display_resources.is_none());
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_set_display_power_mode_on_resumes_rendering() {
+        let (mut strategy, mut coordinator_stream, mut app_receiver) = make_test_strategy();
+
+        // Transitioning On -> On calls the coordinator but does not queue an extra render.
+        assert_eq!(
+            set_power_mode_with_reply(
+                &mut strategy,
+                &mut coordinator_stream,
+                PowerMode::On,
+                Ok(()),
+            )
+            .await,
+            Ok(())
+        );
+        assert_eq!(strategy.power_mode, PowerMode::On);
+        assert!(app_receiver.try_recv().is_err());
+
+        assert_eq!(
+            set_power_mode_with_reply(
+                &mut strategy,
+                &mut coordinator_stream,
+                PowerMode::Off,
+                Ok(()),
+            )
+            .await,
+            Ok(())
+        );
+        assert_eq!(strategy.power_mode, PowerMode::Off);
+
+        assert_eq!(
+            set_power_mode_with_reply(
+                &mut strategy,
+                &mut coordinator_stream,
+                PowerMode::On,
+                Ok(()),
+            )
+            .await,
+            Ok(())
+        );
+        assert_eq!(strategy.power_mode, PowerMode::On);
+        assert!(matches!(app_receiver.try_recv(), Ok(MessageInternal::Render(TEST_VIEW_KEY))));
+
+        // Rendering resumes when the display is back on.
+        let render_count = Rc::new(Cell::new(0));
+        let mut assistant: ViewAssistantPtr =
+            Box::new(CountingViewAssistant { render_count: render_count.clone() });
+        let view_details = make_test_view_details();
+        assert!(strategy.render(&view_details, &mut assistant).await);
+        assert_eq!(render_count.get(), 1);
+        assert_eq!(strategy.prepared, Some(TEST_IMAGE_ID));
+
+        // Subsequent VSync events resume triggering MessageInternal::Render.
+        let (_listener_proxy, listener_stream) =
+            create_proxy_and_stream::<CoordinatorListenerMarker>();
+        let on_vsync = CoordinatorListenerRequest::OnVsync {
+            display_id: TEST_DISPLAY_ID.into(),
+            timestamp: MonotonicInstant::from_nanos(2_000_000),
+            displayed_config_stamp: ConfigStamp { value: 2 },
+            cookie: VsyncAckCookie { value: TEST_VSYNC_COOKIE },
+            control_handle: listener_stream.control_handle(),
+        };
+        strategy.handle_display_coordinator_listener_request(on_vsync).await;
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: TEST_VSYNC_COOKIE, .. }))
+        ));
+        assert!(matches!(app_receiver.try_recv(), Ok(MessageInternal::Render(TEST_VIEW_KEY))));
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_set_display_power_mode_wake_render_through_view_controller() {
+        // Case 1: request_render() arriving after an unused wake Render triggers a one-shot Render.
+        let (coordinator, mut coordinator_stream) = create_proxy_and_stream::<CoordinatorMarker>();
+        let (app_sender, mut app_receiver) = unbounded::<MessageInternal>();
+        let render_count = Rc::new(Cell::new(0));
+        let strategy = DisplayDirectViewStrategy::new_for_testing(
+            TEST_VIEW_KEY,
+            TEST_DISPLAY_ID,
+            Rc::new(coordinator),
+            app_sender.clone(),
+            PowerMode::On,
+        );
+        let mut view_controller = ViewController::new_with_strategy(
+            TEST_VIEW_KEY,
+            Box::new(CountingViewAssistant { render_count: render_count.clone() }),
+            Box::new(strategy),
+            app_sender,
+        )
+        .await
+        .expect("new_with_strategy");
+
+        // Perform initial render so ViewController.render_requested becomes false.
+        view_controller.render().await;
+        assert_eq!(render_count.get(), 1);
+        drain_present_requests(&mut coordinator_stream).await;
+
+        let (result, ()) = futures::join!(
+            view_controller.set_display_power_mode(PowerMode::Off),
+            serve_set_power_mode(&mut coordinator_stream, PowerMode::Off, Ok(())),
+        );
+        assert_eq!(result, Ok(()));
+        assert!(app_receiver.try_recv().is_err());
+
+        let (result, ()) = futures::join!(
+            view_controller.set_display_power_mode(PowerMode::On),
+            serve_set_power_mode(&mut coordinator_stream, PowerMode::On, Ok(())),
+        );
+        assert_eq!(result, Ok(()));
+        assert!(matches!(app_receiver.try_recv(), Ok(MessageInternal::Render(TEST_VIEW_KEY))));
+
+        // The immediate wake Render is dropped because render_requested is still false.
+        view_controller.render().await;
+        assert_eq!(render_count.get(), 1);
+
+        // The first request_render() fires the armed one-shot wake render; a second does not.
+        view_controller.request_render();
+        assert!(matches!(app_receiver.try_recv(), Ok(MessageInternal::Render(TEST_VIEW_KEY))));
+        view_controller.request_render();
+        assert!(app_receiver.try_recv().is_err());
+
+        // Processing that Render now draws the frame.
+        view_controller.render().await;
+        assert_eq!(render_count.get(), 2);
+        drain_present_requests(&mut coordinator_stream).await;
+
+        // Case 2: OnVsync arriving before request_render() clears the one-shot wake flag.
+        let (result, ()) = futures::join!(
+            view_controller.set_display_power_mode(PowerMode::Off),
+            serve_set_power_mode(&mut coordinator_stream, PowerMode::Off, Ok(())),
+        );
+        assert_eq!(result, Ok(()));
+        let (result, ()) = futures::join!(
+            view_controller.set_display_power_mode(PowerMode::On),
+            serve_set_power_mode(&mut coordinator_stream, PowerMode::On, Ok(())),
+        );
+        assert_eq!(result, Ok(()));
+        assert!(matches!(app_receiver.try_recv(), Ok(MessageInternal::Render(TEST_VIEW_KEY))));
+
+        let (_listener_proxy, listener_stream) =
+            create_proxy_and_stream::<CoordinatorListenerMarker>();
+        let on_vsync = CoordinatorListenerRequest::OnVsync {
+            display_id: TEST_DISPLAY_ID.into(),
+            timestamp: MonotonicInstant::from_nanos(3_000_000),
+            displayed_config_stamp: ConfigStamp { value: 2 },
+            cookie: VsyncAckCookie { value: TEST_VSYNC_COOKIE },
+            control_handle: listener_stream.control_handle(),
+        };
+        view_controller.handle_display_coordinator_listener_request(on_vsync).await;
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: TEST_VSYNC_COOKIE, .. }))
+        ));
+        // OnVsync with stamp 2 retires the stamp-1 busy image before scheduling Render.
+        assert!(matches!(
+            app_receiver.try_recv(),
+            Ok(MessageInternal::ImageFreed(TEST_VIEW_KEY, TEST_IMAGE_ID, _))
+        ));
+        assert!(matches!(app_receiver.try_recv(), Ok(MessageInternal::Render(TEST_VIEW_KEY))));
+        assert!(app_receiver.try_recv().is_err());
+
+        view_controller.request_render();
+        assert!(app_receiver.try_recv().is_err());
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_set_display_power_mode_doze_modes_continue_rendering() {
+        for mode in [PowerMode::Doze, PowerMode::DozeSuspend] {
+            let (mut strategy, mut coordinator_stream, mut app_receiver) = make_test_strategy();
+            assert_eq!(
+                set_power_mode_with_reply(
+                    &mut strategy,
+                    &mut coordinator_stream,
+                    PowerMode::Off,
+                    Ok(()),
+                )
+                .await,
+                Ok(())
+            );
+            assert_eq!(
+                set_power_mode_with_reply(&mut strategy, &mut coordinator_stream, mode, Ok(()))
+                    .await,
+                Ok(())
+            );
+            assert_eq!(strategy.power_mode, mode);
+            assert!(matches!(app_receiver.try_recv(), Ok(MessageInternal::Render(TEST_VIEW_KEY))));
+
+            let render_count = Rc::new(Cell::new(0));
+            let mut assistant: ViewAssistantPtr =
+                Box::new(CountingViewAssistant { render_count: render_count.clone() });
+            let view_details = make_test_view_details();
+            assert!(strategy.render(&view_details, &mut assistant).await);
+            assert_eq!(render_count.get(), 1);
+
+            let (_listener_proxy, listener_stream) =
+                create_proxy_and_stream::<CoordinatorListenerMarker>();
+            let on_vsync = CoordinatorListenerRequest::OnVsync {
+                display_id: TEST_DISPLAY_ID.into(),
+                timestamp: MonotonicInstant::from_nanos(4_000_000),
+                displayed_config_stamp: ConfigStamp { value: 2 },
+                cookie: VsyncAckCookie { value: TEST_VSYNC_COOKIE },
+                control_handle: listener_stream.control_handle(),
+            };
+            strategy.handle_display_coordinator_listener_request(on_vsync).await;
+            assert!(matches!(
+                coordinator_stream.next().await,
+                Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: TEST_VSYNC_COOKIE, .. }))
+            ));
+            assert!(matches!(app_receiver.try_recv(), Ok(MessageInternal::Render(TEST_VIEW_KEY))));
+        }
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_set_display_power_mode_errors_preserve_state() {
+        let (mut strategy, mut coordinator_stream, mut app_receiver) = make_test_strategy();
+
+        // Coordinator error on Off leaves power_mode as On and does not schedule render.
+        assert_eq!(
+            set_power_mode_with_reply(
+                &mut strategy,
+                &mut coordinator_stream,
+                PowerMode::Off,
+                Err(Status::NOT_SUPPORTED),
+            )
+            .await,
+            Err(Status::NOT_SUPPORTED)
+        );
+        assert_eq!(strategy.power_mode, PowerMode::On);
+        assert!(app_receiver.try_recv().is_err());
+
+        // Transition to Off, then fail On with NOT_CONNECTED: power_mode stays Off.
+        assert_eq!(
+            set_power_mode_with_reply(
+                &mut strategy,
+                &mut coordinator_stream,
+                PowerMode::Off,
+                Ok(()),
+            )
+            .await,
+            Ok(())
+        );
+        assert_eq!(
+            set_power_mode_with_reply(
+                &mut strategy,
+                &mut coordinator_stream,
+                PowerMode::On,
+                Err(Status::NOT_CONNECTED),
+            )
+            .await,
+            Err(Status::NOT_CONNECTED)
+        );
+        assert_eq!(strategy.power_mode, PowerMode::Off);
+        assert!(app_receiver.try_recv().is_err());
+
+        // Coordinator channel closed with an explicit error epitaph propagates that status.
+        coordinator_stream.control_handle().shutdown_with_epitaph(Status::BAD_STATE);
+        drop(coordinator_stream);
+        assert_eq!(strategy.set_display_power_mode(PowerMode::On).await, Err(Status::BAD_STATE));
+        assert_eq!(strategy.power_mode, PowerMode::Off);
+        assert!(app_receiver.try_recv().is_err());
+
+        // Coordinator channel closed without an epitaph maps to PEER_CLOSED.
+        let (mut strategy, coordinator_stream, mut app_receiver) = make_test_strategy();
+        drop(coordinator_stream);
+        assert_eq!(strategy.set_display_power_mode(PowerMode::Off).await, Err(Status::PEER_CLOSED));
+        assert_eq!(strategy.power_mode, PowerMode::On);
+        assert!(app_receiver.try_recv().is_err());
+
+        // Coordinator channel closed with an explicit ZX_OK epitaph maps to PEER_CLOSED.
+        let (mut strategy, coordinator_stream, mut app_receiver) = make_test_strategy();
+        coordinator_stream.control_handle().shutdown_with_epitaph(fidl::Epitaph::Explicit(Ok(())));
+        drop(coordinator_stream);
+        assert_eq!(strategy.set_display_power_mode(PowerMode::Off).await, Err(Status::PEER_CLOSED));
+        assert_eq!(strategy.power_mode, PowerMode::On);
+        assert!(app_receiver.try_recv().is_err());
+
+        // Malformed coordinator response bytes trigger a non-close FIDL error mapped to INTERNAL.
+        let (coordinator, server_end) = create_proxy::<CoordinatorMarker>();
+        let (app_sender, mut app_receiver) = unbounded::<MessageInternal>();
+        let mut strategy = DisplayDirectViewStrategy::new_for_testing(
+            TEST_VIEW_KEY,
+            TEST_DISPLAY_ID,
+            Rc::new(coordinator),
+            app_sender,
+            PowerMode::On,
+        );
+        let server_channel = server_end.into_channel();
+        let (result, ()) = futures::join!(strategy.set_display_power_mode(PowerMode::Off), async {
+            let mut buf = zx::MessageBuf::new();
+            fasync::OnSignals::new(&server_channel, zx::Signals::CHANNEL_READABLE)
+                .await
+                .expect("channel readable");
+            server_channel.read(&mut buf).expect("read request");
+            server_channel.write(&[0u8; 4], &mut []).expect("write invalid response");
+        });
+        drop(server_channel);
+        assert_eq!(result, Err(Status::INTERNAL));
+        assert_eq!(strategy.power_mode, PowerMode::On);
+        assert!(app_receiver.try_recv().is_err());
     }
 }

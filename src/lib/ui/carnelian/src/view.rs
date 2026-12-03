@@ -14,6 +14,7 @@ use crate::view::strategies::base::ViewStrategyPtr;
 use crate::{IdFromRaw, MessageTarget};
 use anyhow::{Error, ensure};
 use euclid::size2;
+use fidl_fuchsia_hardware_display_types::PowerMode;
 use fuchsia_framebuffer::ImageId;
 use fuchsia_trace::instant;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -647,6 +648,21 @@ impl ViewController {
         event: fidl_fuchsia_hardware_display::CoordinatorListenerRequest,
     ) {
         self.strategy.handle_display_coordinator_listener_request(event).await;
+    }
+
+    pub async fn set_display_power_mode(
+        &mut self,
+        power_mode: PowerMode,
+    ) -> Result<(), zx::Status> {
+        self.strategy.set_display_power_mode(power_mode).await
+    }
+
+    pub fn display_id(&self) -> Option<DisplayId> {
+        self.strategy.display_id()
+    }
+
+    pub fn handle_display_power_mode_changed(&mut self, power_mode: PowerMode) {
+        self.strategy.handle_display_power_mode_changed(power_mode);
     }
 
     pub fn is_hosted_on_display(&self, display_id: DisplayId) -> bool {

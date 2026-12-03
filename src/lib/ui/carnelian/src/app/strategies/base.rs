@@ -13,6 +13,7 @@ use crate::view::strategies::base::{ViewStrategyParams, ViewStrategyPtr};
 use anyhow::Error;
 use async_trait::async_trait;
 use fidl_fuchsia_hardware_display::ProviderProxy;
+use fidl_fuchsia_hardware_display_types::PowerMode;
 use fidl_fuchsia_input_report as fidl_input_report;
 use fuchsia_component::server::{ServiceFs, ServiceObjLocal};
 use futures::channel::mpsc::UnboundedSender;
@@ -64,6 +65,13 @@ pub(crate) trait AppStrategy {
     fn handle_display_coordinator_event(
         &mut self,
         _event: fidl_fuchsia_hardware_display::CoordinatorListenerRequest,
+    ) {
+    }
+
+    fn handle_display_power_mode_changed(
+        &mut self,
+        _display_id: DisplayId,
+        _power_mode: PowerMode,
     ) {
     }
 

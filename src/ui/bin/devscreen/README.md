@@ -37,6 +37,16 @@ and four buttons:
 * **VIRTCON**: exits; the display coordinator hands the panel back to virtcon (there is no way back yet, see below).
   Relaunch with `ffx component start /core/devscreen`.
 
+Pressing the hardware power button toggles the display panel off and on via
+`fuchsia.hardware.display.Coordinator.SetDisplayPowerMode`, pausing telemetry
+polling and ignoring touch input while the screen is off. Because
+`fuchsia.hardware.display.Coordinator` does not expose a power-mode query or
+change notification, power state is not resynchronized across display ownership
+changes (so a higher-priority client such as `display-tweak` can temporarily
+desync `devscreen` until the next power button press), and stopping `devscreen`
+while the display is off leaves the panel blank for `virtcon` and across
+restarts until `display-tweak panel --power on` (or a reboot) restores it.
+
 Every data source is optional: every `use` is `availability: "optional"` and
 the core shard offers from `#feedback`, `#wlancfg`, `#wlandevicemonitor` etc.
 with `source_availability: "unknown"`, so a product that lacks any of them

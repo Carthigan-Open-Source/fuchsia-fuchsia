@@ -15,15 +15,19 @@ use anyhow::{Context as _, Error};
 use carnelian::app::{Config, ViewCreationParameters, ViewMode};
 use carnelian::drawing::load_font;
 use carnelian::{
-    App, AppAssistant, AppSender, MessageTarget, Size, ViewAssistant, ViewAssistantContext,
-    ViewAssistantPtr, ViewKey, derive_handle_message, input, make_app_assistant, make_message,
+    App, AppAssistant, AppSender, Message, MessageTarget, Size, ViewAssistant,
+    ViewAssistantContext, ViewAssistantPtr, ViewKey, derive_handle_message, input,
+    make_app_assistant, make_message,
 };
 use fidl_fuchsia_feedback as ffeedback;
 use fidl_fuchsia_hardware_display::COMPOSITOR_CLIENT_PRIORITY_VALUE;
+use fidl_fuchsia_hardware_display_types::PowerMode;
 use fidl_fuchsia_hardware_power_statecontrol as fpower;
+use fidl_fuchsia_input as finput;
 use fidl_fuchsia_power_system as fsystem;
 use fuchsia_async as fasync;
 use fuchsia_component::client::connect_to_protocol;
+use futures::channel::oneshot;
 use log::{error, info, warn};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -58,6 +62,130 @@ pub enum DevscreenMessage {
     ActionFinished(Action, Result<Option<String>, String>),
     /// The transient status message expired.
     ClearStatus,
+    /// Result of a display power mode transition requested via the power button.
+    DisplayPowerModeChanged {
+        power_mode: PowerMode,
+        result: Result<(), zx::Status>,
+    },
+}
+
+trait ViewHost: Clone + 'static {
+    fn queue_message(&self, target: MessageTarget, message: Message);
+    fn request_render(&self, target: ViewKey);
+    fn set_display_power_mode(
+        &self,
+        target: ViewKey,
+        power_mode: PowerMode,
+    ) -> oneshot::Receiver<Result<(), zx::Status>>;
+    fn spawn_poller(&self, view_key: ViewKey, snapshot: Snapshot) -> fasync::Task<()>;
+}
+
+impl ViewHost for AppSender {
+    fn queue_message(&self, target: MessageTarget, message: Message) {
+        AppSender::queue_message(self, target, message);
+    }
+
+    fn request_render(&self, target: ViewKey) {
+        AppSender::request_render(self, target);
+    }
+
+    fn set_display_power_mode(
+        &self,
+        target: ViewKey,
+        power_mode: PowerMode,
+    ) -> oneshot::Receiver<Result<(), zx::Status>> {
+        AppSender::set_display_power_mode(self, target, power_mode)
+    }
+
+    fn spawn_poller(&self, view_key: ViewKey, snapshot: Snapshot) -> fasync::Task<()> {
+        fasync::Task::local(telemetry::run(self.clone(), view_key, snapshot))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayPowerState {
+    On,
+    Off,
+    Transitioning { confirmed_on: bool, target_on: bool },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ScreenState {
+    owned: bool,
+    suspended: bool,
+    power: DisplayPowerState,
+}
+
+impl ScreenState {
+    fn new() -> Self {
+        Self { owned: true, suspended: false, power: DisplayPowerState::On }
+    }
+
+    fn is_active(&self) -> bool {
+        self.owned && !self.suspended && matches!(self.power, DisplayPowerState::On)
+    }
+
+    fn handle_consumer_control_event(
+        &mut self,
+        event: &input::consumer_control::Event,
+    ) -> Option<PowerMode> {
+        // Ignore events when unowned. While `suspended` is true, only allow
+        // presses that wake toward `PowerMode::On` (on wake-from-suspend the
+        // input report can arrive slightly before `AfterResume`).
+        if !self.owned
+            || event.button != finput::ConsumerControlButton::Power
+            || event.phase != input::consumer_control::Phase::Down
+        {
+            return None;
+        }
+
+        match self.power {
+            DisplayPowerState::On => {
+                if self.suspended {
+                    return None;
+                }
+                self.power =
+                    DisplayPowerState::Transitioning { confirmed_on: true, target_on: false };
+                Some(PowerMode::Off)
+            }
+            DisplayPowerState::Off => {
+                self.power =
+                    DisplayPowerState::Transitioning { confirmed_on: false, target_on: true };
+                Some(PowerMode::On)
+            }
+            DisplayPowerState::Transitioning { confirmed_on, target_on } => {
+                if self.suspended && target_on {
+                    return None;
+                }
+                self.power =
+                    DisplayPowerState::Transitioning { confirmed_on, target_on: !target_on };
+                None
+            }
+        }
+    }
+
+    fn handle_power_mode_changed(
+        &mut self,
+        power_mode: PowerMode,
+        result: Result<(), zx::Status>,
+    ) -> Option<PowerMode> {
+        let DisplayPowerState::Transitioning { confirmed_on, target_on } = self.power else {
+            return None;
+        };
+        if result.is_ok() {
+            let new_confirmed_on = power_mode != PowerMode::Off;
+            if self.owned && new_confirmed_on != target_on {
+                self.power =
+                    DisplayPowerState::Transitioning { confirmed_on: new_confirmed_on, target_on };
+                return Some(if target_on { PowerMode::On } else { PowerMode::Off });
+            }
+            self.power =
+                if new_confirmed_on { DisplayPowerState::On } else { DisplayPowerState::Off };
+        } else {
+            self.power = if confirmed_on { DisplayPowerState::On } else { DisplayPowerState::Off };
+        }
+        None
+    }
 }
 
 #[derive(Default)]
@@ -87,10 +215,10 @@ impl AppAssistant for DevscreenAppAssistant {
     }
 }
 
-struct DevscreenViewAssistant {
-    app_sender: AppSender,
+struct DevscreenViewAssistant<H: ViewHost = AppSender> {
+    host: H,
     view_key: ViewKey,
-    owned: bool,
+    screen: ScreenState,
     fonts: Fonts,
     snapshot: Snapshot,
     dashboard: Option<Dashboard>,
@@ -110,25 +238,18 @@ struct DevscreenViewAssistant {
     snapshot_busy: bool,
     // Held, not detached: dropping the view cancels them.
     poller: Option<fasync::Task<()>>,
+    // At most one display power-mode request is in flight at a time.
+    power_mode_task: Option<fasync::Task<()>>,
     disarm_timer: Option<fasync::Task<()>>,
     status_timer: Option<fasync::Task<()>>,
     snapshot_task: Option<fasync::Task<()>>,
     action_task: Option<fasync::Task<()>>,
-    suspended: bool,
     _suspend_blocker: fasync::Task<()>,
 }
 
 impl DevscreenViewAssistant {
     fn new(app_sender: AppSender, view_key: ViewKey) -> Result<Self, Error> {
-        let regular = load_font(PathBuf::from("/pkg/data/fonts/RobotoSlab-Regular.ttf"))
-            .context("loading RobotoSlab")?;
-        let mono = load_font(PathBuf::from("/pkg/data/fonts/RobotoMono-Regular.ttf"))
-            .context("loading RobotoMono")?;
-        let snapshot = Snapshot::default();
-        let poller =
-            fasync::Task::local(telemetry::run(app_sender.clone(), view_key, snapshot.clone()));
-
-        let _suspend_blocker =
+        let suspend_blocker =
             if let Ok(governor) = connect_to_protocol::<fsystem::ActivityGovernorMarker>() {
                 let (client, stream) =
                     fidl::endpoints::create_request_stream::<fsystem::SuspendBlockerMarker>();
@@ -159,7 +280,7 @@ impl DevscreenViewAssistant {
                     while let Ok(Some(req)) = futures::TryStreamExt::try_next(&mut stream).await {
                         match req {
                             fsystem::SuspendBlockerRequest::BeforeSuspend { responder } => {
-                                let (tx, rx) = futures::channel::oneshot::channel();
+                                let (tx, rx) = oneshot::channel();
                                 sender.queue_message(
                                     MessageTarget::View(view_key),
                                     make_message(DevscreenMessage::BeforeSuspend(
@@ -183,10 +304,26 @@ impl DevscreenViewAssistant {
             } else {
                 fasync::Task::local(async {})
             };
+        Self::with_host(app_sender, view_key, suspend_blocker)
+    }
+}
+
+impl<H: ViewHost> DevscreenViewAssistant<H> {
+    fn with_host(
+        host: H,
+        view_key: ViewKey,
+        suspend_blocker: fasync::Task<()>,
+    ) -> Result<Self, Error> {
+        let regular = load_font(PathBuf::from("/pkg/data/fonts/RobotoSlab-Regular.ttf"))
+            .context("loading RobotoSlab")?;
+        let mono = load_font(PathBuf::from("/pkg/data/fonts/RobotoMono-Regular.ttf"))
+            .context("loading RobotoMono")?;
+        let snapshot = Snapshot::default();
+        let poller = host.spawn_poller(view_key, snapshot.clone());
         Ok(Self {
-            app_sender,
+            host,
             view_key,
-            owned: true,
+            screen: ScreenState::new(),
             fonts: Fonts { regular, mono },
             snapshot,
             dashboard: None,
@@ -199,20 +336,55 @@ impl DevscreenViewAssistant {
             status: None,
             snapshot_busy: false,
             poller: Some(poller),
+            power_mode_task: None,
             disarm_timer: None,
             status_timer: None,
             snapshot_task: None,
             action_task: None,
-            suspended: false,
-            _suspend_blocker,
+            _suspend_blocker: suspend_blocker,
         })
     }
 
     fn invalidate(&mut self) {
         self.dashboard = None;
-        if self.owned && !self.suspended {
-            self.app_sender.request_render(self.view_key);
+        if self.screen.is_active() {
+            self.host.request_render(self.view_key);
         }
+    }
+
+    fn sync_activity(&mut self) {
+        if self.screen.is_active() {
+            let host = &self.host;
+            let view_key = self.view_key;
+            let snapshot = &self.snapshot;
+            self.poller.get_or_insert_with(|| host.spawn_poller(view_key, snapshot.clone()));
+            self.invalidate();
+        } else {
+            self.poller = None;
+            self.tracking_pointer = None;
+            self.target = None;
+            self.pressed = None;
+            self.armed = None;
+            self.disarm_timer = None;
+            self.dashboard = None;
+        }
+    }
+
+    fn apply_display_power_mode(&mut self, power_mode: PowerMode) {
+        info!("requesting display power mode: {power_mode:?}");
+        self.sync_activity();
+        let response = self.host.set_display_power_mode(self.view_key, power_mode);
+        let host = self.host.clone();
+        let view_key = self.view_key;
+        self.power_mode_task = Some(fasync::Task::local(async move {
+            let Ok(result) = response.await else {
+                return;
+            };
+            host.queue_message(
+                MessageTarget::View(view_key),
+                make_message(DevscreenMessage::DisplayPowerModeChanged { power_mode, result }),
+            );
+        }));
     }
 
     fn ensure_dashboard(&mut self, size: Size) {
@@ -244,20 +416,19 @@ impl DevscreenViewAssistant {
         delay: Duration,
         message: impl FnOnce() -> DevscreenMessage + 'static,
     ) -> fasync::Task<()> {
-        let sender = self.app_sender.clone();
+        let host = self.host.clone();
         let view_key = self.view_key;
         fasync::Task::local(async move {
             fasync::Timer::new(delay).await;
-            sender.queue_message(MessageTarget::View(view_key), make_message(message()));
+            host.queue_message(MessageTarget::View(view_key), make_message(message()));
         })
     }
 
     fn handle_devscreen_message(&mut self, message: &DevscreenMessage) {
         match message {
             DevscreenMessage::BeforeSuspend(tx) => {
-                self.suspended = true;
-                self.poller = None;
-                self.invalidate();
+                self.screen.suspended = true;
+                self.sync_activity();
                 if let Ok(mut tx_guard) = tx.lock() {
                     if let Some(tx) = tx_guard.take() {
                         let _ = tx.send(());
@@ -265,16 +436,20 @@ impl DevscreenViewAssistant {
                 }
             }
             DevscreenMessage::AfterResume => {
-                self.suspended = false;
-                if self.owned {
-                    let sender = self.app_sender.clone();
-                    let view_key = self.view_key;
-                    let snapshot = self.snapshot.clone();
-                    self.poller.get_or_insert_with(|| {
-                        fasync::Task::local(telemetry::run(sender, view_key, snapshot))
-                    });
+                self.screen.suspended = false;
+                self.sync_activity();
+            }
+            DevscreenMessage::DisplayPowerModeChanged { power_mode, result } => {
+                self.power_mode_task = None;
+                if let Err(status) = result {
+                    warn!("failed to set display power mode {power_mode:?}: {status}");
                 }
-                self.invalidate();
+                if let Some(next_mode) = self.screen.handle_power_mode_changed(*power_mode, *result)
+                {
+                    self.apply_display_power_mode(next_mode);
+                } else {
+                    self.sync_activity();
+                }
             }
             DevscreenMessage::Snapshot(snapshot) => {
                 self.snapshot = (**snapshot).clone();
@@ -346,14 +521,14 @@ impl DevscreenViewAssistant {
                     _ => "Rebooting…".to_string(),
                 });
                 self.status_timer = None;
-                let sender = self.app_sender.clone();
+                let host = self.host.clone();
                 let view_key = self.view_key;
                 let task = fasync::Task::local(async move {
                     let result = perform(action).await.map_err(|e| format!("{e:#}"));
                     if let Err(e) = &result {
                         error!("{action:?} failed: {e}");
                     }
-                    sender.queue_message(
+                    host.queue_message(
                         MessageTarget::View(view_key),
                         make_message(DevscreenMessage::ActionFinished(action, result)),
                     );
@@ -454,7 +629,7 @@ fn prune_snapshots(latest: &Path) {
     }
 }
 
-impl ViewAssistant for DevscreenViewAssistant {
+impl<H: ViewHost> ViewAssistant for DevscreenViewAssistant<H> {
     fn resize(&mut self, new_size: &Size) -> Result<(), Error> {
         self.ensure_dashboard(*new_size);
         Ok(())
@@ -469,11 +644,11 @@ impl ViewAssistant for DevscreenViewAssistant {
 
     fn handle_pointer_event(
         &mut self,
-        context: &mut ViewAssistantContext,
+        _context: &mut ViewAssistantContext,
         _event: &input::Event,
         pointer_event: &input::pointer::Event,
     ) -> Result<(), Error> {
-        if !self.owned {
+        if !self.screen.is_active() {
             return Ok(());
         }
         let is_tracked = self.tracking_pointer.as_ref() == Some(&pointer_event.pointer_id);
@@ -524,31 +699,30 @@ impl ViewAssistant for DevscreenViewAssistant {
             }
             _ => {}
         }
-        context.request_render();
+        self.host.request_render(self.view_key);
+        Ok(())
+    }
+
+    fn handle_consumer_control_event(
+        &mut self,
+        _context: &mut ViewAssistantContext,
+        _event: &input::Event,
+        consumer_control_event: &input::consumer_control::Event,
+    ) -> Result<(), Error> {
+        if let Some(power_mode) = self.screen.handle_consumer_control_event(consumer_control_event)
+        {
+            self.apply_display_power_mode(power_mode);
+        }
         Ok(())
     }
 
     fn ownership_changed(&mut self, owned: bool) -> Result<(), Error> {
         info!("display ownership: {owned}");
-        self.owned = owned;
+        self.screen.owned = owned;
         if !owned {
             warn!("lost display ownership (another primary client connected)");
-            self.poller = None;
-            self.tracking_pointer = None;
-            self.target = None;
-            self.pressed = None;
-            self.armed = None;
-            self.disarm_timer = None;
-            self.dashboard = None;
-        } else if !self.suspended {
-            let sender = self.app_sender.clone();
-            let view_key = self.view_key;
-            let snapshot = self.snapshot.clone();
-            self.poller.get_or_insert_with(|| {
-                fasync::Task::local(telemetry::run(sender, view_key, snapshot))
-            });
-            self.invalidate();
         }
+        self.sync_activity();
         Ok(())
     }
 }
@@ -557,4 +731,603 @@ impl ViewAssistant for DevscreenViewAssistant {
 fn main() -> Result<(), Error> {
     info!("devscreen starting");
     App::run(make_app_assistant::<DevscreenAppAssistant>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    const TEST_VIEW_KEY: ViewKey = ViewKey(7);
+
+    #[derive(Default)]
+    struct FakeViewHostState {
+        queued_messages: VecDeque<(MessageTarget, Message)>,
+        render_requests: usize,
+        power_mode_requests: VecDeque<(PowerMode, oneshot::Sender<Result<(), zx::Status>>)>,
+        poller_spawns: usize,
+        active_pollers: usize,
+    }
+
+    struct ActivePollerGuard(Rc<RefCell<FakeViewHostState>>);
+
+    impl Drop for ActivePollerGuard {
+        fn drop(&mut self) {
+            self.0.borrow_mut().active_pollers -= 1;
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeViewHost {
+        state: Rc<RefCell<FakeViewHostState>>,
+    }
+
+    impl ViewHost for FakeViewHost {
+        fn queue_message(&self, target: MessageTarget, message: Message) {
+            self.state.borrow_mut().queued_messages.push_back((target, message));
+        }
+
+        fn request_render(&self, _target: ViewKey) {
+            self.state.borrow_mut().render_requests += 1;
+        }
+
+        fn set_display_power_mode(
+            &self,
+            _target: ViewKey,
+            power_mode: PowerMode,
+        ) -> oneshot::Receiver<Result<(), zx::Status>> {
+            let (tx, rx) = oneshot::channel();
+            self.state.borrow_mut().power_mode_requests.push_back((power_mode, tx));
+            rx
+        }
+
+        fn spawn_poller(&self, _view_key: ViewKey, _snapshot: Snapshot) -> fasync::Task<()> {
+            {
+                let mut state = self.state.borrow_mut();
+                state.poller_spawns += 1;
+                state.active_pollers += 1;
+            }
+            let guard = ActivePollerGuard(self.state.clone());
+            fasync::Task::local(async move {
+                let _guard = guard;
+                futures::future::pending::<()>().await;
+            })
+        }
+    }
+
+    fn consumer_control_event(
+        button: finput::ConsumerControlButton,
+        phase: input::consumer_control::Phase,
+    ) -> input::consumer_control::Event {
+        input::consumer_control::Event { button, phase }
+    }
+
+    fn power_down() -> input::consumer_control::Event {
+        consumer_control_event(
+            finput::ConsumerControlButton::Power,
+            input::consumer_control::Phase::Down,
+        )
+    }
+
+    fn power_up() -> input::consumer_control::Event {
+        consumer_control_event(
+            finput::ConsumerControlButton::Power,
+            input::consumer_control::Phase::Up,
+        )
+    }
+
+    fn dummy_input_event() -> input::Event {
+        input::Event {
+            event_time: 0,
+            device_id: input::DeviceId::default(),
+            event_type: input::EventType::ConsumerControl(power_down()),
+        }
+    }
+
+    fn make_test_view() -> (DevscreenViewAssistant<FakeViewHost>, FakeViewHost) {
+        let host = FakeViewHost::default();
+        let view = DevscreenViewAssistant::with_host(
+            host.clone(),
+            TEST_VIEW_KEY,
+            fasync::Task::local(async {}),
+        )
+        .expect("build DevscreenViewAssistant with bundled fonts");
+        (view, host)
+    }
+
+    #[fuchsia::test]
+    fn power_button_toggles_display_off_and_on() {
+        let mut screen = ScreenState::new();
+        assert!(screen.is_active());
+
+        // Release and non-power buttons are ignored.
+        assert_eq!(screen.handle_consumer_control_event(&power_up()), None);
+        assert_eq!(
+            screen.handle_consumer_control_event(&consumer_control_event(
+                finput::ConsumerControlButton::VolumeUp,
+                input::consumer_control::Phase::Down,
+            )),
+            None
+        );
+        assert_eq!(
+            screen.handle_consumer_control_event(&consumer_control_event(
+                finput::ConsumerControlButton::VolumeDown,
+                input::consumer_control::Phase::Down,
+            )),
+            None
+        );
+        assert!(screen.is_active());
+
+        // Power down starts transitioning off and immediately marks the screen inactive.
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        assert_eq!(
+            screen.power,
+            DisplayPowerState::Transitioning { confirmed_on: true, target_on: false }
+        );
+        assert!(!screen.is_active());
+        assert_eq!(screen.handle_consumer_control_event(&power_up()), None);
+
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::Off, Ok(())), None);
+        assert_eq!(screen.power, DisplayPowerState::Off);
+        assert!(!screen.is_active());
+
+        // Second power down transitions back on, remaining inactive until confirmed.
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::On));
+        assert_eq!(
+            screen.power,
+            DisplayPowerState::Transitioning { confirmed_on: false, target_on: true }
+        );
+        assert!(!screen.is_active());
+
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::On, Ok(())), None);
+        assert_eq!(screen.power, DisplayPowerState::On);
+        assert!(screen.is_active());
+    }
+
+    #[fuchsia::test]
+    fn power_mode_failures_revert_to_confirmed_state() {
+        let mut screen = ScreenState::new();
+
+        // Failing to turn off reverts to On and restores activity.
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        assert!(!screen.is_active());
+        assert_eq!(
+            screen.handle_power_mode_changed(PowerMode::Off, Err(zx::Status::NOT_SUPPORTED)),
+            None
+        );
+        assert_eq!(screen.power, DisplayPowerState::On);
+        assert!(screen.is_active());
+
+        // Turn off successfully, then fail turning back on: reverts to Off.
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::Off, Ok(())), None);
+        assert_eq!(screen.power, DisplayPowerState::Off);
+
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::On));
+        assert!(!screen.is_active());
+        assert_eq!(
+            screen.handle_power_mode_changed(PowerMode::On, Err(zx::Status::NOT_CONNECTED)),
+            None
+        );
+        assert_eq!(screen.power, DisplayPowerState::Off);
+        assert!(!screen.is_active());
+    }
+
+    #[fuchsia::test]
+    fn rapid_presses_coalesce_to_single_in_flight_transition() {
+        // Double press: Off succeeds -> follow-up On succeeds or fails.
+        for (label, on_result, expected_power, expected_active) in [
+            ("follow-up on succeeds", Ok(()), DisplayPowerState::On, true),
+            ("follow-up on fails", Err(zx::Status::INTERNAL), DisplayPowerState::Off, false),
+        ] {
+            let mut screen = ScreenState::new();
+            assert_eq!(
+                screen.handle_consumer_control_event(&power_down()),
+                Some(PowerMode::Off),
+                "{label}"
+            );
+            assert_eq!(screen.handle_consumer_control_event(&power_down()), None, "{label}");
+            assert_eq!(
+                screen.power,
+                DisplayPowerState::Transitioning { confirmed_on: true, target_on: true },
+                "{label}"
+            );
+            assert!(!screen.is_active(), "{label}");
+
+            // Off succeeds: emits the coalesced follow-up On request.
+            assert_eq!(
+                screen.handle_power_mode_changed(PowerMode::Off, Ok(())),
+                Some(PowerMode::On),
+                "{label}"
+            );
+            assert_eq!(
+                screen.power,
+                DisplayPowerState::Transitioning { confirmed_on: false, target_on: true },
+                "{label}"
+            );
+            assert!(!screen.is_active(), "{label}");
+
+            assert_eq!(screen.handle_power_mode_changed(PowerMode::On, on_result), None, "{label}");
+            assert_eq!(screen.power, expected_power, "{label}");
+            assert_eq!(screen.is_active(), expected_active, "{label}");
+        }
+
+        // Double press when Off fails: settles straight to On without emitting a follow-up.
+        let mut screen = ScreenState::new();
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), None);
+        assert_eq!(
+            screen.power,
+            DisplayPowerState::Transitioning { confirmed_on: true, target_on: true }
+        );
+        assert_eq!(
+            screen.handle_power_mode_changed(PowerMode::Off, Err(zx::Status::NOT_SUPPORTED)),
+            None
+        );
+        assert_eq!(screen.power, DisplayPowerState::On);
+        assert!(screen.is_active());
+
+        // Triple press (Off, On, Off): target matches Off, so Off success settles with no follow-up.
+        let mut screen = ScreenState::new();
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), None);
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), None);
+        assert_eq!(
+            screen.power,
+            DisplayPowerState::Transitioning { confirmed_on: true, target_on: false }
+        );
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::Off, Ok(())), None);
+        assert_eq!(screen.power, DisplayPowerState::Off);
+        assert!(!screen.is_active());
+    }
+
+    #[fuchsia::test]
+    fn handle_power_mode_changed_is_noop_when_settled() {
+        let mut screen = ScreenState::new();
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::Off, Ok(())), None);
+        assert_eq!(screen.power, DisplayPowerState::On);
+        assert!(screen.is_active());
+
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::Off, Ok(())), None);
+        assert_eq!(screen.power, DisplayPowerState::Off);
+
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::On, Ok(())), None);
+        assert_eq!(screen.power, DisplayPowerState::Off);
+        assert!(!screen.is_active());
+    }
+
+    #[fuchsia::test]
+    fn suspend_and_resume_preserve_power_state() {
+        // Suspend/resume while screen is On restores activity.
+        let mut screen = ScreenState::new();
+        screen.suspended = true;
+        assert!(!screen.is_active());
+        screen.suspended = false;
+        assert!(screen.is_active());
+
+        // Suspend/resume while screen is Off keeps it inactive.
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::Off, Ok(())), None);
+        assert!(!screen.is_active());
+
+        screen.suspended = true;
+        assert!(!screen.is_active());
+        screen.suspended = false;
+        assert_eq!(screen.power, DisplayPowerState::Off);
+        assert!(!screen.is_active());
+    }
+
+    #[fuchsia::test]
+    fn suspended_power_button_only_wakes_toward_on() {
+        // Suspended while On: power press is ignored (never turns screen Off while suspended).
+        let mut screen = ScreenState::new();
+        screen.suspended = true;
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), None);
+        assert_eq!(screen.power, DisplayPowerState::On);
+
+        // Suspended while Off: power press wakes toward On; a second press while still
+        // suspended and targeting On is ignored.
+        let mut screen = ScreenState::new();
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::Off, Ok(())), None);
+        screen.suspended = true;
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::On));
+        assert_eq!(
+            screen.power,
+            DisplayPowerState::Transitioning { confirmed_on: false, target_on: true }
+        );
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), None);
+        assert_eq!(
+            screen.power,
+            DisplayPowerState::Transitioning { confirmed_on: false, target_on: true }
+        );
+
+        // Suspended while Transitioning toward Off: power press flips target back to On.
+        let mut screen = ScreenState::new();
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        screen.suspended = true;
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), None);
+        assert_eq!(
+            screen.power,
+            DisplayPowerState::Transitioning { confirmed_on: true, target_on: true }
+        );
+    }
+
+    #[fuchsia::test]
+    fn power_button_wake_race_with_resume_completes_in_either_order() {
+        // Order 1: power mode On completes before AfterResume.
+        let mut screen = ScreenState::new();
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::Off, Ok(())), None);
+        screen.suspended = true;
+
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::On));
+        assert!(!screen.is_active());
+
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::On, Ok(())), None);
+        assert_eq!(screen.power, DisplayPowerState::On);
+        assert!(!screen.is_active());
+
+        screen.suspended = false;
+        assert!(screen.is_active());
+
+        // Order 2: AfterResume arrives before power mode On completes.
+        let mut screen = ScreenState::new();
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::Off, Ok(())), None);
+        screen.suspended = true;
+
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::On));
+        assert!(!screen.is_active());
+
+        screen.suspended = false;
+        assert!(!screen.is_active());
+
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::On, Ok(())), None);
+        assert_eq!(screen.power, DisplayPowerState::On);
+        assert!(screen.is_active());
+    }
+
+    #[fuchsia::test]
+    fn unowned_ignores_power_button_and_suppresses_follow_up() {
+        let mut screen = ScreenState::new();
+        screen.owned = false;
+        assert!(!screen.is_active());
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), None);
+        assert_eq!(screen.power, DisplayPowerState::On);
+        assert!(!screen.is_active());
+
+        // Ownership lost while Transitioning with a pending flip: further presses ignored,
+        // and completion settles without emitting a follow-up request.
+        let mut screen = ScreenState::new();
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), None);
+        screen.owned = false;
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), None);
+        assert_eq!(screen.handle_power_mode_changed(PowerMode::Off, Ok(())), None);
+        assert_eq!(screen.power, DisplayPowerState::Off);
+        assert!(!screen.is_active());
+
+        // Ownership lost while Transitioning and coordinator fails with NOT_CONNECTED.
+        let mut screen = ScreenState::new();
+        assert_eq!(screen.handle_consumer_control_event(&power_down()), Some(PowerMode::Off));
+        screen.owned = false;
+        assert_eq!(
+            screen.handle_power_mode_changed(PowerMode::Off, Err(zx::Status::NOT_CONNECTED)),
+            None
+        );
+        assert_eq!(screen.power, DisplayPowerState::On);
+        assert!(!screen.is_active());
+    }
+
+    #[fuchsia::test]
+    fn view_assistant_sync_activity_clears_and_restarts_state() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut view, host) = make_test_view();
+        assert_eq!(host.state.borrow().poller_spawns, 1);
+        assert_eq!(host.state.borrow().active_pollers, 1);
+
+        // Calling sync_activity() while already active does not double-spawn the poller.
+        view.sync_activity();
+        assert_eq!(host.state.borrow().poller_spawns, 1);
+        assert_eq!(host.state.borrow().active_pollers, 1);
+
+        let populate_interaction_state = |view: &mut DevscreenViewAssistant<FakeViewHost>| {
+            view.ensure_dashboard(Size::new(800.0, 1200.0));
+            view.tracking_pointer =
+                Some(input::pointer::PointerId::Contact(input::touch::ContactId(1)));
+            view.target = Some(Action::Reboot);
+            view.pressed = Some(Action::Reboot);
+            view.armed = Some(Action::Reboot);
+            view.disarm_timer = Some(fasync::Task::local(async {}));
+        };
+        let assert_interaction_cleared = |view: &DevscreenViewAssistant<FakeViewHost>| {
+            assert!(view.poller.is_none());
+            assert!(view.tracking_pointer.is_none());
+            assert!(view.target.is_none());
+            assert!(view.pressed.is_none());
+            assert!(view.armed.is_none());
+            assert!(view.disarm_timer.is_none());
+            assert!(view.dashboard.is_none());
+        };
+
+        // BeforeSuspend clears poller, interaction state, and dashboard, and replies on oneshot.
+        populate_interaction_state(&mut view);
+        let (tx, mut rx) = oneshot::channel();
+        view.handle_devscreen_message(&DevscreenMessage::BeforeSuspend(std::sync::Mutex::new(
+            Some(tx),
+        )));
+        assert_interaction_cleared(&view);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(host.state.borrow().active_pollers, 0);
+        assert_eq!(rx.try_recv(), Ok(Some(())));
+
+        // AfterResume restarts the poller and requests a render.
+        let renders_before = host.state.borrow().render_requests;
+        view.handle_devscreen_message(&DevscreenMessage::AfterResume);
+        assert!(view.poller.is_some());
+        assert_eq!(host.state.borrow().poller_spawns, 2);
+        assert_eq!(host.state.borrow().active_pollers, 1);
+        assert_eq!(host.state.borrow().render_requests, renders_before + 1);
+
+        // Ownership loss clears everything; regaining ownership restarts the poller.
+        populate_interaction_state(&mut view);
+        view.ownership_changed(false).expect("ownership_changed(false)");
+        assert_interaction_cleared(&view);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(host.state.borrow().active_pollers, 0);
+
+        view.ownership_changed(true).expect("ownership_changed(true)");
+        assert!(view.poller.is_some());
+        assert_eq!(host.state.borrow().poller_spawns, 3);
+        assert_eq!(host.state.borrow().active_pollers, 1);
+
+        // Power button press clears everything immediately upon transitioning off.
+        populate_interaction_state(&mut view);
+        let mut context = ViewAssistantContext::new_for_testing();
+        view.handle_consumer_control_event(&mut context, &dummy_input_event(), &power_down())
+            .expect("power_down");
+        assert_interaction_cleared(&view);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(host.state.borrow().active_pollers, 0);
+    }
+
+    #[fuchsia::test]
+    fn view_assistant_pointer_events_and_invalidate_respect_activity() {
+        let _exec = fasync::TestExecutor::new();
+        let (mut view, host) = make_test_view();
+        view.ensure_dashboard(Size::new(800.0, 1200.0));
+        let reboot_center = view
+            .buttons
+            .iter()
+            .find(|b| b.action == Action::Reboot)
+            .expect("Reboot button")
+            .rect
+            .center()
+            .to_i32();
+        let pointer_id = input::pointer::PointerId::Contact(input::touch::ContactId(1));
+        let pointer_down = input::pointer::Event {
+            phase: input::pointer::Phase::Down(reboot_center),
+            pointer_id: pointer_id.clone(),
+        };
+        let pointer_up = input::pointer::Event { phase: input::pointer::Phase::Up, pointer_id };
+        let mut context = ViewAssistantContext::new_for_testing();
+        let event = dummy_input_event();
+
+        // While active, invalidate() and pointer events request renders and update state.
+        let renders_before = host.state.borrow().render_requests;
+        view.invalidate();
+        assert_eq!(host.state.borrow().render_requests, renders_before + 1);
+
+        let renders_before = host.state.borrow().render_requests;
+        view.handle_pointer_event(&mut context, &event, &pointer_down).expect("down");
+        assert_eq!(view.target, Some(Action::Reboot));
+        assert_eq!(view.pressed, Some(Action::Reboot));
+        assert!(host.state.borrow().render_requests > renders_before);
+        view.handle_pointer_event(&mut context, &event, &pointer_up).expect("up");
+        assert_eq!(view.armed, Some(Action::Reboot));
+
+        // While Transitioning, Off, or suspended: invalidate() and pointer events do nothing.
+        for (label, power, suspended) in [
+            (
+                "transitioning",
+                DisplayPowerState::Transitioning { confirmed_on: true, target_on: false },
+                false,
+            ),
+            ("off", DisplayPowerState::Off, false),
+            ("suspended", DisplayPowerState::On, true),
+        ] {
+            view.screen.power = power;
+            view.screen.suspended = suspended;
+            view.sync_activity();
+
+            let renders_before = host.state.borrow().render_requests;
+            view.invalidate();
+            assert_eq!(host.state.borrow().render_requests, renders_before, "{label}");
+
+            view.handle_pointer_event(&mut context, &event, &pointer_down).expect("ignored down");
+            assert!(view.tracking_pointer.is_none(), "{label}");
+            assert!(view.target.is_none(), "{label}");
+            assert!(view.pressed.is_none(), "{label}");
+            assert!(view.armed.is_none(), "{label}");
+            assert_eq!(host.state.borrow().render_requests, renders_before, "{label}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn view_assistant_consumer_control_coalesces_and_handles_canceled_oneshot() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut view, host) = make_test_view();
+        let mut context = ViewAssistantContext::new_for_testing();
+        let event = dummy_input_event();
+
+        // First press queues PowerMode::Off; rapid second press coalesces without a second RPC.
+        view.handle_consumer_control_event(&mut context, &event, &power_down()).expect("press 1");
+        view.handle_consumer_control_event(&mut context, &event, &power_down()).expect("press 2");
+        assert_eq!(host.state.borrow().power_mode_requests.len(), 1);
+        let (mode1, responder1) =
+            host.state.borrow_mut().power_mode_requests.pop_front().expect("first request");
+        assert_eq!(mode1, PowerMode::Off);
+        assert!(view.power_mode_task.is_some());
+
+        // Completing PowerMode::Off delivers DisplayPowerModeChanged and fires follow-up On.
+        responder1.send(Ok(())).expect("reply Off");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        let (_target, msg) =
+            host.state.borrow_mut().queued_messages.pop_front().expect("DisplayPowerModeChanged");
+        view.handle_message(msg);
+
+        assert_eq!(host.state.borrow().power_mode_requests.len(), 1);
+        let (mode2, responder2) =
+            host.state.borrow_mut().power_mode_requests.pop_front().expect("follow-up request");
+        assert_eq!(mode2, PowerMode::On);
+        assert!(view.power_mode_task.is_some());
+        assert!(view.poller.is_none());
+
+        // Completing PowerMode::On settles to On, restarts poller, and requests a render.
+        let renders_before = host.state.borrow().render_requests;
+        responder2.send(Ok(())).expect("reply On");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        let (_target, msg) =
+            host.state.borrow_mut().queued_messages.pop_front().expect("DisplayPowerModeChanged");
+        view.handle_message(msg);
+
+        assert!(view.power_mode_task.is_none());
+        assert_eq!(view.screen.power, DisplayPowerState::On);
+        assert!(view.poller.is_some());
+        assert_eq!(host.state.borrow().active_pollers, 1);
+        assert_eq!(host.state.borrow().render_requests, renders_before + 1);
+
+        // An error reply reverts to On, restores the poller, and requests a render.
+        let renders_before = host.state.borrow().render_requests;
+        view.handle_consumer_control_event(&mut context, &event, &power_down()).expect("press 3");
+        let (mode3, responder3) =
+            host.state.borrow_mut().power_mode_requests.pop_front().expect("third request");
+        assert_eq!(mode3, PowerMode::Off);
+        assert!(view.poller.is_none());
+        responder3.send(Err(zx::Status::NOT_SUPPORTED)).expect("reply Err");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(host.state.borrow().active_pollers, 0);
+        let (_target, msg) =
+            host.state.borrow_mut().queued_messages.pop_front().expect("DisplayPowerModeChanged");
+        view.handle_message(msg);
+
+        assert!(view.power_mode_task.is_none());
+        assert_eq!(view.screen.power, DisplayPowerState::On);
+        assert!(view.poller.is_some());
+        assert_eq!(host.state.borrow().active_pollers, 1);
+        assert_eq!(host.state.borrow().render_requests, renders_before + 1);
+
+        // If the oneshot sender is dropped (app stopping), the task exits without queueing a msg.
+        view.handle_consumer_control_event(&mut context, &event, &power_down()).expect("press 4");
+        let (mode4, responder4) =
+            host.state.borrow_mut().power_mode_requests.pop_front().expect("fourth request");
+        assert_eq!(mode4, PowerMode::Off);
+        drop(responder4);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(host.state.borrow().queued_messages.is_empty());
+    }
 }

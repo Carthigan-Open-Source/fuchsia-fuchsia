@@ -19,6 +19,7 @@ use fidl_fuchsia_hardware_display::{
     ClientPriorityValue, CoordinatorListenerMarker, CoordinatorListenerRequest, CoordinatorMarker,
     CoordinatorProxy, ProviderProxy, ServiceMarker as DisplayServiceMarker,
 };
+use fidl_fuchsia_hardware_display_types::PowerMode;
 use fidl_fuchsia_input_report as fidl_input_report;
 use fuchsia_async::{self as fasync, DurationExt, TimeoutExt};
 use fuchsia_component::client::Service;
@@ -188,6 +189,7 @@ pub(crate) struct DisplayDirectAppStrategy<'a> {
     pub owned: bool,
     pub primary_display: Option<DisplayInfo>,
     views: HashMap<DisplayId, Vec<ViewKey>>,
+    display_power_modes: HashMap<DisplayId, PowerMode>,
     input_listener: Option<UserInputListener>,
     input_listener_starter: fn(InternalSender) -> Result<UserInputListener, Error>,
 }
@@ -209,6 +211,7 @@ impl<'a> DisplayDirectAppStrategy<'a> {
             owned: false,
             primary_display: None,
             views: Default::default(),
+            display_power_modes: HashMap::new(),
             input_listener: None,
             input_listener_starter: UserInputListener::start,
         }
@@ -253,6 +256,10 @@ impl<'a> DisplayDirectAppStrategy<'a> {
         self.input_listener_starter = starter;
     }
 
+    pub(crate) fn power_mode_for_display(&self, display_id: DisplayId) -> PowerMode {
+        self.display_power_modes.get(&display_id).copied().unwrap_or(PowerMode::On)
+    }
+
     fn handle_displays_changed(
         &mut self,
         added: Vec<fidl_fuchsia_hardware_display::Info>,
@@ -260,9 +267,11 @@ impl<'a> DisplayDirectAppStrategy<'a> {
     ) -> Result<(), Error> {
         let display_coordinator = self.display_coordinator.as_ref().expect("display_coordinator");
         for display_id in removed {
-            self.views.remove(&display_id.into());
+            let display_id: DisplayId = display_id.into();
+            self.views.remove(&display_id);
+            self.display_power_modes.remove(&display_id);
             self.app_sender
-                .unbounded_send(MessageInternal::CloseViewsOnDisplay(display_id.into()))
+                .unbounded_send(MessageInternal::CloseViewsOnDisplay(display_id))
                 .expect("unbounded");
         }
 
@@ -281,6 +290,7 @@ impl<'a> DisplayDirectAppStrategy<'a> {
                     }
                 })
                 .preferred_size;
+            let power_mode = self.power_mode_for_display(info.id.into());
             self.app_sender
                 .unbounded_send(MessageInternal::CreateView(ViewStrategyParams::DisplayDirect(
                     DisplayDirectParams {
@@ -288,6 +298,7 @@ impl<'a> DisplayDirectAppStrategy<'a> {
                         coordinator: display_coordinator.coordinator.clone(),
                         info,
                         preferred_size,
+                        power_mode,
                     },
                 )))
                 .expect("send");
@@ -315,14 +326,18 @@ impl<'a> AppStrategy for DisplayDirectAppStrategy<'a> {
                 "Incorrect ViewStrategyParams passed to create_view_strategy for frame buffer"
             ),
         };
-        let views_on_display = self.views.entry(strategy_params.info.id.into()).or_default();
+        let display_id: DisplayId = strategy_params.info.id.into();
+        let views_on_display = self.views.entry(display_id).or_default();
         views_on_display.push(key);
+        let power_mode =
+            *self.display_power_modes.entry(display_id).or_insert(strategy_params.power_mode);
         Ok(DisplayDirectViewStrategy::new(
             key,
             strategy_params.coordinator,
             app_sender.clone(),
             strategy_params.info,
             strategy_params.preferred_size,
+            power_mode,
         )
         .await?)
     }
@@ -332,6 +347,7 @@ impl<'a> AppStrategy for DisplayDirectAppStrategy<'a> {
         view_key: ViewKey,
     ) -> ViewStrategyParams {
         let primary_display = self.primary_display.as_ref().expect("primary_display");
+        let power_mode = self.power_mode_for_display(primary_display.info.id.into());
         ViewStrategyParams::DisplayDirect(DisplayDirectParams {
             view_key: Some(view_key),
             coordinator: self
@@ -342,6 +358,7 @@ impl<'a> AppStrategy for DisplayDirectAppStrategy<'a> {
                 .clone(),
             info: primary_display.info.clone(),
             preferred_size: primary_display.preferred_size,
+            power_mode,
         })
     }
 
@@ -442,6 +459,10 @@ impl<'a> AppStrategy for DisplayDirectAppStrategy<'a> {
         }
     }
 
+    fn handle_display_power_mode_changed(&mut self, display_id: DisplayId, power_mode: PowerMode) {
+        self.display_power_modes.insert(display_id, power_mode);
+    }
+
     fn get_focused_view_key(&self) -> Option<ViewKey> {
         self.views.keys().next().and_then(|first_display| {
             self.views.get(first_display).expect("first_display").last().cloned()
@@ -464,6 +485,7 @@ impl<'a> AppStrategy for DisplayDirectAppStrategy<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use display_utils::DisplayId;
     use fidl::endpoints::RequestStream;
     use fidl_fuchsia_hardware_display::CoordinatorListenerRequest;
     use futures::channel::mpsc::unbounded;
@@ -688,5 +710,46 @@ mod tests {
         assert!(!strategy.owned);
         assert!(strategy.input_listener.is_none());
         assert!(matches!(app_receiver.try_recv(), Ok(MessageInternal::OwnershipChanged(false))));
+    }
+
+    #[test]
+    fn test_display_power_mode_tracking_and_removal() {
+        let _exec = fasync::TestExecutor::new();
+        let (coordinator, _stream) =
+            fidl::endpoints::create_proxy_and_stream::<CoordinatorMarker>();
+        let (app_sender, mut app_receiver) = unbounded::<MessageInternal>();
+        let mut strategy = DisplayDirectAppStrategy::new(
+            Some(DisplayCoordinator { coordinator: Rc::new(coordinator) }),
+            &US_QWERTY,
+            app_sender,
+            &Config::default(),
+        );
+        let display_id = DisplayId(1);
+        strategy.primary_display = Some(make_test_display_info());
+
+        assert_eq!(strategy.power_mode_for_display(display_id), PowerMode::On);
+
+        strategy.handle_display_power_mode_changed(display_id, PowerMode::Off);
+        assert_eq!(strategy.power_mode_for_display(display_id), PowerMode::Off);
+        assert!(matches!(
+            strategy.create_view_strategy_params_for_additional_view(ViewKey(2)),
+            ViewStrategyParams::DisplayDirect(DisplayDirectParams {
+                power_mode: PowerMode::Off,
+                ..
+            })
+        ));
+
+        let (_proxy, stream) =
+            fidl::endpoints::create_proxy_and_stream::<CoordinatorListenerMarker>();
+        strategy.handle_display_coordinator_event(CoordinatorListenerRequest::OnDisplaysChanged {
+            added: vec![],
+            removed: vec![display_id.into()],
+            control_handle: stream.control_handle(),
+        });
+        assert!(matches!(
+            app_receiver.try_recv(),
+            Ok(MessageInternal::CloseViewsOnDisplay(id)) if id == display_id
+        ));
+        assert_eq!(strategy.power_mode_for_display(display_id), PowerMode::On);
     }
 }

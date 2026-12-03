@@ -16,6 +16,7 @@ use anyhow::{Context as _, Error, bail, format_err};
 use fidl_fuchsia_hardware_display::{
     ClientPriorityValue, CoordinatorListenerRequest, ProviderProxy,
 };
+use fidl_fuchsia_hardware_display_types::PowerMode;
 use fidl_fuchsia_input_report as fidl_input_report;
 use fuchsia_async::{self as fasync, DurationExt, Timer};
 use fuchsia_component::{self as component};
@@ -23,6 +24,7 @@ use fuchsia_trace::duration;
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::channel::oneshot;
 use futures::future::{Either, Future};
 use serde::Deserialize;
 use std::any::Any;
@@ -224,6 +226,73 @@ impl AppSender {
             .expect("AppSender::request_render - unbounded_send");
     }
 
+    /// Request that the display hosting `target` transition to `power_mode`.
+    ///
+    /// Only supported for views running directly on the display coordinator.
+    /// Returns a receiver that resolves with the coordinator's result once the
+    /// request completes.
+    ///
+    /// Rendering and VSync redraw suppression occur **only** while in
+    /// [`PowerMode::Off`]: non-`Off` modes (including [`PowerMode::Doze`] and
+    /// [`PowerMode::DozeSuspend`]) continue rendering even though `DozeSuspend`
+    /// allows display hardware not to latch newly committed configs. While in
+    /// `PowerMode::Off`, [`AppSender::request_render()`] stays pending without
+    /// rendering; leaving `PowerMode::Off` for any non-`Off` mode queues a
+    /// render and arms a one-shot wake render if `request_render()` arrives
+    /// before the next render or `OnVsync`.
+    ///
+    /// Requests are **not** deduplicated, matching the non-idempotent
+    /// `fuchsia.hardware.display.Coordinator.SetDisplayPowerMode` FIDL method.
+    /// Execution is serialized FIFO inside [`App`]'s single-threaded message
+    /// loop, awaiting the coordinator RPC inline (blocking other `App` message
+    /// handling, including `OnVsync`/`Render` on other displays, `InputReport`,
+    /// and targeted messages such as suspend-blocker notifications, until the
+    /// RPC completes).
+    /// Dropping the returned receiver does **not** cancel the queued request.
+    ///
+    /// The initial tracked mode for each display is [`PowerMode::On`]. Confirmed
+    /// transitions are shared across all views hosted on the same `DisplayId`
+    /// (including subsequently created views on that display) and are retained
+    /// across `ownership_changed()` handoffs without resynchronization, because
+    /// `Coordinator` exposes no power-mode query or change notification.
+    ///
+    /// # Errors
+    ///
+    /// The returned receiver resolves to `Ok(Ok(()))` on success, or to:
+    /// * `Ok(Err(zx::Status::NOT_FOUND))` if `target` does not exist, or if the
+    ///   hosting display was removed.
+    /// * `Ok(Err(zx::Status::NOT_SUPPORTED))` for views without direct display
+    ///   control (such as Flatland) or unsupported display engines/modes.
+    /// * `Ok(Err(zx::Status::NOT_CONNECTED))` under current display coordinator
+    ///   behavior when this client does not hold display ownership (note this is
+    ///   current coordinator behavior rather than a guaranteed FIDL contract).
+    /// * `Ok(Err(status))` passing through any other `zx::Status` returned by
+    ///   `Coordinator.SetDisplayPowerMode` (with raw status `0` mapped to
+    ///   [`zx::Status::INTERNAL`] via [`zx::Status::err_from_raw()`]).
+    /// * `Ok(Err(zx::Status::PEER_CLOSED))` if the coordinator channel closes
+    ///   with `PeerClosed` or `fidl::Epitaph::Explicit(Ok(()))`, while explicit
+    ///   error epitaphs preserve their `zx::Status`.
+    /// * `Ok(Err(zx::Status::INTERNAL))` for other FIDL transport errors.
+    /// * `Err(oneshot::Canceled)` if [`App`] stops after enqueueing the request
+    ///   and before handling it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after [`App`] has already stopped and dropped its
+    /// internal message receiver (in contrast to `Err(oneshot::Canceled)`, which
+    /// occurs when `App` stops after the request is already queued).
+    pub fn set_display_power_mode(
+        &self,
+        target: ViewKey,
+        power_mode: PowerMode,
+    ) -> oneshot::Receiver<Result<(), zx::Status>> {
+        let (responder, receiver) = oneshot::channel();
+        self.sender
+            .unbounded_send(MessageInternal::SetDisplayPowerMode(target, power_mode, responder))
+            .expect("AppSender::set_display_power_mode - unbounded_send");
+        receiver
+    }
+
     /// Request the creation of an additional view.
     pub fn create_additional_view(&self, options: Option<CreateViewOptions>) -> ViewKey {
         let view_key = IdGenerator2::<ViewKey>::next().expect("view_key");
@@ -388,6 +457,7 @@ pub(crate) enum MessageInternal {
     Focus(ViewKey, bool),
     CloseViewsOnDisplay(DisplayId),
     RequestRender(ViewKey),
+    SetDisplayPowerMode(ViewKey, PowerMode, oneshot::Sender<Result<(), zx::Status>>),
     Render(ViewKey),
     ImageFreed(ViewKey, u64, u32),
     TargetedMessage(MessageTarget, Message),
@@ -498,6 +568,31 @@ impl App {
                 if let Ok(view) = self.get_view(view_id) {
                     view.request_render();
                 }
+            }
+            MessageInternal::SetDisplayPowerMode(view_id, power_mode, responder) => {
+                // Intentionally await inline on `App`'s single-threaded loop so
+                // `SetDisplayPowerMode` is strictly serialized with `Render`,
+                // `OnVsync`, and targeted messages (such as suspend-blocker
+                // notifications). See `AppSender::set_display_power_mode()`.
+                let (result, display_id) = if let Ok(view) = self.get_view(view_id) {
+                    let display_id = view.display_id();
+                    (view.set_display_power_mode(power_mode).await, display_id)
+                } else {
+                    (Err(zx::Status::NOT_FOUND), None)
+                };
+                if result.is_ok() {
+                    if let Some(display_id) = display_id {
+                        self.strategy.handle_display_power_mode_changed(display_id, power_mode);
+                        for sibling_key in self.get_view_keys_for_display(display_id) {
+                            if sibling_key != view_id {
+                                if let Ok(sibling) = self.get_view(sibling_key) {
+                                    sibling.handle_display_power_mode_changed(power_mode);
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = responder.send(result);
             }
             MessageInternal::Render(view_id) => {
                 if let Ok(view) = self.get_view(view_id) {
@@ -810,15 +905,95 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::strategies::base::AppStrategy;
-    use crate::view::strategies::base::{FlatlandParams, ViewStrategy, ViewStrategyPtr};
+    use crate::app::strategies::framebuffer::{DisplayCoordinator, DisplayDirectAppStrategy};
+    use crate::render::Context as RenderContext;
+    use crate::view::strategies::base::{
+        DisplayDirectParams, FlatlandParams, ViewStrategy, ViewStrategyPtr,
+    };
+    use crate::view::strategies::display_direct::DisplayDirectViewStrategy;
     use crate::view::{ViewAssistant, ViewAssistantContext, ViewDetails};
     use async_trait::async_trait;
-    use std::cell::Cell;
+    use display_utils::DisplayId;
+    use fidl::endpoints::{RequestStream, create_proxy_and_stream};
+    use fidl_fuchsia_hardware_display::{
+        ConfigStamp, CoordinatorListenerMarker, CoordinatorMarker, CoordinatorRequest,
+        VsyncAckCookie,
+    };
+    use fidl_fuchsia_hardware_display_types::{Mode, ModeFlags};
+    use fidl_fuchsia_math::SizeU;
+    use keymaps::US_QWERTY;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     struct FakeViewAssistant;
 
     impl ViewAssistant for FakeViewAssistant {}
+
+    struct CountingViewAssistant {
+        render_count: Rc<Cell<usize>>,
+    }
+
+    impl ViewAssistant for CountingViewAssistant {
+        fn render(
+            &mut self,
+            _render_context: &mut RenderContext,
+            _buffer_ready_event: zx::Event,
+            _view_context: &ViewAssistantContext,
+        ) -> Result<(), Error> {
+            self.render_count.set(self.render_count.get() + 1);
+            Ok(())
+        }
+    }
+
+    struct RecordingPowerModeViewStrategy {
+        recorded_modes: Rc<RefCell<Vec<PowerMode>>>,
+    }
+
+    #[async_trait(?Send)]
+    impl ViewStrategy for RecordingPowerModeViewStrategy {
+        fn create_view_assistant_context(
+            &self,
+            _view_details: &ViewDetails,
+        ) -> ViewAssistantContext {
+            ViewAssistantContext::new_for_testing()
+        }
+
+        fn setup(&mut self, _view_details: &ViewDetails, _view_assistant: &mut ViewAssistantPtr) {}
+
+        async fn render(
+            &mut self,
+            _view_details: &ViewDetails,
+            _view_assistant: &mut ViewAssistantPtr,
+        ) -> bool {
+            false
+        }
+
+        fn present(&mut self, _view_details: &ViewDetails) {}
+
+        fn convert_user_input_message(
+            &mut self,
+            _view_details: &ViewDetails,
+            _: UserInputMessage,
+        ) -> Result<Vec<crate::input::Event>, Error> {
+            Ok(Vec::new())
+        }
+
+        fn handle_focus(
+            &mut self,
+            _view_details: &ViewDetails,
+            _view_assistant: &mut ViewAssistantPtr,
+            _: bool,
+        ) {
+        }
+
+        async fn set_display_power_mode(
+            &mut self,
+            power_mode: PowerMode,
+        ) -> Result<(), zx::Status> {
+            self.recorded_modes.borrow_mut().push(power_mode);
+            Ok(())
+        }
+    }
 
     struct FakeViewStrategy {
         closed: Rc<Cell<bool>>,
@@ -964,5 +1139,304 @@ mod tests {
         ))
         .await
         .expect("TargetedMessage::Facet");
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_set_display_power_mode_routing() {
+        let (sender, mut receiver) = unbounded::<MessageInternal>();
+        let app_sender = AppSender { sender: sender.clone() };
+        let closed = Rc::new(Cell::new(false));
+        let strategy = Box::new(FakeAppStrategy { closed });
+        let assistant = Box::new(FakeAppAssistant);
+        let mut app = App::new(sender, strategy, assistant);
+
+        let view_key = ViewKey(42);
+        app.create_additional_view(view_key, None).await.expect("create_additional_view");
+
+        // A view whose strategy uses the default ViewStrategy impl returns NOT_SUPPORTED
+        // without causing handle_message to fail.
+        let power_response = app_sender.set_display_power_mode(view_key, PowerMode::Off);
+        let message = receiver.try_recv().expect("queued SetDisplayPowerMode");
+        app.handle_message(message).await.expect("handle_message");
+        assert_eq!(power_response.await, Ok(Err(zx::Status::NOT_SUPPORTED)));
+
+        // A missing view key returns NOT_FOUND without failing handle_message.
+        let missing_response = app_sender.set_display_power_mode(ViewKey(999), PowerMode::On);
+        let message = receiver.try_recv().expect("queued SetDisplayPowerMode");
+        app.handle_message(message).await.expect("handle_message");
+        assert_eq!(missing_response.await, Ok(Err(zx::Status::NOT_FOUND)));
+
+        // Dropping the caller's receiver before handle_message runs must not error.
+        let dropped_response = app_sender.set_display_power_mode(view_key, PowerMode::On);
+        drop(dropped_response);
+        let message = receiver.try_recv().expect("queued SetDisplayPowerMode");
+        app.handle_message(message).await.expect("handle_message with dropped receiver");
+
+        // Dropping a queued SetDisplayPowerMode before handle_message runs resolves to Canceled.
+        let canceled_response = app_sender.set_display_power_mode(view_key, PowerMode::Off);
+        let queued = receiver.try_recv().expect("queued SetDisplayPowerMode");
+        drop(queued);
+        assert_eq!(canceled_response.await, Err(oneshot::Canceled));
+
+        // A strategy overriding set_display_power_mode receives each requested PowerMode.
+        let recorded_modes = Rc::new(RefCell::new(Vec::new()));
+        let recording_key = ViewKey(43);
+        let recording_controller = ViewController::new_with_strategy(
+            recording_key,
+            Box::new(FakeViewAssistant),
+            Box::new(RecordingPowerModeViewStrategy { recorded_modes: recorded_modes.clone() }),
+            app.sender.clone(),
+        )
+        .await
+        .expect("new_with_strategy");
+        app.view_controllers.insert(recording_key, recording_controller);
+
+        for mode in [PowerMode::Off, PowerMode::On] {
+            let response = app_sender.set_display_power_mode(recording_key, mode);
+            let message = receiver.try_recv().expect("queued SetDisplayPowerMode");
+            app.handle_message(message).await.expect("handle_message");
+            assert_eq!(response.await, Ok(Ok(())));
+        }
+        assert_eq!(*recorded_modes.borrow(), vec![PowerMode::Off, PowerMode::On]);
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_set_display_power_mode_propagates_to_siblings_and_new_views() {
+        const TEST_DISPLAY_ID: DisplayId = DisplayId(42);
+        const VIEW_1: ViewKey = ViewKey(1);
+        const VIEW_2: ViewKey = ViewKey(2);
+        const VSYNC_COOKIE: u64 = 99;
+
+        let (sender, mut receiver) = unbounded::<MessageInternal>();
+        let app_sender = AppSender { sender: sender.clone() };
+        let (coordinator, mut coordinator_stream) = create_proxy_and_stream::<CoordinatorMarker>();
+        let coordinator = Rc::new(coordinator);
+
+        let direct_strategy = DisplayDirectAppStrategy::new(
+            Some(DisplayCoordinator { coordinator: coordinator.clone() }),
+            &US_QWERTY,
+            sender.clone(),
+            &Config::default(),
+        );
+        let mut app =
+            App::new(sender.clone(), Box::new(direct_strategy), Box::new(FakeAppAssistant));
+
+        let display_info = fidl_fuchsia_hardware_display::Info {
+            id: TEST_DISPLAY_ID.into(),
+            modes: vec![Mode {
+                active_area: SizeU { width: 800, height: 600 },
+                refresh_rate_millihertz: 60_000,
+                flags: ModeFlags::empty(),
+            }],
+            mode_vrr_configs: vec![],
+            pixel_format: vec![],
+            manufacturer_name: String::new(),
+            monitor_name: String::new(),
+            monitor_serial: String::new(),
+            horizontal_size_mm: 0,
+            vertical_size_mm: 0,
+            using_fallback_size: false,
+            max_layer_count: 1,
+        };
+
+        // Register the display through OnDisplaysChanged so primary_display is populated.
+        let (_listener_proxy, listener_stream) =
+            create_proxy_and_stream::<CoordinatorListenerMarker>();
+        app.handle_message(MessageInternal::DisplayCoordinatorListenerRequest(
+            CoordinatorListenerRequest::OnDisplaysChanged {
+                added: vec![display_info.clone()],
+                removed: vec![],
+                control_handle: listener_stream.control_handle(),
+            },
+        ))
+        .await
+        .expect("OnDisplaysChanged added");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(MessageInternal::CreateView(ViewStrategyParams::DisplayDirect(
+                DisplayDirectParams { power_mode: PowerMode::On, .. }
+            )))
+        ));
+
+        // Insert two sibling views sharing TEST_DISPLAY_ID.
+        let view1 = ViewController::new_with_strategy(
+            VIEW_1,
+            Box::new(FakeViewAssistant),
+            Box::new(DisplayDirectViewStrategy::new_for_testing(
+                VIEW_1,
+                TEST_DISPLAY_ID,
+                coordinator.clone(),
+                sender.clone(),
+                PowerMode::On,
+            )),
+            sender.clone(),
+        )
+        .await
+        .expect("view1");
+        let view2_renders = Rc::new(Cell::new(0));
+        let view2 = ViewController::new_with_strategy(
+            VIEW_2,
+            Box::new(CountingViewAssistant { render_count: view2_renders.clone() }),
+            Box::new(DisplayDirectViewStrategy::new_for_testing(
+                VIEW_2,
+                TEST_DISPLAY_ID,
+                coordinator.clone(),
+                sender.clone(),
+                PowerMode::On,
+            )),
+            sender.clone(),
+        )
+        .await
+        .expect("view2");
+        app.view_controllers.insert(VIEW_1, view1);
+        app.view_controllers.insert(VIEW_2, view2);
+
+        // Confirming PowerMode::Off on VIEW_1 updates sibling VIEW_2 and strategy state.
+        let off_response = app_sender.set_display_power_mode(VIEW_1, PowerMode::Off);
+        let msg = receiver.try_recv().expect("queued SetDisplayPowerMode(Off)");
+        let (handle_res, ()) = futures::join!(app.handle_message(msg), async {
+            match coordinator_stream
+                .next()
+                .await
+                .expect("coordinator request")
+                .expect("fidl request")
+            {
+                CoordinatorRequest::SetDisplayPowerMode { display_id, power_mode, responder } => {
+                    assert_eq!(display_id, TEST_DISPLAY_ID.into());
+                    assert_eq!(power_mode, PowerMode::Off);
+                    responder.send(Ok(())).expect("send reply");
+                }
+                other => panic!("unexpected coordinator request: {other:?}"),
+            }
+        });
+        handle_res.expect("handle_message(Off)");
+        assert_eq!(off_response.await, Ok(Ok(())));
+        assert!(receiver.try_recv().is_err());
+
+        // Additional views created on this display observe PowerMode::Off.
+        assert!(matches!(
+            app.strategy.create_view_strategy_params_for_additional_view(ViewKey(3)),
+            ViewStrategyParams::DisplayDirect(DisplayDirectParams {
+                power_mode: PowerMode::Off,
+                ..
+            })
+        ));
+
+        // Sibling VIEW_2 suppresses rendering and VSync-triggered renders while Off.
+        app.get_view(VIEW_2).expect("view2").render().await;
+        assert_eq!(view2_renders.get(), 0);
+        app.get_view(VIEW_2)
+            .expect("view2")
+            .handle_display_coordinator_listener_request(CoordinatorListenerRequest::OnVsync {
+                display_id: TEST_DISPLAY_ID.into(),
+                timestamp: zx::MonotonicInstant::from_nanos(1_000_000),
+                displayed_config_stamp: ConfigStamp { value: 1 },
+                cookie: VsyncAckCookie { value: VSYNC_COOKIE },
+                control_handle: listener_stream.control_handle(),
+            })
+            .await;
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: VSYNC_COOKIE, .. }))
+        ));
+        assert!(receiver.try_recv().is_err());
+
+        // Confirming PowerMode::On on VIEW_1 wakes both VIEW_1 and sibling VIEW_2 and
+        // updates strategy state back to PowerMode::On.
+        let on_response = app_sender.set_display_power_mode(VIEW_1, PowerMode::On);
+        let msg = receiver.try_recv().expect("queued SetDisplayPowerMode(On)");
+        let (handle_res, ()) = futures::join!(app.handle_message(msg), async {
+            match coordinator_stream
+                .next()
+                .await
+                .expect("coordinator request")
+                .expect("fidl request")
+            {
+                CoordinatorRequest::SetDisplayPowerMode { display_id, power_mode, responder } => {
+                    assert_eq!(display_id, TEST_DISPLAY_ID.into());
+                    assert_eq!(power_mode, PowerMode::On);
+                    responder.send(Ok(())).expect("send reply");
+                }
+                other => panic!("unexpected coordinator request: {other:?}"),
+            }
+        });
+        handle_res.expect("handle_message(On)");
+        assert_eq!(on_response.await, Ok(Ok(())));
+        assert!(matches!(
+            app.strategy.create_view_strategy_params_for_additional_view(ViewKey(4)),
+            ViewStrategyParams::DisplayDirect(DisplayDirectParams {
+                power_mode: PowerMode::On,
+                ..
+            })
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(MessageInternal::Render(VIEW_1))));
+        assert!(matches!(receiver.try_recv(), Ok(MessageInternal::Render(VIEW_2))));
+        assert!(receiver.try_recv().is_err());
+
+        app.get_view(VIEW_2).expect("view2").render().await;
+        assert_eq!(view2_renders.get(), 1);
+        // Drain VIEW_2's presentation calls.
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::SetDisplayLayers { .. }))
+        ));
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::SetLayerImage2 { .. }))
+        ));
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::CommitConfig { .. }))
+        ));
+
+        // Transition back to Off, then remove and re-add the display: removing clears
+        // the cached display power mode back to default PowerMode::On.
+        let off_response = app_sender.set_display_power_mode(VIEW_1, PowerMode::Off);
+        let msg = receiver.try_recv().expect("queued SetDisplayPowerMode(Off)");
+        let (handle_res, ()) = futures::join!(app.handle_message(msg), async {
+            match coordinator_stream
+                .next()
+                .await
+                .expect("coordinator request")
+                .expect("fidl request")
+            {
+                CoordinatorRequest::SetDisplayPowerMode { responder, .. } => {
+                    responder.send(Ok(())).expect("send reply");
+                }
+                other => panic!("unexpected coordinator request: {other:?}"),
+            }
+        });
+        handle_res.expect("handle_message(Off)");
+        assert_eq!(off_response.await, Ok(Ok(())));
+
+        app.handle_message(MessageInternal::DisplayCoordinatorListenerRequest(
+            CoordinatorListenerRequest::OnDisplaysChanged {
+                added: vec![],
+                removed: vec![TEST_DISPLAY_ID.into()],
+                control_handle: listener_stream.control_handle(),
+            },
+        ))
+        .await
+        .expect("OnDisplaysChanged removed");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(MessageInternal::CloseViewsOnDisplay(TEST_DISPLAY_ID))
+        ));
+
+        app.handle_message(MessageInternal::DisplayCoordinatorListenerRequest(
+            CoordinatorListenerRequest::OnDisplaysChanged {
+                added: vec![display_info],
+                removed: vec![],
+                control_handle: listener_stream.control_handle(),
+            },
+        ))
+        .await
+        .expect("OnDisplaysChanged re-added");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(MessageInternal::CreateView(ViewStrategyParams::DisplayDirect(
+                DisplayDirectParams { power_mode: PowerMode::On, .. }
+            )))
+        ));
     }
 }
