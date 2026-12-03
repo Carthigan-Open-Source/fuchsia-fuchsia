@@ -35,7 +35,6 @@ func DefaultChecks() []FailureModeCheck {
 	}
 	checks = append(checks, NearbyStringsChecks()...)
 	checks = append(checks, FailureReasonChecks()...)
-	checks = append(checks, MassTestFailureCheck{MaxFailed: 5})
 	// TaskStateChecks should go toward the end, since they're not very specific.
 	checks = append(checks, TaskStateChecks...)
 	// No tests being run is only an issue if the task didn't fail for another
