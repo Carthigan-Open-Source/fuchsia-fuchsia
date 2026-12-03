@@ -237,6 +237,11 @@ zx_status_t AmlMipiDevice::MipiCsiInit(
     return ZX_ERR_INVALID_ARGS;
   }
 
+  zx_status_t status = ValidateAdapInfo(adap_info);
+  if (status != ZX_OK) {
+    return status;
+  }
+
   // Setup MIPI CSI PHY CLK to 200MHz.
   // Setup MIPI ISP CLK to 667MHz.
   InitMipiClock();
@@ -247,7 +252,7 @@ zx_status_t AmlMipiDevice::MipiCsiInit(
   MipiCsi2Init(mipi_info);
 
   // Initialize the MIPI Adapter.
-  zx_status_t status = MipiAdapInit(adap_info);
+  status = MipiAdapInit(adap_info);
   if (status != ZX_OK) {
     zxlogf(ERROR, "%s: MipiAdapInit failed %d", __func__, status);
     return status;

@@ -66,6 +66,7 @@ class AmlMipiDevice : public DeviceType, public fidl::WireServer<fuchsia_hardwar
   zx_status_t InitBuffer(const fuchsia_hardware_mipicsi::wire::MipiAdapInfo& info, size_t size);
   zx_status_t Init();
   static uint32_t AdapGetDepth(const fuchsia_hardware_mipicsi::wire::MipiAdapInfo& info);
+  static zx_status_t ValidateAdapInfo(const fuchsia_hardware_mipicsi::wire::MipiAdapInfo& info);
   int AdapterIrqHandler();
 
   // MIPI Iternal APIs
@@ -113,7 +114,7 @@ class AmlMipiDevice : public DeviceType, public fidl::WireServer<fuchsia_hardwar
 
   zx::bti bti_;
   zx::interrupt adap_irq_;
-  std::atomic<bool> running_;
+  std::atomic<bool> running_{false};
   std::optional<thrd_t> irq_thread_;
 
   zx::vmo ring_buffer_vmo_;
