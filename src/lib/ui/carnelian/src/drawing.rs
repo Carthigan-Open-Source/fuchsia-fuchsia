@@ -387,23 +387,33 @@ pub fn measure_text_width(face: &FontFace, font_size: f32, text: &str) -> f32 {
 
 /// Return the size in pixels for the specified text, face and size.
 pub fn measure_text_size(face: &FontFace, size: f32, text: &str, visual: bool) -> Size {
-    let mut bounding_box = Rect::zero();
-    let ascent = face.ascent(size);
     let units_per_em = face.face.units_per_em();
     let scale = size / units_per_em as f32;
-    let y_offset = vec2(0.0, ascent).to_i32();
-    let chars = text.chars();
+    let glyph_advance =
+        |glyph_index| face.face.glyph_hor_advance(glyph_index).unwrap_or(0) as f32 * scale;
     let mut x: f32 = 0.0;
 
-    for c in chars {
+    if !visual {
+        for c in text.chars() {
+            if let Some(glyph_index) = face.face.glyph_index(c) {
+                x += glyph_advance(glyph_index);
+            }
+        }
+        return size2(x, size);
+    }
+
+    let mut bounding_box = Rect::zero();
+    let ascent = face.ascent(size);
+    let y_offset = vec2(0.0, ascent).to_i32();
+
+    for c in text.chars() {
         if let Some(glyph_index) = face.face.glyph_index(c) {
             let glyph_bounding_box = face
                 .face
                 .glyph_bounding_box(glyph_index)
                 .and_then(|bounding_box| Some(pixel_size_rect(face, size, bounding_box)))
                 .unwrap_or_else(Rect::zero);
-            let horizontal_advance = face.face.glyph_hor_advance(glyph_index).unwrap_or(0);
-            let w = horizontal_advance as f32 * scale;
+            let w = glyph_advance(glyph_index);
             let position = y_offset + vec2(x, 0.0).to_i32();
             if !glyph_bounding_box.is_empty() {
                 let glyph_bounding_box = &glyph_bounding_box.translate(position.to_f32());
@@ -418,7 +428,7 @@ pub fn measure_text_size(face: &FontFace, size: f32, text: &str, visual: bool) -
             x += w;
         }
     }
-    if visual { bounding_box.size } else { size2(x, size) }
+    bounding_box.size
 }
 
 /// Break up text into chunks guaranteed to be no wider than max_width when rendered with
@@ -809,10 +819,14 @@ mod tests {
 
     #[test]
     fn test_measure_text() {
-        assert_eq!(measure_text_size(&FONT_FACE, 32.0, "", false).width, 0.0);
-        assert_eq!(measure_text_size(&FONT_FACE, 32.0, "", true).width, 0.0);
-        assert!(measure_text_size(&FONT_FACE, 32.0, "ahoy", false).width > 0.0);
-        assert!(measure_text_size(&FONT_FACE, 32.0, "ahoy", true).width > 0.0);
+        assert_eq!(measure_text_size(&FONT_FACE, 32.0, "", false), size2(0.0, 32.0));
+        assert_eq!(measure_text_size(&FONT_FACE, 32.0, "", true), size2(0.0, 0.0));
+        assert_eq!(measure_text_size(&FONT_FACE, 32.0, "   ", false), size2(23.859375, 32.0));
+        assert_eq!(measure_text_size(&FONT_FACE, 32.0, "   ", true), size2(0.0, 0.0));
+        assert_eq!(measure_text_size(&FONT_FACE, 32.0, "ahoy", false), size2(74.421875, 32.0));
+        assert_eq!(measure_text_size(&FONT_FACE, 32.0, "ahoy", true), size2(72.078125, 31.203125));
+        assert_eq!(measure_text_size(&FONT_FACE, 32.0, "ahoy ", false), size2(82.375, 32.0));
+        assert_eq!(measure_text_size(&FONT_FACE, 32.0, "ahoy ", true), size2(72.078125, 31.203125));
     }
 
     #[test]
