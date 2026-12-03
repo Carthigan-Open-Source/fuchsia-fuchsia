@@ -27,6 +27,7 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/driver/incoming/cpp:cpp_idk",
     "//sdk/lib/driver/logging/cpp:cpp_idk",
     "//sdk/lib/driver/mmio/cpp:cpp_idk",
+    "//sdk/lib/driver/mock-mmio/cpp:cpp_idk",
     "//sdk/lib/driver/node/cpp:cpp_idk",
     "//sdk/lib/driver/outgoing/cpp:cpp_idk",
     "//sdk/lib/driver/runtime:driver_runtime_cpp_idk",
@@ -88,6 +89,8 @@ UNSTABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/driver/fake-reset/cpp:cpp_idk",
     "//sdk/lib/driver/fake-resource/cpp:cpp_idk",
     "//sdk/lib/driver/metadata/cpp:cpp_idk",
+    # TODO(https://fxbug.dev/444519345): Stabilize or remove `driver_mmio_testing_cpp`.
+    "//sdk/lib/driver/mmio/testing/cpp:cpp_idk",
     "//sdk/lib/driver/pci/cpp:cpp_idk",
     "//sdk/lib/driver/platform-device/cpp:cpp_idk",
     "//sdk/lib/driver/power/cpp:cpp_idk",

@@ -2,14 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
-cc_library(
+idk_cc_source_library(
     name = "cpp",
     srcs = [
         "globally-ordered-region.cc",
@@ -21,10 +18,17 @@ cc_library(
         "region.h",
         "register.h",
     ],
-    include_prefix = "lib/driver/mock-mmio/cpp",
+    api_area = "Driver SDK",
+    category = "partner",
+    idk_name = "mock_mmio_cpp",
+    implementation_deps = ["//zircon/system/ulib/zx"],
+    include_base = "//sdk",
+    public_configs = ["//sdk/config"],
+    stable = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
     deps = [
-        "@fuchsia_sdk//pkg/driver_mmio_cpp",
-        "@fuchsia_sdk//pkg/stdcompat",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/stdcompat",
     ],
 )
