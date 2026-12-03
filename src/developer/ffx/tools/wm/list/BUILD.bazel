@@ -20,6 +20,7 @@ ffx_plugin(
     deps = [
         "//sdk/fidl/fuchsia.session.window:fuchsia.session.window_rust_fdomain",
         "//src/developer/ffx/lib/fho:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/target/holders:lib",
         "//src/developer/ffx/lib/writer:lib",
         "//third_party/rust_crates/vendor:anyhow",
