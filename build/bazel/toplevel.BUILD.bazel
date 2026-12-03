@@ -95,11 +95,6 @@ exports_files(
         "prebuilt/third_party/dtc/**/*",
     ]) +
 
-    # vim3 bootloader
-    [
-        "prebuilt/third_party/firmware/vim3/u-boot.bin.unsigned",
-    ] +
-
     # zoneinfo resources
     glob([
         "prebuilt/third_party/zoneinfo/**",

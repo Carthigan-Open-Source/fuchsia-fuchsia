@@ -1,7 +1,5 @@
 {
     "BUILD.gn": 21,
-    "boards/partitions/vim3/BUILD.bazel": 1,
-    "boards/partitions/vim3/BUILD.gn": 1,
     "build/BUILD.bazel": 1,
     "build/api/BUILD.gn": 1,
     "build/api/build_api_filter_test.py": 9,
@@ -28,7 +26,7 @@
     "build/bazel/scripts/workspace_utils_test.py": 2,
     "build/bazel/toolchains/clang/toolchains.bzl": 1,
     "build/bazel/toolchains/linux_sysroot.bzl": 1,
-    "build/bazel/toplevel.BUILD.bazel": 19,
+    "build/bazel/toplevel.BUILD.bazel": 18,
     "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/workspace/fuchsia_clang_repository.bzl": 1,
     "build/bazel_sdk/tests/scripts/generate_bazel_launcher.py": 3,
     "build/beads/planter/machinery/checks/bazel_minimality.sh": 7,

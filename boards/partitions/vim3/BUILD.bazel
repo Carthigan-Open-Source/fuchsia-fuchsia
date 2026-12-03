@@ -80,7 +80,7 @@ fuchsia_partition(
 
 fuchsia_bootloader_partition(
     name = "u_boot",
-    image = "//:prebuilt/third_party/firmware/vim3/u-boot.bin.unsigned",
+    image = "//build/prebuilt/third_party/firmware/vim3:u_boot",
     partition_name = "bootloader",
     type = "",
 )
