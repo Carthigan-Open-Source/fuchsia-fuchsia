@@ -10,7 +10,7 @@ use crate::task::{CurrentTask, WaitQueue, Waiter, register_delayed_release};
 use crate::time::utc;
 use crate::vfs::fsverity::FsVerityState;
 use crate::vfs::pipe::{Pipe, PipeHandle};
-use crate::vfs::rw_queue::{RwQueue, RwQueueReadGuard, RwQueueWriteGuard};
+use crate::vfs::rw_queue::{DynamicRwQueue, RwQueueReadGuard, RwQueueWriteGuard};
 use crate::vfs::socket::SocketHandle;
 use crate::vfs::{
     CanonicalDirEntry, CheckAccessReason, DefaultDirEntryOps, DirEntry, DirEntryOps, FileObject,
@@ -137,7 +137,7 @@ pub struct FsNode {
     /// FileObjects writing with O_APPEND should grab a write() lock on this
     /// field to ensure they operate sequentially. FileObjects writing without
     /// O_APPEND should grab read() lock so that they can operate in parallel.
-    pub append_lock: RwQueue,
+    pub append_lock: DynamicRwQueue,
 
     /// Mutable information about this node.
     ///
@@ -1347,12 +1347,12 @@ impl FsNode {
             FsLockDepType::Recursive => DynamicLockDepRwLock::new::<FsNodeInfoRecursiveLevel>(info),
         };
         let append_lock = if is_blk {
-            RwQueue::new::<BlockDeviceFsNodeAppendLevel>()
+            DynamicRwQueue::new::<BlockDeviceFsNodeAppendLevel>()
         } else {
             match fs_lockdep_type {
-                FsLockDepType::Normal => RwQueue::new::<FsNodeAppend>(),
-                FsLockDepType::Fuse => RwQueue::new::<FuseFsNodeAppendLevel>(),
-                FsLockDepType::Recursive => RwQueue::new::<FsNodeAppendRecursive>(),
+                FsLockDepType::Normal => DynamicRwQueue::new::<FsNodeAppend>(),
+                FsLockDepType::Fuse => DynamicRwQueue::new::<FuseFsNodeAppendLevel>(),
+                FsLockDepType::Recursive => DynamicRwQueue::new::<FsNodeAppendRecursive>(),
             }
         };
 

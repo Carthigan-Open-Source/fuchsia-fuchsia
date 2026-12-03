@@ -10,6 +10,7 @@ use starnix_sync::{
     RwQueueInnerLock,
 };
 use std::collections::VecDeque;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use lock_api as _;
@@ -17,8 +18,9 @@ use lock_api as _;
 #[cfg(any(test, debug_assertions))]
 use lock_api::RawRwLock;
 
+/// An RwQueue that dynamically enforces lock ordering at runtime, without using types for levels.
 #[derive(Debug)]
-pub struct RwQueue {
+pub struct DynamicRwQueue {
     inner: LockDepMutex<RwQueueInner, RwQueueInnerLock>,
     tracking: DynamicLockTracking,
 
@@ -27,7 +29,7 @@ pub struct RwQueue {
     tracer: tracer::MutexTracer,
 }
 
-impl RwQueue {
+impl DynamicRwQueue {
     pub fn new<L: LockLevel>() -> Self {
         Self {
             inner: Default::default(),
@@ -129,6 +131,42 @@ impl RwQueue {
             })?;
         }
         Ok(RwQueueWriteGuard { queue: self, _token: token })
+    }
+}
+
+/// An RwQueue that dynamically enforces lock ordering at runtime using types for levels.
+pub struct RwQueue<L> {
+    inner: DynamicRwQueue,
+    _level: PhantomData<L>,
+}
+
+impl<L> std::fmt::Debug for RwQueue<L> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RwQueue")
+            .field("inner", &self.inner)
+            .field("level", &std::any::type_name::<L>())
+            .finish()
+    }
+}
+
+impl<L: LockLevel> RwQueue<L> {
+    pub fn new() -> Self {
+        Self { inner: DynamicRwQueue::new::<L>(), _level: PhantomData }
+    }
+}
+
+impl<L> std::ops::Deref for RwQueue<L> {
+    type Target = DynamicRwQueue;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<L: LockLevel> Default for RwQueue<L> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -278,7 +316,7 @@ impl RwQueueInner {
 }
 
 pub struct RwQueueReadGuard<'a> {
-    queue: &'a RwQueue,
+    queue: &'a DynamicRwQueue,
     _token: LockLevelToken,
 }
 
@@ -289,7 +327,7 @@ impl<'a> Drop for RwQueueReadGuard<'a> {
 }
 
 pub struct RwQueueWriteGuard<'a> {
-    queue: &'a RwQueue,
+    queue: &'a DynamicRwQueue,
     _token: LockLevelToken,
 }
 
@@ -389,7 +427,7 @@ mod test {
         }
 
         spawn_kernel_and_run(async |current_task| {
-            let queue = RwQueue::new::<TestLevel>();
+            let queue = RwQueue::<TestLevel>::new();
             let read_guard1 = queue.read(current_task).expect("shouldn't be interrupted");
             std::mem::drop(read_guard1);
 
@@ -411,11 +449,10 @@ mod test {
             }
             struct Info {
                 barrier: Barrier,
-                queue: RwQueue,
+                queue: RwQueue<TestLevel>,
             }
 
-            let info =
-                Arc::new(Info { barrier: Barrier::new(2), queue: RwQueue::new::<TestLevel>() });
+            let info = Arc::new(Info { barrier: Barrier::new(2), queue: RwQueue::new() });
 
             let info1 = Arc::clone(&info);
             let closure1 = move |current_task: &CurrentTask| {
@@ -449,7 +486,7 @@ mod test {
         Unlocked => A
     }
     struct State {
-        queue: RwQueue,
+        queue: RwQueue<A>,
         gate: Barrier,
         writer_count: AtomicUsize,
         reader_count: AtomicUsize,
@@ -458,7 +495,7 @@ mod test {
     impl State {
         fn new(n: usize) -> State {
             State {
-                queue: RwQueue::new::<A>(),
+                queue: Default::default(),
                 gate: Barrier::new(n),
                 writer_count: Default::default(),
                 reader_count: Default::default(),
@@ -624,7 +661,7 @@ mod test {
 
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let queue = Arc::new(RwQueue::new::<TestLevel>());
+            let queue = Arc::new(RwQueue::<TestLevel>::new());
             let barrier = Arc::new(Barrier::new(2));
 
             let write_guard = queue.write(current_task).expect("shouldn't be interrupted");
@@ -656,5 +693,66 @@ mod test {
             block_on(thread).expect("failed to join thread");
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dynamic_rw_queue_write_and_read() {
+        lock_ordering! {
+            Unlocked => DynamicLevelA,
+            DynamicLevelA => DynamicLevelB,
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let queue_a = DynamicRwQueue::new::<DynamicLevelA>();
+            let queue_b = DynamicRwQueue::new::<DynamicLevelB>();
+
+            let read_a: RwQueueReadGuard<'_> =
+                queue_a.read(current_task).expect("shouldn't be interrupted");
+            let read_b: RwQueueReadGuard<'_> =
+                queue_b.read(current_task).expect("shouldn't be interrupted");
+            std::mem::drop(read_b);
+            std::mem::drop(read_a);
+
+            let write_a: RwQueueWriteGuard<'_> =
+                queue_a.write(current_task).expect("shouldn't be interrupted");
+            let write_b: RwQueueWriteGuard<'_> =
+                queue_b.write(current_task).expect("shouldn't be interrupted");
+            std::mem::drop(write_b);
+            std::mem::drop(write_a);
+
+            // Both `RwQueue<L>` and `DynamicRwQueue` return the same guard types and share lock
+            // ordering.
+            let typed_a: RwQueue<DynamicLevelA> = Default::default();
+            let guard_a: RwQueueReadGuard<'_> =
+                typed_a.read(current_task).expect("shouldn't be interrupted");
+            let guard_b: RwQueueReadGuard<'_> =
+                queue_b.read(current_task).expect("shouldn't be interrupted");
+            std::mem::drop(guard_b);
+            std::mem::drop(guard_a);
+
+            assert!(!format!("{queue_a:?}").is_empty());
+            assert!(format!("{typed_a:?}").contains("DynamicLevelA"));
+        })
+        .await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[::fuchsia::test]
+    #[should_panic(expected = "Invalid lock ordering cycle detected")]
+    async fn test_rw_queue_and_dynamic_rw_queue_ordering_cycle_panics() {
+        lock_ordering! {
+            Unlocked => DynamicLevelA,
+            DynamicLevelA => DynamicLevelB,
+        }
+
+        // Run the panicking lock acquisition on the test thread so `#[should_panic]` catches it
+        // rather than aborting a spawned `user-thread`.
+        let kernel = spawn_kernel_and_run(async |current_task| current_task.kernel().clone()).await;
+        let system_task = kernel.kthreads.system_task();
+        let queue_a = DynamicRwQueue::new::<DynamicLevelA>();
+        let queue_b = RwQueue::<DynamicLevelB>::new();
+
+        let _guard_b = queue_b.read(system_task).expect("shouldn't be interrupted");
+        let _guard_a = queue_a.read(system_task).expect("shouldn't be interrupted");
     }
 }

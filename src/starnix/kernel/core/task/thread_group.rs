@@ -339,7 +339,7 @@ pub struct ThreadGroup {
 
     /// Serializes credential transitions that depend on whether the process is ptraced (such as
     /// `execve`) against `ptrace_attach`.
-    pub(in crate::task) creds_lock: RwQueue,
+    pub(in crate::task) creds_lock: RwQueue<TaskCredsLock>,
 
     /// The signals that are currently pending for this thread group.
     pub pending_signals: LockDepMutex<QueuedSignals, ThreadGroupPendingSignalsLock>,
@@ -685,7 +685,7 @@ impl ThreadGroup {
                 ),
                 next_seccomp_filter_id: Default::default(),
                 ptracees: Default::default(),
-                creds_lock: RwQueue::new::<TaskCredsLock>(),
+                creds_lock: Default::default(),
                 lifecycle_state: LockGuarded::new(RcuBox::new(ThreadGroupLifecycleState::Running)),
                 stop_state: LockGuarded::new(AtomicStopState::new(StopState::Awake)),
                 pending_signals: Default::default(),
