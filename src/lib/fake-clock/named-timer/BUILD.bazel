@@ -2,7 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -25,8 +27,15 @@ rustc_library(
     name = "named-timer",
     srcs = ["src/lib.rs"],
     crate_name = "named_timer",
+    # Propagate `:named_timer_noop_lib`'s runtime shared library runfiles in
+    # Bazel, and emit `non_rust_deps = [":named_timer_noop_lib"]` in GN.
+    data = [":named_timer_noop_lib"],
     edition = "2024",
-    link_deps = [":named_timer_noop_lib"],
+    # `rustc_library(link_deps)` requires `CcInfo` from the `cc_import()`
+    # wrapper in Bazel; GN links `:named_timer_noop_lib` directly via
+    # `non_rust_deps`.
+    # @bazel2gn:skip
+    link_deps = [":named_timer_noop_lib_import"],
     visibility = [
         "//src/connectivity/policy/reachability:__subpackages__",
         "//src/lib/fake-clock/examples/rust:__pkg__",
@@ -47,17 +56,33 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# TODO(https://fxbug.dev/574676082): GN builds this as a shared_library so
-# that libfake_clock.so (//src/lib/fake-clock/lib) can override the weak
-# `create_named_deadline` at runtime. There is no platform (non-IDK) shared
-# library rule in Bazel yet, so the no-op is linked statically here and
-# Bazel-built binaries cannot use fake-clock named deadlines. Convert this to a
-# shared library before migrating any fake-clock consumer.
-# @bazel2gn:skip
 fx_cc_library(
-    name = "named_timer_noop_lib",
+    name = "named_timer_noop_sources",
     srcs = ["noop_timer.cc"],
     implementation_deps = [":named-timer-headers"],
+    visibility = ["//visibility:private"],
+    alwayslink = True,
+)
+
+fx_cc_shared_library(
+    name = "named_timer_noop_lib",
+    shared_lib_name = "libnamed_timer_noop_lib.so",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":named-timer-headers",
+        ":named_timer_noop_sources",
+    ],
+)
+
+# Wrap `:named_timer_noop_lib` in `cc_import()` to expose `CcInfo` for
+# `rustc_library(link_deps)`. Use `interface_library` + `system_provided = True`
+# so runtime shared library runfiles are supplied by `data = [":named_timer_noop_lib"]`
+# on `:named-timer` without duplicate package entries.
+# @bazel2gn:skip
+cc_import(
+    name = "named_timer_noop_lib_import",
+    interface_library = ":named_timer_noop_lib",
+    system_provided = True,
     visibility = ["//visibility:private"],
 )
 
@@ -65,6 +90,9 @@ rustc_test(
     name = "named-timer_test",
     crate = ":named-timer",
     crate_name = "named_timer_lib_test",
+    # `bazel2gn` does not inherit `data` (`non_rust_deps`) from `crate`, so
+    # repeat `:named_timer_noop_lib` here so the GN test binary links it.
+    data = [":named_timer_noop_lib"],
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//visibility:private"],
