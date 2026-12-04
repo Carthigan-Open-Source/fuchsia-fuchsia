@@ -337,9 +337,22 @@ END_FUNCTION
 FUNCTION vcpu_fp
     drop_to_el0
 
-    // Access vector registers.
-    mov w0, 0xff
-    dup v0.16b, w0
+    // Mutate all vector registers plus FPCR and FPSR to distinct non-zero values
+    // so the host verifies full save/restore (no FPCR/FPSR swap) and that live
+    // hardware SVE predicate registers and FFR remain undisturbed across guest
+    // entry/exit. Use an immediate rather than w0 because the first vector
+    // instruction traps to the guest EL1 handler below (cpacr_el1 starts at 0),
+    // which clobbers x0 with CPACR_EL1_FPEN_NO_TRAP (0x300000, w0[7:0] == 0x00).
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, \
+            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+        movi v\n\().16b, #0xff
+    .endr
+    // Guest FPCR: RMode = 0b10 (RM, round toward -Inf), distinct from host RP.
+    mov x0, #(2 << 22)
+    msr fpcr, x0
+    // Guest FPSR: IOC | DZC | OFC | UFC (bits [3:0] = 0xf), distinct from host IXC.
+    mov x0, #0xf
+    msr fpsr, x0
     test_complete
 
     // Handle EL1 floating-point trap.
