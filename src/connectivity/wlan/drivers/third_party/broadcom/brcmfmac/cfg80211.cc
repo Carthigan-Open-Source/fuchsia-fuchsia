@@ -1887,6 +1887,17 @@ static zx_status_t brcmf_configure_wpaie(struct brcmf_if* ifp, const struct brcm
     goto exit;
   }
 
+  if (!is_ap) {
+    // Re-enable key buffering until EAPOL M4 TX completes for WPA/WPA2/WPA3 client connections.
+    bcme_status_t fw_err = BCME_OK;
+    err = brcmf_fil_iovar_int_set(ifp, "buf_key_b4_m4", 1, &fw_err);
+    if (err != ZX_OK) {
+      BRCMF_ERR("Failed to enable buf_key_b4_m4: %s, fw err %s", zx_status_get_string(err),
+                brcmf_fil_get_errstr(fw_err));
+      goto exit;
+    }
+  }
+
 exit:
   return err;
 }
@@ -4256,6 +4267,21 @@ void brcmf_if_connect_req(net_device* ndev,
     BRCMF_DBG(WLANIF, "Connect request from SME exited: unable to reset security iovars");
     status_code = fuchsia_wlan_ieee80211_wire::StatusCode::kJoinFailure;
     goto fail;
+  }
+
+  // Clear any stale 4-way handshake key-buffering state (e.g., from a previous failed WPA2/WPA3
+  // handshake) before installing WEP keys; otherwise firmware silently buffers the WEP key waiting
+  // for an EAPOL M4 that will never happen. WPA/WPA2/WPA3 connections re-enable this in
+  // brcmf_configure_wpaie().
+  {
+    bcme_status_t fw_err = BCME_OK;
+    status = brcmf_fil_iovar_int_set(ifp, "buf_key_b4_m4", 0, &fw_err);
+    if (status != ZX_OK) {
+      BRCMF_ERR("Failed to reset buf_key_b4_m4: %s, fw err %s", zx_status_get_string(status),
+                brcmf_fil_get_errstr(fw_err));
+      status_code = fuchsia_wlan_ieee80211_wire::StatusCode::kJoinFailure;
+      goto fail;
+    }
   }
 
   if (req->has_wep_key_desc() && req->wep_key_desc().has_key() &&

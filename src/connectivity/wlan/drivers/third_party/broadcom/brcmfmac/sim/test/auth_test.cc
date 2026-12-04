@@ -165,6 +165,7 @@ class AuthTest : public SimTest {
   uint16_t auth_;
   uint32_t wpa_auth_;
   uint32_t mfp_ = 0;
+  uint32_t buf_key_b4_m4_ = 0;
   uint16_t rsn_cap_override_ = 12;
   struct brcmf_wsec_key_le wsec_key_;
   SecurityType sec_type_;
@@ -472,6 +473,9 @@ void AuthTest::OnConnectConf(const wlan_fullmac_wire::WlanFullmacImplIfcConnectC
     status = brcmf_fil_bsscfg_int_get(ifp, "mfp", &mfp_);
     EXPECT_EQ(status, ZX_OK);
 
+    status = brcmf_fil_iovar_int_get(ifp, "buf_key_b4_m4", &buf_key_b4_m4_, nullptr);
+    EXPECT_EQ(status, ZX_OK);
+
     // The wsec_key iovar is only meaningful for WEP security
     if (sec_type_ == SEC_TYPE_WEP_SHARED104 || sec_type_ == SEC_TYPE_WEP_SHARED40 ||
         sec_type_ == SEC_TYPE_WEP_OPEN) {
@@ -488,6 +492,7 @@ void AuthTest::OnConnectConf(const wlan_fullmac_wire::WlanFullmacImplIfcConnectC
       // The driver would have set BRCMF_AUTH_MODE_AUTO, but the sim_fw changes auth_ to
       // BRCMF_AUTH_MODE_OPEN when it sees the fake AP rejecting the first auth request.
       EXPECT_EQ(auth_, (uint16_t)BRCMF_AUTH_MODE_OPEN);
+      EXPECT_EQ(buf_key_b4_m4_, 0U);
       EXPECT_EQ(wsec_key_.algo, (uint32_t)CRYPTO_ALGO_WEP128);
       EXPECT_EQ(wsec_key_.len, kWEP104KeyLen);
       EXPECT_EQ(memcmp(test_key13, wsec_key_.data, kWEP104KeyLen), 0);
@@ -495,6 +500,7 @@ void AuthTest::OnConnectConf(const wlan_fullmac_wire::WlanFullmacImplIfcConnectC
     case SEC_TYPE_WEP_SHARED40:
       EXPECT_EQ(wsec_, (uint32_t)WEP_ENABLED);
       EXPECT_EQ(auth_, (uint16_t)BRCMF_AUTH_MODE_AUTO);
+      EXPECT_EQ(buf_key_b4_m4_, 0U);
       EXPECT_EQ(wsec_key_.algo, (uint32_t)CRYPTO_ALGO_WEP1);
       EXPECT_EQ(wsec_key_.len, kWEP40KeyLen);
       EXPECT_EQ(memcmp(test_key5, wsec_key_.data, kWEP40KeyLen), 0);
@@ -502,6 +508,7 @@ void AuthTest::OnConnectConf(const wlan_fullmac_wire::WlanFullmacImplIfcConnectC
     case SEC_TYPE_WEP_OPEN:
       EXPECT_EQ(wsec_, (uint32_t)WEP_ENABLED);
       EXPECT_EQ(auth_, (uint16_t)BRCMF_AUTH_MODE_OPEN);
+      EXPECT_EQ(buf_key_b4_m4_, 0U);
       EXPECT_EQ(wsec_key_.algo, (uint32_t)CRYPTO_ALGO_WEP1);
       EXPECT_EQ(wsec_key_.len, kWEP40KeyLen);
       EXPECT_EQ(memcmp(test_key5, wsec_key_.data, kWEP40KeyLen), 0);
@@ -509,14 +516,17 @@ void AuthTest::OnConnectConf(const wlan_fullmac_wire::WlanFullmacImplIfcConnectC
     case SEC_TYPE_WPA1:
       EXPECT_EQ(wsec_, (uint32_t)(TKIP_ENABLED | AES_ENABLED));
       EXPECT_EQ(wpa_auth_, (uint32_t)WPA_AUTH_PSK);
+      EXPECT_EQ(buf_key_b4_m4_, 1U);
       break;
     case SEC_TYPE_WPA2:
       EXPECT_EQ(wsec_, (uint32_t)(TKIP_ENABLED | AES_ENABLED));
       EXPECT_EQ(wpa_auth_, (uint32_t)WPA2_AUTH_PSK);
+      EXPECT_EQ(buf_key_b4_m4_, 1U);
       break;
     case SEC_TYPE_WPA3:
       EXPECT_EQ(wsec_, (uint32_t)(AES_ENABLED));
       EXPECT_EQ(wpa_auth_, (uint32_t)WPA3_AUTH_SAE_PSK);
+      EXPECT_EQ(buf_key_b4_m4_, 1U);
       break;
     default:
       break;
@@ -1025,6 +1035,72 @@ TEST_F(AuthTest, WPA2MfpNone) {
 
   EXPECT_EQ(connect_status_, wlan_ieee80211::StatusCode::kSuccess);
   EXPECT_EQ(mfp_, BRCMF_MFP_NONE);
+}
+
+// Verify that connecting to WEP after WPA2 clears buf_key_b4_m4 and installs the WEP key, and
+// a subsequent WPA2 connection re-enables buf_key_b4_m4.
+TEST_F(AuthTest, WepAfterWpa2ClearsBufKeyB4M4) {
+  Init();
+
+  // First connect to WPA2; buf_key_b4_m4 should be enabled.
+  sec_type_ = SEC_TYPE_WPA2;
+  ap_.SetSecurity({.auth_handling_mode = simulation::AUTH_TYPE_OPEN,
+                   .sec_type = simulation::SEC_PROTO_TYPE_WPA2});
+  env_->ScheduleNotification(std::bind(&AuthTest::StartConnect, this), zx::msec(10));
+  env_->Run(kTestDuration);
+  ASSERT_EQ(connect_status_, wlan_ieee80211::StatusCode::kSuccess);
+  EXPECT_EQ(buf_key_b4_m4_, 1U);
+
+  // Deauth from the WPA2 AP.
+  auto send_deauth = [this]() {
+    client_ifc_.DeauthenticateFrom(kDefaultBssid,
+                                   wlan_ieee80211::ReasonCode::kLeavingNetworkDisassoc);
+  };
+  env_->ScheduleNotification(send_deauth, zx::msec(10));
+  env_->Run(kTestDuration);
+
+  // Verify buf_key_b4_m4 is cleared before wsec_key is sent: failing wsec_key aborts
+  // brcmf_if_connect_req() before any subsequent connect steps run.
+  WithSimDevice([this](brcmfmac::SimDevice* device) {
+    device->GetSim()->sim_fw->err_inj_.AddErrInjIovar("wsec_key", ZX_ERR_IO, BCME_OK,
+                                                      client_ifc_.iface_id_);
+  });
+  connect_status_ = wlan_ieee80211::StatusCode::kSuccess;
+  sec_type_ = SEC_TYPE_WEP_SHARED40;
+  ap_.SetSecurity({.auth_handling_mode = simulation::AUTH_TYPE_SHARED_KEY,
+                   .sec_type = simulation::SEC_PROTO_TYPE_WEP});
+  env_->ScheduleNotification(std::bind(&AuthTest::StartConnect, this), zx::msec(10));
+  env_->Run(kTestDuration);
+  ASSERT_EQ(connect_status_, wlan_ieee80211::StatusCode::kJoinFailure);
+
+  uint32_t buf_key_b4_m4 = 1;
+  WithSimDevice([this, &buf_key_b4_m4](brcmfmac::SimDevice* device) {
+    brcmf_simdev* sim = device->GetSim();
+    struct brcmf_if* ifp = brcmf_get_ifp(sim->drvr, client_ifc_.iface_id_);
+    EXPECT_EQ(brcmf_fil_iovar_int_get(ifp, "buf_key_b4_m4", &buf_key_b4_m4, nullptr), ZX_OK);
+    sim->sim_fw->err_inj_.DelErrInjIovar("wsec_key");
+  });
+  EXPECT_EQ(buf_key_b4_m4, 0U);
+
+  // Connect to WEP; buf_key_b4_m4 should remain cleared and the WEP key should install.
+  connect_status_ = wlan_ieee80211::StatusCode::kRefusedReasonUnspecified;
+  env_->ScheduleNotification(std::bind(&AuthTest::StartConnect, this), zx::msec(10));
+  env_->Run(kTestDuration);
+  ASSERT_EQ(connect_status_, wlan_ieee80211::StatusCode::kSuccess);
+  EXPECT_EQ(buf_key_b4_m4_, 0U);
+
+  // Deauth from WEP and reconnect to WPA2; buf_key_b4_m4 should be re-enabled.
+  env_->ScheduleNotification(send_deauth, zx::msec(10));
+  env_->Run(kTestDuration);
+
+  connect_status_ = wlan_ieee80211::StatusCode::kRefusedReasonUnspecified;
+  sec_type_ = SEC_TYPE_WPA2;
+  ap_.SetSecurity({.auth_handling_mode = simulation::AUTH_TYPE_OPEN,
+                   .sec_type = simulation::SEC_PROTO_TYPE_WPA2});
+  env_->ScheduleNotification(std::bind(&AuthTest::StartConnect, this), zx::msec(10));
+  env_->Run(kTestDuration);
+  ASSERT_EQ(connect_status_, wlan_ieee80211::StatusCode::kSuccess);
+  EXPECT_EQ(buf_key_b4_m4_, 1U);
 }
 
 }  // namespace wlan::brcmfmac
