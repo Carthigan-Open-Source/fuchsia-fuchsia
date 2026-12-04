@@ -118,22 +118,71 @@ fn format_quoted_string_val(val: &Value) -> Result<String, anyhow::Error> {
     }
 }
 
-fn emit_property_rule_with<F>(
-    content: &mut String,
-    key: &str,
-    val: &Value,
-    format_val: F,
-) -> Result<(), anyhow::Error>
+/// One bind condition with values already formatted as bind-language literals.
+#[derive(Clone, Debug, PartialEq)]
+enum Cond {
+    /// `key == value;`
+    Eq { key: String, value: String },
+    /// `accept key { v1, v2, ... }`. Emitted for any JSON array, even a 1-element one.
+    Accept { key: String, values: Vec<String> },
+    /// `key != v;` once per value.
+    Neq { key: String, values: Vec<String> },
+}
+
+impl Cond {
+    fn key(&self) -> &str {
+        match self {
+            Cond::Eq { key, .. } | Cond::Accept { key, .. } | Cond::Neq { key, .. } => key,
+        }
+    }
+
+    /// Values this condition admits, or `None` for `!=`.
+    fn admitted(&self) -> Option<Vec<&str>> {
+        match self {
+            Cond::Eq { value, .. } => Some(vec![value.as_str()]),
+            Cond::Accept { values, .. } => Some(values.iter().map(String::as_str).collect()),
+            Cond::Neq { .. } => None,
+        }
+    }
+
+    fn emit(&self, out: &mut String) {
+        match self {
+            Cond::Eq { key, value } => out.push_str(&format!("{key} == {value};\n")),
+            Cond::Accept { key, values } => {
+                out.push_str(&format!("accept {key} {{\n"));
+                for v in values {
+                    out.push_str(&format!("  {v},\n"));
+                }
+                out.push_str("}\n");
+            }
+            Cond::Neq { key, values } => {
+                for v in values {
+                    out.push_str(&format!("{key} != {v};\n"));
+                }
+            }
+        }
+    }
+}
+
+fn emit_conds(conds: &[Cond]) -> String {
+    let mut s = String::new();
+    for c in conds {
+        c.emit(&mut s);
+    }
+    s
+}
+
+fn property_cond_with<F>(key: &str, val: &Value, format_val: F) -> Result<Cond, anyhow::Error>
 where
     F: Fn(&Value) -> Result<String, anyhow::Error>,
 {
     match val {
         Value::Array(arr) => {
-            content.push_str(&format!("accept {} {{\n", key));
+            let mut values = Vec::with_capacity(arr.len());
             for v in arr {
-                content.push_str(&format!("  {},\n", format_val(v)?));
+                values.push(format_val(v)?);
             }
-            content.push_str("}\n");
+            Ok(Cond::Accept { key: key.to_string(), values })
         }
         Value::Object(map) => {
             if map.len() != 1 || !map.contains_key("neq") {
@@ -149,33 +198,28 @@ where
                     if neq_vals.is_empty() {
                         return Err(anyhow!("Empty 'neq' list for rule '{}'", key));
                     }
+                    let mut values = Vec::with_capacity(neq_vals.len());
                     for neq_val in neq_vals {
-                        content.push_str(&format!("{} != {};\n", key, format_val(neq_val)?));
+                        values.push(format_val(neq_val)?);
                     }
+                    Ok(Cond::Neq { key: key.to_string(), values })
                 }
                 Some(neq_val) => {
-                    content.push_str(&format!("{} != {};\n", key, format_val(neq_val)?));
+                    Ok(Cond::Neq { key: key.to_string(), values: vec![format_val(neq_val)?] })
                 }
                 None => unreachable!(),
             }
         }
-        _ => {
-            content.push_str(&format!("{} == {};\n", key, format_val(val)?));
-        }
+        _ => Ok(Cond::Eq { key: key.to_string(), value: format_val(val)? }),
     }
-    Ok(())
 }
 
-fn emit_property_rule(content: &mut String, key: &str, val: &Value) -> Result<(), anyhow::Error> {
-    emit_property_rule_with(content, key, val, format_bind_val)
+fn property_cond(key: &str, val: &Value) -> Result<Cond, anyhow::Error> {
+    property_cond_with(key, val, format_bind_val)
 }
 
-fn emit_string_property_rule(
-    content: &mut String,
-    key: &str,
-    val: &Value,
-) -> Result<(), anyhow::Error> {
-    emit_property_rule_with(content, key, val, format_quoted_string_val)
+fn string_property_cond(key: &str, val: &Value) -> Result<Cond, anyhow::Error> {
+    property_cond_with(key, val, format_quoted_string_val)
 }
 
 fn get_effective_protocol(bind: &DmlBind) -> Option<Cow<'_, Value>> {
@@ -189,122 +233,125 @@ fn get_effective_protocol(bind: &DmlBind) -> Option<Cow<'_, Value>> {
     }
 }
 
-fn generate_simple_bind_statements_excluding(
+fn collect_bind_conds(
     bind: &DmlBind,
     trigger: Option<&TriggerKind>,
-) -> Result<String, anyhow::Error> {
-    let mut content = String::new();
+) -> Result<Vec<Cond>, anyhow::Error> {
+    let mut conds = Vec::new();
     if !matches!(trigger, Some(TriggerKind::Protocol(_))) {
         if let Some(proto) = get_effective_protocol(bind) {
-            emit_property_rule(&mut content, "fuchsia.BIND_PROTOCOL", &proto)?;
+            conds.push(property_cond("fuchsia.BIND_PROTOCOL", &proto)?);
         } else if let Some(banjo) = &bind.banjo {
-            content.push_str(&format!("fuchsia.BIND_PROTOCOL == {};\n", banjo));
+            conds.push(Cond::Eq { key: "fuchsia.BIND_PROTOCOL".to_string(), value: banjo.clone() });
         }
     }
     if !matches!(trigger, Some(TriggerKind::Service(_))) {
         if let Some(svc) = &bind.service {
-            content.push_str(&format!("fuchsia.Service == \"{}\";\n", svc));
+            conds.push(Cond::Eq {
+                key: "fuchsia.Service".to_string(),
+                value: format!("\"{}\"", svc),
+            });
         }
     }
     if !matches!(trigger, Some(TriggerKind::Compat(_))) {
         if let Some(compat) = &bind.compat {
-            emit_string_property_rule(&mut content, "fuchsia.COMPATIBLE", compat)?;
+            conds.push(string_property_cond("fuchsia.COMPATIBLE", compat)?);
         }
     }
     if let Some(pci) = &bind.pci {
         if !matches!(trigger, Some(TriggerKind::PciVid(_))) {
             if let Some(vid) = &pci.vid {
-                emit_property_rule(&mut content, "fuchsia.pci.VID", vid)?;
+                conds.push(property_cond("fuchsia.pci.VID", vid)?);
             }
         }
         if !matches!(trigger, Some(TriggerKind::PciDid(_))) {
             if let Some(did) = &pci.did {
-                emit_property_rule(&mut content, "fuchsia.pci.DID", did)?;
+                conds.push(property_cond("fuchsia.pci.DID", did)?);
             }
         }
         if !matches!(trigger, Some(TriggerKind::PciClass(_))) {
             if let Some(class) = &pci.class {
-                emit_property_rule(&mut content, "fuchsia.pci.CLASS", class)?;
+                conds.push(property_cond("fuchsia.pci.CLASS", class)?);
             }
         }
         if let Some(subclass) = &pci.subclass {
-            emit_property_rule(&mut content, "fuchsia.pci.SUBCLASS", subclass)?;
+            conds.push(property_cond("fuchsia.pci.SUBCLASS", subclass)?);
         }
         if let Some(interface) = &pci.interface {
-            emit_property_rule(&mut content, "fuchsia.pci.INTERFACE", interface)?;
+            conds.push(property_cond("fuchsia.pci.INTERFACE", interface)?);
         }
         if let Some(topo) = &pci.topo {
-            emit_property_rule(&mut content, "fuchsia.pci.TOPO", topo)?;
+            conds.push(property_cond("fuchsia.pci.TOPO", topo)?);
         }
     }
     if let Some(usb) = &bind.usb {
         if !matches!(trigger, Some(TriggerKind::UsbVid(_))) {
             if let Some(vid) = &usb.vid {
-                emit_property_rule(&mut content, "fuchsia.usb.VID", vid)?;
+                conds.push(property_cond("fuchsia.usb.VID", vid)?);
             }
         }
         if !matches!(trigger, Some(TriggerKind::UsbPid(_))) {
             if let Some(pid) = &usb.pid {
-                emit_property_rule(&mut content, "fuchsia.usb.PID", pid)?;
+                conds.push(property_cond("fuchsia.usb.PID", pid)?);
             }
         }
         if !matches!(trigger, Some(TriggerKind::UsbClass(_))) {
             if let Some(class) = &usb.class {
-                emit_property_rule(&mut content, "fuchsia.usb.CLASS", class)?;
+                conds.push(property_cond("fuchsia.usb.CLASS", class)?);
             }
         }
         if let Some(subclass) = &usb.subclass {
-            emit_property_rule(&mut content, "fuchsia.usb.SUBCLASS", subclass)?;
+            conds.push(property_cond("fuchsia.usb.SUBCLASS", subclass)?);
         }
         if let Some(protocol) = &usb.protocol {
-            emit_property_rule(&mut content, "fuchsia.usb.PROTOCOL", protocol)?;
+            conds.push(property_cond("fuchsia.usb.PROTOCOL", protocol)?);
         }
     }
     if let Some(node_name) = &bind.node_name {
         if !matches!(trigger, Some(TriggerKind::NodeName(_))) {
-            emit_property_rule(&mut content, "fuchsia.NAME", node_name)?;
+            conds.push(property_cond("fuchsia.NAME", node_name)?);
         }
     }
     if let Some(acpi) = &bind.acpi {
         if let Some(hid) = &acpi.hid {
             if !matches!(trigger, Some(TriggerKind::AcpiHid(_))) {
-                emit_property_rule(&mut content, "fuchsia.acpi.HID", hid)?;
+                conds.push(property_cond("fuchsia.acpi.HID", hid)?);
             }
         }
         if let Some(first_cid) = &acpi.first_cid {
-            emit_property_rule(&mut content, "fuchsia.acpi.FIRST_CID", first_cid)?;
+            conds.push(property_cond("fuchsia.acpi.FIRST_CID", first_cid)?);
         }
         if let Some(bus) = &acpi.bus_type {
             if !matches!(trigger, Some(TriggerKind::AcpiBusType(_))) {
-                emit_property_rule(&mut content, "fuchsia.acpi.BUS_TYPE", bus)?;
+                conds.push(property_cond("fuchsia.acpi.BUS_TYPE", bus)?);
             }
         }
     }
     if let Some(sdio) = &bind.sdio {
         if !matches!(trigger, Some(TriggerKind::SdioVid(_))) {
             if let Some(vid) = &sdio.vid {
-                emit_property_rule(&mut content, "fuchsia.sdio.VID", vid)?;
+                conds.push(property_cond("fuchsia.sdio.VID", vid)?);
             }
         }
         if !matches!(trigger, Some(TriggerKind::SdioPid(_))) {
             if let Some(pid) = &sdio.pid {
-                emit_property_rule(&mut content, "fuchsia.sdio.PID", pid)?;
+                conds.push(property_cond("fuchsia.sdio.PID", pid)?);
             }
         }
         if !matches!(trigger, Some(TriggerKind::SdioFunction(_))) {
             if let Some(function) = &sdio.function {
-                emit_property_rule(&mut content, "fuchsia.sdio.FUNCTION", function)?;
+                conds.push(property_cond("fuchsia.sdio.FUNCTION", function)?);
             }
         }
     }
     if !matches!(trigger, Some(TriggerKind::Id(_))) {
         if let Some(id) = &bind.id {
-            emit_property_rule(&mut content, "fuchsia.ID", id)?;
+            conds.push(property_cond("fuchsia.ID", id)?);
         }
     }
     if !matches!(trigger, Some(TriggerKind::Nand(_))) {
         if let Some(nand) = &bind.nand {
-            emit_property_rule(&mut content, "fuchsia.nand.CLASS", nand)?;
+            conds.push(property_cond("fuchsia.nand.CLASS", nand)?);
         }
     }
     if let Some(rules) = &bind.rules {
@@ -316,10 +363,109 @@ fn generate_simple_bind_statements_excluding(
                     continue;
                 }
             }
-            emit_property_rule(&mut content, key, val)?;
+            conds.push(property_cond(key, val)?);
         }
     }
-    Ok(content)
+    Ok(conds)
+}
+
+fn generate_simple_bind_statements_excluding(
+    bind: &DmlBind,
+    trigger: Option<&TriggerKind>,
+) -> Result<String, anyhow::Error> {
+    Ok(emit_conds(&collect_bind_conds(bind, trigger)?))
+}
+
+/// Folds `one_of` alternatives into one conjunction when every alternative is a flat set of
+/// `==`/`accept` conditions over the same keys, they differ in exactly one key K, and every
+/// non-last alternative whose branch trigger is selected branches on K (so folding preserves
+/// first-trigger-wins semantics). The result is the shared conditions with K replaced by
+/// `accept K { union of K's values }`, in the canonical position of K. Returns `None` (keep the
+/// if/else lowering) otherwise.
+fn try_fold_one_of(alternatives: &[DmlBind]) -> Result<Option<Vec<Cond>>, anyhow::Error> {
+    if alternatives.len() < 2 {
+        return Ok(None);
+    }
+    let mut arms = Vec::with_capacity(alternatives.len());
+    for alt in alternatives {
+        // Nested `one_of` keeps the chain (the inner one_of is still folded on its own when
+        // the arm is lowered). An unfilled `match_name` (program.bind) is silently dropped by
+        // the generator; keep today's lowering (and its "no single-valued property" error)
+        // rather than turning that arm into "match anything".
+        if alt.one_of.is_some() || (alt.match_name == Some(true) && alt.node_name.is_none()) {
+            return Ok(None);
+        }
+        let conds = collect_bind_conds(alt, None)?;
+        // `!=` is never folded: it is not trivial anyway, and leaving it out keeps the change
+        // minimal.
+        if conds.is_empty() || conds.iter().any(|c| matches!(c, Cond::Neq { .. })) {
+            return Ok(None);
+        }
+        // Each key at most once per arm, so "K's value set in this arm" is well defined.
+        let mut seen = std::collections::HashSet::new();
+        if !conds.iter().all(|c| seen.insert(c.key().to_string())) {
+            return Ok(None);
+        }
+        arms.push(conds);
+    }
+
+    let first = &arms[0];
+    let set_of = |arm: &[Cond], key: &str| -> std::collections::BTreeSet<String> {
+        arm.iter()
+            .find(|c| c.key() == key)
+            .and_then(Cond::admitted)
+            .map(|v| v.into_iter().map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    // Same key set in every arm: an arm that leaves K unconstrained is NOT foldable
+    // (OR-absorption would make the rule wider than today's chain).
+    for arm in &arms[1..] {
+        if arm.len() != first.len() || !arm.iter().all(|c| first.iter().any(|f| f.key() == c.key()))
+        {
+            return Ok(None);
+        }
+    }
+    let differing: Vec<&str> = first
+        .iter()
+        .map(Cond::key)
+        .filter(|k| arms[1..].iter().any(|arm| set_of(arm, k) != set_of(first, k)))
+        .collect();
+    let [fold_key] = differing[..] else {
+        return Ok(None);
+    };
+
+    // Preserve first-trigger-wins semantics: if a non-last arm branches on a shared key rather
+    // than `fold_key`, later arms are unreachable under the if/else chain and folding would widen
+    // matching.
+    for alt in &alternatives[..alternatives.len() - 1] {
+        if let Some(trigger) = get_trigger(alt)?
+            && trigger.key() != fold_key
+        {
+            return Ok(None);
+        }
+    }
+
+    // Union of K's values, in first-seen order, de-duplicated.
+    let mut values: Vec<String> = Vec::new();
+    for arm in &arms {
+        for v in arm.iter().find(|c| c.key() == fold_key).and_then(Cond::admitted).unwrap() {
+            if !values.iter().any(|x| x == v) {
+                values.push(v.to_string());
+            }
+        }
+    }
+    Ok(Some(
+        first
+            .iter()
+            .map(|c| {
+                if c.key() == fold_key {
+                    Cond::Accept { key: fold_key.to_string(), values: values.clone() }
+                } else {
+                    c.clone()
+                }
+            })
+            .collect(),
+    ))
 }
 
 enum TriggerKind {
@@ -344,6 +490,29 @@ enum TriggerKind {
 }
 
 impl TriggerKind {
+    fn key(&self) -> &str {
+        match self {
+            TriggerKind::Protocol(_) => "fuchsia.BIND_PROTOCOL",
+            TriggerKind::Service(_) => "fuchsia.Service",
+            TriggerKind::Compat(_) => "fuchsia.COMPATIBLE",
+            TriggerKind::PciVid(_) => "fuchsia.pci.VID",
+            TriggerKind::PciDid(_) => "fuchsia.pci.DID",
+            TriggerKind::PciClass(_) => "fuchsia.pci.CLASS",
+            TriggerKind::UsbVid(_) => "fuchsia.usb.VID",
+            TriggerKind::UsbPid(_) => "fuchsia.usb.PID",
+            TriggerKind::UsbClass(_) => "fuchsia.usb.CLASS",
+            TriggerKind::SdioVid(_) => "fuchsia.sdio.VID",
+            TriggerKind::SdioPid(_) => "fuchsia.sdio.PID",
+            TriggerKind::SdioFunction(_) => "fuchsia.sdio.FUNCTION",
+            TriggerKind::NodeName(_) => "fuchsia.NAME",
+            TriggerKind::AcpiHid(_) => "fuchsia.acpi.HID",
+            TriggerKind::AcpiBusType(_) => "fuchsia.acpi.BUS_TYPE",
+            TriggerKind::Id(_) => "fuchsia.ID",
+            TriggerKind::Nand(_) => "fuchsia.nand.CLASS",
+            TriggerKind::Rule(k, _, _) => k.as_str(),
+        }
+    }
+
     fn condition_str(&self) -> &str {
         match self {
             TriggerKind::Protocol(s)
@@ -533,9 +702,10 @@ fn generate_simple_bind_rules(bind: &DmlBind) -> Result<String, anyhow::Error> {
     generate_simple_bind_rules_excluding(bind, None)
 }
 
-/// Generates the statements for `bind` (except `trigger`), followed by an `if`/`else` chain for
-/// its `one_of` alternatives. An alternative may itself contain `one_of`, which emits a nested
-/// chain inside that alternative's branch.
+/// Generates the statements for `bind` (except `trigger`), followed by its `one_of` alternatives:
+/// either folded into a single conjunction with an `accept` list (via `try_fold_one_of`) or
+/// lowered to an `if`/`else` chain. An alternative may itself contain `one_of`, which lowers
+/// recursively inside that alternative's branch.
 fn generate_simple_bind_rules_excluding(
     bind: &DmlBind,
     trigger: Option<&TriggerKind>,
@@ -546,6 +716,10 @@ fn generate_simple_bind_rules_excluding(
             return Err(anyhow!("'one_of' must list at least one alternative"));
         }
         content.push_str(&generate_simple_bind_statements_excluding(bind, trigger)?);
+        if let Some(folded) = try_fold_one_of(alternatives)? {
+            content.push_str(&emit_conds(&folded));
+            return Ok(content);
+        }
 
         let mut last_had_trigger = false;
         let num_alts = alternatives.len();
@@ -1282,7 +1456,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         .unwrap();
 
         let content = generate_bind_file("nested", &bind, &[], "2026").unwrap();
-        let expected = "if fuchsia.COMPATIBLE == \"vendor,device\" {\n    fuchsia.BIND_AUTOBIND != 1;\n    if fuchsia.ID == 1 {\n        true;\n    } else {\n        fuchsia.ID == 2;\n    }\n} else {\n    fuchsia.ID == 3;\n}\n";
+        let expected = "if fuchsia.COMPATIBLE == \"vendor,device\" {\n    fuchsia.BIND_AUTOBIND != 1;\n    accept fuchsia.ID {\n      1,\n      2,\n    }\n} else {\n    fuchsia.ID == 3;\n}\n";
         assert!(content.ends_with(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
     }
 
@@ -1291,7 +1465,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         // A non-last alternative without a single-valued property cannot be a branch condition.
         for bind_json in [
             serde_json::json!({
-                "one_of": [ { "id": ["a", "b"] }, { "id": "c" } ],
+                "one_of": [ { "id": ["a", "b"] }, { "nand": "c" } ],
             }),
             serde_json::json!({
                 "one_of": [ { "id": 1 }, { "one_of": [ { "id": 2 }, { "id": 4 } ] }, { "id": 3 } ],
@@ -1300,7 +1474,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
                 "one_of": [
                     {
                         "service": "fuchsia.sample.Service",
-                        "one_of": [ { "id": ["a", "b"] }, { "id": "c" } ],
+                        "one_of": [ { "id": ["a", "b"] }, { "nand": "c" } ],
                     },
                     { "id": 3 },
                 ],
@@ -1665,5 +1839,307 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             .unwrap_err()
             .to_string();
         assert!(err.contains("sdio: { function: ... }"), "{err}");
+    }
+
+    #[test]
+    fn test_one_of_fold_single_key_compat() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                { "compat": "fuchsia,test-parent" },
+                { "compat": "fuchsia,test-composite" },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("test", &bind, &[], "2026").unwrap();
+        let expected = "accept fuchsia.COMPATIBLE {\n  \"fuchsia,test-parent\",\n  \"fuchsia,test-composite\",\n}\n";
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+        assert!(!content.contains("if "), "Expected no if/else in:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_fold_shared_conditions_usb_cdc_ecm_shape() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                {
+                    "protocol": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+                    "usb": { "class": 2, "subclass": 6, "protocol": 0 },
+                },
+                {
+                    "protocol": "fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION",
+                    "usb": { "class": 2, "subclass": 6, "protocol": 0 },
+                },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("usb-cdc-ecm", &bind, &[], "2026").unwrap();
+        let expected = concat!(
+            "accept fuchsia.BIND_PROTOCOL {\n",
+            "  fuchsia.usb.BIND_PROTOCOL.INTERFACE,\n",
+            "  fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION,\n",
+            "}\n",
+            "fuchsia.usb.CLASS == 2;\n",
+            "fuchsia.usb.SUBCLASS == 6;\n",
+            "fuchsia.usb.PROTOCOL == 0;\n",
+        );
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+        assert!(!content.contains("if "), "Expected no if/else in:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_fold_merges_existing_accept() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                { "compat": ["a", "b"] },
+                { "compat": "c" },
+                { "compat": "b" },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("merge", &bind, &[], "2026").unwrap();
+        let expected = "accept fuchsia.COMPATIBLE {\n  \"a\",\n  \"b\",\n  \"c\",\n}\n";
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_fold_shared_accept_order_insensitive() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                {
+                    "protocol": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+                    "usb": { "subclass": [1, 2] },
+                },
+                {
+                    "protocol": "fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION",
+                    "usb": { "subclass": [2, 1] },
+                },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("shared_accept", &bind, &[], "2026").unwrap();
+        let expected = concat!(
+            "accept fuchsia.BIND_PROTOCOL {\n",
+            "  fuchsia.usb.BIND_PROTOCOL.INTERFACE,\n",
+            "  fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION,\n",
+            "}\n",
+            "accept fuchsia.usb.SUBCLASS {\n",
+            "  1,\n",
+            "  2,\n",
+            "}\n",
+        );
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_no_fold_two_differing_keys() {
+        // Matches usb-audio's shape: differs in both protocol and usb.subclass.
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                {
+                    "protocol": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+                    "usb": { "class": 1, "subclass": 1, "protocol": 0 },
+                },
+                {
+                    "protocol": "fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION",
+                    "usb": { "class": 1, "subclass": [1, 2], "protocol": 0 },
+                },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("usb-audio", &bind, &[], "2026").unwrap();
+        let expected = concat!(
+            "if fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.INTERFACE {\n",
+            "    fuchsia.usb.CLASS == 1;\n",
+            "    fuchsia.usb.SUBCLASS == 1;\n",
+            "    fuchsia.usb.PROTOCOL == 0;\n",
+            "} else {\n",
+            "    fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION;\n",
+            "    fuchsia.usb.CLASS == 1;\n",
+            "    accept fuchsia.usb.SUBCLASS {\n",
+            "      1,\n",
+            "      2,\n",
+            "    }\n",
+            "    fuchsia.usb.PROTOCOL == 0;\n",
+            "}\n",
+        );
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_no_fold_with_neq() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                { "compat": "a", "id": { "neq": 1 } },
+                { "compat": "b", "id": { "neq": 1 } },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("neq", &bind, &[], "2026").unwrap();
+        let expected = concat!(
+            "// WARNING: THIS FILE IS GENERATED BY dmlc. DO NOT EDIT.\n\n",
+            "if fuchsia.COMPATIBLE == \"a\" {\n",
+            "    fuchsia.ID != 1;\n",
+            "} else {\n",
+            "    fuchsia.COMPATIBLE == \"b\";\n",
+            "    fuchsia.ID != 1;\n",
+            "}\n",
+        );
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_no_fold_different_key_sets() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                { "compat": "a", "id": 1 },
+                { "compat": "b" },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("diff_keys", &bind, &[], "2026").unwrap();
+        let expected = concat!(
+            "// WARNING: THIS FILE IS GENERATED BY dmlc. DO NOT EDIT.\n\n",
+            "if fuchsia.COMPATIBLE == \"a\" {\n",
+            "    fuchsia.ID == 1;\n",
+            "} else {\n",
+            "    fuchsia.COMPATIBLE == \"b\";\n",
+            "}\n",
+        );
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_no_fold_shared_service_trigger() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                { "service": "fuchsia.hardware.test.Service", "id": 1 },
+                { "service": "fuchsia.hardware.test.Service", "id": 2 },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("shared_svc", &bind, &[], "2026").unwrap();
+        let expected = concat!(
+            "using fuchsia;\n\n",
+            "if fuchsia.Service == \"fuchsia.hardware.test.Service\" {\n",
+            "    fuchsia.ID == 1;\n",
+            "} else {\n",
+            "    fuchsia.Service == \"fuchsia.hardware.test.Service\";\n",
+            "    fuchsia.ID == 2;\n",
+            "}\n",
+        );
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_no_fold_shared_compat_trigger() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                { "compat": "vendor,dev", "id": 1 },
+                { "compat": "vendor,dev", "id": 2 },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("shared_compat", &bind, &[], "2026").unwrap();
+        let expected = concat!(
+            "// WARNING: THIS FILE IS GENERATED BY dmlc. DO NOT EDIT.\n\n",
+            "if fuchsia.COMPATIBLE == \"vendor,dev\" {\n",
+            "    fuchsia.ID == 1;\n",
+            "} else {\n",
+            "    fuchsia.COMPATIBLE == \"vendor,dev\";\n",
+            "    fuchsia.ID == 2;\n",
+            "}\n",
+        );
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_fold_node_name() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                { "node_name": "a" },
+                { "node_name": "b" },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("node_name", &bind, &[], "2026").unwrap();
+        let expected = "accept fuchsia.NAME {\n  \"a\",\n  \"b\",\n}\n";
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_fold_keeps_parent_statements() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "service": "fuchsia.hardware.test.Service",
+            "one_of": [
+                { "id": 1 },
+                { "id": 2 },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("parent_stmts", &bind, &[], "2026").unwrap();
+        let expected = concat!(
+            "using fuchsia;\n\n",
+            "fuchsia.Service == \"fuchsia.hardware.test.Service\";\n",
+            "accept fuchsia.ID {\n",
+            "  1,\n",
+            "  2,\n",
+            "}\n",
+        );
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_fold_in_additional_parent_and_primary() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "primary": {
+                "node": "pdev",
+                "one_of": [ { "id": 0 }, { "id": 1 } ],
+            }
+        }))
+        .unwrap();
+        let parent_bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [ { "id": 0 }, { "id": 1 } ]
+        }))
+        .unwrap();
+        let additional = vec![AdditionalParentInfo {
+            parent_name: "extra".to_string(),
+            service_name: Some("fuchsia.hardware.gpio.Service".to_string()),
+            banjo_name: None,
+            transport: "Driver".to_string(),
+            optional: false,
+            bind: Some(parent_bind),
+        }];
+        let content = generate_bind_file("comp", &bind, &additional, "2026").unwrap();
+        let expected_primary =
+            "primary parent \"pdev\" {\n  accept fuchsia.ID {\n    0,\n    1,\n  }\n}\n";
+        let expected_extra = "parent \"extra\" {\n  fuchsia.Service == \"fuchsia.hardware.gpio.Service\";\n  accept fuchsia.ID {\n    0,\n    1,\n  }\n}\n";
+        assert!(content.contains(expected_primary), "Got:\n{content}");
+        assert!(content.contains(expected_extra), "Got:\n{content}");
+        assert!(!content.contains("if "), "Got:\n{content}");
+    }
+
+    #[test]
+    fn test_one_of_fold_nested_inside_branch() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                {
+                    "compat": "vendor,x",
+                    "one_of": [ { "id": 1 }, { "id": 2 } ],
+                },
+                { "id": 3 },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("nested_fold", &bind, &[], "2026").unwrap();
+        let expected = concat!(
+            "if fuchsia.COMPATIBLE == \"vendor,x\" {\n",
+            "    accept fuchsia.ID {\n",
+            "      1,\n",
+            "      2,\n",
+            "    }\n",
+            "} else {\n",
+            "    fuchsia.ID == 3;\n",
+            "}\n",
+        );
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
     }
 }

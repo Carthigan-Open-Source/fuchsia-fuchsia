@@ -2029,4 +2029,116 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_compile_driver_match_name_shared_trigger_not_folded() {
+        let temp_dir = std::env::temp_dir().join("test_temp_match_name_shared_trigger_not_folded");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dml_path = temp_dir.join("sample.dml");
+        let bind_path = temp_dir.join("sample.bind");
+        let cml_path = temp_dir.join("sample.cml");
+
+        // Arm 0's trigger is the shared `fuchsia.NAME == "adc-0"` (not the differing `fuchsia.ID`),
+        // so folding must be skipped to preserve first-trigger-wins semantics.
+        std::fs::write(
+            &dml_path,
+            r#"{
+                name: "sample",
+                composite_name: "sample",
+                use: [
+                    {
+                        name: "pdev",
+                        primary: true,
+                        bind: { compat: "vendor,sample" },
+                    },
+                    {
+                        name: "adc-0",
+                        service: "fuchsia.hardware.adc.Service",
+                        bind: {
+                            one_of: [
+                                { match_name: true, id: 0 },
+                                { match_name: true, id: 1 },
+                            ],
+                        },
+                    },
+                ],
+            }"#,
+        )
+        .unwrap();
+
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: Some(cml_path.to_str().unwrap().to_string()),
+            bind_output: Some(bind_path.to_str().unwrap().to_string()),
+            namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
+        };
+
+        compile_driver(&args, "2026").unwrap();
+        let bind_content = std::fs::read_to_string(&bind_path).unwrap();
+        let expected = concat!(
+            "parent \"adc-0\" {\n",
+            "  fuchsia.Service == \"fuchsia.hardware.adc.Service\";\n",
+            "  if fuchsia.NAME == \"adc-0\" {\n",
+            "      fuchsia.ID == 0;\n",
+            "  } else {\n",
+            "      fuchsia.NAME == \"adc-0\";\n",
+            "      fuchsia.ID == 1;\n",
+            "  }\n",
+            "}\n",
+        );
+        assert!(bind_content.contains(expected), "Expected:\n{expected}\n\nGot:\n{bind_content}");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_driver_program_bind_unfilled_match_name_not_folded() {
+        let temp_dir = std::env::temp_dir().join("test_temp_unfilled_match_name_not_folded");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dml_path = temp_dir.join("sample.dml");
+        let bind_path = temp_dir.join("sample.bind");
+        let cml_path = temp_dir.join("sample.cml");
+
+        std::fs::write(
+            &dml_path,
+            r#"{
+                name: "sample",
+                program: {
+                    bind: {
+                        one_of: [
+                            { match_name: true },
+                            { match_name: true },
+                        ],
+                    },
+                },
+            }"#,
+        )
+        .unwrap();
+
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: Some(cml_path.to_str().unwrap().to_string()),
+            bind_output: Some(bind_path.to_str().unwrap().to_string()),
+            namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
+        };
+
+        let err = compile_driver(&args, "2026").unwrap_err().to_string();
+        assert!(err.contains("has no single-valued property"), "Unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

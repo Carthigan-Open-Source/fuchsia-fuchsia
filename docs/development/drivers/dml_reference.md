@@ -762,7 +762,7 @@ Works for `protocol`, `compat`, `node_name`, `id`, `nand`, PCI properties, USB p
 
 ### 6.2 Conditional branching (one_of)
 
-When matching logic requires branching across different buses or device generations, use `one_of`. `dmlc` inspects each branch's trigger conditions and compiles them into `if ... else if ... else ...` statements.
+When matching logic requires branching across different buses or device generations, use `one_of`. `dmlc` inspects each non-last branch's trigger condition and compiles them into `if ... else if ... else ...` statements:
 
 ```json5
 bind: {
@@ -788,10 +788,9 @@ Generated bind rules:
 ```bind
 if fuchsia.pci.VID == fuchsia.pci.VID.INTEL {
     fuchsia.pci.DID == 0x1234;
-} else if fuchsia.pci.CLASS == 0x02 {
-    fuchsia.pci.SUBCLASS == 0x00;
 } else {
-    false;
+    fuchsia.pci.CLASS == 0x02;
+    fuchsia.pci.SUBCLASS == 0x00;
 }
 ```
 
@@ -831,17 +830,34 @@ Generated bind rules:
 
 ```bind
 if fuchsia.Service == "fuchsia.hardware.pci.Service" {
-    if fuchsia.BIND_PCI_VID == 0x10de {
-        fuchsia.BIND_PCI_DID == 0x01;
-    } else if fuchsia.BIND_PCI_VID == 0x8086 {
-        fuchsia.BIND_PCI_DID == 0x02;
+    if fuchsia.pci.VID == 0x10de {
+        fuchsia.pci.DID == 0x01;
     } else {
-        false;
+        fuchsia.pci.VID == 0x8086;
+        fuchsia.pci.DID == 0x02;
     }
-} else if fuchsia.COMPATIBLE == "fuchsia,fallback" {
-    true;
 } else {
-    false;
+    fuchsia.COMPATIBLE == "fuchsia,fallback";
+}
+```
+
+When a `one_of` has at least two flat alternatives (no nested `one_of`, no `!=`, and no unfilled `match_name`), every alternative constrains the exact same set of keys (each at most once) using only `==` / `accept`, all alternatives differ in exactly one key `K`, and every non-last alternative whose single-valued trigger is selected branches on `K` (rather than a shared key), `dmlc` folds the alternatives into a single `accept` list alongside the shared conditions instead of an `if`/`else` chain:
+
+```json5
+bind: {
+  one_of: [
+    { compat: "fuchsia,test-parent" },
+    { compat: "fuchsia,test-composite" }
+  ]
+}
+```
+
+Generated bind rules:
+
+```bind
+accept fuchsia.COMPATIBLE {
+  "fuchsia,test-parent",
+  "fuchsia,test-composite",
 }
 ```
 
