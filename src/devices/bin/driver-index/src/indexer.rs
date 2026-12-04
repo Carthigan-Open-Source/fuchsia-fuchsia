@@ -353,6 +353,64 @@ impl Indexer {
         })
     }
 
+    fn match_composite_properties_from_drivers<'a>(
+        driver_list: impl Iterator<Item = &'a ResolvedDriver>,
+        parent_properties: &[bind::interpreter::match_bind::DeviceProperties],
+        driver_url_suffix: Option<&str>,
+        context: &str,
+    ) -> Result<fdf::CompositeDriverMatch, i32> {
+        let mut fallback = vec![];
+        let mut non_fallback = vec![];
+
+        for driver in driver_list {
+            if driver.fallback && !non_fallback.is_empty() {
+                break;
+            }
+            if let Some(url_suffix) = driver_url_suffix
+                && !driver.component_url.as_str().ends_with(url_suffix)
+            {
+                continue;
+            }
+            if !matches!(driver.bind_rules, DecodedRules::Composite(_)) {
+                continue;
+            }
+            let matched_composite_result =
+                crate::composite_helper::match_composite_device_properties(
+                    driver,
+                    parent_properties,
+                );
+            if let Ok(Some(matched_composite)) = matched_composite_result {
+                if driver.fallback {
+                    fallback.push(matched_composite);
+                } else {
+                    non_fallback.push(matched_composite);
+                }
+            }
+        }
+
+        match (non_fallback.len(), fallback.len()) {
+            (1, _) => Ok(non_fallback.pop().unwrap()),
+            (0, 1) => Ok(fallback.pop().unwrap()),
+            (0, 0) => Err(Status::NOT_FOUND.into_raw()),
+            (0, _) => {
+                log::error!(
+                    "Failed to match {}: Encountered unsupported behavior: Zero non-fallback drivers and more than one fallback drivers were matched",
+                    context
+                );
+                log::error!("Fallback drivers {:#?}", fallback);
+                Err(Status::NOT_SUPPORTED.into_raw())
+            }
+            _ => {
+                log::error!(
+                    "Failed to match {}: Encountered unsupported behavior: Multiple non-fallback drivers were matched",
+                    context
+                );
+                log::error!("Drivers {:#?}", non_fallback);
+                Err(Status::NOT_SUPPORTED.into_raw())
+            }
+        }
+    }
+
     pub fn match_pending_node(
         &self,
         dependencies: Vec<fdf::ParentSpec2>,
@@ -363,52 +421,134 @@ impl Indexer {
             return Err(Status::NOT_FOUND.into_raw());
         };
 
+        let matched = self.with_drivers(|driver_list| {
+            Self::match_composite_properties_from_drivers(
+                driver_list,
+                &parent_properties,
+                None,
+                "pending node",
+            )
+        })?;
+        Ok(fdi::MatchPendingNodeResult { driver: Some(matched), ..Default::default() })
+    }
+
+    fn match_composite_node_spec_from_drivers<'a>(
+        driver_list: impl Iterator<Item = &'a ResolvedDriver>,
+        args: fdi::MatchCompositeNodeSpecArgs,
+    ) -> Result<fdi::MatchCompositeNodeSpecResult, i32> {
+        let spec_label = args.name.as_deref().unwrap_or("<unnamed>");
+        let Some(parent_properties) = args.parent_properties.as_ref().filter(|p| !p.is_empty())
+        else {
+            log::error!(
+                "Failed to match composite node spec '{}': parent_properties cannot be empty",
+                spec_label
+            );
+            return Err(Status::INVALID_ARGS.into_raw());
+        };
+        let device_properties =
+            crate::composite_helper::convert_parent_properties_to_device_properties(
+                parent_properties,
+            )
+            .inspect_err(|status| {
+                log::error!(
+                    "Failed to convert properties for composite node spec '{}': {}",
+                    spec_label,
+                    Status::err_from_raw(*status)
+                );
+            })?;
+        let context = format!("composite node spec '{}'", spec_label);
+        let matched = Self::match_composite_properties_from_drivers(
+            driver_list,
+            &device_properties,
+            args.driver_url_suffix.as_deref(),
+            &context,
+        )?;
+        if let Some(name) = args.name.as_deref() {
+            log::info!(
+                "Matched '{}' to composite node spec '{}'",
+                crate::composite_helper::get_driver_url(&matched),
+                name
+            );
+        }
+        Ok(fdi::MatchCompositeNodeSpecResult { driver: Some(matched), ..Default::default() })
+    }
+
+    pub fn match_composite_node_spec(
+        &self,
+        args: fdi::MatchCompositeNodeSpecArgs,
+    ) -> Result<fdi::MatchCompositeNodeSpecResult, i32> {
         self.with_drivers(|driver_list| {
-            let mut fallback = vec![];
-            let mut non_fallback = vec![];
+            Self::match_composite_node_spec_from_drivers(driver_list, args)
+        })
+    }
 
-            for driver in driver_list {
-                if driver.fallback && !non_fallback.is_empty() {
-                    break;
-                }
-                if !matches!(driver.bind_rules, DecodedRules::Composite(_)) {
-                    continue;
-                }
-                let matched_composite_result =
-                    crate::composite_helper::match_composite_device_properties(
-                        driver,
-                        &parent_properties,
-                    );
-                if let Ok(Some(matched_composite)) = matched_composite_result {
-                    if driver.fallback {
-                        fallback.push(matched_composite);
-                    } else {
-                        non_fallback.push(matched_composite);
-                    }
-                }
+    fn ensure_batch_response_fits_channel(
+        results: &[fdi::MatchCompositeNodeSpecBatchResult],
+    ) -> Result<(), i32> {
+        // FIDL transaction header (16B) + Result union (16B) + response vector header (16B).
+        const FIDL_RESPONSE_OVERHEAD_BYTES: usize = 48;
+        const WIRE_METADATA_BYTES: usize = 8;
+        let max_bytes = zx::sys::ZX_CHANNEL_MAX_MSG_BYTES as usize;
+        let mut total_bytes = FIDL_RESPONSE_OVERHEAD_BYTES;
+        for entry in results {
+            let entry_bytes = fidl::persist(entry)
+                .map_err(|err| {
+                    log::error!("Failed to measure MatchCompositeNodeSpecs entry size: {:?}", err);
+                    Status::INTERNAL.into_raw()
+                })?
+                .len()
+                .saturating_sub(WIRE_METADATA_BYTES);
+            total_bytes = total_bytes.saturating_add(entry_bytes);
+            if total_bytes > max_bytes {
+                log::error!(
+                    "MatchCompositeNodeSpecs response ({} bytes) exceeds channel limit ({} bytes) for {} specs",
+                    total_bytes,
+                    max_bytes,
+                    results.len()
+                );
+                return Err(Status::OUT_OF_RANGE.into_raw());
             }
+        }
+        Ok(())
+    }
 
-            let matched = match (non_fallback.len(), fallback.len()) {
-                (1, _) => Ok(non_fallback.pop().unwrap()),
-                (0, 1) => Ok(fallback.pop().unwrap()),
-                (0, 0) => Err(Status::NOT_FOUND.into_raw()),
-                (0, _) => {
-                    log::error!(
-                        "Failed to match pending node: Encountered unsupported behavior: Zero non-fallback drivers and more than one fallback drivers were matched"
-                    );
-                    log::error!("Fallback drivers {:#?}", fallback);
-                    Err(Status::NOT_SUPPORTED.into_raw())
-                }
-                _ => {
-                    log::error!(
-                        "Failed to match pending node: Encountered unsupported behavior: Multiple non-fallback drivers were matched"
-                    );
-                    log::error!("Drivers {:#?}", non_fallback);
-                    Err(Status::NOT_SUPPORTED.into_raw())
-                }
-            }?;
-
-            Ok(fdi::MatchPendingNodeResult { driver: Some(matched), ..Default::default() })
+    pub fn match_composite_node_specs(
+        &self,
+        specs: Vec<fdi::MatchCompositeNodeSpecArgs>,
+    ) -> Result<Vec<fdi::MatchCompositeNodeSpecBatchResult>, i32> {
+        if specs.len() > fdi::MAX_MATCH_COMPOSITE_NODE_SPECS as usize {
+            log::error!(
+                "Failed to match composite node specs: batch size {} exceeds max {}",
+                specs.len(),
+                fdi::MAX_MATCH_COMPOSITE_NODE_SPECS
+            );
+            return Err(Status::INVALID_ARGS.into_raw());
+        }
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_drivers(|driver_list| {
+            let composite_drivers: Vec<&ResolvedDriver> = driver_list
+                .filter(|driver| matches!(driver.bind_rules, DecodedRules::Composite(_)))
+                .collect();
+            let mut results = Vec::with_capacity(specs.len());
+            for args in specs {
+                let result = match Self::match_composite_node_spec_from_drivers(
+                    composite_drivers.iter().copied(),
+                    args,
+                ) {
+                    Ok(matched) => match matched.driver {
+                        Some(driver) => fdi::MatchCompositeNodeSpecBatchResult::Driver(driver),
+                        None => fdi::MatchCompositeNodeSpecBatchResult::Status(
+                            Status::NOT_FOUND.into_raw(),
+                        ),
+                    },
+                    Err(status) => fdi::MatchCompositeNodeSpecBatchResult::Status(status),
+                };
+                results.push(result);
+            }
+            Self::ensure_batch_response_fits_channel(&results)?;
+            Ok(results)
         })
     }
 

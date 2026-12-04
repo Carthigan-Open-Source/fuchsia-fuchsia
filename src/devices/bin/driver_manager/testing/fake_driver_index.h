@@ -67,6 +67,16 @@ class FakeDriverIndex final : public fidl::WireServer<fuchsia_driver_index::Driv
     completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
   }
 
+  void MatchCompositeNodeSpec(MatchCompositeNodeSpecRequestView request,
+                              MatchCompositeNodeSpecCompleter::Sync& completer) override {
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  void MatchCompositeNodeSpecs(MatchCompositeNodeSpecsRequestView request,
+                               MatchCompositeNodeSpecsCompleter::Sync& completer) override {
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  }
+
   void MatchPendingNode(MatchPendingNodeRequestView request,
                         MatchPendingNodeCompleter::Sync& completer) override {
     if (!match_pending_node_callback_) {

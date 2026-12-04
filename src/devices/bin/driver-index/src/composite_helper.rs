@@ -27,6 +27,15 @@ pub struct BindRuleCondition {
     pub values: Vec<Symbol>,
 }
 
+pub fn convert_parent_properties_to_device_properties(
+    parent_properties: &[fdf::NodeProperties],
+) -> Result<Vec<DeviceProperties>, zx_status_t> {
+    if parent_properties.is_empty() {
+        return Err(Status::INVALID_ARGS.into_raw());
+    }
+    parent_properties.iter().map(node_to_device_property).collect()
+}
+
 pub fn convert_parents_to_device_properties(
     parents: &[fdf::ParentSpec2],
 ) -> Option<Vec<DeviceProperties>> {

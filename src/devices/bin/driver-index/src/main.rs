@@ -318,6 +318,31 @@ async fn run_index_server_with_timeout(
                         .or_else(ignore_peer_closed)
                         .context("error responding to RebindCompositeNodeSpec")?;
                 }
+                DriverIndexRequest::MatchCompositeNodeSpec { payload, responder } => {
+                    let match_result = indexer.match_composite_node_spec(payload);
+                    responder
+                        .send(match_result.as_ref().map_err(|e| *e))
+                        .or_else(ignore_peer_closed)
+                        .context("error responding to MatchCompositeNodeSpec")?;
+                }
+                DriverIndexRequest::MatchCompositeNodeSpecs { specs, responder } => {
+                    let match_result = indexer.match_composite_node_specs(specs);
+                    let send_result = responder
+                        .send(match_result.as_deref().map_err(|e| *e))
+                        .or_else(ignore_peer_closed);
+
+                    if let Err(fidl::Error::ServerResponseWrite(fidl::TransportError::Status(
+                        Status::OUT_OF_RANGE,
+                    ))) = &send_result
+                    {
+                        send_result.context(format!(
+                            "error responding to MatchCompositeNodeSpecs. Match result was too big: {:?}",
+                            match_result
+                        ))?;
+                    } else {
+                        send_result.context("error responding to MatchCompositeNodeSpecs")?;
+                    }
+                }
                 DriverIndexRequest::SetNotifier { notifier, control_handle: _ } => {
                     indexer.set_notifier(notifier);
                 }
@@ -3666,5 +3691,487 @@ mod tests {
         background_done_sender.send(()).unwrap();
         assert!(fasync::TestExecutor::poll_until_stalled(&mut run).await.is_ready());
         assert!(stalled.get());
+    }
+
+    #[fuchsia::test]
+    async fn test_match_composite_node_spec_stateless_and_batch() {
+        let primary_node_inst = vec![make_abort_ne_symbinst(
+            Symbol::Key("trembler".to_string(), ValueType::Str),
+            Symbol::StringValue("thrasher".to_string()),
+        )];
+        let additional_node_inst = vec![make_abort_ne_symbinst(
+            Symbol::Key("catbird".to_string(), ValueType::Number),
+            Symbol::NumberValue(1),
+        )];
+        let bind_rules = CompositeBindRules {
+            device_name: "mimid".to_string(),
+            symbol_table: HashMap::new(),
+            primary_parent: CompositeParent {
+                name: "catbird".to_string(),
+                instructions: primary_node_inst,
+            },
+            additional_parents: vec![CompositeParent {
+                name: "mockingbird".to_string(),
+                instructions: additional_node_inst,
+            }],
+            optional_parents: vec![],
+            enable_debug: false,
+        };
+        let bytecode = CompiledBindRules::CompositeBind(bind_rules).encode_to_bytecode().unwrap();
+        let rules = DecodedRules::new(bytecode).unwrap();
+
+        let url =
+            cm_types::Url::new("fuchsia-pkg://fuchsia.com/package#driver/dg_matched.cm").unwrap();
+        let base_repo = BaseRepo::Resolved(vec![ResolvedDriver {
+            component_url: url.clone(),
+            bind_rules: rules,
+            bind_bytecode: vec![],
+            colocate: false,
+            device_categories: vec![],
+            fallback: false,
+            package_type: DriverPackageType::Base,
+            package_hash: None,
+            is_dfv2: None,
+            disabled: false,
+        }]);
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<fdi::DriverIndexMarker>();
+        let index = Rc::new(Indexer::new(vec![], base_repo, false));
+        let index_task = run_index_server(index.clone(), stream).fuse();
+        let test_task = async move {
+            assert_eq!(
+                Err(Status::INVALID_ARGS.into_raw()),
+                proxy
+                    .match_composite_node_spec(&fdi::MatchCompositeNodeSpecArgs::default())
+                    .await
+                    .unwrap()
+            );
+
+            let node_1_props = vec![make_property(
+                "trembler",
+                fdf::NodePropertyValue::StringValue("thrasher".to_string()),
+            )];
+            let node_2_props = vec![make_property("catbird", fdf::NodePropertyValue::IntValue(1))];
+            let matched_props = vec![node_1_props, node_2_props.clone()];
+
+            let matched = proxy
+                .match_composite_node_spec(&fdi::MatchCompositeNodeSpecArgs {
+                    name: Some("spec_match".to_string()),
+                    parent_properties: Some(matched_props.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let driver = matched.driver.unwrap();
+            assert_eq!(
+                Some("mimid".to_string()),
+                driver.composite_driver.as_ref().unwrap().composite_name
+            );
+            assert_eq!(
+                Some(url.to_string()),
+                driver.composite_driver.as_ref().unwrap().driver_info.as_ref().unwrap().url
+            );
+
+            assert_eq!(
+                Err(Status::NOT_FOUND.into_raw()),
+                proxy
+                    .match_composite_node_spec(&fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("spec_suffix_mismatch".to_string()),
+                        parent_properties: Some(matched_props.clone()),
+                        driver_url_suffix: Some("other.cm".to_string()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+            );
+
+            let results = proxy
+                .match_composite_node_specs(&[
+                    fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("batch_match".to_string()),
+                        parent_properties: Some(matched_props),
+                        ..Default::default()
+                    },
+                    fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("batch_miss".to_string()),
+                        parent_properties: Some(vec![
+                            vec![make_property(
+                                "trembler",
+                                fdf::NodePropertyValue::StringValue("other".to_string()),
+                            )],
+                            node_2_props,
+                        ]),
+                        ..Default::default()
+                    },
+                    fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("batch_invalid".to_string()),
+                        parent_properties: Some(vec![]),
+                        ..Default::default()
+                    },
+                ])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(results.len(), 3);
+            let fdi::MatchCompositeNodeSpecBatchResult::Driver(ref batch_driver) = results[0]
+            else {
+                panic!("Expected Driver variant, got {:?}", results[0]);
+            };
+            assert_eq!(
+                batch_driver.composite_driver.as_ref().unwrap().composite_name.as_deref(),
+                Some("mimid")
+            );
+            assert_eq!(
+                results[1],
+                fdi::MatchCompositeNodeSpecBatchResult::Status(Status::NOT_FOUND.into_raw())
+            );
+            assert_eq!(
+                results[2],
+                fdi::MatchCompositeNodeSpecBatchResult::Status(Status::INVALID_ARGS.into_raw())
+            );
+        }
+        .fuse();
+
+        futures::pin_mut!(index_task, test_task);
+        futures::select! {
+            result = index_task => panic!("Index task finished: {:?}", result),
+            () = test_task => {},
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_match_composite_node_spec_empty_batch_suffix_and_ambiguous() {
+        let make_composite_driver =
+            |url: &str, device_name: &str, trembler_value: &str, fallback: bool| {
+                let bind_rules = CompositeBindRules {
+                    device_name: device_name.to_string(),
+                    symbol_table: HashMap::new(),
+                    primary_parent: CompositeParent {
+                        name: "catbird".to_string(),
+                        instructions: vec![make_abort_ne_symbinst(
+                            Symbol::Key("trembler".to_string(), ValueType::Str),
+                            Symbol::StringValue(trembler_value.to_string()),
+                        )],
+                    },
+                    additional_parents: vec![CompositeParent {
+                        name: "mockingbird".to_string(),
+                        instructions: vec![make_abort_ne_symbinst(
+                            Symbol::Key("catbird".to_string(), ValueType::Number),
+                            Symbol::NumberValue(1),
+                        )],
+                    }],
+                    optional_parents: vec![],
+                    enable_debug: false,
+                };
+                let bytecode =
+                    CompiledBindRules::CompositeBind(bind_rules).encode_to_bytecode().unwrap();
+                ResolvedDriver {
+                    component_url: cm_types::Url::new(url).unwrap(),
+                    bind_rules: DecodedRules::new(bytecode).unwrap(),
+                    bind_bytecode: vec![],
+                    colocate: false,
+                    device_categories: vec![],
+                    fallback,
+                    package_type: DriverPackageType::Base,
+                    package_hash: None,
+                    is_dfv2: None,
+                    disabled: false,
+                }
+            };
+
+        let first_url = "fuchsia-pkg://fuchsia.com/package#driver/dg_first.cm";
+        let second_url = "fuchsia-pkg://fuchsia.com/package#driver/dg_second.cm";
+        let fallback_1_url = "fuchsia-pkg://fuchsia.com/package#driver/dg_fallback_1.cm";
+        let fallback_2_url = "fuchsia-pkg://fuchsia.com/package#driver/dg_fallback_2.cm";
+        let base_repo = BaseRepo::Resolved(vec![
+            make_composite_driver(first_url, "mimid_first", "thrasher", false),
+            make_composite_driver(second_url, "mimid_second", "thrasher", false),
+            make_composite_driver(fallback_1_url, "mimid_fb_1", "fallback_only", true),
+            make_composite_driver(fallback_2_url, "mimid_fb_2", "fallback_only", true),
+        ]);
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<fdi::DriverIndexMarker>();
+        let index = Rc::new(Indexer::new(vec![], base_repo, false));
+        let index_task = run_index_server(index.clone(), stream).fuse();
+        let test_task = async move {
+            assert_eq!(Ok(Vec::new()), proxy.match_composite_node_specs(&[]).await.unwrap());
+
+            let catbird_prop = vec![make_property("catbird", fdf::NodePropertyValue::IntValue(1))];
+            let non_fallback_props = vec![
+                vec![make_property(
+                    "trembler",
+                    fdf::NodePropertyValue::StringValue("thrasher".to_string()),
+                )],
+                catbird_prop.clone(),
+            ];
+            let fallback_props = vec![
+                vec![make_property(
+                    "trembler",
+                    fdf::NodePropertyValue::StringValue("fallback_only".to_string()),
+                )],
+                catbird_prop.clone(),
+            ];
+            let unmatched_props = vec![
+                vec![make_property(
+                    "trembler",
+                    fdf::NodePropertyValue::StringValue("other".to_string()),
+                )],
+                catbird_prop,
+            ];
+
+            // Ambiguous matches without suffix return NOT_SUPPORTED.
+            assert_eq!(
+                Err(Status::NOT_SUPPORTED.into_raw()),
+                proxy
+                    .match_composite_node_spec(&fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("ambiguous_non_fallback".to_string()),
+                        parent_properties: Some(non_fallback_props.clone()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                Err(Status::NOT_SUPPORTED.into_raw()),
+                proxy
+                    .match_composite_node_spec(&fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("ambiguous_fallback".to_string()),
+                        parent_properties: Some(fallback_props.clone()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+            );
+
+            // Positive driver_url_suffix disambiguates among multiple matching drivers.
+            let matched = proxy
+                .match_composite_node_spec(&fdi::MatchCompositeNodeSpecArgs {
+                    name: Some("suffix_disambiguated".to_string()),
+                    parent_properties: Some(non_fallback_props.clone()),
+                    driver_url_suffix: Some("dg_second.cm".to_string()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let driver = matched.driver.unwrap();
+            assert_eq!(
+                Some("mimid_second".to_string()),
+                driver.composite_driver.as_ref().unwrap().composite_name
+            );
+            assert_eq!(
+                Some(second_url.to_string()),
+                driver.composite_driver.as_ref().unwrap().driver_info.as_ref().unwrap().url
+            );
+
+            let results = proxy
+                .match_composite_node_specs(&[
+                    fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("batch_suffix_match".to_string()),
+                        parent_properties: Some(non_fallback_props.clone()),
+                        driver_url_suffix: Some("dg_second.cm".to_string()),
+                        ..Default::default()
+                    },
+                    fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("batch_ambiguous_non_fallback".to_string()),
+                        parent_properties: Some(non_fallback_props),
+                        ..Default::default()
+                    },
+                    fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("batch_ambiguous_fallback".to_string()),
+                        parent_properties: Some(fallback_props),
+                        ..Default::default()
+                    },
+                    fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("batch_unmatched".to_string()),
+                        parent_properties: Some(unmatched_props),
+                        ..Default::default()
+                    },
+                    fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("batch_invalid".to_string()),
+                        parent_properties: Some(vec![]),
+                        ..Default::default()
+                    },
+                ])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(results.len(), 5);
+            let fdi::MatchCompositeNodeSpecBatchResult::Driver(ref batch_driver) = results[0]
+            else {
+                panic!("Expected Driver variant, got {:?}", results[0]);
+            };
+            assert_eq!(
+                batch_driver.composite_driver.as_ref().unwrap().composite_name.as_deref(),
+                Some("mimid_second")
+            );
+            assert_eq!(
+                batch_driver
+                    .composite_driver
+                    .as_ref()
+                    .unwrap()
+                    .driver_info
+                    .as_ref()
+                    .unwrap()
+                    .url
+                    .as_deref(),
+                Some(second_url)
+            );
+            assert_eq!(
+                results[1],
+                fdi::MatchCompositeNodeSpecBatchResult::Status(Status::NOT_SUPPORTED.into_raw())
+            );
+            assert_eq!(
+                results[2],
+                fdi::MatchCompositeNodeSpecBatchResult::Status(Status::NOT_SUPPORTED.into_raw())
+            );
+            assert_eq!(
+                results[3],
+                fdi::MatchCompositeNodeSpecBatchResult::Status(Status::NOT_FOUND.into_raw())
+            );
+            assert_eq!(
+                results[4],
+                fdi::MatchCompositeNodeSpecBatchResult::Status(Status::INVALID_ARGS.into_raw())
+            );
+        }
+        .fuse();
+
+        futures::pin_mut!(index_task, test_task);
+        futures::select! {
+            result = index_task => panic!("Index task finished: {:?}", result),
+            () = test_task => {},
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_match_composite_node_specs_limits_and_invalid_properties() {
+        let bind_rules = CompositeBindRules {
+            device_name: "large_mimid".to_string(),
+            symbol_table: HashMap::new(),
+            primary_parent: CompositeParent {
+                name: "catbird".to_string(),
+                instructions: vec![make_abort_ne_symbinst(
+                    Symbol::Key("trembler".to_string(), ValueType::Str),
+                    Symbol::StringValue("thrasher".to_string()),
+                )],
+            },
+            additional_parents: vec![],
+            optional_parents: vec![],
+            enable_debug: false,
+        };
+        let bytecode = CompiledBindRules::CompositeBind(bind_rules).encode_to_bytecode().unwrap();
+        let rules = DecodedRules::new(bytecode).unwrap();
+
+        let big_str = "x".repeat(256);
+        let large_categories = vec![
+            crate::resolved_driver::DeviceCategoryDef {
+                category: Some(big_str.clone()),
+                subcategory: Some(big_str),
+            };
+            16
+        ];
+        let url =
+            cm_types::Url::new("fuchsia-pkg://fuchsia.com/package#driver/dg_large.cm").unwrap();
+        let base_repo = BaseRepo::Resolved(vec![ResolvedDriver {
+            component_url: url,
+            bind_rules: rules,
+            bind_bytecode: vec![],
+            colocate: false,
+            device_categories: large_categories,
+            fallback: false,
+            package_type: DriverPackageType::Base,
+            package_hash: None,
+            is_dfv2: None,
+            disabled: false,
+        }]);
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<fdi::DriverIndexMarker>();
+        let index = Rc::new(Indexer::new(vec![], base_repo, false));
+
+        let conflicting_props = vec![vec![
+            make_property("dup_key", fdf::NodePropertyValue::IntValue(1)),
+            make_property("dup_key", fdf::NodePropertyValue::IntValue(2)),
+        ]];
+        let matched_props = vec![vec![make_property(
+            "trembler",
+            fdf::NodePropertyValue::StringValue("thrasher".to_string()),
+        )]];
+
+        // Exceeding MAX_MATCH_COMPOSITE_NODE_SPECS returns INVALID_ARGS.
+        let oversized_batch = vec![fdi::MatchCompositeNodeSpecArgs::default(); 17];
+        assert_eq!(
+            Err(Status::INVALID_ARGS.into_raw()),
+            index.match_composite_node_specs(oversized_batch)
+        );
+
+        let index_task = run_index_server(index.clone(), stream).fuse();
+        let test_task = async move {
+            // Conflicting duplicate properties return INVALID_ARGS rather than NOT_FOUND.
+            assert_eq!(
+                Err(Status::INVALID_ARGS.into_raw()),
+                proxy
+                    .match_composite_node_spec(&fdi::MatchCompositeNodeSpecArgs {
+                        name: Some("conflicting_single".to_string()),
+                        parent_properties: Some(conflicting_props.clone()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+            );
+
+            let batch_res = proxy
+                .match_composite_node_specs(&[fdi::MatchCompositeNodeSpecArgs {
+                    name: Some("conflicting_batch".to_string()),
+                    parent_properties: Some(conflicting_props),
+                    ..Default::default()
+                }])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                batch_res,
+                vec![fdi::MatchCompositeNodeSpecBatchResult::Status(
+                    Status::INVALID_ARGS.into_raw()
+                )]
+            );
+
+            // A small batch of 16 specs matching large drivers would exceed the 64 KiB channel
+            // limit on the response; DriverIndex returns OUT_OF_RANGE instead of closing the
+            // channel, leaving subsequent requests operational.
+            let large_batch: Vec<_> = (0..fdi::MAX_MATCH_COMPOSITE_NODE_SPECS)
+                .map(|i| fdi::MatchCompositeNodeSpecArgs {
+                    name: Some(format!("spec_{i}")),
+                    parent_properties: Some(matched_props.clone()),
+                    ..Default::default()
+                })
+                .collect();
+            assert_eq!(
+                Err(Status::OUT_OF_RANGE.into_raw()),
+                proxy.match_composite_node_specs(&large_batch).await.unwrap()
+            );
+
+            // Channel remains healthy after response-size rejection.
+            let single = proxy
+                .match_composite_node_spec(&fdi::MatchCompositeNodeSpecArgs {
+                    name: Some("after_overflow".to_string()),
+                    parent_properties: Some(matched_props),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                single.driver.unwrap().composite_driver.unwrap().composite_name.as_deref(),
+                Some("large_mimid")
+            );
+        }
+        .fuse();
+
+        futures::pin_mut!(index_task, test_task);
+        futures::select! {
+            result = index_task => panic!("Index task finished: {:?}", result),
+            () = test_task => {},
+        }
     }
 }

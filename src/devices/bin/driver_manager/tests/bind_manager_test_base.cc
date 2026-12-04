@@ -41,6 +41,16 @@ void TestDriverIndex::RebindCompositeNodeSpec(RebindCompositeNodeSpecRequestView
   completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
 }
 
+void TestDriverIndex::MatchCompositeNodeSpec(MatchCompositeNodeSpecRequestView request,
+                                             MatchCompositeNodeSpecCompleter::Sync& completer) {
+  completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+}
+
+void TestDriverIndex::MatchCompositeNodeSpecs(MatchCompositeNodeSpecsRequestView request,
+                                              MatchCompositeNodeSpecsCompleter::Sync& completer) {
+  completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+}
+
 void TestDriverIndex::MatchPendingNode(MatchPendingNodeRequestView request,
                                        MatchPendingNodeCompleter::Sync& completer) {
   completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
