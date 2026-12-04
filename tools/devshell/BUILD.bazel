@@ -51,6 +51,7 @@ _TEST_SCRIPTS = [
     "tests/subcommands/fx_log_test",
     "tests/subcommands/fx_mkzedboot_test",
     "tests/subcommands/fx_ota_test",
+    "tests/subcommands/fx_reboot_test",
     "tests/subcommands/fx_remote_test",
     "tests/subcommands/fx_serve_test",
     "tests/subcommands/fx_set_device_test",
@@ -89,6 +90,7 @@ _DEVSHELL_FILES = [
     "mkzedboot",
     "ota",
     "rbe",
+    "reboot",
     "serve",
     "serve-remote",
     "set",
@@ -187,7 +189,7 @@ write_file(
 
 host_test(
     name = "fx_script_tests",
-    # Runs all 44 devshell bash test scripts.
+    # Runs all 45 devshell bash test scripts.
     timeout = "long",
     binary = ":run_fx_bash_tests_driver",
     data = _TEST_SCRIPTS + _DEVSHELL_FILES + [
