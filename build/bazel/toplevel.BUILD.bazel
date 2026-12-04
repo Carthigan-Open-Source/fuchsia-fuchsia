@@ -204,8 +204,7 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-# AVB test data, compiled into Rust crates with include_str!() and
-# include_bytes!(). third_party/android/platform/external/avb has no
+# AVB tool and test data. third_party/android/platform/external/avb has no
 # BUILD.bazel file, so these targets give Bazel packages a root package label
 # without a slash.
 filegroup(
@@ -230,7 +229,16 @@ filegroup(
 filegroup(
     name = "avbtool_py",
     srcs = ["third_party/android/platform/external/avb/avbtool.py"],
-    visibility = ["//src/sys/pkg/tests/system-tests:__pkg__"],
+    visibility = [
+        "//src/sys/pkg/tests/system-tests:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+filegroup(
+    name = "avb_testkey_rsa4096",
+    srcs = ["third_party/android/platform/external/avb/test/data/testkey_rsa4096.pem"],
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 # Bionic kernel UAPI headers used by //src/lib/android/bionic_compat.
