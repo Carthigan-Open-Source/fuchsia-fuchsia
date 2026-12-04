@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <stdlib.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -177,6 +178,75 @@ TEST(AppendTest, FtruncateAllowedWithWriteOnAppendFd) {
   struct stat st{};
   ASSERT_THAT(fstat(temp_file.fd(), &st), SyscallSucceeds());
   EXPECT_EQ(st.st_size, 0);
+}
+
+// Verifies that a domain with `append` (but not `write`) is denied
+// `open(O_WRONLY | O_APPEND | O_TRUNC)` without truncating or modifying the file.
+TEST(AppendTest, OpenAppendTruncDeniedWithoutWrite) {
+  auto temp_file = ScopedTempFDWithLabel("test_u:object_r:test_append_file_t:s0");
+  ASSERT_TRUE(temp_file.is_valid());
+  constexpr char kInitial[] = "initial";
+  ASSERT_THAT(write(temp_file.fd(), kInitial, sizeof(kInitial) - 1),
+              SyscallSucceedsWithValue(sizeof(kInitial) - 1));
+
+  fbl::unique_fd inotify_fd(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  ASSERT_THAT(inotify_fd.get(), SyscallSucceeds());
+  int wd = inotify_add_watch(inotify_fd.get(), temp_file.name().c_str(),
+                             IN_OPEN | IN_MODIFY | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE);
+  ASSERT_GE(wd, 0) << strerror(errno);
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_append_no_write_t:s0", [&] {
+    EXPECT_THAT(open(temp_file.name().c_str(), O_WRONLY | O_APPEND | O_TRUNC),
+                SyscallFailsWithErrno(EACCES));
+  }));
+
+  // `open()` succeeds for `O_WRONLY | O_APPEND`, then deferred `O_TRUNC` is denied before
+  // modifying the file and closes the handle, emitting `IN_OPEN` and `IN_CLOSE_WRITE` only.
+  struct inotify_event events[2] = {};
+  ASSERT_THAT(read(inotify_fd.get(), events, sizeof(events)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(events))));
+  EXPECT_EQ(events[0].wd, wd);
+  EXPECT_EQ(events[0].mask, static_cast<uint32_t>(IN_OPEN));
+  EXPECT_EQ(events[1].wd, wd);
+  EXPECT_EQ(events[1].mask, static_cast<uint32_t>(IN_CLOSE_WRITE));
+  struct inotify_event extra{};
+  EXPECT_THAT(read(inotify_fd.get(), &extra, sizeof(extra)), SyscallFailsWithErrno(EAGAIN));
+
+  std::string content;
+  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &content));
+  EXPECT_EQ(content, kInitial);
+}
+
+// Verifies that a domain with `write` (but not `append`) is denied
+// `open(O_WRONLY | O_APPEND | O_TRUNC)` before opening or modifying the file.
+TEST(AppendTest, OpenAppendTruncDeniedWithoutAppend) {
+  auto temp_file = ScopedTempFDWithLabel("test_u:object_r:test_append_file_t:s0");
+  ASSERT_TRUE(temp_file.is_valid());
+  constexpr char kInitial[] = "initial";
+  ASSERT_THAT(write(temp_file.fd(), kInitial, sizeof(kInitial) - 1),
+              SyscallSucceedsWithValue(sizeof(kInitial) - 1));
+
+  fbl::unique_fd inotify_fd(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  ASSERT_THAT(inotify_fd.get(), SyscallSucceeds());
+  ASSERT_THAT(inotify_add_watch(inotify_fd.get(), temp_file.name().c_str(),
+                                IN_OPEN | IN_MODIFY | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE),
+              SyscallSucceeds());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_append_no_append_t:s0", [&] {
+    EXPECT_THAT(open(temp_file.name().c_str(), O_WRONLY | O_APPEND | O_TRUNC),
+                SyscallFailsWithErrno(EACCES));
+  }));
+
+  struct inotify_event event{};
+  EXPECT_THAT(read(inotify_fd.get(), &event, sizeof(event)), SyscallFailsWithErrno(EAGAIN));
+
+  std::string content;
+  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &content));
+  EXPECT_EQ(content, kInitial);
 }
 
 }  // namespace

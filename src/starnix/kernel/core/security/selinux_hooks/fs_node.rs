@@ -14,14 +14,15 @@ use super::{
 };
 use crate::task::CurrentTask;
 use crate::vfs::{
-    DirEntry, FsNodeAttrFlags, FsStr, FsString, PathBuilder, UnlinkKind, ValueOrSize, XattrOp,
+    DirEntry, FileObject, FsNodeAttrFlags, FsStr, FsString, PathBuilder, UnlinkKind, ValueOrSize,
+    XattrOp,
 };
 use fuchsia_rcu::RcuReadScope;
 use selinux::policy::{AccessVector, FsUseType};
 use selinux::{
-    CommonFilePermission, CommonFsNodePermission, DirPermission, FileClass, FileSystemLabel,
-    FileSystemLabelingScheme, FileSystemPermission, ForClass, FsNodeClass, InitialSid, PolicyCap,
-    SecurityId, SecurityServer, TaskAttrs,
+    CommonFilePermission, CommonFilePermissionSet, CommonFsNodePermission, DirPermission,
+    FileClass, FileSystemLabel, FileSystemLabelingScheme, FileSystemPermission, ForClass,
+    FsNodeClass, InitialSid, PolicyCap, SecurityId, SecurityServer, TaskAttrs,
 };
 use starnix_logging::{log_debug, log_warn, track_stub};
 use starnix_uapi::arc_key::WeakKey;
@@ -1047,14 +1048,20 @@ pub(in crate::security) fn path_notify(
     Ok(())
 }
 
-/// Checks whether `current_task` can set attributes on `node`.
+/// Checks whether `current_task` can set attributes on `fs_node`.
+///
+/// Changing `SIZE` without an open file handle (`file.is_none()`) requires `open` in addition to
+/// `write` on file-like classes when the `open_perms` policy capability is enabled.
 pub(in crate::security) fn check_fs_node_setattr_access(
     security_server: &SecurityServer,
     current_task: &CurrentTask,
     fs_node: NonPrivateFsNode<'_>,
     attributes: FsNodeAttrFlags,
+    file: Option<&FileObject>,
+    audit_context: Auditable<'_>,
 ) -> Result<(), Errno> {
     let current_sid = current_task_state(current_task).current_sid;
+    let FsNodeSidAndClass { sid, class } = fs_node_effective_sid_and_class(fs_node);
 
     let permissions = if attributes.intersects(
         FsNodeAttrFlags::MODE
@@ -1064,18 +1071,31 @@ pub(in crate::security) fn check_fs_node_setattr_access(
             | FsNodeAttrFlags::TIME_MODIFY
             | FsNodeAttrFlags::CASEFOLD,
     ) {
-        CommonFsNodePermission::SetAttr
+        CommonFsNodePermission::SetAttr.for_class(class).into()
+    } else if attributes.contains(FsNodeAttrFlags::SIZE)
+        && file.is_none()
+        && security_server.is_policycap_enabled(PolicyCap::OpenPerms)
+    {
+        match class {
+            FsNodeClass::File(file_class) => {
+                (CommonFilePermissionSet::from(CommonFsNodePermission::Write)
+                    | CommonFilePermission::Open)
+                    .for_class(file_class)
+            }
+            _ => CommonFsNodePermission::Write.for_class(class).into(),
+        }
     } else {
-        CommonFsNodePermission::Write
+        CommonFsNodePermission::Write.for_class(class).into()
     };
 
-    has_fs_node_permissions(
+    let audit_context = [current_task.into(), audit_context, fs_node.into()];
+    check_permissions(
         &build_permission_check(current_task, security_server),
         current_task,
         current_sid,
-        fs_node,
+        sid,
         permissions,
-        current_task.into(),
+        (&audit_context).into(),
     )
 }
 

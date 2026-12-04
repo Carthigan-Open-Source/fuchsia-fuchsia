@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 #include <tuple>
 
 #include <gtest/gtest.h>
@@ -2239,5 +2240,53 @@ TEST_F(OverlayFsTest, PreexistingLowerHardlinksBreakOnCopyUp) {
   EXPECT_EQ(ReadOverlayFileContent("/lower_hl_a"), "upper");
   EXPECT_EQ(ReadOverlayFileContent("/lower_hl_b"), "lower");
   EXPECT_THAT(flock(fd_b.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
+}
+
+// Verify that opening a lower-layer file with `O_RDONLY | O_TRUNC` copies it up and truncates it,
+// and that `mmap()` and `pread()` on the returned FD independently observe the upper copy rather
+// than the untruncated lower file (plus a smoke check for `fsync()`).
+TEST_F(OverlayFsTest, OpenReadOnlyTruncLowerSwitchesToUpper) {
+  constexpr std::string_view kLowerContent = "lower_content_12345";
+  constexpr std::string_view kUpperContent = "new_upper_data";
+  ASSERT_TRUE(files::WriteFile(lower_ + "/file_mmap", kLowerContent));
+  ASSERT_TRUE(files::WriteFile(lower_ + "/file_read", kLowerContent));
+  ASSERT_TRUE(files::WriteFile(lower_ + "/file_sync", kLowerContent));
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  // 1. Exercise `get_memory()` before any `read()`, `pread()`, or `fsync()` so `OverlayFile` must
+  // switch to the upper copy directly in `get_memory()`.
+  fbl::unique_fd mmap_fd(open((overlay_ + "/file_mmap").c_str(), O_RDONLY | O_TRUNC));
+  ASSERT_THAT(mmap_fd.get(), SyscallSucceeds());
+
+  struct stat st{};
+  ASSERT_THAT(fstat(mmap_fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(ReadFileContent(upper_ + "/file_mmap"), "");
+  EXPECT_EQ(ReadFileContent(lower_ + "/file_mmap"), kLowerContent);
+
+  ASSERT_TRUE(files::WriteFile(overlay_ + "/file_mmap", kUpperContent));
+
+  void* mapped = mmap(nullptr, kUpperContent.size(), PROT_READ, MAP_SHARED, mmap_fd.get(), 0);
+  ASSERT_NE(mapped, MAP_FAILED) << strerror(errno);
+  auto unmap =
+      fit::defer([&] { EXPECT_THAT(munmap(mapped, kUpperContent.size()), SyscallSucceeds()); });
+  EXPECT_EQ(std::string_view(static_cast<const char*>(mapped), kUpperContent.size()),
+            kUpperContent);
+
+  // 2. Exercise `read()` on a separate `O_RDONLY | O_TRUNC` FD before any `mmap()` or `fsync()`.
+  fbl::unique_fd read_fd(open((overlay_ + "/file_read").c_str(), O_RDONLY | O_TRUNC));
+  ASSERT_THAT(read_fd.get(), SyscallSucceeds());
+  ASSERT_TRUE(files::WriteFile(overlay_ + "/file_read", kUpperContent));
+
+  char buf[32] = {};
+  ssize_t n = pread(read_fd.get(), buf, sizeof(buf), 0);
+  ASSERT_THAT(n, SyscallSucceedsWithValue(static_cast<ssize_t>(kUpperContent.size())));
+  EXPECT_EQ(std::string_view(buf, static_cast<size_t>(n)), kUpperContent);
+
+  // 3. Smoke-check `sync()` on a separate `O_RDONLY | O_TRUNC` FD before any `read()` or `mmap()`.
+  fbl::unique_fd sync_fd(open((overlay_ + "/file_sync").c_str(), O_RDONLY | O_TRUNC));
+  ASSERT_THAT(sync_fd.get(), SyscallSucceeds());
+  EXPECT_THAT(fsync(sync_fd.get()), SyscallSucceeds());
 }
 }  // namespace

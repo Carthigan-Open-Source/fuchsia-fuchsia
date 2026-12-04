@@ -143,6 +143,14 @@ impl<'a> FileWriteGuardRef<'a> {
         node.write_guard_state.lock().acquire(mode)?;
         Ok(Self { node, mode })
     }
+
+    /// Transfers ownership of a [`FileWriteGuardMode::WriteFile`] reservation to `expected_node`'s
+    /// caller without releasing it on drop.
+    pub(in crate::vfs) fn disarm_write_file(self, expected_node: &FsNode) {
+        debug_assert_eq!(self.mode, FileWriteGuardMode::WriteFile);
+        debug_assert!(std::ptr::eq(self.node, expected_node));
+        std::mem::forget(self);
+    }
 }
 
 impl Drop for FileWriteGuardRef<'_> {

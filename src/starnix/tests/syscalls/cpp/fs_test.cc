@@ -1699,6 +1699,32 @@ TEST_P(FsMountTest, FailedOpenReadOnlyTruncOnWriteOnlyFileDoesNotTruncate) {
   EXPECT_EQ(st.st_size, static_cast<off_t>(kPayload.size()));
 }
 
+TEST_P(FsMountTest, FailedOpenReadOnlyTruncOnReadOnlyFileDoesNotTruncate) {
+  constexpr std::string_view kPayload = "0123456789abcdef";
+  std::string path = mount_path_ + "/read_only";
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_CREAT | O_RDWR, 0600));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    ASSERT_THAT(write(fd.get(), kPayload.data(), kPayload.size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+  }
+  ASSERT_THAT(chown(path.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+  ASSERT_THAT(chmod(path.c_str(), S_IRUSR | S_IRGRP | S_IROTH), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([path] {
+    ASSERT_TRUE(change_ids(kUser1Uid, kUser1Gid));
+    test_helper::DropAllCapabilities();
+
+    EXPECT_THAT(open(path.c_str(), O_RDONLY | O_TRUNC), SyscallFailsWithErrno(EACCES));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  struct stat st{};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, static_cast<off_t>(kPayload.size()));
+}
+
 TEST_P(FsMountTest, FailedOpenNoAtimeTruncByNonOwnerDoesNotTruncateOrClearSuid) {
   constexpr std::string_view kPayload = "0123456789abcdef";
   std::string path = mount_path_ + "/foreign_suid";

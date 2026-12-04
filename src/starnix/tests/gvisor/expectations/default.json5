@@ -393,7 +393,6 @@
                 "Inotify.ExcludeUnlink",
                 "Inotify.IncludeUnlinkedFile",
                 "Inotify.Exec",
-                "Inotify.OpenWithTruncGeneratesModify",
 
                 // TODO(https://fxbug.dev/568843853): Emit IN_ATTRIB inotify events on setxattr and removexattr.
                 "Inotify.Xattr",

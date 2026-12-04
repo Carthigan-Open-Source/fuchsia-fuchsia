@@ -81,12 +81,6 @@ impl DirentSink for DirentSinkAdapter {
     }
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum UpperCopyMode {
-    MetadataOnly,
-    CopyAll,
-}
-
 /// An `DirEntry` associated with the mount options. This is required because OverlayFs mostly
 /// works at the `DirEntry` level (mounts on the lower, upper and work directories are ignored),
 /// but operation must still depend on mount options.
@@ -315,16 +309,6 @@ impl OverlayNode {
         current_task: &CurrentTask,
         fs: &FileSystem,
     ) -> Result<&ActiveEntry, Errno> {
-        self.ensure_upper_maybe_copy(current_task, UpperCopyMode::CopyAll, fs)
-    }
-
-    /// Same as `ensure_upper()`, but allows to skip copying of the file content.
-    fn ensure_upper_maybe_copy(
-        &self,
-        current_task: &CurrentTask,
-        copy_mode: UpperCopyMode,
-        fs: &FileSystem,
-    ) -> Result<&ActiveEntry, Errno> {
         self.upper.get_or_try_init(|| {
             let lower = self.lower.as_ref().expect("lower is expected when upper is missing");
             let parent = self.parent.as_ref().expect("Parent is expected when upper is missing");
@@ -379,7 +363,7 @@ impl OverlayNode {
                     },
                     |entry| {
                         if link_path.is_none() {
-                            if info.mode.is_reg() && copy_mode == UpperCopyMode::CopyAll {
+                            if info.mode.is_reg() {
                                 copy_file_content(current_task, lower, entry)?;
                                 if info.mode.intersects(FileMode::ISUID | FileMode::ISGID) {
                                     entry.entry().node.fetch_and_refresh_info(current_task)?;
@@ -687,12 +671,7 @@ impl FsNodeOps for OverlayNodeOps {
         self.node.as_mounter(current_task, || {
             if flags.can_write() {
                 // Only upper FS can be writable.
-                let copy_mode = if flags.contains(OpenFlags::TRUNC) {
-                    UpperCopyMode::MetadataOnly
-                } else {
-                    UpperCopyMode::CopyAll
-                };
-                self.node.ensure_upper_maybe_copy(current_task, copy_mode, &node.fs())?;
+                self.node.ensure_upper(current_task, &node.fs())?;
             }
 
             let ops: Box<dyn FileOps> = if node.is_dir() {
@@ -1005,15 +984,23 @@ impl FsNodeOps for OverlayNodeOps {
         &self,
         node: &FsNode,
         current_task: &CurrentTask,
+        file: Option<&FileObject>,
+        audit_context: security::Auditable<'_>,
     ) -> Result<(), Errno> {
         self.node.as_mounter(current_task, || {
             if let Some(upper) = self.node.upper.get() {
-                upper.entry().node.check_truncate_access(current_task)
+                upper.entry().node.check_truncate_access(current_task, file, audit_context)
             } else {
                 // Verify mounter write access against the overlay node without triggering copy-up
                 // on denial; if allowed, `append_lock_write()` copies the file up before
                 // truncation.
-                security::check_fs_node_setattr_access(current_task, node, FsNodeAttrFlags::SIZE)
+                security::check_fs_node_setattr_access(
+                    current_task,
+                    node,
+                    FsNodeAttrFlags::SIZE,
+                    file,
+                    audit_context,
+                )
             }
         })
     }
@@ -1223,6 +1210,34 @@ impl OverlayFile {
             OverlayFileState::Lower(_) => error!(EBADF),
         }
     }
+
+    /// Returns the current backing file handle, reopening from the upper layer if the node has
+    /// been copied up since this file was opened.
+    fn backing_file(&self, current_task: &CurrentTask) -> Result<FileHandle, Errno> {
+        {
+            let state = self.state.read();
+            if matches!(*state, OverlayFileState::Upper(_)) || self.node.upper.get().is_none() {
+                return Ok(state.file().clone());
+            }
+        }
+
+        // Reopen outside `self.state` so `OverlayFsStateLock` is not held across `open_anonymous`.
+        let upper = self.node.upper.get().expect("upper OnceCell cannot be unset");
+        let upper_file =
+            upper.entry().open_anonymous(current_task, self.flags - OpenFlags::TRUNC)?;
+        let mut write_state = self.state.write();
+        let replaced = if matches!(*write_state, OverlayFileState::Lower(_)) {
+            Some(std::mem::replace(&mut *write_state, OverlayFileState::Upper(upper_file.clone())))
+        } else {
+            None
+        };
+        let result = write_state.file().clone();
+        // Drop the lock before dropping any replaced/unused `FileHandle`.
+        std::mem::drop(write_state);
+        std::mem::drop(replaced);
+        std::mem::drop(upper_file);
+        Ok(result)
+    }
 }
 
 impl FileOps for OverlayFile {
@@ -1236,31 +1251,9 @@ impl FileOps for OverlayFile {
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
         self.node.as_mounter(current_task, || {
-            let mut state = self.state.read();
-
-            // Check if the file was promoted to the upper FS. In that case we need to reopen it
-            // from there.
-            if let Some(upper) = self.node.upper.get() {
-                if matches!(*state, OverlayFileState::Lower(_)) {
-                    std::mem::drop(state);
-
-                    {
-                        let mut write_state = self.state.write();
-
-                        // TODO(mariagl): don't hold write_state while calling open_anonymous.
-                        // It may call back into read(), causing lock order inversion.
-                        *write_state = OverlayFileState::Upper(
-                            upper.entry().open_anonymous(current_task, self.flags)?,
-                        );
-                    }
-                    state = self.state.read();
-                }
-            }
-
-            // TODO(mariagl): Drop state here
-            let file = state.file();
+            let file = self.backing_file(current_task)?;
             security::file_permission(current_task, &file, security::PermissionFlags::READ)?;
-            file.ops().read(file, current_task, offset, data)
+            file.ops().read(&file, current_task, offset, data)
         })
     }
 
@@ -1304,17 +1297,15 @@ impl FileOps for OverlayFile {
 
     fn sync(&self, _file: &FileObject, current_task: &CurrentTask) -> Result<(), Errno> {
         self.node.as_mounter(current_task, || {
-            let state = self.state.read();
-            let file = state.file();
-            file.ops().sync(file, current_task)
+            let file = self.backing_file(current_task)?;
+            file.ops().sync(&file, current_task)
         })
     }
 
     fn flush(&self, _file: &FileObject, current_task: &CurrentTask) {
         self.node.as_mounter(current_task, || {
-            let state = self.state.read();
-            let file = state.file();
-            file.ops().flush(file, current_task)
+            let file = self.state.read().file().clone();
+            file.ops().flush(&file, current_task)
         })
     }
 
@@ -1326,12 +1317,11 @@ impl FileOps for OverlayFile {
         prot: starnix_core::mm::ProtectionFlags,
     ) -> Result<Arc<MemoryObject>, Errno> {
         self.node.as_mounter(current_task, || {
-            let state = self.state.read();
-            let file = state.file();
-            // Not that the VMO returned here will not updated if the file is promoted to upper FS
-            // later. This is consistent with OverlayFS behavior on Linux, see
+            let file = self.backing_file(current_task)?;
+            // Note that the VMO returned here will not be updated if the file is promoted to upper
+            // FS later. This is consistent with OverlayFS behavior on Linux, see
             // https://docs.kernel.org/filesystems/overlayfs.html#non-standard-behavior .
-            file.ops().get_memory(file, current_task, length, prot)
+            file.ops().get_memory(&file, current_task, length, prot)
         })
     }
 

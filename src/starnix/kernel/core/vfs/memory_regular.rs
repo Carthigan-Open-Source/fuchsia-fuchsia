@@ -147,15 +147,10 @@ impl FsNodeOps for MemoryRegularNode {
 
     fn create_file_ops(
         &self,
-        node: &FsNode,
+        _node: &FsNode,
         _current_task: &CurrentTask,
         flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
-        if flags.contains(OpenFlags::TRUNC) {
-            // Truncating to zero length must pass the shrink seal check.
-            node.write_guard_state.lock().check_no_seal(SealFlags::SHRINK)?;
-        }
-
         // Produce a VMO handle with rights reduced to those requested in |flags|.
         let scoped_memory = if flags.can_read() && !flags.can_write() {
             self.read_only_memory()?.clone()

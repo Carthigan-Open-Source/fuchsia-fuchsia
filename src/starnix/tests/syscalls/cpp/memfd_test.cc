@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <string>
+#include <string_view>
 
 #include <linux/memfd.h>
 
@@ -393,6 +394,40 @@ TEST_F(MemfdTest, CreateExecutableThenSealThenMap) {
   // Changing execute bits fails with `EPERM`, while non-exec mode changes succeed.
   EXPECT_THAT(fchmod(fd.get(), 0666), SyscallFailsWithErrno(EPERM));
   EXPECT_THAT(fchmod(fd.get(), 0555), SyscallSucceeds());
+}
+
+TEST_F(MemfdTest, OpenTruncRespectsShrinkSeal) {
+  // Opening a 0-byte shrink-sealed memfd with O_TRUNC succeeds because the size does not decrease.
+  ASSERT_THAT(fcntl(fd_.get(), F_ADD_SEALS, F_SEAL_SHRINK), SyscallSucceeds());
+  std::string empty_path = "/proc/self/fd/" + std::to_string(fd_.get());
+  {
+    fbl::unique_fd reopened(open(empty_path.c_str(), O_RDWR | O_TRUNC));
+    EXPECT_THAT(reopened.get(), SyscallSucceeds());
+  }
+  {
+    fbl::unique_fd reopened(open(empty_path.c_str(), O_RDONLY | O_TRUNC));
+    EXPECT_THAT(reopened.get(), SyscallSucceeds());
+  }
+
+  // Opening a non-empty shrink-sealed memfd with O_TRUNC fails with EPERM and preserves its data.
+  fbl::unique_fd nonempty(CreateMemFd());
+  ASSERT_THAT(nonempty.get(), SyscallSucceeds());
+  constexpr std::string_view kPayload = "payload";
+  ASSERT_THAT(write(nonempty.get(), kPayload.data(), kPayload.size()),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+  ASSERT_THAT(fcntl(nonempty.get(), F_ADD_SEALS, F_SEAL_SHRINK), SyscallSucceeds());
+
+  std::string nonempty_path = "/proc/self/fd/" + std::to_string(nonempty.get());
+  EXPECT_THAT(open(nonempty_path.c_str(), O_RDWR | O_TRUNC), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(open(nonempty_path.c_str(), O_RDONLY | O_TRUNC), SyscallFailsWithErrno(EPERM));
+
+  struct stat st{};
+  ASSERT_THAT(fstat(nonempty.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, static_cast<off_t>(kPayload.size()));
+  char buf[16] = {};
+  ssize_t n = pread(nonempty.get(), buf, sizeof(buf), 0);
+  ASSERT_THAT(n, SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+  EXPECT_EQ(std::string_view(buf, static_cast<size_t>(n)), kPayload);
 }
 
 INSTANTIATE_TEST_SUITE_P(MemfdFaultTest, FaultFileTest, ::testing::Values(CreateMemFd));

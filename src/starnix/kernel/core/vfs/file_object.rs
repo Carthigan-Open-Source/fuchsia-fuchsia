@@ -19,8 +19,8 @@ use crate::vfs::fsverity::{
 pub use crate::vfs::pipe::{SpliceInputBuffer, SpliceOutputBuffer};
 use crate::vfs::{
     ActiveNamespaceNode, AppendLockWriteGuard, DirentSink, EpollFileObject, EpollKey, FallocMode,
-    FdTableId, FileMapping, FileSystemHandle, FileWriteGuardMode, FsNodeHandle, FsString,
-    FscryptPolicyFlags, NamespaceNode, RecordLockCommand, RecordLockOwner,
+    FdTableId, FileMapping, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef, FsNodeHandle,
+    FsString, FscryptPolicyFlags, NamespaceNode, RecordLockCommand, RecordLockOwner,
 };
 use starnix_crypt::EncryptionKeyId;
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
@@ -1951,10 +1951,28 @@ impl FileObject {
         name: NamespaceNode,
         flags: OpenFlags,
     ) -> Result<FileHandle, Errno> {
+        Self::new_with_write_guard(current_task, ops, name, flags, None)
+    }
+
+    /// Creates a [`FileObject`] adopting an optional pre-acquired [`FileWriteGuardMode::WriteFile`]
+    /// reservation (falling back to acquiring one if `flags.can_write()` and `write_guard` is
+    /// `None`).
+    pub(in crate::vfs) fn new_with_write_guard(
+        current_task: &CurrentTask,
+        ops: Box<dyn FileOps>,
+        name: NamespaceNode,
+        flags: OpenFlags,
+        write_guard: Option<FileWriteGuardRef<'_>>,
+    ) -> Result<FileHandle, Errno> {
         let _mysterious_node = if flags.can_write() {
-            name.entry.node.write_guard_state.lock().acquire(FileWriteGuardMode::WriteFile)?;
+            if let Some(guard) = write_guard {
+                guard.disarm_write_file(&name.entry.node);
+            } else {
+                name.entry.node.write_guard_state.lock().acquire(FileWriteGuardMode::WriteFile)?;
+            }
             Some(name.entry.node.clone())
         } else {
+            debug_assert!(write_guard.is_none());
             None
         };
         let fs = name.entry.node.fs();

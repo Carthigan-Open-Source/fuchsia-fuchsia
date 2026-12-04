@@ -1170,12 +1170,12 @@ impl CurrentTask {
             }
         };
 
-        let name = if flags.contains(OpenFlags::TMPFILE) {
+        let (name, should_truncate) = if flags.contains(OpenFlags::TMPFILE) {
             // `O_TMPFILE` is incompatible with `O_CREAT`
             if flags.contains(OpenFlags::CREAT) {
                 return error!(EINVAL);
             }
-            name.create_tmpfile(self, mode.with_type(FileMode::IFREG), flags)?
+            (name.create_tmpfile(self, mode.with_type(FileMode::IFREG), flags)?, false)
         } else {
             let mode = name.entry.node.info().mode;
 
@@ -1208,16 +1208,8 @@ impl CurrentTask {
                 return error!(ENOTDIR);
             }
 
-            if flags.contains(OpenFlags::TRUNC) && mode.is_reg() && !created {
-                // You might think we should check file.can_write() at this
-                // point, which is what the docs suggest, but apparently we
-                // are supposed to truncate the file if this task can write
-                // to the underlying node, even if we are opening the file
-                // as read-only. See OpenTest.CanTruncateReadOnly.
-                name.truncate(self, 0)?;
-            }
-
-            name
+            let should_truncate = flags.contains(OpenFlags::TRUNC) && mode.is_reg() && !created;
+            (name, should_truncate)
         };
 
         // If the node has been created, the open operation should not verify access right:
@@ -1226,17 +1218,52 @@ impl CurrentTask {
         // > Note that mode applies only to future accesses of the newly created file; the
         // > open() call that creates a read-only file may well return a  read/write  file
         // > descriptor.
-        let file = if created {
-            name.open(self, OpenAccessCheck::skip(flags))?
+        // Strip `O_TRUNC` before opening the node so filesystems (e.g. FUSE without
+        // `FUSE_ATOMIC_O_TRUNC`, OverlayFS) do not truncate or perform metadata-only copy-up
+        // before `ETXTBSY` and `security::file_open()` checks complete; truncation is performed
+        // explicitly below via `truncate_after_open()`.
+        let open_flags = flags - OpenFlags::TRUNC;
+        let open_access_check = if created || open_check.skip_checks() {
+            OpenAccessCheck::skip(open_flags)
         } else {
-            name.open(self, OpenAccessCheck::new(flags, open_check.access_check()))?
+            let mut access_check = open_check.access_check();
+            if should_truncate
+                && !access_check.permission_flags().contains(security::PermissionFlags::WRITE)
+            {
+                // Require write access during open-time permission checks even for non-writable
+                // opens such as `O_RDONLY | O_TRUNC` (see `OpenTest.CanTruncateReadOnly`), while
+                // preserving `APPEND` on `O_WRONLY | O_APPEND | O_TRUNC` so open-time `append`
+                // checks still run before creating a file handle (with full `write` checked below
+                // via `check_truncate_access()`).
+                access_check = access_check.with_permissions(security::PermissionFlags::WRITE);
+            }
+            OpenAccessCheck::new(open_flags, access_check)
         };
+        let file = name.open(self, open_access_check)?;
 
         // If the new `FileHandle` represents an open file (rather than a handle to a location in
         // the virtual file system, as created with `O_PATH`), then LSM permission checks may be
         // required.
         if !opath {
             security::file_open(self, &file)?;
+        }
+
+        if should_truncate {
+            // Defer `O_TRUNC` truncation until after open-time DAC, `O_NOATIME`, and
+            // `security::file_open()` checks succeed so a failing `open()` never modifies file
+            // size or clears privilege bits.
+            //
+            // Run `check_truncate_access()` with `Some(&file)` so LSM `setattr(SIZE)` `write`
+            // checks still run for `O_WRONLY | O_APPEND | O_TRUNC`, OverlayFS mounter checks, and
+            // filesystems like FUSE without `default_permissions` that skip `FsNode::check_access`.
+            if !open_check.skip_checks() {
+                name.entry.node.check_truncate_access(self, Some(&file), (&name.entry).into())?;
+            }
+            // You might think we should check `file.can_write()` at this point, which is what the
+            // docs suggest, but apparently we are supposed to truncate the file if this task can
+            // write to the underlying node, even if we are opening the file as read-only. See
+            // `OpenTest.CanTruncateReadOnly`.
+            name.truncate_after_open(self)?;
         }
 
         Ok(file)

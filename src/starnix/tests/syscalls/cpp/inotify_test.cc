@@ -4,9 +4,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <lib/fit/defer.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <string>
@@ -15,7 +19,9 @@
 #include <gtest/gtest.h>
 #include <linux/capability.h>
 
+#include "src/lib/files/file.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
@@ -225,6 +231,88 @@ TEST(InotifyTest, AddWatchRequiresReadPermission) {
     EXPECT_GE(dir_wd, 0) << strerror(errno);
   });
   EXPECT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that opening an actively executing binary with `O_TRUNC` fails with `ETXTBSY` without
+// truncating: `O_WRONLY | O_TRUNC` fails before opening (emitting no inotify events), while
+// `O_RDONLY | O_TRUNC` opens read-only before truncation fails (emitting `IN_OPEN` and
+// `IN_CLOSE_NOWRITE`, with no `IN_MODIFY`).
+TEST(InotifyTest, OpenExecutingBinaryWithTruncReturnsEtxtbsy) {
+  test_helper::ScopedTempDir temp_dir;
+  std::string exec_path = temp_dir.path() + "/exec_target";
+  std::string exe_contents;
+  ASSERT_TRUE(files::ReadFileToString("/proc/self/exe", &exe_contents));
+  ASSERT_TRUE(files::WriteFile(exec_path, exe_contents));
+  ASSERT_THAT(chmod(exec_path.c_str(), 0755), SyscallSucceeds());
+
+  struct stat initial_st{};
+  ASSERT_THAT(stat(exec_path.c_str(), &initial_st), SyscallSucceeds());
+  ASSERT_GT(initial_st.st_size, 0);
+
+  pid_t child_pid = fork();
+  ASSERT_GE(child_pid, 0) << strerror(errno);
+  if (child_pid == 0) {
+    if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) != 0) {
+      _exit(1);
+    }
+    raise(SIGSTOP);
+    char* const argv[] = {
+        const_cast<char*>(exec_path.c_str()),
+        const_cast<char*>("--gtest_filter=None"),
+        nullptr,
+    };
+    char* const envp[] = {nullptr};
+    execve(exec_path.c_str(), argv, envp);
+    _exit(127);
+  }
+  bool child_reaped = false;
+  auto cleanup_child = fit::defer([child_pid, &child_reaped] {
+    if (!child_reaped) {
+      kill(child_pid, SIGKILL);
+      int status = 0;
+      HANDLE_EINTR(waitpid(child_pid, &status, 0));
+    }
+  });
+
+  int status = 0;
+  ASSERT_EQ(HANDLE_EINTR(waitpid(child_pid, &status, 0)), child_pid) << strerror(errno);
+  if (WIFEXITED(status) || WIFSIGNALED(status)) {
+    child_reaped = true;
+  }
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) << "status=" << status;
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, nullptr, nullptr), SyscallSucceeds());
+  ASSERT_EQ(HANDLE_EINTR(waitpid(child_pid, &status, 0)), child_pid) << strerror(errno);
+  if (WIFEXITED(status) || WIFSIGNALED(status)) {
+    child_reaped = true;
+  }
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP) << "status=" << status;
+
+  fbl::unique_fd inotify_fd(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  ASSERT_THAT(inotify_fd.get(), SyscallSucceeds());
+  int wd = inotify_add_watch(inotify_fd.get(), exec_path.c_str(),
+                             IN_OPEN | IN_MODIFY | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE);
+  ASSERT_GE(wd, 0) << strerror(errno);
+
+  // Writable open with `O_TRUNC` fails with `ETXTBSY` before opening, emitting no inotify events.
+  EXPECT_THAT(open(exec_path.c_str(), O_WRONLY | O_TRUNC), SyscallFailsWithErrno(ETXTBSY));
+  struct inotify_event event{};
+  EXPECT_THAT(read(inotify_fd.get(), &event, sizeof(event)), SyscallFailsWithErrno(EAGAIN));
+
+  // Read-only open with `O_TRUNC` fails with `ETXTBSY` during deferred truncation after open,
+  // emitting `IN_OPEN` and `IN_CLOSE_NOWRITE` without `IN_MODIFY`.
+  EXPECT_THAT(open(exec_path.c_str(), O_RDONLY | O_TRUNC), SyscallFailsWithErrno(ETXTBSY));
+  struct inotify_event events[2] = {};
+  ASSERT_THAT(read(inotify_fd.get(), events, sizeof(events)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(events))));
+  EXPECT_EQ(events[0].wd, wd);
+  EXPECT_EQ(events[0].mask, static_cast<uint32_t>(IN_OPEN));
+  EXPECT_EQ(events[1].wd, wd);
+  EXPECT_EQ(events[1].mask, static_cast<uint32_t>(IN_CLOSE_NOWRITE));
+  EXPECT_THAT(read(inotify_fd.get(), &event, sizeof(event)), SyscallFailsWithErrno(EAGAIN));
+
+  struct stat after_st{};
+  ASSERT_THAT(stat(exec_path.c_str(), &after_st), SyscallSucceeds());
+  EXPECT_EQ(after_st.st_size, initial_st.st_size);
 }
 
 }  // namespace

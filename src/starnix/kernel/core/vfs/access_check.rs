@@ -62,6 +62,12 @@ impl AccessCheck {
     pub fn reason(&self) -> CheckAccessReason {
         self.reason
     }
+
+    /// Returns a copy of this access check with additional permission flags.
+    pub fn with_permissions(mut self, permissions: impl Into<PermissionFlags>) -> Self {
+        self.permission_flags |= permissions.into();
+        self
+    }
 }
 
 /// Configuration for opening a file, bundling open flags with concrete permission checks.
@@ -69,6 +75,7 @@ impl AccessCheck {
 pub struct OpenAccessCheck {
     open_flags: OpenFlags,
     access_check: AccessCheck,
+    skip_checks: bool,
 }
 
 impl From<OpenFlags> for OpenAccessCheck {
@@ -79,6 +86,7 @@ impl From<OpenFlags> for OpenAccessCheck {
                 permission_flags: open_flags.into(),
                 reason: CheckAccessReason::InternalPermissionChecks,
             },
+            skip_checks: false,
         }
     }
 }
@@ -86,7 +94,7 @@ impl From<OpenFlags> for OpenAccessCheck {
 impl OpenAccessCheck {
     /// Creates an open check with explicit open flags and access check.
     pub fn new(open_flags: OpenFlags, access_check: AccessCheck) -> Self {
-        Self { open_flags, access_check }
+        Self { open_flags, access_check, skip_checks: false }
     }
 
     /// Skips permission checks when opening a file with the specified flags.
@@ -97,6 +105,7 @@ impl OpenAccessCheck {
                 permission_flags: PermissionFlags::empty(),
                 reason: CheckAccessReason::InternalPermissionChecks,
             },
+            skip_checks: true,
         }
     }
 
@@ -108,6 +117,7 @@ impl OpenAccessCheck {
                 permission_flags: PermissionFlags::EXEC,
                 reason: CheckAccessReason::Exec,
             },
+            skip_checks: false,
         }
     }
 
@@ -119,6 +129,11 @@ impl OpenAccessCheck {
     /// Permission checks to perform when opening the file.
     pub fn access_check(&self) -> AccessCheck {
         self.access_check
+    }
+
+    /// Returns whether open-time permission checks were explicitly skipped via [`Self::skip`].
+    pub fn skip_checks(&self) -> bool {
+        self.skip_checks
     }
 }
 
@@ -149,6 +164,11 @@ mod test {
         let for_access = AccessCheck::for_access(Access::READ | Access::WRITE);
         assert_eq!(for_access.permission_flags(), PermissionFlags::READ | PermissionFlags::WRITE);
         assert_eq!(for_access.reason(), CheckAccessReason::Access);
+
+        let rdonly_trunc =
+            AccessCheck::for_internal(OpenFlags::RDONLY).with_permissions(PermissionFlags::WRITE);
+        assert_eq!(rdonly_trunc.permission_flags(), PermissionFlags::READ | PermissionFlags::WRITE);
+        assert_eq!(rdonly_trunc.reason(), CheckAccessReason::InternalPermissionChecks);
     }
 
     #[::fuchsia::test]
@@ -160,20 +180,29 @@ mod test {
             PermissionFlags::READ | PermissionFlags::WRITE
         );
         assert_eq!(from_flags.access_check().reason(), CheckAccessReason::InternalPermissionChecks);
+        assert!(!from_flags.skip_checks());
+
+        // Access mode 3 (`O_ACCMODE`) yields empty permission flags without setting `skip_checks`.
+        let from_accmode = OpenAccessCheck::from(OpenFlags::from_bits_truncate(3));
+        assert_eq!(from_accmode.access_check().permission_flags(), PermissionFlags::empty());
+        assert!(!from_accmode.skip_checks());
 
         let skip_check = OpenAccessCheck::skip(OpenFlags::RDWR | OpenFlags::CREAT);
         assert_eq!(skip_check.open_flags(), OpenFlags::RDWR | OpenFlags::CREAT);
         assert_eq!(skip_check.access_check().permission_flags(), PermissionFlags::empty());
         assert_eq!(skip_check.access_check().reason(), CheckAccessReason::InternalPermissionChecks);
+        assert!(skip_check.skip_checks());
 
         let for_exec = OpenAccessCheck::for_exec();
         assert_eq!(for_exec.open_flags(), OpenFlags::RDONLY);
         assert_eq!(for_exec.access_check().permission_flags(), PermissionFlags::EXEC);
         assert_eq!(for_exec.access_check().reason(), CheckAccessReason::Exec);
+        assert!(!for_exec.skip_checks());
 
         let custom =
             OpenAccessCheck::new(OpenFlags::RDONLY, AccessCheck::for_internal(Access::READ));
         assert_eq!(custom.open_flags(), OpenFlags::RDONLY);
         assert_eq!(custom.access_check().permission_flags(), PermissionFlags::READ);
+        assert!(!custom.skip_checks());
     }
 }

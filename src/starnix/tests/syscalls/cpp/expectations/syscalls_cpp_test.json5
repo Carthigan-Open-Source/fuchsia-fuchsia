@@ -163,11 +163,6 @@
                 // TODO(https://fxbug.dev/588509211): Netstack/Starnix currently support
                 // SO_ATTACH_FILTER only on AF_PACKET sockets.
                 "SocketAttachFilter/SocketAttachFilterTest.AttachValidFilter/*",
-
-                // TODO(https://fxbug.dev/591938350): Defer O_TRUNC truncation until after open
-                // permission checks succeed.
-                "*/FsMountTest.FailedOpenReadOnlyTruncOnWriteOnlyFileDoesNotTruncate/*",
-                "*/FsMountTest.FailedOpenNoAtimeTruncByNonOwnerDoesNotTruncateOrClearSuid/*",
             ],
         },
     ],

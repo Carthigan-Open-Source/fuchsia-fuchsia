@@ -1065,11 +1065,15 @@ pub fn check_file_fcntl_access(
 }
 
 /// Checks whether `current_task` can set attributes on `node`.
-/// Corresponds to the `inode_setattr()` LSM hook.
+///
+/// `file` is `Some` for FD-based updates (such as `ftruncate(2)`) and `None` for path-based
+/// updates (such as `truncate(2)` or `chmod(2)`). Corresponds to the `inode_setattr()` LSM hook.
 pub fn check_fs_node_setattr_access(
     current_task: &CurrentTask,
     node: &FsNode,
     attributes: FsNodeAttrFlags,
+    file: Option<&FileObject>,
+    audit_context: Auditable<'_>,
 ) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.check_fs_node_setattr_access");
     let Some(node) = NonPrivateFsNode::new(node) else {
@@ -1081,6 +1085,8 @@ pub fn check_fs_node_setattr_access(
             current_task,
             node,
             attributes,
+            file,
+            audit_context,
         )
     })
 }

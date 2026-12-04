@@ -19,6 +19,18 @@
             ]
         },
         {
+            "name": "AppendTest.OpenAppendTruncDeniedWithoutAppend",
+            "audit_expectations": [
+                "avc:  denied  { append } for name=\"proc_test_file_QjKLYc\" dev=\"tmpfs\" ino=7 scontext=test_u:test_r:test_append_no_append_t:s0 tcontext=test_u:object_r:test_append_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "AppendTest.OpenAppendTruncDeniedWithoutWrite",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"proc_test_file_QjKLYc\" dev=\"tmpfs\" ino=7 scontext=test_u:test_r:test_append_no_write_t:s0 tcontext=test_u:object_r:test_append_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
             "name": "AppendTest.WriteAllowedAfterPermissiveOpenAndSetEnforce",
             "audit_expectations": [
                 "avc:  denied  { write } for name=\"proc_test_file_uHbXsb\" dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_append_no_write_t:s0 tcontext=test_u:object_r:test_append_file_t:s0 tclass=file permissive=1"

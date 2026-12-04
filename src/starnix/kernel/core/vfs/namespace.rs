@@ -1524,8 +1524,14 @@ impl NamespaceNode {
         open_check: impl Into<OpenAccessCheck>,
     ) -> Result<FileHandle, Errno> {
         let open_check = open_check.into();
-        let ops = self.entry.node.open(current_task, self, open_check)?;
-        FileObject::new(current_task, ops, self.clone(), open_check.open_flags())
+        let (ops, write_guard) = self.entry.node.open(current_task, self, open_check)?;
+        FileObject::new_with_write_guard(
+            current_task,
+            ops,
+            self.clone(),
+            open_check.open_flags(),
+            write_guard,
+        )
     }
 
     /// Create or open a node in the file system.
@@ -2251,7 +2257,25 @@ impl NamespaceNode {
     }
 
     pub fn truncate(&self, current_task: &CurrentTask, length: u64) -> Result<(), Errno> {
-        self.entry.node.truncate(current_task, &self.mount, length)?;
+        self.entry.node.truncate_with_audit(
+            current_task,
+            &self.mount,
+            length,
+            (&self.entry).into(),
+        )?;
+        self.entry.notify_ignoring_excl_unlink(InotifyMask::MODIFY);
+        Ok(())
+    }
+
+    /// Truncates the node to 0 bytes after `open(2)` and `security::file_open()` have succeeded.
+    ///
+    /// Unlike path-based [`Self::truncate`], skips node-level access and `setattr` checks because
+    /// the open path already enforced write access and `check_truncate_access()` (unless
+    /// [`OpenAccessCheck::skip`] was used) and `security::file_open()` already enforced
+    /// `file { open }`. Acquires a [`FileWriteGuardMode::WriteFile`] reservation for the duration
+    /// of the truncation so actively executing files fail with `ETXTBSY`.
+    pub(crate) fn truncate_after_open(&self, current_task: &CurrentTask) -> Result<(), Errno> {
+        self.entry.node.truncate_after_open(current_task)?;
         self.entry.notify_ignoring_excl_unlink(InotifyMask::MODIFY);
         Ok(())
     }

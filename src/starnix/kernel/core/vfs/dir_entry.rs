@@ -276,8 +276,15 @@ impl DirEntry {
         current_task: &CurrentTask,
         flags: OpenFlags,
     ) -> Result<FileHandle, Errno> {
+        let write_guard = self.node.create_write_guard_for_open(flags)?;
         let ops = self.node.create_file_ops(current_task, flags)?;
-        FileObject::new(current_task, ops, NamespaceNode::new_anonymous(self.clone()), flags)
+        FileObject::new_with_write_guard(
+            current_task,
+            ops,
+            NamespaceNode::new_anonymous(self.clone()),
+            flags,
+            write_guard,
+        )
     }
 
     fn lock_children<'a>(self: &'a DirEntryHandle) -> DirEntryLockedChildren<'a> {

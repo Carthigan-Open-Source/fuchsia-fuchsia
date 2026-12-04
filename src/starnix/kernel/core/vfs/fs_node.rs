@@ -829,10 +829,17 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     /// Called by [`FsNode::check_truncate_access`] after the LSM check on `node` itself. Layered
     /// filesystems (such as OverlayFS) override this to also verify access on the underlying node
     /// before privilege bits are cleared or truncation mutates file contents.
+    ///
+    /// `file` is `Some` for both `ftruncate(2)` and deferred `open(2)` `O_TRUNC` (unlike
+    /// [`Self::truncate`] below, where `file` is `None` for `O_TRUNC`), and `None` for path-based
+    /// `truncate(2)`. When forwarded by a layered filesystem, `file` may refer to an outer layered
+    /// [`FileObject`].
     fn check_truncate_access(
         &self,
         _node: &FsNode,
         _current_task: &CurrentTask,
+        _file: Option<&FileObject>,
+        _audit_context: security::Auditable<'_>,
     ) -> Result<(), Errno> {
         Ok(())
     }
@@ -840,8 +847,7 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     /// Change the length of the file.
     ///
     /// `file` is `Some` for `ftruncate(2)` so filesystems like FUSE can use the open file handle.
-    /// It is `None` for path-based `truncate(2)` and for `open(2)` with `O_TRUNC`, which
-    /// truncates before the `FileObject` is created.
+    /// It is `None` for path-based `truncate(2)` and for `open(2)` with `O_TRUNC`.
     fn truncate(
         &self,
         _guard: &AppendLockWriteGuard<'_>,
@@ -1459,18 +1465,25 @@ impl FsNode {
         self.ops().create_file_ops(self, current_task, flags)
     }
 
-    pub fn open(
+    /// Opens `self` for `namespace_node`, enforcing open-time permission checks and acquiring a
+    /// [`FileWriteGuardMode::WriteFile`] reservation before calling `open_device()` or
+    /// `create_file_ops()` for writable opens.
+    ///
+    /// Callers pass the returned [`FileWriteGuardRef`] into [`FileObject::new_with_write_guard`]
+    /// so `FileObject` adopts the reservation directly without re-acquiring or failing with
+    /// `ETXTBSY` after `FileOps` has already been created.
+    pub(in crate::vfs) fn open(
         &self,
         current_task: &CurrentTask,
         namespace_node: &NamespaceNode,
         open_check: impl Into<OpenAccessCheck>,
-    ) -> Result<Box<dyn FileOps>, Errno> {
+    ) -> Result<(Box<dyn FileOps>, Option<FileWriteGuardRef<'_>>), Errno> {
         let open_check = open_check.into();
         let flags = open_check.open_flags();
         // If O_PATH is set, there is no need to create a real FileOps because
         // most file operations are disabled.
         if flags.contains(OpenFlags::PATH) {
-            return Ok(Box::new(OPathOps::new()));
+            return Ok((Box::new(OPathOps::new()), None));
         }
 
         let access_check = open_check.access_check();
@@ -1501,18 +1514,24 @@ impl FsNode {
                 if namespace_node.mount.flags().contains(MountFlags::NODEV) {
                     return error!(EACCES);
                 }
+                let write_guard = self.create_write_guard_for_open(flags)?;
                 let device_mode = if mode.is_chr() { DeviceMode::Char } else { DeviceMode::Block };
-                current_task.kernel().open_device(
+                let ops = current_task.kernel().open_device(
                     current_task,
                     namespace_node,
                     flags,
                     rdev,
                     device_mode,
-                )
+                )?;
+                Ok((ops, write_guard))
             }
             // UNIX domain sockets can't be opened.
             FileMode::IFSOCK => error!(ENXIO),
-            _ => self.create_file_ops(current_task, flags),
+            _ => {
+                let write_guard = self.create_write_guard_for_open(flags)?;
+                let ops = self.create_file_ops(current_task, flags)?;
+                Ok((ops, write_guard))
+            }
         }
     }
 
@@ -1936,11 +1955,38 @@ impl FsNode {
         FileWriteGuardRef::new(self, mode)
     }
 
+    /// Acquires a [`FileWriteGuardMode::WriteFile`] reservation if `flags` allow writing
+    /// (excluding `O_PATH` opens).
+    pub(in crate::vfs) fn create_write_guard_for_open(
+        &self,
+        flags: OpenFlags,
+    ) -> Result<Option<FileWriteGuardRef<'_>>, Errno> {
+        flags
+            .can_write()
+            .then(|| self.create_write_guard(FileWriteGuardMode::WriteFile))
+            .transpose()
+    }
+
     pub fn truncate(
         &self,
         current_task: &CurrentTask,
         mount: &MountInfo,
         length: u64,
+    ) -> Result<(), Errno> {
+        self.truncate_with_audit(
+            current_task,
+            mount,
+            length,
+            security::Auditable::Location(std::panic::Location::caller()),
+        )
+    }
+
+    pub(in crate::vfs) fn truncate_with_audit(
+        &self,
+        current_task: &CurrentTask,
+        mount: &MountInfo,
+        length: u64,
+        audit_context: security::Auditable<'_>,
     ) -> Result<(), Errno> {
         if self.is_dir() {
             return error!(EISDIR);
@@ -1954,14 +2000,15 @@ impl FsNode {
             mount,
             Access::WRITE,
             CheckAccessReason::InternalPermissionChecks,
-            security::Auditable::Location(std::panic::Location::caller()),
+            audit_context,
         )?;
+        if length > MAX_LFS_FILESIZE as u64 {
+            return error!(EINVAL);
+        }
+        self.check_truncate_access(current_task, None, audit_context)?;
 
         // Per `truncate(2)`:
         // "ETXTBSY: The file is an executable file that is being executed."
-        // And per `open(2)` (`O_TRUNC` / `ETXTBSY`), which routes truncation through here:
-        // "ETXTBSY: pathname refers to an executable image which is currently being executed
-        // and write access was requested."
         //
         // Hold a `FileWriteGuardMode::WriteFile` reservation for the duration of the truncation so
         // that truncating an actively executing file fails with `ETXTBSY`, and any concurrent
@@ -1974,6 +2021,27 @@ impl FsNode {
         let _write_guard = self.create_write_guard(FileWriteGuardMode::WriteFile)?;
 
         self.truncate_common(current_task, None, length)
+    }
+
+    /// Truncates the node to 0 bytes after `open(2)` and `security::file_open()` have succeeded.
+    ///
+    /// Callers must have already enforced open-time write access and `check_truncate_access()`
+    /// (unless [`OpenAccessCheck::skip`] was requested). Acquires a
+    /// [`FileWriteGuardMode::WriteFile`] reservation for the duration of the truncation so
+    /// actively executing files fail with `ETXTBSY` even for non-writable `O_TRUNC` opens.
+    pub(in crate::vfs) fn truncate_after_open(
+        &self,
+        current_task: &CurrentTask,
+    ) -> Result<(), Errno> {
+        if self.is_dir() {
+            return error!(EISDIR);
+        }
+        // Only regular files can be truncated.
+        if !self.is_reg() {
+            return error!(EINVAL);
+        }
+        let _write_guard = self.create_write_guard(FileWriteGuardMode::WriteFile)?;
+        self.truncate_common(current_task, None, 0)
     }
 
     /// Avoid calling this method directly. You probably want to call `FileObject::ftruncate()`
@@ -1989,6 +2057,9 @@ impl FsNode {
             // directories also return `EINVAL` rather than `EISDIR`.
             //
             // See https://man7.org/linux/man-pages/man2/ftruncate.2.html#ERRORS
+            return error!(EINVAL);
+        }
+        if length > MAX_LFS_FILESIZE as u64 {
             return error!(EINVAL);
         }
 
@@ -2007,16 +2078,34 @@ impl FsNode {
         // "With ftruncate(), the file must be open for writing; with truncate(),
         // the file must be writable."
 
+        self.check_truncate_access(current_task, Some(file), (&file.name.entry).into())?;
         self.truncate_common(current_task, Some(file), length)
     }
 
     /// Checks whether `current_task` is allowed to change the size of this node via truncation.
-    pub fn check_truncate_access(&self, current_task: &CurrentTask) -> Result<(), Errno> {
-        security::check_fs_node_setattr_access(current_task, self, FsNodeAttrFlags::SIZE)?;
-        self.ops().check_truncate_access(self, current_task)
+    ///
+    /// `file` is `Some` for both `ftruncate(2)` and deferred `open(2)` `O_TRUNC` (unlike
+    /// [`FsNodeOps::truncate`], where `file` is `None` for `O_TRUNC`), and `None` for path-based
+    /// `truncate(2)`. When forwarded by a layered filesystem, `file` may refer to an outer layered
+    /// [`FileObject`].
+    pub fn check_truncate_access(
+        &self,
+        current_task: &CurrentTask,
+        file: Option<&FileObject>,
+        audit_context: security::Auditable<'_>,
+    ) -> Result<(), Errno> {
+        security::check_fs_node_setattr_access(
+            current_task,
+            self,
+            FsNodeAttrFlags::SIZE,
+            file,
+            audit_context,
+        )?;
+        self.ops().check_truncate_access(self, current_task, file, audit_context)
     }
 
-    // Called by `truncate` and `ftruncate` above.
+    // Called by `truncate_with_audit`, `truncate_after_open`, and `ftruncate` above.
+    // Callers are responsible for enforcing access checks before calling this method.
     fn truncate_common(
         &self,
         current_task: &CurrentTask,
@@ -2026,7 +2115,6 @@ impl FsNode {
         if length > MAX_LFS_FILESIZE as u64 {
             return error!(EINVAL);
         }
-        self.check_truncate_access(current_task)?;
         let guard = self.ops().append_lock_write(self, current_task)?;
         self.check_size_limit(current_task, length)?;
         self.clear_privilege_bits(current_task)?;
@@ -2336,7 +2424,13 @@ impl FsNode {
             return error!(ENOTSUP);
         }
         if !force {
-            security::check_fs_node_setattr_access(current_task, &self, has)?;
+            security::check_fs_node_setattr_access(
+                current_task,
+                &self,
+                has,
+                None,
+                security::Auditable::None,
+            )?;
         }
 
         // Call `update_attributes(..)` if any persisted attributes changed.
@@ -3151,6 +3245,7 @@ mod tests {
     };
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::mount_flags::MountpointFlags;
+    use std::sync::atomic::AtomicBool;
     use zerocopy::IntoBytes;
 
     #[::fuchsia::test]
@@ -3929,6 +4024,125 @@ mod tests {
                 error!(EIO)
             );
             assert!(!mutator_called);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_open_acquires_write_guard_before_create_file_ops() {
+        struct CountingOpenNode {
+            create_file_ops_called: Arc<AtomicBool>,
+            fail_open: Arc<AtomicBool>,
+        }
+
+        impl FsNodeOps for CountingOpenNode {
+            fs_node_impl_not_dir!();
+
+            fn create_file_ops(
+                &self,
+                node: &FsNode,
+                _current_task: &CurrentTask,
+                flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                self.create_file_ops_called.store(true, Ordering::SeqCst);
+                if flags.can_write() {
+                    assert_eq!(
+                        node.create_write_guard(FileWriteGuardMode::ExecMapping).unwrap_err(),
+                        errno!(ETXTBSY)
+                    );
+                }
+                if self.fail_open.load(Ordering::SeqCst) {
+                    return error!(EIO);
+                }
+                Ok(Box::new(crate::device::mem::DevNull))
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let root = current_task.fs().root();
+            let called = Arc::new(AtomicBool::new(false));
+            let fail_open = Arc::new(AtomicBool::new(false));
+            let node = FsNode::new_uncached(
+                1,
+                CountingOpenNode {
+                    create_file_ops_called: called.clone(),
+                    fail_open: fail_open.clone(),
+                },
+                &root.entry.node.fs(),
+                FsNodeInfo::new(mode!(IFREG, 0o755), FsCred::root()),
+                FsNodeFlags::empty(),
+            );
+            let dir_entry = crate::vfs::DirEntry::new_uncached(node.clone(), None, "".into());
+            let ns_node = NamespaceNode::new_anonymous(dir_entry.clone());
+
+            let exec_guard = node
+                .create_write_guard(FileWriteGuardMode::ExecMapping)
+                .expect("acquire exec guard");
+
+            assert_eq!(
+                ns_node.open(&current_task, OpenFlags::WRONLY).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            assert!(!called.load(Ordering::SeqCst));
+
+            assert_eq!(
+                dir_entry.open_anonymous(&current_task, OpenFlags::RDWR).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            assert!(!called.load(Ordering::SeqCst));
+
+            std::mem::drop(exec_guard);
+
+            // Once `ExecMapping` is released, writable open succeeds and adopts the `WriteFile`
+            // guard (blocking `ExecMapping` while the file remains open, and releasing it cleanly
+            // once the file is dropped and released).
+            let file = ns_node.open(&current_task, OpenFlags::WRONLY).expect("open WRONLY");
+            assert!(called.load(Ordering::SeqCst));
+            assert_eq!(
+                node.create_write_guard(FileWriteGuardMode::ExecMapping).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            std::mem::drop(file);
+            current_task.trigger_delayed_releaser();
+            let exec_guard = node
+                .create_write_guard(FileWriteGuardMode::ExecMapping)
+                .expect("exec guard after releasing writable file");
+            std::mem::drop(exec_guard);
+
+            let anon_file =
+                dir_entry.open_anonymous(&current_task, OpenFlags::RDWR).expect("open_anonymous");
+            assert_eq!(
+                node.create_write_guard(FileWriteGuardMode::ExecMapping).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            std::mem::drop(anon_file);
+            current_task.trigger_delayed_releaser();
+            let exec_guard = node
+                .create_write_guard(FileWriteGuardMode::ExecMapping)
+                .expect("exec guard after releasing anonymous writable file");
+            std::mem::drop(exec_guard);
+
+            // If `create_file_ops()` fails after the `WriteFile` guard was pre-acquired, the guard
+            // must be released on the error path.
+            fail_open.store(true, Ordering::SeqCst);
+            called.store(false, Ordering::SeqCst);
+            assert_eq!(ns_node.open(&current_task, OpenFlags::WRONLY).unwrap_err(), errno!(EIO));
+            assert!(called.load(Ordering::SeqCst));
+            let exec_guard = node
+                .create_write_guard(FileWriteGuardMode::ExecMapping)
+                .expect("exec guard after failed open");
+            std::mem::drop(exec_guard);
+
+            called.store(false, Ordering::SeqCst);
+            assert_eq!(
+                dir_entry.open_anonymous(&current_task, OpenFlags::RDWR).unwrap_err(),
+                errno!(EIO)
+            );
+            assert!(called.load(Ordering::SeqCst));
+            let exec_guard = node
+                .create_write_guard(FileWriteGuardMode::ExecMapping)
+                .expect("exec guard after failed open_anonymous");
+            std::mem::drop(exec_guard);
         })
         .await;
     }
