@@ -12,6 +12,7 @@
     ],
     program: {
         binary: "driver/framebuffer-intel-display.so",
+        fallback: "true",
     },
     use: [
         {
@@ -21,45 +22,6 @@
             bind: {
                 pci: {
                     vid: "pci.VID.INTEL",
-
-                    // Reject device IDs supported by `intel-display`, so they
-                    // bind to `intel-display` instead.
-                    did: {
-                        neq: [
-                            "0x191b",
-                            "0x1912",
-                            "0x191d",
-                            "0x1902",
-                            "0x1916",
-                            "0x191e",
-                            "0x1906",
-                            "0x190b",
-                            "0x1926",
-                            "0x1927",
-                            "0x1923",
-                            "0x193b",
-                            "0x192d",
-                            "0x193d",
-                            "0x5916",
-                            "0x591c",
-                            "0x591e",
-                            "0x591b",
-                            "0x5912",
-                            "0x5926",
-                            "0x5906",
-                            "0x5927",
-                            "0x5902",
-                            "0x591a",
-                            "0x591d",
-                            "0x3ea5",
-                            "0x9a49",
-                            "0x9a78",
-                            "0x9a40",
-                            "0x9a60",
-                            "0x9a68",
-                            "0x9a70",
-                        ],
-                    },
                     class: "pci.CLASS.DISPLAY",
                 },
             },

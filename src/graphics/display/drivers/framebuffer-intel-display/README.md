@@ -1,8 +1,9 @@
 # Intel Framebuffer Display Driver
 
 This is a simple display driver for Intel GPUs that uses the framebuffer
-configured by the bootloader. It is intended for early-boot use before
-`intel-display` is available.
+configured by the bootloader. It is a fallback driver used when
+`intel-display` does not bind (for unsupported GPUs, or when `intel-display`
+is disabled).
 
 ## Manual testing
 
@@ -11,9 +12,14 @@ driver must be validated using this manual test.
 
 Start with a [supported Intel device][fuchsia-hardware-support].
 
-1. Replace the PCI device IDs from
+Because `framebuffer-intel-display` is a fallback driver, it binds to any Intel
+PCI display device automatically whenever `intel-display` (or another
+non-fallback driver) does not bind.
+
+1. Prevent `intel-display` from binding, either by disabling it (`ffx driver
+   disable`) or by replacing the PCI device IDs in
    `src/graphics/display/drivers/intel-display/meta/intel-display.dml` with
-   `"0xFFFF"` so the display device won't bind to `intel-display`:
+   `"0xFFFF"`:
 
    ```
    {
@@ -32,39 +38,20 @@ Start with a [supported Intel device][fuchsia-hardware-support].
    }
    ```
 
-2. Remove the rejected PCI device IDs from the framebuffer driver bind rules in
-   `src/graphics/display/drivers/framebuffer-intel-display/meta/framebuffer-intel-display.dml`:
-
-   ```
-   {
-       name: "pci",
-       primary: true,
-       bind: {
-           // The shard above uses the PCI service.
-           service: "fuchsia.hardware.pci.Service",
-           pci: {
-               vid: "fuchsia.pci.VID.INTEL",
-               class: "fuchsia.pci.CLASS.DISPLAY",
-           },
-           // The rejected PCI device list (`did`) is removed.
-       },
-   }
-   ```
-
-3. Build Fuchsia, and flash or OTA the target.
+2. Build Fuchsia, and flash or OTA the target.
 
    ```posix-terminal
    fx build
    ffx target flash # or `fx ota`
    ```
 
-4. Launch the `squares` demo in the `display-tool` test utility.
+3. Launch the `squares` demo in the `display-tool` test utility.
 
    ```posix-terminal
    ffx target ssh -- display-tool squares
    ```
 
-5. Add the following footer to your CL description, to document having
+4. Add the following footer to your CL description, to document having
    performed the test.
 
    ```
