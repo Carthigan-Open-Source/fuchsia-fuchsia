@@ -71,6 +71,7 @@ pub struct RemoteVolume<I> {
     remotefs: RemoteFs<I>,
     volume: MountedVolume,
     crypt_service: Arc<CryptService>,
+    supports_hw_wrapped_keys: bool,
     _ns_lease: Option<NsMountLease>,
 }
 
@@ -126,6 +127,10 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
 
     fn crypt_service(&self) -> Option<Arc<CryptService>> {
         Some(self.crypt_service.clone())
+    }
+
+    fn supports_hw_wrapped_keys(&self) -> bool {
+        self.supports_hw_wrapped_keys
     }
 
     fn drop_caches(&self, _fs: &FileSystem) -> Result<(), Errno> {
@@ -384,6 +389,7 @@ pub fn new_remote_vol(
     } else {
         None
     };
+    let supports_hw_wrapped_keys = inline_encryption_provider.is_some();
     let crypt_service =
         Arc::new(CryptService::new(&keys.metadata, &keys.data, inline_encryption_provider));
 
@@ -461,7 +467,13 @@ pub fn new_remote_vol(
         RemoteFs::new(root.into_channel(), rights, &options, "remotevol")?;
 
     let use_remote_ids = remotefs.use_remote_ids();
-    let remotevol = RemoteVolume { remotefs, volume, crypt_service, _ns_lease: ns_lease };
+    let remotevol = RemoteVolume {
+        remotefs,
+        volume,
+        crypt_service,
+        supports_hw_wrapped_keys,
+        _ns_lease: ns_lease,
+    };
     let fs =
         FileSystem::new(kernel, CacheMode::Cached(kernel.fs_cache_config()), remotevol, options)?;
 
@@ -487,6 +499,7 @@ mod test {
     use fidl::endpoints::Proxy;
     use fidl_fuchsia_component_runner as frunner;
     use fidl_fuchsia_fshost::{StarnixVolumeProviderRequest, StarnixVolumeProviderRequestStream};
+    use fidl_fuchsia_hardware_inlineencryption::DeviceRequestStream as InlineEncryptionDeviceRequestStream;
     use futures::TryStreamExt;
     use fxfs_testing::TestFixture;
     use starnix_uapi::device_id::DeviceId;
@@ -509,6 +522,7 @@ mod test {
                 zx::Channel::create().0,
             )),
             crypt_service: Arc::new(CryptService::new(&[0; 32], &[1; 32], None)),
+            supports_hw_wrapped_keys: false,
             _ns_lease: None,
         };
         let fs = FileSystem::new(
@@ -708,6 +722,11 @@ mod test {
                     }
                 },
             ),
+            InlineEncryptionDeviceMarker::PROTOCOL_NAME => vfs::service::host(
+                |mut stream: InlineEncryptionDeviceRequestStream| async move {
+                    while let Ok(Some(_)) = stream.try_next().await {}
+                },
+            ),
         };
         let svc_proxy = vfs::directory::serve_read_only(svc_dir, scope.clone());
 
@@ -749,6 +768,7 @@ mod test {
             let fs =
                 new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys,casefold"))
                     .expect("mount should succeed after failed mount released lease");
+            assert!(!fs.supports_hw_wrapped_keys());
             assert_eq!(
                 new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys"))
                     .unwrap_err(),
@@ -771,13 +791,23 @@ mod test {
             );
             assert_eq!(shutdown_count_for_test.load(Ordering::Acquire), 2);
 
-            let _remounted =
+            let remounted =
                 new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys,casefold"))
                     .expect("remount should succeed after post-mount failure released lease");
+            assert!(!remounted.supports_hw_wrapped_keys());
+            drop(remounted);
+            assert_eq!(shutdown_count_for_test.load(Ordering::Acquire), 3);
+
+            let inlinecrypt_fs = new_remote_vol(
+                current_task,
+                mount_options(b"keylocation=/data/fbe_keys,casefold,inlinecrypt"),
+            )
+            .expect("inlinecrypt mount should succeed");
+            assert!(inlinecrypt_fs.supports_hw_wrapped_keys());
         })
         .await;
 
-        assert_eq!(shutdown_count.load(Ordering::Acquire), 3);
+        assert_eq!(shutdown_count.load(Ordering::Acquire), 4);
         scope.shutdown();
         scope.wait().await;
         fixture.close().await;

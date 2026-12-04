@@ -8,11 +8,13 @@ mod fscrypt_test {
         FscryptOutput, fscrypt_add_key_arg, fscrypt_key_specifier, fscrypt_remove_key_arg,
     };
     use linux_uapi::{
-        FS_IOC_ADD_ENCRYPTION_KEY, FS_IOC_GET_ENCRYPTION_POLICY, FS_IOC_GET_ENCRYPTION_POLICY_EX,
-        FS_IOC_REMOVE_ENCRYPTION_KEY, FS_IOC_SET_ENCRYPTION_POLICY,
-        FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER, FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_HCTR2,
-        FSCRYPT_MODE_AES_256_XTS, FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64, FSCRYPT_POLICY_FLAGS_PAD_16,
-        fscrypt_get_policy_ex_arg, fscrypt_policy_v1, fscrypt_policy_v2,
+        __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED, FS_IOC_ADD_ENCRYPTION_KEY, FS_IOC_GET_ENCRYPTION_POLICY,
+        FS_IOC_GET_ENCRYPTION_POLICY_EX, FS_IOC_REMOVE_ENCRYPTION_KEY,
+        FS_IOC_SET_ENCRYPTION_POLICY, FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR,
+        FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER, FSCRYPT_MAX_KEY_SIZE, FSCRYPT_MODE_AES_256_CTS,
+        FSCRYPT_MODE_AES_256_HCTR2, FSCRYPT_MODE_AES_256_XTS, FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64,
+        FSCRYPT_POLICY_FLAGS_PAD_16, fscrypt_get_policy_ex_arg, fscrypt_policy_v1,
+        fscrypt_policy_v2,
     };
     use serial_test::serial;
     use std::env::VarError;
@@ -2086,5 +2088,280 @@ mod fscrypt_test {
         std::fs::remove_dir_all(&unenc_dir).expect("remove unenc_dir failed");
         std::fs::remove_dir_all(&enc_dir).expect("remove enc_dir failed");
         assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
+    }
+
+    /// Two contiguous anonymous pages where the first page is RW and the second page is
+    /// `PROT_NONE`, allowing an `fscrypt_add_key_arg` to sit immediately before the guard page so
+    /// any read of `raw[]` faults with `EFAULT`.
+    struct GuardedAddKeyBuf {
+        base: *mut u8,
+        page_size: usize,
+    }
+
+    impl GuardedAddKeyBuf {
+        fn new() -> Self {
+            // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            assert!(page_size > 0, "invalid page size: {page_size}");
+            let page_size = page_size as usize;
+
+            // SAFETY: Mapping two anonymous private pages with a null hint address is valid.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    page_size * 2,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED, "mmap failed: {:?}", std::io::Error::last_os_error());
+
+            // SAFETY: `ptr` points to two contiguous mapped pages; protecting the second page as
+            // `PROT_NONE` stays within that mapping.
+            let ret = unsafe {
+                libc::mprotect(ptr.cast::<u8>().add(page_size).cast(), page_size, libc::PROT_NONE)
+            };
+            assert_eq!(ret, 0, "mprotect failed: {:?}", std::io::Error::last_os_error());
+
+            Self { base: ptr.cast::<u8>(), page_size }
+        }
+
+        fn write_arg_at_guard(&mut self, arg: &fscrypt_add_key_arg) -> usize {
+            self.write_flush_at_guard(arg, &[])
+        }
+
+        fn write_flush_at_guard(&mut self, arg: &fscrypt_add_key_arg, raw_key: &[u8]) -> usize {
+            let arg_size = std::mem::size_of::<fscrypt_add_key_arg>();
+            let total_size = arg_size.checked_add(raw_key.len()).expect("size overflow");
+            assert!(total_size <= self.page_size);
+            let offset = self.page_size - total_size;
+            // SAFETY: `offset + total_size == self.page_size`, so `arg_ptr` lies within `self`'s
+            // RW page and `total_size` writable bytes end flush at the start of the `PROT_NONE`
+            // guard page. Neither `arg` nor `raw_key` overlaps the mapped RW page.
+            unsafe {
+                let arg_ptr = self.base.add(offset);
+                std::ptr::copy_nonoverlapping(arg.as_bytes().as_ptr(), arg_ptr, arg_size);
+                if !raw_key.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        raw_key.as_ptr(),
+                        arg_ptr.add(arg_size),
+                        raw_key.len(),
+                    );
+                }
+            }
+            offset
+        }
+
+        fn ioctl_add_key(&mut self, dir: &std::fs::File, offset: usize) -> std::io::Result<()> {
+            let end = offset
+                .checked_add(std::mem::size_of::<fscrypt_add_key_arg>())
+                .expect("fscrypt_add_key_arg offset overflow");
+            assert!(end <= self.page_size, "offset {offset} out of bounds for RW page");
+            // SAFETY: `end <= self.page_size` guarantees `offset..end` lies within `self`'s RW
+            // page, `self` is uniquely borrowed (`&mut self`) while the kernel reads the header
+            // (plus any payload up to the guard page) and writes back `key_spec.u.identifier`, and
+            // `dir` is open.
+            let ret = unsafe {
+                let arg_ptr = self.base.add(offset);
+                libc::ioctl(dir.as_raw_fd(), FS_IOC_ADD_ENCRYPTION_KEY.try_into().unwrap(), arg_ptr)
+            };
+            if ret == 0 {
+                Ok(())
+            } else {
+                assert_eq!(ret, -1);
+                Err(std::io::Error::last_os_error())
+            }
+        }
+
+        fn read_arg(&self, offset: usize) -> fscrypt_add_key_arg {
+            let mut bytes = [0u8; std::mem::size_of::<fscrypt_add_key_arg>()];
+            let end = offset.checked_add(bytes.len()).expect("fscrypt_add_key_arg offset overflow");
+            assert!(end <= self.page_size, "offset {offset} out of bounds for RW page");
+            // SAFETY: `end <= self.page_size` guarantees `offset..end` lies within `self`'s
+            // readable RW page and does not overlap `bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.base.add(offset),
+                    bytes.as_mut_ptr(),
+                    bytes.len(),
+                );
+            }
+            fscrypt_add_key_arg::read_from_bytes(&bytes).unwrap()
+        }
+
+        fn add_key_at_guard_expect_err(
+            &mut self,
+            dir: &std::fs::File,
+            arg: &fscrypt_add_key_arg,
+            expected_errno: i32,
+            label: &str,
+        ) {
+            let offset = self.write_arg_at_guard(arg);
+            let err = self
+                .ioctl_add_key(dir, offset)
+                .expect_err(&format!("expected failure for {label}"));
+            assert_eq!(
+                err.raw_os_error(),
+                Some(expected_errno),
+                "expected errno {expected_errno} for {label}",
+            );
+        }
+
+        fn add_key_flush_ok(
+            &mut self,
+            dir: &std::fs::File,
+            arg: &fscrypt_add_key_arg,
+            raw_key: &[u8],
+        ) -> fscrypt_add_key_arg {
+            let offset = self.write_flush_at_guard(arg, raw_key);
+            self.ioctl_add_key(dir, offset).unwrap_or_else(|e| {
+                panic!("expected valid raw_size={} to succeed: {e:?}", raw_key.len())
+            });
+            self.read_arg(offset)
+        }
+    }
+
+    impl Drop for GuardedAddKeyBuf {
+        fn drop(&mut self) {
+            // SAFETY: `self.base` and `self.page_size * 2` match the original `mmap` call.
+            unsafe {
+                libc::munmap(self.base.cast(), self.page_size * 2);
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn add_encryption_key_bounds_and_reserved_fields_reject_before_reading_payload() {
+        let Some(root_path) = get_root_path() else { return };
+        let root_dir = std::fs::File::open(&root_path).expect("open root_path failed");
+        let mut guarded = GuardedAddKeyBuf::new();
+
+        const FSCRYPT_MIN_KEY_SIZE: u32 = 16;
+        const FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE: u32 = 128;
+
+        let base_arg = || fscrypt_add_key_arg {
+            key_spec: fscrypt_key_specifier {
+                type_: FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER,
+                ..Default::default()
+            },
+            raw_size: FSCRYPT_MAX_KEY_SIZE,
+            ..Default::default()
+        };
+
+        // Undersized and oversized `raw_size` must return EINVAL before touching the guard page.
+        for raw_size in [
+            0u32,
+            1,
+            FSCRYPT_MIN_KEY_SIZE - 1,
+            FSCRYPT_MAX_KEY_SIZE + 1,
+            FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE,
+            4096,
+            1 << 20,
+            u32::MAX,
+        ] {
+            let mut arg = base_arg();
+            arg.raw_size = raw_size;
+            guarded.add_key_at_guard_expect_err(
+                &root_dir,
+                &arg,
+                libc::EINVAL,
+                &format!("raw_size={raw_size}"),
+            );
+        }
+
+        // Invalid reserved fields, flags, key_spec fields, and mutually exclusive key_id+raw_size
+        // must fail with EINVAL before reading the payload.
+        let mut bad_reserved_first = base_arg();
+        bad_reserved_first.__reserved[0] = 1;
+        let mut bad_reserved_last = base_arg();
+        bad_reserved_last.__reserved[6] = 1;
+        let mut bad_spec_reserved = base_arg();
+        bad_spec_reserved.key_spec.__reserved = 1;
+        let mut bad_spec_union_first = base_arg();
+        bad_spec_union_first.key_spec.u.__reserved = std::array::from_fn(|i| u8::from(i == 0));
+        let mut bad_spec_union_last = base_arg();
+        bad_spec_union_last.key_spec.u.__reserved = std::array::from_fn(|i| u8::from(i == 31));
+        let mut unknown_flag = base_arg();
+        unknown_flag.__flags = 0x2;
+        let mut hw_wrapped_too_small = base_arg();
+        hw_wrapped_too_small.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+        hw_wrapped_too_small.raw_size = FSCRYPT_MIN_KEY_SIZE - 1;
+        let mut hw_wrapped_too_large = base_arg();
+        hw_wrapped_too_large.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+        hw_wrapped_too_large.raw_size = FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE + 1;
+        let mut hw_wrapped_oversized = base_arg();
+        hw_wrapped_oversized.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+        hw_wrapped_oversized.raw_size = 4096;
+        let mut hw_wrapped_descriptor = base_arg();
+        hw_wrapped_descriptor.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+        hw_wrapped_descriptor.key_spec.type_ = FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR;
+        let mut bad_type = base_arg();
+        bad_type.key_spec.type_ = 99;
+        let mut key_id_with_raw = base_arg();
+        key_id_with_raw.key_id = 1;
+        let mut key_id_with_oversized_raw = base_arg();
+        key_id_with_oversized_raw.key_id = 1;
+        key_id_with_oversized_raw.raw_size = 4096;
+
+        for (label, arg) in [
+            ("__reserved[0]", bad_reserved_first),
+            ("__reserved[6]", bad_reserved_last),
+            ("key_spec.__reserved", bad_spec_reserved),
+            ("key_spec.u.__reserved[0]", bad_spec_union_first),
+            ("key_spec.u.__reserved[31]", bad_spec_union_last),
+            ("unknown __flags", unknown_flag),
+            ("hw_wrapped undersized", hw_wrapped_too_small),
+            ("hw_wrapped too large", hw_wrapped_too_large),
+            ("hw_wrapped raw_size=4096", hw_wrapped_oversized),
+            ("hw_wrapped with descriptor", hw_wrapped_descriptor),
+            ("invalid key_spec.type_", bad_type),
+            ("key_id with non-zero raw_size", key_id_with_raw),
+            ("key_id with oversized raw_size", key_id_with_oversized_raw),
+        ] {
+            guarded.add_key_at_guard_expect_err(&root_dir, &arg, libc::EINVAL, label);
+        }
+
+        // Valid `__FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED` arguments on a mount without inlinecrypt
+        // return ENOTSUP before touching the guard page.
+        for raw_size in [FSCRYPT_MAX_KEY_SIZE, FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE] {
+            let mut hw_wrapped_unsupported = base_arg();
+            hw_wrapped_unsupported.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+            hw_wrapped_unsupported.raw_size = raw_size;
+            guarded.add_key_at_guard_expect_err(
+                &root_dir,
+                &hw_wrapped_unsupported,
+                libc::ENOTSUP,
+                &format!("hw_wrapped raw_size={raw_size}"),
+            );
+        }
+
+        // Control: valid `raw_size` values bordering the guard page DO attempt to read `raw[]` and
+        // therefore fail with EFAULT.
+        for raw_size in [FSCRYPT_MIN_KEY_SIZE, FSCRYPT_MAX_KEY_SIZE] {
+            let mut arg = base_arg();
+            arg.raw_size = raw_size;
+            guarded.add_key_at_guard_expect_err(
+                &root_dir,
+                &arg,
+                libc::EFAULT,
+                &format!("guard page control raw_size={raw_size}"),
+            );
+        }
+
+        // Boundary check: valid 16-byte and 64-byte keys placed flush against the guard page
+        // succeed without over-reading past `raw_size`.
+        for raw_size in [FSCRYPT_MIN_KEY_SIZE, FSCRYPT_MAX_KEY_SIZE] {
+            let mut arg = base_arg();
+            arg.raw_size = raw_size;
+            let raw_key: Vec<u8> = (0..raw_size).map(|i| (i as u8).wrapping_add(0x5A)).collect();
+            let arg_struct = guarded.add_key_flush_ok(&root_dir, &arg, &raw_key);
+            // SAFETY: `FS_IOC_ADD_ENCRYPTION_KEY` populated `key_spec.u.identifier` for
+            // `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`.
+            let identifier = unsafe { arg_struct.key_spec.u.identifier.value };
+            assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
+        }
     }
 }

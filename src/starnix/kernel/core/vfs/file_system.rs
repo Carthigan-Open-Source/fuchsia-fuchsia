@@ -571,6 +571,12 @@ impl FileSystem {
         self.ops.crypt_service()
     }
 
+    /// Returns true if this filesystem supports hardware-wrapped fscrypt keys
+    /// (`__FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED`).
+    pub fn supports_hw_wrapped_keys(&self) -> bool {
+        self.ops.supports_hw_wrapped_keys()
+    }
+
     /// Reconfigure the filesystem with the given flags and mount parameters.
     ///
     /// This is called during a remount operation (`MS_REMOUNT`), to allow the filesystem to update
@@ -771,6 +777,12 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     /// Returns the crypt service associated with this filesystem, if any.
     fn crypt_service(&self) -> Option<Arc<CryptService>> {
         None
+    }
+
+    /// Returns true if this filesystem supports hardware-wrapped fscrypt keys
+    /// (`__FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED`).
+    fn supports_hw_wrapped_keys(&self) -> bool {
+        false
     }
 
     fn sync(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<(), Errno> {

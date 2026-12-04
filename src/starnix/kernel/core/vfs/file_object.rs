@@ -30,7 +30,10 @@ use starnix_uapi::mount_flags::MountFlags;
 
 use fidl::endpoints::ProtocolMarker as _;
 use fuchsia_rcu::rcu_drop;
-use linux_uapi::{FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_XTS};
+use linux_uapi::{
+    __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED, FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR, FSCRYPT_MAX_KEY_SIZE,
+    FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_XTS,
+};
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_error, track_stub};
 use starnix_sync::{
     FileAsyncOwnerLock, FileEpollFilesLock, FileLeaseLock, FileObjectOffset, LockDepMutex,
@@ -63,6 +66,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
+use zerocopy::IntoBytes;
 
 pub const MAX_LFS_FILESIZE: usize = 0x7fff_ffff_ffff_ffff;
 
@@ -997,6 +1001,83 @@ pub use fileops_impl_seekless;
 pub use fileops_impl_unbounded_seek;
 pub const AES256_KEY_SIZE: usize = 32;
 
+/// Minimum raw wrapping key size accepted by `FS_IOC_ADD_ENCRYPTION_KEY`, per Linux
+/// `Documentation/filesystems/fscrypt.rst`.
+const FSCRYPT_MIN_KEY_SIZE: u32 = 16;
+
+/// Maximum hardware-wrapped key size accepted by `FS_IOC_ADD_ENCRYPTION_KEY` when
+/// `__FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED` is set on a mount supporting hardware-wrapped keys.
+const FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE: u32 = 128;
+
+fn fscrypt_add_encryption_key(
+    file: &FileObject,
+    current_task: &CurrentTask,
+    arg: SyscallArg,
+) -> Result<SyscallResult, Errno> {
+    let fs = file.node().fs();
+    let crypt_service = fs.crypt_service().ok_or_else(|| errno!(ENOTSUP))?;
+    let fscrypt_add_key_ref = UserRef::<fscrypt_add_key_arg>::from(arg);
+    let mut fscrypt_add_key_arg = current_task.read_object(fscrypt_add_key_ref)?;
+    if fscrypt_add_key_arg.__reserved != [0; 7] || fscrypt_add_key_arg.key_spec.__reserved != 0 {
+        return error!(EINVAL);
+    }
+    let (max_key_size, hw_wrapped) = match fscrypt_add_key_arg.__flags {
+        0 => (FSCRYPT_MAX_KEY_SIZE, false),
+        __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED => (FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE, true),
+        _ => return error!(EINVAL),
+    };
+    match fscrypt_add_key_arg.key_spec.type_ {
+        FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER => {
+            if fscrypt_add_key_arg.key_spec.u.as_bytes().iter().any(|&b| b != 0) {
+                return error!(EINVAL);
+            }
+        }
+        FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR => {
+            if hw_wrapped {
+                return error!(EINVAL);
+            }
+        }
+        _ => return error!(EINVAL),
+    }
+    if fscrypt_add_key_arg.key_id != 0 {
+        if fscrypt_add_key_arg.raw_size != 0 {
+            return error!(EINVAL);
+        }
+    } else if fscrypt_add_key_arg.raw_size < FSCRYPT_MIN_KEY_SIZE
+        || fscrypt_add_key_arg.raw_size > max_key_size
+    {
+        return error!(EINVAL);
+    }
+
+    if hw_wrapped && !fs.supports_hw_wrapped_keys() {
+        return error!(ENOTSUP);
+    }
+    if fscrypt_add_key_arg.key_id != 0 {
+        track_stub!(TODO("https://fxbug.dev/375649227"), "non-zero key ids");
+        return error!(ENOTSUP);
+    }
+    if fscrypt_add_key_arg.key_spec.type_ == FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR {
+        track_stub!(TODO("https://fxbug.dev/375648306"), "fscrypt descriptor type");
+        return error!(ENOTSUP);
+    }
+
+    let key_ref_addr = fscrypt_add_key_ref.next()?.addr();
+    let mut key_buf = [0u8; FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE as usize];
+    let mut key_buf = scopeguard::guard(&mut key_buf, |buf| {
+        buf.fill(0);
+        std::hint::black_box(buf);
+    });
+    let key = &mut key_buf[..fscrypt_add_key_arg.raw_size as usize];
+    current_task.read_memory_to_slice(key_ref_addr, key)?;
+    let user_id = current_task.current_creds().uid;
+
+    let key_identifier = crypt_service.add_wrapping_key(key, user_id)?;
+    fscrypt_add_key_arg.key_spec.u.identifier =
+        fscrypt_identifier { value: key_identifier, ..Default::default() };
+    current_task.write_object(fscrypt_add_key_ref, &fscrypt_add_key_arg)?;
+    Ok(SUCCESS)
+}
+
 /// Universal VFS ioctl dispatcher for [`FileObject`].
 ///
 /// Handles generic file system ioctls (such as non-blocking mode toggles, block size queries,
@@ -1092,30 +1173,9 @@ pub fn default_vfs_ioctl(
             fsverity::ioctl::read_metadata(current_task, UserAddress::from(arg).into(), file)
                 .map(Some)
         }
-        FS_IOC_ADD_ENCRYPTION_KEY => {
-            let fscrypt_add_key_ref = UserRef::<fscrypt_add_key_arg>::from(arg);
-            let key_ref_addr = fscrypt_add_key_ref.next()?.addr();
-            let mut fscrypt_add_key_arg = current_task.read_object(fscrypt_add_key_ref.clone())?;
-            if fscrypt_add_key_arg.key_id != 0 {
-                track_stub!(TODO("https://fxbug.dev/375649227"), "non-zero key ids");
-                return error!(ENOTSUP);
-            }
-            if fscrypt_add_key_arg.key_spec.type_ != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER {
-                track_stub!(TODO("https://fxbug.dev/375648306"), "fscrypt descriptor type");
-                return error!(ENOTSUP);
-            }
-            let key = current_task
-                .read_memory_to_vec(key_ref_addr, fscrypt_add_key_arg.raw_size as usize)?;
-            let user_id = current_task.current_creds().uid;
-
-            let crypt_service = file.node().fs().crypt_service().ok_or_else(|| errno!(ENOTSUP))?;
-            let key_identifier = crypt_service.add_wrapping_key(&key, user_id)?;
-            fscrypt_add_key_arg.key_spec.u.identifier =
-                fscrypt_identifier { value: key_identifier, ..Default::default() };
-            current_task.write_object(fscrypt_add_key_ref, &fscrypt_add_key_arg)?;
-            Ok(Some(SUCCESS))
-        }
+        FS_IOC_ADD_ENCRYPTION_KEY => fscrypt_add_encryption_key(file, current_task, arg).map(Some),
         FS_IOC_SET_ENCRYPTION_POLICY => {
+            let crypt_service = file.node().fs().crypt_service().ok_or_else(|| errno!(ENOTSUP))?;
             let fscrypt_policy_ref = UserRef::<uapi::fscrypt_policy_v2>::from(arg);
             let policy = current_task.read_object(fscrypt_policy_ref)?;
             if policy.version as u32 != FSCRYPT_POLICY_V2 {
@@ -1142,7 +1202,6 @@ pub fn default_vfs_ioctl(
                     .map_err(|_| errno!(EACCES))?;
             }
 
-            let crypt_service = file.node().fs().crypt_service().ok_or_else(|| errno!(ENOTSUP))?;
             if let Some(users) =
                 crypt_service.get_users_for_key(EncryptionKeyId::from(policy.master_key_identifier))
             {
@@ -1249,13 +1308,13 @@ pub fn default_vfs_ioctl(
             Ok(Some(SUCCESS))
         }
         FS_IOC_REMOVE_ENCRYPTION_KEY => {
+            let crypt_service = file.node().fs().crypt_service().ok_or_else(|| errno!(ENOTSUP))?;
             let fscrypt_remove_key_arg_ref = UserRef::<uapi::fscrypt_remove_key_arg>::from(arg);
             let fscrypt_remove_key_arg = current_task.read_object(fscrypt_remove_key_arg_ref)?;
             if fscrypt_remove_key_arg.key_spec.type_ != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER {
                 track_stub!(TODO("https://fxbug.dev/375648306"), "fscrypt descriptor type");
                 return error!(ENOTSUP);
             }
-            let crypt_service = file.node().fs().crypt_service().ok_or_else(|| errno!(ENOTSUP))?;
             let user_id = current_task.current_creds().uid;
             #[allow(
                 clippy::undocumented_unsafe_blocks,
@@ -2734,9 +2793,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseFreeSafe, FileObject, FileOps, ProxyFileOps, SeekTarget};
+    use super::{
+        CloseFreeSafe, FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE, FSCRYPT_MIN_KEY_SIZE, FileObject, FileOps,
+        ProxyFileOps, SeekTarget,
+    };
     use crate::device::mem::{DevNull, mem_device_init, new_null_file};
     use crate::fs::tmpfs::TmpFs;
+    use crate::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE, ProtectionFlags};
     use crate::task::CurrentTask;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
@@ -2744,19 +2807,36 @@ mod tests {
     use crate::vfs::fs_registry::FsRegistry;
     use crate::vfs::memory_regular::MemoryRegularFile;
     use crate::vfs::pipe::{new_pipe, register_pipe_fs};
-    use crate::vfs::{Anon, FdNumber, MountInfo, XattrOp};
-    use linux_uapi::{
-        VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_CAPS, vfs_cap_data,
-        vfs_cap_data__bindgen_ty_1,
+    use crate::vfs::pseudo::simple_file::SimpleFileNode;
+    use crate::vfs::{
+        Anon, CacheMode, EpollFileObject, FdNumber, FileHandle, FileSystem, FileSystemOps,
+        FileSystemOptions, FsStr, MountInfo, XattrOp,
     };
+    use fidl_fuchsia_hardware_inlineencryption::{
+        DeviceMarker as InlineEncryptionDeviceMarker,
+        DeviceRequest as InlineEncryptionDeviceRequest,
+        DeviceSynchronousProxy as InlineEncryptionDeviceSynchronousProxy,
+    };
+    use futures::StreamExt;
+    use linux_uapi::{
+        __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED, FS_IOC_ADD_ENCRYPTION_KEY, FS_IOC_REMOVE_ENCRYPTION_KEY,
+        FS_IOC_SET_ENCRYPTION_POLICY, FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR,
+        FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER, FSCRYPT_MAX_KEY_SIZE, VFS_CAP_FLAGS_EFFECTIVE,
+        VFS_CAP_REVISION_2, XATTR_NAME_CAPS, fscrypt_add_key_arg, fscrypt_descriptor,
+        fscrypt_key_specifier, vfs_cap_data, vfs_cap_data__bindgen_ty_1,
+    };
+    use starnix_crypt::CryptService;
     use starnix_sync::Mutex;
+    use starnix_syscalls::SUCCESS;
+    use starnix_types::vfs::default_statfs;
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW};
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::errors::Errno;
     use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::vfs::ResolveFlags;
-    use starnix_uapi::{errno, off_t};
+    use starnix_uapi::{errno, off_t, statfs};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use zerocopy::{FromBytes, IntoBytes, LE, U64};
@@ -3443,6 +3523,413 @@ mod tests {
                 }),
                 delegate_state,
             );
+        })
+        .await;
+    }
+
+    struct TestCryptFs {
+        crypt_service: Arc<CryptService>,
+        supports_hw_wrapped_keys: bool,
+    }
+
+    impl FileSystemOps for TestCryptFs {
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(default_statfs(0))
+        }
+
+        fn name(&self) -> &'static FsStr {
+            "test_crypt_fs".into()
+        }
+
+        fn crypt_service(&self) -> Option<Arc<CryptService>> {
+            Some(Arc::clone(&self.crypt_service))
+        }
+
+        fn supports_hw_wrapped_keys(&self) -> bool {
+            self.supports_hw_wrapped_keys
+        }
+    }
+
+    fn spawn_mock_inline_crypto_proxy()
+    -> (InlineEncryptionDeviceSynchronousProxy, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let (client, server) = fidl::endpoints::create_sync_proxy::<InlineEncryptionDeviceMarker>();
+        let (key_tx, key_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut executor = fuchsia_async::LocalExecutor::default();
+            executor.run_singlethreaded(async move {
+                let mut stream = server.into_stream();
+                while let Some(Ok(request)) = stream.next().await {
+                    match request {
+                        InlineEncryptionDeviceRequest::DeriveRawSecret {
+                            wrapped_key,
+                            responder,
+                        } => {
+                            let _ = key_tx.send(wrapped_key.clone());
+                            let _ = responder.send(Ok(&wrapped_key));
+                        }
+                        InlineEncryptionDeviceRequest::ProgramKey {
+                            wrapped_key,
+                            responder,
+                            ..
+                        } => {
+                            let _ = key_tx.send(wrapped_key);
+                            let (_server_ep, client_ep) = zx::EventPair::create();
+                            let _ = responder.send(Ok(client_ep));
+                        }
+                    }
+                }
+            });
+        });
+        (client, key_rx)
+    }
+
+    fn open_test_crypt_file(
+        current_task: &CurrentTask,
+        supports_hw_wrapped_keys: bool,
+    ) -> (FileHandle, Option<std::sync::mpsc::Receiver<Vec<u8>>>) {
+        let (inline_crypto_proxy, key_rx) = if supports_hw_wrapped_keys {
+            let (proxy, rx) = spawn_mock_inline_crypto_proxy();
+            (Some(proxy), Some(rx))
+        } else {
+            (None, None)
+        };
+        let crypt_service = Arc::new(CryptService::new(&[0; 32], &[1; 32], inline_crypto_proxy));
+        let fs = FileSystem::new(
+            current_task.kernel(),
+            CacheMode::Uncached,
+            TestCryptFs { crypt_service, supports_hw_wrapped_keys },
+            FileSystemOptions::default(),
+        )
+        .expect("create TestCryptFs");
+        let root_ino = fs.allocate_ino();
+        fs.create_root(root_ino, SimpleFileNode::new(|_| Ok(DevNull)));
+        let file = fs.root().open_anonymous(current_task, OpenFlags::RDONLY).expect("open root");
+        (file, key_rx)
+    }
+
+    fn map_page_before_guard(current_task: &CurrentTask) -> (UserAddress, UserAddress) {
+        let page_size = *PAGE_SIZE as usize;
+        let two_pages = map_memory(current_task, UserAddress::default(), (*PAGE_SIZE) * 2);
+        let guard_page = (two_pages + *PAGE_SIZE).unwrap();
+        current_task
+            .mm()
+            .unwrap()
+            .protect(current_task, guard_page, page_size, ProtectionFlags::empty())
+            .expect("protect guard page");
+        let arg_addr = (guard_page - std::mem::size_of::<fscrypt_add_key_arg>()).unwrap();
+        (guard_page, arg_addr)
+    }
+
+    #[::fuchsia::test]
+    async fn fscrypt_add_key_non_fscrypt_fds_return_enotsup_before_reading_payload() {
+        spawn_kernel_and_run(async |current_task| {
+            let (_guard_page, arg_addr) = map_page_before_guard(&current_task);
+
+            let epoll_file = EpollFileObject::new_file(&current_task);
+            let tmpfs_dir = current_task
+                .open_file_at(
+                    FdNumber::AT_FDCWD,
+                    "/".into(),
+                    OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                    FileMode::EMPTY,
+                    ResolveFlags::empty(),
+                )
+                .expect("open tmpfs dir");
+            let tmpfs_file = current_task
+                .open_file_at(
+                    FdNumber::AT_FDCWD,
+                    "tmpfs_fscrypt_test".into(),
+                    OpenFlags::RDWR | OpenFlags::CREAT,
+                    FileMode::from_bits(MODE_REGULAR_UNPRIVILEGED),
+                    ResolveFlags::empty(),
+                )
+                .expect("open tmpfs file");
+
+            for file in [epoll_file, tmpfs_dir, tmpfs_file] {
+                for raw_size in [4096u32, 1 << 20, u32::MAX] {
+                    let arg = fscrypt_add_key_arg {
+                        key_spec: fscrypt_key_specifier {
+                            type_: FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER,
+                            ..Default::default()
+                        },
+                        raw_size,
+                        ..Default::default()
+                    };
+                    current_task.write_object(arg_addr.into(), &arg).expect("write arg");
+                    assert_eq!(
+                        file.ioctl(&current_task, FS_IOC_ADD_ENCRYPTION_KEY, arg_addr.into()),
+                        Err(errno!(ENOTSUP)),
+                        "expected ENOTSUP for raw_size={raw_size} on non-fscrypt fd",
+                    );
+                }
+
+                // Unsupported filesystems must fail fast with ENOTSUP without touching user memory.
+                for req in [
+                    FS_IOC_ADD_ENCRYPTION_KEY,
+                    FS_IOC_SET_ENCRYPTION_POLICY,
+                    FS_IOC_REMOVE_ENCRYPTION_KEY,
+                ] {
+                    assert_eq!(
+                        file.ioctl(&current_task, req, UserAddress::NULL.into()),
+                        Err(errno!(ENOTSUP)),
+                    );
+                }
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn fscrypt_add_key_validates_fields_and_bounds_before_reading_payload() {
+        spawn_kernel_and_run(async |current_task| {
+            let (guard_page, arg_addr) = map_page_before_guard(&current_task);
+
+            let (standard_file, _) = open_test_crypt_file(&current_task, false);
+            let base_arg = || fscrypt_add_key_arg {
+                key_spec: fscrypt_key_specifier {
+                    type_: FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER,
+                    ..Default::default()
+                },
+                raw_size: FSCRYPT_MAX_KEY_SIZE,
+                ..Default::default()
+            };
+
+            let expect_add_key_err =
+                |file: &FileHandle, arg: &fscrypt_add_key_arg, expected: Errno, label: &str| {
+                    current_task.write_object(arg_addr.into(), arg).expect("write arg");
+                    assert_eq!(
+                        file.ioctl(&current_task, FS_IOC_ADD_ENCRYPTION_KEY, arg_addr.into()),
+                        Err(expected.clone()),
+                        "expected {expected:?} for {label}",
+                    );
+                };
+
+            // Out-of-bounds raw_size must fail with EINVAL before touching the guard page.
+            for raw_size in [0u32, 1, 15, FSCRYPT_MAX_KEY_SIZE + 1, 128, 4096, 1 << 20, u32::MAX] {
+                let mut arg = base_arg();
+                arg.raw_size = raw_size;
+                expect_add_key_err(
+                    &standard_file,
+                    &arg,
+                    errno!(EINVAL),
+                    &format!("raw_size={raw_size}"),
+                );
+            }
+
+            // Reserved fields, invalid flags, and invalid key_spec fields must fail with EINVAL
+            // before reading the payload or returning ENOTSUP for unimplemented stubs.
+            let mut bad_reserved = base_arg();
+            bad_reserved.__reserved[0] = 1;
+            let mut bad_reserved_last = base_arg();
+            bad_reserved_last.__reserved[6] = 1;
+            let mut bad_spec_reserved = base_arg();
+            bad_spec_reserved.key_spec.__reserved = 1;
+            let mut bad_spec_union_first = base_arg();
+            bad_spec_union_first.key_spec.u.__reserved = std::array::from_fn(|i| u8::from(i == 0));
+            let mut bad_spec_union_last = base_arg();
+            bad_spec_union_last.key_spec.u.__reserved = std::array::from_fn(|i| u8::from(i == 31));
+            let mut unknown_flag = base_arg();
+            unknown_flag.__flags = 0x2;
+            let mut bad_type = base_arg();
+            bad_type.key_spec.type_ = 99;
+            let mut key_id_with_raw = base_arg();
+            key_id_with_raw.key_id = 1;
+            let mut key_id_with_oversized_raw = base_arg();
+            key_id_with_oversized_raw.key_id = 1;
+            key_id_with_oversized_raw.raw_size = 4096;
+            let mut descriptor_oversized = base_arg();
+            descriptor_oversized.key_spec.type_ = FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR;
+            descriptor_oversized.raw_size = 4096;
+            let mut hw_wrapped_descriptor = base_arg();
+            hw_wrapped_descriptor.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+            hw_wrapped_descriptor.key_spec.type_ = FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR;
+            let mut hw_wrapped_oversized = base_arg();
+            hw_wrapped_oversized.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+            hw_wrapped_oversized.raw_size = FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE + 1;
+            let mut hw_wrapped_undersized = base_arg();
+            hw_wrapped_undersized.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+            hw_wrapped_undersized.raw_size = FSCRYPT_MIN_KEY_SIZE - 1;
+
+            for (label, bad_arg) in [
+                ("__reserved[0]", bad_reserved),
+                ("__reserved[6]", bad_reserved_last),
+                ("key_spec.__reserved", bad_spec_reserved),
+                ("key_spec.u.__reserved[0]", bad_spec_union_first),
+                ("key_spec.u.__reserved[31]", bad_spec_union_last),
+                ("unknown __flags", unknown_flag),
+                ("invalid key_spec.type_", bad_type),
+                ("key_id with non-zero raw_size", key_id_with_raw),
+                ("key_id with oversized raw_size", key_id_with_oversized_raw),
+                ("descriptor oversized", descriptor_oversized),
+                ("hw_wrapped with descriptor", hw_wrapped_descriptor),
+                ("hw_wrapped oversized", hw_wrapped_oversized),
+                ("hw_wrapped undersized", hw_wrapped_undersized),
+            ] {
+                expect_add_key_err(&standard_file, &bad_arg, errno!(EINVAL), label);
+            }
+
+            // Unsupported but well-formed hw_wrapped / key_id / descriptor requests return ENOTSUP
+            // without reading the payload.
+            let mut hw_wrapped_without_support = base_arg();
+            hw_wrapped_without_support.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+            hw_wrapped_without_support.raw_size = FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE;
+            expect_add_key_err(
+                &standard_file,
+                &hw_wrapped_without_support,
+                errno!(ENOTSUP),
+                "hw_wrapped without support",
+            );
+
+            let mut key_id_only = base_arg();
+            key_id_only.key_id = 1;
+            key_id_only.raw_size = 0;
+            expect_add_key_err(
+                &standard_file,
+                &key_id_only,
+                errno!(ENOTSUP),
+                "key_id without raw_size",
+            );
+
+            let mut descriptor_arg = base_arg();
+            descriptor_arg.key_spec.type_ = FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR;
+            descriptor_arg.key_spec.u.descriptor =
+                fscrypt_descriptor { value: [1; 8], ..Default::default() };
+            descriptor_arg.raw_size = FSCRYPT_MAX_KEY_SIZE;
+            expect_add_key_err(&standard_file, &descriptor_arg, errno!(ENOTSUP), "descriptor");
+
+            // Valid sizes bordering the PROT_NONE guard page reach read_memory_to_slice and fault
+            // with EFAULT (confirming the guard page detects payload reads).
+            for raw_size in [FSCRYPT_MIN_KEY_SIZE, FSCRYPT_MAX_KEY_SIZE] {
+                let mut arg = base_arg();
+                arg.raw_size = raw_size;
+                expect_add_key_err(
+                    &standard_file,
+                    &arg,
+                    errno!(EFAULT),
+                    &format!("guard page control raw_size={raw_size}"),
+                );
+            }
+
+            // Valid 16-byte and 64-byte keys placed flush against the PROT_NONE guard page succeed
+            // without over-reading past raw_size, and write back the derived key identifier.
+            for raw_size in [FSCRYPT_MIN_KEY_SIZE, FSCRYPT_MAX_KEY_SIZE] {
+                let mut arg = base_arg();
+                arg.raw_size = raw_size;
+                let flush_arg_addr = (arg_addr - raw_size as usize).unwrap();
+                let key_addr = (guard_page - raw_size as usize).unwrap();
+                current_task.write_object(flush_arg_addr.into(), &arg).expect("write arg");
+                let raw_key: Vec<u8> =
+                    (0..raw_size).map(|i| (i as u8).wrapping_add(0xAB)).collect();
+                current_task.write_memory(key_addr, &raw_key).expect("write key");
+                assert_eq!(
+                    standard_file.ioctl(
+                        &current_task,
+                        FS_IOC_ADD_ENCRYPTION_KEY,
+                        flush_arg_addr.into(),
+                    ),
+                    Ok(SUCCESS),
+                    "expected valid raw_size={raw_size} flush against guard page to succeed",
+                );
+                let expected_id = CryptService::new(&[0; 32], &[1; 32], None)
+                    .add_wrapping_key(&raw_key, 0)
+                    .expect("derive expected id");
+                let written_arg: fscrypt_add_key_arg =
+                    current_task.read_object(flush_arg_addr.into()).expect("read written arg");
+                // SAFETY: `FS_IOC_ADD_ENCRYPTION_KEY` populated `key_spec.u.identifier` for
+                // `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`.
+                let identifier = unsafe { written_arg.key_spec.u.identifier.value };
+                assert_eq!(identifier, expected_id);
+            }
+
+            // On a mount supporting HW-wrapped keys, standard keys remain capped at
+            // FSCRYPT_MAX_KEY_SIZE while HW-wrapped keys are accepted in 16..=128 bytes and
+            // rejected outside that range before touching the guard page.
+            let (inlinecrypt_file, hw_key_rx) = open_test_crypt_file(&current_task, true);
+            let hw_key_rx = hw_key_rx.expect("inlinecrypt mock key receiver");
+            let mut raw_too_big = base_arg();
+            raw_too_big.raw_size = FSCRYPT_MAX_KEY_SIZE + 1;
+            expect_add_key_err(
+                &inlinecrypt_file,
+                &raw_too_big,
+                errno!(EINVAL),
+                "inlinecrypt standard raw_size > FSCRYPT_MAX_KEY_SIZE",
+            );
+
+            for raw_size in [0u32, 15, FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE + 1, 4096, 1 << 20, u32::MAX]
+            {
+                let mut arg = base_arg();
+                arg.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+                arg.raw_size = raw_size;
+                expect_add_key_err(
+                    &inlinecrypt_file,
+                    &arg,
+                    errno!(EINVAL),
+                    &format!("HW-wrapped raw_size={raw_size}"),
+                );
+            }
+
+            let mut hw_descriptor = base_arg();
+            hw_descriptor.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+            hw_descriptor.key_spec.type_ = FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR;
+            expect_add_key_err(
+                &inlinecrypt_file,
+                &hw_descriptor,
+                errno!(EINVAL),
+                "inlinecrypt hw_wrapped with descriptor",
+            );
+
+            for raw_size in [
+                FSCRYPT_MIN_KEY_SIZE,
+                FSCRYPT_MAX_KEY_SIZE,
+                68,
+                96,
+                FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE,
+            ] {
+                let mut arg = base_arg();
+                arg.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+                arg.raw_size = raw_size;
+                expect_add_key_err(
+                    &inlinecrypt_file,
+                    &arg,
+                    errno!(EFAULT),
+                    &format!("inlinecrypt guard page control HW-wrapped raw_size={raw_size}"),
+                );
+            }
+
+            // Valid 128-byte HW-wrapped key placed flush against the guard page succeeds,
+            // delivers all 128 bytes intact to the inline encryption service, and writes back
+            // the derived key identifier.
+            let hw_raw_size = FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE;
+            let mut hw_arg = base_arg();
+            hw_arg.__flags = __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+            hw_arg.raw_size = hw_raw_size;
+            let flush_hw_arg_addr = (arg_addr - hw_raw_size as usize).unwrap();
+            let hw_key_addr = (guard_page - hw_raw_size as usize).unwrap();
+            current_task.write_object(flush_hw_arg_addr.into(), &hw_arg).expect("write arg");
+            let hw_raw_key: Vec<u8> =
+                (0..hw_raw_size).map(|i| (i as u8).wrapping_add(0xCD)).collect();
+            current_task.write_memory(hw_key_addr, &hw_raw_key).expect("write key");
+            assert_eq!(
+                inlinecrypt_file.ioctl(
+                    &current_task,
+                    FS_IOC_ADD_ENCRYPTION_KEY,
+                    flush_hw_arg_addr.into(),
+                ),
+                Ok(SUCCESS),
+            );
+            assert_eq!(hw_key_rx.try_recv(), Ok(hw_raw_key.clone()));
+            assert_eq!(hw_key_rx.try_recv(), Ok(hw_raw_key.clone()));
+            assert!(hw_key_rx.try_recv().is_err());
+
+            let expected_hw_id = CryptService::new(&[0; 32], &[1; 32], None)
+                .add_wrapping_key(&hw_raw_key, 0)
+                .expect("derive expected hw key id");
+            let written_hw_arg: fscrypt_add_key_arg =
+                current_task.read_object(flush_hw_arg_addr.into()).expect("read written hw arg");
+            // SAFETY: `FS_IOC_ADD_ENCRYPTION_KEY` populated `key_spec.u.identifier` for
+            // `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`.
+            let hw_identifier = unsafe { written_hw_arg.key_spec.u.identifier.value };
+            assert_eq!(hw_identifier, expected_hw_id);
         })
         .await;
     }
