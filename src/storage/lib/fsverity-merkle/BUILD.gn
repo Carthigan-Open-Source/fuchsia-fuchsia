@@ -50,12 +50,13 @@ rustc_library("fsverity-merkle") {
     "//src/storage/f2fs_reader:*",
     "//src/storage/fxfs/*",
     "//src/storage/lib/dm_verity:*",
+    "//src/storage/lib/mapping:*",
   ]
   deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
     "//sdk/rust/zx-status",
-    "//src/lib/mundane",
     "//src/storage/lib/ptr_slice",
+    "//src/storage/lib/ptr_slice:sha",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:zerocopy",
   ]
@@ -73,8 +74,8 @@ rustc_test("fsverity-merkle_test") {
   deps = [
            "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
            "//sdk/rust/zx-status",
-           "//src/lib/mundane",
            "//src/storage/lib/ptr_slice",
+           "//src/storage/lib/ptr_slice:sha",
            "//third_party/rust_crates:anyhow",
            "//third_party/rust_crates:zerocopy",
          ] +

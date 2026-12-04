@@ -2,18 +2,19 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::{SHA256_SALT_PADDING, SHA512_SALT_PADDING};
+use crate::{FsVerityHash, SHA256_SALT_PADDING, SHA512_SALT_PADDING, Sha256Hash, Sha512Hash};
 use anyhow::{Error, anyhow, ensure};
 use fidl_fuchsia_io_common as fio;
-use mundane::hash::{Digest, Hasher, Sha256, Sha512};
 use std::fmt;
+use std::ops::Range;
 use storage_ptr_slice::PtrByteSlice;
+use storage_ptr_slice_sha::{SHA256_DIGEST_LEN, SHA512_DIGEST_LEN, Sha256, Sha512};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// `FsVerityHasherOptions` contains relevant metadata for the FsVerityHasher. The `salt` is set
 /// according to the FsverityMetadata struct stored in fxfs and `block_size` is that of the
 /// filesystem.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsVerityHasherOptions {
     salt: Vec<u8>,
     block_size: usize,
@@ -27,6 +28,14 @@ impl FsVerityHasherOptions {
 
     pub fn new_dmverity(salt: Vec<u8>, block_size: usize) -> Self {
         FsVerityHasherOptions { salt, block_size, fsverity: false }
+    }
+
+    fn salt_padding_len(&self, padding: u8) -> usize {
+        if self.fsverity {
+            self.salt.len().next_multiple_of(padding as usize) - self.salt.len()
+        } else {
+            0
+        }
     }
 }
 
@@ -56,8 +65,8 @@ impl FsVerityDescriptorRaw {
         ensure!(block_size.is_power_of_two() && block_size >= 1024, "Invalid merkle block size");
         ensure!(salt.len() <= 32, "Salt too long");
         let (hash_len, algorithm) = match algorithm {
-            fio::HashAlgorithm::Sha256 => (<Sha256 as Hasher>::Digest::DIGEST_LEN, 1),
-            fio::HashAlgorithm::Sha512 => (<Sha512 as Hasher>::Digest::DIGEST_LEN, 2),
+            fio::HashAlgorithm::Sha256 => (SHA256_DIGEST_LEN, 1),
+            fio::HashAlgorithm::Sha512 => (SHA512_DIGEST_LEN, 2),
             _ => return Err(anyhow!("Unknown hash type")),
         };
         ensure!(root.len() == hash_len, "Wrong length of root digest");
@@ -141,8 +150,8 @@ impl<'a> FsVerityDescriptor<'a> {
 
     pub fn digest_len(&self) -> usize {
         match self.inner.algorithm {
-            1 => <Sha256 as Hasher>::Digest::DIGEST_LEN,
-            2 => <Sha512 as Hasher>::Digest::DIGEST_LEN,
+            1 => SHA256_DIGEST_LEN,
+            2 => SHA512_DIGEST_LEN,
             _ => unreachable!("This should be verified at creation time."),
         }
     }
@@ -186,20 +195,28 @@ impl<'a> FsVerityDescriptor<'a> {
         }
     }
 
+    /// Returns the byte range within the serialized Merkle buffer containing the leaf digests for
+    /// multi-block files (`file_blocks > 1`), or `Ok(None)` when `file_blocks <= 1`.
+    pub fn leaf_digests_range(&self) -> Result<Option<Range<usize>>, Error> {
+        let block_size = self.block_size();
+        let file_blocks = self.file_size().div_ceil(block_size);
+        if file_blocks <= 1 {
+            return Ok(None);
+        }
+        let leaf_size = file_blocks * self.digest_len();
+        let layer_size = leaf_size.next_multiple_of(block_size);
+        ensure!(self.descriptor_offset >= layer_size, "No space for leaves in descriptor");
+        let leaf_offset = self.descriptor_offset - layer_size;
+        Ok(Some(leaf_offset..leaf_offset + leaf_size))
+    }
+
     /// A vector containing a copy of all the leaf digests required for the file.
     pub fn leaf_digests(&self) -> Result<Vec<u8>, Error> {
-        let block_size = self.block_size();
-        Ok(match self.file_size().div_ceil(block_size) {
-            0 => vec![],
-            1 => self.root_digest().to_vec(),
-            file_blocks => {
-                let leaf_size = file_blocks * self.digest_len();
-                let layer_size = leaf_size.next_multiple_of(block_size);
-                ensure!(self.descriptor_offset >= layer_size, "No space for leaves in descriptor");
-                let leaf_offset = self.descriptor_offset - layer_size;
-                self.bytes.subslice(leaf_offset..(leaf_offset + leaf_size)).to_vec()
-            }
-        })
+        match self.leaf_digests_range()? {
+            Some(range) => Ok(self.bytes.subslice(range).to_vec()),
+            None if self.file_size() == 0 => Ok(vec![]),
+            None => Ok(self.root_digest().to_vec()),
+        }
     }
 }
 
@@ -238,8 +255,8 @@ impl FsVerityHasher {
 
     pub fn hash_size(&self) -> usize {
         match self {
-            FsVerityHasher::Sha256(_) => <Sha256 as Hasher>::Digest::DIGEST_LEN,
-            FsVerityHasher::Sha512(_) => <Sha512 as Hasher>::Digest::DIGEST_LEN,
+            FsVerityHasher::Sha256(_) => SHA256_DIGEST_LEN,
+            FsVerityHasher::Sha512(_) => SHA512_DIGEST_LEN,
         }
     }
 
@@ -247,6 +264,40 @@ impl FsVerityHasher {
         match &self {
             FsVerityHasher::Sha256(metadata) => metadata.fsverity,
             FsVerityHasher::Sha512(metadata) => metadata.fsverity,
+        }
+    }
+
+    /// Computes the MerkleTree digest from a `block` of data into a stack-allocated digest `D`
+    /// without heap allocations or minting Rust `&[u8]` references over `PtrByteSlice` memory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `block.len()` exceeds `self.block_size()` or `size_of::<D>() != self.hash_size()`.
+    pub fn hash_block_into<'a, D: FsVerityHash>(&self, block: impl Into<PtrByteSlice<'a>>) -> D {
+        assert_eq!(std::mem::size_of::<D>(), self.hash_size());
+        let block = block.into();
+        if block.is_empty() {
+            return D::new_zeroed();
+        }
+        match self {
+            FsVerityHasher::Sha256(metadata) => {
+                assert!(block.len() <= metadata.block_size);
+                let mut hasher = Sha256::new();
+                hasher.update(metadata.salt.as_slice());
+                hasher.update_zeroes(metadata.salt_padding_len(SHA256_SALT_PADDING));
+                hasher.update(block);
+                hasher.update_zeroes(metadata.block_size - block.len());
+                D::read_from_bytes(&hasher.finish()).unwrap()
+            }
+            FsVerityHasher::Sha512(metadata) => {
+                assert!(block.len() <= metadata.block_size);
+                let mut hasher = Sha512::new();
+                hasher.update(metadata.salt.as_slice());
+                hasher.update_zeroes(metadata.salt_padding_len(SHA512_SALT_PADDING));
+                hasher.update(block);
+                hasher.update_zeroes(metadata.block_size - block.len());
+                D::read_from_bytes(&hasher.finish()).unwrap()
+            }
         }
     }
 
@@ -262,61 +313,11 @@ impl FsVerityHasher {
     /// Panics if `block.len()` exceeds `self.block_size()`.
     pub fn hash_block(&self, block: &[u8]) -> Vec<u8> {
         match self {
-            FsVerityHasher::Sha256(metadata) => {
-                if block.is_empty() {
-                    // Empty files have a root hash of all zeroes.
-                    return vec![0; <Sha256 as Hasher>::Digest::DIGEST_LEN];
-                }
-                assert!(block.len() <= metadata.block_size);
-                let mut hasher = Sha256::default();
-                let salt_size = metadata.salt.len() as u8;
-
-                if salt_size > 0 {
-                    hasher.update(&metadata.salt);
-                    if metadata.fsverity && salt_size % SHA256_SALT_PADDING != 0 {
-                        hasher.update(&vec![
-                            0;
-                            (SHA256_SALT_PADDING - salt_size % SHA256_SALT_PADDING)
-                                as usize
-                        ])
-                    }
-                }
-
-                hasher.update(block);
-                // Zero fill block up to self.block_size(). As a special case, if the first data
-                // block is completely empty, it is not zero filled.
-                if block.len() != metadata.block_size {
-                    hasher.update(&vec![0; metadata.block_size - block.len()]);
-                }
-                hasher.finish().bytes().to_vec()
+            FsVerityHasher::Sha256(_) => {
+                self.hash_block_into::<Sha256Hash>(block).as_bytes().to_vec()
             }
-            FsVerityHasher::Sha512(metadata) => {
-                if block.is_empty() {
-                    // Empty files have a root hash of all zeroes.
-                    return vec![0; <Sha512 as Hasher>::Digest::DIGEST_LEN];
-                }
-                assert!(block.len() <= metadata.block_size);
-                let mut hasher = Sha512::default();
-                let salt_size = metadata.salt.len() as u8;
-
-                if salt_size > 0 {
-                    hasher.update(&metadata.salt);
-                    if metadata.fsverity && salt_size % SHA512_SALT_PADDING != 0 {
-                        hasher.update(&vec![
-                            0;
-                            (SHA512_SALT_PADDING - salt_size % SHA512_SALT_PADDING)
-                                as usize
-                        ])
-                    }
-                }
-
-                hasher.update(block);
-                // Zero fill block up to self.block_size(). As a special case, if the first data
-                // block is completely empty, it is not zero filled.
-                if block.len() != metadata.block_size {
-                    hasher.update(&vec![0; metadata.block_size - block.len()]);
-                }
-                hasher.finish().bytes().to_vec()
+            FsVerityHasher::Sha512(_) => {
+                self.hash_block_into::<Sha512Hash>(block).as_bytes().to_vec()
             }
         }
     }
@@ -335,61 +336,28 @@ impl FsVerityHasher {
         assert_ne!(hashes.len(), 0);
         match self {
             FsVerityHasher::Sha256(metadata) => {
-                assert!(
-                    hashes.len() <= (metadata.block_size / <Sha256 as Hasher>::Digest::DIGEST_LEN)
-                );
-                let mut hasher = Sha256::default();
-                let salt_size = metadata.salt.len() as u8;
-                if salt_size > 0 {
-                    hasher.update(&metadata.salt);
-                    if metadata.fsverity && salt_size % SHA256_SALT_PADDING != 0 {
-                        hasher.update(&vec![
-                            0;
-                            (SHA256_SALT_PADDING - salt_size % SHA256_SALT_PADDING)
-                                as usize
-                        ])
-                    }
-                }
-
+                let hashes_per_block = metadata.block_size / SHA256_DIGEST_LEN;
+                assert!(hashes.len() <= hashes_per_block);
+                let mut hasher = Sha256::new();
+                hasher.update(metadata.salt.as_slice());
+                hasher.update_zeroes(metadata.salt_padding_len(SHA256_SALT_PADDING));
                 for hash in hashes {
                     hasher.update(hash.as_slice());
                 }
-                for _ in 0..((metadata.block_size / <Sha256 as Hasher>::Digest::DIGEST_LEN)
-                    - hashes.len())
-                {
-                    hasher.update(&[0; <Sha256 as Hasher>::Digest::DIGEST_LEN]);
-                }
-
-                hasher.finish().bytes().to_vec()
+                hasher.update_zeroes((hashes_per_block - hashes.len()) * SHA256_DIGEST_LEN);
+                hasher.finish().to_vec()
             }
             FsVerityHasher::Sha512(metadata) => {
-                assert!(
-                    hashes.len() <= (metadata.block_size / <Sha512 as Hasher>::Digest::DIGEST_LEN)
-                );
-
-                let mut hasher = Sha512::default();
-                let salt_size = metadata.salt.len() as u8;
-                if salt_size > 0 {
-                    hasher.update(&metadata.salt);
-                    if metadata.fsverity && salt_size % SHA512_SALT_PADDING != 0 {
-                        hasher.update(&vec![
-                            0;
-                            (SHA512_SALT_PADDING - salt_size % SHA512_SALT_PADDING)
-                                as usize
-                        ])
-                    }
-                }
-
+                let hashes_per_block = metadata.block_size / SHA512_DIGEST_LEN;
+                assert!(hashes.len() <= hashes_per_block);
+                let mut hasher = Sha512::new();
+                hasher.update(metadata.salt.as_slice());
+                hasher.update_zeroes(metadata.salt_padding_len(SHA512_SALT_PADDING));
                 for hash in hashes {
                     hasher.update(hash.as_slice());
                 }
-                for _ in 0..((metadata.block_size / <Sha512 as Hasher>::Digest::DIGEST_LEN)
-                    - hashes.len())
-                {
-                    hasher.update(&[0; <Sha512 as Hasher>::Digest::DIGEST_LEN]);
-                }
-
-                hasher.finish().bytes().to_vec()
+                hasher.update_zeroes((hashes_per_block - hashes.len()) * SHA512_DIGEST_LEN);
+                hasher.finish().to_vec()
             }
         }
     }
@@ -419,6 +387,13 @@ mod tests {
         let block = [];
         let hash = hasher.hash_block(&block[..]);
         assert_eq!(hash, [0; 64]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_hash_block_into_empty_mismatched_digest_panics() {
+        let hasher = FsVerityHasher::Sha256(FsVerityHasherOptions::new(vec![], 4096));
+        let _: Sha512Hash = hasher.hash_block_into(&[][..]);
     }
 
     #[test]
@@ -898,6 +873,47 @@ mod tests {
             let mut buf = vec![0u8; 256];
             descriptor.write_to_slice(buf.as_mut_slice()).expect("Writing out descriptor");
             FsVerityDescriptor::new(buf.as_slice(), BLOCK_SIZE).expect_err("Block size mismatch");
+        }
+    }
+
+    #[test]
+    fn test_hash_block_into_ptr_slice_matches_padded_digest() {
+        const BLOCK_SIZE: usize = 4096;
+        let full_block: Vec<u8> = (0..BLOCK_SIZE).map(|i| (i * 31 % 251) as u8).collect();
+        let partial_block = &full_block[..137];
+
+        for salt in [vec![], vec![0xAB; 13], vec![0xCD; 32]] {
+            for data in [full_block.as_slice(), partial_block] {
+                let sha256_hasher =
+                    FsVerityHasher::Sha256(FsVerityHasherOptions::new(salt.clone(), BLOCK_SIZE));
+                let mut expected_256_input = Vec::new();
+                if !salt.is_empty() {
+                    let padded_len = salt.len().next_multiple_of(SHA256_SALT_PADDING as usize);
+                    expected_256_input.extend_from_slice(&salt);
+                    expected_256_input.resize(padded_len, 0);
+                }
+                expected_256_input.extend_from_slice(data);
+                expected_256_input.resize(expected_256_input.len() + BLOCK_SIZE - data.len(), 0);
+                let mut expected_256 = Sha256::new();
+                expected_256.update(expected_256_input.as_slice());
+                let got_256: Sha256Hash = sha256_hasher.hash_block_into(PtrByteSlice::from(data));
+                assert_eq!(got_256.as_bytes(), &expected_256.finish());
+
+                let sha512_hasher =
+                    FsVerityHasher::Sha512(FsVerityHasherOptions::new(salt.clone(), BLOCK_SIZE));
+                let mut expected_512_input = Vec::new();
+                if !salt.is_empty() {
+                    let padded_len = salt.len().next_multiple_of(SHA512_SALT_PADDING as usize);
+                    expected_512_input.extend_from_slice(&salt);
+                    expected_512_input.resize(padded_len, 0);
+                }
+                expected_512_input.extend_from_slice(data);
+                expected_512_input.resize(expected_512_input.len() + BLOCK_SIZE - data.len(), 0);
+                let mut expected_512 = Sha512::new();
+                expected_512.update(expected_512_input.as_slice());
+                let got_512: Sha512Hash = sha512_hasher.hash_block_into(PtrByteSlice::from(data));
+                assert_eq!(got_512.as_bytes(), &expected_512.finish());
+            }
         }
     }
 }

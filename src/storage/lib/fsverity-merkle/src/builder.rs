@@ -29,8 +29,7 @@ impl<D: FsVerityHash> MerkleTreeBuilder<D> {
     }
 
     fn hash_block(&self, data: &[u8]) -> D {
-        let hash_bytes = self.hasher.hash_block(data);
-        D::read_from_bytes(&hash_bytes[..]).unwrap()
+        self.hasher.hash_block_into(data)
     }
 
     /// Append a buffer of bytes to the merkle tree.
