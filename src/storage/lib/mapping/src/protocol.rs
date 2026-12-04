@@ -40,8 +40,8 @@ pub const ENCRYPTION_KEY_SIZE: usize = 32;
 // dynamically allocated payload region where the actual extents are written.
 //
 // The following is the layout for a 512KB VMO with 256 capacity:
-// [ Headers (64B) | Command Slots: 256 * 40B = 10,240B | .. Padding to 16KB .. | Payload (496KB) ]
-// Note: Each command slot takes 40 bytes for `RawMappingCommand`.
+// [ Headers (64B) | Command Slots: 256 * 48B = 12,288B | .. Padding to 16KB .. | Payload (496KB) ]
+// Note: Each command slot takes 48 bytes for `RawMappingCommand`.
 //
 // 496KB / 8-bytes per extent = 63,488 maximum extents bounded by the payload block.
 pub const MAPPING_VMO_SIZE: u64 = 512 * 1024;
@@ -59,6 +59,8 @@ pub struct RawMappingCommand {
     pub offset: u32,
     pub key: u64,
     pub stored_size: u64,
+    /// For `MAPPINGS_COMMAND`, the uncompressed logical byte size of the file.
+    pub uncompressed_size: u64,
     /// For `MAPPINGS_COMMAND`, the base physical byte offset on the underlying storage device.
     /// For `CHILD_MAPPINGS_COMMAND`, reused to store `parent_key`.
     pub device_offset: u64,
@@ -90,6 +92,8 @@ pub enum MappingCommand {
         offset: u32,
         /// Total stored size of the file's data (compressed size if compressed, or byte size).
         stored_size: u64,
+        /// Uncompressed logical byte size of the file (equals `stored_size` if uncompressed).
+        uncompressed_size: u64,
         /// Base physical device byte offset on the underlying storage device.
         device_offset: u64,
         /// Number of Merkle tree metadata extent mappings.
@@ -129,6 +133,7 @@ impl From<MappingCommand> for RawMappingCommand {
                 key,
                 offset,
                 stored_size,
+                uncompressed_size,
                 device_offset,
                 metadata_count,
                 extent_count,
@@ -138,6 +143,7 @@ impl From<MappingCommand> for RawMappingCommand {
                 offset,
                 key,
                 stored_size,
+                uncompressed_size,
                 device_offset,
                 metadata_count,
                 extent_count,
@@ -153,6 +159,7 @@ impl From<MappingCommand> for RawMappingCommand {
                 offset,
                 key,
                 stored_size,
+                uncompressed_size: 0,
                 device_offset: parent_key,
                 metadata_count: 0,
                 extent_count,
@@ -162,6 +169,7 @@ impl From<MappingCommand> for RawMappingCommand {
                 offset: 0,
                 key,
                 stored_size: 0,
+                uncompressed_size: 0,
                 device_offset: 0,
                 metadata_count: 0,
                 extent_count: 0,
@@ -185,6 +193,7 @@ impl TryFrom<RawMappingCommand> for MappingCommand {
                 key: cmd.key,
                 offset: cmd.offset,
                 stored_size: cmd.stored_size,
+                uncompressed_size: cmd.uncompressed_size,
                 device_offset: cmd.device_offset,
                 metadata_count: cmd.metadata_count,
                 extent_count: cmd.extent_count,
@@ -461,6 +470,7 @@ mod tests {
             key: 123,
             offset: 456,
             stored_size: 789,
+            uncompressed_size: 16384,
             device_offset: 1011,
             metadata_count: 2,
             extent_count: 3,
@@ -478,6 +488,7 @@ mod tests {
             key: 123,
             offset: 456,
             stored_size: 789,
+            uncompressed_size: 789,
             device_offset: 1011,
             metadata_count: 2,
             extent_count: 3,
@@ -511,6 +522,7 @@ mod tests {
             offset: 256,
             key: 77,
             stored_size: 4096,
+            uncompressed_size: 0,
             device_offset: 88,
             metadata_count: 0,
             extent_count: 2,
@@ -522,6 +534,7 @@ mod tests {
             offset: 256,
             key: 77,
             stored_size: 4096,
+            uncompressed_size: 0,
             device_offset: 88,
             metadata_count: 1,
             extent_count: 2,
@@ -545,6 +558,7 @@ mod tests {
             offset: 0,
             key: 42,
             stored_size: 0,
+            uncompressed_size: 0,
             device_offset: 0,
             metadata_count: 0,
             extent_count: 0,
@@ -559,6 +573,7 @@ mod tests {
             offset: 0,
             key: 42,
             stored_size: 0,
+            uncompressed_size: 0,
             device_offset: 0,
             metadata_count: 0,
             extent_count: 0,
@@ -573,6 +588,7 @@ mod tests {
             offset: 0,
             key: 42,
             stored_size: 0,
+            uncompressed_size: 0,
             device_offset: 0,
             metadata_count: 0,
             extent_count: 0,

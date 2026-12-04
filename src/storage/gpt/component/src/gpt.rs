@@ -644,6 +644,7 @@ impl GptManager {
             offset: payload_buf.offset(),
             key,
             stored_size,
+            uncompressed_size: stored_size,
             device_offset,
             metadata_count: 0,
             extent_count,

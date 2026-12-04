@@ -86,6 +86,7 @@ pub async fn open_mapped_vmo(
         key,
         offset: payload.offset() as u32,
         stored_size: PAGE_SIZE,
+        uncompressed_size: PAGE_SIZE,
         device_offset: 0,
         metadata_count: 0,
         extent_count: 1,

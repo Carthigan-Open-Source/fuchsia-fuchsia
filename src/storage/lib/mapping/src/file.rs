@@ -1995,10 +1995,9 @@ fn deserialize_blob_metadata(mut bytes: &[u8]) -> Result<BlobMetadata, anyhow::E
     .map_err(|e| anyhow!("Failed to deserialize BlobMetadata: {e:?}"))
 }
 
-/// Metadata decoded from on-disk storage describing a blob's uncompressed size, compression info,
-/// and Merkle leaves. Compression info will be None if blob is uncompressed.
+/// Metadata decoded from on-disk storage describing a blob's compression info and Merkle leaves.
+/// Compression info will be None if the blob is uncompressed.
 pub struct DecodedBlobMetadata {
-    pub uncompressed_size: u64,
     pub compression_info: Option<CompressionInfo>,
     pub merkle_leaves: MerkleLeaves,
 }
@@ -2026,12 +2025,21 @@ pub fn read_blob_metadata(
     service: &(impl BlockService + ?Sized),
     metadata_extents: &Extents,
     stored_data_size: u64,
+    uncompressed_size: u64,
     callback: impl FnOnce(Result<DecodedBlobMetadata, zx::Status>) + Send + 'static,
 ) {
     let total_metadata_len = metadata_extents.logical_len();
     if total_metadata_len == 0 {
+        if uncompressed_size != stored_data_size {
+            log::error!(
+                uncompressed_size,
+                stored_data_size;
+                "Uncompressed size does not match stored size without blob metadata"
+            );
+            callback(Err(zx::Status::IO_DATA_INTEGRITY));
+            return;
+        }
         callback(Ok(DecodedBlobMetadata {
-            uncompressed_size: stored_data_size,
             compression_info: None,
             merkle_leaves: MerkleLeaves::new(),
         }));
@@ -2075,6 +2083,18 @@ pub fn read_blob_metadata(
             }
         };
 
+        let expected_uncompressed_size =
+            metadata.format.uncompressed_size().unwrap_or(stored_data_size);
+        if expected_uncompressed_size != uncompressed_size {
+            log::error!(
+                expected_uncompressed_size,
+                uncompressed_size;
+                "BlobMetadata uncompressed size does not match mapping command"
+            );
+            cb(Err(zx::Status::IO_DATA_INTEGRITY));
+            return ControlFlow::Break(());
+        }
+
         let compression_info = match metadata.format.compression_info(stored_data_size) {
             Ok(compression_info) => compression_info,
             Err(error) => {
@@ -2083,11 +2103,7 @@ pub fn read_blob_metadata(
                 return ControlFlow::Break(());
             }
         };
-        cb(Ok(DecodedBlobMetadata {
-            uncompressed_size: metadata.format.uncompressed_size().unwrap_or(stored_data_size),
-            compression_info,
-            merkle_leaves: metadata.merkle_leaves,
-        }));
+        cb(Ok(DecodedBlobMetadata { compression_info, merkle_leaves: metadata.merkle_leaves }));
         ControlFlow::Break(())
     });
 }
@@ -2169,6 +2185,7 @@ fn decode_mappings_payload(
     msg: &Message<'_, RawMappingCommand>,
     offset: u32,
     stored_size: u64,
+    uncompressed_size: u64,
     device_offset: u64,
     metadata_count: u32,
     extent_count: u32,
@@ -2204,6 +2221,12 @@ fn decode_mappings_payload(
         .ok_or_else(|| anyhow!("Failed to decode data extents"))?;
 
     if encrypted {
+        if uncompressed_size != stored_size {
+            bail!(
+                "Uncompressed size ({uncompressed_size}) must match stored size \
+                 ({stored_size}) for encrypted files"
+            );
+        }
         let key_bytes = payload_bytes.subslice(extent_bytes_len..total_bytes_len);
         let cipher_key = UnwrappedKey::new(key_bytes.to_vec());
         let cipher = Arc::new(FxfsCipher::new(&cipher_key)) as Arc<dyn Cipher>;
@@ -2218,6 +2241,12 @@ fn decode_mappings_payload(
         .logical_len()
         .try_into()
         .map_err(|_| anyhow!("Metadata byte length exceeds usize"))?;
+    if max_leaf_bytes == 0 && uncompressed_size != stored_size {
+        bail!(
+            "Uncompressed size ({uncompressed_size}) must match stored size \
+             ({stored_size}) without blob metadata"
+        );
+    }
     Ok(DecodedMapping::Blob { data_extents, metadata_extents, max_leaf_bytes })
 }
 
@@ -2255,6 +2284,7 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             key,
             offset,
             stored_size,
+            uncompressed_size,
             device_offset,
             metadata_count,
             extent_count,
@@ -2267,6 +2297,7 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                 &msg,
                 offset,
                 stored_size,
+                uncompressed_size,
                 device_offset,
                 metadata_count,
                 extent_count,
@@ -2320,11 +2351,12 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                             &guarded_service,
                             &metadata_extents,
                             stored_size,
+                            uncompressed_size,
                             move |result| match result {
                                 Ok(metadata) => {
                                     let file = Arc::new(File::new(
                                         data_extents,
-                                        metadata.uncompressed_size,
+                                        uncompressed_size,
                                         metadata.compression_info.into(),
                                     ));
                                     guard.commit(file, registration, &metadata.merkle_leaves);
@@ -2993,17 +3025,121 @@ mod tests {
         let metadata_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        read_blob_metadata(service.as_ref(), &metadata_extents, 2400, move |res| {
-            let _ = tx.send(res);
-        });
+        read_blob_metadata(
+            service.as_ref(),
+            &metadata_extents,
+            2400,
+            uncompressed_size,
+            move |res| {
+                let _ = tx.send(res);
+            },
+        );
 
         // Trigger delayed storage read completion.
         service.wait_and_trigger_sync();
 
         let metadata = rx.recv().expect("recv failed").expect("metadata read should succeed");
-        assert_eq!(metadata.uncompressed_size, uncompressed_size);
         assert!(metadata.compression_info.is_some());
         assert_eq!(metadata.merkle_leaves, MerkleLeaves::new());
+    }
+
+    #[fuchsia::test]
+    fn test_read_blob_metadata_uncompressed_size_mismatch_reports_integrity_error() {
+        let metadata = BlobMetadata {
+            merkle_leaves: MerkleLeaves::new(),
+            format: BlobFormat::ChunkedZstd {
+                uncompressed_size: 65536,
+                chunk_size: 32768,
+                compressed_offsets: vec![0, 1200],
+            },
+        };
+        let encoded_metadata = serialize_metadata(&metadata);
+        let mut device_data = vec![0u8; BLOCK_SIZE as usize];
+        device_data[..encoded_metadata.len()].copy_from_slice(&encoded_metadata);
+
+        let service = DelayedBlockService::new(device_data);
+        let metadata_extents =
+            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).expect("try_new failed");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_blob_metadata(service.as_ref(), &metadata_extents, 2400, 32768, move |res| {
+            let _ = tx.send(res);
+        });
+
+        service.wait_and_trigger_sync();
+
+        assert_eq!(rx.recv().expect("recv failed").err(), Some(zx::Status::IO_DATA_INTEGRITY));
+    }
+
+    #[fuchsia::test]
+    fn test_read_blob_metadata_empty_extents_size_mismatch_reports_integrity_error() {
+        let service = FakeBlockService::new(vec![0u8; BLOCK_SIZE as usize]);
+        let metadata_extents =
+            Extents::try_new(std::iter::empty::<Extent>(), 0).expect("empty extents failed");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_blob_metadata(&service, &metadata_extents, BLOCK_SIZE, BLOCK_SIZE * 2, move |res| {
+            let _ = tx.send(res);
+        });
+
+        assert_eq!(rx.recv().expect("recv failed").err(), Some(zx::Status::IO_DATA_INTEGRITY));
+    }
+
+    #[fuchsia::test]
+    fn test_process_mapping_command_rejects_size_mismatch_without_metadata() {
+        let service = Arc::new(FakeBlockService::new(vec![0u8; BLOCK_SIZE as usize]));
+        let parent_files =
+            Arc::new(Files::new(service, TrackingDeliveryHandler::default(), zx::Port::create()));
+
+        let vmo = zx::Vmo::create(65536).expect("create VMO failed");
+        let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate VMO failed"),
+            vmo_fifo::Alignment::SIZE_8B,
+            16,
+        )
+        .expect("SyncSender::new failed");
+        let receiver = Arc::new(
+            vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16)
+                .expect("Receiver::new failed"),
+        );
+
+        let data_extents =
+            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).expect("data extents");
+        let encoded_extent = Extents::encode_extents(&data_extents)
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<u8>>();
+
+        let push_and_process = |sender: &mut vmo_fifo::SyncSender<crate::RawMappingCommand>,
+                                files: &Arc<Files<FakeBlockService, TrackingDeliveryHandler>>,
+                                encrypted: bool|
+         -> Result<(), Error> {
+            let mut payload = encoded_extent.clone();
+            if encrypted {
+                payload.extend_from_slice(&[0x11u8; ENCRYPTION_KEY_SIZE]);
+            }
+            let mut buf = sender.reserve_payload(payload.len()).expect("reserve_payload failed");
+            buf.data().copy_from_slice(&payload);
+            let offset = buf.offset();
+            buf.commit(
+                MappingCommand::Mappings {
+                    key: 42,
+                    offset,
+                    stored_size: BLOCK_SIZE,
+                    uncompressed_size: BLOCK_SIZE * 2,
+                    device_offset: 0,
+                    metadata_count: 0,
+                    extent_count: 1,
+                    encrypted,
+                }
+                .into(),
+            )
+            .expect("commit failed");
+            let msg = receiver.claim().expect("claim failed");
+            process_mapping_command(msg, &receiver, files)
+        };
+
+        assert!(push_and_process(&mut sender, &parent_files, false).is_err());
+        assert!(push_and_process(&mut sender, &parent_files, true).is_err());
     }
 
     #[fuchsia::test]
@@ -3025,7 +3161,7 @@ mod tests {
         let metadata_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, move |res| {
+        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, 65536, move |res| {
             let _ = tx.send(res);
         });
 
@@ -3042,7 +3178,7 @@ mod tests {
         let metadata_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, move |res| {
+        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, 1200, move |res| {
             let _ = tx.send(res);
         });
 
@@ -3059,7 +3195,7 @@ mod tests {
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).expect("try_new failed");
 
         let (tx, rx) = std::sync::mpsc::channel();
-        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, move |res| {
+        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, 1200, move |res| {
             let _ = tx.send(res);
         });
 
@@ -3070,7 +3206,7 @@ mod tests {
         // An explicit wrapped `zx::Status` must be preserved rather than mapped to `IO`.
         service.fail_at_offset_with_status(0, zx::Status::NO_SPACE);
         let (tx, rx) = std::sync::mpsc::channel();
-        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, move |res| {
+        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, 1200, move |res| {
             let _ = tx.send(res);
         });
         service.wait_and_trigger_sync();
@@ -3079,7 +3215,7 @@ mod tests {
         // `CANCELED` must drop the callback without invoking it.
         service.fail_at_offset_with_status(0, zx::Status::CANCELED);
         let (tx, rx) = std::sync::mpsc::channel();
-        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, move |res| {
+        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, 1200, move |res| {
             let _ = tx.send(res);
         });
         service.wait_and_trigger_sync();
@@ -3132,6 +3268,7 @@ mod tests {
             offset: payload_buf.offset(),
             key: 99,
             stored_size: 4096,
+            uncompressed_size: 65536,
             device_offset: 0,
             metadata_count: 1,
             extent_count: 1,
@@ -3232,6 +3369,7 @@ mod tests {
             offset: payload_buf.offset(),
             key: 42,
             stored_size: 4096,
+            uncompressed_size: 4096,
             device_offset: 0,
             metadata_count: 1,
             extent_count: 1,
@@ -3355,6 +3493,7 @@ mod tests {
             offset: payload_buf.offset(),
             key: 99,
             stored_size: 4096,
+            uncompressed_size: 65536,
             device_offset: 0,
             metadata_count: 1,
             extent_count: 1,
@@ -3439,6 +3578,7 @@ mod tests {
             offset: payload_buf.offset(),
             key: 42,
             stored_size: BLOCK_SIZE,
+            uncompressed_size: BLOCK_SIZE,
             device_offset: 0,
             metadata_count: 1,
             extent_count: 1,
@@ -3547,6 +3687,7 @@ mod tests {
             offset: payload_buf.offset(),
             key: 42,
             stored_size: BLOCK_SIZE,
+            uncompressed_size: BLOCK_SIZE,
             device_offset: 0,
             metadata_count: 1,
             extent_count: 1,
@@ -3618,6 +3759,7 @@ mod tests {
             offset: payload_buf.offset(),
             key: 123,
             stored_size: 4096,
+            uncompressed_size: 4096,
             device_offset: 0,
             metadata_count: 0,
             extent_count: 1,
@@ -3638,6 +3780,7 @@ mod tests {
                 offset: 0,
                 key: 123,
                 stored_size: 0,
+                uncompressed_size: 0,
                 device_offset: 0,
                 metadata_count: 0,
                 extent_count: 0,
@@ -3914,6 +4057,7 @@ mod tests {
             offset: payload_buf.offset(),
             key: 100,
             stored_size: block_count as u64 * BLOCK_SIZE,
+            uncompressed_size: block_count as u64 * BLOCK_SIZE,
             device_offset: 0,
             metadata_count: 0,
             extent_count: 1,
@@ -3990,6 +4134,7 @@ mod tests {
             offset: payload_buf.offset(),
             key: 101,
             stored_size: block_count as u64 * BLOCK_SIZE,
+            uncompressed_size: block_count as u64 * BLOCK_SIZE,
             device_offset: 0,
             metadata_count: 0,
             extent_count: 1,
@@ -4001,6 +4146,7 @@ mod tests {
             offset: 0,
             key: 102,
             stored_size: block_count as u64 * BLOCK_SIZE,
+            uncompressed_size: block_count as u64 * BLOCK_SIZE,
             device_offset: 0,
             metadata_count: 1,
             extent_count: 1,
@@ -4065,11 +4211,12 @@ mod tests {
             block_service.as_ref(),
             &meta_extents,
             TARGET_READ_AHEAD_SIZE,
+            TARGET_READ_AHEAD_SIZE,
             move |result| {
                 let metadata = result.expect("metadata read should succeed");
                 let file = Arc::new(File::new(
                     data_extents,
-                    metadata.uncompressed_size,
+                    TARGET_READ_AHEAD_SIZE,
                     metadata.compression_info.into(),
                 ));
                 files_clone.insert(blob_key, file);
@@ -5070,6 +5217,7 @@ mod tests {
                 offset,
                 key: 77,
                 stored_size: 4096,
+                uncompressed_size: 4096,
                 device_offset: 0,
                 metadata_count: 1,
                 extent_count: 1,
@@ -5111,6 +5259,7 @@ mod tests {
                 offset,
                 key: 78,
                 stored_size: 4096,
+                uncompressed_size: 4096,
                 device_offset: 0,
                 metadata_count: 0,
                 extent_count: 1,
@@ -5298,6 +5447,7 @@ mod tests {
                         offset,
                         key,
                         stored_size: BLOCK_SIZE,
+                        uncompressed_size: BLOCK_SIZE,
                         device_offset: 0,
                         metadata_count: 1,
                         extent_count: 1,
@@ -5437,6 +5587,7 @@ mod tests {
                     offset,
                     key,
                     stored_size: BLOCK_SIZE,
+                    uncompressed_size: BLOCK_SIZE,
                     device_offset: 0,
                     metadata_count: 1,
                     extent_count: 1,
@@ -5457,6 +5608,7 @@ mod tests {
                     offset: 0,
                     key,
                     stored_size: 0,
+                    uncompressed_size: 0,
                     device_offset: 0,
                     metadata_count: 0,
                     extent_count: 0,
@@ -5644,6 +5796,7 @@ mod tests {
                     offset,
                     key,
                     stored_size,
+                    uncompressed_size: stored_size,
                     device_offset: 0,
                     metadata_count: 1,
                     extent_count: 1,
@@ -5911,6 +6064,7 @@ mod tests {
                 offset: payload_buf.offset(),
                 key,
                 stored_size,
+                uncompressed_size: stored_size,
                 device_offset: 0,
                 metadata_count,
                 extent_count,
@@ -7232,6 +7386,7 @@ mod tests {
                 offset: 1, // not 8-byte aligned
                 key: bad_key,
                 stored_size: BLOCK_SIZE,
+                uncompressed_size: BLOCK_SIZE,
                 device_offset: 0,
                 metadata_count: 0,
                 extent_count: 1,
@@ -7271,6 +7426,7 @@ mod tests {
                 offset: 1, // not 8-byte aligned
                 key: loaded_key,
                 stored_size: BLOCK_SIZE,
+                uncompressed_size: BLOCK_SIZE,
                 device_offset: 0,
                 metadata_count: 0,
                 extent_count: 1,
@@ -7305,6 +7461,7 @@ mod tests {
                 offset: 1, // not 8-byte aligned
                 key: bad_child_key,
                 stored_size: BLOCK_SIZE,
+                uncompressed_size: 0,
                 device_offset: loaded_key,
                 metadata_count: 0,
                 extent_count: 1,
@@ -7411,6 +7568,7 @@ mod tests {
                 offset: 1, // not 8-byte aligned
                 key: bogus_key,
                 stored_size: BLOCK_SIZE,
+                uncompressed_size: BLOCK_SIZE,
                 device_offset: 0,
                 metadata_count: 0,
                 extent_count: 1,

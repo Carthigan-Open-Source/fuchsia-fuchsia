@@ -1711,6 +1711,7 @@ fn commit_mapper_extents(
         offset: payload.offset(),
         key,
         stored_size,
+        uncompressed_size: stored_size,
         device_offset: 0,
         metadata_count: 0,
         extent_count: u32::try_from(encoded.len()).expect("extent_count fits"),

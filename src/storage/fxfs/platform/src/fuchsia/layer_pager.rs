@@ -214,6 +214,7 @@ impl LayerPagerImpl {
                 key,
                 offset: offset_in_vmo as u32,
                 stored_size: size,
+                uncompressed_size: size,
                 device_offset: 0,
                 metadata_count: 0,
                 extent_count,
@@ -446,6 +447,7 @@ mod tests {
                         key,
                         offset,
                         stored_size,
+                        uncompressed_size,
                         device_offset,
                         metadata_count,
                         extent_count,
@@ -453,6 +455,7 @@ mod tests {
                     } => {
                         assert_eq!(key, 1);
                         assert_eq!(stored_size, large_len);
+                        assert_eq!(uncompressed_size, large_len);
                         assert_eq!(device_offset, 0);
                         assert_eq!(metadata_count, 0);
                         assert_eq!(extent_count, 2);
