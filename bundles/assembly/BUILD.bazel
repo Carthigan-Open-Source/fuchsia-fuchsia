@@ -2732,7 +2732,7 @@ assembly_input_bundle(
         "eng",
     ],
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-hfp-hands-free:without-config",
+        "//src/connectivity/bluetooth/profiles/bt-hfp-hands-free:without-config",
     ],
     core_shards = [
         "//src/connectivity/bluetooth/profiles/bt-hfp-hands-free:meta/bt-hfp-hands-free.core_shard.cml",

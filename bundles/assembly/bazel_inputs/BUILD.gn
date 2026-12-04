@@ -885,7 +885,7 @@ group("bluetooth_hfp_ag") {
 }
 
 group("bluetooth_hfp_hf") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-hfp-hands-free:without-config" ]
+  deps = []
 }
 
 group("bluetooth_map_mce") {
