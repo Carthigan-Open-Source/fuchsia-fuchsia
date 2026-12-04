@@ -53,6 +53,8 @@ pub struct Config {
 struct FakePDevState {
     config: Config,
     metadata: HashMap<String, Vec<u8>>,
+    irq_flags_by_id: HashMap<u32, u32>,
+    irq_flags_by_name: HashMap<String, u32>,
 }
 
 #[derive(Clone)]
@@ -74,6 +76,8 @@ impl FakePDev {
             state: Arc::new(Mutex::new(FakePDevState {
                 config: Config::default(),
                 metadata: HashMap::new(),
+                irq_flags_by_id: HashMap::new(),
+                irq_flags_by_name: HashMap::new(),
             })),
         }
     }
@@ -86,6 +90,25 @@ impl FakePDev {
     /// Adds the given metadata to be provided through `GetMetadata()`.
     pub fn add_metadata(&self, id: &str, data: Vec<u8>) {
         self.state.lock().metadata.insert(id.to_string(), data);
+    }
+
+    /// Returns the `flags` passed to the most recent `GetInterruptById` call for `index`.
+    pub fn irq_flags_by_id(&self, index: u32) -> Option<u32> {
+        self.state.lock().irq_flags_by_id.get(&index).copied()
+    }
+
+    /// Returns the `flags` passed to the most recent `GetInterruptByName` call for `name`.
+    pub fn irq_flags_by_name(&self, name: &str) -> Option<u32> {
+        self.state.lock().irq_flags_by_name.get(name).copied()
+    }
+
+    /// Serves a single `fuchsia.hardware.platform.device.Device` connection on `scope`.
+    pub fn serve_device(
+        &self,
+        server_end: fidl_next::ServerEnd<fdevice::Device>,
+        scope: &fasync::ScopeHandle,
+    ) {
+        server_end.spawn_on(FakePDevServer { state: self.state.clone() }, scope);
     }
 
     /// Serves fuchsia.hardware.platform.device.Service with the given `ServiceFs` and instance name.
@@ -174,9 +197,12 @@ impl DeviceServerHandler for FakePDevServer {
         request: Request<fdevice::device::GetInterruptById>,
         responder: Responder<fdevice::device::GetInterruptById>,
     ) {
-        let index = request.payload().index;
+        let payload = request.payload();
+        let index = payload.index;
+        let flags = payload.flags;
         let (irq_res, use_fake) = {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
+            state.irq_flags_by_id.insert(index, flags);
             let irq_res =
                 state.config.irqs.get(&index).map(|i| i.duplicate_handle(zx::Rights::SAME_RIGHTS));
             (irq_res, state.config.use_fake_irq)
@@ -205,9 +231,12 @@ impl DeviceServerHandler for FakePDevServer {
         request: Request<fdevice::device::GetInterruptByName>,
         responder: Responder<fdevice::device::GetInterruptByName>,
     ) {
-        let name = request.payload().name.as_str().to_string();
+        let payload = request.payload();
+        let name = payload.name.as_str().to_string();
+        let flags = payload.flags;
         let (irq_res, use_fake) = {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
+            state.irq_flags_by_name.insert(name.clone(), flags);
             let irq_res = state
                 .config
                 .irq_names
@@ -384,9 +413,8 @@ mod tests {
         fake_pdev.set_config(config);
 
         let (client_end, server_end) = create_channel::<fdevice::Device>();
-        let server = FakePDevServer { state: fake_pdev.state.clone() };
         let scope = fasync::Scope::new_with_name("test");
-        server_end.spawn_on(server, &scope);
+        fake_pdev.serve_device(server_end, scope.as_handle());
 
         let client = client_end.spawn();
         test_func(client, fake_pdev).await;
@@ -599,5 +627,38 @@ mod tests {
             assert!(res_err.is_err());
         })
         .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_serve_device_and_irq_flags() {
+        let scope = fasync::Scope::new();
+        let fake_pdev = FakePDev::new();
+
+        let (client_end, server_end) = fidl_next::fuchsia::create_channel::<fdevice::Device>();
+        fake_pdev.serve_device(server_end, scope.as_handle());
+        let client = client_end.spawn_on(scope.as_handle());
+
+        assert_eq!(fake_pdev.irq_flags_by_id(0), None);
+        assert_eq!(fake_pdev.irq_flags_by_name("test-irq"), None);
+
+        // Flags are recorded even when the requested interrupt is not configured.
+        let res = client.get_interrupt_by_id(0, 0x1111).await.unwrap();
+        assert!(res.is_err());
+        assert_eq!(fake_pdev.irq_flags_by_id(0), Some(0x1111));
+
+        let res = client.get_interrupt_by_name("test-irq", 0x2222).await.unwrap();
+        assert!(res.is_err());
+        assert_eq!(fake_pdev.irq_flags_by_name("test-irq"), Some(0x2222));
+
+        // Subsequent calls overwrite the recorded flags with the most recent value.
+        fake_pdev.set_config(Config { use_fake_irq: true, ..Default::default() });
+
+        let res = client.get_interrupt_by_id(0, 0x1234).await.unwrap();
+        assert!(res.is_ok());
+        assert_eq!(fake_pdev.irq_flags_by_id(0), Some(0x1234));
+
+        let res = client.get_interrupt_by_name("test-irq", 0x5678).await.unwrap();
+        assert!(res.is_ok());
+        assert_eq!(fake_pdev.irq_flags_by_name("test-irq"), Some(0x5678));
     }
 }
