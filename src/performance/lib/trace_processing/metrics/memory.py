@@ -40,6 +40,52 @@ _KERNEL_EVENT_NAMES = (
     "page_request_wait",
 )
 _KERNEL_EVENT_NAMES_SET = frozenset(_KERNEL_EVENT_NAMES)
+
+# Pagers that page file contents in from storage: the
+# `PageRequestTime/Storage*` metrics only include requests to these pagers.
+_STORAGE_PAGER_NAMES = frozenset(
+    {
+        "blobfs.cm",
+        "f2fs.cm",
+        "fxfs.cm",
+        # With driver blob paging, pkg-cache creates the pagers of blobs, whose
+        # page requests are served by the block driver reading from storage.
+        "pkg-cache.cm",
+    }
+)
+_DRIVER_HOST_NAME_PREFIXES = (
+    # Block drivers create pagers for files mapped through
+    # `fuchsia.storage.mapping` (e.g. Starnix EROFS images stored in blobs) and
+    # serve their page requests by reading from storage. Driver hosts are
+    # named after their component URL (e.g. "driver_host2.cm"), or
+    # "driver-host-<name>" when colocated.
+    #
+    # While this prefix captures more than just block drivers, we can infer that
+    # any pager that runs in a driver host is a block driver.
+    "driver-host-",
+    "driver_host",
+)
+# Pagers that are known not to page in from storage directly. They serve file
+# contents by copying them from the VMO of an image file, which is itself paged
+# in by the filesystem storing the image (e.g. fxfs). A page request to these
+# pagers that needs to read from storage triggers a nested request to the
+# filesystem pager, which is already counted.
+_NON_STORAGE_PAGER_NAMES = frozenset(
+    {
+        # EROFS images that can't be mapped through the block driver.
+        "erofs.cm",
+        # Starnix ext4 images.
+        "starnix_runner.cm",
+    }
+)
+
+
+def _is_storage_pager(pager_name: str) -> bool:
+    return pager_name in _STORAGE_PAGER_NAMES or pager_name.startswith(
+        _DRIVER_HOST_NAME_PREFIXES
+    )
+
+
 # Names of some of the metrics that are cumulative, monotonic counters,
 # as opposed to gauges.
 _CUMULATIVE_METRIC_NAMES = frozenset(
@@ -95,6 +141,16 @@ _STRUCTURED_METRIC_NAMES = {
     ),
     "page_request_wait_dirty": _StructuredMetricName(
         "Memory/System/PageRequestTime/Dirty",
+        metrics.Unit.nanoseconds,
+        metrics.Direction.smallerIsBetter,
+    ),
+    "page_request_wait_storage_read": _StructuredMetricName(
+        "Memory/System/PageRequestTime/StorageRead",
+        metrics.Unit.nanoseconds,
+        metrics.Direction.smallerIsBetter,
+    ),
+    "page_request_wait_storage_dirty": _StructuredMetricName(
+        "Memory/System/PageRequestTime/StorageDirty",
         metrics.Unit.nanoseconds,
         metrics.Direction.smallerIsBetter,
     ),
@@ -281,6 +337,9 @@ class MemoryMetricsProcessor(trace_metrics.MetricsProcessor):
         series_by_name = collections.defaultdict(list)
         read_durations: list[int | float] = []
         dirty_durations: list[int | float] = []
+        storage_read_durations: list[int | float] = []
+        storage_dirty_durations: list[int | float] = []
+        unknown_pager_names: set[str] = set()
         private_memory_series = []
 
         for process in model.processes:
@@ -314,15 +373,54 @@ class MemoryMetricsProcessor(trace_metrics.MetricsProcessor):
                         and event.duration is not None
                         and event.args.get("pager_name")
                     ):
+                        pager_name = event.args["pager_name"]
+                        is_storage_pager = _is_storage_pager(pager_name)
+                        if (
+                            not is_storage_pager
+                            and pager_name not in _NON_STORAGE_PAGER_NAMES
+                        ):
+                            unknown_pager_names.add(pager_name)
+                        # Leave out page requests made by the threads of a
+                        # storage pager. For example, while serving a client's
+                        # page request, fxfs can fault on one of its layer
+                        # files, which the block driver pages in. The client's
+                        # wait on fxfs then spans fxfs's wait on the block
+                        # driver, so counting both would count the same storage
+                        # read twice.
+                        #
+                        # NOTE: This leaves out faults a storage pager hits
+                        # during its own work, such as looking up metadata to
+                        # serve open() or stat() calls, or compacting its layer
+                        # files. We need not match `process.name` against
+                        # _DRIVER_HOST_NAME_PREFIXES because we can assume the
+                        # block driver itself won't trigger storage page faults,
+                        # and that would exclude first-order storage page faults
+                        # from non-block drivers, e.g. on their binaries or
+                        # blobs.
+                        is_storage = (
+                            is_storage_pager
+                            and process.name not in _STORAGE_PAGER_NAMES
+                        )
+                        duration_ns = event.duration.to_nanoseconds()
                         req_type = event.args.get("type")
                         if req_type == "Read":
-                            read_durations.append(
-                                event.duration.to_nanoseconds()
-                            )
+                            read_durations.append(duration_ns)
+                            if is_storage:
+                                storage_read_durations.append(duration_ns)
                         elif req_type == "Dirty":
-                            dirty_durations.append(
-                                event.duration.to_nanoseconds()
-                            )
+                            dirty_durations.append(duration_ns)
+                            if is_storage:
+                                storage_dirty_durations.append(duration_ns)
+
+        # Fail on unknown pagers, so that renamed or new storage pagers are
+        # noticed instead of being silently left out of the
+        # `PageRequestTime/Storage*` metrics.
+        if unknown_pager_names:
+            raise ValueError(
+                "Unknown pager names in page_request_wait events: "
+                f"{sorted(unknown_pager_names)}. Add them to the storage or "
+                "non-storage pager names in memory.py."
+            )
 
         results = []
         if private_memory_series:
@@ -365,6 +463,8 @@ class MemoryMetricsProcessor(trace_metrics.MetricsProcessor):
         for durations, metric_key in (
             (read_durations, "page_request_wait_read"),
             (dirty_durations, "page_request_wait_dirty"),
+            (storage_read_durations, "page_request_wait_storage_read"),
+            (storage_dirty_durations, "page_request_wait_storage_dirty"),
         ):
             metric_info = _STRUCTURED_METRIC_NAMES[metric_key]
             if durations:
