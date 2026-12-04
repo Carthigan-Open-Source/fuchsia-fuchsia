@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::subsystems::prelude::*;
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use assembly_config_capabilities::{Config, ConfigNestedValueType, ConfigValueType};
 use assembly_config_schema::platform_settings::connectivity_config::{
     PlatformConnectivityConfig, WlanPolicyLayer,
@@ -12,7 +12,12 @@ use assembly_config_schema::platform_settings::starnix_config::{
     NetworkManagerTreatment, PlatformStarnixConfig, SocketMarkTreatment,
 };
 use assembly_constants::BoardFeature;
+use fuchsia_url::fuchsia_pkg::AbsoluteComponentUrl;
 use starnix_features::{Feature, FeatureAndArgs};
+
+// LINT.IfChange(kernel_url_max_size)
+const KERNEL_URL_MAX_SIZE: u32 = 256;
+// LINT.ThenChange(//src/starnix/runner/meta/starnix_runner.cml:kernel_url_max_size)
 
 pub(crate) struct StarnixSubsystem;
 impl DefineSubsystemConfiguration<(&PlatformStarnixConfig, &PlatformConnectivityConfig)>
@@ -32,6 +37,7 @@ impl DefineSubsystemConfiguration<(&PlatformStarnixConfig, &PlatformConnectivity
             enable_wakeup_test,
             prefetch_kernel,
             remotevol_in_process,
+            kernel_url,
         } = starnix_config;
 
         if *enabled {
@@ -84,6 +90,27 @@ impl DefineSubsystemConfiguration<(&PlatformStarnixConfig, &PlatformConnectivity
                     Config::new(ConfigValueType::Bool, false.into()),
                 )?;
             }
+            let kernel_url_config = match kernel_url {
+                Some(url) => {
+                    let parsed = AbsoluteComponentUrl::parse(url)
+                        .with_context(|| {
+                            format!(
+                                "platform.starnix.kernel_url must be a valid absolute `fuchsia-pkg://` component URL, got `{url}`"
+                            )
+                        })?
+                        .to_string();
+                    ensure!(
+                        parsed.len() <= KERNEL_URL_MAX_SIZE as usize,
+                        "platform.starnix.kernel_url exceeds maximum length of {KERNEL_URL_MAX_SIZE} bytes"
+                    );
+                    Config::new(
+                        ConfigValueType::String { max_size: KERNEL_URL_MAX_SIZE },
+                        parsed.into(),
+                    )
+                }
+                None => Config::new_void(),
+            };
+            builder.set_config_capability("fuchsia.starnix.runner.KernelUrl", kernel_url_config)?;
             builder.set_config_capability(
                 "fuchsia.starnix.mcu.ExpectReady",
                 Config::new(ConfigValueType::Bool, (*enable_android_support).into()),
@@ -133,6 +160,10 @@ impl DefineSubsystemConfiguration<(&PlatformStarnixConfig, &PlatformConnectivity
                 ),
             )?;
         } else {
+            ensure!(
+                kernel_url.is_none(),
+                "platform.starnix.kernel_url cannot be set when starnix is disabled."
+            );
             builder.set_config_capability(
                 "fuchsia.starnix.mcu.ExpectReady",
                 Config::new(ConfigValueType::Bool, false.into()),
@@ -149,9 +180,31 @@ impl DefineSubsystemConfiguration<(&PlatformStarnixConfig, &PlatformConnectivity
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CompletedConfiguration;
     use crate::subsystems::ConfigurationBuilderImpl;
     use assembly_config_schema::BoardConfig;
     use assembly_config_schema::platform_settings::connectivity_config::MdnsConfig;
+
+    fn define_starnix_config(
+        starnix_config: PlatformStarnixConfig,
+    ) -> anyhow::Result<CompletedConfiguration> {
+        let board_config: BoardConfig = Default::default();
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::Eng,
+            board_config: &board_config,
+            gendir: Default::default(),
+            resource_dir: Default::default(),
+            developer_only_options: Default::default(),
+        };
+        let mut builder: ConfigurationBuilderImpl = Default::default();
+        StarnixSubsystem::define_configuration(
+            &context,
+            &(&starnix_config, &PlatformConnectivityConfig::default()),
+            &mut builder,
+        )?;
+        Ok(builder.build())
+    }
 
     #[test]
     fn test_define_configuration_with_wifi_support_requires_wlanix() {
@@ -296,5 +349,119 @@ mod tests {
         )
         .unwrap();
         assert!(!builder.build().bundles.contains("mdns_wired_only"));
+    }
+
+    #[test]
+    fn test_define_configuration_kernel_url_default() {
+        // When Starnix is enabled with no explicit kernel_url, emits void so starnix_runner's
+        // manifest default (`starnix_kernel#meta/starnix_kernel.cm`) is used.
+        let config =
+            define_starnix_config(PlatformStarnixConfig { enabled: true, ..Default::default() })
+                .unwrap();
+        assert_eq!(
+            config.configuration_capabilities["fuchsia.starnix.runner.KernelUrl"],
+            Config::new_void()
+        );
+
+        // When Starnix is disabled, fuchsia.starnix.runner.KernelUrl is omitted since
+        // starnix_support is not included.
+        let config = define_starnix_config(PlatformStarnixConfig::default()).unwrap();
+        assert!(
+            !config.configuration_capabilities.contains_key("fuchsia.starnix.runner.KernelUrl")
+        );
+    }
+
+    #[test]
+    fn test_define_configuration_kernel_url_custom() {
+        let absolute_url = "fuchsia-pkg://fuchsia.com/vendor_starnix_kernel#meta/starnix_kernel.cm";
+        let config = define_starnix_config(PlatformStarnixConfig {
+            enabled: true,
+            kernel_url: Some(absolute_url.to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            config.configuration_capabilities["fuchsia.starnix.runner.KernelUrl"].value(),
+            serde_json::json!(absolute_url)
+        );
+
+        // A URL of exactly KERNEL_URL_MAX_SIZE bytes must be accepted.
+        let prefix = "fuchsia-pkg://fuchsia.com/vendor_starnix_kernel#meta/";
+        let suffix = ".cm";
+        let max_resource = "a".repeat(KERNEL_URL_MAX_SIZE as usize - prefix.len() - suffix.len());
+        let max_len_url = format!("{prefix}{max_resource}{suffix}");
+        assert_eq!(max_len_url.len(), KERNEL_URL_MAX_SIZE as usize);
+        let config = define_starnix_config(PlatformStarnixConfig {
+            enabled: true,
+            kernel_url: Some(max_len_url.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            config.configuration_capabilities["fuchsia.starnix.runner.KernelUrl"].value(),
+            serde_json::json!(max_len_url)
+        );
+    }
+
+    #[test]
+    fn test_define_configuration_kernel_url_invalid() {
+        // Invalid component URLs (unparsable, missing resource fragment, relative, path
+        // traversal, control characters) must all be rejected.
+        for invalid_url in [
+            "not a valid url",
+            "fuchsia-pkg://fuchsia.com/vendor_starnix_kernel",
+            "starnix_kernel#meta/starnix_kernel.cm",
+            "vendor_starnix_kernel#meta/starnix_kernel.cm",
+            "fuchsia-pkg://fuchsia.com/other/../vendor_starnix_kernel#meta/starnix_kernel.cm",
+            "fuchsia-pkg://fuchsia.com/vendor_starnix_kernel\t#meta/starnix_kernel.cm",
+        ] {
+            let err = define_starnix_config(PlatformStarnixConfig {
+                enabled: true,
+                kernel_url: Some(invalid_url.to_string()),
+                ..Default::default()
+            })
+            .err()
+            .unwrap_or_else(|| panic!("expected invalid URL `{invalid_url}` to be rejected"));
+            assert!(
+                err.to_string().contains("must be a valid absolute `fuchsia-pkg://` component URL"),
+                "unexpected error for `{invalid_url}`: {err}"
+            );
+        }
+
+        // URL exceeding KERNEL_URL_MAX_SIZE bytes (while keeping each resource path segment within
+        // fuchsia_url's 255-byte limit so the KERNEL_URL_MAX_SIZE check is exercised).
+        let prefix = "fuchsia-pkg://fuchsia.com/vendor_starnix_kernel#meta/";
+        let suffix = ".cm";
+        let long_resource =
+            "a".repeat(KERNEL_URL_MAX_SIZE as usize - prefix.len() - suffix.len() + 1);
+        let too_long_url = format!("{prefix}{long_resource}{suffix}");
+        assert_eq!(too_long_url.len(), KERNEL_URL_MAX_SIZE as usize + 1);
+        let err = define_starnix_config(PlatformStarnixConfig {
+            enabled: true,
+            kernel_url: Some(too_long_url),
+            ..Default::default()
+        })
+        .err()
+        .expect("expected overly long kernel_url to be rejected");
+        assert!(
+            err.to_string().contains("exceeds maximum length"),
+            "unexpected error for overly long URL: {err}"
+        );
+
+        // Setting kernel_url when Starnix is disabled fails.
+        let err = define_starnix_config(PlatformStarnixConfig {
+            enabled: false,
+            kernel_url: Some(
+                "fuchsia-pkg://fuchsia.com/vendor_starnix_kernel#meta/starnix_kernel.cm"
+                    .to_string(),
+            ),
+            ..Default::default()
+        })
+        .err()
+        .expect("expected kernel_url when Starnix is disabled to be rejected");
+        assert!(
+            err.to_string().contains("cannot be set when starnix is disabled"),
+            "unexpected error for disabled Starnix: {err}"
+        );
     }
 }

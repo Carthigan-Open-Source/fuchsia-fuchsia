@@ -28,5 +28,11 @@
             from: "#config",
             to: "#core",
         },
+        {
+            config: "fuchsia.starnix.runner.KernelUrl",
+            from: "#config",
+            to: "#core",
+            availability: "optional",
+        },
     ],
 }

@@ -333,6 +333,12 @@
             to: "#starnix_runner",
         },
         {
+            config: "fuchsia.starnix.runner.KernelUrl",
+            from: "parent",
+            to: "#starnix_runner",
+            availability: "optional",
+        },
+        {
             config: "fuchsia.time.config.WritableUTCTime",
             from: "parent",
             to: "#starnix_runner",

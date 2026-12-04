@@ -74,6 +74,19 @@
             availability: "transitional",
         },
         {
+            // Component URL of the starnix_kernel launched for containers.
+            config: "fuchsia.starnix.runner.KernelUrl",
+            key: "kernel_url",
+            type: "string",
+
+            // LINT.IfChange(kernel_url_max_size)
+            max_size: 256,
+
+            // LINT.ThenChange(//src/lib/assembly/platform_configuration/src/subsystems/starnix.rs:kernel_url_max_size)
+            default: "starnix_kernel#meta/starnix_kernel.cm",
+            availability: "transitional",
+        },
+        {
             config: "fuchsia.time.config.WritableUTCTime",
             key: "enable_utc_time_adjustment",
             type: "bool",

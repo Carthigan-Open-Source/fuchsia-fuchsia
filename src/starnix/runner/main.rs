@@ -58,7 +58,8 @@ async fn main() -> Result<(), Error> {
         }
     }
 
-    let kernels = Kernels::new();
+    info!("Using starnix_kernel URL: {}", config.kernel_url);
+    let kernels = Kernels::new(config.kernel_url);
     let mut fs = ServiceFs::new_local();
 
     let (proxy_sender, proxy_receiver) = async_channel::unbounded();
@@ -154,7 +155,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_input_device_registry_no_kernel_closes_channel() {
-        let kernels = Kernels::new();
+        let kernels = Kernels::new("starnix_kernel#meta/starnix_kernel.cm");
         let mut fs = ServiceFs::new_local();
         fs.add_service_connector(Services::InputDeviceRegistry);
         let connector = fs.create_protocol_connector().unwrap();

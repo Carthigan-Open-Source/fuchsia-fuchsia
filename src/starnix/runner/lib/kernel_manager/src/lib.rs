@@ -8,7 +8,7 @@ pub mod proxy;
 pub mod suspend;
 
 use crate::pager::{Pager, run_pager};
-use anyhow::{Error, anyhow};
+use anyhow::{Context as _, Error, anyhow};
 use fidl::Peered;
 use fidl::endpoints::{DiscoverableProtocolMarker, Proxy, ServerEnd};
 use fidl_fuchsia_component as fcomponent;
@@ -75,7 +75,7 @@ impl StarnixKernel {
         kernel_url: &str,
         start_info: frunner::ComponentStartInfo,
         controller: ServerEnd<frunner::ComponentControllerMarker>,
-    ) -> Result<(Self, impl Future<Output = ()>), Error> {
+    ) -> Result<(Self, impl Future<Output = ()> + use<>), Error> {
         let kernel_name = generate_kernel_name(&start_info)?;
         let component_instance = start_info
             .component_instance
@@ -101,10 +101,14 @@ impl StarnixKernel {
                     ..Default::default()
                 },
             )
-            .await?
-            .map_err(|e| anyhow::anyhow!("failed to create kernel: {:?}", e))?;
+            .await
+            .with_context(|| format!("failed to call create_child for kernel `{kernel_url}`"))?
+            .map_err(|e| anyhow::anyhow!("failed to create kernel `{kernel_url}`: {:?}", e))?;
 
-        let exposed_dir = open_exposed_directory(&realm, &kernel_name, KERNEL_COLLECTION).await?;
+        let exposed_dir =
+            open_exposed_directory(&realm, &kernel_name, KERNEL_COLLECTION).await.with_context(
+                || format!("failed to open exposed directory for kernel `{kernel_url}`"),
+            )?;
         let container_runner = fclient::connect_to_named_protocol_at_dir_root::<
             frunner::ComponentRunnerMarker,
         >(&exposed_dir, CONTAINER_RUNNER_PROTOCOL)?;

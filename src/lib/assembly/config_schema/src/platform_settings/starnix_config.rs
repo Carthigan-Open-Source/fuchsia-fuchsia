@@ -39,6 +39,16 @@ pub struct PlatformStarnixConfig {
     /// Whether `remotevol` mounts the Fxfs volume in-process rather than over FIDL.
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub remotevol_in_process: bool,
+
+    /// Optional absolute `fuchsia-pkg://` component URL of the `starnix_kernel` component
+    /// launched by `starnix_runner`.
+    ///
+    /// When omitted, `starnix_runner` launches its default subpackaged kernel
+    /// (`"starnix_kernel#meta/starnix_kernel.cm"`). Products can override this with a
+    /// product-provided `fuchsia-pkg://` component URL (for example, a vendor-specific
+    /// `starnix_kernel` package) without replacing `starnix_runner`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_url: Option<String>,
 }
 
 /// How starnix treats socket marks.
@@ -61,4 +71,38 @@ pub enum NetworkManagerTreatment {
     /// Include the network manager feature.
     #[derivative(Default)]
     Enabled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_starnix_config_defaults() {
+        let original = PlatformStarnixConfig::default();
+        let serialized = serde_json::to_value(&original).expect("serialization failed");
+        assert_eq!(serialized, json!({}));
+        let deserialized: PlatformStarnixConfig =
+            serde_json::from_value(serialized).expect("deserialization failed");
+        assert_eq!(original, deserialized);
+    }
+
+    #[test]
+    fn test_starnix_config_kernel_url() {
+        let json = json!({
+            "enabled": true,
+            "kernel_url": "fuchsia-pkg://fuchsia.com/vendor_starnix_kernel#meta/starnix_kernel.cm",
+        });
+        let config: PlatformStarnixConfig =
+            serde_json::from_value(json.clone()).expect("deserialization failed");
+        assert!(config.enabled);
+        assert_eq!(
+            config.kernel_url.as_deref(),
+            Some("fuchsia-pkg://fuchsia.com/vendor_starnix_kernel#meta/starnix_kernel.cm")
+        );
+
+        let serialized = serde_json::to_value(&config).expect("serialization failed");
+        assert_eq!(serialized, json);
+    }
 }

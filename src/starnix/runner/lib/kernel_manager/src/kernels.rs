@@ -21,8 +21,8 @@ use std::sync::Arc;
 use vfs::execution_scope::ExecutionScope;
 use zx;
 
-/// The component URL of the Starnix kernel.
-const KERNEL_URL: &str = "starnix_kernel#meta/starnix_kernel.cm";
+#[cfg(test)]
+const DEFAULT_KERNEL_URL: &str = "starnix_kernel#meta/starnix_kernel.cm";
 
 /// Create the power lease name for better readability based on the Starnix kernel name.
 fn create_lease_name(kernel_name: &str) -> String {
@@ -187,16 +187,18 @@ pub struct Kernels {
     background_tasks: ExecutionScope,
     wake_lease_scope: fasync::Scope,
     activity_governor: Arc<ActivityGovernorCache>,
+    kernel_url: String,
 }
 
 impl Kernels {
-    /// Creates a new [`Kernels`] instance.
-    pub fn new() -> Self {
+    /// Creates a new [`Kernels`] instance that launches kernels from `kernel_url`.
+    pub fn new(kernel_url: impl Into<String>) -> Self {
         Self {
             kernels: Default::default(),
             background_tasks: ExecutionScope::new(),
             wake_lease_scope: fasync::Scope::new_with_name("starnix_wake_leases"),
             activity_governor: Arc::new(ActivityGovernorCache::default()),
+            kernel_url: kernel_url.into(),
         }
     }
 
@@ -206,7 +208,7 @@ impl Kernels {
         kernel_name: impl Into<String>,
         activity_governor: fpower::ActivityGovernorProxy,
     ) -> Result<Self, Error> {
-        let kernels = Self::new();
+        let kernels = Self::new(DEFAULT_KERNEL_URL);
         *kernels.activity_governor.proxy.lock() = Some(activity_governor);
         let (exposed_dir, _server) =
             fidl::endpoints::create_proxy::<fidl_fuchsia_io::DirectoryMarker>();
@@ -257,7 +259,15 @@ impl Kernels {
     ) -> Result<(), Error> {
         let realm =
             connect_to_protocol::<fcomponent::RealmMarker>().expect("Failed to connect to realm.");
+        self.start_with_realm(realm, start_info, controller).await
+    }
 
+    async fn start_with_realm(
+        &self,
+        realm: fcomponent::RealmProxy,
+        start_info: ComponentStartInfo,
+        controller: ServerEnd<ComponentControllerMarker>,
+    ) -> Result<(), Error> {
         let kernel_name = generate_kernel_name(&start_info)?;
         let lease_name = create_lease_name(&kernel_name);
         let wake_lease = match self.activity_governor.get() {
@@ -283,7 +293,7 @@ impl Kernels {
         }
 
         let (kernel, on_stop) =
-            StarnixKernel::create(realm, KERNEL_URL, start_info, controller).await?;
+            StarnixKernel::create(realm, &self.kernel_url, start_info, controller).await?;
         let kernel_job = kernel.job.clone();
         let kernel_koid = kernel.job.koid()?;
 
@@ -541,7 +551,8 @@ impl Drop for Kernels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidl::endpoints::{DiscoverableProtocolMarker, create_endpoints};
+    use fidl::endpoints::{DiscoverableProtocolMarker, RequestStream as _, create_endpoints};
+    use fidl_fuchsia_io as fio;
     use fidl_fuchsia_starnix_container as fstarnix;
     use futures::StreamExt;
     use std::pin::pin;
@@ -780,7 +791,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_forward_to_kernel_no_kernel() {
-        let kernels = Kernels::new();
+        let kernels = Kernels::new(DEFAULT_KERNEL_URL);
         let (client_end, server_end) = create_endpoints::<fstarnix::ControllerMarker>();
         kernels.forward_to_kernel(server_end);
 
@@ -796,7 +807,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_forward_to_kernel_single_kernel() {
-        let kernels = Kernels::new();
+        let kernels = Kernels::new(DEFAULT_KERNEL_URL);
 
         let (reg_sender, reg_receiver) = async_channel::unbounded();
         let dir = vfs::pseudo_directory! {
@@ -821,7 +832,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_forward_to_kernel_multiple_kernels() {
-        let kernels = Kernels::new();
+        let kernels = Kernels::new(DEFAULT_KERNEL_URL);
 
         let (reg_sender1, reg_receiver1) = async_channel::unbounded();
         let dir1 = vfs::pseudo_directory! {
@@ -860,5 +871,102 @@ mod tests {
             futures::future::Either::Left((res, _)) => assert!(res.is_ok()),
             futures::future::Either::Right((res, _)) => assert!(res.is_ok()),
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_start_uses_custom_kernel_url() {
+        let custom_url = "fuchsia-pkg://fuchsia.com/vendor_starnix_kernel#meta/starnix_kernel.cm";
+        let kernels = Kernels::new(custom_url);
+
+        let (realm_proxy, mut realm_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fcomponent::RealmMarker>();
+
+        let child_job = fuchsia_runtime::job_default().create_child_job().unwrap();
+        let expected_job_koid = child_job.koid().unwrap();
+        let vfs_scope = ExecutionScope::new();
+        let vfs_scope_clone = vfs_scope.clone();
+
+        let realm_task = fasync::Task::local(async move {
+            let Some(Ok(fcomponent::RealmRequest::CreateChild {
+                collection,
+                decl,
+                args,
+                responder,
+            })) = realm_stream.next().await
+            else {
+                panic!("expected Realm::CreateChild request");
+            };
+            assert_eq!(collection.name, crate::KERNEL_COLLECTION);
+            assert_eq!(decl.url.as_deref(), Some(custom_url));
+            let child_name = decl.name.expect("child name");
+            let child_controller = args.controller.expect("child controller");
+            responder.send(Ok(())).unwrap();
+
+            let Some(Ok(fcomponent::RealmRequest::OpenExposedDir {
+                child,
+                exposed_dir,
+                responder,
+            })) = realm_stream.next().await
+            else {
+                panic!("expected Realm::OpenExposedDir request");
+            };
+            assert_eq!(child.name, child_name);
+            assert_eq!(child.collection.as_deref(), Some(crate::KERNEL_COLLECTION));
+
+            let job_for_controller = Arc::new(child_job);
+            let dir = vfs::pseudo_directory! {
+                crate::CONTAINER_RUNNER_PROTOCOL =>
+                    vfs::service::endpoint(move |scope, channel| {
+                        let mut stream = frunner::ComponentRunnerRequestStream::from_channel(channel);
+                        scope.spawn(async move {
+                            while let Some(Ok(frunner::ComponentRunnerRequest::Start {
+                                ..
+                            })) = stream.next().await
+                            {}
+                        });
+                    }),
+                fstarnix::ControllerMarker::PROTOCOL_NAME =>
+                    vfs::service::endpoint(move |scope, channel| {
+                        let job = Arc::clone(&job_for_controller);
+                        let mut stream = fstarnix::ControllerRequestStream::from_channel(channel);
+                        scope.spawn(async move {
+                            if let Some(Ok(fstarnix::ControllerRequest::GetJobHandle {
+                                responder,
+                            })) = stream.next().await
+                            {
+                                let dup = job.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                                responder
+                                    .send(fstarnix::ControllerGetJobHandleResponse {
+                                        job: Some(dup),
+                                        ..Default::default()
+                                    })
+                                    .unwrap();
+                            }
+                        });
+                    }),
+            };
+            vfs::directory::serve_on(dir, fio::PERM_READABLE, vfs_scope_clone, exposed_dir);
+            responder.send(Ok(())).unwrap();
+
+            // Return the controller server end so it stays open until the test checks `all_jobs`.
+            child_controller
+        });
+
+        let start_info = ComponentStartInfo {
+            component_instance: Some(zx::Event::create()),
+            ..Default::default()
+        };
+        let (_controller_client, controller_server) =
+            create_endpoints::<ComponentControllerMarker>();
+
+        kernels.start_with_realm(realm_proxy, start_info, controller_server).await.unwrap();
+        let child_controller = realm_task.await;
+
+        let jobs = kernels.all_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].koid().unwrap(), expected_job_koid);
+
+        drop(child_controller);
+        vfs_scope.shutdown();
     }
 }
