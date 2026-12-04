@@ -72,23 +72,6 @@ void ShaderModuleTemplate::ScheduleVariantCompilation(fxl::WeakPtr<Variant> vari
   }
 }
 
-#if ESCHER_USE_RUNTIME_GLSL
-bool ShaderModuleTemplate::CompileVariantToSpirv(const ShaderVariantArgs& args,
-                                                 std::vector<uint32_t>* output) {
-  FX_CHECK(output);
-  Variant* variant = nullptr;
-  if (variants_[args]) {
-    variant = variants_[args];
-  } else {
-    variant = new Variant(this, args);
-    RegisterVariant(variant);
-  }
-
-  // Variant only has the method |GenerateSpirV| when ESCHER_USE_RUNTIME_GLSL is true.
-  return variant->GenerateSpirV(output);
-}
-#endif
-
 ShaderModuleTemplate::Variant::Variant(ShaderModuleTemplate* tmplate, ShaderVariantArgs args)
     : ShaderModule(tmplate->device_, tmplate->shader_stage_),
       template_(tmplate),

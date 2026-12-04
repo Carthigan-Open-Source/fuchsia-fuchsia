@@ -48,13 +48,6 @@ class ShaderModuleTemplate : public fxl::RefCountedThreadSafe<ShaderModuleTempla
   // details.
   ShaderModulePtr GetShaderModuleVariant(const ShaderVariantArgs& args);
 
-#if ESCHER_USE_RUNTIME_GLSL
-  // Generates a shader variant based on the provided arguments and compiles them to spirv.
-  // Returns true on success and false if there is a shader compilation error. The spirv
-  // code itself is output to the |output| vector parameter.
-  bool CompileVariantToSpirv(const ShaderVariantArgs& args, std::vector<uint32_t>* output);
-#endif
-
  private:
   // The ShaderModules returned by GetShaderModuleVariant() are actually
   // instances of Variant, which has the following responsibilities:

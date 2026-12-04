@@ -6,7 +6,6 @@ import("//build/components.gni")
 import("//build/testing/environments.gni")
 import("//src/lib/vulkan/layers.gni")
 import("//src/lib/vulkan/vulkan.gni")
-import("//src/ui/lib/escher/build_args.gni")
 import("//src/ui/scenic/lib/utils/build_args.gni")
 
 group("scenic") {
@@ -62,13 +61,10 @@ group("fuzzers") {
   public_deps = [ "//src/ui/scenic/lib/scheduling/tests/fuzzers" ]
 }
 
-scenic_test_deps = [ "//src/lib/vulkan:vulkan_validation_layers" ]
-if (escher_use_runtime_glsl) {
-  scenic_test_deps += [ "//src/ui/lib/escher/shaders:escher_shaders_resources" ]
-} else {
-  scenic_test_deps +=
-      [ "//src/ui/lib/escher/shaders:escher_shaders_spirv_resources" ]
-}
+scenic_test_deps = [
+  "//src/lib/vulkan:vulkan_validation_layers",
+  "//src/ui/lib/escher/shaders:escher_shaders_spirv_resources",
+]
 
 fuchsia_unittest_package("allocation_unittests") {
   manifest = "meta/allocation_unittests.cml"
@@ -416,12 +412,10 @@ fuchsia_component_manifest("scenic_test_manifest") {
 }
 
 _component = {
-  deps = [ "//src/ui/scenic/lib/image-compression:component" ]
-  if (escher_use_runtime_glsl) {
-    deps += [ "//src/ui/lib/escher/shaders:escher_shaders_resources" ]
-  } else {
-    deps += [ "//src/ui/lib/escher/shaders:escher_shaders_spirv_resources" ]
-  }
+  deps = [
+    "//src/ui/lib/escher/shaders:escher_shaders_spirv_resources",
+    "//src/ui/scenic/lib/image-compression:component",
+  ]
   if (scenic_enable_vulkan_validation) {
     deps += [ "//src/lib/vulkan:vulkan_validation_layers" ]
   }

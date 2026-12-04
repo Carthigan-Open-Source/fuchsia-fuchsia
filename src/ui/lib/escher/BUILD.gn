@@ -5,7 +5,6 @@
 import("//build/components.gni")
 import("//build/testing/environments.gni")
 import("//src/lib/vulkan/vulkan.gni")
-import("//src/ui/lib/escher/build_args.gni")
 
 group("tests") {
   testonly = true
@@ -17,10 +16,6 @@ group("tests") {
 
 config("use_runtime_glsl_config") {
   defines = [ "ESCHER_USE_RUNTIME_GLSL=1" ]
-}
-
-config("test_for_glsl_spirv_mismatch_config") {
-  defines = [ "ESCHER_TEST_FOR_GLSL_SPIRV_MISMATCH=1" ]
 }
 
 fuchsia_test_component("escher_unittests") {
@@ -453,14 +448,7 @@ escher_library("escher_no_glslang") {
 }
 
 source_set("escher") {
-  if (escher_use_runtime_glsl) {
-    public_deps = [ "//src/ui/lib/escher:escher_with_glslang" ]
-  } else {
-    public_deps = [ "//src/ui/lib/escher:escher_no_glslang" ]
-  }
-  if (escher_test_for_glsl_spirv_mismatch) {
-    public_configs += [ ":test_for_glsl_spirv_mismatch_config" ]
-  }
+  public_deps = [ "//src/ui/lib/escher:escher_no_glslang" ]
 }
 
 group("unittests") {

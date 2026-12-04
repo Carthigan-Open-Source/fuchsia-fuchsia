@@ -4,7 +4,6 @@
 
 import("//build/test.gni")
 import("//src/lib/vulkan/build/vulkan_targets.gni")
-import("//src/ui/lib/escher/build_args.gni")
 
 if (is_linux && !has_prebuilt_vulkan_runtime) {
   # Escher cannot run without prebuilt Vulkan runtime on host for now.
@@ -79,10 +78,6 @@ if (is_linux && !has_prebuilt_vulkan_runtime) {
       "vk/vulkan_utils_unittest.cc",
     ]
 
-    if (escher_use_runtime_glsl) {
-      sources += [ "vk/shader_module_template_unittest.cc" ]
-    }
-
     deps = [
       "base:base_unittests",
       "//src/lib/fxl",
@@ -91,13 +86,6 @@ if (is_linux && !has_prebuilt_vulkan_runtime) {
       "//third_party/glm",
       "//third_party/googletest:gmock",
     ]
-
-    if (escher_use_runtime_glsl) {
-      deps += [
-        "//third_party/glslang/src:glslang_sources",
-        "//third_party/shaderc/src:libshaderc",
-      ]
-    }
 
     if (is_linux) {
       deps += [ "//src/ui/lib/escher/shaders:host_shader_data" ]
