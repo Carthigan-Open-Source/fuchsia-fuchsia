@@ -1743,6 +1743,27 @@ def ConcretizesScalar64Rel2 (d : ebpf_core.scalar_value.U64ScalarValueData) (x�
   (x₁ &&& ~~~d.unwritten_mask.bv = x₂ &&& ~~~d.unwritten_mask.bv)
 
 /--
+**Informal**: Well-formedness of the `StructAccess` metadata recorded in a
+`VerifiedEbpfProgram` relative to its decoded `Program` `prog`:
+- The recorded instruction indices `sa.pc.val` are pairwise distinct
+  (`(sas.map (fun sa => sa.pc.val)).Nodup`), so at most one `StructAccess`
+  entry applies to any PC.
+- Each entry `sa ∈ sas` points to an in-bounds slot `sa.pc.val < prog.size`
+  whose decoded instruction is either a `.load` (with width `.u32` whenever
+  `sa.is_32_bit_ptr_load = true`) or a `.store` (with
+  `sa.is_32_bit_ptr_load = false`).
+-/
+def StructAccessesWellFormed (sas : List ebpf_core.verifier.StructAccess)
+    (prog : Program) : Prop :=
+  (sas.map (fun sa => sa.pc.val)).Nodup ∧
+  ∀ sa ∈ sas,
+    ∃ hlt : sa.pc.val < prog.size,
+      match prog[sa.pc.val]'hlt with
+      | .load w _ _ _ => sa.is_32_bit_ptr_load = true → w = .u32
+      | .store _ _ _ _ => sa.is_32_bit_ptr_load = false
+      | _ => False
+
+/--
 **Informal**: Single-step simulation predicate (`BackendSimulatesProgram`)
 connecting the Aeneas-extracted interpreter loop body
 (`ebpf_core.executor.execute_core_loop1.body`) over a host `EbpfMachineBackend`

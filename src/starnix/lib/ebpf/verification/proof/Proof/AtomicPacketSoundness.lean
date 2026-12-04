@@ -3340,5 +3340,323 @@ theorem visit_loadPacket_backward
               rw [stepNextIte_eq_next (by dsimp [st₂', clobber]; rw [hsucc_pc, hw_eq]) hr₂]
               exact hr₂
 
+private theorem check_atomic_access_ptr_disj
+    {self : verifier.ComputationContext} {addr : verifier.Type} {field : verifier.Field}
+    (h : verifier.ComputationContext.check_atomic_access self addr field = ok (.Ok ())) :
+    (∃ off, pureUnwrapReleasable addr = .PtrToStack off) ∨
+    (∃ id off bsz orig, pureUnwrapReleasable addr = .PtrToMemory id off bsz orig) := by
+  unfold verifier.ComputationContext.check_atomic_access at h
+  rcases bind_eq_ok h with ⟨r, hinner, h⟩
+  cases r with
+  | Err _ => cases ok_inj h
+  | Ok a =>
+    have ha_eq : a = pureUnwrapReleasable addr := by
+      unfold verifier.Type.inner at hinner
+      rcases bind_eq_ok hinner with ⟨rc, _, hinner⟩
+      cases rc with
+      | Err _ => cases ok_inj hinner
+      | Ok u0 =>
+        cases u0
+        dsimp only at hinner
+        rw [bind_ok_eq (Type_unwrap_releasable_spec addr)] at hinner
+        exact (core.result.Result.Ok.inj (ok_inj hinner)).symm
+    cases ha : a <;> rw [ha] at h <;> dsimp only at h
+    · cases ok_inj h
+    · cases ok_inj h
+    · exact Or.inl ⟨_, ha_eq.symm.trans ha⟩
+    · exact Or.inr ⟨_, _, _, _, ha_eq.symm.trans ha⟩
+    all_goals cases ok_inj h
+
+theorem atomic_operation_mem_access_spec
+    {self : verifier.ComputationContext}
+    {vctx0 vctx1 : verifier.VerificationContext}
+    {log_op : verifier.AtomicLogOp} {width : api.DataWidth}
+    {fetch : Bool} {dst src : Std.U8} {offset : Std.I16}
+    {alu_op : verifier.ScalarAluOp}
+    (h : verifier.ComputationContext.atomic_operation self log_op vctx0 width
+      fetch dst offset src alu_op = ok (.Ok (), vctx1)) :
+    vctx1.code = vctx0.code ∧
+    self.pc.val < vctx0.memory_access_instructions.val.length ∧
+    vctx1.memory_access_instructions.val.length = vctx0.memory_access_instructions.val.length ∧
+    (∀ k, k ≠ self.pc.val →
+      vctx1.memory_access_instructions.val[k]? = vctx0.memory_access_instructions.val[k]?) ∧
+    vctx1.memory_access_instructions.val[self.pc.val]? = some .NonStruct := by
+  unfold verifier.ComputationContext.atomic_operation at h
+  rcases bind_eq_ok h with ⟨vc1, hlog, h⟩
+  have hl_mem := VerificationContext_emit_log_mem_access_eq hlog
+  have hl_code := (VerificationContext_emit_log_ok_spec hlog).2.1
+  rcases bind_eq_ok h with ⟨r, _, h⟩
+  cases r with
+  | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+  | Ok v =>
+    dsimp only at h
+    rcases bind_eq_ok h with ⟨r1, _, h⟩
+    cases r1 with
+    | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+    | Ok _ =>
+      dsimp only at h
+      rw [bind_ok_eq (Field_new_spec offset width)] at h
+      rcases bind_eq_ok h with ⟨r2, hcaa, h⟩
+      cases r2 with
+      | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+      | Ok u0 =>
+        cases u0
+        dsimp only at h
+        have hdisj := check_atomic_access_ptr_disj hcaa
+        rcases bind_eq_ok h with ⟨⟨r3, vc2⟩, hlm, h⟩
+        cases r3 with
+        | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+        | Ok _ =>
+          obtain ⟨hlm_c, hlm1, hlm2, hlm3, _, hlm5⟩ := load_memory_mem_access_spec hlm
+          rcases bind_eq_ok h with ⟨o, _, h⟩
+          cases o with
+          | none => cases (Prod.mk.inj (ok_inj h)).1
+          | some _ =>
+            dsimp only at h
+            rcases bind_eq_ok h with ⟨o1, _, h⟩
+            cases o1 with
+            | none => cases (Prod.mk.inj (ok_inj h)).1
+            | some _ =>
+              dsimp only at h
+              rcases bind_eq_ok h with ⟨_, _, h⟩
+              rcases bind_eq_ok h with ⟨r4, _, h⟩
+              cases r4 with
+              | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+              | Ok _ =>
+                dsimp only at h
+                rcases bind_eq_ok h with ⟨⟨r5, n1, vc3⟩, hsm, h⟩
+                cases r5 with
+                | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                | Ok _ =>
+                  obtain ⟨hsm_c, _, hsm2, hsm3, _, hsm5⟩ := store_memory_mem_access_spec hsm
+                  have finish : ∀ vc_out,
+                      verifier.VerificationContext.push_successor vc3 vc_out = ok vctx1 →
+                      vctx1.code = vctx0.code ∧
+                      self.pc.val < vctx0.memory_access_instructions.val.length ∧
+                      vctx1.memory_access_instructions.val.length = vctx0.memory_access_instructions.val.length ∧
+                      (∀ k, k ≠ self.pc.val →
+                        vctx1.memory_access_instructions.val[k]? = vctx0.memory_access_instructions.val[k]?) ∧
+                      vctx1.memory_access_instructions.val[self.pc.val]? = some .NonStruct := by
+                    intro vc_out hpush
+                    have hp_mem := VerificationContext_push_successor_mem_access_eq hpush
+                    have hp_code := (VerificationContext_push_successor_ok_spec hpush).2.1
+                    refine ⟨by rw [hp_code, hsm_c, hlm_c, hl_code],
+                      by rw [← hl_mem]; exact hlm1,
+                      by rw [hp_mem, hsm2, hlm2, hl_mem],
+                      fun k hk => by rw [hp_mem, hsm3 k hk, hlm3 k hk, hl_mem],
+                      by rw [hp_mem]; exact hsm5 hdisj⟩
+                  cases fetch with
+                  | true =>
+                    simp only [↓reduceIte] at h
+                    rcases bind_eq_ok h with ⟨⟨r6, n2⟩, _, h⟩
+                    cases r6 with
+                    | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                    | Ok _ =>
+                      rcases bind_eq_ok h with ⟨vc4, hpush, h⟩
+                      cases (Prod.mk.inj (ok_inj h)).2
+                      exact finish _ hpush
+                  | false =>
+                    simp only [Bool.false_eq_true, ↓reduceIte] at h
+                    rcases bind_eq_ok h with ⟨vc4, hpush, h⟩
+                    cases (Prod.mk.inj (ok_inj h)).2
+                    exact finish _ hpush
+
+theorem raw_atomic_cmpxchg_mem_access_spec
+    {self : verifier.ComputationContext}
+    {vctx0 vctx1 : verifier.VerificationContext}
+    {log_op : verifier.AtomicLogOp} {dst src : Std.U8} {offset : Std.I16}
+    {jump_width : verifier.JumpWidth} {cond_op : verifier.BranchCondOp}
+    (h : verifier.ComputationContext.raw_atomic_cmpxchg self log_op vctx0
+      dst offset src jump_width cond_op = ok (.Ok (), vctx1)) :
+    vctx1.code = vctx0.code ∧
+    self.pc.val < vctx0.memory_access_instructions.val.length ∧
+    vctx1.memory_access_instructions.val.length = vctx0.memory_access_instructions.val.length ∧
+    (∀ k, k ≠ self.pc.val →
+      vctx1.memory_access_instructions.val[k]? = vctx0.memory_access_instructions.val[k]?) ∧
+    vctx1.memory_access_instructions.val[self.pc.val]? = some .NonStruct := by
+  unfold verifier.ComputationContext.raw_atomic_cmpxchg at h
+  rcases bind_eq_ok h with ⟨vc1, hlog, h⟩
+  have hl_mem := VerificationContext_emit_log_mem_access_eq hlog
+  have hl_code := (VerificationContext_emit_log_ok_spec hlog).2.1
+  rcases bind_eq_ok h with ⟨wc, _, h⟩
+  rcases bind_eq_ok h with ⟨r, _, h⟩
+  cases r with
+  | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+  | Ok v =>
+    dsimp only at h
+    rw [bind_ok_eq (Field_new_spec offset _)] at h
+    rcases bind_eq_ok h with ⟨r1, hcaa, h⟩
+    cases r1 with
+    | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+    | Ok u0 =>
+      cases u0
+      dsimp only at h
+      have hdisj := check_atomic_access_ptr_disj hcaa
+      rcases bind_eq_ok h with ⟨⟨r2, vc2⟩, hlm, h⟩
+      cases r2 with
+      | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+      | Ok _ =>
+        obtain ⟨hlm_c, hlm1, hlm2, hlm3, _, hlm5⟩ := load_memory_mem_access_spec hlm
+        rcases bind_eq_ok h with ⟨r3, _, h⟩
+        cases r3 with
+        | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+        | Ok _ =>
+          dsimp only at h
+          rcases bind_eq_ok h with ⟨r4, _, h⟩
+          cases r4 with
+          | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+          | Ok _ =>
+            dsimp only at h
+            rcases bind_eq_ok h with ⟨b, _, h⟩
+            cases b with
+            | false => cases (Prod.mk.inj (ok_inj h)).1
+            | true =>
+              simp only [↓reduceIte] at h
+              rcases bind_eq_ok h with ⟨b1, _, h⟩
+              cases b1 with
+              | false => cases (Prod.mk.inj (ok_inj h)).1
+              | true =>
+                simp only [↓reduceIte] at h
+                rcases bind_eq_ok h with ⟨b2, _, h⟩
+                cases b2 with
+                | false => cases (Prod.mk.inj (ok_inj h)).1
+                | true =>
+                  simp only [↓reduceIte] at h
+                  rcases bind_eq_ok h with ⟨r5, _, h⟩
+                  cases r5 with
+                  | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                  | Ok b3 =>
+                    dsimp only at h
+                    rcases bind_eq_ok h with ⟨take_eq, hteq, h⟩
+                    rcases bind_eq_ok h with ⟨take_ne, htne, h⟩
+                    have hbr1 : ∀ (n3 : verifier.ComputationContext)
+                        {n4 : verifier.ComputationContext}
+                        (vc_in vc_sm vc_out : verifier.VerificationContext)
+                        (field : verifier.Field) (storedTy : verifier.Type),
+                        verifier.ComputationContext.store_memory n3 vc_in self.pc v field storedTy =
+                          ok (.Ok (), n4, vc_sm) →
+                        verifier.VerificationContext.push_successor vc_sm n4 = ok vc_out →
+                        vc_out.code = vc_in.code ∧
+                        vc_out.memory_access_instructions.val.length =
+                          vc_in.memory_access_instructions.val.length ∧
+                        (∀ k, k ≠ self.pc.val →
+                          vc_out.memory_access_instructions.val[k]? =
+                            vc_in.memory_access_instructions.val[k]?) ∧
+                        vc_out.memory_access_instructions.val[self.pc.val]? = some .NonStruct := by
+                      intro _ _ vc_in vc_sm vc_out _ _ hsm hpush
+                      obtain ⟨hsm_c, _, hsm2, hsm3, _, hsm5⟩ := store_memory_mem_access_spec hsm
+                      have hp_mem := VerificationContext_push_successor_mem_access_eq hpush
+                      have hp_code := (VerificationContext_push_successor_ok_spec hpush).2.1
+                      exact ⟨by rw [hp_code, hsm_c],
+                        by rw [hp_mem, hsm2],
+                        fun k hk => by rw [hp_mem, hsm3 k hk],
+                        by rw [hp_mem]; exact hsm5 hdisj⟩
+                    cases b3 with
+                    | none =>
+                      cases ok_inj hteq; cases ok_inj htne
+                      simp only [↓reduceIte, Type_clone_spec, bind_ok] at h
+                      rcases bind_eq_ok h with ⟨r6, _, h⟩
+                      cases r6 with
+                      | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                      | Ok _ =>
+                        rcases bind_eq_ok h with ⟨⟨r7, _⟩, _, h⟩
+                        cases r7 with
+                        | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                        | Ok p =>
+                          rcases p with ⟨_, _⟩
+                          rcases bind_eq_ok h with ⟨⟨r8, _⟩, _, h⟩
+                          cases r8 with
+                          | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                          | Ok _ =>
+                            rcases bind_eq_ok h with ⟨⟨r9, _, vc3⟩, hsm1, h⟩
+                            cases r9 with
+                            | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                            | Ok _ =>
+                              rcases bind_eq_ok h with ⟨vc4, hpush1, h⟩
+                              obtain ⟨ha_c, ha2, ha3, _⟩ := hbr1 _ _ _ _ _ _ hsm1 hpush1
+                              rcases bind_eq_ok h with ⟨r10, _, h⟩
+                              cases r10 with
+                              | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                              | Ok _ =>
+                                rcases bind_eq_ok h with ⟨⟨r11, _⟩, _, h⟩
+                                cases r11 with
+                                | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                                | Ok p1 =>
+                                  rcases p1 with ⟨_, _⟩
+                                  rcases bind_eq_ok h with ⟨⟨r12, _⟩, _, h⟩
+                                  cases r12 with
+                                  | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                                  | Ok _ =>
+                                    rcases bind_eq_ok h with ⟨⟨r13, _, vc5⟩, hsm2, h⟩
+                                    cases r13 with
+                                    | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                                    | Ok _ =>
+                                      rcases bind_eq_ok h with ⟨vc6, hpush2, h⟩
+                                      cases (Prod.mk.inj (ok_inj h)).2
+                                      obtain ⟨hb_c, hb2, hb3, hb5⟩ := hbr1 _ _ _ _ _ _ hsm2 hpush2
+                                      exact ⟨by rw [hb_c, ha_c, hlm_c, hl_code],
+                                        by rw [← hl_mem]; exact hlm1,
+                                        by rw [hb2, ha2, hlm2, hl_mem],
+                                        fun k hk => by rw [hb3 k hk, ha3 k hk, hlm3 k hk, hl_mem],
+                                        hb5⟩
+                    | some b4 =>
+                      cases b4 with
+                      | true =>
+                        cases ok_inj hteq; cases ok_inj htne
+                        simp only [↓reduceIte, Type_clone_spec, bind_ok] at h
+                        rcases bind_eq_ok h with ⟨r6, _, h⟩
+                        cases r6 with
+                        | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                        | Ok _ =>
+                          rcases bind_eq_ok h with ⟨⟨r7, _⟩, _, h⟩
+                          cases r7 with
+                          | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                          | Ok p =>
+                            rcases p with ⟨_, _⟩
+                            rcases bind_eq_ok h with ⟨⟨r8, _⟩, _, h⟩
+                            cases r8 with
+                            | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                            | Ok _ =>
+                              rcases bind_eq_ok h with ⟨⟨r9, _, vc3⟩, hsm1, h⟩
+                              cases r9 with
+                              | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                              | Ok _ =>
+                                rcases bind_eq_ok h with ⟨vc4, hpush1, h⟩
+                                cases (Prod.mk.inj (ok_inj h)).2
+                                obtain ⟨ha_c, ha2, ha3, ha5⟩ := hbr1 _ _ _ _ _ _ hsm1 hpush1
+                                exact ⟨by rw [ha_c, hlm_c, hl_code],
+                                  by rw [← hl_mem]; exact hlm1,
+                                  by rw [ha2, hlm2, hl_mem],
+                                  fun k hk => by rw [ha3 k hk, hlm3 k hk, hl_mem],
+                                  ha5⟩
+                      | false =>
+                        cases ok_inj hteq; cases ok_inj htne
+                        simp only [Bool.false_eq_true, ↓reduceIte, Type_clone_spec, bind_ok] at h
+                        rcases bind_eq_ok h with ⟨r6, _, h⟩
+                        cases r6 with
+                        | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                        | Ok _ =>
+                          rcases bind_eq_ok h with ⟨⟨r7, _⟩, _, h⟩
+                          cases r7 with
+                          | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                          | Ok p =>
+                            rcases p with ⟨_, _⟩
+                            rcases bind_eq_ok h with ⟨⟨r8, _⟩, _, h⟩
+                            cases r8 with
+                            | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                            | Ok _ =>
+                              rcases bind_eq_ok h with ⟨⟨r9, _, vc3⟩, hsm1, h⟩
+                              cases r9 with
+                              | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+                              | Ok _ =>
+                                rcases bind_eq_ok h with ⟨vc4, hpush1, h⟩
+                                cases (Prod.mk.inj (ok_inj h)).2
+                                obtain ⟨ha_c, ha2, ha3, ha5⟩ := hbr1 _ _ _ _ _ _ hsm1 hpush1
+                                exact ⟨by rw [ha_c, hlm_c, hl_code],
+                                  by rw [← hl_mem]; exact hlm1,
+                                  by rw [ha2, hlm2, hl_mem],
+                                  fun k hk => by rw [ha3 k hk, hlm3 k hk, hl_mem],
+                                  ha5⟩
+
 end StarnixEbpf.Proof
 

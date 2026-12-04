@@ -20,14 +20,16 @@ docstring explaining the theorem in clear, precise English.
 
 Note on partial correctness: `verify_program_core_implies_safe_and_terminating`,
 `verify_program_core_implies_non_interfering`,
+`verify_program_core_struct_accesses_well_formed`,
 `cbpf_to_ebpf_core_nonempty_on_ok`, and `link_instructions_preserves_length`
 currently prove **partial correctness**: they take `= .ok (.Ok ...)` as a
 hypothesis rather than proving `.ok` in their conclusions (unlike the scalar,
-instruction-helper, and `execute_core_loop1` theorems). In particular, the two
-`verify_program_core` theorems establish safety, bounded termination, and
-non-interference of any program accepted without error by `verify_program_core`,
-and do not yet prove verifier panic-freedom, arithmetic-overflow-freedom, or
-termination (tracked in https://fxbug.dev/589873254).
+instruction-helper, and `execute_core_loop1` theorems). In particular, the
+`verify_program_core` theorems establish safety, bounded termination,
+non-interference, and struct-access metadata well-formedness of any program
+accepted without error by `verify_program_core`, and do not yet prove verifier
+panic-freedom, arithmetic-overflow-freedom, or termination (tracked in
+https://fxbug.dev/589873254).
 -/
 
 namespace StarnixEbpf.Contract
@@ -231,6 +233,36 @@ theorem verify_program_core_implies_non_interfering
     h_logger h_entry h_no_ptr_leaks h_verif
 
 #print axioms verify_program_core_implies_non_interfering
+
+/--
+**Informal**: Struct-Access Metadata Well-Formedness of `verify_program_core`
+(partial correctness): whenever `verify_program_core` terminates without
+panicking or overflowing integer arithmetic and accepts `rawCode` under calling
+context `cctx` (`= .ok (.Ok verified, logger')`), `verified.code` decodes to a
+`Program` `prog` such that `verified.struct_access_instructions` satisfies
+`StructAccessesWellFormed` relative to `prog` (pairwise distinct PCs, each
+pointing to an in-bounds `.load` with width `.u32` whenever
+`is_32_bit_ptr_load = true` or a `.store` with `is_32_bit_ptr_load = false`).
+
+**Partial-correctness scope**: Same as
+`verify_program_core_implies_safe_and_terminating` (tracked in
+https://fxbug.dev/589873254).
+-/
+theorem verify_program_core_struct_accesses_well_formed
+    {L : Type} (loggerInst : ebpf_core.verifier.CoreVerifierLogger L)
+    (rawCode : alloc.vec.Vec ebpf_core.api.EbpfInstruction)
+    (cctx : ebpf_core.verifier.CoreCallingContext)
+    (logger logger' : L)
+    (verified : ebpf_core.verifier.VerifiedEbpfProgram)
+    (h_verif : ebpf_core.verifier.verify_program_core loggerInst rawCode cctx logger =
+      .ok (.Ok verified, logger')) :
+    ∃ prog,
+      decodeVerifiedCode verified.code.val = some prog ∧
+      StructAccessesWellFormed verified.struct_access_instructions.val prog := by
+  exact StarnixEbpf.Proof.verify_program_core_struct_accesses_well_formed
+    loggerInst rawCode cctx logger logger' verified h_verif
+
+#print axioms verify_program_core_struct_accesses_well_formed
 
 /--
 **Informal**: Bytecode linking (`link_instructions`) preserves the instruction

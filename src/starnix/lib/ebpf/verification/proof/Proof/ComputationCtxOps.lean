@@ -1525,6 +1525,219 @@ theorem VerificationContext_register_memory_access_ok_spec
         cases ok_inj h
         exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+theorem VerificationContext_new_mem_access_spec
+    {cctx : verifier.CoreCallingContext} {log_enabled : Bool}
+    {code : alloc.vec.Vec api.EbpfInstruction}
+    {tcs : alloc.vec.Vec (Option verifier.TerminatingContexts)}
+    {vctx : verifier.VerificationContext}
+    (h : verifier.VerificationContext.new cctx log_enabled code tcs = ok vctx) :
+    vctx.memory_access_instructions.val.length = code.val.length ∧
+    ∀ x ∈ vctx.memory_access_instructions.val, x = verifier.MemoryAccess.Unaccessed := by
+  unfold verifier.VerificationContext.new verifier.VerificationContext.new_loop at h
+  rcases bind_eq_ok h with ⟨mai, hloop, hret⟩
+  cases ok_inj hret
+  let Pre : alloc.vec.Vec verifier.MemoryAccess × Std.Usize → Prop :=
+    fun s =>
+      s.2.val ≤ code.val.length ∧
+      s.1.val.length = s.2.val ∧
+      (∀ x ∈ s.1.val, x = verifier.MemoryAccess.Unaccessed)
+  let Rel : alloc.vec.Vec verifier.MemoryAccess × Std.Usize →
+      alloc.vec.Vec verifier.MemoryAccess → Prop :=
+    fun _ out =>
+      out.val.length = code.val.length ∧
+      ∀ x ∈ out.val, x = verifier.MemoryAccess.Unaccessed
+  have hmain := loop_ok_pre_post
+    (fun (m, i) => verifier.VerificationContext.new_loop.body code m i)
+    Pre Rel
+    (by
+      intro ⟨m, i⟩ ⟨m1, i1⟩ out hpre hbody
+      dsimp only [Pre, Rel] at hpre ⊢
+      unfold verifier.VerificationContext.new_loop.body at hbody
+      by_cases hlt : i < alloc.vec.Vec.len code
+      · simp only [hlt, ↓reduceIte] at hbody
+        rcases bind_eq_ok hbody with ⟨m', hm', hbody⟩
+        rcases bind_eq_ok hbody with ⟨i', hi', hbody⟩
+        cases ok_inj hbody
+        have hlen_lt : i.val < code.val.length := hlt
+        have hi'_val : i1.val = i.val + 1 := by
+          have := (uscalar_add_ok_val hi').1
+          have h1 := usize_one_val
+          omega
+        have hm'_val : m1.val = m.val ++ [verifier.MemoryAccess.Unaccessed] :=
+          vec_push_ok_val hm'
+        refine ⟨⟨by omega, ?_, ?_⟩, fun hrel => hrel⟩
+        · rw [hm'_val, List.length_append, List.length_singleton, hpre.2.1, hi'_val]
+        · intro x hx
+          rw [hm'_val, List.mem_append, List.mem_singleton] at hx
+          rcases hx with hx | hx
+          · exact hpre.2.2 x hx
+          · exact hx
+      · simp only [hlt, ↓reduceIte] at hbody
+        cases ok_inj hbody)
+    (by
+      intro ⟨m, i⟩ out hpre hbody
+      dsimp only [Pre, Rel] at hpre ⊢
+      unfold verifier.VerificationContext.new_loop.body at hbody
+      by_cases hlt : i < alloc.vec.Vec.len code
+      · simp only [hlt, ↓reduceIte] at hbody
+        rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+        rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+        cases ok_inj hbody
+      · simp only [hlt, ↓reduceIte] at hbody
+        cases ok_inj hbody
+        have hle : code.val.length ≤ i.val := by
+          change ¬(i.val < code.val.length) at hlt
+          omega
+        have heq : m.val.length = code.val.length := by omega
+        exact ⟨heq, hpre.2.2⟩)
+  exact hmain _ _
+    ⟨Nat.zero_le _, by simp [alloc.vec.Vec.new], fun x hx => by simp [alloc.vec.Vec.new] at hx⟩
+    hloop
+
+theorem VerificationContext_emit_log_mem_access_eq
+    {self vctx' : verifier.VerificationContext} {pc : Std.Usize}
+    {ev : verifier.VerifierLogEvent}
+    (h : verifier.VerificationContext.emit_log self pc ev = ok vctx') :
+    vctx'.memory_access_instructions = self.memory_access_instructions := by
+  unfold verifier.VerificationContext.emit_log at h
+  rcases bind_eq_ok h with ⟨_, _, h⟩
+  by_cases hlog : self.log_enabled
+  · simp only [hlog, ↓reduceIte] at h
+    rcases bind_eq_ok h with ⟨ei, _, h⟩
+    rcases bind_eq_ok h with ⟨opcode, _, h⟩
+    cases ok_inj h
+    rfl
+  · simp only [hlog, Bool.false_eq_true, ↓reduceIte] at h
+    cases ok_inj h
+    rfl
+
+theorem VerificationContext_push_successor_mem_access_eq
+    {self vctx' : verifier.VerificationContext} {ctx : verifier.ComputationContext}
+    (h : verifier.VerificationContext.push_successor self ctx = ok vctx') :
+    vctx'.memory_access_instructions = self.memory_access_instructions := by
+  unfold verifier.VerificationContext.push_successor at h
+  rcases bind_eq_ok h with ⟨v, _, h⟩
+  cases ok_inj h
+  rfl
+
+theorem VerificationContext_next_id_mem_access_eq
+    {self vctx' : verifier.VerificationContext} {mid : MemoryId}
+    (h : verifier.VerificationContext.next_id self = ok (mid, vctx')) :
+    vctx'.memory_access_instructions = self.memory_access_instructions := by
+  rcases VerificationContext_next_id_ok_spec h with ⟨_, hv, _⟩
+  rw [hv]
+
+theorem StructAccess_eq_spec (a b : verifier.StructAccess) :
+    ∃ r : Bool,
+      verifier.StructAccess.Insts.CoreCmpPartialEqStructAccess.eq a b = ok r ∧
+      (r = true ↔ a = b) := by
+  rw [verifier.StructAccess.Insts.CoreCmpPartialEqStructAccess.eq.eq_def]
+  by_cases h32 : a.is_32_bit_ptr_load = b.is_32_bit_ptr_load
+  · simp only [h32, ↓reduceIte]
+    by_cases hpc : a.pc = b.pc
+    · simp only [hpc, ↓reduceIte]
+      rw [bind_ok_eq (MemoryId_eq_spec a.memory_id b.memory_id)]
+      by_cases hmid : a.memory_id = b.memory_id
+      · simp only [hmid, decide_true, ↓reduceIte]
+        by_cases hoff : a.field_offset = b.field_offset
+        · have heq : a = b := by
+            cases a; cases b; simp only at h32 hpc hmid hoff; subst h32 hpc hmid hoff; rfl
+          refine ⟨true, by simp [hoff], ?_⟩
+          simp [heq]
+        · have hne : a ≠ b := fun h => hoff (congrArg verifier.StructAccess.field_offset h)
+          refine ⟨false, by simp [hoff], ?_⟩
+          simp [hne]
+      · have hne : a ≠ b := fun h => hmid (congrArg verifier.StructAccess.memory_id h)
+        refine ⟨false, by simp [hmid], ?_⟩
+        simp [hne]
+    · have hne : a ≠ b := fun h => hpc (congrArg verifier.StructAccess.pc h)
+      refine ⟨false, by simp [hpc], ?_⟩
+      simp [hne]
+  · have hne : a ≠ b := fun h => h32 (congrArg verifier.StructAccess.is_32_bit_ptr_load h)
+    refine ⟨false, by simp [h32], ?_⟩
+    simp [hne]
+
+theorem StructAccess_clone_spec (sa : verifier.StructAccess) :
+    verifier.StructAccess.Insts.CoreCloneClone.clone sa = ok sa := by
+  unfold verifier.StructAccess.Insts.CoreCloneClone.clone
+  simp [lift, core.clone.impls.CloneUsize.clone, core.clone.impls.CloneBool.clone,
+    MemoryId_clone_spec]
+
+theorem VerificationContext_register_memory_access_mem_spec
+    {self vctx' : verifier.VerificationContext} {pc : Std.Usize}
+    {sa : Option verifier.StructAccess}
+    (h : verifier.VerificationContext.register_memory_access self pc sa = ok (.Ok (), vctx')) :
+    pc.val < self.memory_access_instructions.val.length ∧
+    vctx'.memory_access_instructions.val.length = self.memory_access_instructions.val.length ∧
+    (∀ k, k ≠ pc.val →
+      vctx'.memory_access_instructions.val[k]? = self.memory_access_instructions.val[k]?) ∧
+    (sa = none → vctx'.memory_access_instructions.val[pc.val]? = some .NonStruct) ∧
+    (∀ access, sa = some access →
+      vctx'.memory_access_instructions.val[pc.val]? = some (.Struct access)) := by
+  unfold verifier.VerificationContext.register_memory_access at h
+  rcases bind_eq_ok h with ⟨ma, hidx, h⟩
+  obtain ⟨hlt, hget⟩ := vec_index_usize_ok hidx
+  cases ma with
+  | Unaccessed =>
+    cases sa with
+    | none =>
+      rcases bind_eq_ok h with ⟨⟨_, back⟩, hmut, h⟩
+      obtain ⟨back_spec, hmut_spec, hset⟩ :=
+        vec_index_mut_usize_eq_ok self.memory_access_instructions pc hlt
+      have hback_eq : back = back_spec := congrArg Prod.snd (ok_inj (hmut.symm.trans hmut_spec))
+      cases ok_inj h
+      refine ⟨hlt, ?_, ?_, ?_, (fun _ hc => by cases hc)⟩
+      · simp [hback_eq, hset]
+      · intro k hk
+        simp [hback_eq, hset, hk.symm]
+      · intro _
+        simp [hback_eq, hset, List.getElem?_set_self hlt]
+    | some access =>
+      rcases bind_eq_ok h with ⟨⟨_, back⟩, hmut, h⟩
+      obtain ⟨back_spec, hmut_spec, hset⟩ :=
+        vec_index_mut_usize_eq_ok self.memory_access_instructions pc hlt
+      have hback_eq : back = back_spec := congrArg Prod.snd (ok_inj (hmut.symm.trans hmut_spec))
+      cases ok_inj h
+      refine ⟨hlt, ?_, ?_, (fun hc => by cases hc), ?_⟩
+      · simp [hback_eq, hset]
+      · intro k hk
+        simp [hback_eq, hset, hk.symm]
+      · intro access' hsa
+        cases hsa
+        simp [hback_eq, hset, List.getElem?_set_self hlt]
+  | NonStruct =>
+    cases sa with
+    | none =>
+      cases ok_inj h
+      exact ⟨hlt, rfl, fun _ _ => rfl, fun _ => hget, fun _ hc => by cases hc⟩
+    | some _ => cases ok_inj h
+  | Struct existing =>
+    cases sa with
+    | none => cases ok_inj h
+    | some access =>
+      dsimp only at h
+      rcases bind_eq_ok h with ⟨b, hb, h⟩
+      cases b with
+      | true => cases ok_inj h
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte] at h
+        cases ok_inj h
+        obtain ⟨eqr, heqr, heq_iff⟩ := StructAccess_eq_spec existing access
+        obtain ⟨nr, hnr, hnrif⟩ := PartialEq_ne_of_eq
+          verifier.StructAccess.Insts.CoreCmpPartialEqStructAccess
+          existing access heqr heq_iff
+        have hnr_eq : nr = false := ok_inj (hnr.symm.trans hb)
+        have heq_sa : existing = access := by
+          by_contra hne
+          have htrue : nr = true := hnrif.mpr hne
+          rw [hnr_eq] at htrue
+          cases htrue
+        subst heq_sa
+        refine ⟨hlt, rfl, fun _ _ => rfl, (fun hc => by cases hc), ?_⟩
+        intro access' hsa
+        cases hsa
+        exact hget
+
 theorem clear_dead_registers_ok_spec
     {deps : verifier.DataDependencies} {ctx ctx' : verifier.ComputationContext}
     (h : verifier.clear_dead_registers ctx deps = ok ctx') :

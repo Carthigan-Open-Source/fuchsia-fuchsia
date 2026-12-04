@@ -409,6 +409,117 @@ private theorem StructDescriptor_find_field_ok_some_mem
             · exact checkPt _ hfind ▸ hmem0
         · cases ok_inj hfind
 
+theorem StructDescriptor_find_field_ptr_width
+    {desc : verifier.StructDescriptor} {base_offset : U64ScalarValueData}
+    {field : verifier.Field} {fd : verifier.FieldDescriptor}
+    (h : verifier.StructDescriptor.find_field desc base_offset field = ok (some fd)) :
+    (∀ is32 mid bsz, fd.field_type = .PtrToMemory is32 mid bsz →
+      is32 = true → field.width = .U32) ∧
+    (∀ is32 mid bsz, fd.field_type = .NullablePtrToMemory is32 mid bsz →
+      is32 = true → field.width = .U32) ∧
+    (∀ is32 aid, fd.field_type = .PtrToArray is32 aid →
+      is32 = true → field.width = .U32) ∧
+    (∀ is32 aid, fd.field_type = .PtrToEndArray is32 aid →
+      is32 = true → field.width = .U32) := by
+  unfold verifier.StructDescriptor.find_field at h
+  rcases bind_eq_ok h with ⟨off_sc, _, h⟩
+  rcases bind_eq_ok h with ⟨b, _, h⟩
+  cases b with
+  | false => cases ok_inj h
+  | true =>
+    rcases bind_eq_ok h with ⟨i, _, h⟩
+    by_cases hgt : off_sc.value > i
+    · simp only [hgt, ↓reduceIte] at h; cases ok_inj h
+    · simp only [hgt, ↓reduceIte] at h
+      rcases bind_eq_ok h with ⟨offset, _, h⟩
+      rcases bind_eq_ok h with ⟨wb, _, h⟩
+      by_cases hwb0 : wb = 0#usize
+      · simp only [hwb0, ↓reduceIte] at h; cases ok_inj h
+      · simp only [hwb0, ↓reduceIte] at h
+        rcases bind_eq_ok h with ⟨i1, _, h⟩
+        by_cases hmod : i1 != 0#usize
+        · simp only [hmod, ↓reduceIte] at h; cases ok_inj h
+        · simp only [hmod] at h
+          rcases bind_eq_ok h with ⟨found, _, h⟩
+          cases found with
+          | none => cases ok_inj h
+          | some fd0 =>
+            have checkSc : ∀ (sz : Std.Usize),
+                (do
+                  let o ← lift (Usize.checked_add offset wb)
+                  match o with
+                  | none => ok none
+                  | some aend => do
+                    let o1 ← lift (Usize.checked_add fd0.offset sz)
+                    match o1 with
+                    | none => ok none
+                    | some fend => if aend ≤ fend then ok (some fd0) else ok none) =
+                  ok (some fd) → fd0 = fd := by
+              intro sz hsc
+              rcases bind_eq_ok hsc with ⟨o1, _, hsc⟩
+              cases o1 with
+              | none => cases ok_inj hsc
+              | some aend =>
+                rcases bind_eq_ok hsc with ⟨o2, _, hsc⟩
+                cases o2 with
+                | none => cases ok_inj hsc
+                | some fend =>
+                  dsimp only at hsc
+                  by_cases hle : aend ≤ fend
+                  · simp only [hle, ↓reduceIte] at hsc; exact Option.some.inj (ok_inj hsc)
+                  · simp only [hle, ↓reduceIte] at hsc; cases ok_inj hsc
+            have checkPt : ∀ (is32 : Bool),
+                (do
+                  let exp ← if is32 then ok api.DataWidth.U32 else ok api.DataWidth.U64
+                  let valid ←
+                    if offset = fd0.offset then
+                      api.DataWidth.Insts.CoreCmpPartialEqDataWidth.eq field.width exp
+                    else ok false
+                  if valid then ok (some fd0) else ok none) = ok (some fd) →
+                fd0 = fd ∧ (is32 = true → field.width = .U32) := by
+              intro is32 hpt
+              have hexp :
+                  (if is32 then (ok api.DataWidth.U32 : Result api.DataWidth) else ok api.DataWidth.U64) =
+                    ok (if is32 then api.DataWidth.U32 else api.DataWidth.U64) := by
+                cases is32 <;> rfl
+              rw [bind_ok_eq hexp] at hpt
+              by_cases hoff_eq : offset = fd0.offset
+              · simp only [hoff_eq, ↓reduceIte] at hpt
+                obtain ⟨r, hr, hiff⟩ :=
+                  DataWidth_eq_spec field.width (if is32 then api.DataWidth.U32 else api.DataWidth.U64)
+                rw [bind_ok_eq hr] at hpt
+                cases r
+                · cases ok_inj hpt
+                · simp only [↓reduceIte] at hpt
+                  refine ⟨Option.some.inj (ok_inj hpt), fun his32 => ?_⟩
+                  subst his32
+                  exact hiff.mp rfl
+              · simp only [hoff_eq, ↓reduceIte, bind_ok] at hpt
+                cases ok_inj hpt
+            cases hft : fd0.field_type <;> simp only [hft] at h
+            · have heq := checkSc _ h; subst heq; simp [hft]
+            · have heq := checkSc _ h; subst heq; simp [hft]
+            · obtain ⟨heq, hw⟩ := checkPt _ h; subst heq
+              exact ⟨(fun _ _ _ h1 => by cases h1.symm.trans hft; exact hw),
+                (fun _ _ _ h1 => by cases h1.symm.trans hft),
+                (fun _ _ h1 => by cases h1.symm.trans hft),
+                (fun _ _ h1 => by cases h1.symm.trans hft)⟩
+            · obtain ⟨heq, hw⟩ := checkPt _ h; subst heq
+              exact ⟨(fun _ _ _ h1 => by cases h1.symm.trans hft),
+                (fun _ _ _ h1 => by cases h1.symm.trans hft; exact hw),
+                (fun _ _ h1 => by cases h1.symm.trans hft),
+                (fun _ _ h1 => by cases h1.symm.trans hft)⟩
+            · obtain ⟨heq, hw⟩ := checkPt _ h; subst heq
+              exact ⟨(fun _ _ _ h1 => by cases h1.symm.trans hft),
+                (fun _ _ _ h1 => by cases h1.symm.trans hft),
+                (fun _ _ h1 => by cases h1.symm.trans hft; exact hw),
+                (fun _ _ h1 => by cases h1.symm.trans hft)⟩
+            · obtain ⟨heq, hw⟩ := checkPt _ h; subst heq
+              exact ⟨(fun _ _ _ h1 => by cases h1.symm.trans hft),
+                (fun _ _ _ h1 => by cases h1.symm.trans hft),
+                (fun _ _ h1 => by cases h1.symm.trans hft),
+                (fun _ _ h1 => by cases h1.symm.trans hft; exact hw)⟩
+
 private def stepNextPcAux (prog : Program) (nextPc : Nat)
     (regs' : Nat → RuntimeVal) (stk' : StackMem) (w' : WorldState) : StepOutcome :=
   if hnext : nextPc < prog.size then
@@ -2374,5 +2485,256 @@ theorem visit_store_backward
               (fun _ _ _ _ _ _ _ _ _ _ _ => ⟨imm64.bv, rfl, rfl⟩)
               hback_call.symm
           exact ⟨rfl, htrk_c, hv_b, hsem_pre⟩
+
+theorem load_memory_mem_access_spec
+    {self : verifier.ComputationContext} {vctx0 vctx1 : verifier.VerificationContext}
+    {addr : verifier.Type} {field : verifier.Field} {res : verifier.Type}
+    (h : verifier.ComputationContext.load_memory self vctx0 addr field = ok (.Ok res, vctx1)) :
+    vctx1.code = vctx0.code ∧
+    self.pc.val < vctx0.memory_access_instructions.val.length ∧
+    vctx1.memory_access_instructions.val.length = vctx0.memory_access_instructions.val.length ∧
+    (∀ k, k ≠ self.pc.val →
+      vctx1.memory_access_instructions.val[k]? = vctx0.memory_access_instructions.val[k]?) ∧
+    (∀ sa, vctx1.memory_access_instructions.val[self.pc.val]? = some (.Struct sa) →
+      sa.pc = self.pc ∧ (sa.is_32_bit_ptr_load = true → field.width = .U32)) ∧
+    ((∃ off, pureUnwrapReleasable addr = .PtrToStack off) ∨
+      (∃ id off bsz orig, pureUnwrapReleasable addr = .PtrToMemory id off bsz orig) →
+      vctx1.memory_access_instructions.val[self.pc.val]? = some .NonStruct) := by
+  unfold verifier.ComputationContext.load_memory at h
+  rcases bind_eq_ok h with ⟨r, hinner, h⟩
+  cases r with
+  | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+  | Ok a =>
+    have ha_eq : a = pureUnwrapReleasable addr := by
+      unfold verifier.Type.inner at hinner
+      rcases bind_eq_ok hinner with ⟨rc, _, hinner⟩
+      cases rc with
+      | Err _ => cases ok_inj hinner
+      | Ok u0 =>
+        cases u0
+        dsimp only at hinner
+        rw [bind_ok_eq (Type_unwrap_releasable_spec addr)] at hinner
+        exact (core.result.Result.Ok.inj (ok_inj hinner)).symm
+    cases ha : a <;> rw [ha] at h <;> dsimp only at h
+    · cases (Prod.mk.inj (ok_inj h)).1
+    · cases (Prod.mk.inj (ok_inj h)).1
+    · rcases bind_eq_ok h with ⟨off_sum, _, h⟩
+      rcases bind_eq_ok h with ⟨r1, _, h⟩
+      cases r1 with
+      | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+      | Ok _ =>
+        rcases bind_eq_ok h with ⟨⟨r2, vc2⟩, hreg, h⟩
+        cases r2 with
+        | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+        | Ok _ =>
+          rcases Prod.mk.inj (ok_inj h) with ⟨_, rfl⟩
+          have hc := (VerificationContext_register_memory_access_ok_spec hreg).2.1
+          obtain ⟨h1, h2, h3, h4, _⟩ := VerificationContext_register_memory_access_mem_spec hreg
+          have hns := h4 rfl
+          exact ⟨hc, h1, h2, h3, (fun sa hsa => by rw [hns] at hsa; cases hsa), (fun _ => hns)⟩
+    · rcases bind_eq_ok h with ⟨bytes, _, h⟩
+      rcases bind_eq_ok h with ⟨r1, _, h⟩
+      cases r1 with
+      | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+      | Ok _ =>
+        rcases bind_eq_ok h with ⟨lt, _, h⟩
+        rcases bind_eq_ok h with ⟨⟨r2, vc2⟩, hreg, h⟩
+        cases r2 with
+        | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+        | Ok _ =>
+          rcases Prod.mk.inj (ok_inj h) with ⟨_, rfl⟩
+          have hc := (VerificationContext_register_memory_access_ok_spec hreg).2.1
+          obtain ⟨h1, h2, h3, h4, _⟩ := VerificationContext_register_memory_access_mem_spec hreg
+          have hns := h4 rfl
+          exact ⟨hc, h1, h2, h3, (fun sa hsa => by rw [hns] at hsa; cases hsa), (fun _ => hns)⟩
+    · rcases bind_eq_ok h with ⟨o, hfind, h⟩
+      cases o with
+      | none => cases (Prod.mk.inj (ok_inj h)).1
+      | some fd =>
+        dsimp only at h
+        have hpw := StructDescriptor_find_field_ptr_width hfind
+        rcases bind_eq_ok h with ⟨⟨ret_ty, is32⟩, hft_res, h⟩
+        have his32 : is32 = true → field.width = .U32 := by
+          cases hft : fd.field_type <;> rw [hft] at hft_res <;> dsimp only at hft_res
+          · rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases Prod.mk.inj (ok_inj hft_res) with ⟨_, hbi⟩
+            intro hb; rw [hb] at hbi; cases hbi
+          · rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases Prod.mk.inj (ok_inj hft_res) with ⟨_, hbi⟩
+            intro hb; rw [hb] at hbi; cases hbi
+          · rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            have hbi := Prod.mk.inj (ok_inj hft_res)
+            intro hb
+            exact hpw.1 _ _ _ hft (hbi.2 ▸ hb)
+          · rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            have hbi := Prod.mk.inj (ok_inj hft_res)
+            intro hb
+            exact hpw.2.1 _ _ _ hft (hbi.2 ▸ hb)
+          · rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            have hbi := Prod.mk.inj (ok_inj hft_res)
+            intro hb
+            exact hpw.2.2.1 _ _ hft (hbi.2 ▸ hb)
+          · rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            rcases bind_eq_ok hft_res with ⟨_, _, hft_res⟩
+            have hbi := Prod.mk.inj (ok_inj hft_res)
+            intro hb
+            exact hpw.2.2.2 _ _ hft (hbi.2 ▸ hb)
+        rcases bind_eq_ok h with ⟨mi, _, h⟩
+        rcases bind_eq_ok h with ⟨⟨r1, vc2⟩, hreg, h⟩
+        cases r1 with
+        | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+        | Ok _ =>
+          rcases Prod.mk.inj (ok_inj h) with ⟨_, rfl⟩
+          have hc := (VerificationContext_register_memory_access_ok_spec hreg).2.1
+          obtain ⟨h1, h2, h3, _, h5⟩ := VerificationContext_register_memory_access_mem_spec hreg
+          have hst := h5 _ rfl
+          refine ⟨hc, h1, h2, h3, ?_, ?_⟩
+          · intro sa hsa
+            rw [hst] at hsa
+            cases hsa
+            exact ⟨rfl, his32⟩
+          · intro hdisj
+            rcases hdisj with ⟨_, hps⟩ | ⟨_, _, _, _, hpm⟩
+            · rw [← ha_eq, ha] at hps; cases hps
+            · rw [← ha_eq, ha] at hpm; cases hpm
+    · rcases bind_eq_ok h with ⟨bnd, _, h⟩
+      rcases bind_eq_ok h with ⟨bytes, _, h⟩
+      rcases bind_eq_ok h with ⟨r1, _, h⟩
+      cases r1 with
+      | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+      | Ok _ =>
+        rcases bind_eq_ok h with ⟨lt, _, h⟩
+        rcases bind_eq_ok h with ⟨⟨r2, vc2⟩, hreg, h⟩
+        cases r2 with
+        | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+        | Ok _ =>
+          rcases Prod.mk.inj (ok_inj h) with ⟨_, rfl⟩
+          have hc := (VerificationContext_register_memory_access_ok_spec hreg).2.1
+          obtain ⟨h1, h2, h3, h4, _⟩ := VerificationContext_register_memory_access_mem_spec hreg
+          have hns := h4 rfl
+          exact ⟨hc, h1, h2, h3, (fun sa hsa => by rw [hns] at hsa; cases hsa), (fun hdisj => by
+            rcases hdisj with ⟨_, hps⟩ | ⟨_, _, _, _, hpm⟩
+            · rw [← ha_eq, ha] at hps; cases hps
+            · rw [← ha_eq, ha] at hpm; cases hpm)⟩
+    all_goals cases (Prod.mk.inj (ok_inj h)).1
+
+theorem store_memory_mem_access_spec
+    {self ctx1 : verifier.ComputationContext} {vctx0 vctx1 : verifier.VerificationContext}
+    {pc : Std.Usize} {addr : verifier.Type} {field : verifier.Field} {value : verifier.Type}
+    (h : verifier.ComputationContext.store_memory self vctx0 pc addr field value = ok (.Ok (), ctx1, vctx1)) :
+    vctx1.code = vctx0.code ∧
+    pc.val < vctx0.memory_access_instructions.val.length ∧
+    vctx1.memory_access_instructions.val.length = vctx0.memory_access_instructions.val.length ∧
+    (∀ k, k ≠ pc.val →
+      vctx1.memory_access_instructions.val[k]? = vctx0.memory_access_instructions.val[k]?) ∧
+    (∀ sa, vctx1.memory_access_instructions.val[pc.val]? = some (.Struct sa) →
+      sa.pc = pc ∧ sa.is_32_bit_ptr_load = false) ∧
+    ((∃ off, pureUnwrapReleasable addr = .PtrToStack off) ∨
+      (∃ id off bsz orig, pureUnwrapReleasable addr = .PtrToMemory id off bsz orig) →
+      vctx1.memory_access_instructions.val[pc.val]? = some .NonStruct) := by
+  unfold verifier.ComputationContext.store_memory at h
+  rcases bind_eq_ok h with ⟨r, _, h⟩
+  cases r with
+  | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+  | Ok _ =>
+    dsimp only at h
+    rw [bind_ok_eq (Type_unwrap_releasable_spec addr)] at h
+    rcases bind_eq_ok h with ⟨is_init, _, h⟩
+    cases hu : pureUnwrapReleasable addr <;> rw [hu] at h <;> dsimp only at h
+    · cases (Prod.mk.inj (ok_inj h)).1
+    · cases (Prod.mk.inj (ok_inj h)).1
+    · rcases bind_eq_ok h with ⟨off_sum, _, h⟩
+      rcases bind_eq_ok h with ⟨⟨r1, s⟩, _, h⟩
+      cases r1 with
+      | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+      | Ok _ =>
+        rcases bind_eq_ok h with ⟨⟨r2, vc2⟩, hreg, h⟩
+        rcases Prod.mk.inj (ok_inj h) with ⟨hr2, _, rfl⟩
+        rw [hr2] at hreg
+        have hc := (VerificationContext_register_memory_access_ok_spec hreg).2.1
+        obtain ⟨h1, h2, h3, h4, _⟩ := VerificationContext_register_memory_access_mem_spec hreg
+        have hns := h4 rfl
+        exact ⟨hc, h1, h2, h3, (fun sa hsa => by rw [hns] at hsa; cases hsa), (fun _ => hns)⟩
+    · rcases bind_eq_ok h with ⟨bw, _, h⟩
+      cases bw with
+      | false => cases (Prod.mk.inj (ok_inj h)).1
+      | true =>
+        simp only [↓reduceIte] at h
+        rcases bind_eq_ok h with ⟨bytes, _, h⟩
+        rcases bind_eq_ok h with ⟨r1, _, h⟩
+        cases r1 with
+        | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+        | Ok _ =>
+          cases is_init with
+          | false => cases (Prod.mk.inj (ok_inj h)).1
+          | true =>
+            simp only [↓reduceIte] at h
+            rcases bind_eq_ok h with ⟨⟨r2, vc2⟩, hreg, h⟩
+            rcases Prod.mk.inj (ok_inj h) with ⟨hr2, _, rfl⟩
+            rw [hr2] at hreg
+            have hc := (VerificationContext_register_memory_access_ok_spec hreg).2.1
+            obtain ⟨h1, h2, h3, h4, _⟩ := VerificationContext_register_memory_access_mem_spec hreg
+            have hns := h4 rfl
+            exact ⟨hc, h1, h2, h3, (fun sa hsa => by rw [hns] at hsa; cases hsa), (fun _ => hns)⟩
+    · rcases bind_eq_ok h with ⟨o, _, h⟩
+      cases o with
+      | none => cases (Prod.mk.inj (ok_inj h)).1
+      | some fd =>
+        dsimp only at h
+        rcases bind_eq_ok h with ⟨b, _, h⟩
+        cases b with
+        | false => cases (Prod.mk.inj (ok_inj h)).1
+        | true =>
+          simp only [↓reduceIte] at h
+          rcases bind_eq_ok h with ⟨mi, _, h⟩
+          cases is_init with
+          | false => cases (Prod.mk.inj (ok_inj h)).1
+          | true =>
+            simp only [↓reduceIte] at h
+            rcases bind_eq_ok h with ⟨⟨r1, vc2⟩, hreg, h⟩
+            rcases Prod.mk.inj (ok_inj h) with ⟨hr1, _, rfl⟩
+            rw [hr1] at hreg
+            have hc := (VerificationContext_register_memory_access_ok_spec hreg).2.1
+            obtain ⟨h1, h2, h3, _, h5⟩ := VerificationContext_register_memory_access_mem_spec hreg
+            have hst := h5 _ rfl
+            refine ⟨hc, h1, h2, h3, ?_, ?_⟩
+            · intro sa hsa
+              rw [hst] at hsa
+              cases hsa
+              exact ⟨rfl, rfl⟩
+            · intro hdisj
+              rcases hdisj with ⟨_, hps⟩ | ⟨_, _, _, _, hpm⟩
+              · cases hps
+              · cases hpm
+    · rcases bind_eq_ok h with ⟨bnd, _, h⟩
+      rcases bind_eq_ok h with ⟨bytes, _, h⟩
+      rcases bind_eq_ok h with ⟨r1, _, h⟩
+      cases r1 with
+      | Err _ => cases (Prod.mk.inj (ok_inj h)).1
+      | Ok _ =>
+        cases is_init with
+        | false => cases (Prod.mk.inj (ok_inj h)).1
+        | true =>
+          simp only [↓reduceIte] at h
+          rcases bind_eq_ok h with ⟨⟨r2, vc2⟩, hreg, h⟩
+          rcases Prod.mk.inj (ok_inj h) with ⟨hr2, _, rfl⟩
+          rw [hr2] at hreg
+          have hc := (VerificationContext_register_memory_access_ok_spec hreg).2.1
+          obtain ⟨h1, h2, h3, h4, _⟩ := VerificationContext_register_memory_access_mem_spec hreg
+          have hns := h4 rfl
+          exact ⟨hc, h1, h2, h3, (fun sa hsa => by rw [hns] at hsa; cases hsa), (fun hdisj => by
+            rcases hdisj with ⟨_, hps⟩ | ⟨_, _, _, _, hpm⟩
+            · cases hps
+            · cases hpm)⟩
+    all_goals cases (Prod.mk.inj (ok_inj h)).1
 
 end StarnixEbpf.Proof
