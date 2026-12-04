@@ -326,9 +326,10 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
   package and cut over in this same change, but never mix in unrelated edits: only the package
   and its close deps (its components, binaries used only by it, their manifests;
   `cutover_scope` flags the rest).
-  1. **Phase 1 (parallel)**: add the Bazel package next to the GN one (same `package_name`, not in
-     assembly, no `bazel_fuchsia_package` bridge, every original GN package and package-defining
-     `template()` unchanged), build both
+  1. **Phase 1 (parallel)**: add the Bazel package next to the GN one, or next to the sources it
+     packages when the GN package is in `//bundles/assembly/bazel_inputs/BUILD.gn` (same
+     `package_name`, not in assembly, no `bazel_fuchsia_package` bridge, every original GN package
+     and package-defining `template()` unchanged), build both
      (`fx build //<dir>:<gn pkg>`,
      `fx bazel build --config=fuchsia_platform @//<dir>:<pkg>`, or `:<pkg>.package` for
      `fx_unittest_package`), optionally run

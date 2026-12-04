@@ -802,6 +802,26 @@ class CpuTest(unittest.TestCase):
                 'import("//boards/arm64.gni")\nfoo = true\n',
             )
 
+    def test_bazel_manifest_next_to_unlisted_outputs(self) -> None:
+        # `fx_bootfs_files_package` does not list its package_manifest.json.
+        checkout = vpc.Checkout("/w", "/w/out/x")
+        outs = {
+            "cquery": "bazel-out/k/bin/src/clock/bootfs_pkg/manifest\n"
+            "bazel-out/k/bin/src/clock/bootfs.far\n",
+            "info": "/exec\n",
+        }
+
+        def run(args: list[str]) -> tuple[int, str]:
+            return 0, next(v for k, v in outs.items() if k in args)
+
+        with mock.patch.object(
+            vpc.Checkout, "package_dir", "/w/out/x"
+        ), mock.patch.object(checkout, "run", side_effect=run):
+            self.assertEqual(
+                checkout.manifest("bazel", "//src/clock:bootfs"),
+                "/exec/bazel-out/k/bin/src/clock/bootfs_pkg/package_manifest.json",
+            )
+
     def test_cpu_args_swaps_the_board(self) -> None:
         args = 'import("//boards/x64.gni")\nimport("//products/minimal.gni")\nbuild_info_board = "x64"\n'
         self.assertEqual(
@@ -2138,6 +2158,35 @@ class RunDetectedTest(unittest.TestCase):
             "Package contents: not compared (no paired Bazel package)",
             summary["message"],
         )
+        self.assertEqual(note["reason"], "no paired Bazel package (gone)")
+        self.assertIn("in the same directory", note["message"])
+
+    def test_unpaired_bazel_inputs_package_advice(self) -> None:
+        # A GN package next to the assembly has no Bazel package in the
+        # same directory to add.
+        self.write(
+            "bundles/assembly/bazel_inputs/BUILD.gn",
+            'fuchsia_package("x.bootfs_files_package") {\n}\n',
+        )
+        self.git("add", "-A")
+        self.git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "flat",
+        )
+        self.write("bundles/assembly/bazel_inputs/BUILD.gn", "")
+        note, _ = self.run_with(None, facts())
+        self.assertTrue(
+            note["message"].startswith(
+                "[//bundles/assembly/bazel_inputs:x.bootfs_files_package] "
+            )
+        )
+        self.assertNotIn("in the same directory", note["message"])
+        self.assertIn("same package name", note["message"])
 
     def test_unverified_notes_have_stable_fingerprints(self) -> None:
         self.write("src/snap/BUILD.bazel", BAZEL_PKG)

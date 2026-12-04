@@ -1079,6 +1079,11 @@ class FingerprintTest(unittest.TestCase):
             cu.unverified_fingerprint("snap", "cutover_info_not_compared", "y"),
         )
 
+    def test_reason_is_its_own_field(self) -> None:
+        f = cu.new_finding("s", "c", "f", "m", reason="no phase-1 record")
+        self.assertEqual(f["reason"], "no phase-1 record")
+        self.assertNotIn("reason", cu.new_finding("s", "c", "f", "m"))
+
 
 GN_BUILD = """import("//build/components.gni")
 fuchsia_package("pkg") {
@@ -1539,6 +1544,296 @@ class DetectorTest(unittest.TestCase):
             (final.gn_label, final.gn_state, final.state),
             ("//src/snap:src_lib_fuchsia_empty_test_package", "gone", "final"),
         )
+
+    FLAT_GN = (
+        'fuchsia_package("clock.bootfs_files_package") {\n'
+        '  deps = [ "//src/clock:bootfs" ]\n}\n'
+        'export_fuchsia_package_to_bazel("clock.bootfs_files_package.bazel_input") {\n'
+        '  package = ":clock.bootfs_files_package"\n}\n'
+    )
+    FLAT_BAZEL = (
+        "fx_bootfs_files_package(\n"
+        '    name = "bootfs",\n'
+        '    package_name = "clock.bootfs_files_package",\n'
+        ")\n"
+    )
+
+    def write_assembly(self, label: str) -> None:
+        self.write(
+            "bundles/assembly/BUILD.bazel",
+            f'x(\n    bootfs_files_package = "{label}",\n)\n',
+        )
+
+    def test_flat_bazel_inputs_package_pairs_by_package_name(self) -> None:
+        # fxr/2027625: the GN package lives in bundles/assembly/bazel_inputs.
+        self.write("bundles/assembly/bazel_inputs/BUILD.gn", self.FLAT_GN)
+        self.write_assembly(
+            "//bundles/assembly/bazel_inputs:clock.bootfs_files_package"
+        )
+        self.commit("flat")
+        # Phase 1: only the Bazel package is added, elsewhere.
+        self.write("src/clock/BUILD.bazel", self.FLAT_BAZEL)
+        (c,) = self.detect()
+        self.assertEqual(
+            (c.gn_label, c.bazel_label, c.gn_state, c.state),
+            (
+                "//bundles/assembly/bazel_inputs:clock.bootfs_files_package",
+                "//src/clock:bootfs",
+                "hand",
+                "dual_build",
+            ),
+        )
+        self.assertEqual(self.unpaired(), [])
+        # Phase 2: the GN package is deleted and the assembly switches.
+        self.write("bundles/assembly/bazel_inputs/BUILD.gn", "")
+        self.write_assembly("//src/clock:bootfs")
+        (c,) = self.detect()
+        self.assertEqual(
+            (c.gn_state, c.state, c.triggers),
+            (
+                "gone",
+                "final",
+                ["bazel_package_added", "assembly_label_replaced"],
+            ),
+        )
+        self.assertEqual(self.unpaired(), [])
+
+    def test_flat_assembly_switch_to_existing_bazel_package(self) -> None:
+        self.write("bundles/assembly/bazel_inputs/BUILD.gn", self.FLAT_GN)
+        self.write_assembly(
+            "//bundles/assembly/bazel_inputs:clock.bootfs_files_package"
+        )
+        self.write("src/clock/BUILD.bazel", self.FLAT_BAZEL)
+        self.commit("flat and bazel")
+        self.write_assembly("//src/clock:bootfs")
+        (c,) = self.detect()
+        self.assertEqual(
+            (c.gn_label, c.triggers, c.state),
+            (
+                "//bundles/assembly/bazel_inputs:clock.bootfs_files_package",
+                ["assembly_label_replaced"],
+                "final",
+            ),
+        )
+        # A switch to a target with another package name pairs nothing.
+        self.write(
+            "src/clock/BUILD.bazel",
+            'fx_bootfs_files_package(name = "bootfs", package_name = "other")\n',
+        )
+        self.assertEqual(self.detect(), [])
+
+    def test_unresolved_flat_label_pairs_nothing(self) -> None:
+        # A flat label that names no GN package must not pair with an added
+        # non-package target (both would have package name "").
+        self.write("bundles/assembly/bazel_inputs/BUILD.gn", self.FLAT_GN)
+        self.write_assembly("//bundles/assembly/bazel_inputs:board_config")
+        self.write(
+            "src/board/BUILD.bazel", 'fuchsia_board_configuration(name = "b")\n'
+        )
+        self.commit("board")
+        self.write_assembly("//src/board:b")
+        self.assertEqual(self.detect(), [])
+
+    def test_flat_and_same_directory_packages_are_ambiguous(self) -> None:
+        self.write("bundles/assembly/bazel_inputs/BUILD.gn", self.FLAT_GN)
+        self.write(
+            "src/clock/BUILD.gn",
+            'fuchsia_package("pkg") {\n'
+            '  package_name = "clock.bootfs_files_package"\n}\n',
+        )
+        self.commit("both")
+        self.write("src/clock/BUILD.bazel", self.FLAT_BAZEL)
+        (c,) = self.detect()
+        self.assertEqual(c.state, "ambiguous")
+        self.assertEqual(
+            c.ambiguous,
+            [
+                "//src/clock:pkg",
+                "//bundles/assembly/bazel_inputs:clock.bootfs_files_package",
+            ],
+        )
+
+    def test_assembly_labels_without_a_target(self) -> None:
+        # fxr/2027240: `bazel_inputs/src/sys/bin/start_sl4f` -> `//src/...`.
+        self.write(
+            "bundles/assembly/bazel_inputs/src/snap/BUILD.gn",
+            'export_fuchsia_package_to_bazel("snap") {\n'
+            '  package = "//src/snap:pkg"\n}\n',
+        )
+        self.write(
+            "bundles/assembly/BUILD.bazel",
+            'x(\n    pkgs = [\n        "//bundles/assembly/bazel_inputs/src/snap",\n    ],\n)\n',
+        )
+        self.write(
+            "src/snap/BUILD.bazel",
+            'fx_package(name = "snap", package_name = "snapshot")\n',
+        )
+        self.commit("colon-less")
+        self.write(
+            "bundles/assembly/BUILD.bazel",
+            'x(\n    pkgs = [\n        "//src/snap",\n    ],\n)\n',
+        )
+        (c,) = self.detect()
+        self.assertEqual(
+            (c.gn_label, c.bazel_label, c.triggers),
+            ("//src/snap:pkg", "//src/snap:snap", ["assembly_label_replaced"]),
+        )
+
+    def test_assembly_switch_picks_the_export_of_the_removed_target(
+        self,
+    ) -> None:
+        # driver-host: several exports in one bazel_inputs BUILD.gn.
+        self.write(
+            "bundles/assembly/bazel_inputs/src/dh/BUILD.gn",
+            'export_fuchsia_package_to_bazel("package") {\n'
+            '  package = "//src/dh:package"\n}\n'
+            'export_fuchsia_package_to_bazel("package_with_heapdump") {\n'
+            '  package = "//src/dh:package_with_heapdump"\n}\n',
+        )
+        self.write(
+            "bundles/assembly/BUILD.bazel",
+            'x(\n    pkgs = [\n        "//bundles/assembly/bazel_inputs/src/dh:package_with_heapdump",\n    ],\n)\n',
+        )
+        self.write(
+            "src/dh/BUILD.bazel",
+            'fx_package(name = "package_with_heapdump", package_name = "dh")\n',
+        )
+        self.commit("exports")
+        self.write(
+            "bundles/assembly/BUILD.bazel",
+            'x(\n    pkgs = [\n        "//src/dh:package_with_heapdump",\n    ],\n)\n',
+        )
+        (c,) = self.detect()
+        self.assertEqual(c.gn_label, "//src/dh:package_with_heapdump")
+
+    def test_two_exports_of_one_bridge_switch_together(self) -> None:
+        # Each Bazel package pairs with its own export's GN package.
+        self.write(
+            "src/dh/BUILD.gn",
+            'fuchsia_package("package") {\n  package_name = "dh"\n}\n'
+            'fuchsia_package("package_with_heapdump") {\n'
+            '  package_name = "dh"\n}\n',
+        )
+        self.write(
+            "bundles/assembly/bazel_inputs/src/dh/BUILD.gn",
+            'export_fuchsia_package_to_bazel("package") {\n'
+            '  package = "//src/dh:package"\n}\n'
+            'export_fuchsia_package_to_bazel("package_with_heapdump") {\n'
+            '  package = "//src/dh:package_with_heapdump"\n}\n',
+        )
+        self.write(
+            "bundles/assembly/BUILD.bazel",
+            "x(\n"
+            '    a = "//bundles/assembly/bazel_inputs/src/dh:package",\n'
+            '    b = "//bundles/assembly/bazel_inputs/src/dh:package_with_heapdump",\n'
+            ")\n",
+        )
+        self.write(
+            "src/dh/BUILD.bazel",
+            'fx_package(name = "package", package_name = "dh")\n'
+            'fx_package(name = "package_with_heapdump", package_name = "dh")\n',
+        )
+        self.commit("exports")
+        self.write(
+            "bundles/assembly/BUILD.bazel",
+            "x(\n"
+            '    a = "//src/dh:package",\n'
+            '    b = "//src/dh:package_with_heapdump",\n'
+            ")\n",
+        )
+        self.assertEqual(
+            [(c.bazel_label, c.gn_label) for c in self.detect()],
+            [
+                ("//src/dh:package", "//src/dh:package"),
+                (
+                    "//src/dh:package_with_heapdump",
+                    "//src/dh:package_with_heapdump",
+                ),
+            ],
+        )
+
+    def test_two_exports_pair_by_package_name_even_when_renamed(self) -> None:
+        self.write(
+            "src/dh/BUILD.gn",
+            'fuchsia_package("package") {\n  package_name = "dh"\n}\n'
+            'fuchsia_package("heapdump") {\n  package_name = "dh-heapdump"\n}\n',
+        )
+        self.write(
+            "bundles/assembly/bazel_inputs/src/dh/BUILD.gn",
+            'export_fuchsia_package_to_bazel("package") {\n'
+            '  package = "//src/dh:package"\n}\n'
+            'export_fuchsia_package_to_bazel("heapdump") {\n'
+            '  package = "//src/dh:heapdump"\n}\n',
+        )
+        self.write(
+            "bundles/assembly/BUILD.bazel",
+            "x(\n"
+            '    a = "//bundles/assembly/bazel_inputs/src/dh:package",\n'
+            '    b = "//bundles/assembly/bazel_inputs/src/dh:heapdump",\n'
+            ")\n",
+        )
+        self.write(
+            "src/dh/BUILD.bazel",
+            'fx_package(name = "pkg", package_name = "dh")\n'
+            'fx_package(name = "heapdump_pkg", package_name = "dh-heapdump")\n',
+        )
+        self.commit("distinct names")
+        self.write(
+            "bundles/assembly/BUILD.bazel",
+            "x(\n"
+            '    a = "//src/dh:pkg",\n'
+            '    b = "//src/dh:heapdump_pkg",\n'
+            ")\n",
+        )
+        self.assertEqual(
+            [(c.bazel_label, c.gn_label) for c in self.detect()],
+            [
+                ("//src/dh:heapdump_pkg", "//src/dh:heapdump"),
+                ("//src/dh:pkg", "//src/dh:package"),
+            ],
+        )
+
+    def test_assembly_labels(self) -> None:
+        self.assertEqual(
+            cu.assembly_labels(
+                '-  "//bundles/assembly/bazel_inputs:a.b", "//src/x/y", "//z:t",'
+            ),
+            [
+                ("bundles/assembly/bazel_inputs", "a.b"),
+                ("src/x/y", "y"),
+                ("z", "t"),
+            ],
+        )
+
+    def test_export_and_flat_package_lookup(self) -> None:
+        # The only export stands in for an unknown target; with several,
+        # nothing does.
+        self.assertEqual(
+            cu.export_package(self.FLAT_GN, "nope"),
+            ":clock.bootfs_files_package",
+        )
+        two = self.FLAT_GN + (
+            'export_fuchsia_package_to_bazel("b") {\n  package = ":b"\n}\n'
+        )
+        self.assertEqual(cu.export_package(two, "nope"), "")
+        self.assertEqual(cu.export_package(two, "b"), ":b")
+        self.assertEqual(
+            cu.export_package(
+                self.FLAT_GN, "clock.bootfs_files_package.bazel_input"
+            ),
+            ":clock.bootfs_files_package",
+        )
+        want = ("clock.bootfs_files_package", "clock.bootfs_files_package")
+        self.assertEqual(
+            cu.flat_package(self.FLAT_GN, "clock.bootfs_files_package"), want
+        )
+        self.assertEqual(
+            cu.flat_package(
+                self.FLAT_GN, "clock.bootfs_files_package.bazel_input"
+            ),
+            want,
+        )
+        self.assertEqual(cu.flat_package(self.FLAT_GN, "other"), ("", ""))
 
     def test_record_path_rejects_unsafe_package_names(self) -> None:
         for name in (

@@ -288,14 +288,27 @@ class Checkout:
                 self.package_dir, "obj", d, name, "package_manifest.json"
             )
         rc, out = self.run(self.bazel_cmd("cquery") + ["--output=files", label])
+        files = [line.strip() for line in out.splitlines()]
         rel = next(
             (
-                l.strip()
-                for l in out.splitlines()
-                if l.strip().endswith(f"{name}_pkg/package_manifest.json")
+                f
+                for f in files
+                if f.endswith(f"{name}_pkg/package_manifest.json")
             ),
             "",
         )
+        if not rel:
+            # Some package rules (e.g. `fx_bootfs_files_package`) write the
+            # manifest without listing it in the default outputs; it sits
+            # next to the files they list in `<name>_pkg/`.
+            rel = next(
+                (
+                    f"{os.path.dirname(f)}/package_manifest.json"
+                    for f in files
+                    if os.path.basename(os.path.dirname(f)) == f"{name}_pkg"
+                ),
+                "",
+            )
         rc, info = self.run(self.bazel_cmd("info") + ["execution_root"])
         self.execroot = (
             info.strip().splitlines()[-1] if rc == 0 and info.strip() else ""
@@ -1108,6 +1121,7 @@ def unverified_finding(
         file,
         msg,
         fingerprint=cu.unverified_fingerprint(key, category, reason),
+        reason=reason,
     )
 
 
@@ -1246,6 +1260,21 @@ def unpaired_findings(
         if u.gn_state == "gone"
         else "replaced by a bridge to a Bazel package that this change does not add"
     )
+    if u.gn_label.startswith(f"//{cu.BAZEL_INPUTS_DIR}:"):
+        # Defined next to the assembly: the Bazel package lives with the
+        # sources it packages, not in this directory.
+        advice = (
+            "Add the Bazel package with the same package name in this change "
+            "while the GN package still exists (phase 1), or point "
+            "`//bundles/assembly/BUILD.bazel` from this label to it, or "
+            "explain the deletion."
+        )
+    else:
+        advice = (
+            "Add the Bazel package in the same directory with the same target "
+            "or package name while the GN package still exists (phase 1), or "
+            "explain the deletion."
+        )
     return [
         unverified_finding(
             "cutover_info_not_compared",
@@ -1253,9 +1282,7 @@ def unpaired_findings(
             u.gn_label,
             f"no paired Bazel package ({u.gn_state})",
             f"[{u.gn_label}] The GN package `{u.package_name}` is {how}, and no Bazel "
-            "package added in this change pairs with it, so it was not compared. Add the "
-            "Bazel package in the same directory with the same target or package name "
-            "while the GN package still exists (phase 1), or explain the deletion.",
+            f"package added in this change pairs with it, so it was not compared. {advice}",
         ),
         summary_finding(
             cu.Cutover(

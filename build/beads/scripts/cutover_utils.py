@@ -24,6 +24,7 @@ lives in `//build/beads/verifications/verify_package_cutover.py`.
 import ast
 import dataclasses
 import difflib
+import functools
 import hashlib
 import json
 import os
@@ -53,6 +54,7 @@ BAZEL_PACKAGE_RULES = (
     "fuchsia_package",
     "fuchsia_test_package",
     "fuchsia_unittest_package",
+    "fx_bootfs_files_package",
 )
 # Macros whose package is built by an inner target: `<name><suffix>`.
 INNER_PACKAGE_SUFFIXES = {
@@ -83,6 +85,11 @@ GN_BRIDGE_TEMPLATES = (
 )
 ASSEMBLY_BUILD = "bundles/assembly/BUILD.bazel"
 BAZEL_INPUTS_PREFIX = "bundles/assembly/bazel_inputs/"
+# The directory of flat `//bundles/assembly/bazel_inputs:<target>` labels,
+# whose BUILD.gn defines GN packages (e.g. BootFS files packages) itself.
+BAZEL_INPUTS_DIR = BAZEL_INPUTS_PREFIX.rstrip("/")
+# GN templates that make a GN package available to Bazel (`package`).
+GN_EXPORT_TEMPLATES = ("export_fuchsia_package_to_bazel",)
 
 # Default relative tolerance for the code size comparison, and the smallest
 # absolute change (bytes) worth reporting.
@@ -690,6 +697,16 @@ def gn_bridges(text: T.Optional[str]) -> dict[str, str]:
     return out
 
 
+def gn_exports(text: T.Optional[str]) -> dict[str, str]:
+    """Returns {GN target: `package` label} for GN_EXPORT_TEMPLATES calls."""
+    out = {}
+    for target, body in _gn_calls(text, GN_EXPORT_TEMPLATES):
+        package = _gn_string(body, "package")
+        if package:
+            out[target] = package
+    return out
+
+
 _SENTINEL_RE = re.compile(r"^[ \t]*## BAZEL2GN SENTINEL", re.M)
 
 
@@ -838,6 +855,65 @@ class Cutover:
         return "dual_build"
 
 
+_ASSEMBLY_LABEL_RE = re.compile(r'"//([^":]+)(?::([^"]+))?"')
+
+
+def assembly_labels(line: str) -> list[tuple[str, str]]:
+    """(directory, target) of each `"//dir[:target]"` label in a line.
+
+    A label without `:target` names the target with the directory's last
+    path component, as in Bazel and GN.
+    """
+    return [
+        (d, t or d.rsplit("/", 1)[-1])
+        for d, t in _ASSEMBLY_LABEL_RE.findall(line)
+    ]
+
+
+def export_package(text: T.Optional[str], target: str) -> str:
+    """The `package` that `bazel_inputs` BUILD.gn `text` exports as `target`.
+
+    Falls back to the only export in the file; "" when there is none or the
+    export can't be told apart.
+    """
+    exports = gn_exports(text)
+    if target in exports:
+        return exports[target]
+    if len(exports) == 1:
+        return next(iter(exports.values()))
+    return ""
+
+
+def flat_package(text: T.Optional[str], target: str) -> tuple[str, str]:
+    """(package name, GN target) of the GN package that a flat
+    `//bundles/assembly/bazel_inputs:<target>` label names in that
+    directory's BUILD.gn `text`: the package target itself, or the package
+    that an export of the same name points at. ("", "") if neither."""
+    packages = gn_packages(text)
+    by_target = {t: name for name, ts in packages.items() for t in ts}
+    if target in by_target:
+        return by_target[target], target
+    package = gn_exports(text).get(target, "")
+    if package:
+        resolved = resolve_label(package, BAZEL_INPUTS_DIR)
+        name = resolved.split(":")[-1]
+        if label_dir(resolved) == BAZEL_INPUTS_DIR and name in by_target:
+            return by_target[name], name
+    return "", ""
+
+
+def bazel_package_name_of(attrs: T.Optional[dict[str, T.Any]]) -> str:
+    """The package name of a Bazel package rule, or "" for anything else."""
+    if attrs is None or attrs.get("rule") not in BAZEL_PACKAGE_RULES:
+        return ""
+    return bazel_package_name(attrs)
+
+
+def is_bazel_inputs_dir(d: str) -> bool:
+    """Whether `d` is bundles/assembly/bazel_inputs or under it."""
+    return d == BAZEL_INPUTS_DIR or d.startswith(BAZEL_INPUTS_PREFIX)
+
+
 def detect_cutovers(
     workdir: str,
     base: str,
@@ -848,9 +924,13 @@ def detect_cutovers(
 
     A cutover is either:
       * an added Bazel package rule whose package name matches a GN package
-        target that exists at `base` in the same directory, or
+        target that exists at `base` in the same directory, or else in
+        `//bundles/assembly/bazel_inputs/BUILD.gn` (e.g. a BootFS files
+        package that GN defines next to the assembly), or
       * a `bazel_inputs/...` label in `//bundles/assembly/BUILD.bazel`
-        replaced with a direct Bazel label.
+        replaced with a direct Bazel label: in the same directory for a
+        `bazel_inputs/<dir>` bridge, or with the same package name for a
+        flat `bazel_inputs:<target>` label.
 
     With `head`, files are read at that revision instead of the working tree.
     """
@@ -866,6 +946,44 @@ def detect_cutovers(
             now(f"{gn_dir}/BUILD.gn"), gn_name, package_name
         )
 
+    @functools.cache
+    def flat_base() -> T.Optional[str]:
+        """`bundles/assembly/bazel_inputs/BUILD.gn` at `base`."""
+        return git_show(workdir, base, f"{BAZEL_INPUTS_DIR}/BUILD.gn")
+
+    @functools.cache
+    def flat_gn() -> dict[str, list[str]]:
+        return gn_packages(flat_base())
+
+    def added_package_name(ad: str, an: str) -> str:
+        return bazel_package_name_of(
+            bazel_targets(now(f"{ad}/BUILD.bazel")).get(an)
+        )
+
+    def narrow_to_gn_package(
+        candidates: list[tuple[str, str]], gn_label: str
+    ) -> list[tuple[str, str]]:
+        """The added (dir, target) labels that can replace GN package `gn_label`.
+
+        When an assembly switch adds several labels in the directory of a
+        `bazel_inputs/<dir>` bridge (e.g. two exports of one bridge file), keep
+        those with the GN package's package name, then those with its target
+        name, so each export pairs with its own Bazel package.
+        """
+        if len(candidates) < 2 or not gn_label:
+            return candidates
+        gn_dir, gn_target = label_dir(gn_label), gn_label.split(":")[-1]
+        base_packages = gn_packages(
+            git_show(workdir, base, f"{gn_dir}/BUILD.gn")
+        )
+        names = [n for n, ts in base_packages.items() if gn_target in ts]
+        named = [
+            (d, t) for d, t in candidates if added_package_name(d, t) in names
+        ]
+        by_name = named or candidates
+        same_target = [(d, t) for d, t in by_name if t == gn_target]
+        return same_target or by_name
+
     for path in changed:
         if os.path.basename(path) != "BUILD.bazel":
             continue
@@ -876,63 +994,106 @@ def detect_cutovers(
         old = bazel_targets(git_show(workdir, base, path))
         base_gn = gn_packages(git_show(workdir, base, f"{pkg_dir}/BUILD.gn"))
         bridges = gn_bridges(now(f"{pkg_dir}/BUILD.gn"))
+        # The flat bazel_inputs GN packages, unless this is their directory.
+        flat = flat_gn() if pkg_dir != BAZEL_INPUTS_DIR else {}
         new_packages = {
             name: attrs
             for name, attrs in head_targets.items()
             if attrs["rule"] in BAZEL_PACKAGE_RULES
             and name not in old
-            and bazel_package_name(attrs) in base_gn
+            and (
+                bazel_package_name(attrs) in base_gn
+                or bazel_package_name(attrs) in flat
+            )
         }
         # GN packages that a Bazel package claims by target name (or by a
         # bridge) are not candidates for the other Bazel packages.
         claims = {
-            n: strong_gn_match(n, base_gn[bazel_package_name(a)], bridges)
+            n: strong_gn_match(
+                n, base_gn.get(bazel_package_name(a), []), bridges
+            )
             for n, a in new_packages.items()
         }
         for name, attrs in new_packages.items():
             pkg_name = bazel_package_name(attrs)
-            gn_name, ambiguous = pair_gn_package(
-                name,
-                base_gn[pkg_name],
-                bridges,
-                {t for n, t in claims.items() if n != name and t},
-            )
             label = f"//{pkg_dir}:{name}"
+            local = base_gn.get(pkg_name, [])
+            flat_targets = flat.get(pkg_name, [])
+            taken = {t for n, t in claims.items() if n != name and t}
+            if local and flat_targets:
+                # Either GN package could be the one replaced.
+                gn_dir, gn_name = pkg_dir, ""
+                ambiguous = [f"//{pkg_dir}:{t}" for t in local] + [
+                    f"//{BAZEL_INPUTS_DIR}:{t}" for t in flat_targets
+                ]
+            elif local:
+                gn_dir = pkg_dir
+                gn_name, candidates = pair_gn_package(
+                    name,
+                    local,
+                    bridges,
+                    taken,
+                )
+                ambiguous = [f"//{pkg_dir}:{t}" for t in candidates]
+            else:
+                gn_dir = BAZEL_INPUTS_DIR
+                gn_name, candidates = pair_gn_package(name, flat_targets, {})
+                ambiguous = [f"//{gn_dir}:{t}" for t in candidates]
             found[label] = Cutover(
                 package_name=pkg_name,
-                gn_label=f"//{pkg_dir}:{gn_name}" if gn_name else "",
+                gn_label=f"//{gn_dir}:{gn_name}" if gn_name else "",
                 bazel_label=label,
                 gn_state=(
-                    gn_state_now(pkg_dir, gn_name, pkg_name)
+                    gn_state_now(gn_dir, gn_name, pkg_name)
                     if gn_name
                     else "ambiguous"
                 ),
                 triggers=["bazel_package_added"],
                 bazel_package_label=bazel_package_target(label, attrs["rule"]),
-                ambiguous=[f"//{pkg_dir}:{t}" for t in ambiguous],
+                ambiguous=ambiguous,
             )
 
     if ASSEMBLY_BUILD in changed:
         revs = [base, head] if head else [base]
         diff = git(workdir, ["diff", "-U0"] + revs + ["--", ASSEMBLY_BUILD])
-        removed = re.findall(
-            r'^-.*"//bundles/assembly/bazel_inputs/([^":]+):([^"]+)"',
-            diff,
-            re.M,
-        )
-        added = re.findall(r'^\+.*"//([^":]+):([^"]+)"', diff, re.M)
-        for d, _ in removed:
-            for ad, aname in added:
-                if ad != d:
+        removed: list[tuple[str, str]] = []
+        added: list[tuple[str, str]] = []
+        for line in diff.splitlines():
+            if line.startswith(("---", "+++")):
+                continue
+            for d, t in assembly_labels(line):
+                via_inputs = is_bazel_inputs_dir(d)
+                if line.startswith("-") and via_inputs:
+                    removed.append((d, t))
+                elif line.startswith("+") and not via_inputs:
+                    added.append((d, t))
+        for d, t in removed:
+            if d == BAZEL_INPUTS_DIR:
+                # A flat label: the GN package is defined in that BUILD.gn.
+                flat_name, flat_target = flat_package(flat_base(), t)
+                if not flat_name:
                     continue
-                label = f"//{ad}:{aname}"
-                bridge = git_show(
-                    workdir, base, f"{BAZEL_INPUTS_PREFIX}{d}/BUILD.gn"
+                gn_label = f"//{BAZEL_INPUTS_DIR}:{flat_target}"
+                matched = [
+                    (ad, aname)
+                    for ad, aname in added
+                    if added_package_name(ad, aname) == flat_name
+                ]
+            else:
+                package = export_package(
+                    git_show(workdir, base, f"{d}/BUILD.gn"), t
                 )
-                m = re.search(r'package\s*=\s*"([^"]+)"', bridge or "")
-                gn_label = resolve_label(m.group(1), d) if m else ""
+                gn_label = resolve_label(package, d) if package else ""
+                sub = d.removeprefix(BAZEL_INPUTS_PREFIX)
+                matched = narrow_to_gn_package(
+                    [(ad, an) for ad, an in added if ad == sub],
+                    gn_label,
+                )
+            for ad, aname in matched:
+                label = f"//{ad}:{aname}"
                 if label in found:
-                    found[label].triggers.append("assembly_label_replaced")
+                    if "assembly_label_replaced" not in found[label].triggers:
+                        found[label].triggers.append("assembly_label_replaced")
                     continue
                 new_attrs = bazel_targets(now(f"{ad}/BUILD.bazel")).get(aname)
                 if not new_attrs or not gn_label:
@@ -1828,7 +1989,11 @@ def new_finding(
     line: int = 0,
     severity: str = "INFO",
     fingerprint: str = "",
+    reason: str = "",
 ) -> dict[str, T.Any]:
+    """A Planter finding. `reason` (why a cutover was not compared) is
+    emitted as its own JSON field so Planter can show it without parsing
+    the message."""
     f = {
         "source": source,
         "category": category,
@@ -1840,6 +2005,8 @@ def new_finding(
     }
     if fingerprint:
         f["fingerprint"] = fingerprint
+    if reason:
+        f["reason"] = reason
     return f
 
 
