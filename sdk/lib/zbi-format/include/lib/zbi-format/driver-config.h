@@ -564,8 +564,8 @@ typedef struct {
 // new `KernelDriver` item type.
 typedef uint32_t zbi_arm_smmu_v3_flags_t;
 
-// The event queue and global error interrupts share one line, which is
-// described by `eventq_irq`; `gerror_irq` is unused.
+// The event queue and global error interrupts share one interrupt, which
+// is described by `eventq_irq`; `gerror_irq` is unused.
 #define ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ ((zbi_arm_smmu_v3_flags_t)((uint32_t)(1u) << 0))
 
 // The instance has no power when the kernel is entered, and its
@@ -598,6 +598,16 @@ typedef uint32_t zbi_arm_smmu_v3_flags_t;
 // capability semantics.
 #define ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR \
   ((zbi_arm_smmu_v3_flags_t)((uint32_t)(1u) << 4))
+
+// Both the event queue and global error interrupts are delivered via
+// SMMUv3 MSIs (`SMMU_EVENTQ_IRQ_CFG0..2`, `SMMU_GERROR_IRQ_CFG0..2`)
+// targeting the interrupt controller's 32-bit SPI set-pending doorbell
+// (`GICD_SETSPI_NSR`), rather than wired interrupt lines.  When
+// `COMBINED_IRQ` is also set, both MSI sources target the single SPI
+// described by `eventq_irq` (`gerror_irq` is unused).  Each active IRQ
+// descriptor must specify `RISING_EDGE` and an SPI vector number valid on
+// the interrupt controller, and the SMMU must implement `SMMU_IDR0.MSI`.
+#define ZBI_ARM_SMMU_V3_FLAGS_MSI_IRQ ((zbi_arm_smmu_v3_flags_t)((uint32_t)(1u) << 5))
 
 // The payload of a `ZBI_KERNEL_DRIVER_ARM_SMMU_V3` item is an array of one or
 // more `DcfgArmSmmuV3Driver` entries, each describing one Arm SMMUv3 instance.
