@@ -413,6 +413,27 @@ generate_prebuilt_llvm_repository(
     # LINT.ThenChange(bazel_content_hashes.gni)
 )
 
+# Per-architecture Linux prebuilt LLVM repositories for cross-compiling host
+# tools (e.g. host_linux_arm64 IDK builds on an x64 host), where both
+# libLLVM*.a archives and llvm-config.h differ by target CPU.
+generate_prebuilt_llvm_repository(
+    name = "prebuilt_llvm_linux_x64",
+    llvm_install_dir = "@fuchsia_build_config//:host_prebuilts/llvm",
+    llvm_platform = "linux-x64",
+    # LINT.IfChange
+    repository_version_file = "fuchsia_build_generated/content_hashes/prebuilt_llvm_linux_x64.hash",
+    # LINT.ThenChange(bazel_content_hashes.gni)
+)
+
+generate_prebuilt_llvm_repository(
+    name = "prebuilt_llvm_linux_arm64",
+    llvm_install_dir = "@fuchsia_build_config//:host_prebuilts/llvm",
+    llvm_platform = "linux-arm64",
+    # LINT.IfChange
+    repository_version_file = "fuchsia_build_generated/content_hashes/prebuilt_llvm_linux_arm64.hash",
+    # LINT.ThenChange(bazel_content_hashes.gni)
+)
+
 register_toolchains("//:fuchsia_sdk_devicetree_toolchain")
 
 # Register the default build_flags() toolchain definitions

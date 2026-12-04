@@ -12,6 +12,8 @@ import("//build/rust/config.gni")
 # to generate_content_hash_file(), except for the "repo_name" key which
 # identifies the name (and target) corresponding to the repository.
 #
+_prebuilt_llvm_dir = "//prebuilt/third_party/llvm"
+
 bazel_content_hash_definitions = [
   {
     repo_name = "fuchsia_clang"
@@ -66,7 +68,7 @@ bazel_content_hash_definitions = [
   },
   {
     repo_name = "prebuilt_llvm"
-    source_paths = [ "//prebuilt/third_party/llvm/${host_os}-${host_cpu}" ]
+    source_paths = [ "${_prebuilt_llvm_dir}/${host_os}-${host_cpu}" ]
     cipd_name = "llvm"
   },
   {
@@ -80,3 +82,20 @@ bazel_content_hash_definitions = [
     source_paths = [ "//build/bazel_sdk/bazel_rules_fuchsia" ]
   },
 ]
+
+# Per-architecture Linux LLVM hashes used by @prebuilt_llvm_linux_{x64,arm64}
+# when cross-compiling host tools (e.g. host_linux_arm64 IDK builds on x64).
+if (host_os == "linux") {
+  bazel_content_hash_definitions += [
+    {
+      repo_name = "prebuilt_llvm_linux_x64"
+      source_paths = [ "${_prebuilt_llvm_dir}/linux-x64" ]
+      cipd_name = "llvm"
+    },
+    {
+      repo_name = "prebuilt_llvm_linux_arm64"
+      source_paths = [ "${_prebuilt_llvm_dir}/linux-arm64" ]
+      cipd_name = "llvm"
+    },
+  ]
+}

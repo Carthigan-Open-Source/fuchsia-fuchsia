@@ -83,17 +83,32 @@ def _generate_prebuilt_llvm_repository_impl(repo_ctx):
     # changes (e.g. after a `jiri update` that rolls it).
     repo_ctx.watch("%s/%s" % (workspace_dir, repo_ctx.attr.repository_version_file))
 
-    repo_ctx.execute(
+    llvm_install_dir = repo_ctx.attr.llvm_install_dir
+    if llvm_install_dir.startswith("@"):
+        # Resolve labels here rather than in abspath_from_full_label_or_repo_relpath()
+        # so apparent repository names (e.g. @fuchsia_build_config) use this
+        # module's repository mapping instead of @rules_fuchsia's.
+        install_dir = str(repo_ctx.path(Label(llvm_install_dir)))
+    else:
+        install_dir = abspath_from_full_label_or_repo_relpath(repo_ctx, llvm_install_dir)
+    if repo_ctx.attr.llvm_platform:
+        # Resolve symlinked host_prebuilts/llvm to its parent LLVM directory,
+        # then select the requested platform sibling (e.g. linux-x64, linux-arm64).
+        install_dir = "%s/%s" % (
+            repo_ctx.path(install_dir).realpath.dirname,
+            repo_ctx.attr.llvm_platform,
+        )
+
+    result = repo_ctx.execute(
         [
             script_path,
-            abspath_from_full_label_or_repo_relpath(
-                repo_ctx,
-                repo_ctx.attr.llvm_install_dir,
-            ),
+            install_dir,
             ".",
         ],
         quiet = False,  # False for debugging!
     )
+    if result.return_code != 0:
+        fail("Failed to symlink LLVM directory %s: %s" % (install_dir, result.stderr))
 
     # Symlink the BUILD.bazel file.
     repo_ctx.symlink(
@@ -107,6 +122,10 @@ generate_prebuilt_llvm_repository = repository_rule(
         "llvm_install_dir": attr.string(
             mandatory = True,
             doc = "Location of prebuilt LLVM toolchain installation, a full label, or relative to workspace dir",
+        ),
+        "llvm_platform": attr.string(
+            default = "",
+            doc = "Optional platform subdirectory (e.g. 'linux-x64', 'linux-arm64') resolved as a sibling of llvm_install_dir.",
         ),
         "repository_version_file": attr.string(
             mandatory = True,

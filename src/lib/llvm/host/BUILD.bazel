@@ -2,466 +2,398 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(":llvm_host_library.bzl", "llvm_host_library")
+
 package(default_applicable_licenses = ["//:license"])
 
-alias(
+_VISIBILITY = ["//src/developer/debug/zxdb:__subpackages__"]
+
+llvm_host_library(
     name = "LLVMAArch64CodeGen",
-    actual = "@prebuilt_llvm//:LLVMAArch64CodeGen",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMAArch64Desc",
-    actual = "@prebuilt_llvm//:LLVMAArch64Desc",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMAArch64Disassembler",
-    actual = "@prebuilt_llvm//:LLVMAArch64Disassembler",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMAArch64Info",
-    actual = "@prebuilt_llvm//:LLVMAArch64Info",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMAArch64Utils",
-    actual = "@prebuilt_llvm//:LLVMAArch64Utils",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMARMCodeGen",
-    actual = "@prebuilt_llvm//:LLVMARMCodeGen",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMARMDesc",
-    actual = "@prebuilt_llvm//:LLVMARMDesc",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMARMDisassembler",
-    actual = "@prebuilt_llvm//:LLVMARMDisassembler",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMARMInfo",
-    actual = "@prebuilt_llvm//:LLVMARMInfo",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMARMUtils",
-    actual = "@prebuilt_llvm//:LLVMARMUtils",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMAggressiveInstCombine",
-    actual = "@prebuilt_llvm//:LLVMAggressiveInstCombine",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMAnalysis",
-    actual = "@prebuilt_llvm//:LLVMAnalysis",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMAsmParser",
-    actual = "@prebuilt_llvm//:LLVMAsmParser",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMAsmPrinter",
-    actual = "@prebuilt_llvm//:LLVMAsmPrinter",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMBinaryFormat",
-    actual = "@prebuilt_llvm//:LLVMBinaryFormat",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMBitReader",
-    actual = "@prebuilt_llvm//:LLVMBitReader",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMBitWriter",
-    actual = "@prebuilt_llvm//:LLVMBitWriter",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMBitstreamReader",
-    actual = "@prebuilt_llvm//:LLVMBitstreamReader",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMCFGuard",
-    actual = "@prebuilt_llvm//:LLVMCFGuard",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMCGData",
-    actual = "@prebuilt_llvm//:LLVMCGData",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMCodeGen",
-    actual = "@prebuilt_llvm//:LLVMCodeGen",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMCodeGenTypes",
-    actual = "@prebuilt_llvm//:LLVMCodeGenTypes",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMCore",
-    actual = "@prebuilt_llvm//:LLVMCore",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMCoroutines",
-    actual = "@prebuilt_llvm//:LLVMCoroutines",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMDebugInfoBTF",
-    actual = "@prebuilt_llvm//:LLVMDebugInfoBTF",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMDebugInfoCodeView",
-    actual = "@prebuilt_llvm//:LLVMDebugInfoCodeView",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMDebugInfoDWARF",
-    actual = "@prebuilt_llvm//:LLVMDebugInfoDWARF",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMDebugInfoDWARFLowLevel",
-    actual = "@prebuilt_llvm//:LLVMDebugInfoDWARFLowLevel",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMDebugInfoGSYM",
-    actual = "@prebuilt_llvm//:LLVMDebugInfoGSYM",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMDebugInfoMSF",
-    actual = "@prebuilt_llvm//:LLVMDebugInfoMSF",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMDebugInfoPDB",
-    actual = "@prebuilt_llvm//:LLVMDebugInfoPDB",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMDemangle",
-    actual = "@prebuilt_llvm//:LLVMDemangle",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMExecutionEngine",
-    actual = "@prebuilt_llvm//:LLVMExecutionEngine",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMFrontendAtomic",
-    actual = "@prebuilt_llvm//:LLVMFrontendAtomic",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMFrontendDirective",
-    actual = "@prebuilt_llvm//:LLVMFrontendDirective",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMFrontendHLSL",
-    actual = "@prebuilt_llvm//:LLVMFrontendHLSL",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMFrontendOffloading",
-    actual = "@prebuilt_llvm//:LLVMFrontendOffloading",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMFrontendOpenMP",
-    actual = "@prebuilt_llvm//:LLVMFrontendOpenMP",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMGlobalISel",
-    actual = "@prebuilt_llvm//:LLVMGlobalISel",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMHipStdPar",
-    actual = "@prebuilt_llvm//:LLVMHipStdPar",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMIRPrinter",
-    actual = "@prebuilt_llvm//:LLVMIRPrinter",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMIRReader",
-    actual = "@prebuilt_llvm//:LLVMIRReader",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMInstCombine",
-    actual = "@prebuilt_llvm//:LLVMInstCombine",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMInstrumentation",
-    actual = "@prebuilt_llvm//:LLVMInstrumentation",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMLinker",
-    actual = "@prebuilt_llvm//:LLVMLinker",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMMC",
-    actual = "@prebuilt_llvm//:LLVMMC",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMMCDisassembler",
-    actual = "@prebuilt_llvm//:LLVMMCDisassembler",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMMCJIT",
-    actual = "@prebuilt_llvm//:LLVMMCJIT",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMMCParser",
-    actual = "@prebuilt_llvm//:LLVMMCParser",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMObjCARCOpts",
-    actual = "@prebuilt_llvm//:LLVMObjCARCOpts",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMObject",
-    actual = "@prebuilt_llvm//:LLVMObject",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMObjectYAML",
-    actual = "@prebuilt_llvm//:LLVMObjectYAML",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
+    name = "LLVMOption",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
     name = "LLVMOrcShared",
-    actual = "@prebuilt_llvm//:LLVMOrcShared",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMOrcTargetProcess",
-    actual = "@prebuilt_llvm//:LLVMOrcTargetProcess",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMPasses",
-    actual = "@prebuilt_llvm//:LLVMPasses",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMProfileData",
-    actual = "@prebuilt_llvm//:LLVMProfileData",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMRISCVCodeGen",
-    actual = "@prebuilt_llvm//:LLVMRISCVCodeGen",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMRISCVDesc",
-    actual = "@prebuilt_llvm//:LLVMRISCVDesc",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMRISCVDisassembler",
-    actual = "@prebuilt_llvm//:LLVMRISCVDisassembler",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMRISCVInfo",
-    actual = "@prebuilt_llvm//:LLVMRISCVInfo",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMRemarks",
-    actual = "@prebuilt_llvm//:LLVMRemarks",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMRuntimeDyld",
-    actual = "@prebuilt_llvm//:LLVMRuntimeDyld",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMSandboxIR",
-    actual = "@prebuilt_llvm//:LLVMSandboxIR",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMScalarOpts",
-    actual = "@prebuilt_llvm//:LLVMScalarOpts",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMSelectionDAG",
-    actual = "@prebuilt_llvm//:LLVMSelectionDAG",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMSupport",
-    actual = "@prebuilt_llvm//:LLVMSupport",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMSymbolize",
-    actual = "@prebuilt_llvm//:LLVMSymbolize",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMTarget",
-    actual = "@prebuilt_llvm//:LLVMTarget",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMTargetParser",
-    actual = "@prebuilt_llvm//:LLVMTargetParser",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMTextAPI",
-    actual = "@prebuilt_llvm//:LLVMTextAPI",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMTransformUtils",
-    actual = "@prebuilt_llvm//:LLVMTransformUtils",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMVectorize",
-    actual = "@prebuilt_llvm//:LLVMVectorize",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMX86CodeGen",
-    actual = "@prebuilt_llvm//:LLVMX86CodeGen",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMX86Desc",
-    actual = "@prebuilt_llvm//:LLVMX86Desc",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMX86Disassembler",
-    actual = "@prebuilt_llvm//:LLVMX86Disassembler",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMX86Info",
-    actual = "@prebuilt_llvm//:LLVMX86Info",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
 
-alias(
+llvm_host_library(
     name = "LLVMipo",
-    actual = "@prebuilt_llvm//:LLVMipo",
-    visibility = ["//visibility:public"],
+    visibility = _VISIBILITY,
 )
