@@ -6,6 +6,10 @@
 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load(
+    "@fuchsia_rules_common//:utils.bzl",
+    "make_resource_struct",
+)
+load(
     "@fuchsia_rules_common//components:component.bzl",
     "component_common",
 )
@@ -203,10 +207,27 @@ def _compile_fx_manifest(ctx, output_name = None, include_sources_info = True):
 
 def _fx_component_manifest_impl(ctx):
     component_name = ctx.attr.component_name or ctx.label.name
-    return _compile_fx_manifest(
+    providers = _compile_fx_manifest(
         ctx,
         output_name = "cml/{}/{}.cm".format(ctx.label.name, component_name),
     )
+
+    # Mirror GN `fuchsia_component_manifest()`, which installs the compiled
+    # manifest at `meta/<component_name>.cm` as a package resource when passed
+    # in component `deps` or package `resources`, unlike `fx_compiled_manifest()`.
+    compiled_manifest = [
+        p.compiled_manifest
+        for p in providers
+        if hasattr(p, "compiled_manifest")
+    ][0]
+    return providers + [
+        FuchsiaPackageResourcesInfo(resources = [
+            make_resource_struct(
+                src = compiled_manifest,
+                dest = "meta/{}.cm".format(component_name),
+            ),
+        ]),
+    ]
 
 _FX_COMPONENT_MANIFEST_ATTRS = {
     "manifest": attr.label(
@@ -270,6 +291,10 @@ fx_component_manifest = rule(
 
 This rule executes the component manifest compiler (cmc) tool to validate
 and compile the input manifest file, including any specified dependency shards.
+It also provides `FuchsiaPackageResourcesInfo` installing the compiled manifest
+at `meta/<component_name>.cm` when referenced from `fx_component(deps = ...)`
+or `fx_package(resources = ...)`, matching GN `fuchsia_component_manifest()`.
+Use `fx_compiled_manifest()` instead when the `.cm` should not be packaged.
 """,
     implementation = _fx_component_manifest_impl,
     attrs = _FX_COMPONENT_MANIFEST_ATTRS,

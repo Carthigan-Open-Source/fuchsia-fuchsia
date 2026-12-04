@@ -88,7 +88,7 @@ _check_driver_deps = rule(
 )
 
 def _check_dml_component_name_impl(ctx):
-    dml_component_name = ctx.attr.dml_manifest[FuchsiaComponentManifestInfo].component_name
+    dml_component_name = ctx.attr.compiled_manifest[FuchsiaComponentManifestInfo].component_name
     if ctx.attr.component_name != dml_component_name:
         fail((
             "{component}: `component_name` \"{name}\" does not match " +
@@ -98,7 +98,7 @@ def _check_dml_component_name_impl(ctx):
         ).format(
             component = ctx.attr.component,
             name = ctx.attr.component_name,
-            dml_manifest = ctx.attr.dml_manifest.label,
+            dml_manifest = ctx.attr.compiled_manifest.label,
             dml_name = dml_component_name,
         ))
 
@@ -123,7 +123,7 @@ _check_dml_component_name = rule(
             doc = "The component name the driver component uses.",
             mandatory = True,
         ),
-        "dml_manifest": attr.label(
+        "compiled_manifest": attr.label(
             doc = "The `{name}_manifest` target defined by `dml_outputs()`.",
             providers = [FuchsiaComponentManifestInfo],
             mandatory = True,
@@ -214,7 +214,7 @@ def _driver_component_common_impl(
                 name = check_dml_name,
                 component = "//{}:{}".format(native.package_name(), name),
                 component_name = expected_component_name,
-                dml_manifest = dml_manifest,
+                compiled_manifest = dml_manifest,
                 tags = inner_tags,
                 target_compatible_with = target_compatible_with,
                 testonly = testonly,

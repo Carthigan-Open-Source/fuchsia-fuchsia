@@ -172,3 +172,37 @@ verify_target_compatible_with = rule(
         "expected": attr.label_list(mandatory = True),
     },
 )
+
+def _verify_fx_package_resources_impl(ctx):
+    pkg_info = ctx.attr.package[FuchsiaPackageInfo]
+    dests = [r.dest for r in pkg_info.package_resources]
+    unique_dests = {d: True for d in dests}
+    if len(unique_dests) != len(dests):
+        fail(
+            "Expected no duplicate resource dests in FuchsiaPackageInfo.package_resources of {}: {}.".format(
+                ctx.attr.package.label,
+                sorted(dests),
+            ),
+        )
+    for expected in ctx.attr.expected_dests:
+        if expected not in unique_dests:
+            fail(
+                "Expected resource dest '{}' in package_resources of {}, got {}.".format(
+                    expected,
+                    ctx.attr.package.label,
+                    sorted(dests),
+                ),
+            )
+    return []
+
+verify_fx_package_resources = rule(
+    doc = "Verifies that an `fx_package()` contains expected resource dests without duplicates.",
+    implementation = _verify_fx_package_resources_impl,
+    attrs = {
+        "package": attr.label(
+            providers = [FuchsiaPackageInfo],
+            mandatory = True,
+        ),
+        "expected_dests": attr.string_list(mandatory = True),
+    },
+)

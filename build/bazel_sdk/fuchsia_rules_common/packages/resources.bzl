@@ -383,6 +383,16 @@ def _collect_package_resources_info(deps):
             resource_depsets.append(t[FuchsiaCollectedPackageResourcesInfo].collected_resources)
     return resource_depsets
 
+# Attributes referencing manifests or build-time inputs only used during
+# compilation/validation must not pull `FuchsiaPackageResourcesInfo` into
+# packages (for example `compiled_manifest` on structured config source rules,
+# mirroring GN's `distribution_entries_barrier = []` in
+# //build/components/fuchsia_structured_config.gni, and `compile_data`).
+_IGNORED_RESOURCE_ATTR_NAMES = (
+    "compiled_manifest",
+    "compile_data",
+)
+
 def _collect_all_package_resources_aspect_impl(target, aspect_ctx):
     # Do not traverse through a FuchsiaPackageInfo boundary (mirroring GN's
     # distribution_entries_barrier on fuchsia_package). Targets referencing a
@@ -404,6 +414,7 @@ def _collect_all_package_resources_aspect_impl(target, aspect_ctx):
                 get_target_deps_from_attributes(
                     aspect_ctx.rule.attr,
                     aspect_ctx.rule.kind,
+                    ignored_attr_names = _IGNORED_RESOURCE_ATTR_NAMES,
                 ),
             ),
         ),

@@ -31,6 +31,10 @@ load(
     "fx_component_manifest",
     "fx_test_component",
 )
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
 load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
@@ -68,6 +72,7 @@ load(
 )
 load(
     ":rules.bzl",
+    "verify_fx_package_resources",
     "verify_fx_test_subpackage_files",
     "verify_names_in_fx_package",
     "verify_target_compatible_with",
@@ -750,6 +755,7 @@ filegroup(
         ":verify_example_bootfs_files_package_full_target_compatible_with",
         ":verify_example_bootfs_files_package_resources_only",
         ":verify_example_bootfs_files_package_unconstrained_target_compatible_with",
+        ":verify_example_bootfs_files_package_with_manifest_resource",
         ":verify_example_bootfs_test_package",
         ":verify_example_cc_data_shared_lib_unittest_package_unstripped_binaries",
         ":verify_example_cc_indirect_shared_lib_unittest_package_unstripped_binaries",
@@ -767,6 +773,8 @@ filegroup(
         ":verify_example_multi_component_test_realms",
         ":verify_example_multi_unittest_package_realms",
         ":verify_example_multi_unittest_package_unstripped_binaries",
+        ":verify_example_package_with_manifest_resources",
+        ":verify_example_package_with_structured_config_manifest_barrier",
         ":verify_example_rust_data_shared_lib_unittest_package_unstripped_binaries",
         ":verify_example_rust_indirect_shared_lib_unittest_package_unstripped_binaries",
         ":verify_example_rust_runner_shard",
@@ -1933,6 +1941,121 @@ verify_names_in_fx_package(
     expected_far_name = "example_default_name_package.far",
     expected_package_name = "example_default_name_package",
     package = ":example_default_name_package",
+)
+
+# Tests that `fx_component_manifest()` installs `meta/<component_name>.cm` when
+# passed in `fx_component(deps = ...)`, `fx_package(resources = ...)`, and
+# `fx_bootfs_files_package(resources = ...)`, without duplicating the
+# component's own manifest.
+fx_component_manifest(
+    name = "example_manifest_resource_a",
+    component_name = "example_dep_manifest",
+    manifest = "meta/example_helper.cml",
+)
+
+fx_component_manifest(
+    name = "example_manifest_resource_b",
+    manifest = "meta/example_helper.cml",
+)
+
+fx_component(
+    name = "example_component_with_manifest_dep",
+    compiled_manifest = ":example_helper_manifest",
+    deps = [":example_manifest_resource_a"],
+)
+
+fx_package(
+    name = "example_package_with_manifest_resources",
+    components = [":example_component_with_manifest_dep"],
+    resources = [":example_manifest_resource_b"],
+)
+
+verify_fx_package_resources(
+    name = "verify_example_package_with_manifest_resources",
+    expected_dests = [
+        "meta/example_dep_manifest.cm",
+        "meta/example_helper.cm",
+        "meta/example_manifest_resource_b.cm",
+    ],
+    package = ":example_package_with_manifest_resources",
+)
+
+fx_bootfs_files_package(
+    name = "example_bootfs_files_package_with_manifest_resource",
+    resources = [":example_manifest_resource_a"],
+)
+
+verify_bootfs_files_package(
+    name = "verify_example_bootfs_files_package_with_manifest_resource",
+    expected_blob_paths = [
+        "bootfs/meta/example_dep_manifest.cm",
+    ],
+    expected_dests = [
+        "bootfs/meta/example_dep_manifest.cm",
+    ],
+    expected_package_name = "example_bootfs_files_package_with_manifest_resource",
+    forbidden_dests = [
+        "meta/example_dep_manifest.cm",
+    ],
+    package = ":example_bootfs_files_package_with_manifest_resource",
+)
+
+# Tests that structured configuration `cm_label` does not pull the target
+# manifest into another component's package (e.g. a test variant sharing the
+# same `component_name`).
+fx_component_manifest(
+    name = "example_prod_sc_manifest",
+    component_name = "example_shared_sc_component",
+    manifest = "meta/example_missing_config_values.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "example_prod_sc_config_lib",
+    cm_label = ":example_prod_sc_manifest",
+)
+
+fx_cc_binary(
+    name = "example_sc_consumer_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    deps = [":example_prod_sc_config_lib"],
+)
+
+fx_packaged_binary(
+    name = "example_sc_consumer_packaged_bin",
+    testonly = True,
+    binary = ":example_sc_consumer_bin",
+    binary_name = "example_sc_consumer",
+)
+
+fx_component_manifest(
+    name = "example_test_variant_sc_manifest",
+    testonly = True,
+    component_name = "example_shared_sc_component",
+    manifest = "meta/example_helper.cml",
+)
+
+fx_component(
+    name = "example_test_variant_sc_component",
+    testonly = True,
+    compiled_manifest = ":example_test_variant_sc_manifest",
+    deps = [":example_sc_consumer_packaged_bin"],
+)
+
+fx_package(
+    name = "example_package_with_structured_config_manifest_barrier",
+    testonly = True,
+    components = [":example_test_variant_sc_component"],
+)
+
+verify_fx_package_resources(
+    name = "verify_example_package_with_structured_config_manifest_barrier",
+    testonly = True,
+    expected_dests = [
+        "bin/example_sc_consumer",
+        "meta/example_shared_sc_component.cm",
+    ],
+    package = ":example_package_with_structured_config_manifest_barrier",
 )
 
 # Tests that `fx_test_component()` uses `compiled_manifest`'s `component_name`.

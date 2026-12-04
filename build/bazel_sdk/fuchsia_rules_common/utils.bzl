@@ -61,7 +61,7 @@ _IGNORED_ATTR_NAMES = (
     "disable_build_flags",
 )
 
-def get_target_deps_from_attributes(rule_attr, rule_kind = None, known_rule_kinds = {}):
+def get_target_deps_from_attributes(rule_attr, rule_kind = None, known_rule_kinds = {}, *, ignored_attr_names = ()):
     """Return all dependencies from a given target context during analysis.
 
     Args:
@@ -70,6 +70,7 @@ def get_target_deps_from_attributes(rule_attr, rule_kind = None, known_rule_kind
              when called from an aspect implementation function). If provided,
              this can speed up the computation for a few known target kinds.
         known_rule_kinds: Optional dictionary containing known rule kinds and their attributes to check
+        ignored_attr_names: Optional sequence of attribute names to skip.
     Returns:
         A list of Target values corresponding to the dependencies of the current
         target.
@@ -82,7 +83,7 @@ def get_target_deps_from_attributes(rule_attr, rule_kind = None, known_rule_kind
 
     result = []
     for attr_name in attr_names:
-        if attr_name in _IGNORED_ATTR_NAMES:
+        if attr_name in _IGNORED_ATTR_NAMES or attr_name in ignored_attr_names:
             continue
         attr_value = getattr(rule_attr, attr_name, None)
         if not attr_value:

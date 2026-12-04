@@ -12,6 +12,7 @@ load(
     "fuchsia_structured_config_cpp_elf_lib",
 )
 load(":cmc_merge_test.bzl", "cmc_merge_test_suite")
+load(":fx_component_manifest_test.bzl", "fx_component_manifest_test_suite")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -52,7 +53,22 @@ fx_cc_library(
 )
 
 cmc_merge_test_suite(
-    name = "tests",
+    name = "cmc_merge_tests",
     extra_build_only_tests = [":structured_config_cpp_test_lib"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+fx_component_manifest_test_suite(
+    name = "fx_component_manifest_tests",
+    manifest = "meta/sc_a.cml",
+    visibility = ["//visibility:private"],
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":cmc_merge_tests",
+        ":fx_component_manifest_tests",
+    ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
