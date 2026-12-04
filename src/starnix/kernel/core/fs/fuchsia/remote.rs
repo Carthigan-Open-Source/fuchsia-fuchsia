@@ -2880,7 +2880,7 @@ fn will_dirty<'a, I: SyncIo, N: TryInto<&'a BaseNode<I>> + Copy, T>(
 mod test {
     use super::*;
     use crate::fs::tmpfs::TmpFs;
-    use crate::mm::{DesiredAddress, MappingOptions, PAGE_SIZE};
+    use crate::mm::{DesiredAddress, MappingOptions, MemoryAccessorExt, PAGE_SIZE};
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
@@ -2901,10 +2901,12 @@ mod test {
     use starnix_uapi::auth::Credentials;
     use starnix_uapi::errors::EINVAL;
     use starnix_uapi::file_mode::mode;
-    use starnix_uapi::ino_t;
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::vfs::{EpollEvent, FdEvents};
+    use starnix_uapi::{
+        FS_IOC_ENABLE_VERITY, FS_VERITY_HASH_ALG_SHA256, fsverity_enable_arg, ino_t,
+    };
     use std::collections::BTreeMap;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -4882,6 +4884,17 @@ mod test {
                             }
                             let vmo = vmo.replace_handle(rights).unwrap();
                             responder.send(Ok(vmo)).unwrap();
+                        }
+                        fio::FileRequest::EnableVerity { responder, .. } => {
+                            if self
+                                .backing_memory_parent_vmo
+                                .as_ref()
+                                .is_some_and(|parent| parent.info().unwrap().num_children > 0)
+                            {
+                                responder.send(Err(zx::Status::UNAVAILABLE.into_raw())).unwrap();
+                            } else {
+                                responder.send(Ok(())).unwrap();
+                            }
                         }
                         fio::FileRequest::Sync { responder } => {
                             let self_clone = Arc::clone(&self);
@@ -7069,5 +7082,157 @@ mod test {
                 assert_eq!(server_stream.count_info().unwrap().handle_count, 2);
             })
             .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_enable_fsverity_after_releasing_cached_vmos() {
+        MockRemoteFs {
+            backing_memory_parent_vmo: Some(
+                zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create failed"),
+            ),
+            file_size: AtomicUsize::new(*PAGE_SIZE as usize),
+            ..MockRemoteFs::default()
+        }
+        .run_test(async |current_task, state, root| {
+            let parent_vmo = state.backing_memory_parent_vmo.as_ref().unwrap();
+            let file = root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup failed")
+                .open(current_task, OpenFlags::RDONLY)
+                .expect("open failed");
+
+            let enable_arg = fsverity_enable_arg {
+                version: 1,
+                hash_algorithm: FS_VERITY_HASH_ALG_SHA256,
+                block_size: 4096,
+                ..Default::default()
+            };
+            let arg_addr = map_object_anywhere(current_task, &enable_arg);
+
+            let ro_mem =
+                file.get_memory(current_task, None, ProtectionFlags::READ).expect("get_memory ro");
+            let rx_mem = file
+                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                .expect("get_memory rx");
+            assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 1);
+            assert_eq!(parent_vmo.info().unwrap().num_children, 1);
+
+            // While a caller still holds an active mapping reference, `num_children > 0` so the
+            // server rejects `EnableVerity` with `UNAVAILABLE` (mapped to `EBUSY`).
+            let err = file
+                .ioctl(current_task, FS_IOC_ENABLE_VERITY, arg_addr.into())
+                .expect_err("EnableVerity should fail while VMO is actively held");
+            assert_eq!(err, errno!(EBUSY));
+            assert_matches!(*file.node().fsverity.lock(), FsVerityState::None);
+
+            // Dropping all live mapping references releases the weak cache's child VMO
+            // synchronously (`num_children == 0`), allowing `EnableVerity` to succeed and ensuring
+            // subsequent `get_memory` calls fetch a fresh post-verity VMO.
+            drop((ro_mem, rx_mem));
+            assert_eq!(parent_vmo.info().unwrap().num_children, 0);
+
+            file.ioctl(current_task, FS_IOC_ENABLE_VERITY, arg_addr.into())
+                .expect("FS_IOC_ENABLE_VERITY failed after releasing mappings");
+            assert_matches!(*file.node().fsverity.lock(), FsVerityState::FsVerity);
+
+            let _post_verity_mem = file
+                .get_memory(current_task, None, ProtectionFlags::READ)
+                .expect("post-verity get_memory failed");
+            assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 2);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fsverity_after_mmap_and_munmap() {
+        let fixture = TestFixture::new().await;
+        let (server, client) = zx::Channel::create();
+        fixture.root().clone(server.into()).expect("clone failed");
+
+        const MODE: FileMode = FileMode::from_bits(FileMode::IFREG.bits() | 0o644);
+
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
+            let fs = RemoteFs::new_fs(
+                &kernel,
+                client,
+                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                rights,
+            )
+            .expect("new_fs failed");
+            let ns: Arc<Namespace> = Namespace::new(fs);
+            current_task.fs().set_umask(FileMode::from_bits(0));
+
+            let child = ns
+                .root()
+                .create_node(&current_task, "verity_mapped".into(), MODE, DeviceId::NONE)
+                .expect("create_node failed");
+
+            let writable_file =
+                child.open(&current_task, OpenFlags::RDWR).expect("open RDWR failed");
+            let data = vec![0x5Au8; 8192];
+            assert_eq!(
+                writable_file
+                    .write(&current_task, &mut VecInputBuffer::new(&data))
+                    .expect("write failed"),
+                data.len()
+            );
+            drop(writable_file);
+            current_task.trigger_delayed_releaser();
+
+            let ro_file = child.open(&current_task, OpenFlags::RDONLY).expect("open RDONLY failed");
+
+            // Map and read via both `MAP_PRIVATE` and `MAP_SHARED` with both `READ` and
+            // `READ | EXEC` protections, then unmap all mappings before enabling fs-verity.
+            for prot in [ProtectionFlags::READ, ProtectionFlags::READ | ProtectionFlags::EXEC] {
+                for options in [MappingOptions::empty(), MappingOptions::SHARED] {
+                    let addr = ro_file
+                        .mmap(&current_task, DesiredAddress::Any, 0, data.len(), prot, options)
+                        .expect("pre-verity mmap failed");
+                    let mapped_bytes = current_task
+                        .read_memory_to_vec(addr, data.len())
+                        .expect("read pre-verity mapping failed");
+                    assert_eq!(mapped_bytes, data);
+                    current_task.mm().unwrap().unmap(addr, data.len()).expect("unmap failed");
+                }
+            }
+
+            let enable_arg = fsverity_enable_arg {
+                version: 1,
+                hash_algorithm: FS_VERITY_HASH_ALG_SHA256,
+                block_size: 4096,
+                ..Default::default()
+            };
+            let arg_addr = map_object_anywhere(&current_task, &enable_arg);
+            ro_file
+                .ioctl(&current_task, FS_IOC_ENABLE_VERITY, arg_addr.into())
+                .expect("FS_IOC_ENABLE_VERITY after munmap failed");
+
+            let mut read_buf = VecOutputBuffer::new(data.len());
+            assert_eq!(ro_file.read(&current_task, &mut read_buf).expect("read"), data.len());
+            assert_eq!(read_buf.data(), &data[..]);
+
+            for prot in [ProtectionFlags::READ, ProtectionFlags::READ | ProtectionFlags::EXEC] {
+                let post_addr = ro_file
+                    .mmap(
+                        &current_task,
+                        DesiredAddress::Any,
+                        0,
+                        data.len(),
+                        prot,
+                        MappingOptions::SHARED,
+                    )
+                    .expect("post-verity mmap failed");
+                let post_bytes = current_task
+                    .read_memory_to_vec(post_addr, data.len())
+                    .expect("read post-verity mapping failed");
+                assert_eq!(post_bytes, data);
+                current_task.mm().unwrap().unmap(post_addr, data.len()).expect("post-verity unmap");
+            }
+        })
+        .await;
+
+        fixture.close().await;
     }
 }
