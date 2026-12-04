@@ -648,4 +648,111 @@ mod tests {
         assert!(matches!(err, TargetConnectError::Resolution(_)), "got {err:?}");
         assert!(connector.has_resolved_target().await);
     }
+
+    fn setup_identity_mismatch_connector(
+        from_cache: bool,
+    ) -> (
+        ffx_config::TestEnv,
+        TargetConnector,
+        std::path::PathBuf,
+        crate::resolve::test::FakeRcsCounts,
+    ) {
+        let mut builder = test_env();
+        let cache_dir = builder.isolate_root().join("cache");
+        let fake_key = builder.isolate_root().join("fake_ssh_key");
+        std::fs::write(&fake_key, "fake").unwrap();
+
+        let env = builder
+            .runtime_config(TARGET_DEFAULT_KEY, "id:SER123")
+            .runtime_config(DISCOVERY_CACHE_DIR_CONFIG, cache_dir.to_str().unwrap())
+            .runtime_config("ssh.path", "/bin/false")
+            .runtime_config(SSH_PRIVATE_KEY, fake_key.to_str().unwrap())
+            .build()
+            .unwrap();
+
+        write_test_cache(&env.context, "wrong-node", "127.0.0.1:8082");
+        let cache_file = get_discovery_cache_file(&env.context).expect("cache file path");
+
+        let (resolution, counts) = crate::resolve::test::fake_rcs_resolution(
+            Some("id:SER123"),
+            crate::resolve::test::fake_identity("wrong-node", "SER999"),
+        );
+        resolution.set_from_cache_for_test(from_cache);
+
+        let live_addr = addr::TargetAddr::from_str("127.0.0.1:8083").unwrap();
+        let live_handle = TargetHandle {
+            node_name: Some("right-node".to_string()),
+            state: TargetState::Product {
+                addrs: vec![live_addr],
+                serial: Some("SER123".to_string()),
+            },
+            manual: false,
+        };
+        let (tx, rx) = futures::channel::mpsc::unbounded::<TargetEvent>();
+        tx.unbounded_send(TargetEvent::Added(live_handle)).unwrap();
+        drop(tx);
+        let discovery = DiscoveryBuilder::default().build_with_stream(&env.context, rx);
+        let connector = TargetConnector(Arc::new(TargetConnectorInner {
+            context: env.context.clone(),
+            resolution: futures::lock::Mutex::new(Some(Arc::new(resolution))),
+            resolver: futures::lock::Mutex::new(DefaultTargetResolver::new(discovery)),
+        }));
+        (env, connector, cache_file, counts)
+    }
+
+    #[fuchsia::test]
+    async fn test_target_connector_connect_recovers_from_stale_cache_identity_mismatch() {
+        let (env, connector, cache_file, counts) = setup_identity_mismatch_connector(true);
+        assert!(cache_file.exists());
+
+        // `connect()` hits IdentityMismatch on the cached target, deletes the discovery cache
+        // file, and falls back to active discovery to attempt 127.0.0.1:8083 (failing at /bin/false
+        // SSH rather than returning IdentityMismatch).
+        let err = connector.connect(&env.context).await.unwrap_err();
+        assert_eq!(counts.identify_calls(), 1);
+        assert!(!cache_file.exists(), "stale discovery cache should be removed on mismatch");
+        let TargetConnectError::Connection { target_spec, err } = err else {
+            panic!("expected TargetConnectError::Connection, got {err:?}");
+        };
+        assert_eq!(target_spec, "127.0.0.1:8083");
+        assert!(
+            !matches!(
+                *err,
+                crate::FfxTargetCrateError::Resolution(
+                    crate::error::TargetResolutionError::IdentityMismatch { .. },
+                )
+            ),
+            "expected SSH connection error on re-resolved target, got {err:?}"
+        );
+        assert!(connector.has_resolved_target().await);
+    }
+
+    #[fuchsia::test]
+    async fn test_target_connector_connect_does_not_retry_non_cache_identity_mismatch() {
+        let (env, connector, cache_file, counts) = setup_identity_mismatch_connector(false);
+        assert!(cache_file.exists());
+
+        // When the resolution was not loaded from the discovery cache, `connect()` propagates
+        // IdentityMismatch directly rather than retrying discovery, while `get_connection()` still
+        // removes any stale discovery cache file on that single attempt.
+        let err = connector.connect(&env.context).await.unwrap_err();
+        assert_eq!(counts.identify_calls(), 1);
+        assert!(!cache_file.exists(), "discovery cache should be removed on mismatch");
+        let TargetConnectError::Connection { err, .. } = err else {
+            panic!("expected TargetConnectError::Connection, got {err:?}");
+        };
+        assert!(
+            matches!(
+                *err,
+                crate::FfxTargetCrateError::Resolution(
+                    crate::error::TargetResolutionError::IdentityMismatch {
+                        ref expected_query,
+                        ref actual_serial,
+                        ..
+                    },
+                ) if expected_query == "id:SER123" && actual_serial.as_deref() == Some("SER999")
+            ),
+            "expected IdentityMismatch, got {err:?}"
+        );
+    }
 }

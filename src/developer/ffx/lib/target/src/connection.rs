@@ -34,6 +34,10 @@ pub struct Connection {
     fdomain: Mutex<Option<Arc<fdomain_client::Client>>>,
     fidl_pipe: FidlPipe,
     rcs_info: Mutex<Option<RcsInfo>>,
+    // Pre-opened FDomain RCS proxy (for example, from identity verification during connect)
+    // handed off once to the next `rcs_proxy_fdomain()` caller so `into_channel()` callers
+    // keep exclusive ownership and retries after channel closure open a fresh proxy.
+    preopened_rcs_proxy_fdomain: Mutex<Option<FDRemoteControlProxy>>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -114,7 +118,13 @@ impl Connection {
                 ),
             })?;
         let overnet = node.map(|node| OvernetClient { node });
-        Ok(Self { overnet, fdomain: Mutex::new(client), fidl_pipe, rcs_info: Default::default() })
+        Ok(Self {
+            overnet,
+            fdomain: Mutex::new(client),
+            fidl_pipe,
+            rcs_info: Default::default(),
+            preopened_rcs_proxy_fdomain: Default::default(),
+        })
     }
 
     /// Attempts to connect to an FDomain client. Will start a pass-through client if necessary,
@@ -173,6 +183,9 @@ impl Connection {
     /// time, this function will run indefinitely until it finds a remote control proxy, so it is
     /// the caller's responsibility to time out.
     pub async fn rcs_proxy_fdomain(&self) -> Result<FDRemoteControlProxy, ConnectionError> {
+        if let Some(proxy) = self.preopened_rcs_proxy_fdomain.lock().await.take() {
+            return Ok(proxy);
+        }
         let (fdomain, pass_thru) = self.fdomain_client().await?;
         let (proxy, server_end) = fdomain.create_proxy::<FDRemoteControlMarker>();
         let ns = fdomain.namespace().await.map_err(|e| ConnectionError::InternalError(e.into()))?;
@@ -188,6 +201,10 @@ impl Connection {
         emit_rcs_proxy_event("fdomain", Some(pass_thru)).await;
         log::debug!("FDomain RCS Proxy established (pass-thru: {pass_thru})");
         Ok(proxy)
+    }
+
+    pub(crate) async fn stash_rcs_proxy_fdomain(&self, proxy: FDRemoteControlProxy) {
+        *self.preopened_rcs_proxy_fdomain.lock().await = Some(proxy);
     }
 
     /// Takes a given connection error and, if there have been underlying connection errors, adds
@@ -233,7 +250,13 @@ impl Connection {
     }
 
     pub fn fake(fidl_pipe: FidlPipe) -> Self {
-        Self { overnet: None, fdomain: Mutex::new(None), fidl_pipe, rcs_info: Mutex::new(None) }
+        Self {
+            overnet: None,
+            fdomain: Mutex::new(None),
+            fidl_pipe,
+            rcs_info: Mutex::new(None),
+            preopened_rcs_proxy_fdomain: Mutex::new(None),
+        }
     }
 
     /// Testing function for constructing from an already built FDomain client.
@@ -250,6 +273,7 @@ impl Connection {
             fdomain: Mutex::new(Some(client)),
             fidl_pipe: FidlPipe::fake(None),
             rcs_info: Mutex::new(None),
+            preopened_rcs_proxy_fdomain: Mutex::new(None),
         }
     }
 
@@ -674,6 +698,7 @@ mod testing {
 mod test {
     use super::testing::*;
     use super::*;
+    use fdomain_client::fidl::Proxy as _;
 
     #[fuchsia::test]
     async fn test_overnet_rcs_knock() {
@@ -847,5 +872,37 @@ mod test {
         let conn = Connection::from_fdomain_client(client);
         let (_, is_pass_thru) = conn.fdomain_client().await.unwrap();
         assert!(!is_pass_thru);
+    }
+
+    #[fuchsia::test]
+    async fn test_rcs_proxy_fdomain_handoff_preserves_exclusive_ownership_and_reopens() {
+        let (conn, counts) = crate::resolve::test::fake_rcs_connection(
+            crate::resolve::test::fake_identity("a-node", "SER123"),
+        );
+        let rcs1 = conn.rcs_proxy_fdomain().await.unwrap();
+        assert_eq!(
+            rcs1.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
+            Some("SER123")
+        );
+        assert_eq!(counts.opens(), 1);
+
+        // Stashing hands the proxy off to the next caller without opening a second one,
+        // while preserving exclusive ownership so `into_channel()` succeeds.
+        conn.stash_rcs_proxy_fdomain(rcs1).await;
+        let rcs2 = conn.rcs_proxy_fdomain().await.unwrap();
+        assert_eq!(
+            rcs2.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
+            Some("SER123")
+        );
+        assert_eq!(counts.opens(), 1);
+        assert!(rcs2.into_channel().is_ok());
+
+        // Subsequent calls after the handoff open a fresh proxy rather than reusing a closed one.
+        let rcs3 = conn.rcs_proxy_fdomain().await.unwrap();
+        assert_eq!(
+            rcs3.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
+            Some("SER123")
+        );
+        assert_eq!(counts.opens(), 2);
     }
 }

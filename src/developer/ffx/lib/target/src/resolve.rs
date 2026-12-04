@@ -6,7 +6,7 @@ use addr::{TargetAddr, TargetIpAddr};
 use anyhow::Result;
 use discovery::query::TargetInfoQuery;
 use discovery::{Discovery, DiscoveryBuilder, DiscoverySources, TargetEvent, TargetHandle};
-use fdomain_fuchsia_developer_remotecontrol::{IdentifyHostResponse, RemoteControlProxy};
+use fdomain_fuchsia_developer_remotecontrol::IdentifyHostResponse;
 use ffx_command_error::user_error;
 use ffx_config::{EnvironmentContext, TryFromEnvContext, keys};
 use ffx_diagnostics_analytics::ResultExt;
@@ -874,10 +874,9 @@ fn identity_matches(query: &TargetInfoQuery, identify: &IdentifyHostResponse) ->
     }
 }
 
-// Group the information collected when resolving the address. (This is
-// particularly important for the rcs_proxy, which we may need when resolving
-// a manual target -- we don't want make an RCS connection just to resolve the
-// name, drop it, then re-establish it later.)
+// Group the information collected when resolving the address, including the
+// established connection and cached `IdentifyHostResponse` so callers do not
+// re-connect or re-identify the same target.
 #[derive(Debug)]
 pub struct Resolution {
     target: ResolutionTarget,
@@ -891,7 +890,6 @@ pub struct Resolution {
     // wildcard (`First`) queries.
     expected_query: Option<TargetInfoQuery>,
     connection: Mutex<ConnectionState>,
-    rcs_proxy: Mutex<Option<RemoteControlProxy>>,
     identify_host_response: Mutex<Option<IdentifyHostResponse>>,
 }
 
@@ -913,7 +911,6 @@ impl Resolution {
             from_cache: AtomicBool::new(false),
             expected_query: None,
             connection: Mutex::new(ConnectionState::Uninitialized),
-            rcs_proxy: Mutex::new(None),
             identify_host_response: Mutex::new(None),
         }
     }
@@ -1116,17 +1113,17 @@ impl Resolution {
         let target_spec = self.target_spec();
         let timeout_ms = context.get(CONFIG_TARGET_SSH_TIMEOUT).unwrap_or(DEFAULT_SSH_TIMEOUT_MS);
         let answer = async {
-            // TODO(b/571246542): Cache the RCS proxy established here so `get_rcs_proxy()` reuses
-            // it instead of opening a second proxy and doubling `ffx_rcs_proxy` analytics.
             let rcs_proxy = conn.rcs_proxy_fdomain().await.map_err(|e| e.to_string())?;
-            rcs_proxy.identify_host().await.map_err(|e| e.to_string())
+            let res = rcs_proxy.identify_host().await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((rcs_proxy, res))
         }
         .on_timeout(Duration::from_millis(timeout_ms), || Err("timed out".into()))
         .await;
-        let identify = match answer {
-            Ok(Ok(identify)) => identify,
-            Ok(Err(e)) => {
+        let (rcs_proxy, identify) = match answer {
+            Ok((rcs_proxy, Ok(identify))) => (rcs_proxy, identify),
+            Ok((rcs_proxy, Err(e))) => {
                 log::warn!("Cannot verify that {target_spec} is '{query}': IdentifyHost: {e:?}");
+                conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
                 return Ok(());
             }
             // The target did not answer, so report a failed connection, which callers may retry.
@@ -1148,6 +1145,7 @@ impl Resolution {
             }
             .into());
         }
+        conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
         // Save `identify()` a second IdentifyHost call. `identify()` does not hold this lock
         // while it connects, so this only fails if another `identify()` is asking right now.
         if let Ok(mut cached) = self.identify_host_response.try_lock() {
@@ -1214,22 +1212,6 @@ impl Resolution {
         }
     }
 
-    async fn get_rcs_proxy(
-        &self,
-        context: &EnvironmentContext,
-    ) -> std::result::Result<RemoteControlProxy, crate::FfxTargetCrateError> {
-        // Hold a lock to make sure only one RCS proxy is being initialized at a time.
-        // Note that this is a tokio Mutex, not a std Mutex, so it's safe to hold across
-        // await points.
-        let mut rcs_proxy_guard = self.rcs_proxy.lock().await;
-        if rcs_proxy_guard.is_none() {
-            let conn = self.get_connection(context).await?;
-            *rcs_proxy_guard = Some(conn.rcs_proxy_fdomain().await?);
-        }
-        // Unwrap safety: either the guard was already Some(), or we just initialized it with Some()
-        Ok(rcs_proxy_guard.as_ref().unwrap().clone())
-    }
-
     pub async fn identify(
         &self,
         context: &EnvironmentContext,
@@ -1239,18 +1221,17 @@ impl Resolution {
         }
         // Connect before taking the lock, so that a connection that verifies the target's
         // identity can record the response it got instead of this asking again.
-        let rcs_proxy = self.get_rcs_proxy(context).await?;
+        let conn = self.get_connection(context).await?;
         // Hold a lock to make sure only one IdentifyHost is being called at a time.
         // Note that this is a tokio Mutex, not a std Mutex, so it's safe to hold across
         // await points.
         let mut identify_guard = self.identify_host_response.lock().await;
         if identify_guard.is_none() {
-            *identify_guard = Some(
-                rcs_proxy
-                    .identify_host()
-                    .await?
-                    .map_err(crate::FfxTargetCrateError::IdentifyHost)?,
-            );
+            let rcs_proxy = conn.rcs_proxy_fdomain().await?;
+            let res = rcs_proxy.identify_host().await?;
+            conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
+            let identify = res.map_err(crate::FfxTargetCrateError::IdentifyHost)?;
+            *identify_guard = Some(identify);
         }
         // Unwrap safety: either the guard was already Some(), or we just initialized it with Some()
         Ok(identify_guard.as_ref().unwrap().clone())
@@ -1342,8 +1323,9 @@ impl TryFromEnvContext for Resolution {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use super::*;
+    use fdomain_client::fidl::Proxy as _;
     use ffx_config::environment::ExecutableKind;
     use fidl_fuchsia_developer_remotecontrol as rcs_fidl;
     use std::cmp::Ordering;
@@ -2180,17 +2162,38 @@ mod test {
         assert_eq!(res.addr().unwrap(), sa);
     }
 
-    type FakeIdentity =
+    impl Resolution {
+        pub(crate) fn set_from_cache_for_test(&self, from_cache: bool) {
+            self.from_cache.store(from_cache, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) type FakeIdentity =
         std::result::Result<rcs_fidl::IdentifyHostResponse, rcs_fidl::IdentifyHostError>;
 
     #[derive(Clone)]
-    enum FakeIdentify {
+    pub(crate) enum FakeIdentify {
         Respond(FakeIdentity),
         DropResponder,
         Stall,
     }
 
-    fn fake_identity(nodename: &str, serial: &str) -> FakeIdentify {
+    pub(crate) struct FakeRcsCounts {
+        opens: Arc<std::sync::atomic::AtomicUsize>,
+        identify_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FakeRcsCounts {
+        pub(crate) fn opens(&self) -> usize {
+            self.opens.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(crate) fn identify_calls(&self) -> usize {
+            self.identify_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    pub(crate) fn fake_identity(nodename: &str, serial: &str) -> FakeIdentify {
         FakeIdentify::Respond(Ok(rcs_fidl::IdentifyHostResponse {
             nodename: Some(nodename.into()),
             serial_number: Some(serial.into()),
@@ -2198,47 +2201,63 @@ mod test {
         }))
     }
 
-    // Returns a resolution of `query` whose target is a fake RCS that answers IdentifyHost
-    // according to `identify`, and the number of IdentifyHost calls the fake has received.
-    fn fake_rcs_resolution(
-        query: Option<&str>,
-        identify: FakeIdentify,
-    ) -> (Resolution, Arc<std::sync::atomic::AtomicUsize>) {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
+    // Returns a `Connection` whose target is a fake RCS that answers IdentifyHost according to
+    // `identify`, along with counters for RCS proxy opens and IdentifyHost calls.
+    pub(crate) fn fake_rcs_connection(identify: FakeIdentify) -> (Connection, FakeRcsCounts) {
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let identify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let open_counter = Arc::clone(&opens);
+        let identify_counter = Arc::clone(&identify_calls);
+        let scope = fuchsia_async::Scope::new();
         let client = fdomain_local::local_client(move || {
-            let (namespace, mut opens) =
+            let (namespace, mut open_reqs) =
                 fidl::endpoints::create_request_stream::<fidl_fuchsia_io::DirectoryMarker>();
-            let (identify, counter) = (identify.clone(), Arc::clone(&counter));
-            fuchsia_async::Task::local(async move {
-                let mut stalled = Vec::new();
+            let (identify, open_counter, identify_counter) =
+                (identify.clone(), Arc::clone(&open_counter), Arc::clone(&identify_counter));
+            let conn_scope = scope.to_handle();
+            scope.spawn(async move {
                 while let Some(Ok(fidl_fuchsia_io::DirectoryRequest::Open { object, .. })) =
-                    opens.next().await
+                    open_reqs.next().await
                 {
+                    open_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let mut requests =
                         fidl::endpoints::ServerEnd::<rcs_fidl::RemoteControlMarker>::new(object)
                             .into_stream();
-                    while let Some(Ok(rcs_fidl::RemoteControlRequest::IdentifyHost { responder })) =
-                        requests.next().await
-                    {
-                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        match &identify {
-                            FakeIdentify::Respond(res) => {
-                                responder.send(res.as_ref().map_err(|e| *e)).unwrap();
+                    let (identify, identify_counter) =
+                        (identify.clone(), Arc::clone(&identify_counter));
+                    conn_scope.spawn(async move {
+                        let mut stalled = Vec::new();
+                        while let Some(Ok(rcs_fidl::RemoteControlRequest::IdentifyHost {
+                            responder,
+                        })) = requests.next().await
+                        {
+                            identify_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            match &identify {
+                                FakeIdentify::Respond(res) => {
+                                    responder.send(res.as_ref().map_err(|e| *e)).unwrap();
+                                }
+                                FakeIdentify::DropResponder => {}
+                                FakeIdentify::Stall => stalled.push(responder),
                             }
-                            FakeIdentify::DropResponder => {}
-                            FakeIdentify::Stall => stalled.push(responder),
                         }
-                    }
+                    });
                 }
-            })
-            .detach();
+            });
             Ok(namespace)
         });
-        let conn = std::sync::Mutex::new(Some(Connection::from_fdomain_client(client)));
+        (Connection::from_fdomain_client(client), FakeRcsCounts { opens, identify_calls })
+    }
+
+    // Returns a resolution of `query` backed by `fake_rcs_connection(identify)`.
+    pub(crate) fn fake_rcs_resolution(
+        query: Option<&str>,
+        identify: FakeIdentify,
+    ) -> (Resolution, FakeRcsCounts) {
+        let (conn, counts) = fake_rcs_connection(identify);
+        let conn = std::sync::Mutex::new(Some(conn));
         let mut resolution = Resolution::mock(move || Ok(conn.lock().unwrap().take().unwrap()));
         resolution.expected_query = query.map(|q| TargetInfoQuery::try_from(q).unwrap());
-        (resolution, calls)
+        (resolution, counts)
     }
 
     // Connects a resolution from `fake_rcs_resolution`.
@@ -2246,14 +2265,11 @@ mod test {
         context: &EnvironmentContext,
         query: Option<&str>,
         identity: FakeIdentify,
-    ) -> (
-        Resolution,
-        std::result::Result<Arc<Connection>, crate::FfxTargetCrateError>,
-        Arc<std::sync::atomic::AtomicUsize>,
-    ) {
-        let (resolution, calls) = fake_rcs_resolution(query, identity);
+    ) -> (Resolution, std::result::Result<Arc<Connection>, crate::FfxTargetCrateError>, FakeRcsCounts)
+    {
+        let (resolution, counts) = fake_rcs_resolution(query, identity);
         let res = resolution.get_connection(context).await;
-        (resolution, res, calls)
+        (resolution, res, counts)
     }
 
     #[fuchsia::test]
@@ -2318,32 +2334,82 @@ mod test {
     #[fuchsia::test]
     async fn test_get_connection_accepts_the_target_and_remembers_its_identity() {
         let env = ffx_config::test_init().unwrap();
-        let (resolution, res, calls) =
+        let (resolution, res, counts) =
             connect_to_fake_rcs(&env.context, Some("id:SER123"), fake_identity("a-node", "SER123"))
                 .await;
-        res.unwrap();
+        let conn = res.unwrap();
         let identity = resolution.identify(&env.context).await.unwrap();
         assert_eq!(identity.serial_number.as_deref(), Some("SER123"));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(counts.identify_calls(), 1);
+        // Subsequent callers (such as RemoteControlProxyHolder or fuchsia-controller) reuse the
+        // RCS proxy opened during identity verification with exclusive ownership.
+        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        assert_eq!(
+            rcs.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
+            Some("SER123")
+        );
+        assert!(rcs.into_channel().is_ok());
+        assert_eq!(counts.opens(), 1);
     }
 
     #[fuchsia::test]
     async fn test_identify_that_connects_asks_only_once() {
         let env = ffx_config::test_init().unwrap();
-        let (resolution, calls) =
+        let (resolution, counts) =
             fake_rcs_resolution(Some("id:SER123"), fake_identity("a-node", "SER123"));
         let identity = resolution.identify(&env.context).await.unwrap();
         assert_eq!(identity.serial_number.as_deref(), Some("SER123"));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(counts.opens(), 1);
+        assert_eq!(counts.identify_calls(), 1);
+    }
+
+    #[fuchsia::test]
+    async fn test_identify_without_symbolic_query_hands_off_rcs_proxy() {
+        let env = ffx_config::test_init().unwrap();
+        let (resolution, counts) = fake_rcs_resolution(None, fake_identity("a-node", "SER123"));
+        let identity = resolution.identify(&env.context).await.unwrap();
+        assert_eq!(identity.serial_number.as_deref(), Some("SER123"));
+        assert_eq!(counts.identify_calls(), 1);
+
+        // Subsequent `rcs_proxy_fdomain()` reuses the proxy opened by `identify()` with exclusive
+        // ownership.
+        let conn = resolution.get_connection(&env.context).await.unwrap();
+        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        assert_eq!(
+            rcs.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
+            Some("SER123")
+        );
+        assert!(rcs.into_channel().is_ok());
+        assert_eq!(counts.opens(), 1);
+    }
+
+    #[fuchsia::test]
+    async fn test_identify_domain_error_still_hands_off_rcs_proxy() {
+        let env = ffx_config::test_init().unwrap();
+        let identity =
+            FakeIdentify::Respond(Err(rcs_fidl::IdentifyHostError::ListInterfacesFailed));
+        let (resolution, counts) = fake_rcs_resolution(None, identity);
+        assert!(matches!(
+            resolution.identify(&env.context).await,
+            Err(crate::FfxTargetCrateError::IdentifyHost(
+                rcs_fidl::IdentifyHostError::ListInterfacesFailed
+            ))
+        ));
+
+        let conn = resolution.get_connection(&env.context).await.unwrap();
+        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        assert!(rcs.identify_host().await.unwrap().is_err());
+        assert!(rcs.into_channel().is_ok());
+        assert_eq!(counts.opens(), 1);
     }
 
     #[fuchsia::test]
     async fn test_get_connection_does_not_identify_without_a_symbolic_query() {
         let env = ffx_config::test_init().unwrap();
-        let (_, res, calls) =
+        let (_, res, counts) =
             connect_to_fake_rcs(&env.context, None, fake_identity("a-node", "SER999")).await;
         res.unwrap();
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(counts.identify_calls(), 0);
     }
 
     #[fuchsia::test]
@@ -2351,10 +2417,15 @@ mod test {
         let env = ffx_config::test_init().unwrap();
         let identity =
             FakeIdentify::Respond(Err(rcs_fidl::IdentifyHostError::ListInterfacesFailed));
-        let (resolution, res, _) =
+        let (resolution, res, counts) =
             connect_to_fake_rcs(&env.context, Some("id:SER123"), identity).await;
-        res.unwrap();
+        let conn = res.unwrap();
         assert!(resolution.is_usable().await);
+        // Even when IdentifyHost fails with a domain error, the opened RCS proxy is still handed
+        // off to the next caller without opening a second one.
+        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        assert!(rcs.identify_host().await.unwrap().is_err());
+        assert_eq!(counts.opens(), 1);
     }
 
     #[fuchsia::test]
