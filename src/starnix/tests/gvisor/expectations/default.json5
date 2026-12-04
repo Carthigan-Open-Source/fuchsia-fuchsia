@@ -917,13 +917,6 @@
                 "AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/*",
                 "AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/*",
 
-                // TODO(https://fxbug.dev/591764747): Release queued SCM_RIGHTS
-                // FDs on receiver close and deliver zero-length non-stream
-                // messages.
-                "AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassReceiverClose/*",
-                "AbstractUnixSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/[234589]",
-                "AbstractUnixSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/1[01]",
-
                 // socket_bind_to_device_sequence_test
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindTwiceWithDeviceFails/*",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindWithDevice/*",
@@ -972,13 +965,6 @@
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCINQSucceeds/1[01]",
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/*",
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/*",
-
-                // TODO(https://fxbug.dev/591764747): Release queued SCM_RIGHTS
-                // FDs on receiver close and deliver zero-length non-stream
-                // messages.
-                "FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassReceiverClose/*",
-                "FilesystemUnixSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/[234589]",
-                "FilesystemUnixSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/1[01]",
 
                 // socket_inet_loopback_isolated_test
                 // TODO(https://fxbug.dev/414851239): Fix and re-enable
@@ -1114,13 +1100,6 @@
                 "AllUnixDomainSockets/UnixSocketPairTest.TIOCINQSucceeds/1[01]",
                 "AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/*",
                 "AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/*",
-
-                // TODO(https://fxbug.dev/591764747): Release queued SCM_RIGHTS
-                // FDs on receiver close and deliver zero-length non-stream
-                // messages.
-                "AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassReceiverClose/*",
-                "AllUnixDomainSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/[234589]",
-                "AllUnixDomainSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/1[01]",
 
                 // socket_unix_non_stream_blocking_local_test
                 "UnixSeqpacketBlockingTest.RecvfromTruncPeekNullBufferRestarted",

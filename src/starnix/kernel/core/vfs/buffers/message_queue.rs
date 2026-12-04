@@ -117,6 +117,17 @@ impl<D: MessageData> MessageQueue<D> {
         self.len() == 0
     }
 
+    /// Returns whether at least one message (including zero-length messages) is queued.
+    pub fn has_messages(&self) -> bool {
+        !self.messages.is_empty()
+    }
+
+    /// Removes and returns all queued messages, resetting the queued byte length to zero.
+    pub fn drain_all(&mut self) -> VecDeque<Message<D>> {
+        self.length = 0;
+        std::mem::take(&mut self.messages)
+    }
+
     /// Returns the total length of all the messages in the message queue.
     pub fn len(&self) -> usize {
         self.length
@@ -614,5 +625,28 @@ mod tests {
         };
         assert!(message_queue.can_coalesce_with(&info_without_creds, PasscredMode::Disabled));
         assert!(!message_queue.can_coalesce_with(&info_without_creds, PasscredMode::Enabled));
+    }
+
+    #[::fuchsia::test]
+    fn test_has_messages_and_drain_all() {
+        let mut message_queue: MessageQueue = MessageQueue::new(usize::MAX);
+        assert!(!message_queue.has_messages());
+        assert!(message_queue.is_empty());
+
+        // A zero-length message is still tracked by `has_messages()`.
+        message_queue.write_message(Message::new(vec![].into(), None, None, Vec::new()));
+        assert!(message_queue.has_messages());
+        assert!(message_queue.is_empty());
+        assert_eq!(message_queue.len(), 0);
+
+        message_queue.write_message(vec![1, 2, 3].into());
+        assert!(message_queue.has_messages());
+        assert_eq!(message_queue.len(), 3);
+
+        let drained = message_queue.drain_all();
+        assert_eq!(drained.len(), 2);
+        assert!(!message_queue.has_messages());
+        assert!(message_queue.is_empty());
+        assert_eq!(message_queue.len(), 0);
     }
 }

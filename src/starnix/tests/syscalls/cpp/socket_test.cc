@@ -3027,10 +3027,9 @@ void BpfTest::SendPacketAndCheckReceived(int domain, uint16_t dst_port, bool exp
   sockaddr_in addr4 = {
       .sin_family = AF_INET,
       .sin_port = htons(dst_port),
-      .sin_addr =
-          {
-              .s_addr = htonl(INADDR_LOOPBACK),
-          },
+      .sin_addr = {
+          .s_addr = htonl(INADDR_LOOPBACK),
+      },
   };
   sockaddr_in6 addr6 = {
       .sin6_family = AF_INET6,
@@ -3219,10 +3218,9 @@ TEST_F(BpfTest, SoAttachFilterPktType) {
   sockaddr_in addr4 = {
       .sin_family = AF_INET,
       .sin_port = htons(kTestDstPortIpv4),
-      .sin_addr =
-          {
-              .s_addr = htonl(INADDR_LOOPBACK),
-          },
+      .sin_addr = {
+          .s_addr = htonl(INADDR_LOOPBACK),
+      },
   };
 
   const char data[] = "test message";
@@ -4452,5 +4450,186 @@ INSTANTIATE_TEST_SUITE_P(
                     AttachFilterSocketParam{AF_INET, SOCK_DGRAM, 0, false, "IPv4_UDP"},
                     AttachFilterSocketParam{AF_INET6, SOCK_DGRAM, 0, false, "IPv6_UDP"}),
     PrintAttachFilterSocketParam);
+
+void SendFdMsg(int sock_fd, int fd_to_send, const void* payload, size_t payload_len) {
+  struct iovec iov = {.iov_base = const_cast<void*>(payload), .iov_len = payload_len};
+  alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+  struct msghdr msg = {};
+  if (payload_len > 0) {
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+  }
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  ASSERT_NE(cmsg, nullptr);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cmsg), &fd_to_send, sizeof(int));
+
+  ASSERT_THAT(HANDLE_EINTR(sendmsg(sock_fd, &msg, 0)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(payload_len)));
+}
+
+void ExpectScmRightsReleasedOnClose(int sender_fd, fbl::unique_fd& close_fd) {
+  test_helper::ScopedPipe pipe(O_NONBLOCK | O_CLOEXEC);
+  ASSERT_TRUE(pipe.ReadSide().is_valid());
+
+  char byte = 'a';
+  ASSERT_NO_FATAL_FAILURE(SendFdMsg(sender_fd, pipe.WriteSide().get(), &byte, sizeof(byte)));
+  pipe.WriteSide().reset();
+
+  char c = 0;
+  EXPECT_THAT(read(pipe.ReadSide().get(), &c, 1), SyscallFailsWithErrno(EAGAIN));
+
+  close_fd.reset();
+  EXPECT_THAT(read(pipe.ReadSide().get(), &c, 1), SyscallSucceedsWithValue(0));
+}
+
+TEST(UnixSocket, ScmRightsReleasedOnReceiverClose) {
+  for (int socket_type : {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET}) {
+    SCOPED_TRACE(socket_type);
+    test_helper::ScopedSocketPair sockets(socket_type);
+    ASSERT_TRUE(sockets);
+    // Closing the receiver while the sender stays open must drop queued SCM_RIGHTS immediately.
+    ASSERT_NO_FATAL_FAILURE(ExpectScmRightsReleasedOnClose(sockets[0].get(), sockets[1]));
+  }
+}
+
+void ConnectPendingUnixClient(int socket_type, const char* name_prefix, fbl::unique_fd& listener,
+                              fbl::unique_fd& client) {
+  fbl::unique_fd listener_fd(socket(AF_UNIX, socket_type, 0));
+  ASSERT_THAT(listener_fd.get(), SyscallSucceeds());
+
+  struct sockaddr_un addr = {};
+  addr.sun_family = AF_UNIX;
+  std::string abstract_name = fxl::StringPrintf("%s_%d_%d", name_prefix, getpid(), socket_type);
+  ASSERT_LT(abstract_name.size() + 1, sizeof(addr.sun_path));
+  addr.sun_path[0] = '\0';
+  memcpy(addr.sun_path + 1, abstract_name.data(), abstract_name.size());
+  socklen_t addr_len =
+      static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + abstract_name.size());
+
+  ASSERT_THAT(bind(listener_fd.get(), reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener_fd.get(), 4), SyscallSucceeds());
+
+  fbl::unique_fd client_fd(socket(AF_UNIX, socket_type, 0));
+  ASSERT_THAT(client_fd.get(), SyscallSucceeds());
+  ASSERT_THAT(connect(client_fd.get(), reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+              SyscallSucceeds());
+
+  listener = std::move(listener_fd);
+  client = std::move(client_fd);
+}
+
+TEST(UnixSocket, ScmRightsReleasedOnListenerClose) {
+  for (int socket_type : {SOCK_STREAM, SOCK_SEQPACKET}) {
+    SCOPED_TRACE(socket_type);
+    fbl::unique_fd listener, client;
+    ASSERT_NO_FATAL_FAILURE(
+        ConnectPendingUnixClient(socket_type, "starnix_listener_close_rights", listener, client));
+
+    // Closing the listener without accepting must release SCM_RIGHTS queued on pending sockets.
+    ASSERT_NO_FATAL_FAILURE(ExpectScmRightsReleasedOnClose(client.get(), listener));
+  }
+}
+
+TEST(UnixSocket, ListenerCloseResetsIdleUnacceptedClient) {
+  for (int socket_type : {SOCK_STREAM, SOCK_SEQPACKET}) {
+    SCOPED_TRACE(socket_type);
+    fbl::unique_fd listener, client;
+    ASSERT_NO_FATAL_FAILURE(
+        ConnectPendingUnixClient(socket_type, "starnix_listener_close_reset", listener, client));
+
+    // Closing a listener with an idle pending connection must reset the client with ECONNRESET.
+    listener.reset();
+    char buf = 0;
+    EXPECT_THAT(HANDLE_EINTR(recv(client.get(), &buf, sizeof(buf), 0)),
+                SyscallFailsWithErrno(ECONNRESET));
+    EXPECT_THAT(HANDLE_EINTR(recv(client.get(), &buf, sizeof(buf), 0)),
+                SyscallSucceedsWithValue(0));
+  }
+}
+
+TEST(UnixSocket, SeqpacketZeroLengthUnreadMessageResetsPeerOnClose) {
+  test_helper::ScopedSocketPair sockets(SOCK_SEQPACKET);
+  ASSERT_TRUE(sockets);
+
+  char buf = 0;
+  ASSERT_THAT(HANDLE_EINTR(send(sockets[0].get(), &buf, 0, 0)), SyscallSucceedsWithValue(0));
+  sockets[1].reset();
+
+  EXPECT_THAT(HANDLE_EINTR(recv(sockets[0].get(), &buf, sizeof(buf), 0)),
+              SyscallFailsWithErrno(ECONNRESET));
+  EXPECT_THAT(HANDLE_EINTR(recv(sockets[0].get(), &buf, sizeof(buf), 0)),
+              SyscallSucceedsWithValue(0));
+}
+
+TEST(UnixSocket, ZeroLengthNonStreamSendWithFdWakesPollAndDeliversFd) {
+  for (int socket_type : {SOCK_DGRAM, SOCK_SEQPACKET}) {
+    SCOPED_TRACE(socket_type);
+    test_helper::ScopedSocketPair sockets(socket_type);
+    ASSERT_TRUE(sockets);
+
+    test_helper::ScopedPipe pipe;
+    ASSERT_TRUE(pipe.ReadSide().is_valid());
+
+    // Verify a blocking poll() waiter is woken by a zero-length send with SCM_RIGHTS.
+    const pid_t poller_tid = static_cast<pid_t>(syscall(SYS_gettid));
+    std::thread sender([&, poller_tid] {
+      ASSERT_TRUE(test_helper::WaitForTaskState(
+          getpid(), poller_tid, [](std::string_view state) { return state == "S"; }));
+      ASSERT_NO_FATAL_FAILURE(SendFdMsg(sockets[1].get(), pipe.WriteSide().get(), nullptr, 0));
+      pipe.WriteSide().reset();
+    });
+    auto join_sender = fit::defer([&] {
+      if (sender.joinable()) {
+        sender.join();
+      }
+    });
+
+    struct pollfd pfd = {.fd = sockets[0].get(), .events = POLLIN, .revents = 0};
+    ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, 10000)), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(pfd.revents, POLLIN);
+    sender.join();
+
+    // Non-blocking poll must also report POLLIN while the zero-length message is queued.
+    pfd.revents = 0;
+    ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, 0)), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(pfd.revents, POLLIN);
+
+    alignas(struct cmsghdr) char recv_control[CMSG_SPACE(sizeof(int))] = {};
+    struct msghdr recv_msg = {};
+    recv_msg.msg_control = recv_control;
+    recv_msg.msg_controllen = sizeof(recv_control);
+    ASSERT_THAT(HANDLE_EINTR(recvmsg(sockets[0].get(), &recv_msg, MSG_CMSG_CLOEXEC)),
+                SyscallSucceedsWithValue(0));
+
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&recv_msg);
+    ASSERT_NE(cmsg, nullptr);
+    ASSERT_EQ(cmsg->cmsg_level, SOL_SOCKET);
+    ASSERT_EQ(cmsg->cmsg_type, SCM_RIGHTS);
+    ASSERT_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(int)));
+    int received_fd = -1;
+    memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(int));
+    fbl::unique_fd received_write_end(received_fd);
+    ASSERT_TRUE(received_write_end.is_valid());
+
+    // After receiving the zero-length message, POLLIN must be cleared.
+    pfd.revents = 0;
+    EXPECT_THAT(HANDLE_EINTR(poll(&pfd, 1, 0)), SyscallSucceedsWithValue(0));
+
+    char sent = 'k';
+    ASSERT_THAT(HANDLE_EINTR(write(received_write_end.get(), &sent, sizeof(sent))),
+                SyscallSucceedsWithValue(1));
+    char received = 0;
+    ASSERT_THAT(HANDLE_EINTR(read(pipe.ReadSide().get(), &received, sizeof(received))),
+                SyscallSucceedsWithValue(1));
+    EXPECT_EQ(received, sent);
+  }
+}
 
 }  // namespace

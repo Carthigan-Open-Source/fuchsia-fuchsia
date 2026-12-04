@@ -87,6 +87,16 @@ enum WriteSpaceTargets {
     DatagramWaiters(FxHashSet<WeakWaitQueue>),
 }
 
+/// Peer reset policy when closing a connected `UnixSocket`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseMode {
+    /// Reset the connected peer with `ECONNRESET` only if this socket has unread messages.
+    Normal,
+    /// Unconditionally reset the connected peer with `ECONNRESET` (used when aborting unaccepted
+    /// sockets on listener close).
+    ResetPeer,
+}
+
 fn downcast_socket_to_unix(socket: &Socket) -> &UnixSocket {
     // It is a programing error if we are downcasting
     // a different type of socket as sockets from different families
@@ -650,6 +660,54 @@ impl UnixSocket {
             locked.second_mut().unregister_write_waiter(&self.waiters);
         }
     }
+
+    /// Closes this socket, releasing queued messages, bound nodes, and any unaccepted connections.
+    ///
+    /// When `mode` is [`CloseMode::ResetPeer`], the connected peer is unconditionally marked for
+    /// `ECONNRESET` even when no unread messages are queued.
+    fn close_internal(&self, socket: &Socket, mode: CloseMode) {
+        // Keep `old_state`, `drained_messages`, and `_maybe_fs_node` alive until after `self.lock()`
+        // is dropped so releasing queued `SCM_RIGHTS` `FileHandle`s, closing unaccepted sockets,
+        // or dropping a bound `FsNode` never re-enters `UnixSocketInnerLock` or inverts lock order.
+        let (old_state, drained_messages, has_unread, write_waiters, _maybe_fs_node) = {
+            let mut inner = self.lock();
+            inner.is_read_shutdown = true;
+            let old_state = std::mem::replace(&mut inner.state, UnixSocketState::Closed);
+            let has_unread = inner.has_readable_messages(socket.socket_type);
+            let drained_messages = inner.messages.drain_all();
+            let write_waiters = inner.take_write_waiters();
+            (old_state, drained_messages, has_unread, write_waiters, inner.fs_node.take())
+        };
+        self.notify_shutdown();
+        match old_state {
+            UnixSocketState::Connected(peer) if socket.socket_type.is_connection_oriented() => {
+                let unix_socket = downcast_socket_to_unix(&peer);
+                {
+                    let mut peer_inner = unix_socket.lock();
+                    if mode == CloseMode::ResetPeer || has_unread {
+                        peer_inner.peer_closed_with_unread_data = true;
+                    }
+                    peer_inner.is_read_shutdown = true;
+                }
+                unix_socket.notify_shutdown();
+            }
+            UnixSocketState::Listening(accept_queue) => {
+                for unaccepted in accept_queue.sockets {
+                    unaccepted.set_bpf_state(SocketBpfState::Close);
+                    downcast_socket_to_unix(&unaccepted)
+                        .close_internal(&unaccepted, CloseMode::ResetPeer);
+                }
+            }
+            old_state if !socket.socket_type.is_connection_oriented() => {
+                self.notify_write_space(WriteSpaceTargets::DatagramWaiters(write_waiters));
+                if let UnixSocketState::Connected(peer) = old_state {
+                    self.unregister_write_waiter_if_not_peer(&peer);
+                }
+            }
+            _ => {}
+        }
+        std::mem::drop(drained_messages);
+    }
 }
 
 impl SocketOps for UnixSocket {
@@ -892,8 +950,8 @@ impl SocketOps for UnixSocket {
             }
         }
 
-        let bytes_written = write_result?;
-        if bytes_written > 0 {
+        let UnixWriteResult { bytes_written, notify_pollin } = write_result?;
+        if notify_pollin {
             unix_socket.waiters.notify_fd_events(FdEvents::POLLIN);
         }
         Ok(bytes_written)
@@ -937,8 +995,7 @@ impl SocketOps for UnixSocket {
             let inner = self.lock();
 
             let mut events = FdEvents::empty();
-            let local_events = inner.messages.query_events();
-            if local_events.contains(FdEvents::POLLIN) {
+            if inner.has_readable_messages(socket.socket_type) {
                 events |= FdEvents::POLLIN;
             }
 
@@ -1059,47 +1116,16 @@ impl SocketOps for UnixSocket {
     /// Called by SocketFile when the file descriptor that is holding this
     /// socket is closed.
     ///
-    /// Close differs from shutdown in two ways. First, close will call
-    /// mark_peer_closed_with_unread_data if this socket has unread data,
-    /// which changes how read() behaves on that socket. Second, close
-    /// transitions the internal state of this socket to Closed and releases
-    /// any bound filesystem node, which breaks the reference cycles that exist
-    /// in the connected and bound states.
+    /// Close differs from shutdown in two ways. First, close marks the peer
+    /// with `peer_closed_with_unread_data` if this socket has unread data,
+    /// which changes how read() behaves on that socket. Second, close drains
+    /// queued messages (releasing any queued `SCM_RIGHTS` file handles), closes
+    /// unaccepted connections on listening sockets (marking their peers for
+    /// `ECONNRESET`), transitions the internal state to `Closed`, and releases
+    /// any bound filesystem node, breaking reference cycles in the connected,
+    /// listening, and bound states.
     fn close(&self, _current_task: &CurrentTask, socket: &Socket) {
-        // Keep `_maybe_fs_node` in the tuple so that it is dropped outside of `self.lock()`.
-        let (maybe_peer, has_unread, write_waiters, _maybe_fs_node) = {
-            let mut inner = self.lock();
-            let maybe_peer = inner.peer().map(Arc::clone);
-            inner.is_read_shutdown = true;
-            inner.state = UnixSocketState::Closed;
-            (
-                maybe_peer,
-                !inner.messages.is_empty(),
-                inner.take_write_waiters(),
-                inner.fs_node.take(),
-            )
-        };
-        self.notify_shutdown();
-        // If this is a connected socket type, also shut down the connected peer.
-        if socket.socket_type.is_connection_oriented() {
-            if let Some(peer) = maybe_peer {
-                let unix_socket = downcast_socket_to_unix(&peer);
-
-                {
-                    let mut peer_inner = unix_socket.lock();
-                    if has_unread {
-                        peer_inner.peer_closed_with_unread_data = true;
-                    }
-                    peer_inner.is_read_shutdown = true;
-                }
-                unix_socket.notify_shutdown();
-            }
-        } else {
-            self.notify_write_space(WriteSpaceTargets::DatagramWaiters(write_waiters));
-            if let Some(peer) = maybe_peer {
-                self.unregister_write_waiter_if_not_peer(&peer);
-            }
-        }
+        self.close_internal(socket, CloseMode::Normal);
     }
 
     /// Returns the name of this socket.
@@ -1260,6 +1286,11 @@ impl SocketOps for UnixSocket {
     }
 }
 
+struct UnixWriteResult {
+    bytes_written: usize,
+    notify_pollin: bool,
+}
+
 impl UnixSocketInner {
     fn bind(&mut self, socket_address: SocketAddress) -> Result<(), Errno> {
         if self.address.is_some() {
@@ -1336,6 +1367,19 @@ impl UnixSocketInner {
             self.peer().cloned().map(WriteSpaceTargets::ConnectedPeer)
         } else {
             Some(WriteSpaceTargets::DatagramWaiters(self.take_write_waiters()))
+        }
+    }
+
+    /// Returns true if the receive queue contains data receivable on `socket_type`.
+    ///
+    /// On packet-oriented Unix sockets (`SOCK_DGRAM`, `SOCK_SEQPACKET`), a zero-length message
+    /// (with or without ancillary data) is a discrete receivable message. Stream sockets remain
+    /// readable only when payload bytes are queued.
+    fn has_readable_messages(&self, socket_type: SocketType) -> bool {
+        if socket_type == SocketType::Stream {
+            !self.messages.is_empty()
+        } else {
+            self.messages.has_messages()
         }
     }
 
@@ -1441,7 +1485,7 @@ impl UnixSocketInner {
         dgram_security: Option<security::SecurityContextToken>,
         ancillary_data: &mut Vec<AncillaryData>,
         socket: &Socket,
-    ) -> Result<usize, Errno> {
+    ) -> Result<UnixWriteResult, Errno> {
         if matches!(self.state, UnixSocketState::Closed) {
             if !socket.socket_type.is_connection_oriented() {
                 return error!(ECONNREFUSED);
@@ -1470,24 +1514,27 @@ impl UnixSocketInner {
                 Some(message)
             }
         };
-        let bytes_written = if socket.socket_type == SocketType::Stream {
-            self.messages.write_stream_with_filter(
+        if socket.socket_type == SocketType::Stream {
+            let bytes_written = self.messages.write_stream_with_filter(
                 data,
                 address,
                 default_credentials,
                 ancillary_data,
                 filter,
-            )?
+            )?;
+            Ok(UnixWriteResult { bytes_written, notify_pollin: bytes_written > 0 })
         } else {
-            self.messages.write_datagram_with_filter(
+            let messages_before = self.messages.peek_queue().len();
+            let bytes_written = self.messages.write_datagram_with_filter(
                 data,
                 address,
                 default_credentials,
                 ancillary_data,
                 filter,
-            )?
-        };
-        Ok(bytes_written)
+            )?;
+            let notify_pollin = self.messages.peek_queue().len() > messages_before;
+            Ok(UnixWriteResult { bytes_written, notify_pollin })
+        }
     }
 }
 
@@ -1569,13 +1616,18 @@ type UnixSocketFilter = EbpfProgram<UnixSocketEbpfContext>;
 mod tests {
     use super::*;
     use crate::mm::MemoryAccessor;
-    use crate::testing::{map_memory, spawn_kernel_and_run, spawn_kernel_with_selinux_and_run};
+    use crate::testing::{
+        anon_test_file, map_memory, spawn_kernel_and_run, spawn_kernel_with_selinux_and_run,
+    };
     use crate::vfs::buffers::{
         Buffer, OutputBufferCallback, PeekBufferSegmentsCallback, VecInputBuffer, VecOutputBuffer,
     };
+    use crate::vfs::pseudo::simple_file::BytesFile;
     use crate::vfs::{DirectoryMode, FsString, UnlinkKind};
+    use assert_matches::assert_matches;
     use starnix_types::user_buffer::UserBuffer;
     use starnix_uapi::file_mode::mode;
+    use test_case::test_case;
 
     #[::fuchsia::test]
     async fn test_socket_send_capacity() {
@@ -2951,6 +3003,276 @@ mod tests {
                     SOCKET_DEFAULT_SIZE
                 );
             }
+        })
+        .await;
+    }
+
+    fn send_file_rights(
+        current_task: &CurrentTask,
+        sender: &Socket,
+        payload: &[u8],
+        file: FileHandle,
+    ) {
+        let mut input = VecInputBuffer::new(payload);
+        let mut ancillary = vec![AncillaryData::Unix(UnixControlData::Rights(vec![file]))];
+        assert_eq!(
+            sender.write(current_task, &mut input, &mut None, &mut ancillary).expect("write"),
+            payload.len()
+        );
+    }
+
+    #[test_case(SocketType::Stream; "stream")]
+    #[test_case(SocketType::Datagram; "datagram")]
+    #[test_case(SocketType::SeqPacket; "seqpacket")]
+    #[::fuchsia::test]
+    async fn test_close_releases_queued_scm_rights_and_breaks_peer_fd_cycle(
+        socket_type: SocketType,
+    ) {
+        spawn_kernel_and_run(async move |current_task| {
+            // 1. Closing the receiver must release queued `SCM_RIGHTS` file handles immediately
+            // while the sender stays open.
+            let (sender_file, receiver_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                socket_type,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair");
+            let payload_file =
+                anon_test_file(current_task, Box::new(BytesFile::new(vec![])), OpenFlags::RDONLY);
+            let weak_payload = Arc::downgrade(&payload_file);
+
+            send_file_rights(
+                current_task,
+                Socket::get_from_file(&sender_file).expect("sender socket"),
+                b"x",
+                payload_file,
+            );
+            current_task.trigger_delayed_releaser();
+            assert!(weak_payload.upgrade().is_some(), "payload file should remain queued");
+
+            std::mem::drop(receiver_file);
+            current_task.trigger_delayed_releaser();
+            assert!(
+                weak_payload.upgrade().is_none(),
+                "closing receiver must release queued SCM_RIGHTS handles"
+            );
+            std::mem::drop(sender_file);
+            current_task.trigger_delayed_releaser();
+
+            // 2. Sending the sender's own `FileHandle` over the socketpair, closing the sender,
+            // and then closing the receiver must release both sockets without deadlocking or
+            // leaking a `Socket` <-> `FileHandle` reference cycle.
+            let (sender_file, receiver_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                socket_type,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair");
+            let weak_sender = Arc::downgrade(Socket::get_from_file(&sender_file).expect("sender"));
+            let weak_receiver =
+                Arc::downgrade(Socket::get_from_file(&receiver_file).expect("receiver"));
+            send_file_rights(
+                current_task,
+                Socket::get_from_file(&sender_file).expect("sender"),
+                b"y",
+                sender_file.clone(),
+            );
+            std::mem::drop(sender_file);
+            current_task.trigger_delayed_releaser();
+            assert!(weak_sender.upgrade().is_some());
+
+            std::mem::drop(receiver_file);
+            current_task.trigger_delayed_releaser();
+            assert!(weak_sender.upgrade().is_none());
+            assert!(weak_receiver.upgrade().is_none());
+        })
+        .await;
+    }
+
+    #[test_case(SocketType::Stream; "stream")]
+    #[test_case(SocketType::SeqPacket; "seqpacket")]
+    #[::fuchsia::test]
+    async fn test_listener_close_releases_unaccepted_queued_scm_rights_and_resets_idle_client(
+        socket_type: SocketType,
+    ) {
+        spawn_kernel_and_run(async move |current_task| {
+            let listener = Socket::new(
+                current_task,
+                SocketDomain::Unix,
+                socket_type,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("listener");
+            listener
+                .bind(current_task, SocketAddress::Unix(b"\0listener_close_rights".into()))
+                .expect("bind");
+            listener.listen(current_task, 4).expect("listen");
+
+            let client_with_rights = Socket::new(
+                current_task,
+                SocketDomain::Unix,
+                socket_type,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("client_with_rights");
+            client_with_rights
+                .ops
+                .connect(&client_with_rights, current_task, SocketPeer::Handle(listener.clone()))
+                .expect("connect");
+
+            let idle_client = Socket::new(
+                current_task,
+                SocketDomain::Unix,
+                socket_type,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("idle_client");
+            idle_client
+                .ops
+                .connect(&idle_client, current_task, SocketPeer::Handle(listener.clone()))
+                .expect("connect idle");
+
+            let payload_file =
+                anon_test_file(current_task, Box::new(BytesFile::new(vec![])), OpenFlags::RDONLY);
+            let weak_payload = Arc::downgrade(&payload_file);
+            send_file_rights(current_task, &client_with_rights, b"z", payload_file);
+            current_task.trigger_delayed_releaser();
+            assert!(weak_payload.upgrade().is_some());
+
+            // Closing the listener without accepting must close queued unaccepted sockets,
+            // release their queued `SCM_RIGHTS` file handles, and reset idle pending clients
+            // with `ECONNRESET`.
+            listener.close(current_task);
+            std::mem::drop(listener);
+            current_task.trigger_delayed_releaser();
+            assert!(weak_payload.upgrade().is_none());
+
+            let mut out = VecOutputBuffer::new(8);
+            assert_matches!(
+                idle_client.read(current_task, &mut out, SocketMessageFlags::empty()),
+                Err(e) if e == errno!(ECONNRESET)
+            );
+            let eof = idle_client
+                .read(current_task, &mut out, SocketMessageFlags::empty())
+                .expect("second read after ECONNRESET should return EOF");
+            assert_eq!(eof.bytes_read, 0);
+
+            client_with_rights.close(current_task);
+            idle_client.close(current_task);
+        })
+        .await;
+    }
+
+    #[test_case(SocketType::Datagram; "datagram")]
+    #[test_case(SocketType::SeqPacket; "seqpacket")]
+    #[::fuchsia::test]
+    async fn test_zero_length_non_stream_send_notifies_and_reports_pollin(socket_type: SocketType) {
+        spawn_kernel_and_run(async move |current_task| {
+            let (sender_file, receiver_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                socket_type,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair");
+            let sender = Socket::get_from_file(&sender_file).expect("sender socket");
+            let receiver = Socket::get_from_file(&receiver_file).expect("receiver socket");
+
+            assert!(
+                !receiver.query_events(current_task).expect("query").contains(FdEvents::POLLIN)
+            );
+
+            let waiter = Waiter::new();
+            let _canceler =
+                receiver.wait_async(current_task, &waiter, FdEvents::POLLIN, EventHandler::None);
+            assert_eq!(
+                waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+
+            let payload_file =
+                anon_test_file(current_task, Box::new(BytesFile::new(vec![])), OpenFlags::RDONLY);
+            send_file_rights(current_task, sender, b"", payload_file);
+            assert!(
+                receiver.query_events(current_task).expect("query").contains(FdEvents::POLLIN),
+                "zero-length non-stream message must report POLLIN"
+            );
+            waiter
+                .wait_until(current_task, zx::MonotonicInstant::ZERO)
+                .expect("zero-length non-stream send must wake POLLIN");
+
+            let mut out = VecOutputBuffer::new(0);
+            let info =
+                receiver.read(current_task, &mut out, SocketMessageFlags::empty()).expect("read");
+            assert_eq!(info.bytes_read, 0);
+            assert_eq!(info.ancillary_data.len(), 1);
+            assert!(
+                !receiver.query_events(current_task).expect("query").contains(FdEvents::POLLIN)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_seqpacket_close_with_zero_length_unread_message_resets_peer() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (sender_file, receiver_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::SeqPacket,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair");
+            let sender = Socket::get_from_file(&sender_file).expect("sender socket");
+
+            let mut input = VecInputBuffer::new(b"");
+            assert_eq!(
+                sender.write(current_task, &mut input, &mut None, &mut Vec::new()).expect("write"),
+                0
+            );
+
+            std::mem::drop(receiver_file);
+            current_task.trigger_delayed_releaser();
+
+            let mut out = VecOutputBuffer::new(8);
+            assert_matches!(
+                sender.read(current_task, &mut out, SocketMessageFlags::empty()),
+                Err(e) if e == errno!(ECONNRESET)
+            );
+            let eof = sender
+                .read(current_task, &mut out, SocketMessageFlags::empty())
+                .expect("second read after ECONNRESET should return EOF");
+            assert_eq!(eof.bytes_read, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_zero_length_stream_send_does_not_report_pollin() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (sender_file, receiver_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair");
+            let sender = Socket::get_from_file(&sender_file).expect("sender socket");
+            let receiver = Socket::get_from_file(&receiver_file).expect("receiver socket");
+
+            let mut input = VecInputBuffer::new(b"");
+            assert_eq!(
+                sender.write(current_task, &mut input, &mut None, &mut Vec::new()).expect("write"),
+                0
+            );
+            assert!(
+                !receiver.query_events(current_task).expect("query").contains(FdEvents::POLLIN)
+            );
         })
         .await;
     }
