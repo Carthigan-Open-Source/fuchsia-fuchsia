@@ -8,7 +8,6 @@ package(default_applicable_licenses = ["//:license"])
 
 fidl_library(
     name = "fidl.serversuite",
-    testonly = True,
     srcs = [
         "serversuite.test.fidl",
     ],

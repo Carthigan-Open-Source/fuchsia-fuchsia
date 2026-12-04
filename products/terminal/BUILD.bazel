@@ -13,6 +13,10 @@ load(
     "fuchsia_product_bundle",
     "fuchsia_product_configuration",
 )
+load(
+    "//build/bazel/rules/assembly:package_from_fuchsia_platform.bzl",
+    "package_from_fuchsia_platform",
+)
 load("//build/info:info.bzl", "DEFAULT_PRODUCT_BUILD_INFO")
 
 package(
@@ -102,11 +106,12 @@ _PRODUCT_CACHE_PACKAGES = [
     # TODO(https://fxbug.dev/42077782): Remove once we support packages in the
     # SDK.
     "//src/diagnostics/validator/inspect:validator",
-    # Add test validation packages for use in tests.
+    # Add test validation packages for out-of-tree SDK customers (e.g. Dart
+    # FIDL tests).
     # TODO(https://fxbug.dev/42077782): Remove once we support packages in the
     # SDK and we want to put this in the SDK.
-    "//src/tests/fidl/dynsuite/client_suite/harness",
-    "//src/tests/fidl/dynsuite/server_suite/harness",
+    ":fidl_client_suite_test_harness",
+    ":fidl_server_suite_test_harness",
     # Fake services needed by Chromium tests until subpackages are supported OOT
     # and fakes are provided with the SDK. See crbug.com/1326674.
     # TODO(crbug.com/1408597): Remove once the Chromium tests package the fakes.
@@ -319,6 +324,20 @@ fuchsia_product_bundle(
         "//build/bazel/assembly/virtual_devices:arm64-emu-min",
         "//build/bazel/assembly/virtual_devices:arm64-emu-extra-large",
     ],
+)
+
+# The FIDL dynsuite test harnesses are in-tree `fx_package()`s, which must be
+# built in the 'fuchsia_platform' configuration rather than 'fuchsia_sdk'.
+package_from_fuchsia_platform(
+    name = "fidl_client_suite_test_harness",
+    package = "//src/tests/fidl/dynsuite/client_suite/harness",
+    visibility = ["//visibility:private"],
+)
+
+package_from_fuchsia_platform(
+    name = "fidl_server_suite_test_harness",
+    package = "//src/tests/fidl/dynsuite/server_suite/harness",
+    visibility = ["//visibility:private"],
 )
 
 fuchsia_prebuilt_package(

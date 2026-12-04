@@ -28,7 +28,6 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 fidl("fidl.clientsuite") {
-  testonly = true
   sources = [ "clientsuite.test.fidl" ]
   enable_hlcpp = true
   visibility = [

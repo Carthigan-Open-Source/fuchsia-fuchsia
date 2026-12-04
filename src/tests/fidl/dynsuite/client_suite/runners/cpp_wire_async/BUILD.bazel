@@ -62,7 +62,7 @@ fx_component(
 
 fx_package(
     name = "cpp_wire_async",
-    package_name = "fidl_client_suite_cpp_wire_async_client",
+    package_name = "client",
     testonly = True,
     components = [
         ":client",

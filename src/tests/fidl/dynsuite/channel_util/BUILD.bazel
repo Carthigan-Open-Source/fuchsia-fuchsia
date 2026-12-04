@@ -11,7 +11,6 @@ package(default_applicable_licenses = ["//:license"])
 
 fx_cc_library(
     name = "channel_util",
-    testonly = True,
     srcs = [
         "channel.cc",
     ],
