@@ -14,7 +14,7 @@ use fuchsia_bluetooth::types::{Channel, PeerId};
 use fuchsia_inspect as inspect;
 use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::FutureExt;
-use futures::future::{BoxFuture, FusedFuture};
+use futures::future::FusedFuture;
 use futures::lock::Mutex;
 use log::{debug, info, trace, warn};
 use std::collections::{HashMap, HashSet};
@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::rfcomm::inspect::RfcommServerInspect;
-use crate::rfcomm::session::Session;
-use crate::rfcomm::types::{SignaledTask, status_to_rls_error};
+use crate::rfcomm::session::{Session, SessionRunner};
+use crate::rfcomm::types::status_to_rls_error;
 use crate::types::ConnectionReceiverClient;
 
 /// An RFCOMM client that is registered with the RFCOMM server.
@@ -144,13 +144,13 @@ impl Clients {
     }
 }
 
-/// A `Future` associated with an active RFCOMM session in [`RfcommServer`].
+/// A `Future` that drives an active RFCOMM session in [`RfcommServer`].
 ///
 /// Resolves when the session terminates and removes the peer's session entry from `RfcommServer`.
 /// Dropping `SessionFuture` early detaches and tears down the session immediately.
 #[must_use = "SessionFuture must be polled to drive the RFCOMM session"]
 pub struct SessionFuture {
-    inner: BoxFuture<'static, ()>,
+    runner: SessionRunner,
     detached_session: Option<DetachableWeak<PeerId, Session>>,
 }
 
@@ -164,7 +164,7 @@ impl Future for SessionFuture {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let res = self.inner.poll_unpin(cx);
+        let res = self.runner.poll_unpin(cx);
         if res.is_ready()
             && let Some(session) = self.detached_session.take()
         {
@@ -314,15 +314,14 @@ impl RfcommServer {
             }
             .boxed()
         });
-        let mut session = Session::create(peer_id, l2cap, channel_opened_callback);
+        let (mut session, runner) = Session::create(peer_id, l2cap, channel_opened_callback);
         let _ = session.iattach(self.inspect.peers(), peer_id.to_string());
-        let closed_fut = session.finished();
         if self.sessions.insert(peer_id, session).is_some() {
             debug!(peer_id:%; "Overwriting existing RFCOMM session");
         }
 
         let detached_session = self.sessions.get(&peer_id).expect("just inserted");
-        Ok(SessionFuture { inner: closed_fut, detached_session: Some(detached_session) })
+        Ok(SessionFuture { runner, detached_session: Some(detached_session) })
     }
 
     /// Handles a `RfcommTest` FIDL request.
