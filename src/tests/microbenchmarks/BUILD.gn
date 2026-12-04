@@ -128,6 +128,7 @@ executable("fuchsia_microbenchmarks_bin") {
     sources += [
       # Uses `zx_restricted_*()` which is available in the 'next' vdso.
       "restricted_enter.cc",
+      "restricted_enter_common.cc",
     ]
   }
 
