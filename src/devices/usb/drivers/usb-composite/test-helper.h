@@ -5,9 +5,15 @@
 #ifndef SRC_DEVICES_USB_DRIVERS_USB_COMPOSITE_TEST_HELPER_H_
 #define SRC_DEVICES_USB_DRIVERS_USB_COMPOSITE_TEST_HELPER_H_
 
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/test_base.h>
 #include <fuchsia/hardware/usb/cpp/banjo-mock.h>
 
 #include <cstring>
+#include <vector>
+
+#include <fbl/auto_lock.h>
+#include <fbl/mutex.h>
 
 // Some test utilities in "fuchsia/hardware/usb/function/cpp/banjo-mock.h" expect the following
 // operators to be implemented.
@@ -44,6 +50,39 @@ class MockUsb : public ddk::MockUsb {
         ss_com_desc ? *ss_com_desc : usb_ss_ep_comp_descriptor_t{}, enable);
     return std::get<0>(ret);
   }
+};
+
+class FakeUsbFidlServer : public fidl::testing::TestBase<fuchsia_hardware_usb::Usb> {
+ public:
+  void ConnectToEndpoint(ConnectToEndpointRequest& request,
+                         ConnectToEndpointCompleter::Sync& completer) override {
+    {
+      fbl::AutoLock lock(&lock_);
+      connected_endpoints_.push_back(request.ep_addr());
+    }
+    completer.Reply(fit::ok());
+  }
+  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb::Usb> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+  fidl::ProtocolHandler<fuchsia_hardware_usb::Usb> CreateHandler(async_dispatcher_t* dispatcher) {
+    return bindings_.CreateHandler(this, dispatcher, fidl::kIgnoreBindingClosure);
+  }
+
+  std::vector<uint8_t> TakeConnectedEndpoints() {
+    fbl::AutoLock lock(&lock_);
+    std::vector<uint8_t> result = std::move(connected_endpoints_);
+    connected_endpoints_.clear();
+    return result;
+  }
+
+ private:
+  fbl::Mutex lock_;
+  std::vector<uint8_t> connected_endpoints_ __TA_GUARDED(lock_);
+  fidl::ServerBindingGroup<fuchsia_hardware_usb::Usb> bindings_;
 };
 
 }  // namespace usb_composite

@@ -15,7 +15,10 @@
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/outgoing/cpp/outgoing_directory.h>
 
+#include <array>
+#include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -213,14 +216,6 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
   }
   void ResetEndpoint(ResetEndpointRequest& request,
                      ResetEndpointCompleter::Sync& completer) override {
-    constexpr uint32_t kMask = 0x7FU;
-    constexpr uint32_t kReservedMask = 0x70U;
-    const uint32_t ep_addr = request.ep_address();
-    const uint32_t ep_num = ep_addr & kMask;
-    if ((ep_num == 0 && ep_addr != 0) || ep_num > 15 || (ep_addr & kReservedMask) != 0) {
-      completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
-      return;
-    }
     zx_status_t status = UsbResetEndpoint(request.ep_address());
     if (status != ZX_OK) {
       completer.Reply(fit::as_error(status));
@@ -268,7 +263,14 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
                                                       size_t* out_desc_actual);
   zx_status_t UsbCompositeClaimInterface(const usb_interface_descriptor_t* desc, uint32_t length);
 
-  bool ContainsInterface(uint8_t interface_id);
+  using ActiveEndpointOffsetsArray = std::array<std::optional<size_t>, USB_MAX_EPS>;
+
+  bool ContainsInterface(uint8_t interface_id) const;
+  // Returns true if |ep_address| is a valid non-zero endpoint belonging to any interface
+  // (including alternate settings) owned by this UsbInterface.
+  bool ContainsEndpoint(uint8_t ep_address) const;
+  zx_status_t CheckInterfaceAccess(uint8_t interface_id) const;
+  // Must be called with the composite's lock held.
   zx_status_t SetAltSetting(uint8_t interface_id, uint8_t alt_setting);
 
   inline uint8_t usb_class() const { return usb_class_; }
@@ -281,7 +283,14 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
 
   zx_status_t Init(const void* descriptors, size_t desc_length, uint8_t last_interface_id,
                    uint8_t usb_class, uint8_t usb_subclass, uint8_t usb_protocol);
+  // Serialized by the composite's lock after publication (called single-threaded during Create()).
   zx_status_t ConfigureEndpoints(uint8_t interface_id, uint8_t alt_setting);
+  bool IsOwnedInterface(uint8_t interface_id) const;
+  bool IsOwnedEndpoint(uint8_t ep_address) const;
+  zx_status_t CheckEndpointAccess(uint8_t ep_address) const;
+  zx_status_t CheckEndpointOrEp0Access(uint8_t ep_address) const;
+  // Serialized by the composite's lock after publication (called single-threaded during Init()).
+  void RecordOwnedEndpoints();
 
   // Called when |controller_| is closed by the driver framework.
   void OnControllerClosed(async_dispatcher_t* dispatcher, async::WaitBase* wait, zx_status_t status,
@@ -299,14 +308,28 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
   uint8_t usb_subclass_;
   uint8_t usb_protocol_;
 
-  // ID of the last interface in the descriptor list.
-  uint8_t last_interface_id_;
+  // ID of the last interface in the descriptor list. Written under the composite's lock after
+  // publication and read lock-free via acquire/release atomics.
+  std::atomic<uint8_t> last_interface_id_{0};
 
+  // Descriptor bytes owned by this interface. Guarded by the composite's lock after publication.
   fbl::Array<uint8_t> descriptors_;
 
-  // Descriptors for currently active endpoints.
-  // These point into descriptor_'s storage.
-  const usb_endpoint_descriptor_t* active_endpoints_[USB_MAX_EPS] = {};
+  // Byte offsets into |descriptors_| for currently active endpoints.
+  // Guarded by the composite's lock after publication.
+  ActiveEndpointOffsetsArray active_endpoints_ = {};
+
+  // Monotonic 256-bit mask of alt-0 interface numbers owned by this interface.
+  // Bits are only set (never cleared) via release atomics and read lock-free via acquire atomics.
+  std::array<std::atomic<uint64_t>, 4> owned_interfaces_{};
+
+  // Monotonic bitmask of non-zero endpoints owned by this interface across all alternate settings.
+  // Bits are only set (never cleared) via release atomics and read lock-free via acquire atomics.
+  static_assert(USB_MAX_EPS <= 32, "owned_endpoints_ bitmask requires USB_MAX_EPS <= 32");
+  std::atomic<uint32_t> owned_endpoints_{0};
+
+  // Set when AsyncRemove() is called, revoking access to owned interfaces and endpoints.
+  std::atomic<bool> removed_{false};
 
   // Banjo protocols served to the child driver through |compat_server_|.
   compat::BanjoServer usb_banjo_server_{ZX_PROTOCOL_USB, this, &usb_protocol_ops_};

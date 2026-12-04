@@ -36,7 +36,7 @@ class UsbComposite : public fdf::DriverBase2 {
   void Stop(fdf::StopCompleter completer) override;
 
   zx_status_t ClaimInterface(uint8_t interface_id);
-  zx_status_t SetInterface(uint8_t interface_id, uint8_t alt_setting);
+  zx_status_t SetInterface(uint8_t interface_id, uint8_t alt_setting, const UsbInterface* caller);
   zx_status_t GetAdditionalDescriptorList(uint8_t last_interface_id, uint8_t* out_desc_list,
                                           size_t desc_count, size_t* out_desc_actual);
 
@@ -44,6 +44,7 @@ class UsbComposite : public fdf::DriverBase2 {
   inline const usb_configuration_descriptor_t* GetConfigurationDescriptor() const {
     return reinterpret_cast<usb_configuration_descriptor_t*>(config_desc_.data());
   }
+  fbl::Mutex* lock() __TA_RETURN_CAPABILITY(lock_) { return &lock_; }
 
   // Called by |interface| once its child node has been removed. Destroys |interface|. Must be
   // called on the driver dispatcher.

@@ -22,10 +22,11 @@ namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 namespace usb_composite {
 
-// Serves |usb_| to the driver as its parent's Banjo USB protocol.
+// Serves |usb_| and |fidl_usb_| to the driver as its parent's Banjo and FIDL USB protocols.
 class Environment : public fdf_testing::Environment {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
+    async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
     compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB};
     config.callbacks[ZX_PROTOCOL_USB] = [this]() {
       return compat::DeviceServer::GenericProtocol{
@@ -34,14 +35,22 @@ class Environment : public fdf_testing::Environment {
       };
     };
     device_server_.Initialize(component::kDefaultInstance, std::nullopt, std::move(config));
-    return zx::make_result(
-        device_server_.Serve(fdf::Dispatcher::GetCurrent()->async_dispatcher(), &to_driver_vfs));
+    zx_status_t status = device_server_.Serve(dispatcher, &to_driver_vfs);
+    if (status != ZX_OK) {
+      return zx::error(status);
+    }
+    return to_driver_vfs.AddService<fuchsia_hardware_usb::UsbService>(
+        fuchsia_hardware_usb::UsbService::InstanceHandler({
+            .device = fidl_usb_.CreateHandler(dispatcher),
+        }));
   }
 
   MockUsb& usb() { return usb_; }
+  FakeUsbFidlServer& fidl_usb() { return fidl_usb_; }
 
  private:
   MockUsb usb_;
+  FakeUsbFidlServer fidl_usb_;
   compat::DeviceServer device_server_;
 };
 
@@ -114,10 +123,17 @@ class UsbCompositeTest : public zxtest::Test {
 
     // Interfaces are stored in the order they were published.
     driver_test_.RunInDriverContext([&](UsbComposite& driver) {
-      fbl::AutoLock _(&driver.lock_);
-      ASSERT_EQ(driver.interfaces_.size(), expected.size());
+      std::vector<UsbInterface*> interfaces;
+      {
+        fbl::AutoLock _(&driver.lock_);
+        ASSERT_EQ(driver.interfaces_.size(), expected.size());
+        interfaces.reserve(driver.interfaces_.size());
+        for (const auto& intf : driver.interfaces_) {
+          interfaces.push_back(intf.get());
+        }
+      }
       for (size_t i = 0; i < expected.size(); i++) {
-        UsbInterface* intf = driver.interfaces_[i].get();
+        UsbInterface* intf = interfaces[i];
         ASSERT_EQ(intf->UsbGetDescriptorsLength(), expected[i].length);
         std::vector<uint8_t> desc(expected[i].length);
         size_t actual;
@@ -133,6 +149,11 @@ class UsbCompositeTest : public zxtest::Test {
       fbl::AutoLock _(&driver.lock_);
       driver.interface_statuses_[interface_id] = UsbComposite::InterfaceStatus::CLAIMED;
     });
+  }
+
+  static UsbInterface* GetInterface(UsbComposite& driver, uint8_t interface_id) {
+    fbl::AutoLock _(&driver.lock_);
+    return driver.GetInterfaceById(interface_id);
   }
 
   // Waits until the child node |name| has been removed and the driver has destroyed the
@@ -404,10 +425,14 @@ TEST_F(NoAssociationCompositeTest, SetInterfaceTest) {
                          ZX_TIME_INFINITE, std::vector<uint8_t>{});
   });
   driver_test_.RunInDriverContext([](UsbComposite& driver) {
-    EXPECT_OK(driver.SetInterface(1, 1));
+    UsbInterface* intf1 = GetInterface(driver, 1);
+    ASSERT_NOT_NULL(intf1);
 
-    // interface_id not found
-    EXPECT_EQ(driver.SetInterface(3, 1), ZX_ERR_INVALID_ARGS);
+    EXPECT_OK(driver.SetInterface(1, 1, intf1));
+
+    // interface_id not found or null caller
+    EXPECT_EQ(driver.SetInterface(3, 1, intf1), ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(driver.SetInterface(1, 1, nullptr), ZX_ERR_INVALID_ARGS);
   });
 }
 
@@ -419,6 +444,129 @@ TEST_F(NoAssociationCompositeTest, GetAdditionalDescriptorListTest) {
     EXPECT_EQ(actual, sizeof(desc_list));
     EXPECT_BYTES_EQ(desc_list, &kTestInterface.interface3, actual);
   });
+}
+
+TEST_F(NoAssociationCompositeTest, AccessControlTest) {
+  // Connect via FIDL to ifc-000 (interface 0: eps 0x81, 0x02, alt1 0x85, 0x03).
+  zx::result client_end = driver_test_.Connect<fuchsia_hardware_usb::UsbService::Device>("ifc-000");
+  ASSERT_OK(client_end);
+  fidl::SyncClient<fuchsia_hardware_usb::Usb> client(std::move(*client_end));
+
+  // Connecting to ifc-000's own endpoint succeeds; connecting to ifc-001's endpoint (0x82, 0x01)
+  // fails with ZX_ERR_INVALID_ARGS.
+  {
+    auto ep_ok = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+    ASSERT_OK(ep_ok);
+    EXPECT_TRUE(client->ConnectToEndpoint({0x81, std::move(ep_ok->server)}).is_ok());
+
+    auto ep_alt_ok = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+    ASSERT_OK(ep_alt_ok);
+    EXPECT_TRUE(client->ConnectToEndpoint({0x85, std::move(ep_alt_ok->server)}).is_ok());
+
+    for (uint8_t bad_ep :
+         {uint8_t{0x00}, uint8_t{0x80}, uint8_t{0x82}, uint8_t{0x01}, uint8_t{0x91}}) {
+      auto ep_bad = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+      ASSERT_OK(ep_bad);
+      auto res = client->ConnectToEndpoint({bad_ep, std::move(ep_bad->server)});
+      ASSERT_TRUE(res.is_error());
+      ASSERT_TRUE(res.error_value().is_domain_error());
+      EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+    }
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fidl_usb().TakeConnectedEndpoints(), (std::vector<uint8_t>{0x81, 0x85}));
+  });
+
+  // FIDL SetInterface for owned interface 0 succeeds through UsbComposite::SetInterface; foreign
+  // interface 1 is rejected.
+  {
+    WithUsb([](MockUsb& usb) {
+      usb.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep1_2, {}, false);
+      usb.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep1_alt1_2, {}, true);
+      usb.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep1_1, {}, false);
+      usb.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep1_alt1_1, {}, true);
+      usb.ExpectControlOut(ZX_OK, kStandardInterfaceOut,
+                           fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), 1, 0,
+                           ZX_TIME_INFINITE, std::vector<uint8_t>{});
+    });
+    EXPECT_TRUE(client->SetInterface({0, 1}).is_ok());
+
+    auto res = client->SetInterface({1, 1});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+
+  auto expect_rejected = [](UsbInterface* intf, usb_request_t req,
+                            zx_status_t expected_status = ZX_ERR_INVALID_ARGS) {
+    struct CallbackCtx {
+      bool callback_called = false;
+      zx_status_t expected_status;
+    } ctx{.expected_status = expected_status};
+    usb_request_complete_callback_t cb = {
+        .callback =
+            [](void* raw_ctx, usb_request_t* request) {
+              auto* cb_ctx = static_cast<CallbackCtx*>(raw_ctx);
+              EXPECT_EQ(request->response.status, cb_ctx->expected_status);
+              cb_ctx->callback_called = true;
+            },
+        .ctx = &ctx,
+    };
+    intf->UsbRequestQueue(&req, &cb);
+    EXPECT_TRUE(ctx.callback_called);
+  };
+
+  // Banjo cross-interface checks on ifc-000.
+  driver_test_.RunInDriverContext([&](UsbComposite& driver) {
+    UsbInterface* intf0 = GetInterface(driver, 0);
+    ASSERT_NOT_NULL(intf0);
+
+    // Composite SetInterface rejects mismatched caller identity under the composite lock.
+    EXPECT_EQ(driver.SetInterface(1, 1, intf0), ZX_ERR_INVALID_ARGS);
+
+    // 0x82 belongs to interface 1, not interface 0.
+    expect_rejected(intf0, {.header = {.ep_address = 0x82}});
+
+    EXPECT_EQ(intf0->UsbCancelAll(0x82), ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(intf0->UsbResetEndpoint(0x82), ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(intf0->UsbGetMaxTransferSize(0x82), 0u);
+    EXPECT_EQ(intf0->UsbSetInterface(1, 1), ZX_ERR_INVALID_ARGS);
+  });
+
+  // Legitimately claiming interface 1 transfers ownership from ifc-001 to ifc-000 and immediately
+  // revokes ifc-001's access.
+  constexpr uint32_t kInterface2Len = static_cast<uint32_t>(
+      offsetof(interface_config_t, interface3) - offsetof(interface_config_t, interface2));
+  driver_test_.RunInDriverContext([&](UsbComposite& driver) {
+    UsbInterface* intf0 = GetInterface(driver, 0);
+    UsbInterface* intf1 = GetInterface(driver, 1);
+    ASSERT_NOT_NULL(intf0);
+    ASSERT_NOT_NULL(intf1);
+
+    EXPECT_OK(intf0->UsbCompositeClaimInterface(&kTestInterface.interface2, kInterface2Len));
+    EXPECT_TRUE(intf0->ContainsInterface(1));
+    EXPECT_TRUE(intf0->ContainsEndpoint(0x82));
+    EXPECT_TRUE(intf0->ContainsEndpoint(0x01));
+
+    // ifc-001 has been marked for removal and immediately loses access to interface 1 and EP0.
+    EXPECT_FALSE(intf1->ContainsInterface(1));
+    EXPECT_FALSE(intf1->ContainsEndpoint(0x82));
+    expect_rejected(intf1, {.header = {.ep_address = 0x82}}, ZX_ERR_IO_NOT_PRESENT);
+    expect_rejected(intf1, {.header = {.ep_address = 0x00}}, ZX_ERR_IO_NOT_PRESENT);
+    expect_rejected(intf1, {.header = {.ep_address = 0x82}, .reset = true, .reset_address = 0x82},
+                    ZX_ERR_IO_NOT_PRESENT);
+    expect_rejected(intf1, {.header = {.ep_address = 0x82}, .reset = true, .reset_address = 0x00},
+                    ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(intf1->UsbSetInterface(1, 1), ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(intf1->UsbCancelAll(0x82), ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(intf1->UsbResetEndpoint(0x82), ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(intf1->UsbResetEndpoint(0x00), ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(intf1->UsbGetMaxTransferSize(0x82), 0u);
+    EXPECT_EQ(intf1->UsbGetMaxTransferSize(0x00), 0u);
+    EXPECT_EQ(driver.SetInterface(1, 1, intf1), ZX_ERR_IO_NOT_PRESENT);
+  });
+  WaitForInterfaceRemoved("ifc-001");
 }
 
 constexpr struct assoc_config_t {

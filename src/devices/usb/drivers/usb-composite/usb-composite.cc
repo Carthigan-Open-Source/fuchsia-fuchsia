@@ -318,12 +318,24 @@ zx_status_t UsbComposite::ClaimInterface(uint8_t interface_id) {
   return ZX_OK;
 }
 
-zx_status_t UsbComposite::SetInterface(uint8_t interface_id, uint8_t alt_setting) {
+zx_status_t UsbComposite::SetInterface(uint8_t interface_id, uint8_t alt_setting,
+                                       const UsbInterface* caller) {
+  if (caller == nullptr) {
+    return ZX_ERR_INVALID_ARGS;
+  }
   fbl::AutoLock lock(&lock_);
 
   for (auto& intf : interfaces_) {
-    if (intf->ContainsInterface(interface_id)) {
+    if (intf.get() == caller) {
+      if (zx_status_t status = intf->CheckInterfaceAccess(interface_id); status != ZX_OK) {
+        return status;
+      }
       return intf->SetAltSetting(interface_id, alt_setting);
+    }
+  }
+  for (const auto& intf : removed_interfaces_) {
+    if (intf.get() == caller) {
+      return ZX_ERR_IO_NOT_PRESENT;
     }
   }
   return ZX_ERR_INVALID_ARGS;

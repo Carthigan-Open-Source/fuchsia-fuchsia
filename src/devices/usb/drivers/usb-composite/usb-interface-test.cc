@@ -5,7 +5,9 @@
 #include "src/devices/usb/drivers/usb-composite/usb-interface.h"
 
 #include <lib/async-loop/cpp/loop.h>
+#include <lib/async/cpp/task.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
+#include <lib/sync/completion.h>
 #include <lib/zx/time.h>
 
 #include <queue>
@@ -54,15 +56,17 @@ zx_status_t UsbComposite::ClaimInterface(uint8_t interface_id) {
   return ZX_OK;
 }
 
-std::queue<std::tuple<uint8_t, uint8_t>> expect_set_interface_;
-void ExpectSetInterface(uint8_t interface_id, uint8_t alt_setting) {
-  expect_set_interface_.emplace(interface_id, alt_setting);
+std::queue<std::tuple<uint8_t, uint8_t, const UsbInterface*>> expect_set_interface_;
+void ExpectSetInterface(uint8_t interface_id, uint8_t alt_setting, const UsbInterface* caller) {
+  expect_set_interface_.emplace(interface_id, alt_setting, caller);
 }
-zx_status_t UsbComposite::SetInterface(uint8_t interface_id, uint8_t alt_setting) {
+zx_status_t UsbComposite::SetInterface(uint8_t interface_id, uint8_t alt_setting,
+                                       const UsbInterface* caller) {
   EXPECT_GT(expect_set_interface_.size(), 0);
   auto expected = expect_set_interface_.front();
   EXPECT_EQ(std::get<0>(expected), interface_id);
   EXPECT_EQ(std::get<1>(expected), alt_setting);
+  EXPECT_EQ(std::get<2>(expected), caller);
   expect_set_interface_.pop();
   return ZX_OK;
 }
@@ -78,8 +82,17 @@ class UsbInterfaceTest : public zxtest::Test {
     EXPECT_TRUE(expect_claim_interface_.empty());
     EXPECT_TRUE(expect_set_interface_.empty());
 
+    fidl_client_ = {};
+    if (fidl_binding_.has_value()) {
+      RunOnDispatcher(loop_.dispatcher(), [&] { fidl_binding_.reset(); });
+    }
+    loop_.Shutdown();
     // The interface holds a pointer to the composite, so it must go first.
     dut_.reset();
+    if (parent_fidl_binding_.has_value()) {
+      RunOnDispatcher(parent_loop_.dispatcher(), [&] { parent_fidl_binding_.reset(); });
+    }
+    parent_loop_.Shutdown();
     composite_.reset();
   }
 
@@ -93,27 +106,55 @@ class UsbInterfaceTest : public zxtest::Test {
     composite_->config_desc_.reset(config_desc, config_length);
   }
 
-  uint8_t last_interface_id() { return dut_->last_interface_id_; }
+  uint8_t last_interface_id() { return dut_->last_interface_id_.load(std::memory_order_acquire); }
 
  protected:
   MockUsb usb_;
+  FakeUsbFidlServer parent_fidl_server_;
 
   ddk::UsbProtocolClient usb_client_;
+  fidl::SyncClient<fuchsia_hardware_usb::Usb> fidl_client_;
   // Never started; only used for its descriptors and the stubbed methods above.
   std::unique_ptr<UsbComposite> composite_ = std::make_unique<UsbComposite>();
   ddk::UsbCompositeProtocolClient composite_client_;
   std::unique_ptr<usb_composite::UsbInterface> dut_;
 
  private:
+  template <typename Fn>
+  static void RunOnDispatcher(async_dispatcher_t* dispatcher, Fn&& fn) {
+    sync_completion_t done;
+    ASSERT_OK(async::PostTask(dispatcher, [&] {
+      fn();
+      sync_completion_signal(&done);
+    }));
+    sync_completion_wait(&done, ZX_TIME_INFINITE);
+  }
+
   template <typename T>
   void SetUpInterface(const T* descriptor, size_t desc_length) {
-    auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb::Usb>();
-    ASSERT_OK(endpoints);
+    ASSERT_OK(parent_loop_.StartThread("parent-usb-fidl"));
+    ASSERT_OK(loop_.StartThread("usb-interface-fidl"));
+
+    auto parent_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb::Usb>();
+    ASSERT_OK(parent_endpoints);
+    RunOnDispatcher(parent_loop_.dispatcher(), [&] {
+      parent_fidl_binding_.emplace(parent_loop_.dispatcher(), std::move(parent_endpoints->server),
+                                   &parent_fidl_server_, fidl::kIgnoreBindingClosure);
+    });
+
     zx::result ifc = UsbInterface::Create(composite_.get(), ddk::UsbProtocolClient(usb_.GetProto()),
-                                          std::move(endpoints->client), descriptor, desc_length,
-                                          loop_.dispatcher());
+                                          std::move(parent_endpoints->client), descriptor,
+                                          desc_length, loop_.dispatcher());
     ASSERT_OK(ifc);
     dut_ = std::move(ifc.value());
+
+    auto client_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb::Usb>();
+    ASSERT_OK(client_endpoints);
+    RunOnDispatcher(loop_.dispatcher(), [&] {
+      fidl_binding_.emplace(loop_.dispatcher(), std::move(client_endpoints->server), dut_.get(),
+                            fidl::kIgnoreBindingClosure);
+    });
+    fidl_client_.Bind(std::move(client_endpoints->client));
 
     // Fetch the Banjo protocols the same way a child driver would, through the compat callbacks.
     compat::DeviceServer::GenericProtocol generic_usb = dut_->usb_banjo_server_.callback()();
@@ -133,7 +174,10 @@ class UsbInterfaceTest : public zxtest::Test {
   }
 
   fdf_testing::ScopedGlobalLogger logger_;
+  async::Loop parent_loop_{&kAsyncLoopConfigNeverAttachToThread};
   async::Loop loop_{&kAsyncLoopConfigNeverAttachToThread};
+  std::optional<fidl::ServerBinding<fuchsia_hardware_usb::Usb>> fidl_binding_;
+  std::optional<fidl::ServerBinding<fuchsia_hardware_usb::Usb>> parent_fidl_binding_;
 };
 
 // The interface configuration corresponding to a Interface with two endpoints and one alternate
@@ -244,8 +288,11 @@ TEST_F(NoAssociationInterfaceTest, UsbProtocolTest) {
   EXPECT_EQ(actual, read_buffer.size());
   EXPECT_BYTES_EQ(read_buffer.data(), expected_read_buffer.data(), actual);
 
-  // Made up values for testing
   usb_request_t expected_req = {
+      .header =
+          {
+              .ep_address = kTestInterface.ep1.b_endpoint_address,
+          },
       .size = 1243,
       .offset = 235,
   };
@@ -261,19 +308,17 @@ TEST_F(NoAssociationInterfaceTest, UsbProtocolTest) {
   usb_.ExpectGetConfiguration(8);
   EXPECT_EQ(usb_client_.GetConfiguration(), 8);
 
-  usb_.ExpectSetConfiguration(ZX_OK, 6);
-  EXPECT_OK(usb_client_.SetConfiguration(6));
+  EXPECT_EQ(usb_client_.SetConfiguration(6), ZX_ERR_NOT_SUPPORTED);
 
   EXPECT_EQ(usb_client_.EnableEndpoint(nullptr, nullptr, false), ZX_ERR_NOT_SUPPORTED);
 
-  usb_.ExpectResetEndpoint(ZX_OK, 19);
-  EXPECT_OK(usb_client_.ResetEndpoint(19));
+  usb_.ExpectResetEndpoint(ZX_OK, kTestInterface.ep1.b_endpoint_address);
+  EXPECT_OK(usb_client_.ResetEndpoint(kTestInterface.ep1.b_endpoint_address));
 
-  usb_.ExpectResetDevice(ZX_OK);
-  EXPECT_OK(usb_client_.ResetDevice());
+  EXPECT_EQ(usb_client_.ResetDevice(), ZX_ERR_NOT_SUPPORTED);
 
-  usb_.ExpectGetMaxTransferSize(914, 14);
-  EXPECT_EQ(usb_client_.GetMaxTransferSize(14), 914);
+  usb_.ExpectGetMaxTransferSize(914, kTestInterface.ep2.b_endpoint_address);
+  EXPECT_EQ(usb_client_.GetMaxTransferSize(kTestInterface.ep2.b_endpoint_address), 914);
 
   usb_.ExpectGetDeviceId(9);
   EXPECT_EQ(usb_client_.GetDeviceId(), 9);
@@ -311,8 +356,8 @@ TEST_F(NoAssociationInterfaceTest, UsbProtocolTest) {
   EXPECT_EQ(actual, expected_config.size());
   EXPECT_BYTES_EQ(expected_config.data(), config.data(), expected_config.size());
 
-  usb_.ExpectCancelAll(ZX_OK, 5);
-  EXPECT_OK(usb_client_.CancelAll(5));
+  usb_.ExpectCancelAll(ZX_OK, kTestInterface.ep1.b_endpoint_address);
+  EXPECT_OK(usb_client_.CancelAll(kTestInterface.ep1.b_endpoint_address));
 
   usb_.ExpectGetCurrentFrame(52);
   EXPECT_EQ(usb_client_.GetCurrentFrame(), 52);
@@ -320,8 +365,245 @@ TEST_F(NoAssociationInterfaceTest, UsbProtocolTest) {
   usb_.ExpectGetRequestSize(983);
   EXPECT_EQ(usb_client_.GetRequestSize(), 983);
 
-  ExpectSetInterface(4, 2);
-  EXPECT_OK(usb_client_.SetInterface(4, 2));
+  ExpectSetInterface(0, 1, dut_.get());
+  EXPECT_OK(usb_client_.SetInterface(0, 1));
+}
+
+TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
+  InitTest();
+
+  constexpr uint8_t kOwnedEp0 = kTestInterface.ep1.b_endpoint_address;         // 0x81 (alt 0)
+  constexpr uint8_t kOwnedAltEp = kTestInterface.ep1_alt1.b_endpoint_address;  // 0x07 (alt 1)
+  constexpr uint8_t kForeignEp = 0x82;
+  constexpr uint8_t kReservedAliasEp = 0x91;   // reserved bit 4 set on 0x81
+  constexpr uint8_t kReservedAliasEp2 = 0x12;  // reserved bit 4 set on 0x02
+
+  EXPECT_TRUE(dut_->ContainsEndpoint(kOwnedEp0));
+  EXPECT_TRUE(dut_->ContainsEndpoint(kTestInterface.ep2.b_endpoint_address));
+  EXPECT_TRUE(dut_->ContainsEndpoint(kOwnedAltEp));
+  EXPECT_FALSE(dut_->ContainsEndpoint(0x00));
+  EXPECT_FALSE(dut_->ContainsEndpoint(0x80));
+  EXPECT_FALSE(dut_->ContainsEndpoint(kForeignEp));
+  EXPECT_FALSE(dut_->ContainsEndpoint(kReservedAliasEp));
+  EXPECT_FALSE(dut_->ContainsEndpoint(kReservedAliasEp2));
+
+  // Banjo RequestQueue: owned endpoints (including alternate settings) succeed.
+  {
+    usb_request_t req = {.header = {.ep_address = kOwnedAltEp}};
+    usb_request_complete_callback_t cb = {};
+    usb_.ExpectRequestQueue(req, cb);
+    usb_client_.RequestQueue(&req, &cb);
+  }
+
+  auto expect_rejected = [&](usb_request_t req, zx_status_t expected_status = ZX_ERR_INVALID_ARGS) {
+    struct CallbackCtx {
+      bool completed = false;
+      zx_status_t expected_status;
+    } ctx{.expected_status = expected_status};
+    usb_request_complete_callback_t cb = {
+        .callback =
+            [](void* raw_ctx, usb_request_t* request) {
+              auto* cb_ctx = static_cast<CallbackCtx*>(raw_ctx);
+              EXPECT_EQ(request->response.status, cb_ctx->expected_status);
+              cb_ctx->completed = true;
+            },
+        .ctx = &ctx,
+    };
+    usb_client_.RequestQueue(&req, &cb);
+    EXPECT_TRUE(ctx.completed);
+  };
+
+  // Banjo RequestQueue: foreign, invalid, and reserved-bit aliased endpoints are rejected.
+  for (uint8_t bad_ep : {kForeignEp, uint8_t{0x80}, kReservedAliasEp, kReservedAliasEp2}) {
+    expect_rejected({.header = {.ep_address = bad_ep}});
+  }
+
+  // Banjo RequestQueue: reset request validates reset_address even when header.ep_address is owned.
+  {
+    usb_request_t req = {
+        .header = {.ep_address = kOwnedEp0},
+        .reset = true,
+        .reset_address = kForeignEp,
+    };
+    expect_rejected(req);
+
+    // Owned reset_address and EP0 reset_address are forwarded.
+    usb_request_complete_callback_t cb = {};
+    req.reset_address = kOwnedEp0;
+    usb_.ExpectRequestQueue(req, cb);
+    usb_client_.RequestQueue(&req, &cb);
+
+    req.reset_address = 0;
+    usb_.ExpectRequestQueue(req, cb);
+    usb_client_.RequestQueue(&req, &cb);
+  }
+
+  // Banjo SetInterface, ResetEndpoint, CancelAll, GetMaxTransferSize.
+  EXPECT_EQ(usb_client_.SetInterface(1, 0), ZX_ERR_INVALID_ARGS);
+
+  usb_.ExpectResetEndpoint(ZX_OK, 0);
+  EXPECT_OK(usb_client_.ResetEndpoint(0));
+  EXPECT_EQ(usb_client_.ResetEndpoint(0x80), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(usb_client_.ResetEndpoint(kForeignEp), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(usb_client_.ResetEndpoint(kReservedAliasEp), ZX_ERR_INVALID_ARGS);
+
+  EXPECT_EQ(usb_client_.CancelAll(0), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(usb_client_.CancelAll(0x80), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(usb_client_.CancelAll(kForeignEp), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(usb_client_.CancelAll(kReservedAliasEp), ZX_ERR_INVALID_ARGS);
+  usb_.ExpectCancelAll(ZX_OK, kOwnedAltEp);
+  EXPECT_OK(usb_client_.CancelAll(kOwnedAltEp));
+
+  usb_.ExpectGetMaxTransferSize(64, 0);
+  EXPECT_EQ(usb_client_.GetMaxTransferSize(0), 64u);
+  usb_.ExpectGetMaxTransferSize(1024, kOwnedAltEp);
+  EXPECT_EQ(usb_client_.GetMaxTransferSize(kOwnedAltEp), 1024u);
+  EXPECT_EQ(usb_client_.GetMaxTransferSize(0x80), 0u);
+  EXPECT_EQ(usb_client_.GetMaxTransferSize(kForeignEp), 0u);
+  EXPECT_EQ(usb_client_.GetMaxTransferSize(kReservedAliasEp), 0u);
+
+  // FIDL ConnectToEndpoint: owned endpoints (including alternate settings) succeed; EP0, invalid,
+  // reserved-bit aliased, and foreign endpoints fail with ZX_ERR_INVALID_ARGS.
+  {
+    for (uint8_t ok_ep : {kOwnedEp0, kTestInterface.ep2.b_endpoint_address, kOwnedAltEp}) {
+      auto ep = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+      ASSERT_OK(ep);
+      auto res = fidl_client_->ConnectToEndpoint({ok_ep, std::move(ep->server)});
+      ASSERT_TRUE(res.is_ok(), "ConnectToEndpoint(0x%02x) failed", ok_ep);
+    }
+    EXPECT_EQ(
+        parent_fidl_server_.TakeConnectedEndpoints(),
+        (std::vector<uint8_t>{kOwnedEp0, kTestInterface.ep2.b_endpoint_address, kOwnedAltEp}));
+
+    for (uint8_t bad_ep :
+         {uint8_t{0x00}, uint8_t{0x80}, kForeignEp, kReservedAliasEp, kReservedAliasEp2}) {
+      auto ep = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+      ASSERT_OK(ep);
+      auto res = fidl_client_->ConnectToEndpoint({bad_ep, std::move(ep->server)});
+      ASSERT_TRUE(res.is_error());
+      ASSERT_TRUE(res.error_value().is_domain_error());
+      EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+    }
+    EXPECT_TRUE(parent_fidl_server_.TakeConnectedEndpoints().empty());
+  }
+
+  // FIDL SetInterface, ControlTransfer SET_INTERFACE, ResetEndpoint, SetConfiguration, and
+  // EnableEndpoint.
+  {
+    ExpectSetInterface(0, 1, dut_.get());
+    EXPECT_TRUE(fidl_client_->SetInterface({0, 1}).is_ok());
+
+    auto set_intf_err = fidl_client_->SetInterface({1, 0});
+    ASSERT_TRUE(set_intf_err.is_error());
+    ASSERT_TRUE(set_intf_err.error_value().is_domain_error());
+    EXPECT_EQ(set_intf_err.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+
+    auto make_set_interface_transfer = [](uint16_t w_index, uint16_t w_value,
+                                          std::vector<uint8_t> write_data = {}) {
+      const uint16_t w_length = static_cast<uint16_t>(write_data.size());
+      return fuchsia_hardware_usb::UsbControlTransferRequest{{
+          .setup = {{
+              .bm_request_type = kStandardInterfaceOut,
+              .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface),
+              .w_value = w_value,
+              .w_index = w_index,
+              .w_length = w_length,
+          }},
+          .write_data = std::move(write_data),
+      }};
+    };
+
+    ExpectSetInterface(0, 1, dut_.get());
+    EXPECT_TRUE(fidl_client_->ControlTransfer(make_set_interface_transfer(0, 1)).is_ok());
+
+    auto expect_set_interface_transfer_error = [&](uint16_t w_index, uint16_t w_value,
+                                                   std::vector<uint8_t> write_data,
+                                                   zx_status_t expected_status) {
+      auto res = fidl_client_->ControlTransfer(
+          make_set_interface_transfer(w_index, w_value, std::move(write_data)));
+      ASSERT_TRUE(res.is_error());
+      ASSERT_TRUE(res.error_value().is_domain_error());
+      EXPECT_EQ(res.error_value().domain_error(), expected_status);
+    };
+    expect_set_interface_transfer_error(/*w_index=*/1, /*w_value=*/0, {}, ZX_ERR_INVALID_ARGS);
+    expect_set_interface_transfer_error(/*w_index=*/0x0100, /*w_value=*/0, {}, ZX_ERR_INVALID_ARGS);
+    expect_set_interface_transfer_error(/*w_index=*/0, /*w_value=*/0x0100, {}, ZX_ERR_INVALID_ARGS);
+    expect_set_interface_transfer_error(/*w_index=*/0, /*w_value=*/1, {0x42}, ZX_ERR_INVALID_ARGS);
+
+    usb_.ExpectResetEndpoint(ZX_OK, 0);
+    EXPECT_TRUE(fidl_client_->ResetEndpoint({0}).is_ok());
+    usb_.ExpectResetEndpoint(ZX_OK, kOwnedEp0);
+    EXPECT_TRUE(fidl_client_->ResetEndpoint({kOwnedEp0}).is_ok());
+    for (uint8_t bad_ep : {uint8_t{0x80}, kForeignEp, kReservedAliasEp}) {
+      auto res = fidl_client_->ResetEndpoint({bad_ep});
+      ASSERT_TRUE(res.is_error());
+      ASSERT_TRUE(res.error_value().is_domain_error());
+      EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+    }
+
+    auto set_cfg_err = fidl_client_->SetConfiguration({1});
+    ASSERT_TRUE(set_cfg_err.is_error());
+    ASSERT_TRUE(set_cfg_err.error_value().is_domain_error());
+    EXPECT_EQ(set_cfg_err.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
+
+    auto enable_ep_err = fidl_client_->EnableEndpoint({{}, {}, true});
+    ASSERT_TRUE(enable_ep_err.is_error());
+    ASSERT_TRUE(enable_ep_err.error_value().is_domain_error());
+    EXPECT_EQ(enable_ep_err.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
+  }
+
+  // Post-removal revocation: once AsyncRemove() is called, Banjo and FIDL operations on previously
+  // owned interfaces, endpoints, and EP0 fail with ZX_ERR_IO_NOT_PRESENT.
+  dut_->AsyncRemove();
+  EXPECT_FALSE(dut_->ContainsInterface(0));
+  EXPECT_FALSE(dut_->ContainsEndpoint(kOwnedEp0));
+  expect_rejected({.header = {.ep_address = kOwnedEp0}}, ZX_ERR_IO_NOT_PRESENT);
+  expect_rejected({.header = {.ep_address = 0}}, ZX_ERR_IO_NOT_PRESENT);
+  expect_rejected({.header = {.ep_address = kOwnedEp0}, .reset = true, .reset_address = kOwnedEp0},
+                  ZX_ERR_IO_NOT_PRESENT);
+  expect_rejected({.header = {.ep_address = kOwnedEp0}, .reset = true, .reset_address = 0},
+                  ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(usb_client_.SetInterface(0, 1), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(usb_client_.ResetEndpoint(0), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(usb_client_.ResetEndpoint(kOwnedEp0), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(usb_client_.CancelAll(kOwnedEp0), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(usb_client_.GetMaxTransferSize(0), 0u);
+  EXPECT_EQ(usb_client_.GetMaxTransferSize(kOwnedEp0), 0u);
+
+  {
+    auto ep = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+    ASSERT_OK(ep);
+    auto connect_err = fidl_client_->ConnectToEndpoint({kOwnedEp0, std::move(ep->server)});
+    ASSERT_TRUE(connect_err.is_error());
+    ASSERT_TRUE(connect_err.error_value().is_domain_error());
+    EXPECT_EQ(connect_err.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_TRUE(parent_fidl_server_.TakeConnectedEndpoints().empty());
+
+    auto set_intf_err = fidl_client_->SetInterface({0, 1});
+    ASSERT_TRUE(set_intf_err.is_error());
+    ASSERT_TRUE(set_intf_err.error_value().is_domain_error());
+    EXPECT_EQ(set_intf_err.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+
+    auto ctrl_set_intf_err = fidl_client_->ControlTransfer({{
+        .setup = {{
+            .bm_request_type = kStandardInterfaceOut,
+            .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface),
+            .w_value = 1,
+            .w_index = 0,
+            .w_length = 0,
+        }},
+    }});
+    ASSERT_TRUE(ctrl_set_intf_err.is_error());
+    ASSERT_TRUE(ctrl_set_intf_err.error_value().is_domain_error());
+    EXPECT_EQ(ctrl_set_intf_err.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+
+    for (uint8_t ep_addr : {uint8_t{0}, kOwnedEp0}) {
+      auto reset_err = fidl_client_->ResetEndpoint({ep_addr});
+      ASSERT_TRUE(reset_err.is_error());
+      ASSERT_TRUE(reset_err.error_value().is_domain_error());
+      EXPECT_EQ(reset_err.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+    }
+  }
 }
 
 TEST_F(NoAssociationInterfaceTest, GetDescriptorsTest) {
@@ -477,6 +759,7 @@ constexpr struct assoc_config {
   usb_interface_descriptor_t interface2;
   usb_endpoint_descriptor_t ep2_1;
   usb_interface_descriptor_t alt_interface2;
+  usb_endpoint_descriptor_t ep2_alt_orphan;
 } kTestInterfaceAssociation = {
     .association =
         {
@@ -568,11 +851,20 @@ constexpr struct assoc_config {
             .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
             .b_interface_number = 2,
             .b_alternate_setting = 1,
-            .b_num_endpoints = 0,
+            .b_num_endpoints = 1,
             .b_interface_class = 8,
             .b_interface_sub_class = 6,
             .b_interface_protocol = 80,
             .i_interface = 0,
+        },
+    .ep2_alt_orphan =
+        {
+            .b_length = sizeof(usb_endpoint_descriptor_t),
+            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+            .b_endpoint_address = 0x8a,
+            .bm_attributes = 2,
+            .w_max_packet_size = 1024,
+            .b_interval = 0,
         },
 };
 
@@ -609,6 +901,43 @@ TEST_F(AssociationInterfaceTest, SetAltSettingTest) {
                         fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), 1, 0,
                         ZX_TIME_INFINITE, std::vector<uint8_t>{});
   EXPECT_OK(dut_->SetAltSetting(0, 1));
+}
+
+TEST_F(AssociationInterfaceTest, AccessControlTest) {
+  InitTest();
+
+  // Both interfaces 0 and 1 belong to the IAD; interface 2 does not.
+  EXPECT_TRUE(dut_->ContainsInterface(0));
+  EXPECT_TRUE(dut_->ContainsInterface(1));
+  EXPECT_FALSE(dut_->ContainsInterface(2));
+
+  // Endpoints from both associated interfaces (and their alt settings) are allowed.
+  EXPECT_TRUE(dut_->ContainsEndpoint(kTestInterfaceAssociation.ep1_1.b_endpoint_address));
+  EXPECT_TRUE(dut_->ContainsEndpoint(kTestInterfaceAssociation.ep1_2.b_endpoint_address));
+  EXPECT_TRUE(dut_->ContainsEndpoint(kTestInterfaceAssociation.ep1_alt1.b_endpoint_address));
+  EXPECT_TRUE(dut_->ContainsEndpoint(kTestInterfaceAssociation.ep2_1.b_endpoint_address));
+  EXPECT_FALSE(dut_->ContainsEndpoint(kTestInterfaceAssociation.ep2_alt_orphan.b_endpoint_address));
+  EXPECT_FALSE(dut_->ContainsEndpoint(0x82));
+
+  ExpectSetInterface(0, 1, dut_.get());
+  EXPECT_OK(usb_client_.SetInterface(0, 1));
+  ExpectSetInterface(1, 0, dut_.get());
+  EXPECT_OK(usb_client_.SetInterface(1, 0));
+  EXPECT_EQ(usb_client_.SetInterface(2, 0), ZX_ERR_INVALID_ARGS);
+
+  auto ep_ok = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+  ASSERT_OK(ep_ok);
+  EXPECT_TRUE(fidl_client_
+                  ->ConnectToEndpoint({kTestInterfaceAssociation.ep2_1.b_endpoint_address,
+                                       std::move(ep_ok->server)})
+                  .is_ok());
+
+  auto ep_bad = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+  ASSERT_OK(ep_bad);
+  auto res = fidl_client_->ConnectToEndpoint({0x82, std::move(ep_bad->server)});
+  ASSERT_TRUE(res.is_error());
+  ASSERT_TRUE(res.error_value().is_domain_error());
+  EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
 }
 
 // Alternative Interface Association creation using Device Descriptor class/subclass/protocol.
