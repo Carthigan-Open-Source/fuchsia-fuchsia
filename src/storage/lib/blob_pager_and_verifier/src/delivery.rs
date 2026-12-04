@@ -4,7 +4,7 @@
 
 use anyhow::{Error, bail};
 use fuchsia_sync::Mutex;
-use mapping::{DELIVERY_VMO_SIZE, DeliveryCommand, RawDeliveryCommand};
+use mapping::{DELIVERY_VMO_SIZE, DeliveryCommand, RawDeliveryCommand, pager_fail_status};
 use std::collections::HashMap;
 use std::sync::Arc;
 use storage_ptr_slice::{MutPtrByteSlice, PtrByteSlice};
@@ -327,6 +327,9 @@ pub trait DeliveryQueueProvider: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Handles a FailBlob command reporting that metadata loading for `key` failed with `status`.
+    fn fail_blob(&self, key: u64, status: zx::Status) -> Result<(), Error>;
+
     /// Verifies a parent blob chunk (when `data.length > 0`), applies file-tail zeroing in-place
     /// in the delivery queue VMO, and supplies the resulting pages to the child VMO.
     fn deliver_child_pages(&self, _data: ChildData<'_>) -> Result<(), Error> {
@@ -387,6 +390,23 @@ impl DeliveryQueueProvider for TestVmoProvider {
             bail!("Unknown or expired key {key} in deliver_pages");
         }
     }
+
+    fn fail_blob(&self, key: u64, status: zx::Status) -> Result<(), Error> {
+        let vmos = self.vmos.lock();
+        if let Some(target_vmo) = vmos.get(&key) {
+            let size = target_vmo.get_size()?;
+            if size > 0 {
+                self.pager.op_range(
+                    zx::PagerOp::Fail(pager_fail_status(status)),
+                    target_vmo,
+                    0..size,
+                )?;
+            }
+            Ok(())
+        } else {
+            bail!("Unknown or expired key {key} in fail_blob");
+        }
+    }
 }
 
 const NUM_DELIVERY_THREADS: usize = 2;
@@ -432,9 +452,9 @@ impl DeliveryQueueProcessor {
         }
         while let Ok((msg, maybe_cmd)) = receiver.claim_with(|msg| {
             match DeliveryCommand::try_from(**msg) {
-                // Process `RegisterBlob` before releasing the claim lock so that any subsequent
-                // `Data` commands for this blob claimed by other worker threads observe the
-                // initialized Merkle verifier.
+                // Process `RegisterBlob` and `FailBlob` transitions (including synchronous
+                // `ZX_PAGER_OP_FAIL` calls) before releasing the claim lock so subsequent commands
+                // for this blob claimed by other worker threads cannot overtake them.
                 Ok(DeliveryCommand::RegisterBlob { key, offset, length, read_alignment }) => {
                     if !is_payload_in_bounds(msg.payload_region_offset(), offset, length) {
                         log::warn!("RegisterBlob payload out of bounds");
@@ -444,6 +464,12 @@ impl DeliveryQueueProcessor {
                         read_alignment as usize,
                     ) {
                         log::warn!(error:?; "Failed to handle RegisterBlob command");
+                    }
+                    None
+                }
+                Ok(DeliveryCommand::FailBlob { key, status }) => {
+                    if let Err(error) = provider.fail_blob(key, status) {
+                        log::warn!(error:?, key, status:?; "Failed to handle FailBlob command");
                     }
                     None
                 }
@@ -487,6 +513,9 @@ impl DeliveryQueueProcessor {
             }
             DeliveryCommand::RegisterBlob { .. } => {
                 unreachable!("RegisterBlob is handled inside claim_with")
+            }
+            DeliveryCommand::FailBlob { .. } => {
+                unreachable!("FailBlob is handled inside claim_with")
             }
             DeliveryCommand::ChildData {
                 parent_offset,
@@ -669,5 +698,67 @@ mod tests {
         assert_eq!((parent_off, slice.len()), (0, 2 * chunk_size));
         assert_eq!(child.child_length as usize, 2 * chunk_size - 4096);
         assert!(child.next_chunk().is_none());
+    }
+
+    #[fuchsia::test]
+    fn test_fail_blob_delivery_command_and_test_vmo_provider() {
+        let pager =
+            Arc::new(zx::Pager::create(zx::PagerOptions::empty()).expect("Pager::create failed"));
+        let port = zx::Port::create();
+        let delivery_vmo = zx::Vmo::create(DELIVERY_VMO_SIZE).expect("create delivery_vmo failed");
+        let sender = SyncSender::<RawDeliveryCommand>::new(
+            delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate delivery_vmo for sender failed"),
+            page_size().into(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("SyncSender::new failed");
+        let receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate delivery_vmo for receiver failed"),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("Receiver::new failed");
+
+        let provider = Arc::new(TestVmoProvider::new(
+            pager.clone(),
+            delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate delivery_vmo for provider failed"),
+        ));
+        let _processor = DeliveryQueueProcessor::spawn(receiver, provider.clone(), delivery_vmo)
+            .expect("DeliveryQueueProcessor::spawn failed");
+
+        let key = 42u64;
+        let vmo = pager
+            .create_vmo(zx::VmoOptions::empty(), &port, key, page_size().get())
+            .expect("create paged VMO failed");
+        provider.register_vmo(
+            key,
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate paged VMO failed"),
+        );
+
+        let reader_vmo =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate reader VMO failed");
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            reader_vmo.read(&mut buf, 0)
+        });
+
+        let packet = port.wait(zx::MonotonicInstant::INFINITE).expect("port wait failed");
+        assert_eq!(packet.key(), key);
+
+        sender
+            .push(DeliveryCommand::FailBlob { key, status: zx::Status::FILE_BIG }.into())
+            .expect("push FailBlob failed");
+        assert_eq!(
+            reader.join().expect("reader thread panicked"),
+            Err(zx::Status::BUFFER_TOO_SMALL)
+        );
+
+        assert!(provider.fail_blob(999, zx::Status::IO).is_err());
+        provider.unregister_vmo(key);
     }
 }

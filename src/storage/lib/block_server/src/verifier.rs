@@ -204,6 +204,13 @@ impl DeliveryHandler for Verifier {
         let payload = self.sender.reserve_owned_payload(max_leaf_bytes, 0)?;
         Ok(BlobRegistration { key, payload })
     }
+
+    fn fail_blob(&self, key: u64, status: zx::Status) {
+        let cmd = DeliveryCommand::FailBlob { key, status };
+        if let Err(error) = self.sender.push(RawDeliveryCommand::from(cmd)) {
+            log::warn!(error:?, key, status:?; "Failed to push FailBlob command");
+        }
+    }
 }
 
 /// Target metadata for a [`Buffer`] servicing a page request on a child file mapped over a
@@ -1191,5 +1198,24 @@ mod tests {
         drop(files);
         drop(service);
         completion_thread.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    fn test_verifier_fail_blob_enqueues_command() {
+        let delivery_queue = zx::Vmo::create(65536).expect("create VMO failed");
+        let receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            delivery_queue.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle"),
+            PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("Receiver::new failed");
+
+        let verifier = Verifier::new(delivery_queue).expect("Verifier::new failed");
+        verifier.fail_blob(42, zx::Status::IO_DATA_INTEGRITY);
+
+        let msg = receiver.claim().expect("claim failed");
+        assert_eq!(
+            DeliveryCommand::try_from(*msg).expect("decode FailBlob failed"),
+            DeliveryCommand::FailBlob { key: 42, status: zx::Status::IO_DATA_INTEGRITY }
+        );
     }
 }

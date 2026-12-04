@@ -220,6 +220,7 @@ pub const DELIVERY_DATA_COMMAND: u32 = 1;
 pub const DELIVERY_REGISTER_BLOB_COMMAND: u32 = 2;
 pub const DELIVERY_CHILD_DATA_COMMAND: u32 = 3;
 pub const DELIVERY_CHILD_INLINE_TAIL_COMMAND: u32 = 4;
+pub const DELIVERY_FAIL_BLOB_COMMAND: u32 = 5;
 
 // The Delivery Queue ring buffer holds `RawDeliveryCommand` structures, which are 64 bytes each
 // (aligned to a 64-byte cache line). If we establish an 8MB (8,388,608 bytes) VMO with a capacity
@@ -239,7 +240,7 @@ pub const DELIVERY_VMO_SIZE: u64 = 8 * 1024 * 1024;
 pub const PENDING_DELIVERY_COMMANDS_CAPACITY: u32 = 256;
 
 /// A command packet used by the driver to deliver merkle leaves and data chunks for verification.
-#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Copy, Clone, Debug, PartialEq)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Copy, Clone, Debug, Default, PartialEq)]
 #[repr(C, align(64))]
 pub struct RawDeliveryCommand {
     pub opcode: u32,
@@ -253,7 +254,8 @@ pub struct RawDeliveryCommand {
     /// Used by child delivery commands to specify the target slice in the child VMO.
     pub child_target_offset: u64,
     pub child_length: u32,
-    pub padding_0: u32,
+    /// For `DELIVERY_FAIL_BLOB_COMMAND`, the raw `zx_status_t` describing the failure.
+    pub status: i32,
 
     /// Optional Fuchsia trace flow ID (`0` when unset) linking driver delivery to verification.
     pub trace_flow_id: u64,
@@ -335,6 +337,14 @@ pub enum DeliveryCommand {
         /// Number of valid inline-tail bytes to copy (`0..=4096`).
         tail_length: u32,
     },
+    /// Header-only command informing the verifier that loading metadata for `key` failed with
+    /// `status`.
+    FailBlob {
+        /// Identifies the blob or child VMO.
+        key: u64,
+        /// Non-OK status describing the failure.
+        status: zx::Status,
+    },
 }
 
 impl From<DeliveryCommand> for RawDeliveryCommand {
@@ -342,30 +352,20 @@ impl From<DeliveryCommand> for RawDeliveryCommand {
         match cmd {
             DeliveryCommand::Data { key, target_offset, length, offset } => RawDeliveryCommand {
                 opcode: DELIVERY_DATA_COMMAND,
-                read_alignment: 0,
                 key,
                 target_offset,
                 length,
                 offset,
-                child_target_offset: 0,
-                child_length: 0,
-                padding_0: 0,
-                trace_flow_id: 0,
-                padding: [0; 2],
+                ..Default::default()
             },
             DeliveryCommand::RegisterBlob { key, offset, length, read_alignment } => {
                 RawDeliveryCommand {
                     opcode: DELIVERY_REGISTER_BLOB_COMMAND,
                     read_alignment,
                     key,
-                    target_offset: 0,
                     length,
                     offset,
-                    child_target_offset: 0,
-                    child_length: 0,
-                    padding_0: 0,
-                    trace_flow_id: 0,
-                    padding: [0; 2],
+                    ..Default::default()
                 }
             }
             DeliveryCommand::ChildData {
@@ -385,9 +385,7 @@ impl From<DeliveryCommand> for RawDeliveryCommand {
                 offset,
                 child_target_offset,
                 child_length,
-                padding_0: 0,
-                trace_flow_id: 0,
-                padding: [0; 2],
+                ..Default::default()
             },
             DeliveryCommand::ChildInlineTail {
                 parent_byte_offset,
@@ -396,16 +394,17 @@ impl From<DeliveryCommand> for RawDeliveryCommand {
                 tail_length,
             } => RawDeliveryCommand {
                 opcode: DELIVERY_CHILD_INLINE_TAIL_COMMAND,
-                read_alignment: 0,
                 key: child_key,
                 target_offset: parent_byte_offset,
-                length: 0,
-                offset: 0,
                 child_target_offset,
                 child_length: tail_length,
-                padding_0: 0,
-                trace_flow_id: 0,
-                padding: [0; 2],
+                ..Default::default()
+            },
+            DeliveryCommand::FailBlob { key, status } => RawDeliveryCommand {
+                opcode: DELIVERY_FAIL_BLOB_COMMAND,
+                key,
+                status: status.into_raw(),
+                ..Default::default()
             },
         }
     }
@@ -442,6 +441,10 @@ impl TryFrom<RawDeliveryCommand> for DeliveryCommand {
                 child_key: cmd.key,
                 child_target_offset: cmd.child_target_offset,
                 tail_length: cmd.child_length,
+            }),
+            DELIVERY_FAIL_BLOB_COMMAND => Ok(DeliveryCommand::FailBlob {
+                key: cmd.key,
+                status: zx::Status::try_from_raw(cmd.status).unwrap_or(zx::Status::IO),
             }),
             _ => Err(anyhow!("Unknown opcode: {}", cmd.opcode)),
         }
@@ -585,5 +588,27 @@ mod tests {
         let raw_with_flow = raw.with_trace_flow_id(0x1234_5678_9abc_def0);
         assert_eq!(raw_with_flow.trace_flow_id, 0x1234_5678_9abc_def0);
         assert_eq!(DeliveryCommand::try_from(raw_with_flow).unwrap(), cmd);
+    }
+
+    #[test]
+    fn test_fail_blob_command_round_trip() {
+        let cmd = DeliveryCommand::FailBlob { key: 99, status: zx::Status::IO_DATA_INTEGRITY };
+        let raw = RawDeliveryCommand::from(cmd);
+        assert_eq!(raw.opcode, DELIVERY_FAIL_BLOB_COMMAND);
+        assert_eq!(raw.key, 99);
+        assert_eq!(raw.status, zx::Status::IO_DATA_INTEGRITY.into_raw());
+        assert_eq!(DeliveryCommand::try_from(raw).expect("decode FailBlob failed"), cmd);
+
+        // Wire status `0` (`ZX_OK`) falls back to `ZX_ERR_IO` so readers are still unblocked.
+        let zero_status = RawDeliveryCommand {
+            opcode: DELIVERY_FAIL_BLOB_COMMAND,
+            key: 99,
+            status: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            DeliveryCommand::try_from(zero_status).expect("decode zero-status FailBlob failed"),
+            DeliveryCommand::FailBlob { key: 99, status: zx::Status::IO }
+        );
     }
 }

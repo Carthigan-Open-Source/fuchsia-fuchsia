@@ -365,9 +365,11 @@ impl CacheState {
     }
 
     // Transitions a `Ready` blob to `Failed(status)` (or updates an already-`Failed` entry), or
-    // evicts it immediately if it is currently unreferenced. Returns the `CachedBlob` so callers
-    // can report pager failures and drop the last `Arc` outside `self.state`.
-    fn fail_cached_blob(&mut self, key: u64, status: zx::Status) -> Option<Arc<CachedBlob>> {
+    // evicts it immediately if it is currently unreferenced. Distinguishes evicted vs. retained
+    // blobs so callers skip `ZX_PAGER_OP_FAIL` on already-unreferenced evictions and drop
+    // evicted blobs outside `Cache::state`. Child VMOs only exist while a `RetainedBlob` is held,
+    // so only scan `child_vmos` when the retain count is non-zero.
+    fn fail_cached_blob(&mut self, key: u64, status: zx::Status) -> Option<FailedBlob> {
         let was_in_lru = self.unreferenced_lru.remove(&key).is_some();
         let (blob, retain_state, existing_failed) = match self.blob_states_by_key.remove(&key) {
             Some(BlobState::Ready { blob, retain_state }) => (blob, retain_state, None),
@@ -387,8 +389,13 @@ impl CacheState {
                     entry.remove();
                 }
             }
-            Some(blob)
+            Some(FailedBlob::Evicted(blob))
         } else {
+            let child_vmos = if retain_state & !WATCHING_ZERO_CHILDREN > 0 {
+                self.child_vmos_for_parent(key)
+            } else {
+                Vec::new()
+            };
             let failed = match existing_failed {
                 Some(mut failed) => {
                     failed.status = status;
@@ -397,8 +404,15 @@ impl CacheState {
                 None => Box::new(FailedState { blob: blob.clone(), retain_state, status }),
             };
             self.blob_states_by_key.insert(key, BlobState::Failed(failed));
-            Some(blob)
+            Some(FailedBlob::Retained { blob, child_vmos })
         }
+    }
+
+    fn child_vmos_for_parent(&self, parent_key: u64) -> Vec<Arc<ChildVmo>> {
+        if self.child_vmos.is_empty() {
+            return Vec::new();
+        }
+        self.child_vmos.values().filter(|child| child.parent_key == parent_key).cloned().collect()
     }
 
     fn evict_excess_unreferenced(&mut self, capacity: usize) -> Vec<Arc<CachedBlob>> {
@@ -1137,22 +1151,10 @@ impl Cache {
     }
 
     fn report_pager_failure(&self, vmo: &zx::Vmo, range: Range<u64>, status: zx::Status) {
-        // Map to the set of statuses accepted by ZX_PAGER_OP_FAIL which are ZX_ERR_IO,
-        // ZX_ERR_IO_DATA_INTEGRITY, ZX_ERR_BAD_STATE, ZX_ERR_NO_SPACE, and ZX_ERR_BUFFER_TOO_SMALL.
-        let pager_status = match status {
-            zx::Status::IO_DATA_INTEGRITY => zx::Status::IO_DATA_INTEGRITY,
-            zx::Status::NO_SPACE => zx::Status::NO_SPACE,
-            zx::Status::BUFFER_TOO_SMALL | zx::Status::FILE_BIG => zx::Status::BUFFER_TOO_SMALL,
-            zx::Status::IO
-            | zx::Status::IO_DATA_LOSS
-            | zx::Status::IO_INVALID
-            | zx::Status::IO_MISSED_DEADLINE
-            | zx::Status::IO_NOT_PRESENT
-            | zx::Status::IO_OVERRUN
-            | zx::Status::IO_REFUSED
-            | zx::Status::PEER_CLOSED => zx::Status::IO,
-            _ => zx::Status::BAD_STATE,
-        };
+        if range.is_empty() {
+            return;
+        }
+        let pager_status = mapping::pager_fail_status(status);
 
         // `ZX_PAGER_OP_FAIL` resolves pending page requests overlapping the specified range with
         // the failure status. Pages that were already supplied remain accessible.
@@ -1160,6 +1162,31 @@ impl Cache {
             log::error!(error:?; "Failed to report pager failure to kernel");
         }
     }
+
+    fn report_vmo_failure(&self, vmo: &zx::Vmo, len: u64, status: zx::Status) {
+        let page_aligned_size = page_size().align_up(len).unwrap();
+        self.report_pager_failure(vmo, 0..page_aligned_size, status);
+    }
+
+    fn finish_failed_parent(&self, failed: FailedBlob, status: zx::Status) {
+        match failed {
+            FailedBlob::Evicted(cached) => drop(cached),
+            FailedBlob::Retained { blob, child_vmos } => {
+                self.report_vmo_failure(&blob.vmo, blob.len, status);
+                for child in child_vmos {
+                    self.report_vmo_failure(&child.vmo, child.len, status);
+                }
+            }
+        }
+    }
+}
+
+enum FailedBlob {
+    // Unreferenced blob evicted immediately; dropped outside `Cache::state`.
+    Evicted(Arc<CachedBlob>),
+    // Referenced blob transitioned to `BlobState::Failed`; waiting readers on the parent and any
+    // dependent child VMOs must be unblocked.
+    Retained { blob: Arc<CachedBlob>, child_vmos: Vec<Arc<ChildVmo>> },
 }
 
 // Returns the number of Merkle leaf hashes expected in `RegisterBlob` for a blob of
@@ -1345,13 +1372,29 @@ impl delivery::DeliveryQueueProvider for Cache {
     fn deliver_pages(&self, mut unverified_pages: UnverifiedPages<'_>) -> Result<(), Error> {
         let key = unverified_pages.key();
         let target_offset = unverified_pages.target_offset();
+        // `zx_pager_supply_pages` and `zx_pager_op_range(Fail)` require the range to be within the
+        // page-aligned capacity of the VMO; clamp to avoid `ZX_ERR_OUT_OF_RANGE`.
+        let bounded_range = |page_aligned_size: u64, pages: &UnverifiedPages<'_>| {
+            let bounded_len = std::cmp::min(
+                pages.len_in_bytes() as u64,
+                page_aligned_size.saturating_sub(target_offset),
+            );
+            target_offset..target_offset + bounded_len
+        };
+
         let cached_blob = match self.lookup_blob_for_delivery(key)? {
             None => return Ok(()),
             Some(DeliveryBlob::Failed(blob, status)) => {
+                // `deliver_pages` runs outside `claim_with`, so scope the failure to this chunk's
+                // range rather than the whole VMO (which `FailBlob` / corrupt `RegisterBlob`
+                // already failed synchronously inside `claim_with`) to avoid failing unrelated
+                // offsets if a concurrent recovery `RegisterBlob` transitions `Failed -> Ready`.
                 let page_aligned_size = page_size().align_up(blob.len).unwrap();
-                if page_aligned_size > 0 {
-                    self.report_pager_failure(&blob.vmo, 0..page_aligned_size, status);
-                }
+                self.report_pager_failure(
+                    &blob.vmo,
+                    bounded_range(page_aligned_size, &unverified_pages),
+                    status,
+                );
                 bail!("Data received for failed blob {key}");
             }
             Some(DeliveryBlob::Ready(blob)) => blob,
@@ -1360,25 +1403,15 @@ impl delivery::DeliveryQueueProvider for Cache {
         let page_aligned_size = page_size().align_up(cached_blob.len).unwrap();
 
         let Some(verifier) = cached_blob.merkle_verifier.get() else {
-            // If data arrives before `RegisterBlob`, the blob has no cryptographic metadata, so no
-            // pages can ever be verified or supplied. Fail the entire page-aligned range of the VMO
-            // with `BAD_STATE` to unblock any waiting client threads.
+            // If data arrives before `RegisterBlob`, fail this chunk's clamped range with
+            // `BAD_STATE` so waiting readers unblock without failing unrelated offsets if a
+            // concurrent `RegisterBlob` initializes the verifier.
             self.report_pager_failure(
                 &cached_blob.vmo,
-                0..page_aligned_size,
+                bounded_range(page_aligned_size, &unverified_pages),
                 zx::Status::BAD_STATE,
             );
             bail!("Data received for uninitialized blob {key}");
-        };
-
-        // `zx_pager_supply_pages` and `zx_pager_op_range(Fail)` require the range to be within the
-        // page-aligned capacity of the VMO; clamp to avoid `ZX_ERR_OUT_OF_RANGE`.
-        let bounded_range = |pages: &UnverifiedPages<'_>| {
-            let bounded_len = std::cmp::min(
-                pages.len_in_bytes() as u64,
-                page_aligned_size.saturating_sub(target_offset),
-            );
-            target_offset..target_offset + bounded_len
         };
 
         while let Some((chunk_offset, slice)) = unverified_pages.next_chunk() {
@@ -1395,14 +1428,14 @@ impl delivery::DeliveryQueueProvider for Cache {
             ) {
                 self.report_pager_failure(
                     &cached_blob.vmo,
-                    bounded_range(&unverified_pages),
+                    bounded_range(page_aligned_size, &unverified_pages),
                     status_from_error(&err),
                 );
                 return Err(err);
             }
         }
 
-        let chunk_range = bounded_range(&unverified_pages);
+        let chunk_range = bounded_range(page_aligned_size, &unverified_pages);
         if let Err(e) = self.pager.supply_pages(
             &cached_blob.vmo,
             chunk_range.clone(),
@@ -1437,7 +1470,7 @@ impl delivery::DeliveryQueueProvider for Cache {
             .collect();
 
         let raw_leaf_count = hashes.len();
-        let (result, fail_blob) = {
+        let (result, failed) = {
             let mut state = self.state.lock();
             match state.blob_states_by_key.get_mut(&key) {
                 Some(BlobState::Opening(opening)) => {
@@ -1484,15 +1517,14 @@ impl delivery::DeliveryQueueProvider for Cache {
                     };
                     let expected = expected_merkle_leaf_count(cached.len);
                     if raw_leaf_count as u64 != expected {
-                        let fail_target =
-                            state.fail_cached_blob(key, zx::Status::IO_DATA_INTEGRITY);
+                        let failed = state.fail_cached_blob(key, zx::Status::IO_DATA_INTEGRITY);
                         (
                             Err(Error::from(zx::Status::IO_DATA_INTEGRITY).context(format!(
                                 "RegisterBlob leaf count {raw_leaf_count} disagrees with blob \
                                  size {} (expected {expected}) for key {key}",
                                 cached.len
                             ))),
-                            fail_target,
+                            failed,
                         )
                     } else {
                         match Self::create_merkle_verifier(
@@ -1519,13 +1551,13 @@ impl delivery::DeliveryQueueProvider for Cache {
                                 (Ok(()), None)
                             }
                             Err(err) => {
-                                let fail_target =
+                                let failed =
                                     if status_from_error(&err) == zx::Status::IO_DATA_INTEGRITY {
                                         state.fail_cached_blob(key, zx::Status::IO_DATA_INTEGRITY)
                                     } else {
                                         None
                                     };
-                                (Err(err), fail_target)
+                                (Err(err), failed)
                             }
                         }
                     }
@@ -1539,17 +1571,48 @@ impl delivery::DeliveryQueueProvider for Cache {
                 }
             }
         };
-        if let Some(cached) = fail_blob {
-            let page_aligned_size = page_size().align_up(cached.len).unwrap();
-            if page_aligned_size > 0 {
-                self.report_pager_failure(
-                    &cached.vmo,
-                    0..page_aligned_size,
-                    zx::Status::IO_DATA_INTEGRITY,
-                );
-            }
+        if let Some(failed) = failed {
+            self.finish_failed_parent(failed, zx::Status::IO_DATA_INTEGRITY);
         }
         result
+    }
+
+    fn fail_blob(&self, key: u64, status: zx::Status) -> Result<(), Error> {
+        enum FailTarget {
+            Parent(FailedBlob),
+            Child(Arc<ChildVmo>),
+        }
+
+        let target = {
+            let mut state = self.state.lock();
+            match state.blob_states_by_key.get_mut(&key) {
+                Some(BlobState::Opening(opening)) => {
+                    opening.registration = OpeningRegistration::Failed(status);
+                    None
+                }
+                Some(BlobState::Ready { .. } | BlobState::Failed(_)) => {
+                    state.fail_cached_blob(key, status).map(FailTarget::Parent)
+                }
+                None => {
+                    if let Some(child_vmo) = state.child_vmos.get(&key).cloned() {
+                        Some(FailTarget::Child(child_vmo))
+                    } else if state.is_expired_key(key) {
+                        None
+                    } else {
+                        bail!("FailBlob received for unknown key {key}");
+                    }
+                }
+            }
+        };
+
+        match target {
+            Some(FailTarget::Parent(failed)) => self.finish_failed_parent(failed, status),
+            Some(FailTarget::Child(child_vmo)) => {
+                self.report_vmo_failure(&child_vmo.vmo, child_vmo.len, status);
+            }
+            None => {}
+        }
+        Ok(())
     }
 
     // Verifies the incoming parent chunk and supplies the requested slice to the child VMO.
@@ -2155,11 +2218,15 @@ mod tests {
 
     impl TestEnv {
         async fn new(blob_size: u64) -> Self {
-            Self::new_with_data(vec![0x42u8; blob_size as usize]).await
+            Self::new_with_cache_capacity(blob_size, 0).await
         }
 
         async fn new_with_data(blob_data: Vec<u8>) -> Self {
             Self::new_with_data_and_capacity(blob_data, 0).await
+        }
+
+        async fn new_with_cache_capacity(blob_size: u64, cache_capacity: usize) -> Self {
+            Self::new_with_data_and_capacity(vec![0x42u8; blob_size as usize], cache_capacity).await
         }
 
         async fn new_with_data_and_capacity(blob_data: Vec<u8>, cache_capacity: usize) -> Self {
@@ -5403,6 +5470,7 @@ mod tests {
                     .register_blob(bogus_key, PtrByteSlice::from(&env.valid_leaves[..]), page_size)
                     .is_err()
             );
+            assert!(cache.fail_blob(bogus_key, zx::Status::IO).is_err());
             assert!(cache.deliver_pages(make_unverified(&mut sender, bogus_key)).is_err());
             assert!(cache.deliver_child_pages(make_child_data(&mut sender, bogus_key)).is_err());
             assert!(cache.process_one_inline_tail(make_inline_tail(bogus_key)).is_err());
@@ -5411,15 +5479,17 @@ mod tests {
         assert!(cache.deliver_child_pages(make_child_data(&mut sender, TEST_VMO_KEY)).is_err());
         assert!(cache.process_one_inline_tail(make_inline_tail(TEST_VMO_KEY)).is_err());
 
-        // 2. Once `child_key` is closed, in-flight child deliveries for `child_key` return `Ok(())`
-        // without warning.
+        // 2. Once `child_key` is closed, in-flight child deliveries and `FailBlob` for `child_key`
+        // return `Ok(())` without warning.
         cache.unregister_child_vmo(child_key);
         drop(child_vmo);
+        assert!(cache.fail_blob(child_key, zx::Status::IO).is_ok());
         assert!(cache.deliver_child_pages(make_child_data(&mut sender, child_key)).is_ok());
         assert!(cache.process_one_inline_tail(make_inline_tail(child_key)).is_ok());
 
         // 3. Once the parent blob's client VMO is dropped and the blob is evicted, in-flight
-        // `RegisterBlob` and `Data` deliveries for `TEST_VMO_KEY` return `Ok(())` without warning.
+        // `RegisterBlob`, `FailBlob`, and `Data` deliveries for `TEST_VMO_KEY` return `Ok(())`
+        // without warning.
         drop(paged_vmo);
         while cache
             .get_by_key(TEST_VMO_KEY)
@@ -5436,6 +5506,7 @@ mod tests {
                 .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&env.valid_leaves[..]), page_size)
                 .is_ok()
         );
+        assert!(cache.fail_blob(TEST_VMO_KEY, zx::Status::IO).is_ok());
         assert!(cache.deliver_pages(make_unverified(&mut sender, TEST_VMO_KEY)).is_ok());
 
         env.teardown().await;
@@ -6509,5 +6580,608 @@ mod tests {
         drop(mapper_proxy);
         mapping_task.await;
         mapper_task.await;
+    }
+
+    async fn run_opening_failure_test(
+        blob_len: usize,
+        root_bytes: [u8; 32],
+        inject_while_opening: impl FnOnce(&Cache),
+        expected_status: zx::Status,
+    ) {
+        let (mapping_proxy, mut mapping_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingProviderMarker>();
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+        let (open_reached_tx, open_reached_rx) = oneshot::channel::<()>();
+        let (open_release_tx, open_release_rx) = oneshot::channel::<()>();
+        let (close_tx, close_rx) = oneshot::channel::<u64>();
+
+        let mapping_task = fasync::Task::spawn(async move {
+            if let Some(fmapping::MappingProviderRequest::OpenSession { session, responder }) =
+                mapping_stream.try_next().await.expect("try_next failed")
+            {
+                let mapping_vmo = zx::Vmo::create(zx::system_get_page_size().into())
+                    .expect("zx::Vmo::create failed");
+                responder.send(Ok(mapping_vmo)).expect("send failed");
+                let mut session_stream = session.into_stream();
+                let mut open_reached_tx = Some(open_reached_tx);
+                let mut open_release_rx = Some(open_release_rx);
+                let mut close_tx = Some(close_tx);
+                while let Some(request) = session_stream.try_next().await.expect("try_next failed")
+                {
+                    match request {
+                        fmapping::MappingSessionRequest::Open { responder, .. } => {
+                            if let Some(tx) = open_reached_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = open_release_rx.take() {
+                                let _ = rx.await;
+                            }
+                            responder.send(Ok(blob_len as u64)).expect("send failed");
+                        }
+                        fmapping::MappingSessionRequest::Close { key, responder } => {
+                            responder.send(Ok(())).expect("send failed");
+                            if let Some(tx) = close_tx.take() {
+                                let _ = tx.send(key);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mapper_task = fasync::Task::spawn(async move {
+            if let Some(fblock::MapperRequest::OpenSession {
+                session,
+                delivery_queue: _delivery_queue,
+                responder,
+                ..
+            }) = mapper_stream.try_next().await.expect("try_next failed")
+            {
+                responder.send(Ok(())).expect("send failed");
+                let mut session_stream = session.into_stream();
+                while let Ok(Some(_)) = session_stream.try_next().await {}
+            }
+        });
+
+        let pager_and_verifier = Arc::new(
+            BlobPagerAndVerifier::new(&mapping_proxy, &mapper_proxy)
+                .await
+                .expect("BlobPagerAndVerifier::new failed"),
+        );
+        let verifier_clone = pager_and_verifier.clone();
+        let open_task =
+            fasync::Task::spawn(async move { verifier_clone.create_vmo(&root_bytes).await });
+
+        open_reached_rx.await.expect("open_reached_rx failed");
+        inject_while_opening(&pager_and_verifier.cache);
+        open_release_tx.send(()).expect("open_release_tx failed");
+
+        let err = open_task.await.expect_err("create_vmo should fail when opening fails");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&expected_status));
+        {
+            let state = pager_and_verifier.cache.state.lock();
+            assert!(state.blob_states_by_key.is_empty());
+            assert!(state.keys_by_hash.is_empty());
+        }
+        assert_eq!(close_rx.await.expect("close_rx failed"), TEST_VMO_KEY);
+
+        drop(pager_and_verifier);
+        drop(mapping_proxy);
+        drop(mapper_proxy);
+        mapping_task.await;
+        mapper_task.await;
+    }
+
+    async fn park_blob_in_unreferenced_lru(env: &TestEnv) {
+        let vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+        drop(vmo);
+        while !env
+            .pager_and_verifier
+            .cache
+            .state
+            .lock()
+            .unreferenced_lru
+            .contains_key(&TEST_VMO_KEY)
+        {
+            fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_fail_blob_while_opening_rejects_create_vmo() {
+        let blob_data = vec![0xabu8; BLOCK_SIZE * 2];
+        let (root, _) = fuchsia_merkle::MerkleRootBuilder::new(Vec::new()).complete(&blob_data);
+        run_opening_failure_test(
+            blob_data.len(),
+            root.into(),
+            |cache| {
+                cache
+                    .fail_blob(TEST_VMO_KEY, zx::Status::IO_DATA_INTEGRITY)
+                    .expect("fail_blob should succeed in Opening state");
+            },
+            zx::Status::IO_DATA_INTEGRITY,
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fail_blob_while_ready_unblocks_reader_and_evicts_on_zero_children() {
+        let mut env = TestEnv::new_with_cache_capacity((BLOCK_SIZE * 2) as u64, 16).await;
+
+        // First verify that with non-zero cache capacity a healthy unreferenced blob is retained in
+        // `unreferenced_lru` rather than evicted immediately.
+        park_blob_in_unreferenced_lru(&env).await;
+        assert!(env.pager_and_verifier.cache.get_by_key(TEST_VMO_KEY).is_some());
+
+        // Reopen the cached blob (reusing `TEST_VMO_KEY`) and fail it while a read is blocked.
+        let vmo = env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("reopen failed");
+
+        let sender = SyncSender::<RawDeliveryCommand>::new(
+            env.delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate_handle failed"),
+            storage_units::page_size().into(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("SyncSender::new failed");
+
+        let reader = spawn_reader_expect_error(&vmo, 0, BLOCK_SIZE, zx::Status::IO_DATA_INTEGRITY);
+        env.wait_for_page_request(0..BLOCK_SIZE as u64);
+
+        sender
+            .push(
+                DeliveryCommand::FailBlob {
+                    key: TEST_VMO_KEY,
+                    status: zx::Status::IO_DATA_INTEGRITY,
+                }
+                .into(),
+            )
+            .expect("push FailBlob failed");
+        reader.wait_and_verify().await;
+
+        // Subsequent opens while the failed blob is still referenced must fail immediately.
+        let reopen_err = env
+            .pager_and_verifier
+            .create_vmo(&env.valid_root)
+            .await
+            .expect_err("reopening a failed cached blob should fail");
+        assert_eq!(reopen_err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+
+        // Dropping the last client handle must evict the failed blob immediately rather than
+        // parking it in the unreferenced LRU cache.
+        drop(vmo);
+        env.close_signal.take().expect("missing close_signal").await.expect("expected Close");
+        {
+            let state = env.pager_and_verifier.cache.state.lock();
+            assert!(state.keys_by_hash.is_empty());
+            assert!(state.blob_states_by_key.is_empty());
+            assert!(state.unreferenced_lru.is_empty());
+        }
+
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fail_blob_and_corrupt_register_blob_evict_from_unreferenced_lru() {
+        async fn assert_evicted(trigger: impl FnOnce(&Cache)) {
+            let mut env = TestEnv::new_with_cache_capacity((BLOCK_SIZE * 2) as u64, 16).await;
+            park_blob_in_unreferenced_lru(&env).await;
+            let close_signal = env.close_signal.take().expect("missing close_signal");
+            let weak_blob = Arc::downgrade(
+                &env.pager_and_verifier
+                    .cache
+                    .get_by_key(TEST_VMO_KEY)
+                    .expect("blob should be cached"),
+            );
+            assert_eq!(weak_blob.strong_count(), 1);
+            trigger(&env.pager_and_verifier.cache);
+            {
+                let state = env.pager_and_verifier.cache.state.lock();
+                assert!(state.keys_by_hash.is_empty());
+                assert!(state.unreferenced_lru.is_empty());
+            }
+            assert_eq!(weak_blob.strong_count(), 0);
+            close_signal.await.expect("expected Close after eviction");
+            env.teardown().await;
+        }
+
+        let page_size = zx::system_get_page_size() as usize;
+
+        // `FailBlob` arriving while a blob is parked in `unreferenced_lru` evicts it immediately.
+        assert_evicted(|cache| {
+            cache
+                .fail_blob(TEST_VMO_KEY, zx::Status::IO)
+                .expect("fail_blob on unreferenced blob should succeed");
+        })
+        .await;
+
+        // Corrupt `RegisterBlob` arriving while parked in `unreferenced_lru` evicts it immediately.
+        assert_evicted(|cache| {
+            let err = cache
+                .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&[][..]), page_size)
+                .expect_err("corrupt RegisterBlob should fail");
+            assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_register_blob_merkle_failure_while_opening_rejects_create_vmo() {
+        let page_size = zx::system_get_page_size() as usize;
+        let blob_data = vec![0xabu8; BLOCK_SIZE * 2];
+        let (root, _) = fuchsia_merkle::MerkleRootBuilder::new(Vec::new()).complete(&blob_data);
+        // Right leaf count (2 leaves) but mismatched hashes so `MerkleVerifier::new` fails.
+        let bad_leaves = vec![0x55u8; HASH_SIZE * 2];
+        run_opening_failure_test(
+            blob_data.len(),
+            root.into(),
+            |cache| {
+                let reg_err = cache
+                    .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&bad_leaves[..]), page_size)
+                    .expect_err("register_blob with mismatched Merkle leaves should fail");
+                assert_eq!(
+                    reg_err.downcast_ref::<zx::Status>(),
+                    Some(&zx::Status::IO_DATA_INTEGRITY)
+                );
+            },
+            zx::Status::IO_DATA_INTEGRITY,
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_register_blob_clears_failed_state_after_overwrite_recovery() {
+        let page_size = zx::system_get_page_size() as usize;
+        let env = TestEnv::new((BLOCK_SIZE * 2) as u64).await;
+        let vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+
+        // Initial valid registration initialises `merkle_verifier`.
+        env.pager_and_verifier
+            .cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&env.valid_leaves[..]), page_size)
+            .expect("initial register_blob failed");
+
+        // Simulate a failed overwrite metadata load while the blob is already `Ready`.
+        env.pager_and_verifier
+            .cache
+            .fail_blob(TEST_VMO_KEY, zx::Status::IO_DATA_INTEGRITY)
+            .expect("fail_blob failed");
+        let err = env
+            .pager_and_verifier
+            .create_vmo(&env.valid_root)
+            .await
+            .expect_err("create_vmo should fail while in BlobState::Failed");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+
+        // A corrupt recovery `RegisterBlob` must still be rejected and keep `BlobState::Failed`.
+        let bad_err = env
+            .pager_and_verifier
+            .cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&[][..]), page_size)
+            .expect_err("corrupt recovery RegisterBlob should fail");
+        assert_eq!(bad_err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+
+        // A valid recovery `RegisterBlob` clears `BlobState::Failed` so opens succeed again.
+        env.pager_and_verifier
+            .cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&env.valid_leaves[..]), page_size)
+            .expect("recovery register_blob failed");
+        let reopened = env
+            .pager_and_verifier
+            .create_vmo(&env.valid_root)
+            .await
+            .expect("create_vmo should succeed after overwrite recovery");
+
+        drop(reopened);
+        drop(vmo);
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fail_blob_unblocks_child_vmo_reader() {
+        let env = TestEnv::new((BLOCK_SIZE * 2) as u64).await;
+        let parent_vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+
+        let child_port = zx::Port::create();
+        let child_key = env.pager_and_verifier.cache.state.lock().generate_key();
+        let child_vmo = env
+            .pager_and_verifier
+            .cache
+            .pager
+            .create_vmo(zx::VmoOptions::empty(), &child_port, child_key, BLOCK_SIZE as u64)
+            .expect("create child VMO failed");
+        let child_dup =
+            child_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle failed");
+        env.pager_and_verifier.cache.register_child_vmo(
+            TEST_VMO_KEY,
+            child_key,
+            child_dup,
+            BLOCK_SIZE as u64,
+        );
+
+        let reader =
+            spawn_reader_expect_error(&child_vmo, 0, BLOCK_SIZE, zx::Status::IO_DATA_INTEGRITY);
+        let packet = child_port.wait(zx::MonotonicInstant::INFINITE).expect("port wait failed");
+        assert_eq!(packet.key(), child_key);
+
+        let sender = SyncSender::<RawDeliveryCommand>::new(
+            env.delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate_handle failed"),
+            storage_units::page_size().into(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("SyncSender::new failed");
+        sender
+            .push(
+                DeliveryCommand::FailBlob { key: child_key, status: zx::Status::IO_DATA_INTEGRITY }
+                    .into(),
+            )
+            .expect("push FailBlob failed");
+        reader.wait_and_verify().await;
+
+        env.pager_and_verifier.cache.unregister_child_vmo(child_key);
+        drop(child_vmo);
+        drop(parent_vmo);
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fail_blob_repeat_updates_status_and_unblocks_reader() {
+        let env = TestEnv::new((BLOCK_SIZE * 2) as u64).await;
+        let vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+
+        env.pager_and_verifier
+            .cache
+            .fail_blob(TEST_VMO_KEY, zx::Status::IO)
+            .expect("initial fail_blob failed");
+        let err = env
+            .pager_and_verifier
+            .create_vmo(&env.valid_root)
+            .await
+            .expect_err("create_vmo should fail with IO");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO));
+
+        // Repeat `fail_blob` on an already-`Failed` blob updates its stored status and unblocks
+        // subsequent faults with the updated status.
+        let reader = spawn_reader_expect_error(&vmo, 0, BLOCK_SIZE, zx::Status::IO_DATA_INTEGRITY);
+        env.wait_for_page_request(0..BLOCK_SIZE as u64);
+        env.pager_and_verifier
+            .cache
+            .fail_blob(TEST_VMO_KEY, zx::Status::IO_DATA_INTEGRITY)
+            .expect("repeat fail_blob failed");
+        reader.wait_and_verify().await;
+
+        let updated_err = env
+            .pager_and_verifier
+            .create_vmo(&env.valid_root)
+            .await
+            .expect_err("create_vmo should fail with updated status");
+        assert_eq!(updated_err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+
+        drop(vmo);
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fail_blob_on_ready_parent_with_retained_blob_and_child_deliveries() {
+        let page_size = zx::system_get_page_size() as usize;
+        let chunk_len = std::cmp::max(BLOCK_SIZE, page_size);
+        let fail_status = zx::Status::NO_SPACE;
+        let mut env = TestEnv::new((chunk_len * 2) as u64).await;
+        let parent_vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+        let cache = &env.pager_and_verifier.cache;
+
+        cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&env.valid_leaves[..]), page_size)
+            .expect("initial register_blob failed");
+        let retained_parent = cache.retain_by_key(TEST_VMO_KEY).expect("retain_by_key failed");
+
+        let child_port = zx::Port::create();
+        let child_key = cache.state.lock().generate_key();
+        let child_vmo = cache
+            .pager
+            .create_vmo(zx::VmoOptions::empty(), &child_port, child_key, (chunk_len * 2) as u64)
+            .expect("create child VMO failed");
+        cache.register_child_vmo(
+            TEST_VMO_KEY,
+            child_key,
+            child_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate child_vmo"),
+            (chunk_len * 2) as u64,
+        );
+
+        let mut sender = SyncSender::<RawDeliveryCommand>::new(
+            env.delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate delivery_vmo failed"),
+            storage_units::page_size().into(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("SyncSender::new failed");
+
+        // `FailBlob(parent_key)` directly unblocks readers blocked on dependent child VMOs.
+        let child_reader = spawn_reader_expect_error(&child_vmo, 0, page_size, fail_status);
+        let packet = child_port.wait(zx::MonotonicInstant::INFINITE).expect("port wait failed");
+        assert_eq!(packet.key(), child_key);
+        sender
+            .push(DeliveryCommand::FailBlob { key: TEST_VMO_KEY, status: fail_status }.into())
+            .expect("push FailBlob failed");
+        child_reader.wait_and_verify().await;
+
+        // `open_child_session` fails immediately with `failed.status`.
+        let (_session_proxy, session_server) =
+            fidl::endpoints::create_proxy::<fmapping::FileSessionMarker>();
+        assert_eq!(
+            env.pager_and_verifier.open_child_session(&env.valid_root, session_server),
+            Err(fail_status)
+        );
+
+        // Subsequent `ChildData` carrying valid payload data still fails with `failed.status`.
+        let child_data_reader = spawn_reader_expect_error(&child_vmo, 0, page_size, fail_status);
+        let packet = child_port.wait(zx::MonotonicInstant::INFINITE).expect("port wait failed");
+        assert_eq!(packet.key(), child_key);
+        let mut payload = sender.reserve_payload(chunk_len).expect("reserve ChildData payload");
+        payload.data().copy_from_slice(&env.blob_data[..chunk_len]);
+        let offset = payload.offset();
+        payload
+            .commit(
+                DeliveryCommand::ChildData {
+                    parent_offset: 0,
+                    offset,
+                    length: chunk_len as u32,
+                    child_key,
+                    child_target_offset: 0,
+                    in_chunk_offset: 0,
+                    child_length: page_size as u32,
+                }
+                .into(),
+            )
+            .expect("commit ChildData failed");
+        child_data_reader.wait_and_verify().await;
+
+        // Subsequent `ChildInlineTail` for the child VMO fails with `failed.status`.
+        let tail_reader =
+            spawn_reader_expect_error(&child_vmo, chunk_len as u64, page_size, fail_status);
+        let packet = child_port.wait(zx::MonotonicInstant::INFINITE).expect("port wait failed");
+        assert_eq!(packet.key(), child_key);
+        sender
+            .push(
+                DeliveryCommand::ChildInlineTail {
+                    parent_byte_offset: 0,
+                    child_key,
+                    child_target_offset: chunk_len as u64,
+                    tail_length: 64,
+                }
+                .into(),
+            )
+            .expect("push ChildInlineTail failed");
+        tail_reader.wait_and_verify().await;
+
+        // Subsequent `Data` carrying valid payload data fails with `failed.status` instead of
+        // supplying pages.
+        let parent_reader = spawn_reader_expect_error(&parent_vmo, 0, chunk_len, fail_status);
+        env.wait_for_page_request(0..chunk_len as u64);
+        let mut payload = sender.reserve_payload(chunk_len).expect("reserve Data payload");
+        payload.data().copy_from_slice(&env.blob_data[..chunk_len]);
+        let offset = payload.offset();
+        payload
+            .commit(
+                DeliveryCommand::Data {
+                    key: TEST_VMO_KEY,
+                    target_offset: 0,
+                    length: chunk_len as u32,
+                    offset,
+                }
+                .into(),
+            )
+            .expect("commit Data failed");
+        parent_reader.wait_and_verify().await;
+
+        // Dropping `parent_vmo` keeps `TEST_VMO_KEY` alive while `retained_parent` is held;
+        // dropping `retained_parent` then evicts it immediately.
+        cache.unregister_child_vmo(child_key);
+        drop(child_vmo);
+        drop(parent_vmo);
+        while cache.state.lock().blob_states_by_key.get(&TEST_VMO_KEY).is_some_and(
+            |s| matches!(s, BlobState::Failed(f) if f.retain_state & WATCHING_ZERO_CHILDREN != 0),
+        ) {
+            fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(matches!(
+            cache.state.lock().blob_states_by_key.get(&TEST_VMO_KEY),
+            Some(BlobState::Failed(f)) if f.retain_state == 1
+        ));
+        drop(retained_parent);
+        env.close_signal.take().expect("missing close_signal").await.expect("expected Close");
+        assert!(cache.state.lock().blob_states_by_key.is_empty());
+
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_deliver_pages_on_failed_blob_only_fails_chunk_range() {
+        let page_size = zx::system_get_page_size() as usize;
+        let chunk_len = std::cmp::max(BLOCK_SIZE, page_size);
+        let fail_status = zx::Status::IO_DATA_INTEGRITY;
+        let env = TestEnv::new((chunk_len * 2) as u64).await;
+        let vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+        let cache = &env.pager_and_verifier.cache;
+
+        cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&env.valid_leaves[..]), page_size)
+            .expect("initial register_blob failed");
+        cache.fail_blob(TEST_VMO_KEY, fail_status).expect("fail_blob failed");
+
+        let mut sender = SyncSender::<RawDeliveryCommand>::new(
+            env.delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate delivery_vmo failed"),
+            storage_units::page_size().into(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("SyncSender::new failed");
+
+        // Park two readers on disjoint chunks of the `Failed` blob.
+        let chunk0_reader = spawn_reader_expect_error(&vmo, 0, chunk_len, fail_status);
+        env.wait_for_page_request(0..chunk_len as u64);
+
+        let vmo_chunk1 =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate vmo failed");
+        let expected_chunk1 = env.blob_data[chunk_len..chunk_len * 2].to_vec();
+        let chunk1_reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; chunk_len];
+            vmo_chunk1.read(&mut buf, chunk_len as u64).expect("recovered chunk 1 read failed");
+            assert_eq!(buf, expected_chunk1);
+        });
+        env.wait_for_page_request(chunk_len as u64..(chunk_len * 2) as u64);
+
+        // Delivering `Data` for chunk 0 while `Failed` must fail chunk 0 without failing chunk 1.
+        let mut payload = sender.reserve_payload(chunk_len).expect("reserve chunk 0 payload");
+        payload.data().copy_from_slice(&env.blob_data[..chunk_len]);
+        let offset = payload.offset();
+        payload
+            .commit(
+                DeliveryCommand::Data {
+                    key: TEST_VMO_KEY,
+                    target_offset: 0,
+                    length: chunk_len as u32,
+                    offset,
+                }
+                .into(),
+            )
+            .expect("commit chunk 0 Data failed");
+        chunk0_reader.wait_and_verify().await;
+
+        // Recovering via `RegisterBlob` and supplying chunk 1 must let `chunk1_reader` succeed
+        // (proving chunk 0's `Data` did not issue whole-VMO `ZX_PAGER_OP_FAIL`).
+        cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&env.valid_leaves[..]), page_size)
+            .expect("recovery register_blob failed");
+        let mut payload = sender.reserve_payload(chunk_len).expect("reserve chunk 1 payload");
+        payload.data().copy_from_slice(&env.blob_data[chunk_len..chunk_len * 2]);
+        let offset = payload.offset();
+        payload
+            .commit(
+                DeliveryCommand::Data {
+                    key: TEST_VMO_KEY,
+                    target_offset: chunk_len as u64,
+                    length: chunk_len as u32,
+                    offset,
+                }
+                .into(),
+            )
+            .expect("commit chunk 1 Data failed");
+        fasync::unblock(move || chunk1_reader.join().expect("chunk1_reader panicked")).await;
+
+        drop(vmo);
+        env.teardown().await;
     }
 }

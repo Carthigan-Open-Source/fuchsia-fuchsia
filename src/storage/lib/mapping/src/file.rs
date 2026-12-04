@@ -16,7 +16,7 @@ use byteorder::{LittleEndian, ReadBytesExt};
 use delivery_blob::compression::{
     CompressionAlgorithm, CompressionInfo, DataBuffer, StreamingDecompressor,
 };
-use fuchsia_sync::Mutex;
+use fuchsia_sync::{Mutex, MutexGuard};
 use futures::channel::oneshot;
 use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey};
 use std::borrow::Borrow;
@@ -711,7 +711,7 @@ impl File {
 
 struct LoadingSlot<R> {
     requests: Vec<R>,
-    waiters: Vec<oneshot::Sender<Arc<File>>>,
+    waiters: Vec<oneshot::Sender<Result<Arc<File>, zx::Status>>>,
 }
 
 impl<R> Default for LoadingSlot<R> {
@@ -721,8 +721,11 @@ impl<R> Default for LoadingSlot<R> {
 }
 
 enum FileState<R> {
-    Loading(LoadingSlot<R>),
+    Loading(Option<Box<LoadingSlot<R>>>),
     Loaded(Arc<File>),
+    // Metadata loading failed with this status; kept until `CloseBlob` or a subsequent overwrite
+    // `Mappings` command so incoming page faults fail immediately instead of re-entering `Loading`.
+    Failed(zx::Status),
 }
 
 /// A pre-allocated reservation for registering a blob's Merkle tree leaf hashes with the
@@ -748,6 +751,9 @@ pub trait DeliveryHandler: Send + Sync + 'static {
     type BlobRegistration: BlobRegistration;
 
     /// Produces a [`PageRequest`] to receive decompressed or uncompressed page data.
+    ///
+    /// May be invoked while [`Files`] holds its internal state lock (when queueing a fault that
+    /// arrived while a file is loading), so implementations must not block or re-enter [`Files`].
     fn get_page_request(self: &Arc<Self>, key: u64, range: Range<u64>) -> Self::Request;
 
     /// Produces a [`PageRequest`] to receive parent file data for a child file mapping.
@@ -798,6 +804,40 @@ pub trait DeliveryHandler: Send + Sync + 'static {
         key: u64,
         max_leaf_bytes: usize,
     ) -> Result<Self::BlobRegistration, Error>;
+
+    /// Notifies the downstream pager/verifier that loading metadata for `key` failed with `status`.
+    ///
+    /// Default target for both [`Self::fail_page_request`] and [`Self::fail_blob_transition`].
+    ///
+    /// For verifier-backed parent sessions with child sessions created via [`Files::new_child`],
+    /// `fail_blob(parent_key, status)` must also fail any dependent child VMOs backed by
+    /// `parent_key` so [`Files::on_parent_failed`] does not push per-child commands on the block
+    /// completion thread.
+    fn fail_blob(&self, _key: u64, _status: zx::Status) {}
+
+    /// Notifies the downstream pager/verifier that a page fault on `range` for already-failed
+    /// `key` failed with `status`. Direct pagers with `SUPPLY_ZEROES_ON_ERROR` override this to
+    /// zero-supply only `range`.
+    fn fail_page_request(&self, key: u64, status: zx::Status, _range: Range<u64>) {
+        self.fail_blob(key, status);
+    }
+
+    /// Notifies the downstream pager/verifier that `key` just transitioned to failed with `status`,
+    /// transferring any queued [`PageRequest`]s so direct pagers can disarm `Drop` and resolve all
+    /// queued requests after a single VMO lookup.
+    fn fail_blob_transition(&self, key: u64, status: zx::Status, _requests: Vec<Self::Request>) {
+        self.fail_blob(key, status);
+    }
+
+    /// Returns `true` if `key` refers to a currently live file or VMO in the downstream handler.
+    ///
+    /// Checked outside `Files::state` before retaining a `Failed` tombstone so direct pagers do not
+    /// leak entries for bogus, never-opened, or already-closed keys. Verifier-backed sessions keep
+    /// the default `true` and rely on the trusted producer pairing every `Mappings` command with
+    /// `CloseBlob`.
+    fn is_known_key(&self, _key: u64) -> bool {
+        true
+    }
 
     /// Unregisters a file when it is closed.
     fn unregister_file(&self, _key: u64) {}
@@ -923,35 +963,53 @@ struct FilesState<R> {
 }
 
 impl<R> FilesState<R> {
+    // Advances `key`'s generation and returns `(generation, needs_registration)`, where
+    // `needs_registration` is `true` unless `key` is already in `FileState::Loaded`.
     fn begin_loading(
         &mut self,
         key: u64,
         slot_guard: Option<&Arc<SlotGuard<RawMappingCommand>>>,
-    ) -> u64 {
+    ) -> (u64, bool) {
         let generation = self.next_generation;
         self.next_generation += 1;
-        match self.map.entry(key) {
+        let needs_registration = match self.map.entry(key) {
             Entry::Occupied(mut entry) => {
                 let entry = entry.get_mut();
                 entry.generation = generation;
-                if let FileState::Loaded(old_file) = &entry.state {
-                    // Attach a clone of `slot_guard` immediately so that even if this overwrite's
-                    // metadata read is later superseded (by `CloseBlob` or another overwrite) and
-                    // completes before `old_file`'s in-flight block reads finish, this FIFO slot
-                    // will not retire until `old_file` is also dropped.
-                    old_file.attach_slot_guard(slot_guard.cloned());
+                match &entry.state {
+                    FileState::Loaded(old_file) => {
+                        // Attach a clone of `slot_guard` immediately so that even if this
+                        // overwrite's metadata read is later superseded (by `CloseBlob` or another
+                        // overwrite) and completes before `old_file`'s in-flight block reads
+                        // finish, this FIFO slot will not retire until `old_file` is also dropped.
+                        old_file.attach_slot_guard(slot_guard.cloned());
+                        false
+                    }
+                    FileState::Failed(_) => {
+                        entry.state = FileState::Loading(None);
+                        true
+                    }
+                    FileState::Loading(_) => true,
                 }
             }
             Entry::Vacant(entry) => {
-                entry.insert(FileEntry {
-                    generation,
-                    state: FileState::Loading(LoadingSlot::default()),
-                });
+                entry.insert(FileEntry { generation, state: FileState::Loading(None) });
+                true
             }
-        }
-        generation
+        };
+        (generation, needs_registration)
     }
 }
+
+enum FileLookup {
+    Loaded(Arc<File>),
+    Failed(zx::Status),
+    Loading,
+    Missing,
+}
+
+const REGISTRATION_LOCK_STRIPES: usize = 16;
+const _: () = assert!(REGISTRATION_LOCK_STRIPES.is_power_of_two());
 
 /// A thread-safe registry of active [`File`] instances indexed by their Zircon pager port key.
 pub struct Files<S: ?Sized, D: DeliveryHandler> {
@@ -963,8 +1021,17 @@ pub struct Files<S: ?Sized, D: DeliveryHandler> {
     // entries resolve their `parent_key` dynamically against `parent_files`.
     parent_files: Option<Arc<Files<S, D>>>,
 
-    // Weak references to child file registries backed by `self`, notified when parent keys load
-    // or are removed.
+    // Striped per-key locks serializing `RegisterBlob` / `FailBlob` transitions and failed-entry
+    // page faults against `Files::state` updates so concurrent overwrite recoveries and failures
+    // cannot reorder commands in the downstream delivery queue while reducing contention across
+    // unrelated keys. Never acquired on healthy `Loaded` or `Loading` page faults, and no path
+    // locks two keys simultaneously.
+    //
+    // Lock order: `registration_lock(key)` -> `parent_files.state` -> `child_files.state`.
+    registration_locks: [Mutex<()>; REGISTRATION_LOCK_STRIPES],
+
+    // Weak references to child file registries backed by `self`, notified when parent keys load,
+    // fail, or are removed.
     children: Mutex<Vec<Weak<Files<S, D>>>>,
     state: Mutex<FilesState<D::Request>>,
 
@@ -993,6 +1060,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
             delivery_handler,
             port,
             parent_files: None,
+            registration_locks: std::array::from_fn(|_| Mutex::new(())),
             children: Mutex::new(Vec::new()),
             state: Mutex::new(FilesState {
                 map: HashMap::new(),
@@ -1006,6 +1074,10 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
 
     /// Creates a child file registry sharing `parent_files`'s delivery handler and resolving each
     /// child file's `parent_key` against `parent_files`.
+    ///
+    /// When a parent fails to load, pending children transition to `Failed` locally without
+    /// issuing per-child `fail_blob_transition` calls, so `parent_files`'s [`DeliveryHandler`]
+    /// must fail any dependent child VMOs when notified of the parent failure.
     pub fn new_child(service: Arc<S>, port: zx::Port, parent_files: Arc<Files<S, D>>) -> Arc<Self> {
         assert!(!parent_files.has_parent(), "nested child file registries are not supported");
         let child = Arc::new(Self {
@@ -1013,6 +1085,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
             delivery_handler: parent_files.delivery_handler().clone(),
             port,
             parent_files: Some(parent_files.clone()),
+            registration_locks: std::array::from_fn(|_| Mutex::new(())),
             children: Mutex::new(Vec::new()),
             state: Mutex::new(FilesState {
                 map: HashMap::new(),
@@ -1094,10 +1167,24 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
 
             // `insert_child_with_slot_guard` waits for `parent_key` to load before transitioning
             // `key` to `Loaded`, and parent overwrites keep `old_file` in `Loaded` while new
-            // metadata loads, so `get_file(parent_key)` is `None` only if `parent_key` has already
-            // been closed.
-            let Some(parent_file) = parent_files.get_file(parent_key) else {
-                return;
+            // metadata loads, so `parent_key` is non-`Loaded` only if the parent was closed
+            // (`Missing`), transitioned to `Failed` after an overwrite metadata error, or is
+            // currently `Loading` while recovering from `Failed`.
+            let parent_file = match parent_files.get_file_or_status(parent_key) {
+                FileLookup::Loaded(parent_file) => parent_file,
+                FileLookup::Failed(status) => {
+                    self.delivery_handler.fail_page_request(key, status, req.range());
+                    return;
+                }
+                FileLookup::Loading => {
+                    self.delivery_handler.fail_page_request(
+                        key,
+                        zx::Status::BAD_STATE,
+                        req.range(),
+                    );
+                    return;
+                }
+                FileLookup::Missing => return,
             };
             let _ = file.read_child_range(
                 key,
@@ -1188,11 +1275,16 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         self.delivery_handler.prepare_register_blob(key, max_leaf_bytes)
     }
 
+    fn registration_lock(&self, key: u64) -> MutexGuard<'_, ()> {
+        self.registration_locks[(key as usize) & (REGISTRATION_LOCK_STRIPES - 1)].lock()
+    }
+
     // Handles a page request from `PagerThread`.
     //
-    // If the file is loaded, reads the range into a newly allocated buffer immediately.
-    // If the file is currently loading or unmapped, queues the request to be fulfilled
-    // when loaded.
+    // If the file is loaded, reads the range into a newly allocated buffer immediately. If the
+    // file is currently loading or unmapped, queues the request to be fulfilled when loaded. If
+    // metadata loading failed, notifies `delivery_handler.fail_page_request` with the recorded
+    // status under `registration_lock(key)`.
     fn handle_page_request(&self, key: u64, range: Range<u64>) {
         storage_trace::duration!(
             "storage",
@@ -1201,36 +1293,57 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
             "offset" => range.start,
             "len" => range.end - range.start
         );
-        let trace_flow_id = begin_page_fault_flow();
-        let req =
-            self.delivery_handler.get_page_request(key, range).with_trace_flow_id(trace_flow_id);
-        let mut state = self.state.lock();
-        match state.map.entry(key) {
-            Entry::Occupied(mut entry) => match &mut entry.get_mut().state {
-                FileState::Loaded(file) => {
-                    let file = Arc::clone(file);
-                    drop(state);
-                    self.dispatch_page_request(key, &file, req);
+        let make_req = || {
+            self.delivery_handler
+                .get_page_request(key, range.clone())
+                .with_trace_flow_id(begin_page_fault_flow())
+        };
+        loop {
+            let mut state = self.state.lock();
+            match state.map.entry(key) {
+                Entry::Occupied(mut entry) => match &mut entry.get_mut().state {
+                    FileState::Loaded(file) => {
+                        let file = Arc::clone(file);
+                        drop(state);
+                        self.dispatch_page_request(key, &file, make_req());
+                        return;
+                    }
+                    FileState::Loading(slot) => {
+                        slot.get_or_insert_with(Box::default).requests.push(make_req());
+                        return;
+                    }
+                    FileState::Failed(_) => {
+                        drop(state);
+                        let _reg_guard = self.registration_lock(key);
+                        let status = match self.state.lock().map.get(&key).map(|e| &e.state) {
+                            Some(FileState::Failed(status)) => Some(*status),
+                            _ => None,
+                        };
+                        if let Some(status) = status {
+                            self.delivery_handler.fail_page_request(key, status, range);
+                            return;
+                        }
+                        // Entry recovered or closed before we acquired `registration_lock`;
+                        // re-evaluate under `self.state`.
+                    }
+                },
+                Entry::Vacant(entry) => {
+                    // Page requests can arrive before the corresponding `Mappings` command
+                    // is processed. We create a loading entry and queue the request so it can be
+                    // serviced once the mapping arrives and metadata finishes loading.
+                    //
+                    // Potential weakness: Unknown keys are unbounded. If an invalid or bogus page
+                    // request arrives for a key that is never mapped, this entry will remain in
+                    // memory until the session is dropped.
+                    entry.insert(FileEntry {
+                        generation: 0,
+                        state: FileState::Loading(Some(Box::new(LoadingSlot {
+                            requests: vec![make_req()],
+                            waiters: Vec::new(),
+                        }))),
+                    });
+                    return;
                 }
-                FileState::Loading(slot) => {
-                    slot.requests.push(req);
-                }
-            },
-            Entry::Vacant(entry) => {
-                // Page requests can arrive before the corresponding `Mappings` command
-                // is processed. We create a loading entry and queue the request so it can be
-                // serviced once the mapping arrives and metadata finishes loading.
-                //
-                // Potential weakness: Unknown keys are unbounded. If an invalid or bogus page
-                // request arrives for a key that is never mapped, this entry will remain in
-                // memory until the session is dropped.
-                entry.insert(FileEntry {
-                    generation: 0,
-                    state: FileState::Loading(LoadingSlot {
-                        requests: vec![req],
-                        waiters: Vec::new(),
-                    }),
-                });
             }
         }
     }
@@ -1238,21 +1351,30 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     // Handles `ZX_PAGER_VMO_COMPLETE` after a VMO is detached or closed.
     //
     // No further pager requests will arrive for `key`, so any queued `Loading` page requests can
-    // be dropped immediately (outside `self.state`), and if the `Loading` entry was created solely
-    // by an in-flight `ZX_PAGER_VMO_READ` (e.g. racing after `CloseBlob`), remove it from `map`.
+    // be dropped immediately (outside `self.state`), and if the entry is a `Failed` tombstone or a
+    // `Loading` entry created solely by an in-flight `ZX_PAGER_VMO_READ` (e.g. racing after
+    // `CloseBlob`), remove it from `map`.
     fn handle_vmo_complete(&self, key: u64) {
         let dropped_requests = {
             let mut state = self.state.lock();
             if let Entry::Occupied(mut entry) = state.map.entry(key) {
                 let generation = entry.get().generation;
-                if let FileState::Loading(slot) = &mut entry.get_mut().state {
-                    let requests = std::mem::take(&mut slot.requests);
-                    if generation == 0 && slot.waiters.is_empty() {
-                        entry.remove();
+                match &mut entry.get_mut().state {
+                    FileState::Loading(slot) => {
+                        let requests = slot
+                            .as_mut()
+                            .map_or_else(Vec::new, |s| std::mem::take(&mut s.requests));
+                        let has_waiters = slot.as_ref().is_some_and(|s| !s.waiters.is_empty());
+                        if generation == 0 && !has_waiters {
+                            entry.remove();
+                        }
+                        requests
                     }
-                    requests
-                } else {
-                    Vec::new()
+                    FileState::Failed(_) => {
+                        entry.remove();
+                        Vec::new()
+                    }
+                    FileState::Loaded(_) => Vec::new(),
                 }
             } else {
                 Vec::new()
@@ -1268,12 +1390,13 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
 
     // Marks `key` as currently loading metadata (or advances its generation if already present so
     // an existing `Loaded` entry remains readable while replacement metadata loads), preserving
-    // any page requests that arrived prior to the mapping command.
+    // any page requests that arrived prior to the mapping command. Returns
+    // `(generation, needs_registration)`.
     fn begin_loading_with_slot_guard(
         &self,
         key: u64,
         slot_guard: Option<&Arc<SlotGuard<RawMappingCommand>>>,
-    ) -> u64 {
+    ) -> (u64, bool) {
         self.state.lock().begin_loading(key, slot_guard)
     }
 
@@ -1299,13 +1422,15 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
                 .map
                 .insert(key, FileEntry { generation, state: FileState::Loaded(file.clone()) });
             match prev.map(|entry| entry.state) {
-                Some(FileState::Loading(slot)) => {
+                Some(FileState::Loading(Some(slot))) => {
                     (slot.requests, slot.waiters, None, stale_pending)
                 }
                 Some(FileState::Loaded(old_file)) => {
                     (Vec::new(), Vec::new(), Some(old_file), stale_pending)
                 }
-                None => (Vec::new(), Vec::new(), None, stale_pending),
+                Some(FileState::Loading(None) | FileState::Failed(_)) | None => {
+                    (Vec::new(), Vec::new(), None, stale_pending)
+                }
             }
         };
         drop(stale_pending);
@@ -1323,7 +1448,8 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     // so `ChildMappings` can arrive before `parent_key` finishes loading in `parent_files`. When
     // `parent_key` is not yet loaded, `key` stays in `FileState::Loading` and is recorded in
     // `self.state.pending_children` (without mutating `parent_files`, so an already-closed
-    // `parent_key` never creates an orphaned entry in `parent_files`).
+    // `parent_key` never creates an orphaned entry in `parent_files`). If `parent_key` is already
+    // `FileState::Failed`, `key` transitions directly to `Failed` with the parent's status.
     fn insert_child_with_slot_guard(
         &self,
         key: u64,
@@ -1334,17 +1460,25 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         let parent_key = file.parent_key().expect("child file must have parent_key");
         let stale_pending = {
             let parent_state = parent_files.state.lock();
-            if matches!(
-                parent_state.map.get(&parent_key).map(|e| &e.state),
-                Some(FileState::Loaded(_))
-            ) {
-                drop(parent_state);
-                self.insert_with_slot_guard(key, file, slot_guard);
-                return;
+            match parent_state.map.get(&parent_key).map(|e| &e.state) {
+                Some(FileState::Loaded(_)) => {
+                    drop(parent_state);
+                    self.insert_with_slot_guard(key, file, slot_guard);
+                    return;
+                }
+                Some(FileState::Failed(status)) => {
+                    let status = *status;
+                    drop(parent_state);
+                    drop(file);
+                    self.fail_with_slot_guard(key, status, slot_guard);
+                    return;
+                }
+                _ => {
+                    let mut state = self.state.lock();
+                    let (generation, _) = state.begin_loading(key, slot_guard.as_ref());
+                    state.pending_children.insert(key, (generation, file))
+                }
             }
-            let mut state = self.state.lock();
-            let generation = state.begin_loading(key, slot_guard.as_ref());
-            state.pending_children.insert(key, (generation, file))
         };
         drop(stale_pending);
         drop(slot_guard);
@@ -1358,45 +1492,189 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         registration: Option<D::BlobRegistration>,
         merkle_leaves: &[[u8; 32]],
     ) {
-        // Child files do not have their own Merkle trees, and overwritten root blobs (`Loaded`)
-        // keep their existing verifier initialised on initial open. Check `generation` and whether
-        // initial registration is needed before committing `registration` outside the lock.
-        let Some(needs_registration) = ({
-            let state = self.state.lock();
-            match state.map.get(&key) {
-                Some(entry) if entry.generation == generation => {
-                    Some(matches!(entry.state, FileState::Loading(_)) && !self.has_parent())
+        // `registration` is only preallocated for initial root-blob opens and recoveries from
+        // `Failed` (never child files or overwrites of `Loaded` blobs), so if `generation` still
+        // matches, `entry.state` is guaranteed to be `Loading`.
+        let reg_guard = registration.as_ref().map(|_| self.registration_lock(key));
+        if let Some(registration) = registration {
+            let is_current = self.state.lock().map.get(&key).is_some_and(|entry| {
+                if entry.generation != generation {
+                    return false;
                 }
-                _ => None,
+                debug_assert!(matches!(entry.state, FileState::Loading(_)) && !self.has_parent());
+                true
+            });
+            if !is_current {
+                return;
             }
-        }) else {
-            return;
-        };
-        if needs_registration
-            && let Some(registration) = registration
-            && let Err(error) =
+            if let Err(error) =
                 registration.commit(merkle_leaves, file.verification_alignment() as usize)
-        {
-            log::error!(error:?, key; "Failed to register blob");
-            self.abort_loading(key, generation);
-            return;
+            {
+                if is_cancelled(&error) {
+                    drop(reg_guard);
+                    self.abort_loading(key, generation);
+                } else {
+                    log::error!(error:?, key; "Failed to register blob");
+                    self.fail_loading_locked(
+                        key,
+                        generation,
+                        status_from_error(&error, zx::Status::BAD_STATE),
+                        reg_guard.expect("registration_lock held when registration is Some"),
+                    );
+                }
+                return;
+            }
         }
         let (reqs, waiters, old_file) = {
             let mut state = self.state.lock();
-            let Some(entry) = state.map.get_mut(&key) else {
+            let Some(entry) = state.map.get_mut(&key).filter(|e| e.generation == generation) else {
                 return;
             };
-            if entry.generation != generation {
-                return;
-            }
             match std::mem::replace(&mut entry.state, FileState::Loaded(file.clone())) {
-                FileState::Loading(slot) => (slot.requests, slot.waiters, None),
+                FileState::Loading(Some(slot)) => (slot.requests, slot.waiters, None),
+                FileState::Loading(None) => (Vec::new(), Vec::new(), None),
                 // `begin_loading_with_slot_guard` already attached `slot_guard` to `old_file`.
                 FileState::Loaded(old_file) => (Vec::new(), Vec::new(), Some(old_file)),
+                FileState::Failed(_) => {
+                    unreachable!("generation {generation} cannot be Failed during commit_loading")
+                }
             }
         };
+        drop(reg_guard);
         drop(old_file);
         self.finish_insert(key, file, reqs, waiters);
+    }
+
+    fn fail_with_slot_guard(
+        &self,
+        key: u64,
+        status: zx::Status,
+        slot_guard: Option<Arc<SlotGuard<RawMappingCommand>>>,
+    ) {
+        let reg_guard = self.registration_lock(key);
+        let keep_tombstone = self.delivery_handler.is_known_key(key);
+        let (prev, stale_pending, inserted_gen) = {
+            let mut state = self.state.lock();
+            let stale_pending = state.pending_children.remove(&key);
+            if keep_tombstone {
+                let generation = state.next_generation;
+                state.next_generation += 1;
+                let prev = state
+                    .map
+                    .insert(key, FileEntry { generation, state: FileState::Failed(status) })
+                    .map(|entry| entry.state);
+                (prev, stale_pending, Some(generation))
+            } else {
+                (state.map.remove(&key).map(|entry| entry.state), stale_pending, None)
+            }
+        };
+        let parent_generation =
+            inserted_gen.filter(|&generation| self.prune_failed_if_unknown(key, generation));
+        let unattached_slot_guard = if let Some(FileState::Loaded(old_file)) = &prev {
+            old_file.attach_slot_guard(slot_guard);
+            None
+        } else {
+            slot_guard
+        };
+        self.finish_fail(key, parent_generation, status, prev, reg_guard);
+        drop(unattached_slot_guard);
+        drop(stale_pending);
+    }
+
+    fn fail_loading(&self, key: u64, generation: u64, status: zx::Status) {
+        let reg_guard = self.registration_lock(key);
+        self.fail_loading_locked(key, generation, status, reg_guard);
+    }
+
+    fn fail_loading_locked(
+        &self,
+        key: u64,
+        generation: u64,
+        status: zx::Status,
+        reg_guard: MutexGuard<'_, ()>,
+    ) {
+        let keep_tombstone = self.delivery_handler.is_known_key(key);
+        let failed = {
+            let mut state = self.state.lock();
+            match state.map.entry(key) {
+                Entry::Occupied(mut entry) if entry.get().generation == generation => {
+                    let prev = if keep_tombstone {
+                        std::mem::replace(&mut entry.get_mut().state, FileState::Failed(status))
+                    } else {
+                        entry.remove().state
+                    };
+                    let stale_pending = state.pending_children.remove(&key);
+                    Some((prev, stale_pending))
+                }
+                _ => None,
+            }
+        };
+        if let Some((prev, stale_pending)) = failed {
+            let parent_generation = (keep_tombstone
+                && self.prune_failed_if_unknown(key, generation))
+            .then_some(generation);
+            self.finish_fail(key, parent_generation, status, Some(prev), reg_guard);
+            drop(stale_pending);
+        }
+    }
+
+    // Closes the race where `CloseVmo` and `ZX_PAGER_VMO_COMPLETE` run between the pre-lock
+    // `is_known_key` check and inserting `FileState::Failed`, without holding `Files::state`
+    // across `is_known_key`. Because `DirectPager` removes `key` before dropping its VMO handle
+    // (and Zircon emits `ZX_PAGER_VMO_COMPLETE` only after all handles close), seeing `true` here
+    // guarantees `handle_vmo_complete` will observe `Failed` (or a later generation); seeing
+    // `false` removes the tombstone and returns `false` so callers skip `fail_blob_transition`.
+    fn prune_failed_if_unknown(&self, key: u64, generation: u64) -> bool {
+        if self.delivery_handler.is_known_key(key) {
+            return true;
+        }
+        let mut state = self.state.lock();
+        if let Entry::Occupied(entry) = state.map.entry(key)
+            && entry.get().generation == generation
+            && matches!(entry.get().state, FileState::Failed(_))
+        {
+            entry.remove();
+        }
+        false
+    }
+
+    fn finish_fail(
+        &self,
+        key: u64,
+        failed_generation: Option<u64>,
+        status: zx::Status,
+        prev: Option<FileState<D::Request>>,
+        reg_guard: MutexGuard<'_, ()>,
+    ) {
+        let (waiters, requests, old_file) = match prev {
+            Some(FileState::Loading(Some(slot))) => (slot.waiters, slot.requests, None),
+            Some(FileState::Loaded(old_file)) => (Vec::new(), Vec::new(), Some(old_file)),
+            Some(FileState::Loading(None) | FileState::Failed(_)) | None => {
+                (Vec::new(), Vec::new(), None)
+            }
+        };
+        if let Some(generation) = failed_generation {
+            if self.parent_files.is_none() {
+                // Transition pending children to `Failed` before pushing `FailBlob(parent_key)` so
+                // any child fault arriving after `FailBlob(parent_key)` is processed observes
+                // `FileState::Failed` and emits `FailBlob(child_key)` instead of queueing into
+                // `Loading` and hanging when `slot.requests` is later dropped.
+                self.for_each_child(|child| child.on_parent_failed(key, generation, status));
+            }
+            // Notify the downstream pager/verifier with any queued requests so direct pagers can
+            // disarm `Drop` and resolve all queued requests after a single VMO lookup.
+            self.delivery_handler.fail_blob_transition(key, status, requests);
+        } else {
+            drop(requests);
+        }
+        drop(reg_guard);
+        if failed_generation.is_none() && self.parent_files.is_none() {
+            self.for_each_child(|child| child.on_parent_removed(key));
+        }
+        drop(old_file);
+        for waiter in waiters {
+            let _ = waiter.send(Err(status));
+        }
     }
 
     fn abort_loading(&self, key: u64, generation: u64) {
@@ -1441,36 +1719,87 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         }
     }
 
+    fn take_pending_children_if_parent(
+        &self,
+        parent_key: u64,
+        pred: impl FnOnce(Option<&FileEntry<D::Request>>) -> bool,
+    ) -> Vec<(u64, (u64, Arc<File>))> {
+        let parent_files = self.parent_files.as_ref().expect("child session must have parent");
+        let parent_state = parent_files.state.lock();
+        if !pred(parent_state.map.get(&parent_key)) {
+            return Vec::new();
+        }
+        let mut state = self.state.lock();
+        if state.pending_children.is_empty() {
+            return Vec::new();
+        }
+        state
+            .pending_children
+            .extract_if(|_, (_, file)| file.parent_key() == Some(parent_key))
+            .collect()
+    }
+
     fn on_parent_loaded(&self, parent_key: u64) {
-        let ready: Vec<_> = {
-            let mut state = self.state.lock();
-            if state.pending_children.is_empty() {
-                return;
-            }
-            state
-                .pending_children
-                .extract_if(|_, (_, file)| file.parent_key() == Some(parent_key))
-                .collect()
-        };
-        for (child_key, (generation, file)) in ready {
+        let pending = self.take_pending_children_if_parent(parent_key, |entry| {
+            matches!(entry.map(|e| &e.state), Some(FileState::Loaded(_)))
+        });
+        for (child_key, (generation, file)) in pending {
             self.commit_loading(child_key, generation, file, None, &[]);
         }
     }
 
     fn on_parent_removed(&self, parent_key: u64) {
-        let removed: Vec<_> = {
+        let pending = self.take_pending_children_if_parent(parent_key, |entry| entry.is_none());
+        for (child_key, (generation, file)) in pending {
+            drop(file);
+            self.abort_loading(child_key, generation);
+        }
+    }
+
+    fn on_parent_failed(&self, parent_key: u64, parent_generation: u64, status: zx::Status) {
+        let parent_files = self.parent_files.as_ref().expect("child session must have parent");
+        // Hold `parent_files.state` -> `self.state` (matching `insert_child_with_slot_guard`) so a
+        // concurrent recovery `Mappings(parent_key, G2)` cannot transition `parent_key` out of
+        // `Failed(parent_generation)` while we extract pending children and mark them `Failed`.
+        let failed_children = {
+            let parent_state = parent_files.state.lock();
+            if !parent_state.map.get(&parent_key).is_some_and(|entry| {
+                entry.generation == parent_generation && matches!(entry.state, FileState::Failed(_))
+            }) {
+                return;
+            }
             let mut state = self.state.lock();
             if state.pending_children.is_empty() {
                 return;
             }
-            state
+            let pending: Vec<(u64, (u64, Arc<File>))> = state
                 .pending_children
                 .extract_if(|_, (_, file)| file.parent_key() == Some(parent_key))
-                .collect()
+                .collect();
+            let mut failed_children = Vec::with_capacity(pending.len());
+            for (child_key, (generation, file)) in pending {
+                let prev = if let Entry::Occupied(mut entry) = state.map.entry(child_key)
+                    && entry.get().generation == generation
+                {
+                    Some(std::mem::replace(&mut entry.get_mut().state, FileState::Failed(status)))
+                } else {
+                    None
+                };
+                failed_children.push((prev, file));
+            }
+            failed_children
         };
-        for (child_key, (generation, file)) in removed {
+        // The parent's `fail_blob_transition(parent_key, status, ...)` covers dependent child VMOs
+        // in the downstream verifier, avoiding O(N) blocking FIFO pushes on the block completion
+        // thread.
+        for (prev, file) in failed_children {
             drop(file);
-            self.abort_loading(child_key, generation);
+            if let Some(FileState::Loading(Some(slot))) = prev {
+                drop(slot.requests);
+                for waiter in slot.waiters {
+                    let _ = waiter.send(Err(status));
+                }
+            }
         }
     }
 
@@ -1479,10 +1808,10 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         key: u64,
         file: Arc<File>,
         reqs: Vec<D::Request>,
-        waiters: Vec<oneshot::Sender<Arc<File>>>,
+        waiters: Vec<oneshot::Sender<Result<Arc<File>, zx::Status>>>,
     ) {
         for waiter in waiters {
-            let _ = waiter.send(file.clone());
+            let _ = waiter.send(Ok(file.clone()));
         }
 
         if !reqs.is_empty() {
@@ -1507,12 +1836,21 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         self.for_each_child(|child| child.on_parent_loaded(key));
     }
 
-    /// Returns the loaded [`File`] registered under `key`, if present.
-    pub fn get_file(&self, key: u64) -> Option<Arc<File>> {
+    fn get_file_or_status(&self, key: u64) -> FileLookup {
         let state = self.state.lock();
         match state.map.get(&key).map(|entry| &entry.state) {
-            Some(FileState::Loaded(file)) => Some(file.clone()),
-            _ => None,
+            Some(FileState::Loaded(file)) => FileLookup::Loaded(file.clone()),
+            Some(FileState::Failed(status)) => FileLookup::Failed(*status),
+            Some(FileState::Loading(_)) => FileLookup::Loading,
+            None => FileLookup::Missing,
+        }
+    }
+
+    /// Returns the loaded [`File`] registered under `key`, if present.
+    pub fn get_file(&self, key: u64) -> Option<Arc<File>> {
+        match self.get_file_or_status(key) {
+            FileLookup::Loaded(file) => Some(file),
+            FileLookup::Failed(_) | FileLookup::Loading | FileLookup::Missing => None,
         }
     }
 
@@ -1524,9 +1862,12 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
             match state.map.entry(key) {
                 Entry::Occupied(mut entry) => match &mut entry.get_mut().state {
                     FileState::Loaded(file) => return Ok(file.clone()),
+                    FileState::Failed(status) => {
+                        return Err(Error::from(*status).context("File failed to load"));
+                    }
                     FileState::Loading(slot) => {
                         let (sender, receiver) = oneshot::channel();
-                        slot.waiters.push(sender);
+                        slot.get_or_insert_with(Box::default).waiters.push(sender);
                         receiver
                     }
                 },
@@ -1534,17 +1875,21 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
                     let (sender, receiver) = oneshot::channel();
                     entry.insert(FileEntry {
                         generation: 0,
-                        state: FileState::Loading(LoadingSlot {
+                        state: FileState::Loading(Some(Box::new(LoadingSlot {
                             requests: Vec::new(),
                             waiters: vec![sender],
-                        }),
+                        }))),
                     });
                     receiver
                 }
             }
         };
 
-        receiver.await.map_err(|_| anyhow!("File loading cancelled"))
+        match receiver.await {
+            Ok(Ok(file)) => Ok(file),
+            Ok(Err(status)) => Err(Error::from(status).context("File failed to load")),
+            Err(_) => Err(anyhow!("File loading cancelled")),
+        }
     }
 
     /// Removes the file registered under `key`.
@@ -1586,13 +1931,23 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     pub fn has_queued_page_requests(&self, key: u64) -> bool {
         matches!(
             self.state.lock().map.get(&key).map(|e| &e.state),
-            Some(FileState::Loading(slot)) if !slot.requests.is_empty()
+            Some(FileState::Loading(Some(slot))) if !slot.requests.is_empty()
         )
     }
 
     /// Returns `true` if `key` is currently in the loaded state.
+    #[cfg(test)]
     pub(crate) fn is_loaded(&self, key: u64) -> bool {
         matches!(self.state.lock().map.get(&key).map(|e| &e.state), Some(FileState::Loaded(_)))
+    }
+
+    /// Returns the failure status if `key` is currently in the failed state.
+    #[cfg(test)]
+    pub(crate) fn failed_status(&self, key: u64) -> Option<zx::Status> {
+        match self.state.lock().map.get(&key).map(|e| &e.state) {
+            Some(FileState::Failed(status)) => Some(*status),
+            _ => None,
+        }
     }
 }
 
@@ -1648,30 +2003,38 @@ pub struct DecodedBlobMetadata {
     pub merkle_leaves: MerkleLeaves,
 }
 
+// Extracts the first `zx::Status` found anywhere in `error`'s chain.
+fn extract_status(error: &Error) -> Option<zx::Status> {
+    error.chain().find_map(|e| e.downcast_ref::<zx::Status>()).copied()
+}
+
+fn status_from_error(error: &Error, default: zx::Status) -> zx::Status {
+    extract_status(error).unwrap_or(default)
+}
+
 // Returns true if `error` was caused by `zx::Status::CANCELED` (e.g. when a mapper session is
 // closed while a read is pending).
 fn is_cancelled(error: &Error) -> bool {
-    error.root_cause().downcast_ref::<zx::Status>() == Some(&zx::Status::CANCELED)
+    extract_status(error) == Some(zx::Status::CANCELED)
 }
 
-/// Reads blob metadata asynchronously from `metadata_extents` using `service`.
-/// Once the metadata is retrieved, deserialized, and parsed, `callback` is invoked with
-/// [`DecodedBlobMetadata`].
+/// Reads blob metadata asynchronously from `metadata_extents` using `service`, invoking `callback`
+/// with `Ok(DecodedBlobMetadata)` on success or `Err(zx::Status)` on I/O or metadata corruption.
 ///
-/// On failure or if the operation is aborted, `callback` is dropped without being invoked.
+/// If the operation is canceled (`ZX_ERR_CANCELED`), `callback` is dropped without being invoked.
 pub fn read_blob_metadata(
     service: &(impl BlockService + ?Sized),
     metadata_extents: &Extents,
     stored_data_size: u64,
-    callback: impl FnOnce(DecodedBlobMetadata) + Send + 'static,
+    callback: impl FnOnce(Result<DecodedBlobMetadata, zx::Status>) + Send + 'static,
 ) {
     let total_metadata_len = metadata_extents.logical_len();
     if total_metadata_len == 0 {
-        callback(DecodedBlobMetadata {
+        callback(Ok(DecodedBlobMetadata {
             uncompressed_size: stored_data_size,
             compression_info: None,
             merkle_leaves: MerkleLeaves::new(),
-        });
+        }));
         return;
     }
 
@@ -1681,8 +2044,12 @@ pub fn read_blob_metadata(
         let buffer = match res {
             Ok(buffer) => buffer,
             Err(error) => {
-                if !is_cancelled(&error) {
+                let status = extract_status(&error);
+                if status != Some(zx::Status::CANCELED) {
                     log::error!(error:?; "Failed to read metadata blocks");
+                    if let Some(cb) = callback.take() {
+                        cb(Err(status.unwrap_or(zx::Status::IO)));
+                    }
                 }
                 return ControlFlow::Break(());
             }
@@ -1697,10 +2064,13 @@ pub fn read_blob_metadata(
 
         let metadata_bytes = metadata_bytes.take().unwrap();
         let cb = callback.take().unwrap();
-        let metadata = match deserialize_blob_metadata(&metadata_bytes) {
+        let decoded = deserialize_blob_metadata(&metadata_bytes);
+        drop(metadata_bytes);
+        let metadata = match decoded {
             Ok(metadata) => metadata,
             Err(error) => {
                 log::error!(error:?; "Failed to deserialize BlobMetadata");
+                cb(Err(zx::Status::IO_DATA_INTEGRITY));
                 return ControlFlow::Break(());
             }
         };
@@ -1709,14 +2079,15 @@ pub fn read_blob_metadata(
             Ok(compression_info) => compression_info,
             Err(error) => {
                 log::error!(error:?; "Failed to parse CompressionInfo");
+                cb(Err(zx::Status::IO_DATA_INTEGRITY));
                 return ControlFlow::Break(());
             }
         };
-        cb(DecodedBlobMetadata {
+        cb(Ok(DecodedBlobMetadata {
             uncompressed_size: metadata.format.uncompressed_size().unwrap_or(stored_data_size),
             compression_info,
             merkle_leaves: metadata.merkle_leaves,
-        });
+        }));
         ControlFlow::Break(())
     });
 }
@@ -1729,15 +2100,19 @@ pub fn read_blob_metadata(
 /// [`FileState::Loaded`] entry stays in place until the new metadata finishes loading.
 ///
 /// - On success: [`LoadingFileGuard::commit`] consumes the guard, registers the blob's Merkle
-///   leaves on initial load, replaces any prior entry with the newly initialised [`File`]
-///   (dropping its own [`SlotGuard`] reference while any replaced [`File`] retains the clone
-///   attached in `begin_loading_with_slot_guard` until its in-flight reads finish), and dispatches
-///   any queued page requests to [`PagerThread`].
-/// - On failure or cancellation: If dropped without committing while `key` is still at
+///   leaves on initial load (or recovery from [`FileState::Failed`]), replaces any prior entry
+///   with the newly initialised [`File`] (dropping its own [`SlotGuard`] reference while any
+///   replaced [`File`] retains the clone attached in `begin_loading_with_slot_guard` until its
+///   in-flight reads finish), and dispatches any queued page requests to [`PagerThread`].
+/// - On metadata failure: [`LoadingFileGuard::fail`] consumes the guard, transitions `key` to
+///   [`FileState::Failed`] (preserving any replaced [`File`]'s attached [`SlotGuard`] until its
+///   in-flight reads finish), notifies `delivery_handler.fail_blob_transition`, and propagates the
+///   status to suspended waiters and child sessions.
+/// - On cancellation: If dropped without calling `commit` or `fail` while `key` is still at
 ///   `generation`, `Drop` removes `key` from [`Files`], both when `key` is in
 ///   [`FileState::Loading`] (dropping any queued [`PageRequest`] objects) and when `key` holds
-///   [`FileState::Loaded`] during a failed overwrite (since retiring the overwrite's [`SlotGuard`]
-///   allows Fxfs to free the old file's extents).
+///   [`FileState::Loaded`] during a cancelled overwrite (since retiring the overwrite's
+///   [`SlotGuard`] allows Fxfs to free the old file's extents).
 struct LoadingFileGuard<S: BlockService + ?Sized + 'static, D: DeliveryHandler> {
     files: Arc<Files<S, D>>,
     key: u64,
@@ -1751,9 +2126,10 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> LoadingFileGuard<S,
         files: Arc<Files<S, D>>,
         key: u64,
         slot_guard: Arc<SlotGuard<RawMappingCommand>>,
-    ) -> Self {
-        let generation = files.begin_loading_with_slot_guard(key, Some(&slot_guard));
-        Self { files, key, generation, committed: false, slot_guard }
+    ) -> (Self, bool) {
+        let (generation, needs_registration) =
+            files.begin_loading_with_slot_guard(key, Some(&slot_guard));
+        (Self { files, key, generation, committed: false, slot_guard }, needs_registration)
     }
 
     /// Commits `registration` (on initial load of a root blob) and stores the loaded file in the
@@ -1767,6 +2143,13 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> LoadingFileGuard<S,
         self.committed = true;
         self.files.commit_loading(self.key, self.generation, file, registration, merkle_leaves);
     }
+
+    /// Transitions the entry to `FileState::Failed(status)` and notifies the downstream verifier if
+    /// `self.generation` is still current.
+    fn fail(mut self, status: zx::Status) {
+        self.committed = true;
+        self.files.fail_loading(self.key, self.generation, status);
+    }
 }
 
 impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Drop for LoadingFileGuard<S, D> {
@@ -1775,6 +2158,85 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Drop for LoadingFil
             self.files.abort_loading(self.key, self.generation);
         }
     }
+}
+
+enum DecodedMapping {
+    Encrypted(Arc<File>),
+    Blob { data_extents: Extents, metadata_extents: Extents, max_leaf_bytes: usize },
+}
+
+fn decode_mappings_payload(
+    msg: &Message<'_, RawMappingCommand>,
+    offset: u32,
+    stored_size: u64,
+    device_offset: u64,
+    metadata_count: u32,
+    extent_count: u32,
+    encrypted: bool,
+) -> Result<DecodedMapping, Error> {
+    if encrypted && metadata_count > 0 {
+        bail!("Encrypted files cannot have blob metadata");
+    }
+    let extent_bytes_len = (extent_count as usize)
+        .checked_mul(8)
+        .ok_or_else(|| anyhow!("Overflow calculating extent byte length"))?;
+    let metadata_bytes_len = (metadata_count as usize)
+        .checked_mul(8)
+        .ok_or_else(|| anyhow!("Overflow calculating metadata extent byte length"))?;
+    let key_bytes_len = if encrypted { ENCRYPTION_KEY_SIZE } else { 0 };
+    let total_bytes_len = extent_bytes_len
+        .checked_add(metadata_bytes_len)
+        .and_then(|len| len.checked_add(key_bytes_len))
+        .ok_or_else(|| anyhow!("Overflow calculating total extent byte length"))?;
+    let payload_len: u32 =
+        total_bytes_len.try_into().map_err(|_| anyhow!("Extent byte length exceeds u32"))?;
+
+    // `offset` comes from the client, so validate it before decoding. Extents are read as `u64`s
+    // and the payload region is page aligned, so `offset` must be 8-byte aligned.
+    if !offset.is_multiple_of(std::mem::align_of::<u64>() as u32) {
+        bail!("Payload offset {offset} is not 8-byte aligned");
+    }
+    let payload_bytes = msg
+        .try_payload_slice(offset, payload_len)
+        .ok_or_else(|| anyhow!("Payload slice is out of bounds"))?;
+    let data_bytes = payload_bytes.subslice(0..extent_bytes_len);
+    let data_extents = Extents::from_encoded(data_bytes.iter_as::<u64>(), device_offset)
+        .ok_or_else(|| anyhow!("Failed to decode data extents"))?;
+
+    if encrypted {
+        let key_bytes = payload_bytes.subslice(extent_bytes_len..total_bytes_len);
+        let cipher_key = UnwrappedKey::new(key_bytes.to_vec());
+        let cipher = Arc::new(FxfsCipher::new(&cipher_key)) as Arc<dyn Cipher>;
+        let file = Arc::new(File::new(data_extents, stored_size, Transform::Encrypted(cipher)));
+        return Ok(DecodedMapping::Encrypted(file));
+    }
+
+    let metadata_bytes = payload_bytes.subslice(extent_bytes_len..total_bytes_len);
+    let metadata_extents = Extents::from_encoded(metadata_bytes.iter_as::<u64>(), device_offset)
+        .ok_or_else(|| anyhow!("Failed to decode metadata extents"))?;
+    let max_leaf_bytes: usize = metadata_extents
+        .logical_len()
+        .try_into()
+        .map_err(|_| anyhow!("Metadata byte length exceeds usize"))?;
+    Ok(DecodedMapping::Blob { data_extents, metadata_extents, max_leaf_bytes })
+}
+
+fn decode_child_extents(
+    msg: &Message<'_, RawMappingCommand>,
+    offset: u32,
+    extent_count: u32,
+) -> Result<Extents, Error> {
+    let payload_len = extent_count
+        .checked_mul(std::mem::size_of::<u64>() as u32)
+        .ok_or_else(|| anyhow!("Child extent byte length exceeds u32"))?;
+    if !offset.is_multiple_of(std::mem::align_of::<u64>() as u32) {
+        bail!("Payload offset {offset} is not 8-byte aligned");
+    }
+    let payload_bytes = msg
+        .try_payload_slice(offset, payload_len)
+        .ok_or_else(|| anyhow!("Payload slice is out of bounds"))?;
+    Extents::from_encoded(payload_bytes.iter_as::<u64>(), 0)
+        .ok_or_else(|| anyhow!("Failed to decode child data extents"))
 }
 
 /// Processes a claimed raw mapping command (`RawMappingCommand`), decoding extent descriptors,
@@ -1801,118 +2263,106 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             if files.has_parent() {
                 bail!("Root Mappings command is not valid on child sessions");
             }
-            if encrypted && metadata_count > 0 {
-                bail!("Encrypted files cannot have blob metadata");
-            }
-            let extent_bytes_len = (extent_count as usize)
-                .checked_mul(8)
-                .ok_or_else(|| anyhow!("Overflow calculating extent byte length"))?;
-            let metadata_bytes_len = (metadata_count as usize)
-                .checked_mul(8)
-                .ok_or_else(|| anyhow!("Overflow calculating metadata extent byte length"))?;
-            let key_bytes_len = if encrypted { ENCRYPTION_KEY_SIZE } else { 0 };
-            let total_bytes_len = extent_bytes_len
-                .checked_add(metadata_bytes_len)
-                .and_then(|len| len.checked_add(key_bytes_len))
-                .ok_or_else(|| anyhow!("Overflow calculating total extent byte length"))?;
-            let payload_len: u32 = total_bytes_len
-                .try_into()
-                .map_err(|_| anyhow!("Extent byte length exceeds u32"))?;
-
-            // `offset` comes from the client, so validate it before decoding. Extents are read as
-            // `u64`s and the payload region is page aligned, so `offset` must be 8-byte aligned.
-            if !offset.is_multiple_of(std::mem::align_of::<u64>() as u32) {
-                bail!("Payload offset {offset} is not 8-byte aligned");
-            }
-            let payload_bytes = msg
-                .try_payload_slice(offset, payload_len)
-                .ok_or_else(|| anyhow!("Payload slice is out of bounds"))?;
-            let data_bytes = payload_bytes.subslice(0..extent_bytes_len);
-            let data_extents = Extents::from_encoded(data_bytes.iter_as::<u64>(), device_offset)
-                .ok_or_else(|| anyhow!("Failed to decode data extents"))?;
-
-            if encrypted {
-                let key_bytes = payload_bytes.subslice(extent_bytes_len..total_bytes_len);
-                let cipher_key = UnwrappedKey::new(key_bytes.to_vec());
-                let cipher = Arc::new(FxfsCipher::new(&cipher_key)) as Arc<dyn Cipher>;
-                let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
-                let file =
-                    Arc::new(File::new(data_extents, stored_size, Transform::Encrypted(cipher)));
-                files.insert_with_slot_guard(key, file, Some(slot_guard));
-                return Ok(());
-            }
-
-            let metadata_bytes = payload_bytes.subslice(extent_bytes_len..total_bytes_len);
-            let metadata_extents =
-                Extents::from_encoded(metadata_bytes.iter_as::<u64>(), device_offset)
-                    .ok_or_else(|| anyhow!("Failed to decode metadata extents"))?;
-            let max_leaf_bytes: usize = metadata_extents
-                .logical_len()
-                .try_into()
-                .map_err(|_| anyhow!("Metadata byte length exceeds usize"))?;
-
-            if max_leaf_bytes == 0 {
-                let file = Arc::new(File::new(data_extents, stored_size, Transform::None));
-                if !files.is_loaded(key) {
-                    files
-                        .prepare_register_blob(key, 0)?
-                        .commit(&[], file.verification_alignment() as usize)?;
-                }
-                let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
-                files.insert_with_slot_guard(key, file, Some(slot_guard));
-                return Ok(());
-            }
-
-            // Overwritten root blobs (`Loaded`) keep their existing verifier initialised on initial
-            // open. For initial root-blob opens, preallocate the delivery VMO space required to
-            // register the blob's Merkle leaves before mutating `files` or issuing the metadata
-            // block read so blocking reservations stay off the block-completion thread, resources
-            // are acquired in `delivery_vmo` -> `BufferAllocator` order, and `files` is left
-            // unchanged if preallocation fails.
-            //
-            // We use `metadata_extents.logical_len()` as a conservative upper bound for
-            // `max_leaf_bytes`: the on-disk metadata stores the uncompressed Merkle leaves plus
-            // headers and (when compressed) seek offsets.
-            let registration = if !files.is_loaded(key) {
-                Some(files.prepare_register_blob(key, max_leaf_bytes)?)
-            } else {
-                None
-            };
+            let decoded = decode_mappings_payload(
+                &msg,
+                offset,
+                stored_size,
+                device_offset,
+                metadata_count,
+                extent_count,
+                encrypted,
+            );
             let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
-            let guard = LoadingFileGuard::new(files.clone(), key, slot_guard);
 
-            let service = files.service().clone();
-            let guarded_service =
-                GuardedBlockService::new(service.as_ref(), Arc::clone(&guard.slot_guard));
-            read_blob_metadata(&guarded_service, &metadata_extents, stored_size, move |metadata| {
-                let file = Arc::new(File::new(
-                    data_extents,
-                    metadata.uncompressed_size,
-                    metadata.compression_info.into(),
-                ));
-                guard.commit(file, registration, &metadata.merkle_leaves);
-            });
-            Ok(())
+            match decoded {
+                Ok(DecodedMapping::Encrypted(file)) => {
+                    files.insert_with_slot_guard(key, file, Some(slot_guard));
+                    Ok(())
+                }
+                Ok(DecodedMapping::Blob { data_extents, metadata_extents, max_leaf_bytes }) => {
+                    // Advance `key`'s generation before reserving `delivery_vmo` space so any
+                    // in-flight overwrite is immediately superseded and cannot transition a
+                    // `Loaded` entry to `Failed`. Overwritten root blobs (`!needs_registration`)
+                    // keep their existing verifier initialised on initial open; for initial opens
+                    // and recoveries from `Failed`, preallocate the delivery VMO space outside
+                    // `files.state` and before issuing the metadata block read so blocking
+                    // reservations stay off the block-completion thread and resources are acquired
+                    // in `delivery_vmo` -> `BufferAllocator` order.
+                    //
+                    // We use `metadata_extents.logical_len()` as a conservative upper bound for
+                    // `max_leaf_bytes`: the on-disk metadata stores the uncompressed Merkle leaves
+                    // plus headers and (when compressed) seek offsets.
+                    let (guard, needs_registration) =
+                        LoadingFileGuard::new(files.clone(), key, slot_guard);
+                    let registration = if needs_registration {
+                        match files.prepare_register_blob(key, max_leaf_bytes) {
+                            Ok(registration) => Some(registration),
+                            Err(err) => {
+                                if !is_cancelled(&err) {
+                                    guard.fail(status_from_error(&err, zx::Status::BAD_STATE));
+                                }
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if max_leaf_bytes == 0 {
+                        let file = Arc::new(File::new(data_extents, stored_size, Transform::None));
+                        guard.commit(file, registration, &[]);
+                    } else {
+                        let service = files.service().clone();
+                        let guarded_service = GuardedBlockService::new(
+                            service.as_ref(),
+                            Arc::clone(&guard.slot_guard),
+                        );
+                        read_blob_metadata(
+                            &guarded_service,
+                            &metadata_extents,
+                            stored_size,
+                            move |result| match result {
+                                Ok(metadata) => {
+                                    let file = Arc::new(File::new(
+                                        data_extents,
+                                        metadata.uncompressed_size,
+                                        metadata.compression_info.into(),
+                                    ));
+                                    guard.commit(file, registration, &metadata.merkle_leaves);
+                                }
+                                Err(status) => {
+                                    // Release any pre-allocated delivery payload before notifying
+                                    // the verifier.
+                                    drop(registration);
+                                    guard.fail(status);
+                                }
+                            },
+                        );
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    files.fail_with_slot_guard(key, zx::Status::INVALID_ARGS, Some(slot_guard));
+                    Err(err)
+                }
+            }
         }
         MappingCommand::ChildMappings { key, parent_key, offset, stored_size, extent_count } => {
             if files.parent_files.is_none() {
                 bail!("ChildMappings command is only valid on child sessions");
             }
-            let payload_len = extent_count
-                .checked_mul(std::mem::size_of::<u64>() as u32)
-                .ok_or_else(|| anyhow!("Child extent byte length exceeds u32"))?;
-            if !offset.is_multiple_of(std::mem::align_of::<u64>() as u32) {
-                bail!("Payload offset {offset} is not 8-byte aligned");
-            }
-            let payload_bytes = msg
-                .try_payload_slice(offset, payload_len)
-                .ok_or_else(|| anyhow!("Payload slice is out of bounds"))?;
-            let data_extents = Extents::from_encoded(payload_bytes.iter_as::<u64>(), 0)
-                .ok_or_else(|| anyhow!("Failed to decode child data extents"))?;
+            let decoded = decode_child_extents(&msg, offset, extent_count);
             let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
-            let file = Arc::new(File::new_child(data_extents, stored_size, parent_key));
-            files.insert_child_with_slot_guard(key, file, Some(slot_guard));
-            Ok(())
+            match decoded {
+                Ok(data_extents) => {
+                    let file = Arc::new(File::new_child(data_extents, stored_size, parent_key));
+                    files.insert_child_with_slot_guard(key, file, Some(slot_guard));
+                    Ok(())
+                }
+                Err(err) => {
+                    files.fail_with_slot_guard(key, zx::Status::INVALID_ARGS, Some(slot_guard));
+                    Err(err)
+                }
+            }
         }
         MappingCommand::CloseBlob { key } => {
             let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
@@ -2419,7 +2869,7 @@ mod tests {
     struct DelayedBlockService {
         device_data: Vec<u8>,
         pending: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
-        fail_offsets: Mutex<Vec<u64>>,
+        fail_offsets: Mutex<Vec<(u64, Option<zx::Status>)>>,
         allocator: Option<Arc<BufferAllocator>>,
     }
 
@@ -2446,7 +2896,11 @@ mod tests {
         }
 
         fn fail_at_offset(&self, offset: u64) {
-            self.fail_offsets.lock().push(offset);
+            self.fail_offsets.lock().push((offset, None));
+        }
+
+        fn fail_at_offset_with_status(&self, offset: u64, status: zx::Status) {
+            self.fail_offsets.lock().push((offset, Some(status)));
         }
 
         fn wait_for_pending(&self, min_count: usize) {
@@ -2488,18 +2942,20 @@ mod tests {
             mut dest_buffer: OwnedBuffer,
             on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
         ) -> Result<(), Error> {
-            let should_fail = {
+            let fail_status = {
                 let mut fail_offsets = self.fail_offsets.lock();
-                if let Some(pos) = fail_offsets.iter().position(|&off| off == device_offset) {
-                    fail_offsets.swap_remove(pos);
-                    true
-                } else {
-                    false
-                }
+                fail_offsets
+                    .iter()
+                    .position(|(off, _)| *off == device_offset)
+                    .map(|pos| fail_offsets.swap_remove(pos).1)
             };
-            if should_fail {
+            if let Some(status) = fail_status {
                 self.pending.lock().push(Box::new(move || {
-                    on_complete(Err(anyhow!("injected block read failure")));
+                    let err = match status {
+                        Some(status) => Error::from(status).context("injected block read failure"),
+                        None => anyhow!("injected block read failure"),
+                    };
+                    on_complete(Err(err));
                 }));
                 return Ok(());
             }
@@ -2544,14 +3000,14 @@ mod tests {
         // Trigger delayed storage read completion.
         service.wait_and_trigger_sync();
 
-        let metadata = rx.recv().unwrap();
+        let metadata = rx.recv().expect("recv failed").expect("metadata read should succeed");
         assert_eq!(metadata.uncompressed_size, uncompressed_size);
         assert!(metadata.compression_info.is_some());
         assert_eq!(metadata.merkle_leaves, MerkleLeaves::new());
     }
 
     #[fuchsia::test]
-    fn test_read_blob_metadata_error_drops_callback() {
+    fn test_read_blob_metadata_invalid_compression_reports_integrity_error() {
         // Corrupt CompressionInfo where compressed_offsets are invalid (descending)
         let metadata = BlobMetadata {
             merkle_leaves: MerkleLeaves::new(),
@@ -2575,12 +3031,11 @@ mod tests {
 
         service.wait_and_trigger_sync();
 
-        // Callback should have been dropped on error without sending a message.
-        assert!(rx.recv().is_err());
+        assert_eq!(rx.recv().expect("recv failed").err(), Some(zx::Status::IO_DATA_INTEGRITY));
     }
 
     #[fuchsia::test]
-    fn test_read_blob_metadata_corrupt_bincode_drops_callback() {
+    fn test_read_blob_metadata_corrupt_bincode_reports_integrity_error() {
         // Corrupt random bytes that cannot be deserialized as BlobMetadata
         let device_data = vec![0xFFu8; BLOCK_SIZE as usize];
         let service = DelayedBlockService::new(device_data);
@@ -2593,12 +3048,46 @@ mod tests {
 
         service.wait_and_trigger_sync();
 
-        // Callback should have been dropped on error without sending a message.
-        assert!(rx.recv().is_err());
+        assert_eq!(rx.recv().expect("recv failed").err(), Some(zx::Status::IO_DATA_INTEGRITY));
     }
 
     #[fuchsia::test]
-    fn test_process_mapping_command_error_cleans_up_blob() {
+    fn test_read_blob_metadata_io_error_reports_status() {
+        let service = DelayedBlockService::new(vec![0u8; BLOCK_SIZE as usize]);
+        service.fail_at_offset(0);
+        let metadata_extents =
+            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).expect("try_new failed");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, move |res| {
+            let _ = tx.send(res);
+        });
+
+        service.wait_and_trigger_sync();
+
+        assert_eq!(rx.recv().expect("recv failed").err(), Some(zx::Status::IO));
+
+        // An explicit wrapped `zx::Status` must be preserved rather than mapped to `IO`.
+        service.fail_at_offset_with_status(0, zx::Status::NO_SPACE);
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, move |res| {
+            let _ = tx.send(res);
+        });
+        service.wait_and_trigger_sync();
+        assert_eq!(rx.recv().expect("recv failed").err(), Some(zx::Status::NO_SPACE));
+
+        // `CANCELED` must drop the callback without invoking it.
+        service.fail_at_offset_with_status(0, zx::Status::CANCELED);
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_blob_metadata(service.as_ref(), &metadata_extents, 1200, move |res| {
+            let _ = tx.send(res);
+        });
+        service.wait_and_trigger_sync();
+        assert!(rx.recv().is_err(), "callback should be dropped on CANCELED");
+    }
+
+    #[fuchsia::test]
+    fn test_process_mapping_command_error_marks_blob_failed() {
         let metadata = BlobMetadata {
             merkle_leaves: MerkleLeaves::new(),
             format: BlobFormat::ChunkedZstd {
@@ -2660,8 +3149,9 @@ mod tests {
         // Complete metadata read (which will fail due to corrupt CompressionInfo).
         service.wait_and_trigger_sync();
 
-        // Files map should have cleaned up the failed entry on drop.
+        // Files map should record the failed status rather than staying in Loading.
         assert!(!files.is_loading(99));
+        assert_eq!(files.failed_status(99), Some(zx::Status::IO_DATA_INTEGRITY));
     }
 
     #[fuchsia::test]
@@ -2885,7 +3375,7 @@ mod tests {
         // Complete metadata read (which will fail due to corrupt CompressionInfo).
         service.wait_and_trigger_sync();
 
-        // Dropping guard cleans up LoadingSlot, which drops the queued buffer.
+        // Failing metadata load transitions `key` to `Failed` and drains the queued buffer.
         assert!(dropped.load(Ordering::Relaxed));
         assert!(!files.is_loading(99));
     }
@@ -3575,7 +4065,8 @@ mod tests {
             block_service.as_ref(),
             &meta_extents,
             TARGET_READ_AHEAD_SIZE,
-            move |metadata| {
+            move |result| {
+                let metadata = result.expect("metadata read should succeed");
                 let file = Arc::new(File::new(
                     data_extents,
                     metadata.uncompressed_size,
@@ -4989,7 +5480,7 @@ mod tests {
     async fn test_remap_same_key_without_close_blob_and_commit_failure() {
         struct ControlledRegistration {
             key: u64,
-            fail_commit: bool,
+            fail_commit: Option<Option<zx::Status>>,
             committed: Arc<Mutex<Vec<(u64, Vec<[u8; 32]>)>>>,
         }
         impl BlobRegistration for ControlledRegistration {
@@ -4998,17 +5489,23 @@ mod tests {
                 merkle_leaves: &[[u8; 32]],
                 _read_alignment: usize,
             ) -> Result<(), Error> {
-                if self.fail_commit {
-                    bail!("simulated registration commit failure for key {}", self.key);
+                if let Some(status) = self.fail_commit {
+                    let key = self.key;
+                    let msg = format!("simulated registration commit failure for key {key}");
+                    return match status {
+                        Some(status) => Err(Error::from(status).context(msg)),
+                        None => Err(anyhow!(msg)),
+                    };
                 }
                 self.committed.lock().push((self.key, merkle_leaves.to_vec()));
                 Ok(())
             }
         }
         struct ControlledDeliveryHandler {
-            fail_prepare: Mutex<bool>,
-            fail_commit: Mutex<bool>,
+            fail_prepare: Mutex<Option<zx::Status>>,
+            fail_commit: Mutex<Option<Option<zx::Status>>>,
             committed: Arc<Mutex<Vec<(u64, Vec<[u8; 32]>)>>>,
+            failed: Arc<Mutex<Vec<(u64, zx::Status)>>>,
             unregistered: Arc<Mutex<Vec<u64>>>,
         }
         impl DeliveryHandler for ControlledDeliveryHandler {
@@ -5022,14 +5519,19 @@ mod tests {
                 key: u64,
                 _max_leaf_bytes: usize,
             ) -> Result<Self::BlobRegistration, Error> {
-                if *self.fail_prepare.lock() {
-                    bail!("simulated prepare_register_blob failure for key {key}");
+                if let Some(status) = *self.fail_prepare.lock() {
+                    return Err(Error::from(status).context(format!(
+                        "simulated prepare_register_blob failure for key {key}"
+                    )));
                 }
                 Ok(ControlledRegistration {
                     key,
                     fail_commit: *self.fail_commit.lock(),
                     committed: self.committed.clone(),
                 })
+            }
+            fn fail_blob(&self, key: u64, status: zx::Status) {
+                self.failed.lock().push((key, status));
             }
             fn unregister_file(&self, key: u64) {
                 self.unregistered.lock().push(key);
@@ -5093,13 +5595,15 @@ mod tests {
             pending: Mutex::new(Vec::new()),
         });
         let committed = Arc::new(Mutex::new(Vec::new()));
+        let failed = Arc::new(Mutex::new(Vec::new()));
         let unregistered = Arc::new(Mutex::new(Vec::new()));
         let files = Arc::new(Files::new(
             service.clone(),
             ControlledDeliveryHandler {
-                fail_prepare: Mutex::new(false),
-                fail_commit: Mutex::new(false),
+                fail_prepare: Mutex::new(None),
+                fail_commit: Mutex::new(None),
                 committed: committed.clone(),
+                failed: failed.clone(),
                 unregistered: unregistered.clone(),
             },
             zx::Port::create(),
@@ -5181,10 +5685,12 @@ mod tests {
         committed.lock().clear();
         send_mapping(101, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
         send_mapping(101, 2, 2 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
-        // Fail `#1` while `#2` is still loading; `#2` must remain loading and not be unregistered.
+        // Fail `#1` while `#2` is still loading; `#2` must remain loading without failing or
+        // unregistering.
         service.complete_at(0, false);
         assert!(files.is_loading(101));
         assert!(unregistered.lock().is_empty());
+        assert!(failed.lock().is_empty());
         // Complete `#2`.
         service.complete_at(0, true);
         assert!(files.is_loaded(101));
@@ -5201,30 +5707,79 @@ mod tests {
         assert_eq!(files.get_file(102).unwrap().uncompressed_size(), 2 * BLOCK_SIZE);
         assert_eq!(&*committed.lock(), &[(102, vec![[0xBBu8; 32]])]);
 
-        // 3. `prepare_register_blob` failing on an unmapped/loading key must leave `files`
-        // unchanged, while overwriting already-loaded key 102 skips `prepare_register_blob`.
-        *files.delivery_handler().fail_prepare.lock() = true;
+        // 3. `prepare_register_blob` failing on an unmapped/loading key must transition `key` to
+        // `FileState::Failed` and call `fail_blob`, while overwriting already-loaded key 102 skips
+        // `prepare_register_blob`.
+        *files.delivery_handler().fail_prepare.lock() = Some(zx::Status::NO_MEMORY);
         assert!(send_mapping(104, 1, BLOCK_SIZE, &mut sender, &receiver).is_err());
         assert!(!files.is_loading(104));
         assert!(!files.is_loaded(104));
+        assert_eq!(files.failed_status(104), Some(zx::Status::NO_MEMORY));
+        assert_eq!(&*failed.lock(), &[(104, zx::Status::NO_MEMORY)]);
+        let err_104 = files.wait_for_file(104).await.err().expect("wait_for_file should fail");
+        assert_eq!(err_104.downcast_ref::<zx::Status>(), Some(&zx::Status::NO_MEMORY));
         send_mapping(102, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
         service.complete_at(0, true);
-        *files.delivery_handler().fail_prepare.lock() = false;
+        *files.delivery_handler().fail_prepare.lock() = None;
         assert!(files.is_loaded(102));
         assert_eq!(files.get_file(102).unwrap().uncompressed_size(), BLOCK_SIZE);
 
-        // 4. `registration.commit` failing in `commit_loading` on key 103 must remove `key` from
-        // `files`, cancel `wait_for_file`, and call `unregister_file(103)`.
-        *files.delivery_handler().fail_commit.lock() = true;
-        send_mapping(103, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
+        // `CANCELED` from `prepare_register_blob` drops the guard (`abort_loading`) instead of
+        // marking `key` failed or pushing `FailBlob` during shutdown.
+        failed.lock().clear();
+        *files.delivery_handler().fail_prepare.lock() = Some(zx::Status::CANCELED);
+        assert!(send_mapping(105, 1, BLOCK_SIZE, &mut sender, &receiver).is_err());
+        *files.delivery_handler().fail_prepare.lock() = None;
+        assert!(!files.is_loading(105));
+        assert_eq!(files.failed_status(105), None);
+        assert!(failed.lock().is_empty());
+        assert_eq!(&*unregistered.lock(), &[105]);
+        unregistered.lock().clear();
+
+        // 4. `registration.commit` failing in `commit_loading` on key 103 must transition `key` to
+        // `FileState::Failed`, fail `wait_for_file`, and call `fail_blob(103, BAD_STATE)` for
+        // untyped errors, while preserving explicit wrapped `zx::Status` values.
+        failed.lock().clear();
+        *files.delivery_handler().fail_commit.lock() = Some(None);
+        send_mapping(103, 1, BLOCK_SIZE, &mut sender, &receiver).expect("send_mapping failed");
         let mut waiter_103 = std::pin::pin!(files.wait_for_file(103));
         assert!(futures::poll!(&mut waiter_103).is_pending());
         service.complete_at(0, true);
-        *files.delivery_handler().fail_commit.lock() = false;
+        *files.delivery_handler().fail_commit.lock() = None;
         assert!(!files.is_loading(103));
         assert!(!files.is_loaded(103));
-        assert_eq!(&*unregistered.lock(), &[103]);
-        assert!(waiter_103.await.is_err());
+        assert_eq!(files.failed_status(103), Some(zx::Status::BAD_STATE));
+        assert!(unregistered.lock().is_empty());
+        assert_eq!(&*failed.lock(), &[(103, zx::Status::BAD_STATE)]);
+        let err_103 = waiter_103.await.err().expect("wait_for_file should fail on commit error");
+        assert_eq!(err_103.downcast_ref::<zx::Status>(), Some(&zx::Status::BAD_STATE));
+        let subsequent_err = files
+            .wait_for_file(103)
+            .await
+            .err()
+            .expect("subsequent wait_for_file must fail immediately");
+        assert_eq!(subsequent_err.downcast_ref::<zx::Status>(), Some(&zx::Status::BAD_STATE));
+
+        failed.lock().clear();
+        *files.delivery_handler().fail_commit.lock() = Some(Some(zx::Status::NO_SPACE));
+        send_mapping(106, 1, BLOCK_SIZE, &mut sender, &receiver).expect("send_mapping failed");
+        service.complete_at(0, true);
+        *files.delivery_handler().fail_commit.lock() = None;
+        assert_eq!(files.failed_status(106), Some(zx::Status::NO_SPACE));
+        assert_eq!(&*failed.lock(), &[(106, zx::Status::NO_SPACE)]);
+
+        // `CANCELED` from `registration.commit` calls `abort_loading` instead of recording
+        // `Failed` or pushing `FailBlob` onto a shutting-down FIFO.
+        failed.lock().clear();
+        unregistered.lock().clear();
+        *files.delivery_handler().fail_commit.lock() = Some(Some(zx::Status::CANCELED));
+        send_mapping(107, 1, BLOCK_SIZE, &mut sender, &receiver).expect("send_mapping failed");
+        service.complete_at(0, true);
+        *files.delivery_handler().fail_commit.lock() = None;
+        assert!(!files.is_loading(107));
+        assert_eq!(files.failed_status(107), None);
+        assert!(failed.lock().is_empty());
+        assert_eq!(&*unregistered.lock(), &[107]);
     }
 
     struct TrackingRegistration {
@@ -5248,6 +5803,9 @@ mod tests {
         prepared_registrations: AtomicUsize,
         fail_next_registration_commit: AtomicBool,
         unregister_count: AtomicUsize,
+        failed_blobs: Mutex<Vec<(u64, zx::Status)>>,
+        on_fail_blob: Mutex<Option<Box<dyn FnMut(u64, zx::Status) + Send>>>,
+        unknown_keys: Mutex<std::collections::HashSet<u64>>,
         page_requests: Mutex<VecDeque<TestVecBuffer>>,
         child_page_requests: Mutex<VecDeque<TestVecBuffer>>,
     }
@@ -5285,6 +5843,17 @@ mod tests {
                 registered_alignments: Arc::clone(&self.registered_alignments),
                 fail_commit: self.fail_next_registration_commit.swap(false, Ordering::SeqCst),
             })
+        }
+
+        fn fail_blob(&self, key: u64, status: zx::Status) {
+            self.failed_blobs.lock().push((key, status));
+            if let Some(cb) = self.on_fail_blob.lock().as_mut() {
+                cb(key, status);
+            }
+        }
+
+        fn is_known_key(&self, key: u64) -> bool {
+            !self.unknown_keys.lock().contains(&key)
         }
 
         fn unregister_file(&self, _key: u64) {
@@ -5978,7 +6547,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_failed_registration_commit_removes_loading_entry_and_retires_slot() {
+    async fn test_failed_registration_commit_marks_entry_failed_and_retires_slot() {
         let blob_key = 96;
         let metadata =
             BlobMetadata { merkle_leaves: vec![[5u8; 32]], format: BlobFormat::Uncompressed };
@@ -6005,9 +6574,14 @@ mod tests {
         wait_slot.await.expect("slot failed to pop after registration commit failure");
         assert!(!files.is_loading(blob_key));
         assert!(!files.is_loaded(blob_key));
+        assert_eq!(files.failed_status(blob_key), Some(zx::Status::BAD_STATE));
         assert_eq!(files.delivery_handler.prepared_registrations.load(Ordering::SeqCst), 1);
         assert!(files.delivery_handler.registered_alignments.lock().is_empty());
-        assert_eq!(files.delivery_handler.unregister_count.load(Ordering::SeqCst), 1);
+        assert_eq!(files.delivery_handler.unregister_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            &*files.delivery_handler.failed_blobs.lock(),
+            &[(blob_key, zx::Status::BAD_STATE)]
+        );
     }
 
     #[fuchsia::test]
@@ -6366,5 +6940,855 @@ mod tests {
 
         let _ = child_fifo.push_mapping(192, 0, 1, BLOCK_SIZE).await;
         assert!(child_fifo.try_process_next(&child_files).is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_failed_metadata_load_propagates_status_and_recovers_on_overwrite() {
+        let valid_meta =
+            BlobMetadata { merkle_leaves: vec![[0xAAu8; 32]], format: BlobFormat::Uncompressed };
+        let encoded_valid = serialize_metadata(&valid_meta);
+        // Block 0: data, Block 1: corrupt metadata, Block 2: valid metadata.
+        let mut device_data = vec![0u8; (3 * BLOCK_SIZE) as usize];
+        device_data[BLOCK_SIZE as usize..(2 * BLOCK_SIZE) as usize].fill(0xFF);
+        device_data[(2 * BLOCK_SIZE) as usize..(2 * BLOCK_SIZE) as usize + encoded_valid.len()]
+            .copy_from_slice(&encoded_valid);
+
+        let service = DelayedBlockService::new(device_data);
+        let handler = Arc::new(TrackingDeliveryHandler::default());
+        let files = Arc::new(Files::new_with_shared_handler(
+            service.clone(),
+            handler.clone(),
+            zx::Port::create(),
+        ));
+        let mut fifo = TestMappingFifo::new();
+
+        let key = 77;
+        let _ = fifo.push_mapping(key, 0, 1, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        assert!(files.is_loading(key));
+
+        let mut waiter = std::pin::pin!(files.wait_for_file(key));
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        // Complete the corrupt metadata read.
+        service.wait_and_trigger_sync();
+        assert_eq!(files.failed_status(key), Some(zx::Status::IO_DATA_INTEGRITY));
+        assert_eq!(&*handler.failed_blobs.lock(), &[(key, zx::Status::IO_DATA_INTEGRITY)]);
+        let waiter_err =
+            waiter.await.err().expect("wait_for_file should fail with metadata status");
+        assert_eq!(waiter_err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+
+        // Subsequent `wait_for_file` and `handle_page_request` must fail immediately instead of
+        // re-entering `Loading`.
+        let subsequent_err =
+            files.wait_for_file(key).await.err().expect("subsequent wait_for_file should fail");
+        assert_eq!(
+            subsequent_err.downcast_ref::<zx::Status>(),
+            Some(&zx::Status::IO_DATA_INTEGRITY)
+        );
+        files.handle_page_request(key, 0..BLOCK_SIZE);
+        assert_eq!(files.failed_status(key), Some(zx::Status::IO_DATA_INTEGRITY));
+        assert_eq!(
+            &*handler.failed_blobs.lock(),
+            &[(key, zx::Status::IO_DATA_INTEGRITY), (key, zx::Status::IO_DATA_INTEGRITY)]
+        );
+
+        // Overwriting `key` with valid metadata recovers from `Failed` to `Loaded`.
+        let _ = fifo.push_mapping(key, 0, 2, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        assert!(files.is_loading(key));
+        service.wait_and_trigger_sync();
+        assert!(files.is_loaded(key));
+        assert_eq!(files.failed_status(key), None);
+        assert_eq!(handler.prepared_registrations.load(Ordering::SeqCst), 2);
+        assert_eq!(handler.registered_alignments.lock().len(), 1);
+
+        // An overlapping overwrite arriving while a prior overwrite is still in flight advances
+        // `generation` before `prepare_register_blob`, immediately superseding the prior overwrite
+        // so neither overwrite needs a registration and the stale failure does not flip `key` to
+        // `Failed` or call `fail_blob`.
+        let failed_before_overlap = handler.failed_blobs.lock().len();
+        let _ = fifo.push_mapping(key, 0, 1, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        let _ = fifo.push_mapping(key, 0, 2, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        assert_eq!(handler.prepared_registrations.load(Ordering::SeqCst), 2);
+        assert_eq!(service.pending.lock().len(), 2);
+
+        // Completing the stale corrupt overwrite first must leave `key` `Loaded` and not notify
+        // `fail_blob` while the superseding overwrite is still in flight.
+        let stale_cb = service.pending.lock().remove(0);
+        stale_cb();
+        assert!(files.is_loaded(key));
+        assert_eq!(files.failed_status(key), None);
+        assert_eq!(handler.failed_blobs.lock().len(), failed_before_overlap);
+
+        // Completing the superseding overwrite leaves `key` `Loaded`.
+        service.wait_and_trigger_sync();
+        assert!(files.is_loaded(key));
+        assert_eq!(files.failed_status(key), None);
+        assert_eq!(handler.failed_blobs.lock().len(), failed_before_overlap);
+
+        // A failed entry is cleaned up by `CloseBlob` and by `ZX_PAGER_VMO_COMPLETE`.
+        let key2 = 78;
+        let _ = fifo.push_mapping(key2, 0, 1, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        service.wait_and_trigger_sync();
+        assert_eq!(files.failed_status(key2), Some(zx::Status::IO_DATA_INTEGRITY));
+        let _ = fifo.push_close(key2).await;
+        fifo.process_next(&files);
+        assert_eq!(files.failed_status(key2), None);
+
+        let key3 = 79;
+        let _ = fifo.push_mapping(key3, 0, 1, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        service.wait_and_trigger_sync();
+        assert_eq!(files.failed_status(key3), Some(zx::Status::IO_DATA_INTEGRITY));
+        files.handle_vmo_complete(key3);
+        assert_eq!(files.failed_status(key3), None);
+    }
+
+    #[fuchsia::test]
+    async fn test_child_session_propagates_parent_metadata_failure() {
+        // Block 0: data, Block 1: corrupt metadata.
+        let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];
+        device_data[BLOCK_SIZE as usize..].fill(0xFF);
+
+        let service = DelayedBlockService::new(device_data);
+        let handler = Arc::new(TrackingDeliveryHandler::default());
+        let parent_files = Arc::new(Files::new_with_shared_handler(
+            service.clone(),
+            handler.clone(),
+            zx::Port::create(),
+        ));
+        let child_files =
+            Files::new_child(service.clone(), zx::Port::create(), parent_files.clone());
+        let mut parent_fifo = TestMappingFifo::new();
+        let mut child_fifo = TestMappingFifo::new();
+
+        // Pending child whose parent fails metadata loading must transition to `Failed`, wake
+        // waiters, and clear `pending_children` without pushing a per-child `fail_blob` (the
+        // parent's `fail_blob` covers dependent child VMOs in the verifier).
+        let parent_key = 50;
+        let pending_child_key = 150;
+        let _ = parent_fifo.push_mapping(parent_key, 0, 1, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        let _ = child_fifo.push_child_mapping(pending_child_key, parent_key, 0, BLOCK_SIZE).await;
+        child_fifo.process_next(&child_files);
+        assert!(child_files.is_loading(pending_child_key));
+        let mut child_waiter = pin!(child_files.wait_for_file(pending_child_key));
+        assert!(futures::poll!(&mut child_waiter).is_pending());
+
+        // Verify `on_parent_failed` transitions pending children to `Failed` *before*
+        // `fail_blob_transition(parent_key)` is invoked so a child fault arriving after
+        // `FailBlob(parent_key)` cannot queue into `Loading` and hang.
+        let child_files_for_hook = child_files.clone();
+        let saw_child_failed_first = Arc::new(AtomicBool::new(false));
+        let saw_child_failed_first_hook = saw_child_failed_first.clone();
+        *handler.on_fail_blob.lock() = Some(Box::new(move |failed_key, status| {
+            if failed_key == parent_key {
+                assert_eq!(child_files_for_hook.failed_status(pending_child_key), Some(status));
+                assert!(child_files_for_hook.state.lock().pending_children.is_empty());
+                saw_child_failed_first_hook.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        service.wait_and_trigger_sync();
+        *handler.on_fail_blob.lock() = None;
+        assert!(saw_child_failed_first.load(Ordering::SeqCst));
+        assert_eq!(parent_files.failed_status(parent_key), Some(zx::Status::IO_DATA_INTEGRITY));
+        assert_eq!(
+            child_files.failed_status(pending_child_key),
+            Some(zx::Status::IO_DATA_INTEGRITY)
+        );
+        assert!(child_files.state.lock().pending_children.is_empty());
+        let child_err = child_waiter.await.err().expect("pending child waiter should fail");
+        assert_eq!(child_err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+        assert_eq!(&*handler.failed_blobs.lock(), &[(parent_key, zx::Status::IO_DATA_INTEGRITY)]);
+
+        // A subsequent page fault on the failed child notifies `fail_blob` for the child key.
+        child_files.handle_page_request(pending_child_key, 0..BLOCK_SIZE);
+        assert_eq!(
+            handler.failed_blobs.lock().last().copied(),
+            Some((pending_child_key, zx::Status::IO_DATA_INTEGRITY))
+        );
+
+        // Child mapped after its parent already failed must fail immediately too.
+        let late_child_key = 151;
+        let _ = child_fifo.push_child_mapping(late_child_key, parent_key, 0, BLOCK_SIZE).await;
+        child_fifo.process_next(&child_files);
+        assert_eq!(child_files.failed_status(late_child_key), Some(zx::Status::IO_DATA_INTEGRITY));
+        assert_eq!(
+            handler.failed_blobs.lock().last().copied(),
+            Some((late_child_key, zx::Status::IO_DATA_INTEGRITY))
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_loaded_child_fails_page_request_when_parent_overwrite_fails() {
+        let valid_meta =
+            BlobMetadata { merkle_leaves: vec![[0xBBu8; 32]], format: BlobFormat::Uncompressed };
+        let encoded_valid = serialize_metadata(&valid_meta);
+        // Block 0: data, Block 1: valid metadata, Block 2: corrupt metadata.
+        let mut device_data = vec![0x42u8; (3 * BLOCK_SIZE) as usize];
+        device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_valid.len()]
+            .copy_from_slice(&encoded_valid);
+        device_data[(2 * BLOCK_SIZE) as usize..].fill(0xFF);
+
+        let service = DelayedBlockService::new(device_data);
+        let (req1, rx1) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+        let handler = Arc::new(TrackingDeliveryHandler {
+            child_page_requests: Mutex::new(VecDeque::from([req1])),
+            ..Default::default()
+        });
+        let parent_files = Arc::new(Files::new_with_shared_handler(
+            service.clone(),
+            handler.clone(),
+            zx::Port::create(),
+        ));
+        let child_files =
+            Files::new_child(service.clone(), zx::Port::create(), parent_files.clone());
+        let mut parent_fifo = TestMappingFifo::new();
+        let mut child_fifo = TestMappingFifo::new();
+
+        let parent_key = 60;
+        let child_key = 160;
+        let _ = parent_fifo.push_mapping(parent_key, 0, 1, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        service.wait_and_trigger_sync();
+        assert!(parent_files.is_loaded(parent_key));
+
+        let _ = child_fifo.push_child_mapping(child_key, parent_key, 0, BLOCK_SIZE).await;
+        child_fifo.process_next(&child_files);
+        assert!(child_files.is_loaded(child_key));
+
+        // Start an in-flight read on the loaded child (which holds `old_parent`).
+        child_files.handle_page_request(child_key, 0..BLOCK_SIZE);
+        assert_eq!(service.pending.lock().len(), 1);
+
+        // Overwrite `parent_key` with corrupt metadata and fail its metadata read while the child
+        // read is still in flight.
+        let overwrite_slot = parent_fifo.push_mapping(parent_key, 0, 2, BLOCK_SIZE).await;
+        let mut wait_overwrite = pin!(parent_fifo.sender.wait_until_popped(overwrite_slot));
+        parent_fifo.process_next(&parent_files);
+        assert_eq!(service.pending.lock().len(), 2);
+        {
+            let bad_meta_cb = service.pending.lock().remove(1);
+            bad_meta_cb();
+        }
+        assert_eq!(parent_files.failed_status(parent_key), Some(zx::Status::IO_DATA_INTEGRITY));
+        assert!(
+            futures::poll!(&mut wait_overwrite).is_pending(),
+            "parent overwrite slot must wait for in-flight child read on old parent File"
+        );
+
+        // A new page request on the already-loaded child must report `fail_blob` instead of
+        // silently dropping the request and hanging the reader.
+        handler.failed_blobs.lock().clear();
+        child_files.handle_page_request(child_key, 0..BLOCK_SIZE);
+        assert_eq!(&*handler.failed_blobs.lock(), &[(child_key, zx::Status::IO_DATA_INTEGRITY)]);
+
+        // Complete the in-flight read on `old_parent`; `overwrite_slot` now pops.
+        service.wait_and_trigger_sync();
+        assert_eq!(rx1.output(), vec![0x42u8; BLOCK_SIZE as usize]);
+        wait_overwrite.await.expect("overwrite_slot should pop once in-flight child read finishes");
+    }
+
+    #[fuchsia::test]
+    async fn test_process_mapping_command_early_validation_failure_marks_key_failed() {
+        let metadata =
+            BlobMetadata { merkle_leaves: vec![[7u8; 32]], format: BlobFormat::Uncompressed };
+        let encoded_metadata = serialize_metadata(&metadata);
+        let mut device_data = vec![0x55u8; (2 * BLOCK_SIZE) as usize];
+        device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+
+        let service = DelayedBlockService::new(device_data);
+        let (req1, rx1) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+        let handler = Arc::new(TrackingDeliveryHandler {
+            page_requests: Mutex::new(VecDeque::from([req1])),
+            ..Default::default()
+        });
+        let parent_files = Arc::new(Files::new_with_shared_handler(
+            service.clone(),
+            handler.clone(),
+            zx::Port::create(),
+        ));
+        let child_files =
+            Files::new_child(service.clone(), zx::Port::create(), parent_files.clone());
+        let mut parent_fifo = TestMappingFifo::new();
+        let mut child_fifo = TestMappingFifo::new();
+
+        // 1. Validation failure (unaligned payload offset) on a root key with a queued waiter must
+        // transition `key` to `FileState::Failed(INVALID_ARGS)`, wake the waiter, and notify
+        // `fail_blob` so subsequent reads do not hang.
+        let bad_key = 70;
+        let mut waiter = pin!(parent_files.wait_for_file(bad_key));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        let bad_slot = parent_fifo
+            .sender
+            .push(crate::RawMappingCommand {
+                opcode: crate::MAPPINGS_COMMAND,
+                offset: 1, // not 8-byte aligned
+                key: bad_key,
+                stored_size: BLOCK_SIZE,
+                device_offset: 0,
+                metadata_count: 0,
+                extent_count: 1,
+            })
+            .await
+            .expect("push bad mapping failed");
+        let wait_bad_slot = parent_fifo.sender.wait_until_popped(bad_slot);
+        assert!(parent_fifo.try_process_next(&parent_files).is_err());
+        wait_bad_slot.await.expect("bad_slot should retire immediately");
+        assert_eq!(parent_files.failed_status(bad_key), Some(zx::Status::INVALID_ARGS));
+        assert_eq!(&*handler.failed_blobs.lock(), &[(bad_key, zx::Status::INVALID_ARGS)]);
+        let err = waiter.await.err().expect("wait_for_file should fail");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::INVALID_ARGS));
+        let subsequent = parent_files
+            .wait_for_file(bad_key)
+            .await
+            .err()
+            .expect("subsequent wait_for_file should fail immediately");
+        assert_eq!(subsequent.downcast_ref::<zx::Status>(), Some(&zx::Status::INVALID_ARGS));
+
+        // 2. Validation failure on an already-loaded key with an in-flight read must transition the
+        // key to `Failed` while holding the failed command's `SlotGuard` until the read finishes.
+        handler.failed_blobs.lock().clear();
+        let loaded_key = 71;
+        let _ = parent_fifo.push_mapping(loaded_key, 0, 1, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        service.wait_and_trigger_sync();
+        assert!(parent_files.is_loaded(loaded_key));
+
+        parent_files.handle_page_request(loaded_key, 0..BLOCK_SIZE);
+        assert_eq!(service.pending.lock().len(), 1);
+
+        let bad_overwrite_slot = parent_fifo
+            .sender
+            .push(crate::RawMappingCommand {
+                opcode: crate::MAPPINGS_COMMAND,
+                offset: 1, // not 8-byte aligned
+                key: loaded_key,
+                stored_size: BLOCK_SIZE,
+                device_offset: 0,
+                metadata_count: 0,
+                extent_count: 1,
+            })
+            .await
+            .expect("push bad overwrite failed");
+        let mut wait_overwrite_slot =
+            pin!(parent_fifo.sender.wait_until_popped(bad_overwrite_slot));
+        assert!(parent_fifo.try_process_next(&parent_files).is_err());
+        assert_eq!(parent_files.failed_status(loaded_key), Some(zx::Status::INVALID_ARGS));
+        assert_eq!(&*handler.failed_blobs.lock(), &[(loaded_key, zx::Status::INVALID_ARGS)]);
+        assert!(
+            futures::poll!(&mut wait_overwrite_slot).is_pending(),
+            "failed overwrite slot must wait for in-flight read on old File"
+        );
+        service.wait_and_trigger_sync();
+        assert_eq!(rx1.output(), vec![0x55u8; BLOCK_SIZE as usize]);
+        wait_overwrite_slot
+            .await
+            .expect("failed overwrite slot should retire once in-flight read finishes");
+
+        // 3. Validation failure on `ChildMappings` must mark the child key `Failed` and call
+        // `fail_blob`.
+        handler.failed_blobs.lock().clear();
+        let bad_child_key = 170;
+        let mut child_waiter = pin!(child_files.wait_for_file(bad_child_key));
+        assert!(futures::poll!(&mut child_waiter).is_pending());
+        let _ = child_fifo
+            .sender
+            .push(crate::RawMappingCommand {
+                opcode: crate::CHILD_MAPPINGS_COMMAND,
+                offset: 1, // not 8-byte aligned
+                key: bad_child_key,
+                stored_size: BLOCK_SIZE,
+                device_offset: loaded_key,
+                metadata_count: 0,
+                extent_count: 1,
+            })
+            .await
+            .expect("push bad child mapping failed");
+        assert!(child_fifo.try_process_next(&child_files).is_err());
+        assert_eq!(child_files.failed_status(bad_child_key), Some(zx::Status::INVALID_ARGS));
+        assert_eq!(&*handler.failed_blobs.lock(), &[(bad_child_key, zx::Status::INVALID_ARGS)]);
+        let child_err = child_waiter.await.err().expect("child wait_for_file should fail");
+        assert_eq!(child_err.downcast_ref::<zx::Status>(), Some(&zx::Status::INVALID_ARGS));
+    }
+
+    #[fuchsia::test]
+    async fn test_cancelled_metadata_read_aborts_loading_and_pending_children() {
+        let service = DelayedBlockService::new(vec![0u8; (2 * BLOCK_SIZE) as usize]);
+        service.fail_at_offset_with_status(BLOCK_SIZE, zx::Status::CANCELED);
+        let handler = Arc::new(TrackingDeliveryHandler::default());
+        let parent_files = Arc::new(Files::new_with_shared_handler(
+            service.clone(),
+            handler.clone(),
+            zx::Port::create(),
+        ));
+        let child_files =
+            Files::new_child(service.clone(), zx::Port::create(), parent_files.clone());
+        let mut parent_fifo = TestMappingFifo::new();
+        let mut child_fifo = TestMappingFifo::new();
+
+        let parent_key = 80;
+        let child_key = 180;
+        let _ = parent_fifo.push_mapping(parent_key, 0, 1, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        let _ = child_fifo.push_child_mapping(child_key, parent_key, 0, BLOCK_SIZE).await;
+        child_fifo.process_next(&child_files);
+        let mut waiter = pin!(parent_files.wait_for_file(parent_key));
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        // Triggering `CANCELED` drops `LoadingFileGuard` without calling `fail`, running
+        // `abort_loading` instead of transitioning to `Failed` or emitting `fail_blob`.
+        service.wait_and_trigger_sync();
+        assert!(!parent_files.is_loading(parent_key));
+        assert_eq!(parent_files.failed_status(parent_key), None);
+        assert!(handler.failed_blobs.lock().is_empty());
+        assert_eq!(handler.unregister_count.load(Ordering::SeqCst), 1);
+        assert!(!child_files.is_loading(child_key));
+        assert_eq!(child_files.failed_status(child_key), None);
+        assert!(child_files.state.lock().pending_children.is_empty());
+        let err = waiter.await.err().expect("waiter should fail when loading is aborted");
+        assert!(err.downcast_ref::<zx::Status>().is_none());
+    }
+
+    #[fuchsia::test]
+    async fn test_zero_metadata_commit_failure_and_recovery_from_failed() {
+        let service = DelayedBlockService::new(vec![0u8; BLOCK_SIZE as usize]);
+        let handler = Arc::new(TrackingDeliveryHandler::default());
+        let files =
+            Arc::new(Files::new_with_shared_handler(service, handler.clone(), zx::Port::create()));
+        let mut fifo = TestMappingFifo::new();
+
+        let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0)
+            .expect("data Extents::try_new failed");
+        let empty_meta = Extents::try_new(std::iter::empty::<Extent>(), 0)
+            .expect("empty Extents::try_new failed");
+
+        let key = 81;
+        handler.fail_next_registration_commit.store(true, Ordering::SeqCst);
+        let _ = fifo.push_extents_mapping(key, &data_extents, &empty_meta, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        assert_eq!(files.failed_status(key), Some(zx::Status::BAD_STATE));
+        assert_eq!(&*handler.failed_blobs.lock(), &[(key, zx::Status::BAD_STATE)]);
+
+        // A subsequent `max_leaf_bytes == 0` mapping recovers from `Failed` to `Loaded`.
+        let _ = fifo.push_extents_mapping(key, &data_extents, &empty_meta, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        assert!(files.is_loaded(key));
+        assert_eq!(files.failed_status(key), None);
+        assert_eq!(handler.prepared_registrations.load(Ordering::SeqCst), 2);
+        assert_eq!(handler.registered_alignments.lock().len(), 1);
+    }
+
+    #[fuchsia::test]
+    async fn test_unknown_key_skips_failed_tombstone_and_fail_loading_clears_pending_child() {
+        let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];
+        device_data[BLOCK_SIZE as usize..].fill(0xFF);
+        let service = DelayedBlockService::new(device_data);
+        let handler = Arc::new(TrackingDeliveryHandler::default());
+        let parent_files = Arc::new(Files::new_with_shared_handler(
+            service.clone(),
+            handler.clone(),
+            zx::Port::create(),
+        ));
+        let child_files =
+            Files::new_child(service.clone(), zx::Port::create(), parent_files.clone());
+        let mut parent_fifo = TestMappingFifo::new();
+        let mut child_fifo = TestMappingFifo::new();
+
+        // 1. Early decode error for an unknown key must not retain a `Failed` tombstone.
+        let bogus_key = 82;
+        handler.unknown_keys.lock().insert(bogus_key);
+        let _ = parent_fifo
+            .sender
+            .push(crate::RawMappingCommand {
+                opcode: crate::MAPPINGS_COMMAND,
+                offset: 1, // not 8-byte aligned
+                key: bogus_key,
+                stored_size: BLOCK_SIZE,
+                device_offset: 0,
+                metadata_count: 0,
+                extent_count: 1,
+            })
+            .await
+            .expect("push bad mapping failed");
+        assert!(parent_fifo.try_process_next(&parent_files).is_err());
+        assert_eq!(parent_files.failed_status(bogus_key), None);
+        assert!(!parent_files.state.lock().map.contains_key(&bogus_key));
+        assert!(handler.failed_blobs.lock().is_empty());
+
+        // 2. Metadata load failing after `key` becomes unknown (e.g. `CloseVmo` during `Loading`)
+        // removes the entry without retaining a tombstone, while still waking waiters.
+        let closed_key = 83;
+        let _ = parent_fifo.push_mapping(closed_key, 0, 1, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        let mut waiter = pin!(parent_files.wait_for_file(closed_key));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        handler.unknown_keys.lock().insert(closed_key);
+        service.wait_and_trigger_sync();
+        assert!(!parent_files.state.lock().map.contains_key(&closed_key));
+        assert!(handler.failed_blobs.lock().is_empty());
+        let err = waiter.await.err().expect("waiter should wake with failure status");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+
+        // 3. `fail_loading` directly on a pending child key clears `pending_children`.
+        let pending_parent = 84;
+        let pending_child = 184;
+        let _ = child_fifo.push_child_mapping(pending_child, pending_parent, 0, BLOCK_SIZE).await;
+        child_fifo.process_next(&child_files);
+        let child_gen = child_files.state.lock().pending_children[&pending_child].0;
+        child_files.fail_loading(pending_child, child_gen, zx::Status::IO);
+        assert_eq!(child_files.failed_status(pending_child), Some(zx::Status::IO));
+        assert!(child_files.state.lock().pending_children.is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_prune_failed_if_unknown_removes_tombstone_and_preserves_newer_generation() {
+        struct ScriptedKnownKeyHandler {
+            responses: Mutex<VecDeque<(bool, Option<Box<dyn FnOnce() + Send>>)>>,
+            failed_blobs: Mutex<Vec<(u64, zx::Status)>>,
+        }
+
+        impl DeliveryHandler for ScriptedKnownKeyHandler {
+            type Request = NullPageRequest;
+            type BlobRegistration = ();
+
+            fn get_page_request(self: &Arc<Self>, _key: u64, _range: Range<u64>) -> Self::Request {
+                NullPageRequest
+            }
+
+            fn prepare_register_blob(
+                &self,
+                _key: u64,
+                _max_leaf_bytes: usize,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+
+            fn fail_blob(&self, key: u64, status: zx::Status) {
+                self.failed_blobs.lock().push((key, status));
+            }
+
+            fn is_known_key(&self, _key: u64) -> bool {
+                let (known, hook) =
+                    self.responses.lock().pop_front().expect("unexpected is_known_key call");
+                if let Some(hook) = hook {
+                    hook();
+                }
+                known
+            }
+        }
+
+        let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];
+        device_data[BLOCK_SIZE as usize..].fill(0xFF);
+        let service = DelayedBlockService::new(device_data);
+        let handler = Arc::new(ScriptedKnownKeyHandler {
+            responses: Mutex::new(VecDeque::new()),
+            failed_blobs: Mutex::new(Vec::new()),
+        });
+        let files = Arc::new(Files::new_with_shared_handler(
+            service.clone(),
+            handler.clone(),
+            zx::Port::create(),
+        ));
+        let mut fifo = TestMappingFifo::new();
+
+        // 1. `fail_loading`: `is_known_key` flips `true -> false` between pre-lock and post-lock
+        // (`prune_failed_if_unknown`), removing the tombstone, skipping `fail_blob_transition`,
+        // and still waking queued waiters.
+        let key1 = 90;
+        let _ = fifo.push_mapping(key1, 0, 1, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        let mut waiter = pin!(files.wait_for_file(key1));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        handler.responses.lock().extend([(true, None), (false, None)]);
+        service.wait_and_trigger_sync();
+        assert!(!files.state.lock().map.contains_key(&key1));
+        assert!(handler.failed_blobs.lock().is_empty());
+        assert!(handler.responses.lock().is_empty());
+        let err = waiter.await.err().expect("waiter should wake with failure status");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+
+        // 2. `fail_with_slot_guard`: `is_known_key` flips `true -> false` -> tombstone pruned and
+        // `fail_blob_transition` skipped.
+        let key2 = 91;
+        handler.responses.lock().extend([(true, None), (false, None)]);
+        files.fail_with_slot_guard(key2, zx::Status::INVALID_ARGS, None);
+        assert!(!files.state.lock().map.contains_key(&key2));
+        assert!(handler.failed_blobs.lock().is_empty());
+        assert!(handler.responses.lock().is_empty());
+
+        // 3. When a newer generation replaces the `Failed` entry before `prune_failed_if_unknown`
+        // re-locks `Files::state`, pruning must leave the newer generation intact.
+        let key3 = 92;
+        let _ = fifo.push_mapping(key3, 0, 1, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        let files_for_hook = files.clone();
+        let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+            files_for_hook.begin_loading(key3);
+        });
+        handler.responses.lock().extend([(true, None), (false, Some(hook))]);
+        service.wait_and_trigger_sync();
+        assert!(files.is_loading(key3));
+        assert!(handler.failed_blobs.lock().is_empty());
+        assert!(handler.responses.lock().is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_registration_lock_serializes_recovery_and_guards_stale_on_parent_failed() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Register(u64),
+            Fail(u64, zx::Status),
+            FailPageRequest(u64, zx::Status),
+        }
+
+        struct BlockingRegistration {
+            key: u64,
+            events: Arc<Mutex<Vec<Event>>>,
+            on_commit: Option<Box<dyn FnOnce() + Send>>,
+        }
+
+        impl BlobRegistration for BlockingRegistration {
+            fn commit(
+                self,
+                _merkle_leaves: &[[u8; 32]],
+                _read_alignment: usize,
+            ) -> Result<(), Error> {
+                if let Some(hook) = self.on_commit {
+                    hook();
+                }
+                self.events.lock().push(Event::Register(self.key));
+                Ok(())
+            }
+        }
+
+        struct OrderedDeliveryHandler {
+            events: Arc<Mutex<Vec<Event>>>,
+            next_commit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+            next_prepare_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+            next_fail_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+
+        impl DeliveryHandler for OrderedDeliveryHandler {
+            type Request = TestVecBuffer;
+            type BlobRegistration = BlockingRegistration;
+
+            fn get_page_request(self: &Arc<Self>, _key: u64, range: Range<u64>) -> Self::Request {
+                TestVecBuffer::new_with_range(range).0
+            }
+
+            fn prepare_register_blob(
+                &self,
+                key: u64,
+                _max_leaf_bytes: usize,
+            ) -> Result<Self::BlobRegistration, Error> {
+                if let Some(hook) = self.next_prepare_hook.lock().take() {
+                    hook();
+                }
+                Ok(BlockingRegistration {
+                    key,
+                    events: self.events.clone(),
+                    on_commit: self.next_commit_hook.lock().take(),
+                })
+            }
+
+            fn fail_blob(&self, key: u64, status: zx::Status) {
+                if let Some(hook) = self.next_fail_hook.lock().take() {
+                    hook();
+                }
+                self.events.lock().push(Event::Fail(key, status));
+            }
+
+            fn fail_page_request(&self, key: u64, status: zx::Status, _range: Range<u64>) {
+                self.events.lock().push(Event::FailPageRequest(key, status));
+            }
+        }
+
+        let valid_meta =
+            BlobMetadata { merkle_leaves: vec![[0xAAu8; 32]], format: BlobFormat::Uncompressed };
+        let encoded_valid = serialize_metadata(&valid_meta);
+        // Block 0: data, Block 1: valid metadata, Block 2: corrupt metadata.
+        let mut device_data = vec![0x33u8; (3 * BLOCK_SIZE) as usize];
+        device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_valid.len()]
+            .copy_from_slice(&encoded_valid);
+        device_data[(2 * BLOCK_SIZE) as usize..].fill(0xFF);
+
+        let service = DelayedBlockService::new(device_data);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(OrderedDeliveryHandler {
+            events: events.clone(),
+            next_commit_hook: Mutex::new(None),
+            next_prepare_hook: Mutex::new(None),
+            next_fail_hook: Mutex::new(None),
+        });
+        let parent_files = Arc::new(Files::new_with_shared_handler(
+            service.clone(),
+            handler.clone(),
+            zx::Port::create(),
+        ));
+        let child_files =
+            Files::new_child(service.clone(), zx::Port::create(), parent_files.clone());
+        let mut parent_fifo = TestMappingFifo::new();
+        let mut child_fifo = TestMappingFifo::new();
+
+        // 1. Stale `RegisterBlob(G1)` vs superseding `FailBlob(G2)`: while G1 holds
+        // `registration_lock` inside `commit`, superseding G2 fails and blocks until G1 finishes,
+        // preserving `[Register(G1), Fail(G2)]` order and final `Failed` state.
+        let key1 = 95;
+        let (entered_commit_tx, entered_commit_rx) = std::sync::mpsc::channel();
+        let (release_commit_tx, release_commit_rx) = std::sync::mpsc::channel();
+        *handler.next_commit_hook.lock() = Some(Box::new(move || {
+            entered_commit_tx.send(()).expect("signal commit entered");
+            release_commit_rx.recv().expect("wait for commit release");
+        }));
+        let _ = parent_fifo.push_mapping(key1, 0, 1, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        let g1_cb = service.pending.lock().remove(0);
+        let t1 = std::thread::spawn(g1_cb);
+        entered_commit_rx.recv().expect("wait for G1 commit");
+
+        let _ = parent_fifo.push_mapping(key1, 0, 2, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        let g2_cb = service.pending.lock().remove(0);
+        let (t2_started_tx, t2_started_rx) = std::sync::mpsc::channel();
+        let t2 = std::thread::spawn(move || {
+            t2_started_tx.send(()).expect("signal t2 started");
+            g2_cb();
+        });
+        t2_started_rx.recv().expect("wait for t2 start");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(events.lock().is_empty(), "G2 must block on registration_lock while G1 commits");
+        assert!(parent_files.is_loading(key1));
+        release_commit_tx.send(()).expect("release G1 commit");
+        t1.join().expect("t1 panicked");
+        t2.join().expect("t2 panicked");
+        assert_eq!(
+            &*events.lock(),
+            &[Event::Register(key1), Event::Fail(key1, zx::Status::IO_DATA_INTEGRITY)]
+        );
+        assert_eq!(parent_files.failed_status(key1), Some(zx::Status::IO_DATA_INTEGRITY));
+
+        // 2. `FailBlob(G1)` vs recovery `RegisterBlob(G2)`: while G1 holds `registration_lock`
+        // inside `fail_blob`, recovery G2 (`max_leaf_bytes == 0`) blocks in `commit_loading`,
+        // preserving `[Fail(G1), Register(G2)]` order and final `Loaded` state.
+        events.lock().clear();
+        let key2 = 96;
+        let (entered_fail_tx, entered_fail_rx) = std::sync::mpsc::channel();
+        let (release_fail_tx, release_fail_rx) = std::sync::mpsc::channel();
+        *handler.next_fail_hook.lock() = Some(Box::new(move || {
+            entered_fail_tx.send(()).expect("signal fail entered");
+            release_fail_rx.recv().expect("wait for fail release");
+        }));
+        let _ = parent_fifo.push_mapping(key2, 0, 2, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        let fail_cb = service.pending.lock().remove(0);
+        let t_fail = std::thread::spawn(fail_cb);
+        entered_fail_rx.recv().expect("wait for G1 fail");
+
+        let (prepared_tx, prepared_rx) = std::sync::mpsc::channel();
+        *handler.next_prepare_hook.lock() = Some(Box::new(move || {
+            prepared_tx.send(()).expect("signal recovery prepared");
+        }));
+        let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0)
+            .expect("data Extents::try_new failed");
+        let empty_meta = Extents::try_new(std::iter::empty::<Extent>(), 0)
+            .expect("empty Extents::try_new failed");
+        let _ =
+            parent_fifo.push_extents_mapping(key2, &data_extents, &empty_meta, BLOCK_SIZE).await;
+        let receiver_clone = parent_fifo.receiver.clone();
+        let files_clone = parent_files.clone();
+        let t_recover = std::thread::spawn(move || {
+            let msg = receiver_clone.claim().expect("claim recovery mapping");
+            process_mapping_command(msg, &receiver_clone, &files_clone)
+                .expect("process recovery mapping");
+        });
+        prepared_rx.recv().expect("wait for recovery prepare_register_blob");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(events.lock().is_empty(), "G2 must block on registration_lock while G1 fails");
+        assert!(parent_files.is_loading(key2));
+        release_fail_tx.send(()).expect("release G1 fail");
+        t_fail.join().expect("t_fail panicked");
+        t_recover.join().expect("t_recover panicked");
+        assert_eq!(
+            &*events.lock(),
+            &[Event::Fail(key2, zx::Status::IO_DATA_INTEGRITY), Event::Register(key2)]
+        );
+        assert!(parent_files.is_loaded(key2));
+
+        // 3. `handle_page_request` observing `FileState::Failed` re-checks under
+        // `registration_lock`; if the entry recovered to `Loaded` before acquiring the lock, it
+        // dispatches the read instead of pushing a stale `FailBlob`.
+        events.lock().clear();
+        let key3 = 97;
+        parent_files.fail_with_slot_guard(key3, zx::Status::IO_DATA_INTEGRITY, None);
+        events.lock().clear();
+        let reg_guard = parent_files.registration_lock(key3);
+        // Keys on different stripes must not contend with `key3`.
+        drop(parent_files.registration_lock(key3 + 1));
+        let files_for_fault = parent_files.clone();
+        let (fault_started_tx, fault_started_rx) = std::sync::mpsc::channel();
+        let t_fault = std::thread::spawn(move || {
+            fault_started_tx.send(()).expect("signal fault thread started");
+            files_for_fault.handle_page_request(key3, 0..BLOCK_SIZE);
+        });
+        fault_started_rx.recv().expect("wait for fault thread start");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(events.lock().is_empty(), "Failed fault must block on registration_lock");
+        let recovered_file = Arc::new(File::new(data_extents.clone(), BLOCK_SIZE, Transform::None));
+        parent_files.insert(key3, recovered_file);
+        drop(reg_guard);
+        t_fault.join().expect("t_fault panicked");
+        assert!(events.lock().is_empty(), "recovered entry must not emit stale FailPageRequest");
+        assert_eq!(service.pending.lock().len(), 1);
+        service.wait_and_trigger_sync();
+
+        // 4. Stale `on_parent_failed(parent_key, g1)` must not steal a child mapped during a
+        // subsequent recovery `G2`, and a `Loaded` child faulting while its parent is recovering
+        // (`Failed -> Loading`) must fail the page request instead of hanging.
+        let parent_key = 98;
+        let child_key = 198;
+        let _ = parent_fifo.push_mapping(parent_key, 0, 2, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        service.wait_and_trigger_sync();
+        let failed_gen = parent_files.state.lock().map[&parent_key].generation;
+        assert_eq!(parent_files.failed_status(parent_key), Some(zx::Status::IO_DATA_INTEGRITY));
+
+        let _ = parent_fifo.push_mapping(parent_key, 0, 1, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        assert!(parent_files.is_loading(parent_key));
+
+        let _ = child_fifo.push_child_mapping(child_key, parent_key, 0, BLOCK_SIZE).await;
+        child_fifo.process_next(&child_files);
+        assert!(child_files.is_loading(child_key));
+
+        child_files.on_parent_failed(parent_key, failed_gen, zx::Status::IO_DATA_INTEGRITY);
+        assert!(child_files.is_loading(child_key));
+        assert!(child_files.state.lock().pending_children.contains_key(&child_key));
+
+        service.wait_and_trigger_sync();
+        assert!(parent_files.is_loaded(parent_key));
+        assert!(child_files.is_loaded(child_key));
+
+        // Overwrite `parent_key` to `Failed`, then start recovery (`Loading`): a fault on the
+        // already-`Loaded` child must call `fail_page_request` with `BAD_STATE` rather than
+        // dropping the request silently.
+        let _ = parent_fifo.push_mapping(parent_key, 0, 2, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        service.wait_and_trigger_sync();
+        assert_eq!(parent_files.failed_status(parent_key), Some(zx::Status::IO_DATA_INTEGRITY));
+
+        let _ = parent_fifo.push_mapping(parent_key, 0, 1, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        assert!(parent_files.is_loading(parent_key));
+        events.lock().clear();
+        child_files.handle_page_request(child_key, 0..BLOCK_SIZE);
+        assert_eq!(&*events.lock(), &[Event::FailPageRequest(child_key, zx::Status::BAD_STATE)]);
+        service.wait_and_trigger_sync();
     }
 }
