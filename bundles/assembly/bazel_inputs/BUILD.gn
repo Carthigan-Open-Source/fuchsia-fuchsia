@@ -1444,7 +1444,7 @@ group("battery_manager") {
 
 group("topology_test_daemon") {
   testonly = true
-  deps = [ "//bundles/assembly/bazel_inputs/src/power/testing/topology-test-daemon:package" ]
+  deps = []
 }
 
 group("power_metrics_recorder") {

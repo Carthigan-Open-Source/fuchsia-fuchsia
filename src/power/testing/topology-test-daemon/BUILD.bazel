@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -26,7 +27,7 @@ rustc_binary(
         "src/main.rs",
         "src/topology_test_daemon.rs",
     ],
-    binary_name = "topology_test_daemon",
+    crate_name = "topology_test_daemon",
     edition = "2024",
     deps = [
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
@@ -75,4 +76,11 @@ fx_component(
         ":bin_packaged",
         "//src/power/testing/topology-test-daemon/power-element-runner:component",
     ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "topology-test-daemon",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

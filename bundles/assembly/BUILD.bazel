@@ -4588,7 +4588,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/power/testing/topology-test-daemon:package",
+        "//src/power/testing/topology-test-daemon:package",
     ],
     core_shards = [
         "//src/power/testing/topology-test-daemon:meta/topology-test-daemon.core_shard.cml",
