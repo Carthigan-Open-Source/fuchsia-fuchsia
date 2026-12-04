@@ -44,6 +44,7 @@ library_headers("virtio-headers") {
     "include/lib/virtio/driver_utils.h",
     "include/lib/virtio/driver_utils_dfv1.h",
     "include/lib/virtio/ring.h",
+    "trace.h",
   ]
   visibility = [ ":*" ]
   public_deps = [
