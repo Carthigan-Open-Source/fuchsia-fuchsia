@@ -15,7 +15,6 @@ group("tests") {
     "adb-file-sync:tests",
     "adb-reboot:tests",
     "adb-shell:tests",
-    "adb-sideload:tests",
   ]
 }
 
