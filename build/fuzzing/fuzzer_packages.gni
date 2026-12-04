@@ -59,7 +59,6 @@ core_common_fuzzer_base_packages = [
   "//third_party/lz4/test:lz4-fuzzers_package",
   "//zircon/kernel/lib/acpi_lite:acpi-lite-fuzzer_package",
   "//zircon/kernel/lib/boot-options/tests:boot-options-fuzzers_package",
-  "//zircon/kernel/lib/sched:sched-fuzzers_package",
   "//zircon/kernel/phys/lib/memalloc:memalloc-fuzzers_package",
   "//zircon/system/ulib/affine/rust:affine-fuzzers-rust_package",
   "//zircon/system/ulib/affine/test:affine-fuzzers-pkg_package",
