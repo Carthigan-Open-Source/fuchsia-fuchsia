@@ -4,6 +4,6 @@
     <project name="third_party/android/device/generic/goldfish-opengl"
              path="third_party/android/device/generic/goldfish-opengl"
              remote="https://fuchsia.googlesource.com/third_party/android/device/generic/goldfish-opengl"
-             revision="ce23d619c7bd23db8500f7675322d42ca7ee4466"/>
+             revision="2a1bc6e5236e8449e93aefb9503a8cabee79df1e"/>
   </projects>
 </manifest>
