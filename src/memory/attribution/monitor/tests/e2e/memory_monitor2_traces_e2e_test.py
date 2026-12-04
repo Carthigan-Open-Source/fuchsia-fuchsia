@@ -70,7 +70,6 @@ class MemoryMonitor2EndToEndTest(fuchsia_base_test.FuchsiaBaseTest):
         model = trace_importing.create_model_from_trace_file_path(
             trace_path,
             patterns=EXPECTED_EVENTS,
-            without_json_conversion=True,
         )
         # Direct FXT import via Perfetto does not preserve categories on
         # CounterEvent records (counter_track omits FXT category); the trace
