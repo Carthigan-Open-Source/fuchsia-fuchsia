@@ -14,6 +14,7 @@
 #include <lib/zxdump/task.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <zircon/status.h>
 #include <zircon/syscalls/object.h>
 
 #include <array>
@@ -31,6 +32,8 @@
 #include <gtest/gtest.h>
 #include <zstd/zstd.h>
 
+#include "src/developer/debug/debug_agent/zircon_utils.h"
+#include "src/developer/debug/debug_agent/zxdump_suspender.h"
 #include "src/lib/fsl/socket/strings.h"
 
 namespace debug_agent {
@@ -354,6 +357,30 @@ TEST(ZxdumpCollector, DumpsJobInSinglePass) {
   ASSERT_TRUE(threads2.is_ok());
   EXPECT_FALSE(threads1->get().empty());
   EXPECT_FALSE(threads2->get().empty());
+}
+
+TEST(ZxdumpCollector, SuspendsAndResumesJobProcesses) {
+  zx::job child_job;
+  ASSERT_EQ(ZX_OK, zx::job::create(*zx::job::default_job(), 0, &child_job));
+
+  ScopedTestChild proc1;
+  ScopedTestChild proc2;
+  ASSERT_TRUE(proc1.Start(child_job));
+  ASSERT_TRUE(proc2.Start(child_job));
+
+  {
+    auto suspended = ZxdumpSuspender::SuspendJob(child_job);
+    ASSERT_TRUE(suspended.is_ok()) << zx_status_get_string(suspended.status_value());
+    ASSERT_EQ(2u, suspended->processes().size());
+    for (const zx::process& proc : suspended->processes()) {
+      const zx_koid_t koid = zircon::KoidForObject(proc);
+      EXPECT_TRUE(koid == proc1.koid || koid == proc2.koid);
+    }
+  }
+
+  // Both processes resume when ZxdumpSuspender leaves scope.
+  EXPECT_TRUE(proc1.Ping());
+  EXPECT_TRUE(proc2.Ping());
 }
 
 TEST(ZxdumpCollector, PeerClosedSocketReturnsPeerClosed) {

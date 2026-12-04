@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <lib/fdio/fd.h>
+#include <lib/zx/job.h>
 #include <lib/zx/process.h>
 #include <lib/zxdump/dump.h>
 #include <lib/zxdump/elf-search.h>
@@ -24,10 +25,16 @@
 #include <fbl/unique_fd.h>
 
 #include "src/developer/debug/debug_agent/zircon_utils.h"
+#include "src/developer/debug/debug_agent/zxdump_suspender.h"
 #include "src/developer/debug/shared/logging/logging.h"
 namespace debug_agent {
 
 namespace {
+
+template <typename ZxdumpError>
+zx_status_t ErrorStatus(const ZxdumpError& error) {
+  return error.status_ != ZX_OK ? error.status_ : ZX_ERR_INTERNAL;
+}
 
 zx_status_t WriterErrorStatus(int error) {
   if (error == EPIPE || error == ECONNRESET) {
@@ -93,15 +100,7 @@ zxdump::SegmentCallback MakeSegmentPruner(zxdump::ProcessDump& dump, uint64_t pa
   };
 }
 
-struct CollectedProcess {
-  CollectedProcess(zx_koid_t pid, zxdump::Process& process, time_t dump_date)
-      : koid(pid), dump(process), date(dump_date) {}
-
-  zx_koid_t koid = ZX_KOID_INVALID;
-  zxdump::ProcessDump dump;
-  size_t core_size = 0;
-  time_t date = 0;
-};
+constexpr size_t kMaxArchiveMemberSize = 9'999'999'999ULL;
 
 zx_status_t WriteProcessCore(zxdump::ZstdWriter& writer, zxdump::ProcessDump& dump) {
   writer.ResetOffset();
@@ -119,6 +118,9 @@ zx_status_t WriteProcessCore(zxdump::ZstdWriter& writer, zxdump::ProcessDump& du
 
 zx_status_t WriteMemberHeader(zxdump::ZstdWriter& writer, std::string_view name, size_t size,
                               time_t date) {
+  if (size > kMaxArchiveMemberSize) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
   writer.ResetOffset();
   if (auto result = zxdump::JobDump::DumpMemberHeader(writer.WriteCallback(), 0, name, size, date);
       result.is_error()) {
@@ -127,75 +129,90 @@ zx_status_t WriteMemberHeader(zxdump::ZstdWriter& writer, std::string_view name,
   return ZX_OK;
 }
 
-zx_status_t DumpSingleProcess(zxdump::Process& process, uint64_t page_size,
-                              zxdump::ZstdWriter& writer) {
-  zxdump::ProcessDump dump(process);
-  dump.set_date(std::time(nullptr));
-  if (auto result = dump.SuspendAndCollectThreads(); result.is_error()) {
-    return result.error_value().status_ != ZX_OK ? result.error_value().status_ : ZX_ERR_INTERNAL;
+// Collects and streams one already-suspended process using a fresh scoped TaskHolder so its
+// map, VMO, and thread note buffers are released immediately after writing.
+zx_status_t CollectAndWriteProcess(const zx::process& handle, uint64_t page_size, time_t now,
+                                   bool write_member_header, zxdump::ZstdWriter& writer) {
+  zx::process dup;
+  if (zx_status_t status = handle.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup); status != ZX_OK) {
+    return status;
   }
-  if (auto result = dump.CollectProcess(MakeSegmentPruner(dump, page_size)); result.is_error()) {
-    return result.error_value().status_ != ZX_OK ? result.error_value().status_ : ZX_ERR_INTERNAL;
+  zxdump::TaskHolder holder;
+  auto inserted = holder.Insert(std::move(dup));
+  if (inserted.is_error()) {
+    return ErrorStatus(inserted.error_value());
+  }
+  auto& process = static_cast<zxdump::Process&>(inserted->get());
+  zxdump::ProcessDump dump(process);
+  dump.set_date(now);
+  if (auto threads = dump.SuspendAndCollectThreads(); threads.is_error()) {
+    LOGS(Error) << "Cannot collect threads of process " << process.koid() << ": "
+                << threads.error_value().op_;
+    return ErrorStatus(threads.error_value());
+  }
+  auto size = dump.CollectProcess(MakeSegmentPruner(dump, page_size));
+  if (size.is_error()) {
+    LOGS(Error) << "Cannot collect process " << process.koid() << ": " << size.error_value().op_;
+    return ErrorStatus(size.error_value());
+  }
+  if (write_member_header) {
+    const std::string name = "core." + std::to_string(process.koid());
+    if (zx_status_t status = WriteMemberHeader(writer, name, *size, now); status != ZX_OK) {
+      return status;
+    }
   }
   return WriteProcessCore(writer, dump);
 }
 
-// Suspends and collects all direct processes of |job| in one single pass, then streams the job
-// archive (!<arch>). Child jobs are not recursed into.
-zx_status_t DumpJobArchive(zxdump::Job& job, uint64_t page_size, zx_koid_t self_koid,
-                           zxdump::ZstdWriter& writer) {
+zx_status_t DumpSingleProcess(zx::process target, uint64_t page_size, zxdump::ZstdWriter& writer) {
   const time_t now = std::time(nullptr);
-  zxdump::JobDump job_dump(job);
-  if (auto stub_size = job_dump.CollectJob(); stub_size.is_error()) {
-    LOGS(Warn) << "JobDump::CollectJob(" << job.koid()
-               << ") failed: " << stub_size.error_value().op_;
-    return ZX_ERR_INTERNAL;
+  auto suspended = ZxdumpSuspender::SuspendProcess(std::move(target));
+  if (suspended.is_error()) {
+    return suspended.status_value();
+  }
+  return CollectAndWriteProcess(suspended->processes().front(), page_size, now, false, writer);
+}
+
+// Suspends and collects all direct processes of |root_job| in one single pass, then streams the
+// job archive (!<arch>). Child jobs are not recursed into.
+zx_status_t DumpJobArchive(zx::job root_job, uint64_t page_size, zxdump::ZstdWriter& writer) {
+  const time_t now = std::time(nullptr);
+  auto suspended = ZxdumpSuspender::SuspendJob(root_job);
+  if (suspended.is_error()) {
+    return suspended.status_value();
   }
 
-  std::vector<CollectedProcess> processes;
-  if (auto procs = job_dump.CollectProcesses(); procs.is_ok()) {
-    for (auto& [pid, process] : procs->get()) {
-      if (pid == self_koid) {
-        LOGS(Warn) << "Skipping self process " << pid << " during job dump";
-        continue;
-      }
-      CollectedProcess collected(pid, process, now);
-      collected.dump.set_date(now);
-      if (auto suspend = collected.dump.SuspendAndCollectThreads(); suspend.is_error()) {
-        LOGS(Warn) << "Skipping process " << pid
-                   << " (SuspendAndCollectThreads: " << suspend.error_value().op_ << ")";
-        continue;
-      }
-      auto size = collected.dump.CollectProcess(MakeSegmentPruner(collected.dump, page_size));
-      if (size.is_error()) {
-        LOGS(Warn) << "Skipping process " << pid << " (CollectProcess: " << size.error_value().op_
-                   << ")";
-        continue;
-      }
-      collected.core_size = *size;
-      processes.push_back(std::move(collected));
-    }
-  } else {
-    LOGS(Warn) << "JobDump::CollectProcesses(" << job.koid()
-               << ") failed: " << procs.error_value().op_;
-  }
-
-  writer.ResetOffset();
-  if (auto headers = job_dump.DumpHeaders(writer.AccumulateFragmentsCallback(), now);
-      headers.is_error()) {
-    return DumpErrorStatus(headers.error_value());
-  }
-  if (auto write = writer.WriteFragments(); write.is_error()) {
-    return WriterErrorStatus(write.error_value().error_);
-  }
-
-  for (CollectedProcess& proc : processes) {
-    const std::string name = "core." + std::to_string(proc.koid);
-    if (zx_status_t status = WriteMemberHeader(writer, name, proc.core_size, proc.date);
-        status != ZX_OK) {
+  // Emit the job archive header (magic + name table + job notes).
+  {
+    zx::job dup_root;
+    if (zx_status_t status = root_job.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_root); status != ZX_OK) {
       return status;
     }
-    if (zx_status_t status = WriteProcessCore(writer, proc.dump); status != ZX_OK) {
+    zxdump::TaskHolder root_holder;
+    auto inserted = root_holder.Insert(std::move(dup_root));
+    if (inserted.is_error()) {
+      return ErrorStatus(inserted.error_value());
+    }
+    auto& job = static_cast<zxdump::Job&>(inserted->get());
+    zxdump::JobDump root_dump(job);
+    if (auto stub_size = root_dump.CollectJob(); stub_size.is_error()) {
+      LOGS(Error) << "Cannot collect job " << job.koid() << ": " << stub_size.error_value().op_;
+      return ErrorStatus(stub_size.error_value());
+    }
+    writer.ResetOffset();
+    if (auto headers = root_dump.DumpHeaders(writer.AccumulateFragmentsCallback(), now);
+        headers.is_error()) {
+      return DumpErrorStatus(headers.error_value());
+    }
+    if (auto write = writer.WriteFragments(); write.is_error()) {
+      return WriterErrorStatus(write.error_value().error_);
+    }
+  }
+
+  // Stream each direct process core with its own scoped TaskHolder so collector RAM stays bounded.
+  for (const zx::process& proc : suspended->processes()) {
+    if (zx_status_t status = CollectAndWriteProcess(proc, page_size, now, true, writer);
+        status != ZX_OK) {
       return status;
     }
   }
@@ -223,13 +240,6 @@ zx_status_t StreamZxdump(zx::handle task, zx::socket destination) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  zxdump::TaskHolder holder;
-  auto inserted = holder.Insert(std::move(task));
-  if (inserted.is_error()) {
-    return inserted.error_value().status_ != ZX_OK ? inserted.error_value().status_
-                                                   : ZX_ERR_INTERNAL;
-  }
-
   fbl::unique_fd fd;
   if (zx_status_t status = fdio_fd_create(destination.release(), fd.reset_and_get_address());
       status != ZX_OK) {
@@ -238,11 +248,9 @@ zx_status_t StreamZxdump(zx::handle task, zx::socket destination) {
 
   const uint64_t page_size = zx_system_get_page_size();
   zxdump::ZstdWriter writer(std::move(fd));
-  zx_status_t status =
-      basic.type == ZX_OBJ_TYPE_PROCESS
-          ? DumpSingleProcess(static_cast<zxdump::Process&>(inserted->get()), page_size, writer)
-          : DumpJobArchive(static_cast<zxdump::Job&>(inserted->get()), page_size, self_koid,
-                           writer);
+  zx_status_t status = basic.type == ZX_OBJ_TYPE_PROCESS
+                           ? DumpSingleProcess(zx::process(task.release()), page_size, writer)
+                           : DumpJobArchive(zx::job(task.release()), page_size, writer);
   if (status == ZX_OK) {
     if (auto finish = writer.Finish(); finish.is_error()) {
       status = WriterErrorStatus(finish.error_value().error_);

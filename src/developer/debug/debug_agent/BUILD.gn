@@ -138,6 +138,8 @@ static_library("lib") {
       "zircon_utils.h",
       "zxdump_collector.cc",
       "zxdump_collector.h",
+      "zxdump_suspender.cc",
+      "zxdump_suspender.h",
     ]
 
     public_deps += [
