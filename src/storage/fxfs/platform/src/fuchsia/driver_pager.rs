@@ -4,8 +4,12 @@
 
 use anyhow::{Context, Error, ensure};
 use async_trait::async_trait;
+use fidl::endpoints::Proxy as _;
 use fidl_fuchsia_storage_block as fblock;
 use fuchsia_async as fasync;
+use futures::StreamExt;
+use futures::channel::mpsc;
+use futures::future::{Either, select};
 use futures::lock::Mutex as AsyncMutex;
 use fxfs::errors::FxfsError;
 use fxfs::filesystem::DriverPager;
@@ -15,6 +19,7 @@ use fxfs_crypto::UnwrappedKey;
 use mapping::{
     Extent, Extents, MAPPING_VMO_SIZE, MappingCommand, PENDING_COMMANDS_CAPACITY, RawMappingCommand,
 };
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use storage_device::Device;
@@ -51,7 +56,7 @@ struct PagedLayerObject {
     block_size: BlockSize,
     mapped: MappedVmo,
     sender: Arc<AsyncMutex<AsyncSender<RawMappingCommand>>>,
-    scope: fasync::ScopeHandle,
+    close_tx: mpsc::UnboundedSender<u64>,
     key: u64,
     closed: AtomicBool,
 }
@@ -116,12 +121,7 @@ impl Drop for PagedLayerObject {
         // Layers are only explicitly `close()`d during compaction; when a volume is unmounted or
         // locked (or if `LayerData::open` fails), the layer is dropped directly.
         if !*self.closed.get_mut() {
-            let sender = self.sender.clone();
-            let key = self.key;
-            self.scope.spawn(async move {
-                let mut sender = sender.lock().await;
-                let _ = sender.push(MappingCommand::CloseBlob { key }.into()).await;
-            });
+            let _ = self.close_tx.unbounded_send(self.key);
         }
     }
 }
@@ -130,6 +130,7 @@ impl Drop for PagedLayerObject {
 pub struct DriverPagerImpl {
     mapper_session: fblock::MapperSessionProxy,
     sender: Arc<AsyncMutex<AsyncSender<RawMappingCommand>>>,
+    close_tx: mpsc::UnboundedSender<u64>,
     scope: fasync::Scope,
 }
 
@@ -150,11 +151,47 @@ impl DriverPagerImpl {
             .map_err(zx::Status::err_from_raw)
             .context("Failed to open mapper session")?;
 
-        Ok(Self {
-            mapper_session,
-            sender: Arc::new(AsyncMutex::new(sender)),
-            scope: fasync::Scope::new_with_name("driver_pager"),
-        })
+        let sender = Arc::new(AsyncMutex::new(sender));
+        // Unregistration happens from synchronous `Drop` contexts, which cannot `.await` locking
+        // `sender` or waiting for space in the mapping FIFO. Funnel closes through a single
+        // background task instead of spawning a task per dropped file so burst drops (e.g. cache
+        // eviction or volume unmount) avoid per-file task allocations and batch `CloseBlob` pushes
+        // under a single `sender` lock acquisition.
+        let (close_tx, mut close_rx) = mpsc::unbounded::<u64>();
+        let scope = fasync::Scope::new_with_name("driver_pager");
+        {
+            let sender = sender.clone();
+            let mapper_session = mapper_session.clone();
+            scope.spawn(async move {
+                let mut on_closed = pin!(mapper_session.on_closed());
+                while let Either::Right((Some(mut key), _)) =
+                    select(on_closed.as_mut(), close_rx.next()).await
+                {
+                    let Either::Right((mut sender, _)) =
+                        select(on_closed.as_mut(), sender.lock()).await
+                    else {
+                        break;
+                    };
+                    loop {
+                        match select(
+                            on_closed.as_mut(),
+                            pin!(sender.push(MappingCommand::CloseBlob { key }.into())),
+                        )
+                        .await
+                        {
+                            Either::Right((Ok(_), _)) => {}
+                            Either::Left(_) | Either::Right((Err(_), _)) => return,
+                        }
+                        match close_rx.try_recv() {
+                            Ok(next_key) => key = next_key,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(Self { mapper_session, sender, close_tx, scope })
     }
 
     async fn register_layer(
@@ -251,10 +288,16 @@ impl DriverPager for DriverPagerImpl {
             block_size: handle.block_size(),
             mapped,
             sender: self.sender.clone(),
-            scope: self.scope.to_handle(),
+            close_tx: self.close_tx.clone(),
             key,
             closed: AtomicBool::new(false),
         }) as Arc<dyn LayerObject>))
+    }
+
+    async fn close(&self) {
+        self.close_tx.close_channel();
+        self.scope.on_no_tasks().await;
+        let _ = self.mapper_session.close().await;
     }
 }
 
@@ -387,7 +430,6 @@ pub use test_pager::TestVmoDriverPager;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::StreamExt;
     use fxfs::filesystem::FxFilesystem;
     use fxfs::object_handle::WriteObjectHandle;
     use fxfs::object_store::HandleOptions;
@@ -499,7 +541,7 @@ mod tests {
         .unwrap();
 
         let device: Arc<dyn Device> = Arc::new(FakeDevice::new(64, 512));
-        let scope = fasync::Scope::new_with_name("test_paged_layer");
+        let (close_tx, _close_rx) = mpsc::unbounded();
         let layer = PagedLayerObject {
             device,
             object_id: 42,
@@ -508,7 +550,7 @@ mod tests {
             // mutated after mapping.
             mapped: unsafe { MappedVmo::new(vmo, PAYLOAD_LEN) }.unwrap(),
             sender: Arc::new(AsyncMutex::new(sender)),
-            scope: scope.to_handle(),
+            close_tx,
             key: 1,
             closed: AtomicBool::new(true),
         };
@@ -682,5 +724,168 @@ mod tests {
         };
 
         futures::join!(client_task, server_task);
+    }
+
+    #[fuchsia::test]
+    async fn test_driver_pager_close_drains_pending_closes() {
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+
+        let client_task = async move {
+            let driver_pager = DriverPagerImpl::new(&mapper_proxy).await.expect("new failed");
+            driver_pager.close_tx.unbounded_send(10).unwrap();
+            driver_pager.close_tx.unbounded_send(20).unwrap();
+            driver_pager.close().await;
+        };
+
+        let server_task = async move {
+            let Some(Ok(fblock::MapperRequest::OpenSession {
+                session,
+                mapping_vmo,
+                responder,
+                ..
+            })) = mapper_stream.next().await
+            else {
+                panic!("Expected OpenSession");
+            };
+            responder.send(Ok(())).unwrap();
+
+            let mut session_stream = session.into_stream();
+            let Some(Ok(fblock::MapperSessionRequest::Close { responder })) =
+                session_stream.next().await
+            else {
+                panic!("Expected Close");
+            };
+
+            // Both queued `CloseBlob` commands must be pushed before `MapperSession.Close`.
+            fasync::unblock(move || {
+                let mut receiver =
+                    Receiver::<RawMappingCommand>::new(mapping_vmo, PENDING_COMMANDS_CAPACITY)
+                        .unwrap();
+                for expected_key in [10, 20] {
+                    let cmd_raw = receiver.peek().expect("peek CloseBlob failed");
+                    let cmd = MappingCommand::try_from(*cmd_raw).expect("try_from failed");
+                    assert!(
+                        matches!(cmd, MappingCommand::CloseBlob { key } if key == expected_key)
+                    );
+                    cmd_raw.pop().expect("pop CloseBlob failed");
+                }
+            })
+            .await;
+
+            responder.send(Ok(())).unwrap();
+        };
+
+        futures::join!(client_task, server_task);
+    }
+
+    #[fuchsia::test]
+    async fn test_driver_pager_close_backpressure() {
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+
+        let total = u64::from(PENDING_COMMANDS_CAPACITY) + 32;
+        let initial_drain = 64u64;
+
+        let client_task = async move {
+            let driver_pager = DriverPagerImpl::new(&mapper_proxy).await.expect("new failed");
+            for key in 1..=total {
+                driver_pager.close_tx.unbounded_send(key).unwrap();
+            }
+            driver_pager.close().await;
+        };
+
+        let server_task = async move {
+            let Some(Ok(fblock::MapperRequest::OpenSession {
+                session,
+                mapping_vmo,
+                responder,
+                ..
+            })) = mapper_stream.next().await
+            else {
+                panic!("Expected OpenSession");
+            };
+            responder.send(Ok(())).unwrap();
+
+            // Consume enough entries to relieve FIFO backpressure so the drain task can finish
+            // pushing the remainder before `MapperSession.Close` arrives.
+            let receiver = fasync::unblock(move || {
+                let mut receiver =
+                    Receiver::<RawMappingCommand>::new(mapping_vmo, PENDING_COMMANDS_CAPACITY)
+                        .unwrap();
+                for expected_key in 1..=initial_drain {
+                    let cmd_raw = receiver.peek().expect("peek CloseBlob failed");
+                    let cmd = MappingCommand::try_from(*cmd_raw).expect("try_from failed");
+                    assert!(
+                        matches!(cmd, MappingCommand::CloseBlob { key } if key == expected_key)
+                    );
+                    cmd_raw.pop().expect("pop CloseBlob failed");
+                }
+                receiver
+            })
+            .await;
+
+            let mut session_stream = session.into_stream();
+            let Some(Ok(fblock::MapperSessionRequest::Close { responder })) =
+                session_stream.next().await
+            else {
+                panic!("Expected Close");
+            };
+
+            fasync::unblock(move || {
+                let mut receiver = receiver;
+                for expected_key in (initial_drain + 1)..=total {
+                    let cmd_raw = receiver.peek().expect("peek CloseBlob failed");
+                    let cmd = MappingCommand::try_from(*cmd_raw).expect("try_from failed");
+                    assert!(
+                        matches!(cmd, MappingCommand::CloseBlob { key } if key == expected_key)
+                    );
+                    cmd_raw.pop().expect("pop CloseBlob failed");
+                }
+            })
+            .await;
+
+            responder.send(Ok(())).unwrap();
+        };
+
+        futures::join!(client_task, server_task);
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_driver_pager_close_peer_closed_with_full_fifo() {
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+
+        let (pager_res, (session, mapping_vmo)) =
+            futures::join!(DriverPagerImpl::new(&mapper_proxy), async {
+                let Some(Ok(fblock::MapperRequest::OpenSession {
+                    session,
+                    mapping_vmo,
+                    responder,
+                    ..
+                })) = mapper_stream.next().await
+                else {
+                    panic!("Expected OpenSession");
+                };
+                responder.send(Ok(())).unwrap();
+                (session, mapping_vmo)
+            });
+        let driver_pager = pager_res.expect("new failed");
+
+        // Queue more closes than the FIFO can hold and poll until stalled so the drain task
+        // deterministically fills all `PENDING_COMMANDS_CAPACITY` slots and parks in
+        // `sender.push(...)` while holding `driver_pager.sender`.
+        for key in 1..=(u64::from(PENDING_COMMANDS_CAPACITY) + 16) {
+            driver_pager.close_tx.unbounded_send(key).unwrap();
+        }
+        let mut close_fut = pin!(driver_pager.close());
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut close_fut).await.is_pending());
+        assert!(driver_pager.sender.try_lock().is_none());
+
+        // Simulate peer crash without signaling `SIG_SHUTDOWN` or draining the FIFO.
+        drop(session);
+        drop(mapping_vmo);
+
+        close_fut.await;
     }
 }

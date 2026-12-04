@@ -109,6 +109,8 @@ pub trait DriverPager: Send + Sync + 'static {
         handle: &DataObjectHandle<ObjectStore>,
         unwrapped_key: Option<&UnwrappedKey>,
     ) -> Result<Option<Arc<dyn LayerObject>>, Error>;
+
+    async fn close(&self) {}
 }
 
 /// Holds information on an Fxfs Filesystem
@@ -767,6 +769,10 @@ impl FxFilesystem {
         if let Some(task) = flush_task {
             debug_assert_not_too_long!(task);
         }
+        if let Some(driver_pager) = &self.driver_pager {
+            driver_pager.close().await;
+        }
+
         // Regardless of whether sync succeeds, we should close the device, since otherwise we will
         // crash instead of exiting gracefully.
         self.device().close().await.context("Failed to close device")?;
