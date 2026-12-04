@@ -36,9 +36,6 @@ rustc_binary(
     ],
     binary_name = "kms",
     edition = "2024",
-    link_deps = [
-        "//src/security/lib/tee/tee-client-api:tee-client-api-import",
-    ],
     deps = [
         "//sdk/fidl/fuchsia.kms:fuchsia.kms_rust",
         "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",

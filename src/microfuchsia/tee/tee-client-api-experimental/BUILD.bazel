@@ -19,7 +19,7 @@ fx_cc_library_headers(
 )
 
 fx_cc_library(
-    name = "tee-client-api-experimental-static",
+    name = "tee-client-api-experimental-impl",
     srcs = ["tee-client-api-experimental.cc"],
     implementation_deps = [
         "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
@@ -32,8 +32,14 @@ fx_cc_library(
         "//src/lib/fxl",
         "//zircon/system/ulib/zx",
     ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//visibility:private"],
     deps = [":tee-client-api-headers"],
+    # Required so bazel2gn emits a GN source_set() instead of a static_library():
+    # the generated GN shared_library() has no `sources` of its own, so it
+    # would not pull any objects from a static_library() archive and would
+    # export no symbols. Bazel's cc_shared_library() already links its direct
+    # `deps` whole regardless of `alwayslink`.
     alwayslink = True,
 )
 
@@ -42,9 +48,10 @@ fx_cc_shared_library(
     # GN dependents include the headers through their dependency on the
     # shared library.
     gn_public_deps = [":tee-client-api-headers"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/tee/tee-client-api-experimental:__pkg__",
         "//vendor:__subpackages__",
     ],
-    deps = [":tee-client-api-experimental-static"],
+    deps = [":tee-client-api-experimental-impl"],
 )
