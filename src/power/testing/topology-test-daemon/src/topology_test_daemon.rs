@@ -27,18 +27,10 @@ enum IncomingRequest {
     TopologyControl(fpt::TopologyControlRequestStream),
 }
 
-async fn lease(lessor: &fbroker::LessorProxy, level: u8) -> Result<fbroker::LeaseControlProxy> {
-    let lease_control =
-        lessor.lease(level).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?.into_proxy();
-
-    Ok(lease_control)
-}
-
 struct PowerElement {
     element_control: fbroker::ElementControlProxy,
-    lessor: fbroker::LessorProxy,
     assertive_dependency_token: fbroker::DependencyToken,
-    lease: RefCell<Option<fbroker::LeaseControlProxy>>,
+    lease: RefCell<Option<zx::EventPair>>,
     component_controller: fcomponent::ControllerProxy,
 }
 
@@ -51,7 +43,6 @@ impl PowerElement {
         initial_current_level: fbroker::PowerLevel,
         dependencies: Vec<fbroker::LevelDependency>,
     ) -> Result<Self> {
-        let (lessor_proxy, lessor_server_end) = create_proxy::<fbroker::LessorMarker>();
         let (element_control_proxy, element_control_server_end) =
             create_proxy::<fbroker::ElementControlMarker>();
         let (element_runner_client, element_runner_server) =
@@ -63,7 +54,6 @@ impl PowerElement {
                 initial_current_level: Some(initial_current_level),
                 valid_levels: Some(valid_levels.to_vec()),
                 dependencies: Some(dependencies),
-                lessor_channel: Some(lessor_server_end),
                 element_control: Some(element_control_server_end),
                 element_runner: Some(element_runner_client),
                 ..Default::default()
@@ -125,7 +115,6 @@ impl PowerElement {
 
         Ok(Self {
             element_control: element_control_proxy,
-            lessor: lessor_proxy,
             assertive_dependency_token,
             lease: RefCell::new(None),
             component_controller,
@@ -351,33 +340,68 @@ impl TopologyTestDaemon {
         level: u8,
         wait_for_status: fbroker::LeaseStatus,
     ) -> fpt::TopologyControlAcquireLeaseResult {
-        let elements = self.elements.borrow_mut();
+        let should_return_pending_lease = match wait_for_status {
+            fbroker::LeaseStatus::Unknown | fbroker::LeaseStatus::Pending => true,
+            fbroker::LeaseStatus::Satisfied => false,
+            other => {
+                warn!(
+                    wait_for_status:? = other,
+                    element_name:%,
+                    level;
+                    "Unsupported wait_for_status"
+                );
+                return Err(fpt::LeaseControlError::Internal);
+            }
+        };
+
+        let requires_token = {
+            let elements = self.elements.borrow();
+            let element = elements.get(&element_name).ok_or_else(|| {
+                warn!(element_name:%; "Failed to find element name in the created topology graph");
+                fpt::LeaseControlError::InvalidElement
+            })?;
+            element.assertive_dependency_token.duplicate_handle(Rights::SAME_RIGHTS).map_err(
+                |err| {
+                    warn!(err:%, element_name:%; "Failed to duplicate assertive dependency token");
+                    fpt::LeaseControlError::Internal
+                },
+            )?
+        };
+
+        let (lease_client, lease_server) = zx::EventPair::create();
+        let mut lease_name = format!("{element_name}_lease_{level}");
+        let max_name_len = fbroker::MAX_ELEMENT_NAME_LEN as usize;
+        if lease_name.len() > max_name_len {
+            lease_name.truncate(lease_name.floor_char_boundary(max_name_len));
+        }
+        self.topology_proxy
+            .lease(fbroker::LeaseSchema {
+                lease_token: Some(lease_server),
+                lease_name: Some(lease_name),
+                dependencies: Some(vec![fbroker::LeaseDependency {
+                    requires_token: Some(requires_token),
+                    requires_level: Some(level),
+                    ..Default::default()
+                }]),
+                should_return_pending_lease: Some(should_return_pending_lease),
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| {
+                warn!(err:%, element_name:%, level; "Topology.Lease FIDL failed");
+                fpt::LeaseControlError::Internal
+            })?
+            .map_err(|err| {
+                warn!(err:?, element_name:%, level; "Failed to acquire a lease");
+                fpt::LeaseControlError::Internal
+            })?;
+
+        let elements = self.elements.borrow();
         let element = elements.get(&element_name).ok_or_else(|| {
-            warn!(element_name:%; "Failed to find element name in the created topology graph");
+            warn!(element_name:%; "Element removed before lease completed");
             fpt::LeaseControlError::InvalidElement
         })?;
-
-        let lease_control = lease(&element.lessor, level).await.map_err(|err| {
-            warn!(err:%, element_name:%, level; "Failed to acquire a lease");
-            fpt::LeaseControlError::Internal
-        })?;
-
-        if wait_for_status != fbroker::LeaseStatus::Unknown {
-            let target_status = wait_for_status;
-            let mut current_status = fbroker::LeaseStatus::Unknown;
-            loop {
-                current_status =
-                    lease_control.watch_status(current_status).await.map_err(|err| {
-                        warn!(err:%, element_name:%, level; "Failed to watch lease status");
-                        fpt::LeaseControlError::Internal
-                    })?;
-                if current_status == target_status {
-                    break;
-                }
-            }
-        }
-
-        let _ = element.lease.borrow_mut().replace(lease_control);
+        let _ = element.lease.borrow_mut().replace(lease_client);
 
         Ok(())
     }

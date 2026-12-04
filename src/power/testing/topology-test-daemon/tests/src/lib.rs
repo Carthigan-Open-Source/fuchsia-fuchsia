@@ -178,12 +178,21 @@ async fn test_invalid_element() -> Result<()> {
     let env = create_test_env().await;
 
     let topology_control = env.connect_to_protocol::<fpt::TopologyControlMarker>();
-    let element: [fpt::Element; 1] = [fpt::Element {
-        element_name: "element1".to_string(),
-        initial_current_level: 0,
-        valid_levels: vec![0, 1],
-        dependencies: vec![],
-    }];
+    let max_len_name = "a".repeat(fbroker::MAX_ELEMENT_NAME_LEN as usize);
+    let element: [fpt::Element; 2] = [
+        fpt::Element {
+            element_name: "element1".to_string(),
+            initial_current_level: 0,
+            valid_levels: vec![0, 1],
+            dependencies: vec![],
+        },
+        fpt::Element {
+            element_name: max_len_name.clone(),
+            initial_current_level: 0,
+            valid_levels: vec![0, 1],
+            dependencies: vec![],
+        },
+    ];
     assert_eq!(topology_control.create(&element).await.unwrap(), Ok(()));
 
     assert_eq!(
@@ -194,6 +203,28 @@ async fn test_invalid_element() -> Result<()> {
         topology_control.drop_lease("element2").await.unwrap(),
         Err(fpt::LeaseControlError::InvalidElement)
     );
+    assert_eq!(
+        topology_control
+            .acquire_lease("element1", 99, fbroker::LeaseStatus::Unknown)
+            .await
+            .unwrap(),
+        Err(fpt::LeaseControlError::Internal)
+    );
+    assert_eq!(
+        topology_control
+            .acquire_lease("element1", 1, fbroker::LeaseStatus::from_primitive_allow_unknown(99))
+            .await
+            .unwrap(),
+        Err(fpt::LeaseControlError::Internal)
+    );
+    assert_eq!(
+        topology_control
+            .acquire_lease(&max_len_name, 1, fbroker::LeaseStatus::Satisfied)
+            .await
+            .unwrap(),
+        Ok(())
+    );
+    assert_eq!(topology_control.drop_lease(&max_len_name).await.unwrap(), Ok(()));
 
     Ok(())
 }
@@ -275,7 +306,10 @@ async fn test_topology_control() -> Result<()> {
     );
 
     // Acquire lease for C1 @ 5.
-    let _ = topology_control.acquire_lease("C1", 5, fbroker::LeaseStatus::Unknown).await.unwrap();
+    assert_eq!(
+        topology_control.acquire_lease("C1", 5, fbroker::LeaseStatus::Unknown).await.unwrap(),
+        Ok(())
+    );
     block_until_power_elements_match!(
         &env.broker_moniker,
         [
@@ -287,7 +321,10 @@ async fn test_topology_control() -> Result<()> {
     );
 
     // Acquire lease for C2 @ 3.
-    let _ = topology_control.acquire_lease("C2", 3, fbroker::LeaseStatus::Unknown).await.unwrap();
+    assert_eq!(
+        topology_control.acquire_lease("C2", 3, fbroker::LeaseStatus::Unknown).await.unwrap(),
+        Ok(())
+    );
     block_until_power_elements_match!(
         &env.broker_moniker,
         [
@@ -368,9 +405,22 @@ async fn test_topology_control_and_status() -> Result<()> {
         [(name = "C", current_level = 0u64), (name = "P", current_level = 0u64)]
     );
 
-    // Acquire lease for C @ 5.
-    let _ = topology_control.acquire_lease("C", 5, fbroker::LeaseStatus::Unknown).await.unwrap();
+    // Acquire lease for C @ 5 and wait for satisfaction before returning.
+    assert_eq!(
+        topology_control.acquire_lease("C", 5, fbroker::LeaseStatus::Satisfied).await.unwrap(),
+        Ok(())
+    );
     info!("Checking after lease for C");
+    let (fresh_status, fresh_server) = create_proxy::<fbroker::StatusMarker>();
+    assert_eq!(topology_control.open_status_channel("C", fresh_server).await?, Ok(()));
+    assert_eq!(
+        fresh_status
+            .watch_power_level()
+            .await
+            .expect("Fidl call should work")
+            .expect("Result should be good"),
+        5
+    );
     let level = status_channel
         .watch_power_level()
         .await
