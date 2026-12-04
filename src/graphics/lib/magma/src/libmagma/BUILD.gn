@@ -5,30 +5,9 @@
 import("//build/cpp/extract_imported_symbols.gni")
 import("//build/cpp/verify_imported_symbols.gni")
 import("//build/cpp/verify_public_symbols.gni")
-import("//src/graphics/lib/magma/gnbuild/magma.gni")
 import("//src/graphics/lib/magma/src/libmagma/hermetic_static_library.gni")
 
-group("libmagma") {
-  public_deps = [ ":libmagma_static" ]
-}
-
-# Like ":libmagma", but uses the shared libtrace-engine.so instead of the
-# static trace engine, for processes that already use libtrace-engine.so and
-# must not link a second engine. In particular, the Starnix kernel's trace
-# events would otherwise be attributed to the wrong process if they went to
-# the static engine.
-group("libmagma_shared_engine") {
-  visibility = [ "//src/starnix/*" ]
-  public_deps = [ ":libmagma_static_shared_engine" ]
-}
-
-# Magma ICDs are only allowed to depend on (parts of) libc and libzircon, and no
-# other shared libraries.
-disallowed_dependencies = [
-  "//sdk/lib/fdio",
-  "//sdk/lib/async-default",
-]
-
+# LINT.IfChange(static_lib_config)
 config("static_lib_config") {
   # All functions should be declared in magma.h or magma_sysmem.h, so warn about
   # unnecessary functions.
@@ -45,129 +24,12 @@ config("static_lib_config") {
   defines = [ "MAGMA_EXPORT=__attribute__((visibility(\"default\")))" ]
 }
 
-static_library("libmagma_static") {
-  public_deps = [ "//sdk/lib/magma_client:magma_headers" ]
-
-  configs += [ ":static_lib_config" ]
-
-  # This allows the library to be used as a dependency by rust build rules.
-  public_configs = [ "//build/config/fuchsia:static_cpp_standard_library" ]
-
-  sources = [
-    "enumerator.cc",
-    "enumerator.h",
-    "magma.cc",
-  ]
-
-  deps = [
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//src/graphics/magma/lib/magma/platform:buffer",
-    "//src/graphics/magma/lib/magma/platform:connection_client",
-    "//src/graphics/magma/lib/magma/platform:device_client",
-    "//src/graphics/magma/lib/magma/platform:handle",
-    "//src/graphics/magma/lib/magma/platform:logger_impl",
-    "//src/graphics/magma/lib/magma/platform:semaphore",
-    "//src/graphics/magma/lib/magma/platform:thread",
-    "//src/graphics/magma/lib/magma/platform:trace",
-    "//src/graphics/magma/lib/magma/platform:trace_provider",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-  ]
-
-  if (is_fuchsia) {
-    deps += [ ":magma_sysmem" ]
-  }
-
-  assert_no_deps = disallowed_dependencies
-}
-
-# Like ":libmagma_static", but uses the shared libtrace-engine.so instead of
-# the static trace engine. See ":libmagma_shared_engine".
-static_library("libmagma_static_shared_engine") {
-  visibility = [ ":libmagma_shared_engine" ]
-
-  public_deps = [ "//sdk/lib/magma_client:magma_headers" ]
-
-  configs += [ ":static_lib_config" ]
-
-  # This allows the library to be used as a dependency by rust build rules.
-  public_configs = [ "//build/config/fuchsia:static_cpp_standard_library" ]
-
-  sources = [
-    "enumerator.cc",
-    "enumerator.h",
-    "magma.cc",
-  ]
-
-  deps = [
-    ":magma_sysmem_shared_engine",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//src/graphics/magma/lib/magma/platform:buffer",
-    "//src/graphics/magma/lib/magma/platform:connection_client",
-    "//src/graphics/magma/lib/magma/platform:device_client",
-    "//src/graphics/magma/lib/magma/platform:handle",
-    "//src/graphics/magma/lib/magma/platform:logger_impl",
-    "//src/graphics/magma/lib/magma/platform:semaphore",
-    "//src/graphics/magma/lib/magma/platform:thread",
-    "//src/graphics/magma/lib/magma/platform:trace",
-    "//src/graphics/magma/lib/magma/platform:trace_provider_shared_engine",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-  ]
-
-  # Unlike ":libmagma_static", this may depend on libfdio.so (through the
-  # shared engine's trace provider), as it isn't used by ICDs.
-  assert_no_deps = [ "//zircon/system/ulib/trace-engine:trace-engine-static" ]
-}
-
-# Factored out from ":libmagma_static" in order to support Lavapipe. See
-# "visibility" labels.
-source_set("magma_sysmem") {
-  visibility = [
-    "./*",
-    "//third_party/mesa-migrating/build/src/gallium/frontends/lavapipe:*",
-  ]
-
-  configs += [ ":static_lib_config" ]
-
-  # This allows the library to be used as a dependency by rust build rules.
-  public_configs = [ "//build/config/fuchsia:static_cpp_standard_library" ]
-
-  sources = [ "magma_sysmem.cc" ]
-
-  deps = [
-    "//src/graphics/magma/lib/magma/platform:sysmem_connection",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-    "//zircon/system/ulib/trace:trace-with-static-engine",
-    "//zircon/system/ulib/trace-vthread:trace-vthread-with-static-engine",
-  ]
-
-  assert_no_deps = disallowed_dependencies
-}
-
-# Like ":magma_sysmem", but uses the shared libtrace-engine.so instead of the
-# static trace engine.
-source_set("magma_sysmem_shared_engine") {
-  visibility = [ ":libmagma_static_shared_engine" ]
-
-  configs += [ ":static_lib_config" ]
-
-  # This allows the library to be used as a dependency by rust build rules.
-  public_configs = [ "//build/config/fuchsia:static_cpp_standard_library" ]
-
-  sources = [ "magma_sysmem.cc" ]
-
-  deps = [
-    "//src/graphics/magma/lib/magma/platform:sysmem_connection",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-    "//zircon/system/ulib/trace",
-    "//zircon/system/ulib/trace-vthread",
-  ]
-
-  assert_no_deps = disallowed_dependencies
-}
+# LINT.ThenChange(BUILD.bazel:static_lib_config)
 
 # This library is complete, so it's usable outside BUILD.gn.
 # TODO(https://fxbug.dev/42173923): Remove in favor of magma_client, which is hermetic and usable when linking
 # against code built with a different C++ ABI and standard library version.
+# TODO(https://fxbug.dev/592360908): partial migration: complete_static_lib kept in GN.
 static_library("libmagma_complete") {
   complete_static_lib = true
 
@@ -175,6 +37,7 @@ static_library("libmagma_complete") {
 }
 
 # TODO(https://fxbug.dev/42145712): Remove once zxio is available in the SDK and ICDs can use that instead.
+# TODO(https://fxbug.dev/592360908): partial migration: complete_static_lib kept in GN.
 static_library("zxio") {
   complete_static_lib = true
 
@@ -190,6 +53,7 @@ config("libmagma_lib") {
 # version with a Vulkan ICD built in a different toolchain could break. To avoid
 # that, link it statically against the C++ standard library, then use
 # --localize-hidden to hide all the unwanted symbols.
+# TODO(https://fxbug.dev/592360908): partial migration: hermetic_static_library kept in GN.
 hermetic_static_library("magma_client") {
   deps = [ ":libmagma_static" ]
   localize_symbols = [
@@ -256,5 +120,155 @@ group("verify_magma") {
   # such as ASan / UBSan insert additional runtime dependencies.
   if (!toolchain_variant.instrumented) {
     deps += [ ":magma_verify_imported_symbols" ]
+  }
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+if (is_fuchsia) {
+  group("libmagma") {
+    public_deps = [ ":libmagma_static" ]
+    visibility = [
+      ":*",
+      "//src/graphics/drivers/*",
+      "//src/graphics/magma/*",
+      "//src/graphics/tests/*",
+      "//src/power/testing/system-integration/msd-arm-mali:*",
+      "//third_party/gfxstream/src/guest:*",
+      "//third_party/github.com/ARM-software/HWCPipe:*",
+      "//third_party/intel/libva-utils:*",
+      "//third_party/intel/media-driver/fuchsia/*",
+      "//third_party/mesa-migrating/*",
+      "//vendor/google/*",
+    ]
+  }
+}
+if (is_fuchsia) {
+  group("libmagma_shared_engine") {
+    public_deps = [ ":libmagma_static_shared_engine" ]
+    visibility = [
+      ":*",
+      "//src/starnix/*",
+    ]
+  }
+}
+if (is_fuchsia) {
+  static_library("libmagma_static") {
+    sources = [
+      "enumerator.cc",
+      "enumerator.h",
+      "magma.cc",
+    ]
+    configs += [ ":static_lib_config" ]
+    deps = [
+      ":magma_sysmem",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+      "//src/graphics/magma/lib/magma/platform:buffer",
+      "//src/graphics/magma/lib/magma/platform:connection_client",
+      "//src/graphics/magma/lib/magma/platform:device_client",
+      "//src/graphics/magma/lib/magma/platform:handle",
+      "//src/graphics/magma/lib/magma/platform:logger_impl",
+      "//src/graphics/magma/lib/magma/platform:semaphore",
+      "//src/graphics/magma/lib/magma/platform:thread",
+      "//src/graphics/magma/lib/magma/platform:trace",
+      "//src/graphics/magma/lib/magma/platform:trace_provider",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+    ]
+    public_configs = [ "//build/config/fuchsia:static_cpp_standard_library" ]
+    assert_no_deps = [
+      "//sdk/lib/async-default",
+      "//sdk/lib/fdio",
+    ]
+    public_deps = [ "//sdk/lib/magma_client:magma_headers" ]
+  }
+}
+if (is_fuchsia) {
+  static_library("libmagma_static_shared_engine") {
+    sources = [
+      "enumerator.cc",
+      "enumerator.h",
+      "magma.cc",
+    ]
+    configs += [ ":static_lib_config" ]
+    deps = [
+      ":magma_sysmem_shared_engine",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+      "//src/graphics/magma/lib/magma/platform:buffer",
+      "//src/graphics/magma/lib/magma/platform:connection_client",
+      "//src/graphics/magma/lib/magma/platform:device_client",
+      "//src/graphics/magma/lib/magma/platform:handle",
+      "//src/graphics/magma/lib/magma/platform:logger_impl",
+      "//src/graphics/magma/lib/magma/platform:semaphore",
+      "//src/graphics/magma/lib/magma/platform:thread",
+      "//src/graphics/magma/lib/magma/platform:trace",
+      "//src/graphics/magma/lib/magma/platform:trace_provider_shared_engine",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+    ]
+    public_configs = [ "//build/config/fuchsia:static_cpp_standard_library" ]
+    assert_no_deps = [ "//zircon/system/ulib/trace-engine:trace-engine-static" ]
+    visibility = [ ":*" ]
+    public_deps = [ "//sdk/lib/magma_client:magma_headers" ]
+  }
+}
+if (is_fuchsia) {
+  source_set("magma_sysmem") {
+    sources = [ "magma_sysmem.cc" ]
+    configs += [ ":static_lib_config" ]
+    deps = [
+      "//src/graphics/magma/lib/magma/platform:sysmem_connection",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+      "//zircon/system/ulib/trace:trace-with-static-engine",
+      "//zircon/system/ulib/trace-vthread:trace-vthread-with-static-engine",
+    ]
+    public_configs = [ "//build/config/fuchsia:static_cpp_standard_library" ]
+    assert_no_deps = [
+      "//sdk/lib/async-default",
+      "//sdk/lib/fdio",
+    ]
+    visibility = [
+      ":*",
+      "//third_party/mesa-migrating/build/src/gallium/frontends/lavapipe:*",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("magma_sysmem_shared_engine") {
+    sources = [ "magma_sysmem.cc" ]
+    configs += [ ":static_lib_config" ]
+    deps = [
+      "//src/graphics/magma/lib/magma/platform:sysmem_connection",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+      "//zircon/system/ulib/trace",
+      "//zircon/system/ulib/trace-vthread",
+    ]
+    public_configs = [ "//build/config/fuchsia:static_cpp_standard_library" ]
+    assert_no_deps = [
+      "//sdk/lib/async-default",
+      "//sdk/lib/fdio",
+    ]
+    visibility = [ ":*" ]
   }
 }
