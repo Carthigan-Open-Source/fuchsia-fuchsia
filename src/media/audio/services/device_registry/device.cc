@@ -3543,7 +3543,7 @@ void Device::StartPacketStream(ElementId element_id,
   }
 
   SetCommandTimeout(kDefaultShortCmdTimeout, "PacketStream::Start");
-  packet_stream.packet_stream_client.value()->Start().Then(
+  packet_stream.packet_stream_client.value()->Start({}).Then(
       [this, &packet_stream, element_id, callback = std::move(start_callback)](
           fidl::Result<fha::PacketStreamControl::Start>& result) mutable {
         ClearCommandTimeout();
@@ -3612,7 +3612,7 @@ void Device::StopPacketStream(ElementId element_id,
 
   SetCommandTimeout(kDefaultShortCmdTimeout, "PacketStream::Stop");
   // TODO(https://fxbug.dev/470157894): update start_time or related metrics as needed.
-  packet_stream.packet_stream_client.value()->Stop().Then(
+  packet_stream.packet_stream_client.value()->Stop({}).Then(
       [this, &packet_stream, element_id, callback = std::move(stop_callback)](
           fidl::Result<fha::PacketStreamControl::Stop>& result) mutable {
         ClearCommandTimeout();

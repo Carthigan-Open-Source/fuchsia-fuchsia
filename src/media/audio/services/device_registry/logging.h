@@ -293,6 +293,8 @@ inline std::ostream& operator<<(std::ostream& out,
       return out << "AAC";
     case fuchsia_hardware_audio::EncodingType::kSbc:
       return out << "SBC";
+    case fuchsia_hardware_audio::EncodingType::kMp3:
+      return out << "MP3";
     default:
       return out << "OTHER (unknown enum)";
   }

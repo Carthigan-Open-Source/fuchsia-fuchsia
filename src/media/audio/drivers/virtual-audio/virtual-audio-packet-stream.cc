@@ -215,7 +215,7 @@ void VirtualAudioPacketStream::SetPacketStreamSink(SetPacketStreamSinkRequest& r
   completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
 }
 
-void VirtualAudioPacketStream::Start(StartCompleter::Sync& completer) {
+void VirtualAudioPacketStream::Start(StartRequest& request, StartCompleter::Sync& completer) {
   if (is_started_) {
     fdf::error("Start: already started");
     completer.Reply(zx::error(ZX_ERR_BAD_STATE));
@@ -227,17 +227,17 @@ void VirtualAudioPacketStream::Start(StartCompleter::Sync& completer) {
     return;
   }
   is_started_ = true;
-  completer.Reply(zx::ok());
+  completer.Reply(zx::ok(fuchsia_hardware_audio::PacketStreamControlStartResponse{}));
 }
 
-void VirtualAudioPacketStream::Stop(StopCompleter::Sync& completer) {
+void VirtualAudioPacketStream::Stop(StopRequest& request, StopCompleter::Sync& completer) {
   if (!is_started_) {
     fdf::error("Stop: not started");
     completer.Reply(zx::error(ZX_ERR_BAD_STATE));
     return;
   }
   is_started_ = false;
-  completer.Reply(zx::ok());
+  completer.Reply(zx::ok(fuchsia_hardware_audio::PacketStreamControlStopResponse{}));
 }
 
 void VirtualAudioPacketStream::PutPacket(PutPacketRequest& request,
@@ -287,9 +287,20 @@ void VirtualAudioPacketStream::PutPacket(PutPacketRequest& request,
   completer.Reply(zx::ok(std::move(response)));
 }
 
-void VirtualAudioPacketStream::FlushPackets(FlushPacketsCompleter::Sync& completer) {
+void VirtualAudioPacketStream::FlushPackets(FlushPacketsRequest& request,
+                                            FlushPacketsCompleter::Sync& completer) {
   // No buffering, so nothing to flush.
-  completer.Reply(zx::ok());
+  completer.Reply(zx::ok(fuchsia_hardware_audio::PacketStreamSinkFlushPacketsResponse{}));
+}
+
+void VirtualAudioPacketStream::GetPosition(GetPositionCompleter::Sync& completer) {
+  fdf::warn("GetPosition: not supported");
+  completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
+}
+
+void VirtualAudioPacketStream::Drain(DrainRequest& request, DrainCompleter::Sync& completer) {
+  // No buffering, so all submitted packets are already consumed.
+  completer.Reply(zx::ok(fuchsia_hardware_audio::PacketStreamSinkDrainResponse{}));
 }
 
 void VirtualAudioPacketStream::handle_unknown_method(

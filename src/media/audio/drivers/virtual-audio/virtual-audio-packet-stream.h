@@ -34,15 +34,17 @@ class VirtualAudioPacketStream : public fidl::Server<fuchsia_hardware_audio::Pac
   void GetPacketStreamSink(GetPacketStreamSinkCompleter::Sync& completer) override;
   void SetPacketStreamSink(SetPacketStreamSinkRequest& request,
                            SetPacketStreamSinkCompleter::Sync& completer) override;
-  void Start(StartCompleter::Sync& completer) override;
-  void Stop(StopCompleter::Sync& completer) override;
+  void Start(StartRequest& request, StartCompleter::Sync& completer) override;
+  void Stop(StopRequest& request, StopCompleter::Sync& completer) override;
   void handle_unknown_method(
       fidl::UnknownMethodMetadata<fuchsia_hardware_audio::PacketStreamControl> metadata,
       fidl::UnknownMethodCompleter::Sync& completer) override;
 
   // fuchsia.hardware.audio.PacketStreamSink implementation
   void PutPacket(PutPacketRequest& request, PutPacketCompleter::Sync& completer) override;
-  void FlushPackets(FlushPacketsCompleter::Sync& completer) override;
+  void FlushPackets(FlushPacketsRequest& request, FlushPacketsCompleter::Sync& completer) override;
+  void GetPosition(GetPositionCompleter::Sync& completer) override;
+  void Drain(DrainRequest& request, DrainCompleter::Sync& completer) override;
   void handle_unknown_method(
       fidl::UnknownMethodMetadata<fuchsia_hardware_audio::PacketStreamSink> metadata,
       fidl::UnknownMethodCompleter::Sync& completer) override;

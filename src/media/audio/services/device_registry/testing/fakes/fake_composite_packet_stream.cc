@@ -239,7 +239,7 @@ void FakeCompositePacketStream::GetProperties(GetPropertiesCompleter::Sync& comp
   completer.Reply({{.properties = std::move(props)}});
 }
 
-void FakeCompositePacketStream::Start(StartCompleter::Sync& completer) {
+void FakeCompositePacketStream::Start(StartRequest& request, StartCompleter::Sync& completer) {
   ADR_LOG_METHOD(kLogFakeCompositePacketStream);
 
   // If we’ve been instructed to be unresponsive, pend the completer - indefinitely.
@@ -260,10 +260,10 @@ void FakeCompositePacketStream::Start(StartCompleter::Sync& completer) {
 
   started_ = true;
   mono_start_time_ = zx::clock::get_monotonic();
-  completer.Reply(zx::ok());
+  completer.Reply(zx::ok(fha::PacketStreamControlStartResponse{}));
 }
 
-void FakeCompositePacketStream::Stop(StopCompleter::Sync& completer) {
+void FakeCompositePacketStream::Stop(StopRequest& request, StopCompleter::Sync& completer) {
   ADR_LOG_METHOD(kLogFakeCompositePacketStream);
 
   // If we’ve been instructed to be unresponsive, pend the completer - indefinitely.
@@ -278,7 +278,7 @@ void FakeCompositePacketStream::Stop(StopCompleter::Sync& completer) {
   }
 
   started_ = false;
-  completer.Reply(zx::ok());
+  completer.Reply(zx::ok(fha::PacketStreamControlStopResponse{}));
 }
 
 void FakeCompositePacketStream::handle_unknown_method(

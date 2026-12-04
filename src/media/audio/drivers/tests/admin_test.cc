@@ -843,6 +843,7 @@ void AdminTest::RequestPacketStreamSinkAndExpectError(zx_status_t expected_error
 zx::time AdminTest::RequestPacketStreamStart() {
   auto send_time = zx::clock::get_monotonic();
   packet_stream()->Start(
+      fuchsia::hardware::audio::PacketStreamControlStartRequest{},
       AddCallback("Start", [](fuchsia::hardware::audio::PacketStreamControl_Start_Result result) {
         EXPECT_FALSE(result.is_err()) << result.err();
       }));
@@ -856,8 +857,10 @@ void AdminTest::RequestPacketStreamStartAndExpectCallback() {
 }
 
 void AdminTest::RequestPacketStreamStartAndExpectError(zx_status_t expected_error) {
-  packet_stream()->Start(AddCallback(
-      "Start", [expected_error](fuchsia::hardware::audio::PacketStreamControl_Start_Result result) {
+  packet_stream()->Start(
+      fuchsia::hardware::audio::PacketStreamControlStartRequest{},
+      AddCallback("Start", [expected_error](
+                               fuchsia::hardware::audio::PacketStreamControl_Start_Result result) {
         ASSERT_TRUE(result.is_err());
         EXPECT_EQ(result.err(), expected_error);
       }));
@@ -866,6 +869,7 @@ void AdminTest::RequestPacketStreamStartAndExpectError(zx_status_t expected_erro
 
 void AdminTest::RequestPacketStreamStopAndExpectCallback() {
   packet_stream()->Stop(
+      fuchsia::hardware::audio::PacketStreamControlStopRequest{},
       AddCallback("Stop", [](fuchsia::hardware::audio::PacketStreamControl_Stop_Result result) {
         EXPECT_FALSE(result.is_err()) << result.err();
       }));
@@ -874,8 +878,10 @@ void AdminTest::RequestPacketStreamStopAndExpectCallback() {
 }
 
 void AdminTest::RequestPacketStreamStopAndExpectError(zx_status_t expected_error) {
-  packet_stream()->Stop(AddCallback(
-      "Stop", [expected_error](fuchsia::hardware::audio::PacketStreamControl_Stop_Result result) {
+  packet_stream()->Stop(
+      fuchsia::hardware::audio::PacketStreamControlStopRequest{},
+      AddCallback("Stop", [expected_error](
+                              fuchsia::hardware::audio::PacketStreamControl_Stop_Result result) {
         ASSERT_TRUE(result.is_err());
         EXPECT_EQ(result.err(), expected_error);
       }));
@@ -918,9 +924,44 @@ void AdminTest::PacketStreamPutPacketAndExpectError(
 }
 
 void AdminTest::PacketStreamFlushPackets() {
-  packet_stream_sink_->FlushPackets(AddCallback(
-      "FlushPackets", [](fuchsia::hardware::audio::PacketStreamSink_FlushPackets_Result result) {
-        EXPECT_FALSE(result.is_err()) << result.err();
+  packet_stream_sink_->FlushPackets(
+      fuchsia::hardware::audio::PacketStreamSinkFlushPacketsRequest{},
+      AddCallback("FlushPackets",
+                  [](fuchsia::hardware::audio::PacketStreamSink_FlushPackets_Result result) {
+                    EXPECT_FALSE(result.is_err()) << result.err();
+                  }));
+  ExpectCallbacks();
+}
+
+// Drivers that can't drain may reply ZX_ERR_NOT_SUPPORTED.
+void AdminTest::PacketStreamDrain() {
+  packet_stream_sink_->Drain(
+      fuchsia::hardware::audio::PacketStreamSinkDrainRequest{},
+      AddCallback("Drain", [](fuchsia::hardware::audio::PacketStreamSink_Drain_Result result) {
+        ASSERT_FALSE(result.is_framework_err());
+        if (result.is_err()) {
+          EXPECT_EQ(result.err(), ZX_ERR_NOT_SUPPORTED);
+        }
+      }));
+  ExpectCallbacks();
+}
+
+// Drivers that can't report a position may reply ZX_ERR_NOT_SUPPORTED.
+void AdminTest::PacketStreamGetPosition() {
+  packet_stream_sink_->GetPosition(AddCallback(
+      "GetPosition", [](fuchsia::hardware::audio::PacketStreamSink_GetPosition_Result result) {
+        ASSERT_FALSE(result.is_framework_err());
+        if (result.is_err()) {
+          EXPECT_EQ(result.err(), ZX_ERR_NOT_SUPPORTED);
+          return;
+        }
+        ASSERT_TRUE(result.is_response());
+        EXPECT_TRUE(result.response().has_frame_position());
+        EXPECT_TRUE(result.response().has_timestamp());
+        EXPECT_TRUE(result.response().has_frame_rate());
+        if (result.response().has_frame_rate()) {
+          EXPECT_GT(result.response().frame_rate(), 0u);
+        }
       }));
   ExpectCallbacks();
 }
@@ -4126,6 +4167,7 @@ DEFINE_ADMIN_TEST_CLASS(PacketStreamStartBeforeBuffersShouldError, {
   }
 
   packet_stream()->Start(
+      fuchsia::hardware::audio::PacketStreamControlStartRequest{},
       AddCallback("Start", [](fuchsia::hardware::audio::PacketStreamControl_Start_Result result) {
         ASSERT_TRUE(result.is_err());
         EXPECT_EQ(result.err(), ZX_ERR_BAD_STATE);
@@ -4184,6 +4226,7 @@ DEFINE_ADMIN_TEST_CLASS(PacketStreamStopWhileStoppedShouldError, {
   ASSERT_NO_FAILURE_OR_SKIP(RequestPacketStreamChannel());
 
   packet_stream()->Stop(
+      fuchsia::hardware::audio::PacketStreamControlStopRequest{},
       AddCallback("Stop", [](fuchsia::hardware::audio::PacketStreamControl_Stop_Result result) {
         ASSERT_TRUE(result.is_err());
         EXPECT_EQ(result.err(), ZX_ERR_BAD_STATE);
@@ -4322,6 +4365,60 @@ DEFINE_ADMIN_TEST_CLASS(PacketStreamFlushPacketsTest, {
   ASSERT_NO_FAILURE_OR_SKIP(RequestPacketStreamStartAndExpectCallback());
 
   PacketStreamFlushPackets();
+  WaitForError();
+});
+
+// Verify PacketStream Drain on a started stream.
+DEFINE_ADMIN_TEST_CLASS(PacketStreamDrainTest, {
+  ASSERT_NO_FAILURE_OR_SKIP(RetrievePacketStreamFormats());
+  ASSERT_NO_FAILURE_OR_SKIP(RequestPacketStreamChannel());
+  ASSERT_NO_FAILURE_OR_SKIP(RequestPacketStreamProperties());
+
+  std::optional<bool> is_incoming = ElementIsIncoming(packet_stream_id());
+  ASSERT_TRUE(is_incoming.has_value());
+  if (*is_incoming) {
+    GTEST_SKIP() << "This is an input stream, Drain applies to output streams only";
+  }
+
+  if (packet_stream_props()->supported_buffer_types() &
+      fuchsia::hardware::audio::BufferType::CLIENT_OWNED) {
+    ASSERT_NO_FAILURE_OR_SKIP(RegisterPacketStreamVmos(1, 4096));
+  } else if (packet_stream_props()->supported_buffer_types() &
+             fuchsia::hardware::audio::BufferType::DRIVER_OWNED) {
+    ASSERT_NO_FAILURE_OR_SKIP(AllocatePacketStreamVmos(1, 4096));
+  }
+
+  ASSERT_NO_FAILURE_OR_SKIP(RequestPacketStreamSink());
+  ASSERT_NO_FAILURE_OR_SKIP(RequestPacketStreamStartAndExpectCallback());
+
+  PacketStreamDrain();
+  WaitForError();
+});
+
+// Verify PacketStream GetPosition on a started stream.
+DEFINE_ADMIN_TEST_CLASS(PacketStreamGetPositionTest, {
+  ASSERT_NO_FAILURE_OR_SKIP(RetrievePacketStreamFormats());
+  ASSERT_NO_FAILURE_OR_SKIP(RequestPacketStreamChannel());
+  ASSERT_NO_FAILURE_OR_SKIP(RequestPacketStreamProperties());
+
+  std::optional<bool> is_incoming = ElementIsIncoming(packet_stream_id());
+  ASSERT_TRUE(is_incoming.has_value());
+  if (*is_incoming) {
+    GTEST_SKIP() << "This is an input stream, GetPosition applies to output streams only";
+  }
+
+  if (packet_stream_props()->supported_buffer_types() &
+      fuchsia::hardware::audio::BufferType::CLIENT_OWNED) {
+    ASSERT_NO_FAILURE_OR_SKIP(RegisterPacketStreamVmos(1, 4096));
+  } else if (packet_stream_props()->supported_buffer_types() &
+             fuchsia::hardware::audio::BufferType::DRIVER_OWNED) {
+    ASSERT_NO_FAILURE_OR_SKIP(AllocatePacketStreamVmos(1, 4096));
+  }
+
+  ASSERT_NO_FAILURE_OR_SKIP(RequestPacketStreamSink());
+  ASSERT_NO_FAILURE_OR_SKIP(RequestPacketStreamStartAndExpectCallback());
+
+  PacketStreamGetPosition();
   WaitForError();
 });
 
@@ -4510,6 +4607,8 @@ void RegisterAdminTestsForDevice(const DeviceEntry& device_entry) {
     REGISTER_ADMIN_TEST(PacketStreamPutPacketOutOfBoundsShouldError, device_entry);
 
     REGISTER_ADMIN_TEST(PacketStreamFlushPacketsTest, device_entry);
+    REGISTER_ADMIN_TEST(PacketStreamDrainTest, device_entry);
+    REGISTER_ADMIN_TEST(PacketStreamGetPositionTest, device_entry);
 
     REGISTER_ADMIN_TEST(PacketStreamGetPropertiesAfterDroppingFirstPacketStream, device_entry);
 

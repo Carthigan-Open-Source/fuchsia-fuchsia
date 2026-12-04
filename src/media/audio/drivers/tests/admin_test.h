@@ -90,6 +90,8 @@ class AdminTest : public TestBase {
   void RequestPacketStreamSink();
   void PacketStreamPutPacket();
   void PacketStreamFlushPackets();
+  void PacketStreamDrain();
+  void PacketStreamGetPosition();
 
   void RequestPacketStreamStartAndExpectError(zx_status_t expected_error);
   void RequestPacketStreamStopAndExpectError(zx_status_t expected_error);

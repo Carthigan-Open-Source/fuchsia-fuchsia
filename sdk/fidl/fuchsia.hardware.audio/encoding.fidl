@@ -17,6 +17,8 @@ const MAX_COUNT_ENCODED_TYPES uint32 = 64;
 type EncodingType = flexible enum {
     AAC = 1;
     SBC = 2;
+    /// MPEG-1/2 Audio Layer III.
+    MP3 = 3;
 };
 
 /// Supported formats for encoded audio.

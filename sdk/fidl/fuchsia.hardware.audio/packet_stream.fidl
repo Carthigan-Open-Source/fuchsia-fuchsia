@@ -36,6 +36,9 @@ type PacketStreamProperties = table {
     /// Required.
     2: supported_buffer_types BufferType;
 
+    // TODO(https://fxbug.dev/470157894): Return the negotiated Encoding or Format2 here
+    // (including the authoritative decoded frame rate) when the client's requested format
+    // was only a hint.
 
     // TODO(https://fxbug.dev/470161557): Might have to add more properties to
     // convey buffer size contraints if any.
@@ -240,7 +243,8 @@ open protocol PacketStreamControl {
     ///   and/or registered (if `CLIENT_OWNED` was specified). This is not applicable if
     ///   `INLINE` is supported.
     /// * The stream is already started.
-    flexible Start() -> () error zx.Status;
+    // TODO(https://fxbug.dev/470157894): Add timing / triggered-start fields.
+    flexible Start(table {}) -> (table {}) error zx.Status;
 
     /// Stop the packet-stream.
     ///
@@ -261,7 +265,35 @@ open protocol PacketStreamControl {
     ///   arrive at the client after `Stop` has returned.
     ///
     /// Returns `ZX_ERR_BAD_STATE` if the stream is not started.
-    flexible Stop() -> () error zx.Status;
+    // TODO(https://fxbug.dev/470157894): Consider renaming to Pause and adding timing fields.
+    flexible Stop(table {}) -> (table {}) error zx.Status;
+};
+
+/// The outgoing-edge position of a packet-stream, returned by `PacketStreamSink.GetPosition`.
+@available(added=HEAD)
+type PacketStreamPosition = table {
+    /// The frame position at the PacketStream's outgoing edge, counted at `frame_rate`.
+    /// This reflects frames decoded and exiting this `PACKET_STREAM` element and makes no
+    /// assertion about downstream signalprocessing delays or when the audio is acoustically
+    /// emitted to a listener. This position never decreases.
+    ///
+    /// Required.
+    1: frame_position int64;
+
+    /// The monotonic time at which the sample represented by `frame_position` was at the
+    /// outgoing edge of this PacketStream element.
+    ///
+    /// Required.
+    2: timestamp zx.Time;
+
+    /// The frame rate, in frames per second, at which `frame_position` is counted. This is
+    /// the decoded rate of the stream, which can differ from `Encoding.decoded_frame_rate`
+    /// since that field is only a hint.
+    ///
+    /// Required.
+    // TODO(https://fxbug.dev/470157894): Move the negotiated format / decoded frame rate
+    // into `PacketStreamProperties` and remove this field.
+    3: frame_rate uint32;
 };
 
 /// The protocol for streaming packet-based audio data.
@@ -283,7 +315,9 @@ open protocol PacketStreamSink {
     /// blocks until the payload is processed. When this call returns, the
     /// buffer region is guaranteed to be available for reuse.
     ///
-    /// Returns `ZX_ERR_BAD_STATE` if the stream is not started or configured.
+    /// Returns `ZX_ERR_BAD_STATE` if the stream is not configured. Behavior when called
+    /// before `PacketStreamControl.Start` is currently unspecified and may return
+    /// `ZX_ERR_BAD_STATE`; clients should not rely on it.
     /// Returns `ZX_ERR_CANCELED` if `FlushPackets` was called.
     /// Returns `ZX_ERR_INVALID_ARGS` if the packet is invalid. This includes:
     /// * The payload is missing.
@@ -300,22 +334,66 @@ open protocol PacketStreamSink {
         /// Required.
         1: payload DataTransfer;
 
-        // TODO(https://fxbug.dev/470157894): Add fields for render/capture
-        // timestamp and flags. Flags could include things like end of stream.
+        // TODO(https://fxbug.dev/470157894): Add a per-packet render/capture timestamp and
+        // flags (e.g. end of stream). Stream-level output position is reported by `GetPosition`.
     }) -> (table {
-            // TODO(https://fxbug.dev/470157894): Add fields for completion
-            // timestamp. We also need a way to communicate the number of frames
-            // processed (Perhaps in a dedicated encode/decode element type?)
+            // TODO(https://fxbug.dev/470157894): Add a completion timestamp and frames processed,
+            // if per-packet latency is still needed given `GetPosition`.
             // TODO(https://fxbug.dev/474262514): Revisit and do a thorough review of capture feature.
             }) error zx.Status;
 
     /// Flushes all packets currently pending without processing them.
-    /// This call waits until all pending packets are completed or canceled.
+    /// This call resets any internal state for decoders, waits until all pending
+    /// packets are completed or canceled, and cancels any in-flight `Drain`
+    /// call with `ZX_ERR_CANCELED`.
     ///
     /// Note: A packet may be partially processed (e.g. if it contains multiple
     /// audio frames, or if the data does not align with encoded frame boundaries)
     /// before it is canceled.
-    flexible FlushPackets() -> () error zx.Status;
+    // TODO(https://fxbug.dev/470157894): Add fields to report frames produced / partial decode
+    // before the flush.
+    flexible FlushPackets(table {}) -> (table {}) error zx.Status;
+
+    /// Retrieves the current outgoing-edge position of the stream.
+    ///
+    /// Only used for output streams, where the driver serves `PacketStreamSink`. For input
+    /// streams the client serves it; the driver doesn't call this method, and the client
+    /// replies `ZX_ERR_NOT_SUPPORTED`.
+    ///
+    /// See `PacketStreamPosition` for the meaning of `frame_position`, `timestamp`, and
+    /// `frame_rate`.
+    ///
+    /// Behavior when called before `PacketStreamControl.Start` or while stopped is
+    /// unspecified; clients should not rely on it.
+    ///
+    /// Returns `ZX_ERR_NOT_SUPPORTED` if the server cannot report a position.
+    // TODO(https://fxbug.dev/470157894): Consider moving `GetPosition` from `PacketStreamSink`
+    // to `PacketStreamControl`, since it is only valid for drivers.
+    flexible GetPosition() -> (PacketStreamPosition) error zx.Status;
+
+    /// Waits until all packets submitted via `PutPacket` before this call have been decoded
+    /// and exited this `PACKET_STREAM` element (end of stream).
+    ///
+    /// Only used for output streams, where the driver serves `PacketStreamSink`. For input
+    /// streams the client serves it; the driver doesn't call this method, and the client
+    /// replies `ZX_ERR_NOT_SUPPORTED`.
+    ///
+    /// The reply is sent once the last of those packets has been decoded and exited this
+    /// `PACKET_STREAM` element (this does not assert that audio has passed through downstream
+    /// signalprocessing elements or been acoustically emitted to a listener), or right away
+    /// if none are left. Packets submitted after `Drain` are processed normally and are not
+    /// waited on, and the stream stays started after the reply.
+    ///
+    /// `PacketStreamControl.Stop` doesn't cancel a pending `Drain`. Like pending `PutPacket`
+    /// requests, it waits for `Start` and completes once those packets have exited the element.
+    /// Behavior when called before `PacketStreamControl.Start`, while stopped, or concurrently
+    /// with another in-flight `Drain` is unspecified; clients should not rely on it.
+    ///
+    /// Returns `ZX_ERR_CANCELED` if `FlushPackets` is called before all of those packets have
+    /// exited this element.
+    /// Returns `ZX_ERR_NOT_SUPPORTED` if the server does not support draining.
+    // TODO(https://fxbug.dev/470157894): Add `end_frame_position` to the response table.
+    flexible Drain(table {}) -> (table {}) error zx.Status;
 
     // TODO(https://fxbug.dev/470150414): Add support for handling stream
     // events like end of stream, decode error etc.
