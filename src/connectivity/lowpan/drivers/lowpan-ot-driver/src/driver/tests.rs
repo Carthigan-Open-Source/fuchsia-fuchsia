@@ -10,7 +10,8 @@ use fuchsia_sync::Mutex;
 use futures::prelude::*;
 use lowpan_driver_common::Driver as _;
 use lowpan_driver_common::lowpan_fidl::{
-    ConnectivityState, Credential, Identity, NET_TYPE_THREAD_1_X, ProvisioningParams,
+    BorderRoutingFavoredPrefixes, ConnectivityState, Credential, Identity, NET_TYPE_THREAD_1_X,
+    ProvisioningParams,
 };
 use lowpan_driver_common::net::*;
 use lowpan_driver_common::spinel::mock::*;
@@ -1377,6 +1378,84 @@ async fn test_init_ot_overrides_persisted_link_mode() {
     driver.init_ot();
 
     assert_eq!(driver.driver_state.lock().ot_instance.get_link_mode(), END_DEVICE_LINK_MODE.into());
+
+    // Silence the errors OpenThread logs while it shuts down. `driver` still owns the instance
+    // here, and drops before `_ncp`.
+    ot::set_logging_level(ot::LogLevel::None);
+}
+
+/// The driver reports no favored prefixes until border routing runs, including the `::/0` on-link
+/// prefix and the local NAT64 prefix that OpenThread reports before then.
+#[fuchsia::test(threads = 10)]
+async fn test_get_border_routing_favored_prefixes() {
+    let _singleton_lock = TEST_HARNESS_SINGLETON_LOCK.lock();
+
+    let (sink, stream, ncp_task) = new_fake_spinel_pair();
+    let _ncp = BackgroundNcp::spawn(ncp_task);
+
+    let instance = ot::Instance::new(Platform::build().init(move || (sink, stream)));
+    ot::set_logging_level(ot::LogLevel::Crit);
+
+    let (sender, _receiver) = mpsc::channel(10);
+    let (border_agent_sender, _border_agent_receiver) = mpsc::channel(10);
+    let driver = OtDriver::new(
+        instance,
+        DummyNetworkInterface::default(),
+        DummyBackboneInterface::default(),
+        ProductMetadata::default(),
+        sender,
+        border_agent_sender,
+        DriverOptions { channel_monitor: false, link_mode: ROUTER_LINK_MODE },
+    );
+    // `get_border_routing_favored_prefixes` only reads OpenThread's state, so it's ready at once.
+    let favored_prefixes = || {
+        driver
+            .get_border_routing_favored_prefixes()
+            .now_or_never()
+            .expect("get_border_routing_favored_prefixes is ready")
+            .expect("get_border_routing_favored_prefixes")
+    };
+
+    // Before border routing is initialized (e.g. non-Border-Router node): all raw wrappers return
+    // `None` and the driver reports no prefixes.
+    {
+        let state = driver.driver_state.lock();
+        assert_eq!(state.ot_instance.border_routing_get_favored_omr_prefix(), None);
+        assert_eq!(state.ot_instance.border_routing_get_favored_on_link_prefix(), None);
+        assert_eq!(state.ot_instance.border_routing_get_favored_nat64_prefix(), None);
+    }
+    assert_eq!(favored_prefixes(), BorderRoutingFavoredPrefixes::default());
+
+    // Initialize border routing while detached (`Nat64State::NotRunning`):
+    // - OpenThread returns `::/0` with `OT_ERROR_NONE` for favored on-link, which
+    //   `openthread_rust` must decode to `None`.
+    // - OpenThread returns the local /96 NAT64 prefix at `Low` preference, which
+    //   `openthread_rust` exposes, while the driver omits it until border routing is running
+    //   (`Idle`/`Active`).
+    const TEST_INFRA_IF_INDEX: u32 = 1;
+    const LOCAL_NAT64_PREFIX_LEN: u8 = 96;
+    {
+        let state = driver.driver_state.lock();
+        state
+            .ot_instance
+            .border_routing_init(TEST_INFRA_IF_INDEX, true)
+            .expect("border_routing_init");
+        state
+            .ot_instance
+            .border_routing_set_enabled(true)
+            .expect("border_routing_set_enabled(true)");
+        state.ot_instance.nat64_set_enabled(true);
+        assert_eq!(state.ot_instance.border_routing_get_favored_omr_prefix(), None);
+        assert_eq!(state.ot_instance.border_routing_get_favored_on_link_prefix(), None);
+        let raw_nat64 = state
+            .ot_instance
+            .border_routing_get_favored_nat64_prefix()
+            .expect("raw favored nat64 prefix");
+        assert_eq!(raw_nat64.prefix.prefix_len(), LOCAL_NAT64_PREFIX_LEN);
+        assert_eq!(raw_nat64.preference, ot::RoutePreference::Low);
+        assert_eq!(state.ot_instance.nat64_get_prefix_manager_state(), ot::Nat64State::NotRunning);
+    }
+    assert_eq!(favored_prefixes(), BorderRoutingFavoredPrefixes::default());
 
     // Silence the errors OpenThread logs while it shuts down. `driver` still owns the instance
     // here, and drops before `_ncp`.

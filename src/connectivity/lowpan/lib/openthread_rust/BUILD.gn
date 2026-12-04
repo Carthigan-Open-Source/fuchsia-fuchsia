@@ -273,7 +273,12 @@ if (is_fuchsia) {
              "//third_party/rust_crates:static_assertions",
              "//third_party/rust_crates:thiserror",
              "//third_party/rust_crates:zerocopy",
-           ] + [ "//third_party/rust_crates:assert_matches" ]
+           ] +
+           [
+             "//src/connectivity/lib/net-declare",
+             "//src/lib/fuchsia",
+             "//third_party/rust_crates:assert_matches",
+           ]
     lint_config = "//build/config/rust/lints:clippy_warn_all"
     configs += [ "//build/config/fuchsia:dynamic_cpp_standard_library" ]
   }

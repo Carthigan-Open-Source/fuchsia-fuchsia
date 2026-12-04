@@ -150,7 +150,11 @@ rustc_test(
     crate = ":openthread",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = ["//third_party/rust_crates/vendor:assert_matches"],
+    deps = [
+        "//src/connectivity/lib/net-declare",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
 )
 
 fx_unittest_package(

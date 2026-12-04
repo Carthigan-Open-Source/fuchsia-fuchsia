@@ -44,7 +44,7 @@ pub(crate) mod prelude_internal {
     pub use log::{debug, error, info, trace, warn};
 
     pub use crate::{ServeTo as _, ZxResult, ZxStatus};
-    pub use anyhow::{format_err, Context as _};
+    pub use anyhow::{Context as _, format_err};
     pub use async_trait::async_trait;
 }
 
@@ -53,8 +53,8 @@ pub mod lowpan_fidl {
     pub use fidl_fuchsia_lowpan::*;
     pub use fidl_fuchsia_lowpan_device::*;
     pub use fidl_fuchsia_lowpan_experimental::{
-        BeaconInfo, BeaconInfoStreamMarker, BeaconInfoStreamRequest, ChannelInfo,
-        DeviceConnectorMarker as ExperimentalDeviceConnectorMarker,
+        BeaconInfo, BeaconInfoStreamMarker, BeaconInfoStreamRequest, BorderRoutingFavoredPrefixes,
+        ChannelInfo, DeviceConnectorMarker as ExperimentalDeviceConnectorMarker,
         DeviceConnectorRequest as ExperimentalDeviceConnectorRequest,
         DeviceConnectorRequestStream as ExperimentalDeviceConnectorRequestStream,
         DeviceExtraConnectorMarker as ExperimentalDeviceExtraConnectorMarker,
@@ -69,8 +69,8 @@ pub mod lowpan_fidl {
         DeviceRouteExtraConnectorMarker, DeviceRouteExtraConnectorRequest,
         DeviceRouteExtraConnectorRequestStream, DeviceRouteExtraMarker, DeviceRouteExtraRequest,
         DeviceRouteExtraRequestStream, DeviceRouteMarker, DeviceRouteRequest,
-        DeviceRouteRequestStream, ExternalRoute, JoinParams, JoinerCommissioningParams,
-        LegacyJoiningConnectorMarker, LegacyJoiningConnectorRequest,
+        DeviceRouteRequestStream, ExternalRoute, FavoredPrefix, JoinParams,
+        JoinerCommissioningParams, LegacyJoiningConnectorMarker, LegacyJoiningConnectorRequest,
         LegacyJoiningConnectorRequestStream, LegacyJoiningMarker, LegacyJoiningRequest,
         LegacyJoiningRequestStream, NetworkScanParameters, OnMeshPrefix, ProvisionError,
         ProvisioningMonitorRequest, ProvisioningProgress, RoutePreference, SrpServerAddressMode,

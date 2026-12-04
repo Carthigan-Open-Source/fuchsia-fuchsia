@@ -94,6 +94,15 @@ impl<T: ?Sized + BorderRouter> Iterator for BorderRoutingRdnssIterator<'_, T> {
     }
 }
 
+/// A favored border-routing prefix paired with its route preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorderRoutingFavoredPrefix {
+    /// The favored IPv6 prefix.
+    pub prefix: Ip6Prefix,
+    /// The route preference associated with `prefix`.
+    pub preference: RoutePreference,
+}
+
 /// Methods from the [OpenThread "Border Router" Module][1].
 ///
 /// [1]: https://openthread.io/reference/group/api-border-router
@@ -156,6 +165,30 @@ pub trait BorderRouter {
     /// Functional equivalent of
     /// [`otsys::otBorderRoutingGetOnLinkPrefix`](crate::otsys::otBorderRoutingGetOnLinkPrefix).
     fn border_routing_get_on_link_prefix(&self) -> Result<ot::Ip6Prefix>;
+
+    /// Functional equivalent of
+    /// [`otsys::otBorderRoutingGetFavoredOmrPrefix`](crate::otsys::otBorderRoutingGetFavoredOmrPrefix).
+    ///
+    /// Returns `None` while border routing is not running (OpenThread reports
+    /// `OT_ERROR_INVALID_STATE`) or when there is no favored OMR prefix.
+    fn border_routing_get_favored_omr_prefix(&self) -> Option<BorderRoutingFavoredPrefix>;
+
+    /// Functional equivalent of
+    /// [`otsys::otBorderRoutingGetFavoredOnLinkPrefix`](crate::otsys::otBorderRoutingGetFavoredOnLinkPrefix).
+    ///
+    /// Returns `None` before the infrastructure interface is initialized, or when there is no
+    /// favored on-link prefix (OpenThread clears it to `::/0` when border routing stops).
+    fn border_routing_get_favored_on_link_prefix(&self) -> Option<Ip6Prefix>;
+
+    /// Functional equivalent of
+    /// [`otsys::otBorderRoutingGetFavoredNat64Prefix`](crate::otsys::otBorderRoutingGetFavoredNat64Prefix).
+    ///
+    /// Returns `None` only before the infrastructure interface is initialized. After that,
+    /// OpenThread always reports a prefix (the local `/96` at `Low` preference if nothing better
+    /// is discovered), even when NAT64 prefix management is disabled or border routing is not
+    /// running. Callers that need "NAT64 is active" must also check
+    /// [`Nat64::nat64_get_prefix_manager_state`](crate::ot::Nat64::nat64_get_prefix_manager_state).
+    fn border_routing_get_favored_nat64_prefix(&self) -> Option<BorderRoutingFavoredPrefix>;
 
     /// Functional equivalent of
     /// [`otsys::otPlatBorderRoutingProcessIcmp6Ra`]
@@ -340,6 +373,18 @@ impl<T: BorderRouter + Boxable> BorderRouter for ot::Box<T> {
         self.as_ref().border_routing_get_on_link_prefix()
     }
 
+    fn border_routing_get_favored_omr_prefix(&self) -> Option<BorderRoutingFavoredPrefix> {
+        self.as_ref().border_routing_get_favored_omr_prefix()
+    }
+
+    fn border_routing_get_favored_on_link_prefix(&self) -> Option<Ip6Prefix> {
+        self.as_ref().border_routing_get_favored_on_link_prefix()
+    }
+
+    fn border_routing_get_favored_nat64_prefix(&self) -> Option<BorderRoutingFavoredPrefix> {
+        self.as_ref().border_routing_get_favored_nat64_prefix()
+    }
+
     fn border_routing_process_icmp6_ra(&self, message: &[u8]) -> Result<(), WrongSize> {
         self.as_ref().border_routing_process_icmp6_ra(message)
     }
@@ -400,6 +445,36 @@ impl<T: BorderRouter + Boxable> BorderRouter for ot::Box<T> {
     ) -> Option<BorderRoutingRdnss> {
         self.as_ref().iter_next_border_routing_rdnss(ot_iter)
     }
+}
+
+/// Decodes the result of an `otBorderRoutingGetFavored*Prefix` call.
+///
+/// `OT_ERROR_INVALID_STATE` and OpenThread's zero-length (`::/0`) sentinel both mean "no
+/// favored prefix". Any other error violates OpenThread's contract and panics.
+#[track_caller]
+fn decode_favored_ip6_prefix(err: Error, prefix: Ip6Prefix) -> Option<Ip6Prefix> {
+    match err {
+        Error::InvalidState => None,
+        Error::None if prefix.prefix_len() == 0 => None,
+        Error::None => Some(prefix),
+        err => panic!("Unexpected error from otBorderRoutingGetFavored*Prefix: {err:?}"),
+    }
+}
+
+/// Decodes the out-parameters of `otBorderRoutingGetFavored{Omr,Nat64}Prefix`, as
+/// [`decode_favored_ip6_prefix`] does. An out-of-range preference violates OpenThread's contract
+/// and panics.
+#[track_caller]
+fn decode_favored_prefix(
+    err: Error,
+    prefix: Ip6Prefix,
+    preference: otRoutePreference,
+) -> Option<BorderRoutingFavoredPrefix> {
+    let prefix = decode_favored_ip6_prefix(err, prefix)?;
+    let Some(preference) = RoutePreference::from_i32(preference) else {
+        panic!("Unexpected otRoutePreference from otBorderRoutingGetFavored*Prefix: {preference}");
+    };
+    Some(BorderRoutingFavoredPrefix { prefix, preference })
 }
 
 impl BorderRouter for Instance {
@@ -539,6 +614,52 @@ impl BorderRouter for Instance {
         })
         .into_result()?;
         Ok(ret)
+    }
+
+    fn border_routing_get_favored_omr_prefix(&self) -> Option<BorderRoutingFavoredPrefix> {
+        let mut prefix = Ip6Prefix::default();
+        let mut preference: otRoutePreference = OT_ROUTE_PREFERENCE_MED;
+        // SAFETY: `self.as_ot_ptr()` points to the live `otInstance` wrapped by `self`, and
+        // `Instance` is `!Sync`, so no other thread calls into OpenThread through it at the same
+        // time. `prefix` and `preference` are valid locals that outlive the call, and
+        // `otBorderRoutingGetFavoredOmrPrefix` only writes to them and retains no pointer.
+        let err = Error::from(unsafe {
+            otBorderRoutingGetFavoredOmrPrefix(
+                self.as_ot_ptr(),
+                prefix.as_ot_mut_ptr(),
+                &mut preference,
+            )
+        });
+        decode_favored_prefix(err, prefix, preference)
+    }
+
+    fn border_routing_get_favored_on_link_prefix(&self) -> Option<Ip6Prefix> {
+        let mut prefix = Ip6Prefix::default();
+        // SAFETY: `self.as_ot_ptr()` points to the live `otInstance` wrapped by `self`, and
+        // `Instance` is `!Sync`, so no other thread calls into OpenThread through it at the same
+        // time. `prefix` is a valid local that outlives the call, and
+        // `otBorderRoutingGetFavoredOnLinkPrefix` only writes to it and retains no pointer.
+        let err = Error::from(unsafe {
+            otBorderRoutingGetFavoredOnLinkPrefix(self.as_ot_ptr(), prefix.as_ot_mut_ptr())
+        });
+        decode_favored_ip6_prefix(err, prefix)
+    }
+
+    fn border_routing_get_favored_nat64_prefix(&self) -> Option<BorderRoutingFavoredPrefix> {
+        let mut prefix = Ip6Prefix::default();
+        let mut preference: otRoutePreference = OT_ROUTE_PREFERENCE_MED;
+        // SAFETY: `self.as_ot_ptr()` points to the live `otInstance` wrapped by `self`, and
+        // `Instance` is `!Sync`, so no other thread calls into OpenThread through it at the same
+        // time. `prefix` and `preference` are valid locals that outlive the call, and
+        // `otBorderRoutingGetFavoredNat64Prefix` only writes to them and retains no pointer.
+        let err = Error::from(unsafe {
+            otBorderRoutingGetFavoredNat64Prefix(
+                self.as_ot_ptr(),
+                prefix.as_ot_mut_ptr(),
+                &mut preference,
+            )
+        });
+        decode_favored_prefix(err, prefix, preference)
     }
 
     fn border_routing_process_icmp6_ra(&self, message: &[u8]) -> Result<(), WrongSize> {
@@ -703,5 +824,66 @@ impl Stream for BorderRoutingDhcp6PdStateChangedStream {
         } else {
             Poll::Pending
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use net_declare::std_ip_v6;
+
+    fn omr_prefix() -> Ip6Prefix {
+        Ip6Prefix::new(std_ip_v6!("fd00:1234:5678:9abc::"), 64)
+    }
+
+    #[fuchsia::test]
+    fn decode_favored_ip6_prefix_invalid_state_is_none() {
+        assert_eq!(decode_favored_ip6_prefix(Error::InvalidState, omr_prefix()), None);
+    }
+
+    #[fuchsia::test]
+    fn decode_favored_ip6_prefix_zero_length_is_none() {
+        assert_eq!(
+            decode_favored_ip6_prefix(Error::None, Ip6Prefix::new(std_ip_v6!("::"), 0)),
+            None
+        );
+    }
+
+    #[fuchsia::test]
+    fn decode_favored_ip6_prefix_returns_prefix() {
+        assert_eq!(decode_favored_ip6_prefix(Error::None, omr_prefix()), Some(omr_prefix()));
+    }
+
+    // `logging = false` keeps the expected panic from being logged at ERROR.
+    #[fuchsia::test(logging = false)]
+    #[should_panic(expected = "Unexpected error")]
+    fn decode_favored_ip6_prefix_panics_on_unexpected_error() {
+        let _ = decode_favored_ip6_prefix(Error::InvalidArgs, omr_prefix());
+    }
+
+    #[fuchsia::test]
+    fn decode_favored_prefix_invalid_state_is_none() {
+        assert_eq!(
+            decode_favored_prefix(Error::InvalidState, omr_prefix(), OT_ROUTE_PREFERENCE_MED),
+            None
+        );
+    }
+
+    #[fuchsia::test]
+    fn decode_favored_prefix_returns_prefix_and_preference() {
+        assert_eq!(
+            decode_favored_prefix(Error::None, omr_prefix(), OT_ROUTE_PREFERENCE_LOW),
+            Some(BorderRoutingFavoredPrefix {
+                prefix: omr_prefix(),
+                preference: RoutePreference::Low
+            })
+        );
+    }
+
+    // `logging = false` keeps the expected panic from being logged at ERROR.
+    #[fuchsia::test(logging = false)]
+    #[should_panic(expected = "Unexpected otRoutePreference")]
+    fn decode_favored_prefix_panics_on_out_of_range_preference() {
+        let _ = decode_favored_prefix(Error::None, omr_prefix(), OT_ROUTE_PREFERENCE_HIGH + 1);
     }
 }

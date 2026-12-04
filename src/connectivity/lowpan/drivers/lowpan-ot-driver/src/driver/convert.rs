@@ -111,6 +111,13 @@ impl FromExt<ot::RoutePreference> for lowpan_driver_common::lowpan_fidl::RoutePr
     }
 }
 
+impl FromExt<ot::BorderRoutingFavoredPrefix> for FavoredPrefix {
+    fn from_ext(x: ot::BorderRoutingFavoredPrefix) -> Self {
+        let ot::BorderRoutingFavoredPrefix { prefix, preference } = x;
+        FavoredPrefix { subnet: prefix.into(), preference: preference.into_ext() }
+    }
+}
+
 impl FromExt<ot::ActiveScanResult> for BeaconInfo {
     fn from_ext(x: ot::ActiveScanResult) -> Self {
         BeaconInfo {
@@ -616,6 +623,7 @@ impl FromExt<ot::BorderAgentEphemeralKeyState> for EphemeralKeyState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use net_declare::{fidl_ip_v6_with_prefix, std_ip_v6};
 
     #[test]
     fn test_ephemeral_key_state_conversion() {
@@ -704,5 +712,19 @@ mod tests {
 
         all_counters.update_from(&update);
         assert_eq!(all_counters, expected_counters);
+    }
+
+    #[fuchsia::test]
+    fn test_favored_prefix_conversion() {
+        assert_eq!(
+            FavoredPrefix::from_ext(ot::BorderRoutingFavoredPrefix {
+                prefix: ot::Ip6Prefix::new(std_ip_v6!("fd11:2233::"), 64),
+                preference: ot::RoutePreference::Low,
+            }),
+            FavoredPrefix {
+                subnet: fidl_ip_v6_with_prefix!("fd11:2233::/64"),
+                preference: RoutePreference::Low,
+            }
+        );
     }
 }

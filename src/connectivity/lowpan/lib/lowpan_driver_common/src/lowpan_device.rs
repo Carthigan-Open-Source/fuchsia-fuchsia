@@ -243,6 +243,9 @@ pub trait Driver: Send + Sync {
     /// Returns a vector containing all of the locally added external routes.
     async fn get_local_external_routes(&self) -> ZxResult<Vec<ExternalRoute>>;
 
+    /// Returns the prefixes this interface's border routing manager currently favors.
+    async fn get_border_routing_favored_prefixes(&self) -> ZxResult<BorderRoutingFavoredPrefixes>;
+
     /// Changes the joinability status of the interface
     async fn make_joinable(&self, duration: zx::MonotonicDuration, port: u16) -> ZxResult<()>;
 
@@ -1092,6 +1095,14 @@ impl<T: Driver> ServeTo<DeviceRouteExtraRequestStream> for T {
                         .await
                         .context("error in get_local_external_routes request")?;
                 }
+                DeviceRouteExtraRequest::GetBorderRoutingFavoredPrefixes { responder } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    self.get_border_routing_favored_prefixes()
+                        .err_into::<Error>()
+                        .and_then(|x| ready(responder.unwrap().send(&x).map_err(Error::from)))
+                        .await
+                        .context("error in get_border_routing_favored_prefixes request")?;
+                }
             }
             Result::<(), Error>::Ok(())
         };
@@ -1672,5 +1683,24 @@ mod tests {
         };
 
         futures::join!(server_future.boxed(), client_future.boxed());
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_device_route_extra_favored_prefixes_empty_on_dummy_device() {
+        let device = DummyDevice::default();
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<DeviceRouteExtraMarker>();
+        let server = device.serve_to(stream);
+        let client = async move {
+            assert_eq!(
+                proxy
+                    .get_border_routing_favored_prefixes()
+                    .await
+                    .expect("get_border_routing_favored_prefixes"),
+                BorderRoutingFavoredPrefixes::default()
+            );
+        };
+        let (server_res, ()) = futures::future::join(server, client).await;
+        server_res.expect("serve_to DeviceRouteExtra");
     }
 }

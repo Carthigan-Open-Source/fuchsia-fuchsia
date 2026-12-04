@@ -767,6 +767,18 @@ where
             .collect::<Vec<_>>())
     }
 
+    async fn get_border_routing_favored_prefixes(&self) -> ZxResult<BorderRoutingFavoredPrefixes> {
+        let driver_state = self.driver_state.lock();
+        let ot_instance = &driver_state.ot_instance;
+
+        Ok(build_favored_prefixes(
+            ot_instance.border_routing_get_favored_omr_prefix(),
+            ot_instance.border_routing_get_favored_on_link_prefix(),
+            ot_instance.nat64_get_prefix_manager_state(),
+            ot_instance.border_routing_get_favored_nat64_prefix(),
+        ))
+    }
+
     async fn make_joinable(&self, _duration: zx::MonotonicDuration, _port: u16) -> ZxResult<()> {
         warn!(tag = "api"; "make_joinable: NOT_SUPPORTED");
         return Err(ZxStatus::NOT_SUPPORTED);
@@ -2010,12 +2022,33 @@ where
     }
 }
 
+fn build_favored_prefixes(
+    omr: Option<ot::BorderRoutingFavoredPrefix>,
+    on_link: Option<ot::Ip6Prefix>,
+    nat64_state: ot::Nat64State,
+    nat64: Option<ot::BorderRoutingFavoredPrefix>,
+) -> BorderRoutingFavoredPrefixes {
+    // See `ot::BorderRouter::border_routing_get_favored_nat64_prefix`: OpenThread reports the
+    // local `/96` even while NAT64 is disabled or not running, so gate on the manager state.
+    let nat64 = match nat64_state {
+        ot::Nat64State::Disabled | ot::Nat64State::NotRunning => None,
+        ot::Nat64State::Idle | ot::Nat64State::Active => nat64.map(FavoredPrefix::from_ext),
+    };
+    BorderRoutingFavoredPrefixes {
+        omr: omr.map(FavoredPrefix::from_ext),
+        on_link: on_link.map(Into::into),
+        nat64,
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
     use fuchsia_async::TestExecutor;
     use futures::task::Poll;
+    use net_declare::{fidl_ip_v6_with_prefix, std_ip_v6};
 
     #[fuchsia::test]
     fn test_watch_ephemeral_key_state() {
@@ -2091,5 +2124,60 @@ mod tests {
             Poll::Ready(Some(Ok(EphemeralKeyState::Disabled)))
         );
         assert_matches!(exec.run_until_stalled(&mut state_stream.next()), Poll::Pending);
+    }
+
+    #[fuchsia::test]
+    fn test_build_favored_prefixes() {
+        let omr_ot = ot::BorderRoutingFavoredPrefix {
+            prefix: ot::Ip6Prefix::new(std_ip_v6!("fd00:102::"), 64),
+            preference: ot::RoutePreference::Medium,
+        };
+        let on_link_ot = ot::Ip6Prefix::new(std_ip_v6!("2001:db8:0:1::"), 64);
+        let nat64_ot = ot::BorderRoutingFavoredPrefix {
+            prefix: ot::Ip6Prefix::new(std_ip_v6!("fd00:64::"), 96),
+            preference: ot::RoutePreference::High,
+        };
+
+        let expected_omr = FavoredPrefix {
+            subnet: fidl_ip_v6_with_prefix!("fd00:102::/64"),
+            preference: RoutePreference::Medium,
+        };
+        let expected_on_link = fidl_ip_v6_with_prefix!("2001:db8:0:1::/64");
+        let expected_nat64 = FavoredPrefix {
+            subnet: fidl_ip_v6_with_prefix!("fd00:64::/96"),
+            preference: RoutePreference::High,
+        };
+
+        // Disabled and NotRunning drop the `nat64` prefix OpenThread still reports.
+        for state in [ot::Nat64State::Disabled, ot::Nat64State::NotRunning] {
+            assert_eq!(
+                build_favored_prefixes(Some(omr_ot), Some(on_link_ot), state, Some(nat64_ot)),
+                BorderRoutingFavoredPrefixes {
+                    omr: Some(expected_omr.clone()),
+                    on_link: Some(expected_on_link),
+                    nat64: None,
+                    ..Default::default()
+                }
+            );
+        }
+
+        // Idle and Active include `nat64` when present.
+        for state in [ot::Nat64State::Idle, ot::Nat64State::Active] {
+            assert_eq!(
+                build_favored_prefixes(Some(omr_ot), Some(on_link_ot), state, Some(nat64_ot)),
+                BorderRoutingFavoredPrefixes {
+                    omr: Some(expected_omr.clone()),
+                    on_link: Some(expected_on_link),
+                    nat64: Some(expected_nat64.clone()),
+                    ..Default::default()
+                }
+            );
+        }
+
+        // All absent produces an empty table.
+        assert_eq!(
+            build_favored_prefixes(None, None, ot::Nat64State::Active, None),
+            BorderRoutingFavoredPrefixes::default()
+        );
     }
 }

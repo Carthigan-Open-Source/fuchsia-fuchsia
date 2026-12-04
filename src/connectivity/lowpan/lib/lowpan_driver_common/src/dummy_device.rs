@@ -462,6 +462,10 @@ impl Driver for DummyDevice {
         Ok(vec![])
     }
 
+    async fn get_border_routing_favored_prefixes(&self) -> ZxResult<BorderRoutingFavoredPrefixes> {
+        Ok(BorderRoutingFavoredPrefixes::default())
+    }
+
     async fn make_joinable(&self, _duration: zx::MonotonicDuration, _port: u16) -> ZxResult<()> {
         Ok(())
     }
