@@ -1605,6 +1605,35 @@ pub trait Serializer<C: SerializationContext>: NestableSerializer + Sized {
         alloc: A,
     ) -> Result<B, SerializeError<A::Error>>;
 
+    /// Probes the length of the serialized packet without serializing it.
+    ///
+    /// Returns the length that [`Serializer::serialize_new_buf`] would request
+    /// from its allocator given `constraints`, or
+    /// [`SerializeError::SizeLimitExceeded`] if the packet doesn't fit
+    /// `constraints`.
+    #[inline]
+    fn probe_len(
+        &self,
+        context: &mut C,
+        constraints: PacketConstraints,
+    ) -> Result<usize, SerializeError<!>> {
+        struct ProbeLenAlloc;
+
+        impl LayoutBufferAlloc<!> for ProbeLenAlloc {
+            type Error = usize;
+
+            #[inline]
+            fn layout_alloc(self, prefix: usize, body: usize, suffix: usize) -> Result<!, usize> {
+                Err(prefix + body + suffix)
+            }
+        }
+
+        match self.serialize_new_buf(context, constraints, ProbeLenAlloc) {
+            Err(SerializeError::Alloc(len)) => Ok(len),
+            Err(SerializeError::SizeLimitExceeded) => Err(SerializeError::SizeLimitExceeded),
+        }
+    }
+
     /// Serializes this `Serializer`, allocating a [`Buf<Vec<u8>>`] if the
     /// contained buffer isn't large enough.
     ///
@@ -2118,6 +2147,22 @@ impl<C: SerializationContext, I: Serializer<C>, O: PacketBuilder<C>> Serializer<
                 buf.serialize(context, &self.outer);
                 buf
             })
+        })
+    }
+
+    #[inline]
+    fn probe_len(
+        &self,
+        context: &mut C,
+        constraints: PacketConstraints,
+    ) -> Result<usize, SerializeError<!>> {
+        context.serialize_nested(&self.outer, constraints, |context, constraints| {
+            let constraints = self
+                .outer
+                .constraints()
+                .try_encapsulate(&constraints)
+                .ok_or(SerializeError::SizeLimitExceeded)?;
+            self.inner.probe_len(context, constraints)
         })
     }
 }
@@ -4056,6 +4101,36 @@ mod tests {
             .serialize_new_buf(&mut context, PacketConstraints::UNCONSTRAINED, new_buf_vec)
             .unwrap();
         assert_eq!(context.history, vec![3, 2, 1]);
+    }
+
+    #[test_case(PacketConstraints::UNCONSTRAINED, Ok(23); "unconstrained")]
+    #[test_case(PacketConstraints::new(4, 5, 0, usize::MAX), Ok(32); "header and footer")]
+    #[test_case(PacketConstraints::new(0, 0, 30, usize::MAX), Ok(30); "padded to min body")]
+    #[test_case(PacketConstraints::new(4, 5, 30, usize::MAX), Ok(39); "padded with header and footer")]
+    #[test_case(PacketConstraints::new(4, 5, 0, 23), Ok(32); "fits max body")]
+    #[test_case(
+        PacketConstraints::new(4, 5, 0, 22), Err(SerializeError::SizeLimitExceeded);
+        "exceeds max body"
+    )]
+    fn probe_len(constraints: PacketConstraints, expected: Result<usize, SerializeError<!>>) {
+        // Unconstrained, this serializes to 23 bytes: 3 bytes of outer header
+        // plus the 20 bytes of minimum body length, which include the 1 byte
+        // header and 2 byte footer of the inner packet.
+        let serializer = Buf::new(vec![0; 10], ..)
+            .wrap_in(DummyPacketBuilder::new(1, 2, 0, usize::MAX))
+            .wrap_in(DummyPacketBuilder::new(3, 0, 20, usize::MAX));
+        let mut context = NoOpSerializationContext;
+        assert_eq!(serializer.probe_len(&mut context, constraints), expected);
+        assert_eq!(DynSerializer::new(&serializer).probe_len(&mut context, constraints), expected);
+        // The probed length is the length of the buffer serialize_new_buf
+        // allocates, including the space reserved for `constraints`.
+        assert_eq!(
+            serializer.serialize_new_buf(&mut context, constraints, new_buf_vec).map(|buf| {
+                let (buf, _body) = buf.into_parts();
+                buf.len()
+            }),
+            expected
+        );
     }
 
     #[test]

@@ -46,9 +46,9 @@ use netstack3_filter::{
 };
 use netstack3_hashmap::HashMap;
 use packet::{
-    Buf, BufferMut, DynSerializer, GrowBuffer, LayoutBufferAlloc, NestablePacketBuilder as _,
-    PacketConstraints, ParsablePacket as _, ParseBuffer, ParseBufferMut, ParseMetadata,
-    SerializeError, Serializer as _,
+    Buf, BufferMut, DynSerializer, GrowBuffer, NestablePacketBuilder as _, PacketConstraints,
+    ParsablePacket as _, ParseBuffer, ParseBufferMut, ParseMetadata, SerializeError,
+    Serializer as _,
 };
 use packet_formats::error::{Ipv6ParseError, ParseError};
 use packet_formats::ip::{DscpAndEcn, IpPacket as _, IpPacketBuilder as _};
@@ -3608,14 +3608,10 @@ where
 {
     let body = body.with_size_limit(mtu.into());
 
-    let fits_mtu = match body.serialize_new_buf(
-        &mut NetworkSerializationContext::default(),
-        PacketConstraints::UNCONSTRAINED,
-        AlwaysFailBufferAlloc,
-    ) {
-        // We hit the allocator that refused to allocate new data, which
-        // means the MTU is respected.
-        Err(SerializeError::Alloc(())) => true,
+    let fits_mtu = match body
+        .probe_len(&mut NetworkSerializationContext::default(), PacketConstraints::UNCONSTRAINED)
+    {
+        Ok(_) => true,
         // MTU failure, we should try to fragment.
         Err(SerializeError::SizeLimitExceeded) => false,
     };
@@ -3688,19 +3684,6 @@ where
         }
     };
     result.map_err(|e| IpSendFrameError { serializer: body, error: e.into() })
-}
-
-/// A buffer allocator that always fails to allocate a new buffer.
-///
-/// Can be used to check for packet size constraints in serializer without in
-/// fact serializing the buffer.
-struct AlwaysFailBufferAlloc;
-
-impl LayoutBufferAlloc<!> for AlwaysFailBufferAlloc {
-    type Error = ();
-    fn layout_alloc(self, _prefix: usize, _body: usize, _suffix: usize) -> Result<!, Self::Error> {
-        Err(())
-    }
 }
 
 /// Drop a packet and undo the effects of parsing it.

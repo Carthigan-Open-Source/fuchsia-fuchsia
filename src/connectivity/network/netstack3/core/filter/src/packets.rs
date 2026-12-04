@@ -385,6 +385,18 @@ pub trait DynamicTransportSerializer<I: FilterIpExt>:
     + MaybeIcmpErrorPayload<I>
     + DynamicMaybeSegmentableTransportSerializer
 {
+    /// Probes the serialized length like [`Serializer::probe_len`].
+    ///
+    /// This lives here rather than in packet's base dynamic serializer traits
+    /// because only transport serializers need their length resolved
+    /// dynamically (for the IP layer's MTU check). Keeping it out of the base
+    /// traits saves a vtable entry, and its implementation, for every other
+    /// dynamic serializer.
+    fn dyn_probe_len(
+        &self,
+        context: &mut NetworkSerializationContext,
+        constraints: PacketConstraints,
+    ) -> Result<usize, SerializeError<!>>;
 }
 
 impl<O, I> DynamicTransportSerializer<I> for O
@@ -395,6 +407,13 @@ where
         + DynamicMaybeIcmpErrorMut<I>
         + DynamicMaybeSegmentableTransportSerializer,
 {
+    fn dyn_probe_len(
+        &self,
+        context: &mut NetworkSerializationContext,
+        constraints: PacketConstraints,
+    ) -> Result<usize, SerializeError<!>> {
+        self.probe_len(context, constraints)
+    }
 }
 
 /// A concrete type around a dynamic reference to a
@@ -431,6 +450,14 @@ impl<I: FilterIpExt> Serializer<NetworkSerializationContext> for DynTransportSer
         alloc: A,
     ) -> Result<B, SerializeError<A::Error>> {
         DynSerializer::new_dyn(self.0).serialize_new_buf(context, outer, alloc)
+    }
+
+    fn probe_len(
+        &self,
+        context: &mut NetworkSerializationContext,
+        constraints: PacketConstraints,
+    ) -> Result<usize, SerializeError<!>> {
+        self.0.dyn_probe_len(context, constraints)
     }
 }
 
