@@ -20,9 +20,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_test_binary(
     name = "branch-bin",
     srcs = ["branch.cc"],
-    # TODO(https://fxbug.dev/570694755): Remove copts = ["-I."] once `branch.cc`
-    # updates its repo-root angle-bracket include.
-    copts = ["-I."],
     deps = [
         "//examples/components/services/fidl:fuchsia.examples.services_hlcpp",
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_hlcpp",

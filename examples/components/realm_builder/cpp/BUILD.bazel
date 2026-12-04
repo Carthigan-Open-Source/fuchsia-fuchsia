@@ -14,8 +14,6 @@ exports_files(
 fx_cc_test_binary(
     name = "bin",
     srcs = ["sample.cc"],
-    # Required for angled workspace-root `#include <src/lib/testing/loop_fixture/real_loop_fixture.h>`.
-    copts = ["-I."],
     visibility = ["//examples/components/realm_builder:__pkg__"],
     # [START realm_builder_dep_cpp]
     deps = [

@@ -12,8 +12,8 @@
 
 #include <rapidjson/document.h>
 #include <rapidjson/pointer.h>
-#include <src/lib/fsl/vmo/strings.h>
 
+#include "src/lib/fsl/vmo/strings.h"
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 using ContentVector = std::vector<fuchsia::diagnostics::FormattedContent>;
@@ -115,11 +115,10 @@ TEST_F(IntegrationTest, ConfigCppReplaceAll) {
   });
   realm_builder.AddConfiguration(std::move(configurations));
   realm_builder.AddRoute({
-      .capabilities =
-          {
-              component_testing::Config{.name = "fuchsia.example.config.Greeting"},
-              component_testing::Config{.name = "fuchsia.example.config.DelayMs"},
-          },
+      .capabilities = {
+          component_testing::Config{.name = "fuchsia.example.config.Greeting"},
+          component_testing::Config{.name = "fuchsia.example.config.DelayMs"},
+      },
       .source = component_testing::SelfRef{},
       .targets = {component_testing::ChildRef{child_name}},
   });

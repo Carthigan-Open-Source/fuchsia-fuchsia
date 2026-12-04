@@ -16,7 +16,8 @@
 #include <zircon/status.h>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
+
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 // [START use_namespace_cpp]
 // NOLINTNEXTLINE
