@@ -67,7 +67,10 @@ pub trait L2CapChannelTx: Clone {
 
 /// Receiver end to an L2CAP channel
 pub trait L2CapChannelRx {
-    /// Receives the next SDU sent by the peer
+    /// Receives the next SDU sent by the peer.
+    ///
+    /// Once `recv` returns `Err(L2CapRecvError::LinkClosed)`, all subsequent calls must continue
+    /// to return `Err(L2CapRecvError::LinkClosed)`.
     async fn recv<'a>(
         &mut self,
         buffer: &'a mut [MaybeUninit<u8>],

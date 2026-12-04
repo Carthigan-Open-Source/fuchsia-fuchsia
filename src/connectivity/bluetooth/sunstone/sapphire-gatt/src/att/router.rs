@@ -160,16 +160,33 @@ impl<'a, Rx: L2CapChannelRx, Mtx: RawMutex> BearerRxHandle<'a, Rx, Mtx> {
         self.router.set_mtu(mtu);
     }
 
-    async fn lock_matching_packet(&self) -> AsyncMutexGuard<'a, Mtx, BearerRx<Rx>> {
+    /// Acquires the shared `BearerRx` lock once a staged packet matches this handle's
+    /// `RouteFilter`.
+    ///
+    /// Skips non-fatal malformed SDUs already cleared by `stage_next_sdu()`, and wakes other
+    /// waiting handles before returning fatal errors such as `LinkClosed`.
+    async fn lock_matching_packet(
+        &self,
+    ) -> Result<AsyncMutexGuard<'a, Mtx, BearerRx<Rx>>, BearerRecvError> {
         let mut lock = self.router.bearer_rx.lock().await;
-        while !self.filter.matches(lock.peek_opcode().await) {
+        loop {
+            match lock.peek_opcode().await {
+                Ok(opcode) if self.filter.matches(opcode) => return Ok(lock),
+                Ok(_) => {}
+                Err(e) if e.is_fatal() => {
+                    drop(lock);
+                    self.router.route_notifier.notify_all();
+                    return Err(e);
+                }
+                // `stage_next_sdu()` already consumed and cleared the malformed SDU.
+                Err(_) => continue,
+            }
             self.router.route_notifier.notify_all();
             lock = {
                 self.router.route_notifier.wait_and(move || drop(lock)).await;
                 self.router.bearer_rx.lock().await
             };
         }
-        lock
     }
 
     /// Awaits the next packet matching this handle's `RouteFilter`.
@@ -177,7 +194,7 @@ impl<'a, Rx: L2CapChannelRx, Mtx: RawMutex> BearerRxHandle<'a, Rx, Mtx> {
         &mut self,
         buf: &'b mut [MaybeUninit<u8>],
     ) -> Result<&'b mut Packet, BearerRecvError> {
-        let mut lock = self.lock_matching_packet().await;
+        let mut lock = self.lock_matching_packet().await?;
         let packet_res = lock.next_packet(buf).await;
         drop(lock);
         self.router.route_notifier.notify_all();
@@ -190,7 +207,7 @@ impl<'a, Rx: L2CapChannelRx, Mtx: RawMutex> BearerRxHandle<'a, Rx, Mtx> {
         &mut self,
         f: impl FnOnce(&Packet) -> T,
     ) -> Result<T, BearerRecvError> {
-        let mut lock = self.lock_matching_packet().await;
+        let mut lock = self.lock_matching_packet().await?;
         let res = lock.with_next_packet(f).await;
         drop(lock);
         self.router.route_notifier.notify_all();
@@ -216,6 +233,7 @@ mod tests {
     use crate::att::bearer::{BearerTx, MAX_SUPPORTED_MTU};
     use crate::att::client::ServerEventStream;
     use crate::att::l2cap::mock::setup_mock_channel;
+    use crate::att::l2cap::{L2CapChannelTx, L2CapRecvError};
     use crate::att::pdu::{ATT_HANDLE_VALUE_NTF_HEADER_SIZE, ATT_READ_REQ_SIZE};
     use sapphire_async::executor::BoundedExecutor;
     use sapphire_async::testing::TestExecutor;
@@ -369,5 +387,111 @@ mod tests {
         assert!(router.route_to(RouteFilter::ServerEvents).is_none());
         assert!(router.route_to(RouteFilter::Confirmations).is_some());
         assert!(router.route_to(RouteFilter::Confirmations).is_none());
+    }
+
+    /// Tests that a routed receiver reports a closed link instead of spinning forever.
+    #[test]
+    fn test_router_next_packet_returns_after_link_closed() {
+        struct ClosedOnceRx {
+            recv_calls: usize,
+        }
+
+        impl L2CapChannelRx for ClosedOnceRx {
+            async fn recv<'a>(
+                &mut self,
+                _buffer: &'a mut [MaybeUninit<u8>],
+            ) -> Result<&'a mut [u8], L2CapRecvError> {
+                self.recv_calls += 1;
+                assert_eq!(
+                    self.recv_calls, 1,
+                    "single waiter polled closed L2CapChannelRx again after LinkClosed"
+                );
+                Err(L2CapRecvError::LinkClosed)
+            }
+        }
+
+        let router = BearerRouter::<_>::new(ClosedOnceRx { recv_calls: 0 });
+
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let mut rx_handle = router.route_to(RouteFilter::ServerEvents).unwrap();
+            let test_listener = executor.spawn(async move {
+                let mut rx_buf = [MaybeUninit::uninit(); MAX_SUPPORTED_MTU];
+                let res = rx_handle.next_packet(&mut rx_buf).await;
+                assert!(matches!(res, Err(BearerRecvError::LinkClosed)));
+            });
+
+            executor.run_until_stalled();
+            assert!(test_listener.is_finished());
+        });
+    }
+
+    /// Tests that `with_next_packet` and multiple concurrent waiters all observe `LinkClosed`.
+    #[test]
+    fn test_router_multiple_waiters_and_with_next_packet_return_after_link_closed() {
+        let (app_channel, server_tx, _server_rx) = setup_mock_channel();
+        let router = BearerRouter::<_>::new(app_channel.receiver);
+
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let mut events_handle = router.route_to(RouteFilter::ServerEvents).unwrap();
+            let mut cfm_handle = router.route_to(RouteFilter::Confirmations).unwrap();
+
+            let events_listener = executor.spawn(async move {
+                let mut rx_buf = [MaybeUninit::uninit(); MAX_SUPPORTED_MTU];
+                let res = events_handle.next_packet(&mut rx_buf).await;
+                assert!(matches!(res, Err(BearerRecvError::LinkClosed)));
+            });
+
+            let cfm_listener = executor.spawn(async move {
+                let res = cfm_handle.with_next_packet(|_| ()).await;
+                assert!(matches!(res, Err(BearerRecvError::LinkClosed)));
+            });
+
+            executor.run_until_stalled();
+            assert!(!events_listener.is_finished());
+            assert!(!cfm_listener.is_finished());
+
+            drop(server_tx);
+
+            executor.run_until_stalled();
+            assert!(events_listener.is_finished());
+            assert!(cfm_listener.is_finished());
+        });
+    }
+
+    /// Tests that `lock_matching_packet` skips malformed SDUs and delivers the next valid packet.
+    #[test]
+    fn test_router_skips_malformed_sdu() {
+        let (app_channel, mut server_tx, _server_rx) = setup_mock_channel();
+        let router = BearerRouter::<_>::new(app_channel.receiver);
+
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let mut requests_handle = router.route_to(RouteFilter::Requests).unwrap();
+
+            let sender_handle = executor.spawn(async move {
+                // Send malformed SDUs (empty packet and invalid opcode) before a valid request.
+                server_tx.send(&[]).await.expect("send succeeds");
+                server_tx.send(&[0xff, 0x01, 0x02]).await.expect("send succeeds");
+
+                let mut req_buf = [0u8; ATT_READ_REQ_SIZE];
+                let _ = AttReadReqWriter::new(&mut req_buf)
+                    .check_complete()
+                    .unwrap()
+                    .write_attribute_opcode(Opcode::ATT_READ_REQ)
+                    .write_attribute_handle(0x0042);
+                server_tx.send(&req_buf).await.expect("send succeeds");
+            });
+
+            let receiver_handle = executor.spawn(async move {
+                let mut rx_buf = [MaybeUninit::uninit(); MAX_SUPPORTED_MTU];
+                let p = requests_handle.next_packet(&mut rx_buf).await.unwrap();
+                assert_eq!(p.opcode, Opcode::ATT_READ_REQ.into());
+                let req = AttReadReq::new(p.as_bytes()).check_ok().unwrap();
+                assert_eq!(req.attribute_handle().read(), 0x0042);
+            });
+
+            executor.run_until_stalled();
+            assert!(sender_handle.is_finished());
+            assert!(receiver_handle.is_finished());
+        });
     }
 }

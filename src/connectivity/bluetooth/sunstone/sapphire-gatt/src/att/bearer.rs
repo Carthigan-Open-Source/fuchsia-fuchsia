@@ -60,6 +60,19 @@ pub enum BearerRecvError {
     InvalidOpcode(u8),
 }
 
+impl BearerRecvError {
+    /// Returns `true` if this error is fatal to the bearer and subsequent receives cannot succeed.
+    pub fn is_fatal(&self) -> bool {
+        match self {
+            Self::LinkClosed => true,
+            Self::BufferTooSmall
+            | Self::HeaderTooShort
+            | Self::PacketTooLarge { .. }
+            | Self::InvalidOpcode(_) => false,
+        }
+    }
+}
+
 /// Map raw L2CAP sender errors into BearerSendErrors automatically.
 impl From<L2CapSendError> for BearerSendError {
     fn from(err: L2CapSendError) -> Self {
@@ -152,17 +165,14 @@ where
 
     /// Peeks the incoming packet's ATT opcode without consuming the payload.
     ///
-    /// Runs in a loop until a valid packet is staged from the physical L2CAP channel
-    /// and returns the parsed opcode.
-    pub async fn peek_opcode(&mut self) -> Opcode {
-        loop {
-            if let Ok(packet) = self.stage_next_sdu().await {
-                return AttHeader::new(packet.as_bytes())
-                    .attribute_opcode()
-                    .try_read()
-                    .expect("staged packet has valid opcode");
-            }
-        }
+    /// Stages the next SDU from the physical L2CAP channel if none is currently staged,
+    /// returning the parsed opcode or any reception error.
+    pub async fn peek_opcode(&mut self) -> Result<Opcode, BearerRecvError> {
+        let packet = self.stage_next_sdu().await?;
+        Ok(AttHeader::new(packet.as_bytes())
+            .attribute_opcode()
+            .try_read()
+            .expect("staged packet has valid opcode"))
     }
 
     async fn stage_next_sdu(&mut self) -> Result<&Packet, BearerRecvError> {
@@ -449,6 +459,52 @@ mod tests {
                 let mut oversized_packet = [0u8; DEFAULT_STARTING_MTU as usize + 1];
                 oversized_packet[0] = 0x02; // ExchangeMtuReq
                 test_tx.send(&oversized_packet[..]).await.expect("send succeeds");
+            });
+
+            executor.run_until_stalled();
+            assert!(send_handle.is_finished());
+            assert!(verify_handle.is_finished());
+        });
+    }
+
+    #[test]
+    fn test_bearer_rx_peek_opcode_returns_link_closed() {
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let (app_channel, test_tx, _test_rx) = setup_mock_channel();
+            drop(test_tx);
+
+            let verify_handle = executor.spawn(async move {
+                let mut bearer_rx = BearerRx::new(app_channel.receiver);
+                assert_eq!(bearer_rx.peek_opcode().await, Err(BearerRecvError::LinkClosed));
+            });
+
+            executor.run_until_stalled();
+            assert!(verify_handle.is_finished());
+        });
+    }
+
+    #[test]
+    fn test_bearer_rx_peek_opcode_returns_malformed_sdu_errors() {
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let (app_channel, mut test_tx, _test_rx) = setup_mock_channel();
+
+            let send_handle = executor.spawn(async move {
+                test_tx.send(&[]).await.expect("send succeeds");
+                test_tx.send(&[0xff, 0x01, 0x02]).await.expect("send succeeds");
+                test_tx
+                    .send(&[u8::from(Opcode::ATT_READ_REQ), 0x01, 0x00])
+                    .await
+                    .expect("send succeeds");
+            });
+
+            let verify_handle = executor.spawn(async move {
+                let mut bearer_rx = BearerRx::new(app_channel.receiver);
+                assert_eq!(bearer_rx.peek_opcode().await, Err(BearerRecvError::HeaderTooShort));
+                assert_eq!(
+                    bearer_rx.peek_opcode().await,
+                    Err(BearerRecvError::InvalidOpcode(0xff))
+                );
+                assert_eq!(bearer_rx.peek_opcode().await, Ok(Opcode::ATT_READ_REQ));
             });
 
             executor.run_until_stalled();
