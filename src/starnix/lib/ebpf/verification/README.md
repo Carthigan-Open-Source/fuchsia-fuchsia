@@ -56,7 +56,9 @@ for the general verification architecture, `spec/` vs. `proof/` separation,
     yet prove verifier panic-freedom, arithmetic-overflow-freedom, or
     termination (tracked in
     [https://fxbug.dev/589873254](https://fxbug.dev/589873254)).
-  - Simulation of `execute_core_loop1` (`execute_core_simulates_run_steps`).
+  - Simulation of `execute_core_loop1` (`execute_core_simulates_run_steps`)
+    and joint satisfiability of the simulation contract
+    (`backend_simulates_program_satisfiable`).
   - Linker correspondence and structural invariants of `link_instructions`
     (`link_instructions_preserves_length`, `link_instructions_matches_prog`)
     and `cbpf_to_ebpf_core` (`cbpf_to_ebpf_core_nonempty_on_ok`), which also

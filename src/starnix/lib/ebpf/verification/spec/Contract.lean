@@ -24,7 +24,8 @@ Note on partial correctness: `verify_program_core_implies_safe_and_terminating`,
 `cbpf_to_ebpf_core_nonempty_on_ok`, `link_instructions_preserves_length`, and
 `link_instructions_matches_prog` currently prove **partial correctness**: they take `= .ok (.Ok ...)` as a
 hypothesis rather than proving `.ok` in their conclusions (unlike the scalar,
-instruction-helper, and `execute_core_loop1` theorems). In particular, the
+instruction-helper, `execute_core_loop1`, and
+`backend_simulates_program_satisfiable` theorems). In particular, the
 `verify_program_core` theorems establish safety, bounded termination,
 non-interference, and struct-access metadata well-formedness of any program
 accepted without error by `verify_program_core`, and do not yet prove verifier
@@ -345,5 +346,98 @@ theorem execute_core_simulates_run_steps
     h_sim h_rel h_res h_pc h_regs h_run
 
 #print axioms execute_core_simulates_run_steps
+
+/--
+**Informal**: The simulation contract `BackendSimulatesProgram` and the
+top-level `execute_core_simulates_run_steps` hypothesis bundle are jointly
+satisfiable by a concrete, non-trivial witness. Specifically, there exist a
+concrete backend `B` with an `EbpfMachineBackend B` instance, a concrete
+`VerifiedEbpfProgram` record `verified` and `ProgramLinkageInfo` record
+`linkage`, a linked instruction vector `linkedCode`, a decoded abstract
+program `prog`, an execution environment `env`, a host layout `layout`, a
+secret initializer `secret`, a simulation relation `R`, an initial backend
+state `b0`, a pre-populated abstract `MachineState` `st0`, an initial
+`InterpreterState` `istate0`, an array buffer identifier `arrId`, a step
+budget `fuel`, and a final world `finalWorld` (this witness constructs
+`verified` and `st0` directly rather than invoking `verify_program_core` or
+`EntryStatesConform`) such that:
+1. `ValidHostLayout layout`, `LinkageConformsLayout linkage layout`,
+   `StructAccessesWellFormed verified.struct_access_instructions.val prog`,
+   `decodeVerifiedCode verified.code.val = some prog`, and
+   `link_instructions verified linkage = .ok (.Ok linkedCode)` all hold;
+2. `prog` is straight-line (containing no `.jump` or `.condJump` instructions
+   and placing `.exit` only at `prog.size - 1`) and contains a map-fd
+   `lddwMap` instruction, two distinct map-value `lddwMapValue` instructions
+   targeting the same map and offset, an external helper call
+   `callExternal hIdx` whose `env.helpers hIdx` spec has void
+   (uninitialized `.scalar false`) return and `invalidateArrayBounds = true`,
+   and a legacy packet load `loadPacket`;
+3. in `st0`, `st0.pc = 0`, `st0.world.arrayEpoch arrId = 0`, register `r0`
+   starts at a non-zero scalar value, register `r7` holds
+   `.endArrayPtr arrId 0`, and `layout.arrayBase arrId 0` differs from
+   `layout.arrayBase arrId 1`;
+4. `BackendSimulatesProgram` holds for `(inst, linkedCode.deref, prog, env,
+   layout, secret, verified.struct_access_instructions.val,
+   linkage.struct_mappings.val, R)`, with `R b0 st0`, `istate0.result = none`,
+   `istate0.pc.val = st0.pc`, and `InterpreterRegsMatch layout st0
+   istate0.registers`; and
+5. abstract `runSteps` terminates cleanly in `fuel` steps with scalar exit value
+   `142#64` and `finalWorld` satisfying `finalWorld.arrayEpoch arrId = 1`,
+   `finalWorld.arrayLen arrId 1 < finalWorld.arrayLen arrId 0`, and
+   `readBufWord st0.world.bufBytes (.mapValue 0) 0#64 .u64 ≠
+   readBufWord finalWorld.bufBytes (.mapValue 0) 0#64 .u64`, while concrete
+   `execute_core_loop1` terminates with `.ok (.Ok 142#u64, bFinal)`.
+-/
+theorem backend_simulates_program_satisfiable :
+    ∃ (B : Type) (inst : ebpf_core.executor.EbpfMachineBackend B)
+      (verified : ebpf_core.verifier.VerifiedEbpfProgram)
+      (linkage : ebpf_core.program.ProgramLinkageInfo)
+      (linkedCode : alloc.vec.Vec ebpf_core.api.EbpfInstruction)
+      (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : SecretInit)
+      (R : B → MachineState → Prop) (b0 : B) (st0 : MachineState)
+      (istate0 : ebpf_core.executor.InterpreterState)
+      (arrId : MemoryId) (fuel : Nat) (finalWorld : WorldState),
+      ValidHostLayout layout ∧
+      LinkageConformsLayout linkage layout ∧
+      StructAccessesWellFormed verified.struct_access_instructions.val prog ∧
+      decodeVerifiedCode verified.code.val = some prog ∧
+      ebpf_core.program.link_instructions verified linkage = .ok (.Ok linkedCode) ∧
+      (∃ d, Insn.lddwMap d 0 ∈ prog.toList) ∧
+      (∃ d₁ d₂, d₁ ≠ d₂ ∧
+        Insn.lddwMapValue d₁ 0 0#64 ∈ prog.toList ∧
+        Insn.lddwMapValue d₂ 0 0#64 ∈ prog.toList) ∧
+      (∃ hIdx hSpec,
+        Insn.callExternal hIdx ∈ prog.toList ∧
+        env.helpers hIdx = some hSpec ∧
+        hSpec.ret = .scalar false ∧
+        hSpec.invalidateArrayBounds = true) ∧
+      (∃ w off ind, Insn.loadPacket w off ind ∈ prog.toList) ∧
+      (∃ v, v ≠ 0#64 ∧ st0.regs 0 = .scalar v) ∧
+      st0.pc = 0 ∧
+      st0.regs 7 = .endArrayPtr arrId 0 ∧
+      st0.world.arrayEpoch arrId = 0 ∧
+      layout.arrayBase arrId 0 ≠ layout.arrayBase arrId 1 ∧
+      (∀ (k : Nat) (hk : k < prog.size),
+        match prog[k]'hk with
+        | .jump _ | .condJump _ _ _ _ _ => False
+        | .exit => k = prog.size - 1
+        | _ => True) ∧
+      BackendSimulatesProgram inst (alloc.vec.Vec.deref linkedCode) prog env layout secret
+        verified.struct_access_instructions.val linkage.struct_mappings.val R ∧
+      R b0 st0 ∧
+      istate0.result = none ∧
+      istate0.pc.val = st0.pc ∧
+      InterpreterRegsMatch layout st0 istate0.registers ∧
+      runSteps prog env layout secret fuel st0 = some (.inl (142#64, finalWorld)) ∧
+      finalWorld.arrayEpoch arrId = 1 ∧
+      finalWorld.arrayLen arrId 1 < finalWorld.arrayLen arrId 0 ∧
+      readBufWord st0.world.bufBytes (.mapValue 0) 0#64 .u64 ≠
+        readBufWord finalWorld.bufBytes (.mapValue 0) 0#64 .u64 ∧
+      ∃ bFinal,
+        ebpf_core.executor.execute_core_loop1 inst (alloc.vec.Vec.deref linkedCode) b0 istate0 =
+          .ok (.Ok 142#u64, bFinal) :=
+  StarnixEbpf.Proof.backend_simulates_program_satisfiable
+
+#print axioms backend_simulates_program_satisfiable
 
 end StarnixEbpf.Contract
