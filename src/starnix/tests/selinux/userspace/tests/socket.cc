@@ -192,11 +192,11 @@ std::string SocketTestName(const testing::TestParamInfo<SocketTestCase>& info) {
 
 TEST_P(SocketTest, SocketTakesProcessLabel) {
   const SocketTestCase& test_case = GetParam();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_no_trans_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_no_trans_t:s0", [&] {
     fbl::unique_fd sockfd = fbl::unique_fd(socket(test_case.domain, test_case.type, 0));
     ASSERT_TRUE(sockfd) << strerror(errno);
     EXPECT_THAT(GetLabel(sockfd.get()),
-                SyscallResultIsOk("test_u:test_r:socket_test_no_trans_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_no_trans_t:s0"));
   }));
 }
 
@@ -261,7 +261,7 @@ std::string SocketTransitionTestName(const testing::TestParamInfo<SocketTransiti
 
 TEST_P(SocketTransitionTest, SocketLabelingAccountsForTransitions) {
   const SocketTransitionTestCase& test_case = GetParam();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_t:s0", [&] {
     fbl::unique_fd sockfd =
         fbl::unique_fd(socket(test_case.domain, test_case.type, test_case.protocol));
     ASSERT_TRUE(sockfd) << strerror(errno);
@@ -273,26 +273,26 @@ TEST_P(SocketTransitionTest, SocketLabelingAccountsForTransitions) {
 INSTANTIATE_TEST_SUITE_P(
     SocketTransitionTests, SocketTransitionTest,
     ::testing::Values(
-        SocketTransitionTestCase{AF_UNIX, SOCK_STREAM, 0, "unix_stream_socket_test_t"},
-        SocketTransitionTestCase{AF_UNIX, SOCK_DGRAM, 0, "unix_dgram_socket_test_t"},
+        SocketTransitionTestCase{AF_UNIX, SOCK_STREAM, 0, "test_socket_unix_stream_t"},
+        SocketTransitionTestCase{AF_UNIX, SOCK_DGRAM, 0, "test_socket_unix_dgram_t"},
         // AF_UNIX SOCK_RAW sockets are treated as SOCK_DGRAM.
-        SocketTransitionTestCase{AF_UNIX, SOCK_RAW, 0, "unix_dgram_socket_test_t"},
-        SocketTransitionTestCase{AF_INET, SOCK_STREAM, 0, "tcp_socket_test_t"},
-        SocketTransitionTestCase{AF_INET, SOCK_DGRAM, 0, "udp_socket_test_t"},
-        SocketTransitionTestCase{AF_INET, SOCK_DGRAM, IPPROTO_ICMP, "rawip_socket_test_t"},
-        SocketTransitionTestCase{AF_PACKET, SOCK_RAW, htons(ETH_P_ALL), "packet_socket_test_t"},
+        SocketTransitionTestCase{AF_UNIX, SOCK_RAW, 0, "test_socket_unix_dgram_t"},
+        SocketTransitionTestCase{AF_INET, SOCK_STREAM, 0, "test_socket_tcp_t"},
+        SocketTransitionTestCase{AF_INET, SOCK_DGRAM, 0, "test_socket_udp_t"},
+        SocketTransitionTestCase{AF_INET, SOCK_DGRAM, IPPROTO_ICMP, "test_socket_rawip_t"},
+        SocketTransitionTestCase{AF_PACKET, SOCK_RAW, htons(ETH_P_ALL), "test_socket_packet_t"},
         SocketTransitionTestCase{AF_NETLINK, SOCK_RAW, NETLINK_ROUTE,
-                                 "netlink_route_socket_test_t"},
-        SocketTransitionTestCase{AF_NETLINK, SOCK_RAW, NETLINK_USERSOCK, "netlink_socket_test_t"}),
+                                 "test_socket_netlink_route_t"},
+        SocketTransitionTestCase{AF_NETLINK, SOCK_RAW, NETLINK_USERSOCK, "test_socket_netlink_t"}),
     SocketTransitionTestName);
 
 TEST(SocketTest, SockFileLabelIsCorrect) {
   constexpr char kSockPath[] = "/tmp/test_sock_file";
   // Do not unlink after the test: `socket_policy.conf` does not grant `unconfined_t`
-  // `sock_file { unlink }` on `sock_file_test_t`, which would emit an unexpected AVC denial.
+  // `sock_file { unlink }` on `test_socket_sock_file_t`, which would emit an unexpected AVC denial.
   unlink(kSockPath);
 
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_t:s0", [&] {
     fbl::unique_fd sockfd = fbl::unique_fd(socket(AF_UNIX, SOCK_STREAM, 0));
     ASSERT_TRUE(sockfd) << strerror(errno);
 
@@ -303,15 +303,17 @@ TEST(SocketTest, SockFileLabelIsCorrect) {
                 SyscallSucceeds());
 
     EXPECT_THAT(GetLabel(sockfd.get()),
-                SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
-    EXPECT_THAT(GetLabel(kSockPath), SyscallResultIsOk("test_u:object_r:sock_file_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_stream_t:s0"));
+    EXPECT_THAT(GetLabel(kSockPath),
+                SyscallResultIsOk("test_u:object_r:test_socket_sock_file_t:s0"));
   }));
 }
 
 TEST(SocketTest, ListenAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_listen_test_t:s0", [&] {
-    auto sockfd = SocketWithLabel(AF_INET, SOCK_STREAM, 0, "test_u:test_r:socket_listen_yes_t:s0");
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_listen_t:s0", [&] {
+    auto sockfd =
+        SocketWithLabel(AF_INET, SOCK_STREAM, 0, "test_u:test_r:test_socket_listen_yes_t:s0");
     ASSERT_TRUE(sockfd.is_ok()) << sockfd.error_value();
 
     sockaddr_in addr{};
@@ -325,8 +327,9 @@ TEST(SocketTest, ListenAllowed) {
 
 TEST(SocketTest, ListenDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_listen_test_t:s0", [&] {
-    auto sockfd = SocketWithLabel(AF_INET, SOCK_STREAM, 0, "test_u:test_r:socket_listen_no_t:s0");
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_listen_t:s0", [&] {
+    auto sockfd =
+        SocketWithLabel(AF_INET, SOCK_STREAM, 0, "test_u:test_r:test_socket_listen_no_t:s0");
     ASSERT_TRUE(sockfd.is_ok()) << sockfd.error_value();
 
     sockaddr_in addr{};
@@ -340,9 +343,9 @@ TEST(SocketTest, ListenDenied) {
 
 TEST(SocketTest, SendmsgAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_sendmsg_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_sendmsg_t:s0", [&] {
     auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
-        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_sendmsg_yes_t:s0"));
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_sendmsg_yes_t:s0"));
 
     char data[] = "y";
     struct iovec iov[] = {{
@@ -359,9 +362,9 @@ TEST(SocketTest, SendmsgAllowed) {
 
 TEST(SocketTest, SendmsgDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_sendmsg_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_sendmsg_t:s0", [&] {
     auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
-        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_sendmsg_no_t:s0"));
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_sendmsg_no_t:s0"));
 
     char data[] = "n";
     struct iovec iov[] = {{
@@ -378,9 +381,9 @@ TEST(SocketTest, SendmsgDenied) {
 
 TEST(SocketTest, WriteAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_sendmsg_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_sendmsg_t:s0", [&] {
     auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
-        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_sendmsg_yes_t:s0"));
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_sendmsg_yes_t:s0"));
 
     char data[] = "y";
     EXPECT_THAT(write(sockets.client_fd(), &data, 1), SyscallSucceeds());
@@ -389,9 +392,9 @@ TEST(SocketTest, WriteAllowed) {
 
 TEST(SocketTest, WriteDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_sendmsg_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_sendmsg_t:s0", [&] {
     auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
-        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_sendmsg_no_t:s0"));
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_sendmsg_no_t:s0"));
 
     char data[] = "n";
     EXPECT_THAT(write(sockets.client_fd(), &data, 1), SyscallFailsWithErrno(EACCES));
@@ -409,7 +412,7 @@ std::string NetlinkSocketTestName(
 
 TEST_P(NetlinkSocketTest, CheckNetlinkMsgPermission) {
   const netlink_util::NetlinkSocketTestCase& test_case = GetParam();
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:socket_sendmsg_test_t:s0", [test_case]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_sendmsg_t:s0", [test_case]() {
     EXPECT_THAT(netlink_util::SendNetlinkMsg(test_case),
                 SyscallMatchesResult(test_case.expected_result));
   }));
@@ -420,108 +423,108 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(
         // NETLINK_ROUTE test cases
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_nlmsg_read_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_read_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP,
-                                            "netlink_socket_nlmsg_read_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_read_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETNEIGH, NLM_F_REQUEST | NLM_F_DUMP,
-                                            "netlink_socket_nlmsg_getneigh_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_getneigh_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETNEIGH, NLM_F_REQUEST | NLM_F_DUMP,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_nlmsg_readpriv_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_readpriv_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_NEWROUTE,
                                             NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL,
-                                            "netlink_socket_nlmsg_write_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_write_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_NEWROUTE,
                                             NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
 
         // NETLINK_AUDIT test cases
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_GET, NLM_F_REQUEST,
-                                            "netlink_socket_nlmsg_read_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_read_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_GET, NLM_F_REQUEST,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_GET_FEATURE, NLM_F_REQUEST,
-                                            "netlink_socket_nlmsg_read_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_read_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_GET_FEATURE, NLM_F_REQUEST,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_LIST_RULES,
                                             NLM_F_REQUEST | NLM_F_DUMP,
-                                            "netlink_socket_nlmsg_readpriv_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_readpriv_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_LIST_RULES,
-                                            NLM_F_REQUEST | NLM_F_DUMP, "netlink_socket_no_nlmsg_t",
-                                            fit::error(EACCES)},
+                                            NLM_F_REQUEST | NLM_F_DUMP,
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_USER, NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_nlmsg_relay_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_relay_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_USER, NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_FIRST_USER_MSG,
                                             NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_nlmsg_relay_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_relay_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_FIRST_USER_MSG,
-                                            NLM_F_REQUEST | NLM_F_ACK, "netlink_socket_no_nlmsg_t",
-                                            fit::error(EACCES)},
+                                            NLM_F_REQUEST | NLM_F_ACK,
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_LAST_USER_MSG2,
                                             NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_nlmsg_relay_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_relay_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_LAST_USER_MSG2,
-                                            NLM_F_REQUEST | NLM_F_ACK, "netlink_socket_no_nlmsg_t",
-                                            fit::error(EACCES)},
+                                            NLM_F_REQUEST | NLM_F_ACK,
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_TTY_SET, NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_nlmsg_tty_audit_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_tty_audit_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_TTY_SET, NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_SET, NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_nlmsg_write_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_write_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_SET, NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_SET_FEATURE,
                                             NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_nlmsg_write_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_write_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_SET_FEATURE,
-                                            NLM_F_REQUEST | NLM_F_ACK, "netlink_socket_no_nlmsg_t",
-                                            fit::error(EACCES)},
+                                            NLM_F_REQUEST | NLM_F_ACK,
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
 
         // NETLINK_SOCK_DIAG test cases
         netlink_util::NetlinkSocketTestCase{NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY,
                                             NLM_F_REQUEST | NLM_F_ACK,
-                                            "netlink_socket_nlmsg_read_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_read_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY,
-                                            NLM_F_REQUEST | NLM_F_ACK, "netlink_socket_no_nlmsg_t",
-                                            fit::error(EACCES)},
+                                            NLM_F_REQUEST | NLM_F_ACK,
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
 
         // NETLINK_XFRM test cases
         netlink_util::NetlinkSocketTestCase{NETLINK_XFRM, XFRM_MSG_GETSA, NLM_F_REQUEST,
-                                            "netlink_socket_nlmsg_read_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_read_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_XFRM, XFRM_MSG_GETSA, NLM_F_REQUEST,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_XFRM, XFRM_MSG_NEWSA,
                                             NLM_F_REQUEST | NLM_F_CREATE,
-                                            "netlink_socket_nlmsg_write_t", fit::ok()},
+                                            "test_socket_netlink_nlmsg_write_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_XFRM, XFRM_MSG_NEWSA,
                                             NLM_F_REQUEST | NLM_F_CREATE,
-                                            "netlink_socket_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_socket_netlink_no_nlmsg_t", fit::error(EACCES)},
 
         // NETLINK_GENERIC test cases
         netlink_util::NetlinkSocketTestCase{NETLINK_GENERIC, GENL_ID_CTRL,
-                                            NLM_F_REQUEST | NLM_F_ACK, "socket_sendmsg_yes_t",
+                                            NLM_F_REQUEST | NLM_F_ACK, "test_socket_sendmsg_yes_t",
                                             fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_GENERIC, GENL_ID_CTRL,
-                                            NLM_F_REQUEST | NLM_F_ACK, "socket_sendmsg_no_t",
+                                            NLM_F_REQUEST | NLM_F_ACK, "test_socket_sendmsg_no_t",
                                             fit::error(EACCES)}),
     NetlinkSocketTestName);
 
 TEST(SocketTest, RecvmsgAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_recvmsg_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_recvmsg_t:s0", [&] {
     auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
-        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_recvmsg_yes_t:s0"));
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_recvmsg_yes_t:s0"));
 
     char data[] = "y";
     struct iovec iov[] = {{
@@ -539,9 +542,9 @@ TEST(SocketTest, RecvmsgAllowed) {
 
 TEST(SocketTest, RecvmsgDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_recvmsg_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_recvmsg_t:s0", [&] {
     auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
-        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_recvmsg_no_t:s0"));
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_recvmsg_no_t:s0"));
 
     char data[] = "n";
     struct iovec iov[] = {{
@@ -559,9 +562,9 @@ TEST(SocketTest, RecvmsgDenied) {
 
 TEST(SocketTest, ReadAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_recvmsg_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_recvmsg_t:s0", [&] {
     auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
-        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_recvmsg_yes_t:s0"));
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_recvmsg_yes_t:s0"));
 
     char data[] = "y";
     ASSERT_THAT(write(sockets.client_fd(), &data, 1), SyscallSucceeds());
@@ -571,9 +574,9 @@ TEST(SocketTest, ReadAllowed) {
 
 TEST(SocketTest, ReadDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_recvmsg_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_recvmsg_t:s0", [&] {
     auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
-        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_recvmsg_no_t:s0"));
+        SocketPairWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_recvmsg_no_t:s0"));
 
     char data[] = "y";
     ASSERT_THAT(write(sockets.client_fd(), &data, 1), SyscallSucceeds());
@@ -587,12 +590,12 @@ TEST(SocketTest, GetSocknameAndPeername) {
   auto cleanup = fit::defer([&] { unlink(kListenPath); });
 
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_getname_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_getname_t:s0", [&] {
     auto listen_fd =
-        SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_getname_yes_t:s0");
+        SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_getname_yes_t:s0");
     ASSERT_TRUE(listen_fd.is_ok()) << listen_fd.error_value();
     auto client_fd =
-        SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_getname_no_t:s0");
+        SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_getname_no_t:s0");
     ASSERT_TRUE(client_fd.is_ok()) << client_fd.error_value();
 
     struct sockaddr_un sock_addr{.sun_family = AF_UNIX};
@@ -625,9 +628,9 @@ TEST(SocketTest, AcceptAllowed) {
   auto cleanup = fit::defer([&] { unlink(kListenPath); });
 
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_accept_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_accept_t:s0", [&] {
     auto listen_fd =
-        SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_accept_yes_t:s0");
+        SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_accept_yes_t:s0");
     ASSERT_THAT(listen_fd, SyscallResultIsOk());
 
     fbl::unique_fd client_fd(socket(AF_UNIX, SOCK_STREAM, 0));
@@ -643,7 +646,7 @@ TEST(SocketTest, AcceptAllowed) {
     // Accept the connection in a domain that is only allowed the "accept" permission, to verify
     // that only the "accept" permission is required and that the "create" permission is not needed
     // to create `accepted_fd` on `accept()`.
-    ASSERT_THAT(WriteTaskAttr("current", "test_u:test_r:socket_accept_only_test_t:s0"),
+    ASSERT_THAT(WriteTaskAttr("current", "test_u:test_r:test_socket_accept_only_t:s0"),
                 SyscallResultIsOk());
     fbl::unique_fd accepted_fd(accept(listen_fd->get(), nullptr, nullptr));
     EXPECT_THAT(accepted_fd.get(), SyscallSucceeds());
@@ -656,9 +659,9 @@ TEST(SocketTest, AcceptDenied) {
   auto cleanup = fit::defer([&] { unlink(kListenPath); });
 
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_accept_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_accept_t:s0", [&] {
     auto listen_fd =
-        SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_accept_no_t:s0");
+        SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_accept_no_t:s0");
     ASSERT_THAT(listen_fd, SyscallResultIsOk());
 
     fbl::unique_fd client_fd(socket(AF_UNIX, SOCK_STREAM, 0));
@@ -684,11 +687,11 @@ TEST_P(SocketPeerSecConnectedTest, UnixDomain) {
   const int type = GetParam();
   test_helper::ScopedTempDir temp_dir;
   ASSERT_FALSE(temp_dir.path().empty());
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
-    auto listen_fd = SocketWithLabel(AF_UNIX, type, 0, "test_u:test_r:socket_test_peer_t:s0");
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_t:s0", [&] {
+    auto listen_fd = SocketWithLabel(AF_UNIX, type, 0, "test_u:test_r:test_socket_peer_t:s0");
     ASSERT_TRUE(listen_fd.is_ok()) << listen_fd.error_value();
     EXPECT_THAT(GetLabel(listen_fd.value().get()),
-                SyscallResultIsOk("test_u:test_r:socket_test_peer_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_peer_t:s0"));
 
     // Before connecting, Unix stream sockets report the peer as the "unlabeled" context.
     EXPECT_THAT(GetPeerSec(listen_fd.value().get()),
@@ -697,7 +700,7 @@ TEST_P(SocketPeerSecConnectedTest, UnixDomain) {
     fbl::unique_fd client_fd(socket(AF_UNIX, type, 0));
     ASSERT_TRUE(client_fd) << strerror(errno);
     EXPECT_THAT(GetLabel(client_fd.get()),
-                SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_stream_t:s0"));
     EXPECT_THAT(GetPeerSec(client_fd.get()),
                 SyscallResultIsOk("unlabeled_u:unlabeled_r:unlabeled_t:s0"));
 
@@ -714,34 +717,34 @@ TEST_P(SocketPeerSecConnectedTest, UnixDomain) {
     ASSERT_THAT(connect(client_fd.get(), (struct sockaddr*)&sock_addr, sizeof(sock_addr)),
                 SyscallSucceeds());
     EXPECT_THAT(GetPeerSec(client_fd.get()),
-                SyscallResultIsOk("test_u:test_r:socket_test_peer_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_peer_t:s0"));
 
     // Accept the client connection on `listen_fd` and validate the peer label reported by the
     // accepted socket.
     fbl::unique_fd accepted_fd(accept(listen_fd.value().get(), nullptr, nullptr));
     ASSERT_TRUE(accepted_fd) << strerror(errno);
     EXPECT_THAT(GetPeerSec(accepted_fd.get()),
-                SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_stream_t:s0"));
   }));
 }
 
 TEST_P(SocketPeerSecConnectedTest, SocketPairUnix) {
   const int type = GetParam();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_t:s0", [&] {
     auto sockets =
         ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedSocketPair::Create(AF_UNIX, type));
 
     EXPECT_THAT(GetLabel(sockets.client_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_stream_t:s0"));
     EXPECT_THAT(GetLabel(sockets.server_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_stream_t:s0"));
 
     // Unix-domain sockets created with `socketpair()` should report each other's labels
     // immediately.
     EXPECT_THAT(GetPeerSec(sockets.client_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_stream_t:s0"));
     EXPECT_THAT(GetPeerSec(sockets.server_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_stream_t:s0"));
   }));
 }
 
@@ -752,10 +755,10 @@ INSTANTIATE_TEST_SUITE_P(SocketPeerSecTests, SocketPeerSecConnectedTest,
                          });
 
 TEST(SocketPeerSecTest, UnixDomainDatagram) {
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_t:s0", [&] {
     fbl::unique_fd fd(socket(AF_UNIX, SOCK_DGRAM, 0));
     ASSERT_TRUE(fd) << strerror(errno);
-    EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
+    EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsOk("test_u:test_r:test_socket_unix_dgram_t:s0"));
 
     // Unix datagram sockets do not support `SO_PEERSEC`.
     EXPECT_THAT(GetPeerSec(fd.get()), SyscallResultIsErrno(ENOPROTOOPT));
@@ -763,14 +766,14 @@ TEST(SocketPeerSecTest, UnixDomainDatagram) {
 }
 
 TEST(SocketPeerSecTest, SocketPairUnixDatagram) {
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_t:s0", [&] {
     auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
         test_helper::ScopedSocketPair::Create(AF_UNIX, SOCK_DGRAM));
 
     EXPECT_THAT(GetLabel(sockets.client_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_dgram_t:s0"));
     EXPECT_THAT(GetLabel(sockets.server_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_dgram_t:s0"));
 
     // Unix-domain datagram sockets created with `socketpair()` are described as supporting
     // `SO_PEERSEC` but actually seem to report not-supported.
@@ -811,14 +814,14 @@ fit::result<int, std::string> RecvMsgSecurityContext(int fd) {
 }
 
 TEST(SocketPassSecTest, UnixDomainDatagram) {
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_t:s0", [&] {
     auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
         test_helper::ScopedSocketPair::Create(AF_UNIX, SOCK_DGRAM));
 
     EXPECT_THAT(GetLabel(sockets.client_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_dgram_t:s0"));
     EXPECT_THAT(GetLabel(sockets.server_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_dgram_t:s0"));
 
     // Enable SO_PASSSEC on the receiver.
     int one = 1;
@@ -832,19 +835,19 @@ TEST(SocketPassSecTest, UnixDomainDatagram) {
 
     // Receive message and verify that SCM_SECURITY contains the sender's security context.
     EXPECT_THAT(RecvMsgSecurityContext(sockets.server_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_dgram_t:s0"));
   }));
 }
 
 TEST(SocketPassSecTest, UnixDomainDatagramSendBeforePassSec) {
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_t:s0", [&] {
     auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(
         test_helper::ScopedSocketPair::Create(AF_UNIX, SOCK_DGRAM));
 
     EXPECT_THAT(GetLabel(sockets.client_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_dgram_t:s0"));
     EXPECT_THAT(GetLabel(sockets.server_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_dgram_t:s0"));
 
     // Send message BEFORE SO_PASSSEC is enabled on the receiver.
     const char kPayload[] = "hello";
@@ -858,7 +861,7 @@ TEST(SocketPassSecTest, UnixDomainDatagramSendBeforePassSec) {
 
     // Receive message and verify that SCM_SECURITY contains the sender's security context.
     EXPECT_THAT(RecvMsgSecurityContext(sockets.server_fd()),
-                SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
+                SyscallResultIsOk("test_u:test_r:test_socket_unix_dgram_t:s0"));
   }));
 }
 
@@ -896,13 +899,13 @@ TEST_P(SocketBindTest, Bind) {
 // `dir` permissions.
 INSTANTIATE_TEST_SUITE_P(
     SocketBindTests, SocketBindTest,
-    ::testing::Values(SocketBindTestCase{"test_u:test_r:socket_bind_test_sock_file_create_no_t:s0",
+    ::testing::Values(SocketBindTestCase{"test_u:test_r:test_socket_bind_sock_file_create_no_t:s0",
                                          fit::error(EACCES), "RequiresSockFileCreate"},
-                      SocketBindTestCase{"test_u:test_r:socket_bind_test_dir_write_no_t:s0",
+                      SocketBindTestCase{"test_u:test_r:test_socket_bind_dir_write_no_t:s0",
                                          fit::error(EACCES), "RequiresDirWrite"},
-                      SocketBindTestCase{"test_u:test_r:socket_bind_test_dir_add_name_no_t:s0",
+                      SocketBindTestCase{"test_u:test_r:test_socket_bind_dir_add_name_no_t:s0",
                                          fit::error(EACCES), "RequiresDirAddName"},
-                      SocketBindTestCase{"test_u:test_r:socket_bind_test_yes_t:s0", fit::ok(),
+                      SocketBindTestCase{"test_u:test_r:test_socket_bind_yes_t:s0", fit::ok(),
                                          "SucceedsWithSockFileAndDirPerms"}),
     [](const testing::TestParamInfo<SocketBindTestCase>& info) { return info.param.test_name; });
 
@@ -910,9 +913,9 @@ INSTANTIATE_TEST_SUITE_P(
 // permission between the sender socket's SID and receiver socket's SID.
 TEST(SocketTest, UnixDomainDatagramConnectDeniedWithoutSendTo) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_dgram_connect_test_t:s0", [&] {
-    auto receiver =
-        SocketWithLabel(AF_UNIX, SOCK_DGRAM, 0, "test_u:test_r:socket_dgram_connect_receiver_t:s0");
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_dgram_connect_t:s0", [&] {
+    auto receiver = SocketWithLabel(AF_UNIX, SOCK_DGRAM, 0,
+                                    "test_u:test_r:test_socket_dgram_connect_receiver_t:s0");
     ASSERT_TRUE(receiver.is_ok()) << receiver.error_value();
 
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
@@ -922,8 +925,8 @@ TEST(SocketTest, UnixDomainDatagramConnectDeniedWithoutSendTo) {
         bind(receiver.value().get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)),
         SyscallSucceeds());
 
-    auto sender =
-        SocketWithLabel(AF_UNIX, SOCK_DGRAM, 0, "test_u:test_r:socket_dgram_connect_sender_t:s0");
+    auto sender = SocketWithLabel(AF_UNIX, SOCK_DGRAM, 0,
+                                  "test_u:test_r:test_socket_dgram_connect_sender_t:s0");
     ASSERT_TRUE(sender.is_ok()) << sender.error_value();
 
     EXPECT_THAT(
